@@ -289,6 +289,7 @@ void TBlobManager::DrainDeleteTo(const TGenStep& dest, TGCContext& gcContext) {
     }
 }
 
+<<<<<<< HEAD
 bool TBlobManager::DrainKeepTo(const TGenStep& dest, TGCContext& gcContext) {
     YDB_LOG_INFO("",
         {"event", "PreparePerGroupGCRequests"},
@@ -306,6 +307,36 @@ bool TBlobManager::DrainKeepTo(const TGenStep& dest, TGCContext& gcContext) {
                 YDB_LOG_INFO("",
                     {"toNotKeep", keepUnified.ToStringNew()});
                 return;
+=======
+bool TBlobManager::DrainKeepTo(const TGenStep& dest, TGCContext& gcContext, const bool controlCapacity) {
+    AFL_INFO(NKikimrServices::TX_COLUMNSHARD_BLOBS_BS)("event", "PreparePerGroupGCRequests")("gen_step", dest)("gs_blobs_to_keep_count", BlobsToKeep.size());
+    for (; BlobsToKeep.size() && (!controlCapacity || !gcContext.IsFull()); BlobsToKeep.erase(BlobsToKeep.begin())) {
+        auto gsBlobs = BlobsToKeep.begin();
+        TGenStep genStep = gsBlobs->first;
+        AFL_VERIFY(LastCollectedGenStep < genStep)("last", LastCollectedGenStep.ToString())("gen", genStep.ToString());
+        if (dest < genStep) {
+            return true;
+        }
+        for (auto&& keepBlobIt : gsBlobs->second) {
+            const ui32 blobGroup = TabletInfo->GroupFor(keepBlobIt.Channel(), keepBlobIt.Generation());
+            TBlobAddress bAddress(blobGroup, keepBlobIt.Channel());
+            const TUnifiedBlobId keepUnified(blobGroup, keepBlobIt);
+            gcContext.MutableKeepsToErase().emplace_back(keepUnified);
+            if (BlobsToDelete.ExtractBlobTo(keepUnified, gcContext.MutableExtractedToRemoveFromDB())) {
+                if (keepBlobIt.Generation() == CurrentGen) {
+                    AFL_INFO(NKikimrServices::TX_COLUMNSHARD_BLOBS_BS)("to_not_keep", keepUnified.ToStringNew());
+                    continue;
+                }
+                if (gcContext.GetSharedBlobsManager()->BuildStoreCategories({ keepUnified }).GetDirect().IsEmpty()) {
+                    AFL_INFO(NKikimrServices::TX_COLUMNSHARD_BLOBS_BS)("to_not_keep_not_direct", keepUnified.ToStringNew());
+                    continue;
+                }
+                AFL_INFO(NKikimrServices::TX_COLUMNSHARD_BLOBS_BS)("to_not_keep_old", keepUnified.ToStringNew());
+                gcContext.MutablePerGroupGCListsInFlight()[bAddress].DontKeepList.insert(keepBlobIt);
+            } else {
+                AFL_INFO(NKikimrServices::TX_COLUMNSHARD_BLOBS_BS)("to_keep", keepUnified.ToStringNew());
+                gcContext.MutablePerGroupGCListsInFlight()[bAddress].KeepList.insert(keepBlobIt);
+>>>>>>> 6205210bf4d (speed up gc tasks construction (#6297))
             }
             if (gcContext.GetSharedBlobsManager()->BuildStoreCategories({ keepUnified }).GetDirect().IsEmpty()) {
                 YDB_LOG_INFO("",
@@ -320,9 +351,14 @@ bool TBlobManager::DrainKeepTo(const TGenStep& dest, TGCContext& gcContext) {
                 {"toKeep", keepUnified.ToStringNew()});
             gcContext.MutablePerGroupGCListsInFlight()[bAddress].KeepList.insert(logoBlobId);
         }
+<<<<<<< HEAD
     };
 
     return BlobsToKeep.ExtractTo(dest, gcContext.GetFreeSpace(), pred);
+=======
+    }
+    return BlobsToKeep.empty();
+>>>>>>> 6205210bf4d (speed up gc tasks construction (#6297))
 }
 
 std::shared_ptr<NBlobOperations::NBlobStorage::TGCTask> TBlobManager::BuildGCTask(const TString& storageId,
@@ -354,6 +390,7 @@ std::shared_ptr<NBlobOperations::NBlobStorage::TGCTask> TBlobManager::BuildGCTas
     YDB_LOG_CREATE_CONTEXT(
         {"actionId", TGUID::CreateTimebased().AsGuidString()});
     const std::deque<TGenStep> newCollectGenSteps = FindNewGCBarriers();
+<<<<<<< HEAD
     if (GCBarrierPreparation != LastCollectedGenStep) {
         if (GCBarrierPreparation.Generation()) {
             AFL_VERIFY(GCBarrierPreparation.Generation() < CurrentGen);
@@ -390,6 +427,41 @@ std::shared_ptr<NBlobOperations::NBlobStorage::TGCTask> TBlobManager::BuildGCTas
         {"notice", "collect_gen_step"},
         {"value", CollectGenStepInFlight},
         {"currentGen", CurrentGen});
+=======
+    AFL_VERIFY(newCollectGenSteps.size());
+    AFL_VERIFY(newCollectGenSteps.front() == LastCollectedGenStep);
+    if (GCBarrierPreparation != LastCollectedGenStep) {
+        if (!GCBarrierPreparation.Generation()) {
+            for (auto&& newCollectGenStep : newCollectGenSteps) {
+                if (!DrainKeepTo(newCollectGenStep, gcContext)) {
+                    break;
+                }
+                CollectGenStepInFlight = std::max(CollectGenStepInFlight.value_or(newCollectGenStep), newCollectGenStep);
+            }
+            AFL_VERIFY(LastCollectedGenStep <= CollectGenStepInFlight)("last", LastCollectedGenStep)("collect", CollectGenStepInFlight);
+        } else {
+            AFL_VERIFY(GCBarrierPreparation.Generation() != CurrentGen);
+            AFL_VERIFY(LastCollectedGenStep <= GCBarrierPreparation);
+            CollectGenStepInFlight = GCBarrierPreparation;
+            AFL_VERIFY(DrainKeepTo(*CollectGenStepInFlight, gcContext, false));
+        }
+    } else {
+        DrainDeleteTo(LastCollectedGenStep, gcContext);
+    }
+    for (auto&& newCollectGenStep : newCollectGenSteps) {
+        if (!DrainKeepTo(newCollectGenStep, gcContext)) {
+            break;
+        }
+        CollectGenStepInFlight = std::max(CollectGenStepInFlight.value_or(newCollectGenStep), newCollectGenStep);
+    }
+
+    if (!CollectGenStepInFlight) {
+        CollectGenStepInFlight = LastCollectedGenStep;
+    }
+    PopGCBarriers(*CollectGenStepInFlight);
+    AFL_VERIFY(LastCollectedGenStep <= *CollectGenStepInFlight);
+    AFL_INFO(NKikimrServices::TX_COLUMNSHARD_BLOBS_BS)("notice", "collect_gen_step")("value", *CollectGenStepInFlight)("current_gen", CurrentGen);
+>>>>>>> 6205210bf4d (speed up gc tasks construction (#6297))
 
     if (gcContext.IsFull()) {
         PreviousGCTime = TInstant::Zero();

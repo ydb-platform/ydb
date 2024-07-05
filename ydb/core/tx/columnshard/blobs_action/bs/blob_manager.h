@@ -178,8 +178,12 @@ private:
     virtual void DoSaveBlobBatchOnExecute(const TBlobBatch& blobBatch, IBlobManagerDb& db) override;
     virtual void DoSaveBlobBatchOnComplete(TBlobBatch&& blobBatch) override;
     void DrainDeleteTo(const TGenStep& dest, TGCContext& gcContext);
+<<<<<<< HEAD
     [[nodiscard]] bool DrainKeepTo(const TGenStep& dest, TGCContext& gcContext);
 
+=======
+    [[nodiscard]] bool DrainKeepTo(const TGenStep& dest, TGCContext& gcContext, const bool controlCapacity = true);
+>>>>>>> 6205210bf4d (speed up gc tasks construction (#6297))
 public:
     TBlobManager(
         TIntrusivePtr<TTabletStorageInfo> tabletInfo, const ui32 gen, const TTabletId selfTabletId, bool weightedDataChannelSelection = false);

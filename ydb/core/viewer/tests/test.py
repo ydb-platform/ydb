@@ -4,6 +4,8 @@ import logging
 import json
 import ydb
 from ydb._topic_writer.topic_writer import PublicMessage
+from ydb.core.protos import blobstorage_config_pb2, msgbus_pb2
+from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
@@ -1403,29 +1405,132 @@ def test_security():
     result['restart_pdisk_root'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
         'node_id': '1',
         'pdisk_id': '1',
-        'force': '1',
     }, headers={
         'Cookie': 'ydb_session_id=' + root_session_id,
     }), ['debugMessage'])
-    result['restart_pdisk_monitoring'] = post_viewer("/pdisk/restart", body={
-        'node_id': '1',
-        'pdisk_id': '1',
-        'force': '1',
+    result['restart_pdisk_monitoring'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'pdisk_id': '1-1',
     }, headers={
         'Cookie': 'ydb_session_id=' + monitoring_session_id,
-    })
-    result['restart_pdisk_viewer'] = post_viewer("/pdisk/restart", body={
+    }), ['debugMessage'])
+    result['restart_pdisk_viewer'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
         'node_id': '1',
         'pdisk_id': '1',
-        'force': '1',
     }, headers={
         'Cookie': 'ydb_session_id=' + viewer_session_id,
-    })
-    result['restart_pdisk_database'] = post_viewer("/pdisk/restart", body={
+    }), ['debugMessage'])
+    result['restart_pdisk_database'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'node_id': '1',
+        'pdisk_id': '1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + database_session_id,
+    }), ['debugMessage'])
+
+    result['restart_pdisk_database_force'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
         'node_id': '1',
         'pdisk_id': '1',
         'force': '1',
     }, headers={
         'Cookie': 'ydb_session_id=' + database_session_id,
-    })
+    }), ['debugMessage'])
+    result['restart_pdisk_viewer_force'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'node_id': '1',
+        'pdisk_id': '1',
+        'force': '1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + viewer_session_id,
+    }), ['debugMessage'])
+    result['restart_pdisk_monitoring_force'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'node_id': '1',
+        'pdisk_id': '1',
+        'force': '1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + monitoring_session_id,
+    }), ['debugMessage'])
+    result['restart_pdisk_root_force'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'node_id': '1',
+        'pdisk_id': '1',
+        'force': '1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + root_session_id,
+    }), ['debugMessage'])
     return result
+
+
+def test_security_expected_status():
+    response = post_viewer('/pdisk/status', body={'pdisk_id': '1-1', 'status': 'ACTIVE'})
+    assert response.get('result') is True, response
+
+    request = msgbus_pb2.TBlobStorageConfigRequest(Domain=1, SecurityToken=root_token)
+    request.Request.Command.add().QueryBaseConfig.SetInParent()
+
+    def groups_are_full():
+        response = cluster.client.invoke(request, 'BlobStorageConfig').BlobStorageConfigResponse
+        assert response.Success, response
+        groups = response.Status[0].BaseConfig.Group
+        return bool(groups) and all(
+            group.OperatingStatus == group.ExpectedStatus == blobstorage_config_pb2.TGroupStatus.FULL
+            for group in groups
+        )
+
+    # Expected-status checks only reject a transition into DISINTEGRATED.
+    assert wait_for(groups_are_full, timeout_seconds=60), 'Groups did not become FULL'
+
+    restart = post_viewer('/pdisk/restart', body={'pdisk_id': '1-1'})
+    assert restart.get('result') is False, restart
+    assert 'GroupsGetDisintegrated:' in restart['debugMessage'], restart
+    assert 'GroupsGetDisintegratedByExpectedStatus:' in restart['debugMessage'], restart
+    assert restart['error'].startswith('Running this operation will cause '), restart
+    assert restart.get('forceRetryPossible') is True, restart
+
+    try:
+        # INACTIVE changes the expected status while the VDisks remain ready.
+        root = post_viewer('/pdisk/status', body={'pdisk_id': '1-1', 'status': 'INACTIVE'})
+        assert root.get('result') is False, root
+        assert 'GroupsGetDisintegratedByExpectedStatus:' in root['debugMessage'], root
+        assert 'GroupsGetDisintegrated:' not in root['debugMessage'], root
+        assert root['error'].startswith('Running this operation could cause '), root
+        assert root['error'].endswith(' to become unavailable'), root
+        assert root.get('forceRetryPossible') is True, root
+
+        for force in (False, True):
+            monitoring = post_viewer('/pdisk/status', body={
+                'pdisk_id': '1-1',
+                'status': 'INACTIVE',
+                'force': force,
+            }, headers={
+                'Cookie': 'ydb_session_id=' + monitoring_session_id,
+            })
+            assert monitoring.get('result') is False, monitoring
+            assert monitoring['error'] == root['error'], monitoring
+            assert 'forceRetryPossible' not in monitoring, monitoring
+
+        forced = post_viewer('/pdisk/status', body={
+            'pdisk_id': '1-1',
+            'status': 'INACTIVE',
+            'force': True,
+        })
+        assert forced.get('result') is True, forced
+        assert 'forceRetryPossible' not in forced, forced
+    finally:
+        response = post_viewer('/pdisk/status', body={'pdisk_id': '1-1', 'status': 'ACTIVE'})
+        assert response.get('result') is True, response
+
+
+def test_security_pdisk_id_parsing():
+    for path in ('/pdisk/restart', '/pdisk/status'):
+        for pdisk_id in (None, '', '-', '-1', '1-', '1--1', '1-1-', '1-1-1', '0-1', '1-0', '1-invalid', '1-4294967296'):
+            body = {'node_id': '1', 'status': 'ACTIVE'}
+            if pdisk_id is not None:
+                body['pdisk_id'] = pdisk_id
+            response = post_viewer(path, body=body)
+            assert response.get('status_code') == 400, (path, body, response)
+            assert response['text'] == "Unable to parse the 'pdisk_id' parameter", response
+
+    for params in (
+        {'pdisk_id': '1', 'node_id': '1'},
+        {'pdisk_id': '1-1'},
+        {'pdisk_id': '1-1', 'node_id': 'invalid'},
+    ):
+        response = post_viewer('/pdisk/status', body=dict(params, status='ACTIVE'))
+        assert response.get('result') is True, (params, response)

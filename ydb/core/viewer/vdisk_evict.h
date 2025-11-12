@@ -28,7 +28,6 @@ protected:
     TRequestResponse<TEvBlobStorage::TEvControllerConfigResponse> Response;
     bool Force = false;
 
-
 public:
     TJsonVDiskEvict(IViewer* viewer, NMon::TEvHttpInfo::TPtr& ev)
         : TViewerPipeClient(viewer, ev)
@@ -43,6 +42,12 @@ public:
     }
 
     void Bootstrap() override {
+        if (!PostData.IsDefined()) {
+            return TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Only POST method is allowed"), "BadRequest");
+        }
+        if (!Viewer->CheckAccessMonitoring(GetRequest())) {
+            return TBase::ReplyAndPassAway(GetHTTPFORBIDDEN("text/plain", "Access denied"));
+        }
         ui32 groupId = 0;
         ui32 groupGeneration = 0;
         ui32 failRealmIdx = 0;
@@ -72,14 +77,7 @@ public:
             //return TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Parameter 'vdisk_id' is required"), "BadRequest");
         }
 
-        if (!PostData.IsDefined()) {
-            return TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Only POST method is allowed"), "BadRequest");
-        }
-
-        Force = FromStringWithDefault<bool>(Params.Get("force"), false);
-        if (Force && !Viewer->CheckAccessAdministration(Event->Get())) {
-            return TBase::ReplyAndPassAway(GetHTTPFORBIDDEN(), "BadRequest");
-        }
+        Force = FromStringWithDefault<bool>(Params.Get("force"), Force);
 
         Response = RequestBSControllerVDiskEvict(groupId, groupGeneration, failRealmIdx, failDomainIdx, vDiskIdx, Force);
         TBase::Become(&TThis::StateWork, Timeout, new TEvents::TEvWakeup());
@@ -98,20 +96,19 @@ public:
         }
     }
     void ReplyAndPassAway() override {
-        NJson::TJsonValue json;
         if (Response.IsOk()) {
+            NJson::TJsonValue json;
             if (Response->Record.GetResponse().GetSuccess()) {
                 json["result"] = true;
             } else {
                 json["result"] = false;
-                Viewer->BSCError2JSON(Response->Record.GetResponse(), json, Force);
+                Viewer->BSCError2JSON(Response->Record.GetResponse(), GetRequest(), json, Force);
             }
             json["debugMessage"] = Response->Record.ShortDebugString();
+            TBase::ReplyAndPassAway(GetHTTPOKJSON(json));
         } else {
-            json["result"] = false;
-            json["error"] = "No response was received from BSC";
+            TBase::ReplyAndPassAway(GetHTTPINTERNALERROR("text/plain", Response.GetError()));
         }
-        TBase::ReplyAndPassAway(GetHTTPOKJSON(json));
     }
 
     static YAML::Node GetSwagger() {

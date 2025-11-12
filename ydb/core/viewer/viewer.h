@@ -9,6 +9,8 @@
 #include <ydb/library/actors/core/event.h>
 #include <ydb/library/actors/http/http_proxy.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
+#include <util/generic/strbuf.h>
+#include <util/string/cast.h>
 
 namespace NKikimr::NViewer {
 
@@ -300,7 +302,7 @@ public:
     virtual bool CheckAccessViewer(const TRequestState& request) = 0;
     virtual bool CheckAccessMonitoring(const TRequestState& request) = 0;
     virtual bool CheckAccessAdministration(const TRequestState& request) = 0;
-    virtual void BSCError2JSON(const NKikimrBlobStorage::TConfigResponse& response, NJson::TJsonValue& json, bool forced) = 0;
+    virtual void BSCError2JSON(const NKikimrBlobStorage::TConfigResponse& response, const TRequestState& request, NJson::TJsonValue& json, bool forced) = 0;
     virtual TString MakeForward(const TRequestState& request, const std::vector<ui32>& nodes) = 0;
 
     virtual void AddRunningQuery(const TString& queryId, const TActorId& actorId) = 0;
@@ -341,6 +343,21 @@ void SplitIds(TStringBuf source, char delim, std::vector<ValueType>& values) {
 template <typename ValueType>
 void SplitIds(TStringBuf source, char delim, std::unordered_set<ValueType>& values) {
     GenericSplitIds<ValueType>(source, delim, std::inserter(values, values.end()));
+}
+
+// Accepts "node-pdisk" or a bare PDisk ID with a separate node ID.
+// Leaves output arguments unchanged on failure.
+inline bool TryParsePDiskId(TStringBuf pdiskIdParam, TStringBuf nodeIdParam, ui32& nodeId, ui32& pdiskId) {
+    pdiskIdParam.TrySplit('-', nodeIdParam, pdiskIdParam);
+    ui32 parsedNodeId = 0;
+    ui32 parsedPDiskId = 0;
+    if (!TryFromString(nodeIdParam, parsedNodeId) || !TryFromString(pdiskIdParam, parsedPDiskId)
+            || parsedNodeId == 0 || parsedPDiskId == 0) {
+        return false;
+    }
+    nodeId = parsedNodeId;
+    pdiskId = parsedPDiskId;
+    return true;
 }
 
 TString GetHTTPOKJSON();

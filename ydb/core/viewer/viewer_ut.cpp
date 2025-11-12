@@ -72,6 +72,69 @@ duration_t GetBasePerformance() {
 double BASE_PERF = GetBasePerformance().count();
 
 Y_UNIT_TEST_SUITE(Viewer) {
+    Y_UNIT_TEST(ParsePDiskId) {
+        const struct {
+            TStringBuf PDiskIdParam;
+            TStringBuf NodeIdParam;
+            ui32 NodeId;
+            ui32 PDiskId;
+        } cases[] = {
+            {"2-3", "", 2, 3},
+            {"3", "2", 2, 3},
+            {"2-3", "4", 2, 3},
+            {"2-3", "invalid", 2, 3},
+            {"002-003", "", 2, 3},
+            {"4294967295-4294967295", "", Max<ui32>(), Max<ui32>()},
+            {"4294967295", "4294967295", Max<ui32>(), Max<ui32>()},
+        };
+        for (const auto& test : cases) {
+            ui32 nodeId = 0;
+            ui32 pdiskId = 0;
+            UNIT_ASSERT_C(TryParsePDiskId(test.PDiskIdParam, test.NodeIdParam, nodeId, pdiskId),
+                TStringBuilder() << "pdisk_id=" << test.PDiskIdParam << " node_id=" << test.NodeIdParam);
+            UNIT_ASSERT_VALUES_EQUAL(nodeId, test.NodeId);
+            UNIT_ASSERT_VALUES_EQUAL(pdiskId, test.PDiskId);
+        }
+    }
+
+    Y_UNIT_TEST(ParsePDiskIdInvalid) {
+        const std::pair<TStringBuf, TStringBuf> cases[] = {
+            {"", ""},
+            {"", "1"},
+            {"-", "1"},
+            {"--", "1"},
+            {"-1", "1"},
+            {"1-", "1"},
+            {"1--2", "1"},
+            {"1-2-", "1"},
+            {"1-2-3", "1"},
+            {"0-1", "1"},
+            {"1-0", "1"},
+            {"invalid-1", "1"},
+            {"1-invalid", "1"},
+            {"4294967296-1", "1"},
+            {"1-4294967296", "1"},
+            {"1", ""},
+            {"0", "1"},
+            {"1", "0"},
+            {"1", "-1"},
+            {"invalid", "1"},
+            {"1", "invalid"},
+            {"4294967296", "1"},
+            {"1", "4294967296"},
+            {"1 ", "2"},
+            {"1", " 2"},
+        };
+        for (const auto& [pdiskIdParam, nodeIdParam] : cases) {
+            ui32 nodeId = 17;
+            ui32 pdiskId = 19;
+            UNIT_ASSERT_C(!TryParsePDiskId(pdiskIdParam, nodeIdParam, nodeId, pdiskId),
+                TStringBuilder() << "pdisk_id=" << pdiskIdParam << " node_id=" << nodeIdParam);
+            UNIT_ASSERT_VALUES_EQUAL(nodeId, 17);
+            UNIT_ASSERT_VALUES_EQUAL(pdiskId, 19);
+        }
+    }
+
     Y_UNIT_TEST(TabletMerging) {
         THPTimer timer;
         Cerr << "BASE_PERF = " << BASE_PERF << Endl;

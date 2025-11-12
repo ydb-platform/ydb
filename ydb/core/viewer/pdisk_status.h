@@ -28,17 +28,19 @@ public:
 
     void Bootstrap() override {
         if (!PostData.IsDefined()) {
-            return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Only POST method is allowed"));
+            return TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Only POST method is allowed"));
         }
-        if (!Params.Has("pdisk_id")) {
-            return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "field 'pdisk_id' is required"));
+        if (!Viewer->CheckAccessMonitoring(GetRequest())) {
+            return TBase::ReplyAndPassAway(GetHTTPFORBIDDEN("text/plain", "Access denied"));
         }
-        DriveStatus.MutableHostKey()->SetNodeId(FromStringWithDefault<ui32>(Params.Get("node_id"), TlsActivationContext->ActorSystem()->NodeId));
-        DriveStatus.SetPDiskId(FromStringWithDefault<ui32>(Params.Get("pdisk_id"), Max<ui32>()));
-        Force = FromStringWithDefault<bool>(Params.Get("force"), false);
-        if (Force && !Viewer->CheckAccessAdministration(Event->Get())) {
-            return ReplyAndPassAway(GetHTTPFORBIDDEN());
+        ui32 nodeId = 0;
+        ui32 pDiskId = 0;
+        if (!TryParsePDiskId(Params.Get("pdisk_id"), Params.Get("node_id"), nodeId, pDiskId)) {
+            return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Unable to parse the 'pdisk_id' parameter"));
         }
+        DriveStatus.MutableHostKey()->SetNodeId(nodeId);
+        DriveStatus.SetPDiskId(pDiskId);
+        Force = FromStringWithDefault<bool>(Params.Get("force"), Force);
         if (PostData.IsMap()) {
             if (PostData.Has("decommit_status")) {
                 NKikimrBlobStorage::EDecommitStatus decommitStatus = NKikimrBlobStorage::EDecommitStatus::DECOMMIT_UNSET;
@@ -85,7 +87,7 @@ public:
                 json["result"] = true;
             } else {
                 json["result"] = false;
-                Viewer->BSCError2JSON(Response->Record.GetResponse(), json, Force);
+                Viewer->BSCError2JSON(Response->Record.GetResponse(), GetRequest(), json, Force);
             }
             json["debugMessage"] = Response->Record.ShortDebugString();
             ReplyAndPassAway(GetHTTPOKJSON(json));

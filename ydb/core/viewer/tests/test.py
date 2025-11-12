@@ -1537,31 +1537,48 @@ def test_security():
     })
 
     result['restart_pdisk_root'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
-        'node_id': '1',
-        'pdisk_id': '1',
+        'pdisk_id': '1-1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + root_session_id,
+    }), ['debugMessage'])
+    result['restart_pdisk_monitoring'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'pdisk_id': '1-1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + monitoring_session_id,
+    }), ['debugMessage'])
+    result['restart_pdisk_viewer'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'pdisk_id': '1-1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + viewer_session_id,
+    }), ['debugMessage'])
+    result['restart_pdisk_database'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'pdisk_id': '1-1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + database_session_id,
+    }), ['debugMessage'])
+
+    result['restart_pdisk_database_force'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'pdisk_id': '1-1',
+        'force': '1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + database_session_id,
+    }), ['debugMessage'])
+    result['restart_pdisk_viewer_force'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'pdisk_id': '1-1',
+        'force': '1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + viewer_session_id,
+    }), ['debugMessage'])
+    result['restart_pdisk_monitoring_force'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'pdisk_id': '1-1',
+        'force': '1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + monitoring_session_id,
+    }), ['debugMessage'])
+    result['restart_pdisk_root_force'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
+        'pdisk_id': '1-1',
         'force': '1',
     }, headers={
         'Cookie': 'ydb_session_id=' + root_session_id,
     }), ['debugMessage'])
-    result['restart_pdisk_monitoring'] = post_viewer("/pdisk/restart", body={
-        'node_id': '1',
-        'pdisk_id': '1',
-        'force': '1',
-    }, headers={
-        'Cookie': 'ydb_session_id=' + monitoring_session_id,
-    })
-    result['restart_pdisk_viewer'] = post_viewer("/pdisk/restart", body={
-        'node_id': '1',
-        'pdisk_id': '1',
-        'force': '1',
-    }, headers={
-        'Cookie': 'ydb_session_id=' + viewer_session_id,
-    })
-    result['restart_pdisk_database'] = post_viewer("/pdisk/restart", body={
-        'node_id': '1',
-        'pdisk_id': '1',
-        'force': '1',
-    }, headers={
-        'Cookie': 'ydb_session_id=' + database_session_id,
-    })
     return result

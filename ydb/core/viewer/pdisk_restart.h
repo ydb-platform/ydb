@@ -29,12 +29,14 @@ public:
         if (!Viewer->CheckAccessMonitoring(GetRequest())) {
             return TBase::ReplyAndPassAway(GetHTTPFORBIDDEN("text/plain", "Access denied"));
         }
+        if (!RequireAdminIfForce(Force)) {
+            return;
+        }
         ui32 nodeId = 0;
         ui32 pDiskId = 0;
         if (!TryParsePDiskId(Params.Get("pdisk_id"), Params.Get("node_id"), nodeId, pDiskId)) {
             return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Unable to parse the 'pdisk_id' parameter"));
         }
-        Force = FromStringWithDefault<bool>(Params.Get("force"), Force);
         Response = RequestBSControllerPDiskRestart(nodeId, pDiskId, Force);
 
         TBase::Become(&TThis::StateWork, Timeout, new TEvents::TEvWakeup());

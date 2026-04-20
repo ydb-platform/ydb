@@ -327,7 +327,7 @@ public:
             forceRetryPossible = CheckAccessAdministration(request);
         } else if (response.GroupsGetDegradedSize()) {
             bscError = TStringBuilder() << "Running this operation will cause " << GetGroupList(response.GetGroupsGetDegraded()) << " to enter a critical state, one step away from becoming unavailable";
-            forceRetryPossible = CheckAccessMonitoring(request);
+            forceRetryPossible = CheckAccessAdministration(request);
         } else if (response.StatusSize()) {
             const auto& lastStatus = response.GetStatus(response.StatusSize() - 1);
             TVector<ui32> groups;
@@ -343,7 +343,7 @@ public:
             }
             if (lastStatus.GetFailReason() == NKikimrBlobStorage::TConfigResponse::TStatus::kMayGetDegraded) {
                 bscError = TStringBuilder() << "Running this operation will cause " << GetGroupList(groups) << " to enter a critical state, one step away from becoming unavailable";
-                forceRetryPossible = CheckAccessMonitoring(request);
+                forceRetryPossible = CheckAccessAdministration(request);
             } else if (lastStatus.GetFailReason() == NKikimrBlobStorage::TConfigResponse::TStatus::kMayLoseData) {
                 bscError = TStringBuilder() << "Running this operation will cause " << GetGroupList(groups) << " to become unavailable";
                 forceRetryPossible = CheckAccessAdministration(request);

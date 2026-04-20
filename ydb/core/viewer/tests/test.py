@@ -1321,6 +1321,29 @@ def test_viewer_query_long_multipart():
     return result
 
 
+def assert_access_denied(response, case_name):
+    assert response.get('status_code') == 403, f"{case_name}: expected status_code=403, got {response}"
+    text = response.get('text', '')
+    assert (
+        text == 'Access denied'
+        or text == 'Administration access required when force=true'
+        or 'SID is not allowed' in text
+    ), (
+        f"{case_name}: expected access denied/admin-force message or HTML SID rejection, got {response}"
+    )
+
+
+def assert_force_retry_possible(response, expected, case_name):
+    has_force_retry_possible = 'forceRetryPossible' in response
+    assert has_force_retry_possible == expected, (
+        f"{case_name}: expected forceRetryPossible present={expected}, got {response}"
+    )
+    if expected:
+        assert response.get('forceRetryPossible') is True, (
+            f"{case_name}: expected forceRetryPossible=true, got {response}"
+        )
+
+
 def test_security():
     result = {}
     result['database_nodes_root'] = get_viewer_normalized("/viewer/nodes", params={
@@ -1408,11 +1431,13 @@ def test_security():
     }, headers={
         'Cookie': 'ydb_session_id=' + root_session_id,
     }), ['debugMessage'])
+    assert_force_retry_possible(result['restart_pdisk_root'], True, 'restart_pdisk_root')
     result['restart_pdisk_monitoring'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
         'pdisk_id': '1-1',
     }, headers={
         'Cookie': 'ydb_session_id=' + monitoring_session_id,
     }), ['debugMessage'])
+    assert_force_retry_possible(result['restart_pdisk_monitoring'], False, 'restart_pdisk_monitoring')
     result['restart_pdisk_viewer'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
         'node_id': '1',
         'pdisk_id': '1',
@@ -1433,6 +1458,7 @@ def test_security():
     }, headers={
         'Cookie': 'ydb_session_id=' + database_session_id,
     }), ['debugMessage'])
+    assert_access_denied(result['restart_pdisk_database_force'], 'restart_pdisk_database_force')
     result['restart_pdisk_viewer_force'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
         'node_id': '1',
         'pdisk_id': '1',
@@ -1440,6 +1466,7 @@ def test_security():
     }, headers={
         'Cookie': 'ydb_session_id=' + viewer_session_id,
     }), ['debugMessage'])
+    assert_access_denied(result['restart_pdisk_viewer_force'], 'restart_pdisk_viewer_force')
     result['restart_pdisk_monitoring_force'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
         'node_id': '1',
         'pdisk_id': '1',
@@ -1447,6 +1474,7 @@ def test_security():
     }, headers={
         'Cookie': 'ydb_session_id=' + monitoring_session_id,
     }), ['debugMessage'])
+    assert_access_denied(result['restart_pdisk_monitoring_force'], 'restart_pdisk_monitoring_force')
     result['restart_pdisk_root_force'] = replace_values_by_key(post_viewer("/pdisk/restart", body={
         'node_id': '1',
         'pdisk_id': '1',
@@ -1454,6 +1482,20 @@ def test_security():
     }, headers={
         'Cookie': 'ydb_session_id=' + root_session_id,
     }), ['debugMessage'])
+
+    result['status_pdisk_monitoring_force'] = post_viewer("/pdisk/status", body={
+        'pdisk_id': '1-1',
+        'force': '1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + monitoring_session_id,
+    })
+    assert_access_denied(result['status_pdisk_monitoring_force'], 'status_pdisk_monitoring_force')
+    result['evict_vdisk_monitoring_force'] = post_viewer("/vdisk/evict", body={
+        'force': '1',
+    }, headers={
+        'Cookie': 'ydb_session_id=' + monitoring_session_id,
+    })
+    assert_access_denied(result['evict_vdisk_monitoring_force'], 'evict_vdisk_monitoring_force')
     return result
 
 
@@ -1501,8 +1543,11 @@ def test_security_expected_status():
             }, headers={
                 'Cookie': 'ydb_session_id=' + monitoring_session_id,
             })
-            assert monitoring.get('result') is False, monitoring
-            assert monitoring['error'] == root['error'], monitoring
+            if force:
+                assert_access_denied(monitoring, 'status_pdisk_monitoring_force')
+            else:
+                assert monitoring.get('result') is False, monitoring
+                assert monitoring['error'] == root['error'], monitoring
             assert 'forceRetryPossible' not in monitoring, monitoring
 
         forced = post_viewer('/pdisk/status', body={

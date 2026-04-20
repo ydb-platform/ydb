@@ -33,6 +33,9 @@ public:
         if (!Viewer->CheckAccessMonitoring(GetRequest())) {
             return TBase::ReplyAndPassAway(GetHTTPFORBIDDEN("text/plain", "Access denied"));
         }
+        if (!RequireAdminIfForce(Force)) {
+            return;
+        }
         ui32 nodeId = 0;
         ui32 pDiskId = 0;
         if (!TryParsePDiskId(Params.Get("pdisk_id"), Params.Get("node_id"), nodeId, pDiskId)) {
@@ -40,7 +43,6 @@ public:
         }
         DriveStatus.MutableHostKey()->SetNodeId(nodeId);
         DriveStatus.SetPDiskId(pDiskId);
-        Force = FromStringWithDefault<bool>(Params.Get("force"), Force);
         if (PostData.IsMap()) {
             if (PostData.Has("decommit_status")) {
                 NKikimrBlobStorage::EDecommitStatus decommitStatus = NKikimrBlobStorage::EDecommitStatus::DECOMMIT_UNSET;

@@ -519,6 +519,10 @@
             "status_code": 403,
             "text": "<html><body><h1>403 Forbidden</h1><p><main>: Error: SID is not allowed\n</p></body></html>"
         },
+        "evict_vdisk_monitoring_force": {
+            "status_code": 403,
+            "text": "Administration access required when force=true"
+        },
         "restart_pdisk_database": {
             "status_code": 403,
             "text": "<html><body><h1>403 Forbidden</h1><p><main>: Error: SID is not allowed\n</p></body></html>"
@@ -533,9 +537,8 @@
             "result": false
         },
         "restart_pdisk_monitoring_force": {
-            "debugMessage": "text",
-            "error": "Running this operation will cause at least 4 groups (2181038080, 2181038081, 2181038082, ...) to become unavailable",
-            "result": false
+            "status_code": 403,
+            "text": "Administration access required when force=true"
         },
         "restart_pdisk_root": {
             "debugMessage": "text",
@@ -554,6 +557,10 @@
         "restart_pdisk_viewer_force": {
             "status_code": 403,
             "text": "Access denied"
+        },
+        "status_pdisk_monitoring_force": {
+            "status_code": 403,
+            "text": "Administration access required when force=true"
         }
     },
     "test.test_storage_groups": {

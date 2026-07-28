@@ -134,6 +134,9 @@ namespace NKikimr {
         , HullCompLevel0MaxSstsAtOnce(hullCompLevel0MaxSstsAtOnce)
         , HullCompSortedPartsNum(hullCompSortedPartsNum)
         , CompactionStrategyGroup(VCtx->VDiskCounters.Regular, "subsystem", "compstrategy")
+        , StorageRatioGroup(VCtx->VDiskCounters.Regular, "subsystem", "storageratio")
+        , StorageRatioPerSstGroup(StorageRatioGroup.GetGroup(), "algorithm", "per_sst")
+        , StorageRatioBatchGroup(StorageRatioGroup.GetGroup(), "algorithm", "batch")
         , LsmHullGroup(VCtx->VDiskCounters.Regular, "subsystem", "lsmhull")
         , LsmCompactionRankGroups{{
             {LsmHullGroup.GetGroup(), "hull_db", EHullDbTypeToString(EHullDbType::LogoBlobs)},

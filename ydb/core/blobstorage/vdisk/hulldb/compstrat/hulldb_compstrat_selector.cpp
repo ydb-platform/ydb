@@ -31,8 +31,8 @@ namespace NKikimr {
 
             // calculate storage ratio and gather space consumption statistics
             Y_ABORT_UNLESS(BarriersMemViewSnap);
-            auto barriersEssence = NGcOpt::TBarriersEssence::Create(HullCtx, std::move(*BarriersMemViewSnap));
-            TStrategyStorageRatio(HullCtx, LevelSnap, std::move(barriersEssence), AllowGarbageCollection, Yield).Work();
+            TStrategyStorageRatio(HullCtx, LevelSnap, std::move(*BarriersMemViewSnap),
+                AllowGarbageCollection, Yield).Work();
             LevelSnap.FreshSnap.Destroy();
 
             // delete free ssts

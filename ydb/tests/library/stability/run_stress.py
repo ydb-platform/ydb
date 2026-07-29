@@ -358,7 +358,11 @@ class StressRunExecutor:
             run_config = {
                 "iteration_num": 0,
                 "node_host": node_host,
+<<<<<<< HEAD
                 "duration": _PRE_POST_COMMAND_TIMEOUT_SECONDS,
+=======
+                "duration": 3600,
+>>>>>>> 56f4b6d7bda (TPC-C stress workload (#46987))
                 "database": self.database,
             }
             run_name = f"{name}_{node_host}_pre_nemesis"
@@ -430,7 +434,11 @@ class StressRunExecutor:
             run_config = {
                 "iteration_num": 0,
                 "node_host": node_host,
+<<<<<<< HEAD
                 "duration": _PRE_POST_COMMAND_TIMEOUT_SECONDS,
+=======
+                "duration": 3600,
+>>>>>>> 56f4b6d7bda (TPC-C stress workload (#46987))
                 "database": self.database,
             }
             run_name = f"{name}_{node_host}_post_nemesis"

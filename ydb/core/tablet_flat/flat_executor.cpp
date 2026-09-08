@@ -5686,6 +5686,10 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
 
     NOps::TConf conf;
 
+    // Each compaction scan keeps the set of groups it started with.
+    if (MoveDataGroups && VacuumLogic->IsCompacting(table)) {
+        conf.ForceMaterializeGroups = MoveDataGroups;
+    }
     conf.Trace = true; /* Need for tracking gone blobs in GC */
     conf.Tablet = Owner->TabletID();
 
@@ -5989,32 +5993,72 @@ void TExecutor::Handle(NBackup::TEvChangelogStats::TPtr& ev) {
     Counters->Percentile()[TExecutorCounters::TX_PERCENTILE_BACKUP_CHANGELOG_LAG].IncrementFor(msg->Lag.MicroSeconds());
 }
 
-void TExecutor::MoveData(TEvTablet::TEvMoveData::TPtr& ev) {
-    if (!Stats->IsFollower()) {
-        MoveDataSubscribers.insert(ev->Sender);
-        StartVacuum(TNoTag());
+bool TExecutor::ValidateMoveDataGroups(const THashSet<ui32>& groups, const TActorId& sender) {
+    for (const auto& channel : Owner->Info()->Channels) {
+        const auto* latest = channel.LatestEntry();
+        if (latest && groups.contains(latest->GroupID)) {
+            TString errorReason = TStringBuilder()
+                << "Group " << latest->GroupID
+                << " is in latest history entry in channel " << channel.Channel
+                << " for tablet " << TabletId();
+            Send(sender, new TEvTablet::TEvMoveDataResponse(
+                TabletId(),
+                NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch,
+                errorReason));
+            return false;
+        }
     }
+
+    return true;
 }
 
-void TExecutor::StartMoveDataVacuumFromOwner() {
-    MoveDataVacuumInProgress = true;
+void TExecutor::StartMoveDataVacuum(THashSet<ui32> groups) {
+    // A queued vacuum must cover every outstanding MoveData request.
+    if (!groups.empty()) {
+        if (MoveDataGroups) {
+            groups.insert(MoveDataGroups->begin(), MoveDataGroups->end());
+        }
+        MoveDataGroups = std::make_shared<const THashSet<ui32>>(std::move(groups));
+    }
+
     StartVacuum(TNoTag());
 }
 
+void TExecutor::MoveData(TEvTablet::TEvMoveData::TPtr& ev) {
+    if (!Stats->IsFollower()) {
+        THashSet<ui32> groups(ev->Get()->Record.GetGroups().begin(), ev->Get()->Record.GetGroups().end());
+
+        if (!ValidateMoveDataGroups(groups, ev->Sender)) {
+            return;
+        }
+
+        MoveDataSubscribers.insert(ev->Sender);
+        StartMoveDataVacuum(std::move(groups));
+    }
+}
+
+void TExecutor::StartMoveDataVacuumFromOwner(THashSet<ui32> groups) {
+    MoveDataVacuumInProgress = true;
+    StartMoveDataVacuum(std::move(groups));
+}
+
 void TExecutor::VacuumComplete(TVacuumGeneration generation, const TActorContext& ctx) {
+    // Owner callbacks may synchronously request another vacuum.
+    MoveDataGroups.reset();
+    const bool notifyOwner = std::exchange(MoveDataVacuumInProgress, false);
+    auto subscribers = std::exchange(MoveDataSubscribers, {});
+
     if (generation) {
         Owner->VacuumComplete(generation, ctx);
     }
-    if (MoveDataVacuumInProgress) {
+    if (notifyOwner) {
         Owner->MoveDataCompleted(ctx);
     }
-    MoveDataVacuumInProgress = false;
-    for (const auto& actor : MoveDataSubscribers) {
+    for (const auto& actor : subscribers) {
         ctx.Send(actor, new TEvTablet::TEvMoveDataResponse(
             TabletId(),
             NKikimrTabletBase::TEvMoveDataResponse::Success));
     }
-    MoveDataSubscribers.clear();
 }
 
 }

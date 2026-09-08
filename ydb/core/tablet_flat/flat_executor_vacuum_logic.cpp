@@ -21,7 +21,8 @@ TVacuumLogic::TVacuumLogic(IOps* ops, IExecutor* executor, ITablet* owner, NUtil
 bool TVacuumLogic::TryStartVacuum(TVacuumTag tag, const TActorContext& ctx) {
     switch (State) {
         case EVacuumState::Idle: {
-            if (!UpdateMaxGeneration(tag)) {
+            // A queued request has already advanced MaxVacuumGeneration.
+            if (!NextVacuumTag && !UpdateMaxGeneration(tag)) {
                 if (auto logl = Logger->Log(ELnLev::Info)) {
                     logl << "TVacuumLogic: Vacuum for tablet with id " << Owner->TabletID()
                         << " had already completed for tag " << tag
@@ -31,6 +32,7 @@ bool TVacuumLogic::TryStartVacuum(TVacuumTag tag, const TActorContext& ctx) {
                 CompleteVacuum(ctx);
                 return false;
             } else {
+                NextVacuumTag.reset();
                 CurrentVacuumTag = tag;
                 if (auto logl = Logger->Log(ELnLev::Info)) {
                     logl << "TVacuumLogic: Starting Vacuum for tablet with id " << Owner->TabletID()
@@ -76,6 +78,10 @@ void TVacuumLogic::WaitCompaction() {
     } else {
         ChangeState(EVacuumState::WaitCompaction);
     }
+}
+
+bool TVacuumLogic::IsCompacting(ui32 tableId) const {
+    return CompactingTables.contains(tableId);
 }
 
 void TVacuumLogic::OnCompleteCompaction(
@@ -249,14 +255,14 @@ bool TVacuumLogic::NeedGC() const {
 void TVacuumLogic::CompleteVacuum(const TActorContext& ctx) {
     ChangeState(EVacuumState::Idle);
     if (NextVacuumTag) {
-        Executor->StartVacuum(*std::exchange(NextVacuumTag, std::nullopt));
+        Executor->StartVacuum(*NextVacuumTag);
     } else {
-        // report complete only if all planned cleanups completed
-        Executor->VacuumComplete(MaxVacuumGeneration, ctx);
         if (auto logl = Logger->Log(ELnLev::Info)) {
             logl << "TVacuumLogic: Vacuum finished for tablet with id " << Owner->TabletID()
                 << ", current Vacuum tag: " << CurrentVacuumTag;
         }
+        // Report completion only after all queued runs have finished.
+        Executor->VacuumComplete(MaxVacuumGeneration, ctx);
     }
 }
 

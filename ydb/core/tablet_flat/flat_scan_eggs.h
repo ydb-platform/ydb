@@ -5,6 +5,10 @@
 #include "flat_executor_misc.h"
 #include "util_basics.h"
 
+#include <util/generic/hash_set.h>
+
+#include <memory>
+
 namespace NKikimr {
 namespace NTabletFlatExecutor {
 
@@ -15,6 +19,7 @@ namespace NTabletFlatExecutor {
             ui64 AheadLo = 0;
             bool Trace = false; /* Record used by ref (seen) blobs  */
             ui64 Tablet = 0;    /* Allow blobs only for this tablet */
+            std::shared_ptr<const THashSet<ui32>> ForceMaterializeGroups;
             NBlockIO::EPriority ReadPrio = NBlockIO::EPriority::Bulk;
         };
 

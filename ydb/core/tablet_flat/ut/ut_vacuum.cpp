@@ -191,6 +191,44 @@ int BlobStorageValueCountInAllGroups(TMyEnvBase& env, const TString& value) {
     return count;
 }
 
+enum : ui32 {
+    ExternalBlobEdge = 1024,
+};
+
+class TTxInitSchemaExternalBlobs : public ITransaction {
+public:
+    explicit TTxInitSchemaExternalBlobs(ui32 tableId)
+        : TableId(tableId)
+    { }
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        if (txc.DB.GetScheme().GetTableInfo(TableId)) {
+            return true;
+        }
+
+        TCompactionPolicy policy;
+        policy.MinBTreeIndexNodeSize = 128;
+
+        txc.DB.Alter()
+            .AddTable("test" + ToString(TableId), TableId)
+            .AddColumn(TableId, "key", KeyColumnId, NScheme::TInt64::TypeId, false, false)
+            .AddColumn(TableId, "value", ValueColumnId, NScheme::TString::TypeId, false, false)
+            .AddColumnToKey(TableId, KeyColumnId)
+            .SetRoom(TableId, 0, 1, {2}, 1)
+            .SetFamilyBlobs(TableId, NTable::TColumn::LeaderFamily, 16, ExternalBlobEdge)
+            .SetCompactionPolicy(TableId, policy);
+
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+    }
+
+private:
+    const ui32 TableId;
+};
+
 Y_UNIT_TEST_SUITE(Vacuum) {
     ui32 TestTabletFlags = ui32(NFake::TDummy::EFlg::Comp) | ui32(NFake::TDummy::EFlg::Vac);
 
@@ -1004,6 +1042,119 @@ Y_UNIT_TEST_SUITE(Vacuum) {
         UNIT_ASSERT_VALUES_EQUAL(ev3->Get()->VacuumGeneration, 555);
 
         UNIT_ASSERT_VALUES_EQUAL(BlobStorageValueCountInAllGroups(env, value42), 0);
+    }
+}
+
+Y_UNIT_TEST_SUITE(MoveData) {
+
+    ui32 TestTabletFlags = ui32(NFake::TDummy::EFlg::Comp) | ui32(NFake::TDummy::EFlg::Vac);
+
+    NKikimrTabletBase::TEvMoveDataResponse::EStatus MoveData(TMyEnvBase& env, const std::vector<ui32>& groups) {
+        env.SendAsync(new TEvTablet::TEvMoveData(groups));
+
+        return env.GrabEdgeEvent<TEvTablet::TEvMoveDataResponse>()->Get()->Record.GetStatus();
+    }
+
+    Y_UNIT_TEST(MoveCurrentGroup) {
+        TMyEnvBase env;
+        env.Env.SetLogPriority(NKikimrServices::TABLET_EXECUTOR, NActors::NLog::PRI_DEBUG);
+        env.FireDummyTablet(TestTabletFlags);
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema({ 101 }) });
+
+        // Channel 1 still writes to group 1 in the default fake storage layout
+        UNIT_ASSERT_EQUAL(MoveData(env, { 1 }),
+            NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch);
+    }
+
+    void CheckMoveExternalBlobs(bool queueMoveData) {
+        struct TReassignedStarter : NFake::TStarter {
+            NFake::TStorageInfo* MakeTabletInfo(ui64 tablet, ui32 channels) override {
+                auto* info = TStarter::MakeTabletInfo(tablet, channels);
+                // Generation 2 wrote external blobs to group 2. Generation 3 writes to group 3.
+                info->Channels[2].History.emplace_back(3, 3);
+                return info;
+            }
+        } starter;
+
+        TMyEnvBase env;
+        auto liveBlobs = [&](ui32 group, const TString& value) {
+            env.SendEvToBSProxy(group, new NFake::TEvBlobStorageContainsRequest(value));
+            auto response = env.GrabEdgeEvent<NFake::TEvBlobStorageContainsResponse>();
+            TVector<TLogoBlobID> ids;
+            for (const auto& blob : response->Get()->Contains) {
+                UNIT_ASSERT_VALUES_EQUAL(blob.BlobId.Channel(), 2u);
+                if (!blob.DoNotKeep) {
+                    ids.push_back(blob.BlobId);
+                }
+            }
+            return ids;
+        };
+
+        const TString compactedValue(100 * 1024, 'a');
+        const TString memTableValue(100 * 1024, 'b');
+        const TString currentValue(100 * 1024, 'c');
+
+        env.FireDummyTablet(TestTabletFlags);
+        env.SendSync(new NFake::TEvExecute{new TTxInitSchemaExternalBlobs(101)});
+        env.SendSync(new NFake::TEvExecute{new TTxWriteRow(101, 1, compactedValue)});
+        env.SendSync(new NFake::TEvCompact(101));
+        env.WaitFor<NFake::TEvCompacted>();
+        env.SendSync(new NFake::TEvExecute{new TTxWriteRow(101, 2, memTableValue)});
+        env.SendSync(new TEvents::TEvPoison, false, true);
+
+        env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
+            return new NFake::TDummy(tablet, info, env.Edge, TestTabletFlags);
+        }, 0, &starter);
+        const auto tablet = env.GrabEdgeEvent<NFake::TEvReady>()->Get()->ActorId;
+        UNIT_ASSERT_VALUES_EQUAL(liveBlobs(2, compactedValue).size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(liveBlobs(2, memTableValue).size(), 1u);
+
+        env.SendSync(new NFake::TEvExecute{new TTxWriteRow(101, 3, currentValue)});
+        const auto currentBlobs = liveBlobs(3, currentValue);
+        UNIT_ASSERT_VALUES_EQUAL(currentBlobs.size(), 1u);
+
+        if (queueMoveData) {
+            // Hold an ordinary vacuum after compaction, then queue MoveData and a numbered vacuum.
+            TBlockEvents<TEvTablet::TEvGcForStepAckResponse> gcAck(*env);
+            env.SendSync(new NFake::TEvCall{[](auto* executor, const auto& ctx) {
+                executor->StartVacuum(TNoTag());
+                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            }});
+            env->WaitFor("GC acknowledgement for the first vacuum", [&] { return !gcAck.empty(); });
+            env.SendEv(tablet, new TEvTablet::TEvMoveData({2}));
+            env.SendEv(tablet, new NFake::TEvCall{[](auto* executor, const auto& ctx) {
+                executor->StartVacuum(235ull);
+                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            }});
+            env.WaitForWakeUp();
+            gcAck.Stop().Unblock();
+        } else {
+            env.SendAsync(new TEvTablet::TEvMoveData({2}));
+        }
+        auto response = env.GrabEdgeEvent<TEvTablet::TEvMoveDataResponse>();
+        UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+
+        UNIT_ASSERT(liveBlobs(2, compactedValue).empty());
+        UNIT_ASSERT(liveBlobs(2, memTableValue).empty());
+        UNIT_ASSERT_VALUES_EQUAL(liveBlobs(3, compactedValue).size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(liveBlobs(3, memTableValue).size(), 1u);
+        UNIT_ASSERT(liveBlobs(3, currentValue) == currentBlobs);
+        if (queueMoveData) {
+            auto cleaned = env.GrabEdgeEvent<NFake::TEvDataCleaned>();
+            UNIT_ASSERT_VALUES_EQUAL(cleaned->Get()->VacuumGeneration, 235ull);
+        }
+
+        int readRows = 0;
+        env.SendSync(new NFake::TEvExecute{new TTxFullScan(101, readRows)});
+        UNIT_ASSERT_VALUES_EQUAL(readRows, 3);
+    }
+
+    Y_UNIT_TEST(MoveExternalBlobs) {
+        CheckMoveExternalBlobs(false);
+    }
+
+    Y_UNIT_TEST(QueuedMoveExternalBlobs) {
+        CheckMoveExternalBlobs(true);
     }
 }
 } // namespace NKikimr::NTable

@@ -8,7 +8,10 @@
 #include "flat_page_blobs.h"
 
 #include <util/generic/bitmap.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/xrange.h>
+
+#include <memory>
 
 namespace NKikimr {
 namespace NTable {
@@ -19,9 +22,11 @@ namespace NFwd {
         using TResult = IPages::TResult;
         using TRace = TVector<TMemTableSnapshot>;
 
-        TMemTableHandler(TArrayRef<const ui32> tags, ui32 edge, const TRace *trace)
+        TMemTableHandler(TArrayRef<const ui32> tags, ui32 edge, const TRace *trace,
+                std::shared_ptr<const THashSet<ui32>> forceMaterializeGroups = nullptr)
             : Tags(tags)
             , Edge(edge)
+            , ForceMaterializeGroups(std::move(forceMaterializeGroups))
         {
             if (trace) {
                 for (auto &one: *trace)
@@ -40,7 +45,8 @@ namespace NFwd {
             Y_ENSURE(glob.Data, "External blob in TMemTable with no data");
             Y_ENSURE(!Blobs || ref >= Offset, "Unexpected ELargeObj reference");
 
-            bool omit = glob.Bytes() >= Edge && !TRowScheme::HasTag(Tags, tag);
+            const bool omit = glob.Bytes() >= Edge && !TRowScheme::HasTag(Tags, tag)
+                && !(ForceMaterializeGroups && ForceMaterializeGroups->contains(glob.GId.Group));
 
             if (omit && Blobs) Touches.Set(ref - Offset);
 
@@ -66,6 +72,7 @@ namespace NFwd {
     private:
         const TArrayRef<const ui32> Tags;
         const ui32 Edge = Max<ui32>();
+        const std::shared_ptr<const THashSet<ui32>> ForceMaterializeGroups;
         ui64 Offset = Max<ui64>();
         TIntrusiveConstPtr<NPage::TExtBlobs> Blobs;
         TDynBitMap Touches;

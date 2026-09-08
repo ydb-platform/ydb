@@ -339,6 +339,7 @@ namespace NOps {
 
             conf.Trace = Args.Trace;
             conf.Edge = Conf.LargeEdge;
+            conf.ForceMaterializeGroups = Args.ForceMaterializeGroups;
             conf.Tablet = Args.Tablet;
 
             Cache = NTable::NFwd::MakeEnv(conf, Subset);

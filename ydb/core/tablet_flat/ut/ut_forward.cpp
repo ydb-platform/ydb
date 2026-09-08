@@ -567,6 +567,47 @@ Y_UNIT_TEST_SUITE(NFwd_TBlobs) {
         UNIT_ASSERT(logo[1] == globs[5].Logo);
     }
 
+    Y_UNIT_TEST(ForceMaterializeGroups)
+    {
+        struct TQueue : IPageLoadingQueue {
+            TVector<TPageLocation> Pages;
+
+            ui64 AddToQueue(TPageOffset offset, EPage type, ui64 size, ui32 crc32) override
+            {
+                Pages.emplace_back(offset, size, type, crc32);
+                return size;
+            }
+        } queue;
+
+        NPage::TFrameWriter writer(1);
+        writer.Put(10, 0, 250);
+        writer.Put(11, 0, 250);
+        const TIntrusiveConstPtr<NPage::TFrames> frames = new NPage::TFrames(writer.Make());
+
+        NPage::TExtBlobsWriter out;
+        out.Put({ TLogoBlobID(1, 2, 3, 1, 250, 0), 6 });
+        out.Put({ TLogoBlobID(1, 2, 3, 1, 250, 1), 5 });
+        const TIntrusiveConstPtr<NPage::TExtBlobs> blobs = new NPage::TExtBlobs(out.Make(), {});
+
+        const auto groups = std::make_shared<THashSet<ui32>>(THashSet<ui32>{5});
+        TBlobs cache(frames, TSlices::All(), {200}, true, blobs, groups);
+
+        const auto keep = cache.Get(&queue, TPageOffset::FromPageIndex(0), EPage::Opaque, 999);
+        UNIT_ASSERT(!keep.Need && !keep.Page);
+        cache.Forward(&queue, 999);
+        UNIT_ASSERT_VALUES_EQUAL(queue.Pages.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(queue.Pages.front().Offset.AsPageIndex(), 1u);
+
+        NPageCollection::TLoadedPage loaded(queue.Pages.front(), TSharedData::Copy(TString(250, 'x')));
+        cache.Fill(loaded, {}, EPage::Opaque);
+        const auto move = cache.Get(&queue, TPageOffset::FromPageIndex(1), EPage::Opaque, 999);
+        UNIT_ASSERT(move.Need && move.Page);
+
+        const auto retained = cache.Traced();
+        UNIT_ASSERT_VALUES_EQUAL(retained.size(), 1u);
+        UNIT_ASSERT(retained.front() == TScreen::THole(0, 1));
+    }
+
     Y_UNIT_TEST(Basics)
     {
         /*_ Check unordered access over the same frame */

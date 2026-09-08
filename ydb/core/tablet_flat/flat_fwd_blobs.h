@@ -8,6 +8,10 @@
 #include "flat_sausage_gut.h"
 #include "util_fmt_abort.h"
 
+#include <util/generic/hash_set.h>
+
+#include <memory>
+
 namespace NKikimr {
 namespace NTable {
 namespace NFwd {
@@ -21,11 +25,13 @@ namespace NFwd {
         using TEdges = TVector<ui32>;
 
         TBlobs(TIntrusiveConstPtr<NPage::TFrames> frames, TIntrusiveConstPtr<TSlices> slices, TEdges edge, bool trace,
-                TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection)
+                TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+                std::shared_ptr<const THashSet<ui32>> forceMaterializeGroups = nullptr)
             : Edge(std::move(edge))
             , Frames(std::move(frames))
             , PageCollection(std::move(pageCollection))
             , Filter(std::move(slices))
+            , ForceMaterializeGroups(std::move(forceMaterializeGroups))
             , Trace(trace ? new THoles{ } : nullptr)
         {
             Tags.resize(Frames->Stats().Tags.size(), 0);
@@ -58,7 +64,7 @@ namespace NFwd {
 
             Preload(head, 0);
 
-            return { page.Touch(offset, Stat), more, page.Size < Edge[page.Tag] };
+            return { page.Touch(offset, Stat), more, NeedMaterialize(page) };
         }
 
         void Forward(IPageLoadingQueue *head, ui64 upper) override
@@ -113,6 +119,12 @@ namespace NFwd {
         }
 
     private:
+        bool NeedMaterialize(const TPage& page) const
+        {
+            return page.Size < Edge.at(page.Tag)
+                || (ForceMaterializeGroups && ForceMaterializeGroups->contains(PageCollection->Glob(page.Offset.AsPageIndex()).Group));
+        }
+
         TPage& Lookup(TPageId id)
         {
             const auto end = Pages.begin() + Position;
@@ -163,7 +175,7 @@ namespace NFwd {
                     auto &page = Lookup(Grow);
                     const auto rel = Frames->Relation(Grow);
 
-                    if (!Tags.at(page.Tag) || page.Size >= Edge.at(page.Tag) || !Filter.Has(rel.Row)) {
+                    if (!Tags.at(page.Tag) || !Filter.Has(rel.Row) || !NeedMaterialize(page)) {
                         /* Page doesn't fits to load criteria   */
                     } else if (page.Fetch == EFetch::None) {
                          auto size = head->AddToQueue(TPageOffset::FromPageIndex(Grow), EPage::Opaque, page.Size, page.Crc32);
@@ -251,6 +263,7 @@ namespace NFwd {
         const TIntrusiveConstPtr<NPage::TFrames> Frames;
         const TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         const TSlicesRowFilter Filter;
+        const std::shared_ptr<const THashSet<ui32>> ForceMaterializeGroups;
         TVector<ui8> Tags;              /* Ever used col tags on env    */
         TRowId Row = Max<TRowId>();     /* Logical row across MVCC frames */
         TPageId RowBegin = 0;           /* Retained row lower bound ref */

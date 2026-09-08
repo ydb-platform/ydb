@@ -578,7 +578,7 @@ namespace NKikimr::NBlobDepot {
         switch (GetTrashStatus()) {
             case TMoveDataState::ETrashStatus::Finished:
                 MoveData.Phase = TMoveDataState::EPhase::Vacuum;
-                Executor()->StartMoveDataVacuumFromOwner();
+                Executor()->StartMoveDataVacuumFromOwner(MoveData.Groups);
                 break;
 
             case TMoveDataState::ETrashStatus::WaitingForGC:

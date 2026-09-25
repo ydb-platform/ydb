@@ -1,4 +1,4 @@
-#include <ydb/core/erasure/erasure.h>
+#include <ydb/core/erasure/erasure_impl.h>
 
 #include <library/cpp/testing/gbenchmark/benchmark.h>
 
@@ -9,6 +9,8 @@ namespace NKikimr {
 namespace {
 
 constexpr auto CrcMode = TErasureType::CrcModeNone;
+constexpr std::array<i64, 4> BlobSizes = {4 << 10, 64 << 10, 1 << 20, 4 << 20};
+enum class EImplementation { Generic, Specialized };
 
 TRope CopyToRope(const TString& data) {
     TRope result(TRcBuf::Uninitialized(data.size()));
@@ -47,28 +49,53 @@ struct TFixture {
         }
     }
 
+    template <EImplementation Implementation>
     TParts Split() const {
         TParts parts;
-        ErasureSplit(CrcMode, Type, Whole, parts, nullptr, GetDefaultRcBufAllocator());
-        return parts;
-    }
-
-    template <ui32 MissingDataParts>
-    TParts RestoreInput() const {
-        static_assert(MissingDataParts <= 2);
-        TParts parts;
-        // Missing D0 (or D0 and D1); supply only the required parity parts.
-        for (ui32 i = MissingDataParts; i < DataParts + MissingDataParts; ++i) {
-            parts[i] = Encoded[i];
+        if constexpr (Implementation == EImplementation::Generic) {
+            ErasureSplitFallback(CrcMode, Type, Whole, parts);
+        } else {
+            ErasureSplit(CrcMode, Type, Whole, parts, nullptr, GetDefaultRcBufAllocator());
         }
         return parts;
     }
 
-    TRope Restore(const TParts& input) const {
-        auto parts = input;
-        TRope whole;
-        ErasureRestore(CrcMode, Type, Data.size(), &whole, parts, 0);
-        return whole;
+    TParts RestoreInput(ui32 missing) const {
+        TParts parts;
+        for (ui32 i = 0; i < TotalParts; ++i) {
+            if (!(missing >> i & 1)) {
+                parts[i] = Encoded[i];
+            }
+        }
+        return parts;
+    }
+
+    struct TRestored {
+        TParts Parts;
+        TRope Whole;
+    };
+
+    template <EImplementation Implementation>
+    TRestored Restore(const TParts& input, ui32 restoreMask, bool needWhole) const {
+        TRestored result{input, {}};
+        auto* whole = needWhole ? &result.Whole : nullptr;
+        if constexpr (Implementation == EImplementation::Generic) {
+            ErasureRestoreFallback(CrcMode, Type, Data.size(), whole, result.Parts, restoreMask);
+        } else {
+            ErasureRestore(CrcMode, Type, Data.size(), whole, result.Parts, restoreMask);
+        }
+        return result;
+    }
+
+    void CheckRestore(const TRestored& result, ui32 missing, ui32 restoreMask, bool needWhole) const {
+        if (needWhole) {
+            CheckWhole(result.Whole);
+        }
+        for (ui32 i = 0; i < TotalParts; ++i) {
+            if ((restoreMask >> i & 1) || !(missing >> i & 1)) {
+                Y_ENSURE(result.Parts[i].ConvertToString() == ExpectedParts[i], "Restore mismatch in part " << i);
+            }
+        }
     }
 
     void CheckSplit(const TParts& parts) const {
@@ -87,67 +114,98 @@ struct TFixture {
     }
 };
 
-template <TErasureType::EErasureSpecies Species>
+template <TErasureType::EErasureSpecies Species, EImplementation Implementation>
 void Split(benchmark::State& state) {
     const TFixture<Species> fixture(state.range(0));
-    fixture.CheckSplit(fixture.Split());
+    fixture.CheckSplit(fixture.template Split<Implementation>());
 
     for (auto _ : state) {
-        auto parts = fixture.Split();
+        auto parts = fixture.template Split<Implementation>();
         benchmark::DoNotOptimize(parts);
         benchmark::ClobberMemory();
     }
 
-    fixture.CheckSplit(fixture.Split());
+    fixture.CheckSplit(fixture.template Split<Implementation>());
     fixture.CheckInputs();
     state.SetBytesProcessed(state.iterations() * fixture.Data.size());
     state.SetItemsProcessed(state.iterations());
 }
 
-template <TErasureType::EErasureSpecies Species, ui32 MissingDataParts>
+template <TErasureType::EErasureSpecies Species, EImplementation Implementation>
 void Restore(benchmark::State& state) {
     const TFixture<Species> fixture(state.range(0));
-    const auto input = fixture.template RestoreInput<MissingDataParts>();
-    fixture.CheckWhole(fixture.Restore(input));
+    const ui32 missing = state.range(1);
+    const ui32 restoreMask = state.range(2);
+    const bool needWhole = state.range(3);
+    const auto input = fixture.RestoreInput(missing);
+    const auto restore = [&] { return fixture.template Restore<Implementation>(input, restoreMask, needWhole); };
+    fixture.CheckRestore(restore(), missing, restoreMask, needWhole);
 
     for (auto _ : state) {
-        auto whole = fixture.Restore(input);
-        benchmark::DoNotOptimize(whole);
+        auto result = restore();
+        benchmark::DoNotOptimize(result);
         benchmark::ClobberMemory();
     }
 
-    fixture.CheckWhole(fixture.Restore(input));
+    fixture.CheckRestore(restore(), missing, restoreMask, needWhole);
     fixture.CheckInputs();
     state.SetBytesProcessed(state.iterations() * fixture.Data.size());
     state.SetItemsProcessed(state.iterations());
 }
 
-void Sizes(benchmark::Benchmark* bench) {
-    bench->ArgName("bytes")
-        ->Arg(4 << 10)
-        ->Arg(64 << 10)
-        ->Arg(1 << 20)
-        ->Arg(4 << 20)
-        ->Unit(benchmark::kMicrosecond);
+void SplitSizes(benchmark::Benchmark* bench) {
+    bench->Unit(benchmark::kMicrosecond);
+    for (i64 size : BlobSizes) {
+        bench->Arg(size);
+    }
 }
 
-BENCHMARK_TEMPLATE(Split, TErasureType::Erasure4Plus2Block)
-    ->Name("Block42/Split")->Apply(Sizes);
-BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure4Plus2Block, 0)
-    ->Name("Block42/RestoreDataWithoutMissingParts")->Apply(Sizes);
-BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure4Plus2Block, 1)
-    ->Name("Block42/RestoreOneMissingData")->Apply(Sizes);
-BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure4Plus2Block, 2)
-    ->Name("Block42/RestoreTwoMissingData")->Apply(Sizes);
+template <ui32 TotalParts>
+void RestoreCases(benchmark::Benchmark* bench) {
+    bench->Unit(benchmark::kMicrosecond);
+    for (i64 size : BlobSizes) {
+        bench->Args({size, 0, 0, 1}); // No missing parts: assemble the whole blob.
+        for (ui32 first = 0; first < TotalParts; ++first) {
+            for (ui32 second = 0; second <= first; ++second) {
+                const ui32 missing = (1u << first) | (1u << second);
+                // Bits 0..DataParts-1 are data; the last two bits are P0 and P1.
+                // Every subset is a distinct requested output. Requesting only
+                // already available parts would add no work, so omit those bits.
+                ui32 output = missing;
+                for (;;) {
+                    if (output) {
+                        bench->Args({size, missing, output, 0});
+                    }
+                    bench->Args({size, missing, output, 1});
+                    if (!output) {
+                        break;
+                    }
+                    output = (output - 1) & missing;
+                }
+            }
+        }
+    }
+}
 
-BENCHMARK_TEMPLATE(Split, TErasureType::Erasure8Plus2Block)
-    ->Name("Block82/Split")->Apply(Sizes);
-BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure8Plus2Block, 0)
-    ->Name("Block82/RestoreDataWithoutMissingParts")->Apply(Sizes);
-BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure8Plus2Block, 1)
-    ->Name("Block82/RestoreOneMissingData")->Apply(Sizes);
-BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure8Plus2Block, 2)
-    ->Name("Block82/RestoreTwoMissingData")->Apply(Sizes);
+// Keep names compact: the test runner joins all 3776 names into one filter
+// argument (limited to 128 KiB on Linux). B42/B82 identify the scheme, R is
+// Restore; its arguments are blob bytes / missing mask / restore mask / whole.
+BENCHMARK_TEMPLATE(Split, TErasureType::Erasure4Plus2Block, EImplementation::Generic)
+    ->Name("B42/Generic/Split")->Apply(SplitSizes);
+BENCHMARK_TEMPLATE(Split, TErasureType::Erasure4Plus2Block, EImplementation::Specialized)
+    ->Name("B42/Specialized/Split")->Apply(SplitSizes);
+BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure4Plus2Block, EImplementation::Generic)
+    ->Name("B42/Generic/R")->Apply(RestoreCases<6>);
+BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure4Plus2Block, EImplementation::Specialized)
+    ->Name("B42/Specialized/R")->Apply(RestoreCases<6>);
+BENCHMARK_TEMPLATE(Split, TErasureType::Erasure8Plus2Block, EImplementation::Generic)
+    ->Name("B82/Generic/Split")->Apply(SplitSizes);
+BENCHMARK_TEMPLATE(Split, TErasureType::Erasure8Plus2Block, EImplementation::Specialized)
+    ->Name("B82/Specialized/Split")->Apply(SplitSizes);
+BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure8Plus2Block, EImplementation::Generic)
+    ->Name("B82/Generic/R")->Apply(RestoreCases<10>);
+BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure8Plus2Block, EImplementation::Specialized)
+    ->Name("B82/Specialized/R")->Apply(RestoreCases<10>);
 
 } // namespace
 } // namespace NKikimr

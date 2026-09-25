@@ -2,6 +2,7 @@ LIBRARY()
 
 SRCS(
     erasure.cpp
+    erasure_block82.cpp
     erasure.h
     erasure_perf_test.cpp
     erasure_split.cpp

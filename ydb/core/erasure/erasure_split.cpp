@@ -1,4 +1,4 @@
-#include "erasure.h"
+#include "erasure_impl.h"
 
 static const char ZeroData[4096] = {0};
 
@@ -193,6 +193,14 @@ namespace NKikimr {
             }
         }
 
+        if (erasure.GetErasure() == TErasureType::Erasure8Plus2Block && crcMode == TErasureType::CrcModeNone) {
+            return ErasureSplitBlock82(whole, parts, context, allocator);
+        }
+        return ErasureSplitFallback(crcMode, erasure, whole, parts);
+    }
+
+    bool ErasureSplitFallback(TErasureType::ECrcMode crcMode, TErasureType erasure,
+            const TRope& whole, std::span<TRope> parts) {
         TDataPartSet p;
         TRope copy(whole);
         copy.Compact();

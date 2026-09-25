@@ -303,6 +303,75 @@ Y_UNIT_TEST_SUITE(ErasureBlock82) {
         }
     }
 
+    Y_UNIT_TEST(CanonicalIncrementalSplit) {
+        for (ui32 size : {0u, 1u, 79u, 80u, 639u, 640u, 641u, 640u * 1025 + 17}) {
+            const auto data = Data(size);
+            const auto expected = Reference(data, NoCrc);
+            const TRope input = Fragmented(data);
+            for (ui32 limit : {80u, 240u, 80u * 1024}) {
+                TRopeParts parts;
+                auto context = TErasureSplitContext::Init(limit);
+                bool done;
+                do {
+                    const ui32 previous = context.Offset;
+                    done = ErasureSplit(NoCrc, Species, input, parts, &context, GetDefaultRcBufAllocator());
+                    UNIT_ASSERT(context.Offset > previous || !size);
+                    UNIT_ASSERT(context.Offset - previous <= limit);
+                    UNIT_ASSERT_VALUES_EQUAL(context.Offset % 80, 0);
+                    UNIT_ASSERT_VALUES_EQUAL(done, context.Offset == expected[0].size());
+                } while (!done);
+                // A completed context can be called again without changing the parts.
+                UNIT_ASSERT(ErasureSplit(NoCrc, Species, input, parts, &context, GetDefaultRcBufAllocator()));
+                for (ui32 i = 0; i < 10; ++i) {
+                    UNIT_ASSERT_VALUES_EQUAL(parts[i].ConvertToString(), expected[i]);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(input.ConvertToString(), data);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(CanonicalLargeBuffersAllLosses) {
+        for (ui32 size : {8192u, 65536u + 17, 1u << 20, (1u << 20) + 639}) {
+            const auto data = Data(size);
+            const auto expected = Reference(data, NoCrc);
+            // Leave the input unaligned and keep a reference to detect mutation.
+            TRope input(TString("x") + data);
+            input.EraseFront(1);
+            TRopeParts encoded;
+            UNIT_ASSERT(ErasureSplit(NoCrc, Species, input, encoded, nullptr, GetDefaultRcBufAllocator()));
+            for (ui32 i = 0; i < 10; ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(encoded[i].ConvertToString(), expected[i]);
+            }
+            for (ui32 first = 0; first < 10; ++first) {
+                for (ui32 second = 0; second <= first; ++second) {
+                    const ui32 loss = (1u << first) | (1u << second);
+                    for (ui32 output : {loss, 1u << first, 0u}) {
+                        TRopeParts parts = encoded;
+                        for (ui32 i = 0; i < 10; ++i) {
+                            if (loss >> i & 1) {
+                                parts[i].clear();
+                            }
+                        }
+                        TRope whole;
+                        ErasureRestore(NoCrc, Species, size, &whole, parts, output);
+                        UNIT_ASSERT_VALUES_EQUAL_C(whole.ConvertToString(), data, "size# " << size << " loss# " << loss);
+                        for (ui32 i = 0; i < 10; ++i) {
+                            if ((output | (AllParts ^ loss)) >> i & 1) {
+                                UNIT_ASSERT_VALUES_EQUAL(parts[i].ConvertToString(), expected[i]);
+                            } else {
+                                UNIT_ASSERT(parts[i].empty());
+                            }
+                        }
+                    }
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(input.ConvertToString(), data);
+            for (ui32 i = 0; i < 10; ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(encoded[i].ConvertToString(), expected[i]);
+            }
+        }
+    }
+
     Y_UNIT_TEST(RangeMapping) {
         const TErasureType type(Species);
         for (ui32 size : Sizes) {

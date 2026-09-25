@@ -1,4 +1,4 @@
-#include "erasure.h"
+#include "erasure_impl.h"
 #include <util/string/printf.h>
 
 #include <bit>
@@ -566,6 +566,8 @@ namespace NKikimr {
             Y_ABORT_UNLESS(!isFragment || !whole);
             Y_ABORT_UNLESS(offset % 32 == 0);
             ErasureRestoreBlock42(fullSize, whole, parts, restoreMask);
+        } else if (crcMode == TErasureType::CrcModeNone && erasure.GetErasure() == TErasureType::Erasure8Plus2Block) {
+            ErasureRestoreBlock82(fullSize, whole, parts, restoreMask, offset, isFragment);
         } else {
             ErasureRestoreFallback(crcMode, erasure, fullSize, whole, parts, restoreMask, offset, isFragment);
         }

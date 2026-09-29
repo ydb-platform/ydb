@@ -291,7 +291,7 @@ void TComputeScheduler::SetTotalCpuLimit(ui64 cpu) {
 }
 
 ui64 TComputeScheduler::GetTotalCpuLimit() const {
-    return Root->TotalLimit;
+    return Root->TotalLimit.load();
 }
 
 void TComputeScheduler::AddOrUpdateDatabase(const TString& databaseId, const NHdrf::TStaticAttributes& attrs) {

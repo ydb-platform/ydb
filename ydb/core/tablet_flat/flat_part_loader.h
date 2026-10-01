@@ -141,15 +141,9 @@ namespace NTable {
             bool PreloadData = false;
         };
 
-        TLoader(TPartComponents ou)
-            : TLoader(TPartStore::Construct(std::move(ou.PageCollectionComponents)),
-                    std::move(ou.Legacy),
-                    std::move(ou.Opaque),
-                    /* no deltas */ { },
-                    ou.Epoch)
-        {
-
-        }
+        explicit TLoader(
+            TPartComponents components,
+            TVector<TIntrusivePtr<TPageCollection>> prebuilt = {});
 
         TLoader(TVector<TIntrusivePtr<TPageCollection>> pageCollections, TString legacy, TString opaque,
                 TVector<TString> deltas = { },
@@ -217,9 +211,11 @@ namespace NTable {
         static TEpoch GrabEpoch(const TPartComponents &pc)
         {
             Y_ENSURE(pc.PageCollectionComponents, "PartComponents should have at least one pageCollectionComponent");
-            Y_ENSURE(pc.PageCollectionComponents[0].PageCollection, "PartComponents should have a parsed meta pageCollectionComponent");
-
-            const auto &meta = pc.PageCollectionComponents[0].PageCollection->Meta;
+            const auto& collection = pc.PageCollectionComponents[0];
+            Y_ENSURE(
+                collection.RawMeta,
+                "PartComponents should have a raw meta pageCollectionComponent");
+            const NPageCollection::TMeta meta(collection.RawMeta, collection.LargeGlobId.Group);
 
             for (ui32 page = meta.TotalPages(); page--;) {
                 if (meta.GetPageType(page) == ui32(EPage::Schem2)
@@ -273,6 +269,7 @@ namespace NTable {
 
     private:
         TVector<TIntrusivePtr<TPageCollection>> PageCollections;
+        TVector<TPageCollectionComponents> Metadata;
         const TString Legacy;
         const TString Opaque;
         const TVector<TString> Deltas;

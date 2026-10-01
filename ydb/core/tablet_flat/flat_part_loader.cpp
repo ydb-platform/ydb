@@ -9,27 +9,46 @@
 namespace NKikimr {
 namespace NTable {
 
-TLoader::TLoader(TVector<TIntrusivePtr<TPageCollection>> pageCollections,
-        TString legacy,
-        TString opaque,
-        TVector<TString> deltas,
-        TEpoch epoch)
-    : PageCollections(std::move(pageCollections))
-    , Legacy(std::move(legacy))
-    , Opaque(std::move(opaque))
-    , Deltas(std::move(deltas))
-    , Epoch(epoch)
-{
-    if (PageCollections.size() < 1) {
-        Y_TABLET_ERROR("Cannot load TPart from " << PageCollections.size() << " page collections");
-    }
-    LoaderEnv = MakeHolder<TLoaderEnv>(PageCollections[0]);
+TLoader::TLoader(TPartComponents components, TVector<TIntrusivePtr<TPageCollection>> prebuilt)
+    : PageCollections(std::move(prebuilt))
+    , Metadata(std::move(components.PageCollectionComponents))
+    , Legacy(std::move(components.Legacy))
+    , Opaque(std::move(components.Opaque))
+    , Deltas(std::move(components.Deltas))
+    , Epoch(components.Epoch) {
+    PageCollections.resize(Max(PageCollections.size(), Metadata.size()));
+    Y_ENSURE(PageCollections, "Cannot load a part without page collections");
 }
+
+TLoader::TLoader(
+    TVector<TIntrusivePtr<TPageCollection>> pageCollections,
+    TString legacy,
+    TString opaque,
+    TVector<TString> deltas,
+    TEpoch epoch)
+    : TLoader(
+          {
+              .Legacy = std::move(legacy),
+              .Opaque = std::move(opaque),
+              .Deltas = std::move(deltas),
+              .Epoch = epoch,
+          },
+          std::move(pageCollections)) {}
 
 TLoader::~TLoader() { }
 
-void TLoader::StageParseMeta()
-{
+void TLoader::StageParseMeta() {
+    for (size_t slot = 0; slot < PageCollections.size(); ++slot) {
+        if (PageCollections[slot]) {
+            continue;
+        }
+        auto& component = Metadata.at(slot);
+        Y_ENSURE(component.RawMeta, "Missing page collection metadata for slot " << slot);
+        auto descriptor = MakeIntrusiveConst<NPageCollection::TPageCollection>(
+            component.LargeGlobId, std::move(component.RawMeta));
+        PageCollections[slot] = MakeIntrusive<TPageCollection>(std::move(descriptor));
+    }
+    LoaderEnv = MakeHolder<TLoaderEnv>(PageCollections[0]);
     auto* metaPacket = dynamic_cast<const NPageCollection::TPageCollection*>(PageCollections.at(0)->PageCollection.Get());
     if (!metaPacket) {
         Y_TABLET_ERROR("Unexpected IPageCollection type " << TypeName(*PageCollections.at(0)->PageCollection));

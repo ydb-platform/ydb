@@ -2518,7 +2518,7 @@ std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> TKqpTasksGraph::GetMax
     } else if (nodesCount) {
         const TStagePredictor& predictor = stageInfo.Meta.Tx.Body->GetCalculationPredictor(stageInfo.Meta.GetStageIdx(stageInfo.Id));
         taskReason = TTaskType::LEVEL_PREDICTED; // TODO: need to store also params for predictor
-        result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), previousTasksCount / nodesCount) * nodesCount;
+        result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), nodesCount, previousTasksCount);
     }
 
     return {result, taskReason};
@@ -2550,7 +2550,7 @@ std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> TKqpTasksGraph::GetSca
         } else {
             const TStagePredictor& predictor = stageInfo.Meta.Tx.Body->GetCalculationPredictor(stageInfo.Meta.GetStageIdx(stageInfo.Id));
             taskReason = TTaskType::LEVEL_PREDICTED; // TODO: need to store also params for predictor
-            result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), {});
+            result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), 1, {});
         }
     } else {
         taskReason = TTaskType::OLTP_AGGREGATION_SCAN;

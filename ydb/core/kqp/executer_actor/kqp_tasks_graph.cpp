@@ -4475,6 +4475,9 @@ void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCo
         } else {
             auto [newPartitionCount, _] = GetMaxTasksAggregation(stageInfo, inputTasks, nodesCount);
             partitionsCount = std::max(newPartitionCount, partitionsCount);
+            if (const ui64 maxTasksPerStage = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage()) {
+                partitionsCount = static_cast<ui32>(std::min<ui64>(partitionsCount, maxTasksPerStage));
+            }
         }
     }
 

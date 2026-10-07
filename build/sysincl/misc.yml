@@ -466,3 +466,9 @@
 - source_filter: "^sdg/sdc"
   includes:
     - uuid/uuid.h: sdg/sdc/contrib/uuid/uuid/uuid.h
+
+# allow openssl3-specific includes to be resolved into nothing
+- includes:
+  - openssl/core_names.h
+- includes:
+  - openssl/core_names.h: contrib/libs/openssl-3/include/openssl/core_names.h

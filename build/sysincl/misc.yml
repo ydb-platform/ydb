@@ -475,3 +475,9 @@
     - openssl/aes.h: contrib/restricted/google/boringssl/include/openssl/aes.h
     - openssl/chacha.h: contrib/restricted/google/boringssl/include/openssl/chacha.h
     - openssl/rand.h: contrib/restricted/google/boringssl/include/openssl/rand.h
+
+# allow openssl3-specific includes to be resolved into nothing
+- includes:
+  - openssl/core_names.h
+- includes:
+  - openssl/core_names.h: contrib/libs/openssl-3/include/openssl/core_names.h

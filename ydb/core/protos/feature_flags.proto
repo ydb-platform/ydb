@@ -443,6 +443,7 @@ message TFeatureFlags {
     optional bool EnableSplitMergeDemandTracking = 360 [default = false];
     optional bool EnableStreamingQuerySchemeOperations = 361 [default = false];
     optional bool EnableKeyValueRequestInFlightLimit = 363 [default = false];
+<<<<<<< HEAD
     // Allows client data writes and schema modifications.
     optional bool EnableClientModifications = 368 [default = true];
     optional bool EnableComputeSchedulerMemory = 370 [default = false, (RequireRestart) = true];
@@ -464,4 +465,13 @@ message TFeatureFlags {
     optional bool EnableTopicReplication = 396 [default = false];
     optional bool ShareShardedMkqlProgram = 399 [default = false];
     optional bool EnableChecksumTable = 402 [default = false];
+=======
+    // Use optimized compaction selection strategy.
+    optional bool EnableHullCompStorageRatioOptimization = 364 [default = false];
+    // Skip StorageRatio calculation at compaction rank >= 10 while continuing compaction selection.
+    optional bool EnableHullCompStorageRatioHighRankSkip = 365 [default = false];
+    // Enables configuring column-table TTL on DyNumber, Date32, Datetime64 and Timestamp64.
+    // Existing TTL settings continue to execute when the flag is disabled.
+    optional bool EnableColumnShardExtendedTtlTypes = 366 [default = false];
+>>>>>>> 09de569157a (Reserve feature flag for extended ColumnShard TTL types (#55843))
 }

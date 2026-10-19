@@ -1154,15 +1154,22 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         }
     }
     
+<<<<<<< HEAD
     // Portions written before `ts` existed are compacted after `ts` and a min_max index on it were added:
     // the index is built without the column data. TTL on `ts` then reads that index for every portion.
     Y_UNIT_TEST(TtlOnMinMaxIndexColumnAddedAfterData) {
         TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
             settings.FeatureFlags.SetEnableForcedColumnCompactions(true);
+=======
+    Y_UNIT_TEST_DUO(ExtendedTtlTypes, UseIndex) {
+        TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
+            settings.FeatureFlags.SetEnableColumnShardExtendedTtlTypes(true);
+>>>>>>> ce7e7a2db1b (Support column table TTL for DyNumber and extended date types (#55609))
         }};
         auto& helper = tieringHelper.GetTestHelper();
         auto& controller = tieringHelper.GetCsController();
         auto tableClient = helper.GetKikimr().GetTableClient();
+<<<<<<< HEAD
         const TString path = "/Root/ttl_added_column";
 
         const auto create = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
@@ -1221,6 +1228,54 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
             << "WHERE Activity == 1 AND EntityName == \"ttl_minmax\";");
         UNIT_ASSERT_VALUES_EQUAL(details.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(GetUtf8(details[0].at("ChunkDetails")), R"({"min":"null","max":"null"})");
+=======
+        for (const TString type : {"DyNumber", "Date32", "Datetime64", "Timestamp64"}) {
+            for (const bool expired : {true, false}) {
+                const TString path = "/Root/ttl_" + type + (expired ? "_expired" : "_future");
+                const auto create = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+                    << "CREATE TABLE `" << path << "` (id Uint64 NOT NULL, ts " << type << " NOT NULL, PRIMARY KEY("
+                    << (UseIndex ? "id" : "ts, id") << ")) "
+                    << "PARTITION BY HASH(id) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=1);"
+                    << (UseIndex ? TStringBuilder() << "ALTER TABLE `" << path << "` ADD INDEX ttl_max LOCAL USING min_max ON(ts);" : TString()))
+                    .GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(create.GetStatus(), NYdb::EStatus::SUCCESS, create.GetIssues().ToString());
+                const TString value = expired ? (type == "DyNumber" ? TString("DyNumber(\"-1\")") : TStringBuilder() << "Unwrap(CAST(-1 AS " << type << "))")
+                    : type == "DyNumber" ? TString("DyNumber(\"1e125\")")
+                    : TStringBuilder() << type << "(\"2100-01-01" << (type == "Date32" ? "" : "T00:00:00Z") << "\")";
+                const auto planner = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+                    << "ALTER OBJECT `" << path << "` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, "
+                    << R"sql(`COMPACTION_PLANNER.CLASS_NAME`=`lc-buckets`, `COMPACTION_PLANNER.FEATURES`=`{"levels":[
+                        {"class_name":"Zero","portions_live_duration":"1s","expected_blobs_size":1572864,"portions_count_available":2},
+                        {"class_name":"Zero"}]}`);)sql"
+                    ).GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(planner.GetStatus(), NYdb::EStatus::SUCCESS, planner.GetIssues().ToString());
+                const auto compactionsBefore = controller->GetCompactionFinishedCounter().Val();
+                for (ui32 i = 0; i < 2; ++i) {
+                    helper.ExecuteQuery(TStringBuilder() << "UPSERT INTO `" << path << "` (id, ts) VALUES (1ul, " << value << ");");
+                }
+                controller->WaitCondition(TDuration::Seconds(60), [&]() {
+                    return controller->GetCompactionFinishedCounter().Val() > compactionsBefore;
+                });
+                const auto before = ExecuteScanQuery(tableClient, TStringBuilder() << "SELECT id FROM `" << path << "`;");
+                UNIT_ASSERT_VALUES_EQUAL(before.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(GetUint64(before[0].at("id")), 1);
+                const auto alter = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+                    << "ALTER TABLE `" << path << "` SET TTL Interval(\"PT1S\") ON ts"
+                    << (type == "DyNumber" ? " AS SECONDS" : "") << ";").GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(alter.GetStatus(), NYdb::EStatus::SUCCESS, alter.GetIssues().ToString());
+                controller->WaitTtl(TDuration::Seconds(5));
+                controller->WaitCondition(TDuration::Seconds(60), [&]() {
+                    const auto rows = ExecuteScanQuery(tableClient, TStringBuilder() << "SELECT id FROM `" << path << "`;");
+                    if (expired) {
+                        return rows.empty();
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[0].at("id")), 1);
+                    return true;
+                });
+            }
+        }
+>>>>>>> ce7e7a2db1b (Support column table TTL for DyNumber and extended date types (#55609))
     }
 
     Y_UNIT_TEST(TieringViaIndex, ELocalIndexAsSchemeObject) {

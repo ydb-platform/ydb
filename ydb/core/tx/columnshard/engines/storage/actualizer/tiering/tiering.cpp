@@ -78,7 +78,8 @@ std::optional<TTieringActualizer::TFullActualizationInfo> TTieringActualizer::Bu
             }
         }
         const bool skipEviction = !NYDBTest::TControllers::GetColumnShardController()->CheckPortionForEvict(portion);
-        auto tieringInfo = Tiering->GetTierToMove(max, now, skipEviction);
+        auto tieringInfo = Tiering->GetTierToMove(
+            max, now, skipEviction, portionSchema->GetIndexInfo().GetColumnFeaturesVerified(*TieringColumnId).GetTypeInfo().GetTypeId());
         YDB_LOG_TRACE_COMP(NKikimrServices::TX_COLUMNSHARD, "",
             {"tieringInfo", tieringInfo.DebugString()});
         std::optional<i64> d;
@@ -89,7 +90,11 @@ std::optional<TTieringActualizer::TFullActualizationInfo> TTieringActualizer::Bu
             d = -1 * tieringInfo.GetCurrentTierLag().GetValue();
             targetTierName = tieringInfo.GetCurrentTierName();
         } else if (tieringInfo.GetNextTierName()) {
+<<<<<<< HEAD
             // A null TTL max is TInstant::Max(); that wait does not fit in i64 and would wrap negative.
+=======
+            // DyNumber can represent dates beyond the signed scheduling range.
+>>>>>>> ce7e7a2db1b (Support column table TTL for DyNumber and extended date types (#55609))
             d = Min<ui64>(tieringInfo.GetNextTierWaitingVerified().GetValue(), Max<i64>());
             targetTierName = tieringInfo.GetNextTierNameVerified();
         }

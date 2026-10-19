@@ -517,7 +517,7 @@ bool NeedToBuildIndexes(const TImportInfo& importInfo, ui32 itemIdx) {
         case Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD:
             return true;
         case Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO:
-            return item.ChildItems.empty();
+            return item.ChildItems.empty() && item.MaterializedIndexes.empty();
         case Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT:
             return false;
         default:

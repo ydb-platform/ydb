@@ -17,7 +17,10 @@
 #include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 
+#include <google/protobuf/util/message_differencer.h>
 #include <google/protobuf/util/time_util.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
 
 namespace NKikimr {
 namespace NSchemeShard {
@@ -102,13 +105,94 @@ static bool FillDefaultValues(
     return true;
 }
 
+namespace {
+
+// Returns true if the materialized impl tables of `indexDesc` from the backup can be restored into
+// the index as it would be created in this database. Returns false (and fills `error`) when they
+// cannot - for example when a backup of a compact fulltext index is restored with
+// EnableCompactFulltextIndex off. Such an index must not be materialized.
+bool CheckIndexMaterializationCompatible(
+    TVector<NKikimrSchemeOp::TTableDescription>&& tables,
+    const NKikimrSchemeOp::TIndexCreationConfig& indexDesc,
+    const TImportInfo::TItem& item,
+    TString& error) {
+    THashMap<TString, NKikimrSchemeOp::TTableDescription> expected;
+    for (auto& table : tables) {
+        expected[table.GetName()] = std::move(table);
+    }
+
+    const TString indexPrefix = TStringBuilder() << indexDesc.GetName() << "/";
+    for (const auto& [metadata, scheme] : item.MaterializedIndexes) {
+        if (!metadata.ImplTablePrefix.StartsWith(indexPrefix)) {
+            continue;
+        }
+
+        const TString implTableName = metadata.ImplTablePrefix.substr(indexPrefix.size());
+        auto expectedIt = expected.find(implTableName);
+        if (expectedIt == expected.end()) {
+            error = TStringBuilder()
+                << "materialized index '"
+                << indexDesc.GetName()
+                << "' has an impl table '"
+                << implTableName
+                << "' unexpected in this database";
+            return false;
+        }
+
+        NKikimrSchemeOp::TTableDescription backupDesc;
+        Ydb::StatusIds::StatusCode status;
+        TString parseError;
+        if (!FillColumnDescription(backupDesc, scheme.columns(), status, parseError)) {
+            error = TStringBuilder()
+                << "cannot parse the materialized scheme of '"
+                << metadata.ImplTablePrefix
+                << "': "
+                << parseError;
+            return false;
+        }
+        backupDesc.MutableKeyColumnNames()->CopyFrom(scheme.primary_key());
+
+        google::protobuf::util::MessageDifferencer diff;
+        // TypeId is redundant with Type, and the backup scheme is parsed without it.
+        diff.IgnoreField(
+            NKikimrSchemeOp::TColumnDescription::descriptor()->FindFieldByName("TypeId"));
+        if (!std::equal(
+                backupDesc.GetColumns().begin(), backupDesc.GetColumns().end(),
+                expectedIt->second.GetColumns().begin(), expectedIt->second.GetColumns().end(),
+                [&](const auto& a, const auto& b) {
+                    return diff.Compare(a, b);
+                })
+            || !std::equal(
+                backupDesc.GetKeyColumnNames().begin(), backupDesc.GetKeyColumnNames().end(),
+                expectedIt->second.GetKeyColumnNames().begin(),
+                expectedIt->second.GetKeyColumnNames().end())) {
+            error = TStringBuilder()
+                << "materialized index '"
+                << indexDesc.GetName()
+                << "' has a scheme incompatible with this database";
+            return false;
+        }
+        expected.erase(expectedIt);
+    }
+    if (!expected.empty()) {
+        error = TStringBuilder()
+            << "materialized index '"
+            << indexDesc.GetName()
+            << "' is missing an implementation table";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     TSchemeShard* ss,
     TTxId txId,
     const TImportInfo& importInfo,
     ui32 itemIdx,
-    TString& error
-) {
+    TString& error,
+    TVector<TString>& indexesToBuild) {
     Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
     const auto& item = importInfo.Items.at(itemIdx);
     Y_ABORT_UNLESS(item.Table);
@@ -153,6 +237,17 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             return nullptr;
         }
 
+        const auto columns = NTableIndex::ExtractInfo(tableDesc);
+        for (const auto& key : columns.Keys) {
+            if (!columns.Columns.contains(key)) {
+                error = TStringBuilder()
+                    << "Primary key column '"
+                    << key
+                    << "' is missing from the table schema";
+                return nullptr;
+            }
+        }
+
         if (!NeedToBuildIndexes(importInfo, itemIdx) && !FillIndexDescription(indexedTable, *item.Table,
                 ss->EnableCompactFulltextIndex, status, error)) {
             return nullptr;
@@ -165,6 +260,86 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
                 indexes->DeleteSubrange(i, 1);
             } else {
                 ++i;
+            }
+        }
+
+        // Indexes whose materialized data in the backup does not fit the layout created in this
+        // database (e.g. a compact fulltext index restored with EnableCompactFulltextIndex off) are
+        // not created materialized here. Instead they are left out of the create request and built
+        // from the restored table data afterwards (see PrepareNextBuildableIndex).
+        if (indexedTable.IndexDescriptionSize()) {
+            // An index is materialized if the backup has impl tables for it. Before the impl-table
+            // items are created this is known from the downloaded schemes; afterwards (and after a
+            // restart) - from the already created impl-table child items.
+            THashSet<TString> materializedIndexes;
+            if (item.MaterializedIndexes.empty()) {
+                const TString prefix = TStringBuilder() << item.DstPathName << "/";
+                for (ui32 childIdx : item.ChildItems) {
+                    if (childIdx >= importInfo.Items.size()) {
+                        continue;
+                    }
+                    const TString& childPath = importInfo.Items[childIdx].DstPathName;
+                    if (!childPath.StartsWith(prefix)) {
+                        continue;
+                    }
+                    const auto start = prefix.size();
+                    const auto end = childPath.find('/', start);
+                    materializedIndexes.insert(
+                        childPath.substr(start, end == TString::npos ? end : end - start));
+                }
+            } else {
+                for (const auto& [metadata, scheme] : item.MaterializedIndexes) {
+                    auto pos = metadata.ImplTablePrefix.find('/');
+                    materializedIndexes.insert(
+                        pos == TStringBuf::npos ? metadata.ImplTablePrefix
+                                                : metadata.ImplTablePrefix.substr(0, pos));
+                }
+            }
+
+            std::vector<NKikimrSchemeOp::TIndexCreationConfig> compatible;
+            compatible.reserve(indexedTable.IndexDescriptionSize());
+            for (const auto& indexDesc : indexedTable.GetIndexDescription()) {
+                if (!NTableIndex::HasReplicatedImplTables(NTableIndex::GetIndexType(indexDesc))) {
+                    compatible.push_back(indexDesc);
+                    continue;
+                }
+                TString indexError;
+                bool ok = materializedIndexes.contains(indexDesc.GetName());
+                if (ok && !item.MaterializedIndexes.empty()) {
+                    TVector<NKikimrSchemeOp::TTableDescription> tables;
+                    try {
+                        tables =
+                            NTableIndex::CalcIndexImplTables(indexedTable, indexDesc, indexError);
+                    } catch (const std::exception& e) {
+                        error = TStringBuilder()
+                            << "cannot calculate the layout of materialized index '"
+                            << indexDesc.GetName()
+                            << "': "
+                            << e.what();
+                        return nullptr;
+                    }
+                    if (indexError) {
+                        error = std::move(indexError);
+                        return nullptr;
+                    }
+                    ok = CheckIndexMaterializationCompatible(
+                        std::move(tables), indexDesc, item, indexError);
+                }
+                if (ok) {
+                    compatible.push_back(indexDesc);
+                } else {
+                    indexesToBuild.push_back(indexDesc.GetName());
+                    YDB_LOG_WARN(
+                        "TImport: will build an index instead of restoring it",
+                        { "index", indexDesc.GetName() }, { "reason", indexError }, );
+                }
+            }
+            if (compatible.size() != static_cast<size_t>(indexedTable.IndexDescriptionSize())) {
+                auto* descs = indexedTable.MutableIndexDescription();
+                descs->Clear();
+                for (auto& desc : compatible) {
+                    *descs->Add() = desc;
+                }
             }
         }
 
@@ -233,7 +408,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     ui32 itemIdx
 ) {
     TString unused;
-    return CreateTablePropose(ss, txId, importInfo, itemIdx, unused);
+    TVector<TString> unusedIndexesToBuild;
+    return CreateTablePropose(ss, txId, importInfo, itemIdx, unused, unusedIndexesToBuild);
 }
 
 template <typename TPath>
@@ -679,3 +855,5 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTopicPropose(
 
 } // NSchemeShard
 } // NKikimr
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

@@ -14,8 +14,8 @@
 namespace NKikimr::NPQ::NClusterTracker {
 
 bool TClustersList::TCluster::operator==(const TCluster& rhs) const {
-    return std::tie(Name, Datacenter, Balancer, IsLocal, IsEnabled, IsFnx, Weight) ==
-           std::tie(rhs.Name, rhs.Datacenter, rhs.Balancer, rhs.IsLocal, rhs.IsEnabled, rhs.IsFnx, rhs.Weight);
+    return std::tie(Name, Datacenter, Balancer, IsLocal, IsEnabled, IsAvailable, IsFnx, Weight) ==
+        std::tie(rhs.Name, rhs.Datacenter, rhs.Balancer, rhs.IsLocal, rhs.IsEnabled, rhs.IsAvailable, rhs.IsFnx, rhs.Weight);
 }
 
 bool TClustersList::operator==(const TClustersList& rhs) const {
@@ -31,6 +31,7 @@ TString TClustersList::TCluster::DebugString() const {
     TStringBuilder builder;
     builder << "(" << Name << ", " << Datacenter << ", " << Balancer << ", ";
     builder << (IsEnabled ? "enabled" : "disabled")  << ", ";
+    builder << (IsAvailable ? "available" : "unavailable") << ", ";
     builder << (IsLocal ? "local" : "remote") << ", ";
     builder << (IsFnx ? "fnx" : "ordinary") << ", ";
     builder << Weight << ")";
@@ -133,7 +134,11 @@ TString SiblingTablePath(TStringBuf clusterTablePath, TStringBuf tableName) {
 }
 
 TString MakeListClustersQuery(TStringBuf clusterTablePath, TStringBuf versionTablePath) {
+<<<<<<< HEAD
     // By-name parsing: an absent column (e.g. `fnx`) reads as default.
+=======
+    // By-name parsing: an absent column (e.g. `available`, LOGBROKER-10701) reads as default
+>>>>>>> 322a7b3903f ([PQ] Cluster unavailable state (#56192))
     return Sprintf(
         R"(
                --!syntax_v1

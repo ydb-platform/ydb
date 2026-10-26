@@ -86,6 +86,17 @@ GET_MAX_LIMIT(SharedCache)
 GET_LIMIT(QueryExecutionLimit)
 GET_LIMIT(CompactionLimit)
 
+// Subtract a registered query execution consumer's share from the computed broker limit. Keep the
+// full activities limit when the query limit would exhaust it.
+inline ui64 GetResourceBrokerLimitBytes(const NKikimrConfig::TMemoryControllerConfig& config, ui64 hardLimitBytes, bool hasQueryExecutionConsumer) {
+    const ui64 activitiesLimitBytes = GetActivitiesLimitBytes(config, hardLimitBytes);
+    const ui64 queryExecutionLimitBytes = GetQueryExecutionLimitBytes(config, hardLimitBytes);
+    if (!hasQueryExecutionConsumer || queryExecutionLimitBytes >= activitiesLimitBytes) {
+        return activitiesLimitBytes;
+    }
+    return activitiesLimitBytes - queryExecutionLimitBytes;
+}
+
 // ColumnTablesReadExecution memory is split into:
 // - ColumnTablesScanGroupedMemory
 // - ColumnTablesDeduplicationGroupedMemory

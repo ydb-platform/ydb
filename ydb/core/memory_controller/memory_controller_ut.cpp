@@ -3,6 +3,7 @@
 #include <memory_controller.h>
 #include <memory_controller_config.h>
 #include <ydb/core/base/counters.h>
+#include <ydb/core/cms/console/console.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
@@ -14,6 +15,7 @@
 #include <ydb/core/tx/limiter/grouped_memory/usage/service.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
+#include <ydb/library/testlib/helpers.h>
 #include <util/generic/scope.h>
 
 #ifdef _linux_
@@ -35,6 +37,14 @@ void UpsertRows(TServer::TPtr server, TActorId sender, ui32 keyFrom = 0, ui32 ke
         query += "(" + ToString(key) + ", " + ToString(key) + ") ";
     }
     ExecSQL(server, sender, query);
+}
+
+void RegisterQueryExecutionConsumer(TTestActorRuntime& runtime) {
+    const auto registrant = runtime.AllocateEdgeActor();
+    runtime.Send(new IEventHandle(
+        MakeMemoryControllerId(), registrant,
+        new TEvConsumerRegister(EMemoryConsumerKind::QueryExecution)));
+    UNIT_ASSERT(runtime.GrabEdgeEvent<TEvConsumerRegistered>(registrant));
 }
 
 // Bare-runtime tests need a provider they can drive without a whole server
@@ -499,7 +509,7 @@ Y_UNIT_TEST(MemTable) {
     UNIT_ASSERT_GT(server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Consumption")->Val(), static_cast<i64>(1_KB));
 }
 
-Y_UNIT_TEST(ResourceBroker) {
+Y_UNIT_TEST_TWIN(ResourceBroker, WithQueryExecutionConsumer) {
     using namespace NResourceBroker;
 
     TPortManager pm;
@@ -524,12 +534,16 @@ Y_UNIT_TEST(ResourceBroker) {
 
     InitRoot(server, sender);
 
+    if (WithQueryExecutionConsumer) {
+        RegisterQueryExecutionConsumer(runtime);
+    }
     runtime.SimulateSleep(TDuration::Seconds(2));
     runtime.Send(new IEventHandle(MakeResourceBrokerID(), sender, new TEvResourceBroker::TEvConfigRequest(NLocalDb::KqpResourceManagerQueue)));
     auto config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(sender);
     UNIT_ASSERT_VALUES_EQUAL(config->Get()->QueueConfig->GetLimit().GetMemory(), 150_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(), 150_MB);
-    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Stats/ActivitiesLimitBytes")->Val(), 300_MB);
+    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Stats/ActivitiesLimitBytes")->Val(),
+        WithQueryExecutionConsumer ? 300_MB - 150_MB : 300_MB);
 
     runtime.SimulateSleep(TDuration::Seconds(2));
     runtime.Send(new IEventHandle(MakeResourceBrokerID(), senderSubscriber, new TEvResourceBroker::TEvConfigRequest(NLocalDb::KqpResourceManagerQueue, /*subscribe=*/ true)));
@@ -542,7 +556,8 @@ Y_UNIT_TEST(ResourceBroker) {
     config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(sender);
     UNIT_ASSERT_VALUES_EQUAL(config->Get()->QueueConfig->GetLimit().GetMemory(), 75_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(), 75_MB);
-    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Stats/ActivitiesLimitBytes")->Val(), 150_MB);
+    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Stats/ActivitiesLimitBytes")->Val(),
+        WithQueryExecutionConsumer ? 150_MB - 75_MB : 150_MB);
 
     config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(senderSubscriber);
     UNIT_ASSERT_VALUES_EQUAL(config->Get()->QueueConfig->GetLimit().GetMemory(), 75_MB);
@@ -554,7 +569,51 @@ Y_UNIT_TEST(ResourceBroker) {
     UNIT_ASSERT_VALUES_EQUAL(config->Get()->QueueConfig->GetLimit().GetMemory(), 13_MB);
 }
 
-Y_UNIT_TEST(ResourceBroker_ConfigLimit) {
+// The query execution is taken out of the activities limit, the rest is the limit of the resource broker: it's never
+// empty by default
+Y_UNIT_TEST(DefaultQueryExecutionLimitIsLessThanActivitiesLimit) {
+    const NKikimrConfig::TMemoryControllerConfig config;
+    UNIT_ASSERT_LT(GetQueryExecutionLimitBytes(config, 1000_MB), GetActivitiesLimitBytes(config, 1000_MB));
+}
+
+// The query execution limit is not less than the activities limit - a misconfiguration: it's not taken out of the
+// activities limit, otherwise the resource broker would get no memory at all
+Y_UNIT_TEST(ResourceBroker_QueryExecutionLimitNotLessThanActivitiesLimit) {
+    using namespace NResourceBroker;
+
+    TPortManager pm;
+    TServerSettings serverSettings(pm.GetPort(2134));
+    serverSettings.SetDomainName("Root")
+        .SetUseRealThreads(false);
+
+    auto memoryControllerConfig = serverSettings.AppConfig->MutableMemoryControllerConfig();
+    memoryControllerConfig->SetActivitiesLimitPercent(30);
+    memoryControllerConfig->SetQueryExecutionLimitPercent(40);
+
+    auto server = MakeIntrusive<TWithMemoryControllerServer>(serverSettings);
+    server->ProcessMemoryInfo->CGroupLimit = 1000_MB;
+    auto& runtime = *server->GetRuntime();
+    auto sender = runtime.AllocateEdgeActor();
+
+    InitRoot(server, sender);
+
+    RegisterQueryExecutionConsumer(runtime);
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(), 400_MB);
+    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Stats/ActivitiesLimitBytes")->Val(), 300_MB);
+
+    // the misconfiguration is fixed - the query execution is taken out again
+    memoryControllerConfig->SetQueryExecutionLimitPercent(10);
+    auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+    request->Record.MutableConfig()->MutableMemoryControllerConfig()->CopyFrom(*memoryControllerConfig);
+    runtime.Send(new IEventHandle(MakeMemoryControllerId(), sender, request.Release()));
+
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(), 100_MB);
+    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Stats/ActivitiesLimitBytes")->Val(), 300_MB - 100_MB);
+}
+
+Y_UNIT_TEST_TWIN(ResourceBroker_ConfigLimit, WithQueryExecutionConsumer) {
     using namespace NResourceBroker;
 
     TPortManager pm;
@@ -582,11 +641,15 @@ Y_UNIT_TEST(ResourceBroker_ConfigLimit) {
 
     InitRoot(server, sender);
 
+    if (WithQueryExecutionConsumer) {
+        RegisterQueryExecutionConsumer(runtime);
+    }
     runtime.SimulateSleep(TDuration::Seconds(2));
     runtime.Send(new IEventHandle(MakeResourceBrokerID(), sender, new TEvResourceBroker::TEvConfigRequest(NLocalDb::KqpResourceManagerQueue)));
     auto config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(handle);
     UNIT_ASSERT_VALUES_EQUAL(config->QueueConfig->GetLimit().GetMemory(), 999_MB);
-    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(), 999_MB);
+    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(),
+        WithQueryExecutionConsumer ? 75_MB : 999_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Stats/ActivitiesLimitBytes")->Val(), 1000_MB);
 
     server->ProcessMemoryInfo->CGroupLimit = 200_MB;
@@ -594,7 +657,8 @@ Y_UNIT_TEST(ResourceBroker_ConfigLimit) {
     runtime.Send(new IEventHandle(MakeResourceBrokerID(), sender, new TEvResourceBroker::TEvConfigRequest(NLocalDb::KqpResourceManagerQueue)));
     config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(handle);
     UNIT_ASSERT_VALUES_EQUAL(config->QueueConfig->GetLimit().GetMemory(), 999_MB);
-    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(), 999_MB);
+    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(),
+        WithQueryExecutionConsumer ? 30_MB : 999_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Stats/ActivitiesLimitBytes")->Val(), 1000_MB);
 
     // ensure that other settings are not affected:
@@ -966,6 +1030,39 @@ Y_UNIT_TEST(ConsumerUnregisterDropsAccounting) {
     fixture.Tick();
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ConsumersConsumption"), 0);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Consumption"), 0);
+}
+
+Y_UNIT_TEST(QueryExecutionConsumer) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(200_MB);
+    config.SetSharedCacheMinBytes(20_MB);
+    config.SetSharedCacheMaxBytes(60_MB);
+    config.SetMemTableMinBytes(10_MB);
+    config.SetMemTableMaxBytes(10_MB);
+    config.SetQueryExecutionLimitBytes(50_MB);
+    TControllerFixture fixture(config);
+
+    // The allocated memory includes 30 MB of the shared cache and 20 MB of the queries
+    auto sharedCacheConsumer = fixture.Register(fixture.Runtime.AllocateEdgeActor(), EMemoryConsumerKind::SharedCache);
+    sharedCacheConsumer->SetConsumption(30_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 90_MB;
+    fixture.Tick();
+    const auto sharedCacheLimit = fixture.Counter("Consumer/SharedCache/Limit");
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ConsumersConsumption"), 30_MB);
+
+    const TActorId queries = fixture.Runtime.AllocateEdgeActor();
+    auto queriesConsumer = fixture.Register(queries, EMemoryConsumerKind::QueryExecution);
+    queriesConsumer->SetConsumption(20_MB);
+    fixture.Tick();
+
+    // The reported memory moves from the other consumption to the consumers, so the elastic limits don't change
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ConsumersConsumption"), 50_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), sharedCacheLimit);
+
+    // The reported consumption replaces the global page pool estimation, the limit stays fixed
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/QueryExecution/Consumption"), 20_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/QueryExecution/Limit"), 50_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(queries)->Get()->LimitBytes, 50_MB);
 }
 }
 

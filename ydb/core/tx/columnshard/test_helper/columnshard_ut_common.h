@@ -138,6 +138,7 @@ struct TTestSchema {
         std::vector<TStorageTier> Tiers;
         bool WaitEmptyAfter = false;
         std::optional<TString> CompactionPlanner;   // the planner class of the table; the node default when not set
+        TString CompactionPlannerFeatures = "{}";   // the settings of a tiling-family planner as the JSON blob of its container
 
         TTableSpecials() noexcept = default;
 
@@ -168,9 +169,10 @@ struct TTestSchema {
             return WithCompactionPlanner(forced ? std::optional<TString>("tiling++") : std::nullopt);
         }
 
-        TTableSpecials WithCompactionPlanner(const std::optional<TString>& className) const {
+        TTableSpecials WithCompactionPlanner(const std::optional<TString>& className, const TString& features = "{}") const {
             TTableSpecials out = *this;
             out.CompactionPlanner = className;
+            out.CompactionPlannerFeatures = features;
             return out;
         }
 

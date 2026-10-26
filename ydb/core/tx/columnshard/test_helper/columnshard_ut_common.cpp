@@ -553,8 +553,8 @@ void TTestSchema::InitSchema(const std::vector<NArrow::NTest::TTestColumn>& colu
     if (specials.CompactionPlanner) {
         auto* plannerConstructor = schema->MutableOptions()->MutableCompactionPlannerConstructor();
         plannerConstructor->SetClassName(*specials.CompactionPlanner);
-        if (*specials.CompactionPlanner == "tiling++") {
-            plannerConstructor->MutableTiling()->SetJson("{}");
+        if (*specials.CompactionPlanner == "tiling++" || *specials.CompactionPlanner == "tiling-s") {
+            plannerConstructor->MutableTiling()->SetJson(specials.CompactionPlannerFeatures);
         } else if (*specials.CompactionPlanner == "lc-buckets") {
             plannerConstructor->MutableLCBuckets();   // the default levels
         } else {

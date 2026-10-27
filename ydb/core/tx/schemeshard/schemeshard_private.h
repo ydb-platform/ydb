@@ -7,6 +7,7 @@
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/kesus.pb.h>
+#include <ydb/core/protos/hnsw.pb.h>
 #include <ydb/core/tx/datashard/datashard.h>
 
 #include <ydb/library/actors/core/event_local.h>
@@ -66,6 +67,7 @@ namespace TEvPrivate {
         EvKesusResourcesDescribeResult,
         EvKesusSemaphoresDescribeResult,
         EvImportKesusResult,
+        EvHnswReplicaStatus,
         EvProgressHnswIndexBuild,
         EvEnd
     };
@@ -113,6 +115,11 @@ namespace TEvPrivate {
         explicit TEvFlushConditionalEraseBatch(const TInstant& batchStartTime)
             : BatchStartTime(batchStartTime)
         { }
+    };
+
+    struct TEvHnswReplicaStatus : TEventLocal<TEvHnswReplicaStatus, EvHnswReplicaStatus> {
+        NKikimrHnsw::TReplicaProbeResult Record;
+        bool IndexBuild = false;
     };
 
     struct TEvProgressHnswIndexBuild : TEventLocal<TEvProgressHnswIndexBuild, EvProgressHnswIndexBuild> {

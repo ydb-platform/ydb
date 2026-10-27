@@ -14,6 +14,12 @@
 
 namespace NKikimr {
 
+    // Which in-memory form a LogoBlob SST index takes; see TVDiskContext::SstIndexFormPolicy
+    enum class ESstIndexFormPolicy : ui32 {
+        TwoLevel = 0,
+        Packed = 1,
+    };
+
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Every VDisk has a config, this is it
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -119,6 +125,8 @@ namespace NKikimr {
         ui32 MaxLogoBlobDataSize;
         ui32 HullSstSizeInChunksFresh;
         ui32 HullSstSizeInChunksLevel;
+        // Latched at VDisk start from the feature flag; copied into TVDiskContext::SstIndexFormPolicy.
+        ESstIndexFormPolicy SstIndexFormPolicy = ESstIndexFormPolicy::TwoLevel;
         ui32 HugeBlobsFreeChunkReservation;
         ui32 MinHugeBlobInBytes;
         ui32 MilestoneHugeBlobInBytes;

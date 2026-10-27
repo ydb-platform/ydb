@@ -266,6 +266,10 @@ namespace NKikimr::NStorage {
 
         vdiskConfig->EnableDeepScrubbing = EnableDeepScrubbing;
 
+        vdiskConfig->SstIndexFormPolicy = Cfg->FeatureFlags.GetEnableVDiskPackedSstIndex()
+            ? ESstIndexFormPolicy::Packed
+            : ESstIndexFormPolicy::TwoLevel;
+
         if (Cfg->VDiskConfigPreprocessor) {
             Cfg->VDiskConfigPreprocessor(*vdiskConfig);
         }

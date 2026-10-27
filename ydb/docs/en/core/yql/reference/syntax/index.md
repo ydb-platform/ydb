@@ -26,7 +26,11 @@
 {% if backend_name == "YDB" %}
 
 * [ANALYZE](analyze.md)
+<<<<<<< HEAD
 * [CHECKSUM TABLE](checksum-table.md)
+=======
+* [KILL SESSION](kill-session.md)
+>>>>>>> 25a30f55727 (Add documentation for KILL SESSION (#55279))
 
 {% endif %}
 

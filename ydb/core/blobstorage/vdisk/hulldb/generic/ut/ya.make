@@ -14,6 +14,7 @@ PEERDIR(
 
 SRCS(
     hullds_sst_it_all_ut.cpp
+    hullds_sst_packed_ut.cpp
     blobstorage_hullwritesst_ut.cpp
 )
 

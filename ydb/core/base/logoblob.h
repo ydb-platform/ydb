@@ -257,6 +257,16 @@ namespace NKikimr {
         }
 
     public:
+        static constexpr ui64 PartIdMask = MaxPartId;
+        static constexpr ui64 GenerationMask = 0xFFFFFFFFull;
+        static constexpr ui64 StepHighMask = 0xFFFFFFull;
+        static constexpr ui32 BlobSizeShift = 4;
+        static constexpr ui32 GenerationShift = 24;
+        static constexpr ui32 CrcModeShift = 30;
+        static constexpr ui32 CookieShift = 32;
+        static constexpr ui32 ChannelShift = 56;
+        static constexpr ui32 StepLowShift = 56;
+
         struct THash {
             ui32 operator()(const TLogoBlobID &id) const noexcept {
                 return id.Hash();

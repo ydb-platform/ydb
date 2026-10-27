@@ -1,4 +1,5 @@
 #include "hullds_sst_it_all_ut.h"
+#include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_block.h>
 
 namespace NKikimr {
 
@@ -132,7 +133,7 @@ namespace NKikimr {
             addRecord(20, 300);
 
             TLogoBlobSstPtr ptr(new TLogoBlobSst(ctxs.GetVCtx()));
-            ptr->LoadLinearIndex(index);
+            ptr->LoadLinearIndex(std::move(index));
 
             TMemIterator it(ptr.Get());
 
@@ -217,47 +218,46 @@ namespace NKikimr {
             addRecord(20, 10, 4);
             addRecord(20, 300, 5);
 
-            TLogoBlobSstPtr ptr(new TLogoBlobSst(ctxs.GetVCtx()));
-            ptr->LoadLinearIndex(index);
+            TTwoLevelLogoBlobSstIndex twoLevel(ctxs.GetVCtx()->SstIndex, index);
 
-            const auto& indexHigh = ptr->IndexHigh;
+            const auto& indexHigh = twoLevel.IndexHigh;
             auto high = indexHigh.begin();
 
-            using TLogoBlobIdHigh = TRecIndex<TKeyLogoBlob, TMemRecLogoBlob>::TLogoBlobIdHigh;
+            using TLogoBlobIdHigh = TTwoLevelLogoBlobSstIndex::TLogoBlobIdHigh;
 
-            UNIT_ASSERT(high->Key == TLogoBlobIdHigh(10, 0, 0, 0));
-            UNIT_ASSERT(high->LowRangeEndIndex == 2);
+            UNIT_ASSERT(high->GetKey() == TLogoBlobIdHigh(10, 0, 0, 0));
+            UNIT_ASSERT(high->GetLowRangeEndIndex() == 2);
             ++high;
-            UNIT_ASSERT(high->Key == TLogoBlobIdHigh(20, 0, 0, 0));
-            UNIT_ASSERT(high->LowRangeEndIndex == 4);
+            UNIT_ASSERT(high->GetKey() == TLogoBlobIdHigh(20, 0, 0, 0));
+            UNIT_ASSERT(high->GetLowRangeEndIndex() == 4);
             ++high;
-            UNIT_ASSERT(high->Key == TLogoBlobIdHigh(20, 0, 300, 0));
-            UNIT_ASSERT(high->LowRangeEndIndex == 5);
+            UNIT_ASSERT(high->GetKey() == TLogoBlobIdHigh(20, 0, 300, 0));
+            UNIT_ASSERT(high->GetLowRangeEndIndex() == 5);
             ++high;
             UNIT_ASSERT(high == indexHigh.end());
 
-            const auto& indexLow = ptr->IndexLow;
+            const auto& indexLow = twoLevel.IndexLow;
             auto low = indexLow.begin();
 
-            using TLogoBlobIdLow = TRecIndex<TKeyLogoBlob, TMemRecLogoBlob>::TLogoBlobIdLow;
+            using TLogoBlobIdLow = TTwoLevelLogoBlobSstIndex::TLogoBlobIdLow;
 
-            UNIT_ASSERT(low->Key == TLogoBlobIdLow(0, 0, 0, 1, 0));
+            UNIT_ASSERT(low->GetKey() == TLogoBlobIdLow(0, 0, 0, 1, 0));
             ++low;
-            UNIT_ASSERT(low->Key == TLogoBlobIdLow(10, 0, 0, 2, 0));
+            UNIT_ASSERT(low->GetKey() == TLogoBlobIdLow(10, 0, 0, 2, 0));
             ++low;
-            UNIT_ASSERT(low->Key == TLogoBlobIdLow(0, 0, 0, 3, 0));
+            UNIT_ASSERT(low->GetKey() == TLogoBlobIdLow(0, 0, 0, 3, 0));
             ++low;
-            UNIT_ASSERT(low->Key == TLogoBlobIdLow(10, 0, 0, 4, 0));
+            UNIT_ASSERT(low->GetKey() == TLogoBlobIdLow(10, 0, 0, 4, 0));
             ++low;
-            UNIT_ASSERT(low->Key == TLogoBlobIdLow(300, 0, 0, 5, 0));
+            UNIT_ASSERT(low->GetKey() == TLogoBlobIdLow(300, 0, 0, 5, 0));
             ++low;
             UNIT_ASSERT(low == indexLow.end());
 
             TTrackableVector<TLogoBlobSst::TRec> checkIndex(TMemoryConsumer(ctxs.GetVCtx()->SstIndex));
-            ptr->SaveLinearIndex(&checkIndex);
+            twoLevel.Save(&checkIndex);
 
             for (auto i = index.begin(), c = checkIndex.begin(); i != index.end(); ++i, ++c) {
-                UNIT_ASSERT(i->Key == c->Key);
+                UNIT_ASSERT(i->GetKey() == c->GetKey());
             }
         }
     } // TBlobStorageHullSstIt

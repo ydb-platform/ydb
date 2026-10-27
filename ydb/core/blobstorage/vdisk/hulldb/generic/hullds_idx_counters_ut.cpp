@@ -147,7 +147,7 @@ Y_UNIT_TEST_SUITE(TLevelIndexMonitoring) {
                 }
                 records.emplace_back(TKeyLogoBlob(TLogoBlobID(1, 1, i + 1, 0, 10, 0, 1)), memRec);
             }
-            sst->LoadLinearIndex(records);
+            sst->LoadLinearIndex(std::move(records));
             sst->Info.Items = 10 * scale;
             sst->Info.ItemsWithInplacedData = 2 * scale;
             sst->Info.ItemsWithHugeData = 3 * scale;

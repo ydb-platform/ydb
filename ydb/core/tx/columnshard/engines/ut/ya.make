@@ -56,6 +56,11 @@ SRCS(
     ut_index_blob_size_limit.cpp
     ut_predicate_ranges_builder.cpp
     ut_index_info_schema_diff.cpp
+<<<<<<< HEAD
+=======
+    ut_shared_schema_cache.cpp
+    ut_bloom_ngram_size.cpp
+>>>>>>> b10a9abbfad (B3: Columnshard start: reuse schema versions a sibling shard already built (#57158))
     helper.cpp
 )
 

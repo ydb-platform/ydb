@@ -1518,6 +1518,7 @@ public:
             hFunc(NWorkloadManager::TEvUpdatePoolInfo, Handle);
             hFunc(TEvKqp::TEvUpdateDatabaseInfo, Handle);
             hFunc(TEvKqp::TEvDelayedRequestError, Handle);
+            hFunc(TEvKqp::TEvGetVectorIndexLevelsCacheRequest, Handle);
             hFunc(NMetadata::NProvider::TEvRefreshSubscriberData, Handle);
         default:
             Y_ABORT("TKqpProxyService: unexpected event type: %" PRIx32 " event: %s",
@@ -2051,6 +2052,12 @@ private:
 
     void Handle(TEvKqp::TEvDelayedRequestError::TPtr& ev) {
         HandleDelayedRequestError(static_cast<EDelayedRequestType>(ev->Cookie), std::move(ev->Get()->RequestEvent), ev->Get()->Status, std::move(ev->Get()->Issues));
+    }
+
+    void Handle(TEvKqp::TEvGetVectorIndexLevelsCacheRequest::TPtr& ev) {
+        auto result = std::make_unique<TEvKqp::TEvGetVectorIndexLevelsCacheResponse>();
+        result->CachePtr = VectorIndexLevelsCache;
+        Send(ev->Sender, result.release(), 0, ev->Cookie);
     }
 
     void Handle(NMetadata::NProvider::TEvRefreshSubscriberData::TPtr& ev) {

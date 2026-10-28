@@ -564,6 +564,7 @@ IBlobToDiskMapper *TBlobStorageGroupInfo::TTopology::CreateMapper(TBlobStorageGr
         case TBlobStorageGroupType::Erasure4Plus2Stripe:
         case TBlobStorageGroupType::Erasure3Plus2Stripe:
         case TBlobStorageGroupType::ErasureMirror3Plus2:
+        case TBlobStorageGroupType::Erasure8Plus2Block:
         case TBlobStorageGroupType::Erasure4Plus3Block:
         case TBlobStorageGroupType::Erasure4Plus3Stripe:
         case TBlobStorageGroupType::Erasure3Plus3Block:
@@ -596,6 +597,7 @@ TBlobStorageGroupInfo::IQuorumChecker *TBlobStorageGroupInfo::TTopology::CreateQ
         case TBlobStorageGroupType::Erasure4Plus2Stripe:
         case TBlobStorageGroupType::Erasure3Plus2Stripe:
         case TBlobStorageGroupType::ErasureMirror3Plus2:
+        case TBlobStorageGroupType::Erasure8Plus2Block:
         case TBlobStorageGroupType::Erasure4Plus3Block:
         case TBlobStorageGroupType::Erasure4Plus3Stripe:
         case TBlobStorageGroupType::Erasure3Plus3Block:
@@ -623,6 +625,10 @@ TBlobStorageGroupInfo::IQuorumChecker *TBlobStorageGroupInfo::TTopology::CreateQ
 TBlobStorageGroupInfo::IDataIntegrityChecker*
 TBlobStorageGroupInfo::TTopology::CreateDataIntegrityChecker(const TTopology* topology) {
     switch (topology->GType.GetErasure()) {
+        case TBlobStorageGroupType::Erasure4Plus2Block:
+            return new TDataIntegrityCheckerBlock42(topology);
+
+        case TBlobStorageGroupType::Erasure8Plus2Block:
         case TBlobStorageGroupType::ErasureNone:
         case TBlobStorageGroupType::ErasureMirror3:
         case TBlobStorageGroupType::Erasure3Plus1Block:
@@ -640,9 +646,6 @@ TBlobStorageGroupInfo::TTopology::CreateDataIntegrityChecker(const TTopology* to
         case TBlobStorageGroupType::Erasure2Plus2Block:
         case TBlobStorageGroupType::Erasure2Plus2Stripe:
             return new TDataIntegrityCheckerTrivial(topology);
-
-        case TBlobStorageGroupType::Erasure4Plus2Block:
-            return new TDataIntegrityCheckerBlock42(topology);
 
         case TBlobStorageGroupType::ErasureMirror3dc:
             return new TDataIntegrityCheckerMirror3dc(topology);

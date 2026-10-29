@@ -47,7 +47,7 @@ void FillYdbStatus(Ydb::Coordination::SessionResponse& resp, const NYql::TIssues
 
 
 struct TEvListEndpointsRequest
-    : TGRpcRequestWrapper<TRpcServices::EvListEndpoints, Ydb::Discovery::ListEndpointsRequest, Ydb::Discovery::ListEndpointsResponse, true, TRateLimiterMode::Off, true>
+    : TGRpcRequestWrapper<TRpcServices::EvListEndpoints, Ydb::Discovery::ListEndpointsRequest, Ydb::Discovery::ListEndpointsResponse, true>
 {
     using TGRpcRequestWrapper::TGRpcRequestWrapper;
     using TPtr = TEventHandle<TEvListEndpointsRequest>::TPtr;

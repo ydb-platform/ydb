@@ -662,4 +662,7 @@ message TTableServiceConfig {
     // hash join, which returns the three-valued result directly. It needs UseBlockHashJoin. When false, the
     // result is assembled from left joins and an aggregate, which nodes without the mark join can run.
     optional bool EnableBlockHashJoinMark = 159 [default = true, (InvalidateCompileCache) = true];
+
+    // Capture and return the new RBO operator plan at the pre-CBO checkpoint.
+    optional bool EnableNewRboPreCboSnapshot = 160 [default = false];
 };

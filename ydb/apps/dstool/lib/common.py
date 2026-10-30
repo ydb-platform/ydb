@@ -1072,7 +1072,7 @@ def deserialize_fail_domain(s):
     return res
 
 
-PDISK_FILTER_PROPERTIES = ('Type', 'SharedWithOs', 'ReadCentric', 'Kind', 'Location')
+PDISK_FILTER_PROPERTIES = ('Type', 'SharedWithOs', 'ReadCentric', 'Kind', 'Location', 'KindName')
 PDISK_FILTER_LEGACY_LOCATION_FIELDS = ('DataCenterNum', 'RoomNum', 'RackNum', 'BodyNum', 'Body')
 
 
@@ -1092,9 +1092,12 @@ def pdisk_filter_is_supported(pdisk_filter, *, require_type=True):
         seen.add(name)
         if name == 'Type' and prop.Type not in EPDiskType.values():
             return False  # A device type from a newer version; proto3 keeps it in the field, not in unknown fields.
+        if name == 'KindName' and (not require_type or not prop.KindName):
+            return False
         if name == 'Location' and any(prop.Location.HasField(field) for field in PDISK_FILTER_LEGACY_LOCATION_FIELDS):
             return False
-    return not require_type or 'Type' in seen
+    # ReadStoragePool supplies the numeric Kind for matching a named filter.
+    return (not require_type or 'Type' in seen) and ('KindName' not in seen or 'Kind' in seen)
 
 
 def pdisk_matches_storage_pool(pdisk, sp, location=None):

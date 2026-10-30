@@ -2,6 +2,7 @@
 #include "config.h"
 #include "diff.h"
 #include "table_merger.h"
+#include "group_geometry_info.h"
 
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/base/utility.h>
@@ -442,9 +443,61 @@ namespace NKikimr::NBsController {
         bool TBlobStorageController::ValidateConfigUpdates(TConfigState& state, TValidateConfigUpdatesParameters parameters,
                 TString *errorDescription, NKikimrBlobStorage::TConfigResponse *response) {
 
+            if (state.PDiskKinds.Changed()) {
+                if (const auto *rules = state.GetPileOverrideRules()) {
+                    for (const auto& [name, kind] : PDiskKinds) {
+                        if (state.PDiskKinds.Get().contains(name)) {
+                            continue;
+                        }
+                        for (const auto& rule : *rules) {
+                            if (!rule.GetAllKinds() && !rule.KindSize()) {
+                                continue;
+                            }
+                            for (const auto& filter : rule.GetPDiskFilters().GetPDiskFilter()) {
+                                for (const auto& property : filter.GetProperty()) {
+                                    if ((property.HasKindName() && property.GetKindName() == name)
+                                            || (property.HasKind() && property.GetKind() == kind.KindId)) {
+                                        *errorDescription = TStringBuilder() << "PDisk kind KindName# " << name
+                                            << " is used by storage pool pile override Piles# " << FormatList(rule.GetPileName());
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (auto error = ValidatePileOverrideKinds(*rules, state.PDiskKinds.Get())) {
+                        *errorDescription = *error;
+                        return false;
+                    }
+                }
+            }
+
             if (auto result = state.ValidateMirror3dcGroupStates(parameters); !result) {
                 *errorDescription = result.error();
                 return false;
+            }
+
+            // a redefined PDisk kind changes the effective settings of every drive using it; they are validated here,
+            // against the final state, so that the profile and conflicting drive overrides may change in one request
+            if (!state.ChangedPDiskKinds.empty()) {
+                for (const auto& [id, host] : state.HostConfigs.Get()) {
+                    for (const auto& [key, drive] : host.Drives) {
+                        if (!drive.KindName || !state.ChangedPDiskKinds.contains(*drive.KindName)) {
+                            continue;
+                        }
+                        const TString context = TStringBuilder() << "HostConfigId# " << id << " Path# " << key.Path;
+                        const auto& materialized = state.GetMaterializedPDiskConfig(key, drive);
+                        NKikimrBlobStorage::TPDiskConfig config;
+                        if (!materialized || !config.ParseFromString(*materialized)) {
+                            *errorDescription = TStringBuilder() << context << " undeserializable PDiskConfig string";
+                            return false;
+                        }
+                        if (auto error = ::NKikimr::ValidatePDiskConfig(config, context)) {
+                            *errorDescription = std::move(*error);
+                            return false;
+                        }
+                    }
+                }
             }
 
             PropagateGroupContentChanged(state);
@@ -696,6 +749,17 @@ namespace NKikimr::NBsController {
             if (state.HostConfigs.Changed()) {
                 MakeTableMerger<Schema::HostConfig>(&HostConfigs, &state.HostConfigs.Get(), this)(txc);
             }
+            for (const auto& [hostId, updates] : state.HostPDiskConfigUpdates) {
+                for (const auto& [path, config] : updates) {
+                    db.Table<Schema::HostConfigDrive>().Key(hostId, path).Update<Schema::HostConfigDrive::PDiskConfig>(*config);
+                }
+            }
+            if (state.PDiskKinds.Changed()) {
+                MakeTableMerger<Schema::PDiskKind>(&PDiskKinds, &state.PDiskKinds.Get(), this)(txc);
+            }
+            if (state.PileOverridesToCommit) {
+                db.Table<Schema::State>().Key(true).Update<Schema::State::AppliedPileOverrides>(*state.PileOverridesToCommit);
+            }
             if (state.Boxes.Changed()) {
                 MakeTableMerger<Schema::Box>(&Boxes, &state.Boxes.Get(), this)(txc);
             }
@@ -743,7 +807,7 @@ namespace NKikimr::NBsController {
             // the changes able to make them fit are of interest (see CheckGroupsAgainstPileOverrides), as groups change
             // all the time for other reasons (e.g. sync stages)
             if (PileOverridesError) {
-                bool recheck = state.StoragePools.Changed();
+                bool recheck = state.StoragePools.Changed() || state.PDiskKinds.Changed();
                 if (!recheck) {
                     for (const auto& [base, overlay] : state.Groups.Diff()) {
                         const TGroupInfo *prev = base ? &*base->second : nullptr;
@@ -915,6 +979,18 @@ namespace NKikimr::NBsController {
             state.CheckConsistency();
             HasDataCenterPolicy |= state.DataCenterStates.Changed();
             state.Commit();
+            if (state.PileOverridesToCommit) {
+                AppliedPileOverrides = std::exchange(state.PileOverridesToCommit, std::nullopt);
+                PileOverridesError.reset();
+                TabletCounters->Simple()[NBlobStorageController::COUNTER_PILE_OVERRIDES_NOT_APPLIED] = 0;
+                for (auto& [groupId, group] : GroupMap) {
+                    group->CalculateLayoutStatus(this, [&] {
+                        return TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
+                            GetStoragePoolForPile(group->StoragePoolId, group->BridgePileId));
+                    });
+                }
+                state.Callbacks.push_back([this] { InitializeSelfHealState(); });
+            }
             ValidateInternalState();
 
             ScheduleVSlotReadyUpdate();
@@ -1402,11 +1478,14 @@ namespace NKikimr::NBsController {
                 drive.SetSharedWithOs(value.SharedWithOs);
                 drive.SetReadCentric(value.ReadCentric);
                 drive.SetKind(value.Kind);
+                if (value.KindName) {
+                    drive.SetKindName(*value.KindName);
+                }
                 if (value.DiskScope) {
                     drive.SetDiskScope(*value.DiskScope);
                 }
 
-                if (const auto& config = value.PDiskConfig) {
+                if (const auto& config = value.KindName ? value.SourcePDiskConfig : value.PDiskConfig) {
                     NKikimrBlobStorage::TPDiskConfig& pb = *drive.MutablePDiskConfig();
                     if (!pb.ParseFromString(*config)) {
                         throw TExError() << "HostConfigId# " << id << " undeserializable PDiskConfig string"
@@ -1479,7 +1558,7 @@ namespace NKikimr::NBsController {
             for (const TList& list : replacements) {
                 TList& replacement = addPurpose(list.GetPurpose()).emplace();
                 replacement.SetPurpose(list.GetPurpose());
-                for (const TPDiskFilter& filter : ParseAlternatives(list.GetFilters(), TPDiskFilter::ParseProperties)) {
+                for (const TPDiskFilter& filter : ParseAlternatives(list.GetFilters(), TPDiskFilter::ParseAdditional)) {
                     if (filter.IsUnsupported) {
                         throw TExError() << "Cannot add an unsupported PDisk filter";
                     }
@@ -1528,7 +1607,7 @@ namespace NKikimr::NBsController {
             result.Configured = PDiskFilters;
             const auto additional = GetAdditionalPDiskFilters();
             for (const auto& list : additional.GetLists()) {
-                result.Additional.push_back(ParseAlternatives(list.GetFilters(), TPDiskFilter::ParseProperties));
+                result.Additional.push_back(ParseAlternatives(list.GetFilters(), TPDiskFilter::ParseAdditional));
             }
             return result;
         }
@@ -1540,7 +1619,7 @@ namespace NKikimr::NBsController {
                 return TPDiskFilter::Parse(pool.GetBoxId(), pool.GetStoragePoolId(), filter);
             }, onError);
             for (const auto& list : pool.GetAdditionalPDiskFilters()) {
-                result.Additional.push_back(ParseAlternatives(list.GetFilters(), TPDiskFilter::ParseProperties, onError));
+                result.Additional.push_back(ParseAlternatives(list.GetFilters(), TPDiskFilter::ParseAdditional, onError));
             }
             return result;
         }
@@ -1707,7 +1786,7 @@ namespace NKikimr::NBsController {
         TBlobStorageController::TStoragePoolInfo::TPDiskFilters
         TBlobStorageController::TStoragePoolInfo::ParsePDiskFilters(ui64 boxId, ui64 storagePoolId,
                 const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilter>& filters,
-                const TPDiskFilters* previous) {
+                const TPDiskFilters* previous, const TMap<TString, TPDiskKindInfo>& kinds) {
             // The conjunction is a set: a client such as Console may resend its entries in another order. Entries
             // are compared by their exact bytes, since the wire order inside an opaque property can decide which
             // oneof member a newer reader sees.
@@ -1758,7 +1837,7 @@ namespace NKikimr::NBsController {
                         result.insert(*encodings.front());
                     }
                 } else {
-                    auto filter = TPDiskFilter::Parse(boxId, storagePoolId, *request.Proto);
+                    auto filter = ParsePDiskFilter(kinds, boxId, storagePoolId, *request.Proto);
                     if (filter.IsUnsupported) {
                         throw TExError() << "Cannot add an unsupported PDisk filter";
                     }
@@ -1831,18 +1910,38 @@ namespace NKikimr::NBsController {
 
         TBlobStorageController::TStoragePoolInfo::TPDiskFilter
         TBlobStorageController::TStoragePoolInfo::TPDiskFilter::Parse(ui64 boxId, ui64 storagePoolId,
-                const NKikimrBlobStorage::TPDiskFilter& proto, const TString* serialized) {
-            TPDiskFilter filter = ParseProperties(proto);
+                const NKikimrBlobStorage::TPDiskFilter& proto, const TString* serialized,
+                const TMap<TString, TPDiskKindInfo>* kinds) {
+            TPDiskFilter filter = ParseProperties(proto, /*allowKindName=*/true);
             if (!filter.Type && !filter.IsUnsupported) {
                 throw TExError() << "TPDiskFilter did not specify Type property";
             }
             filter.BoxId = boxId;
             filter.StoragePoolId = storagePoolId;
+            if (filter.KindName && !filter.IsUnsupported) {
+                if (filter.KindName->empty()) {
+                    throw TExError() << "PDisk kind name is empty";
+                }
+                if (kinds) {
+                    // Resolve new constraints before forming the V2 key, including filters with a Location.
+                    const ui64 id = ResolvePDiskKind(*kinds, *filter.KindName, filter.Kind);
+                    if (!filter.Kind && filter.SerializedFilter) {
+                        // Retain unknown top-level metadata when adding the resolved kind.
+                        auto resolved = proto;
+                        resolved.AddProperty()->SetKind(id);
+                        filter.SerializedFilter = resolved.SerializeAsString();
+                    }
+                    filter.Kind = id;
+                } else if (!filter.Kind) {
+                    // Stored filters and ReadStoragePool responses must already carry the numeric constraint.
+                    filter.IsUnsupported = true;
+                }
+            }
             if (serialized) {
                 // Loaded V2 rows must retain their original keys.
                 filter.SerializedFilter = *serialized;
-            } else if (filter.Location && !filter.SerializedFilter) {
-                // Canonicalize understood location filters. Plain filters stay readable by pre-V2 builds.
+            } else if ((filter.Location || filter.KindName) && !filter.SerializedFilter) {
+                // Canonicalize new V2 filters. Plain filters stay readable by pre-V2 builds.
                 NKikimrBlobStorage::TPDiskFilter canonical;
                 Serialize(&canonical, filter);
                 filter.SerializedFilter = canonical.SerializeAsString();
@@ -1850,12 +1949,13 @@ namespace NKikimr::NBsController {
             return filter;
         }
 
-        TStoragePool::TPDiskFilter TStoragePool::TPDiskFilter::ParseProperties(const NKikimrBlobStorage::TPDiskFilter& proto) {
+        TStoragePool::TPDiskFilter TStoragePool::TPDiskFilter::ParseProperties(
+                const NKikimrBlobStorage::TPDiskFilter& proto, bool allowKindName) {
             TPDiskFilter filter;
             bool hasLocation = false;
 
             for (const auto &property : proto.GetProperty()) {
-                if (HasUnknownPDiskFilterFields(property)) {
+                if (HasUnknownPDiskFilterFields(property) || (!allowKindName && property.HasKindName())) {
                     // Preserve the whole constraint if any part of it is not understood.
                     filter.IsUnsupported = true;
                     continue;
@@ -1875,6 +1975,7 @@ namespace NKikimr::NBsController {
                     PROPERTY(SharedWithOs)
                     PROPERTY(ReadCentric)
                     PROPERTY(Kind)
+                    PROPERTY(KindName)
 #undef PROPERTY
 
                     case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kLocation:
@@ -1918,6 +2019,7 @@ namespace NKikimr::NBsController {
             SERIALIZE_VARIABLE(SharedWithOs);
             SERIALIZE_VARIABLE(ReadCentric);
             SERIALIZE_VARIABLE(Kind);
+            SERIALIZE_VARIABLE(KindName);
 #undef SERIALIZE_VARIABLE
             if (filter.Location) {
                 *pb->AddProperty()->MutableLocation() = TNodeLocation::ParseLocation(*filter.Location);

@@ -443,6 +443,12 @@ bool ConvertPDiskFilter(const NKikimrBlobStorage::TPDiskFilter& from, Ydb::Distr
             case TProperty::kKind:
                 to.set_kind(property.GetKind());
                 break;
+            case TProperty::kKindName:
+                if (!requireType || property.GetKindName().empty()) {
+                    return false;
+                }
+                to.set_kind_name(property.GetKindName());
+                break;
             case TProperty::kLocation:
                 if (!IsValidPDiskFilterLocation(property.GetLocation())) {
                     return false;
@@ -453,7 +459,8 @@ bool ConvertPDiskFilter(const NKikimrBlobStorage::TPDiskFilter& from, Ydb::Distr
                 return false;
         }
     }
-    return !requireType || properties.contains(TProperty::kType);
+    return (!requireType || properties.contains(TProperty::kType))
+        && (!properties.contains(TProperty::kKindName) || properties.contains(TProperty::kKind));
 }
 
 void ConvertStoragePool(const NKikimrBlobStorage::TDefineStoragePool& from, Ydb::DistributedStorage::StoragePool& to) {

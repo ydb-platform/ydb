@@ -1,6 +1,7 @@
 #include "yaml_config.h"
 
 #include <ydb/core/protos/auth.pb.h>
+#include <ydb/core/protos/blobstorage_pdisk_kind.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/string/builder.h>
@@ -193,6 +194,81 @@ selector_config:
 }
 
 Y_UNIT_TEST_SUITE(YamlConfigValidation) {
+    Y_UNIT_TEST(NamedPDiskKindsInPoolTemplatesAndSelectors) {
+        for (const TString& yaml : {TString(R"(
+storage_pool_types:
+  - kind: capacity
+    pool_config:
+      pdisk_filter: [{property: [{kind_name: qlc}]}]
+)"), TString(R"(
+config:
+  domains_config:
+    domain:
+      - name: Root
+        storage_pool_types:
+          - kind: capacity
+            pool_config:
+              pdisk_filter: [{property: [{kind_name: qlc}]}]
+)"), TString(R"(
+config: {}
+allowed_labels:
+  deployment: {type: string}
+selector_config:
+  - description: named pool on selected nodes
+    selector: {deployment: test}
+    config:
+      storage_pool_types:
+        - kind: capacity
+          pool_config:
+            pdisk_filter: [{property: [{kind_name: qlc}]}]
+)"), TString(R"(
+blob_storage_config:
+  storage_pool_pile_overrides:
+    - pile_name: [archive]
+      all_kinds: true
+      pdisk_filters: {pdisk_filter: [{property: [{kind_name: qlc}]}]}
+)")}) {
+            UNIT_ASSERT_C(UsesNamedPDiskKinds(yaml), yaml);
+        }
+        UNIT_ASSERT(!UsesNamedPDiskKinds(R"(
+storage_pool_types:
+  - kind: capacity
+    pool_config:
+      pdisk_filter: [{property: [{kind: 1}]}]
+)"));
+    }
+
+    Y_UNIT_TEST(NamedPDiskKindCapabilityCheckPropagatesParseErrors) {
+        UNIT_ASSERT_EXCEPTION_CONTAINS(UsesNamedPDiskKinds(R"(
+config:
+  pdisk_kinds: [{name: qlc}, {name: qlc}]
+)"), yexception, "Duplicate PDisk kind");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(UsesNamedPDiskKinds(R"(
+config: {}
+allowed_labels:
+  deployment: {type: string}
+selector_config:
+  - description: invalid catalog on selected nodes
+    selector: {deployment: test}
+    config:
+      pdisk_kinds: [{name: qlc}, {name: qlc}]
+)"), yexception, "Duplicate PDisk kind");
+    }
+
+    Y_UNIT_TEST(ExplicitlyEmptySourceCatalogOverridesExportedCopy) {
+        for (const TString& prefix : {TString{}, TString("pdisk_kinds: []\n"), TString("pdisk_kinds: [{name: tlc}]\n")}) {
+            auto doc = NFyaml::TDocument::Parse(prefix + "blob_storage_config:\n  pdisk_kinds: [{name: qlc}]\n");
+            const auto config = YamlToProto(doc.Root(), true, true);
+            const auto& catalog = config.GetBlobStorageConfig().GetPDiskKinds();
+            if (prefix == "pdisk_kinds: []\n") {
+                UNIT_ASSERT(catalog.empty());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(catalog.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(catalog.Get(0).GetName(), prefix.empty() ? "qlc" : "tlc");
+            }
+        }
+    }
+
     Y_UNIT_TEST(ConfigV2AndGrpcPreserveCorrelations) {
         for (bool correlated : {false, true}) {
             CheckValidation(TStringBuilder() << R"(

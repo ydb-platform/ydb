@@ -3,6 +3,7 @@
 #include "yaml_config_parser.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/blobstorage/base/pdisk_config_validation.h>
 
 #include <library/cpp/protobuf/json/json2proto.h>
 #include <library/cpp/protobuf/json/util.h>
@@ -33,6 +34,23 @@ NKikimrConfig::TAppConfig YamlToProto(
     NYaml::Parse(json, NYaml::GetJsonToProtoConfig(allowUnknown, std::move(unknownFieldsCollector)), yamlProtoConfig, preTransform, /*phase=*/ nullptr, /*relaxed=*/ true);
 
     return yamlProtoConfig;
+}
+
+bool UsesNamedPDiskKinds(const TString& yaml) {
+    auto doc = NFyaml::TDocument::Parse(yaml);
+    const auto root = doc.Root();
+    const auto base = YamlToProto(root.Map().Has("config") ? root.Map().at("config") : root, true, true);
+    bool usesNamedKinds = NKikimr::UsesNamedPDiskKinds(base);
+    auto inspect = [&](NFyaml::TNodeRef node) {
+        const auto config = YamlToProto(node, true, true);
+        usesNamedKinds |= NKikimr::UsesNamedPDiskKinds(config);
+    };
+    if (root.Map().Has("selector_config")) {
+        EnumerateDistinctProjections(doc, {"/blob_storage_config", "/pdisk_kinds", "/host_configs", "/hosts",
+            "/self_management_config", "/storage_pool_types", "/domains_config", "/static_erasure", "/erasure",
+            "/default_disk_type", "/domain_name", "/fail_domain_type"}, inspect);
+    }
+    return usesNamedKinds;
 }
 
 void ResolveAndParseYamlConfig(

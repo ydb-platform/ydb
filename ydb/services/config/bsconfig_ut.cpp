@@ -234,7 +234,8 @@ Y_UNIT_TEST_SUITE(ConfigGRPCService) {
             const TString& mainConfig,
             bool dryRun,
             const std::function<void(const Ydb::Config::ReplaceConfigResponse&)>& checker,
-            bool bypassChecks = false) {
+            bool bypassChecks = false,
+            bool allowUnknownFields = false) {
 
         std::unique_ptr<Ydb::Config::V1::ConfigService::Stub> stub;
         stub = Ydb::Config::V1::ConfigService::NewStub(channel);
@@ -244,6 +245,7 @@ Y_UNIT_TEST_SUITE(ConfigGRPCService) {
         request.set_replace(mainConfig);
         request.set_dry_run(dryRun);
         request.set_bypass_checks(bypassChecks);
+        request.set_allow_unknown_fields(allowUnknownFields);
 
         Ydb::Config::ReplaceConfigResponse response;
 
@@ -414,6 +416,40 @@ config:
         });
         UNIT_ASSERT(forwardedYaml);
         UNIT_ASSERT_VALUES_EQUAL(*forwardedYaml, yaml);
+    }
+
+    Y_UNIT_TEST(ReplaceConfigRejectsNamedPDiskKindsOnOlderController) {
+        TKikimrWithGrpcAndRootSchema server({}, {}, false);
+        auto& runtime = *server.GetRuntime();
+        const TString yaml = R"(
+metadata: {kind: MainConfig, cluster: "", version: 1}
+config:
+  pdisk_kinds:
+  - name: qlc
+    pdisk_config: {expected_slot_size: 600000000000, max_slots: 8}
+  host_configs:
+  - host_config_id: 1
+    drive: [{path: "SectorMap:1:64", type: NVME, kind_name: qlc}]
+  hosts: [{host: "::1", port: 12001, host_config_id: 1}]
+)";
+        auto version = runtime.AddObserver<TEvBlobStorage::TEvControllerConfigResponse>([](auto& ev) {
+            auto* response = ev->Get()->Record.MutableResponse();
+            if (response->StatusSize() == 1 && response->GetStatus(0).GetInterfaceVersion()) {
+                response->MutableStatus(0)->SetInterfaceVersion(8); // Last version without named PDisk kinds.
+            }
+        });
+        bool forwarded = false;
+        auto replace = runtime.AddObserver<TEvBlobStorage::TEvControllerReplaceConfigRequest>([&](auto&) {
+            forwarded = true;
+        });
+        Dispatched(runtime, [&] {
+            ReplaceConfig(server.GetChannel(), yaml, true, [](const auto& resp) {
+                UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::BAD_REQUEST);
+                UNIT_ASSERT_VALUES_EQUAL(resp.operation().issues_size(), 1);
+                UNIT_ASSERT_STRING_CONTAINS(resp.operation().issues(0).message(), "named PDisk kinds");
+            }, /*bypassChecks=*/false, /*allowUnknownFields=*/true);
+        });
+        UNIT_ASSERT(!forwarded);
     }
 
     Y_UNIT_TEST(ReplaceConfigRejectsInvalidConfigSection) {

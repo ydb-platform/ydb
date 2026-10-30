@@ -91,6 +91,9 @@ NKikimrConfig::TAppConfig YamlToProto(
     bool preTransform = true,
     TSimpleSharedPtr<NProtobufJson::IUnknownFieldsCollector> unknownFieldsCollector = nullptr);
 
+// Inspect storage settings and pool templates in every selector variant. Parse/validation errors propagate to callers.
+bool UsesNamedPDiskKinds(const TString& yaml);
+
 /**
  * Resolves config for given labels and stores result to appConfig
  * Stores intermediate resolve data in resolvedYamlConfig and resolvedJsonConfig if given

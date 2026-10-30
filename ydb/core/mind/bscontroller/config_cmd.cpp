@@ -4,6 +4,8 @@
 
 #include <ydb/core/blobstorage/base/data_center_states.h>
 
+#include <algorithm>
+
 namespace NKikimr::NBsController {
 
         class TBlobStorageController::TBlobStorageController::TTxConfigCmd
@@ -251,6 +253,11 @@ namespace NKikimr::NBsController {
                 }
                 State.emplace(*Self, hostRecords, TActivationContext::Now(), TActivationContext::Monotonic(),
                     storageConfig ? &storageConfig.value() : nullptr);
+                // Reserve numeric IDs from the commands that carry PDisk kinds before allocating any named kinds.
+                if (std::any_of(Cmd.GetCommand().begin(), Cmd.GetCommand().end(),
+                        [](const auto& command) { return command.HasDefinePDiskKind(); })) {
+                    ReservePDiskKindIds(Cmd, State->ReservedPDiskKindIds);
+                }
                 State->CheckConsistency();
 
                 YDB_LOG_INFO_COMP(BS_CONTROLLER_AUDIT, "Generic command",
@@ -259,12 +266,20 @@ namespace NKikimr::NBsController {
                     {"request", RedactConfigRequest(Cmd)},
                     {"selfHeal", SelfHeal});
 
-                for (const auto& step : Cmd.GetCommand()) {
+                for (size_t stepIndex = 0; stepIndex < Cmd.CommandSize(); ++stepIndex) {
+                    const auto& step = Cmd.GetCommand(stepIndex);
                     WrapCommand([&] {
                         THPTimer timer;
                         auto& status = *Response->MutableStatus()->rbegin();
                         ExecuteStep(*State, step, status);
                         State->CheckConsistency();
+                        // Consecutive profile definitions can share one host scan and box refit. Flush before any
+                        // other command so reads, allocations, and deletions still observe all preceding updates.
+                        if (step.HasDefinePDiskKind() && stepIndex + 1 < Cmd.CommandSize()
+                                && Cmd.GetCommand(stepIndex + 1).HasDefinePDiskKind()) {
+                            return;
+                        }
+                        State->PreparePDiskKindUpdates();
                         Self->FitPDisksForUserConfig(*State);
 
                         std::deque<ui64> expectedSlotSize;
@@ -331,6 +346,20 @@ namespace NKikimr::NBsController {
                 if (Success && SelfHeal && !Self->SelfHealEnable) {
                     Success = false;
                     Error = "SelfHeal is disabled, transaction rollback";
+                }
+
+                if (Success && storageConfig) {
+                    if (auto error = State->PreparePileOverrides()) {
+                        if (Cmd.GetRollback()) {
+                            Success = false;
+                            Error = *error;
+                        } else {
+                            // Retry with the committed catalog and publish the reason the rules could not be adopted.
+                            State->Callbacks.push_back([self = Self] { self->UpdatePileOverrides(); });
+                        }
+                    }
+                    // An applied StorageConfig can race with group changes. If its rules no longer fit, retain the
+                    // adopted rules; ValidateConfigUpdates checks catalog deletions against those retained rules.
                 }
 
                 const bool hasChanges = Success && State->Changed() && !Cmd.GetRollback();
@@ -406,6 +435,60 @@ namespace NKikimr::NBsController {
                     {"operationLogIndex", operationLogIndex});
             }
 
+            // Numeric PDisk kinds carried by this request: a kind defined in the same request must not be allocated
+            // one of these ids. Storage-pool Kind is a string, not a PDisk kind, and is not reserved.
+            static void ReservePDiskKindIds(const NKikimrBlobStorage::TConfigRequest& request, THashSet<TPDiskKindId>& ids) {
+                const auto reserve = [&](ui64 kind) {
+                    if (kind) {
+                        ids.insert(kind);
+                    }
+                };
+                const auto reserveFilters = [&](const auto& filters) {
+                    for (const auto& filter : filters) {
+                        // A filter naming a kind has its numeric Kind checked against that kind, not reserved.
+                        if (AnyOf(filter.GetProperty(), [](const auto& property) { return property.HasKindName(); })) {
+                            continue;
+                        }
+                        for (const auto& property : filter.GetProperty()) {
+                            if (property.HasKind()) {
+                                reserve(property.GetKind());
+                            }
+                        }
+                    }
+                };
+                using TCommand = NKikimrBlobStorage::TConfigRequest::TCommand;
+                for (const auto& command : request.GetCommand()) {
+                    switch (command.GetCommandCase()) {
+                        case TCommand::kDefineHostConfig:
+                            for (const auto& drive : command.GetDefineHostConfig().GetDrive()) {
+                                if (drive.GetKindName().empty()) {
+                                    reserve(drive.GetKind());
+                                }
+                            }
+                            break;
+                        case TCommand::kAddDriveSerial:
+                            reserve(command.GetAddDriveSerial().GetKind());
+                            break;
+                        case TCommand::kDefineStoragePool:
+                            reserveFilters(command.GetDefineStoragePool().GetPDiskFilter());
+                            for (const auto& list : command.GetDefineStoragePool().GetAdditionalPDiskFilters()) {
+                                reserveFilters(list.GetFilters());
+                            }
+                            break;
+                        case TCommand::kUpdateStoragePoolPDiskFilters:
+                            for (const auto& list : command.GetUpdateStoragePoolPDiskFilters().GetAdditionalPDiskFilters()) {
+                                reserveFilters(list.GetFilters());
+                            }
+                            break;
+                        case TCommand::kDefineDDiskPool:
+                            reserveFilters(command.GetDefineDDiskPool().GetPDiskFilter());
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
+
             void ExecuteStep(TConfigState& state, const NKikimrBlobStorage::TConfigRequest::TCommand& cmd,
                     NKikimrBlobStorage::TConfigResponse::TStatus& status) {
                 state.SanitizingRequests.clear();
@@ -418,6 +501,8 @@ namespace NKikimr::NBsController {
                     HANDLE_COMMAND(DefineHostConfig)
                     HANDLE_COMMAND(ReadHostConfig)
                     HANDLE_COMMAND(DeleteHostConfig)
+                    HANDLE_COMMAND(DefinePDiskKind)
+                    HANDLE_COMMAND(DeletePDiskKind)
                     HANDLE_COMMAND(DefineBox)
                     HANDLE_COMMAND(ReadBox)
                     HANDLE_COMMAND(DeleteBox)

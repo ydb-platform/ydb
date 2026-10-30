@@ -1,17 +1,53 @@
-#include "impl.h"
+#include "config.h"
 #include "group_geometry_info.h"
 
+#include <ydb/core/blobstorage/base/utility.h>
 #include <google/protobuf/util/message_differencer.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
 
 namespace NKikimr::NBsController {
 
+    std::optional<TString> TBlobStorageController::ValidatePileOverrideKinds(
+            const TStoragePoolPileOverrideRules& rules, const TMap<TString, TPDiskKindInfo>& kinds) {
+        for (const auto& rule : rules) {
+            if (!rule.GetAllKinds() && !rule.KindSize()) {
+                continue; // not a dynamic pool rule
+            }
+            try {
+                for (const auto& filter : rule.GetPDiskFilters().GetPDiskFilter()) {
+                    ParsePDiskFilter(kinds, 0, 0, filter);
+                }
+            } catch (const TExError& ex) {
+                return TStringBuilder() << "invalid storage pool pile override Piles# "
+                    << FormatList(rule.GetPileName()) << ": " << ex.what();
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<TString> TBlobStorageController::TConfigState::PreparePileOverrides() {
+        const auto& rules = StorageConfig->GetBlobStorageConfig().GetStoragePoolPileOverrides();
+        if (auto error = ValidatePileOverrideKinds(rules, PDiskKinds.Get())) {
+            return error;
+        }
+        if (auto error = Self.CheckGroupsAgainstPileOverrides(rules, this)) {
+            return error;
+        }
+        const auto& applied = Self.AppliedPileOverrides;
+        if (!applied || !std::equal(applied->GetRule().begin(), applied->GetRule().end(), rules.begin(), rules.end(),
+                [](const auto& x, const auto& y) { return google::protobuf::util::MessageDifferencer::Equals(x, y); })) {
+            auto& value = PileOverridesToCommit.emplace();
+            value.MutableRule()->CopyFrom(rules);
+            value.SetStorageConfigGeneration(StorageConfig->GetGeneration());
+        }
+        return std::nullopt;
+    }
+
     // Adopts storage pool pile overrides of the current StorageConfig. Distconf commits StorageConfig on its own, and the
-    // groups could change after BSC had validated the proposed config, so this is the only point where the overrides
-    // and the groups are known to agree: the check and the adoption can't interleave with the transactions creating
-    // or changing groups. The overrides that don't fit are left unadopted (BSC keeps following the previous ones), and
-    // the adoption is retried whenever groups or pools change.
+    // groups could change after BSC had validated the proposed config, so checking and adopting the rules must happen
+    // in one BSC transaction. Catalog changes defer adoption to the configuration transaction. Rules that don't fit
+    // stay unadopted, and adoption is retried whenever groups, pools, or the catalog change.
     class TBlobStorageController::TTxUpdatePileOverrides : public TTransactionBase<TBlobStorageController> {
         bool Adopted = false;
 
@@ -35,6 +71,16 @@ namespace NKikimr::NBsController {
                 }
             }
             const auto& config = *Self->StorageConfig;
+            if (Self->SelfManagementEnabled && config.GetSelfManagementConfig().GetAutomaticBoxManagement()) {
+                if (auto request = Self->BuildConfigRequestFromStorageConfig(config, Self->HostRecords, false)) {
+                    for (const auto& command : request->Record.GetRequest().GetCommand()) {
+                        if (command.HasDefinePDiskKind() || command.HasDeletePDiskKind()) {
+                            // That transaction adopts the rules together with the catalog, after validating both.
+                            return true;
+                        }
+                    }
+                }
+            }
             const auto& rules = config.GetBlobStorageConfig().GetStoragePoolPileOverrides();
             auto& applied = Self->AppliedPileOverrides;
 
@@ -42,8 +88,10 @@ namespace NKikimr::NBsController {
             if (applied && std::equal(applied->GetRule().begin(), applied->GetRule().end(), rules.begin(), rules.end(),
                     [](const auto& x, const auto& y) { return google::protobuf::util::MessageDifferencer::Equals(x, y); })) {
                 // nothing to adopt
-            } else if (applied && (error = Self->CheckGroupsAgainstPileOverrides(rules))) {
-                // the groups follow the adopted rules and don't fit the new ones
+            } else if ((error = Self->ValidatePileOverrideKinds(rules, Self->PDiskKinds))
+                    || (applied && (error = Self->CheckGroupsAgainstPileOverrides(rules)))) {
+                // A configuration transaction may still need to introduce the kinds used by these rules.
+                // Keep the previous rules until both the catalog and the groups allow adoption.
             } else {
                 // the tablet adopting the overrides for the first time has been following the ones of StorageConfig
                 // anyway, so they are taken as they are
@@ -71,7 +119,7 @@ namespace NKikimr::NBsController {
                 YDB_LOG_ERROR("Storage pool pile overrides of StorageConfig are not applied, the previous ones are in effect",
                     {"marker", "BSCPO02"},
                     {"storageConfigGeneration", config.GetGeneration()},
-                    {"appliedStorageConfigGeneration", applied->GetStorageConfigGeneration()},
+                    {"appliedStorageConfigGeneration", applied ? applied->GetStorageConfigGeneration() : 0},
                     {"error", *error});
             }
             Self->PileOverridesError = std::move(error);

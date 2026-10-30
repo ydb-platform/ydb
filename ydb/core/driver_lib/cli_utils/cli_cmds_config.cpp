@@ -79,8 +79,8 @@ public:
     TInit()
         : TClientCommand("init", {}, "Manage BlobStorage config using YAML description.\n\n"
             "Takes the same YAML file that is passed to 'ydbd server --yaml-config'. "
-            "Processes only the sections 'host_configs', 'hosts', and 'storage_config_generation'. "
-            "Invokes BSController commands 'DefineHostConfig' and 'DefineBox'.\n\n"
+            "Processes only the sections 'pdisk_kinds', 'host_configs', 'hosts', and 'storage_config_generation'. "
+            "Invokes BSController commands 'DefinePDiskKind', 'DefineHostConfig', and 'DefineBox'.\n\n"
             "Typical usecase:\n"
             "  1. Update 'config.yaml' used by 'ydbd server --yaml-config' also bumping 'storage_config_generation'\n"
             "  2. Perform a rolling restart of static nodes\n"

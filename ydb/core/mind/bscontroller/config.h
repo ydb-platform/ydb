@@ -77,6 +77,8 @@ namespace NKikimr {
             TCowHolder<TMap<TBoxStoragePoolId, TStoragePoolInfo>> StoragePools;
             TCowHolder<std::set<std::pair<TBoxStoragePoolId, TGroupId>>> StoragePoolGroups;
             TCowHolder<TMap<TGroupId, TBlobDepotDeleteQueueInfo>> BlobDepotDeleteQueue;
+            TCowHolder<TMap<TString, TPDiskKindInfo>> PDiskKinds;
+            TCowHolder<THashMap<TPDiskKindId, TString>> PDiskKindNames;
 
             TCowHolder<TBackupPileSettingsMap> BackupPileS3Settings;
 
@@ -156,6 +158,33 @@ namespace NKikimr {
             TStoragePoolStat& StoragePoolStat;
 
             TConfigFitAction Fit;
+            THashSet<TString> ChangedPDiskKinds; // redefined in this request; their drives are validated on commit
+            THashSet<TString> PendingPDiskKindUpdates;
+            THashSet<TPDiskKindId> ReservedPDiskKindIds;
+            std::optional<THashSet<TPDiskKindId>> UsedPDiskKindIds;
+            TPDiskKindId NextPDiskKindId = 1;
+
+            // Effective settings are written separately to avoid copying all host definitions on a profile update.
+            THashMap<THostConfigId, THashMap<TString, TMaybe<TString>>> HostPDiskConfigUpdates;
+
+            const TMaybe<TString>& GetMaterializedPDiskConfig(const THostConfigInfo::TDriveKey& key,
+                    const THostConfigInfo::TDriveInfo& drive) const {
+                if (!drive.KindName) {
+                    return drive.PDiskConfig;
+                }
+                if (const auto host = HostPDiskConfigUpdates.find(key.HostConfigId); host != HostPDiskConfigUpdates.end()) {
+                    if (const auto it = host->second.find(key.Path); it != host->second.end()) {
+                        return it->second;
+                    }
+                }
+                return drive.PDiskConfig;
+            }
+
+            ui64 ResolvePDiskKind(const TString& name, ui64 explicitKind) const;
+            ui64 ResolvePDiskKind(const TString& name, TMaybe<ui64> explicitKind) const;
+            TMaybe<TString> MaterializePDiskConfig(const TString& name,
+                const TMaybe<TString>& overrides, TStringBuf context) const;
+            void PreparePDiskKindUpdates();
 
             THashSet<TGroupId> GroupContentChanged;
             TSet<ui32> GroupStateUpdates;
@@ -175,16 +204,19 @@ namespace NKikimr {
             // of the operation BSC is going to execute after it gets the StorageConfig being proposed, and hence after
             // it adopts the overrides of that config.
             const TStoragePoolPileOverrideRules *PileOverrideRules = nullptr;
+            std::optional<NKikimrBlobStorage::TStoragePoolPileOverrides> PileOverridesToCommit;
+
+            std::optional<TString> PreparePileOverrides();
 
             const TStoragePoolPileOverrideRules *GetPileOverrideRules() const {
-                // the adopted rules, not the ones of the StorageConfig being proposed: BSC keeps following them until it
-                // adopts the new ones, which happens separately from this transaction
-                return PileOverrideRules ? PileOverrideRules : Self.GetPileOverrideRules();
+                return PileOverrideRules ? PileOverrideRules
+                    : PileOverridesToCommit ? &PileOverridesToCommit->GetRule()
+                    : Self.GetPileOverrideRules();
             }
 
             TStoragePoolInfo GetStoragePoolForPile(const TBoxStoragePoolId& id, TBridgePileId pileId) const {
                 return Self.ResolveStoragePoolForPile(id, StoragePools.Get().at(id), pileId, BridgeInfo.get(),
-                    GetPileOverrideRules());
+                    GetPileOverrideRules(), PDiskKinds.Get());
             }
 
             THashMap<TVSlotId, ui64> PDiskGuidsForDeletedVSlots;
@@ -199,6 +231,8 @@ namespace NKikimr {
                 , StoragePools(&controller.StoragePools)
                 , StoragePoolGroups(&controller.StoragePoolGroups)
                 , BlobDepotDeleteQueue(&controller.BlobDepotDeleteQueue)
+                , PDiskKinds(&controller.PDiskKinds)
+                , PDiskKindNames(&controller.PDiskKindNames)
                 , BackupPileS3Settings(&controller.BackupPileS3Settings)
                 , PDisks(controller.PDisks)
                 , DrivesSerials(controller.DrivesSerials)
@@ -253,6 +287,8 @@ namespace NKikimr {
                 StoragePools.Commit();
                 StoragePoolGroups.Commit();
                 BlobDepotDeleteQueue.Commit();
+                PDiskKinds.Commit();
+                PDiskKindNames.Commit();
                 BackupPileS3Settings.Commit();
                 PDisks.Commit();
                 DrivesSerials.Commit();
@@ -264,6 +300,13 @@ namespace NKikimr {
                 NextVirtualGroupId.Commit();
                 NextStoragePoolId.Commit();
                 SerialManagementStage.Commit();
+
+                for (auto& [hostId, updates] : HostPDiskConfigUpdates) {
+                    auto& drives = Self.HostConfigs.at(hostId).Drives;
+                    for (auto& [path, config] : updates) {
+                        drives.at(THostConfigInfo::TDriveKey{{hostId, path}}).PDiskConfig = std::move(config);
+                    }
+                }
             }
 
             void Rollback() {
@@ -274,10 +317,11 @@ namespace NKikimr {
 
             bool Changed() const {
                 return DataCenterStates.Changed() || HostConfigs.Changed() || Boxes.Changed() || StoragePools.Changed() ||
-                    StoragePoolGroups.Changed() || BackupPileS3Settings.Changed() || BlobDepotDeleteQueue.Changed() || PDisks.Changed() ||
+                    StoragePoolGroups.Changed() || BackupPileS3Settings.Changed() || BlobDepotDeleteQueue.Changed() ||
+                    PDiskKinds.Changed() || PDisks.Changed() ||
                     DrivesSerials.Changed() || Nodes.Changed() || VSlots.Changed() || Groups.Changed() ||
                     IndexGroupSpeciesToGroup.Changed() || NextGroupId.Changed() || NextStoragePoolId.Changed() ||
-                    SerialManagementStage.Changed() || NextVirtualGroupId.Changed();
+                    SerialManagementStage.Changed() || NextVirtualGroupId.Changed() || PileOverridesToCommit.has_value();
             }
 
             bool NormalizeHostKey(NKikimrBlobStorage::THostKey *host) const {
@@ -493,6 +537,8 @@ namespace NKikimr {
             void ExecuteStep(const NKikimrBlobStorage::TDefineHostConfig& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TReadHostConfig& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TDeleteHostConfig& cmd, TStatus& status);
+            void ExecuteStep(const NKikimrBlobStorage::TDefinePDiskKind& cmd, TStatus& status);
+            void ExecuteStep(const NKikimrBlobStorage::TDeletePDiskKind& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TDefineStoragePool& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TReadStoragePool& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TDeleteStoragePool& cmd, TStatus& status);

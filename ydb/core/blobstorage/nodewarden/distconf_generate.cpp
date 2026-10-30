@@ -269,6 +269,7 @@ namespace NKikimr::NStorage {
         };
 
         THashMap<TPDiskId, TPDiskInfo> pdisks;
+        THashSet<std::tuple<ui32, TString>> pdiskLocations;
         THashMap<TPDiskId, TPDiskMapperSettings> pdiskMapperSettings;
         THashMap<ui32, ui32> maxPDiskId;
         THashMap<TPDiskId, ui32> maxVSlotId;
@@ -290,6 +291,16 @@ namespace NKikimr::NStorage {
                 settings.MaxSlots = pdiskConfig.GetMaxSlots();
             }
         };
+
+        THashSet<std::tuple<ui32, TString>> namedDrives;
+        if (params.BaseConfig) {
+            EnumerateConfigDrives(config, 0, [&](const auto& node, const auto& drive) {
+                if (drive.GetKindName()) {
+                    namedDrives.emplace(node.GetNodeId(), drive.GetPath());
+                }
+            });
+        }
+        THashSet<std::tuple<ui32, TString>> skippedNamedPDisks; // matching physical paths excluded by a named kind
 
         auto checkMatch = [&](ui32 nodeId, NKikimrBlobStorage::EPDiskType type, bool sharedWithOs, bool readCentric, ui64 kind) {
             if (selfManagementConfig.HasPDiskType() && type == selfManagementConfig.GetPDiskType()) {
@@ -324,6 +335,8 @@ namespace NKikimr::NStorage {
                             pMatch = it != nodeLocations.end() && MatchPDiskLocation(it->second, TNodeLocation(p.GetLocation()));
                             break;
                         }
+                        case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKindName:
+                            throw TExConfigError() << "named PDisk kinds are not supported for static group allocation";
                         case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::PROPERTY_NOT_SET:
                             throw TExConfigError() << "invalid TPDiskFilter record";
                     }
@@ -369,7 +382,14 @@ namespace NKikimr::NStorage {
                 auto& maxId = maxPDiskId[pdiskId.NodeId];
                 maxId = Max(maxId, pdiskId.PDiskId);
 
+                // Reserve known paths even for excluded disks so host config cannot assign them a new identity.
+                pdiskLocations.emplace(pdiskId.NodeId, pdisk.GetPath());
+
                 if (!checkMatch(pdiskId.NodeId, pdisk.GetType(), pdisk.GetSharedWithOs(), pdisk.GetReadCentric(), pdisk.GetKind())) {
+                    continue;
+                }
+                if (pdisk.GetKindName() || namedDrives.contains(std::make_tuple(pdisk.GetNodeId(), pdisk.GetPath()))) {
+                    skippedNamedPDisks.emplace(pdisk.GetNodeId(), pdisk.GetPath());
                     continue;
                 }
 
@@ -560,8 +580,7 @@ namespace NKikimr::NStorage {
             return id;
         };
 
-        // build PDisk locator map (nodeId:path -> pdiskId)
-        THashSet<std::tuple<ui32, TString>> pdiskLocations;
+        // Include paths of PDisks added from the current storage config.
         for (const auto& [pdiskId, item] : pdisks) {
             pdiskLocations.emplace(std::make_tuple(pdiskId.NodeId, item.Record.GetPath()));
         }
@@ -573,6 +592,10 @@ namespace NKikimr::NStorage {
                 return;
             }
             if (checkMatch(nodeId, drive.GetType(), drive.GetSharedWithOs(), drive.GetReadCentric(), drive.GetKind())) {
+                if (drive.GetKindName()) {
+                    skippedNamedPDisks.emplace(nodeId, drive.GetPath());
+                    return;
+                }
                 const TPDiskId pdiskId(nodeId, ++maxPDiskId[nodeId]);
                 if (const auto [it, inserted] = pdisks.try_emplace(pdiskId); inserted) {
                     TPDiskInfo& pdiskInfo = it->second;
@@ -679,8 +702,13 @@ namespace NKikimr::NStorage {
         };
 
         if (!outcome.Success) {
-            throw TExConfigError() << "group allocation failed Error# " << outcome.Error.ErrorMessage
-                << " groupDefinition# " << dumpGroupDefinition();
+            TExConfigError error;
+            error << "group allocation failed Error# " << outcome.Error.ErrorMessage;
+            if (!skippedNamedPDisks.empty()) {
+                error << " ExcludedPDisks# " << skippedNamedPDisks.size()
+                    << " (named PDisk kinds are not supported for static group allocation)";
+            }
+            throw error << " groupDefinition# " << dumpGroupDefinition();
         }
         if (!params.LayoutPolicy.Accepts(outcome.LayoutCorrect)) {
             throw TExConfigError() << "Group layout is incorrect GroupId# " << params.GroupId

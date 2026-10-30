@@ -35,7 +35,8 @@ namespace NKikimr::NBsController {
 
     TBlobStorageController::TStoragePoolInfo TBlobStorageController::ResolveStoragePoolForPile(
             const TBoxStoragePoolId& id, const TStoragePoolInfo& pool, TBridgePileId pileId,
-            const TBridgeInfo *bridgeInfo, const TStoragePoolPileOverrideRules *rules) {
+            const TBridgeInfo *bridgeInfo, const TStoragePoolPileOverrideRules *rules,
+            const TMap<TString, TPDiskKindInfo>& kinds) {
         auto result = pool;
         // Ordinary groups can span piles. Only physical parts with a pile identity use overrides.
         if (pool.DDisk || !pileId || !bridgeInfo || !rules) {
@@ -62,7 +63,7 @@ namespace NKikimr::NBsController {
             // binary keeps inactive would throw from Parse, and layout calculation runs this during startup.
             result.PDiskFilters.clear();
             for (const auto& filter : effective.GetPDiskFilter()) {
-                result.PDiskFilters.insert(TStoragePoolInfo::TPDiskFilter::Parse(std::get<0>(id), std::get<1>(id), filter));
+                result.PDiskFilters.insert(ParsePDiskFilter(kinds, std::get<0>(id), std::get<1>(id), filter));
             }
         }
         return result;
@@ -70,7 +71,7 @@ namespace NKikimr::NBsController {
 
     TBlobStorageController::TStoragePoolInfo TBlobStorageController::GetStoragePoolForPile(
             const TBoxStoragePoolId& id, TBridgePileId pileId) const {
-        return ResolveStoragePoolForPile(id, StoragePools.at(id), pileId, BridgeInfo.get(), GetPileOverrideRules());
+        return ResolveStoragePoolForPile(id, StoragePools.at(id), pileId, BridgeInfo.get(), GetPileOverrideRules(), PDiskKinds);
     }
 
     const TStoragePoolPileOverrideRules *TBlobStorageController::GetPileOverrideRules() const {
@@ -95,35 +96,58 @@ namespace NKikimr::NBsController {
                 StorageConfig ? &StorageConfig->GetBlobStorageConfig() : nullptr)) {
             return error;
         }
-        // this is a preflight check only: groups may change before the config gets committed, so the overrides are
-        // checked again when BSC adopts them
-        return CheckGroupsAgainstPileOverrides(config.GetBlobStorageConfig().GetStoragePoolPileOverrides());
+        if (Boxes.size() > 1 || !config.HasBlobStorageConfig() || !SelfManagementEnabled) {
+            // These configurations cannot update the catalog through the generated configuration request.
+            const auto& rules = config.GetBlobStorageConfig().GetStoragePoolPileOverrides();
+            if (auto error = ValidatePileOverrideKinds(rules, PDiskKinds)) {
+                return error;
+            }
+            return CheckGroupsAgainstPileOverrides(rules);
+        }
+        // Catalog references and group compatibility are checked by the configuration transaction using its final
+        // catalog: the same StorageConfig may introduce both a kind and a rule referring to it.
+        return std::nullopt;
     }
 
     std::optional<TString> TBlobStorageController::CheckGroupsAgainstPileOverrides(
-            const TStoragePoolPileOverrideRules& rules) const {
+            const TStoragePoolPileOverrideRules& rules, const TConfigState *state) const {
         try {
             std::map<std::pair<TBoxStoragePoolId, TBridgePileId>, TGroupGeometryInfo> geometries;
-            for (const auto& [groupId, group] : GroupMap) {
-                if (!group->BridgePileId || group->DDisk || group->VDisksInGroup.empty()) {
-                    continue;
+            std::optional<TString> error;
+            const auto& pools = state ? state->StoragePools.Get() : StoragePools;
+            const auto& kinds = state ? state->PDiskKinds.Get() : PDiskKinds;
+            const auto& bridgeInfo = state ? state->BridgeInfo : BridgeInfo;
+            auto check = [&](TGroupId groupId, const TGroupInfo& group) {
+                if (!group.BridgePileId || group.DDisk || group.VDisksInGroup.empty()) {
+                    return true;
                 }
-                const auto [it, inserted] = geometries.try_emplace(std::make_pair(group->StoragePoolId, group->BridgePileId));
+                const auto [it, inserted] = geometries.try_emplace(std::make_pair(group.StoragePoolId, group.BridgePileId));
                 if (inserted) {
-                    const auto pool = ResolveStoragePoolForPile(group->StoragePoolId, StoragePools.at(group->StoragePoolId),
-                        group->BridgePileId, BridgeInfo.get(), &rules);
+                    const auto pool = ResolveStoragePoolForPile(group.StoragePoolId, pools.at(group.StoragePoolId),
+                        group.BridgePileId, bridgeInfo.get(), &rules, kinds);
                     it->second = TGroupGeometryInfo(TBlobStorageGroupType(pool.ErasureSpecies), pool.GetGroupGeometry());
                 }
                 const auto& geometry = it->second;
-                if (!geometry.MatchesGroup(*group)) {
-                    return TStringBuilder() << "storage pool pile override changes erasure or topology of existing GroupId# "
+                if (!geometry.MatchesGroup(group)) {
+                    error = TStringBuilder() << "storage pool pile override changes erasure or topology of existing GroupId# "
                         << groupId;
+                    return false;
+                }
+                return true;
+            };
+            if (state) {
+                state->Groups.ForEach(check);
+            } else {
+                for (const auto& [groupId, group] : GroupMap) {
+                    if (!check(groupId, *group)) {
+                        break;
+                    }
                 }
             }
+            return error;
         } catch (const std::exception& ex) {
             return TStringBuilder() << "invalid storage pool pile override: " << ex.what();
         }
-        return std::nullopt;
     }
 
     void TBlobStorageController::TConfigState::CheckStoragePoolName(const TString& name, bool forBackupPile) const {
@@ -280,7 +304,7 @@ namespace NKikimr::NBsController {
         }
 
         storagePool.PDiskFilters = TStoragePoolInfo::ParsePDiskFilters(boxId, storagePoolId, cmd.GetPDiskFilter(),
-            existing ? &current->second.PDiskFilters : nullptr);
+            existing ? &current->second.PDiskFilters : nullptr, PDiskKinds.Get());
         for (const auto& filter : storagePool.PDiskFilters) {
             if (backupPileName && filter.RequiredLocation) {
                 if (const auto pile = filter.RequiredLocation->GetBridgePileName(); pile && *pile != *backupPileName) {
@@ -313,7 +337,7 @@ namespace NKikimr::NBsController {
             const auto [erasure, inserted] = erasures.try_emplace(group->BridgePileId);
             if (inserted) {
                 erasure->second = Self.ResolveStoragePoolForPile(id, storagePool, group->BridgePileId,
-                    BridgeInfo.get(), GetPileOverrideRules()).ErasureSpecies;
+                    BridgeInfo.get(), GetPileOverrideRules(), PDiskKinds.Get()).ErasureSpecies;
             }
             if (group->ErasureSpecies != erasure->second) {
                 throw TExError() << "GroupId# " << it->second << " has different erasure species";
@@ -1096,6 +1120,17 @@ namespace NKikimr::NBsController {
         pb->SetHasDDiskPools(std::ranges::any_of(StoragePools.Get(), [](const auto& entry) {
             return entry.second.DDisk;
         }));
+        const auto& kindNames = PDiskKindNames.Get();
+        for (const auto& [name, kind] : PDiskKinds.Get()) {
+            auto* info = pb->AddPDiskKind();
+            info->SetKind(kind.KindId);
+            auto* config = info->MutableConfig();
+            config->SetName(name);
+            config->SetItemConfigGeneration(kind.Generation.GetOrElse(1));
+            if (kind.PDiskConfig && !config->MutablePDiskConfig()->ParseFromString(*kind.PDiskConfig)) {
+                throw TExError() << "PDisk kind KindName# " << name << " undeserializable PDiskConfig string";
+            }
+        }
 
         if (cmd.GetRetrieveDevices()) {
             DrivesSerials.ForEach([&](const auto& serial, const auto& driveInfo) {
@@ -1147,7 +1182,11 @@ namespace NKikimr::NBsController {
         if (!cmd.GetSuppressPDisks()) {
             PDisks.ForEach([&](const TPDiskId& pdiskId, const TPDiskInfo& pdiskInfo) {
                 if (!virtualGroupsOnly || pdiskFilter.contains(pdiskId)) {
-                    Serialize(pb->AddPDisk(), pdiskId, pdiskInfo);
+                    auto* disk = pb->AddPDisk();
+                    Serialize(disk, pdiskId, pdiskInfo);
+                    if (const auto it = kindNames.find(disk->GetKind()); it != kindNames.end()) {
+                        disk->SetKindName(it->second);
+                    }
                 }
             });
         }

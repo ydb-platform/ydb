@@ -8,6 +8,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/grpc_services/rpc_common/rpc_common.h>
+#include <ydb/core/mind/bscontroller/bsc.h>
 #include <ydb/core/mind/local.h>
 #include <ydb/core/protos/local.pb.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
@@ -319,6 +320,22 @@ public:
         Y_ENSURE(selfManagement.IsMap(), "'self_management_config' must be an object");
         const auto enabled = selfManagement["enabled"];
         return enabled && NYaml::Yaml2Json(enabled, false).GetBooleanRobust();
+    }
+
+    std::optional<TString> CheckControllerInterface(ui32 interfaceVersion) override {
+        if (interfaceVersion >= BSC_INTERFACE_PDISK_KINDS) {
+            return std::nullopt;
+        }
+        // An older BSC with AllowUnknownFields would drop the kind fields and apply partial PDisk configs.
+        try {
+            if (NYamlConfig::UsesNamedPDiskKinds(GetProtoRequest()->replace())) {
+                return "BS_CONTROLLER is way too old to use named PDisk kinds";
+            }
+        } catch (const std::exception& ex) {
+            // Older components may accept unknown fields and cannot validate the named-kind definitions for us.
+            return TStringBuilder() << "Invalid configuration: " << ex.what();
+        }
+        return std::nullopt;
     }
 
     std::unique_ptr<IEventBase> ProcessControllerQuery() override {

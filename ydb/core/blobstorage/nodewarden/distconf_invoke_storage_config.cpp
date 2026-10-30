@@ -174,7 +174,15 @@ namespace NKikimr::NStorage {
                 auto bsConfig = Self->StorageConfig->GetBlobStorageConfig();
                 bsConfig.ClearDefineHostConfig();
                 bsConfig.ClearDefineBox();
-                enrich(bsConfig, replace("blob_storage_config"));
+                enrich(bsConfig, [&](auto rootNode, auto protoNode, auto& doc) {
+                    // Keep the editable source catalog authoritative; do not export a second derived copy.
+                    if (rootNode.Map().at("config").Map().Has("pdisk_kinds")) {
+                        if (auto ref = protoNode.Map().pair_at_opt("pdisk_kinds")) {
+                            protoNode.Map().Remove(ref);
+                        }
+                    }
+                    replace("blob_storage_config")(rootNode, protoNode, doc);
+                });
             }
             if (addExplicitMgmtSections) {
                 auto callback = [&](const char *name) {
@@ -830,6 +838,10 @@ namespace NKikimr::NStorage {
             {"response", response});
         if (response.StatusSize() != 1 || response.GetStatus(0).GetInterfaceVersion() < BSC_INTERFACE_DISTCONF_CONTROL) {
             throw TExError() << "BS_CONTROLLER is way too old to process this query";
+        }
+        // An older BSC would silently drop the unknown kind fields and apply partial PDisk configs.
+        if (response.GetStatus(0).GetInterfaceVersion() < BSC_INTERFACE_PDISK_KINDS && UsesPDiskKinds(ProposedStorageConfig)) {
+            throw TExError() << "BS_CONTROLLER is way too old to use named PDisk kinds";
         }
 
         const auto requiresBackupPiles = [](const NKikimrBlobStorage::TStorageConfig& config) {

@@ -1,5 +1,7 @@
 #include "bridge_pile_ops.h"
 
+#include <ydb/core/protos/blobstorage_pdisk_kind.pb.h>
+
 using namespace NBridgeTest;
 
 namespace {
@@ -26,9 +28,168 @@ namespace {
         UNIT_ASSERT_VALUES_EQUAL(physical.RingsSize(), erasure == TBlobStorageGroupType::ErasureMirror3dc ? 3 : 1);
     }
 
+    TEnvironmentSetup::TSettings NamedKindSettings() {
+        return {
+            .NodeCount = 16,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .LocationGenerator = GetBridgedLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 2,
+            .AutomaticBootstrap = true,
+        };
+    }
+
+    void AddNamedKindOverride(TEnvironmentSetup& env, bool defineTogether = false) {
+        env.CreatePool(1);
+        UNIT_ASSERT(ReadStoragePool(env, 1).GetBridgeMode());
+        if (!defineTogether) {
+            const auto result = ReplaceMainConfig(env, [](YAML::Node& config) {
+                config["blob_storage_config"]["pdisk_kinds"] = YAML::Load("[{name: qlc}]");
+            });
+            UNIT_ASSERT_EQUAL_C(result.GetStatus(), NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
+                result.GetErrorReason());
+            env.Sim(TDuration::Seconds(10));
+        }
+        const auto result = ReplaceMainConfig(env, [](YAML::Node& config) {
+            config["blob_storage_config"]["pdisk_kinds"] = YAML::Load("[{name: qlc}]");
+            auto rules = config["blob_storage_config"]["storage_pool_pile_overrides"];
+            rules.push_back(YAML::Load(R"(
+pile_name: [pile_2]
+all_kinds: true
+pdisk_filters:
+  pdisk_filter:
+    - property: [{type: NVME}, {kind: 0}]
+    - property: [{type: NVME}, {kind_name: qlc}]
+)"));
+        });
+        UNIT_ASSERT_EQUAL_C(result.GetStatus(), NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
+            result.GetErrorReason());
+        env.Sim(TDuration::Seconds(10));
+        const auto base = env.FetchBaseConfig();
+        UNIT_ASSERT_VALUES_EQUAL(base.PDiskKindSize(), 1);
+        UNIT_ASSERT(base.VSlotSize());
+        for (const auto& disk : base.GetPDisk()) {
+            UNIT_ASSERT_VALUES_EQUAL(disk.GetKind(), 0);
+        }
+    }
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(BridgePileOverrides) {
+    Y_UNIT_TEST(NamedStaticOverrideIsRejectedBeforeAdoption) {
+        TEnvironmentSetup env(NamedKindSettings());
+        AddNamedKindOverride(env, true);
+        for (bool keepDynamicTarget : {false, true}) {
+            const auto result = ReplaceMainConfig(env, [&](YAML::Node& config) {
+                auto rule = config["blob_storage_config"]["storage_pool_pile_overrides"][0];
+                rule["static_group_override"] = true;
+                rule["all_kinds"] = keepDynamicTarget;
+            });
+            UNIT_ASSERT_EQUAL(result.GetStatus(), NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "named PDisk kinds are not supported for static");
+        }
+    }
+
+    Y_UNIT_TEST(ExportedSourceCatalogCanBeCleared) {
+        TEnvironmentSetup env({
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .LocationGenerator = [](ui32 nodeId) {
+                NActorsInterconnect::TNodeLocation location;
+                location.SetDataCenter("dc");
+                location.SetRack(ToString(nodeId));
+                location.SetUnit(ToString(nodeId));
+                return TNodeLocation(location);
+            },
+            .SelfManagementConfig = true,
+            .AutomaticBootstrap = true,
+        });
+        for (bool explicitSections : {false, true}) {
+            auto result = ReplaceMainConfig(env, [](YAML::Node& config) {
+                config["pdisk_kinds"] = YAML::Load("[{name: qlc}]");
+            });
+            UNIT_ASSERT_EQUAL_C(result.GetStatus(), NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
+                result.GetErrorReason());
+            env.Sim(TDuration::Seconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(env.FetchBaseConfig().PDiskKindSize(), 1);
+            result = InvokeDistconf(env, [&](auto& record) {
+                auto* cmd = record.MutableFetchStorageConfig();
+                cmd->SetMainConfig(true);
+                cmd->SetAddExplicitConfigs(explicitSections);
+                cmd->SetAddSectionsForMigrationToV1(!explicitSections);
+            });
+            UNIT_ASSERT_EQUAL_C(result.GetStatus(), NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
+                result.GetErrorReason());
+            auto yaml = YAML::Load(result.GetFetchStorageConfig().GetYAML());
+            UNIT_ASSERT_VALUES_EQUAL(yaml["config"]["pdisk_kinds"].size(), 1);
+            UNIT_ASSERT(!yaml["config"]["blob_storage_config"]["pdisk_kinds"]);
+            yaml["config"]["pdisk_kinds"] = YAML::Load("[]");
+            yaml["metadata"]["version"] = yaml["metadata"]["version"].as<ui64>() + 1;
+            yaml["metadata"]["cluster"] = "";
+            result = InvokeDistconf(env, [&](auto& record) {
+                auto* cmd = record.MutableReplaceStorageConfig();
+                cmd->SetYAML(YAML::Dump(yaml));
+                cmd->SetSkipConsoleValidation(true);
+            });
+            UNIT_ASSERT_EQUAL_C(result.GetStatus(), NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
+                result.GetErrorReason());
+            env.Sim(TDuration::Seconds(10));
+            env.RebootTablet(env.TabletId);
+            UNIT_ASSERT_VALUES_EQUAL(env.FetchBaseConfig().PDiskKindSize(), 0);
+        }
+    }
+
+    Y_UNIT_TEST(DeleteKindReferencedOnlyByAdoptedOverrideIsRejected) {
+        TEnvironmentSetup env(NamedKindSettings());
+        AddNamedKindOverride(env);
+        const auto before = env.FetchBaseConfig();
+        for (bool incompatibleReplacement : {false, true}) {
+            NKikimrBlobStorage::TConfigRequest request;
+            auto* cmd = request.AddCommand()->MutableDeletePDiskKind();
+            cmd->SetName("qlc");
+            cmd->SetItemConfigGeneration(before.GetPDiskKind(0).GetConfig().GetItemConfigGeneration());
+            if (incompatibleReplacement) {
+                // Model an already committed StorageConfig whose rules no longer fit the controller's groups.
+                // BSC must keep the adopted rule, and hence its reference to qlc.
+                auto config = QueryStorageConfig(env);
+                config.MutableBlobStorageConfig()->ClearPDiskKinds();
+                auto* rule = config.MutableBlobStorageConfig()->MutableStoragePoolPileOverrides(0);
+                rule->ClearPDiskFilters();
+                rule->SetErasureSpecies("none");
+                rule->MutableGeometry();
+                request.MutableStorageConfig()->PackFrom(config);
+            }
+            const auto response = env.Invoke(request);
+            UNIT_ASSERT_C(!response.GetSuccess(), response.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "is used by storage pool pile override");
+            env.RebootTablet(env.TabletId);
+            const auto after = env.FetchBaseConfig();
+            UNIT_ASSERT_VALUES_EQUAL(after.PDiskKindSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(after.GetPDiskKind(0).SerializeAsString(), before.GetPDiskKind(0).SerializeAsString());
+            UNIT_ASSERT_VALUES_EQUAL(after.GroupSize(), before.GroupSize());
+        }
+    }
+
+    Y_UNIT_TEST(KindAndPileOverrideCanBeRemovedTogether) {
+        TEnvironmentSetup env(NamedKindSettings());
+        AddNamedKindOverride(env, true);
+        env.RebootTablet(env.TabletId);
+        const auto before = env.FetchBaseConfig();
+        UNIT_ASSERT_VALUES_EQUAL(before.PDiskKindSize(), 1);
+        const auto result = ReplaceMainConfig(env, [](YAML::Node& config) {
+            config["blob_storage_config"].remove("storage_pool_pile_overrides");
+            config["blob_storage_config"].remove("pdisk_kinds");
+        });
+        UNIT_ASSERT_EQUAL_C(result.GetStatus(), NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
+            result.GetErrorReason());
+        env.Sim(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(env.FetchBaseConfig().PDiskKindSize(), 0);
+        env.RebootTablet(env.TabletId);
+        const auto after = env.FetchBaseConfig();
+        UNIT_ASSERT_VALUES_EQUAL(after.PDiskKindSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(after.GroupSize(), before.GroupSize());
+    }
+
     Y_UNIT_TEST(ConvertAddGrowAndRepair) {
         const auto named = std::make_shared<bool>(false);
         TEnvironmentSetup env({

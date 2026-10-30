@@ -173,6 +173,53 @@ Y_UNIT_TEST_SUITE(BsControllerPDiskFilterCompatibility) {
         UNIT_ASSERT(f.V2Keys().empty());
     }
 
+    Y_UNIT_TEST(NamedFilterResolvesBeforeSavingAndKeepsExactV2Key) {
+        TFixture f;
+        f.Transaction([&] { f.Db.Materialize<Schema>(); });
+        TMap<TString, TBlobStorageController::TPDiskKindInfo> kinds;
+        kinds["qlc"].KindId = 17;
+        NKikimrBlobStorage::TDefineStoragePool command;
+        auto* filter = command.AddPDiskFilter();
+        filter->AddProperty()->SetKindName("qlc");
+        filter->AddProperty()->SetType(NKikimrBlobStorage::NVME);
+        filter->AddProperty()->MutableLocation()->SetDataCenter("dc1");
+        // Consumers without a catalog cannot safely match a name without its resolved ID.
+        UNIT_ASSERT(!TPool::GetPlacementFilters(command).Matches(NKikimrBlobStorage::NVME, 1, {}, {}, TNodeLocation("dc1")));
+        const auto parsed = TPool::ParsePDiskFilters(7, 11, command.GetPDiskFilter(), nullptr, kinds);
+        f.Update({}, parsed);
+        const auto stored = f.Load(7, 11);
+        CheckFilters(stored, parsed);
+        UNIT_ASSERT_VALUES_EQUAL(stored.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(*stored.begin()->Kind, 17);
+        UNIT_ASSERT_VALUES_EQUAL(*stored.begin()->KindName, "qlc");
+        UNIT_ASSERT(stored.begin()->MatchPDisk(NKikimrBlobStorage::NVME, 17, {}, {}, TNodeLocation("dc1")));
+        UNIT_ASSERT(!stored.begin()->MatchPDisk(NKikimrBlobStorage::NVME, 18, {}, {}, TNodeLocation("dc1")));
+        f.Update(stored, {});
+
+        // A different writer may put metadata before the properties. Reserializing would change this key.
+        filter->GetReflection()->MutableUnknownFields(filter)->AddVarint(100, 7);
+        const auto withMetadata = TPool::ParsePDiskFilters(7, 11, command.GetPDiskFilter(), nullptr, kinds);
+        NKikimrBlobStorage::TPDiskFilter resolved;
+        TBlobStorageController::Serialize(&resolved, *withMetadata.begin());
+        UNIT_ASSERT_VALUES_EQUAL(resolved.GetReflection()->GetUnknownFields(resolved).field_count(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(resolved.PropertySize(), 4);
+        auto metadata = resolved;
+        metadata.ClearProperty();
+        resolved.DiscardUnknownFields();
+        const TString key = metadata.SerializeAsString() + resolved.SerializeAsString();
+        f.InsertV2(key);
+        const auto loaded = f.Load(7, 11);
+        UNIT_ASSERT_VALUES_EQUAL(loaded.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(*loaded.begin()->Kind, 17);
+        TBlobStorageController::Serialize(filter, *loaded.begin());
+        filter->MutableProperty()->SwapElements(0, 1);
+        const auto edited = TPool::ParsePDiskFilters(7, 11, command.GetPDiskFilter(), &loaded, kinds);
+        f.Update(loaded, edited);
+        UNIT_ASSERT(f.V2Keys() == TSet<TString>{key});
+        f.Update(edited, {});
+        UNIT_ASSERT(f.V2Keys().empty());
+    }
+
     Y_UNIT_TEST(OpaqueOneofKeepsWireOrderAndRejectsAmbiguousEdits) {
         TFixture f;
         f.Transaction([&] { f.Db.Materialize<Schema>(); });
@@ -541,7 +588,7 @@ Y_UNIT_TEST_SUITE(BsControllerPDiskFilterCompatibility) {
         // The override changes only erasure and geometry, so the stored filters pass through as loaded. Layout
         // calculation takes this path at startup; a throwing reparse here would restart the tablet.
         const auto resolved = TBlobStorageController::ResolveStoragePoolForPile({7, 11}, pool, pile.BridgePileId,
-            &bridgeInfo, &rules);
+            &bridgeInfo, &rules, {});
         UNIT_ASSERT(resolved.ErasureSpecies == TBlobStorageGroupType::Erasure4Plus2Block);
         CheckFilters(resolved.PDiskFilters, pool.PDiskFilters);
         UNIT_ASSERT(resolved.PDiskFilters.begin()->IsUnsupported);
@@ -549,7 +596,7 @@ Y_UNIT_TEST_SUITE(BsControllerPDiskFilterCompatibility) {
         // An override with its own filters replaces the stored set.
         rule->MutablePDiskFilters()->AddPDiskFilter()->AddProperty()->SetType(NKikimrBlobStorage::SSD);
         const auto replaced = TBlobStorageController::ResolveStoragePoolForPile({7, 11}, pool, pile.BridgePileId,
-            &bridgeInfo, &rules);
+            &bridgeInfo, &rules, {});
         UNIT_ASSERT_VALUES_EQUAL(replaced.PDiskFilters.size(), 1);
         UNIT_ASSERT(!replaced.PDiskFilters.begin()->IsUnsupported);
         UNIT_ASSERT(replaced.PDiskFilters.begin()->Type == NKikimrBlobStorage::SSD);

@@ -6,6 +6,21 @@
 namespace NKikimr {
 namespace {
 
+TEST(StoragePoolPileOverrides, NamedFiltersRequireExclusivelyDynamicTargets) {
+    NKikimrConfig::TBlobStorageConfig config;
+    auto* rule = config.AddStoragePoolPileOverrides();
+    rule->AddPileName("dc2");
+    rule->SetAllKinds(true);
+    rule->MutablePDiskFilters()->AddPDiskFilter()->AddProperty()->SetKindName("qlc");
+    EXPECT_FALSE(ValidateStoragePoolPileOverrides(config));
+    rule->SetStaticGroupOverride(true);
+    EXPECT_TRUE(ValidateStoragePoolPileOverrides(config));
+    rule->SetAllKinds(false);
+    EXPECT_TRUE(ValidateStoragePoolPileOverrides(config));
+    rule->MutablePDiskFilters()->MutablePDiskFilter(0)->MutableProperty(0)->SetKind(1);
+    EXPECT_FALSE(ValidateStoragePoolPileOverrides(config));
+}
+
 TEST(StoragePoolPileOverrides, SelectorsAndConflicts) {
     NKikimrConfig::TBlobStorageConfig config;
     auto *rule = config.AddStoragePoolPileOverrides();

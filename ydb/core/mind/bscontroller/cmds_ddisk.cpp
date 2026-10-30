@@ -65,7 +65,7 @@ namespace NKikimr::NBsController {
         // exactly as DefineStoragePool does.
         const auto current = pools.find(id);
         storagePool.PDiskFilters = TStoragePoolInfo::ParsePDiskFilters(boxId, storagePoolId, cmd.GetPDiskFilter(),
-            current != pools.end() ? &current->second.PDiskFilters : nullptr);
+            current != pools.end() ? &current->second.PDiskFilters : nullptr, PDiskKinds.Get());
 
         //if (cmd.HasScopeId()) {
         //    const auto& pb = cmd.GetScopeId();

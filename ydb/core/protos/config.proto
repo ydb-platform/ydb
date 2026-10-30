@@ -8,6 +8,7 @@ import "ydb/core/protos/blobstorage.proto";
 import "ydb/core/protos/blobstorage_base3.proto";
 import "ydb/core/protos/blobstorage_config.proto";
 import "ydb/core/protos/blobstorage_pdisk_config.proto";
+import "ydb/core/protos/blobstorage_pdisk_kind.proto";
 import "ydb/core/protos/blobstorage_vdisk_config.proto";
 import "ydb/core/protos/bootstrap.proto";
 import "ydb/core/protos/cms.proto";
@@ -400,6 +401,8 @@ message TBlobStorageConfig {
 
     // The first N VDisks by group order use the Fresh LogoBlob B+ tree on startup. A pool may override N.
     optional uint32 VDiskFreshLogoBlobBTreeNumLeadingDisks = 17 [default = 0];
+
+    repeated NKikimrBlobStorage.TDefinePDiskKind PDiskKinds = 18;
 }
 
 message TSelfManagementConfig {

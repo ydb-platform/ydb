@@ -92,6 +92,9 @@ std::optional<TString> ValidateStoragePoolPileOverrides(const NKikimrConfig::TBl
                     // ValidateProposedStoragePoolPileOverrides.
                     continue;
                 }
+                if (rule.GetStaticGroupOverride() && property.HasKindName()) {
+                    return "named PDisk kinds are not supported for static group pile overrides";
+                }
                 if (property.GetPropertyCase() == NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::PROPERTY_NOT_SET
                         || !properties.insert(property.GetPropertyCase()).second) {
                     return "missing or duplicate property in storage pool pile override PDiskFilter";

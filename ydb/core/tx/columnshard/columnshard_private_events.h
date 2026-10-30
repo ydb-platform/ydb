@@ -95,8 +95,14 @@ struct TEvPrivate {
         EvRetryConfigSubscription,
         EvUpdateChannelApproximateFreeSpace,
 
+<<<<<<< HEAD
         EvBackupExportReset,
 
+=======
+        EvContinueFindEmptyHistoryIntervals,
+        EvFindEmptyHistoryIntervalsPortionsReady,
+        EvPrefetchPortionsMetadata,
+>>>>>>> 3161d8bf756 (A3: Columnshard start: prefetch portion metadata after the start (#57421))
         EvEnd
     };
 
@@ -365,6 +371,8 @@ struct TEvPrivate {
     struct TEvPingSnapshotsUsage: public TEventLocal<TEvPingSnapshotsUsage, EvPingSnapshotsUsage> {
         TEvPingSnapshotsUsage() = default;
     };
+
+    struct TEvPrefetchPortionsMetadata: public TEventLocal<TEvPrefetchPortionsMetadata, EvPrefetchPortionsMetadata> {};
 
     struct TEvUpdateChannelApproximateFreeSpace: public TEventLocal<TEvUpdateChannelApproximateFreeSpace, EvUpdateChannelApproximateFreeSpace> {
         const ui32 Channel;

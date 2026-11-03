@@ -422,6 +422,7 @@ private:
 } // namespace
 
 Y_UNIT_TEST_SUITE(TTopicReplication) {
+<<<<<<< HEAD
     Y_UNIT_TEST(ReplicateSchemaWhileWritingReadingAndCommitting) {
         using NYdb::NTopic::ECodec;
         using NYdb::NTopic::TAlterTopicSettings;
@@ -828,6 +829,34 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
         const auto disabled = env.Client.CommitOffset(destination, 0, "reader", 3).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL(disabled.GetStatus(), NYdb::EStatus::BAD_REQUEST);
         UNIT_ASSERT_STRING_CONTAINS(disabled.GetIssues().ToString(), "Commits for consumer are disabled");
+=======
+    Y_UNIT_TEST(WriteWithDisabledReplicationAndRetainedMirrorRule) {
+        TTopicReplicationEnv env;
+        auto& runtime = env.Setup.GetRuntime();
+        for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+            runtime.GetAppData(node).FeatureFlags.SetEnableDstTopicReplicationDisabled(true);
+        }
+
+        const TString source = "/Root/disabled_replication_source";
+        const TString destination = "/Root/disabled_replication_destination";
+        env.Create(source, true);
+        env.Create(destination, false);
+        env.Write(source, 0, 3);
+        env.Commit(source, 2);
+        env.EnableMirroring(source, destination);
+
+        env.Write(destination, 0, 1);
+        env.Read(destination, 0, 1, 1);
+        const auto settings = env.Describe(destination);
+        UNIT_ASSERT(settings.has_remote_mirror_rule());
+        UNIT_ASSERT_VALUES_EQUAL(settings.attributes().at("_ydb_mirror_consumer_offsets"), "true");
+
+        env.Setup.GetServer().KillTopicPqTablets(destination);
+        // Replaying the producer sequence after restart must still be deduplicated.
+        env.Write(destination, 0, 2);
+        env.Read(destination, 1, 1, 2);
+        env.WaitForOffsets(destination, 2, 2);
+>>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
     }
 
     Y_UNIT_TEST(RejectInvalidReplicationAttributes) {

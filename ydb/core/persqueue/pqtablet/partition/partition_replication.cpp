@@ -11,6 +11,7 @@ ui64 GetEffectiveReplicationOffset(ui64 offset, ui64 startOffset, const TUserInf
 } // namespace
 
 void TPartition::Handle(TEvPQ::TEvReplicationData::TPtr& ev, const TActorContext& ctx) {
+<<<<<<< HEAD
     if (ev->Sender != GetActiveMirrorer()) {
         return;
     }
@@ -22,6 +23,13 @@ void TPartition::Handle(TEvPQ::TEvReplicationData::TPtr& ev, const TActorContext
     }
 
     if (ev->Get()->OffsetsByConsumers.empty() && !ev->Get()->MirroredOffset.Defined()) {
+=======
+    if (AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled()) {
+        LOG_W("Replication is disabled for topic");
+
+        DestroyMirrorer();
+
+>>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
         return;
     }
 

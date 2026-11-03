@@ -449,6 +449,7 @@ message TFeatureFlags {
     // Allows persisting Waiting for column-table imports with unresolved dependencies.
     // Enable only after the rollback version supports resuming these imports.
     optional bool EnableColumnTableImportDependencyRetry = 375 [default = false];
+<<<<<<< HEAD
     optional bool EnableColumnshardCutHistorySending = 385 [default = false];
     // Show REPLICATING VDisks with only phantom-like blobs remaining as READY ones in node whiteboard and system views
     // (and thus in health check, viewer and CMS); BS_CONTROLLER logic still treats them as replicating ones
@@ -483,4 +484,9 @@ message TFeatureFlags {
     // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
     // When disabled, a missing root is created.
     optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
+=======
+    optional bool EnableSourceTopicMutateRestricted = 376 [default = false];
+    optional bool EnableDstTopicReplicationDisabled = 377 [default = false];
+    optional bool EnableMLPConsumerInFlightMutateDisabled = 378 [default = false];
+>>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
 }

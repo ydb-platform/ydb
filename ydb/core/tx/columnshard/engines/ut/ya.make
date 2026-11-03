@@ -60,7 +60,11 @@ SRCS(
 =======
     ut_shared_schema_cache.cpp
     ut_bloom_ngram_size.cpp
+<<<<<<< HEAD
 >>>>>>> b10a9abbfad (B3: Columnshard start: reuse schema versions a sibling shard already built (#57158))
+=======
+    ut_loaded_key_ranges.cpp
+>>>>>>> 28bd1718a2c (C1: Columnshard: a scan waits until the portions it reads are loaded (#57632))
     helper.cpp
 )
 

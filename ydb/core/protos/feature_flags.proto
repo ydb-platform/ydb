@@ -549,4 +549,6 @@ message TFeatureFlags {
     optional bool EnableWorkloadManagerBackupRestore = 425 [default = true];
     optional bool DisableScriptExecutionApi = 426 [default = false];
     optional bool EnableRebuildGlobalSyncIndexes = 427 [default = false];
+    // Enables backing-table replication for fulltext and JSON indexes.
+    optional bool EnableFulltextIndexReplication = 428 [default = false];
 }

@@ -219,6 +219,7 @@ private:
     void SaveGlobalWriteTxs(NIceDb::TNiceDb& db);
     TVector<TString> GetCommitTablePaths(const TRowVersion& version) const;
     bool CanCommitIndexBuilds(const TRowVersion& version) const;
+    TVector<std::pair<ui64, ui64>> GetIndexBuildGroup(const std::pair<ui64, ui64>& key) const;
     void UpdateLag(const TWorkerId& id, TDuration lag);
     void UpdateLagCounters();
     void InvalidateLag(const TWorkerId& id);

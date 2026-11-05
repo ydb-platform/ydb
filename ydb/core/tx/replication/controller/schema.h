@@ -104,6 +104,10 @@ struct TControllerSchema: NIceDb::Schema {
         struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
         // Set while a schema-sync round has to decide on this worker error.
         struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
+        struct RowIdIndex: Column<23, NScheme::NTypeIds::Bool> {
+            static constexpr bool Default = false;
+        };
+        struct FulltextOrJsonIndex: Column<24, NScheme::NTypeIds::Bool> {};
         struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<ReplicationId, Id>;
@@ -130,6 +134,8 @@ struct TControllerSchema: NIceDb::Schema {
             IndexBuild,
             SrcIsImpl,
             HeldError,
+            RowIdIndex,
+            FulltextOrJsonIndex,
             NotReplicatedIndexes
         >;
     };

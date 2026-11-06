@@ -639,8 +639,13 @@ public:
         for (auto& [id, group] : Self->GroupMap) {
             group->CalculateGroupStatus();
 
+<<<<<<< HEAD
             group->CalculateLayoutStatus(Self, group->Topology.get(), [&] {
                 const auto [it, inserted] = cache.try_emplace(group->StoragePoolId);
+=======
+            group->CalculateLayoutStatus(Self, [&] {
+                const auto [it, inserted] = cache.try_emplace(std::make_pair(group->StoragePoolId, group->BridgePileId));
+>>>>>>> 971e5421654 (Align storage group layout alerts with sanitizer policy (#58018))
                 if (inserted) {
                     if (const auto jt = Self->StoragePools.find(it->first); jt != Self->StoragePools.end()) {
                         it->second = TGroupGeometryInfo(group->Topology->GType, jt->second.GetGroupGeometry());

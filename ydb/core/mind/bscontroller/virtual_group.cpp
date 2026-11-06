@@ -95,7 +95,7 @@ namespace NKikimr::NBsController {
 
         GroupFailureModelChanged.insert(group->ID);
         group->CalculateGroupStatus();
-        group->CalculateLayoutStatus(&Self, group->Topology.get(), {});
+        group->CalculateLayoutStatus(&Self, {});
 
         NKikimrBlobDepot::TBlobDepotConfig config;
         config.SetVirtualGroupId(group->ID.GetRawId());
@@ -380,8 +380,24 @@ namespace NKikimr::NBsController {
                 State.emplace(*Self, Self->HostRecords, TActivationContext::Now(), TActivationContext::Monotonic());
                 TGroupInfo *group = State->Groups.FindForUpdate(GroupId);
                 Y_ABORT_UNLESS(group);
+<<<<<<< HEAD
                 if (!Callback(*group, *State)) {
                     State->DeleteExistingGroup(group->ID);
+=======
+                if (Callback(*group, *State)) {
+                    group->CalculateGroupStatus();
+                    group->CalculateLayoutStatus(Self, [&] {
+                        const auto& pools = State->StoragePools.Get();
+                        if (const auto it = pools.find(group->StoragePoolId); it != pools.end()) {
+                            return TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
+                                State->GetStoragePoolForPile(group->StoragePoolId, group->BridgePileId));
+                        }
+                        Y_DEBUG_ABORT();
+                        return TGroupGeometryInfo();
+                    });
+                } else {
+                    State->DeleteExistingGroup(GroupId); // group is freed here
+>>>>>>> 971e5421654 (Align storage group layout alerts with sanitizer policy (#58018))
                 }
                 group->CalculateGroupStatus();
                 group->CalculateLayoutStatus(Self, group->Topology.get(), [&] {

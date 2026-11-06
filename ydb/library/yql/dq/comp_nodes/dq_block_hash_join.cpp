@@ -407,6 +407,9 @@ IComputationNode* WrapDqBlockHashJoin(TCallable& callable, const TComputationNod
     // Left/Semi/Only joins keep the rows of the SQL left input, which the swap above may have moved to Build
     const ESide preservedSide = meta.Settings.LeftIsBuild() ? ESide::Build : ESide::Probe;
     meta.UserTypes = ForceOptionalOnNullableSide(itemTypes, meta.Kind, OtherSide(preservedSide), ctx.Env);
+    for (ESide side : EachSide) {
+        EnsureNoResourceKeys(meta.UserTypes.SelectSide(side), meta.KeyColumns.SelectSide(side));
+    }
 
     const auto streams = meta.Settings.LeftIsBuild()
         ? TSides<IComputationNode*>{.Build = leftStream, .Probe = rightStream}

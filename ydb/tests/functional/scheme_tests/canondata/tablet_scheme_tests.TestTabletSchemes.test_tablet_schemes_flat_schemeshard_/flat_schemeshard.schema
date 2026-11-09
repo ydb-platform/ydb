@@ -7073,6 +7073,16 @@
                 "ColumnId": 10,
                 "ColumnName": "SchemaChanges",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 13,
+                "ColumnName": "Compression",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 14,
+                "ColumnName": "CompressionLevel",
+                "ColumnType": "Int32"
             }
         ],
         "ColumnsDropped": [],
@@ -7088,7 +7098,9 @@
                     7,
                     8,
                     9,
-                    10
+                    10,
+                    13,
+                    14
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -7166,6 +7178,16 @@
                 "ColumnId": 10,
                 "ColumnName": "SchemaChanges",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 13,
+                "ColumnName": "Compression",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 14,
+                "ColumnName": "CompressionLevel",
+                "ColumnType": "Int32"
             }
         ],
         "ColumnsDropped": [],
@@ -7181,7 +7203,9 @@
                     7,
                     8,
                     9,
-                    10
+                    10,
+                    13,
+                    14
                 ],
                 "RoomID": 0,
                 "Codec": 0,

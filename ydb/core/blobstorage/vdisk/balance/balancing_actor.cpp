@@ -83,6 +83,7 @@ namespace NBalancing {
         TBatchManager BatchManager;
 
         TInstant StartTime;
+        bool RequestedReplToken = false;
         bool AquiredReplToken = false;
 
         ///////////////////////////////////////////////////////////////////////////////////////////
@@ -219,10 +220,12 @@ namespace NBalancing {
             // ask for repl token to continue balancing
             STLOG(PRI_INFO, BS_VDISK_BALANCING, BSVB01, VDISKP(Ctx->VCtx, "Ask repl token to continue balancing"), (SelfId, SelfId()), (PDiskId, Ctx->VDiskCfg->BaseInfo.PDiskId));
             Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplToken(Ctx->VDiskCfg->BaseInfo.PDiskId), NActors::IEventHandle::FlagTrackDelivery);
+            RequestedReplToken = true;
         }
 
         void ScheduleJobQuant() {
             Y_VERIFY_DEBUG_S(!AquiredReplToken, Ctx->VCtx->VDiskLogPrefix);
+            RequestedReplToken = false;
             AquiredReplToken = true;
             Ctx->MonGroup.ReplTokenAquired()++;
 
@@ -328,8 +331,17 @@ namespace NBalancing {
         void Stop(TDuration timeoutBeforeNextLaunch) {
             STLOG(PRI_INFO, BS_VDISK_BALANCING, BSVB12, VDISKP(Ctx->VCtx, "Stop balancing"), (SendOnMainParts, SendOnMainParts.Data.size()), (TryDeleteParts, TryDeleteParts.Data.size()), (SecondsBeforeNextLaunch, timeoutBeforeNextLaunch.Seconds()));
 
-            if (AquiredReplToken) {
+            TlsActivationContext->Schedule(timeoutBeforeNextLaunch, new IEventHandle(Ctx->SkeletonId, SelfId(), new TEvStartBalancing()));
+            PassAway();
+        }
+
+        void PassAway() override {
+            // the broker does not track dead actors: a token granted or requested here and not released blocks
+            // replication and balancing of every VDisk on this PDisk
+            if (RequestedReplToken || AquiredReplToken) {
                 Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                RequestedReplToken = false;
+                AquiredReplToken = false;
             }
 
             Send(BatchManager.SenderId, new NActors::TEvents::TEvPoison);
@@ -337,8 +349,7 @@ namespace NBalancing {
             for (const auto& kv : *QueueActorMapPtr) {
                 Send(kv.second, new TEvents::TEvPoison);
             }
-            TlsActivationContext->Schedule(timeoutBeforeNextLaunch, new IEventHandle(Ctx->SkeletonId, SelfId(), new TEvStartBalancing()));
-            PassAway();
+            TActorBootstrapped::PassAway();
         }
 
         STRICT_STFUNC(StateFunc,

@@ -4,8 +4,6 @@ import shlex
 import subprocess
 import sys
 
-import requests
-
 from ydb.tests.stability.nemesis.internal.config import Settings, AgentSettings
 from ydb.tools.cfg.config_yaml import load as load_cluster_yaml
 

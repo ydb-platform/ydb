@@ -110,7 +110,11 @@ struct TEvPrivate {
 
         EvBackupExportReset,
 
+<<<<<<< HEAD
 >>>>>>> 28bd1718a2c (C1: Columnshard: a scan waits until the portions it reads are loaded (#57632))
+=======
+        EvPassWriteGate,
+>>>>>>> 1bee040c82d (CS fast start: C2: a write waits until the portions it can overlap are loaded (#58125))
         EvEnd
     };
 

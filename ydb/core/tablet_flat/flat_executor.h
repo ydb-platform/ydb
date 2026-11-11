@@ -543,8 +543,6 @@ class TExecutor
 
     THashSet<TActorId> MoveDataSubscribers;
     bool MoveDataVacuumInProgress = false;
-    // Union of groups requested by outstanding MoveData vacuums.
-    std::shared_ptr<const THashSet<ui32>> MoveDataGroups;
 
     ui64 Stamp() const noexcept;
     void Registered(TActorSystem*, const TActorId&) override;
@@ -771,8 +769,6 @@ public:
     void VacuumComplete(TVacuumGeneration generation, const TActorContext& ctx) override;
     void MoveData(TEvTablet::TEvMoveData::TPtr &ev) override;
     void StartMoveDataVacuumFromOwner(THashSet<ui32> groups) override;
-    bool ValidateMoveDataGroups(const THashSet<ui32>& groups, const TActorId& sender);
-    void StartMoveDataVacuum(THashSet<ui32> groups);
 
     void Handle(NMemory::TEvMemTableRegistered::TPtr &ev);
     void Handle(NMemory::TEvMemTableCompact::TPtr &ev);

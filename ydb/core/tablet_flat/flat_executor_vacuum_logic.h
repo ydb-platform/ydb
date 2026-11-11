@@ -4,6 +4,11 @@
 #include "flat_executor_gclogic.h"
 #include "util_fmt_logger.h"
 
+#include <util/generic/hash_set.h>
+
+#include <memory>
+#include <optional>
+
 namespace NKikimr::NTabletFlatExecutor {
 
 class TVacuumLogic {
@@ -37,9 +42,11 @@ public:
     TVacuumLogic(IOps* ops, IExecutor* executor, ITablet* owner, NUtil::ILogger* logger, TExecutorGCLogic* gcLogic);
 
     bool TryStartVacuum(TVacuumTag tag, const TActorContext& ctx);
+    std::optional<TString> ValidateMoveDataGroups(const THashSet<ui32>& groups) const;
+    void StartMoveDataVacuum(THashSet<ui32> groups);
+    std::shared_ptr<const THashSet<ui32>> GroupsForCompaction(ui32 tableId) const;
     void OnCompactionPrepared(ui32 tableId, ui64 compactionId);
     void WaitCompaction();
-    bool IsCompacting(ui32 tableId) const;
     void OnCompleteCompaction(ui32 tableId, const TFinishedCompactionInfo& finishedCompactionInfo);
     bool NeedLogSnaphot();
     void OnMakeLogSnapshot(ui32 generation, ui32 step);
@@ -69,6 +76,8 @@ private:
     TVacuumGeneration MaxVacuumGeneration = 0; // maximum seen generation, including past, current and planned vacuum runs
     TVacuumTag CurrentVacuumTag; // tag of the current run, only stored for logging
     std::optional<TVacuumTag> NextVacuumTag; // nullopt if there is no next run scheduled
+    std::shared_ptr<const THashSet<ui32>> ActiveGroups; // shared by all compaction scans in this run
+    THashSet<ui32> PendingGroups; // additional groups for the next run
     EVacuumState State = EVacuumState::Idle;
     THashMap<ui32, TVacuumTableInfo> CompactingTables; // tracks statuses of compaction
 

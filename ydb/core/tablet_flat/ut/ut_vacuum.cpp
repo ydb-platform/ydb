@@ -1,6 +1,7 @@
 #include "flat_executor_ut_common.h"
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/wait_events.h>
 #include <util/generic/scope.h>
@@ -1066,6 +1067,34 @@ Y_UNIT_TEST_SUITE(MoveData) {
             NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch);
     }
 
+    Y_UNIT_TEST(RepeatedGroupsShareVacuum) {
+        TMyEnvBase env;
+        env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
+            return new NFake::TDummy(tablet, info, env.Edge, TestTabletFlags);
+        });
+        const auto tablet = env.GrabEdgeEvent<NFake::TEvReady>()->Get()->ActorId;
+
+        ui32 gcRequests = 0;
+        auto countGc = env->AddObserver<TEvTablet::TEvGcForStepAckRequest>([&](auto&) { ++gcRequests; });
+        TBlockEvents<TEvTablet::TEvGcForStepAckResponse> gcAck(*env);
+        env.SendEv(tablet, new TEvTablet::TEvMoveData({4, 5}));
+        env->WaitFor("first vacuum GC acknowledgement", [&] { return !gcAck.empty(); });
+
+        const auto secondSubscriber = env->AllocateEdgeActor();
+        env->Send(new IEventHandle(tablet, secondSubscriber, new TEvTablet::TEvMoveData({5})));
+        env.SendEv(tablet, new NFake::TEvCall{[](auto*, const auto& ctx) {
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        }});
+        env.WaitForWakeUp();
+        gcAck.Stop().Unblock();
+
+        for (const auto subscriber : {env.Edge, secondSubscriber}) {
+            auto response = env->GrabEdgeEventRethrow<TEvTablet::TEvMoveDataResponse>(subscriber);
+            UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(gcRequests, 1u);
+    }
+
     void CheckMoveExternalBlobs(bool queueMoveData) {
         struct TReassignedStarter : NFake::TStarter {
             NFake::TStorageInfo* MakeTabletInfo(ui64 tablet, ui32 channels) override {
@@ -1114,19 +1143,22 @@ Y_UNIT_TEST_SUITE(MoveData) {
         UNIT_ASSERT_VALUES_EQUAL(currentBlobs.size(), 1u);
 
         if (queueMoveData) {
-            // Hold an ordinary vacuum after compaction, then queue MoveData and a numbered vacuum.
+            // Hold the first vacuum before its compaction scan captures the groups.
+            TBlockEvents<NResourceBroker::TEvResourceBroker::TEvResourceAllocated> compaction(*env);
             TBlockEvents<TEvTablet::TEvGcForStepAckResponse> gcAck(*env);
-            env.SendSync(new NFake::TEvCall{[](auto* executor, const auto& ctx) {
-                executor->StartVacuum(TNoTag());
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
-            }});
-            env->WaitFor("GC acknowledgement for the first vacuum", [&] { return !gcAck.empty(); });
-            env.SendEv(tablet, new TEvTablet::TEvMoveData({2}));
+            env.SendEv(tablet, new TEvTablet::TEvMoveData({4}));
+            env->WaitFor("first vacuum compaction allocation", [&] { return !compaction.empty(); });
+            env.SendEv(tablet, new TEvTablet::TEvMoveData({4, 2}));
             env.SendEv(tablet, new NFake::TEvCall{[](auto* executor, const auto& ctx) {
                 executor->StartVacuum(235ull);
                 ctx.Send(ctx.SelfID, new NFake::TEvReturn);
             }});
             env.WaitForWakeUp();
+            compaction.Stop().Unblock();
+            env->WaitFor("GC acknowledgement for the first vacuum", [&] { return !gcAck.empty(); });
+            // Group 2 belongs to the next pass, even though its request preceded the first scan.
+            UNIT_ASSERT(liveBlobs(3, compactedValue).empty());
+            UNIT_ASSERT(liveBlobs(3, memTableValue).empty());
             gcAck.Stop().Unblock();
         } else {
             env.SendAsync(new TEvTablet::TEvMoveData({2}));

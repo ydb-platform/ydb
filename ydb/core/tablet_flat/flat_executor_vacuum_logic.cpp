@@ -1,5 +1,7 @@
 #include "flat_executor_vacuum_logic.h"
 
+#include <util/string/builder.h>
+
 Y_DECLARE_OUT_SPEC(, NKikimr::NTabletFlatExecutor::TVacuumTag, stream, value) {
     if (auto* generation = std::get_if<NKikimr::NTabletFlatExecutor::TVacuumGeneration>(&value)) {
         stream << *generation;
@@ -34,6 +36,9 @@ bool TVacuumLogic::TryStartVacuum(TVacuumTag tag, const TActorContext& ctx) {
             } else {
                 NextVacuumTag.reset();
                 CurrentVacuumTag = tag;
+                if (!PendingGroups.empty()) {
+                    ActiveGroups = std::make_shared<const THashSet<ui32>>(std::exchange(PendingGroups, {}));
+                }
                 if (auto logl = Logger->Log(ELnLev::Info)) {
                     logl << "TVacuumLogic: Starting Vacuum for tablet with id " << Owner->TabletID()
                         << ", current Vacuum tag: " << CurrentVacuumTag;
@@ -60,6 +65,41 @@ bool TVacuumLogic::TryStartVacuum(TVacuumTag tag, const TActorContext& ctx) {
     }
 }
 
+std::optional<TString> TVacuumLogic::ValidateMoveDataGroups(const THashSet<ui32>& groups) const {
+    for (const auto& channel : Owner->Info()->Channels) {
+        const auto* latest = channel.LatestEntry();
+        if (latest && groups.contains(latest->GroupID)) {
+            return TStringBuilder()
+                << "Group " << latest->GroupID
+                << " is in latest history entry in channel " << channel.Channel
+                << " for tablet " << Owner->TabletID();
+        }
+    }
+    return std::nullopt;
+}
+
+void TVacuumLogic::StartMoveDataVacuum(THashSet<ui32> groups) {
+    if (State == EVacuumState::Idle) {
+        PendingGroups = std::move(groups);
+    } else if (!groups.empty()) {
+        for (ui32 group : groups) {
+            if (!ActiveGroups || !ActiveGroups->contains(group)) {
+                PendingGroups.insert(group);
+            }
+        }
+        // The active run covers the request, or a follow-up run is already scheduled.
+        if (PendingGroups.empty() || NextVacuumTag) {
+            return;
+        }
+    }
+    // An empty MoveData request still asks for an ordinary vacuum.
+    Executor->StartVacuum(TNoTag());
+}
+
+std::shared_ptr<const THashSet<ui32>> TVacuumLogic::GroupsForCompaction(ui32 tableId) const {
+    return ActiveGroups && CompactingTables.contains(tableId) ? ActiveGroups : nullptr;
+}
+
 void TVacuumLogic::OnCompactionPrepared(ui32 tableId, ui64 compactionId) {
     if (auto logl = Logger->Log(ELnLev::Dbg03)) {
         logl << "TVacuumLogic: OnCompactionPrepared"
@@ -78,10 +118,6 @@ void TVacuumLogic::WaitCompaction() {
     } else {
         ChangeState(EVacuumState::WaitCompaction);
     }
-}
-
-bool TVacuumLogic::IsCompacting(ui32 tableId) const {
-    return CompactingTables.contains(tableId);
 }
 
 void TVacuumLogic::OnCompleteCompaction(
@@ -253,6 +289,7 @@ bool TVacuumLogic::NeedGC() const {
 }
 
 void TVacuumLogic::CompleteVacuum(const TActorContext& ctx) {
+    ActiveGroups.reset();
     ChangeState(EVacuumState::Idle);
     if (NextVacuumTag) {
         Executor->StartVacuum(*NextVacuumTag);

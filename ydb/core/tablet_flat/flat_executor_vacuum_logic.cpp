@@ -36,9 +36,7 @@ bool TVacuumLogic::TryStartVacuum(TVacuumTag tag, const TActorContext& ctx) {
             } else {
                 NextVacuumTag.reset();
                 CurrentVacuumTag = tag;
-                if (!PendingGroups.empty()) {
-                    ActiveGroups = std::make_shared<const THashSet<ui32>>(std::exchange(PendingGroups, {}));
-                }
+                ActiveGroups.swap(PendingGroups);
                 if (auto logl = Logger->Log(ELnLev::Info)) {
                     logl << "TVacuumLogic: Starting Vacuum for tablet with id " << Owner->TabletID()
                         << ", current Vacuum tag: " << CurrentVacuumTag;
@@ -83,7 +81,7 @@ void TVacuumLogic::StartMoveDataVacuum(THashSet<ui32> groups) {
         PendingGroups = std::move(groups);
     } else if (!groups.empty()) {
         for (ui32 group : groups) {
-            if (!ActiveGroups || !ActiveGroups->contains(group)) {
+            if (!ActiveGroups.contains(group)) {
                 PendingGroups.insert(group);
             }
         }
@@ -96,8 +94,11 @@ void TVacuumLogic::StartMoveDataVacuum(THashSet<ui32> groups) {
     Executor->StartVacuum(TNoTag());
 }
 
-std::shared_ptr<const THashSet<ui32>> TVacuumLogic::GroupsForCompaction(ui32 tableId) const {
-    return ActiveGroups && CompactingTables.contains(tableId) ? ActiveGroups : nullptr;
+THashSet<ui32> TVacuumLogic::GroupsForCompaction(ui32 tableId) const {
+    if (!ActiveGroups.empty() && CompactingTables.contains(tableId)) {
+        return ActiveGroups;
+    }
+    return {};
 }
 
 void TVacuumLogic::OnCompactionPrepared(ui32 tableId, ui64 compactionId) {
@@ -289,7 +290,7 @@ bool TVacuumLogic::NeedGC() const {
 }
 
 void TVacuumLogic::CompleteVacuum(const TActorContext& ctx) {
-    ActiveGroups.reset();
+    ActiveGroups.clear();
     ChangeState(EVacuumState::Idle);
     if (NextVacuumTag) {
         Executor->StartVacuum(*NextVacuumTag);

@@ -6,8 +6,6 @@
 #include <util/generic/vector.h>
 #include <util/stream/format.h>
 
-#include <memory>
-
 namespace NKikimr {
 namespace NTable {
 namespace NFwd {
@@ -39,9 +37,10 @@ namespace NFwd {
 
         /* Extern blobs left in these BlobStorage groups are materialized
             regardless of Edge, so a compaction rewrites them into the groups
-            channels currently point at.
+            channels currently point at. The scan driver owns the set for
+            the lifetime of the cache.
          */
-        std::shared_ptr<const THashSet<ui32>> ForceMaterializeGroups;
+        const THashSet<ui32>* ForceMaterializeGroups = nullptr;
 
         /*_ Misc features configuration          */
 

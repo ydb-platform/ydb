@@ -5690,7 +5690,7 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
     conf.Trace = true; /* Need for tracking gone blobs in GC */
     conf.Tablet = Owner->TabletID();
 
-    auto result = Scans->StartSystem(table, scan, conf, std::move(snapshot));
+    auto result = Scans->StartSystem(table, scan, std::move(conf), std::move(snapshot));
     if (auto logl = Logger->Log(ELnLev::Info))
         logl << NFmt::Do(*this) << " started compaction " << result;
     return result;

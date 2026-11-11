@@ -10,8 +10,6 @@
 
 #include <util/generic/hash_set.h>
 
-#include <memory>
-
 namespace NKikimr {
 namespace NTable {
 namespace NFwd {
@@ -26,12 +24,12 @@ namespace NFwd {
 
         TBlobs(TIntrusiveConstPtr<NPage::TFrames> frames, TIntrusiveConstPtr<TSlices> slices, TEdges edge, bool trace,
                 TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
-                std::shared_ptr<const THashSet<ui32>> forceMaterializeGroups = nullptr)
+                const THashSet<ui32>* forceMaterializeGroups = nullptr)
             : Edge(std::move(edge))
             , Frames(std::move(frames))
             , PageCollection(std::move(pageCollection))
             , Filter(std::move(slices))
-            , ForceMaterializeGroups(std::move(forceMaterializeGroups))
+            , ForceMaterializeGroups(forceMaterializeGroups)
             , Trace(trace ? new THoles{ } : nullptr)
         {
             Tags.resize(Frames->Stats().Tags.size(), 0);
@@ -263,7 +261,7 @@ namespace NFwd {
         const TIntrusiveConstPtr<NPage::TFrames> Frames;
         const TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         const TSlicesRowFilter Filter;
-        const std::shared_ptr<const THashSet<ui32>> ForceMaterializeGroups;
+        const THashSet<ui32>* const ForceMaterializeGroups;
         TVector<ui8> Tags;              /* Ever used col tags on env    */
         TRowId Row = Max<TRowId>();     /* Logical row across MVCC frames */
         TPageId RowBegin = 0;           /* Retained row lower bound ref */

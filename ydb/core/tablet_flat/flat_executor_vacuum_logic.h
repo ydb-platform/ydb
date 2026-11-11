@@ -6,7 +6,6 @@
 
 #include <util/generic/hash_set.h>
 
-#include <memory>
 #include <optional>
 
 namespace NKikimr::NTabletFlatExecutor {
@@ -44,7 +43,7 @@ public:
     bool TryStartVacuum(TVacuumTag tag, const TActorContext& ctx);
     std::optional<TString> ValidateMoveDataGroups(const THashSet<ui32>& groups) const;
     void StartMoveDataVacuum(THashSet<ui32> groups);
-    std::shared_ptr<const THashSet<ui32>> GroupsForCompaction(ui32 tableId) const;
+    THashSet<ui32> GroupsForCompaction(ui32 tableId) const;
     void OnCompactionPrepared(ui32 tableId, ui64 compactionId);
     void WaitCompaction();
     void OnCompleteCompaction(ui32 tableId, const TFinishedCompactionInfo& finishedCompactionInfo);
@@ -76,7 +75,7 @@ private:
     TVacuumGeneration MaxVacuumGeneration = 0; // maximum seen generation, including past, current and planned vacuum runs
     TVacuumTag CurrentVacuumTag; // tag of the current run, only stored for logging
     std::optional<TVacuumTag> NextVacuumTag; // nullopt if there is no next run scheduled
-    std::shared_ptr<const THashSet<ui32>> ActiveGroups; // shared by all compaction scans in this run
+    THashSet<ui32> ActiveGroups; // fixed for the duration of this run
     THashSet<ui32> PendingGroups; // additional groups for the next run
     EVacuumState State = EVacuumState::Idle;
     THashMap<ui32, TVacuumTableInfo> CompactingTables; // tracks statuses of compaction

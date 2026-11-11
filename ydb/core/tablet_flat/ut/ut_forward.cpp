@@ -589,8 +589,8 @@ Y_UNIT_TEST_SUITE(NFwd_TBlobs) {
         out.Put({ TLogoBlobID(1, 2, 3, 1, 250, 1), 5 });
         const TIntrusiveConstPtr<NPage::TExtBlobs> blobs = new NPage::TExtBlobs(out.Make(), {});
 
-        const auto groups = std::make_shared<THashSet<ui32>>(THashSet<ui32>{5});
-        TBlobs cache(frames, TSlices::All(), {200}, true, blobs, groups);
+        const THashSet<ui32> groups{5};
+        TBlobs cache(frames, TSlices::All(), {200}, true, blobs, &groups);
 
         const auto keep = cache.Get(&queue, TPageOffset::FromPageIndex(0), EPage::Opaque, 999);
         UNIT_ASSERT(!keep.Need && !keep.Page);

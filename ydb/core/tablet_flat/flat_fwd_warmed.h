@@ -11,8 +11,6 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/xrange.h>
 
-#include <memory>
-
 namespace NKikimr {
 namespace NTable {
 namespace NFwd {
@@ -23,10 +21,10 @@ namespace NFwd {
         using TRace = TVector<TMemTableSnapshot>;
 
         TMemTableHandler(TArrayRef<const ui32> tags, ui32 edge, const TRace *trace,
-                std::shared_ptr<const THashSet<ui32>> forceMaterializeGroups = nullptr)
+                const THashSet<ui32>* forceMaterializeGroups = nullptr)
             : Tags(tags)
             , Edge(edge)
-            , ForceMaterializeGroups(std::move(forceMaterializeGroups))
+            , ForceMaterializeGroups(forceMaterializeGroups)
         {
             if (trace) {
                 for (auto &one: *trace)
@@ -72,7 +70,7 @@ namespace NFwd {
     private:
         const TArrayRef<const ui32> Tags;
         const ui32 Edge = Max<ui32>();
-        const std::shared_ptr<const THashSet<ui32>> ForceMaterializeGroups;
+        const THashSet<ui32>* const ForceMaterializeGroups;
         ui64 Offset = Max<ui64>();
         TIntrusiveConstPtr<NPage::TExtBlobs> Blobs;
         TDynBitMap Touches;

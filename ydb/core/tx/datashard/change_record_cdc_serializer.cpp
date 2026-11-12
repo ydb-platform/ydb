@@ -8,6 +8,7 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
+#include <ydb/public/api/protos/draft/persqueue_common.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <yql/essentials/types/binary_json/read.h>
 #include <yql/essentials/types/uuid/uuid.h>
@@ -17,11 +18,14 @@
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/yson/json2yson.h>
 #include <library/cpp/string_utils/base64/base64.h>
+#include <library/cpp/streams/zstd/zstd.h>
 
 #include <util/stream/str.h>
 #include <util/string/printf.h>
 
 namespace NKikimr::NDataShard {
+
+constexpr int DEFAULT_ZSTD_COMPRESSION_LEVEL = 3;
 
 class TBaseSerializer: public IChangeRecordSerializer {
     static NKikimrPQClient::TDataChunk MakeDataChunk() {
@@ -266,10 +270,34 @@ protected:
         return str.Str();
     }
 
+    void SetJsonData(NKikimrPQClient::TDataChunk& data, TString json) const {
+        switch (Opts.Compression) {
+        case NKikimrSchemeOp::ECdcStreamCompressionNone:
+            data.SetData(std::move(json));
+            break;
+        case NKikimrSchemeOp::ECdcStreamCompressionZstd: {
+            TString compressed;
+            TStringOutput output(compressed);
+            TZstdCompress compressor(&output, Opts.CompressionLevel ? Opts.CompressionLevel : DEFAULT_ZSTD_COMPRESSION_LEVEL);
+            compressor.Write(json.data(), json.size());
+            compressor.Finish();
+            data.SetCodec(NPersQueueCommon::ZSTD);
+            data.SetData(std::move(compressed));
+            break;
+        }
+        default:
+            Y_ENSURE(false, "Unsupported changefeed compression");
+        }
+    }
+
     void FillDataChunk(NKikimrPQClient::TDataChunk& data, const TChangeRecord& record) override {
         NJson::TJsonValue json;
         SerializeToJson(json, record);
-        data.SetData(JsonToString(json));
+        if (record.GetKind() == TChangeRecord::EKind::CdcHeartbeat) {
+            data.SetData(JsonToString(json));
+        } else {
+            SetJsonData(data, JsonToString(json));
+        }
     }
 
     virtual void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record) = 0;
@@ -602,11 +630,7 @@ protected:
             messageMeta.set_key("__key");
             messageMeta.set_value(str.Str());
         }
-        {
-            TStringStream str;
-            NJson::WriteJson(&str, &json["value"], JsonConfig);
-            data.SetData(str.Str());
-        }
+        SetJsonData(data, JsonToString(json["value"]));
     }
 
 public:

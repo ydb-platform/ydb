@@ -27,6 +27,8 @@ struct TChangeRecordSerializerOpts {
     bool VirtualTimestamps = false;
     ui64 ShardId = 0;
     bool Debug = false;
+    TUserTable::TCdcStream::ECompression Compression = NKikimrSchemeOp::ECdcStreamCompressionNone;
+    i32 CompressionLevel = 0;
 
     static TChangeRecordSerializerOpts DebugOpts();
 };

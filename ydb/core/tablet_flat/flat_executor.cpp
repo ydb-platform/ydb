@@ -1994,7 +1994,7 @@ void TExecutor::ApplyExternalPartSwitch(TPendingPartSwitch &partSwitch) {
         for (auto &txStatus : newTxStatus) {
             Database->Merge(partSwitch.TableId, txStatus);
         }
-        Database->MergeDone(partSwitch.TableId);
+        FinishPartMerge(partSwitch.TableId);
         if (CompactionLogic && (newParts || newColdParts)) {
             CompactionLogic->BorrowedParts(partSwitch.TableId, newParts, newColdParts);
         }
@@ -2039,10 +2039,17 @@ void TExecutor::ApplyExternalPartSwitch(TPendingPartSwitch &partSwitch) {
         for (const auto& partView : rebased) {
             Database->Merge(partSwitch.TableId, partView);
         }
-        Database->MergeDone(partSwitch.TableId);
+        FinishPartMerge(partSwitch.TableId);
         if (CompactionLogic) {
             CompactionLogic->BorrowedParts(partSwitch.TableId, rebased);
         }
+    }
+}
+
+void TExecutor::FinishPartMerge(ui32 tableId) {
+    Database->MergeDone(tableId);
+    if (VacuumLogic) { // leader only
+        VacuumLogic->OnPartsAttached(tableId);
     }
 }
 
@@ -2932,7 +2939,7 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
                     for (const auto& partView : rebased) {
                         Database->Merge(dst, partView);
                     }
-                    Database->MergeDone(dst);
+                    FinishPartMerge(dst);
                     CompactionLogic->BorrowedParts(dst, rebased);
 
                     // Serialize rebased parts as moved from the source table
@@ -3200,7 +3207,7 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
                 TPageCollectionProtoHelper::Snap(snap, partView, attachTableId, CompactionLogic->BorrowedPartLevel());
                 TPageCollectionProtoHelper(true).Do(bySwitchAux->AddHotBundles(), partView);
             }
-            Database->MergeDone(attachTableId);
+            FinishPartMerge(attachTableId);
             CompactionLogic->BorrowedParts(attachTableId, result->Parts);
 
             {
@@ -5686,7 +5693,7 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
 
     NOps::TConf conf;
 
-    conf.ForceMaterializeGroups = VacuumLogic->GroupsForCompaction(table);
+    conf.ForceMaterializeGroups = VacuumLogic->OnBeginCompaction(table);
     conf.Trace = true; /* Need for tracking gone blobs in GC */
     conf.Tablet = Owner->TabletID();
 

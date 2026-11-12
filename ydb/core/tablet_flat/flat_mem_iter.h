@@ -461,7 +461,8 @@ namespace NTable {
 
                     Y_ENSURE(got == NPage::ECodec::Plain && got.Version == 0);
 
-                    row.Set(pos, { ECellOp(op), ELargeObj::Inline }, TCell(*got));
+                    row.Set(pos, { ECellOp(op), ELargeObj::Inline }, TCell(*got),
+                        blob.Relocate ? &MemTable->GetBlobs()->Get(ref).GId.Logo : nullptr);
                 } else {
                     op = TCellOp(blob.Need ? ECellOp::Null : ECellOp(op), ELargeObj::GlobId);
 

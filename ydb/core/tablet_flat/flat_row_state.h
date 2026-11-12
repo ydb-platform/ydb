@@ -2,8 +2,10 @@
 
 #include <ydb/core/tablet_flat/base/flat_row_eggs.h>
 #include "util_fmt_abort.h"
+#include <ydb/core/base/logoblob.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <library/cpp/containers/stack_vector/stack_vec.h>
+#include <util/generic/vector.h>
 
 namespace NKikimr {
 namespace NTable {
@@ -28,6 +30,7 @@ namespace NTable {
             Left_ = slots;
             Cells.assign(slots, { });
             State.assign(slots, { });
+            BlobSources.clear();
         }
 
         void Reset(TArrayRef<const TCell> cellDefaults)
@@ -37,6 +40,7 @@ namespace NTable {
             Left_ = cellDefaults.size();
             State.assign(Left_, { });
             Cells.assign(cellDefaults.begin(), cellDefaults.end());
+            BlobSources.clear();
         }
 
         ui32 Need() const noexcept { return Need_; }
@@ -76,7 +80,7 @@ namespace NTable {
             }
         }
 
-        void Set(TPos on, TCellOp code, const TCell &cell)
+        void Set(TPos on, TCellOp code, const TCell &cell, const TLogoBlobID* blobSource = nullptr)
         {
             Y_ENSURE(State[on] == ECellOp::Empty, "Updating cell that already has a value assigned");
 
@@ -96,6 +100,12 @@ namespace NTable {
             } else if (code != ECellOp::Null || code != ELargeObj::Inline) {
                 State[on] = code;
                 Cells[on] = cell;
+                if (blobSource) {
+                    if (BlobSources.empty()) {
+                        BlobSources.resize(Cells.size());
+                    }
+                    BlobSources[on] = *blobSource;
+                }
 
                 /* Required but not materialized external blobs are stored as
                     ECellOp::Null with non-inline ELargeObj storage. Upper layers may
@@ -123,7 +133,7 @@ namespace NTable {
                     if (State[i] != ECellOp::Empty || other.State[i] == ECellOp::Empty) {
                         continue;
                     }
-                    Set(i, other.State[i], other.Cells[i]);
+                    Set(i, other.State[i], other.Cells[i], other.GetBlobSource(i));
                 }
             }
         }
@@ -143,6 +153,11 @@ namespace NTable {
             return State[pos];
         }
 
+        const TLogoBlobID* GetBlobSource(TPos pos) const noexcept
+        {
+            return !BlobSources.empty() && BlobSources[pos] ? &BlobSources[pos] : nullptr;
+        }
+
         bool IsFinalized() const noexcept
         {
             return (Rop == ERowOp::Upsert && Left_ == 0)
@@ -160,12 +175,15 @@ namespace NTable {
         }
 
     private:
+        friend struct TSavedRow;
         ERowOp Rop = ERowOp::Absent;
         EBlobPayloads BlobPayloads;
         ui32 Need_ = 0;     /* Dangled cells state      */
         ui32 Left_ = 0;     /* Cells with unknown state */
         TStackVec<TCellOp, 64> State;
         TSmallVec<TCell> Cells;
+        // Populated only when a scan materializes external blobs for relocation.
+        TVector<TLogoBlobID> BlobSources;
     };
 
 }

@@ -21,6 +21,7 @@
 #include <library/cpp/json/json_writer.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/base/tablet_move_data.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/public/lib/base/msgbus.h>
 #include <ydb/library/services/services.pb.h>
@@ -954,20 +955,10 @@ public:
     }
 
     bool ValidateMoveDataGroups(const TSet<ui32>& moveDataGroups, const TActorId& sender) const {
-        ui32 channelId = 0;
-        for (const auto& channel : Info()->Channels) {
-            if (moveDataGroups.contains(channel.LatestEntry()->GroupID)) {
-                TString errorReason = TStringBuilder()
-                    << "Group " << channel.LatestEntry()->GroupID
-                    << " is in latest history entry in channel " << channelId
-                    << " for tablet " << TabletID();
-                Send(sender, new TEvTablet::TEvMoveDataResponse(
-                    TabletID(),
-                    NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch,
-                    errorReason));
-                return false;
-            }
-            ++channelId;
+        if (auto error = NKikimr::ValidateMoveDataGroups(*Info(), Executor()->Generation(), moveDataGroups)) {
+            Send(sender, new TEvTablet::TEvMoveDataResponse(
+                TabletID(), NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch, *error));
+            return false;
         }
         return true;
     }

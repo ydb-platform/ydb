@@ -4755,6 +4755,59 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         }
     };
 
+    Y_UNIT_TEST(RepeatedMoveDataAfterLoan) {
+        struct TDestinationStarter : NFake::TStarter {
+            NFake::TStorageInfo* MakeTabletInfo(ui64 tablet, ui32 channels) override {
+                auto* info = TStarter::MakeTabletInfo(tablet, channels);
+                // The lender uses group 1. The borrower writes channel 1 to group 3.
+                info->Channels[1].History.back().GroupID = 3;
+                return info;
+            }
+        } destination;
+
+        TMyEnvBase env;
+        TRowsModel rows;
+        auto fire = [&](NFake::TStarter* starter) {
+            env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
+                return new TTestFlatTablet(env.Edge, tablet, info);
+            }, 0, starter);
+            return env.GrabEdgeEvent<TEvents::TEvWakeup>()->Sender;
+        };
+
+        fire(nullptr);
+        env.SendSync(rows.MakeScheme(new TCompactionPolicy));
+        env.SendSync(rows.MakeRows(1));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+        env.SendSync(new NFake::TEvExecute{new TTxMakeSnapshot});
+        auto snapshot = env.GrabEdgeEvent<TEvTestFlatTablet::TEvSnapshotComplete>();
+        TString snapBody;
+        env.SendSync(new NFake::TEvExecute{new TTxBorrowSnapshot(snapBody, snapshot->Get()->SnapContext, env.Tablet + 1)});
+        env.SendSync(new TEvents::TEvPoison, false, true);
+        env.WaitForGone();
+
+        ++env.Tablet;
+        const auto tablet = fire(&destination);
+        env.SendSync(new NFake::TEvExecute{new TTxInitColdSchema(new TCompactionPolicy)});
+        TBlockEvents<TEvTablet::TEvGcForStepAckResponse> gcAck(env.Env);
+        env.SendEv(tablet, new TEvTablet::TEvMoveData({1}));
+        env->WaitFor("first vacuum GC acknowledgement", [&] { return !gcAck.empty(); });
+
+        env.SendSync(new NFake::TEvExecute{new TTxLoanSnapshot(snapBody)});
+        env.SendSync(new NFake::TEvExecute{new TTxCheckOnlyColdParts});
+        const auto second = env->AllocateEdgeActor();
+        env->Send(new IEventHandle(tablet, second, new TEvTablet::TEvMoveData({1})));
+        env.SendEv(tablet, new NFake::TEvExecute{new TTxDummy});
+        env.WaitForWakeUp();
+        gcAck.Stop().Unblock();
+
+        for (const auto subscriber : {env.Edge, second}) {
+            auto response = env->GrabEdgeEventRethrow<TEvTablet::TEvMoveDataResponse>(subscriber);
+            UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        }
+        env.SendSync(new NFake::TEvExecute{new TTxCheckNoColdParts});
+    }
+
     Y_UNIT_TEST(ColdBorrowScan) {
         TMyEnvBase env;
         TRowsModel rows;

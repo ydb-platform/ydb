@@ -95,6 +95,7 @@ namespace NTable {
         void BeginKey(TCellsRef key) {
             Y_ENSURE(Phase == 0, "BeginKey called after Finish");
 
+            RelocatedGlobs.clear();
             KeyState.Key = key;
             KeyState.LastVersion = TRowVersion::Max();
             KeyState.LastWritten = TRowVersion::Max();
@@ -213,7 +214,7 @@ namespace NTable {
                 auto& g = Groups[groupIdx];
                 // N.B. non-main groups have no key
                 TCellsRef groupKey = groupIdx == 0 ? KeyState.Key : TCellsRef{ };
-                g.NextDataSize = g.Data.CalcSize(groupKey, row, KeyState.Final, TRowVersion::Min(), TRowVersion::Max(), txId, KeyState.LockMode, KeyState.LockTxId, savepointSeqNum);
+                g.NextDataSize = g.Data.CalcSize(groupKey, row, *this, KeyState.Final, TRowVersion::Min(), TRowVersion::Max(), txId, KeyState.LockMode, KeyState.LockTxId, savepointSeqNum);
                 g.NextIndexSize = WriteFlatIndex ? g.FlatIndex.CalcSize(groupKey) : 0;
                 g.NextBTreeIndexSize = WriteBTreeIndex ? (WriteBTreeIndexV2 ? g.BTreeIndexV2.CalcSize(groupKey) : g.BTreeIndexV1.CalcSize(groupKey)) : 0;
                 overheadBytes += (
@@ -292,7 +293,7 @@ namespace NTable {
                 auto& g = Groups[groupIdx];
                 // N.B. non-main groups have no key
                 TCellsRef groupKey = groupIdx == 0 ? KeyState.Key : TCellsRef{ };
-                g.NextDataSize = g.Data.CalcSize(groupKey, row, KeyState.Final, minVersion, maxVersion, /* txId */ 0, KeyState.LockMode, KeyState.LockTxId);
+                g.NextDataSize = g.Data.CalcSize(groupKey, row, *this, KeyState.Final, minVersion, maxVersion, /* txId */ 0, KeyState.LockMode, KeyState.LockTxId);
                 g.NextIndexSize = WriteFlatIndex ? g.FlatIndex.CalcSize(groupKey) : 0;
                 g.NextBTreeIndexSize = WriteBTreeIndex ? (WriteBTreeIndexV2 ? g.BTreeIndexV2.CalcSize(groupKey) : g.BTreeIndexV1.CalcSize(groupKey)) : 0;
 
@@ -423,7 +424,7 @@ namespace NTable {
                 auto& g = Histories[groupIdx];
                 // N.B. non-main groups have no key
                 TCellsRef groupKey = groupIdx == 0 ? syntheticKey : TCellsRef{ };
-                g.NextDataSize = g.Data.CalcSize(groupKey, row, KeyState.Final, TRowVersion::Min(), maxVersion, /* txId */ 0);
+                g.NextDataSize = g.Data.CalcSize(groupKey, row, *this, KeyState.Final, TRowVersion::Min(), maxVersion, /* txId */ 0);
                 g.NextIndexSize = WriteFlatIndex ? g.FlatIndex.CalcSize(groupKey) : 0;
                 g.NextBTreeIndexSize = WriteBTreeIndex ? (WriteBTreeIndexV2 ? g.BTreeIndexV2.CalcSize(groupKey) : g.BTreeIndexV1.CalcSize(groupKey)) : 0;
 
@@ -1015,15 +1016,29 @@ namespace NTable {
             return Register(row, tag, glob);
         }
 
-        TLargeObj Save(TRowId row, ui32 tag, TArrayRef<const char> plain) override
+        bool HasRelocatedBlob(ui32 tag, const TLogoBlobID& source) const override
+        {
+            return RelocatedGlobs.contains(std::pair{tag, source});
+        }
+
+        TLargeObj Save(TRowId row, ui32 tag, TArrayRef<const char> plain, const TLogoBlobID* source) override
         {
             if (plain.size() >= LargeEdge && plain.size() <= MaxLargeBlob) {
+                if (source) {
+                    if (const auto* glob = RelocatedGlobs.FindPtr(std::pair{tag, *source})) {
+                        return Register(row, tag, *glob);
+                    }
+                }
                 auto blob = NPage::TLabelWrapper::WrapString(plain, EPage::Opaque, 0);
                 ui64 ref = Globs.Size(); /* is the current blob index */
 
                 Current.BTreeGroupDataSize += blob.size();
 
-                return Register(row, tag, Pager.WriteLarge(std::move(blob), ref));
+                const auto glob = Pager.WriteLarge(std::move(blob), ref);
+                if (source) {
+                    RelocatedGlobs.emplace(std::pair{tag, *source}, glob);
+                }
+                return Register(row, tag, glob);
 
             } else if (plain.size() >= SmallEdge) {
                 auto blob = NPage::TLabelWrapper::Wrap(plain, EPage::Opaque, 0);
@@ -1245,6 +1260,8 @@ namespace NTable {
         };
 
         THashMap<TLogoBlobID, TRegisteredGlob> RegisteredGlobs;
+        // Retained versions of the current key may refer to the same original blob.
+        THashMap<std::pair<ui32, TLogoBlobID>, TGlobId> RelocatedGlobs;
 
         struct TGroupState {
             const bool ForceCompression;

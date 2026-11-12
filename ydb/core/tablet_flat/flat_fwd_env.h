@@ -170,7 +170,12 @@ namespace NFwd {
             }
 
             // Blob fwd cache is keyed by page-index; TMeta::Bounds handles it as page-index too with the condition
-            return Get(queue, TPageOffset::FromPageIndex(static_cast<ui32>(ref)), EPage::Opaque);
+            const auto pageId = static_cast<ui32>(ref);
+            auto result = Get(queue, TPageOffset::FromPageIndex(pageId), EPage::Opaque);
+            if (result.Page && lob == ELargeObj::Extern && Conf.ForceMaterializeGroups) {
+                result.Relocate = Conf.ForceMaterializeGroups->contains(part->Blobs->Glob(pageId).Group);
+            }
+            return result;
         }
 
     private:

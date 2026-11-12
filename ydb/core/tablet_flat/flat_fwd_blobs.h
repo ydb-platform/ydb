@@ -55,7 +55,7 @@ namespace NFwd {
             auto &page = Lookup(pageId);
             // An older frame may not have been loaded when entering this row at
             // a historical version. Already loaded shared blobs need no rewind.
-            Grow = again || (page.Fetch == EFetch::None && page.Size < Edge[page.Tag])
+            Grow = again || (page.Fetch == EFetch::None && NeedMaterialize(page))
                 ? Lower : Max(Lower, Grow);
 
             bool more = Grow < Max<TPageId>() && (OnHold + OnFetch < lower);
@@ -173,7 +173,7 @@ namespace NFwd {
                     auto &page = Lookup(Grow);
                     const auto rel = Frames->Relation(Grow);
 
-                    if (!Tags.at(page.Tag) || !Filter.Has(rel.Row) || !NeedMaterialize(page)) {
+                    if (!Tags.at(page.Tag) || !NeedMaterialize(page) || !Filter.Has(rel.Row)) {
                         /* Page doesn't fits to load criteria   */
                     } else if (page.Fetch == EFetch::None) {
                          auto size = head->AddToQueue(TPageOffset::FromPageIndex(Grow), EPage::Opaque, page.Size, page.Crc32);

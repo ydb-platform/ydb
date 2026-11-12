@@ -14,6 +14,7 @@ class TVacuumLogic {
     struct TVacuumTableInfo {
         ui32 TableId = Max<ui32>();
         ui64 CompactionId = 0;
+        bool ScanStarted = false;
     };
 
 public:
@@ -43,7 +44,8 @@ public:
     bool TryStartVacuum(TVacuumTag tag, const TActorContext& ctx);
     std::optional<TString> ValidateMoveDataGroups(const THashSet<ui32>& groups) const;
     void StartMoveDataVacuum(THashSet<ui32> groups);
-    THashSet<ui32> GroupsForCompaction(ui32 tableId) const;
+    THashSet<ui32> OnBeginCompaction(ui32 tableId);
+    void OnPartsAttached(ui32 tableId);
     void OnCompactionPrepared(ui32 tableId, ui64 compactionId);
     void WaitCompaction();
     void OnCompleteCompaction(ui32 tableId, const TFinishedCompactionInfo& finishedCompactionInfo);
@@ -77,6 +79,7 @@ private:
     std::optional<TVacuumTag> NextVacuumTag; // nullopt if there is no next run scheduled
     THashSet<ui32> ActiveGroups; // fixed for the duration of this run
     THashSet<ui32> PendingGroups; // additional groups for the next run
+    bool PartsAttachedAfterScan = false;
     EVacuumState State = EVacuumState::Idle;
     THashMap<ui32, TVacuumTableInfo> CompactingTables; // tracks statuses of compaction
 

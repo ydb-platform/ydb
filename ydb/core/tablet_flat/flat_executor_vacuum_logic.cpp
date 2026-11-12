@@ -1,6 +1,6 @@
 #include "flat_executor_vacuum_logic.h"
 
-#include <util/string/builder.h>
+#include <ydb/core/base/tablet_move_data.h>
 
 Y_DECLARE_OUT_SPEC(, NKikimr::NTabletFlatExecutor::TVacuumTag, stream, value) {
     if (auto* generation = std::get_if<NKikimr::NTabletFlatExecutor::TVacuumGeneration>(&value)) {
@@ -64,16 +64,7 @@ bool TVacuumLogic::TryStartVacuum(TVacuumTag tag, const TActorContext& ctx) {
 }
 
 std::optional<TString> TVacuumLogic::ValidateMoveDataGroups(const THashSet<ui32>& groups) const {
-    for (const auto& channel : Owner->Info()->Channels) {
-        const auto* latest = channel.LatestEntry();
-        if (latest && groups.contains(latest->GroupID)) {
-            return TStringBuilder()
-                << "Group " << latest->GroupID
-                << " is in latest history entry in channel " << channel.Channel
-                << " for tablet " << Owner->TabletID();
-        }
-    }
-    return std::nullopt;
+    return NKikimr::ValidateMoveDataGroups(*Owner->Info(), Executor->Generation(), groups);
 }
 
 void TVacuumLogic::StartMoveDataVacuum(THashSet<ui32> groups) {
@@ -81,7 +72,7 @@ void TVacuumLogic::StartMoveDataVacuum(THashSet<ui32> groups) {
         PendingGroups = std::move(groups);
     } else if (!groups.empty()) {
         for (ui32 group : groups) {
-            if (!ActiveGroups.contains(group)) {
+            if (PartsAttachedAfterScan || !ActiveGroups.contains(group)) {
                 PendingGroups.insert(group);
             }
         }
@@ -94,11 +85,24 @@ void TVacuumLogic::StartMoveDataVacuum(THashSet<ui32> groups) {
     Executor->StartVacuum(TNoTag());
 }
 
-THashSet<ui32> TVacuumLogic::GroupsForCompaction(ui32 tableId) const {
-    if (!ActiveGroups.empty() && CompactingTables.contains(tableId)) {
-        return ActiveGroups;
+THashSet<ui32> TVacuumLogic::OnBeginCompaction(ui32 tableId) {
+    if (!ActiveGroups.empty()) {
+        if (auto* table = CompactingTables.FindPtr(tableId)) {
+            table->ScanStarted = true;
+            return ActiveGroups;
+        }
     }
     return {};
+}
+
+void TVacuumLogic::OnPartsAttached(ui32 tableId) {
+    if (!ActiveGroups.empty()) {
+        const auto* table = CompactingTables.FindPtr(tableId);
+        if (!table || table->ScanStarted) {
+            // A later request must also cover parts that the current run may have missed.
+            PartsAttachedAfterScan = true;
+        }
+    }
 }
 
 void TVacuumLogic::OnCompactionPrepared(ui32 tableId, ui64 compactionId) {
@@ -291,6 +295,7 @@ bool TVacuumLogic::NeedGC() const {
 
 void TVacuumLogic::CompleteVacuum(const TActorContext& ctx) {
     ActiveGroups.clear();
+    PartsAttachedAfterScan = false;
     ChangeState(EVacuumState::Idle);
     if (NextVacuumTag) {
         Executor->StartVacuum(*NextVacuumTag);

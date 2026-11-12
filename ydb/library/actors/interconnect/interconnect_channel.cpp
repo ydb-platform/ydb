@@ -299,6 +299,7 @@ namespace NActors {
     template<bool External>
     bool TEventOutputChannel::SerializeEvent(TTcpPacketOutTask& task, TEventHolder& event, bool disableChecksums, size_t *bytesSerialized) {
         const bool useRdmaForMainChannelPacket = !External && task.UsePreallocatedInternalStream;
+        ui32* const zcTransferId = External ? &event.ZcTransferId : nullptr;
         auto addChunk = [&](const void *data, size_t len, bool allowCopy, const NInterconnect::NRdma::TMemRegion* memRegion = nullptr) {
             ui32* const zcTransferId = External ? &event.ZcTransferId : nullptr;
             event.UpdateChecksum(data, len);

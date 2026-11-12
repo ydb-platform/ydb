@@ -64,7 +64,11 @@ SRCS(
 >>>>>>> b10a9abbfad (B3: Columnshard start: reuse schema versions a sibling shard already built (#57158))
 =======
     ut_loaded_key_ranges.cpp
+<<<<<<< HEAD
 >>>>>>> 28bd1718a2c (C1: Columnshard: a scan waits until the portions it reads are loaded (#57632))
+=======
+    ut_cleanup_tables.cpp
+>>>>>>> 831ae8e2b00 (CS fast start: C3: cleanups and data sharing wait until the portions are loaded (#58931))
     helper.cpp
 )
 

@@ -67,12 +67,15 @@ std::optional<TString> TVacuumLogic::ValidateMoveDataGroups(const THashSet<ui32>
     return NKikimr::ValidateMoveDataGroups(*Owner->Info(), Executor->Generation(), groups);
 }
 
-void TVacuumLogic::StartMoveDataVacuum(THashSet<ui32> groups) {
+void TVacuumLogic::StartMoveDataVacuum(THashSet<ui32> groups, bool hasPendingPartSwitches) {
     if (State == EVacuumState::Idle) {
         PendingGroups = std::move(groups);
     } else if (!groups.empty()) {
+        // A committed loan may still be loading when the request arrives.
+        // Only a run that has yet to prepare compaction is guaranteed to see it.
+        const bool mayHaveMissedParts = PartsAttachedAfterScan || (hasPendingPartSwitches && !NeedCompaction());
         for (ui32 group : groups) {
-            if (PartsAttachedAfterScan || !ActiveGroups.contains(group)) {
+            if (mayHaveMissedParts || !ActiveGroups.contains(group)) {
                 PendingGroups.insert(group);
             }
         }
@@ -96,7 +99,7 @@ THashSet<ui32> TVacuumLogic::OnBeginCompaction(ui32 tableId) {
 }
 
 void TVacuumLogic::OnPartsAttached(ui32 tableId) {
-    if (!ActiveGroups.empty()) {
+    if (!ActiveGroups.empty() && !NeedCompaction()) {
         const auto* table = CompactingTables.FindPtr(tableId);
         if (!table || table->ScanStarted) {
             // A later request must also cover parts that the current run may have missed.

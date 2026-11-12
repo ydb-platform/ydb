@@ -638,6 +638,7 @@ class TExecutor
         const NKikimrExecutorFlat::TFollowerPartSwitchAux::TBySwitch *aux, ui32 updateStep, ui32 step);
     void ApplyExternalPartSwitch(TPendingPartSwitch &partSwitch);
     void FinishPartMerge(ui32 tableId);
+    void PrepareVacuumCompaction();
 
     void Wakeup(TEvents::TEvWakeup::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTablet::TEvDropLease::TPtr &ev, const TActorContext &ctx);

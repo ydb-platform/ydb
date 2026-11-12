@@ -43,12 +43,13 @@ namespace NFwd {
             Y_ENSURE(glob.Data, "External blob in TMemTable with no data");
             Y_ENSURE(!Blobs || ref >= Offset, "Unexpected ELargeObj reference");
 
-            const bool relocate = ForceMaterializeGroups && ForceMaterializeGroups->contains(glob.GId.Group);
-            const bool omit = glob.Bytes() >= Edge && !TRowScheme::HasTag(Tags, tag) && !relocate;
+            const bool passByRef = glob.Bytes() >= Edge && !TRowScheme::HasTag(Tags, tag);
+            if (ForceMaterializeGroups && ForceMaterializeGroups->contains(glob.GId.Group)) {
+                return { true, &glob.Data, passByRef ? EBlobRelocation::KeepExternal : EBlobRelocation::Repack };
+            }
+            if (passByRef && Blobs) Touches.Set(ref - Offset);
 
-            if (omit && Blobs) Touches.Set(ref - Offset);
-
-            return { !omit, omit ? nullptr : &glob.Data, relocate };
+            return { !passByRef, passByRef ? nullptr : &glob.Data };
         }
 
         TSieve Traced()

@@ -18,7 +18,7 @@ namespace NTable {
         TString Buf;
         struct TSlot { ui32 Offset = 0; ui32 Size = 0; TCellOp CellOp; };
         TVector<TSlot> Slots;
-        TVector<TLogoBlobID> BlobSources;
+        TVector<TBlobSource> BlobSources;
 
         explicit operator bool() const noexcept {
             return Op != ERowOp::Absent;

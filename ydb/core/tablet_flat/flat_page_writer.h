@@ -371,8 +371,8 @@ namespace NPage {
                 } else if (row.GetCellOp(pin.To) != ELargeObj::Inline) {
                     /* External blob occupies only fixed technical field */
                     ++ret.ReusedLargeRefs;
-                } else if (!isDelta && IsLargeSize(row.Get(pin.To).Size())) {
-                    if (const auto* source = row.GetBlobSource(pin.To); source && saver.HasRelocatedBlob(pin.To, *source)) {
+                } else if (!isDelta && IsLargeValue(row, pin.To)) {
+                    if (const auto* source = row.GetBlobSource(pin.To); source && saver.HasRelocatedBlob(pin.To, source->Id)) {
                         ++ret.ReusedLargeRefs;
                     } else {
                         ret.LargeSize += row.Get(pin.To).Size();
@@ -544,18 +544,26 @@ namespace NPage {
                 return saver.Save(BlobRowId, pin, cell.AsValue<NPageCollection::TGlobId>());
             } else if (cellOp != ELargeObj::Inline) {
                 Y_TABLET_ERROR("Got an unexpected ELargeObj ref type " << int(ELargeObj(cellOp)));
-            } else if (!isDelta && (IsLargeSize(cell.Size()) || IsSmallSize(cell.Size()))) {
+            } else if (!isDelta) {
                 // FIXME: we cannot handle blob references during scans, so we
                 //        avoid creating large objects when they are in deltas
-                return saver.Save(BlobRowId, pin, { cell.Data(), cell.Size() }, row.GetBlobSource(pin));
+                if (IsLargeValue(row, pin)) {
+                    const auto* source = row.GetBlobSource(pin);
+                    return saver.SaveLarge(BlobRowId, pin, { cell.Data(), cell.Size() }, source ? &source->Id : nullptr);
+                }
+                if (IsSmallSize(cell.Size())) {
+                    return saver.SaveSmall(BlobRowId, pin, { cell.Data(), cell.Size() });
+                }
             }
 
             return { };
         }
 
     private:
-        bool IsLargeSize(TPgSize size) const noexcept {
-            return size >= LargeEdge && size <= MaxLargeBlob;
+        bool IsLargeValue(const TRowState& row, TPos pos) const noexcept {
+            const auto size = row.Get(pos).Size();
+            const auto* source = row.GetBlobSource(pos);
+            return size <= MaxLargeBlob && (size >= LargeEdge || (source && source->Relocation == EBlobRelocation::KeepExternal));
         }
 
         bool IsSmallSize(TPgSize size) const noexcept {

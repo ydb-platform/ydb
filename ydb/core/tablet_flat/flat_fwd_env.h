@@ -173,7 +173,7 @@ namespace NFwd {
             const auto pageId = static_cast<ui32>(ref);
             auto result = Get(queue, TPageOffset::FromPageIndex(pageId), EPage::Opaque);
             if (result.Page && lob == ELargeObj::Extern && Conf.ForceMaterializeGroups) {
-                result.Relocate = Conf.ForceMaterializeGroups->contains(part->Blobs->Glob(pageId).Group);
+                result.Relocation = static_cast<const TBlobs&>(*queue.PageLoadingLogic).GetRelocation(pageId);
             }
             return result;
         }

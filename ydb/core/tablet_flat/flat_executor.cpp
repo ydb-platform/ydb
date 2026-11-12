@@ -1149,7 +1149,9 @@ void TExecutor::FollowerGcApplied(ui32 step, TDuration followerSyncDelay) {
 void TExecutor::ScheduleVacuumProgress() {
     // Barrier releases may run in a loop or inside a synchronous commit.
     // Coalesce their work and start snapshots only after that commit has finished.
-    if (Owner && !VacuumProgressScheduled && (VacuumLogic->NeedGC() || VacuumLogic->NeedLogSnaphot())) {
+    if (Owner && !VacuumProgressScheduled &&
+        (VacuumLogic->NeedGC() || VacuumLogic->NeedLogSnaphot() || (VacuumLogic->NeedCompaction() && PendingPartSwitches.empty())))
+    {
         VacuumProgressScheduled = true;
         Send(SelfId(), new TEvPrivate::TEvVacuumProgress());
     }
@@ -1157,6 +1159,9 @@ void TExecutor::ScheduleVacuumProgress() {
 
 void TExecutor::DriveVacuumProgress() {
     VacuumProgressScheduled = false;
+    if (VacuumLogic->NeedCompaction() && PendingPartSwitches.empty()) {
+        PrepareVacuumCompaction();
+    }
     if (VacuumLogic->NeedGC()) {
         GcLogic->SendCollectGarbage(ActorContext());
     }
@@ -1770,6 +1775,9 @@ bool TExecutor::ApplyReadyPartSwitches() {
     }
 
     ActiveMetadataWorkingSet.Drop();
+    if (VacuumLogic && VacuumLogic->NeedCompaction()) {
+        ScheduleVacuumProgress();
+    }
     return true;
 }
 
@@ -4810,16 +4818,21 @@ bool TExecutor::CompactTables() {
 }
 
 void TExecutor::StartVacuum(TVacuumTag tag) {
-    if (VacuumLogic->TryStartVacuum(tag, OwnerCtx())) {
-        for (const auto& [tableId, _] : Scheme().Tables) {
-            auto compactionId = CompactionLogic->PrepareForceCompaction(tableId);
-            VacuumLogic->OnCompactionPrepared(tableId, compactionId);
-        }
-        VacuumLogic->WaitCompaction();
+    // Applying the last pending switch resumes the run once committed loans are visible.
+    if (VacuumLogic->TryStartVacuum(tag, OwnerCtx()) && PendingPartSwitches.empty()) {
+        PrepareVacuumCompaction();
         if (VacuumLogic->NeedLogSnaphot()) {
             MakeLogSnapshot();
         }
     }
+}
+
+void TExecutor::PrepareVacuumCompaction() {
+    for (const auto& [tableId, _] : Scheme().Tables) {
+        auto compactionId = CompactionLogic->PrepareForceCompaction(tableId);
+        VacuumLogic->OnCompactionPrepared(tableId, compactionId);
+    }
+    VacuumLogic->WaitCompaction();
 }
 
 void TExecutor::Handle(NMemory::TEvMemTableRegistered::TPtr &ev) {
@@ -6008,13 +6021,13 @@ void TExecutor::MoveData(TEvTablet::TEvMoveData::TPtr& ev) {
         }
 
         MoveDataSubscribers.insert(ev->Sender);
-        VacuumLogic->StartMoveDataVacuum(std::move(groups));
+        VacuumLogic->StartMoveDataVacuum(std::move(groups), !PendingPartSwitches.empty());
     }
 }
 
 void TExecutor::StartMoveDataVacuumFromOwner(THashSet<ui32> groups) {
     MoveDataVacuumInProgress = true;
-    VacuumLogic->StartMoveDataVacuum(std::move(groups));
+    VacuumLogic->StartMoveDataVacuum(std::move(groups), !PendingPartSwitches.empty());
 }
 
 void TExecutor::VacuumComplete(TVacuumGeneration generation, const TActorContext& ctx) {

@@ -10,6 +10,11 @@
 namespace NKikimr {
 namespace NTable {
 
+    struct TBlobSource {
+        TLogoBlobID Id;
+        EBlobRelocation Relocation = EBlobRelocation::None;
+    };
+
     class TRowState {
     public:
         enum class EBlobPayloads : ui8 {
@@ -80,7 +85,7 @@ namespace NTable {
             }
         }
 
-        void Set(TPos on, TCellOp code, const TCell &cell, const TLogoBlobID* blobSource = nullptr)
+        void Set(TPos on, TCellOp code, const TCell &cell)
         {
             Y_ENSURE(State[on] == ECellOp::Empty, "Updating cell that already has a value assigned");
 
@@ -100,12 +105,6 @@ namespace NTable {
             } else if (code != ECellOp::Null || code != ELargeObj::Inline) {
                 State[on] = code;
                 Cells[on] = cell;
-                if (blobSource) {
-                    if (BlobSources.empty()) {
-                        BlobSources.resize(Cells.size());
-                    }
-                    BlobSources[on] = *blobSource;
-                }
 
                 /* Required but not materialized external blobs are stored as
                     ECellOp::Null with non-inline ELargeObj storage. Upper layers may
@@ -133,7 +132,10 @@ namespace NTable {
                     if (State[i] != ECellOp::Empty || other.State[i] == ECellOp::Empty) {
                         continue;
                     }
-                    Set(i, other.State[i], other.Cells[i], other.GetBlobSource(i));
+                    Set(i, other.State[i], other.Cells[i]);
+                    if (const auto* source = other.GetBlobSource(i)) {
+                        SetBlobSource(i, *source);
+                    }
                 }
             }
         }
@@ -153,9 +155,17 @@ namespace NTable {
             return State[pos];
         }
 
-        const TLogoBlobID* GetBlobSource(TPos pos) const noexcept
+        void SetBlobSource(TPos pos, const TBlobSource& source)
         {
-            return !BlobSources.empty() && BlobSources[pos] ? &BlobSources[pos] : nullptr;
+            if (BlobSources.empty()) {
+                BlobSources.resize(Cells.size());
+            }
+            BlobSources[pos] = source;
+        }
+
+        const TBlobSource* GetBlobSource(TPos pos) const noexcept
+        {
+            return !BlobSources.empty() && BlobSources[pos].Id ? &BlobSources[pos] : nullptr;
         }
 
         bool IsFinalized() const noexcept
@@ -183,7 +193,7 @@ namespace NTable {
         TStackVec<TCellOp, 64> State;
         TSmallVec<TCell> Cells;
         // Populated only when a scan materializes external blobs for relocation.
-        TVector<TLogoBlobID> BlobSources;
+        TVector<TBlobSource> BlobSources;
     };
 
 }

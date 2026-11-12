@@ -43,10 +43,11 @@ public:
 
     bool TryStartVacuum(TVacuumTag tag, const TActorContext& ctx);
     std::optional<TString> ValidateMoveDataGroups(const THashSet<ui32>& groups) const;
-    void StartMoveDataVacuum(THashSet<ui32> groups);
+    void StartMoveDataVacuum(THashSet<ui32> groups, bool hasPendingPartSwitches);
     THashSet<ui32> OnBeginCompaction(ui32 tableId);
     void OnPartsAttached(ui32 tableId);
     void OnCompactionPrepared(ui32 tableId, ui64 compactionId);
+    bool NeedCompaction() const { return State == EVacuumState::PendingCompaction; }
     void WaitCompaction();
     void OnCompleteCompaction(ui32 tableId, const TFinishedCompactionInfo& finishedCompactionInfo);
     bool NeedLogSnaphot();

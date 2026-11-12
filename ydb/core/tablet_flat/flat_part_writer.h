@@ -43,9 +43,6 @@ namespace NTable {
             , WriteBTreeIndexV2(conf.WriteBTreeIndexV2)
             , WriteBTreeIndex(WriteBTreeIndexV1 || WriteBTreeIndexV2)
             , WriteFlatIndex(conf.WriteFlatIndex || !WriteBTreeIndex)
-            , SmallEdge(conf.SmallEdge)
-            , LargeEdge(conf.LargeEdge)
-            , MaxLargeBlob(conf.MaxLargeBlob)
             , Epoch(epoch)
             , SliceSize(conf.SliceSize)
             , MainPageCollectionEdge(conf.MainPageCollectionEdge)
@@ -1021,41 +1018,37 @@ namespace NTable {
             return RelocatedGlobs.contains(std::pair{tag, source});
         }
 
-        TLargeObj Save(TRowId row, ui32 tag, TArrayRef<const char> plain, const TLogoBlobID* source) override
+        TLargeObj SaveLarge(TRowId row, ui32 tag, TArrayRef<const char> plain, const TLogoBlobID* source) override
         {
-            if (plain.size() >= LargeEdge && plain.size() <= MaxLargeBlob) {
-                if (source) {
-                    if (const auto* glob = RelocatedGlobs.FindPtr(std::pair{tag, *source})) {
-                        return Register(row, tag, *glob);
-                    }
+            if (source) {
+                if (const auto* glob = RelocatedGlobs.FindPtr(std::pair{tag, *source})) {
+                    return Register(row, tag, *glob);
                 }
-                auto blob = NPage::TLabelWrapper::WrapString(plain, EPage::Opaque, 0);
-                ui64 ref = Globs.Size(); /* is the current blob index */
-
-                Current.BTreeGroupDataSize += blob.size();
-
-                const auto glob = Pager.WriteLarge(std::move(blob), ref);
-                if (source) {
-                    RelocatedGlobs.emplace(std::pair{tag, *source}, glob);
-                }
-                return Register(row, tag, glob);
-
-            } else if (plain.size() >= SmallEdge) {
-                auto blob = NPage::TLabelWrapper::Wrap(plain, EPage::Opaque, 0);
-                Current.Bytes += blob.size();
-                Current.Coded += blob.size();
-
-                FrameS.Put(row, tag, blob.size());
-
-                Current.SmallWritten += blob.size();
-                Current.BTreeGroupDataSize += blob.size();
-
-                return { ELargeObj::Outer, Pager.WriteOuter(std::move(blob)) };
-
-            } else {
-                Y_TABLET_ERROR("Got ELargeObj blob " << plain.size() << "b out of limits"
-                        << " { " << SmallEdge << "b, " << LargeEdge << "b }");
             }
+
+            auto blob = NPage::TLabelWrapper::WrapString(plain, EPage::Opaque, 0);
+            ui64 ref = Globs.Size(); /* is the current blob index */
+            Current.BTreeGroupDataSize += blob.size();
+
+            const auto glob = Pager.WriteLarge(std::move(blob), ref);
+            if (source) {
+                RelocatedGlobs.emplace(std::pair{tag, *source}, glob);
+            }
+            return Register(row, tag, glob);
+        }
+
+        TLargeObj SaveSmall(TRowId row, ui32 tag, TArrayRef<const char> plain) override
+        {
+            auto blob = NPage::TLabelWrapper::Wrap(plain, EPage::Opaque, 0);
+            Current.Bytes += blob.size();
+            Current.Coded += blob.size();
+
+            FrameS.Put(row, tag, blob.size());
+
+            Current.SmallWritten += blob.size();
+            Current.BTreeGroupDataSize += blob.size();
+
+            return { ELargeObj::Outer, Pager.WriteOuter(std::move(blob)) };
         }
 
         TLargeObj Register(TRowId row, ui32 tag, const TGlobId &glob)
@@ -1228,9 +1221,6 @@ namespace NTable {
         const bool WriteBTreeIndexV2;
         const bool WriteBTreeIndex;  /* any b-tree index is written */
         const bool WriteFlatIndex;
-        const ui32 SmallEdge;
-        const ui32 LargeEdge;
-        const ui32 MaxLargeBlob;
         const TEpoch Epoch;
         const ui64 SliceSize;
         const ui64 MainPageCollectionEdge;

@@ -28,7 +28,8 @@ namespace NTable {
 
         virtual void Save(TSharedData raw, NPage::TGroupId groupId) = 0;
         virtual TLargeObj Save(TRowId, ui32 tag, const TGlobId &glob) = 0;
-        virtual TLargeObj Save(TRowId, ui32 tag, TArrayRef<const char> blob, const TLogoBlobID* source) = 0;
+        virtual TLargeObj SaveLarge(TRowId, ui32 tag, TArrayRef<const char> blob, const TLogoBlobID* source) = 0;
+        virtual TLargeObj SaveSmall(TRowId, ui32 tag, TArrayRef<const char> blob) = 0;
         virtual bool HasRelocatedBlob(ui32 tag, const TLogoBlobID& source) const = 0;
     };
 
@@ -58,9 +59,9 @@ namespace NTable {
         virtual ~IPages() = default;
 
         struct TResult {
-            TResult(bool need = false, const TSharedData* page = nullptr, bool relocate = false)
+            TResult(bool need = false, const TSharedData* page = nullptr, EBlobRelocation relocation = EBlobRelocation::None)
                 : Need(need)
-                , Relocate(relocate)
+                , Relocation(relocation)
                 , Page(page)
             {}
 
@@ -75,7 +76,7 @@ namespace NTable {
             }
 
             bool Need;
-            bool Relocate;
+            EBlobRelocation Relocation;
             const TSharedData *Page;
         };
 

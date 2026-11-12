@@ -116,11 +116,24 @@ namespace NFwd {
             return Filter.GetSlices();
         }
 
+        EBlobRelocation GetRelocation(TPageId ref) const
+        {
+            if (!IsInMoveGroup(ref)) {
+                return EBlobRelocation::None;
+            }
+            const auto& entry = Frames->Relation(ref);
+            return entry.Size < Edge.at(entry.Tag) ? EBlobRelocation::Repack : EBlobRelocation::KeepExternal;
+        }
+
     private:
+        bool IsInMoveGroup(TPageId ref) const
+        {
+            return ForceMaterializeGroups && ForceMaterializeGroups->contains(PageCollection->Glob(ref).Group);
+        }
+
         bool NeedMaterialize(const TPage& page) const
         {
-            return page.Size < Edge.at(page.Tag)
-                || (ForceMaterializeGroups && ForceMaterializeGroups->contains(PageCollection->Glob(page.Offset.AsPageIndex()).Group));
+            return page.Size < Edge.at(page.Tag) || IsInMoveGroup(page.Offset.AsPageIndex());
         }
 
         TPage& Lookup(TPageId id)

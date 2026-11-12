@@ -21,10 +21,12 @@ namespace NFwd {
         using TRace = TVector<TMemTableSnapshot>;
 
         TMemTableHandler(TArrayRef<const ui32> tags, ui32 edge, const TRace *trace,
-                const THashSet<ui32>* forceMaterializeGroups = nullptr)
+                const THashSet<ui32>* forceMaterializeGroups = nullptr,
+                const THashSet<TLogoBlobID>* previouslyRetainedBlobs = nullptr)
             : Tags(tags)
             , Edge(edge)
             , ForceMaterializeGroups(forceMaterializeGroups)
+            , PreviouslyRetainedBlobs(previouslyRetainedBlobs)
         {
             if (trace) {
                 for (auto &one: *trace)
@@ -44,7 +46,8 @@ namespace NFwd {
             Y_ENSURE(!Blobs || ref >= Offset, "Unexpected ELargeObj reference");
 
             const bool passByRef = glob.Bytes() >= Edge && !TRowScheme::HasTag(Tags, tag);
-            if (ForceMaterializeGroups && ForceMaterializeGroups->contains(glob.GId.Group)) {
+            if ((ForceMaterializeGroups && ForceMaterializeGroups->contains(glob.GId.Group)) ||
+                (PreviouslyRetainedBlobs && PreviouslyRetainedBlobs->contains(glob.GId.Logo))) {
                 return { true, &glob.Data, passByRef ? EBlobRelocation::KeepExternal : EBlobRelocation::Repack };
             }
             if (passByRef && Blobs) Touches.Set(ref - Offset);
@@ -72,6 +75,7 @@ namespace NFwd {
         const TArrayRef<const ui32> Tags;
         const ui32 Edge = Max<ui32>();
         const THashSet<ui32>* const ForceMaterializeGroups;
+        const THashSet<TLogoBlobID>* const PreviouslyRetainedBlobs;
         ui64 Offset = Max<ui64>();
         TIntrusiveConstPtr<NPage::TExtBlobs> Blobs;
         TDynBitMap Touches;

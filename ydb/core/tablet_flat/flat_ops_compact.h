@@ -26,7 +26,10 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/library/actors/core/actor.h>
 
+#include <util/generic/hash_set.h>
+
 #include <bitset>
+#include <optional>
 #include <variant>
 
 namespace NKikimr {
@@ -593,6 +596,11 @@ namespace NTabletFlatExecutor {
         {
         }
 
+        const THashSet<TLogoBlobID>* TrackRetainedBlobs()
+        {
+            return &PreviouslyRetainedBlobs.emplace();
+        }
+
         void Describe(IOutputStream &out) const override
         {
             out
@@ -835,6 +843,13 @@ namespace NTabletFlatExecutor {
 
         EScan Feed(const TRow &row, TRowVersion &rowVersion) override
         {
+            if (PreviouslyRetainedBlobs) {
+                for (NTable::TPos pos = 0; pos < row.Size(); ++pos) {
+                    if (row.GetCellOp(pos) == NTable::ELargeObj::GlobId) {
+                        PreviouslyRetainedBlobs->insert(row.Get(pos).AsValue<NPageCollection::TGlobId>().Logo);
+                    }
+                }
+            }
             if (Conf->RemovedRowVersions) {
                 // Adjust rowVersion so removed versions become compacted
                 rowVersion = Conf->RemovedRowVersions.AdjustDown(rowVersion);
@@ -867,6 +882,9 @@ namespace NTabletFlatExecutor {
 
         EScan EndKey() override
         {
+            if (PreviouslyRetainedBlobs) {
+                PreviouslyRetainedBlobs->clear();
+            }
             if (FtState) {
                 FtState->EndKey();
                 IsLocked = false;
@@ -1259,6 +1277,7 @@ namespace NTabletFlatExecutor {
         TIntrusiveConstPtr<TScheme> Scheme;
 
         TCompactionOutputs Outputs;
+        std::optional<THashSet<TLogoBlobID>> PreviouslyRetainedBlobs;
 
         NTable::TWriteStats WriteStats;
         TVector<TCompactionOutputs::TResult> Results;

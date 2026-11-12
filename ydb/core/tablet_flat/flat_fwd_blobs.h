@@ -24,12 +24,14 @@ namespace NFwd {
 
         TBlobs(TIntrusiveConstPtr<NPage::TFrames> frames, TIntrusiveConstPtr<TSlices> slices, TEdges edge, bool trace,
                 TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
-                const THashSet<ui32>* forceMaterializeGroups = nullptr)
+                const THashSet<ui32>* forceMaterializeGroups = nullptr,
+                const THashSet<TLogoBlobID>* previouslyRetainedBlobs = nullptr)
             : Edge(std::move(edge))
             , Frames(std::move(frames))
             , PageCollection(std::move(pageCollection))
             , Filter(std::move(slices))
             , ForceMaterializeGroups(forceMaterializeGroups)
+            , PreviouslyRetainedBlobs(previouslyRetainedBlobs)
             , Trace(trace ? new THoles{ } : nullptr)
         {
             Tags.resize(Frames->Stats().Tags.size(), 0);
@@ -53,16 +55,17 @@ namespace NFwd {
             Propagate(Lower);
 
             auto &page = Lookup(pageId);
+            const bool need = NeedMaterialize(page) || WasRetained(pageId);
             // An older frame may not have been loaded when entering this row at
             // a historical version. Already loaded shared blobs need no rewind.
-            Grow = again || (page.Fetch == EFetch::None && NeedMaterialize(page))
+            Grow = again || (page.Fetch == EFetch::None && need)
                 ? Lower : Max(Lower, Grow);
 
             bool more = Grow < Max<TPageId>() && (OnHold + OnFetch < lower);
 
             Preload(head, 0);
 
-            return { page.Touch(offset, Stat), more, NeedMaterialize(page) };
+            return { page.Touch(offset, Stat), more, need };
         }
 
         void Forward(IPageLoadingQueue *head, ui64 upper) override
@@ -118,7 +121,7 @@ namespace NFwd {
 
         EBlobRelocation GetRelocation(TPageId ref) const
         {
-            if (!IsInMoveGroup(ref)) {
+            if (!IsInMoveGroup(ref) && !WasRetained(ref)) {
                 return EBlobRelocation::None;
             }
             const auto& entry = Frames->Relation(ref);
@@ -126,6 +129,12 @@ namespace NFwd {
         }
 
     private:
+        bool WasRetained(TPageId ref) const
+        {
+            return PreviouslyRetainedBlobs && !PreviouslyRetainedBlobs->empty()
+                && PreviouslyRetainedBlobs->contains(PageCollection->Glob(ref).Logo);
+        }
+
         bool IsInMoveGroup(TPageId ref) const
         {
             return ForceMaterializeGroups && ForceMaterializeGroups->contains(PageCollection->Glob(ref).Group);
@@ -186,7 +195,7 @@ namespace NFwd {
                     auto &page = Lookup(Grow);
                     const auto rel = Frames->Relation(Grow);
 
-                    if (!Tags.at(page.Tag) || !NeedMaterialize(page) || !Filter.Has(rel.Row)) {
+                    if (!Tags.at(page.Tag) || (!NeedMaterialize(page) && !WasRetained(Grow)) || !Filter.Has(rel.Row)) {
                         /* Page doesn't fits to load criteria   */
                     } else if (page.Fetch == EFetch::None) {
                          auto size = head->AddToQueue(TPageOffset::FromPageIndex(Grow), EPage::Opaque, page.Size, page.Crc32);
@@ -252,13 +261,9 @@ namespace NFwd {
         {
             for (; Position && (Pages[0].Ready() || force); Position--) {
 
-                if (Trace && Pages.front().Usage == EUsage::Seen) {
-                    /* Trace mode is used to track entities that was used by
-                        reference and, thus, has not been materialized into
-                        another storage unit. Later this set may be used for
-                        resource lifetime prolongation.
-                     */
-
+                if (Trace && (Pages.front().Usage == EUsage::Seen || Pages.front().Usage == EUsage::SeenAndKeep)) {
+                    // A newer version may still reference the original blob
+                    // even if an older version materialized it for rollback compatibility.
                     Trace->Pass(Pages.front().Offset.AsPageIndex());
                 }
 
@@ -275,6 +280,7 @@ namespace NFwd {
         const TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         const TSlicesRowFilter Filter;
         const THashSet<ui32>* const ForceMaterializeGroups;
+        const THashSet<TLogoBlobID>* const PreviouslyRetainedBlobs;
         TVector<ui8> Tags;              /* Ever used col tags on env    */
         TRowId Row = Max<TRowId>();     /* Logical row across MVCC frames */
         TPageId RowBegin = 0;           /* Retained row lower bound ref */

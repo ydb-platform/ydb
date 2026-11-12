@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/base/logoblob.h>
+
 #include <util/system/types.h>
 #include <util/generic/array_ref.h>
 #include <util/generic/hash_set.h>
@@ -41,6 +43,8 @@ namespace NFwd {
             the lifetime of the cache.
          */
         const THashSet<ui32>* ForceMaterializeGroups = nullptr;
+        // References kept by newer committed versions of this key during a rollback-compatible MoveData scan.
+        const THashSet<TLogoBlobID>* PreviouslyRetainedBlobs = nullptr;
 
         /*_ Misc features configuration          */
 

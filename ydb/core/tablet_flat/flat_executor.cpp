@@ -5676,6 +5676,7 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
     outputSettings.WriteBTreeIndexV1 = AppData()->FeatureFlags.GetEnableLocalDBBtreeIndex();
     outputSettings.WriteBTreeIndexV2 = AppData()->FeatureFlags.GetEnableLocalDBBtreeIndexV2();
     outputSettings.WriteFlatIndex = AppData()->FeatureFlags.GetEnableLocalDBFlatIndex();
+    outputSettings.EnableMoveDataCrossFrameBlobSharing = AppData()->FeatureFlags.GetEnableLocalDBMoveDataCrossFrameBlobSharing();
     outputSettings.MaxBlobSize = NBlockIO::BlockSize;
     outputSettings.ChannelsShares = NUtil::TChannelsShares(Database->Counters().NormalizedFreeSpaceShareByChannel);
     PrepareCompactionOutputs(*comp, *tableInfo, *rowScheme, *snapshot->Subset, outputSettings,
@@ -5705,8 +5706,10 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
     auto *scan = new TOpsCompact(SelfId(), mask, comp, std::move(router));
 
     NOps::TConf conf;
-
     conf.ForceMaterializeGroups = VacuumLogic->OnBeginCompaction(table);
+    if (!conf.ForceMaterializeGroups.empty() && !outputSettings.EnableMoveDataCrossFrameBlobSharing) {
+        conf.PreviouslyRetainedBlobs = scan->TrackRetainedBlobs();
+    }
     conf.Trace = true; /* Need for tracking gone blobs in GC */
     conf.Tablet = Owner->TabletID();
 

@@ -567,18 +567,19 @@ Y_UNIT_TEST_SUITE(NFwd_TBlobs) {
         UNIT_ASSERT(logo[1] == globs[5].Logo);
     }
 
+    struct TBlobQueue : IPageLoadingQueue {
+        TVector<TPageLocation> Pages;
+
+        ui64 AddToQueue(TPageOffset offset, EPage type, ui64 size, ui32 crc32) override
+        {
+            Pages.emplace_back(offset, size, type, crc32);
+            return size;
+        }
+    };
+
     Y_UNIT_TEST(ForceMaterializeGroups)
     {
-        struct TQueue : IPageLoadingQueue {
-            TVector<TPageLocation> Pages;
-
-            ui64 AddToQueue(TPageOffset offset, EPage type, ui64 size, ui32 crc32) override
-            {
-                Pages.emplace_back(offset, size, type, crc32);
-                return size;
-            }
-        } queue;
-
+        TBlobQueue queue;
         NPage::TFrameWriter writer(1);
         writer.Put(10, 0, 250);
         writer.Put(11, 0, 250);
@@ -606,6 +607,53 @@ Y_UNIT_TEST_SUITE(NFwd_TBlobs) {
         const auto retained = cache.Traced();
         UNIT_ASSERT_VALUES_EQUAL(retained.size(), 1u);
         UNIT_ASSERT(retained.front() == TScreen::THole(0, 1));
+    }
+
+    Y_UNIT_TEST(TraceRetainedBlobAfterMaterialization)
+    {
+        NPage::TFrameWriter writer(1);
+        writer.Put(10, 0, 250);
+        writer.FlushRow();
+        writer.Put(10, 0, 250);
+        const TIntrusiveConstPtr<NPage::TFrames> frames = new NPage::TFrames(writer.Make());
+
+        NPage::TExtBlobsWriter out;
+        out.Put({ TLogoBlobID(1, 2, 3, 1, 250, 0), 5 });
+        out.Put({ TLogoBlobID(1, 2, 3, 1, 250, 1), 6 });
+        const TIntrusiveConstPtr<NPage::TExtBlobs> blobs = new NPage::TExtBlobs(out.Make(), {});
+
+        TBlobQueue queue;
+        const THashSet<ui32> groups{5};
+        THashSet<TLogoBlobID> retained;
+        TBlobs cache(frames, TSlices::All(), {200}, true, blobs, &groups, &retained);
+        auto get = [&](ui32 ref) {
+            return cache.Get(&queue, TPageOffset::FromPageIndex(ref), EPage::Opaque, 0);
+        };
+        auto materialize = [&](ui32 ref) {
+            const auto need = get(ref);
+            UNIT_ASSERT(need.Need && !need.Page);
+            UNIT_ASSERT_VALUES_EQUAL(queue.Pages.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(queue.Pages.front().Offset.AsPageIndex(), ref);
+            NPageCollection::TLoadedPage loaded(queue.Pages.front(), TSharedData::Copy(TString(250, 'x')));
+            queue.Pages.clear();
+            cache.Fill(loaded, {}, EPage::Opaque);
+            UNIT_ASSERT(get(ref).Page);
+            UNIT_ASSERT(cache.GetRelocation(ref) == EBlobRelocation::KeepExternal);
+        };
+
+        // Enter through a later frame and keep its blob by reference.
+        const auto keep = get(1);
+        UNIT_ASSERT(!keep.Need && !keep.Page);
+        materialize(0);
+        // Rollback-compatible output must fetch the shared blob for an older
+        // version, but the newer version still keeps its original ID alive.
+        retained.insert(blobs->Glob(1).Logo);
+        materialize(1);
+        cache.ReleaseRowHistory();
+        UNIT_ASSERT_VALUES_EQUAL(cache.Stat.Usage, 500u);
+        const auto trace = cache.Traced();
+        UNIT_ASSERT_VALUES_EQUAL(trace.size(), 1u);
+        UNIT_ASSERT(trace.front() == TScreen::THole(1, 2));
     }
 
     Y_UNIT_TEST(Basics)

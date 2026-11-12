@@ -96,7 +96,8 @@ namespace NFwd {
             , Subset(subset)
             , Keys(Subset.Scheme->Tags(true))
             , MemTable(new TMemTableHandler(Keys, Conf.Edge,
-                                        Conf.Trace ? &subset.Frozen : nullptr, Conf.ForceMaterializeGroups))
+                                        Conf.Trace ? &subset.Frozen : nullptr, Conf.ForceMaterializeGroups,
+                                        Conf.PreviouslyRetainedBlobs))
         {
             Y_ENSURE(Conf.AheadHi >= Conf.AheadLo);
             Y_ENSURE(std::is_sorted(Keys.begin(), Keys.end()));
@@ -412,7 +413,8 @@ namespace NFwd {
 
                 bool trace = Conf.Trace && !ColdParts.contains(part);
 
-                return {MakeHolder<TBlobs>(part->Large, std::move(bounds), edge, trace, blobs, Conf.ForceMaterializeGroups), nullptr, blobs};
+                return {MakeHolder<TBlobs>(part->Large, std::move(bounds), edge, trace, blobs,
+                    Conf.ForceMaterializeGroups, Conf.PreviouslyRetainedBlobs), nullptr, blobs};
             } else {
                 return {nullptr, nullptr, nullptr};
             }

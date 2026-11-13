@@ -230,7 +230,9 @@ SRCS(
     build_index/sample_k.cpp
     build_index/build_index_scan_manager.cpp
     build_index/secondary_index.cpp
+    build_index/table_range_reader.cpp
     build_index/unique_index.cpp
+    build_index/vector_resolve_actor.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(backup_restore_traits.h)
@@ -269,6 +271,8 @@ PEERDIR(
     ydb/core/engine/minikql
     ydb/core/formats
     ydb/core/io_formats/ydb_dump
+    ydb/core/kqp/common/events
+    ydb/core/kqp/common/simple
     ydb/core/persqueue/writer
     ydb/core/protos
     ydb/core/scheme

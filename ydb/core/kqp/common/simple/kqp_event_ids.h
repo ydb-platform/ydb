@@ -54,7 +54,8 @@ struct TKqpEvents {
         EvListCompileCacheQueriesResponse,
         EvWarmupComplete,
         EvStartWarmup,
-        EvGetVectorIndexLevelsCacheRequest,
+        // Keep the 26-4-1 event IDs, including its three intervening slots.
+        EvGetVectorIndexLevelsCacheRequest = EvStartWarmup + 4,
         EvGetVectorIndexLevelsCacheResponse,
     };
 

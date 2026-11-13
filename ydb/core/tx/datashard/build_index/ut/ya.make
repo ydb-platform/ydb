@@ -39,7 +39,9 @@ SRCS(
     ut_reshuffle_kmeans.cpp
     ut_sample_k.cpp
     ut_secondary_index.cpp
+    ut_table_range_reader.cpp
     ut_unique_index.cpp
+    ut_vector_resolve_actor.cpp
 )
 
 END()

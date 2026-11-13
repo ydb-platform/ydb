@@ -111,9 +111,150 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         NKikimrSchemeOp::TModifyScheme result;
         auto status = Ydb::StatusIds::SUCCESS;
         TString error;
+<<<<<<< HEAD
         UNIT_ASSERT(!BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error));
         UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
         UNIT_ASSERT_STRING_CONTAINS(error, "must not exceed");
+=======
+        UNIT_ASSERT_C(FillColumnDescription(result, columns, status, error), error);
+        UNIT_ASSERT(result.GetColumns(0).HasDefaultFromLiteral());
+        UNIT_ASSERT(result.GetColumns(0).GetDefaultFromLiteral().value().has_int32_value());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetColumns(0).GetDefaultFromLiteral().value().int32_value(), 0);
+        UNIT_ASSERT(result.GetColumns(1).HasDefaultFromLiteral());
+        UNIT_ASSERT(result.GetColumns(1).GetDefaultFromLiteral().value().has_bytes_value());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetColumns(1).GetDefaultFromLiteral().value().bytes_value(), "");
+    }
+
+    Y_UNIT_TEST(PublicNullDefaultsColumnTableCreateAndAdd) {
+        TActorSystemStub actorSystem;
+        for (const bool notNull : {false, true}) {
+            google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta> columns;
+            *columns.Add() = NullDefaultColumn("type_id: INT32", notNull, true);
+            NKikimrSchemeOp::TColumnTableDescription created;
+            auto status = Ydb::StatusIds::SUCCESS;
+            TString error;
+            UNIT_ASSERT_C(FillColumnDescription(created, columns, status, error), error);
+            UNIT_ASSERT_VALUES_EQUAL(created.GetSchema().GetColumns(0).GetNotNull(), notNull);
+            NKikimrSchemeOp::TAlterColumnTable altered;
+            UNIT_ASSERT_C(FillColumnDescription(altered, columns, status, error), error);
+            UNIT_ASSERT_VALUES_EQUAL(altered.GetAlterSchema().AddColumnsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(altered.GetAlterSchema().GetAddColumns(0).GetNotNull(), notNull);
+        }
+    }
+
+    Y_UNIT_TEST(PublicColumnTablesRejectDefaultChanges) {
+        TActorSystemStub actorSystem;
+        for (const bool drop : {false, true}) {
+            Ydb::Table::AlterTableRequest request;
+            request.set_path("/Root/Table");
+            auto& column = *request.add_alter_columns();
+            column = NullDefaultColumn("type_id: INT32", false, true);
+            column.clear_type();
+            column.clear_not_null();
+            if (drop) {
+                column.set_empty_default(NProtoBuf::NULL_VALUE);
+            }
+            NKikimrSchemeOp::TModifyScheme result;
+            auto status = Ydb::StatusIds::SUCCESS;
+            TString error;
+            UNIT_ASSERT(!BuildAlterColumnTableModifyScheme(&request, &result, {}, status, error));
+            UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_STRING_CONTAINS(error, "Default values are not supported in column tables");
+        }
+    }
+
+    Y_UNIT_TEST(ColumnTableNullabilityFromType) {
+        TActorSystemStub actorSystem;
+
+        google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta> columns;
+        {
+            // not_null is not set: NOT NULL is inferred from the non-optional type, as for row tables
+            auto& column = *columns.Add();
+            column.set_name("key");
+            column.mutable_type()->set_type_id(Ydb::Type::INT64);
+        }
+        {
+            auto& column = *columns.Add();
+            column.set_name("value");
+            column.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UTF8);
+        }
+        {
+            auto& column = *columns.Add();
+            column.set_name("explicit_not_null");
+            column.mutable_type()->set_type_id(Ydb::Type::UINT32);
+            column.set_not_null(true);
+        }
+        {
+            auto& column = *columns.Add();
+            column.set_name("explicit_nullable");
+            column.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT32);
+            column.set_not_null(false);
+        }
+
+        NKikimrSchemeOp::TColumnTableDescription result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT_C(FillColumnDescription(result, columns, status, error), error);
+
+        const auto& schema = result.GetSchema();
+        UNIT_ASSERT_VALUES_EQUAL(schema.ColumnsSize(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(0).GetName(), "key");
+        UNIT_ASSERT(schema.GetColumns(0).GetNotNull());
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(1).GetName(), "value");
+        UNIT_ASSERT(!schema.GetColumns(1).GetNotNull());
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(2).GetName(), "explicit_not_null");
+        UNIT_ASSERT(schema.GetColumns(2).GetNotNull());
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(3).GetName(), "explicit_nullable");
+        UNIT_ASSERT(!schema.GetColumns(3).GetNotNull());
+    }
+
+    Y_UNIT_TEST(ColumnTableRejectsInconsistentNullability) {
+        TActorSystemStub actorSystem;
+
+        const auto check = [](const bool optionalType, const bool notNull) {
+            google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta> columns;
+            auto& column = *columns.Add();
+            column.set_name("value");
+            if (optionalType) {
+                column.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::INT32);
+            } else {
+                column.mutable_type()->set_type_id(Ydb::Type::INT32);
+            }
+            column.set_not_null(notNull);
+
+            NKikimrSchemeOp::TColumnTableDescription result;
+            auto status = Ydb::StatusIds::SUCCESS;
+            TString error;
+            UNIT_ASSERT(!FillColumnDescription(result, columns, status, error));
+            UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_STRING_CONTAINS(error, "Not consistent column type and not_null option for column: value");
+        };
+
+        check(/* optionalType */ true, /* notNull */ true);
+        check(/* optionalType */ false, /* notNull */ false);
+    }
+
+    Y_UNIT_TEST(ColumnTablesRejectSetNotNull) {
+        TActorSystemStub actorSystem;
+        actorSystem.AppData.FeatureFlags.SetEnableSetColumnConstraint(true);
+
+        const auto check = [](auto request) {
+            request.set_path("/Root/Table");
+            request.add_set_not_null()->set_column_name("value");
+            NKikimrSchemeOp::TModifyScheme result;
+            auto status = Ydb::StatusIds::SUCCESS;
+            TString error;
+
+            UNIT_ASSERT(!BuildAlterColumnTableModifyScheme(&request, &result, {}, status, error));
+            UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+            UNIT_ASSERT_VALUES_EQUAL(error, "SET NOT NULL is not supported for column tables");
+            UNIT_ASSERT(!result.HasOperationType());
+            UNIT_ASSERT(!result.HasAlterColumnTable());
+        };
+
+        check(Ydb::Table::AlterTableRequest{});
+        check(NKikimrKqp::TKqpAlterTableRequest{});
+>>>>>>> d33a0e682f7 (Nullable pk preparation (#57974))
     }
 
     Y_UNIT_TEST(ColumnCompressionRoundTrip) {

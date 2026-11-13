@@ -664,6 +664,9 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     if (opts.EnableCompactFulltextIndex_) {
         app.FeatureFlags.SetEnableCompactFulltextIndex(*opts.EnableCompactFulltextIndex_);
     }
+    if (opts.EnableFulltextIndexTtl_) {
+        app.FeatureFlags.SetEnableFulltextIndexTtl(*opts.EnableFulltextIndexTtl_);
+    }
     app.FeatureFlags.SetEnableSuperLemmer(opts.EnableSuperLemmer_);
     app.FeatureFlags.SetEnableJsonIndex(true);
     app.FeatureFlags.SetEnableSetColumnConstraint(true);

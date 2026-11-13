@@ -528,4 +528,7 @@ message TFeatureFlags {
     // Prioritizes replication-token requests by the number of additional VDisk failures needed to violate the group
     // failure model. Existing FIFO token scheduling is preserved while the flag is disabled.
     optional bool EnableReplTokenPriority = 417 [default = false];
+    // Enables TTL for compact fulltext and JSON indexes (postings are deleted
+    // with negative delta segments written by the distributed erase transaction).
+    optional bool EnableFulltextIndexTtl = 418 [default = true];
 }

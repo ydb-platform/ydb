@@ -267,10 +267,15 @@ public:
     bool HasDependencies() const { return Body.DependenciesSize(); }
     const auto& GetDependencies() const { return Body.GetDependencies(); }
 
+    bool HasEraseRequest() const { return Body.HasEraseRowsRequest(); }
     const auto& GetRequest() const { return Body.GetEraseRowsRequest(); }
 
     const auto& GetIndexColumnIds() const { return Body.GetIndexColumnIds(); }
     const auto& GetIndexColumns() const { return Body.GetIndexColumns(); }
+
+    bool HasWrites() const { return Body.WritesSize(); }
+    const auto& GetWrites() const { return Body.GetWrites(); }
+    const auto& GetWriteColumnIds() const { return Body.GetWriteColumnIds(); }
 
     void SetConfirmedRows(TDynBitMap&& confirmedRows) { ConfirmedRows = std::move(confirmedRows); }
     const TDynBitMap& GetConfirmedRows() const { return ConfirmedRows; }

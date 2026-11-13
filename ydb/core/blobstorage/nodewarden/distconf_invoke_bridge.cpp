@@ -607,7 +607,7 @@ namespace NKikimr::NStorage {
         // compatible settings catch up through the config exchange, while the connectivity checker refuses the ones
         // running without BridgeConfig or of older versions until the admin restarts them properly
         const bool skipStoragePoolConversion = cmd.GetSkipStoragePoolConversion();
-        RequireBridgeCapability(GetConversionBridgeFeatureLevel(*Self->Cfg->BridgeConfig), {}, {},
+        RequireBridgeCapability(GetConversionBridgeFeatureLevel(*Self->Cfg->BridgeConfig, skipStoragePoolConversion), {}, {},
                 [this, skipStoragePoolConversion] {
             ProposedStorageConfig = *Self->StorageConfig;
             if (auto error = ConvertStorageConfigToBridge(&ProposedStorageConfig, *Self->Cfg->BridgeConfig,

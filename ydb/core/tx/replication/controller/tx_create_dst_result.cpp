@@ -64,6 +64,7 @@ public:
         }
 
         if (Ev->Get()->IsSuccess()) {
+            target->SetIssue({});
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
             if (auto* object = target->GetKind() == TReplication::ETargetKind::Table ? Self->FindSchemaObject(*Replication, *target) : nullptr;

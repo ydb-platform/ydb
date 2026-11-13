@@ -1338,13 +1338,19 @@ namespace NKikimr::NStorage {
         BridgeFeatureLevelLocalLeases = 8,
         // Advertised on the wire only. Level 8 in 26.4 supports local leases but skips hot standby and backup piles.
         BridgeFeatureLevelCombined = 9,
+        // conversion asks BSC to reject persistent states which have no terminal transition
+        BridgeFeatureLevelConversionPreflight = 10,
     };
 
     // bridge feature level of this version; every node has to support it to change the list of piles, add and remove them
-    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelLocalLeases;
+    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelConversionPreflight;
 
     // the level the cluster converted to bridged one with this bridge config requires
-    inline ui32 GetConversionBridgeFeatureLevel(const NKikimrConfig::TBridgeConfig& bridgeConfig) {
+    inline ui32 GetConversionBridgeFeatureLevel(const NKikimrConfig::TBridgeConfig& bridgeConfig,
+            bool skipStoragePoolConversion) {
+        if (!skipStoragePoolConversion) {
+            return BridgeFeatureLevelConversionPreflight;
+        }
         return bridgeConfig.GetEnableLocalLeaseConfirmation() ? BridgeFeatureLevelLocalLeases : BridgeFeatureLevelHotStandby;
     }
 

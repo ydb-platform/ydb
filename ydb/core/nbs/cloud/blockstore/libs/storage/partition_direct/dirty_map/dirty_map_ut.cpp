@@ -1274,6 +1274,97 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             eraseHints.DebugPrint());
     }
 
+    Y_UNIT_TEST(ShouldWaitForHedgedWriteBeforeErasingConfirmedCopy)
+    {
+        for (const bool withQuorum: {false, true}) {
+            auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+            const auto key = MakeKey(5);
+            const auto range = TBlockRange16::WithLength(10, 10);
+            const auto pending = THostMask::MakeOne(THostIndex{0});
+            const auto answered = MakePrimaryHosts().Exclude(pending);
+            const auto confirmed = withQuorum ? MakePrimaryHosts() : pending;
+
+            dirtyMap->RegisterInflightWrite(key, range);
+            dirtyMap->WriteFinished(
+                key,
+                range,
+                MakePrimaryHosts(),
+                confirmed,
+                answered);
+
+            if (withQuorum) {
+                {
+                    auto readHint = dirtyMap->MakeReadHint(range);
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        "1:5{[H0,H1,H2][10..19][0..9]};",
+                        readHint.DebugPrint());
+                }
+                FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedFlush());
+                UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+            }
+
+            auto eraseHints = dirtyMap->MakeEraseHint(1);
+            UNIT_ASSERT_VALUES_EQUAL(
+                withQuorum ? "H1:1:5;H2:1:5;" : "",
+                eraseHints.DebugPrint());
+            EraseAll(eraseHints, *dirtyMap);
+            UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+            UNIT_ASSERT(dirtyMap->GetTargetRestoreBarrier() < key);
+            UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+
+            // H0 has a successful copy and its last write has now answered.
+            dirtyMap->OnBelatedWrite(key, pending, THostMask{});
+            eraseHints = dirtyMap->MakeEraseHint(1);
+            UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
+            EraseAll(eraseHints, *dirtyMap);
+
+            if (!withQuorum) {
+                UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+                UNIT_ASSERT(key <= dirtyMap->GetTargetRestoreBarrier());
+                dirtyMap->StatePersisted(
+                    dirtyMap->GetCurrentGeneration(),
+                    dirtyMap->GetTargetRestoreBarrier());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+        }
+    }
+
+    Y_UNIT_TEST(ShouldCoverDisabledHostWithHedgedWriteByRestoreBarrier)
+    {
+        auto config = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(config);
+        const auto key = MakeKey(5);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto pending = THostMask::MakeOne(THostIndex{0});
+
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            MakePrimaryHosts(),
+            MakePrimaryHosts(),
+            MakePrimaryHosts().Exclude(pending));
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT(dirtyMap->GetTargetRestoreBarrier() < key);
+
+        config.DisableHost(THostIndex{0});
+        dirtyMap->UpdateConfig(config, true);
+        UNIT_ASSERT(dirtyMap->MakeEraseHint(1).GetAllHints().empty());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT(key <= dirtyMap->GetTargetRestoreBarrier());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+
+        dirtyMap->OnBelatedWrite(key, pending, THostMask{});
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+    }
+
     Y_UNIT_TEST(ShouldEraseBelatedCopyBeforeForgettingRecord)
     {
         const auto vchunkConfig = MakeTestVChunkConfig();

@@ -118,7 +118,7 @@ void TInflightInfo::OnWritten(
     Y_ABORT_UNLESS(WriteConfirmed.Count() == 0);
     Y_ABORT_UNLESS(writeConfirmed.Count() >= QuorumDirectBlockGroupHostCount);
     Y_ABORT_UNLESS(writeAnswered.Exclude(writeRequested).Empty());
-    Y_ABORT_UNLESS(writeConfirmed.Exclude(writeAnswered).Empty());
+    Y_ABORT_UNLESS(writeConfirmed.Exclude(writeRequested).Empty());
 
     WriteRequested = writeRequested;
     WriteConfirmed = writeConfirmed;
@@ -138,7 +138,7 @@ void TInflightInfo::OnWriteWithoutQuorum(
     Y_ABORT_UNLESS(WriteConfirmed.Count() == 0);
     Y_ABORT_UNLESS(writeConfirmed.Count() < QuorumDirectBlockGroupHostCount);
     Y_ABORT_UNLESS(writeAnswered.Exclude(writeRequested).Empty());
-    Y_ABORT_UNLESS(writeConfirmed.Exclude(writeAnswered).Empty());
+    Y_ABORT_UNLESS(writeConfirmed.Exclude(writeRequested).Empty());
 
     WriteRequested = writeRequested;
     WriteConfirmed = writeConfirmed;
@@ -283,6 +283,7 @@ void TInflightInfo::RequestErase(THostIndex host)
 {
     Y_ABORT_UNLESS(CanErase());
     Y_ABORT_UNLESS(WriteConfirmed.Get(host));
+    Y_ABORT_UNLESS(WriteAnswered.Get(host));
     Y_ABORT_UNLESS(!EraseRequested.Get(host));
     Y_ABORT_UNLESS(!EraseConfirmed.Get(host));
     Y_ABORT_UNLESS(PBuffersLockCount == 0);
@@ -321,7 +322,8 @@ void TInflightInfo::EraseFailed(THostIndex host)
 THostMask TInflightInfo::GetEraseNeeded() const
 {
     // An unconfirmed host is finished by the restore barrier, not by erase.
-    return WriteConfirmed.Exclude(Disabled)
+    return WriteConfirmed.LogicalAnd(WriteAnswered)
+        .Exclude(Disabled)
         .Exclude(EraseRequested)
         .Exclude(EraseConfirmed);
 }
@@ -560,6 +562,7 @@ void TInflightInfo::CheckInvariants() const
     Y_ABORT_UNLESS(WriteConfirmed.Exclude(WriteRequested).Empty());
     Y_ABORT_UNLESS(WriteAnswered.Exclude(WriteRequested).Empty());
     Y_ABORT_UNLESS(EraseRequested.Exclude(WriteConfirmed).Empty());
+    Y_ABORT_UNLESS(EraseRequested.Exclude(WriteAnswered).Empty());
     Y_ABORT_UNLESS(
         FlushConfirmed.Exclude(Disabled).Exclude(FlushRequested).Empty());
     Y_ABORT_UNLESS(
@@ -654,9 +657,7 @@ void TInflightInfo::MaybeQueryErase()
         return;
     }
 
-    const auto hostsToErase =
-        WriteConfirmed.Exclude(Disabled).Exclude(EraseRequested);
-    if (!hostsToErase.Empty()) {
+    if (!GetEraseNeeded().Empty()) {
         ReadyQueue->Register(*this, IReadyQueue::EQueueType::Erase);
     }
 }

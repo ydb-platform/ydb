@@ -590,6 +590,54 @@ bool TBlobStorageGroupInfo::OneStepFromDegradedOrWorse(const TGroupVDisks& faile
     return domains.GetNumSetItems() + 1 >= GetFailureTolerance(type);
 }
 
+ui32 TBlobStorageGroupInfo::GetReplTokenPriority(const TGroupVDisks& failedDisks) const {
+    Y_ABORT_UNLESS(failedDisks.GetTopology() == &GetTopology());
+    const auto failedDomains = TGroupFailDomains::CreateFromGroupDiskSet(failedDisks,
+        TGroupFailDomains::EDiskCondition::ANY);
+
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
+        const ui32 failureTolerance = GetFailureTolerance(Type);
+        const ui32 numFailedDomains = failedDomains.GetNumSetItems();
+        return numFailedDomains <= failureTolerance ? failureTolerance + 1 - numFailedDomains : 0;
+    }
+
+    // Mirror-3-dc violates its geometry failure model when either all three fail realms have a failed domain, or two
+    // fail realms have at least two failed domains each. Calculate the shorter path to either condition.
+    ui32 numRealmsWithFailure = 0;
+    ui32 numRealmsWithTwoFailures = 0;
+    TVector<ui32> costsToTwoFailures;
+    costsToTwoFailures.reserve(Topology->FailRealms.size());
+
+    for (const TFailRealm& realm : Topology->FailRealms) {
+        ui32 numFailedDomains = 0;
+        for (const TFailDomain& domain : realm.FailDomains) {
+            numFailedDomains += failedDomains[domain.FailDomainOrderNumber];
+        }
+        numRealmsWithFailure += numFailedDomains >= 1;
+        numRealmsWithTwoFailures += numFailedDomains >= 2;
+        if (numFailedDomains < 2 && realm.FailDomains.size() >= 2) {
+            costsToTwoFailures.push_back(2 - numFailedDomains);
+        }
+    }
+
+    if (!CheckGeometryFailModelForGroupDomains(failedDomains)) {
+        return 0;
+    }
+    // The successful check guarantees numRealmsWithFailure <= 2 and numRealmsWithTwoFailures <= 1, so neither
+    // subtraction below can underflow.
+    ui32 tokenPriority = Topology->FailRealms.size() >= 3 ? 3 - numRealmsWithFailure : Max<ui32>();
+    const ui32 realmsNeededWithTwoFailures = 2 - numRealmsWithTwoFailures;
+    if (costsToTwoFailures.size() >= realmsNeededWithTwoFailures) {
+        std::sort(costsToTwoFailures.begin(), costsToTwoFailures.end());
+        ui32 failuresToTwoRealmsWithTwoFailures = 0;
+        for (ui32 i = 0; i < realmsNeededWithTwoFailures; ++i) {
+            failuresToTwoRealmsWithTwoFailures += costsToTwoFailures[i];
+        }
+        tokenPriority = Min(tokenPriority, failuresToTwoRealmsWithTwoFailures);
+    }
+    return tokenPriority;
+}
+
 TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetGeometryBlobState(const TSubgroupPartLayout& parts,
         const TSubgroupVDisks& failedDisks) {
     switch (failedDisks.GetTopology()->GType.GetErasure()) {

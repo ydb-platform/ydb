@@ -381,6 +381,8 @@ public:
     static bool CheckGeometryQuorumForGroupDomains(const TGroupFailDomains& domains);
     static bool IsDegraded(const TGroupVDisks& failedDisks);
     static bool OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks);
+    // Number of additional worst-placed fail-domain failures needed to violate the group failure model.
+    ui32 GetReplTokenPriority(const TGroupVDisks& failedDisks) const;
     static EBlobState GetGeometryBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
 
     bool CheckFailureModelForGroup(const TGroupVDisks& failedDisks, EQuorum quorum = EQuorum::ReadWrite) const;

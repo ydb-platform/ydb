@@ -68,7 +68,11 @@ SRCS(
 >>>>>>> 28bd1718a2c (C1: Columnshard: a scan waits until the portions it reads are loaded (#57632))
 =======
     ut_cleanup_tables.cpp
+<<<<<<< HEAD
 >>>>>>> 831ae8e2b00 (CS fast start: C3: cleanups and data sharing wait until the portions are loaded (#58931))
+=======
+    ut_insert_write_id.cpp
+>>>>>>> cbcd76eb966 (CS fast start: C5: insert write ids and uncommitted portions stop depending on loading every portion (#59338))
     helper.cpp
 )
 

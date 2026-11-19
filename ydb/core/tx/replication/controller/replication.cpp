@@ -1,5 +1,4 @@
 #include "lag_provider.h"
-#include "index_replication.h"
 #include "private_events.h"
 #include "replication.h"
 #include "schema_sync_reporter.h"
@@ -305,16 +304,9 @@ public:
             return;
         }
 
-        bool needsSourceSequences = false;
-        if (DesiredState == EState::Done) {
-            for (const auto& [_, target] : Targets) {
-                needsSourceSequences |= target.Ptr->GetConfig()->IsFulltextOrJsonIndex()
-                    || target.Ptr->GetConfig()->IsRowIdIndex();
-            }
-        }
-        if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused)
-            && (!needsSourceSequences || YdbProxy))
-        {
+        if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused)) {
+            // Forced DONE only needs local destination cleanup. In particular,
+            // unresolved source credentials must not prevent it after restart.
             if (!YdbProxy && HasSchemaSyncStreamWork()) {
                 // A schema-sync removal still reaches the source when no secret must be resolved.
                 if (auto ydbProxy = MakeYdbProxyWithoutResolving()) {

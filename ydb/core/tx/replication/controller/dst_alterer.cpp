@@ -1,11 +1,8 @@
 #include "dst_alterer.h"
-#include "index_replication.h"
 #include "logging.h"
 #include "private_events.h"
 #include "schema_sync.h"
 #include "topic_mirror.h"
-#include "util.h"
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -15,7 +12,6 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
-#include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
@@ -26,57 +22,6 @@ namespace NKikimr::NReplication::NController {
 using namespace NSchemeShard;
 
 class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
-    void PrepareSequences() {
-        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath,
-            NYdb::NTable::TDescribeTableSettings().WithSetVal(true)));
-        Become(&TThis::StateDescribeSource);
-    }
-
-    STATEFN(StateDescribeSource) {
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
-            sFunc(TEvents::TEvWakeup, PrepareSequences);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
-        const auto& result = ev->Get()->Result;
-        if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
-                Schedule(RetryInterval, new TEvents::TEvWakeup);
-                return;
-            }
-            return Error(NKikimrScheme::StatusPreconditionFailed,
-                TStringBuilder() << "Cannot read fulltext/JSON sequence watermarks from " << SrcPath
-                    << " before completion: " << result.GetIssues().ToString());
-        }
-        for (const auto& column : NYdb::TProtoAccessor::GetProto(result.GetTableDescription()).columns()) {
-            if ((column.name() != NTableIndex::NFulltext::GenColumn
-                && column.name() != NTableIndex::NFulltext::RowIdColumn) || !column.has_from_sequence())
-            {
-                continue;
-            }
-            const auto& source = column.from_sequence();
-            if (!source.has_set_val()) {
-                return Error(NKikimrScheme::StatusPreconditionFailed,
-                    TStringBuilder() << "Source " << SrcPath << " did not return sequence watermark for " << column.name());
-            }
-            auto& tx = SequenceAlters.emplace_back();
-            tx.SetInternal(true);
-            tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterSequence);
-            tx.SetWorkingDir(DstPath);
-            auto* sequence = tx.MutableSequence();
-            sequence->SetName(column.name() == NTableIndex::NFulltext::RowIdColumn
-                ? TString(NTableIndex::NFulltext::RowIdSequenceName) : SplitPath(TString(source.name())).back());
-            sequence->SetRestart(true);
-            sequence->MutableSetVal()->SetNextValue(source.set_val().next_value());
-            sequence->MutableSetVal()->SetNextUsed(source.set_val().next_used());
-        }
-        AllocateTxId();
-    }
-
     void AllocateTxId() {
         TxId = 0;
         WaitingForCompletion = false;
@@ -246,13 +191,6 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
         auto& tx = *ev->Record.AddTransaction();
         tx.SetInternal(true);
-
-        if (NextSequence < SequenceAlters.size()) {
-            tx.CopyFrom(SequenceAlters[NextSequence]);
-            Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
-            return Become(&TThis::StateAlterDst);
-        }
-
         if (ReplicationPathId) {
             ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
         }
@@ -318,9 +256,6 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             // SchemeShard completed the conditional cleanup without changes.
             return Success();
         case NKikimrScheme::StatusPathDoesNotExist:
-            if (NextSequence < SequenceAlters.size()) {
-                return Error(record.GetStatus(), record.GetReason());
-            }
             return DestinationMissing();
         case NKikimrScheme::StatusNameConflict:
             // An already collected path id resolves to an empty path, which
@@ -368,10 +303,6 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return;
         }
 
-        if (NextSequence < SequenceAlters.size()) {
-            ++NextSequence;
-            return AllocateTxId();
-        }
         Success();
     }
 
@@ -477,9 +408,6 @@ public:
         , Switchover(switchover)
         , PartitionCount(partitionCount)
         , LogPrefix(CreateActorLogPrefix("DstAlterer", ReplicationId, TargetId))
-        , YdbProxy(settings.YdbProxy)
-        , SrcPath(settings.SrcPath)
-        , DstPath(settings.DstPath)
     {
     }
 
@@ -496,9 +424,6 @@ public:
                 switch (Kind) {
                 case TReplication::ETargetKind::Table:
                 case TReplication::ETargetKind::IndexTable:
-                    if (YdbProxy) {
-                        return PrepareSequences();
-                    }
                     return AllocateTxId();
                 case TReplication::ETargetKind::Topic:
                 case TReplication::ETargetKind::Transfer:
@@ -545,11 +470,6 @@ private:
     TActorId PipeCache;
     TString AlterError;
     ui32 ExhaustedRetries = 0;
-    const TActorId YdbProxy;
-    const TString SrcPath;
-    const TString DstPath;
-    TVector<NKikimrSchemeOp::TModifyScheme> SequenceAlters;
-    size_t NextSequence = 0;
     static constexpr auto RetryInterval = TDuration::Seconds(10);
     static constexpr ui32 MaxExhaustedRetries = 30;
 
@@ -581,14 +501,6 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
     }
 
     const auto desiredState = removing ? TReplication::EState::Done : replication->GetDesiredState();
-    bool needsSequences = target->GetConfig()->IsFulltextOrJsonIndex();
-    if (target->GetKind() == TReplication::ETargetKind::Table) {
-        for (const auto* peer : replication->GetTargets()) {
-            needsSequences |= peer->GetKind() == TReplication::ETargetKind::IndexTable
-                && replication->FindBaseTableTarget(*peer) == target
-                && peer->GetConfig()->IsRowIdIndex();
-        }
-    }
     return CreateDstAlterer({
         .Parent = ctx.SelfID,
         .SchemeShardId = replication->GetSchemeShardId(),
@@ -598,9 +510,6 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
         .DstPathId = target->GetDstPathId(),
         .DesiredState = desiredState,
         .ReplicationPathId = replication->GetPathId(),
-        .YdbProxy = needsSequences ? replication->GetYdbProxy() : TActorId{},
-        .SrcPath = target->GetSrcPath(),
-        .DstPath = target->GetDstPath(),
     });
 }
 

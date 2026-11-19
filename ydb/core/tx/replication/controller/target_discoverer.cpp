@@ -297,8 +297,10 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             YDB_LOG_DEBUG("Describe table succeeded",
                 {"path", path.first});
 
+            const auto description = result.GetTableDescription();
+            const auto& sourceTable = NYdb::TProtoAccessor::GetProto(description);
             if (AppData()->FeatureFlags.GetEnableFulltextIndexReplication()) {
-                const auto pendingIndexes = GetBuildingFulltextIndexes(NYdb::TProtoAccessor::GetProto(result.GetTableDescription()));
+                const auto pendingIndexes = GetBuildingFulltextIndexes(sourceTable);
                 if (!pendingIndexes.empty()) {
                     ReportStatus(*it, TStringBuilder() << "Waiting for source fulltext/JSON index builds on "
                         << path.first << ": " << JoinSeq(", ", pendingIndexes));
@@ -307,7 +309,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             }
             ReportStatus(*it, {});
 
-            auto targets = ExpandTableTargets(path.first, path.second, result.GetTableDescription());
+            auto targets = ExpandTableTargets(path.first, path.second, description);
             std::move(targets.begin(), targets.end(), std::back_inserter(ToAdd));
         } else {
             YDB_LOG_ERROR("Describe table failed",

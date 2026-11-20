@@ -12,6 +12,7 @@ PEERDIR(
     ydb/core/scheme
     ydb/core/tablet
     ydb/core/tablet_flat
+    ydb/core/tablet_flat/test/libs/table
     ydb/core/tx/columnshard/counters
     ydb/core/tx/columnshard/engines/predicate
     yql/essentials/sql/pg_dummy
@@ -69,8 +70,13 @@ SRCS(
 =======
     ut_cleanup_tables.cpp
 <<<<<<< HEAD
+<<<<<<< HEAD
 >>>>>>> 831ae8e2b00 (CS fast start: C3: cleanups and data sharing wait until the portions are loaded (#58931))
 =======
+=======
+    ut_index_key_order.cpp
+    ut_index_portions_by_last_key.cpp
+>>>>>>> 454a7efe9c2 (CS fast start: C6: index of portions by their last key (#59917))
     ut_insert_write_id.cpp
 >>>>>>> cbcd76eb966 (CS fast start: C5: insert write ids and uncommitted portions stop depending on loading every portion (#59338))
     helper.cpp

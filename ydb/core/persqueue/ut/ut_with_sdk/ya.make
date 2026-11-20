@@ -42,6 +42,11 @@ SRCS(
     topic_replication_ut.cpp
     source_topic_mutate_ut.cpp
     topic_ut.cpp
+<<<<<<< HEAD
+=======
+    write_mode_ut.cpp
+    write_sessions_quoter_ut.cpp
+>>>>>>> b6bd8b465f8 (LOGBROKER-10811 Add write enabled flag to pqconfig (#60081))
 )
 
 END()

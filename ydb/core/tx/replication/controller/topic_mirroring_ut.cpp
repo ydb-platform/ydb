@@ -167,11 +167,16 @@ public:
 
     // The simulated runtime installs a process-wide clock, so the DONE test uses one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
+<<<<<<< HEAD
             TMirrorReaderFactory* mirrorReaderFactory = nullptr,
             EStart start = EStart::Immediate)
         : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(std::in_place, Flags()))
         , Destination(Flags(), true, stopBeforeCreateResult ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads)
         , Source(RemoteSource ? *RemoteSource : Destination)
+=======
+            TMirrorReaderFactory* mirrorReaderFactory = nullptr, const TString& sourceWriteMode = {})
+        : Destination(Flags(), true, stopBeforeCreateResult ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads)
+>>>>>>> b6bd8b465f8 (LOGBROKER-10811 Add write enabled flag to pqconfig (#60081))
     {
         Source.RunCall([&] {
             UNIT_ASSERT_VALUES_EQUAL(Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
@@ -190,6 +195,7 @@ public:
                 runtime.GetActorSystem(0), appData.PQConfig.GetMirrorConfig().GetPQLibSettings());
         }
 
+<<<<<<< HEAD
         if (start == EStart::Immediate) {
             Start(sourceHost, stopBeforeCreateResult);
         }
@@ -209,6 +215,19 @@ public:
                 createResultBlocked = true;
             }
         });
+=======
+        if (!sourceWriteMode.empty()) {
+            SetSourceWriteMode(sourceWriteMode);
+        }
+        std::atomic<bool> createResultBlocked = false;
+        auto observer = Destination.GetRuntime().AddObserver<TEvPrivate::TEvCreateDstResult>(
+            [&](TEvPrivate::TEvCreateDstResult::TPtr& ev) {
+                if (stopBeforeCreateResult && ev->Get()->IsSuccess()) {
+                    ev.Reset();
+                    createResultBlocked = true;
+                }
+            });
+>>>>>>> b6bd8b465f8 (LOGBROKER-10811 Add write enabled flag to pqconfig (#60081))
         const auto endpoint = sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'));
         Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
@@ -360,6 +379,15 @@ public:
     void ReplicateFirstMessage() {
         Write({"first"});
         WaitForOffsets(1, 0);
+    }
+
+    void SetSourceWriteMode(const TString& mode) {
+        NYdb::NTopic::TTopicClient client(Source.GetDriver());
+        const auto result = Source.RunCall([&] {
+            return client.AlterTopic("/Root/src/topic", NYdb::NTopic::TAlterTopicSettings()
+                .BeginAlterAttributes().Add("_write_mode", mode).EndAlterAttributes()).GetValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
     void CheckBacklog(ui64 before, ui64 end) {
@@ -564,6 +592,23 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(TopicMirroring) {
+    Y_UNIT_TEST(DoesNotInheritSourceWriteMode) {
+        for (const auto* mode : {"unavailable", "prohibited"}) {
+            TTopicMirroringFixture test("localhost", false, nullptr, mode);
+            const auto config = test.Config();
+            UNIT_ASSERT(!config.HasWriteMode());
+            UNIT_ASSERT(config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE);
+
+            NYdb::NTopic::TTopicClient client(test.Destination.GetDriver());
+            const auto description = client.DescribeTopic("/Root/topic").GetValueSync();
+            UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
+            UNIT_ASSERT(!description.GetTopicDescription().GetAttributes().contains("_write_mode"));
+
+            test.SetSourceWriteMode("available");
+            test.WriteAndReadBack("after-reopening-source", 0);
+        }
+    }
+
     Y_UNIT_TEST(ConsumerCleanupRetriesUnauthorizedAndAcceptsMissing) {
         TConsumerRemovalFixture test;
         test.DenyAndWaitForRetry();

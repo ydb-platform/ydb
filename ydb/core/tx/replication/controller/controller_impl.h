@@ -207,6 +207,7 @@ private:
     void RemoveParentsWithReadyChildren(const TActorContext& ctx);
     TReplication::ITarget* FindTarget(const TWorkerId& id) const;
     bool IsHeartbeatParticipant(const TWorkerId& id) const;
+    bool HasMissingIndexWorkers(const TReplication& replication) const;
     size_t CountHeartbeatParticipants() const;
     void AllocateTxIds(const TActorContext& ctx);
     void SaveGlobalWriteTxs(NIceDb::TNiceDb& db);

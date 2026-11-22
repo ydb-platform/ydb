@@ -9,6 +9,8 @@
 #include <yql/essentials/minikql/comp_nodes/ut/mkql_computation_node_ut.h>
 
 #include <limits>
+#include <memory>
+#include <new>
 
 using NYql::NUdf::TUnboxedValue;
 using NYql::NUdf::TUnboxedValuePod;
@@ -204,7 +206,275 @@ void TestDistributionScenario(TKeyTypes types, ui64 samples, bool largeValues) {
     UNIT_ASSERT_C(maxPsl < 15, "Hash table max PSL is too large");
 }
 
+namespace {
+
+struct TSplitEntry {
+    ui64 Key;
+    ui32 Hash;
+};
+
+struct TSplitEqual {
+    bool* Forbidden = nullptr;
+
+    bool operator()(ui64 left, ui64 right) const {
+        Y_ENSURE(!Forbidden || !*Forbidden, "Unexpected equality comparison during split");
+        return left == right;
+    }
+};
+
+using TSplitMap = TDqRobinHoodHashSet<ui64, TSplitEqual, std::allocator<char>>;
+static_assert(TSplitMap::GetCellSize() == 16);
+
+template<typename TMap>
+void CheckSplitMap(TMap& map, const std::vector<TSplitEntry>& entries, ui32 prefix = 0) {
+    const ui32 bits = map.GetHashBitsConsumed();
+    const ui64 suffixRange = ui64(1) << (32 - bits);
+    std::vector<bool> found(entries.size());
+    size_t occupied = 0;
+    size_t slot = 0;
+    for (auto iter = map.Begin(); iter != map.End(); map.Advance(iter), ++slot) {
+        if (!map.IsValid(iter)) {
+            continue;
+        }
+        const auto psl = ReadUnaligned<typename TMap::TPSLStorage>(TMap::GetPslPtr(iter));
+        const ui64 key = map.GetKeyValue(iter);
+        UNIT_ASSERT(key < entries.size());
+        UNIT_ASSERT(!found[key]);
+        found[key] = true;
+        UNIT_ASSERT_VALUES_EQUAL(psl.Hash, entries[key].Hash);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(psl.Hash) / suffixRange, prefix);
+        const ui64 home = (ui64(psl.Hash) % suffixRange) * map.GetCapacity() / suffixRange;
+        UNIT_ASSERT_VALUES_EQUAL(psl.Distance, (slot + map.GetCapacity() - home) % map.GetCapacity());
+        ++occupied;
+    }
+    size_t expected = 0;
+    for (const auto& entry : entries) {
+        if (ui64(entry.Hash) / suffixRange != prefix) {
+            UNIT_ASSERT(!found[entry.Key]);
+            continue;
+        }
+        ++expected;
+        UNIT_ASSERT(found[entry.Key]);
+        bool isNew = true;
+        auto iter = map.Insert(entry.Key, entry.Hash, isNew);
+        UNIT_ASSERT(!isNew);
+        UNIT_ASSERT_VALUES_EQUAL(map.GetKeyValue(iter), entry.Key);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(occupied, expected);
+    UNIT_ASSERT_VALUES_EQUAL(map.GetSize(), expected);
+}
+
+struct TSplitFailingAllocator {
+    static inline i64 AllocationsBeforeFailure = -1;
+    static inline size_t LiveBytes = 0;
+
+    char* allocate(size_t size) {
+        if (AllocationsBeforeFailure == 0) {
+            throw std::bad_alloc();
+        }
+        if (AllocationsBeforeFailure > 0) {
+            --AllocationsBeforeFailure;
+        }
+        char* result = std::allocator<char>{}.allocate(size);
+        LiveBytes += size;
+        return result;
+    }
+
+    void deallocate(char* data, size_t size) noexcept {
+        LiveBytes -= size;
+        std::allocator<char>{}.deallocate(data, size);
+    }
+};
+
+}
+
 Y_UNIT_TEST_SUITE(TDqRhHashTest) {
+    Y_UNIT_TEST(TestSplit) {
+        for (const size_t parts : {2, 4, 128}) {
+            bool forbidEquality = false;
+            TSplitMap source(TSplitEqual{&forbidEquality}, 2048);
+            std::vector<TSplitEntry> entries;
+            auto add = [&](ui32 hash) {
+                const ui64 key = entries.size();
+                entries.push_back({key, hash});
+                bool isNew = false;
+                source.Insert(key, hash, isNew);
+                UNIT_ASSERT(isNew);
+            };
+            for (ui32 prefix = 0; prefix < 128; ++prefix) {
+                add(prefix << 25);
+                add((prefix << 25) + 1);
+                add((prefix << 25) | ((1u << 25) - 1));
+            }
+            for (size_t i = 0; i < 256; ++i) {
+                add(0xffffffffu);
+            }
+            std::vector<std::unique_ptr<TSplitMap>> maps;
+            std::vector<TSplitMap*> destinations;
+            for (size_t i = 0; i < parts; ++i) {
+                maps.push_back(std::make_unique<TSplitMap>(TSplitEqual{&forbidEquality}, i ? 2 : 2048));
+                destinations.push_back(maps.back().get());
+            }
+            const char* reusedBuffer = destinations[0]->Begin();
+            forbidEquality = true;
+            source.Split(destinations);
+            forbidEquality = false;
+            UNIT_ASSERT_VALUES_EQUAL(source.GetCapacity(), 2048);
+            UNIT_ASSERT_VALUES_EQUAL(source.GetHashBitsConsumed(), 0);
+            CheckSplitMap(source, entries);
+            UNIT_ASSERT(destinations[0]->Begin() == reusedBuffer);
+            for (ui32 i = 0; i < parts; ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(destinations[i]->GetHashBitsConsumed(), MostSignificantBit(parts));
+                UNIT_ASSERT(destinations[i]->GetSize() * 2 < destinations[i]->GetCapacity());
+                CheckSplitMap(*destinations[i], entries, i);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(TestSplitEmpty) {
+        TSplitMap source({}, 8);
+        TSplitMap left({}, 8);
+        TSplitMap right({}, 8);
+        std::array destinations{&left, &right};
+        source.Split(destinations);
+        for (auto* map : destinations) {
+            UNIT_ASSERT(map->Empty());
+            UNIT_ASSERT_VALUES_EQUAL(map->GetCapacity(), 8);
+            UNIT_ASSERT_VALUES_EQUAL(map->GetHashBitsConsumed(), 1);
+        }
+        bool isNew = false;
+        left.Insert(0, 0x10000000u, isNew);
+        UNIT_ASSERT(isNew);
+        right.Insert(1, 0xffffffffu, isNew);
+        UNIT_ASSERT(isNew);
+        const std::vector<TSplitEntry> entries{{0, 0x10000000u}, {1, 0xffffffffu}};
+        CheckSplitMap(left, entries, 0);
+        CheckSplitMap(right, entries, 1);
+        UNIT_ASSERT(source.Empty());
+    }
+
+    Y_UNIT_TEST(TestSplitThenGrow) {
+        TSplitMap source({}, 512);
+        TSplitMap left({}, 2);
+        TSplitMap right({}, 2);
+        std::array destinations{&left, &right};
+        std::vector<TSplitEntry> entries;
+        for (ui64 key = 0; key < 4096; ++key) {
+            const ui32 hash = key * 0x9e3779b9u;
+            entries.push_back({key, hash});
+            if (key == 128) {
+                source.Split(destinations);
+            }
+            auto& map = key < 128 ? source : *destinations[hash >> 31];
+            map.Prefetch(hash);
+            bool isNew = false;
+            map.Insert(key, hash, isNew);
+            UNIT_ASSERT(isNew);
+            map.CheckGrow();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(source.GetSize(), 128);
+        for (ui32 i = 0; i < destinations.size(); ++i) {
+            UNIT_ASSERT(destinations[i]->GetCapacity() > 2048);
+            CheckSplitMap(*destinations[i], entries, i);
+        }
+        for (const auto& entry : entries) {
+            bool isNew = true;
+            auto& map = *destinations[entry.Hash >> 31];
+            auto iter = map.InsertWithEqual(entry.Key + 10000, entry.Hash, isNew,
+                [](ui64 stored, ui64 probe) { return stored == probe - 10000; });
+            UNIT_ASSERT(!isNew);
+            UNIT_ASSERT_VALUES_EQUAL(map.GetKeyValue(iter), entry.Key);
+        }
+    }
+
+    Y_UNIT_TEST(TestSplitAgain) {
+        TSplitMap source({}, 1024);
+        TSplitMap left({}, 2);
+        TSplitMap right({}, 2);
+        std::array first{&left, &right};
+        std::vector<TSplitEntry> entries;
+        for (ui64 key = 0; key < 256; ++key) {
+            const ui32 hash = key * 0x01010101u;
+            entries.push_back({key, hash});
+            bool isNew = false;
+            source.Insert(key, hash, isNew);
+            UNIT_ASSERT(isNew);
+        }
+        source.Split(first);
+        TSplitMap secondLeft({}, 2);
+        TSplitMap secondRight({}, 2);
+        std::array second{&secondLeft, &secondRight};
+        right.Split(second);
+        UNIT_ASSERT_VALUES_EQUAL(secondLeft.GetHashBitsConsumed(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(secondRight.GetHashBitsConsumed(), 2);
+        CheckSplitMap(source, entries);
+        CheckSplitMap(left, entries, 0);
+        CheckSplitMap(right, entries, 1);
+        CheckSplitMap(secondLeft, entries, 2);
+        CheckSplitMap(secondRight, entries, 3);
+    }
+
+    Y_UNIT_TEST(TestSplitAllocationFailure) {
+        using TMap = TDqRobinHoodHashSet<ui64, TSplitEqual, TSplitFailingAllocator>;
+        UNIT_ASSERT_VALUES_EQUAL(TSplitFailingAllocator::LiveBytes, 0);
+        {
+            TMap source({}, 2048);
+            std::vector<TSplitEntry> entries;
+            for (ui64 key = 0; key < 512; ++key) {
+                const ui32 hash = key * 0x9e3779b9u;
+                entries.push_back({key, hash});
+                bool isNew = false;
+                source.Insert(key, hash, isNew);
+                UNIT_ASSERT(isNew);
+            }
+            std::array<TMap, 4> maps{{TMap({}, 2048), TMap({}, 2), TMap({}, 2), TMap({}, 2)}};
+            std::array destinations{&maps[0], &maps[1], &maps[2], &maps[3]};
+            const size_t allocated = TSplitFailingAllocator::LiveBytes;
+            Y_DEFER { TSplitFailingAllocator::AllocationsBeforeFailure = -1; };
+            for (i64 failAfter = 0; failAfter < 3; ++failAfter) {
+                TSplitFailingAllocator::AllocationsBeforeFailure = failAfter;
+                UNIT_ASSERT_EXCEPTION(source.Split(destinations), std::bad_alloc);
+                TSplitFailingAllocator::AllocationsBeforeFailure = -1;
+                UNIT_ASSERT_VALUES_EQUAL(TSplitFailingAllocator::LiveBytes, allocated);
+                CheckSplitMap(source, entries);
+                for (size_t i = 0; i < maps.size(); ++i) {
+                    UNIT_ASSERT(maps[i].Empty());
+                    UNIT_ASSERT_VALUES_EQUAL(maps[i].GetCapacity(), i ? 2 : 2048);
+                    UNIT_ASSERT_VALUES_EQUAL(maps[i].GetHashBitsConsumed(), 0);
+                }
+            }
+            source.Split(destinations);
+            for (ui32 i = 0; i < maps.size(); ++i) {
+                CheckSplitMap(maps[i], entries, i);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(TSplitFailingAllocator::LiveBytes, 0);
+    }
+
+    Y_UNIT_TEST(TestSplitInvalidDestinations) {
+        TSplitMap source({}, 8);
+        TSplitMap left({}, 8);
+        TSplitMap right({}, 8);
+        std::array<TSplitMap*, 3> nonPowerOfTwo{&left, &right, nullptr};
+        UNIT_ASSERT_EXCEPTION(source.Split(nonPowerOfTwo), yexception);
+        UNIT_ASSERT_EXCEPTION(source.Split(std::span<TSplitMap*>{}), yexception);
+        std::array single{&left};
+        UNIT_ASSERT_EXCEPTION(source.Split(single), yexception);
+        std::array duplicate{&left, &left};
+        UNIT_ASSERT_EXCEPTION(source.Split(duplicate), yexception);
+        std::array self{&left, &source};
+        UNIT_ASSERT_EXCEPTION(source.Split(self), yexception);
+        std::array<TSplitMap*, 2> missing{&left, nullptr};
+        UNIT_ASSERT_EXCEPTION(source.Split(missing), yexception);
+        bool isNew = false;
+        right.Insert(0, 0, isNew);
+        std::array nonempty{&left, &right};
+        UNIT_ASSERT_EXCEPTION(source.Split(nonempty), yexception);
+        UNIT_ASSERT(left.Empty());
+        UNIT_ASSERT_VALUES_EQUAL(left.GetHashBitsConsumed(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(right.GetSize(), 1);
+    }
+
     Y_UNIT_TEST_TWIN(TestDistribution, LargeValues) {
         // The test should run the initialization/verification loop for every single-value case
         // (nullable and non-nullable types - 9 types each currently excluding bool which has too few values to compute any distributions)

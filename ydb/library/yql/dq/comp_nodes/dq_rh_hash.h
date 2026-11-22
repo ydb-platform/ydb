@@ -5,7 +5,9 @@
 #include <util/system/types.h>
 #include <util/generic/bitops.h>
 #include <util/generic/yexception.h>
+#include <array>
 #include <span>
+#include <vector>
 
 #include <yql/essentials/minikql/mkql_rh_hash_utils.h>
 #include <yql/essentials/utils/is_pod.h>
@@ -99,14 +101,14 @@ public:
 
     template <typename TProbeEqual>
     Y_FORCE_INLINE char* InsertWithEqual(TKey key, const ui32 hash, bool& isNew, TProbeEqual&& equal) {
-        auto ptr = MakeIterator(hash, Data_, CapacityShift_);
+        auto ptr = MakeIterator(hash, Data_, CapacityShift_, HashLeftShift_);
         auto ret = InsertImpl(key, hash, isNew, Data_, DataEnd_, ptr, equal);
         Size_ += isNew ? 1 : 0;
         return ret;
     }
 
     Y_FORCE_INLINE void Prefetch(const ui32 hash) {
-        NYql::PrefetchForWrite(MakeIterator(hash, Data_, CapacityShift_));
+        NYql::PrefetchForWrite(MakeIterator(hash, Data_, CapacityShift_, HashLeftShift_));
     }
 
     // should be called after Insert if isNew is true
@@ -118,6 +120,107 @@ public:
 
     ui64 GetCapacity() const {
         return Capacity_;
+    }
+
+    ui32 GetHashBitsConsumed() const {
+        return HashLeftShift_ - 32;
+    }
+
+    // Copies entries without modifying the source; destinations must be distinct empty maps
+    // Allocation failure leaves every destination unchanged
+    void Split(std::span<TDqRobinHoodHashSet*> destinations) const {
+        const size_t count = destinations.size();
+        Y_ENSURE(count > 1 && (count & (count - 1)) == 0, "Split count must be a power of two greater than one");
+        const ui32 splitBits = MostSignificantBit(count);
+        const ui32 hashLeftShift = HashLeftShift_ + splitBits;
+        Y_ENSURE(hashLeftShift < 64, "Split must leave hash bits for slot selection");
+
+        struct TDestination {
+            TDqRobinHoodHashSet* Map;
+            char* Data;
+            char* DataEnd;
+            ui64 Size = 0;
+            ui64 Capacity;
+            ui32 CapacityShift;
+        };
+        std::vector<TDestination> targets(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto* map = destinations[i];
+            Y_ENSURE(map && map != this && map->Empty(), "Split requires empty destination maps distinct from the source");
+            for (size_t j = 0; j < i; ++j) {
+                Y_ENSURE(map != destinations[j], "Split destinations must be distinct");
+            }
+            targets[i] = {map, map->Data_, map->DataEnd_, 0, map->Capacity_, map->CapacityShift_};
+        }
+
+        auto getTarget = [&](ui32 hash) {
+            return (static_cast<ui64>(hash) << HashLeftShift_) >> (64 - splitBits);
+        };
+        for (auto iter = Begin(); iter != End(); Advance(iter)) {
+            const auto psl = ReadUnaligned<TPSLStorage>(GetPslPtr(iter));
+            if (psl.Distance >= 0) {
+                ++targets[getTarget(psl.Hash)].Size;
+            }
+        }
+
+        Y_DEFER {
+            for (auto& target : targets) {
+                if (target.Data != target.Map->Data_) {
+                    target.Map->Allocator_.deallocate(target.Data, target.DataEnd - target.Data);
+                }
+            }
+        };
+
+        // Finish all allocations before writing to reusable destination buffers
+        for (auto& target : targets) {
+            if (target.Size >= target.Capacity / 2) {
+                target.Capacity = FastClp2(2 * (target.Size + 1));
+                Y_ENSURE(target.Capacity > target.Size, "Split destination capacity overflow");
+                target.CapacityShift = 64 - MostSignificantBit(target.Capacity);
+                target.Map->Allocate(target.Capacity, target.Data, target.DataEnd);
+            }
+        }
+
+        struct TSplitRequest: TDqRobinHoodBatchRequestItem<TKey> {
+            size_t Target;
+        };
+        std::array<TSplitRequest, PrefetchBatchSize> batch;
+        ui32 batchLen = 0;
+        auto flush = [&]() {
+            for (ui32 i = 0; i < batchLen; ++i) {
+                const auto& request = batch[i];
+                const auto& target = targets[request.Target];
+                InsertUnique(request.GetKey(), TPSLStorage(request.Hash), target.Data, target.DataEnd, request.InitialIterator);
+            }
+            batchLen = 0;
+        };
+        for (auto iter = Begin(); iter != End(); Advance(iter)) {
+            const auto psl = ReadUnaligned<TPSLStorage>(GetPslPtr(iter));
+            if (psl.Distance < 0) {
+                continue;
+            }
+            auto& request = batch[batchLen++];
+            request.ConstructKey(GetKeyValue(iter));
+            request.Hash = psl.Hash;
+            request.Target = getTarget(psl.Hash);
+            const auto& target = targets[request.Target];
+            request.InitialIterator = MakeIterator(psl.Hash, target.Data, target.CapacityShift, hashLeftShift);
+            NYql::PrefetchForWrite(request.InitialIterator);
+            if (batchLen == batch.size()) {
+                flush();
+            }
+        }
+        flush();
+
+        for (auto& target : targets) {
+            auto& map = *target.Map;
+            std::swap(map.Data_, target.Data);
+            std::swap(map.DataEnd_, target.DataEnd);
+            map.Size_ = target.Size;
+            map.Capacity_ = target.Capacity;
+            map.CapacityShift_ = target.CapacityShift;
+            map.HashLeftShift_ = hashLeftShift;
+        }
     }
 
     void Clear() {
@@ -198,10 +301,10 @@ private:
         char* OriginalIterator;
     };
 
-    Y_FORCE_INLINE char* MakeIterator(const ui32 hash, char* data, ui32 capacityShift) {
-        // Use most significant bits; only top 32 bits of (hash << 32) can be non-zero, lower bits of the bucket will be zeroes when growing beyond 32-bit capacities.
+    static Y_FORCE_INLINE char* MakeIterator(const ui32 hash, char* data, ui32 capacityShift, ui32 hashLeftShift) {
+        // Use the most significant remaining hash bits; larger capacities leave zeroes in the lower slot bits
         // Affects performance somewhat but at least you can have humongous hash maps
-        ui64 bucket = (static_cast<ui64>(hash) << 32) >> capacityShift;
+        ui64 bucket = (static_cast<ui64>(hash) << hashLeftShift) >> capacityShift;
         char* ptr = data + GetCellSize() * bucket;
         return ptr;
     }
@@ -248,6 +351,11 @@ private:
             AdvancePointer(ptr, data, dataEnd);
         }
 
+        InsertUnique(key, psl, data, dataEnd, ptr);
+        return returnPtr;
+    }
+
+    static Y_FORCE_INLINE void InsertUnique(TKey key, TPSLStorage psl, char* data, char* dataEnd, char* ptr) {
         for (;;) {
             auto pslPtr = GetPslPtr(ptr);
             TPSLStorage pslData = ReadUnaligned<TPSLStorage>(pslPtr);
@@ -255,7 +363,7 @@ private:
             if (pslDistance < 0) {
                 WriteUnaligned<TPSLStorage>(pslPtr, psl);
                 SetKeyValue(ptr, key);
-                return returnPtr; // for original key
+                return;
             }
 
             if (psl.Distance > pslDistance) {
@@ -304,7 +412,7 @@ private:
 
             r.Hash = pslData.Hash;
 
-            r.InitialIterator = MakeIterator(r.Hash, newData, newCapacityShift);
+            r.InitialIterator = MakeIterator(r.Hash, newData, newCapacityShift, HashLeftShift_);
             NYql::PrefetchForWrite(r.InitialIterator);
         }
 
@@ -324,7 +432,7 @@ private:
         }
     }
 
-    void AdvancePointer(char*& ptr, char* begin, char* end) const {
+    static void AdvancePointer(char*& ptr, char* begin, char* end) {
         ptr += GetCellSize();
         ptr = (ptr == end) ? begin : ptr;
     }
@@ -350,6 +458,7 @@ private:
     ui64 Size_ = 0;
     ui64 Capacity_;
     ui32 CapacityShift_;
+    ui32 HashLeftShift_ = 32;
     TAllocator Allocator_;
     char* Data_ = nullptr;
     char* DataEnd_ = nullptr;

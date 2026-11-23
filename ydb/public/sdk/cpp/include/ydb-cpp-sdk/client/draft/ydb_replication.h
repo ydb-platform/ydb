@@ -6,6 +6,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/virtual_timestamp.h>
 
 #include <optional>
+#include <vector>
 
 #include <util/datetime/base.h>
 
@@ -16,6 +17,7 @@ namespace Ydb::Replication {
     class DescribeReplicationResult_Stats;
     class DescribeTransferResult;
     class DescribeTransferResult_Stats;
+    class DescribeReplicationResult_Item_ChecksumStatus;
 }
 
 namespace NYdb::inline Dev::NDraft {
@@ -32,7 +34,34 @@ struct TDescribeReplicationSettings: public TOperationRequestSettings<TDescribeR
     FLUENT_SETTING_DEFAULT(bool, IncludeStats, false);
 };
 
-struct TDescribeTransferSettings: public TDescribeReplicationSettings {
+struct TDescribeTransferSettings: public TDescribeReplicationSettings {};
+
+struct TTableChecksum {
+    uint64_t RowCount = 0;
+    // Uppercase hexadecimal hash with 16 (CityHash64), 32 (CityHash128), or 64 (Sha256) digits.
+    // An empty table has a zero in every digit.
+    std::string Hash;
+};
+
+struct TChecksumStatus {
+    struct TResult {
+        TTableChecksum Source;
+        TTableChecksum Destination;
+        bool Matches = false;
+        TInstant FinishedAt;
+        std::optional<NScheme::TVirtualTimestamp> SourceSnapshot;
+        std::optional<NScheme::TVirtualTimestamp> DestinationSnapshot;
+        // CityHash64, CityHash128, or Sha256, when reported by the server.
+        std::optional<std::string> Algorithm;
+    };
+
+    EStatus Status;
+    NYdb::NIssue::TIssues Issues;
+    TInstant FinishedAt;
+    // Completed comparisons, newest source snapshot first.
+    std::vector<TResult> LastResults;
+
+    explicit TChecksumStatus(const Ydb::Replication::DescribeReplicationResult_Item_ChecksumStatus& proto);
 };
 
 struct TStaticCredentials {
@@ -172,6 +201,7 @@ public:
         std::optional<std::string> SrcChangefeedName;
         // Issues reported for this item.
         NYdb::NIssue::TIssues Issues;
+        std::optional<TChecksumStatus> ChecksumStatus;
     };
 
     enum class EConsistencyLevel {

@@ -12,6 +12,7 @@
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/scheme/scheme_type_registry.h>
+#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tablet_flat/flat_row_versions.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
@@ -415,6 +416,9 @@ namespace TEvDataShard {
 
         EvDeltaKMeansRequest,
         EvDeltaKMeansResponse,
+
+        EvPublishChecksumResult,
+        EvPublishChecksumResultResponse,
 
         EvEnd
     };
@@ -1297,6 +1301,11 @@ namespace TEvDataShard {
                                                          NKikimrTxDataShard::TEvGetDataHistogramResponse,
                                                          TEvDataShard::EvGetDataHistogramResponse> {
     };
+
+    struct TEvPublishChecksumResult: TEventPB<TEvPublishChecksumResult, NKikimrChangeExchange::TCdcChecksumResult, EvPublishChecksumResult> {};
+
+    struct TEvPublishChecksumResultResponse
+        : TEventPB<TEvPublishChecksumResultResponse, NKikimrTxDataShard::TEvPublishChecksumResultResponse, EvPublishChecksumResultResponse> {};
 
     struct TEvRefreshVolatileSnapshotRequest
         : public TEventPB<TEvRefreshVolatileSnapshotRequest,

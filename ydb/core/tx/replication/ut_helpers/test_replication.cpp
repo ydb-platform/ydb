@@ -70,13 +70,11 @@ bool WaitFor(const std::function<bool()>& predicate, ui32 attempts,
 void CompleteSchemaChange(TTestEnv& env, ui64 controllerId, const TWorkerId& worker,
         const NKikimrReplication::TSchemaChange& schema)
 {
-    env.SendAsync(controllerId, MakeSchemaChangeReport(worker, schema, true));
-    env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-    env.SendAsync(controllerId, MakeSchemaChangeReport(worker, schema, false, true));
-    env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+    env.Send<TEvService::TEvSchemaChangeResult>(controllerId, MakeSchemaChangeReport(worker, schema, true));
+    env.Send<TEvService::TEvSchemaChangeResult>(controllerId, MakeSchemaChangeReport(worker, schema, false, true));
 }
 
-void CreateSourceTable(TTestEnv& env, const TString& name) {
+void CreateSourceTable(TTestEnv& env, const TString& name, TMaybe<ui32> partitions) {
     env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
         .Name = name,
         .KeyColumns = {"key"},
@@ -85,6 +83,7 @@ void CreateSourceTable(TTestEnv& env, const TString& name) {
             {.Name = "value", .Type = "Utf8"},
         },
         .ReplicationConfig = Nothing(),
+        .UniformPartitions = partitions,
     }));
 }
 
@@ -129,7 +128,9 @@ TReplicationTestInfo StartReplication(
         bool globalConsistency, bool withIndex,
         NKikimrSchemeOp::EIndexType indexType, bool mockService,
         TMaybe<bool> initialScan,
-        std::shared_ptr<std::atomic<ui32>> workerStarts)
+        std::shared_ptr<std::atomic<ui32>> workerStarts,
+        TMaybe<ui32> sourcePartitions,
+        TDuration commitInterval)
 {
     auto client = CreateTableClient(env);
     auto session = env.RunCall([&] {
@@ -149,7 +150,7 @@ TReplicationTestInfo StartReplication(
             });
             UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
         } else {
-            CreateSourceTable(env, Sprintf("table%i", i));
+            CreateSourceTable(env, Sprintf("table%i", i), sourcePartitions);
         }
     }
 
@@ -173,7 +174,7 @@ TReplicationTestInfo StartReplication(
     }
     if (globalConsistency) {
         params.push_back(R"(CONSISTENCY_LEVEL = "GLOBAL")");
-        params.push_back(R"(COMMIT_INTERVAL = Interval("PT10S"))");
+        params.push_back(Sprintf(R"(COMMIT_INTERVAL = Interval("PT%luS"))", commitInterval.Seconds()));
     }
     if (initialScan) {
         params.push_back(TStringBuilder() << "INITIAL_SCAN = " << (*initialScan ? "TRUE" : "FALSE"));
@@ -212,17 +213,18 @@ void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWork
     env.SendAsync(controllerId, status.Release());
 }
 
+ui32 ReadSchemaBarrierPhase(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
+    const auto result = ReadControllerQuery(env.GetRuntime(), controllerId, Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+        (return (AsList (SetResult 'Barrier (SelectRow 'Targets key '('SchemaBarrierPhase)))))
+    ))", worker.ReplicationId(), worker.TargetId()));
+    return result.GetValue().GetStruct(0).GetOptional().GetOptional().GetStruct(0).GetOptional().GetUint32();
+}
+
 void WaitForAppliedSchemaBarrier(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
     constexpr ui32 AppliedPhase = 3;
     const bool applied = WaitFor([&] {
-        NKikimrMiniKQL::TResult result;
-        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(env.GetRuntime(), controllerId, Sprintf(R"((
-            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
-            (return (AsList (SetResult 'Barrier (SelectRow 'Targets key '('SchemaBarrierPhase)))))
-        ))", worker.ReplicationId(), worker.TargetId()), result), NKikimrProto::OK);
-        const auto phase = result.GetValue().GetStruct(0).GetOptional().GetOptional()
-            .GetStruct(0).GetOptional().GetUint32();
-        return phase == AppliedPhase;
+        return ReadSchemaBarrierPhase(env, controllerId, worker) == AppliedPhase;
     }, 100, TDuration::MilliSeconds(20));
     UNIT_ASSERT_C(applied, "Schema barrier did not reach Applied");
 }

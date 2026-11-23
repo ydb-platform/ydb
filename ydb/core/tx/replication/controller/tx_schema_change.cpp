@@ -3,7 +3,7 @@
 #include "target_table.h"
 
 #include <ydb/core/base/path.h>
-
+#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
@@ -19,6 +19,13 @@ namespace {
 using TFamily = NKikimrReplication::TSchemaChange::TFamily;
 
 bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
+    if (schema.HasChecksumResult() || schema.HasChecksumCheckpoint()) {
+        const auto& metadata = schema.HasChecksumResult() ? schema.GetChecksumResult().GetMeta() : schema.GetChecksumCheckpoint().GetMeta();
+        return schema.HasVersion() && metadata.GetSnapshotStep() && metadata.GetSnapshotTxId() &&
+               TRowVersion::FromProto(schema.GetVersion()) == TRowVersion(metadata.GetSnapshotStep(), metadata.GetSnapshotTxId()) &&
+               (schema.HasChecksumResult() ? schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED
+                                           : schema.GetChecksumCheckpoint().GetPartitionCount() > 0);
+    }
     if (!schema.HasVersion() || !schema.GetSourceSchemaVersion()) {
         return false;
     }
@@ -167,6 +174,10 @@ void DeleteSchemaBarrierWorker(NIceDb::TNiceDb& db, const TWorkerId& id) {
 
 } // anonymous namespace
 
+size_t TController::TSchemaBarrier::ExpectedWorkerCount() const {
+    return Schema.HasChecksumCheckpoint() ? Schema.GetChecksumCheckpoint().GetPartitionCount() : ExpectedWorkers.size();
+}
+
 bool TController::IsReadingWorker(const TWorkerId& id) const {
     if (SplitMergeTransitions.IsParentRemovalRequested(id) || SplitMergeTransitions.IsTransitionCompleted(id)) {
         return false;
@@ -192,7 +203,7 @@ void TController::AddReadingSchemaBarrierWorker(TSchemaBarrier& barrier, const T
 bool TController::EraseSchemaBarrierWorker(const TWorkerId& id, NIceDb::TNiceDb& db, const TActorContext& ctx) {
     const auto key = std::make_pair(id.ReplicationId(), id.TargetId());
     const auto it = SchemaBarriers.find(key);
-    if (it == SchemaBarriers.end() || !it->second.ExpectedWorkers.contains(id)) {
+    if (it == SchemaBarriers.end() || it->second.Schema.HasChecksumCheckpoint() || !it->second.ExpectedWorkers.contains(id)) {
         return false;
     }
 
@@ -217,7 +228,7 @@ bool TController::AdvanceCollectingSchemaBarrier(
         const TActorContext& ctx)
 {
     if (barrier.Phase != ESchemaBarrierPhase::Collecting || barrier.ExpectedWorkers.empty()
-        || barrier.ReportedWorkers.size() != barrier.ExpectedWorkers.size())
+        || barrier.ReportedWorkers.size() != barrier.ExpectedWorkerCount())
     {
         return false;
     }
@@ -295,9 +306,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     };
 
     EReporterReply ReporterReply = EReporterReply::None;
-    bool StartAlter = false;
     bool RestartAlter = false;
-    bool ResumeDeferredAlters = false;
     bool RecheckHeartbeats = false;
     bool ProgressReplication = false;
     bool ProgressRemovedIndexes = false;
@@ -346,7 +355,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
 
         if (it == Self->SchemaBarriers.end()) {
-            if (!Self->IsReadingWorker(id)) {
+            if (!schema.HasChecksumCheckpoint() && !Self->IsReadingWorker(id)) {
                 YDB_LOG_ERROR_CTX(ctx, "Cannot establish schema barrier membership",
                     {"worker", id});
                 return nullptr;
@@ -355,21 +364,19 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             TSchemaBarrier barrier;
             barrier.Schema.CopyFrom(schema);
 
-            // Snapshot the complete current target membership before recording
-            // the first report. It is persisted in this same transaction, so
-            // recovery cannot observe a partially collected barrier.
-            for (const auto& [workerId, _] : Self->Workers) {
-                if (workerId.ReplicationId() != id.ReplicationId() || workerId.TargetId() != id.TargetId()) {
-                    continue;
+            // A checksum describes a historical cut, independent of the current
+            // worker roster. Descendants may start only after their parents drain.
+            if (!schema.HasChecksumCheckpoint()) {
+                for (const auto& [workerId, _] : Self->Workers) {
+                    if (workerId.ReplicationId() == id.ReplicationId() && workerId.TargetId() == id.TargetId()) {
+                        Self->AddReadingSchemaBarrierWorker(barrier, workerId, db);
+                    }
                 }
-
-                Self->AddReadingSchemaBarrierWorker(barrier, workerId, db);
-            }
-
-            if (barrier.ExpectedWorkers.empty() || !barrier.ExpectedWorkers.contains(id)) {
-                YDB_LOG_ERROR_CTX(ctx, "Cannot establish schema barrier membership",
-                    {"worker", id});
-                return nullptr;
+                if (!barrier.ExpectedWorkers.contains(id)) {
+                    YDB_LOG_ERROR_CTX(ctx, "Cannot establish schema barrier membership",
+                        {"worker", id});
+                    return nullptr;
+                }
             }
 
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
@@ -453,9 +460,6 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 .Update(NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Completed>(true));
         }
 
-        // The last completion is the durable point at which an Applied
-        // barrier ceases to hold lifecycle changes.
-        ResumeDeferredAlters = barrier.AreAllWorkersCompleted();
         ReporterReply = EReporterReply::Completed;
     }
 
@@ -646,7 +650,11 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             NIceDb::TNiceDb& db,
             const TActorContext& ctx)
     {
-        if (!barrier.ExpectedWorkers.contains(id)) {
+        // The source publishes this checkpoint only to the captured partitions.
+        // Each matching observation identifies one of them, even after a split.
+        if (relation == ESchemaChangeRelation::Same && barrier.Schema.HasChecksumCheckpoint()) {
+            barrier.ExpectedWorkers.insert(id);
+        } else if (!barrier.ExpectedWorkers.contains(id)) {
             YDB_LOG_ERROR_CTX(ctx, "Schema report from outside barrier membership",
                 {"worker", id});
             return;
@@ -680,12 +688,12 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 .Key(id.ReplicationId(), id.TargetId(), id.WorkerId())
                 .Update(
                     NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Reported>(true),
+                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Applied>(false),
+                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Completed>(false),
                     NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Offset>(record.GetOffset()));
         }
 
-        if (Self->AdvanceCollectingSchemaBarrier(key, barrier, db, ctx)) {
-            StartAlter = barrier.Phase == ESchemaBarrierPhase::Altering;
-        }
+        Self->AdvanceCollectingSchemaBarrier(key, barrier, db, ctx);
     }
 
     void HandleObservedReport(
@@ -728,20 +736,26 @@ public:
         }
 
         const auto key = std::make_pair(id.ReplicationId(), id.TargetId());
-        if (!Self->CompleteWorkerSets.contains(key)) {
-            YDB_LOG_NOTICE_CTX(ctx, "Schema report before complete worker set is ready",
-                {"worker", id});
-            return true;
-        }
-
         auto replication = Self->Find(key.first);
-        if (!replication) {
-            YDB_LOG_NOTICE_CTX(ctx, "Schema report for unknown replication",
+        if (!replication || !replication->FindTarget(key.second)) {
+            YDB_LOG_NOTICE_CTX(ctx, "Schema report for unknown replication target",
                 {"worker", id});
             return true;
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        if ((schema.HasChecksumCheckpoint() || schema.HasChecksumResult()) && Self->ObserveChecksum(key, schema, db, ctx.Now())) {
+            ReporterReply = record.GetCompleted() ? EReporterReply::Completed
+                : record.GetApplied() ? EReporterReply::Applied : EReporterReply::Release;
+            return true;
+        }
+        // Schema changes need the complete current roster. A checksum counts
+        // the partitions at publication, including workers that start later.
+        if (!schema.HasChecksumCheckpoint() && !Self->CompleteWorkerSets.contains(key)) {
+            YDB_LOG_NOTICE_CTX(ctx, "Schema report before complete worker set is ready",
+                {"worker", id});
+            return true;
+        }
         auto* barrierPtr = FindOrCreateBarrier(id, schema, key, db, ctx);
         if (!barrierPtr) {
             return true;
@@ -788,7 +802,6 @@ public:
                     NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(barrier.DstAlterTxId)
                 );
                 RestartAlter = true;
-                StartAlter = true;
             }
         }
 
@@ -839,28 +852,16 @@ public:
             Self->SendSchemaChangeResult(id, record.GetSchema(), record.GetOffset(), applied, completed, ctx);
         }
 
+        Self->ProgressChecksumsAndAlters(ctx);
         if (ReporterReply == EReporterReply::Release) {
             return;
         }
 
         Self->RunTxIndexBuild(ctx);
-        if (ResumeDeferredAlters) {
-            for (const auto replicationId : Self->DeferredAlters) {
-                if (!Self->HasPendingAlter(replicationId)) {
-                    ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
-                }
-            }
-        }
 
         if (RecheckHeartbeats) {
             Self->RunTxHeartbeat(ctx);
         }
-
-        if (!StartAlter) {
-            return;
-        }
-
-        Self->StartSchemaChangeDstAlter({id.ReplicationId(), id.TargetId()}, ctx);
     }
 };
 
@@ -873,11 +874,31 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     auto* target = FindTarget(id);
     auto replication = Find(key.first);
     auto it = SchemaBarriers.find(key);
-    if (!target || !replication || it == SchemaBarriers.end()) {
+    if (!target || !replication || it == SchemaBarriers.end() || it->second.ChecksumReplayPending) {
         return;
     }
 
     if (replication->GetState() == TReplication::EState::Removing) {
+        return;
+    }
+
+    if (it->second.Schema.HasChecksumCheckpoint()) {
+        const auto& control = it->second.Schema.GetChecksumCheckpoint().GetMeta();
+        const TRowVersion version(control.GetSnapshotStep(), control.GetSnapshotTxId());
+        if (const auto* attempt = ChecksumStates.at(key).Attempts.FindPtr(version)) {
+            if (attempt->HasFinishedAtUs() || attempt->HasDestinationSnapshot()) {
+                // The snapshot or terminal status is already durable. Just wake the target's pending barrier.
+                it->second.ChecksumReplayPending = true;
+                ctx.Send(ctx.SelfID, new TEvPrivate::TEvSchemaChangeDstAlterResult(key.first, key.second, 0));
+            } else {
+                const auto actor = ctx.Register(NChecksum::CreateSnapshot(
+                    ctx.SelfID, replication->GetDatabase(), target->GetDstPath(), TInstant::MicroSeconds(attempt->GetDeadlineUs())));
+                SchemaChangeDstAlterers.emplace(key, actor);
+            }
+        }
+        return;
+    }
+    if (HasChecksumReads(key)) {
         return;
     }
 
@@ -895,6 +916,9 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
 }
 
 void TController::StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx) {
+    if (auto* barrier = SchemaBarriers.FindPtr(key)) {
+        barrier->ChecksumReplayPending = false;
+    }
     const auto it = SchemaChangeDstAlterers.find(key);
     if (it == SchemaChangeDstAlterers.end()) {
         return;
@@ -1059,19 +1083,26 @@ public:
         return TXTYPE_SCHEMA_CHANGE_REPORT;
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         const auto key = std::make_pair(Event->Get()->ReplicationId, Event->Get()->TargetId);
         auto it = Self->SchemaBarriers.find(key);
-        auto alterer = Self->SchemaChangeDstAlterers.find(key);
-        if (alterer == Self->SchemaChangeDstAlterers.end() || alterer->second != Event->Sender) {
+        if (it == Self->SchemaBarriers.end()) {
             return true;
         }
-
-        if (it == Self->SchemaBarriers.end() || it->second.Phase != ESchemaBarrierPhase::Altering) {
-            return true;
+        const bool replay = Event->Sender == Self->SelfId();
+        if (replay) {
+            if (!it->second.ChecksumReplayPending) {
+                return true;
+            }
+            it->second.ChecksumReplayPending = false;
+        } else {
+            const auto alterer = Self->SchemaChangeDstAlterers.find(key);
+            if (alterer == Self->SchemaChangeDstAlterers.end() || alterer->second != Event->Sender) {
+                return true;
+            }
         }
 
-        if (it->second.DstAlterTxId != Event->Get()->DstAlterTxId) {
+        if (it->second.Phase != ESchemaBarrierPhase::Altering || it->second.DstAlterTxId != Event->Get()->DstAlterTxId) {
             return true;
         }
 
@@ -1092,6 +1123,10 @@ public:
             }
         }
 
+        if (it->second.Schema.HasChecksumCheckpoint() && !replay) {
+            Self->SaveChecksumSnapshot(key, Event->Get()->ChecksumSnapshot,
+                Event->Get()->ChecksumSnapshotStatus, db, ctx.Now());
+        }
         if (!Event->Get()->IsSuccess()) {
             auto replication = Self->Find(key.first);
             auto* target = replication ? replication->FindTarget(key.second) : nullptr;
@@ -1237,12 +1272,8 @@ public:
             Self->SendSchemaChangeResult(id, Schema, ReleaseOffsets.at(id), false, false, ctx);
         }
 
+        Self->ProgressChecksumsAndAlters(ctx);
         Self->RunTxIndexBuild(ctx);
-        for (const auto replicationId : Self->DeferredAlters) {
-            if (!Self->HasPendingAlter(replicationId)) {
-                ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
-            }
-        }
 
         Self->RunTxHeartbeat(ctx);
     }

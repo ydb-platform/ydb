@@ -126,7 +126,7 @@ public:
         if (Replication) {
             Replication->Progress(ctx);
         }
-        Self->MaybeResumeDeferredAlter(Ev->Get()->ReplicationId, ctx);
+        Self->ProgressChecksumsAndAlters(ctx);
     }
 
 }; // TTxDropDstResult
@@ -164,6 +164,18 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     db.Table<Schema::SrcStreams>().Key(rid, targetId).Delete();
     for (const auto wid : replication.FindTarget(targetId)->GetWorkers()) {
         db.Table<Schema::Workers>().Key(rid, targetId, wid).Delete();
+    }
+    if (auto it = ChecksumStates.find(std::make_pair(rid, targetId)); it != ChecksumStates.end()) {
+        const auto& checksums = it->second;
+        for (const auto& [version, _] : checksums.Attempts) {
+            db.Table<Schema::ChecksumResults>().Key(rid, targetId, version.Step, version.TxId).Delete();
+        }
+        for (const auto& [version, _] : checksums.Results) {
+            if (!checksums.Attempts.contains(version)) {
+                db.Table<Schema::ChecksumResults>().Key(rid, targetId, version.Step, version.TxId).Delete();
+            }
+        }
+        ChecksumStates.erase(it);
     }
     if (const auto build = IndexBuilds.find({rid, targetId}); build != IndexBuilds.end()) {
         for (const auto& assigned : build->second.GetAssignments()) {

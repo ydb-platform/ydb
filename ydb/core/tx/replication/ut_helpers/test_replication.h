@@ -31,7 +31,7 @@ bool WaitFor(const std::function<bool()>& predicate, ui32 attempts = 50, TDurati
 
 void CompleteSchemaChange(TTestEnv& env, ui64 controllerId, const TWorkerId& worker, const NKikimrReplication::TSchemaChange& schema);
 
-void CreateSourceTable(TTestEnv& env, const TString& name);
+void CreateSourceTable(TTestEnv& env, const TString& name, TMaybe<ui32> partitions = Nothing());
 
 NYdb::NTable::TTableClient CreateTableClient(TTestEnv& env);
 
@@ -41,9 +41,12 @@ NYdb::NTable::TSession CreateTableSession(TTestEnv& env, NYdb::NTable::TTableCli
 
 TReplicationTestInfo StartReplication(TTestEnv& env, int targetCount = 1, const TString& token = "root@builtin", bool globalConsistency = false,
     bool withIndex = false, NKikimrSchemeOp::EIndexType indexType = NKikimrSchemeOp::EIndexTypeGlobal, bool mockService = true,
-    TMaybe<bool> initialScan = Nothing(), std::shared_ptr<std::atomic<ui32>> workerStarts = {});
+    TMaybe<bool> initialScan = Nothing(), std::shared_ptr<std::atomic<ui32>> workerStarts = {}, TMaybe<ui32> sourcePartitions = Nothing(),
+    TDuration commitInterval = TDuration::Seconds(10));
 
 void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers);
+
+ui32 ReadSchemaBarrierPhase(TTestEnv& env, ui64 controllerId, const TWorkerId& worker);
 
 void WaitForAppliedSchemaBarrier(TTestEnv& env, ui64 controllerId, const TWorkerId& worker);
 

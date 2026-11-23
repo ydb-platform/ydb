@@ -1,5 +1,6 @@
 option cc_enable_arenas = true;
 
+import "ydb/core/protos/change_exchange.proto";
 import "ydb/library/actors/protos/actors.proto";
 import "ydb/core/protos/base.proto";
 import "ydb/core/scheme/protos/type_info.proto";
@@ -517,6 +518,7 @@ message TDropVolatileSnapshot {
 message TSnapshotTransaction {
     optional TCreateVolatileSnapshot CreateVolatileSnapshot = 1;
     optional TDropVolatileSnapshot DropVolatileSnapshot = 2;
+    optional NKikimrChangeExchange.TCdcChecksumCheckpoint ChecksumCheckpoint = 3;
 }
 
 message TMvccRemovedRowVersions {
@@ -1574,6 +1576,10 @@ message TEvGetDataHistogramResponse {
 
     optional TStatus Status = 1;
     repeated TTableHistograms TableHistograms = 2;
+}
+
+message TEvPublishChecksumResultResponse {
+    optional Ydb.StatusIds.StatusCode Status = 1;
 }
 
 message TEvRefreshVolatileSnapshotRequest {

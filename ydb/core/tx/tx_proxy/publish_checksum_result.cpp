@@ -1,0 +1,158 @@
+#include "resolvereq.h"
+
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/tx/datashard/datashard.h>
+
+#include <ydb/library/actors/core/actor_bootstrapped.h>
+
+namespace NKikimr::NTxProxy {
+namespace {
+
+class TPublishChecksumResultReq: public TActorBootstrapped<TPublishChecksumResultReq> {
+    using EStatus = TEvTxUserProxy::TEvProposeTransactionStatus::EStatus;
+    using TCodes = NKikimrIssues::TStatusIds;
+
+    const TTxProxyServices Services;
+    TEvTxUserProxy::TEvProposeTransaction::TPtr Request;
+    TActorId Resolver;
+    TTableId TableId;
+    ui64 Shard = 0;
+    ui64 Attempt = 0;
+    bool MayHavePublished = false;
+
+    const NKikimrTxUserProxy::TPublishChecksumResult& Publication() const {
+        return Request->Get()->Record.GetTransaction().GetPublishChecksumResult();
+    }
+
+    void Resolve() {
+        TVector<TResolveTableRequest> tables(1);
+        tables.front().TablePath = Publication().GetTablePath();
+        Resolver = Register(CreateResolveTablesActor(SelfId(), 0, Services, std::move(tables), Request->Get()->Record.GetDatabaseName()));
+    }
+
+    void Reply(EStatus status, TCodes::EStatusCode code) {
+        // A precondition failure lets the publisher replace a success with a failure.
+        // Once a previous enqueue may have committed, only the original result is safe to send.
+        if (MayHavePublished && (status == EStatus::WrongRequest || status == EStatus::ExecAborted)) {
+            status = EStatus::ProxyShardUnknown;
+            code = TCodes::REJECTED;
+        }
+        auto reply = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(status);
+        reply->Record.SetStatusCode(code);
+        Send(Request->Sender, reply.Release(), 0, Request->Cookie);
+        if (Resolver) {
+            Send(Resolver, new TEvents::TEvPoison());
+        }
+        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+        PassAway();
+    }
+
+    void Retry() {
+        if (Shard) {
+            Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(TableId, {}));
+            Shard = 0;
+        }
+        Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup(1));
+    }
+
+    void Handle(TEvResolveTablesResponse::TPtr& ev) {
+        Resolver = {};
+        const auto& resolved = *ev->Get();
+        if (resolved.Status == EStatus::ProxyShardNotAvailable) {
+            return Retry();
+        }
+        if (resolved.Status != EStatus::ProxyResolved) {
+            return Reply(resolved.Status, resolved.StatusCode);
+        }
+        if (resolved.Tables.size() != 1) {
+            return Reply(EStatus::ResolveError, TCodes::SCHEME_ERROR);
+        }
+        const auto& entry = resolved.Tables.front();
+        TableId = entry.TableId;
+        if (entry.Kind != NSchemeCache::TSchemeCacheNavigate::KindTable || !entry.KeyDescription ||
+            TableId.PathId != TPathId::FromProto(Publication().GetResult().GetMeta().GetTableId()) || TSysTables::IsSystemTable(TableId)) {
+            return Reply(EStatus::ResolveError, TCodes::SCHEME_ERROR);
+        }
+        const auto& token = Request->Get()->Record.GetUserToken();
+        const auto& security = entry.KeyDescription->SecurityObject;
+        if (!token.empty() && security &&
+            !security->CheckAccess(NACLib::DescribeSchema | NACLib::SelectRow | NACLib::AlterSchema, NACLib::TUserToken(token))) {
+            return Reply(EStatus::AccessDenied, TCodes::ACCESS_DENIED);
+        }
+        const auto& partitions = entry.KeyDescription->GetPartitions();
+        if (partitions.empty()) {
+            return Reply(EStatus::ResolveError, TCodes::SCHEME_ERROR);
+        }
+        Shard = partitions.front().ShardId;
+        auto request = MakeHolder<TEvDataShard::TEvPublishChecksumResult>();
+        request->Record = Publication().GetResult();
+        ++Attempt;
+        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(request.Release(), Shard, true, Attempt), 0, Attempt);
+    }
+
+    void Handle(TEvDataShard::TEvPublishChecksumResultResponse::TPtr& ev) {
+        if (!Shard || ev->Cookie != Attempt) {
+            return;
+        }
+        switch (ev->Get()->Record.GetStatus()) {
+            case Ydb::StatusIds::SUCCESS:
+                return Reply(EStatus::ExecComplete, TCodes::SUCCESS);
+            case Ydb::StatusIds::UNAVAILABLE:
+                return Retry();
+            case Ydb::StatusIds::OVERLOADED:
+                return Reply(EStatus::ProxyShardOverloaded, TCodes::OVERLOADED);
+            case Ydb::StatusIds::PRECONDITION_FAILED:
+                return Reply(EStatus::WrongRequest, TCodes::BAD_REQUEST);
+            default:
+                return Reply(EStatus::ExecError, TCodes::ERROR);
+        }
+    }
+
+    void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
+        if (Shard == ev->Get()->TabletId && ev->Cookie == Attempt) {
+            MayHavePublished |= !ev->Get()->NotDelivered;
+            Retry();
+        }
+    }
+
+public:
+    TPublishChecksumResultReq(const TTxProxyServices& services, TEvTxUserProxy::TEvProposeTransaction::TPtr request)
+        : Services(services)
+        , Request(std::move(request))
+    {
+    }
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+        if (!AppData()->FeatureFlags.GetEnableAsyncReplicationChecksumCheck() || Publication().GetTablePath().empty() ||
+            !Publication().GetResult().HasMeta()) {
+            return Reply(EStatus::WrongRequest, TCodes::BAD_REQUEST);
+        }
+        const auto& record = Request->Get()->Record;
+        Schedule(record.HasExecTimeoutPeriod() ? TDuration::MilliSeconds(record.GetExecTimeoutPeriod()) : TDuration::Seconds(30),
+            new TEvents::TEvWakeup());
+        Resolve();
+    }
+
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvResolveTablesResponse, Handle);
+            hFunc(TEvDataShard::TEvPublishChecksumResultResponse, Handle);
+            hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
+            case TEvents::TEvWakeup::EventType:
+                if (ev->Get<TEvents::TEvWakeup>()->Tag) {
+                    return Resolve();
+                }
+                return Reply(EStatus::ExecTimeout, TCodes::TIMEOUT);
+        }
+    }
+};
+
+}   // namespace
+
+IActor* CreatePublishChecksumResultReq(const TTxProxyServices& services, TEvTxUserProxy::TEvProposeTransaction::TPtr request) {
+    return new TPublishChecksumResultReq(services, std::move(request));
+}
+
+}   // namespace NKikimr::NTxProxy

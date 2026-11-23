@@ -1,4 +1,8 @@
 import "google/protobuf/empty.proto";
+import "ydb/core/scheme/protos/pathid.proto";
+import "ydb/public/api/protos/draft/ydb_replication.proto";
+import "ydb/public/api/protos/ydb_status_codes.proto";
+import "ydb/public/api/protos/ydb_issue_message.proto";
 
 package NKikimrChangeExchange;
 option java_package = "ru.yandex.kikimr.proto";
@@ -39,6 +43,37 @@ message TSchemaChange {
 message TCdcHeartbeat {
 }
 
+// A table-scoped checkpoint and its terminal result share one identity. The
+// stream membership is frozen at creation; names are never used for replay.
+message TCdcChecksumMetadata {
+    optional NKikimrProto.TPathID TableId = 1;
+    optional uint64 SnapshotStep = 2;
+    optional uint64 SnapshotTxId = 3;
+    optional string Algorithm = 4 [default = "CityHash64"];
+    optional uint32 AlgorithmVersion = 5 [default = 1];
+    message TStream {
+        optional NKikimrProto.TPathID PathId = 1;
+        optional string Name = 2;
+        repeated uint32 PartitionIds = 3;
+        optional NKikimrProto.TPathID TopicId = 4;
+    }
+    repeated TStream Streams = 6;
+    optional uint64 TableSchemaVersion = 7;
+}
+
+message TCdcChecksumCheckpoint {
+    optional TCdcChecksumMetadata Meta = 1;
+    optional uint64 DeadlineUs = 2;
+    optional uint32 PartitionCount = 3;
+}
+
+message TCdcChecksumResult {
+    optional TCdcChecksumMetadata Meta = 1;
+    optional Ydb.Replication.TableChecksum Checksum = 2;
+    optional Ydb.StatusIds.StatusCode Status = 3;
+    repeated Ydb.Issue.IssueMessage Issues = 4;
+}
+
 message TChangeRecord {
     optional uint64 Order = 1;
     optional uint64 Group = 2;
@@ -52,6 +87,8 @@ message TChangeRecord {
         TCdcHeartbeat CdcHeartbeat = 9;
         TDataChange IncrementalRestore = 10;
         TSchemaChange CdcSchemaChange = 11;
+        TCdcChecksumCheckpoint CdcChecksumCheckpoint = 12;
+        TCdcChecksumResult CdcChecksumResult = 13;
     }
 }
 

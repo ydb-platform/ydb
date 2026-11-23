@@ -1,6 +1,7 @@
 #include "change_record_cdc_serializer.h"
 #include "change_record.h"
 #include "type_serialization.h"
+#include <ydb/core/change_exchange/cdc_checksum.h>
 
 #include <ydb/core/change_exchange/visitor.h>
 #include <ydb/core/io_formats/json/json.h>
@@ -83,7 +84,10 @@ public:
                 cmd.SetChoosePartitionKey(TSerializedCellVec::Serialize(record.GetKey()));
             }
             return SerializeDataChange(cmd, record);
+        case TChangeRecord::EKind::CdcChecksumResult:
+            return SerializeDataChange(cmd, record);
         case TChangeRecord::EKind::CdcSchemaChange:
+        case TChangeRecord::EKind::CdcChecksumCheckpoint:
             return SerializeSchemaChange(cmd, record);
         case TChangeRecord::EKind::CdcHeartbeat:
             return SerializeHeartbeat(cmd, record);
@@ -567,6 +571,14 @@ protected:
 
     void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record) override {
         switch (record.GetKind()) {
+        case TChangeRecord::EKind::CdcChecksumCheckpoint:
+        case TChangeRecord::EKind::CdcChecksumResult: {
+            NKikimrChangeExchange::TChangeRecord proto;
+            record.Serialize(proto);
+            json = proto.HasCdcChecksumCheckpoint() ? NChangeExchange::SerializeCdcChecksum(proto.GetCdcChecksumCheckpoint())
+                                                    : NChangeExchange::SerializeCdcChecksum(proto.GetCdcChecksumResult());
+            return;
+        }
         case TChangeRecord::EKind::AsyncIndex:
         case TChangeRecord::EKind::CdcDataChange:
             return SerializeDataChange(json, record);
@@ -872,6 +884,13 @@ void IChangeRecordSerializer::Serialize(TCmdWrite& cmd, const NChangeExchange::I
 
 TString TChangeRecord::GetPartitionKey() const {
     if (PartitionKey) {
+        return *PartitionKey;
+    }
+
+    if (Kind == EKind::CdcChecksumResult) {
+        // Results have no row key. One stable routing key delivers each result
+        // to a single partition and preserves its destination across retries.
+        PartitionKey.ConstructInPlace(MD5::Calc("checksum_result"));
         return *PartitionKey;
     }
 

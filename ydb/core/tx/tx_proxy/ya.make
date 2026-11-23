@@ -15,6 +15,7 @@ SRCS(
     read_table_impl.cpp
     resolvereq.cpp
     rpc_long_tx.cpp
+    publish_checksum_result.cpp
     snapshotreq.cpp
     commitreq.cpp
     upload_columns.cpp

@@ -330,6 +330,11 @@ private:
             }
         }
 
+        const auto& physical = queryCtx->PreparingQuery->GetPhysicalQuery();
+        if (physical.TransactionsSize() && physical.GetTransactions(0).GetSchemeOperation().HasPublishChecksum()) {
+            return MakeKikimrResultHolder(PrepareChecksumPublication(*SessionCtx, cluster, dataQueryBlocks, ctx));
+        }
+
         const bool sysColumnsEnabled = TransformCtx->Config->SystemColumnsEnabled();
         auto kqlQueryBlocks = [&] {
             TCompileTraceScope traceScope(queryCtx->CompileTrace.Get(), TCompileTraceLevels::Step, "Build KQL query");

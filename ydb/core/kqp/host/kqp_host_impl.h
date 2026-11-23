@@ -262,6 +262,9 @@ public:
         const NYql::IKikimrQueryExecutor::TExecuteSettings& settings) = 0;
 };
 
+IKqpRunner::TQueryResult PrepareChecksumPublication(
+    NYql::TKikimrSessionContext& session, const TString& cluster, const NYql::NNodes::TKiDataQueryBlocks& blocks, NYql::TExprContext& ctx);
+
 TIntrusivePtr<IKqpRunner> CreateKqpRunner(TIntrusivePtr<IKqpGateway> gateway, const TString& cluster,
     const TIntrusivePtr<NYql::TTypeAnnotationContext>& typesCtx, const TIntrusivePtr<NYql::TKikimrSessionContext>& sessionCtx,
     const TIntrusivePtr<TKqlTransformContext>& transformCtx, const NMiniKQL::IFunctionRegistry& funcRegistry, TActorSystem* actorSystem,

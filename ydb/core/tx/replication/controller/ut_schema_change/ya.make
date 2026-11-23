@@ -10,15 +10,18 @@ PEERDIR(
     ydb/core/tx/replication/ut_helpers
     ydb/core/wrappers/ut_helpers
     ydb/library/aws_init
+    ydb/library/yql/udfs/digest
     ydb/public/lib/yson_value
     ydb/public/sdk/cpp/src/client/export
     ydb/public/sdk/cpp/src/client/import
     ydb/public/sdk/cpp/src/client/operation
     library/cpp/testing/unittest
+    yql/essentials/udfs/common/digest
 )
 
 SRCS(
     bootstrap_ut.cpp
+    checksum_ut.cpp
     dst_delivery_retry_ut.cpp
     schema_change_ut.cpp
 )

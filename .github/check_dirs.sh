@@ -19,6 +19,7 @@ declare -A top_dirs=(
     [yql/]=1,
     [vendor/]=1,
     [devtools/]=1,
+    [.agents/]=1,
 )
 
 cd $GIT_URL
@@ -35,4 +36,3 @@ do
         exit 1
     fi
 done
-

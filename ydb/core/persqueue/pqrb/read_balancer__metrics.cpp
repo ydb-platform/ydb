@@ -4,6 +4,11 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/persqueue/common/percentiles.h>
 #include <ydb/core/persqueue/events/topic_sqs_action_metrics.h>
+<<<<<<< HEAD
+=======
+#include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/metrics/metrics.h>
+>>>>>>> 7942b67555b (LOGBROKER-10828 Disable metrics in pqrb by flag (#60205))
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/library/actors/core/actor.h>
@@ -229,7 +234,21 @@ const absl::flat_hash_map<ui32, TPartitionMetrics>& TTopicMetricsHandler::GetPar
 }
 
 void TTopicMetricsHandler::Initialize(const NKikimrPQ::TPQTabletConfig& tabletConfig, const TDatabaseInfo& database, const TString& topicPath, const NActors::TActorContext& ctx) {
-    if (DynamicCounters) {
+    if (tabletConfig.HasMetricsLevel() && tabletConfig.GetMetricsLevel() == METRICS_LEVEL_DISABLED) {
+        // Releasing expiring counters removes them from monitoring on the next scrape.
+        ActivePartitionCountCounter.Reset();
+        InactivePartitionCountCounter.Reset();
+        PartitionLabeledCounters = {};
+        PartitionExtendedLabeledCounters = {};
+        PartitionKeyCompactionLabeledCounters = {};
+        ConsumerCounters.clear();
+        SqsMetricsHandler_.reset();
+        DynamicCounters.Reset();
+        return;
+    }
+
+    // UpdateConfig can run before the database metadata arrives from SchemeCache.
+    if (DynamicCounters || database.DatabasePath.empty()) {
         return;
     }
 
@@ -302,9 +321,7 @@ void TTopicMetricsHandler::InitializeKeyCompactionCounters(const NKikimrPQ::TPQT
 }
 
 void TTopicMetricsHandler::UpdateConfig(const NKikimrPQ::TPQTabletConfig& tabletConfig, const TDatabaseInfo& database, const TString& topicPath, const NActors::TActorContext& ctx) {
-    Y_UNUSED(database);
-    Y_UNUSED(topicPath);
-
+    Initialize(tabletConfig, database, topicPath, ctx);
     if (!DynamicCounters) {
         return;
     }
@@ -336,7 +353,7 @@ void TTopicMetricsHandler::Handle(NKikimrPQ::TStatusResponse_TPartResult&& parti
 }
 
 void TTopicMetricsHandler::UpdateMetrics() {
-    if (!DynamicCounters || PartitionStatuses.empty()) {
+    if (PartitionStatuses.empty()) {
         return;
     }
 
@@ -357,6 +374,11 @@ void TTopicMetricsHandler::UpdateMetrics() {
     PartitionStatuses.erase(PartitionStatuses.begin(), PartitionStatuses.end());
 
     TopicMetrics = collector.TopicMetrics;
+
+    // Internal statistics are also used by SchemeShard when monitoring is disabled.
+    if (!DynamicCounters) {
+        return;
+    }
 
     SetCounters(PartitionLabeledCounters, collector.PartitionLabeledCounters);
     SetCounters(PartitionExtendedLabeledCounters, collector.PartitionExtendedLabeledCounters);

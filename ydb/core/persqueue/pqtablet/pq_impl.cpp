@@ -384,6 +384,9 @@ bool TPersQueue::IsTopicMutateDisabled(const TActorContext& ctx) const {
 }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+>>>>>>> f7ce26b1a22 (LOGBROKER-10811 Reject prohibited topic writes before partition selection and MLP tablet calls (#60527))
 bool TPersQueue::IsConsumerOffsetCommitDisabled(const TString& consumerName, const TActorContext& ctx) const {
     if (!ReplicationEnabled(Config) || AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled()) {
         return false;
@@ -2714,6 +2717,18 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         return;
     }
 
+<<<<<<< HEAD
+=======
+    // Write sessions and MLP reject earlier, but late requests and protocols without
+    // that check (e.g. kafka_proxy) must still be stopped here.
+    if (req.CmdWriteSize() > 0) {
+        if (const auto error = GetWriteModeError(Config)) {
+            ReplyError(ctx, responseCookie, error->Code, error->Reason);
+            return;
+        }
+    }
+
+>>>>>>> f7ce26b1a22 (LOGBROKER-10811 Reject prohibited topic writes before partition selection and MLP tablet calls (#60527))
     if (IsTopicMutateDisabled(ctx)
 <<<<<<< HEAD
         && req.CmdWriteSize() > 0)

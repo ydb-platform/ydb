@@ -45,6 +45,9 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
 
     bool IsTopicMutateDisabled(const TActorContext& ctx) const;
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+>>>>>>> f7ce26b1a22 (LOGBROKER-10811 Reject prohibited topic writes before partition selection and MLP tablet calls (#60527))
     bool IsConsumerOffsetCommitDisabled(const TString& consumerName, const TActorContext& ctx) const;
 =======
 >>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))

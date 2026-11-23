@@ -370,7 +370,11 @@ Y_UNIT_TEST_SUITE(TDqRhHashTest) {
             bool isNew = false;
             map.Insert(key, hash, isNew);
             UNIT_ASSERT(isNew);
+            const auto capacity = map.GetCapacity();
             map.CheckGrow();
+            if (key >= 128 && map.GetCapacity() != capacity) {
+                UNIT_ASSERT_VALUES_EQUAL(map.GetCapacity(), capacity * 2);
+            }
         }
         UNIT_ASSERT_VALUES_EQUAL(source.GetSize(), 128);
         for (ui32 i = 0; i < destinations.size(); ++i) {

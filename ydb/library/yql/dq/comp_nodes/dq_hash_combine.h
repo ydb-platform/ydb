@@ -18,6 +18,7 @@ struct TDqHashCombineTestState {
         size_t Capacity = 0;
     };
     std::vector<TMapState> Maps;
+    bool MapsSplit = false;
     bool BypassActivated = false;
     bool FastFinalizeEnabled = false;
     size_t SpillingBucketsRead = 0;
@@ -32,6 +33,7 @@ public:
     virtual void DisableKeyPassthrough(const bool disable) = 0;
     virtual void SetTestStateCallback(const TTestStateCallback& callback) = 0;
     virtual void SetStateSnapshotOnDestroy(const TTestStateSnapshotCallback& callback) = 0;
+    virtual void SetAggregationSplitRowCount(size_t rowCount) = 0;
 };
 
 static constexpr const size_t DqAggregationPrefetchBatchSize = 10;

@@ -6,6 +6,8 @@
 #include <util/generic/bitops.h>
 #include <util/generic/yexception.h>
 #include <array>
+#include <algorithm>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -135,6 +137,11 @@ public:
         const ui32 hashLeftShift = HashLeftShift_ + splitBits;
         Y_ENSURE(hashLeftShift < 64, "Split must leave hash bits for slot selection");
 
+        std::vector<TDqRobinHoodHashSet*> sortedMaps(destinations.begin(), destinations.end());
+        std::sort(sortedMaps.begin(), sortedMaps.end(), std::less<TDqRobinHoodHashSet*>{});
+        Y_ENSURE(std::adjacent_find(sortedMaps.begin(), sortedMaps.end()) == sortedMaps.end(),
+            "Split destinations must be distinct");
+
         struct TDestination {
             TDqRobinHoodHashSet* Map;
             char* Data;
@@ -147,9 +154,6 @@ public:
         for (size_t i = 0; i < count; ++i) {
             auto* map = destinations[i];
             Y_ENSURE(map && map != this && map->Empty(), "Split requires empty destination maps distinct from the source");
-            for (size_t j = 0; j < i; ++j) {
-                Y_ENSURE(map != destinations[j], "Split destinations must be distinct");
-            }
             targets[i] = {map, map->Data_, map->DataEnd_, 0, map->Capacity_, map->CapacityShift_};
         }
 
@@ -385,7 +389,7 @@ private:
     }
 
     Y_NO_INLINE void Grow() {
-        auto newCapacity = Capacity_ * CalculateRHHashTableGrowFactor(Capacity_);
+        auto newCapacity = Capacity_ * (HashLeftShift_ == 32 ? CalculateRHHashTableGrowFactor(Capacity_) : 2);
         ui32 newCapacityShift = 64 - MostSignificantBit(newCapacity);
         char *newData, *newDataEnd;
         Allocate(newCapacity, newData, newDataEnd);

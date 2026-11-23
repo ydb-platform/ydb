@@ -773,15 +773,19 @@ constexpr const size_t LowerFixedRowCount = 1024ULL; // minimum viable hash tabl
 constexpr const size_t UpperFixedRowCount = 128 * 1024ULL; // maximum hash table size, rows (fixed constant for now)
 constexpr const size_t BucketBits = 7;
 constexpr const size_t NumBuckets = 1ULL << BucketBits;
-constexpr size_t NumMaps = 128;
-static_assert(NumMaps > 0 && (NumMaps & (NumMaps - 1)) == 0);
-constexpr size_t InitialAggregationMapRowCount = 128ULL * 1024 / NumMaps;
+constexpr ui32 AggregationMapBits = 7;
+constexpr size_t AggregationSplitRowCount = 2048ULL * 1024;
+static_assert(AggregationMapBits > 0 && AggregationMapBits < 32);
+static_assert(AggregationSplitRowCount > 0);
+constexpr size_t NumMaps = 1ULL << AggregationMapBits;
+constexpr size_t InitialAggregationMapRowCount = 64ULL * 1024;
 constexpr const size_t SpillingIoBuffer = 5_MB;
 constexpr const size_t StorageArenaMinSize = 32_MB;
 
 struct TDqHashCombineTestParams
 {
     bool DisableKeyPassthrough = false;
+    size_t SplitRowCount = AggregationSplitRowCount;
     TTestStateCallback StateCallback;
     TTestStateSnapshotCallback StateSnapshotOnDestroy;
 };
@@ -942,7 +946,7 @@ protected:
             UDF_LOG(Logger, LogComponent, NUdf::ELogLevel::Debug, TStringBuilder() << "Spilled state bucket " << i << ": " << bucketEntries << " entries");
         }
 
-        ClearMaps();
+        ResetMaps();
         StoreContainsPackedRecords = false;
         Store->Format(NumBuckets, sizeof(TUnboxedValuePod) * InputUnpackedWidth);
     }
@@ -1020,8 +1024,7 @@ protected:
     {
         // Run aggregation on a single bucket
 
-        // TODO: maybe reallocate?
-        ClearMaps();
+        ResetMaps();
 
         TTaskSpillage& currentSpill = SpillingStack.back();
 
@@ -1073,6 +1076,10 @@ protected:
 
                 MKQL_ENSURE(isNew, "Every key in the spilled state must be unique");
                 ++TotalRowCount;
+                const auto& subMap = CheckAutoGrowMap(rhHash, true);
+                if (subMap.Map->GetSize() > subMap.MaxRowCount) {
+                    throw TMemoryLimitExceededException();
+                }
             }
         }
 
@@ -1145,8 +1152,8 @@ protected:
                 }
 
                 if (isNew) {
-                    CheckAutoGrowMap(subMap, true);
-                    if (map->GetSize() > subMap.MaxRowCount) {
+                    const auto& grownSubMap = CheckAutoGrowMap(rhHash, true);
+                    if (grownSubMap.Map->GetSize() > grownSubMap.MaxRowCount) {
                         throw TMemoryLimitExceededException();
                     }
                 }
@@ -1164,15 +1171,37 @@ protected:
         return CurrentAsyncTask.CheckPending();
     }
 
-    void CheckAutoGrowMap(TSubMap& subMap, const bool hasMemoryForProcessing)
+    void SplitMaps()
     {
+        std::array<TSubMap, NumMaps> maps;
+        std::array<TMap*, NumMaps> destinations;
+        for (size_t i = 0; i < NumMaps; ++i) {
+            maps[i].Map.Reset(new TMap(Equals, 2));
+            destinations[i] = maps[i].Map.Get();
+        }
+        Maps[0].Map->Split(destinations);
+        for (auto& subMap : maps) {
+            subMap.MaxRowCount = subMap.Map->GetCapacity() / 2;
+        }
+        Maps.swap(maps);
+        MapsSplit = true;
+    }
+
+    TSubMap& CheckAutoGrowMap(ui32 rhHash, const bool hasMemoryForProcessing)
+    {
+        auto& subMap = Maps[GetMapId(rhHash)];
         auto& map = subMap.Map;
-        if (IsAggregation && !subMap.AutoGrowLimitReached && map->GetSize() >= subMap.MaxRowCount) {
+        const bool shouldSplit = !MapsSplit && TotalRowCount >= TestParams.SplitRowCount;
+        if (IsAggregation && !subMap.AutoGrowLimitReached && (shouldSplit || map->GetSize() >= subMap.MaxRowCount)) {
             if (hasMemoryForProcessing) {
                 try {
+                    if (shouldSplit) {
+                        SplitMaps();
+                        return Maps[GetMapId(rhHash)];
+                    }
                     map->CheckGrow();
                     subMap.MaxRowCount = map->GetCapacity() / 2;
-                    return;
+                    return subMap;
                 }
                 catch(const TMemoryLimitExceededException& e) {
                 }
@@ -1182,6 +1211,7 @@ protected:
             // Slow, but still better than spilling or crashing
             subMap.MaxRowCount = map->GetCapacity() / 1.3;
         }
+        return subMap;
     }
 
     size_t GetBucketId(ui64 hash) const {
@@ -1193,13 +1223,14 @@ protected:
     }
 
     size_t GetMapId(ui32 rhHash) const {
-        return IsAggregation ? rhHash & (NumMaps - 1) : 0;
+        return MapsSplit ? rhHash >> (32 - AggregationMapBits) : 0;
     }
 
     TSubMap& GetOrCreateMap(ui32 rhHash) {
         auto& subMap = Maps[GetMapId(rhHash)];
         if (!subMap.Map) {
-            subMap.MaxRowCount = TryAllocMapForRowCount(subMap, InitialAggregationMapRowCount);
+            subMap.MaxRowCount = TryAllocMapForRowCount(subMap,
+                std::min(InitialAggregationMapRowCount, TestParams.SplitRowCount));
         }
         return subMap;
     }
@@ -1215,8 +1246,9 @@ protected:
 
     void ResetMaps() {
         for (auto& subMap : Maps) {
-            subMap.Map.Reset();
+            subMap = {};
         }
+        MapsSplit = false;
         TotalRowCount = 0;
     }
 
@@ -1350,8 +1382,8 @@ protected:
         auto canFitMoreKeys = [&]() -> bool {
             if (isNew) {
                 const bool hasMemoryForProcessing = HasMemoryForProcessing();
-                CheckAutoGrowMap(subMap, hasMemoryForProcessing);
-                if (map->GetSize() >= subMap.MaxRowCount) {
+                const auto& grownSubMap = CheckAutoGrowMap(rhHash, hasMemoryForProcessing);
+                if (grownSubMap.Map->GetSize() >= grownSubMap.MaxRowCount) {
                     return false;
                 }
                 if (IsAggregation && !EnableSpilling) {
@@ -1630,6 +1662,7 @@ protected:
         }
         TestParams.StateCallback({
             .Maps = std::move(maps),
+            .MapsSplit = MapsSplit,
             .BypassActivated = BypassActivated,
             .FastFinalizeEnabled = bool(FastFinalizer),
             .SpillingBucketsRead = SpillingStack.empty() ? 0 : SpillingStack.back().CurrentBucket,
@@ -1654,7 +1687,7 @@ protected:
     size_t TryAllocMapForRowCount(TSubMap& subMap, size_t rowCount)
     {
         auto& map = subMap.Map;
-        const size_t lowerRowCount = IsAggregation ? LowerFixedRowCount / NumMaps : LowerFixedRowCount;
+        const size_t lowerRowCount = LowerFixedRowCount;
         // Avoid reallocating the map
         // TODO: although Clear()-ing might be actually more expensive than reallocation
         if (map) {
@@ -1858,6 +1891,7 @@ protected:
     bool StoreContainsPackedRecords = true;
     TSegmentedArena::TIterator DrainArenaIterator;
     std::array<TSubMap, NumMaps> Maps;
+    bool MapsSplit = false;
     std::vector<TUnboxedValuePod> TempKeyBuffer;
     TUnboxedValueVector InputBuffer;
     size_t StatesOffset;
@@ -2604,6 +2638,10 @@ public:
         TestParams.StateSnapshotOnDestroy = callback;
     }
 
+    void SetAggregationSplitRowCount(size_t rowCount) override {
+        TestParams.SplitRowCount = rowCount;
+    }
+
 #if !defined(MKQL_DISABLE_CODEGEN)
     TGenerateResult DoGenGetValues(
         const TCodegenContext& ctx, Value* statePtr, BasicBlock*& block) const override
@@ -2927,6 +2965,10 @@ public:
 
     void SetStateSnapshotOnDestroy(const TTestStateSnapshotCallback& callback) override {
         TestParams.StateSnapshotOnDestroy = callback;
+    }
+
+    void SetAggregationSplitRowCount(size_t rowCount) override {
+        TestParams.SplitRowCount = rowCount;
     }
 
 private:

@@ -1263,6 +1263,26 @@ public:
             co_return;
         }
 
+        // Publication acquires its own checkpoint, including for scan queries.
+        if (auto tx = QueryState->PreparedQuery->GetPhyTxOrEmpty(0); tx && tx->GetSchemeOperation().HasPublishChecksum()) {
+            if ((QueryState->HasTxControl() && (!QueryState->Commit || QueryState->GetTxControl().has_tx_id())) ||
+                QueryState->SplittedExprs.size() > 1 || QueryState->PreparedQuery->GetPhysicalQuery().TransactionsSize() != 1) {
+                ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "Checksum publication requires a standalone statement");
+                co_return;
+            }
+            if (QueryState->TxCtx->Readonly) {
+                ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum publication cannot be executed in a read-only transaction");
+                co_return;
+            }
+            const auto& deadlines = QueryState->QueryDeadlines;
+            ExecuterId = RegisterWithSameMailbox(CreateKqpChecksumExecuter(tx, SelfId(), Settings.Database, QueryState->UserToken,
+                deadlines.CancelAt ? Min(deadlines.TimeoutAt, deadlines.CancelAt) : deadlines.TimeoutAt, QueryState->QueryData->GetAllocState(),
+                QueryState->IsStreamResult(), QueryState->GetFormatsSettings()));
+            ++QueryState->CurrentTx;
+            QueryState->Commited = QueryState->Commit;
+            co_return;
+        }
+
         if (QueryState->NeedPersistentSnapshot()) {
             AcquirePersistentSnapshot();
             co_return;
@@ -1691,9 +1711,9 @@ public:
                 }
             }
 
-            // Unsafe truncate is represented by a sink and has no entry in TableOps.
+            // These writes are represented by physical operations outside TableOps.
             for (const auto& tx : phyQuery.GetTransactions()) {
-                if (FindTableTruncateSink(tx)) {
+                if (tx.GetSchemeOperation().HasPublishChecksum() || FindTableTruncateSink(tx)) {
                     ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Client data writes are disabled");
                     return false;
                 }

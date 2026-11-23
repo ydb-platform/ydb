@@ -179,6 +179,10 @@ IActor* CreateKqpSchemeExecuter(
     const TActorId& kqpTempTablesAgentActor = TActorId(), NWilson::TTraceId traceId = {},
     TInstant deadline = TInstant::Max());
 
+IActor* CreateKqpChecksumExecuter(TKqpPhyTxHolder::TConstPtr tx, const TActorId& target, const TString& database,
+    TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline, TTxAllocatorState::TPtr alloc, bool streamResult,
+    NFormats::TFormatsSettings formats);
+
 IActor* CreateKqpUnsafeTruncateExecuter(
     TKqpPhyTxHolder::TConstPtr phyTx, const TActorId& target, const TString& database,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, ui64 userLockTxId,

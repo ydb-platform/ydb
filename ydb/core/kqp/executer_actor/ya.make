@@ -1,6 +1,7 @@
 LIBRARY()
 
 SRCS(
+    kqp_checksum_executer.cpp
     kqp_data_executer.cpp
     kqp_executer_impl.cpp
     kqp_executer_stats.cpp
@@ -47,6 +48,7 @@ PEERDIR(
     ydb/core/scheme/mkql
     ydb/core/sys_view/common
     ydb/core/tx/long_tx_service/public
+    ydb/core/tx/replication/checksum
     ydb/core/ydb_convert
     ydb/library/actors/core
     ydb/library/json_index

@@ -62,21 +62,32 @@ class TPublication: public TActorBootstrapped<TPublication> {
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
     }
 
-    void Propose() {
+    void ProposeCheckpoint(const TNavigate::TResultSet& topics) {
         NKikimrTxUserProxy::TTransaction proposal;
-        if (Settings.Snapshot) {
-            Phase = EPhase::Result;
-            auto* publish = proposal.MutablePublishChecksumResult();
-            publish->SetTablePath(Settings.Path);
-            *publish->MutableResult() = Result;
-        } else {
-            Phase = EPhase::Checkpoint;
-            auto* snapshot = proposal.MutableCreateVolatileSnapshot();
-            snapshot->AddTables()->SetTablePath(Settings.Path);
-            auto* checkpoint = snapshot->MutableChecksumCheckpoint();
-            *checkpoint->MutableMeta() = Result.GetMeta();
-            checkpoint->SetDeadlineUs(Settings.Deadline.MicroSeconds());
+        auto* snapshot = proposal.MutableCreateVolatileSnapshot();
+        snapshot->AddTables()->SetTablePath(Settings.Path);
+        auto* checkpoint = snapshot->MutableChecksumCheckpoint();
+        checkpoint->SetDeadlineUs(Settings.Deadline.MicroSeconds());
+        auto& meta = *checkpoint->MutableMeta();
+        meta = Result.GetMeta();
+        for (size_t i = 0; i < topics.size(); ++i) {
+            auto* stream = meta.MutableStreams(i);
+            for (const auto& partition : topics[i].PQGroupInfo->Description.GetPartitions()) {
+                if (partition.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active) {
+                    stream->AddPartitionIds(partition.GetPartitionId());
+                }
+            }
         }
+        Phase = EPhase::Checkpoint;
+        Child = Register(ProposeChecksum(SelfId(), Settings, std::move(proposal)));
+    }
+
+    void ProposeResult() {
+        NKikimrTxUserProxy::TTransaction proposal;
+        auto* publish = proposal.MutablePublishChecksumResult();
+        publish->SetTablePath(Settings.Path);
+        *publish->MutableResult() = Result;
+        Phase = EPhase::Result;
         Child = Register(ProposeChecksum(SelfId(), Settings, std::move(proposal)));
     }
 
@@ -85,7 +96,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
         Result.SetStatus(status);
         Result.AddIssues()->set_message(reason);
         if (Settings.Snapshot && Phase != EPhase::Result) {
-            return Propose();
+            return ProposeResult();
         }
         Finish();
     }
@@ -111,28 +122,19 @@ class TPublication: public TActorBootstrapped<TPublication> {
                 if (entry.Status != TNavigate::EStatus::Ok || !entry.PQGroupInfo) {
                     return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Selected changefeed topic disappeared");
                 }
-                const auto& desc = entry.PQGroupInfo->Description;
-                const auto& config = desc.GetPQTabletConfig();
-                if (config.HasPartitionStrategy() &&
-                    config.GetPartitionStrategy().GetPartitionStrategyType() != NKikimrPQ::TPQTabletConfig::DISABLED) {
-                    return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum publication requires fixed topic partitions");
+                const auto& partitions = entry.PQGroupInfo->Description.GetPartitions();
+                if (!AnyOf(partitions,
+                        [](const auto& partition) {
+                            return partition.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active;
+                        }) ||
+                    (Settings.Snapshot && TPathId::FromProto(stream.GetTopicId()) != entry.TableId.PathId)) {
+                    return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Selected changefeed topic changed");
                 }
-                TVector<ui32> ids;
-                for (const auto& partition : desc.GetPartitions()) {
-                    if (partition.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active) {
-                        ids.push_back(partition.GetPartitionId());
-                    }
+                if (!Settings.Snapshot) {
+                    entry.TableId.PathId.ToProto(stream.MutableTopicId());
                 }
-                Sort(ids);
-                if (ids.empty() || (Settings.Snapshot && (TPathId::FromProto(stream.GetTopicId()) != entry.TableId.PathId ||
-                                                               !std::equal(ids.begin(), ids.end(), stream.GetPartitionIds().begin(),
-                                                                   stream.GetPartitionIds().end())))) {
-                    return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Selected changefeed partition layout changed");
-                }
-                entry.TableId.PathId.ToProto(stream.MutableTopicId());
-                stream.MutablePartitionIds()->Assign(ids.begin(), ids.end());
             }
-            return Propose();
+            return Settings.Snapshot ? ProposeResult() : ProposeCheckpoint(entries);
         }
         if (Phase != EPhase::Table) {
             return;
@@ -198,7 +200,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
                 Result.ClearChecksum();
                 Result.SetStatus(ev->Get()->Status);
                 Result.AddIssues()->set_message("Checksum target changed before result publication");
-                return Propose();
+                return ProposeResult();
             }
             return Fail(ev->Get()->Status, "Cannot enqueue checksum control record");
         }
@@ -223,7 +225,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
         Result.SetStatus(ev->Get()->Status);
         NYql::IssuesToMessage(ev->Get()->Issues, Result.MutableIssues());
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
-            return Propose();
+            return ProposeResult();
         }
         *Result.MutableChecksum() = ev->Get()->Checksum;
         NavigateTable();

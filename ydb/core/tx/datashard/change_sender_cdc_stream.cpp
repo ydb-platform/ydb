@@ -10,6 +10,7 @@
 #include <ydb/core/change_exchange/change_sender_monitoring.h>
 #include <ydb/core/change_exchange/util.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
+#include <ydb/core/persqueue/writer/common.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/change_exchange.pb.h>
@@ -180,11 +181,10 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
             }
         }
         Sort(active);
-        const bool fixed = desc.GetPQTabletConfig().GetPartitionStrategy().GetPartitionStrategyType() == NKikimrPQ::TPQTabletConfig::DISABLED;
-        WriteRecords(std::exchange(PendingLayoutRecords, {}), active, fixed);
+        WriteRecords(std::exchange(PendingLayoutRecords, {}), active);
     }
 
-    void WriteRecords(const TVector<NChangeExchange::IChangeRecord::TPtr>& records, const TVector<ui32>& active = {}, bool fixed = true) {
+    void WriteRecords(const TVector<NChangeExchange::IChangeRecord::TPtr>& records, const TVector<ui32>& active = {}) {
         NKikimrClient::TPersQueueRequest request;
         for (const auto& recordPtr : records) {
             const auto& record = *recordPtr;
@@ -205,8 +205,8 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
                 const bool checkpoint = proto.HasCdcChecksumCheckpoint();
                 const auto& metadata = checkpoint ? proto.GetCdcChecksumCheckpoint().GetMeta() : proto.GetCdcChecksumResult().GetMeta();
                 const auto* stream = metadata.StreamsSize() == 1 ? &metadata.GetStreams(0) : nullptr;
-                if (!fixed || !stream || TPathId::FromProto(stream->GetTopicId()) != TopicId ||
-                    !std::ranges::equal(active, stream->GetPartitionIds())) {
+                if (!stream || TPathId::FromProto(stream->GetTopicId()) != TopicId ||
+                    (checkpoint && !std::ranges::equal(active, stream->GetPartitionIds()))) {
                     NKikimrChangeExchange::TCdcChecksumResult control;
                     *control.MutableMeta() = metadata;
                     control.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
@@ -228,6 +228,11 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
                         cmd.ClearData();
                     }
                 } else {
+                    // A broadcast can still target a retired sender after a split.
+                    // Refresh routing so the captured children receive the checkpoint.
+                    if (checkpoint && !std::ranges::binary_search(active, PartitionId)) {
+                        return Leave();
+                    }
                     Serializer->Serialize(cmd, record);
                 }
             } else {

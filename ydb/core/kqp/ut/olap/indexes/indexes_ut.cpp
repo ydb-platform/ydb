@@ -2328,9 +2328,16 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             CompareYson(result, R"([[20000u;]])");
         }
 
+<<<<<<< HEAD
         AFL_VERIFY(updatesCount + 6 ==
             (ui64)csController->GetActualizationRefreshSchemeCount().Val())("updates", updatesCount)(
                                        "count", csController->GetActualizationRefreshSchemeCount().Val());
+=======
+        YDB_LOG_VERIFY(updatesCount + 3 ==
+            (ui64)csController->GetActualizationRefreshSchemeCount().Val(),
+            {"updates", updatesCount},
+            {"count", csController->GetActualizationRefreshSchemeCount().Val()});
+>>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
     }
 
     class TTestIndexesScenario {

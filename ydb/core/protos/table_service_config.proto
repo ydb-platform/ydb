@@ -640,5 +640,8 @@ message TTableServiceConfig {
     // 1 (default) always uses the new RBO; 0 never does.
     optional double NewRBORolloutRatio = 156 [default = 1.0, (InvalidateCompileCache) = true];
 
+    // Fallback flag for row tables
+    optional bool EnableFallbackOnRowTables = 157 [default = false, (InvalidateCompileCache) = true];
+
     optional bool EnableNarrowWindowAggregateInput = 158 [default = false, (InvalidateCompileCache) = true];
 };

@@ -678,6 +678,39 @@ void PrintConnectionParams(const NReplication::TConnectionParams& connParams, IO
     }
 }
 
+TStringBuf FormatChecksumResult(const NReplication::TChecksumStatus::TResult& result) {
+    return result.Matches ? "MATCH" : "MISMATCH";
+}
+
+void PrintReplicationChecksum(ui64 itemId, TStringBuf dstPath, const NReplication::TChecksumStatus& status, IOutputStream& out) {
+    out << Endl << "Checksum status for item #" << itemId << " (" << dstPath << "):" << Endl;
+    out << "  Latest attempt: " << (status.Status == EStatus::STATUS_UNDEFINED ? "Pending" : ToString(status.Status)) << Endl;
+    if (status.FinishedAt) {
+        out << "  Finished at: " << status.FinishedAt.ToStringUpToSeconds() << Endl;
+    }
+    if (!status.Issues.Empty()) {
+        out << "  Issues: " << status.Issues.ToOneLineString() << Endl;
+    }
+
+    if (status.LastResults.empty()) {
+        return;
+    }
+
+    TPrettyTable comparisons({
+        "Compared at", "Result", "Source rows", "Destination rows", "Source hash", "Destination hash"
+    });
+    for (const auto& comparison : status.LastResults) {
+        comparisons.AddRow()
+            .Column(0, comparison.FinishedAt ? comparison.FinishedAt.ToStringUpToSeconds() : "n/a")
+            .Column(1, FormatChecksumResult(comparison))
+            .Column(2, comparison.Source.RowCount)
+            .Column(3, comparison.Destination.RowCount)
+            .Column(4, comparison.Source.Hash)
+            .Column(5, comparison.Destination.Hash);
+    }
+    out << "  Comparisons:" << Endl << comparisons;
+}
+
 void PrintViewQuery(const std::string& query, IOutputStream& out) {
     out << "\nQuery text:\n" << query << Endl;
 }
@@ -1066,6 +1099,12 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
             columnNames.push_back("Lag");
             columnNames.push_back("Progress");
         }
+        const bool anyChecksumStatus = std::any_of(items.begin(), items.end(), [](const auto& item) {
+            return item.ChecksumStatus.has_value();
+        });
+        if (anyChecksumStatus) {
+            columnNames.push_back("Latest checksum result");
+        }
         // An item can be broken while the replication itself reports running, so the column is
         // shown whenever any item has something to say.
         const bool anyIssues = std::any_of(items.begin(), items.end(), [](const auto& item) {
@@ -1088,11 +1127,23 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
                     .Column(column++, ValueOr(item.Stats.GetLag(), "n/a"))
                     .Column(column++, ProgressOr(item.Stats.GetInitialScanProgress(), "n/a"));
             }
+            if (anyChecksumStatus) {
+                const auto& status = item.ChecksumStatus;
+                row.Column(column++, status && !status->LastResults.empty()
+                    ? FormatChecksumResult(status->LastResults.front()) : "n/a");
+            }
             if (anyIssues) {
                 row.Column(column, TString(item.Issues.ToOneLineString()));
             }
         }
         Out << Endl << "Items:" << Endl << table;
+
+        for (const auto& item : items) {
+            if (item.ChecksumStatus) {
+                const auto dstPath = SkipDatabasePrefix(TStringBuf(item.DstPath), TStringBuf(dstDatabase));
+                PrintReplicationChecksum(item.Id, dstPath, *item.ChecksumStatus, Out);
+            }
+        }
     }
 
     if (const auto& schemaSync = desc.GetSchemaSync()) {

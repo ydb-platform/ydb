@@ -52,7 +52,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
 =======
 >>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
 
-    void ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error);
+    void ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, bool closeSession = false);
 
     void HandleWakeup(const TActorContext&);
 

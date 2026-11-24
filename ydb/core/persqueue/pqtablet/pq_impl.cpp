@@ -236,6 +236,9 @@ public:
         Response->Record.SetStatus(NMsgBusProxy::MSTATUS_ERROR);
         Response->Record.SetErrorCode(ev->ErrorCode);
         Response->Record.SetErrorReason(ev->Error);
+        if (ev->CloseSession) {
+            Response->Record.MutablePartitionResponse()->SetCloseSession(true);
+        }
         ctx.Send(Sender, Response.Release());
         return true;
     }
@@ -395,13 +398,17 @@ bool TPersQueue::IsConsumerOffsetCommitDisabled(const TString& consumerName, con
     return !consumer || consumer->GetReplicateOffsets();
 }
 
+<<<<<<< HEAD
 =======
 >>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
 void TPersQueue::ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error)
+=======
+void TPersQueue::ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, bool closeSession)
+>>>>>>> 757fe0a7a1a (forbid read & set client offset when using write mode (#60645))
 {
     ReplyPersQueueError(
         ctx.SelfID, ctx, TabletID(), TopicName, Nothing(), *Counters, NKikimrServices::PERSQUEUE,
-        responseCookie, errorCode, error
+        responseCookie, errorCode, error, /*logDebug=*/false, /*isInternal=*/false, closeSession
     );
 }
 
@@ -2718,12 +2725,24 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
     }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
     // Write sessions and MLP reject earlier, but late requests and protocols without
     // that check (e.g. kafka_proxy) must still be stopped here.
     if (req.CmdWriteSize() > 0) {
+=======
+    // Enforce the topic mode for reads and writes, including late writes and
+    // protocols without an earlier check (e.g. kafka_proxy).
+    // MLP consumer operations fetch and enrich messages through CmdRead.
+    // Those reads do not write and stay allowed in unavailable/prohibited mode.
+    const bool mlpRead = req.HasCmdRead() && [&] {
+        const auto* consumer = GetConsumer(Config, req.GetCmdRead().GetClientId());
+        return consumer && consumer->GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_MLP;
+    }();
+    if (req.CmdWriteSize() > 0 || (req.HasCmdRead() && !mlpRead)) {
+>>>>>>> 757fe0a7a1a (forbid read & set client offset when using write mode (#60645))
         if (const auto error = GetWriteModeError(Config)) {
-            ReplyError(ctx, responseCookie, error->Code, error->Reason);
+            ReplyError(ctx, responseCookie, error->Code, error->Reason, /*closeSession=*/true);
             return;
         }
     }
@@ -2751,13 +2770,14 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         return;
     }
 
-    if (IsTopicMutateDisabled(ctx)
+    if (const auto error = GetWriteModeError(Config);
+        (IsTopicMutateDisabled(ctx) || error)
         && req.HasCmdSetClientOffset())
     {
         const auto* consumer = GetConsumer(Config, req.GetCmdSetClientOffset().GetClientId());
         if (!consumer || consumer->GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
-            ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::ERROR,
-                       "Topic mutations are temporarily disabled");
+            ReplyError(ctx, responseCookie, error ? error->Code : NPersQueue::NErrorCode::ERROR,
+                       error ? error->Reason : "Topic mutations are temporarily disabled", /*closeSession=*/error.has_value());
             return;
         }
     }
@@ -3243,14 +3263,15 @@ void TPersQueue::Handle(TEvPersQueue::TEvProposeTransaction::TPtr& ev, const TAc
 
     switch (event.GetTxBodyCase()) {
     case NKikimrPQ::TEvProposeTransaction::kData:
-        if (IsTopicMutateDisabled(ctx)
+        if (const auto error = GetWriteModeError(Config);
+            (IsTopicMutateDisabled(ctx) || error)
             && !Txs.contains(event.GetTxId())
             && !AnyOf(EvProposeTransactionQueue, [&](const auto& pending) {
                 return pending->GetRecord().GetTxId() == event.GetTxId();
             }))
         {
             // Retries of accepted proposals must continue the transaction protocol.
-            const TString reason = "Topic mutations are temporarily disabled";
+            const TString reason = error ? error->Reason : "Topic mutations are temporarily disabled";
             ev->Get()->ExecuteSpan.EndError(reason);
             SendProposeTransactionAbort(ActorIdFromProto(event.GetSourceActor()),
                                        event.GetTxId(),

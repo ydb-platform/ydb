@@ -2,6 +2,29 @@
 
 namespace NKikimr::NKqp {
 
+namespace {
+
+void PruneUnusedInLookupCaptures(TOpAddDependencies& op, const TSubplanEntry& subplan) {
+    const auto& captures = op.GetDependencies();
+    const auto& liveOut = GetLiveOut(&op);
+    auto keep = captures.Keys();
+    for (const auto& [local, capture] : captures.Items()) {
+        // The frontend may list the IN lookup as an external column. The caller
+        // supplies it for the comparison, so the subquery only needs a capture
+        // when its own operators use the local ID.
+        if (subplan.Tuple.Unordered().Contains(capture.Outer) && !liveOut.Contains(local)) {
+            keep.Remove(local);
+        }
+    }
+    if (keep != captures.Keys()) {
+        auto retained = captures;
+        retained.RetainKeys(keep);
+        op.SetDependencies(std::move(retained));
+    }
+}
+
+} // namespace
+
 bool IOperator::PruneOutputs(const TUnorderedIUs&, TExprContext&) {
     return false;
 }
@@ -67,10 +90,16 @@ void TGlobalPruningStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
                 if (Scope == EPruningScope::AllDefinitions || op.Kind == EOperator::Map) {
                     op.PruneOutputs(GetLiveOut(&op), ctx.ExprCtx);
                 }
-                if (item.SubplanIU && !item.Parent) {
-                    // Postorder: captures are now pruned, and callers have not
-                    // been visited yet. Lookup predicates can use these IDs too.
-                    subplans.RefreshDependencies(*item.SubplanIU);
+                if (item.SubplanIU) {
+                    const auto& subplan = subplans.At(*item.SubplanIU);
+                    if (Scope == EPruningScope::AllDefinitions && subplan.Type == ESubplanType::IN_SUBPLAN
+                        && op.Kind == EOperator::AddDependencies) {
+                        PruneUnusedInLookupCaptures(CastOperator<TOpAddDependencies>(op), subplan);
+                    }
+                    if (!item.Parent) {
+                        // This scope's captures have been pruned in postorder.
+                        subplans.RefreshDependencies(*item.SubplanIU);
+                    }
                 }
             }
         }

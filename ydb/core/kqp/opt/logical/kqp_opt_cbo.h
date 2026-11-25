@@ -46,6 +46,14 @@ struct TKqpProviderContext : public TBaseProviderContext {
         EJoinAlgoType joinAlgo
     ) const override;
 
+    double ComputeTotalJoinCost(
+        const TOptimizerStatistics& leftStats,
+        const TOptimizerStatistics& rightStats,
+        double outputRows,
+        double outputByteSize,
+        EJoinAlgoType joinAlgo
+    ) const;
+
     virtual TOptimizerStatistics ComputeJoinStats(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,

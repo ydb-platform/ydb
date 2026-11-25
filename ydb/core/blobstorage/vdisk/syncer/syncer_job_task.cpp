@@ -310,6 +310,7 @@ namespace NKikimr {
                     HandleStatusFlags(record);
                     SetSyncState(newSyncState);
                     return ReplyAndDie(TSyncStatusVal::DisksSynced);
+                case NKikimrProto::RESTART:
                 case NKikimrProto::NODATA:
                     HandleStatusFlags(record);
                     PrepareToFullRecovery(newSyncState);
@@ -318,9 +319,6 @@ namespace NKikimr {
                     return ReplyAndDie(TSyncStatusVal::NotReady);
                 case NKikimrProto::BLOCKED:
                     return ReplyAndDie(TSyncStatusVal::Locked);
-                case NKikimrProto::RESTART:
-                    HandleStatusFlags(record);
-                    return HandleRestart(newSyncState);
                 default: {
                     Ctx->SyncerCtx->VCtx->Logger(NActors::NLog::PRI_ERROR, BS_SYNCER,
                            VDISKP(Ctx->SyncerCtx->VCtx->VDiskLogPrefix,

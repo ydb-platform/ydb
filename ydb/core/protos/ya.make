@@ -111,7 +111,6 @@ SRCS(
     kqp_physical.proto
     kqp_physical_types.proto
     kqp_table_sink.proto
-    cs_scan_stats.proto
     kqp_stats.proto
     kqp_lookup_source.proto
     labeled_counters.proto

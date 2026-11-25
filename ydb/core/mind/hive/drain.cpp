@@ -347,11 +347,21 @@ bool THive::HasTabletsToDrain(TBridgePileId pileId) const {
 }
 
 void THive::ProcessPileDrains() {
+    if (LoadSideEffects) {
+        LoadSideEffects->Callback([this] { ProcessPileDrains(); });
+        return;
+    }
     if (ProcessPileDrainsScheduled || !BridgeInfo) {
         return;
     }
     ProcessPileDrainsScheduled = true;
     Send(SelfId(), new TEvPrivate::TEvProcessPileDrains());
+}
+
+void THive::HandleInit(TEvPrivate::TEvProcessPileDrains::TPtr&) {
+    // requested while loading (e.g. by a config notification); the load ends with UpdatePiles, which processes
+    // the pile drains once Hive works, so it is only needed to allow scheduling again
+    ProcessPileDrainsScheduled = false;
 }
 
 void THive::Handle(TEvPrivate::TEvProcessPileDrains::TPtr&) {

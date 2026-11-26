@@ -581,11 +581,20 @@ namespace NKikimr {
                 // is knows exact values
                 const ui64 prevGuidInMemory = (*SyncerData->Neighbors)[vdisk].Get().PeerGuidInfo.Info.GetGuid();
                 auto &data = (*SyncerData->Neighbors)[vdisk].Get().PeerGuidInfo;
-                data.Info = info;
                 // create reply
                 auto result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::OK, selfVDisk,
                     TAppData::TimeProvider->Now(), nullptr, nullptr, ev->GetChannel());
+                if (data.Info.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final &&
+                        (!SyncerCtx->Config->BaseInfo.ReadOnly || ev->Sender == GuidRecoveryId)) {
+                    if (prevGuidInMemory != guid) {
+                        result->Record.SetStatus(NKikimrProto::ERROR);
+                    }
+                    // A matching Final may still be queued for commit.
+                    DelayedQueue.ReadRequest(ctx, ev->Sender, std::move(result));
+                    return;
+                }
                 if (!SyncerCtx->Config->BaseInfo.ReadOnly) {
+                    data.Info = info;
                     // put reply into the queue and wait until it would be committed
                     ui64 seqNum = DelayedQueue.WriteRequest(ev->Sender, std::move(result));
                     // commit
@@ -593,6 +602,10 @@ namespace NKikimr {
                     auto msg = TEvSyncerCommit::Remote(vdisk, state, guid, cookie);
                     ctx.Send(CommitterId, msg.release());
                 } else {
+                    if (ev->Sender == GuidRecoveryId) {
+                        result->Record.SetStatus(NKikimrProto::ERROR);
+                        ctx.Send(ev->Sender, result.release());
+                    }
                     YDB_LOG_WARN_CTX_COMP(ctx, BS_SYNCER, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "%s: Skipping commit of incoming EvVSyncGuid: saved guid %s", __PRETTY_FUNCTION__, prevGuidInMemory != guid ? "differs" : "matches"));
                 }
             } else {
@@ -603,6 +616,21 @@ namespace NKikimr {
                 // create reply
                 auto result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::OK, selfVDisk,
                     TAppData::TimeProvider->Now(), guid, state, nullptr, nullptr, ev->GetChannel());
+                auto* guids = result->Record.MutableFinalGuids();
+                guids->Resize(GInfo->GetTotalVDisksNum(), 0);
+                for (const auto& peer : *SyncerData->Neighbors) {
+                    const auto& saved = peer.Get().PeerGuidInfo.Info;
+                    if (saved.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final) {
+                        guids->Set(peer.OrderNumber, saved.GetGuid());
+                    } else if (peer.Myself) {
+                        if (GuidRecovOutcome && GuidRecovOutcome->Decision != EDecision::Inconsistency) {
+                            guids->Set(peer.OrderNumber, GuidRecovOutcome->Guid);
+                        } else if (LocalSyncerState.State == NKikimrBlobStorage::TLocalGuidInfo::Final ||
+                                LocalSyncerState.State == NKikimrBlobStorage::TLocalGuidInfo::Lost) {
+                            guids->Set(peer.OrderNumber, LocalSyncerState.Guid);
+                        }
+                    }
+                }
                 // put reply into the queue and wait until all required writes are committed
                 DelayedQueue.ReadRequest(ctx, ev->Sender, std::move(result));
             }

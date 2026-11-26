@@ -753,6 +753,8 @@ message TEvVSyncGuidResult {
     // if we answer to read request ==> ReadInfo contains result
     // if we answer to write request ==> ReadInfo is empty
     optional TSyncGuidInfo ReadInfo = 7;
+    // On reads, the Final GUID of each slot in group order. Zero means unknown.
+    repeated fixed64 FinalGuids = 8 [packed = true];
 }
 
 message TEvVSync {

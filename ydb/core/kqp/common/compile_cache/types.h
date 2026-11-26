@@ -33,6 +33,7 @@ using TPeepholeResultPtr = std::shared_ptr<const TPeepholeResult>;
 
 // Placeholder: an opaque string built by the optimizer. TString because that is what the optimizer builds.
 using TPeepholeKey = TString;
+using TPeepholeResults = std::unordered_map<TPeepholeKey, TPeepholeResultPtr>;
 
 // Thread-safe. nullptr on miss; a returned result stays valid regardless of later eviction.
 struct IPeepholeLookup {
@@ -52,7 +53,7 @@ struct TOptimizerCacheOutput {
     // Return the pre-CBO graph for the next compilation, including an unchanged input graph.
     // A null graph selects the final plan, including after a cold fallback.
     TPreCboGraphPtr PreCboGraph;
-    std::unordered_map<TPeepholeKey, TPeepholeResultPtr> NewPeephole;
+    TPeepholeResults NewPeephole;
 
     // Set by the optimizer when it rejects the input graph, even if compilation subsequently fails.
     bool ShouldInvalidateInputGraph = false;

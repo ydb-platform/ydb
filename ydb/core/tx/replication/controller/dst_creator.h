@@ -38,7 +38,6 @@ IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActo
     TReplication::EState desiredState = TReplication::EState::Ready,
     bool switchover = false,
     const TString& streamName = {}, const TString& streamPath = {},
-    THashSet<TString> bootstrapIndexes = {},
     std::optional<THashSet<TString>> discoveredIndexes = {}, bool canDeferIndexCreation = false);
 IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
     const TString& database, const TPathId& pathId,

@@ -93,12 +93,6 @@ void ConfigureHnswPostingPartitions(const NSchemeShard::TTableInfo::TPtr& baseTa
     policy->SetMinPartitionsCount(Max<ui64>(policy->GetMinPartitionsCount(), parts));
 }
 
-bool IsCompactFulltextIndex(NKikimrSchemeOp::EIndexType indexType) {
-    return indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
-        || indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
-        || indexType == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact;
-}
-
 TIndexObjectCounts GetIndexObjectCounts(const NKikimrSchemeOp::TIndexCreationConfig& indexDesc) {
     TIndexObjectCounts res;
     res.IndexTableCount = 1;
@@ -1299,17 +1293,6 @@ bool ExtractTypes(const NSchemeShard::TTableInfo::TPtr& baseTableInfo, TColumnTy
 
     return true;
 }
-
-namespace {
-
-bool IsIntegerPrimaryKeyType(NScheme::TTypeId typeId) {
-    return typeId == NScheme::NTypeIds::Uint64
-        || typeId == NScheme::NTypeIds::Int64
-        || typeId == NScheme::NTypeIds::Uint32
-        || typeId == NScheme::NTypeIds::Int32;
-}
-
-} // namespace
 
 bool CheckSingleIntegerPrimaryKey(
     const TTableColumns& baseTableColumns,

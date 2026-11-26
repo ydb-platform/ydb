@@ -1435,6 +1435,9 @@ public:
         Table::PersistentBufferAllocationMode::Type PersistentBufferAllocationMode = NKikimrBlobStorage::BALANCED;
         TMaybe<Table::VDiskHeapAllocatorNumLeadingDisks::Type> VDiskHeapAllocatorNumLeadingDisks;
         TMaybe<Table::TargetInvariant::Type> TargetInvariant;
+        std::optional<TString> SerializedTargetDataCenters;
+
+        std::vector<TString> GetTargetDataCenters() const;
 
         void SetGroupGeometry(const NKikimrBlobStorage::TGroupGeometry& geometry) {
             RealmLevelBegin = geometry.GetRealmLevelBegin();
@@ -1557,6 +1560,7 @@ public:
                     Table::VDiskHeapAllocatorNumLeadingDisks,
                     Table::PersistentBufferAllocationMode,
                     Table::TargetInvariant,
+                    Table::TargetDataCenters,
                     TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
                 > adapter(
                     &TStoragePoolInfo::Name,
@@ -1588,6 +1592,7 @@ public:
                     &TStoragePoolInfo::VDiskHeapAllocatorNumLeadingDisks,
                     &TStoragePoolInfo::PersistentBufferAllocationMode,
                     &TStoragePoolInfo::TargetInvariant,
+                    &TStoragePoolInfo::SerializedTargetDataCenters,
                     &TStoragePoolInfo::UserIds
                 );
             callback(&adapter);

@@ -15,7 +15,6 @@ SRCS(
     splitter.cpp
     portions.cpp
     writes_monitor.cpp
-    portion_index.cpp
     duplicate_filtering.cpp
     error_collector.cpp
     startup_timeline.cpp
@@ -23,7 +22,14 @@ SRCS(
 
 PEERDIR(
     library/cpp/monlib/dynamic_counters
+<<<<<<< HEAD
     ydb/core/tx/columnshard/counters/aggregation
+=======
+    ydb/core/base
+    ydb/core/kqp/common/events
+    ydb/core/tx/columnshard/tracing
+    ydb/library/actors/core
+>>>>>>> db771eb88f3 (CS fast start: C8: consolidate ColumnShard portion statistics (#60772))
     ydb/library/signals
     ydb/core/base
     ydb/library/actors/core

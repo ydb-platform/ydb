@@ -78,7 +78,11 @@ SRCS(
     ut_index_portions_by_last_key.cpp
 >>>>>>> 454a7efe9c2 (CS fast start: C6: index of portions by their last key (#59917))
     ut_insert_write_id.cpp
+<<<<<<< HEAD
 >>>>>>> cbcd76eb966 (CS fast start: C5: insert write ids and uncommitted portions stop depending on loading every portion (#59338))
+=======
+    ut_shard_data_stats.cpp
+>>>>>>> db771eb88f3 (CS fast start: C8: consolidate ColumnShard portion statistics (#60772))
     helper.cpp
 )
 

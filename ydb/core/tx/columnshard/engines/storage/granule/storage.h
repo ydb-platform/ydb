@@ -9,6 +9,7 @@
 
 namespace NKikimr::NOlap {
 
+<<<<<<< HEAD
 class TGranulesStat {
 private:
     i64 MetadataMemoryPortionsSize = 0;
@@ -108,6 +109,8 @@ public:
     }
 };
 
+=======
+>>>>>>> db771eb88f3 (CS fast start: C8: consolidate ColumnShard portion statistics (#60772))
 class TGranuleOrdered {
 private:
     NStorageOptimizer::TOptimizationPriority Priority;
@@ -135,7 +138,7 @@ private:
     const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager> DataAccessorsManager;
     std::shared_ptr<IStoragesManager> StoragesManager;
     THashMap<TInternalPathId, std::shared_ptr<TGranuleMeta>> Tables;   // pathId into Granule that equal to Table
-    std::shared_ptr<TGranulesStat> Stats;
+    const std::shared_ptr<NColumnShard::TShardDataStats> DataStats;
     std::shared_ptr<NStorageOptimizer::TOptimizerRuntimeSettings> OptimizerRuntimeSettings =
         NStorageOptimizer::TOptimizerRuntimeSettings::MakeDefault();
 
@@ -162,22 +165,28 @@ public:
 
     TGranulesStorage(const NColumnShard::TEngineLogsCounters counters,
         const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>& dataAccessorsManager,
-        const std::shared_ptr<IStoragesManager>& storagesManager)
+        const std::shared_ptr<IStoragesManager>& storagesManager, const std::shared_ptr<NColumnShard::TShardDataStats>& dataStats)
         : Counters(counters)
         , DataAccessorsManager(dataAccessorsManager)
         , StoragesManager(storagesManager)
-        , Stats(std::make_shared<TGranulesStat>(Counters))
+        , DataStats(dataStats)
     {
+<<<<<<< HEAD
         AFL_VERIFY(DataAccessorsManager);
         AFL_VERIFY(StoragesManager);
+=======
+        YDB_LOG_VERIFY(DataAccessorsManager);
+        YDB_LOG_VERIFY(StoragesManager);
+        YDB_LOG_VERIFY(DataStats);
+>>>>>>> db771eb88f3 (CS fast start: C8: consolidate ColumnShard portion statistics (#60772))
     }
 
     void FetchDataAccessors(const std::shared_ptr<TDataAccessorsRequest>& request) const {
         DataAccessorsManager->AskData(request);
     }
 
-    const std::shared_ptr<TGranulesStat>& GetStats() const {
-        return Stats;
+    const std::shared_ptr<NColumnShard::TShardDataStats>& GetDataStats() const {
+        return DataStats;
     }
 
     std::shared_ptr<TGranuleMeta> RegisterTable(

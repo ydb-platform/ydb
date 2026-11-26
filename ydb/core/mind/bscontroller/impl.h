@@ -1471,6 +1471,9 @@ public:
         TMaybe<Table::VDiskFreshLogoBlobBTreeNumLeadingDisks::Type> VDiskFreshLogoBlobBTreeNumLeadingDisks;
         TMaybe<Table::TargetInvariant::Type> TargetInvariant;
         TMaybe<Table::MinHugeBlobSizeInBytes::Type> MinHugeBlobSizeInBytes;
+        std::optional<TString> SerializedTargetDataCenters;
+
+        std::vector<TString> GetTargetDataCenters() const;
 
         void FillVDiskOverrides(auto *pb) const {
             if (VDiskHeapAllocatorNumLeadingDisks) {
@@ -1605,6 +1608,7 @@ public:
                     Table::PersistentBufferAllocationMode,
                     Table::TargetInvariant,
                     Table::MinHugeBlobSizeInBytes,
+                    Table::TargetDataCenters,
                     TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
                 > adapter(
                     &TStoragePoolInfo::Name,
@@ -1639,6 +1643,7 @@ public:
                     &TStoragePoolInfo::PersistentBufferAllocationMode,
                     &TStoragePoolInfo::TargetInvariant,
                     &TStoragePoolInfo::MinHugeBlobSizeInBytes,
+                    &TStoragePoolInfo::SerializedTargetDataCenters,
                     &TStoragePoolInfo::UserIds
                 );
             callback(&adapter);

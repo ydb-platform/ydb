@@ -296,6 +296,7 @@ public:
         NKikimrCms::TVersionInfo versionInfo;
         versionInfo.SetSupportWalleDrainData(true);
         versionInfo.SetSupportDDiskDiagnostics(true);
+        versionInfo.SetSupportWalleDrainPolicy(true);
         Self->SignalTabletActive(ctx, versionInfo.SerializeAsString());
         Self->SchedulePermissionsCleanup(ctx);
         Self->ScheduleNotificationsCleanup(ctx);

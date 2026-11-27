@@ -53,8 +53,16 @@ class Utils:
         self.query_session_pool = None
         self._start_client()
 
+    def _create_driver(self):
+        # Legacy secrets must belong to the same user as the replication.
+        return ydb.Driver(
+            endpoint=self.cluster.nodes[1].endpoint,
+            database=DATABASE,
+            credentials=ydb.StaticCredentials.from_user_password("root", "1234"),
+        )
+
     def _start_client(self):
-        self.driver = ydb.Driver(endpoint=self.cluster.nodes[1].endpoint, database=DATABASE)
+        self.driver = self._create_driver()
         self.driver.wait(5, fail_fast=True)
         self.session_pool = ydb.SessionPool(self.driver)
         self.query_session_pool = ydb.QuerySessionPool(self.driver)
@@ -94,7 +102,7 @@ class Utils:
         driver_holder = {}
 
         def driver_ready():
-            driver = ydb.Driver(endpoint=self.cluster.nodes[1].endpoint, database=DATABASE)
+            driver = self._create_driver()
             try:
                 driver.wait(timeout=5, fail_fast=True)
                 driver_holder["driver"] = driver
@@ -566,3 +574,42 @@ def test_disable_old_secrets_dont_crash_existing_objects(old_secrets_utils, disa
         f"{DATABASE}/transfer-old-secret",
         OLD_SECRETS_USAGE_DISABLED_MESSAGE,
     )
+
+
+def test_disabled_old_secret_allows_drop_but_not_alter_replication(old_secrets_utils):
+    utils = old_secrets_utils
+    # Default root password configured by the test harness.
+    utils.create_old_secret("password", value="1234")
+    utils.create_table("repl_src")
+    utils.create_async_replication("replication", "repl_src", "repl_dst", "password")
+    utils.assert_path_ready(f"{DATABASE}/replication")
+
+    def source_changefeeds():
+        description = utils.assert_path_ready(f"{DATABASE}/repl_src")
+        return description["PathDescription"]["Table"].get("CdcStreams", [])
+
+    # Without a source changefeed, DROP can skip secret resolution entirely.
+    assert wait_for(lambda: len(source_changefeeds()) == 1, timeout_seconds=60, step_seconds=1), (
+        f"Replication did not create its source changefeed: {utils.viewer_describe_replication(f'{DATABASE}/replication')}"
+    )
+
+    utils.restart_cluster(disable_old_secret_creation=True, disable_old_secrets=True)
+    utils.wait_object_error_state(
+        utils.viewer_describe_replication,
+        f"{DATABASE}/replication",
+        OLD_SECRETS_USAGE_DISABLED_MESSAGE,
+    )
+
+    with pytest.raises(Exception) as exc_info:
+        utils.execute_scheme('ALTER ASYNC REPLICATION `replication` SET (PASSWORD_SECRET_NAME = "password");')
+    assert CREATION_WITH_OLD_SECRETS_DISABLED_MESSAGE in str(exc_info.value)
+
+    with utils.session_pool.checkout() as session:
+        session.execute_scheme(
+            "DROP ASYNC REPLICATION `replication` CASCADE;",
+            settings=ydb.BaseRequestSettings().with_timeout(60),
+        )
+
+    with pytest.raises(ydb.SchemeError):
+        utils.driver.scheme_client.describe_path(f"{DATABASE}/replication")
+    assert not source_changefeeds(), "DROP must remove the source changefeed using the old secret"

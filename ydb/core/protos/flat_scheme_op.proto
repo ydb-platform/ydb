@@ -1184,6 +1184,20 @@ enum ECdcStreamFormat {
     ECdcStreamFormatDebeziumJson = 4;
 }
 
+<<<<<<< HEAD
+=======
+enum ECdcStreamCompression {
+    ECdcStreamCompressionNone = 0;
+    ECdcStreamCompressionZstd = 1;
+}
+
+enum ECdcStreamHeartbeatMode {
+    ECdcStreamHeartbeatModeDirect = 0;
+    ECdcStreamHeartbeatModeAggregated = 1;
+    ECdcStreamHeartbeatModeKeyRange = 2;
+}
+
+>>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
 message TCdcStreamScanProgress {
     optional uint32 ShardsTotal = 1;
     optional uint32 ShardsCompleted = 2;

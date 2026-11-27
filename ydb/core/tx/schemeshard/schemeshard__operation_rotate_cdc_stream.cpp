@@ -351,6 +351,23 @@ public:
             return result;
         }
 
+<<<<<<< HEAD
+=======
+        const auto [heartbeatMode, heartbeatModeError] = ChooseHeartbeatMode(newStreamOp, AppData()->FeatureFlags);
+        if (!heartbeatMode) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, heartbeatModeError);
+            return result;
+        }
+
+        TMaybe<TChannelsBindings> aggregatorChannels;
+        if (ShouldAggregateHeartbeats(newStreamDesc)) {
+            aggregatorChannels = CheckCdcAggregatorCanBeCreated(newStreamOp, newStreamPath, context, result);
+            if (!aggregatorChannels) {
+                return result;
+            }
+        }
+
+>>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
         auto guard = context.DbGuard();
         context.MemChanges.GrabPath(context.SS, oldStreamPath.Base()->PathId);
         context.MemChanges.GrabCdcStream(context.SS, oldStreamPath.Base()->PathId);
@@ -400,6 +417,15 @@ public:
 
         context.SS->CdcStreams.Set(pathId, newStream);
 
+<<<<<<< HEAD
+=======
+        newStream->AlterData->HeartbeatMode = *heartbeatMode;
+
+        if (aggregatorChannels) {
+            PlanCdcAggregatorCreation(OperationId, newStreamPath, *aggregatorChannels, context);
+        }
+
+>>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
         newStreamPath.DomainInfo()->IncPathsInside(context.SS);
         IncAliveChildrenSafeWithUndo(OperationId, tablePath, context); // for correct discard of ChildrenExist prop
 

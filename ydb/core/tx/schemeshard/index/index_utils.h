@@ -27,6 +27,13 @@ TIndexObjectCounts GetIndexObjectCounts(const NKikimrSchemeOp::TIndexCreationCon
 
 void FilterIndexTableTierIds(NKikimrSchemeOp::TPartitionConfig& config);
 
+// Non-prefixed HNSW posting keys are [flagged leaf id, base primary key...].
+// Explicit layouts are preserved; otherwise estimate construction memory and
+// spread partitions across populated leaf ids and existing base-key boundaries.
+void ConfigureHnswPostingPartitions(const NSchemeShard::TTableInfo::TPtr& baseTable,
+    const Ydb::Table::KMeansTreeSettings& settings, ui64 maxPartitions,
+    NKikimrSchemeOp::TTableDescription& posting);
+
 // Compact posting lists encode integer document ids and cannot represent NULL.
 bool IsCompactFulltextIndex(NKikimrSchemeOp::EIndexType indexType);
 

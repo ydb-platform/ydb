@@ -79,6 +79,13 @@ void TSchemeShard::Handle(TEvIndexBuilder::TEvGetIndexStatsResponse::TPtr& ev, c
     Execute(CreateTxReply(ev), ctx);
 }
 
+void TSchemeShard::Handle(TEvPrivate::TEvProgressHnswIndexBuild::TPtr& ev, const TActorContext& ctx) {
+    if (const auto* build = IndexBuilds.FindPtr(TIndexBuildId(ev->Get()->BuildId))) {
+        (*build)->HnswProgressScheduled = false;
+        Execute(CreateTxProgress((*build)->Id), ctx);
+    }
+}
+
 void TSchemeShard::Handle(TEvPrivate::TEvIndexBuildingMakeABill::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxBilling(ev), ctx);
 }

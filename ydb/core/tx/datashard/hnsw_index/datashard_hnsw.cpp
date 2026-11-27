@@ -265,7 +265,7 @@ namespace NKikimr::NDataShard {
                     table = candidate; break;
                 }
             }
-            if (!table || table->ShadowTid) {
+            if (!table || table->ShadowTid || Self->IsHnswInitialBuildDeferred(*table, IndexId)) {
                  return true;
             }
             const auto* metadata = table->HnswIndexes.FindPtr(IndexId);
@@ -1045,6 +1045,14 @@ namespace NKikimr::NDataShard {
             entry->UnsupportedReads, entry->RangeFallbacks, entry->CandidateFallbacks};
     }
 
+    bool TDataShard::IsHnswInitialBuildDeferred(const TUserTable& table, TPathId indexId) const {
+        if (!table.HnswInitialBuildId || AppData()->TimeProvider->Now() >= table.HnswInitialBuildDeadline) {
+            return false;
+        }
+        const auto* entry = FindHnswIndexEntry(table.LocalTid, indexId);
+        return !entry || entry->CoordinatedBuildId != table.HnswInitialBuildId;
+    }
+
     void TDataShard::ScheduleHnswInitialBuilds() {
         if (!AppData()->FeatureFlags.GetEnableHnswIndex() || IsFollower() || State != TShardState::Ready) {
             return;
@@ -1056,7 +1064,8 @@ namespace NKikimr::NDataShard {
             for (const auto& [indexId, metadata] : table->HnswIndexes) {
                 // Reconciliation erases changed definitions. Existing entries
                 // retain their thresholds, disabled state and retry budgets.
-                if (!metadata.VectorColumnTag || FindHnswIndexEntry(table->LocalTid, indexId)) {
+                if (!metadata.VectorColumnTag || IsHnswInitialBuildDeferred(*table, indexId)
+                        || FindHnswIndexEntry(table->LocalTid, indexId)) {
                     continue;
                 }
                 auto* entry = GetOrCreateHnswIndexEntry(table->LocalTid, indexId);

@@ -2622,6 +2622,82 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "ChecksumMismatch")->Val(), 2);
     }
 
+    // https://github.com/ydb-platform/ydb/issues/59564
+    // A record whose data sectors are not contiguous is read from disk as several ranges.
+    // The ranges must be joined in sector order rather than in reverse order.
+    Y_UNIT_TEST(PersistentBufferReadJoinsNoncontiguousRangesInOrder) {
+        constexpr ui32 PersistentBufferChunks = 4;
+        constexpr ui32 SectorsPerChunk = 256;
+        constexpr ui32 FillerDataSectors = 8;
+        constexpr ui32 RecordsPerChunk = SectorsPerChunk / (FillerDataSectors + 1);
+        constexpr ui32 FillerCount = PersistentBufferChunks * RecordsPerChunk;
+        // More data sectors than any free range can hold.
+        constexpr ui32 TargetDataSectors = 20;
+
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat pbFormat{256, PersistentBufferChunks, BlockSize, 8, 5000, 16 * 1024 * 1024};
+        pbFormat.EnableFastErases = false;
+        pbFormat.MinFreeSectorsReserve = 0;
+        pbFormat.PreallocateFreeSpaceThresholdPercent = 0;
+        const TDiskHandle disk = ctx.CreateDDisk(
+            92, 1, CheckChecksumWhenReadConfig(), SectorsPerChunk * BlockSize, pbFormat);
+        const NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 212, 1);
+        TFakeDiskStorage storage;
+
+        auto writeRecord = [&](ui64 lsn, ui64 vChunkIndex, const TString& payload) {
+            auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                creds, NDDisk::TBlockSelector{vChunkIndex, 0, static_cast<ui32>(payload.size())},
+                lsn, NDDisk::TWriteInstruction(0));
+            write->AddPayloadThenChecksum(MakeAlignedRope(payload));
+            SendToDDisk(ctx, disk.PBServiceId, write.release());
+            AssertStatus(
+                ctx.CompletePersistentBufferIo<NDDisk::TEvWritePersistentBufferResult>(disk, storage),
+                TReplyStatus::OK);
+        };
+
+        // Fill the persistent buffer with equally sized records. The allocator spreads them over
+        // the chunks, so every chunk receives RecordsPerChunk of them in lsn order: lsn,
+        // lsn + 4, lsn + 8 and so on.
+        for (ui64 lsn = 1; lsn <= FillerCount; ++lsn) {
+            writeRecord(lsn, 100 + lsn,
+                MakeData(static_cast<char>('a' + lsn % 26), FillerDataSectors * BlockSize));
+        }
+
+        // Erase every other record of each chunk. This leaves separated free ranges that are
+        // smaller than the record written below. A batch erase removes only the listed records,
+        // unlike a plain erase, which moves a barrier and drops every record up to the lsn.
+        std::vector<std::tuple<ui64, ui32>> erases;
+        for (ui64 lsn = 1; lsn <= FillerCount; ++lsn) {
+            if (((lsn - 1) / PersistentBufferChunks) % 2 == 0) {
+                erases.emplace_back(lsn, creds.Generation);
+            }
+        }
+        SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvBatchErasePersistentBuffer(creds, erases));
+        AssertStatus(
+            ctx.CompletePersistentBufferIo<NDDisk::TEvErasePersistentBufferResult>(disk, storage),
+            TReplyStatus::OK);
+
+        // Every data block of the payload is different so that any reordering is detectable.
+        TString payload;
+        for (ui32 i = 0; i < TargetDataSectors; ++i) {
+            payload += MakeData(static_cast<char>('A' + i), BlockSize);
+        }
+        const ui64 lsn = FillerCount + 1;
+        const NDDisk::TBlockSelector selector{1, 0, static_cast<ui32>(payload.size())};
+        writeRecord(lsn, selector.VChunkIndex, payload);
+
+        // Evict the record from the in-memory cache so that the read goes to disk.
+        writeRecord(lsn + 1, 2, MakeData('E', BlockSize));
+
+        SendToDDisk(ctx, disk.PBServiceId,
+            new NDDisk::TEvReadPersistentBuffer(creds, selector, lsn, 1, {true}));
+        auto readResult =
+            ctx.CompletePersistentBufferIo<NDDisk::TEvReadPersistentBufferResult>(disk, storage);
+        AssertStatus(readResult, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->Get()->GetPayload(0).ConvertToString(), payload);
+        UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "ChecksumMismatch")->Val(), 0);
+    }
+
     Y_UNIT_TEST(DirectColdReadsRunDataAndSharedMetadataInParallel) {
         for (const bool metadataFirst : {false, true}) {
             TTestContext ctx;

@@ -1199,6 +1199,7 @@ Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
         summary->set_unattributed_storage_pools(4);
         auto* pile = summary->add_piles();
         pile->set_pile_name("");
+        pile->set_pending_backup_configs(3);
         auto* counts = pile->mutable_databases();
         counts->set_total(120);
         counts->set_synced(80);
@@ -1217,6 +1218,7 @@ Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(result.piles_size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(result.unattributed_storage_pools(), 4);
         const auto& row = result.piles(0);
+        UNIT_ASSERT_VALUES_EQUAL(row.pending_backup_configs(), 3);
         UNIT_ASSERT(row.has_pile_name());
         UNIT_ASSERT_VALUES_EQUAL(row.pile_name(), "");
         UNIT_ASSERT_VALUES_EQUAL(row.databases().total(), 120);
@@ -1263,6 +1265,36 @@ Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
         UNIT_ASSERT(result.groups(0).pile_name().empty());
         UNIT_ASSERT(!result.groups(0).has_storage_pool());
         UNIT_ASSERT(result.groups(0).sync_status() == Ydb::Bridge::SYNCED);
+    }
+
+    Y_UNIT_TEST(BackupMemberConfigurationReachesTheGroupView) {
+        TStorageSetup setup;
+        Ydb::Bridge::ListGroupSynchronizationRequest query;
+        query.set_pile_name("archive");
+        auto future = setup.Start(query);
+        const auto request = setup.GrabStorageQuery();
+        NKikimrBridge::TStorageState state;
+        state.SetStatus(Ydb::StatusIds::SUCCESS);
+        auto* backup = state.MutableGroups()->add_groups();
+        backup->set_group_id(100);
+        backup->set_pile_name("archive");
+        backup->set_virtual_group_id(2);
+        backup->set_blob_depot_id(42);
+        backup->set_virtual_group_state("WORKING");
+        backup->set_desired_config_revision(2);
+        backup->set_applied_config_revision(1);
+        backup->set_provisioning_error("configuration pending");
+        setup.ReplyWithStorage(request->Sender, state);
+        const auto result = OperationResult<Ydb::Bridge::ListGroupSynchronizationResult>(setup.Runtime.WaitFuture(future));
+        UNIT_ASSERT_VALUES_EQUAL(result.groups_size(), 1);
+        const auto& member = result.groups(0);
+        UNIT_ASSERT(!member.has_physical_group_id());
+        UNIT_ASSERT_VALUES_EQUAL(member.virtual_group_id(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(member.blob_depot_id(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(member.virtual_group_state(), "WORKING");
+        UNIT_ASSERT_VALUES_EQUAL(member.desired_config_revision(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(member.applied_config_revision(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(member.provisioning_error(), "configuration pending");
     }
 
     Y_UNIT_TEST(ControllerObservationDoesNotRequireLocalClusterState) {

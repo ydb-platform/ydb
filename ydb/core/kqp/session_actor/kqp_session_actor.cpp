@@ -85,6 +85,20 @@ void FillColumnsMeta(const NKqpProto::TKqpPhyQuery& phyQuery, NKikimrKqp::TQuery
     }
 }
 
+bool HasWrites(const TKqpPhyTxHolder& tx) {
+    if (tx.GetHasEffects()) {
+        return true;
+    }
+
+    // External sinks can publish data without setting HasEffects.
+    for (const auto& stage : tx.GetStages()) {
+        if (stage.SinksSize() || stage.OutputTransformsSize()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 class TRequestFail : public yexception {
 public:
     Ydb::StatusIds::StatusCode Status;
@@ -2028,17 +2042,7 @@ public:
 
         for (size_t i = 0; i + 1 < txCount; ++i) {
             const auto tx = QueryState->PreparedQuery->GetPhyTx(i);
-            bool hasWrites = tx->GetHasEffects();
-            if (!hasWrites) {
-                for (const auto& stage : tx->GetStages()) {
-                    if (stage.SinksSize() || stage.OutputTransformsSize()) {
-                        hasWrites = true;
-                        break;
-                    }
-                }
-            }
-
-            if (hasWrites) {
+            if (HasWrites(*tx)) {
                 ReplyQueryError(Ydb::StatusIds::UNSUPPORTED, "Save state of query is not supported for queries with intermediate writes");
                 return false;
             }
@@ -2365,7 +2369,10 @@ public:
             request.AcquireLocksTxId = txCtx.LockHandle.GetLockId();
 
             if (!txCtx.CanDeferEffects()) {
-                request.FlushEffects = true;
+                // Read Committed waits for each writing phase to flush before starting the next phase.
+                // A read uses the same lock id to see those writes on the shards.
+                request.FlushEffects = txCtx.EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW
+                    || HasWrites(*tx);
             } else {
                 // When CanDeferEffects() is true, GetCurrentPhyTx() defers all
                 // effect-only txs (ResultsSize() == 0), so the remaining tx

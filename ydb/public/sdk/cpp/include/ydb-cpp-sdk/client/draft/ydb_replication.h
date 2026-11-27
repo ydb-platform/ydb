@@ -172,7 +172,12 @@ public:
         std::string DstPath;
         TStats Stats;
         std::optional<std::string> SrcChangefeedName;
+<<<<<<< HEAD
         std::optional<TChecksumStatus> ChecksumStatus;
+=======
+        // Issues reported for this item.
+        NYdb::NIssue::TIssues Issues;
+>>>>>>> ad85e0130db (feat: report per-item issues in an async replication description (#60892))
     };
 
     enum class EConsistencyLevel {

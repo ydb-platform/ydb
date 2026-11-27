@@ -393,10 +393,17 @@ public:
             if (const auto lag = target->GetLag()) {
                 item.SetLagMilliSeconds(lag->MilliSeconds());
             }
+<<<<<<< HEAD
             for (const auto& index : target->GetNotReplicatedIndexes()) {
                 auto& issue = *item.AddIssues();
                 issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
                 issue.set_message(TStringBuilder() << "Source index was left out of the destination: " << index);
+=======
+            if (target->GetIssue()) {
+                auto& issue = *item.AddIssues();
+                issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
+                issue.set_message(target->GetIssue());
+>>>>>>> ad85e0130db (feat: report per-item issues in an async replication description (#60892))
             }
 
             const auto* stats = PrivEv ? PrivEv->Get()->Result.FindPtr(tid) : nullptr;

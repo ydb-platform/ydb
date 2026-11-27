@@ -175,7 +175,11 @@ TReplicationDescription::TReplicationDescription(const Ydb::Replication::Describ
             .Stats = TStats(item.stats()),
             .SrcChangefeedName = item.has_source_changefeed_name()
                 ? std::make_optional(item.source_changefeed_name()) : std::nullopt,
+<<<<<<< HEAD
             .ChecksumStatus = item.has_checksum_status() ? std::make_optional(TChecksumStatus(item.checksum_status())) : std::nullopt,
+=======
+            .Issues = IssuesFromMessage(item.issues()),
+>>>>>>> ad85e0130db (feat: report per-item issues in an async replication description (#60892))
         });
     }
 

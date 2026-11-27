@@ -1595,4 +1595,93 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathNotExist});
     }
 
+<<<<<<< HEAD
+=======
+    Y_UNIT_TEST(DescribeDuringDropAfterControllerShardDeletion) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", DefaultScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {
+            NLs::PathExist,
+            NLs::ReplicationState(NKikimrReplication::TReplicationState::kStandBy),
+        });
+        // The controller shard is the only shard in the domain: the root
+        // schemeshard is fresh in this test and assigns local shard ids
+        // from 1, so the controller shard has local id 1. (In a tenant
+        // schemeshard this would never hold.)
+        TestDescribeResult(DescribePath(runtime, "/MyRoot"), {NLs::ShardsInsideDomain(1)});
+
+        // Hold the drop's proposal to the coordinator so the drop cannot
+        // commit. The controller tablet is deleted before the commit: the
+        // drop queues the Hive deletion fire-and-forget, and schemeshard
+        // erases the controller shard from ShardInfos upon processing
+        // Hive's confirmation while the replication is still describable.
+        // This is the race the original crash happened on.
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> dropPropose(runtime);
+
+        const auto dropTxId = ++txId;
+        TestDropReplication(runtime, dropTxId, "/MyRoot", "Replication");
+        runtime.WaitFor("drop propose", [&] { return !dropPropose.empty(); });
+
+        // TEvNotifyShardDeleted is sent by the transaction that erases the
+        // shard from ShardInfos.
+        env.TestWaitShardDeletion(runtime, {1});
+
+        // The drop's proposal is withheld, so the drop is not committed
+        // yet: this describe crashed the whole schemeshard before the
+        // tolerant ShardInfos lookup was introduced.
+        const auto described = DescribePath(runtime, "/MyRoot/Replication");
+        TestDescribeResult(described, {
+            NLs::PathExist,
+            NLs::CheckPathState(NKikimrSchemeOp::EPathStateDrop),
+        });
+        UNIT_ASSERT(!described.GetPathDescription().GetReplicationDescription().HasControllerId());
+
+        dropPropose.Stop().Unblock();
+        env.TestWaitNotification(runtime, dropTxId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(PerItemIssueReachesTheDescribeResult) {
+        NKikimrReplication::TEvDescribeReplicationResult record;
+        record.SetStatus(NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
+        record.MutableConnectionParams()->SetDatabase("/MyRoot");
+
+        auto& broken = *record.AddTargets();
+        broken.SetId(1);
+        broken.SetSrcPath("/MyRoot/src1");
+        broken.SetDstPath("/MyRoot/dst1");
+        auto& brokenIssue = *broken.AddIssues();
+        brokenIssue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
+        brokenIssue.set_message("Cannot attach destination table '/MyRoot/dst1'");
+
+        auto& healthy = *record.AddTargets();
+        healthy.SetId(2);
+        healthy.SetSrcPath("/MyRoot/src2");
+        healthy.SetDstPath("/MyRoot/dst2");
+
+        Ydb::Replication::DescribeReplicationResult proto;
+        FillReplicationDescription(proto, record);
+        UNIT_ASSERT_VALUES_EQUAL(proto.items_size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(proto.items(0).issues_size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(proto.items(0).issues(0).message(), "Cannot attach destination table");
+        // Not the protobuf default of 0, which renders as Fatal: one broken item is not fatal.
+        UNIT_ASSERT_VALUES_EQUAL(proto.items(0).issues(0).severity(),
+            static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
+        UNIT_ASSERT_VALUES_EQUAL(proto.items(1).issues_size(), 0);
+
+        const NYdb::NReplication::TReplicationDescription description(proto);
+        const auto& items = description.GetItems();
+        UNIT_ASSERT_VALUES_EQUAL(items.size(), 2);
+        UNIT_ASSERT(!items[0].Issues.Empty());
+        UNIT_ASSERT_STRING_CONTAINS(items[0].Issues.ToOneLineString(), "Cannot attach destination table");
+        UNIT_ASSERT(items[1].Issues.Empty());
+    }
+
+>>>>>>> ad85e0130db (feat: report per-item issues in an async replication description (#60892))
 } // TReplicationTests

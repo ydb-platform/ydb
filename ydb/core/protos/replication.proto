@@ -120,7 +120,10 @@ message TReplicationConfig {
             optional uint32 LagMilliSeconds = 5;
             optional float InitialScanProgress = 6; // pencentage
             repeated Ydb.Issue.IssueMessage Issues = 7;
+<<<<<<< HEAD
             optional Ydb.Replication.DescribeReplicationResult.Item.ChecksumStatus ChecksumStatus = 8;
+=======
+>>>>>>> ad85e0130db (feat: report per-item issues in an async replication description (#60892))
         }
 
         repeated TTarget Targets = 1;

@@ -27,5 +27,6 @@ const TFileInfo& CreateExternalDataSource();
 const TFileInfo& CreateExternalTable();
 const TFileInfo& SystemView();
 const TFileInfo& CreateTransfer();
+const TFileInfo& Secret();
 
 } // NYdb::NDump:NFiles

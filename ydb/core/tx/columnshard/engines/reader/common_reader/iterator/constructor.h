@@ -83,6 +83,17 @@ public:
         DoOnDataReceived(nextRead, blobs);
     }
 
+    // Subcolumn data is reserved only after the header names the slice. The blob task waits for that grant.
+    virtual bool HasDeferredDataReads() const {
+        return false;
+    }
+
+    virtual void ArmDeferredDataReads(std::unique_ptr<TDataSourceLease> /*sourceLease*/,
+        THashMap<ui32, std::shared_ptr<IKernelFetchLogic>> /*fetchers*/, TFetchingScriptCursor /*cursor*/, const TString& /*taskCustomer*/,
+        const TString& /*externalTaskId*/) {
+        YDB_LOG_VERIFY(false);
+    }
+
     TConclusionStatus OnDataCollected(TFetchingResultContext& context) {
         return DoOnDataCollected(context);
     }
@@ -132,6 +143,24 @@ public:
     {
         FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, SourceLease->GetSource().AddEvent("scf"));
     }
+};
+
+class TArmDeferredDataReadsJob: public IAsyncJob {
+private:
+    THashMap<ui32, std::shared_ptr<IKernelFetchLogic>> Fetchers;
+    TFetchingScriptCursor Cursor;
+    const TString TaskCustomer;
+
+public:
+    TArmDeferredDataReadsJob(
+        THashMap<ui32, std::shared_ptr<IKernelFetchLogic>>&& fetchers, const TFetchingScriptCursor& cursor, const TString& taskCustomer)
+        : Fetchers(std::move(fetchers))
+        , Cursor(cursor)
+        , TaskCustomer(taskCustomer)
+    {
+    }
+
+    void Start(std::unique_ptr<TDataSourceLease> sourceLease) override;
 };
 
 class TBlobsFetcherTask: public NBlobOperations::NRead::ITask, public NColumnShard::TMonitoringObjectsCounter<TBlobsFetcherTask> {

@@ -20,6 +20,24 @@ namespace NKikimr::NOlap::NReader::NCommon {
 
 LWTRACE_USING(YDB_CS_DATA_SOURCE);
 
+// 0 keeps the historical 4 KiB read: an empty config must not request an empty blob range.
+inline ui32 NormalizeSubColumnsHeaderPrefetchBytes(const ui32 value) {
+    return value == 0 ? 4096 : value;
+}
+
+ui32 SubColumnsHeaderPrefetchBytes();
+
+// One chunk of a column. A subcolumn contributes the header prefetch, not the whole payload and not its raw JSON size.
+inline void AccountColumnChunkReserve(const bool subColumns, const ui64 blobBytes, const ui64 rawBytes, const ui32 prefetch, ui64& fullBlobBytes,
+    ui64& fullRawBytes, ui64& subColumnHeaderBytes) {
+    if (subColumns) {
+        subColumnHeaderBytes += std::min<ui64>(blobBytes, prefetch);
+    } else {
+        fullBlobBytes += blobBytes;
+        fullRawBytes += rawBytes;
+    }
+}
+
 class TSubColumnChunkRestoreInfo {
 private:
     std::optional<TBlobRange> BlobRange;
@@ -27,6 +45,7 @@ private:
     YDB_READONLY(ui32, ColumnIdx, 0);
     // Only the dictionary prefix of the key column is read; the restored array holds the distinct values, not rows.
     YDB_READONLY(bool, DictionaryOnly, false);
+    bool DataScheduled = false;
 
 public:
     TSubColumnChunkRestoreInfo(const TBlobRange& range, const ui32 columnIdx, const bool dictionaryOnly = false)
@@ -51,6 +70,14 @@ public:
         YDB_LOG_VERIFY(!BlobData);
         BlobData = data;
     }
+
+    bool IsDataScheduled() const {
+        return DataScheduled;
+    }
+
+    void MarkDataScheduled() {
+        DataScheduled = true;
+    }
 };
 
 class TColumnChunkRestoreInfo {
@@ -66,6 +93,7 @@ private:
     YDB_ACCESSOR_DEF(TString, SavedBlob);
     // True after the data-range InitReading (header-only InitReading leaves this false).
     YDB_READONLY(bool, ReadingInitialized, false);
+    bool OthersDataScheduled = false;
 
 public:
     void SetOthersBlob(const TString& blob) {
@@ -232,22 +260,73 @@ public:
                     }
                     if (dictPrefix && *dictPrefix <= colBlobRange.GetSize()) {
                         const TBlobRange subRange = FullChunkRange.BuildSubset(colBlobRange.GetOffset(), *dictPrefix);
-                        reading->AddRange(subRange);
                         AddFetchData(subRange, path->Path.ColumnIndex, /*dictionaryOnly=*/true);
                     } else {
                         const TBlobRange subRange = FullChunkRange.BuildSubset(colBlobRange.GetOffset(), colBlobRange.GetSize());
-                        reading->AddRange(subRange);
                         AddFetchData(subRange, path->Path.ColumnIndex);
                     }
                 } else if (!PartialArray->HasOthers() && !OthersReadData && path) {
                     auto readRange = PartialArray->GetHeader().GetOthersReadRange();
                     OthersReadData = FullChunkRange.BuildSubset(readRange.GetOffset(), readRange.GetSize());
-                    reading->AddRange(*OthersReadData);
                 }
             }
         } else {
-            HeaderRange = FullChunkRange.BuildSubset(0, std::min<ui32>(FullChunkRange.GetSize(), 4096));
+            HeaderRange = FullChunkRange.BuildSubset(0, std::min<ui32>(FullChunkRange.GetSize(), SubColumnsHeaderPrefetchBytes()));
             reading->AddRange(*HeaderRange);
+        }
+    }
+
+    // Header bytes already in `blob`. Empty result means the header is complete and the partial reader is initialized.
+    // Otherwise the result is only the unread tail of the header, not the rest of the chunk.
+    TConclusion<std::optional<TBlobRange>> AcceptHeaderRead(const TString& blob) {
+        const auto fullHeader = NArrow::NAccessor::NSubColumns::TConstructor::GetFullHeaderSize(blob);
+        if (!fullHeader.IsFail() && *fullHeader <= blob.size()) {
+            SetSavedBlob(Default<TString>());
+            auto conclusion = InitPartialReader(blob);
+            if (conclusion.IsFail()) {
+                return conclusion;
+            }
+            return std::optional<TBlobRange>();
+        }
+        SetSavedBlob(blob);
+        ui32 size = 0;
+        if (fullHeader.IsFail()) {
+            size = NArrow::NAccessor::NSubColumns::TConstructor::GetHeaderSize(blob).DetachResult();
+        } else {
+            size = *fullHeader;
+        }
+        YDB_LOG_VERIFY(blob.size() < size,
+            {"blob", blob.size()},
+            {"size", size});
+        const TBlobRange headerRange = FullChunkRange.BuildSubset(blob.size(), size - blob.size());
+        SetHeaderRange(headerRange);
+        return std::optional<TBlobRange>(headerRange);
+    }
+
+    std::vector<TBlobRange> ListDeferredDataRanges() const {
+        std::vector<TBlobRange> result;
+        if (OthersReadData && !OthersDataScheduled) {
+            result.push_back(*OthersReadData);
+        }
+        for (const auto& [_, chunk] : Chunks) {
+            if (chunk.GetBlobRangeOptional() && !chunk.IsDataScheduled()) {
+                result.push_back(*chunk.GetBlobRangeOptional());
+            }
+        }
+        return result;
+    }
+
+    void ScheduleDeferredDataReads(const std::shared_ptr<IBlobsReadingAction>& reading) {
+        for (const auto& range : ListDeferredDataRanges()) {
+            reading->AddRange(range);
+        }
+        if (OthersReadData) {
+            OthersDataScheduled = true;
+        }
+        for (auto& [_, chunk] : Chunks) {
+            if (chunk.GetBlobRangeOptional()) {
+                chunk.MarkDataScheduled();
+            }
         }
     }
 
@@ -328,6 +407,35 @@ private:
     // column where a chunk stores it dictionary encoded. Rows of such chunks are dictionary entries, so the resulting
     // accessor is not row-aligned with the portion (marked via MarkDictionaryOnlyFetch).
     bool DictionaryOnly = false;
+    ui64 HeaderBytesRead = 0;
+    bool HeaderReserveShrunk = false;
+    bool DataAllocationInFlight = false;
+
+public:
+    struct TReadContinuation {
+        std::unique_ptr<TDataSourceLease> Lease;
+        THashMap<ui32, std::shared_ptr<IKernelFetchLogic>> Fetchers;
+        TFetchingScriptCursor Cursor;
+        TString TaskCustomer;
+        TString ExternalTaskId;
+    };
+
+    bool OnDataMemoryGranted(std::shared_ptr<NGroupedMemoryManager::TAllocationGuard> guard, TReadContinuation continuation);
+    void OnDataAllocationImpossible(TReadContinuation continuation, const TString& errorMessage);
+
+private:
+    void ShrinkHeaderReserve() {
+        if (HeaderReserveShrunk) {
+            return;
+        }
+        HeaderReserveShrunk = true;
+        ui64 reserved = 0;
+        const ui32 prefetch = SubColumnsHeaderPrefetchBytes();
+        for (auto&& chunk : Source.GetPortionAccessor().GetColumnChunksPointers(GetEntityId())) {
+            reserved += std::min<ui64>(chunk->GetBlobRange().GetSize(), prefetch);
+        }
+        Source.ShrinkFetchingAllocation(reserved, HeaderBytesRead);
+    }
 
     static const NArrow::NAccessor::NSubColumns::TSettings& GetSettings(const NArrow::NAccessor::TConstructorContainer& accessor) {
         const auto* subColumnsAccessor = dynamic_cast<const NArrow::NAccessor::NSubColumns::TConstructor*>(accessor.GetObjectPtr().get());
@@ -422,14 +530,15 @@ private:
                 const auto headerStart = TInstant::Now();
                 const TString readBlob = blobs.ExtractVerified(*StorageId, *i.GetHeaderRange());
                 const TString blob = i.GetSavedBlob() ? (i.GetSavedBlob() + readBlob) : readBlob;
-                const auto fullHeader = NArrow::NAccessor::NSubColumns::TConstructor::GetFullHeaderSize(blob);
-                if (!fullHeader.IsFail() && *fullHeader <= blob.size()) {
-                    i.SetSavedBlob(Default<TString>());
-                    auto conclusion = i.InitPartialReader(blob);
-                    if (conclusion.IsFail()) {
-                        Source.GetContext()->GetCommonContext()->AbortWithError(conclusion.GetErrorMessage());
-                        return;
-                    }
+                auto nextHeader = i.AcceptHeaderRead(blob);
+                if (nextHeader.IsFail()) {
+                    Source.GetContext()->GetCommonContext()->AbortWithError(nextHeader.GetErrorMessage());
+                    return;
+                }
+                if (const auto nextRange = nextHeader.DetachResult()) {
+                    reading->AddRange(*nextRange);
+                } else {
+                    HeaderBytesRead += i.GetPartialArray()->GetHeader().GetHeaderSize();
                     const auto headerDuration = TInstant::Now() - headerStart;
                     auto columnLoader = SourceSchema->GetColumnLoaderVerified(GetEntityId());
                     TString columnName = columnLoader->GetField() ? TString(columnLoader->GetField()->name()) : TString("unknown");
@@ -438,20 +547,6 @@ private:
                     LWTRACK(SubColumnsHeaderRead, Source.GetDataSourceOrbit(), Source.GetRawPathId(), Source.GetTabletId(), Source.GetTxId(),
                         Source.GetSourceId(), GetEntityId(), columnName, headerDuration, chunkIndex, blobBytes, rawBytes);
                     Source.AddBytesRead(blobBytes);
-                } else {
-                    i.SetSavedBlob(blob);
-                    ui32 size = 0;
-                    if (fullHeader.IsFail()) {
-                        size = NArrow::NAccessor::NSubColumns::TConstructor::GetHeaderSize(blob).DetachResult();
-                    } else {
-                        size = *fullHeader;
-                    }
-                    YDB_LOG_VERIFY(blob.size() < size,
-                        {"blob", blob.size()},
-                        {"size", size});
-                    const TBlobRange headerRange = i.GetFullChunkRange().BuildSubset(blob.size(), size - blob.size());
-                    reading->AddRange(headerRange);
-                    i.SetHeaderRange(headerRange);
                 }
             } else {
                 if (!!i.GetOthersReadData()) {
@@ -500,6 +595,9 @@ private:
                 if (!i.GetReadingInitialized() && i.GetFullChunkRange().GetSize()) {
                     i.InitReading(reading, SubColumns, ParsedPaths, useDict);
                 }
+            }
+            if (!HasDeferredDataReads()) {
+                ShrinkHeaderReserve();
             }
         }
         nextRead.Add(reading);
@@ -562,6 +660,21 @@ private:
             nextRead.Add(i);
         }
     }
+
+    bool HasDeferredDataReads() const override {
+        if (DataAllocationInFlight) {
+            return false;
+        }
+        for (const auto& chunk : ColumnChunks) {
+            if (!chunk.ListDeferredDataRanges().empty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void ArmDeferredDataReads(std::unique_ptr<TDataSourceLease> sourceLease, THashMap<ui32, std::shared_ptr<IKernelFetchLogic>> fetchers,
+        TFetchingScriptCursor cursor, const TString& taskCustomer, const TString& externalTaskId) override;
 
 public:
     TSubColumnsFetchLogic(const ui32 columnId, IDataSource& source, const std::shared_ptr<ISnapshotSchema>& sourceSchema,

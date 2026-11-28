@@ -55,6 +55,18 @@ void TColumnsFetcherTask::TStartJob::Start(std::unique_ptr<TDataSourceLease> sou
     NActors::TActivationContext::AsActorContext().Register(new NBlobOperations::NRead::TActor(task));
 }
 
+void TArmDeferredDataReadsJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
+    for (auto&& [_, fetcher] : Fetchers) {
+        if (!fetcher->HasDeferredDataReads()) {
+            continue;
+        }
+        auto chosen = fetcher;
+        chosen->ArmDeferredDataReads(std::move(sourceLease), std::move(Fetchers), std::move(Cursor), TaskCustomer, "");
+        return;
+    }
+    YDB_LOG_VERIFY(false);
+}
+
 bool TColumnsFetcherTask::DoOnError(const TString& storageId, const TBlobRange& range, const IBlobsReadingAction::TErrorStatus& status) {
     YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
         {"errorOnBlobReading", range},
@@ -89,6 +101,18 @@ void TColumnsFetcherTask::DoOnDataReady(const std::shared_ptr<NResourceBroker::N
     }
     YDB_LOG_VERIFY(blobsData.IsEmpty());
     if (readActions.IsEmpty()) {
+        for (auto&& [_, fetcher] : DataFetchers) {
+            if (!fetcher->HasDeferredDataReads()) {
+                continue;
+            }
+            auto chosen = fetcher;
+            chosen->ArmDeferredDataReads(
+                std::move(SourceLease), std::move(DataFetchers), std::move(Cursor), GetTaskCustomer(), GetExternalTaskId());
+            if (signals) {
+                signals->AddExecutionDuration(TMonotonic::Now() - start);
+            }
+            return;
+        }
         FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, source.AddEvent("cf_finished"));
         for (auto&& i : DataFetchers) {
             source.MutableStageData().AddFetcher(i.second);

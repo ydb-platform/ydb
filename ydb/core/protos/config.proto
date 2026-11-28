@@ -3184,6 +3184,7 @@ message TColumnShardConfig {
     }
 
     optional TDeferredPortionLoadingSettings DeferredPortionLoadingSettings = 80;
+    optional uint32 SubColumnsHeaderPrefetchBytes = 81 [default = 4096];
 }
 
 // Cluster config for the database-wide small-blobs quota. Per-database limits are derived from

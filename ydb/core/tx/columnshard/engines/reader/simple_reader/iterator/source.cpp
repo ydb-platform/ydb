@@ -210,6 +210,21 @@ TConclusion<NCommon::TExecutionResult> TPortionDataSource::DoStartFetchImpl(
         i->Start(readActions, contextFetch);
     }
     if (readActions.IsEmpty()) {
+        bool deferred = false;
+        for (auto&& i : fetchersExt) {
+            if (i->HasDeferredDataReads()) {
+                deferred = true;
+                break;
+            }
+        }
+        if (deferred) {
+            THashMap<ui32, std::shared_ptr<NCommon::IKernelFetchLogic>> fetchers;
+            for (auto&& i : fetchersExt) {
+                YDB_LOG_VERIFY(fetchers.emplace(i->GetEntityId(), i).second);
+            }
+            return NCommon::TExecutionResult::Pending(
+                std::make_shared<NCommon::TArmDeferredDataReadsJob>(std::move(fetchers), GetExecutionContext().GetCursorStep(), "fetcher"));
+        }
         for (auto&& i : fetchersExt) {
             NBlobOperations::NRead::TCompositeReadBlobs blobs;
             i->OnDataReceived(readActions, blobs);
@@ -535,43 +550,25 @@ TPortionDataSource::TPortionDataSource(const ui32 sourceIdx, const std::shared_p
 TConclusion<NCommon::TExecutionResult> TPortionDataSource::DoStartReserveMemory(const NArrow::NSSA::TProcessorContext& context,
     const THashMap<ui32, IDataSource::TDataAddress>& columns, const THashMap<ui32, IDataSource::TFetchIndexContext>& indexes,
     const THashMap<ui32, IDataSource::TFetchHeaderContext>& /*headers*/, const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& policy) {
-    class TEntitySize {
-    private:
-        YDB_READONLY(ui64, BlobsSize, 0);
-        YDB_READONLY(ui64, RawSize, 0);
-
-    public:
-        void Add(const TEntitySize& item) {
-            Add(item.BlobsSize, item.RawSize);
-        }
-
-        void Add(const ui64 blob, const ui64 raw) {
-            BlobsSize += blob;
-            RawSize += raw;
-        }
-    };
-
-    THashMap<ui32, TEntitySize> sizeByColumn;
+    const ui32 prefetch = NCommon::SubColumnsHeaderPrefetchBytes();
+    ui64 fullBlobBytes = 0;
+    ui64 fullRawBytes = 0;
+    ui64 subColumnHeaderBytes = 0;
     for (auto&& [_, info] : columns) {
         auto chunks = GetPortionAccessor().GetColumnChunksPointers(info.GetColumnId());
-        auto& sizes = sizeByColumn[info.GetColumnId()];
         for (auto&& i : chunks) {
-            sizes.Add(i->GetBlobRange().GetSize(), i->GetMeta().GetRawBytes());
+            NCommon::AccountColumnChunkReserve(info.HasSubColumns(), i->GetBlobRange().GetSize(), i->GetMeta().GetRawBytes(), prefetch,
+                fullBlobBytes, fullRawBytes, subColumnHeaderBytes);
         }
-    }
-    TEntitySize result;
-    for (auto&& i : sizeByColumn) {
-        result.Add(i.second);
     }
 
     auto& source = context.GetDataSourceVerifiedAs<NCommon::IDataSource>();
 
-    // Upper bound, not the category slice a header may name: the fetcher can still read the rest of the chunk.
-    // Not scaled by LIMIT. indexes is empty unless the scan graph was built with EnableCsIndexReadMemoryTracking,
-    // which is what attaches an index reserve node.
-    const ui64 sizeToReserve = policy->GetReserveMemorySize(result.GetBlobsSize(), result.GetRawSize(),
-                                   GetContext()->GetReadMetadata()->GetLimitRobustOptional(), GetRecordsCount()) +
-                               GetIndexesDataSizeForFetch(indexes);
+    // Subcolumn address: header prefetch only. The slice is reserved after the header is parsed.
+    // indexes is empty unless EnableCsIndexReadMemoryTracking attached an index reserve node.
+    const ui64 sizeToReserve =
+        policy->GetReserveMemorySize(fullBlobBytes, fullRawBytes, GetContext()->GetReadMetadata()->GetLimitRobustOptional(), GetRecordsCount()) +
+        subColumnHeaderBytes + GetIndexesDataSizeForFetch(indexes);
 
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, AddEvent("mr"));
     return NCommon::StartProgramStepReserveMemory(source, sizeToReserve, policy->GetStage());

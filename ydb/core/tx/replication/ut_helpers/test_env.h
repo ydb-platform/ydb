@@ -10,7 +10,6 @@
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/public/api/grpc/ydb_auth_v1.grpc.pb.h>
 
-#include <library/cpp/testing/common/env.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/threading/future/async.h>
 
@@ -222,9 +221,7 @@ public:
 
     ~TEnv() {
         auto& runtime = GetRuntime();
-        const bool restoreFastTime = !runtime.IsRealThreads()
-            && GetTestParam("ReplicationPacedShutdown") == "1"
-            && runtime.SetFastSimulatedTime(false);
+        const bool restoreFastTime = !runtime.IsRealThreads() && runtime.SetFastSimulatedTime(false);
         Y_DEFER {
             if (restoreFastTime) {
                 runtime.SetFastSimulatedTime(true);

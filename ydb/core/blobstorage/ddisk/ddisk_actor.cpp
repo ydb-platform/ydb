@@ -90,15 +90,7 @@ namespace NKikimr::NDDisk {
                     {"sender", ev->Sender},
                     {"cookie", ev->Cookie},
                     {"ICSession", ev->InterconnectSession});
-                auto result = std::make_unique<TEvWritePersistentBuffersResult>();
-                for (const auto& id : record.GetPersistentBufferIds()) {
-                    auto* item = result->Record.AddResult();
-                    item->MutablePersistentBufferId()->CopyFrom(id);
-                    item->MutableResult()->SetStatus(
-                        NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST);
-                    item->MutableResult()->SetErrorReason(errorReason);
-                }
-                SendReply(*ev, std::move(result));
+                RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST, errorReason);
                 return;
             }
         }

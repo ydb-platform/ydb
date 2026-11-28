@@ -33,6 +33,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <tuple>
 
 namespace NKikimr {
 namespace {
@@ -1164,11 +1165,17 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             ctx, disk1.PBServiceId, write.release());
 
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), 3);
+        std::set<std::tuple<ui32, ui32, ui32>> rejected;
         for (const auto& item : result->Get()->Record.GetResult()) {
             const auto status = static_cast<TReplyStatus::E>(item.GetResult().GetStatus());
             UNIT_ASSERT_C(status == TReplyStatus::INCORRECT_REQUEST, TStringBuilder()
                 << "expected INCORRECT_REQUEST, got " << TReplyStatus::E_Name(status));
+            const auto& pbId = item.GetPersistentBufferId();
+            rejected.emplace(pbId.GetNodeId(), pbId.GetPDiskId(), pbId.GetDDiskSlotId());
         }
+        // every requested target must be answered exactly once (the client tracks replies by PB id)
+        UNIT_ASSERT_C(rejected == (std::set<std::tuple<ui32, ui32, ui32>>(pbs.begin(), pbs.end())),
+            "rejected PB ids do not match the requested targets");
         AssertNoDiskWrite(ctx, {disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
     }
 

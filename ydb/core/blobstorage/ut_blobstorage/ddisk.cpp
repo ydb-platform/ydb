@@ -17,9 +17,14 @@ Y_UNIT_TEST_SUITE(DDisk) {
         ui32 SurfaceSize;
         ui32 SurfaceBlocks;
         std::map<ui64, std::tuple<ui32, ui32, TString>> PersistentBuffers;
-        // PBCreds index of the tablet that wrote each record via WritePB(); records absent here
-        // belong to tablet 0. Entries may outlive their PersistentBuffers records.
-        THashMap<ui64, ui32> PersistentBufferTablets;
+        // PBCreds index and generation of the tablet that wrote each record via WritePB(); records
+        // absent here belong to tablet 0 and its current generation. Entries may outlive their
+        // PersistentBuffers records.
+        struct TPersistentBufferOwner {
+            ui32 TabletIdx;
+            ui32 Generation;
+        };
+        THashMap<ui64, TPersistentBufferOwner> PersistentBufferOwners;
         TString Surface;
         TActorId ServiceId;
         TActorId PBServiceId;
@@ -221,7 +226,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             Surface = TString::Uninitialized(SurfaceSize);
             memset(Surface.Detach(), 0, Surface.size());
             PersistentBuffers.clear();
-            PersistentBufferTablets.clear();
+            PersistentBufferOwners.clear();
         }
 
         void RandomWrite() {
@@ -328,7 +333,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             char letter = Letters[LetterIndex++ % Letters.size()];
             memset(update.Detach(), letter, update.size());
             PersistentBuffers.emplace(lsn, std::make_tuple(offset, size, update));
-            PersistentBufferTablets[lsn] = tabletIdx;
+            PersistentBufferOwners[lsn] = {tabletIdx, PBCreds[tabletIdx].Generation};
 
             Cerr << "write persistent buffer offset# " << offset << " size# " << size << " lsn# " << lsn
                 << " letter# " << letter << "\n";
@@ -664,15 +669,19 @@ Y_UNIT_TEST_SUITE(DDisk) {
         // The failure is reported by throwing yexception rather than by UNIT_ASSERT: UNIT_ASSERT
         // registers the error with the running test before throwing, so a test could not observe
         // the detected loss with UNIT_ASSERT_EXCEPTION without failing itself.
+        TPersistentBufferOwner GetPersistentBufferOwner(ui64 lsn) const {
+            const auto it = PersistentBufferOwners.find(lsn);
+            return it != PersistentBufferOwners.end() ? it->second : TPersistentBufferOwner{0, PBCreds[0].Generation};
+        }
+
         void VerifyPersistentBuffersAfterRestart() {
-            std::map<ui32, std::vector<ui64>> expectedLsnsByTablet;
+            // Always list tablet 0 so that its list reply status is checked on every restart.
+            std::map<ui32, std::vector<ui64>> expectedLsnsByTablet{{0, {}}};
             for (ui64 lsn : PersistentBuffers | std::views::keys) {
-                const auto it = PersistentBufferTablets.find(lsn);
-                const ui32 tabletIdx = it != PersistentBufferTablets.end() ? it->second : 0;
-                expectedLsnsByTablet[tabletIdx].push_back(lsn);
+                expectedLsnsByTablet[GetPersistentBufferOwner(lsn).TabletIdx].push_back(lsn);
             }
 
-            TStringBuilder missing;
+            TStringBuilder problems;
             for (const auto& [tabletIdx, lsns] : expectedLsnsByTablet) {
                 Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvListPersistentBuffer(
                     PBCreds[tabletIdx])), Edge.NodeId());
@@ -681,34 +690,40 @@ Y_UNIT_TEST_SUITE(DDisk) {
                 UNIT_ASSERT_C(rr.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK,
                     "tabletIdx# " << tabletIdx << " " << rr.DebugString());
 
-                THashMap<ui64, std::tuple<ui64, ui32, ui32>> onDiskRecords;
+                THashMap<ui64, std::tuple<ui64, ui32, ui32, ui32>> onDiskRecords;
                 for (const auto& item : rr.GetRecords()) {
                     const auto& sel = item.GetSelector();
                     onDiskRecords.emplace(item.GetLsn(),
-                        std::make_tuple(sel.GetVChunkIndex(), sel.GetOffsetInBytes(), sel.GetSize()));
+                        std::make_tuple(sel.GetVChunkIndex(), sel.GetOffsetInBytes(), sel.GetSize(),
+                            item.GetGeneration()));
                 }
 
                 for (ui64 lsn : lsns) {
                     const auto& [offsetInBytes, size, buffer] = PersistentBuffers.at(lsn);
+                    const ui32 generation = GetPersistentBufferOwner(lsn).Generation;
+                    const auto expected = std::make_tuple(VChunkIndex, offsetInBytes, size, generation);
                     const auto it = onDiskRecords.find(lsn);
+                    if (it != onDiskRecords.end() && it->second == expected) {
+                        continue;
+                    }
+                    problems << " lsn# " << lsn << " (tabletIdx# " << tabletIdx
+                        << " expected vChunkIndex# " << VChunkIndex << " offset# " << offsetInBytes
+                        << " size# " << size << " generation# " << generation;
                     if (it == onDiskRecords.end()) {
-                        missing << " lsn# " << lsn << " (tabletIdx# " << tabletIdx
-                            << " vChunkIndex# " << VChunkIndex << " offset# " << offsetInBytes
-                            << " size# " << size << " is missing);";
-                    } else if (it->second != std::make_tuple(VChunkIndex, offsetInBytes, size)) {
-                        const auto& [onDiskVChunkIndex, onDiskOffset, onDiskSize] = it->second;
-                        missing << " lsn# " << lsn << " (tabletIdx# " << tabletIdx
-                            << " expected vChunkIndex# " << VChunkIndex << " offset# " << offsetInBytes
-                            << " size# " << size << ", recovered vChunkIndex# " << onDiskVChunkIndex
-                            << " offset# " << onDiskOffset << " size# " << onDiskSize << ");";
+                        problems << ", missing);";
+                    } else {
+                        const auto& [onDiskVChunkIndex, onDiskOffset, onDiskSize, onDiskGeneration] = it->second;
+                        problems << ", recovered vChunkIndex# " << onDiskVChunkIndex
+                            << " offset# " << onDiskOffset << " size# " << onDiskSize
+                            << " generation# " << onDiskGeneration << ");";
                     }
                 }
             }
 
-            if (!missing.empty()) {
+            if (!problems.empty()) {
                 const TString message = TStringBuilder()
                     << "acknowledged persistent buffer records were not returned intact by recovery"
-                    << " after restart of node " << PersId.GetNodeId() << ":" << missing;
+                    << " after restart of node " << PersId.GetNodeId() << ":" << problems;
                 Cerr << message << Endl;
                 ythrow yexception() << message;
             }
@@ -1108,10 +1123,53 @@ Y_UNIT_TEST_SUITE(DDisk) {
         f.PersistentBuffers.emplace(lostLsn, std::make_tuple(
             ui32(0), ui32(4 * f.BlockSize), TString(4 * f.BlockSize, 'x')));
 
-        UNIT_ASSERT_EXCEPTION(f.RestartNode(), yexception);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.RestartNode(), yexception,
+            TStringBuilder() << "lsn# " << lostLsn << " (tabletIdx# 0 expected vChunkIndex# 0 offset# 0 size# "
+                << 4 * f.BlockSize << " generation# " << f.PBCreds[0].Generation << ", missing);");
 
         // The expectation must be preserved rather than erased by reconciliation.
         UNIT_ASSERT(f.PersistentBuffers.contains(lostLsn));
+    }
+
+    // A record that recovery returns with a different location than the one the test expects
+    // must be reported as well.
+    Y_UNIT_TEST(PersistentBufferRestartDetectsMismatchedRecord) {
+        TDDiskTestContext f;
+        auto group = f.AllocateDDiskBlockGroup();
+        f.ChangeTestingNode(group[0].GetNodes(0));
+        f.MoveBarrier(0, 0);
+
+        f.WritePB(0, 4, 0);
+        const ui64 lsn = f.PersistentBuffers.begin()->first;
+        std::get<0>(f.PersistentBuffers.begin()->second) = f.BlockSize;
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.RestartNode(), yexception,
+            TStringBuilder() << "lsn# " << lsn << " (tabletIdx# 0 expected vChunkIndex# 0 offset# " << f.BlockSize
+                << " size# " << 4 * f.BlockSize << " generation# " << f.PBCreds[0].Generation
+                << ", recovered vChunkIndex# 0 offset# 0 size# " << 4 * f.BlockSize
+                << " generation# " << f.PBCreds[0].Generation << ");");
+        UNIT_ASSERT(f.PersistentBuffers.contains(lsn));
+    }
+
+    // A record that recovery returns under a different generation than the one it was written in
+    // must be reported as well.
+    Y_UNIT_TEST(PersistentBufferRestartDetectsWrongGenerationRecord) {
+        TDDiskTestContext f;
+        auto group = f.AllocateDDiskBlockGroup();
+        f.ChangeTestingNode(group[0].GetNodes(0));
+        f.MoveBarrier(0, 0);
+
+        f.WritePB(0, 4, 0);
+        const ui64 lsn = f.PersistentBuffers.begin()->first;
+        const ui32 generation = f.PBCreds[0].Generation;
+        f.PersistentBufferOwners.at(lsn).Generation = generation + 1;
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.RestartNode(), yexception,
+            TStringBuilder() << "lsn# " << lsn << " (tabletIdx# 0 expected vChunkIndex# 0 offset# 0 size# "
+                << 4 * f.BlockSize << " generation# " << generation + 1
+                << ", recovered vChunkIndex# 0 offset# 0 size# " << 4 * f.BlockSize
+                << " generation# " << generation << ");");
+        UNIT_ASSERT(f.PersistentBuffers.contains(lsn));
     }
 
     Y_UNIT_TEST(PersistentBufferUnregisterSurvivesRestart) {

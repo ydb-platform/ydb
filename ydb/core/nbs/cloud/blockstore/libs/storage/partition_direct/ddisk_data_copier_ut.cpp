@@ -436,6 +436,75 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
             Copier->GetBytesCopied());
     }
 
+    Y_UNIT_TEST_F(
+        ShouldBeRestartableFromCompletionCallbackOnNonRetriableWriteError,
+        TFixture)
+    {
+        Init();
+
+        DirectBlockGroup->WriteBlocksToDDiskHandler = [&]   //
+            (ui32 vChunkIndex,
+             THostIndex hostIndex,
+             TBlockRange16 range,
+             const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
+             const NWilson::TTraceId& traceId)
+        {
+            Y_UNUSED(vChunkIndex);
+            Y_UNUSED(hostIndex);
+            Y_UNUSED(range);
+            Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
+            Y_UNUSED(traceId);
+
+            return MakeFuture<TDBGWriteBlocksResponse>(
+                {.Error = MakeError(E_IO_SILENT)});
+        };
+
+        // Mark DDisk#1 completely fresh.
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
+
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
+        auto complete = Copier->Start();
+
+        // Promise subscribers run inline, so the copier must already be
+        // stopped when they observe the failed run.
+        std::optional<TFuture<TDDiskDataCopier::EResult>> stoppedInCallback;
+        std::optional<TFuture<TDDiskDataCopier::EResult>> restartedInCallback;
+        complete.Subscribe(
+            [&](const TFuture<TDDiskDataCopier::EResult>&)
+            {
+                stoppedInCallback = Copier->Stop();
+                restartedInCallback = Copier->Start();
+            });
+
+        // Read range - OK. The following write fails with a non-retriable
+        // error and completes the run.
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+
+        UNIT_ASSERT_VALUES_EQUAL(true, complete.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Error,
+            complete.GetValue());
+
+        UNIT_ASSERT(stoppedInCallback.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(true, stoppedInCallback->IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Ok,
+            stoppedInCallback->GetValue());
+
+        // Start() from the callback must have begun a new run.
+        UNIT_ASSERT(restartedInCallback.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(false, restartedInCallback->IsReady());
+
+        // Finish the new run: it reads range #0 and fails to write it again.
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+        UNIT_ASSERT_VALUES_EQUAL(true, restartedInCallback->IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Error,
+            restartedInCallback->GetValue());
+    }
+
     Y_UNIT_TEST_F(ShouldClearInflightSyncOnNonRetriableWriteError, TFixture)
     {
         Init();

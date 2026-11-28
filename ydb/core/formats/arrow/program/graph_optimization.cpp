@@ -8,7 +8,7 @@
 #include "index.h"
 #include "original.h"
 #include "reserve.h"
-#include "stream_logic.h"
+#include "short_circuit_logic.h"
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/buffer.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
@@ -128,19 +128,19 @@ TGraph::TGraph(std::vector<std::shared_ptr<IResourceProcessor>>&& processors, co
 }
 
 TConclusion<bool> TGraph::OptimizeConditionsForStream(TGraphNode* condNode) {
-    if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::StreamLogic) {
+    if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::ShortCircuitLogic) {
         return false;
     }
     if (condNode->GetOutputEdges().size() != 1) {
         return false;
     }
     auto* nodeOwner = condNode->GetOutputEdges().begin()->second;
-    if (nodeOwner->GetProcessor()->GetProcessorType() != EProcessorType::StreamLogic) {
+    if (nodeOwner->GetProcessor()->GetProcessorType() != EProcessorType::ShortCircuitLogic) {
         return false;
     }
-    auto streamChildrenCalc = condNode->GetProcessorAs<TStreamLogicProcessor>();
-    auto streamOwnerCalc = nodeOwner->GetProcessorAs<TStreamLogicProcessor>();
-    if (streamChildrenCalc->GetOperation() != streamOwnerCalc->GetOperation()) {
+    auto childLogic = condNode->GetProcessorAs<TShortCircuitLogicProcessor>();
+    auto parentLogic = nodeOwner->GetProcessorAs<TShortCircuitLogicProcessor>();
+    if (childLogic->GetOperation() != parentLogic->GetOperation()) {
         return false;
     }
     for (auto&& [connectInfo, inputNode] : condNode->GetInputEdges()) {
@@ -512,10 +512,10 @@ TConclusion<bool> TGraph::OptimizeIndexesToApply(TGraphNode* condNode) {
         return false;
     }
     const auto* dest = condNode->GetOutputEdges().begin()->second;
-    if (dest->GetProcessor()->GetProcessorType() != EProcessorType::StreamLogic) {
+    if (dest->GetProcessor()->GetProcessorType() != EProcessorType::ShortCircuitLogic) {
         return false;
     }
-    if (dest->GetProcessorAs<TStreamLogicProcessor>()->GetOperation() != NKernels::EOperation::And) {
+    if (dest->GetProcessorAs<TShortCircuitLogicProcessor>()->GetOperation() != NKernels::EOperation::And) {
         return false;
     }
     if (dest->GetOutputEdges().size() != 1) {
@@ -656,7 +656,7 @@ TConclusion<bool> TGraph::OptimizeConditionsForPatternHints(TGraphNode* condNode
         andSources.push_back(checkNode.get());
     }
 
-    auto andNode = AddNode(std::make_shared<TStreamLogicProcessor>(
+    auto andNode = AddNode(std::make_shared<TShortCircuitLogicProcessor>(
         TColumnChainInfo::BuildVector(andInputs), TColumnChainInfo(destResourceId), NKernels::EOperation::And));
     for (size_t i = 0; i < andInputs.size(); ++i) {
         AddEdge(andSources[i], andNode.get(), andInputs[i]);
@@ -725,7 +725,7 @@ TConclusion<bool> TGraph::OptimizeConditionsForIndexes(TGraphNode* condNode) {
     RegisterProducer(resourceIdEqToAnd, condNode);
     calc->SetOutputResourceIdOnce(resourceIdEqToAnd);
 
-    auto andProcessor = std::make_shared<TStreamLogicProcessor>(
+    auto andProcessor = std::make_shared<TShortCircuitLogicProcessor>(
         TColumnChainInfo::BuildVector({ resourceIdEqToAnd, resourceIdIndexToAnd }), TColumnChainInfo(destResourceId), NKernels::EOperation::And);
     auto andNode = AddNode(andProcessor);
     AddEdge(andNode.get(), dest, destResourceId);
@@ -783,7 +783,7 @@ TConclusion<bool> TGraph::OptimizeConditionsForHeadersCheck(TGraphNode* condNode
     RegisterProducer(resourceIdEqToAnd, condNode);
     calc->SetOutputResourceIdOnce(resourceIdEqToAnd);
 
-    auto andProcessor = std::make_shared<TStreamLogicProcessor>(
+    auto andProcessor = std::make_shared<TShortCircuitLogicProcessor>(
         TColumnChainInfo::BuildVector({ resourceIdEqToAnd, resourceIdIndexToAnd }), TColumnChainInfo(destResourceId), NKernels::EOperation::And);
     auto andNode = AddNode(andProcessor);
     AddEdge(andNode.get(), dest, destResourceId);
@@ -824,10 +824,10 @@ TConclusion<bool> TGraph::OptimizeFilterWithCoalesce(TGraphNode* cNode) {
 
     auto* nextNode = cNode->GetOutputEdges().begin()->second;
     if (nextNode->GetProcessor()->GetProcessorType() != EProcessorType::Filter) {
-        if (nextNode->GetProcessor()->GetProcessorType() != EProcessorType::StreamLogic) {
+        if (nextNode->GetProcessor()->GetProcessorType() != EProcessorType::ShortCircuitLogic) {
             return false;
         }
-        const auto outputCalc = nextNode->GetProcessorAs<TStreamLogicProcessor>();
+        const auto outputCalc = nextNode->GetProcessorAs<TShortCircuitLogicProcessor>();
         if (outputCalc->GetOperation() != NKernels::EOperation::And) {
             return false;
         }
@@ -880,7 +880,7 @@ TConclusionStatus TGraph::Collapse() {
             inputNodes.emplace_back(GetProducerVerified(i->GetProcessor()->GetInputColumnIdOnce()));
             RemoveNode(i->GetIdentifier());
         }
-        auto mergeNode = AddNode(std::make_shared<TStreamLogicProcessor>(
+        auto mergeNode = AddNode(std::make_shared<TShortCircuitLogicProcessor>(
             TColumnChainInfo::BuildVector(inputs), TColumnChainInfo(finalResourceId), NKernels::EOperation::And));
         ui32 idx = 0;
         for (auto&& i : inputNodes) {

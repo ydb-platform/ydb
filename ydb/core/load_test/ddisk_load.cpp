@@ -114,7 +114,7 @@ public:
         const size_t payloadSize = payload.size();
         Y_ABORT_UNLESS(payloadSize <= BufferSize, "simulated DDisk write of %zu bytes exceeds the %zu-byte buffer",
             payloadSize, BufferSize);
-        const size_t maxOffset = BufferSize > payloadSize ? BufferSize - payloadSize : 0;
+        const size_t maxOffset = BufferSize - payloadSize;
         const size_t slots = maxOffset / WriteAlignment;
         const size_t offset = slots ? (Rng() % (slots + 1)) * WriteAlignment : 0;
         CopyPayload(payload, RawBuffer + offset);
@@ -128,7 +128,7 @@ public:
         const size_t size = selector.GetSize();
         Y_ABORT_UNLESS(size <= BufferSize, "simulated DDisk read of %zu bytes exceeds the %zu-byte buffer",
             size, BufferSize);
-        const size_t maxOffset = BufferSize > size ? BufferSize - size : 0;
+        const size_t maxOffset = BufferSize - size;
         const size_t slots = maxOffset / WriteAlignment;
         const size_t offset = slots ? (Rng() % (slots + 1)) * WriteAlignment : 0;
 

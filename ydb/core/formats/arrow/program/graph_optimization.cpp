@@ -18,6 +18,7 @@
 #include <ydb/library/formats/arrow/switch/switch_type.h>
 
 #include <library/cpp/string_utils/quote/quote.h>
+#include <initializer_list>
 #include <memory>
 #include <util/string/builder.h>
 #include <util/string/escape.h>
@@ -860,10 +861,32 @@ TConclusion<bool> TGraph::OptimizeFilterWithCoalesce(TGraphNode* cNode) {
     return true;
 }
 
-TConclusionStatus TGraph::Collapse() {
-    bool hasChanges = true;
-    //    Cerr << DebugJson() << Endl;
+namespace {
 
+template <class TOptimization>
+TConclusionStatus OptimizeUntilNoChanges(const TGraph& graph, TOptimization&& optimization) {
+    while (true) {
+        bool hasChanges = false;
+        for (const auto& [_, node] : graph.GetNodes()) {
+            auto conclusion = optimization(*node);
+            if (conclusion.IsFail()) {
+                return conclusion;
+            }
+            if (*conclusion) {
+                // A rewrite can remove the current node. Restart after the first change.
+                hasChanges = true;
+                break;
+            }
+        }
+        if (!hasChanges) {
+            return TConclusionStatus::Success();
+        }
+    }
+}
+
+}   // namespace
+
+void TGraph::MergeFilters() {
     std::vector<TGraphNode*> filters;
     for (auto&& [_, n] : Nodes) {
         if (n->Is(EProcessorType::Filter)) {
@@ -890,119 +913,67 @@ TConclusionStatus TGraph::Collapse() {
         AddEdge(mergeNode.get(), filterNode.get(), finalResourceId);
         RegisterProducer(finalResourceId, mergeNode.get());
     }
+}
 
-    while (hasChanges) {
-        hasChanges = false;
-        for (auto&& [_, n] : Nodes) {
-            {
-                auto conclusion = OptimizeFilterWithCoalesce(n.get());
-                if (conclusion.IsFail()) {
-                    return conclusion;
-                }
-                if (*conclusion) {
-                    hasChanges = true;
-                    break;
-                }
-            }
-
-            {
-                auto conclusion = OptimizeConditionsForIndexes(n.get());
-                if (conclusion.IsFail()) {
-                    return conclusion;
-                }
-                if (*conclusion) {
-                    hasChanges = true;
-                    break;
-                }
-            }
-
-            {
-                auto conclusion = OptimizeConditionsForPatternHints(n.get());
-                if (conclusion.IsFail()) {
-                    return conclusion;
-                }
-                if (*conclusion) {
-                    hasChanges = true;
-                    break;
-                }
-            }
-
-            //            {
-            //                auto conclusion = OptimizeConditionsForHeadersCheck(n.get());
-            //                if (conclusion.IsFail()) {
-            //                    return conclusion;
-            //                }
-            //                if (*conclusion) {
-            //                    hasChanges = true;
-            //                    break;
-            //                }
-            //            }
-
-            {
-                auto conclusion = OptimizeConditionsForStream(n.get());
-                if (conclusion.IsFail()) {
-                    return conclusion;
-                }
-                if (*conclusion) {
-                    hasChanges = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    hasChanges = true;
-    while (hasChanges) {
-        hasChanges = false;
-        for (auto&& [_, n] : Nodes) {
-            auto conclusion = OptimizeForFetchSubColumns(n.get());
-            if (conclusion.IsFail()) {
-                return conclusion;
-            }
-            if (*conclusion) {
-                hasChanges = true;
-                break;
-            }
-        }
-    }
-
-    THashSet<ui32> requiredDataColumnIds = CollectRequiredDataColumnIdsFromGraph();
-    hasChanges = true;
-    while (hasChanges) {
-        hasChanges = false;
-        for (auto&& [_, n] : Nodes) {
-            auto conclusion = OptimizeForFetchDictionaryOnly(n.get(), requiredDataColumnIds);
-            if (conclusion.IsFail()) {
-                return conclusion;
-            }
-            if (*conclusion) {
-                hasChanges = true;
-                break;
-            }
-        }
-    }
-
-    {
-        std::vector<TGraphNode*> nodesToOptimize;
-        for (auto&& [_, n] : Nodes) {
-            if (n->Is(EProcessorType::Filter) || n->Is(EProcessorType::DistinctMarker)) {
-                nodesToOptimize.emplace_back(n.get());
-            }
-        }
-        for (auto&& [_, n] : Nodes) {
-            if (n->Is(EProcessorType::Projection)) {
-                nodesToOptimize.emplace_back(n.get());
-            }
-        }
-        for (auto&& i : nodesToOptimize) {
-            auto conclusion = OptimizeMergeFetching(i);
-            if (conclusion.IsFail()) {
+TConclusionStatus TGraph::OptimizeConditions() {
+    return OptimizeUntilNoChanges(*this, [this](TGraphNode& node) -> TConclusion<bool> {
+        for (const auto optimization : { &TGraph::OptimizeFilterWithCoalesce, &TGraph::OptimizeConditionsForIndexes,
+                 &TGraph::OptimizeConditionsForPatternHints, &TGraph::OptimizeConditionsForStream }) {
+            auto conclusion = (this->*optimization)(&node);
+            if (conclusion.IsFail() || *conclusion) {
                 return conclusion;
             }
         }
-    }
+        return false;
+    });
+}
 
+TConclusionStatus TGraph::OptimizeSubColumnFetching() {
+    return OptimizeUntilNoChanges(*this, [this](TGraphNode& node) {
+        return OptimizeForFetchSubColumns(&node);
+    });
+}
+
+TConclusionStatus TGraph::OptimizeDictionaryOnlyFetching() {
+    const auto requiredDataColumnIds = CollectRequiredDataColumnIdsFromGraph();
+    return OptimizeUntilNoChanges(*this, [this, &requiredDataColumnIds](TGraphNode& node) {
+        return OptimizeForFetchDictionaryOnly(&node, requiredDataColumnIds);
+    });
+}
+
+TConclusionStatus TGraph::MergeFetching() {
+    std::vector<TGraphNode*> nodesToOptimize;
+    for (auto&& [_, n] : Nodes) {
+        if (n->Is(EProcessorType::Filter) || n->Is(EProcessorType::DistinctMarker)) {
+            nodesToOptimize.emplace_back(n.get());
+        }
+    }
+    for (auto&& [_, n] : Nodes) {
+        if (n->Is(EProcessorType::Projection)) {
+            nodesToOptimize.emplace_back(n.get());
+        }
+    }
+    for (auto&& i : nodesToOptimize) {
+        auto conclusion = OptimizeMergeFetching(i);
+        if (conclusion.IsFail()) {
+            return conclusion;
+        }
+    }
     return TConclusionStatus::Success();
+}
+
+TConclusionStatus TGraph::Collapse() {
+    MergeFilters();
+    if (auto status = OptimizeConditions(); status.IsFail()) {
+        return status;
+    }
+    if (auto status = OptimizeSubColumnFetching(); status.IsFail()) {
+        return status;
+    }
+    if (auto status = OptimizeDictionaryOnlyFetching(); status.IsFail()) {
+        return status;
+    }
+    return MergeFetching();
 }
 
 class TFilterChain {

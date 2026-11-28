@@ -166,6 +166,13 @@ private:
         return it->second;
     }
     std::optional<TResourceAddress> GetOriginalAddress(TGraphNode* condNode) const;
+
+    void MergeFilters();
+    TConclusionStatus OptimizeConditions();
+    TConclusionStatus OptimizeSubColumnFetching();
+    TConclusionStatus OptimizeDictionaryOnlyFetching();
+    TConclusionStatus MergeFetching();
+
     TConclusion<bool> OptimizeForFetchSubColumns(TGraphNode* condNode);
     TConclusion<bool> OptimizeConditionsForHeadersCheck(TGraphNode* condNode);
 

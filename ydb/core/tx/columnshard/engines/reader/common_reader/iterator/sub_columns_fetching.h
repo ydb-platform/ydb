@@ -96,6 +96,10 @@ private:
     bool OthersDataScheduled = false;
 
 public:
+    bool IsOthersDataScheduled() const {
+        return OthersDataScheduled;
+    }
+
     void SetOthersBlob(const TString& blob) {
         YDB_LOG_VERIFY(!!OthersReadData);
         OthersReadData = std::nullopt;
@@ -549,7 +553,8 @@ private:
                     Source.AddBytesRead(blobBytes);
                 }
             } else {
-                if (!!i.GetOthersReadData()) {
+                // Deferred ranges wait for their memory grant. Another fetcher's read of the same step must not take them.
+                if (!!i.GetOthersReadData() && i.IsOthersDataScheduled()) {
                     const auto dataStart = TInstant::Now();
                     i.SetOthersBlob(blobs.ExtractVerified(*StorageId, *i.GetOthersReadData()));
                     const auto dataDuration = TInstant::Now() - dataStart;
@@ -562,7 +567,7 @@ private:
                     Source.AddBytesRead(blobBytes);
                 }
                 for (auto&& [columnIndex, chunkData] : i.MutableChunks()) {
-                    if (!!chunkData.GetBlobRangeOptional()) {
+                    if (!!chunkData.GetBlobRangeOptional() && chunkData.IsDataScheduled()) {
                         const auto dataStart = TInstant::Now();
                         chunkData.SetBlobData(blobs.ExtractVerified(*StorageId, *chunkData.GetBlobRangeOptional()));
                         const auto dataDuration = TInstant::Now() - dataStart;

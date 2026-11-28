@@ -42,4 +42,6 @@ YQL_LAST_ABI_VERSION()
 
 GENERATE_ENUM_SERIALIZATION(column_type_test_enums.h)
 
+LDFLAGS(-Wl,--strip-debug)
+
 END()

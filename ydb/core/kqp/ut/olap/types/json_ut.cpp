@@ -26,6 +26,7 @@
 
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/string/join.h>
 #include <util/string/strip.h>
 
 #include <yql/essentials/minikql/jsonpath/parser/parser.h>
@@ -1288,6 +1289,89 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
     )";
     Y_UNIT_TEST_STRING_VARIATOR(DuplicationCompactionVariants, scriptDuplicationCompactionVariants) {
         Variator::ToExecutor(Variator::SingleScript(__SCRIPT_CONTENT)).Execute();
+    }
+
+    // The filter fetches one path of the column, the projection then adds another path to the built accessor.
+    // A 16-byte prefetch makes every header need a second read before the data slices are reserved.
+    void CheckSecondPathAfterFilter(const TString& readerClassName) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        settings.AppConfig.MutableColumnShardConfig()->SetReaderClassName(readerClassName);
+        settings.AppConfig.MutableColumnShardConfig()->SetSubColumnsHeaderPrefetchBytes(16);
+        TKikimrRunner kikimr(settings);
+        auto execute = [&](const TString& query) {
+            auto result = kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), readerClassName << ": " << result.GetIssues().ToOneLineString());
+            return result;
+        };
+
+        execute(R"(
+            CREATE TABLE `/Root/Events` (
+                id Uint64 NOT NULL,
+                kind Utf8 NOT NULL,
+                doc JsonDocument,
+                PRIMARY KEY (id)
+            )
+            PARTITION BY HASH(id)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+
+            ALTER OBJECT `/Root/Events` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=doc,
+                `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `OTHERS_ALLOWED_FRACTION`=`0`);
+        )");
+
+        constexpr ui32 batches = 3;
+        constexpr ui32 rowsPerBatch = 300;
+        std::vector<TString> expected;
+        for (ui32 batch = 0; batch < batches; ++batch) {
+            TStringBuilder query;
+            query << "INSERT INTO `/Root/Events` (id, kind, doc) VALUES ";
+            for (ui32 i = 0; i < rowsPerBatch; ++i) {
+                const ui32 id = batch * rowsPerBatch + i;
+                const bool open = id % 3 == 0;
+                const TString kind = id % 2 ? "file" : "net";
+                query << (i ? ", " : "") << "(" << id << "u, '" << kind << "', JsonDocument(@@{"
+                      << "\"action\":\"" << (open ? "open" : "close") << "\","
+                      << "\"actor\":{\"user\":{\"name\":\"user" << id << "\"}},"
+                      << "\"device\":{\"host\":\"host" << id % 7 << "\"},"
+                      << "\"pad" << id % 5 << "\":\"" << TString(20 + id % 13, 'x') << "\"}@@))";
+                if (open && kind == "file") {
+                    expected.emplace_back(TStringBuilder() << "user" << id);
+                }
+            }
+            query << ";";
+            execute(query);
+        }
+
+        const auto result = execute(R"(
+            PRAGMA Kikimr.OptEnableOlapPushdownProjections = "true";
+            SELECT id, JSON_VALUE(doc, "$.actor.user.name") AS userName
+            FROM `/Root/Events`
+            WHERE kind = 'file' AND JSON_VALUE(doc, "$.action") = 'open'
+            LIMIT 1000;
+        )");
+        auto parser = result.GetResultSetParser(0);
+        std::vector<TString> actual;
+        while (parser.TryNextRow()) {
+            const auto id = parser.ColumnParser("id").GetUint64();
+            const auto userName = parser.ColumnParser("userName").GetOptionalUtf8();
+            UNIT_ASSERT_C(userName, readerClassName << ": id " << id);
+            UNIT_ASSERT_VALUES_EQUAL_C(TString(*userName), TStringBuilder() << "user" << id, readerClassName);
+            actual.emplace_back(*userName);
+        }
+        std::sort(actual.begin(), actual.end());
+        std::sort(expected.begin(), expected.end());
+        UNIT_ASSERT_VALUES_EQUAL_C(JoinSeq(",", actual), JoinSeq(",", expected), readerClassName);
+    }
+
+    Y_UNIT_TEST(SecondPathAfterFilterSimple) {
+        CheckSecondPathAfterFilter("SIMPLE");
+    }
+
+    Y_UNIT_TEST(SecondPathAfterFilterTrivial) {
+        CheckSecondPathAfterFilter("TRIVIAL");
+    }
+
+    Y_UNIT_TEST(SecondPathAfterFilterPlain) {
+        CheckSecondPathAfterFilter("PLAIN");
     }
 
     Y_UNIT_TEST(CommonJsonScenarios) {

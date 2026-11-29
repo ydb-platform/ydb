@@ -576,8 +576,8 @@ TConclusion<NCommon::TExecutionResult> TPortionDataSource::DoStartReserveMemory(
     // Upper bound, not the category slice a header may name: the fetcher can still read the rest of the chunk.
     // Not scaled by LIMIT. indexes is empty unless the scan graph was built with EnableCsIndexReadMemoryTracking,
     // which is what attaches an index reserve node.
-    const ui64 sizeToReserve = policy->GetReserveMemorySize(result.GetBlobsSize(), result.GetRawSize(),
-                                   GetContext()->GetReadMetadata()->GetLimitRobustOptional(), GetRecordsCount()) +
+    // SSA can disable its input limit when aggregation needs all matching rows.
+    const ui64 sizeToReserve = policy->GetReserveMemorySize(result.GetBlobsSize(), result.GetRawSize(), context.GetLimit(), GetRecordsCount()) +
                                GetIndexesDataSizeForFetch(indexes);
 
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, AddEvent("mr"));

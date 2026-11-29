@@ -361,9 +361,9 @@ namespace NTabletPipe {
                 return TryToReconnect(ctx);
             }
 
-            if (Generation < MinGeneration) {
-                // A connection that predates the owner's hint cannot receive
-                // queued messages or a successful connection notification.
+            const bool followerOnly = Config.FollowerId ? *Config.FollowerId != 0 : Config.ForceFollower;
+            if (Generation < MinGeneration || (Leader && followerOnly)) {
+                // The resolved follower may have been promoted before we connected.
                 ctx.Send(ServerId, new TEvTabletPipe::TEvPeerClosed(TabletId, SelfId(), ServerId));
                 ServerId = {};
                 return TryToReconnect(ctx);

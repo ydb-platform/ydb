@@ -392,10 +392,13 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             const auto* aggregate = FindLowestPlanNodeByOperatorName(simplifiedPlan, "Aggregate");
             UNIT_ASSERT_C(aggregate, plan);
             if (!testCase.PushedPredicate.empty()) {
-                UNIT_ASSERT_C(FindOperatorByStringFieldContaining(*aggregate, "Predicate", testCase.PushedPredicate),
-                    testCase.Query << plan);
-                UNIT_ASSERT_C(!FindOperatorByStringFieldContaining(simplifiedPlan, "Predicate", testCase.PushedPredicate, aggregate),
-                    testCase.Query << plan);
+                // On column tables the pushed part is printed under "OlapFilter" on the scan.
+                const auto findPushed = [&](const NJson::TJsonValue& root, const NJson::TJsonValue* skip) {
+                    return FindOperatorByStringFieldContaining(root, "Predicate", testCase.PushedPredicate, skip) ||
+                        FindOperatorByStringFieldContaining(root, "OlapFilter", testCase.PushedPredicate, skip);
+                };
+                UNIT_ASSERT_C(findPushed(*aggregate, nullptr), testCase.Query << plan);
+                UNIT_ASSERT_C(!findPushed(simplifiedPlan, aggregate), testCase.Query << plan);
             }
             if (!testCase.RemainingPredicate.empty()) {
                 UNIT_ASSERT_C(!FindOperatorByStringFieldContaining(*aggregate, "Predicate", testCase.RemainingPredicate),

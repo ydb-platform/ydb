@@ -1,8 +1,11 @@
 #include "../kqp_expression.h"
+#include "../kqp_olap_expr_inspection.h"
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
 
 #include <util/stream/str.h>
+#include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 #include <util/string/cast.h>
 
 namespace NKikimr::NKqp {
@@ -11,14 +14,156 @@ namespace {
 using namespace NYql::NNodes;
 
 TString QuoteString(TStringBuf value) {
+    // EscapeArbitraryAtom emits the surrounding quote characters itself.
     TStringStream out;
-    out << '"';
     EscapeArbitraryAtom(value, '"', &out);
-    out << '"';
     return out.Str();
 }
 
 std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth = 0);
+
+constexpr ui32 MaxFormatDepth = 32;
+constexpr size_t MaxInListItems = 10;
+
+void CollectColumnNames(const TExprNode::TPtr& node, const TExprNode* row, const TInfoUnitRegistry& registry,
+    TVector<TString>& names, THashSet<const TExprNode*>& visited, ui32 depth = 0)
+{
+    // visited: expressions are DAGs, shared subtrees would otherwise be walked repeatedly.
+    if (!node || depth > 64 || !visited.insert(node.Get()).second) {
+        return;
+    }
+    if (node->IsCallable("Member") && node->ChildrenSize() == 2 && node->Child(1)->IsAtom()) {
+        TString name = node->Child(0) == row ? registry.GetDisplayName(GetMemberId(*node)) : TString(node->Child(1)->Content());
+        if (Find(names, name) == names.end()) {
+            names.push_back(std::move(name));
+        }
+        return;
+    }
+    for (const auto& child : node->Children()) {
+        CollectColumnNames(child, row, registry, names, visited, depth + 1);
+    }
+}
+
+// Fallback for a sub-expression the formatter does not understand: name only the columns it reads.
+TString FormatDependencies(const TExprNode::TPtr& node, const TExprNode* row, const TInfoUnitRegistry& registry) {
+    TVector<TString> names;
+    THashSet<const TExprNode*> visited;
+    CollectColumnNames(node, row, registry, names, visited);
+    if (names.empty()) {
+        return "<expr>";
+    }
+    TStringBuilder text;
+    text << "<expr on: ";
+    TStringBuf separator;
+    for (const auto& name : names) {
+        text << separator << name;
+        separator = ",";
+    }
+    return text << ">";
+}
+
+std::optional<TString> GetStringLiteral(const TExprNode::TPtr& node) {
+    auto current = node;
+    while (current->IsCallable("Just") && current->ChildrenSize() == 1) {
+        current = current->ChildPtr(0);
+    }
+    if (current->IsCallable({"String", "Utf8"}) && current->ChildrenSize() >= 1 && current->Child(0)->IsAtom()) {
+        return TString(current->Child(0)->Content());
+    }
+    return std::nullopt;
+}
+
+std::optional<TExprNode::TListType> GetListItems(const TExprNode::TPtr& node) {
+    auto current = node;
+    while (current->IsCallable({"Just", "ToDict", "ToSet", "DictKeys"}) && current->ChildrenSize() >= 1) {
+        current = current->ChildPtr(0);
+    }
+    if (current->IsCallable({"AsList", "AsSet"})) {
+        return current->ChildrenList();
+    }
+    if (current->IsCallable("List") && current->ChildrenSize() >= 1) {
+        // List(<type>, items...)
+        auto items = current->ChildrenList();
+        items.erase(items.begin());
+        return items;
+    }
+    if (current->IsList()) {
+        return current->ChildrenList();
+    }
+    return std::nullopt;
+}
+
+std::optional<TString> FormatInList(const TExprNode::TPtr& lookup, const TExprNode::TPtr& collection,
+    const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth)
+{
+    auto items = GetListItems(collection);
+    auto value = FormatSimpleExpression(lookup, row, registry, depth + 1);
+    if (!items || !value) {
+        return std::nullopt;
+    }
+    TStringBuilder result;
+    result << *value << " IN (";
+    for (size_t i = 0; i < items->size() && i < MaxInListItems; ++i) {
+        auto item = FormatSimpleExpression((*items)[i], row, registry, depth + 1);
+        if (!item) {
+            return std::nullopt;
+        }
+        result << (i ? ", " : "") << *item;
+    }
+    if (items->size() > MaxInListItems) {
+        result << ", ... " << items->size() << " items";
+    }
+    return result << ")";
+}
+
+std::optional<TString> FormatStringPredicate(const TExprNode::TPtr& node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth) {
+    if (node->ChildrenSize() != 2) {
+        return std::nullopt;
+    }
+    auto value = FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1);
+    if (!value) {
+        return std::nullopt;
+    }
+    if (auto pattern = GetStringLiteral(node->ChildPtr(1))) {
+        const auto callable = node->Content();
+        const TString prefix = callable == "StartsWith" ? "" : "%";
+        const TString suffix = callable == "EndsWith" ? "" : "%";
+        return TStringBuilder() << *value << " LIKE " << QuoteString(prefix + *pattern + suffix);
+    }
+    auto pattern = FormatSimpleExpression(node->ChildPtr(1), row, registry, depth + 1);
+    if (!pattern) {
+        return std::nullopt;
+    }
+    return TStringBuilder() << node->Content() << "(" << *value << ", " << *pattern << ")";
+}
+
+std::optional<TString> FormatRe2Match(const TExprNode::TPtr& node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth, bool negated) {
+    return NOpt::TryFormatRe2Match(node, [&](const TExprNode::TPtr& value) {
+        return FormatSimpleExpression(value, row, registry, depth + 1);
+    }, negated);
+}
+
+// Readable rendering for callables without a dedicated case, e.g. Substring(c_phone, 0, 2).
+std::optional<TString> FormatGenericCallable(const TExprNode::TPtr& node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth) {
+    if (node->ChildrenSize() == 0) {
+        return node->IsCallable("Null") ? TString("NULL") : TString(node->Content());
+    }
+    if (node->ChildrenSize() > 8 || node->IsCallable({"Apply", "Udf", "NamedApply", "Lambda"})) {
+        return std::nullopt;
+    }
+    TStringBuilder result;
+    result << node->Content() << "(";
+    TStringBuf separator;
+    for (const auto& child : node->Children()) {
+        auto arg = FormatSimpleExpression(child, row, registry, depth + 1);
+        if (!arg) {
+            return std::nullopt;
+        }
+        result << separator << *arg;
+        separator = ", ";
+    }
+    return result << ")";
+}
 
 bool IsBinaryCallable(TStringBuf callable) {
     return callable == "+" || callable == "-" || callable == "*" || callable == "/" || callable == "%" ||
@@ -112,11 +257,12 @@ std::optional<TString> FormatSimpleBinary(TExprNode::TPtr node, const TExprNode*
 std::optional<TString> FormatSimpleLogic(TExprNode::TPtr node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth) {
     TVector<TString> parts;
     for (const auto& child : node->Children()) {
+        // One unreadable operand must not hide the readable ones: fall back per operand.
         auto part = FormatSimpleExpression(child, row, registry, depth + 1);
-        if (!part) {
-            return {};
+        if (part && child->IsCallable({"And", "Or", "Xor"}) && child->Content() != node->Content()) {
+            part = TStringBuilder() << "(" << *part << ")";
         }
-        parts.push_back(*part);
+        parts.push_back(part ? *part : FormatDependencies(child, row, registry));
     }
 
     TStringBuilder result;
@@ -131,7 +277,7 @@ std::optional<TString> FormatSimpleLogic(TExprNode::TPtr node, const TExprNode* 
 }
 
 std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth) {
-    if (!node || depth > 12) {
+    if (!node || depth > MaxFormatDepth) {
         return {};
     }
     if (node->IsLambda()) {
@@ -160,6 +306,12 @@ std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, const TExprN
             return {};
         }
         auto value = FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1);
+        if (value && node->Child(1)->IsCallable("Bool") && node->Child(1)->ChildrenSize() >= 1 &&
+            node->Child(1)->Child(0)->Content() == "false")
+        {
+            // Coalesce(pred, false) is how a nullable predicate reaches WHERE; it filters exactly like pred.
+            return value;
+        }
         auto fallback = FormatSimpleExpression(node->ChildPtr(1), row, registry, depth + 1);
         if (!value || !fallback) {
             return {};
@@ -176,6 +328,9 @@ std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, const TExprN
         if (node->ChildrenSize() != 1) {
             return {};
         }
+        if (auto notLike = FormatRe2Match(node->ChildPtr(0), row, registry, depth, true)) {
+            return notLike;
+        }
         auto value = FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1);
         if (!value) {
             return {};
@@ -185,8 +340,27 @@ std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, const TExprN
         }
         return TStringBuilder() << "NOT " << *value;
     }
+    if (node->IsCallable("SqlIn") && node->ChildrenSize() >= 2) {
+        // SqlIn(collection, lookup, options)
+        return FormatInList(node->ChildPtr(1), node->ChildPtr(0), row, registry, depth);
+    }
+    if (node->IsCallable({"Contains", "DictContains", "ListHas"}) && node->ChildrenSize() == 2) {
+        if (auto in = FormatInList(node->ChildPtr(1), node->ChildPtr(0), row, registry, depth)) {
+            return in;
+        }
+    }
+    if (node->IsCallable({"StartsWith", "EndsWith", "StringContains"})) {
+        return FormatStringPredicate(node, row, registry, depth);
+    }
+    if (node->IsCallable("Exists") && node->ChildrenSize() == 1) {
+        auto value = FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1);
+        return value ? std::optional<TString>(TStringBuilder() << *value << " IS NOT NULL") : std::nullopt;
+    }
+    if (node->IsCallable("Apply")) {
+        return FormatRe2Match(node, row, registry, depth, false);
+    }
 
-    return {};
+    return FormatGenericCallable(node, row, registry, depth);
 }
 
 TString FormatExpressionDependencies(const TExpression& expr, const TInfoUnitRegistry& registry) {

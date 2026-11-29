@@ -399,8 +399,8 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
         scheduled.SetPartialPermissionAllowed(allowPartial);
         scheduled.SetSchedule(request.GetSchedule());
         scheduled.SetEvictVDisks(request.GetEvictVDisks());
-        if (request.HasSkipWaitingForStaticVDiskEviction()) {
-            scheduled.SetSkipWaitingForStaticVDiskEviction(request.GetSkipWaitingForStaticVDiskEviction());
+        if (request.HasEvictVDisksOptions()) {
+            scheduled.MutableEvictVDisksOptions()->CopyFrom(request.GetEvictVDisksOptions());
         }
         scheduled.SetReason(request.GetReason());
         if (request.HasDuration())
@@ -482,7 +482,7 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
 
         bool prepared = !request.GetEvictVDisks();
         if (!prepared) {
-            prepared = CheckEvictVDisks(action, request.GetSkipWaitingForStaticVDiskEviction(), error);
+            prepared = CheckEvictVDisks(action, request.GetEvictVDisksOptions(), error);
         }
 
         if (prepared && CheckAction(action, opts, error, ctx)) {
@@ -718,7 +718,7 @@ bool TCms::CheckAccess(const TString &token,
     return false;
 }
 
-bool TCms::CheckEvictVDisks(const TAction &action, bool skipWaitingForStaticVDiskEviction, TErrorInfo &error) const {
+bool TCms::CheckEvictVDisks(const TAction &action, const TEvictVDisksOptions &options, TErrorInfo &error) const {
     if (!State->Sentinel) {
         error.Code = TStatus::ERROR;
         error.Reason = "Unable to evict vdisks while Sentinel (self heal) is disabled";
@@ -745,7 +745,7 @@ bool TCms::CheckEvictVDisks(const TAction &action, bool skipWaitingForStaticVDis
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
         for (const auto &vdiskId : node->VDisks) {
             // Only skip waiting; static VDisks still participate in availability checks.
-            if (skipWaitingForStaticVDiskEviction && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
+            if (options.GetSkipWaitingForStaticVDiskEviction() && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
                 continue;
             }
 

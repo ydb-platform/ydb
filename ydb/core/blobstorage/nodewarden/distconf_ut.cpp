@@ -2281,6 +2281,19 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT(error);
         UNIT_ASSERT_VALUES_EQUAL(*error, "cluster is already bridged one");
 
+        // A root replaying conversion completion can validate the embedded parent as a standalone config.
+        auto finished = config;
+        finished.SetGeneration(config.GetGeneration() + 1);
+        finished.MutableClusterStateDetails()->ClearBscConversionPending();
+        finished.MutableClusterStateDetails()->ClearBscConversionId();
+        NStorage::SetStorageConfigParent(finished, config);
+        const auto& parent = finished.GetPrevConfig();
+        UNIT_ASSERT(parent.GetClusterStateDetails().GetBscConversionPending());
+        UNIT_ASSERT_VALUES_EQUAL(parent.GetClusterState().SerializeAsString(), cs.SerializeAsString());
+        if (const auto error = NStorage::ValidateConfig(parent)) {
+            UNIT_FAIL(*error);
+        }
+
         // piles can't be added until BSC converts its groups
         config.MutableClusterState()->AddPerPileState(NKikimrBridge::TClusterState::INACTIVE);
         config.MutableClusterStateDetails()->MutablePileRegistry()->AddPiles()->SetName("pile1");

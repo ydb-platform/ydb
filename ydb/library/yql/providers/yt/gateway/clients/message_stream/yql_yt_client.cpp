@@ -1,14 +1,14 @@
 #include "yql_yt_client.h"
 
 #include <yql/essentials/public/issue/yql_issue.h>
-
-#include <util/generic/yexception.h>
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/connection.h>
 #include <yt/yt/client/api/rpc_proxy/config.h>
 #include <yt/yt/client/api/rpc_proxy/connection.h>
 #include <yt/yt/core/actions/bind.h>
 #include <yt/yt/core/ytree/convert.h>
+
+#include <util/generic/yexception.h>
 
 namespace NYql {
 NYT::NApi::IClientPtr CreateYtClient(const TString& endpoint, const TString& token) {

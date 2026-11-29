@@ -18,7 +18,10 @@ namespace {
     class TDescriptor final : public NPageCollection::IPageCollection {
     public:
         TDescriptor(
-            TSharedData raw, ui64 fixedBytes, ui32 id = 1, std::atomic<ui32>* destroyed = nullptr)
+            TSharedData raw,
+            ui64 fixedBytes,
+            ui32 id = 1,
+            std::atomic<ui32>* destroyed = nullptr)
             : Id_(77, 1, id)
             , Raw_(std::move(raw))
             , FixedBytes_(fixedBytes)
@@ -98,11 +101,11 @@ Y_UNIT_TEST_SUITE(TCacheAccountingTest) {
         const auto* identity = second.data();
         auto pending = accounting.TrackPendingBuffers();
         pending.AccountBuffer(first);
-        pending.AccountBuffer(second, true);
+        pending.AccountBuffer(second);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), 2 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(accounting.PendingBufferBytes(), 2 * bytes);
         auto reply = std::move(pending);
-        auto loaded = reply.Take(second, true);
+        auto loaded = reply.Take(second);
         UNIT_ASSERT(!second);
         UNIT_ASSERT(loaded.Data.data() == identity);
         reply.Reset();
@@ -111,8 +114,9 @@ Y_UNIT_TEST_SUITE(TCacheAccountingTest) {
         loaded.Pending.Publish();
         UNIT_ASSERT_VALUES_EQUAL(accounting.PendingBufferBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), bytes);
-        UNIT_ASSERT_VALUES_EQUAL(accounting.MetadataBytes(), bytes);
-        accounting.ReleaseBuffer(loaded.Data, true);
+        UNIT_ASSERT_VALUES_EQUAL(accounting.BufferBytes(), bytes);
+        UNIT_ASSERT_VALUES_EQUAL(accounting.MetadataBytes(), 0);
+        accounting.ReleaseBuffer(loaded.Data);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), 0);
         UNIT_ASSERT(first && loaded.Data);
     }
@@ -137,7 +141,7 @@ Y_UNIT_TEST_SUITE(TCacheAccountingTest) {
         TCacheAccount account;
         TCacheAccounting accounting(account);
         auto pending = accounting.TrackMetadataBuffers();
-        pending.AccountBuffer(raw, true);
+        pending.AccountBuffer(raw);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(accounting.MetadataBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(accounting.BufferBytes(), 0);

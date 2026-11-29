@@ -22,7 +22,7 @@ private:
     friend class TCachePendingBuffers;
 
     void AddBufferBytes(ui64 bytes, bool metadata) noexcept;
-    void RemoveBufferBytes(ui64 bytes, ui64 metadataBytes) noexcept;
+    void RemoveBufferBytes(ui64 bytes, bool metadata) noexcept;
 
     std::atomic<ui64> Buffers_{ 0 };
     std::atomic<ui64> MetadataBuffers_{ 0 };
@@ -43,8 +43,8 @@ public:
     TCachePendingBuffers& operator=(const TCachePendingBuffers&) = delete;
 
     // Register each fresh fetch allocation once, while the caller owns its buffer
-    void AccountBuffer(const TSharedData& buffer, bool metadata = false) noexcept;
-    TBuffer Take(TSharedData& buffer, bool metadata = false) noexcept;
+    void AccountBuffer(const TSharedData& buffer) noexcept;
+    TBuffer Take(TSharedData& buffer) noexcept;
     // The resident cache item takes over the charge
     void Publish() noexcept;
     void Reset() noexcept;
@@ -57,11 +57,11 @@ private:
     friend class TCacheAccounting;
 
     TCachePendingBuffers(
-        TCacheAccount& account, bool prepaid, ui64 bytes = 0, ui64 metadataBytes = 0) noexcept;
+        TCacheAccount& account, bool metadata, bool prepaid, ui64 bytes = 0) noexcept;
 
     TCacheAccount* Account_ = nullptr;
     ui64 Bytes_ = 0;
-    ui64 MetadataBytes_ = 0;
+    bool Metadata_ = false;
     bool Prepaid_ = false;
 };
 
@@ -74,12 +74,13 @@ struct TCachePendingBuffers::TBuffer {
 class TCacheAccounting {
 public:
     explicit TCacheAccounting(TCacheAccount& account) noexcept
-        : Account_(account) {}
+        : Account_(account)
+    {}
 
     TCachePendingBuffers TrackPendingBuffers() noexcept;
     TCachePendingBuffers TrackMetadataBuffers() noexcept;
 
-    void ReleaseBuffer(const TSharedData& buffer, bool metadata = false) noexcept;
+    void ReleaseBuffer(const TSharedData& buffer) noexcept;
     static ui64 MetadataFootprint(const NPageCollection::IPageCollection& collection);
     void AddMetadataBytes(ui64 bytes) noexcept;
     void RemoveMetadataBytes(ui64 bytes) noexcept;

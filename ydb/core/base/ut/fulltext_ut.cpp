@@ -1,12 +1,17 @@
 #include "fulltext.h"
 #include "fulltext_query.h"
+#include "fulltext_regex.h"
 #include "superlemmer.h"
 #include "table_index.h"
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/resource/resource.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <re2/re2.h>
+#include <util/charset/utf8.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
+#include <util/generic/is_in.h>
 #include <util/generic/xrange.h>
 
 namespace NKikimr::NFulltext {
@@ -1411,6 +1416,304 @@ namespace NKikimr::NFulltext {
                         }
                     }
                 }
+            }
+        }
+
+        Y_UNIT_TEST(RegexAlternationNodeBudgetAndRedundantBranches) {
+            Ydb::Table::FulltextIndexSettings::Analyzers settings;
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            settings.set_use_filter_ngram(true);
+            settings.set_filter_ngram_min_length(3);
+            settings.set_filter_ngram_max_length(3);
+            auto extract = [&](const TString& pattern) { return BuildRegexCandidates(pattern, settings); };
+
+            const TString longArm = "foo" + TString(260, '.');
+            for (const TString sibling : {"timeout", "(bar.*end)"}) {
+                const auto expected = extract("foo.{260}|" + sibling);
+                UNIT_ASSERT(expected.Op == ERegexCandidateOp::Or);
+                for (const auto& pattern : {longArm + "|" + sibling, sibling + "|" + longArm}) {
+                    const auto candidates = extract(pattern);
+                    UNIT_ASSERT(candidates.Op == ERegexCandidateOp::Or);
+                    UNIT_ASSERT_VALUES_EQUAL(candidates.UniqueTerms(), expected.UniqueTerms());
+                }
+            }
+            UNIT_ASSERT(extract(longArm + "|x").Op == ERegexCandidateOp::Any);
+            // All nodes fit: a large first branch can reach its final literal.
+            UNIT_ASSERT(extract(TString(200, '.') + "foo|bar.*end").Op == ERegexCandidateOp::Or);
+
+            const auto simple = extract("gDetailsStr");
+            for (const TString pattern : {"gDetailsStr|xgDetailsStr", "xgDetailsStr|gDetailsStr"}) {
+                const auto candidates = extract(pattern);
+                UNIT_ASSERT(candidates.Op == ERegexCandidateOp::And);
+                UNIT_ASSERT_VALUES_EQUAL(candidates.UniqueTerms(), simple.UniqueTerms());
+            }
+            UNIT_ASSERT(extract("abc|xabc").Op == ERegexCandidateOp::Term);
+            const auto shared = extract("abcd|xbcd");
+            UNIT_ASSERT(shared.Op == ERegexCandidateOp::Or);
+            UNIT_ASSERT(!shared.Matches([](const auto& term) { return term == "bcd"; }));
+            const auto nested = extract("bar|foo.*(?:bar|baz)");
+            UNIT_ASSERT(nested.Matches([](const auto& gram) { return gram == "foo" || gram == "baz"; }));
+        }
+
+        Y_UNIT_TEST(RegexAlternationTermBudget) {
+            Ydb::Table::FulltextIndexSettings::Analyzers settings;
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            settings.set_use_filter_ngram(true);
+            settings.set_filter_ngram_min_length(3);
+            settings.set_filter_ngram_max_length(3);
+
+            TString digits;
+            for (unsigned i = 0; i < 200; ++i) {
+                digits.push_back('0' + i / 100);
+                digits.push_back('0' + i / 10 % 10);
+                digits.push_back('0' + i % 10);
+            }
+            auto check = [&](const TString& left, const TString& right, const TVector<TString>& matches) {
+                const auto forward = BuildRegexCandidates(left + "|" + right, settings);
+                const auto reverse = BuildRegexCandidates(right + "|" + left, settings);
+                UNIT_ASSERT(forward.Op == ERegexCandidateOp::Or);
+                UNIT_ASSERT(reverse.Op == ERegexCandidateOp::Or);
+                UNIT_ASSERT_VALUES_EQUAL(forward.UniqueTerms(), reverse.UniqueTerms());
+                UNIT_ASSERT_VALUES_EQUAL(forward.UniqueTerms().size(), 256u);
+                UNIT_ASSERT(!forward.Matches([](const auto&) { return false; }));
+                for (const TString& match : matches) {
+                    const auto postings = Analyze(match, settings);
+                    const auto hasPosting = [&](const auto& term) { return IsIn(postings, term); };
+                    UNIT_ASSERT(forward.Matches(hasPosting));
+                    UNIT_ASSERT(reverse.Matches(hasPosting));
+                }
+            };
+            check(digits, "timeout", {digits, "timeout"});
+            check(digits + ".*end", "timeout.*(?:http|sock)", {digits + "end", "timeout http", "timeout sock"});
+            UNIT_ASSERT(BuildRegexCandidates(digits + "|x", settings).Op == ERegexCandidateOp::Any);
+            UNIT_ASSERT(BuildRegexCandidates("x|" + digits, settings).Op == ERegexCandidateOp::Any);
+
+            // Seventeen groups of sixteen alternatives exceed 256 literal leaves.
+            // One group on the left and one gram on the right can still drive the OR.
+            TString manyGroups, witness;
+            for (char first = 'a'; first <= 'q'; ++first) {
+                manyGroups += first;
+                manyGroups += "[A-P]z.*";
+                witness += first;
+                witness += "Az";
+            }
+            for (const auto& pattern : {manyGroups + "|timeout", "timeout|" + manyGroups}) {
+                const auto candidates = BuildRegexCandidates(pattern, settings);
+                UNIT_ASSERT(candidates.Op == ERegexCandidateOp::Or);
+                UNIT_ASSERT(candidates.UniqueTerms().size() <= 256);
+                for (const auto& match : {witness, TString("timeout")}) {
+                    const auto postings = Analyze(match, settings);
+                    UNIT_ASSERT(candidates.Matches([&](const auto& gram) { return IsIn(postings, gram); }));
+                }
+                UNIT_ASSERT(!candidates.Matches([](const auto&) { return false; }));
+            }
+        }
+
+        Y_UNIT_TEST(RegexCandidates) {
+            using EOp = TRegexCandidates::EOp;
+            Ydb::Table::FulltextIndexSettings::Analyzers settings;
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            settings.set_use_filter_ngram(true);
+            settings.set_filter_ngram_min_length(3);
+            settings.set_filter_ngram_max_length(3);
+
+            const auto either = BuildRegexCandidates("timeout|refused", settings);
+            UNIT_ASSERT(either.Op == EOp::Or);
+            for (const TString text : {"timeout", "refused", "timeout refused"}) {
+                const auto indexed = Analyze(text, settings);
+                UNIT_ASSERT(either.Matches([&](const auto& term) { return IsIn(indexed, term); }));
+            }
+            UNIT_ASSERT(!either.Matches([](const auto& term) { return term != "tim" && term != "ref"; }));
+            const auto factored = BuildRegexCandidates("cat|car", settings);
+            UNIT_ASSERT(factored.Op == EOp::Or);
+            UNIT_ASSERT(factored.Matches([](const auto& term) { return term == "cat"; }));
+            UNIT_ASSERT(factored.Matches([](const auto& term) { return term == "car"; }));
+            UNIT_ASSERT(!factored.Matches([](const auto&) { return false; }));
+            for (const TString pattern : {"of{2}", "off"}) {
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(pattern, "REGEX", {}, settings), (TVector<TString>{"off"}));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("abx{0}c", "REGEX", {}, settings), (TVector<TString>{"abc"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("(?:abc){1000}", "REGEX", {}, settings), (TVector<TString>{"abc"}));
+            for (const TString pattern : {"foo+", "fo{2,4}", "fo{2,}"}) {
+                UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates(pattern, settings).UniqueTerms(), (TVector<TString>{"foo"}));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("o+of", settings).UniqueTerms(), (TVector<TString>{"oof"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("x(?:ab)+y", settings).UniqueTerms(),
+                (TVector<TString>{"aby", "xab"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("x(?:abc){500,600}y", settings).UniqueTerms(),
+                (TVector<TString>{"abc"}));
+            for (const TString pattern : {"ab+c", "fo{0,4}o", "x[ab]+y"}) {
+                UNIT_ASSERT_C(BuildRegexCandidates(pattern, settings).Op == EOp::Any, pattern);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(TString(300, 'a') + "|xyz", "REGEX", {}, settings),
+                (TVector<TString>{"aaa", "xyz"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("abcX|abcY", "REGEX", {}, settings),
+                (TVector<TString>{"abc", "bcX", "bcY"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("\\xFFabc", "REGEX", {}, settings), (TVector<TString>{"abc"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("abc\\xC3\\xA9def", "REGEX", {}, settings),
+                (TVector<TString>{"abc", "def"}));
+
+            for (const TString pattern : {"timeout|x", "(timeout)?", "[", "(?i:fo)", "ab\\xA9c", ""}) {
+                UNIT_ASSERT_C(BuildRegexCandidates(pattern, settings).Op == EOp::Any, pattern);
+                UNIT_ASSERT(BuildStringMatchTerms(pattern, "REGEX", {}, settings).empty());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("(timeout|x).*socket", "REGEX", {}, settings),
+                (TVector<TString>{"cke", "ket", "ock", "soc"}));
+
+            settings.set_use_filter_lowercase(true);
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("(?i)HTTP", "REGEX", {}, settings), (TVector<TString>{"htt", "ttp"}));
+            // The UTF-8 pattern also matches long s, which the lowercase analyzer leaves as ſ.
+            const TString foldedPattern = "(?i)SOW猫";
+            const auto folded = BuildRegexCandidates(foldedPattern, settings);
+            UNIT_ASSERT(folded.Op != EOp::Any);
+            const re2::RE2 foldedRe(foldedPattern);
+            for (const TString text : {"sOw猫", "ſOW猫"}) {
+                UNIT_ASSERT(re2::RE2::PartialMatch({text.data(), text.size()}, foldedRe));
+                const auto indexed = Analyze(text, settings);
+                UNIT_ASSERT(folded.Matches([&](const auto& term) { return IsIn(indexed, term); }));
+            }
+
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::STANDARD);
+            auto checkBoundary = [&](const TString& pattern, const TString& prefix, const TString& absentGram) {
+                const TString text = prefix + pattern;
+                const re2::RE2 re(pattern);
+                UNIT_ASSERT(re2::RE2::PartialMatch({text.data(), text.size()}, re));
+                const auto indexed = Analyze(text, settings);
+                UNIT_ASSERT(!IsIn(indexed, absentGram));
+                auto hasPosting = [&](const auto& term) { return IsIn(indexed, term); };
+                UNIT_ASSERT(BuildRegexCandidates(pattern, settings).Matches(hasPosting));
+                UNIT_ASSERT(AllOf(BuildStringMatchTerms(pattern, "CONTAINS", {}, settings), hasPosting));
+                UNIT_ASSERT(AllOf(BuildStringMatchTerms("%" + pattern + "%", "LIKE", {}, settings), hasPosting));
+            };
+            // After a connector, U+3000 can continue a token and ZWJ can absorb the first Thai letter.
+            checkBoundary("\u3000\u200Dกกก", "_", "กกก");
+            // After a Hebrew letter, a double quote can absorb Hebrew punctuation (maqaf, U+05BE).
+            settings.set_use_filter_ngram(false);
+            settings.set_use_filter_edge_ngram(true);
+            checkBoundary("\"\u05BEabc", "א", "abc");
+        }
+
+        Y_UNIT_TEST(RegexCandidatesContainEveryMatch) {
+            using TSettings = Ydb::Table::FulltextIndexSettings;
+            for (const TString pattern : {"cat|car", "foo.*bar|baz", "(foo)?bar", "^cat$", "(?i:cat)|bar",
+                    "of{2}", "of{1,2}e", "of{0,2}e", "ab+c", "fo{2,4}", "x(?:ab)+y", "(?:a+|x)bc", "x猫+y",
+                    "(?:tile|car)+", " the .* cat ", "猫咪|кошка", "abc\\xC3\\xA9def", "([ab]c){2}", "a[xy][xy][xy][xy][xy]z",
+                    "fo-?o", "x[猫a]{2}y", "(?i:a12)3", "1(?i:23a)", "a(?:(?i:b12)|x)3", "foo|xfoo|bar",
+                    "z[qx]{2,4}u", "fo-{0,2}o", "(?i)foo", "(?i)ſoo", "(?i)Koo"}) {
+                re2::RE2::Options options;
+                options.set_encoding(UTF8Detect(pattern) == UTF8 ? re2::RE2::Options::EncodingUTF8 : re2::RE2::Options::EncodingLatin1);
+                re2::RE2 re({pattern.data(), pattern.size()}, options);
+                UNIT_ASSERT(re.ok());
+                for (auto tokenizer : {TSettings::WHITESPACE, TSettings::KEYWORD, TSettings::STANDARD, TSettings::ALPHANUMERIC}) {
+                    for (bool edge : {false, true}) {
+                        for (bool filter : {false, true}) {
+                            TSettings::Analyzers settings;
+                            settings.set_tokenizer(tokenizer);
+                            settings.set_use_filter_ngram(!edge);
+                            settings.set_use_filter_edge_ngram(edge);
+                            settings.set_filter_ngram_min_length(2);
+                            settings.set_filter_ngram_max_length(3);
+                            settings.set_use_filter_lowercase(filter);
+                            settings.set_use_filter_stopwords(filter);
+                            settings.set_use_filter_length(filter);
+                            settings.set_filter_length_min(3);
+                            settings.set_filter_length_max(5);
+                            const auto candidates = BuildRegexCandidates(pattern, settings);
+                            for (const TString text : {"", "cat", "scar", "Cat", "catcar", "foo bar", "foobar", "baz", "bar",
+                                    "off", "coffee", "ofe", "oe", "abbc", "foooo", "xababy", "xbc", "x猫猫y",
+                                    "tilecar", " the hungry cat ", "一猫咪来", "кошка", "abcédef", "acbcz", "axyxyxz",
+                                    "fo-o", "x猫ay", "A123", "123A", "aB123", "ax3", "xfoo",
+                                    "zqqxxu", "zqxu", "fo--o", "FOO", "fOo", "sOO", "ſOo", "koo", "KoO"}) {
+                                if (re2::RE2::PartialMatch({text.data(), text.size()}, re)) {
+                                    const auto indexed = Analyze(text, settings);
+                                    UNIT_ASSERT_C(candidates.Matches([&](const auto& term) { return IsIn(indexed, term); }),
+                                        pattern << " matched " << text << " with tokenizer " << static_cast<ui32>(tokenizer)
+                                            << ", edge " << edge << ", filters " << filter);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Y_UNIT_TEST(RegexCaseInvariantRunsAndZeroWidthAssertions) {
+            Ydb::Table::FulltextIndexSettings::Analyzers settings;
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            settings.set_use_filter_ngram(true);
+            settings.set_filter_ngram_min_length(3);
+            settings.set_filter_ngram_max_length(3);
+            for (const TString pattern : {"(?i)12345", "(?i)err12345", "(?i:err)12345"}) {
+                UNIT_ASSERT_VALUES_EQUAL_C(BuildRegexCandidates(pattern, settings).UniqueTerms(),
+                    (TVector<TString>{"123", "234", "345"}), pattern);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("(?i)123a456", settings).UniqueTerms(),
+                (TVector<TString>{"123", "456"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("(?i)猫猫猫", settings).UniqueTerms(), (TVector<TString>{"猫猫猫"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("(?i)12a34", settings).UniqueTerms(),
+                (TVector<TString>{"12A", "12a", "2A3", "2a3", "A34", "a34"}));
+
+            for (const TString pattern : {R"(f\Boo)", R"(f\boo)", "f(?:)oo", R"(f\Aoo)", R"(f\zoo)", "(?m)f^oo", "(?m)f$oo"}) {
+                UNIT_ASSERT_VALUES_EQUAL_C(BuildRegexCandidates(pattern, settings).UniqueTerms(), (TVector<TString>{"foo"}), pattern);
+            }
+            UNIT_ASSERT(re2::RE2::PartialMatch("foo", R"(f\Boo)"));
+            UNIT_ASSERT(!re2::RE2::PartialMatch("foo", R"(f\boo)"));
+        }
+
+        Y_UNIT_TEST(RegexFiniteRepeatsAndFoldedBoundaries) {
+            Ydb::Table::FulltextIndexSettings::Analyzers settings;
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            settings.set_use_filter_ngram(true);
+            settings.set_filter_ngram_min_length(3);
+            settings.set_filter_ngram_max_length(3);
+
+            auto check = [&](const TString& pattern, const TVector<TString>& terms, const TVector<TString>& matches) {
+                const auto candidates = BuildRegexCandidates(pattern, settings);
+                UNIT_ASSERT_VALUES_EQUAL_C(candidates.UniqueTerms(), terms, pattern);
+                for (const auto& text : matches) {
+                    const auto indexed = Analyze(text, settings);
+                    UNIT_ASSERT_C(candidates.Matches([&](const auto& term) { return IsIn(indexed, term); }), pattern << " on " << text);
+                }
+            };
+            check("fo-?o", {"fo-", "foo", "o-o"}, {"foo", "fo-o"});
+            check("fo-{0,1}o", {"fo-", "foo", "o-o"}, {"foo", "fo-o"});
+            const TVector<TString> triples = {"qqq", "qqx", "qxq", "qxx", "xqq", "xqx", "xxq", "xxx"};
+            check("[qx]{3}", triples, triples);
+            check("(?i:a12)3", {"123"}, {"a123", "A123"});
+            check("1(?i:23a45)6", {"123", "456"}, {"123a456", "123A456"});
+            check("((?i:a1)2)3", {"123"}, {"A123"});
+            check("(?i:a猫咪)兔", {"猫咪兔"}, {"A猫咪兔"});
+            check("a(?i:1b2)c", {"1B2", "1b2", "B2c", "a1B", "a1b", "b2c"}, {"a1B2c", "a1b2c"});
+            check("(?:fo-?)?o", {}, {"o", "foo", "fo-o"});
+            check("[qx]{5}", {}, {"qxqxq"}); // 32 possible strings exceed the alternative limit.
+
+            const TString longTail(260, 'z');
+            // Four two-copy spellings exceed the byte budget. One copy still supplies required grams.
+            check("(?:[qx]" + longTail + "){2}", {"qzz", "xzz", "zzz"}, {"q" + longTail + "x" + longTail});
+
+            check("fo-{0,2}o", {"--o", "fo-", "foo", "o--", "o-o"}, {"foo", "fo-o", "fo--o"});
+            check("z[qx]{2,4}", {"zqq", "zqx", "zxq", "zxx"}, {"zqq", "zxq", "zxxq", "zqqxx"});
+            check("z[qx]{2,4}u", {"qqu", "qxu", "xqu", "xxu", "zqq", "zqx", "zxq", "zxx"},
+                {"zqqu", "zxqxu", "zqqxxu"});
+
+            // Expanding the optional arm would leave only 23 bytes for the eight required triples.
+            const auto budget = BuildRegexCandidates("alpha(?:abcdefghijk){0,13}|[qw]{3}", settings);
+            UNIT_ASSERT(budget.Op == ERegexCandidateOp::Or);
+            for (const TString text : {"alpha", "qqq", "qwq", "www"}) {
+                const auto indexed = Analyze(text, settings);
+                UNIT_ASSERT(budget.Matches([&](const auto& term) { return IsIn(indexed, term); }));
+            }
+
+            const TVector<TString> spellings = {"FOO", "FOo", "FoO", "Foo", "fOO", "fOo", "foO", "foo"};
+            check("(?i)foo", spellings, spellings);
+            for (const auto& prefix : {TVector<TString>{"S", "s", "ſ"}, TVector<TString>{"K", "k", "K"}}) {
+                TVector<TString> folded;
+                for (const auto& p : prefix) {
+                    for (const TString suffix : {"OO", "Oo", "oO", "oo"}) {
+                        folded.push_back(p + suffix);
+                    }
+                }
+                check("(?i)" + prefix.back() + "oo", folded, folded);
             }
         }
 

@@ -2344,7 +2344,7 @@ Y_UNIT_TEST(SelectWithFulltextLikeEscapeStandardNgram) {
     CompareYson("[[[6u]]]", FormatResultSetYson(wildcard.GetResultSet(1)));
 
     const auto modeParams = TParamsBuilder().AddParam("$mode").String("Wildcard").Build().Build();
-    for (const auto* mode : {"$mode", "String::AsciiToLower($mode)"}) {
+    for (const auto* mode : {"$mode", "String::AsciiToLower($mode)", "'Wildcard'u", "Just('Wildcard')", "'Keywords'u"}) {
         const auto query = Sprintf(R"sql(
             DECLARE $mode AS String;
             SELECT Key FROM `/Root/Texts` VIEW fulltext_idx
@@ -3309,6 +3309,415 @@ Y_UNIT_TEST_QUAD(SelectWithFulltextMatchShorterThanMinNgram, RELEVANCE, UTF8) {
         CompareYson("[]", NYdb::FormatResultSetYson(result.GetResultSet(0)));
         CompareYson("[]", NYdb::FormatResultSetYson(result.GetResultSet(1)));
     }
+}
+
+namespace {
+
+NKikimrConfig::TFeatureFlags CompactRegexFlags() {
+    NKikimrConfig::TFeatureFlags flags;
+    flags.SetEnableFulltextIndex(true);
+    flags.SetEnableCompactFulltextIndex(true);
+    flags.SetEnableFulltextRegex(true);
+    return flags;
+}
+
+// Runs a query and asserts success.
+void ExecOk(NQuery::TQueryClient& db, const TString& query) {
+    auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+}
+
+} // namespace
+
+Y_UNIT_TEST(RegexNgramSearch) {
+    auto flags = CompactRegexFlags();
+    flags.SetEnableFulltextIndexPrefix(true);
+    auto kikimr = Kikimr(std::move(flags));
+    auto db = kikimr.GetQueryClient();
+    const auto create = db.ExecuteQuery(R"(
+        CREATE TABLE `/Root/Texts` (Key Uint64, Text Utf8, Data Utf8, Severity Int32, PRIMARY KEY (Key));
+    )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+    const auto seed = db.ExecuteQuery(R"(
+        UPSERT INTO `/Root/Texts` (Key, Text, Data, Severity) VALUES
+            (1, "tim ime meo eou out", "a", 1), (2, "timeout", "b", 0), (3, "refused", "a", 1),
+            (4, "timeout/refused", "b", 1), (5, "x socket", "a", 0), (6, NULL, "a", 0),
+            (7, "tim out ref sed", "a", 0), (8, "éclair", "a", 0);
+    )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+    AddIndexNGram(db);
+
+    const auto execute = [&](TStringBuf view, TStringBuf predicate, const std::string& pattern, bool limit = false) {
+        const auto sql = TStringBuilder() << "DECLARE $p AS String; SELECT Key FROM `/Root/Texts` VIEW "
+            << view << " WHERE " << predicate << " ORDER BY Key" << (limit ? " LIMIT 1;" : ";");
+        const auto params = TParamsBuilder().AddParam("$p").String(pattern).Build().Build();
+        return db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params,
+            NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+    };
+    const TString postingTable = TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable;
+    for (const auto predicate : {"Text REGEXP $p", "Text RLIKE $p", "Text MATCH $p",
+                                 "FulltextMatch(Text, $p, 'Regex' AS Mode)"}) {
+        const char* primary = TStringBuf(predicate) == "Text MATCH $p" ? "Text MATCH $p" : "Text REGEXP $p";
+        for (const std::string& pattern : {"timeout|refused", "timeout|x", "(timeout|x).*socket", "absent|missing",
+                                           "^timeout$", "écl", "(?i)TIMEOUT", "\\xA9clair", "", "[", "timeout|refused"}) {
+            const auto result = execute("fulltext_idx", predicate, pattern);
+            const auto expected = execute("PRIMARY KEY", primary, pattern);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected.GetStatus(), result.GetIssues().ToString());
+            if (pattern == "[" && !expected.IsSuccess()) {
+                continue;
+            }
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(FormatResultSetYson(expected.GetResultSet(0)), FormatResultSetYson(result.GetResultSet(0)), TString(pattern));
+            if (pattern == "timeout|refused") {
+                // The gram collision at key 1 is checked, and the overlap at key 4 is read once.
+                AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 4});
+            } else if (pattern == "timeout|x") {
+                UNIT_ASSERT(TProtoAccessor::GetProto(*result.GetStats()).compilation().from_cache());
+                AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 8});
+                AssertTableStats(result, postingTable, {.ExpectedReads = 0});
+            } else if (pattern == "(?i)TIMEOUT") {
+                AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 3});
+            } else if (pattern == "(timeout|x).*socket" || pattern == "\\xA9clair") {
+                AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 1});
+            } else if (pattern == "absent|missing") {
+                AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 0});
+            }
+        }
+        const auto first = execute("fulltext_idx", predicate, "timeout|refused", true);
+        UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());
+        CompareYson("[[[2u]]]", FormatResultSetYson(first.GetResultSet(0)));
+    }
+
+    const auto invalid = execute("fulltext_idx", "FulltextMatch(Text, $p, 'Regex' AS Mode, 'Or' AS DefaultOperator)", "timeout");
+    UNIT_ASSERT(!invalid.IsSuccess());
+    UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Regex mode accepts no other named options");
+
+    for (const auto predicate : {"Text REGEXP $p AND Severity > 0", "Text LIKE '%refused%' AND Severity > 0"}) {
+        const auto positive = execute("fulltext_idx", predicate, "timeout|refused");
+        UNIT_ASSERT_C(positive.IsSuccess(), positive.GetIssues().ToString());
+        CompareYson("[[[3u]];[[4u]]]", FormatResultSetYson(positive.GetResultSet(0)));
+    }
+
+    const auto unwrap = "Unwrap(Text, 'missing text') REGEXP $p";
+    const auto primary = execute("PRIMARY KEY", unwrap, "timeout");
+    UNIT_ASSERT(!primary.IsSuccess());
+    for (const auto predicate : {unwrap, "FulltextMatch(Unwrap(Text, 'missing text'), $p, 'Regex' AS Mode)"}) {
+        const auto result = execute("fulltext_idx", predicate, "timeout");
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), primary.GetStatus(), result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "missing text");
+    }
+
+    const auto both = execute("fulltext_idx", "Text REGEXP $p AND FulltextMatch(Text, 'socket|refused', 'Regex' AS Mode)",
+        "timeout|refused");
+    UNIT_ASSERT_C(both.IsSuccess(), both.GetIssues().ToString());
+    CompareYson("[[[3u]];[[4u]]]", FormatResultSetYson(both.GetResultSet(0)));
+    AssertTableStats(both, "/Root/Texts", {.ExpectedReads = 2});
+
+    const auto add = db.ExecuteQuery(R"(
+        ALTER TABLE `/Root/Texts` ADD INDEX by_data GLOBAL USING fulltext_plain ON (Data, Text)
+        WITH (tokenizer=whitespace, use_filter_ngram=true, filter_ngram_min_length=3, filter_ngram_max_length=3);
+    )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_C(add.IsSuccess(), add.GetIssues().ToString());
+    const auto prefixed = execute("by_data", "Data = 'b' AND Text REGEXP $p", "timeout|refused");
+    UNIT_ASSERT_C(prefixed.IsSuccess(), prefixed.GetIssues().ToString());
+    CompareYson("[[[2u]];[[4u]]]", FormatResultSetYson(prefixed.GetResultSet(0)));
+    AssertTableStats(prefixed, "/Root/Texts", {.ExpectedReads = 2});
+}
+
+Y_UNIT_TEST(CompactExactRegexPosting) {
+    auto kikimr = Kikimr(CompactRegexFlags());
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    const auto execute = [&](const TString& sql) {
+        return db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(),
+            NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+    };
+    ExecOk(db, R"(
+        UPSERT INTO `/Root/Texts` (Key, Text, Data) VALUES
+            (1, 'foo', 'yes'), (2, 'xfoo', 'no'), (3, 'FOO', 'no'), (4, 'fo', 'no'),
+            (5, NULL, 'no'), (6, 'foox', NULL), (7, 'foo oob', 'yes'), (8, 'foob', 'no'), (9, 'oob ERR12345', 'no');
+    )");
+    AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = false});
+
+    const auto check = [&](TStringBuf predicate, const TString& expected, ui64 reads,
+                           TStringBuf select = "COUNT(*)", TStringBuf order = "") {
+        const auto result = execute(TStringBuilder() << "SELECT " << select << " FROM `/Root/Texts` VIEW fulltext_idx WHERE "
+            << predicate << " " << order);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), TString(predicate));
+        AssertTableStats(result, "/Root/Texts", {.ExpectedReads = reads});
+    };
+    check("Text REGEXP 'foo'", "[[5u]]", 0);
+    check("Text REGEXP 'foo|oob'", "[[6u]]", 0);
+    check("Text REGEXP 'foo|foob'", "[[5u]]", 0);
+    check("Text RLIKE 'foo'", "[[[1u]];[[2u]];[[6u]];[[7u]];[[8u]]]", 0, "Key", "ORDER BY Key");
+    check("FulltextMatch(Text, 'foo', 'Regex' AS Mode)", "[[5u]]", 0);
+    check("Text REGEXP 'foo' AND Data = 'yes'", "[[2u]]", 5);
+
+    const auto guarded = execute(R"(
+        $guarded = ($text, $guard) -> (Coalesce(YQL::Map($guard, ($unused) -> ($text REGEXP 'foo')), false));
+        SELECT COUNT(*) FROM `/Root/Texts` VIEW fulltext_idx
+        WHERE Text REGEXP 'foo' AND $guarded(Text, Data);
+    )");
+    UNIT_ASSERT_C(guarded.IsSuccess(), guarded.GetIssues().ToString());
+    CompareYson("[[4u]]", FormatResultSetYson(guarded.GetResultSet(0)));
+    AssertTableStats(guarded, "/Root/Texts", {.ExpectedReads = 5});
+    check("Text MATCH 'foo'", "[[1u]]", 5);
+    check("Text REGEXP '^foo$'", "[[1u]]", 5);
+    check("Text REGEXP 'foob'", "[[1u]]", 2);
+    check("Text REGEXP 'fo'", "[[6u]]", 9);
+    check("FulltextMatch(Text, 'oob') AND Text REGEXP 'foo'", "[[2u]]", 3);
+
+    const auto checkParam = [&](const char* pattern, const TString& expected, ui64 reads,
+            TStringBuf predicate = "Text REGEXP $p", TStringBuf select = "COUNT(*)") {
+        const auto params = TParamsBuilder().AddParam("$p").Utf8(pattern).Build().Build();
+        const auto sql = TStringBuilder() << "DECLARE $p AS Utf8; SELECT " << select << " FROM Texts VIEW fulltext_idx WHERE " << predicate;
+        const auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params,
+            NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic))
+            .ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), pattern);
+        AssertTableStats(result, "/Root/Texts", {.ExpectedReads = reads});
+    };
+    checkParam("foo", "[[5u]]", 0);
+    checkParam("foo|oob", "[[6u]]", 0);
+    checkParam("fo", "[[5u]]", 0, "Text REGEXP ($p || 'o'u)");
+    checkParam("foo", "[[2u]]", 5, "Text REGEXP $p AND Data = 'yes'");
+    checkParam("foo", "[[4u]]", 5, "Text REGEXP $p AND Text NOT LIKE 'x%'");
+    checkParam("^foo", "[[4u]]", 5);
+    checkParam("foo|oob", "[[6u]]", 0, "FulltextMatch(Text, $p, 'Regex' AS Mode)");
+    checkParam("foo", "[[1u]]", 5, "Text MATCH $p");
+    checkParam("foo", "[[[\"xfoo\"]]]", 5, "Text REGEXP $p", "MAX(Text)");
+    checkParam("foo+", "[[5u]]", 5);
+    checkParam("fo{2,4}", "[[5u]]", 5);
+    checkParam("(?i)err12345", "[[1u]]", 1);
+    checkParam(R"(f\Boo)", "[[5u]]", 5);
+    checkParam(R"(f\boo)", "[[0u]]", 5);
+
+    const auto unwrap = execute("SELECT COUNT(*) FROM `/Root/Texts` VIEW fulltext_idx "
+        "WHERE FulltextMatch(Unwrap(Text, 'missing text'), 'foo', 'Regex' AS Mode)");
+    UNIT_ASSERT(!unwrap.IsSuccess());
+    UNIT_ASSERT_STRING_CONTAINS(unwrap.GetIssues().ToString(), "missing text");
+
+    DropIndex(db);
+    AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = true});
+    check("Text REGEXP 'foo'", "[[5u]]", 6);
+
+    DropIndex(db);
+    AddIndexNGram(db, 2, 2, false, false, false, "whitespace", {.Lowercase = false});
+    check("Text REGEXP 'fo'", "[[6u]]", 0);
+    check("Text REGEXP 'foo'", "[[5u]]", 5);
+}
+
+Y_UNIT_TEST_TWIN(RegexOnLegacyFulltextIndex, Relevance) {
+    auto flags = CompactRegexFlags();
+    flags.SetEnableCompactFulltextIndex(false);
+    auto kikimr = Kikimr(std::move(flags));
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    UpsertSomeTexts(db);
+    AddIndexNGram(db, 3, 3, Relevance);
+
+    const auto execute = [&](TStringBuf predicate) {
+        const auto sql = TStringBuilder() << "SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE " << predicate;
+        return db.ExecuteQuery(sql, NQuery::TTxControl::NoTx()).ExtractValueSync();
+    };
+    const auto rawRegex = execute("Text REGEXP 'foxes'");
+    UNIT_ASSERT(!rawRegex.IsSuccess());
+    UNIT_ASSERT_STRING_CONTAINS(rawRegex.GetIssues().ToString(), "Unsupported index access");
+    const auto withLike = execute("Text LIKE '%foxes%' AND Text REGEXP 'foxes'");
+    UNIT_ASSERT_C(withLike.IsSuccess(), withLike.GetIssues().ToString());
+    CompareYson("[[[200u]]]", FormatResultSetYson(withLike.GetResultSet(0)));
+
+    const auto explicitRegex = execute("FulltextMatch(Text, 'foxes', 'Regex' AS Mode)");
+    UNIT_ASSERT(!explicitRegex.IsSuccess());
+    UNIT_ASSERT_STRING_CONTAINS(explicitRegex.GetIssues().ToString(), "requires a compact n-gram index");
+}
+
+Y_UNIT_TEST_TWIN(RegexModeValidation, Enabled) {
+    auto flags = CompactRegexFlags();
+    flags.SetEnableFulltextRegex(Enabled);
+    auto kikimr = Kikimr(std::move(flags));
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    UpsertSomeTexts(db);
+    AddIndexNGram(db, 3, 3, true, true);
+
+    const auto execute = [&](TStringBuf predicate) {
+        const auto sql = TStringBuilder() << "DECLARE $p AS Utf8; SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE "
+            << predicate;
+        const auto params = TParamsBuilder().AddParam("$p").Utf8(" foxes").Build().Build();
+        return db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params,
+            NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+    };
+    const auto reject = [&](TStringBuf predicate, const char* issue) {
+        const auto result = execute(predicate);
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), issue);
+    };
+    const auto match = "FulltextMatch(Text, $p, 'Regex' AS Mode)";
+    if (!Enabled) {
+        reject(match, "Regex mode is disabled");
+        reject("FulltextMatch(Text, $p, 'Regex'u AS Mode)", "Regex mode is disabled");
+        reject("Text REGEXP $p", "Unsupported index access");
+        return;
+    }
+
+    // The leading space guarantees a token boundary for the edge n-gram index.
+    const auto result = execute("Text REGEXP $p");
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    CompareYson("[[[200u]]]", FormatResultSetYson(result.GetResultSet(0)));
+    AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 1});
+    reject("FulltextScore(Text, $p, 'Regex' AS Mode) > 0", "FulltextScore does not support Regex mode");
+
+    auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+    const auto explain = session.ExplainDataQuery(
+        "SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text REGEXP ' foxes| dogs';").ExtractValueSync();
+    UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+    NJson::TJsonValue plan;
+    NJson::ReadJsonTree(explain.GetPlan(), &plan, true);
+    const auto read = FindPlanNodeByKv(plan, "Name", "ReadFullTextIndex");
+    UNIT_ASSERT_VALUES_EQUAL(read["SearchTerms"].GetStringSafe(), "dog, fox");
+    const auto& alternatives = read["RegexPostingFilters"][0]["AnyOf"].GetArraySafe();
+    UNIT_ASSERT_VALUES_EQUAL(alternatives.size(), 2);
+    UNIT_ASSERT(alternatives[0] != alternatives[1]);
+    for (const auto& term : alternatives) {
+        UNIT_ASSERT(term.GetStringSafe() == "dog" || term.GetStringSafe() == "fox");
+    }
+
+    DropIndex(db);
+    AddIndex(db);
+    reject(match, "requires a compact n-gram index");
+    reject("Text REGEXP $p", "Regex index search requires an n-gram index");
+    const auto residual = execute("FulltextMatch(Text, 'love') AND Text REGEXP $p");
+    UNIT_ASSERT_C(residual.IsSuccess(), residual.GetIssues().ToString());
+    CompareYson("[[[200u]]]", FormatResultSetYson(residual.GetResultSet(0)));
+}
+
+Y_UNIT_TEST(RegexNgramBinaryString) {
+    auto kikimr = Kikimr(CompactRegexFlags());
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db);
+    const auto insert = [&](ui64 key, const char* text) {
+        const auto params = TParamsBuilder().AddParam("$key").Uint64(key).Build()
+            .AddParam("$text").String(text).Build().Build();
+        const auto result = db.ExecuteQuery("DECLARE $key AS Uint64; DECLARE $text AS String; "
+            "UPSERT INTO `/Root/Texts` (Key, Text) VALUES ($key, $text);",
+            NQuery::TTxControl::NoTx(), params).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    };
+    insert(1, "timeout\xff");
+    AddIndexNGram(db);
+    insert(2, "timeout\xff");
+    insert(3, "timeout");
+    const auto execute = [&](TStringBuf predicate, TStringBuf bindings = {}) {
+        const auto sql = TStringBuilder() << "DECLARE $p AS String; " << bindings << " SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE "
+            << predicate << " ORDER BY Key";
+        const auto params = TParamsBuilder().AddParam("$p").String("timeout|refused").Build().Build();
+        return db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params,
+            NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+    };
+    // A cast on the pattern or on an unused lambda argument leaves the matched bytes untouched.
+    for (const auto& raw : {execute("Text REGEXP Unwrap(CAST($p AS Utf8))"),
+            execute("$matchRaw(Text)", "$matchRaw = ($raw) -> (Coalesce(YQL::Map(Just(CAST($raw AS Utf8)), "
+                "($unused) -> ($raw REGEXP $p)), false));")}) {
+        UNIT_ASSERT_C(raw.IsSuccess(), raw.GetIssues().ToString());
+        CompareYson("[[[1u]];[[2u]];[[3u]]]", FormatResultSetYson(raw.GetResultSet(0)));
+    }
+
+    for (const auto predicate : {"CAST(Text AS Utf8) REGEXP 'timeout'",
+            "FulltextMatch(CAST(Text AS Utf8), 'timeout', 'Regex' AS Mode)"}) {
+        const auto cast = execute(predicate);
+        UNIT_ASSERT_C(cast.IsSuccess(), cast.GetIssues().ToString());
+        CompareYson("[[[3u]]]", FormatResultSetYson(cast.GetResultSet(0)));
+        AssertTableStats(cast, "/Root/Texts", {.ExpectedReads = 1});
+    }
+    const auto unwrap = execute("Unwrap(CAST(Text AS Utf8), 'invalid text') REGEXP 'timeout'");
+    UNIT_ASSERT(!unwrap.IsSuccess());
+    UNIT_ASSERT_STRING_CONTAINS(unwrap.GetIssues().ToString(), "invalid text");
+
+    const auto explain = db.ExecuteQuery(R"(
+        SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text REGEXP "timeout";
+    )", NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+    UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+    UNIT_ASSERT(explain.GetStats() && explain.GetStats()->GetPlan());
+    NJson::TJsonValue plan;
+    NJson::ReadJsonTree(*explain.GetStats()->GetPlan(), &plan, true);
+    UNIT_ASSERT(FindPlanNodeByKv(plan, "IndexSelectionInfo",
+        "fulltext_idx: fallback because String values can contain invalid UTF-8 without index postings").IsDefined());
+}
+
+Y_UNIT_TEST(CompactRegexPrimaryKeyRange) {
+    auto flags = CompactRegexFlags();
+    flags.SetEnableFulltextIndexPrefix(true);
+    auto kikimr = Kikimr(std::move(flags));
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    ExecOk(db, R"(
+        UPSERT INTO Texts (Key, Text) VALUES (1, "foo"), (2, "food"), (3, "other"), (4, "foo"), (5, "bar");
+    )");
+    AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = false});
+    const auto check = [&](TStringBuf predicate, ui64 id, const TString& expected, ui64 reads, bool primary) {
+        const auto sql = TStringBuilder() << "DECLARE $id AS Uint64; DECLARE $p AS Utf8; "
+            << "SELECT COUNT(*) FROM Texts VIEW fulltext_idx WHERE " << predicate;
+        const auto params = TParamsBuilder().AddParam("$id").Uint64(id).Build().AddParam("$p").Utf8("foo+").Build().Build();
+        const auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params,
+            NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), TString(predicate));
+        AssertTableStats(result, "/Root/Texts", {.ExpectedReads = reads});
+        if (primary) {
+            AssertTableStats(result, "/Root/Texts/fulltext_idx/indexImplTable", {.ExpectedReads = 0});
+        }
+    };
+    check("Key = $id AND Text REGEXP $p", 2, "[[1u]]", 1, true);
+    check("Key = $id AND Text REGEXP $p", 6, "[[0u]]", 0, true);
+    check("Key = $id AND Text REGEXP 'foo'", 3, "[[0u]]", 1, true);
+    check("Key = $id AND FulltextMatch(Text, 'foo', 'Regex' AS Mode)", 3, "[[0u]]", 1, true);
+    check("Key IN (1ul, $id, 3ul, 99ul, 1ul) AND Text REGEXP $p", 4, "[[2u]]", 3, true);
+    check("Key IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16) AND Text REGEXP $p", 1, "[[3u]]", 5, true);
+    check("Key IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17) AND Text REGEXP $p", 1, "[[3u]]", 3, false);
+    check("Key BETWEEN $id AND ($id + 3ul) AND Text REGEXP $p", 1, "[[3u]]", 4, true);
+    check("Key BETWEEN $id AND ($id + 3ul) AND Text REGEXP $p", Max<ui64>() - 1, "[[0u]]", 0, true);
+    check("Key BETWEEN $id AND ($id + 500ul) AND Text REGEXP $p", 1, "[[3u]]", 3, false);
+
+    ExecOk(db, "DROP TABLE Texts");
+    ExecOk(db, "CREATE TABLE Texts (Key Uint64, Scope Utf8, Text Utf8, PRIMARY KEY(Scope, Key))");
+    ExecOk(db, R"(
+        UPSERT INTO Texts (Scope, Key, Text) VALUES ("a", 1, "foo"), ("a", 2, "foo"), ("b", 1, "foo");
+    )");
+    ExecOk(db, R"(
+        ALTER TABLE Texts ADD INDEX fulltext_idx GLOBAL USING fulltext_plain ON (Scope, Text)
+            WITH (tokenizer=whitespace, use_filter_ngram=true, filter_ngram_min_length=3, filter_ngram_max_length=3);
+    )");
+    check("Scope = 'a' AND Key = $id AND Text REGEXP $p", 1, "[[1u]]", 1, true);
+    check("Scope = 'a' AND Key IN (1ul, 2ul, 99ul) AND Text REGEXP $p", 1, "[[2u]]", 2, true);
+
+    ExecOk(db, "DROP TABLE Texts");
+    ExecOk(db, "CREATE TABLE Texts (Key Int64, Text Utf8, PRIMARY KEY(Key))");
+    ExecOk(db, R"(
+        UPSERT INTO Texts (Key, Text) VALUES (-3l, "foo"), (-2l, "foo"), (-1l, "food"), (0l, "other"), (1l, "bar");
+    )");
+    AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = false});
+    check("Key BETWEEN -2l AND 1l AND Text REGEXP $p", 0, "[[2u]]", 4, true);
+    check("Key <= 1l AND Text REGEXP $p", 0, "[[3u]]", 3, false);
+}
+
+Y_UNIT_TEST(CompactRegexPrimaryPointsRespectRangeLimit) {
+    auto settings = TKikimrSettings().SetFeatureFlags(CompactRegexFlags());
+    settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+    settings.AppConfig.MutableTableServiceConfig()->SetExtractPredicateRangesLimit(1);
+    TKikimrRunner kikimr(settings);
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    UpsertTexts(db);
+    AddIndexNGram(db);
+    const auto result = db.ExecuteQuery(R"(
+        SELECT COUNT(*) FROM Texts VIEW fulltext_idx WHERE Key IN (100ul, 300ul) AND Text REGEXP 'chase';
+    )", NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    CompareYson("[[1u]]", FormatResultSetYson(result.GetResultSet(0)));
+    AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 2});
 }
 
 Y_UNIT_TEST(NgramScanFallback) {
@@ -6978,12 +7387,6 @@ Y_UNIT_TEST_TWIN(PrefixedRowIdUpdateSupported, Compact) {
 }
 
 namespace {
-
-// Runs a query and asserts success.
-void ExecOk(NQuery::TQueryClient& db, const TString& query) {
-    auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
-    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-}
 
 // Fulltext search by a single term, returns the matched PKs sorted+joined for easy comparison.
 TString SearchPks(NQuery::TQueryClient& db, const TString& term) {

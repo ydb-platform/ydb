@@ -39,6 +39,7 @@ namespace NPageCollection {
         virtual bool Verify(const TPageLocation&, TArrayRef<const char>) const = 0;
         virtual size_t BackingSize() const noexcept = 0;
         virtual ui64 GetMetadataMemoryUsage() const noexcept = 0;
+
         // Shared allocation, if any; used to exclude overlap with cached page bodies
         virtual const TSharedData& GetMetadataBuffer() const noexcept {
             static const TSharedData empty;

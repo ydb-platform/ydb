@@ -13,6 +13,19 @@
 
 namespace NKikimr::NOlap::NCompaction::NDictionary {
 
+ui32 TMerger::GetChunkRemapOffset(const ui32 inputIdx, const ui32 recordIdx) const {
+    YDB_LOG_VERIFY(inputIdx < ChunkRemapRanges.size());
+    for (const auto& range : ChunkRemapRanges[inputIdx]) {
+        if (range.RecordStart <= recordIdx && recordIdx < range.RecordFinish) {
+            return range.IndexOffset;
+        }
+    }
+    YDB_LOG_VERIFY(false,
+        {"input", inputIdx},
+        {"record", recordIdx});
+    return 0;
+}
+
 void TMerger::EnsureDictionaryNullMarked(std::vector<bool>& mask, ui32& maskSize) {
     if (NullIndex.has_value()) {
         if (!mask[*NullIndex]) {
@@ -56,6 +69,7 @@ void TMerger::DoStart(const std::vector<std::shared_ptr<NArrow::NAccessor::IChun
     }
 
     RemapIndexes.resize(input.size());
+    ChunkRemapRanges.assign(input.size(), {});
     NullIndex.reset();
     YDB_LOG_VERIFY(NArrow::SwitchType(Context.GetResultField()->type()->id(), [&](const auto type) {
         if constexpr (type.IsAppropriate) {
@@ -63,10 +77,14 @@ void TMerger::DoStart(const std::vector<std::shared_ptr<NArrow::NAccessor::IChun
             std::map<ValueType, ui32> globalDecoder;
             for (ui32 idx = 0; idx < input.size(); ++idx) {
                 if (Iterators[idx].IsValid()) {
+                    ui32 indexOffset = 0;
                     while (true) {
                         YDB_LOG_VERIFY(Iterators[idx].GetCurrentDataChunk().GetType() == NArrow::NAccessor::IChunkedArray::EType::Dictionary);
                         const auto* dict = static_cast<const NArrow::NAccessor::TDictionaryArray*>(&Iterators[idx].GetCurrentDataChunk());
                         const auto* arrDictionary = type.CastArray(dict->GetDictionary().get());
+                        const ui32 recordStart = Iterators[idx].GetGlobalPosition();
+                        const ui32 recordCount = dict->GetRecordsCount();
+                        ChunkRemapRanges[idx].push_back(TChunkRemapRange{ recordStart, recordStart + recordCount, indexOffset });
                         for (ui32 r = 0; r < (ui32)arrDictionary->length(); ++r) {
                             auto it = globalDecoder
                                           .emplace(arrDictionary->IsNull(r) ? ValueType(std::nullopt) : type.GetValue(*arrDictionary, r),
@@ -74,7 +92,8 @@ void TMerger::DoStart(const std::vector<std::shared_ptr<NArrow::NAccessor::IChun
                                           .first;
                             RemapIndexes[idx].emplace_back(it->second);
                         }
-                        if (!Iterators[idx].MoveFurther(Iterators[idx].GetCurrentDataChunk().GetRecordsCount())) {
+                        indexOffset += arrDictionary->length();
+                        if (!Iterators[idx].MoveFurther(recordCount)) {
                             break;
                         }
                     }
@@ -148,11 +167,14 @@ TColumnPortionResult TMerger::DoExecute(const TChunkMergeContext& chunkContext, 
                         EnsureDictionaryNullMarked(mask, maskSize);
                         records.emplace_back(-1);
                     } else {
-                        const ui32 dictIdx = type.GetValue(*arr, Iterators[inputIdx].GetLocalPosition());
+                        const ui32 localDictIdx = type.GetValue(*arr, Iterators[inputIdx].GetLocalPosition());
+                        const ui32 dictIdx = GetChunkRemapOffset(inputIdx, inputRecordIdx) + localDictIdx;
                         YDB_LOG_VERIFY(inputIdx < RemapIndexes.size());
                         YDB_LOG_VERIFY(dictIdx < RemapIndexes[inputIdx].size(),
                         {"size", RemapIndexes[inputIdx].size()},
-                        {"idx", dictIdx});
+                        {"idx", dictIdx},
+                        {"local", localDictIdx},
+                        {"record", inputRecordIdx});
                         const ui32 finalValueIndex = RemapIndexes[inputIdx][dictIdx];
                         if (finalValueIndex == NullIndex) {
                             records.emplace_back(-1);

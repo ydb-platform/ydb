@@ -32,8 +32,20 @@ private:
     using TBase = IColumnMerger;
 
     static inline auto Registrator = TFactory::TRegistrator<TMerger>(NArrow::NAccessor::TGlobalConst::DictionaryAccessorName);
+
+    // RemapIndexes[input] concatenates every chunk dictionary of that input.
+    // A stored index is local to its chunk, so lookup adds IndexOffset of the chunk that owns the record.
+    struct TChunkRemapRange {
+        ui32 RecordStart = 0;
+        ui32 RecordFinish = 0;
+        ui32 IndexOffset = 0;
+    };
+
     std::vector<TIterator> Iterators;
     std::vector<std::vector<ui32>> RemapIndexes;
+    std::vector<std::vector<TChunkRemapRange>> ChunkRemapRanges;
+
+    ui32 GetChunkRemapOffset(const ui32 inputIdx, const ui32 recordIdx) const;
     std::shared_ptr<arrow::Array> ArrayVariantsFull;
     std::optional<ui32> NullIndex;
 

@@ -3,9 +3,8 @@
 #include <ydb/core/blobstorage/base/utility.h>
 #include <ydb/library/actors/core/executelater.h>
 #include <ydb/library/yaml_config/yaml_config.h>
-#include <ydb/library/yaml_config/yaml_config_parser.h>
-#include <ydb/library/yaml_json/yaml_to_json.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/is_in.h>
 #include <util/string/join.h>
 
@@ -35,7 +34,7 @@ namespace NKikimr::NStorage {
             }
             auto doc = NFyaml::TDocument::Parse(mainYaml);
             doc.Resolve();
-            std::optional<TBootstrap> fallback;
+            const auto base = NYamlConfig::GetBaseBootstrapPlacementConfig(doc, GetStorageYaml(Yaml));
             struct TMatches {
                 size_t Count = 0;
                 size_t Last = 0;
@@ -51,45 +50,42 @@ namespace NKikimr::NStorage {
             };
             TMap<ui64, TTablet> tablets;
             THashMap<ui32, TMatches> compatible;
-            TMap<TString, TString> labels{{"node_kind", "static"}, {"dynamic", "false"}};
+            TMap<TString, TSet<TString>> labelValues{{"node_kind", {"static"}}, {"dynamic", {"false"}}};
+            auto& nodeIds = labelValues["node_id"];
+            for (const auto& [id, pile] : Nodes) {
+                nodeIds.insert(ToString(id));
+            }
+            TMap<TString, TString> labels;
             auto& nodeId = labels["node_id"];
             size_t projectionId = 0;
-            NYamlConfig::EnumerateBootstrapPlacementConfigs(doc,
-                [&](const TBootstrap* resolved, const NYamlConfig::TProjectionMatches& matches) {
-                    ++projectionId;
-                    bool any = false;
-                    for (const auto& [id, pile] : Nodes) {
-                        nodeId = ToString(id);
-                        if (matches(labels)) {
-                            compatible[id].Add(projectionId);
-                            any = true;
-                        }
+            auto recordTablets = [&](const TBootstrap& bootstrap, bool countEligibleNodes) {
+                for (const auto& tablet : bootstrap.GetTablet()) {
+                    if (tablet.GetStandBy() || !tablet.GetInfo().HasTabletID() || !IsIn(systemTypes, tablet.GetType())) {
+                        continue;
                     }
-                    if (!any) {
-                        return;
-                    }
-                    if (!resolved && !fallback) {
-                        auto main = NYaml::Yaml2Json(YAML::Load(mainYaml), true);
-                        if (const auto storage = GetStorageYaml(Yaml)) {
-                            NYaml::MergeStorageConfig(main, NYaml::Yaml2Json(YAML::Load(*storage), true));
-                        }
-                        NKikimrConfig::TAppConfig merged;
-                        NYaml::Parse(main["config"], NYaml::GetJsonToProtoConfig(true), merged, NYaml::TransformBootstrapPlacement);
-                        fallback.emplace(std::move(*merged.MutableBootstrapConfig()));
-                    }
-                    const auto& bootstrap = resolved ? *resolved : *fallback;
-                    for (const auto& tablet : bootstrap.GetTablet()) {
-                        if (tablet.GetStandBy() || !tablet.GetInfo().HasTabletID() || !IsIn(systemTypes, tablet.GetType())) {
-                            continue;
-                        }
-                        auto& result = tablets[tablet.GetInfo().GetTabletID()];
-                        result.Type = tablet.GetType();
+                    auto& result = tablets[tablet.GetInfo().GetTabletID()];
+                    result.Type = tablet.GetType();
+                    if (countEligibleNodes) {
                         for (ui32 id : tablet.GetNode()) {
                             if (auto it = compatible.find(id); it != compatible.end() && it->second.Last == projectionId) {
                                 result.Eligible[id].Add(projectionId);
                             }
                         }
                     }
+                }
+            };
+            // A selector can replace the entire bootstrap section, leaving a configured tablet with no bootstrapper.
+            recordTablets(base, false);
+            NYamlConfig::EnumerateBootstrapPlacementConfigs(doc, labelValues,
+                [&](const TBootstrap* resolved, const NYamlConfig::TProjectionMatches& matches) {
+                    ++projectionId;
+                    for (const auto& [id, pile] : Nodes) {
+                        nodeId = ToString(id);
+                        if (matches(labels)) {
+                            compatible[id].Add(projectionId);
+                        }
+                    }
+                    recordTablets(resolved ? *resolved : base, true);
                 });
             Y_ENSURE(compatible.size() == Nodes.size(), "some static nodes have no compatible YAML configuration");
 
@@ -275,8 +271,14 @@ namespace NKikimr::NStorage {
         return disconnected;
     }
 
+    bool TDistributedConfigKeeper::ShouldCheckPromotedPile(const NKikimrBridge::TClusterState& before,
+            const NKikimrBridge::TClusterState& after, const TSwitchBridgeClusterState& request) {
+        return after.GetPrimaryPile() != after.GetPromotedPile() && (before.GetPromotedPile() != after.GetPromotedPile() ||
+            request.GetPromotedPileRequested() || request.GetSkipBootstrapPlacementCheck());
+    }
+
     void TDistributedConfigKeeper::CheckBootstrapPlacementChange(const NKikimrBlobStorage::TStorageConfig& current,
-            NKikimrBlobStorage::TStorageConfig& proposed, bool force, std::vector<TString>& warnings) {
+            NKikimrBlobStorage::TStorageConfig& proposed, const TSwitchBridgeClusterState& request, std::vector<TString>& warnings) {
         const auto& before = current.GetClusterState();
         const auto& after = proposed.GetClusterState();
         const auto primary = TBridgePileId::FromProto(&after, &NKikimrBridge::TClusterState::GetPrimaryPile);
@@ -286,18 +288,23 @@ namespace NKikimr::NStorage {
         const auto oldPrimary = TBridgePileId::FromProto(&before, &NKikimrBridge::TClusterState::GetPrimaryPile);
         const bool emergency = IsEmergencyPileDisconnect(before, after);
         const bool checkPrimary = primary != oldPrimary || emergency;
-        const bool checkPromoted = primary != promoted && (after.GetPromotedPile() != before.GetPromotedPile() || force);
+        const bool checkPromoted = ShouldCheckPromotedPile(before, after, request);
+        const bool force = request.GetSkipBootstrapPlacementCheck();
+        const bool forcePrimary = checkPrimary && request.GetSkipPrimaryPileBootstrapPlacementCheck();
         if (checkPrimary || checkPromoted) {
             const auto entry = GetBootstrapPlacement(proposed);
             const bool primaryOk = !checkPrimary || CheckBootstrapPlacement(entry, primary, &warnings) ||
-                emergency || (continuing && primary == promoted);
+                emergency || forcePrimary || (continuing && primary == promoted);
             const bool promotedOk = !checkPromoted || CheckBootstrapPlacement(entry, promoted, &warnings);
+            if (checkPrimary && checkPromoted) {
+                SortUnique(warnings); // both targets can report the same analysis error
+            }
             if (!force && (!primaryOk || !promotedOk)) {
                 throw TInvokeRequestHandlerActor::TExPlacement() << JoinSeq("\n", warnings)
                     << " Use --skip-bootstrap-placement-check to override bootstrap placement.";
             }
         }
-        if (force) {
+        if (force || forcePrimary) {
             warnings.emplace_back("System tablet bootstrap placement check overridden by the administrator.");
         }
         if (primary != promoted && (force || continuing)) {

@@ -86,7 +86,7 @@ struct TUpdateOptions {
     NKikimrBridge::TClusterState::EPileState SecondaryState = NKikimrBridge::TClusterState::SYNCHRONIZED;
     Ydb::Bridge::PileState::State RequestedState = Ydb::Bridge::PileState::DISCONNECTED;
     bool PublishConfigBeforeReply = false;
-    bool SuspendPrimary = false;
+    std::optional<Ydb::Bridge::PileState::State> OldPrimaryState;
     bool SkipBootstrapPlacementCheck = false;
     bool ThirdPilePromoted = false;
 };
@@ -118,10 +118,10 @@ struct TSetup {
         auto *update = request.add_updates();
         update->set_pile_name("secondary");
         update->set_state(options.RequestedState);
-        if (options.SuspendPrimary) {
+        if (options.OldPrimaryState) {
             auto* oldPrimary = request.add_updates();
             oldPrimary->set_pile_name("primary");
-            oldPrimary->set_state(Ydb::Bridge::PileState::SUSPENDED);
+            oldPrimary->set_state(*options.OldPrimaryState);
         }
         if (options.BadQuorum) {
             request.add_quorum_piles("unknown");
@@ -1456,27 +1456,44 @@ Y_UNIT_TEST_SUITE(BridgeUpdateClusterState) {
     }
 
     Y_UNIT_TEST(ForwardsBootstrapPlacementOverrideAndGeneration) {
-        const auto reply = TestForwarded({.ExpectedGeneration = 14, .ConfigGeneration = 14,
-            .RequestedState = Ydb::Bridge::PileState::PROMOTED, .SkipBootstrapPlacementCheck = true},
-            EInvokeStatus::OK, {}, [](const auto& cmd) {
-                UNIT_ASSERT(cmd.GetSkipBootstrapPlacementCheck());
-                UNIT_ASSERT_VALUES_EQUAL(cmd.GetExpectedGeneration(), 14);
-            });
-        UNIT_ASSERT_VALUES_EQUAL(reply.operation().status(), Ydb::StatusIds::SUCCESS);
+        for (const bool force : {false, true}) {
+            const auto reply = TestForwarded({.ExpectedGeneration = 14, .ConfigGeneration = 14,
+                .RequestedState = Ydb::Bridge::PileState::PROMOTED, .SkipBootstrapPlacementCheck = force},
+                EInvokeStatus::OK, {}, [force](const auto& cmd) {
+                    UNIT_ASSERT(cmd.GetPromotedPileRequested());
+                    UNIT_ASSERT_VALUES_EQUAL(cmd.GetSkipBootstrapPlacementCheck(), force);
+                    UNIT_ASSERT_VALUES_EQUAL(cmd.GetExpectedGeneration(), 14);
+                });
+            UNIT_ASSERT_VALUES_EQUAL(reply.operation().status(), Ydb::StatusIds::SUCCESS);
+        }
     }
 
     Y_UNIT_TEST(DisconnectingSecondaryDoesNotOverridePendingPlacement) {
         const auto reply = TestForwarded({.SkipBootstrapPlacementCheck = true, .ThirdPilePromoted = true}, EInvokeStatus::OK, {},
             [](const auto& cmd) {
                 UNIT_ASSERT(!cmd.GetSkipBootstrapPlacementCheck());
+                UNIT_ASSERT(!cmd.GetSkipPrimaryPileBootstrapPlacementCheck());
+                UNIT_ASSERT(!cmd.GetPromotedPileRequested());
                 UNIT_ASSERT_VALUES_EQUAL(cmd.GetNewClusterState().GetPrimaryPile(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(cmd.GetNewClusterState().GetPromotedPile(), 3);
             });
         UNIT_ASSERT_VALUES_EQUAL(reply.operation().status(), Ydb::StatusIds::SUCCESS);
     }
 
+    Y_UNIT_TEST(DirectPrimaryOverrideWithAnotherPilePending) {
+        const auto reply = TestForwarded({.RequestedState = Ydb::Bridge::PileState::PRIMARY, .OldPrimaryState = Ydb::Bridge::PileState::SYNCHRONIZED,
+            .SkipBootstrapPlacementCheck = true, .ThirdPilePromoted = true}, EInvokeStatus::OK, {}, [](const auto& cmd) {
+                UNIT_ASSERT_VALUES_EQUAL(cmd.GetNewClusterState().GetPrimaryPile(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(cmd.GetNewClusterState().GetPromotedPile(), 3);
+                UNIT_ASSERT(cmd.GetSkipPrimaryPileBootstrapPlacementCheck());
+                UNIT_ASSERT(!cmd.GetSkipBootstrapPlacementCheck());
+                UNIT_ASSERT(!cmd.GetPromotedPileRequested());
+            });
+        UNIT_ASSERT_VALUES_EQUAL(reply.operation().status(), Ydb::StatusIds::SUCCESS);
+    }
+
     Y_UNIT_TEST(PlannedTakedownReportsPlacementFailure) {
-        const auto reply = TestForwarded({.RequestedState = Ydb::Bridge::PileState::PROMOTED, .SuspendPrimary = true},
+        const auto reply = TestForwarded({.RequestedState = Ydb::Bridge::PileState::PROMOTED, .OldPrimaryState = Ydb::Bridge::PileState::SUSPENDED},
             EInvokeStatus::PRECONDITION_FAILED, "no eligible bootstrap node", [](const auto& cmd) {
                 const auto& state = cmd.GetNewClusterState();
                 UNIT_ASSERT_VALUES_EQUAL(state.GetPrimaryPile(), 2);

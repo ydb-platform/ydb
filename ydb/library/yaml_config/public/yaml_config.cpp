@@ -1370,7 +1370,7 @@ class TLabelRegions {
 public:
     using TId = size_t;
 
-    explicit TLabelRegions(const TVector<std::pair<TString, TSet<TLabel>>>& labels) {
+    TLabelRegions(const TVector<std::pair<TString, TSet<TLabel>>>& labels, const TMap<TString, TSet<TString>>& labelValues) {
         Nodes.push_back({std::numeric_limits<size_t>::max(), 0, 0});
         size_t firstBit = 0;
         TVector<TId> domainRegions;
@@ -1389,7 +1389,15 @@ public:
             }
             // Padding bit patterns must not create extra label assignments.
             // Build the comparison index < domain size, unless all codes fit.
-            if ((values.size() & (values.size() - 1)) != 0) {
+            if (const auto it = labelValues.find(name); it != labelValues.end()) {
+                TId allowed = 0;
+                for (const auto& value : it->second) {
+                    if (const auto index = domain.ConcreteValueIndex(value)) {
+                        allowed = Or(allowed, Equal(domain, *index));
+                    }
+                }
+                domainRegions.push_back(allowed);
+            } else if ((values.size() & (values.size() - 1)) != 0) {
                 TId valid = 0;
                 size_t bound = values.size();
                 for (size_t bit = bits; bit > 0; --bit, bound >>= 1) {
@@ -1422,12 +1430,11 @@ public:
                 continue;
             }
             const auto& domain = it->second;
-            size_t index = 0; // all other values of an open label
-            if (const auto pos = domain.Values.find(value); pos != domain.Values.end()) {
-                index = pos->second;
-            } else if (domain.Labels->begin()->Type != TLabel::EType::Negative) {
+            const auto pos = domain.ConcreteValueIndex(value);
+            if (!pos) {
                 return false;
             }
+            size_t index = *pos;
             for (size_t bit = domain.Bits; bit; --bit, index >>= 1) {
                 bits.emplace(domain.FirstBit + bit - 1, index & 1);
             }
@@ -1590,6 +1597,16 @@ private:
         size_t Bits;
         const TSet<TLabel>* Labels;
         THashMap<TString, size_t> Values;
+
+        std::optional<size_t> ConcreteValueIndex(const TString& value) const {
+            if (const auto it = Values.find(value); it != Values.end()) {
+                return it->second;
+            }
+            if (Labels->begin()->Type == TLabel::EType::Negative) {
+                return 0; // all other values of an open label
+            }
+            return std::nullopt;
+        }
     };
 
     TId Equal(const TDomain& domain, size_t index) {
@@ -1654,6 +1671,8 @@ TString ProjectionStateKey(NFyaml::TNodeRef node) {
     return out.Str();
 }
 
+} // namespace
+
 NFyaml::TDocument ProjectSections(NFyaml::TNodeRef config, const TVector<TString>& sections) {
     auto result = NFyaml::TDocument::Parse("{}");
     auto map = result.Root().Map();
@@ -1667,8 +1686,6 @@ NFyaml::TDocument ProjectSections(NFyaml::TNodeRef config, const TVector<TString
     }
     return result;
 }
-
-} // namespace
 
 void TIncompatibilityRules::ForEachActiveRule(
     const std::function<void(const TIncompatibilityRule&)>& callback) const
@@ -1694,13 +1711,13 @@ void EnumerateDistinctProjections(
     NFyaml::TDocument& doc,
     const TVector<TString>& sectionPrefixes,
     const std::function<void(NFyaml::TNodeRef, const TProjectionMatches&)>& onProjection,
-    size_t maxStates, size_t maxTransitions)
+    size_t maxStates, size_t maxTransitions, const TMap<TString, TSet<TString>>& labelValues)
 {
     auto model = ParseConfig(doc);
     TVector<TString> names;
     TVector<std::pair<TString, TSet<TLabel>>> labels;
     BuildLabelDomain(doc, ComputeUsedNames(model), names, labels);
-    TLabelRegions regions(labels);
+    TLabelRegions regions(labels, labelValues);
     TLabelRegions::TId compatible = regions.All();
     model.IncompatibilityRules.ForEachActiveRule([&](const TIncompatibilityRule& rule) {
         TLabelRegions::TId forbidden = 1;
@@ -1712,19 +1729,6 @@ void EnumerateDistinctProjections(
         compatible = regions.And(compatible, regions.Not(forbidden));
         regions.CollectGarbage({&compatible});
     });
-
-    struct TOverlay {
-        NFyaml::TDocument Config;
-        const TSelector* Selector;
-    };
-    TVector<TOverlay> overlays;
-    for (const auto& selector : model.Selectors) {
-        auto overlay = ProjectSections(selector.Config, sectionPrefixes);
-        if (overlay.Root().Map().size() == 0) {
-            continue;
-        }
-        overlays.push_back({std::move(overlay), &selector.Selector});
-    }
 
     struct TState {
         NFyaml::TDocument Config;
@@ -1748,16 +1752,9 @@ void EnumerateDistinctProjections(
         insertProjection(states, ProjectSections(model.Config, sectionPrefixes), compatible);
     }
 
-    for (auto& overlay : overlays) {
+    auto applyOverlay = [&](NFyaml::TDocument& overlay, TLabelRegions::TId matches) {
         Y_ENSURE(states.size() <= maxTransitions, "too many YAML selector combinations");
         maxTransitions -= states.size();
-        TLabelRegions::TId matches = 1;
-        for (const auto& [name, values] : overlay.Selector->In) {
-            matches = regions.And(matches, regions.MatchValues(name, values.Values));
-        }
-        for (const auto& [name, values] : overlay.Selector->NotIn) {
-            matches = regions.And(matches, regions.Not(regions.MatchValues(name, values.Values)));
-        }
         const auto misses = regions.Not(matches);
         TMap<TString, TState> next;
         for (auto& [key, state] : states) {
@@ -1768,7 +1765,7 @@ void EnumerateDistinctProjections(
                 auto root = config.Root();
                 // Destroy the detached patch before deduplication can discard its document.
                 {
-                    auto patch = overlay.Config.Root().Copy(config);
+                    auto patch = overlay.Root().Copy(config);
                     Apply(root, patch.Ref());
                 }
                 insertProjection(next, std::move(config), hit);
@@ -1778,8 +1775,24 @@ void EnumerateDistinctProjections(
             }
         }
         states = std::move(next);
-        TVector<TLabelRegions::TId*> roots;
-        roots.reserve(states.size());
+    };
+    for (const auto& selector : model.Selectors) {
+        auto overlay = ProjectSections(selector.Config, sectionPrefixes);
+        if (overlay.Root().Map().size() == 0) {
+            continue;
+        }
+        TLabelRegions::TId matches = 1;
+        for (const auto& [name, values] : selector.Selector.In) {
+            matches = regions.And(matches, regions.MatchValues(name, values.Values));
+        }
+        for (const auto& [name, values] : selector.Selector.NotIn) {
+            matches = regions.And(matches, regions.Not(regions.MatchValues(name, values.Values)));
+        }
+        if (labelValues.empty() || regions.And(compatible, matches)) {
+            applyOverlay(overlay, matches);
+        }
+        TVector<TLabelRegions::TId*> roots{&compatible};
+        roots.reserve(1 + states.size());
         for (auto& [key, state] : states) {
             roots.push_back(&state.Region);
         }

@@ -206,6 +206,8 @@ void ResolveUniqueDocs(
     NFyaml::TDocument& doc,
     const std::function<void(TDocumentConfig&&)>& onDocument);
 
+NFyaml::TDocument ProjectSections(NFyaml::TNodeRef config, const TVector<TString>& sections);
+
 // Resolve distinct top-level section combinations, preserving selector correlations.
 // "/" selects the full config. Callback nodes are valid only during the call.
 void EnumerateDistinctProjections(
@@ -213,6 +215,7 @@ void EnumerateDistinctProjections(
     const TVector<TString>& sections,
     const std::function<void(NFyaml::TNodeRef)>& onProjection);
 
+// Restrict named labels to the supplied concrete values before applying projection limits. Other labels stay symbolic.
 // During the callback, the predicate tests whether a projection can apply to a node with the given known labels.
 using TProjectionMatches = std::function<bool(const TMap<TString, TString>&)>;
 void EnumerateDistinctProjections(
@@ -220,7 +223,8 @@ void EnumerateDistinctProjections(
     const TVector<TString>& sections,
     const std::function<void(NFyaml::TNodeRef, const TProjectionMatches&)>& onProjection,
     size_t maxStates = std::numeric_limits<size_t>::max(),
-    size_t maxTransitions = std::numeric_limits<size_t>::max());
+    size_t maxTransitions = std::numeric_limits<size_t>::max(),
+    const TMap<TString, TSet<TString>>& labelValues = {});
 
 // Collect top-level section paths from the base config and all selector overrides.
 TSet<TString> CollectConfigSections(NFyaml::TDocument& doc);

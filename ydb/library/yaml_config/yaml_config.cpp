@@ -3,6 +3,7 @@
 #include "yaml_config_parser.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/library/yaml_json/yaml_to_json.h>
 
 #include <library/cpp/protobuf/json/json2proto.h>
 #include <library/cpp/protobuf/json/util.h>
@@ -40,14 +41,36 @@ NKikimrConfig::TAppConfig YamlToProto(const NFyaml::TNodeRef& node, bool allowUn
     return ParseYamlNode(node, allowUnknown, preTransform ? NYaml::TransformProtoConfig : nullptr, std::move(collector));
 }
 
-void EnumerateBootstrapPlacementConfigs(NFyaml::TDocument& doc,
-        const std::function<void(const NKikimrConfig::TBootstrap*, const TProjectionMatches&)>& visit) {
+static const TVector<TString>& BootstrapPlacementSections() {
     // These are the inputs to node eligibility, including generated IDs and default node lists.
     static const TVector<TString> sections{"/bootstrap_config", "/system_tablets", "/nameservice_config", "/hosts"};
-    EnumerateDistinctProjections(doc, sections, [&](NFyaml::TNodeRef node, const TProjectionMatches& matches) {
+    return sections;
+}
+
+NKikimrConfig::TBootstrap GetBaseBootstrapPlacementConfig(NFyaml::TDocument& main, const std::optional<TString>& storageYaml) {
+    auto read = [](NFyaml::TDocument& doc) {
+        const auto sections = ProjectSections(doc.Root().Map().at("config"), BootstrapPlacementSections());
+        NJson::TJsonValue result;
+        result["config"] = NYaml::Yaml2Json(YAML::Load(sections.EmitToCharArray().get()), true);
+        return result;
+    };
+    auto base = read(main);
+    if (storageYaml) {
+        auto storage = NFyaml::TDocument::Parse(*storageYaml);
+        storage.Resolve();
+        NYaml::MergeStorageConfig(base, read(storage));
+    }
+    NKikimrConfig::TAppConfig app;
+    NYaml::Parse(base["config"], NYaml::GetJsonToProtoConfig(true), app, NYaml::TransformBootstrapPlacement);
+    return std::move(*app.MutableBootstrapConfig());
+}
+
+void EnumerateBootstrapPlacementConfigs(NFyaml::TDocument& doc, const TMap<TString, TSet<TString>>& labelValues,
+        const std::function<void(const NKikimrConfig::TBootstrap*, const TProjectionMatches&)>& visit) {
+    EnumerateDistinctProjections(doc, BootstrapPlacementSections(), [&](NFyaml::TNodeRef node, const TProjectionMatches& matches) {
         const auto app = ParseYamlNode(node, true, NYaml::TransformBootstrapPlacement, {});
         visit(app.HasBootstrapConfig() ? &app.GetBootstrapConfig() : nullptr, matches);
-    }, /*maxStates=*/256, /*maxTransitions=*/100000);
+    }, /*maxStates=*/256, /*maxTransitions=*/100000, labelValues);
 }
 
 void ResolveAndParseYamlConfig(

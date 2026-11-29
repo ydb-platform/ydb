@@ -577,9 +577,9 @@ namespace NKikimr::NStorage {
 
         Y_ABORT_UNLESS(InvokePipelineGeneration == Self->InvokePipelineGeneration);
         const auto* op = std::get_if<TInvokeExternalOperation>(&Query);
-        const bool skipPlacement = op && op->Command.GetSwitchBridgeClusterState().GetSkipBootstrapPlacementCheck();
+        const auto& bridgeRequest = op ? op->Command.GetSwitchBridgeClusterState() : TQuery::TSwitchBridgeClusterState::default_instance();
         auto error = InvokeOtherActor(*Self, &TDistributedConfigKeeper::StartProposition, config, propositionBase,
-            SelfId(), mindPrev, AdvancesConflictingGeneration, RecoveryProposition, skipPlacement, BootstrapPlacementWarnings);
+            SelfId(), mindPrev, AdvancesConflictingGeneration, RecoveryProposition, bridgeRequest, BootstrapPlacementWarnings);
         if (error) {
             YDB_LOG_DEBUG("Config update validation failed",
                 {"marker", "NWDC78"},

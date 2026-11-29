@@ -87,6 +87,7 @@ namespace NKikimr::NStorage {
     class TDistributedConfigKeeper : public TActorBootstrapped<TDistributedConfigKeeper> {
         using TEvGather = NKikimrBlobStorage::TEvNodeConfigGather;
         using TEvScatter = NKikimrBlobStorage::TEvNodeConfigScatter;
+        using TSwitchBridgeClusterState = NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot::TSwitchBridgeClusterState;
 
         struct TBootstrapPlacement;
         using TBootstrapPlacementIssues = TMap<TBridgePileId, std::vector<TString>>;
@@ -323,7 +324,9 @@ namespace NKikimr::NStorage {
         static bool CheckBootstrapPlacement(const std::shared_ptr<TBootstrapPlacement>& entry, TBridgePileId target,
             std::vector<TString>* warnings = nullptr);
         void CheckBootstrapPlacementChange(const NKikimrBlobStorage::TStorageConfig& current,
-            NKikimrBlobStorage::TStorageConfig& proposed, bool force, std::vector<TString>& warnings);
+            NKikimrBlobStorage::TStorageConfig& proposed, const TSwitchBridgeClusterState& request, std::vector<TString>& warnings);
+        static bool ShouldCheckPromotedPile(const NKikimrBridge::TClusterState& before,
+            const NKikimrBridge::TClusterState& after, const TSwitchBridgeClusterState& request);
         static bool HasBootstrapPlacementOverride(const NKikimrBlobStorage::TStorageConfig& config);
         static bool IsEmergencyPileDisconnect(const NKikimrBridge::TClusterState& before, const NKikimrBridge::TClusterState& after);
         void Handle(TEvPrivate::TEvBootstrapPlacement::TPtr ev);
@@ -714,7 +717,7 @@ namespace NKikimr::NStorage {
 
         std::optional<TString> StartProposition(NKikimrBlobStorage::TStorageConfig *configToPropose,
             const NKikimrBlobStorage::TStorageConfig *propositionBase, TActorId actorId, bool mindPrev,
-            bool advancesConflictingGeneration, bool recoveryProposition, bool skipBootstrapPlacementCheck,
+            bool advancesConflictingGeneration, bool recoveryProposition, const TSwitchBridgeClusterState& bridgeRequest,
             std::vector<TString>& warnings);
 
         void CheckForConfigUpdate();

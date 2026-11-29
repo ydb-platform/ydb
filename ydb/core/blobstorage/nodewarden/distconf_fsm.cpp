@@ -1438,7 +1438,7 @@ namespace NKikimr::NStorage {
 
     std::optional<TString> TDistributedConfigKeeper::StartProposition(NKikimrBlobStorage::TStorageConfig *configToPropose,
             const NKikimrBlobStorage::TStorageConfig *propositionBase, TActorId actorId, bool mindPrev,
-            bool advancesConflictingGeneration, bool recoveryProposition, bool skipBootstrapPlacementCheck,
+            bool advancesConflictingGeneration, bool recoveryProposition, const TSwitchBridgeClusterState& bridgeRequest,
             std::vector<TString>& warnings) {
         // ensure we are not proposing any other config right now
         Y_ABORT_UNLESS(!CurrentProposition);
@@ -1498,7 +1498,7 @@ namespace NKikimr::NStorage {
 
         if (!recoveryProposition) {
             if (propositionBase && propositionBase->HasClusterState() && configToPropose->HasClusterState()) {
-                CheckBootstrapPlacementChange(*propositionBase, *configToPropose, skipBootstrapPlacementCheck, warnings);
+                CheckBootstrapPlacementChange(*propositionBase, *configToPropose, bridgeRequest, warnings);
             }
             UpdateFingerprint(configToPropose);
         }

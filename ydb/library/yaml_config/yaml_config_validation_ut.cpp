@@ -426,13 +426,14 @@ selector_config:
     Y_UNIT_TEST(BootstrapPlacementLimitsOnlyRelevantSelectorCombinations) {
         for (bool changesPlacement : {false, true}) {
             TStringBuilder yaml;
-            yaml << "config: {bootstrap_config: {tablet: [{type: FLAT_HIVE, node: [1]}]}}\nallowed_labels:\n";
+            yaml << "config: {bootstrap_config: {tablet: [{type: FLAT_HIVE, node: [1]}]}}\nallowed_labels:\n"
+                 << "  node_id: {type: string}\n";
             for (ui32 i = 0; i < 10; ++i) {
                 yaml << "  label" << i << ": {type: string}\n";
             }
             yaml << "selector_config:\n";
             for (ui32 i = 0; i < 10; ++i) {
-                yaml << "- description: add an independent setting\n  selector: {label" << i << ": enabled}\n  config:\n";
+                yaml << "- description: add an independent setting\n  selector: {node_id: \"2\", label" << i << ": enabled}\n  config:\n";
                 if (changesPlacement) {
                     yaml << "    bootstrap_config: !inherit {tablet: !append [{type: CONSOLE, node: [" << i + 2 << "]}]}\n";
                 } else {
@@ -441,18 +442,25 @@ selector_config:
             }
             auto doc = NFyaml::TDocument::Parse(yaml);
             size_t count = 0;
-            auto enumerate = [&] {
-                EnumerateBootstrapPlacementConfigs(doc, [&](const auto* bootstrap, const TProjectionMatches& matches) {
+            auto enumerate = [&](const TString& id) {
+                count = 0;
+                EnumerateBootstrapPlacementConfigs(doc, {{"node_id", {id}}}, [&](const auto* bootstrap, const TProjectionMatches& matches) {
                     ++count;
-                    UNIT_ASSERT(matches({{"node_id", "1"}}));
+                    UNIT_ASSERT(matches({{"node_id", id}}));
                     UNIT_ASSERT(bootstrap);
                     UNIT_ASSERT_VALUES_EQUAL(bootstrap->GetTablet(0).GetNode(0), 1);
                 });
             };
+            enumerate("1");
+            UNIT_ASSERT_VALUES_EQUAL(count, 1);
             if (changesPlacement) {
-                UNIT_ASSERT_EXCEPTION_CONTAINS(enumerate(), yexception, "too many distinct YAML projections");
+                count = 0;
+                EnumerateDistinctProjections(doc, {"/bootstrap_config"}, [&](auto, const TProjectionMatches&) { ++count; },
+                    /*maxStates=*/1, /*maxTransitions=*/0, {{"node_id", {"1"}}});
+                UNIT_ASSERT_VALUES_EQUAL(count, 1);
+                UNIT_ASSERT_EXCEPTION_CONTAINS(enumerate("2"), yexception, "too many distinct YAML projections");
             } else {
-                enumerate();
+                enumerate("2");
                 UNIT_ASSERT_VALUES_EQUAL(count, 1);
             }
         }

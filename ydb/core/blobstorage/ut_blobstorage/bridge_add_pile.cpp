@@ -5,6 +5,7 @@
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 
 using namespace NBridgeTest;
@@ -102,6 +103,32 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues(0).message(), "pile 'pile_2'");
         UNIT_ASSERT(QueryStorageConfig(env).HasCompressedStorageYaml());
 
+        main["metadata"]["version"] = main["metadata"]["version"].as<ui64>() + 1;
+        main["allowed_labels"]["node_kind"]["type"] = "string";
+        main["selector_config"].push_back(YAML::Load(R"(
+description: Configure the compile service on static nodes
+selector: {node_kind: static}
+config: {bootstrap_config: {compile_service_config: {inflight_limit: 1}}}
+)"));
+        result = InvokeDistconf(env, [&](auto& record) {
+            auto* cmd = record.MutableReplaceStorageConfig();
+            cmd->SetYAML(YAML::Dump(main));
+            cmd->SetDedicatedStorageSectionConfigMode(true);
+            cmd->SetSkipConsoleValidation(true);
+        });
+        UNIT_ASSERT_EQUAL_C(result.GetStatus(), TResult::OK, result.DebugString());
+        UNIT_ASSERT_C(AnyOf(result.GetIssues(), [](const auto& issue) {
+            return TStringBuf(issue.message()).Contains("FLAT_HIVE tablet 72057594037968897 has no eligible bootstrap node in pile 'pile_1'. Eligible nodes elsewhere: 0");
+        }), result.DebugString());
+        auto pending = QueryStorageConfig(env).GetClusterState();
+        pending.SetGeneration(pending.GetGeneration() + 1);
+        pending.SetPromotedPile(2);
+        result = InvokeDistconf(env, [&](auto& record) {
+            record.MutableSwitchBridgeClusterState()->MutableNewClusterState()->CopyFrom(pending);
+        });
+        UNIT_ASSERT_EQUAL_C(result.GetStatus(), TResult::PRECONDITION_FAILED, result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "FLAT_HIVE tablet 72057594037968897 has no eligible bootstrap node in pile 'pile_2'. Eligible nodes elsewhere: 0");
+
         unified["metadata"]["version"] = main["metadata"]["version"].as<ui64>() + 1;
         unified["config"]["system_tablets"]["flat_hive"][0]["node"].push_back(9);
         result = InvokeDistconf(env, [&](auto& record) {
@@ -191,7 +218,7 @@ config:
 
     Y_UNIT_TEST(BootstrapPlacementRecheckedAtPrimaryHandoff) {
         using TState = NKikimrBridge::TClusterState;
-        TEnvironmentSetup env(MakeExpandableSettings());
+        TEnvironmentSetup env(MakeLocalPileFirstSettings(true, 3));
         CreatePoolAndGetGroup(env);
         const auto initial = InvokeDistconf(env, [](auto& record) { record.MutableQueryConfig(); });
         const auto root = initial.GetScepter().GetNodeId();
@@ -204,6 +231,7 @@ config:
             auto* cmd = record.MutableSwitchBridgeClusterState();
             cmd->SetExpectedGeneration(expected);
             cmd->SetSkipBootstrapPlacementCheck(force);
+            cmd->SetPromotedPileRequested(true);
             auto* next = cmd->MutableNewClusterState();
             next->CopyFrom(state);
             next->SetGeneration(expected + 1);
@@ -222,15 +250,45 @@ config:
         UNIT_ASSERT_EQUAL_C(result.GetStatus(), TResult::OK, result.DebugString());
         result = WaitForDistconf(env, replace, deadline);
         UNIT_ASSERT_EQUAL_C(result.GetStatus(), TResult::OK, result.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(result.IssuesSize(), 1, result.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(result.IssuesSize(), 2, result.DebugString());
 
         env.Sim(TDuration::Seconds(1));
-        const auto pending = QueryStorageConfig(env).GetClusterState();
+        auto pending = QueryStorageConfig(env).GetClusterState();
         UNIT_ASSERT_VALUES_EQUAL(pending.GetPrimaryPile(), 1);
         UNIT_ASSERT_VALUES_EQUAL(pending.GetPromotedPile(), 2);
         result = InvokeDistconf(env, [&](auto& record) { promote(record, pending, state.GetGeneration(), true); }, root, deadline);
         UNIT_ASSERT_EQUAL_C(result.GetStatus(), TResult::GENERATION_MISMATCH, result.DebugString());
-        result = InvokeDistconf(env, [&](auto& record) { promote(record, pending, pending.GetGeneration(), true); }, root, deadline);
+        result = InvokeDistconf(env, [&](auto& record) { promote(record, pending, pending.GetGeneration(), false); }, root, deadline);
+        UNIT_ASSERT_EQUAL_C(result.GetStatus(), TResult::PRECONDITION_FAILED, result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "pile 'pile_2'");
+
+        // Changing the primary can be forced independently while pile_2's handoff is blocked.
+        for (const bool forcePrimary : {false, true}) {
+            result = InvokeDistconf(env, [&](auto& record) {
+                auto* cmd = record.MutableSwitchBridgeClusterState();
+                cmd->SetSkipPrimaryPileBootstrapPlacementCheck(forcePrimary);
+                auto* next = cmd->MutableNewClusterState();
+                next->CopyFrom(pending);
+                next->SetGeneration(pending.GetGeneration() + 1);
+                next->SetPrimaryPile(3);
+            }, root, deadline);
+            UNIT_ASSERT_EQUAL_C(result.GetStatus(), forcePrimary ? TResult::OK : TResult::PRECONDITION_FAILED, result.DebugString());
+            if (forcePrimary) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.IssuesSize(), 2, result.DebugString());
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues(0).message(), "pile 'pile_3'");
+            } else {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "pile 'pile_3'");
+            }
+        }
+        const auto changed = QueryStorageConfig(env);
+        pending = changed.GetClusterState();
+        UNIT_ASSERT_VALUES_EQUAL(pending.GetPrimaryPile(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(pending.GetPromotedPile(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(changed.GetClusterStateDetails().GetBootstrapPlacementOverrideGeneration(), 0);
+        result = InvokeDistconf(env, [&](auto& record) {
+            promote(record, pending, pending.GetGeneration(), true);
+            record.MutableSwitchBridgeClusterState()->ClearPromotedPileRequested(); // older sender
+        }, root, deadline);
         UNIT_ASSERT_EQUAL_C(result.GetStatus(), TResult::OK, result.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(result.DebugString(), "FLAT_HIVE");
         WaitUntil(env, [&] { return QueryStorageConfig(env).GetClusterState().GetPrimaryPile() == 2; }, "forced switchover");

@@ -128,9 +128,9 @@ namespace NKikimr::NStorage {
 
             const bool plannedPrimary = newClusterState.GetPrimaryPile() != current.GetPrimaryPile() &&
                 !Self->IsEmergencyPileDisconnect(current, newClusterState);
-            const bool newPromoted = newClusterState.GetPromotedPile() != current.GetPromotedPile() &&
-                newClusterState.GetPromotedPile() != newClusterState.GetPrimaryPile();
-            if ((plannedPrimary || newPromoted) && !cmd.GetSkipBootstrapPlacementCheck() &&
+            if (!BootstrapPlacementWaitFinished && !cmd.GetSkipBootstrapPlacementCheck() &&
+                    ((plannedPrimary && !cmd.GetSkipPrimaryPileBootstrapPlacementCheck()) ||
+                        Self->ShouldCheckPromotedPile(current, newClusterState, cmd)) &&
                     AwaitBootstrapPlacement(Self->GetBootstrapPlacement(*Self->StorageConfig), [this] {
                         SwitchBridgeClusterState(std::get<TInvokeExternalOperation>(Query).Command.GetSwitchBridgeClusterState());
                     })) {

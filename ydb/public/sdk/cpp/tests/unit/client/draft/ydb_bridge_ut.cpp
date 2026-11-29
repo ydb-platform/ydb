@@ -44,6 +44,7 @@ namespace {
     class TBridgeService: public Ydb::Bridge::V1::BridgeService::Service {
     public:
         TReply<Ydb::Bridge::GetClusterStateRequest, Ydb::Bridge::GetClusterStateResult> Cluster;
+        TReply<Ydb::Bridge::UpdateClusterStateRequest, Ydb::Bridge::UpdateClusterStateResult> Update;
         TReply<Ydb::Bridge::ListPileSynchronizationRequest, Ydb::Bridge::ListPileSynchronizationResult> Piles;
         TReply<Ydb::Bridge::ListDatabaseSynchronizationRequest, Ydb::Bridge::ListDatabaseSynchronizationResult> Databases;
         TReply<Ydb::Bridge::ListGroupSynchronizationRequest, Ydb::Bridge::ListGroupSynchronizationResult> Groups;
@@ -51,6 +52,11 @@ namespace {
         grpc::Status GetClusterState(grpc::ServerContext*, const Ydb::Bridge::GetClusterStateRequest* request,
                                      Ydb::Bridge::GetClusterStateResponse* response) override {
             return Cluster.Respond(*request, *response);
+        }
+
+        grpc::Status UpdateClusterState(grpc::ServerContext*, const Ydb::Bridge::UpdateClusterStateRequest* request,
+                                        Ydb::Bridge::UpdateClusterStateResponse* response) override {
+            return Update.Respond(*request, *response);
         }
 
         grpc::Status ListPileSynchronization(grpc::ServerContext*, const Ydb::Bridge::ListPileSynchronizationRequest* request,
@@ -128,6 +134,24 @@ namespace {
 } // namespace
 
 Y_UNIT_TEST_SUITE(BridgeClient) {
+    Y_UNIT_TEST(UpdateClusterStateBootstrapPlacementOverride) {
+        TFixture fixture;
+        const std::vector<TPileStateUpdate> updates{{"a", NBridge::EPileState::SYNCHRONIZED}, {"b", NBridge::EPileState::PRIMARY}};
+        for (const bool force : {false, true}) {
+            TUpdateClusterStateSettings settings;
+            if (force) {
+                settings.SkipBootstrapPlacementCheck(true);
+            }
+            const auto result = fixture.Client.UpdateClusterState(updates, {}, settings).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto& request = fixture.Service.Update.LastRequest;
+            UNIT_ASSERT_VALUES_EQUAL(request.skip_bootstrap_placement_check(), force);
+            UNIT_ASSERT_VALUES_EQUAL(request.updates_size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(request.updates(1).pile_name(), "b");
+            UNIT_ASSERT(request.updates(1).state() == Ydb::Bridge::PileState::PRIMARY);
+        }
+    }
+
     Y_UNIT_TEST(ClusterStateContractIsUnchanged) {
         TFixture fixture;
         auto& proto = fixture.Service.Cluster.Result;

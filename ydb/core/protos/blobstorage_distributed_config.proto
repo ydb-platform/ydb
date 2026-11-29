@@ -338,6 +338,8 @@ message TEvNodeConfigInvokeOnRoot {
         // NewClusterState.Generation must then be ExpectedGeneration + 1
         optional uint64 ExpectedGeneration = 3;
         bool SkipBootstrapPlacementCheck = 4;
+        bool PromotedPileRequested = 5; // also check an explicit retry of a pending promotion
+        bool SkipPrimaryPileBootstrapPlacementCheck = 6; // the other pending pile keeps its own placement check
     }
 
     message TNotifyBridgeSyncFinished {

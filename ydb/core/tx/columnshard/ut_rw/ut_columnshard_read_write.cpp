@@ -3364,11 +3364,6 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         TestDictionaryDistinctWithSSADeduplication("TRIVIAL");
     }
 
-    Y_UNIT_TEST(DeduplicationInSSASimpleReader) {
-        TestDeduplicationInSSA("SIMPLE");
-        TestDictionaryDistinctWithSSADeduplication("SIMPLE");
-    }
-
     Y_UNIT_TEST(DictionaryDistinctResumedByCursor) {
         TestDictionaryDistinctResumedByCursor("TRIVIAL");
     }

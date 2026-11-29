@@ -126,6 +126,10 @@ void TCommandStorageConfigReplace::Config(TConfig& config) {
         .StoreTrue(&EnableDedicatedStorageSection);
     config.Opts->AddLongOption("disable-dedicated-storage-section", "Turn off dedicated storage section in stored configuration")
         .StoreTrue(&DisableDedicatedStorageSection);
+    config.Opts->AddLongOption("force", "Proceed despite failures in overridable configuration checks")
+        .StoreTrue(&Force);
+    config.Opts->AddLongOption("dry-run", "Validate the config without applying changes")
+        .StoreTrue(&DryRun);
     config.SetFreeArgsNum(0);
 }
 
@@ -161,19 +165,20 @@ int TCommandStorageConfigReplace::Run(TConfig& config) {
     auto driver = CreateDriver(config);
     auto client = NYdb::NConfig::TConfigClient(driver);
 
+    const auto settings = NYdb::NConfig::TReplaceConfigSettings().BypassChecks(Force).DryRun(DryRun);
     auto status = [&]() {
         if (SwitchDedicatedStorageSection && !*SwitchDedicatedStorageSection) {
-            return client.ReplaceConfigDisableDedicatedStorageSection(ClusterYaml.value()).GetValueSync();
+            return client.ReplaceConfigDisableDedicatedStorageSection(ClusterYaml.value(), settings).GetValueSync();
         } else if (SwitchDedicatedStorageSection && *SwitchDedicatedStorageSection) {
-            return client.ReplaceConfigEnableDedicatedStorageSection(ClusterYaml.value(), StorageYaml.value()).GetValueSync();
+            return client.ReplaceConfigEnableDedicatedStorageSection(ClusterYaml.value(), StorageYaml.value(), settings).GetValueSync();
         } else if (DedicatedConfigMode) {
-            return client.ReplaceConfig(ClusterYaml.value(), StorageYaml.value()).GetValueSync();
+            return client.ReplaceConfig(ClusterYaml.value(), StorageYaml.value(), settings).GetValueSync();
         } else {
-            return client.ReplaceConfig(ClusterYaml.value()).GetValueSync();
+            return client.ReplaceConfig(ClusterYaml.value(), settings).GetValueSync();
         }
     }();
 
-    NStatusHelpers::ThrowOnError(status);
+    NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
 
     if (!status.GetIssues()) {
         Cout << status << Endl;

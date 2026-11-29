@@ -323,6 +323,7 @@ message TEvNodeConfigInvokeOnRoot {
         optional string PeerName = 7;
         bool DryRun = 8;
         bool AllowUnknownFields = 9;
+        bool BypassChecks = 10;
     }
 
     message TBootstrapCluster {
@@ -480,6 +481,7 @@ message TEvNodeConfigInvokeOnRootResult {
 
     message TReplaceStorageConfig {
         optional bool AllowEnablingDistconf = 1;
+        repeated string Warnings = 2;
     }
 
     message TReassignGroupDisk {

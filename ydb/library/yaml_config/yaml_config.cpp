@@ -11,7 +11,19 @@
 #include <ydb/core/protos/netclassifier.pb.h>
 #include <ydb/core/config/validation/validators.h>
 
+#include <util/generic/is_in.h>
+
+#include <array>
+
 namespace NKikimr::NYamlConfig {
+
+static NJson::TJsonValue ReadYamlNode(const NFyaml::TNodeRef& node) {
+    TStringStream sstr;
+    sstr << NFyaml::TJsonEmitter(node);
+    NJson::TJsonValue json;
+    NJson::ReadJsonTree(sstr.Str(), &json);
+    return json;
+}
 
 NKikimrConfig::TAppConfig YamlToProto(
     const NFyaml::TNodeRef& node,
@@ -19,18 +31,8 @@ NKikimrConfig::TAppConfig YamlToProto(
     bool preTransform,
     TSimpleSharedPtr<NProtobufJson::IUnknownFieldsCollector> unknownFieldsCollector)
 {
-    TStringStream sstr;
-
-    sstr << NFyaml::TJsonEmitter(node);
-
-    TString resolvedJsonConfig = sstr.Str();
-
-    NJson::TJsonValue json;
-
-    NJson::ReadJsonTree(resolvedJsonConfig, &json);
-
     NKikimrConfig::TAppConfig yamlProtoConfig;
-    NYaml::Parse(json, NYaml::GetJsonToProtoConfig(allowUnknown, std::move(unknownFieldsCollector)), yamlProtoConfig, preTransform, /*phase=*/ nullptr, /*relaxed=*/ true);
+    NYaml::Parse(ReadYamlNode(node), NYaml::GetJsonToProtoConfig(allowUnknown, std::move(unknownFieldsCollector)), yamlProtoConfig, preTransform, /*phase=*/ nullptr, /*relaxed=*/ true);
 
     return yamlProtoConfig;
 }
@@ -279,6 +281,154 @@ void ValidateConfig(
     const auto dependencies = validator ? validator->GetValidationDependencies() : TVector<TVector<TString>>{};
     for (const auto& group : ValidationGroups(doc, dependencies)) {
         EnumerateDistinctProjections(doc, group, validate);
+    }
+}
+
+TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml, const TString* storageYaml, bool bypassChecks) {
+    if (!mainYaml) {
+        return {};
+    }
+    try {
+        auto readConfig = [](NFyaml::TDocument& doc) {
+            doc.Resolve();
+            auto root = doc.Root();
+            Y_ENSURE(root && root.Type() == NFyaml::ENodeType::Mapping, "expected a YAML mapping");
+            auto config = root.Map()["config"];
+            Y_ENSURE(config && config.Type() == NFyaml::ENodeType::Mapping, "expected a config mapping");
+            return config.Map();
+        };
+        auto doc = NFyaml::TDocument::Parse(mainYaml);
+        auto config = readConfig(doc);
+        if (storageYaml) {
+            auto storage = NFyaml::TDocument::Parse(*storageYaml);
+            for (auto pair : readConfig(storage)) {
+                if (!config.Has(pair.Key().Scalar())) {
+                    config.Append(pair.Key().Copy(doc).Ref(), pair.Value().Copy(doc).Ref());
+                }
+            }
+        }
+
+        if (!config.Has("bridge_config")) {
+            return {};
+        }
+        auto bridge = ProjectSections(config, {"/bridge_config"});
+        NKikimrConfig::TAppConfig bridgeConfig;
+        NYaml::Parse(ReadYamlNode(bridge.Root()), NYaml::GetJsonToProtoConfig(true), bridgeConfig, false);
+        const auto& piles = bridgeConfig.GetBridgeConfig().GetPiles();
+        if (piles.size() < 2) {
+            return {};
+        }
+
+        const TVector<TString> sections{"/hosts", "/nameservice_config", "/system_tablets", "/bootstrap_config"};
+        auto baseConfig = ProjectSections(config, sections);
+        const auto base = NYaml::ParseBootstrapPlacementConfig(ReadYamlNode(baseConfig.Root()));
+        const auto& nodes = base.GetNameserviceConfig().GetNode();
+        Y_ENSURE(!nodes.empty(), "no static nodes are configured");
+
+        THashMap<ui32, size_t> nodeIndexes;
+        TVector<TMap<TString, TString>> labels;
+        for (const auto& node : nodes) {
+            Y_ENSURE(node.GetNodeId() && nodeIndexes.emplace(node.GetNodeId(), labels.size()).second,
+                "static nodes need unique node IDs");
+            labels.push_back({{"node_id", ToString(node.GetNodeId())}, {"node_kind", "static"}, {"dynamic", "false"}});
+        }
+
+        using TBootstrap = NKikimrConfig::TBootstrap;
+        static constexpr std::array systemTypes{
+            TBootstrap::FLAT_HIVE, TBootstrap::HIVE, TBootstrap::FLAT_BS_CONTROLLER, TBootstrap::BS_DOMAINCONTROLLER,
+            TBootstrap::FLAT_SCHEMESHARD, TBootstrap::SCHEMESHARD, TBootstrap::FLAT_TX_COORDINATOR, TBootstrap::TX_COORDINATOR,
+            TBootstrap::TX_MEDIATOR, TBootstrap::TX_ALLOCATOR, TBootstrap::TX_PROXY, TBootstrap::FLAT_TX_PROXY,
+            TBootstrap::CMS, TBootstrap::CONSOLE, TBootstrap::NODE_BROKER, TBootstrap::TENANT_SLOT_BROKER, TBootstrap::DBS_CONTROLLER,
+        };
+        struct TMatches {
+            size_t Last = 0;
+            size_t Count = 0;
+
+            void Add(size_t projection) {
+                if (Last != projection) {
+                    Last = projection;
+                    ++Count;
+                }
+            }
+        };
+        struct TTablet {
+            TBootstrap::ETabletType Type;
+            THashMap<size_t, TMatches> Eligible;
+        };
+        TMap<ui64, TTablet> tablets;
+        TVector<TMatches> compatible(nodes.size());
+        size_t projection = 0;
+        auto collect = [&](const TBootstrap& bootstrap) {
+            for (const auto& tablet : bootstrap.GetTablet()) {
+                if (tablet.GetStandBy() || !tablet.GetInfo().HasTabletID() || !IsIn(systemTypes, tablet.GetType())) {
+                    continue;
+                }
+                auto& entry = tablets.try_emplace(tablet.GetInfo().GetTabletID(), TTablet{tablet.GetType(), {}}).first->second;
+                if (projection) {
+                    for (ui32 nodeId : tablet.GetNode()) {
+                        if (auto index = nodeIndexes.find(nodeId); index != nodeIndexes.end() &&
+                                compatible[index->second].Last == projection) {
+                            entry.Eligible[index->second].Add(projection);
+                        }
+                    }
+                }
+            }
+        };
+        // A selector can remove a tablet from every applicable variant of a pile.
+        collect(base.GetBootstrapConfig());
+        EnumerateDistinctProjections(doc, sections, labels, [&](NFyaml::TNodeRef config, const TVector<size_t>& matches) {
+            ++projection;
+            for (size_t i : matches) {
+                compatible[i].Add(projection);
+            }
+            collect(NYaml::ParseBootstrapPlacementConfig(ReadYamlNode(config)).GetBootstrapConfig());
+        });
+
+        TBootstrapPlacementValidation result;
+        for (const auto& [id, tablet] : tablets) {
+            TSet<TString> eligiblePiles;
+            TSet<TString> uncertainPiles;
+            size_t eligible = 0;
+            for (const auto& [index, matches] : tablet.Eligible) {
+                const auto& pile = nodes.Get(index).GetLocation().GetBridgePileName();
+                if (matches.Count == compatible[index].Count) {
+                    eligiblePiles.insert(pile);
+                    ++eligible;
+                } else {
+                    uncertainPiles.insert(pile);
+                }
+            }
+            for (const auto& pile : piles) {
+                const auto& name = pile.GetName();
+                if (eligiblePiles.contains(name)) {
+                    continue;
+                }
+                TStringBuilder message;
+                message << TBootstrap::ETabletType_Name(tablet.Type) << " tablet " << id;
+                if (uncertainPiles.contains(name)) {
+                    message << " bootstrap placement in pile '" << name << "' could not be verified because it depends on deployment labels.";
+                    result.Warnings.emplace_back(message);
+                } else {
+                    message << " has no eligible bootstrap node in pile '" << name << "' and " << eligible
+                        << " guaranteed eligible node(s) elsewhere. If pile '" << name << "' becomes primary, it cannot bootstrap this tablet."
+                        << " Include an eligible node from this pile in the tablet's bootstrap configuration.";
+                    if (bypassChecks) {
+                        result.Warnings.emplace_back(message);
+                    } else {
+                        if (result.Error) {
+                            result.Error += '\n';
+                        }
+                        result.Error += message;
+                    }
+                }
+            }
+        }
+        if (result.Error) {
+            result.Error += " Use --force to bypass the bootstrap placement check.";
+        }
+        return result;
+    } catch (const std::exception& ex) {
+        return {.Warnings = {TStringBuilder() << "Could not verify system tablet bootstrap placement: " << ex.what()}};
     }
 }
 

@@ -1737,8 +1737,8 @@ endDiskTypeCheck:   ;
         }
     }
 
-    void Parse(const NJson::TJsonValue& json, NProtobufJson::TJson2ProtoConfig convertConfig, NKikimrConfig::TAppConfig& config,
-               bool transform, EParsePhase* phase, bool relaxed) {
+    static void Parse(const NJson::TJsonValue& json, NProtobufJson::TJson2ProtoConfig convertConfig, NKikimrConfig::TAppConfig& config,
+               decltype(&TransformProtoConfig) transform, EParsePhase* phase, bool relaxed) {
         auto runPhase = [phase](EParsePhase value, auto&& func) {
             try {
                 func();
@@ -1788,9 +1788,26 @@ endDiskTypeCheck:   ;
 
         if (transform) {
             runPhase(EParsePhase::Transform, [&] {
-                TransformProtoConfig(ctx, config, ephemeralConfig, relaxed);
+                transform(ctx, config, ephemeralConfig, relaxed);
             });
         }
+    }
+
+    void Parse(const NJson::TJsonValue& json, NProtobufJson::TJson2ProtoConfig convertConfig, NKikimrConfig::TAppConfig& config,
+               bool transform, EParsePhase* phase, bool relaxed) {
+        Parse(json, std::move(convertConfig), config, transform ? TransformProtoConfig : nullptr, phase, relaxed);
+    }
+
+    NKikimrConfig::TAppConfig ParseBootstrapPlacementConfig(const NJson::TJsonValue& json) {
+        NKikimrConfig::TAppConfig config;
+        Parse(json, GetJsonToProtoConfig(true), config,
+            +[](TTransformContext&, NKikimrConfig::TAppConfig& app, NKikimrConfig::TEphemeralInputFields& ephemeral, bool relaxed) {
+                PrepareHosts(ephemeral);
+                PrepareNameserviceConfig(app, ephemeral);
+                PrepareSystemTabletsInfo(app, ephemeral, relaxed);
+                PrepareBootstrapConfig(app, ephemeral, relaxed);
+            }, nullptr, /*relaxed=*/ true);
+        return config;
     }
 
     NKikimrConfig::TAppConfig Parse(const TString& data, bool transform) {

@@ -655,6 +655,9 @@ namespace NKikimr::NStorage {
         if (callback) {
             callback(&record);
         }
+        for (auto& warning : ReplaceConfigWarnings) {
+            record.MutableReplaceStorageConfig()->AddWarnings(std::move(warning));
+        }
 
         YDB_LOG_DEBUG("Finish",
             {"marker", "NWDC61"},

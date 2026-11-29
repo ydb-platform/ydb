@@ -44,6 +44,7 @@ private:
 
     struct TUpdateConfigOpBaseContext {
         std::optional<TString> Error;
+        std::vector<TString> Warnings;
 
         TMap<TString, std::pair<TString, TString>> DeprecatedFields;
         TMap<TString, std::pair<TString, TString>> UnknownFields;

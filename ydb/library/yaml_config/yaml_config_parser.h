@@ -82,6 +82,7 @@ namespace NKikimr::NYaml {
     void Parse(const NJson::TJsonValue& json, NProtobufJson::TJson2ProtoConfig convertConfig, NKikimrConfig::TAppConfig& config,
                bool transform, EParsePhase* phase = nullptr, bool relaxed = false);
     NKikimrConfig::TAppConfig Parse(const TString& data, bool transform = true);
+    NKikimrConfig::TAppConfig ParseBootstrapPlacementConfig(const NJson::TJsonValue& json);
 
     void ValidateMetadata(const NJson::TJsonValue& metadata);
 

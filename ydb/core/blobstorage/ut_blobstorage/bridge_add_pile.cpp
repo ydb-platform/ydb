@@ -32,6 +32,52 @@ namespace {
 } // anonymous
 
 Y_UNIT_TEST_SUITE(BridgeAddPile) {
+    Y_UNIT_TEST(BootstrapPlacementForceAppliesOnlyToOneRequest) {
+        TEnvironmentSetup env(MakeExpandableSettings());
+        env.Sim(TDuration::Seconds(30));
+
+        const TString current = FetchMainConfigYaml(env);
+        const TString candidate = MakeNextMainConfigYaml(env, [](YAML::Node& config) {
+            config.remove("bootstrap_config");
+            YAML::Node hive;
+            hive["node"].push_back(1);
+            config["system_tablets"]["flat_hive"].push_back(hive);
+        });
+        auto replace = [&](const TString& yaml, bool dryRun, bool force) {
+            return InvokeDistconf(env, [&](auto& record) {
+                auto* request = record.MutableReplaceStorageConfig();
+                request->SetYAML(yaml);
+                request->SetDryRun(dryRun);
+                request->SetBypassChecks(force);
+                request->SetSkipConsoleValidation(true);
+            });
+        };
+        const TString diagnostic = "FLAT_HIVE tablet 72057594037968897 has no eligible bootstrap node in pile 'pile_2'";
+        auto checkWarning = [&](const TResult& result) {
+            UNIT_ASSERT_EQUAL_C(result.GetStatus(), TResult::OK, result.GetErrorReason());
+            const auto& warnings = result.GetReplaceStorageConfig().GetWarnings();
+            UNIT_ASSERT_VALUES_EQUAL(warnings.size(), 1);
+            UNIT_ASSERT_STRING_CONTAINS(warnings.Get(0), diagnostic);
+            return warnings.Get(0);
+        };
+
+        const auto dryRun = replace(candidate, true, false);
+        ExpectError(dryRun, diagnostic);
+        UNIT_ASSERT_STRING_CONTAINS(dryRun.GetErrorReason(), "--force");
+        const auto rejected = replace(candidate, false, false);
+        ExpectError(rejected, diagnostic);
+        UNIT_ASSERT_VALUES_EQUAL(rejected.GetErrorReason(), dryRun.GetErrorReason());
+        UNIT_ASSERT_VALUES_EQUAL(FetchMainConfigYaml(env), current);
+
+        const auto warning = checkWarning(replace(candidate, true, true));
+        UNIT_ASSERT_VALUES_EQUAL(FetchMainConfigYaml(env), current);
+        UNIT_ASSERT_VALUES_EQUAL(checkWarning(replace(candidate, false, true)), warning);
+        const auto stored = FetchMainConfigYaml(env);
+        UNIT_ASSERT_UNEQUAL(stored, current);
+        ExpectError(replace(stored, true, false), diagnostic);
+        UNIT_ASSERT_VALUES_EQUAL(checkWarning(replace(stored, true, true)), warning);
+    }
+
     Y_UNIT_TEST(GroupCreatedWhileBscCommitIsPending) {
         TEnvironmentSetup env(MakeExpandableSettings());
         CreatePoolAndGetGroup(env);

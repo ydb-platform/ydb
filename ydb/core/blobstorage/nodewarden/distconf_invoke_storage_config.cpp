@@ -419,7 +419,10 @@ namespace NKikimr::NStorage {
         if (!NewYaml && !NewStorageYaml) {
             if (request.HasSwitchDedicatedStorageSection()) {
                 throw TExError() << "Switching dedicated storage section mode without providing any new config";
-            } else if (!IsDryRun && Self->StorageConfig->GetGeneration()
+            }
+            CheckReplaceBootstrapPlacement(Self->MainConfigYaml, Self->StorageConfigYaml ? &*Self->StorageConfigYaml : nullptr,
+                request.GetBypassChecks());
+            if (!IsDryRun && Self->StorageConfig->GetGeneration()
                     && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {
                 return StartCommitConfirmation();
             } else { // finish this request prematurely: no configs are actually changed
@@ -581,6 +584,15 @@ namespace NKikimr::NStorage {
         }
     }
 
+    void TInvokeRequestHandlerActor::CheckReplaceBootstrapPlacement(const TString& mainYaml, const TString* storageYaml,
+            bool bypassChecks) {
+        auto placement = NYamlConfig::ValidateBootstrapPlacement(mainYaml, storageYaml, bypassChecks);
+        ReplaceConfigWarnings = std::move(placement.Warnings);
+        if (placement.Error) {
+            throw TExError() << placement.Error;
+        }
+    }
+
     void TInvokeRequestHandlerActor::ValidateReplaceStorageConfig(const std::optional<TString>& storageConfigYaml,
             ui64 expectedMainYamlVersion, ui64 expectedStorageYamlVersion) {
         auto *op = std::get_if<TInvokeExternalOperation>(&Query);
@@ -629,6 +641,10 @@ namespace NKikimr::NStorage {
         } else if (auto error = ValidateConfigUpdate(*Self->StorageConfig, ProposedStorageConfig)) {
             throw TExError() << "ReplaceStorageConfig config validation failed: " << *error;
         }
+
+        const auto& candidateStorageYaml = NewStorageYaml ? NewStorageYaml : storageConfigYaml;
+        CheckReplaceBootstrapPlacement(NewYaml ? *NewYaml : Self->MainConfigYaml,
+            targetDedicatedStorageSection && candidateStorageYaml ? &*candidateStorageYaml : nullptr, request.GetBypassChecks());
     }
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfigResume(const std::optional<TString>& storageConfigYaml,

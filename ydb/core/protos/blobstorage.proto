@@ -1580,6 +1580,7 @@ message TEvControllerReplaceConfigResponse {
     optional EStatus Status = 1;
     optional string ErrorReason = 2;
     optional bool DisabledConfigV2 = 3; // set along with InvalidRequest when Configuration V2 is disabled and BSC can't process this query
+    repeated string Warnings = 4;
 }
 
 message TEvControllerValidateConfigRequest {

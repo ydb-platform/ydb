@@ -2,6 +2,7 @@
 #include "impl.h"
 
 #include <ydb/library/yaml_config/public/yaml_config.h>
+#include <ydb/library/yaml_config/yaml_config.h>
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/library/yaml_json/yaml_to_json.h>
 #include <ydb/core/blobstorage/nodewarden/distconf.h>
@@ -440,11 +441,6 @@ namespace NKikimr::NBsController {
             PendingStorageYamlConfig.reset(); // no storage yaml config changed
         }
 
-        if (!PendingYamlConfig && !PendingStorageYamlConfig) {
-            // nothing changes -- finish request now
-            return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::Success);
-        }
-
         if (PendingYamlConfig) {
             const ui64 expected = ExpectedYamlConfigVersion.value_or(Self.YamlConfig ? GetVersion(*Self.YamlConfig) + 1 : 0);
 
@@ -477,6 +473,22 @@ namespace NKikimr::NBsController {
                      TStringBuilder() << "storage YAML config cluster name mismatch got# " << meta.Cluster
                          << " expected# " << AppData()->ClusterName);
            }
+        }
+
+        const TString* candidateMainYaml = PendingYamlConfig ? &*PendingYamlConfig
+            : Self.YamlConfig ? &std::get<0>(*Self.YamlConfig) : nullptr;
+        const auto& candidateStorageYaml = PendingStorageYamlConfig ? *PendingStorageYamlConfig : Self.StorageYamlConfig;
+        if (candidateMainYaml) {
+            auto placement = NYamlConfig::ValidateBootstrapPlacement(*candidateMainYaml,
+                candidateStorageYaml ? &*candidateStorageYaml : nullptr, record.GetBypassMetadataChecks());
+            ReplaceConfigWarnings = std::move(placement.Warnings);
+            if (placement.Error) {
+                return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest, std::move(placement.Error));
+            }
+        }
+
+        if (!PendingYamlConfig && !PendingStorageYamlConfig) {
+            return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::Success);
         }
 
         if (record.GetSkipConsoleValidation() || !record.HasClusterYaml()) {
@@ -756,6 +768,10 @@ namespace NKikimr::NBsController {
         if (disabledConfigV2) {
             resp->Record.SetDisabledConfigV2(true);
         }
+        for (auto& warning : ReplaceConfigWarnings) {
+            resp->Record.AddWarnings(std::move(warning));
+        }
+        ReplaceConfigWarnings.clear();
         Self.Send(ClientId, resp.release());
         ClientId = {};
         ++ExpectedValidationTimeoutCookie; // spoil validation cookie as incoming GRPC request has expired

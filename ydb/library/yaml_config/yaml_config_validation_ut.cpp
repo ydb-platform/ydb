@@ -805,6 +805,109 @@ config:
 
 }
 
+Y_UNIT_TEST_SUITE(BootstrapPlacementValidation) {
+    const TString MainConfig = R"(
+config:
+  system_tablets:
+    flat_hive: [{node: [1]}]
+)";
+
+    const TString StorageSections = R"(
+  bridge_config:
+    piles: [{name: pile1}, {name: pile2}]
+  hosts:
+  - host: host1
+    location: {bridge_pile_name: pile1}
+  - host: host2
+    location: {bridge_pile_name: pile2}
+)";
+
+    Y_UNIT_TEST(GeneratedHiveIdAndImplicitHostIds) {
+        const auto singlePile = ValidateBootstrapPlacement(MainConfig + R"(
+  bridge_config:
+    piles: [{name: pile1}]
+  hosts: [{host: host1, location: {bridge_pile_name: pile1}}]
+)");
+        UNIT_ASSERT(singlePile.Error.empty());
+        UNIT_ASSERT(singlePile.Warnings.empty());
+
+        const auto missing = ValidateBootstrapPlacement(MainConfig + StorageSections);
+        UNIT_ASSERT_STRING_CONTAINS(missing.Error, "FLAT_HIVE tablet 72057594037968897");
+        UNIT_ASSERT_STRING_CONTAINS(missing.Error, "no eligible bootstrap node in pile 'pile2'");
+        UNIT_ASSERT_STRING_CONTAINS(missing.Error, "--force");
+        UNIT_ASSERT(missing.Warnings.empty());
+
+        const TString storage = "config:\n" + StorageSections;
+        UNIT_ASSERT_VALUES_EQUAL(ValidateBootstrapPlacement(MainConfig, &storage).Error, missing.Error);
+        const auto forced = ValidateBootstrapPlacement(MainConfig, &storage, /*bypassChecks=*/ true);
+        UNIT_ASSERT(forced.Error.empty());
+        UNIT_ASSERT_VALUES_EQUAL(forced.Warnings.size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(missing.Error, forced.Warnings.front());
+
+        const auto repaired = ValidateBootstrapPlacement(R"(
+config:
+  system_tablets:
+    flat_hive: [{node: [1, 2]}]
+)", &storage);
+        UNIT_ASSERT(repaired.Error.empty());
+        UNIT_ASSERT(repaired.Warnings.empty());
+    }
+
+    Y_UNIT_TEST(OnlyApplicableSelectorsDeclareAndPlaceTablets) {
+        const TString main = R"(
+config:
+  bootstrap_config:
+    tablet:
+    - {type: FLAT_HIVE, info: {tablet_id: 10}, node: [1, 2]}
+    - {type: FLAT_HIVE, info: {tablet_id: 11}, node: [1, 2]}
+    - {type: FLAT_HIVE, info: {tablet_id: 12}, stand_by: true, node: [1]}
+)";
+        const TString selectors = R"(
+selector_config:
+- description: absent static node
+  selector: {node_id: 42}
+  config:
+    bootstrap_config:
+      tablet: [{type: FLAT_HIVE, info: {tablet_id: 42}, node: [1]}]
+- description: unrelated section
+  selector: {deployment: custom}
+  config:
+    log_config: {default_level: 6}
+)";
+        const auto unaffected = ValidateBootstrapPlacement(main + StorageSections + selectors);
+        UNIT_ASSERT(unaffected.Error.empty());
+        UNIT_ASSERT(unaffected.Warnings.empty());
+
+        const TString omitHive = R"(
+- description: node 2 omits Hive 11
+  selector: {node_id: 2}
+  config:
+    bootstrap_config:
+      tablet: [{type: FLAT_HIVE, info: {tablet_id: 10}, node: [1, 2]}]
+)";
+        const auto missing = ValidateBootstrapPlacement(main + StorageSections + selectors + omitHive);
+        UNIT_ASSERT(missing.Warnings.empty());
+        UNIT_ASSERT_STRING_CONTAINS(missing.Error, "FLAT_HIVE tablet 11 has no eligible bootstrap node in pile 'pile2'");
+
+        const TString storage = "config:\n" + StorageSections;
+        UNIT_ASSERT_VALUES_EQUAL(ValidateBootstrapPlacement(main + selectors + omitHive, &storage).Error, missing.Error);
+    }
+
+    Y_UNIT_TEST(UnknownDeploymentLabelMakesPlacementUncertain) {
+        const auto unknown = ValidateBootstrapPlacement(MainConfig + StorageSections + R"(
+selector_config:
+- description: node 2 can bootstrap the Hive only with this deployment label
+  selector: {node_id: 2, node_type: hive, dynamic: false}
+  config:
+    system_tablets:
+      flat_hive: [{node: [1, 2]}]
+)");
+        UNIT_ASSERT(unknown.Error.empty());
+        UNIT_ASSERT_VALUES_EQUAL(unknown.Warnings.size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(unknown.Warnings.front(), "FLAT_HIVE tablet 72057594037968897 bootstrap placement in pile 'pile2' could not be verified");
+    }
+}
+
 Y_UNIT_TEST_SUITE(YamlConfigValidationCompatibility) {
     Y_UNIT_TEST(NullValidatorOnlyChecksConversion) {
         auto doc = NFyaml::TDocument::Parse(R"(

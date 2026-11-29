@@ -536,7 +536,7 @@ void TCommandConfigReplace::Config(TConfig& config) {
         .StoreTrue(&DryRun);
     config.Opts->AddLongOption("allow-unknown-fields", "Allow fields not present in config")
         .StoreTrue(&AllowUnknownFields);
-    config.Opts->AddLongOption("force", "Ignore metadata on config replacement")
+    config.Opts->AddLongOption("force", "Proceed despite failures in overridable configuration checks")
         .StoreTrue(&Force);
     config.AllowEmptyDatabase = AllowEmptyDatabase;
     config.SetFreeArgsNum(0);

@@ -166,4 +166,12 @@ void ValidateConfig(
     const IConfigSwissKnife* validator,
     TSimpleSharedPtr<NProtobufJson::IUnknownFieldsCollector> unknownFieldsCollector = nullptr);
 
+struct TBootstrapPlacementValidation {
+    TString Error;
+    std::vector<TString> Warnings;
+};
+
+TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml, const TString* storageYaml = nullptr,
+    bool bypassChecks = false);
+
 } // namespace NKikimr::NYamlConfig

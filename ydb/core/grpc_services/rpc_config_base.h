@@ -208,6 +208,9 @@ protected:
     void Handle(NStorage::TEvNodeConfigInvokeOnRootResult::TPtr ev) {
         auto *self = Self();
         auto& record = ev->Get()->Record;
+        if constexpr (std::is_same_v<TResultRecord, Ydb::Config::ReplaceConfigResult>) {
+            RaiseConfigWarnings(record.GetReplaceStorageConfig().GetWarnings());
+        }
         if (auto status = record.GetStatus(); status == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::CONTINUE_BSC) {
             // continue with BSC
             CreatePipe();
@@ -218,6 +221,13 @@ protected:
             TResultRecord result;
             self->FillDistconfResult(record, result);
             self->ReplyWithResult(Ydb::StatusIds::SUCCESS, result, self->ActorContext());
+        }
+    }
+
+    void RaiseConfigWarnings(const google::protobuf::RepeatedPtrField<TString>& warnings) {
+        for (const auto& warning : warnings) {
+            TBase::Request_->RaiseIssue(NYql::TIssue(warning).SetCode(
+                NKikimrIssues::TIssuesIds::WARNING, NYql::TSeverityIds::S_WARNING));
         }
     }
 
@@ -344,6 +354,7 @@ protected:
         auto *self = Self();
         if constexpr (std::is_same_v<TResultRecord, Ydb::Config::ReplaceConfigResult>) {
             const auto& record = ev->Get()->Record;
+            RaiseConfigWarnings(record.GetWarnings());
             if (record.GetStatus() == NKikimrBlobStorage::TEvControllerReplaceConfigResponse::Success) {
                 TResultRecord result;
                 self->ReplyWithResult(Ydb::StatusIds::SUCCESS, result, self->ActorContext());

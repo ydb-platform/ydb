@@ -28,6 +28,8 @@ private:
     TString StorageYamlPath;
     bool EnableDedicatedStorageSection = false;
     bool DisableDedicatedStorageSection = false;
+    bool Force = false;
+    bool DryRun = false;
 
     std::optional<TString> ClusterYaml;
     std::optional<TString> StorageYaml;

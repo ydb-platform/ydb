@@ -3,6 +3,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
+#include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 
 #include <util/generic/hash_set.h>
 
@@ -158,6 +159,43 @@ void TestDelayedCommit(bool distconf, bool sameSender, bool replaceSession) {
 }
 
 Y_UNIT_TEST_SUITE(TConsoleHandshakeTest) {
+    Y_UNIT_TEST(BootstrapPlacementForceOnLegacyConfig) {
+        TConsoleTestRuntime runtime;
+        const TString yaml = R"(
+metadata: {kind: MainConfig, cluster: "", version: 0}
+config:
+  bridge_config:
+    piles: [{name: pile1}, {name: pile2}]
+  nameservice_config:
+    node:
+    - {node_id: 1, host: host1, location: {bridge_pile_name: pile1}}
+    - {node_id: 2, host: host2, location: {bridge_pile_name: pile2}}
+  bootstrap_config:
+    tablet: [{type: FLAT_HIVE, info: {tablet_id: 72057594037968897}, node: [1]}]
+)";
+        auto send = [&](auto* event) {
+            event->Record.MutableRequest()->set_config(yaml);
+            event->Record.MutableRequest()->set_dry_run(true);
+            runtime.SendToConsole(event);
+        };
+        const TString diagnostic = "FLAT_HIVE tablet 72057594037968897 has no eligible bootstrap node in pile 'pile2'";
+        TAutoPtr<IEventHandle> handle;
+        auto verifyRejection = [&] {
+            send(new TEvConsole::TEvReplaceYamlConfigRequest);
+            const auto* result = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGenericError>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.IssuesSize(), 1);
+            UNIT_ASSERT_STRING_CONTAINS(result->Record.GetIssues(0).message(), diagnostic);
+        };
+        verifyRejection();
+        send(new TEvConsole::TEvSetYamlConfigRequest);
+        const auto* result = runtime.GrabEdgeEventRethrow<TEvConsole::TEvSetYamlConfigResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.IssuesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetIssues(0).severity(), static_cast<ui32>(NYql::TSeverityIds::S_WARNING));
+        UNIT_ASSERT_STRING_CONTAINS(result->Record.GetIssues(0).message(), diagnostic);
+        verifyRejection();
+    }
+
     Y_UNIT_TEST(DelayedCommitRejectedAfterSessionReplacement) {
         for (bool distconf : {false, true}) {
             for (bool sameSender : {false, true}) {

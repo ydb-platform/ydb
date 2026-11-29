@@ -52,7 +52,16 @@ public:
     {
     }
 
+    static void AddWarnings(auto& record, const std::vector<TString>& warnings) {
+        for (const auto& warning : warnings) {
+            auto *issue = record.AddIssues();
+            issue->set_severity(NYql::TSeverityIds::S_WARNING);
+            issue->set_message(warning);
+        }
+    }
+
     THolder<NActors::IEventHandle> FillResponse(const TUpdateConfigOpBaseContext& opCtx, auto& ev, auto errorLevel, const TActorContext &ctx) {
+        AddWarnings(ev->Record, opCtx.Warnings);
         for (auto& [path, info] : opCtx.UnknownFields) {
             auto *issue = ev->Record.AddIssues();
             issue->set_severity(errorLevel);
@@ -69,13 +78,14 @@ public:
     }
 
     void HandleError(const TString& error, const TActorContext& ctx,
-            Ydb::StatusIds::StatusCode status = Ydb::StatusIds::BAD_REQUEST) {
+            Ydb::StatusIds::StatusCode status = Ydb::StatusIds::BAD_REQUEST, const std::vector<TString>& warnings = {}) {
         Error = true;
         auto ev = MakeHolder<TEvConsole::TEvGenericError>();
         ev->Record.SetYdbStatus(status);
         auto *issue = ev->Record.AddIssues();
         issue->set_severity(NYql::TSeverityIds::S_ERROR);
         issue->set_message(error);
+        AddWarnings(ev->Record, warnings);
         ErrorReason = error;
         Response = MakeHolder<NActors::IEventHandle>(Sender, ctx.SelfID, ev.Release());
     }
@@ -143,6 +153,14 @@ public:
         if (opCtx.Error) {
             HandleError(opCtx.Error.value(), ctx);
             return true;
+        }
+        if (!hasForbiddenUnknown && !ConsoleCommitContext) {
+            auto placement = NYamlConfig::ValidateBootstrapPlacement(opCtx.UpdatedConfig, nullptr, Force);
+            if (placement.Error) {
+                HandleError(placement.Error, ctx, Ydb::StatusIds::BAD_REQUEST, placement.Warnings);
+                return true;
+            }
+            opCtx.Warnings = std::move(placement.Warnings);
         }
 
         try {

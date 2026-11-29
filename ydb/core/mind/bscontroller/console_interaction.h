@@ -57,6 +57,7 @@ namespace NKikimr::NBsController {
         bool IsDryRun = false;
         std::optional<std::optional<TString>> PendingStorageYamlConfig;
         std::optional<ui64> ExpectedYamlConfigVersion;
+        std::vector<TString> ReplaceConfigWarnings;
 
         struct TPendingCommitState {
             std::optional<TYamlConfig> YamlConfig;

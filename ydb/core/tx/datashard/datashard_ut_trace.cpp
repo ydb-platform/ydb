@@ -12,6 +12,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <algorithm>
+
 namespace NKikimr {
 
 using namespace NKikimr::NDataShard::NKqpHelpers;
@@ -195,6 +197,24 @@ Y_UNIT_TEST_SUITE(TDataShardTrace) {
         return span;
     }
 
+    TExpectedSpan DescribeWriteWithPipeline(const TFakeWilsonUploader::Span& actual) {
+        auto described = DescribeSpan(actual);
+        size_t pipelineCount = 0;
+        // The operation-lifetime span can start on either side of the lease
+        // callback. Check its parent and cardinality without ordering those
+        // independent siblings; preserve the full canonical execution tree.
+        std::erase_if(described.Children, [&](const auto& child) {
+            if (child.Name != "Datashard pipeline") {
+                return false;
+            }
+            UNIT_ASSERT(child.Children.empty());
+            ++pipelineCount;
+            return true;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(pipelineCount, 1u);
+        return described;
+    }
+
     void CheckTxHasWriteLog(std::reference_wrapper<TFakeWilsonUploader::Span> txSpan) {
         auto writeLogSpan = txSpan.get().FindOne("Tablet.WriteLog");
         UNIT_ASSERT(writeLogSpan);
@@ -282,7 +302,7 @@ Y_UNIT_TEST_SUITE(TDataShardTrace) {
                 "Tablet.Transaction.Complete"),
             "Datashard.SendWriteResult").ToString();
         for (const auto& span : dsTxSpans) {
-            UNIT_ASSERT_VALUES_EQUAL(DescribeSpan(span.get()).ToString(), canon);
+            UNIT_ASSERT_VALUES_EQUAL(DescribeWriteWithPipeline(span.get()).ToString(), canon);
         }
     }
 
@@ -487,7 +507,7 @@ Y_UNIT_TEST_SUITE(TDataShardTrace) {
             "Datashard.SendImmediateWriteResult")
             .ToString();
 
-        UNIT_ASSERT_VALUES_EQUAL(trace.ToString(), canon);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeWriteWithPipeline(trace.Root).ToString(), canon);
     }
 }
 

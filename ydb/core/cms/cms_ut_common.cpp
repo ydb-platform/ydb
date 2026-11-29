@@ -309,7 +309,7 @@ void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseC
             TGroupID fullGroupId(i < options.PileCount ? EGroupConfigurationType::Static : EGroupConfigurationType::Dynamic, i % options.PileCount, i);
             groupId = fullGroupId.GetRaw();
         } else if (options.EnableDynamicGroups) {
-            TGroupID fullGroupId(i == 0 ? EGroupConfigurationType::Static : EGroupConfigurationType::Dynamic, 1, i);
+            TGroupID fullGroupId(i == 0 && options.IncludeStaticGroup ? EGroupConfigurationType::Static : EGroupConfigurationType::Dynamic, 1, i);
             groupId = fullGroupId.GetRaw();
         } else {
             groupId = i;

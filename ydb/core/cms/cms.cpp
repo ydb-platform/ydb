@@ -3080,6 +3080,13 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
                     return ReplyWithError<TEvCms::TEvPermissionResponse>(
                         ev, TStatus::WRONG_REQUEST, TStringBuilder() << "VDisks of node '" << node->NodeId << "' are being evicted", ctx);
                 }
+                for (const auto &vdiskId : node->VDisks) {
+                    if (TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
+                        return ReplyWithError<TEvCms::TEvPermissionResponse>(
+                            ev, TStatus::DISALLOW, TStringBuilder() << "Host '" << action.GetHost()
+                                << "' contains static group VDisks; VDisk eviction requests for such hosts are not allowed", ctx);
+                    }
+                }
             }
         }
     }

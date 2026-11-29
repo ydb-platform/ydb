@@ -1,3 +1,4 @@
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/extensions/solomon_stats/pull_connector.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/credentials.h>
@@ -23,6 +24,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <util/generic/mapfindptr.h>
+#include <util/generic/scope.h>
 #include <util/system/event.h>
 
 #include <array>
@@ -109,7 +111,7 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
             std::cerr << "CreateSession: " << request->ShortDebugString() << std::endl;
 
             Ydb::Table::CreateSessionResult result;
-            result.set_session_id("my-session-id");
+            result.set_session_id(SessionId);
 
             auto* op = response->mutable_operation();
             op->set_ready(true);
@@ -119,13 +121,15 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
         }
 
         std::string BuildInfo;
+        std::string SessionId = "my-session-id";
     };
 
-    template<class TService>
-    std::unique_ptr<grpc::Server> StartGrpcServer(const std::string& address, TService& service) {
+    template<class... TServices>
+    std::unique_ptr<grpc::Server> StartGrpcServer(const std::string& address, TServices&... services) {
         grpc::ServerBuilder builder;
+        builder.AddChannelArgument(GRPC_ARG_HTTP2_MAX_PING_STRIKES, 0);
         builder.AddListeningPort(TStringType{address}, grpc::InsecureServerCredentials());
-        builder.RegisterService(&service);
+        (builder.RegisterService(&services), ...);
         return builder.BuildAndStart();
     }
 
@@ -599,9 +603,11 @@ not-base64
             TPortManager ports;
             TMockTableService table;
             const auto tablePort = ports.GetPort();
-            auto tableServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << tablePort, table);
+            const std::string address = TStringBuilder() << "127.0.0.1:" << tablePort;
+            auto metrics = std::make_shared<NMonitoring::TMetricRegistry>();
+            auto* badRatio = metrics->IntGauge({{"database", "/Root"}, {"sensor", "Endpoints/BadRatio"}});
 
-            TManualEvent pending, resume, legacyReply, unexpectedPoll;
+            TManualEvent pending, resume, restore, legacyReply, unexpectedPoll;
             std::atomic_int calls = 0;
             TMockDiscoveryService discovery;
             auto* endpoint = discovery.MockResults["/Root"].add_endpoints();
@@ -609,7 +615,7 @@ not-base64
             endpoint->set_port(tablePort);
             discovery.OnListEndpoints = [&](const auto& context, const auto& request, auto& snapshot, auto& operation) {
                 const size_t call = ++calls;
-                const char* hashes[] = {"", "initial", status == Ydb::StatusIds::SUCCESS ? "empty" : "", "restored", "restored"};
+                const char* hashes[] = {"", "initial", keepsEndpoints ? "" : "empty", keepsEndpoints ? "restored" : "empty", "restored"};
                 if (call > std::size(hashes) || request.snapshot_hash() != hashes[call - 1]) {
                     unexpectedPoll.Signal();
                 }
@@ -628,18 +634,24 @@ not-base64
                 } else if (call == 3) {
                     pending.Signal();
                     resume.WaitT(TDuration::Seconds(10));
-                    snapshot.set_snapshot_hash("restored");
-                } else if (call == 4) {
+                }
+                if (call == (keepsEndpoints ? 4u : 3u)) {
                     return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "long poll expired");
+                } else if (call == (keepsEndpoints ? 3u : 4u)) {
+                    restore.WaitT(TDuration::Seconds(10));
+                    snapshot.set_snapshot_hash("restored");
                 } else if (call == 5) {
+                    if (badRatio->Get() != 0) {
+                        unexpectedPoll.Signal();
+                    }
                     legacyReply.Signal(); // The server returns endpoints without a hash.
                 }
                 return grpc::Status::OK;
             };
-            const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
-            auto discoveryServer = StartGrpcServer(address, discovery);
+            auto server = StartGrpcServer(address, discovery, table);
             TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root").SetDiscoveryMode(mode)
                 .SetDiscoveryLongPolling(true).SetDiscoveryLongPollTimeout(TDuration::Minutes(5)).SetMaxQueuedRequests(1));
+            NSolomonStatExtension::AddMetricRegistry(driver, metrics);
             TTableClient client(driver);
 
             UNIT_ASSERT(pending.WaitT(TDuration::Seconds(10)));
@@ -647,15 +659,19 @@ not-base64
             const bool queued = !keepsEndpoints && mode == EDiscoveryMode::Async;
             UNIT_ASSERT_VALUES_EQUAL(session.Wait(TDuration::Seconds(2)), !queued);
             if (queued) {
-                auto overflow = client.CreateSession();
-                UNIT_ASSERT(overflow.Wait(TDuration::Seconds(2)));
-                UNIT_ASSERT_VALUES_EQUAL(overflow.GetValue().GetStatus(), EStatus::CLIENT_LIMITS_REACHED);
+                UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(2)).GetStatus(), EStatus::CLIENT_LIMITS_REACHED);
             }
             resume.Signal();
-            UNIT_ASSERT(session.Wait(TDuration::Seconds(10)));
-            UNIT_ASSERT_VALUES_EQUAL(session.GetValue().GetStatus(), keepsEndpoints || queued ? EStatus::SUCCESS : EStatus::UNAVAILABLE);
+            if (queued) {
+                UNIT_ASSERT_VALUES_EQUAL(session.GetValue(TDuration::Seconds(10)).GetStatus(), EStatus::CLIENT_DEADLINE_EXCEEDED);
+                session = client.CreateSession();
+            }
+            restore.Signal();
+            UNIT_ASSERT_VALUES_EQUAL(session.GetValue(TDuration::Seconds(10)).GetStatus(), keepsEndpoints || queued ? EStatus::SUCCESS : EStatus::UNAVAILABLE);
             UNIT_ASSERT(legacyReply.WaitT(TDuration::Seconds(10)));
             UNIT_ASSERT(!unexpectedPoll.WaitT(TDuration::MilliSeconds(500)));
+            UNIT_ASSERT_VALUES_EQUAL(metrics->Rate({{"database", "/Root"}, {"sensor", "Request/FailedTransportError"}})->Get(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(metrics->Rate({{"database", "/Root"}, {"sensor", "TransportErrorsByYdbHost"}, {"YdbHost", address}})->Get(), 0);
             UNIT_ASSERT(client.CreateSession().GetValueSync().IsSuccess());
         }
     }
@@ -666,6 +682,54 @@ not-base64
 
     Y_UNIT_TEST(LongPollUnavailableKeepsEndpoints) {
         CheckLongPollRecovery(Ydb::StatusIds::UNAVAILABLE);
+    }
+
+    Y_UNIT_TEST(LongPollRestoresEndpointWithoutBoardChanges) {
+        TPortManager ports;
+        const auto preferredPort = ports.GetPort(), fallbackPort = ports.GetPort();
+        const auto address = [](auto port) -> std::string { return TStringBuilder() << "127.0.0.1:" << port; };
+        TMockDiscoveryService discovery;
+        for (auto port : {preferredPort, fallbackPort}) {
+            auto* endpoint = discovery.MockResults["/Root"].add_endpoints();
+            endpoint->set_address("127.0.0.1");
+            endpoint->set_port(port);
+            endpoint->set_load_factor(port == preferredPort ? -1 : 1);
+        }
+        TManualEvent pending, release;
+        std::atomic_uint calls = 0;
+        discovery.OnListEndpoints = [&](const auto&, const auto& request, auto& snapshot, auto&) {
+            ++calls;
+            if (request.snapshot_hash().empty()) {
+                snapshot.set_snapshot_hash("same");
+            } else {
+                pending.Signal();
+                release.WaitT(TDuration::Minutes(2));
+            }
+            return grpc::Status::OK;
+        };
+        TMockTableService fallback, preferred;
+        preferred.SessionId = "preferred-session";
+        auto server = StartGrpcServer(address(fallbackPort), discovery, fallback);
+        auto metrics = std::make_shared<NMonitoring::TMetricRegistry>();
+        auto* bad = metrics->IntGauge({{"database", "/Root"}, {"sensor", "Endpoints/BadRatio"}});
+        TDriver driver(TDriverConfig().SetEndpoint(address(fallbackPort)).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Sync)
+            .SetDiscoveryLongPolling(true).SetDiscoveryLongPollTimeout(TDuration::Minutes(5)));
+        NSolomonStatExtension::AddMetricRegistry(driver, metrics);
+        TTableClient client(driver);
+        Y_DEFER { release.Signal(); };
+        UNIT_ASSERT(pending.WaitT(TDuration::Seconds(10)));
+        UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(10)).GetStatus(), EStatus::TRANSPORT_UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(bad->Get(), 50);
+        auto recovered = StartGrpcServer(address(preferredPort), preferred);
+        auto fallbackSession = client.CreateSession().GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(fallbackSession.GetSession().GetId(), fallback.SessionId);
+        const auto until = TInstant::Now() + TDuration::Seconds(80);
+        while (bad->Get() && TInstant::Now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(bad->Get(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(10)).GetSession().GetId(), preferred.SessionId);
+        UNIT_ASSERT_VALUES_EQUAL(calls.load(), 2);
     }
 
     Y_UNIT_TEST(UsingIpAddresses) {

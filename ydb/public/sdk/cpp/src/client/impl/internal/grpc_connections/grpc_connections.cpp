@@ -573,6 +573,7 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         };
 
     TRpcRequestSettings rpcSettings;
+    rpcSettings.DiscoveryLongPoll = polling;
     rpcSettings.Deadline = TDeadline::AfterDuration(polling ? TDeadline::SafeDurationCast(DiscoveryLongPollTimeout_) : GET_ENDPOINTS_TIMEOUT);
     rpcSettings.IncludeObservabilityInBuildInfo = true;
 
@@ -591,23 +592,23 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         auto strong = weakState.lock();
         auto result = future.ExtractValue();
         if (!strong) {
-            return NThreading::MakeFuture(std::move(result));
+            return result;
         }
-        return driverScope->RunGuarded(
+        driverScope->RunGuarded(
             [&] {
                 if (result.DiscoveryStatus.IsTransportError() &&
                     !(polling && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED)) {
                     strong->StatCollector.IncDiscoveryFailDueTransportError();
                 }
                 result = MutateDiscovery(std::move(result), strong.get());
-                if (!DiscoveryLongPolling_) {
-                    return NThreading::MakeFuture(std::move(result));
-                }
                 const bool expired = polling && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED;
                 if (!expired) {
-                    if (strong->LongPolling && strong->DiscoveryMode == EDiscoveryMode::Sync) {
+                    if (strong->DiscoveryMode == EDiscoveryMode::Sync) {
                         std::unique_lock lock(strong->LastDiscoveryStatusRWLock);
                         strong->LastDiscoveryStatus = result.DiscoveryStatus;
+                    }
+                    if (!DiscoveryLongPolling_) {
+                        return;
                     }
                     strong->DiscoverySnapshotHash = result.DiscoveryStatus.Ok() ? std::string(result.Result.snapshot_hash()) : std::string{};
                 }
@@ -616,11 +617,10 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
                 if (repeat) {
                     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started);
                     result.NextPoll = ScheduleFuture(polling ? TDuration::MilliSeconds(100) - TDuration(elapsed) : TDuration::Zero());
-                    result.State = strong;
                 }
-                return NThreading::MakeFuture(std::move(result));
             },
-            [&] { return NThreading::MakeFuture<TListEndpointsResult>(std::move(result)); });
+            [] {});
+        return result;
     });
 }
 

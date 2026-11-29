@@ -12,6 +12,7 @@ namespace NYdb::inline Dev {
 struct TEndpointRecord {
     std::string Endpoint;
     std::int32_t Priority;
+    std::int32_t DiscoveryPriority = 0;
     std::string SslTargetNameOverride;
     std::uint64_t NodeId = 0;
     std::string Location;
@@ -102,6 +103,7 @@ public:
 
     // Move all endpoints of a certain node to the end
     void PessimizeNode(const std::uint64_t nodeId);
+    void RestorePriorities();
 
     // Returns % of pessimized endpoints
     int GetPessimizationRatio() const;
@@ -118,6 +120,7 @@ public:
 private:
     // Move endpoint to the end
     bool PessimizeEndpointUnlocked(const std::string& endpoint);
+    void IndexPrioritiesUnlocked();
 
     using TTaggedObjRegistry = std::unordered_map<const void*, std::shared_ptr<TObjRegistry>>;
 

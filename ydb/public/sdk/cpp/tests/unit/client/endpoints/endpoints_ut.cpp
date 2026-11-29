@@ -187,7 +187,7 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
     Y_UNIT_TEST(PessimizeNode) {
         TEndpointElectorSafe elector;
         elector.SetNewState(std::vector<TEndpointRecord>{
-            {"host:2136", 1, "", 42},
+            {"host:2136", 0, "", 42},
             {"ipv4:10.0.0.1:2136", 1, "", 42},
             {"other:2136", 1, "", 99},
         });
@@ -205,6 +205,14 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
 
         elector.PessimizeNode(42);
         UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 66);
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({}).NodeId, 99);
+
+        elector.RestorePriorities();
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({"host:2136", 0}, true).Priority, 0);
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({"ipv4:10.0.0.1:2136", 0}, true).Priority, 1);
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint(42, true).Priority, 1);
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({}).NodeId, 42);
     }
 
     Y_UNIT_TEST(Election) {

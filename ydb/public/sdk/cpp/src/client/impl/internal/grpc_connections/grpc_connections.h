@@ -367,7 +367,8 @@ public:
                     dbState->StatCollector.IncGRpcInFlightByHost(endpoint.GetEndpoint());
 
                     NYdbGrpc::TAdvancedResponseCallback<TResponse> responseCbLow =
-                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState]
+                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState,
+                         discoveryLongPoll = requestSettings.DiscoveryLongPoll]
                         (const grpc::ClientContext& ctx, TGrpcStatus&& grpcStatus, TResponse&& response) mutable -> void {
                             dbState->StatCollector.DecGRpcInFlight();
                             dbState->StatCollector.DecGRpcInFlightByHost(endpoint.GetEndpoint());
@@ -397,8 +398,13 @@ public:
 
                                 EnqueueResponse(resp);
                             } else {
-                                dbState->StatCollector.IncReqFailDueTransportError();
-                                dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
+                                const bool pollExpired = discoveryLongPoll && !grpcStatus.InternalError
+                                    && grpcStatus.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED;
+                                if (!pollExpired) {
+                                    dbState->StatCollector.IncReqFailDueTransportError();
+                                    dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
+                                    dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                }
 
                                 auto resp = new TGRpcErrorResponse<TResponse>(
                                     std::move(grpcStatus),
@@ -406,8 +412,6 @@ public:
                                     this,
                                     std::move(context),
                                     endpoint.GetEndpoint());
-
-                                dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
 
                                 EnqueueResponse(resp);
                             }
@@ -857,21 +861,13 @@ private:
                 } while (!QueuedRequests_.compare_exchange_weak(val, newVal));
 
                 // UpdateAsync guarantees one update in progress for state.
-                auto asyncResult = dbState->EndpointPool.UpdateAsync();
-                const bool needUpdateChannels = asyncResult.second;
                 auto driverScope = DriverScope_;
-                asyncResult.first.Subscribe([this, callback = std::move(callback), needUpdateChannels, dbState, preferredEndpoint, endpointPolicy, driverScope = std::move(driverScope)]
-                    (const NThreading::TFuture<TEndpointUpdateResult>& future) mutable {
+                dbState->EndpointPool.UpdateAsync().Subscribe([this, callback = std::move(callback), dbState, preferredEndpoint, endpointPolicy, driverScope = std::move(driverScope)]
+                    (const NThreading::TFuture<TPlainStatus>& future) mutable {
                     --QueuedRequests_;
                     driverScope->RunGuarded(
                         [&] {
-                            const auto& updateResult = future.GetValue();
-                            if (needUpdateChannels) {
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-                                DeleteChannels(updateResult.Removed);
-#endif
-                            }
-                            auto discoveryStatus = updateResult.DiscoveryStatus;
+                            auto discoveryStatus = future.GetValue();
                             if (discoveryStatus.Status == EStatus::SUCCESS) {
                                 WithServiceConnection<TService>(std::move(callback), dbState, preferredEndpoint, endpointPolicy);
                             } else {

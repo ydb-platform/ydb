@@ -78,13 +78,12 @@ std::vector<std::string> TEndpointElectorSafe::SetNewState(std::vector<TEndpoint
 
     for (auto&& record : records) {
         if (index.insert(record.Endpoint).second) {
+            record.DiscoveryPriority = record.Priority;
             uniqRec.emplace_back(std::move(record));
         }
     }
 
     Sort(uniqRec.begin(), uniqRec.end());
-
-    auto bestK = GetBestK(uniqRec);
 
     std::vector<std::string> removed;
     std::vector<std::shared_ptr<TObjRegistry>> notifyRemoved;
@@ -111,17 +110,8 @@ std::vector<std::string> TEndpointElectorSafe::SetNewState(std::vector<TEndpoint
         }
         // Find endpoints which were added
         Records_ = std::move(uniqRec);
-        for (const auto& record : Records_) {
-            KnownEndpoints_[record.Endpoint] = record;
-            KnownEndpointsByNodeId_[record.NodeId].Record = record;
-        }
-        Y_ABORT_UNLESS(Records_.size() == KnownEndpoints_.size());
         EndpointCountGauge_.SetValue(Records_.size());
-        EndpointActiveGauge_.SetValue(Records_.size());
-        BestK_ = bestK;
-        PessimizedEndpointCount_ = 0;
-        PessimizationRatio_.store(0);
-        PessimizationRatioGauge_.SetValue(0);
+        IndexPrioritiesUnlocked();
     }
 
     for (auto& obj : notifyRemoved) {
@@ -222,6 +212,31 @@ void TEndpointElectorSafe::PessimizeNode(const std::uint64_t nodeId) {
         Sort(Records_.begin(), Records_.end());
         BestK_ = GetBestK(Records_);
     }
+}
+
+void TEndpointElectorSafe::RestorePriorities() {
+    std::unique_lock guard(Mutex_);
+    if (!PessimizedEndpointCount_) {
+        return;
+    }
+    for (auto& record : Records_) {
+        record.Priority = record.DiscoveryPriority;
+    }
+    Sort(Records_.begin(), Records_.end());
+    IndexPrioritiesUnlocked();
+}
+
+void TEndpointElectorSafe::IndexPrioritiesUnlocked() {
+    for (const auto& record : Records_) {
+        KnownEndpoints_[record.Endpoint] = record;
+        KnownEndpointsByNodeId_[record.NodeId].Record = record;
+    }
+    Y_ABORT_UNLESS(Records_.size() == KnownEndpoints_.size());
+    BestK_ = GetBestK(Records_);
+    PessimizedEndpointCount_ = 0;
+    PessimizationRatio_.store(0);
+    PessimizationRatioGauge_.SetValue(0);
+    EndpointActiveGauge_.SetValue(Records_.size());
 }
 
 // % of endpoints which was pessimized

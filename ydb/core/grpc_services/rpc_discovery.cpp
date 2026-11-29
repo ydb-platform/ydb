@@ -128,7 +128,7 @@ public:
 
 void TGRpcRequestProxy::Handle(TEvListEndpointsRequest::TPtr& ev, const TActorContext& ctx) {
     if (!DiscoveryCacheActorID) {
-        DiscoveryCacheActorID = ctx.Register(CreateDiscoveryCache({}, {}, AppData(ctx)->FeatureFlags.GetEnableDiscoveryLongPolling()));
+        DiscoveryCacheActorID = ctx.Register(CreateDiscoveryCache({}, {}, true));
     }
     ctx.Register(new TListEndpointsRPC(ev, DiscoveryCacheActorID));
 }

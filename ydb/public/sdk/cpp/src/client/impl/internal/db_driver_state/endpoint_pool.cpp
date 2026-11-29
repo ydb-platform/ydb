@@ -4,43 +4,25 @@
 
 namespace NYdb::inline Dev {
 
-TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client)
-    : Provider_(provider)
+TEndpointPool::TEndpointPool(TDbDriverState& state)
+    : State_(state)
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
-    , BalancingPolicy_(client->GetBalancingSettings())
+    , BalancingPolicy_(state.Client->GetBalancingSettings())
 {}
 
-TEndpointPool::~TEndpointPool() {
-    try {
-        NThreading::TFuture<TEndpointUpdateResult> future;
-        {
-            std::lock_guard guard(Mutex_);
-            if (DiscoveryPromise_.Initialized()) {
-               future = DiscoveryPromise_.GetFuture();
-            }
-        }
-        if (future.Initialized()) {
-            future.Wait();
-        }
-    } catch (...) {
-        Y_ABORT("Unexpected exception from endpoint pool dtor");
-    }
-}
-
-std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::UpdateAsync() {
-    NThreading::TFuture<TEndpointUpdateResult> future;
+NThreading::TFuture<TPlainStatus> TEndpointPool::UpdateAsync() {
+    NThreading::TFuture<TPlainStatus> future;
     {
         std::lock_guard guard(Mutex_);
         if (DiscoveryPromise_.Initialized()) {
-            return {DiscoveryPromise_.GetFuture(), false};
-        } else {
-            DiscoveryPromise_ = NThreading::NewPromise<TEndpointUpdateResult>();
-            future = DiscoveryPromise_.GetFuture();
+            return DiscoveryPromise_.GetFuture();
         }
+        DiscoveryPromise_ = NThreading::NewPromise<TPlainStatus>();
+        future = DiscoveryPromise_.GetFuture();
     }
-    auto handler = [this](const TAsyncListEndpointsResult& future) {
+    auto state = State_.shared_from_this();
+    state->Client->GetEndpoints(state).Subscribe([this, state = std::move(state)](const TAsyncListEndpointsResult& future) mutable {
         TListEndpointsResult result = future.GetValue();
-        std::vector<std::string> removed;
         if (result.DiscoveryStatus.Status == EStatus::SUCCESS) {
             std::vector<TEndpointRecord> records;
             // Is used to convert float to integer load factor
@@ -114,23 +96,25 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
                 }
             }
             LastUpdateTime_ = TInstant::Now().MicroSeconds();
-            removed = Elector_.SetNewState(std::move(records));
+            [[maybe_unused]] auto removed = Elector_.SetNewState(std::move(records));
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+            state->Client->DeleteChannels(removed);
+#endif
         }
-        if (result.NextPoll.Initialized() && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED) {
-            result.DiscoveryStatus = {};
-        } else if (result.RetryDiscovery) {
+        if (result.RetryDiscovery) {
             LastUpdateTime_ = 0;
         }
-        auto finish = [this, update = TEndpointUpdateResult{std::move(removed), std::move(result.DiscoveryStatus)}]() mutable {
-            NThreading::TPromise<TEndpointUpdateResult> promise;
+        auto finish = [this, status = std::move(result.DiscoveryStatus)]() mutable {
+            NThreading::TPromise<TPlainStatus> promise;
             {
                 std::lock_guard guard(Mutex_);
                 DiscoveryPromise_.Swap(promise);
             }
-            promise.SetValue(std::move(update));
+            promise.SetValue(std::move(status));
         };
         if (result.NextPoll.Initialized()) {
-            result.NextPoll.Subscribe([state = result.State.lock(), weak = result.State, finish = std::move(finish)](const auto& ready) mutable {
+            auto weak = state->weak_from_this();
+            result.NextPoll.Subscribe([weak, state = std::move(state), finish = std::move(finish)](const auto& ready) mutable {
                 finish();
                 state.reset();
                 if (auto next = weak.lock(); ready.GetValue() && next && next->LongPolling) {
@@ -140,10 +124,8 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
         } else {
             finish();
         }
-    };
-
-    Provider_().Subscribe(handler);
-    return {future, true};
+    });
+    return future;
 }
 
 TEndpointRecord TEndpointPool::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {

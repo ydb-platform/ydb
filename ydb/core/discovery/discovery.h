@@ -71,6 +71,7 @@ public:
     TEvStateStorage::TEvBoardInfo::EStatus Status;
     TString SnapshotHash;
     TString SnapshotHashSsl;
+    TMap<std::pair<TString, TSet<TString>>, TCachedMessageData> FilteredViews;
 
 public:
     TCachedMessageData(const TString& cachedMessage, const TString& cachedMessageSsl,

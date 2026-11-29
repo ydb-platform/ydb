@@ -185,6 +185,7 @@ namespace NDiscovery {
                                          const TBridgeInfo::TPtr& bridgeInfo,
                                          const TString& endpointId,
                                          const TSet<TString>& services, bool longPolling) {
+        FilteredViews.clear();
         TStackVec<const TString*> entries;
         entries.reserve(infoEntries.size());
         for (const auto& xpair : infoEntries) {
@@ -323,7 +324,8 @@ namespace NDiscoveryPrivate {
     };
 
     class TDiscoveryCache: public TActorBootstrapped<TDiscoveryCache> {
-        const bool LongPolling;
+        const bool SupportLongPolling;
+        bool LongPolling = false;
         THashMap<TString, std::shared_ptr<NDiscovery::TCachedMessageData>> CurrentCachedMessages;
         THashMap<TString, std::shared_ptr<NDiscovery::TCachedMessageData>> DirtyCachedMessages;
 
@@ -346,6 +348,7 @@ namespace NDiscoveryPrivate {
         TMaybe<TActorId> NameserviceActorId;
 
         THashMap<TString, TMonotonic> InFlightLookups; // board path to lookup start time
+        THashSet<TActorId> BoardActors;
         ui64 LastCookie = 0;
 
         NMonitoring::TDynamicCounterPtr Counters;
@@ -366,28 +369,71 @@ namespace NDiscoveryPrivate {
                 YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY_CACHE, "Lookup",
                     {"path", database},
                     {"cookie", cookie});
-                Register(CreateBoardLookupActor(database, SelfId(), mode, {}, cookie));
+                BoardActors.insert(Register(CreateBoardLookupActor(database, SelfId(), mode, {}, cookie)));
             }
         }
 
-        bool ReplyIfChanged(const TString& path, NDiscovery::TCachedMessageData& data, const TWaiter& waiter) {
+        void UpdateMode() {
+            const bool enabled = SupportLongPolling && AppData()->FeatureFlags.GetEnableDiscoveryLongPolling();
+            if (LongPolling == enabled) {
+                return;
+            }
+
+            LongPolling = enabled;
+            for (const auto& [path, data] : CurrentCachedMessages) {
+                if (Waiters.contains(path)) {
+                    RefreshSnapshot(*data);
+                    NotifyWaiters(path, *data);
+                }
+            }
+            StopLookups();
+            CurrentCachedMessages.clear();
+            DirtyCachedMessages.clear();
+            OldCachedMessages.clear();
+            CachedNotAvailable.clear();
+            for (const auto& [path, _] : Waiters) {
+                Request(path);
+            }
+        }
+
+        void StopLookups() {
+            for (const auto& actor : BoardActors) {
+                Send(actor, new TEvents::TEvPoisonPill);
+            }
+            BoardActors.clear();
+            InFlightLookups.clear();
+        }
+
+        void PassAway() override {
+            StopLookups();
+            TActorBootstrapped::PassAway();
+        }
+
+        bool ReplyIfChanged(const TString& path, NDiscovery::TCachedMessageData& data, const TWaiter& waiter, bool notifying = false) {
             if ((LongPolling && DirtyCachedMessages.erase(path)) || data.BridgeInfo != BridgeInfo) {
                 RefreshSnapshot(data);
             }
             const auto& options = waiter.Options;
             const auto* view = &data;
-            TMaybe<NDiscovery::TCachedMessageData> filtered;
-            if (options && (!options->EndpointId.empty() || !options->Services.empty())) {
-                filtered.ConstructInPlace(TString{}, TString{}, decltype(data.InfoEntries){}, data.BridgeInfo, data.Status);
-                filtered->UpdateCache(data.InfoEntries, NameserviceResponse, data.BridgeInfo, options->EndpointId, options->Services, LongPolling);
-                view = &*filtered;
+            if (data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok &&
+                options && (!options->EndpointId.empty() || !options->Services.empty())) {
+                auto key = std::pair{options->EndpointId, options->Services};
+                auto& views = data.FilteredViews;
+                if (!notifying && !views.contains(key)) {
+                    views.clear(); // Keep the latest filter between requests.
+                }
+                auto [it, added] = views.try_emplace(std::move(key), TString{}, TString{}, decltype(data.InfoEntries){}, data.BridgeInfo, data.Status);
+                if (added) {
+                    it->second.UpdateCache(data.InfoEntries, NameserviceResponse, data.BridgeInfo, options->EndpointId, options->Services, LongPolling);
+                }
+                view = &it->second;
             }
-            const bool waiting = LongPolling && options && !options->SnapshotHash.empty();
-            if (waiting && data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok &&
+            const bool hasHash = options && !options->SnapshotHash.empty();
+            if (LongPolling && hasHash && data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok &&
                 options->SnapshotHash == (options->Ssl ? view->SnapshotHashSsl : view->SnapshotHash)) {
                 return false;
             }
-            Send(waiter.ActorId, view->ToEvent(waiter.ReturnSerializedMessage, waiting || !data.InfoEntries.empty()), 0, waiter.Cookie);
+            Send(waiter.ActorId, view->ToEvent(waiter.ReturnSerializedMessage, hasHash || !data.InfoEntries.empty()), 0, waiter.Cookie);
             return true;
         }
 
@@ -401,7 +447,10 @@ namespace NDiscoveryPrivate {
 
         void NotifyWaiters(const TString& path, NDiscovery::TCachedMessageData& data) {
             if (auto it = Waiters.find(path); it != Waiters.end()) {
-                EraseNodesIf(it->second, [&](const auto& item) { return ReplyIfChanged(path, data, item.second); });
+                EraseNodesIf(it->second, [&](const auto& item) { return ReplyIfChanged(path, data, item.second, true); });
+                if (data.FilteredViews.size() > 1) {
+                    data.FilteredViews.clear();
+                }
                 if (it->second.empty()) {
                     Waiters.erase(it);
                 }
@@ -420,13 +469,14 @@ namespace NDiscoveryPrivate {
         void Handle(TEvStateStorage::TEvBoardInfoUpdate::TPtr ev) {
             YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY_CACHE, "Handle",
                 {"ev", ev->Get()->ToString()});
-            if (!UseBoardSubscriptions()) {
+            if (!UseBoardSubscriptions() || (ev->Cookie && !BoardActors.contains(ev->Sender))) {
                 return;
             }
             THolder<TEvStateStorage::TEvBoardInfoUpdate> msg = ev->Release();
             const auto& path = msg->Path;
 
             if (msg->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
+                BoardActors.erase(ev->Sender);
                 DirtyCachedMessages.erase(path);
                 if (auto* current = CurrentCachedMessages.FindPtr(path)) {
                     (*current)->Status = msg->Status;
@@ -443,6 +493,7 @@ namespace NDiscoveryPrivate {
             auto& currentCachedMessage = *current;
 
             if (currentCachedMessage->UpdateEntries(std::move(msg->Updates))) {
+                currentCachedMessage->FilteredViews.clear();
                 DirtyCachedMessages[path] = currentCachedMessage;
                 NotifyWaiters(path, *currentCachedMessage);
             }
@@ -454,6 +505,9 @@ namespace NDiscoveryPrivate {
             YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY_CACHE, "Handle",
                 {"ev", ev->Get()->ToString()});
 
+            if (ev->Cookie && !BoardActors.contains(ev->Sender)) {
+                return;
+            }
             THolder<TEvStateStorage::TEvBoardInfo> msg = ev->Release();
 
             const auto& path = msg->Path;
@@ -464,6 +518,9 @@ namespace NDiscoveryPrivate {
                 BoardLookupLatency->Collect(duration.MicroSeconds());
             }
 
+            if (!UseBoardSubscriptions() || msg->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
+                BoardActors.erase(ev->Sender);
+            }
             Y_ABORT_UNLESS(NameserviceResponse);
             Y_ABORT_UNLESS(!IsBridgeMode(ActorContext()) || BridgeInfo);
 
@@ -472,13 +529,9 @@ namespace NDiscoveryPrivate {
 
             DirtyCachedMessages.erase(path);
 
-            if (UseBoardSubscriptions()) {
-                if (msg->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
-                    CurrentCachedMessages.erase(path);
-                    CachedNotAvailable[path] = newCachedData;
-                } else {
-                    CurrentCachedMessages[path] = newCachedData;
-                }
+            if (UseBoardSubscriptions() && msg->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
+                CurrentCachedMessages.erase(path);
+                CachedNotAvailable[path] = newCachedData;
             } else {
                 CurrentCachedMessages[path] = newCachedData;
                 OldCachedMessages.erase(path);
@@ -549,7 +602,7 @@ namespace NDiscoveryPrivate {
 
     public:
         TDiscoveryCache(const TString& endpointId, const TMaybe<TActorId>& nameserviceActorId, bool longPolling)
-            : LongPolling(longPolling)
+            : SupportLongPolling(longPolling)
             , EndpointId(endpointId)
             , NameserviceActorId(nameserviceActorId)
         {
@@ -559,6 +612,7 @@ namespace NDiscoveryPrivate {
         }
 
         void Bootstrap(const TActorContext& ctx) {
+            UpdateMode();
             Send(NameserviceActorId.GetOrElse(GetNameserviceActorId()), new TEvInterconnect::TEvGetNode(SelfId().NodeId()));
             if (IsBridgeMode(ctx)) {
                 const TActorId wardenId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
@@ -605,6 +659,7 @@ namespace NDiscoveryPrivate {
             if (ev->InterconnectSession) {
                 return;
             }
+            UpdateMode();
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvDiscovery::TEvCancelPoll, Handle);
                 hFunc(TEvPrivate::TEvRequest, Handle);

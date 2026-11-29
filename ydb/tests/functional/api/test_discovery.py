@@ -93,32 +93,34 @@ def test_discovery_long_poll_hash(enabled):
         def request(snapshot_hash=b""):
             return discovery.ListEndpointsRequest(database="/Root", snapshot_hash=snapshot_hash)
 
-        def snapshot_hash(rpc, token=b""):
-            result = _discovery_snapshot(rpc(request(token), timeout=5))
+        def snapshot_hash(reply):
+            result = _discovery_snapshot(reply)
             assert ports <= {ep.port for ep in result.endpoints}
             return result.snapshot_hash
 
-        def initial_hashes():
+        def initial_hashes(expected=enabled):
             try:
-                return [snapshot_hash(rpc) for rpc in rpcs]
+                values = [snapshot_hash(rpc(request(), timeout=5)) for rpc in rpcs]
+                return values if all(bool(value) == expected for value in values) else None
             except (grpc.RpcError, AssertionError):
                 return None
 
         hashes = yatest.common.wait_for(initial_hashes, timeout=20, sleep_time=0.2)
         for rpc, current, peer in zip(rpcs, hashes, reversed(hashes)):
-            assert bool(current) == enabled
-            assert snapshot_hash(rpc, b"stale") == current
+            assert snapshot_hash(rpc(request(b"stale"), timeout=5)) == current
             if peer != current:
-                assert snapshot_hash(rpc, peer) == current
+                assert snapshot_hash(rpc(request(peer), timeout=5)) == current
         if not enabled:
-            return
+            cluster.client.add_config_item("FeatureFlags { EnableDiscoveryLongPolling: true }")
+            hashes = yatest.common.wait_for(lambda: initial_hashes(True), timeout=20, sleep_time=0.2)
 
         polls = [rpc.future(request(current), timeout=25) for rpc, current in zip(rpcs, hashes)]
         with pytest.raises(grpc.RpcError) as expired:
             rpcs[0](request(hashes[0]), timeout=1)
         assert expired.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
-        for poll in polls:
-            assert poll.cancel()
+        assert polls[0].cancel()
+        cluster.client.add_config_item("FeatureFlags { EnableDiscoveryLongPolling: false }")
+        assert not snapshot_hash(polls[1].result(timeout=10))
 
 
 class TestDiscoveryExtEndpoint(object):

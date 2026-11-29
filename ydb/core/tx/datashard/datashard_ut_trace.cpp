@@ -509,7 +509,9 @@ Y_UNIT_TEST_SUITE(TDataShardTrace) {
             "Datashard.SendImmediateWriteResult")
             .ToString();
 
-        UNIT_ASSERT_VALUES_EQUAL(DescribeWriteWithPipeline(trace.Root).ToString(), canon);
+        UNIT_ASSERT_VALUES_EQUAL(trace.Root.Children.size(), 1u);
+        UNIT_ASSERT(wtSpan->get().ParentSpanId.empty());
+        UNIT_ASSERT_VALUES_EQUAL(DescribeWriteWithPipeline(wtSpan->get()).ToString(), canon);
     }
 }
 

@@ -333,11 +333,13 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
         // A bad row in a later batch should identify the source location and the value.
         std::vector<TString> rows = {"true,west,255,A-17", "false,east,256,B-23"};
         google::protobuf::Arena arena;
-        UNIT_ASSERT_EXCEPTION_CONTAINS(
-            parser.BuildListOnArena(rows, "inventory.csv", &arena, 41),
-            TCsvParseException,
+        const TString expectedError =
             "Error during CSV parsing in line 42 in column `quantity` in file `inventory.csv`:\n"
-            "Expected Uint8 value, received: \"256\".");
+            "Expected Uint8 value, received: \"256\".";
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            parser.BuildList(rows, "inventory.csv", 41), TCsvParseException, expectedError);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            parser.BuildListOnArena(rows, "inventory.csv", &arena, 41), TCsvParseException, expectedError);
 
         rows.back() = "false,east,12,B-23";
         const auto expected = TValueBuilder().BeginList()

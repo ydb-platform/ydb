@@ -2332,6 +2332,36 @@ class TestRestoreExternalDataSource(BaseTestBackupInFiles):
             query_service_config={"available_external_data_sources": ["ObjectStorage"]},
         )
 
+    def test_restore_rebinds_external_source_to_destination_secret(self, tmp_path):
+        source = "/Root/warehouse"
+        target = "/Root/recovery"
+        self.driver.scheme_client.make_directory(source)
+        self.driver.scheme_client.make_directory(target)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries("CREATE SECRET signing_key WITH (value = 'source-credential');")
+            pool.execute_with_retries(f"""
+                CREATE EXTERNAL DATA SOURCE `{source}/archive` WITH (
+                    SOURCE_TYPE = "ObjectStorage", LOCATION = "archive-bucket",
+                    AUTH_METHOD = "SERVICE_ACCOUNT", SERVICE_ACCOUNT_ID = "archiver",
+                    SERVICE_ACCOUNT_SECRET_PATH = "/Root/signing_key"
+                );
+            """)
+            path = str(tmp_path / "archive-backup")
+            self.execute_ydb_cli_command(["tools", "dump", "--path", source, "--output", path])
+            restore = ["tools", "restore", "--input", path, "--path", target]
+            missing = self.execute_ydb_cli_command(restore, check_exit_code=False)
+            assert missing.exit_code != 0
+            assert f"{target}/signing_key" in missing.stderr
+            assert "does not exist or you do not have access" in missing.stderr
+            assert not self.scheme_listdir(target)
+
+            pool.execute_with_retries(f"CREATE SECRET `{target}/signing_key` WITH (value = 'recovery-credential');")
+            self.execute_ydb_cli_command(restore)
+            result = self.execute_ydb_cli_command(["scheme", "describe", f"{target}/archive", "--format", "proto-json-base64"])
+            description = json.loads(result.stdout)
+            assert description["location"] == "archive-bucket"
+            assert description["properties"]["SERVICE_ACCOUNT_SECRET_PATH"] == f"{target}/signing_key"
+
     def test_replace_preserves_external_table_outside_backup(self):
         source = "/Root/archive_storage"
         archive = "/Root/events_archive"

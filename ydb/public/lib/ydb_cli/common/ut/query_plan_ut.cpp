@@ -90,7 +90,7 @@ Y_UNIT_TEST_SUITE(TQueryPlanPrinterTest) {
                     UNIT_ASSERT_VALUES_EQUAL(actual.Str().Contains("TotalTasks: 2"), analyze);
                 }
                 if (analyze) {
-                    UNIT_ASSERT(actual.Str().Contains("42"));
+                    UNIT_ASSERT(actual.Str().Contains(format == EDataFormat::Pretty ? "A-Rows: 42" : "42"));
                 }
             }
         }

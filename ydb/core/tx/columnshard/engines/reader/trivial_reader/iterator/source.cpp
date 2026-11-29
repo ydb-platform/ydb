@@ -1,4 +1,5 @@
 #include "fetched_data.h"
+#include "fetching.h"
 #include "plain_read_data.h"
 #include "source.h"
 
@@ -28,6 +29,11 @@
 namespace NKikimr::NOlap::NReader::NTrivial {
 
 LWTRACE_USING(YDB_CS_DATA_SOURCE);
+
+TConclusion<NArrow::NSSA::TExecutionResult> TPortionDataSource::DoStartDeduplication(
+    const NArrow::NSSA::TProcessorContext& /*context*/, const ui32 outputId) {
+    return TDuplicateFilter::StartInProgram(*this, outputId);
+}
 
 void IDataSource::InitFetchingPlan(const std::shared_ptr<TFetchingScript>& fetching) {
     YDB_LOG_VERIFY(fetching);

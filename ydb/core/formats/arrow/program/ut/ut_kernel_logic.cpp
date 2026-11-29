@@ -148,6 +148,10 @@ public:
         return Context.GetResources().GetAccessorVerified(OutputId);
     }
 
+    const std::shared_ptr<NAccessor::IChunkedArray>& GetInputAccessor(const ui32 inputId) const {
+        return Context.GetResources().GetAccessorVerified(inputId);
+    }
+
     void AssertResult(const std::vector<std::optional<ui8>>& expected) const {
         const auto actual = arrow::Concatenate(Context.GetResources().GetAccessorVerified(OutputId)->GetChunkedArray()->chunks()).ValueOrDie();
         UNIT_ASSERT(actual->Equals(*NKikimr::NKernels::UInt8VecToArray(expected)));
@@ -544,6 +548,64 @@ Y_UNIT_TEST_SUITE(CoalesceKernelLogic) {
 }; // Y_UNIT_TEST_SUITE(CoalesceKernelLogic)
 
 Y_UNIT_TEST_SUITE(ShortCircuitLogic) {
+    Y_UNIT_TEST(FirstPlainAbsorbingInputFinishes) {
+        for (const auto operation : { NKernels::EOperation::And, NKernels::EOperation::Or }) {
+            const bool absorbingValue = operation == NKernels::EOperation::Or;
+            const std::vector<std::optional<ui8>> expected(3, absorbingValue);
+            for (const auto& input : { NKernels::UInt8VecToArray(expected),
+                     NKernels::BoolVecToArray(std::vector<std::optional<bool>>(3, absorbingValue)) }) {
+                TShortCircuitLogicTest test(3, { 1, 2 }, 3, operation);
+                test.AddArray(1, input);
+                UNIT_ASSERT(test.ProcessInput(1));
+                test.AssertResult(expected);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(NormalizesBooleanAndSignedPredicatesWithoutChangingInputs) {
+        for (const auto& array : { NKernels::BoolVecToArray({ true, false, std::nullopt, true }),
+                 NKernels::NumVecToArray(arrow::int8(), { -128, 0, 99, 2 }, 99) }) {
+            for (const auto operation : { NKernels::EOperation::And, NKernels::EOperation::Or }) {
+                for (const bool predicateFirst : { false, true }) {
+                    TShortCircuitLogicTest test(4, { 1, 2 }, 3, operation);
+                    auto predicate = std::make_shared<NAccessor::TTrivialArray>(array);
+                    test.AddAccessor(1, predicate);
+                    test.AddArray(2, NKernels::UInt8VecToArray({ 1, 0, 1, 0 }));
+                    UNIT_ASSERT(!test.ProcessInput(predicateFirst ? 1 : 2));
+                    UNIT_ASSERT(!test.ProcessInput(predicateFirst ? 2 : 1));
+                    test.AssertResult(operation == NKernels::EOperation::And
+                        ? std::vector<std::optional<ui8>>{ 1, 0, std::nullopt, 0 }
+                        : std::vector<std::optional<ui8>>{ 1, 0, 1, 1 });
+                    UNIT_ASSERT_VALUES_EQUAL(test.GetInputAccessor(1).get(), predicate.get());
+                    UNIT_ASSERT(predicate->GetDataType()->Equals(array->type()));
+                    UNIT_ASSERT(predicate->GetArray()->Equals(array));
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(BooleanAndSignedScalars) {
+        for (const auto& type : { arrow::boolean(), arrow::int8() }) {
+            for (const auto operation : { NKernels::EOperation::And, NKernels::EOperation::Or }) {
+                for (const bool scalarFirst : { false, true }) {
+                    TShortCircuitLogicTest test(2, { 1, 2 }, 3, operation);
+                    test.AddScalar(1, arrow::MakeNullScalar(type));
+                    test.AddArray(2, NKernels::UInt8VecToArray({ 0, 1 }));
+                    UNIT_ASSERT(!test.ProcessInput(scalarFirst ? 1 : 2));
+                    UNIT_ASSERT(!test.ProcessInput(scalarFirst ? 2 : 1));
+                    test.AssertResult(operation == NKernels::EOperation::And
+                        ? std::vector<std::optional<ui8>>{ 0, std::nullopt }
+                        : std::vector<std::optional<ui8>>{ std::nullopt, 1 });
+                }
+                const bool absorbingValue = operation == NKernels::EOperation::Or;
+                TShortCircuitLogicTest test(2, { 1, 2 }, 3, operation);
+                test.AddScalar(1, arrow::BooleanScalar(absorbingValue).CastTo(type).ValueOrDie());
+                UNIT_ASSERT(test.ProcessInput(1));
+                test.AssertResult({ absorbingValue, absorbingValue });
+            }
+        }
+    }
+
     void AssertNeutralOperandForwardsSparseInput(const NKernels::EOperation operation, const bool neutralFirst) {
         auto source = std::make_shared<NAccessor::TTrivialArray>(NKikimr::NKernels::UInt8VecToArray({ 0, 1, 0 }));
         auto varying = NAccessor::TSparsedArray::Make(*source, std::make_shared<arrow::UInt8Scalar>(0));

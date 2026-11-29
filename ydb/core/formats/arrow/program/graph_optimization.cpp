@@ -2,6 +2,7 @@
 #include "assign_internal.h"
 #include "aggr_keys.h"
 #include "filter.h"
+#include "deduplication.h"
 #include "graph_optimization.h"
 #include "header.h"
 #include "index.h"
@@ -881,6 +882,18 @@ TConclusionStatus OptimizeUntilNoChanges(const TGraph& graph, TOptimization&& op
 
 }   // namespace
 
+void TGraph::AddDeduplicationFilter() {
+    // Dictionary-only eligibility is determined from the user program before
+    // adding this filter. At runtime all filter roots precede result fetching,
+    // whose dictionary-only guard checks the resulting deduplication mask.
+    const ui32 resourceId = BuildNextResourceId();
+    auto deduplication = AddNode(std::make_shared<TDeduplicationProcessor>(resourceId));
+    auto filter = AddNode(std::make_shared<TFilterProcessor>(resourceId));
+    RegisterProducer(resourceId, deduplication.get());
+    AddEdge(deduplication.get(), filter.get(), resourceId);
+    MergeFilters();
+}
+
 void TGraph::MergeFilters() {
     std::vector<TGraphNode*> filters;
     for (auto&& [_, n] : Nodes) {
@@ -957,7 +970,7 @@ TConclusionStatus TGraph::MergeFetching() {
     return TConclusionStatus::Success();
 }
 
-TConclusionStatus TGraph::Collapse() {
+TConclusionStatus TGraph::Collapse(const bool deduplicationEnabled) {
     MergeFilters();
     if (auto status = OptimizeConditions(); status.IsFail()) {
         return status;
@@ -968,7 +981,13 @@ TConclusionStatus TGraph::Collapse() {
     if (auto status = OptimizeDictionaryOnlyFetching(); status.IsFail()) {
         return status;
     }
-    return MergeFetching();
+    if (auto status = MergeFetching(); status.IsFail()) {
+        return status;
+    }
+    if (deduplicationEnabled) {
+        AddDeduplicationFilter();
+    }
+    return TConclusionStatus::Success();
 }
 
 class TFilterChain {

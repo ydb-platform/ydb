@@ -233,6 +233,7 @@ enum class EProcessorType {
     CheckIndexData,
     CheckHeaderData,
     ShortCircuitLogic,
+    Deduplication,
     ReserveMemory
 };
 

@@ -89,7 +89,7 @@ void TProgramStep::ReportTracing(IDataSource& source, const NArrow::NAccessor::T
         !LWPROBE_ENABLED(ProgramConst) && !LWPROBE_ENABLED(ProgramCalculation) && !LWPROBE_ENABLED(ProgramProjection) &&
         !LWPROBE_ENABLED(ProgramFilter) && !LWPROBE_ENABLED(ProgramAggregation) && !LWPROBE_ENABLED(ProgramFetchOriginalData) &&
         !LWPROBE_ENABLED(ProgramAssembleOriginalData) && !LWPROBE_ENABLED(ProgramCheckIndexData) && !LWPROBE_ENABLED(ProgramCheckHeaderData) &&
-        !LWPROBE_ENABLED(ProgramShortCircuitLogic) && !LWPROBE_ENABLED(ProgramReserveMemory)) {
+        !LWPROBE_ENABLED(ProgramShortCircuitLogic) && !LWPROBE_ENABLED(ProgramReserveMemory) && !LWPROBE_ENABLED(ProgramDeduplication)) {
         return;
     }
     const auto& step = source.GetExecutionContext().GetCursorStep();
@@ -232,6 +232,9 @@ void TProgramStep::ReportTracing(IDataSource& source, const NArrow::NAccessor::T
             break;
         case NArrow::NSSA::EProcessorType::ReserveMemory:
             LWTRACK(ProgramReserveMemory, PROGRAM_PROBE_ARGS, reservedMemory, PROGRAM_PROBE_RESERVED, PROGRAM_PROBE_TAIL);
+            break;
+        case NArrow::NSSA::EProcessorType::Deduplication:
+            LWTRACK(ProgramDeduplication, PROGRAM_PROBE_ARGS, PROGRAM_PROBE_RESERVED, PROGRAM_PROBE_TAIL);
             break;
         case NArrow::NSSA::EProcessorType::Unknown:
             break;

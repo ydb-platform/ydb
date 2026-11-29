@@ -20,6 +20,30 @@
 
 namespace NKikimr::NArrow::NSSA {
 
+namespace {
+
+TConclusion<std::shared_ptr<IChunkedArray>> NormalizePredicate(const std::shared_ptr<IChunkedArray>& input) {
+    if (input->GetDataType()->id() == arrow::Type::UINT8) {
+        return input;
+    }
+    // Filter also accepts Boolean and Int8. MiniKQL logical kernels use UInt8;
+    // normalize nonzero values without changing a resource shared by other consumers.
+    if (input->GetDataType()->id() != arrow::Type::BOOL && input->GetDataType()->id() != arrow::Type::INT8) {
+        return TConclusionStatus::Fail("unsupported predicate type: " + input->GetDataType()->ToString());
+    }
+    auto boolean = arrow::compute::Cast(arrow::Datum(input->GetChunkedArray()), arrow::boolean());
+    if (!boolean.ok()) {
+        return TConclusionStatus::Fail(boolean.status().message());
+    }
+    auto bytes = arrow::compute::Cast(*boolean, arrow::uint8());
+    if (!bytes.ok()) {
+        return TConclusionStatus::Fail(bytes.status().message());
+    }
+    return NAccessor::TAccessorCollectedContainer(*bytes).GetData();
+}
+
+}   // namespace
+
 TConclusion<TExecutionResult> TShortCircuitLogicProcessor::DoExecute(
     const TProcessorContext& context, const TExecutionNodeContext& /*nodeContext*/) const {
     YDB_LOG_VERIFY(context.GetResources().GetAccessorOptional(GetOutputColumnIdOnce()));
@@ -45,8 +69,15 @@ bool TShortCircuitLogicProcessor::HandleMonoValue(const bool monoValue, const bo
     return isAbsorbingValue;
 }
 
-TConclusion<bool> TShortCircuitLogicProcessor::CombineInput(const ui32 inputId, const TProcessorContext& context) const {
-    auto result = Function->Call(TColumnChainInfo::BuildVector({ GetOutputColumnIdOnce(), inputId }), context.GetResources());
+TConclusion<bool> TShortCircuitLogicProcessor::CombineInput(const TFunctionResult& input, const TProcessorContext& context) const {
+    TAccessorsCollection arguments;
+    arguments.AddVerified(1, context.GetResources().GetAccessorVerified(GetOutputColumnIdOnce()), false);
+    if (input.IsScalar()) {
+        arguments.AddConstantVerified(2, input.GetScalarVerified());
+    } else {
+        arguments.AddVerified(2, input.GetAccessorVerified(), false);
+    }
+    auto result = Function->Call(TColumnChainInfo::BuildVector({ 1, 2 }), arguments);
     if (result.IsFail()) {
         return result;
     }
@@ -81,31 +112,31 @@ TConclusion<bool> TShortCircuitLogicProcessor::OnInputReady(
         if (isMonoInput.GetResult()) {
             return HandleMonoValue(*isMonoInput.GetResult(), false, accumulatedResult, context);
         }
+        auto normalized = NormalizePredicate(accessorInput);
+        if (normalized.IsFail()) {
+            return normalized;
+        }
+        accessorInput = normalized.DetachResult();
         if (!accumulatedResult) {
-            YDB_LOG_VERIFY(accessorInput->GetDataType()->id() == arrow::uint8()->id(),
-                {"type", accessorInput->GetDataType()->ToString()});
             context.MutableResources().AddVerified(GetOutputColumnIdOnce(), accessorInput, false);
         } else if (monoResult) {
-            YDB_LOG_VERIFY(accessorInput->GetDataType()->id() == arrow::uint8()->id(),
-                {"type", accessorInput->GetDataType()->ToString()});
             context.MutableResources().Upsert(GetOutputColumnIdOnce(), accessorInput, false);
             return IsFinishAccessor(accessorInput);
         } else {
-            return CombineInput(inputId, context);
+            return CombineInput(accessorInput, context);
         }
-        return false;
+        return IsFinishAccessor(accessorInput);
     } else {
         const auto& scalarInput = context.GetResources().GetConstantScalarVerified(inputId);
         if (!scalarInput->is_valid) {
-            YDB_LOG_VERIFY(scalarInput->type->id() == arrow::uint8()->id(),
-                {"type", scalarInput->type->ToString()});
+            const auto nullInput = arrow::MakeNullScalar(arrow::uint8());
             if (!accumulatedResult) {
                 context.MutableResources().AddVerified(GetOutputColumnIdOnce(),
                     std::make_shared<NAccessor::TTrivialArray>(TStatusValidator::GetValid(arrow::MakeArrayFromScalar(
-                        *scalarInput, context.GetResources().GetRecordsCountRobustVerified()))), false);
+                        *nullInput, context.GetResources().GetRecordsCountRobustVerified()))), false);
                 return false;
             }
-            return CombineInput(inputId, context);
+            return CombineInput(nullInput, context);
         }
 
         TConclusion<bool> isMonoInput = GetMonoInput(scalarInput);
@@ -238,10 +269,11 @@ TConclusion<std::optional<bool>> TShortCircuitLogicProcessor::GetMonoInput(const
 }
 
 TConclusion<bool> TShortCircuitLogicProcessor::GetMonoInput(const std::shared_ptr<arrow::Scalar>& scalar) const {
-    YDB_LOG_VERIFY(scalar);
-    YDB_LOG_VERIFY(scalar->type->id() == arrow::uint8()->id(),
-        {"type", scalar->type->ToString()});
-    return static_cast<const arrow::UInt8Scalar*>(scalar.get())->value != 0;
+    auto isFalse = ScalarIsFalse(scalar);
+    if (isFalse.IsFail()) {
+        return isFalse;
+    }
+    return !*isFalse;
 }
 
 }   // namespace NKikimr::NArrow::NSSA

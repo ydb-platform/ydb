@@ -168,6 +168,7 @@ private:
     std::optional<TResourceAddress> GetOriginalAddress(TGraphNode* condNode) const;
 
     void MergeFilters();
+    void AddDeduplicationFilter();
     TConclusionStatus OptimizeConditions();
     TConclusionStatus OptimizeSubColumnFetching();
     TConclusionStatus OptimizeDictionaryOnlyFetching();
@@ -217,7 +218,7 @@ private:
 
     std::shared_ptr<NExecution::TCompiledGraph> Compile();
 
-    TConclusionStatus Collapse();
+    TConclusionStatus Collapse(const bool deduplicationEnabled);
 
     void RegisterProducer(const TResourceAddress& resourceId, TGraphNode* node) {
         YDB_LOG_VERIFY(Producers.emplace(resourceId, node).second);
@@ -230,7 +231,12 @@ private:
     }
 
     ui32 BuildNextResourceId() {
-        return ++NextResourceId;
+        // The reader can preload schema columns (e.g. PK range columns) that
+        // are absent from this SSA program. Do not overwrite them with temporaries.
+        do {
+            ++NextResourceId;
+        } while (Resolver.HasColumn(NextResourceId));
+        return NextResourceId;
     }
 
     TGraph(std::vector<std::shared_ptr<IResourceProcessor>>&& processors, const IColumnResolver& resolver, const bool reserveIndexMemory);
@@ -246,6 +252,7 @@ public:
         const IColumnResolver& Resolver;
         bool Finished = false;
         bool ReserveIndexMemory = false;
+        bool DeduplicationEnabled = false;
 
     public:
         TBuilder(const IColumnResolver& resolver)
@@ -257,6 +264,11 @@ public:
             Processors.emplace_back(processor);
         }
 
+        void EnableDeduplication() {
+            YDB_LOG_VERIFY(!Finished);
+            DeduplicationEnabled = true;
+        }
+
         void EnableIndexMemoryReserve() {
             YDB_LOG_VERIFY(!Finished);
             ReserveIndexMemory = true;
@@ -266,7 +278,9 @@ public:
             YDB_LOG_VERIFY(!Finished);
             Finished = true;
             TGraph graph(std::move(Processors), Resolver, ReserveIndexMemory);
-            graph.Collapse();
+            if (auto status = graph.Collapse(DeduplicationEnabled); status.IsFail()) {
+                return status;
+            }
             return graph.Compile();
         }
     };

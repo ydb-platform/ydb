@@ -3,6 +3,7 @@
 
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/defs.h>
+#include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
 #include <ydb/core/wrappers/fake_storage.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -102,9 +103,11 @@ Y_UNIT_TEST_SUITE(KqpOlapAggregations) {
         }
     }
 
-    Y_UNIT_TEST(AggregationCountPushdown) {
+    Y_UNIT_TEST_TWIN(AggregationCountPushdown, NewRbo) {
         auto settings = TKikimrSettings()
             .SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
 
         auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
@@ -147,12 +150,14 @@ Y_UNIT_TEST_SUITE(KqpOlapAggregations) {
             CompareYson(result, R"([[23000u;]])");
 
             // Check plan
-            CheckPlanForAggregatePushdown(query, tableClient, { "TKqpOlapAgg" }, "Aggregate-TableFullScan");
+            CheckPlanForAggregatePushdown(query, tableClient, { "TKqpOlapAgg" }, "Aggregate-TableFullScan", NewRbo);
         }
     }
 
-    Y_UNIT_TEST(AggregationCountGroupByPushdown) {
+    Y_UNIT_TEST_TWIN(AggregationCountGroupByPushdown, NewRbo) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
 
         TLocalHelper(kikimr).CreateTestOlapTable();
@@ -186,7 +191,7 @@ Y_UNIT_TEST_SUITE(KqpOlapAggregations) {
             CompareYson(result, R"([[[0];4600u];[[1];4600u];[[2];4600u];[[3];4600u];[[4];4600u]])");
 
             // Check plan
-            CheckPlanForAggregatePushdown(query, tableClient, { AGG_OPERATOR_NAMES }, "Aggregate-TableFullScan");
+            CheckPlanForAggregatePushdown(query, tableClient, { AGG_OPERATOR_NAMES }, "Aggregate-TableFullScan", NewRbo);
 //            CheckPlanForAggregatePushdown(query, tableClient, { "TKqpOlapAgg" }, "TableFullScan");
         }
     }
@@ -281,9 +286,11 @@ Y_UNIT_TEST_SUITE(KqpOlapAggregations) {
 
     }
 
-    Y_UNIT_TEST_TWIN(CountAllPushdown, UseLlvm) {
+    Y_UNIT_TEST_QUATRO(CountAllPushdown, UseLlvm, NewRbo) {
         auto settings = TKikimrSettings()
             .SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
 
         TLocalHelper(kikimr).CreateTestOlapTable();
@@ -317,13 +324,15 @@ Y_UNIT_TEST_SUITE(KqpOlapAggregations) {
             CompareYson(result, R"([[23000u;]])");
 
             // Check plan
-            CheckPlanForAggregatePushdown(query, tableClient, { "TKqpOlapAgg" }, "Aggregate-TableFullScan");
+            CheckPlanForAggregatePushdown(query, tableClient, { "TKqpOlapAgg" }, "Aggregate-TableFullScan", NewRbo);
         }
     }
 
-    Y_UNIT_TEST_TWIN(CountAllPushdownBackwardCompatibility, EnableLlvm) {
+    Y_UNIT_TEST_QUATRO(CountAllPushdownBackwardCompatibility, EnableLlvm, NewRbo) {
         auto settings = TKikimrSettings()
             .SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
 
         TLocalHelper(kikimr).CreateTestOlapTable();
@@ -357,7 +366,7 @@ Y_UNIT_TEST_SUITE(KqpOlapAggregations) {
             CompareYson(result, R"([[23000u;]])");
 
             // Check plan
-            CheckPlanForAggregatePushdown(query, tableClient, { "TKqpOlapAgg" }, "Aggregate-TableFullScan");
+            CheckPlanForAggregatePushdown(query, tableClient, { "TKqpOlapAgg" }, "Aggregate-TableFullScan", NewRbo);
         }
     }
 
@@ -972,7 +981,7 @@ Y_UNIT_TEST_SUITE(KqpOlapAggregations) {
         TestOlapTable({ testCase });
     }
 
-    Y_UNIT_TEST(Aggregation_ProjectionOrder) {
+    Y_UNIT_TEST_TWIN(Aggregation_ProjectionOrder, NewRbo) {
         TOlapTestCase testCase;
         testCase.SetQuery(R"(
                 SELECT
@@ -984,7 +993,7 @@ Y_UNIT_TEST_SUITE(KqpOlapAggregations) {
             .SetExpectedReply("[[[\"40999\"];[4];1u];[[\"40998\"];[3];1u];[[\"40997\"];[2];1u]]")
             .SetExpectedReadNodeType("Aggregate-TableFullScan");
         testCase.FillExpectedAggregationGroupByPlanOptions();
-        TestOlapTable({ testCase });
+        TestOlapTable({ testCase }, NewRbo);
     }
 
     Y_UNIT_TEST(Aggregation_Some) {

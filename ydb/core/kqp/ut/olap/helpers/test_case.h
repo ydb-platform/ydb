@@ -1,6 +1,7 @@
 #pragma once
 #include "writer.h"
 #include "local.h"
+#include <ydb/core/kqp/ut/common/kqp_olap_plan_helpers.h>
 
 #include <ranges>
 
@@ -178,7 +179,8 @@ void CheckPlanForAggregatePushdown(
     const TString& query,
     TClient& client,
     const std::vector<std::string>& expectedPlanNodes,
-    const std::string& readNodeType)
+    const std::string& readNodeType,
+    bool newRbo = false)
 {
     auto res = StreamExplainQuery(query, client);
     UNIT_ASSERT_C(res.IsSuccess(), res.GetIssues().ToString());
@@ -198,6 +200,45 @@ void CheckPlanForAggregatePushdown(
     if (!readNodeType.empty()) {
         NJson::TJsonValue planJson;
         NJson::ReadJsonTree(*planRes.PlanJson, &planJson, true);
+        if (newRbo) {
+            const auto read = GetRboOlapRead(planJson, "/Root/olapStore/olapTable");
+            const TOlapPhysicalPlan physical{TString(ast)};
+            const auto columns = physical.GetRead().Columns();
+            if (read["ReadColumns"].GetArraySafe().empty()) {
+                // COUNT(*) has no logical column dependency. Its physical scan
+                // reads the first key column to produce the row count.
+                UNIT_ASSERT_VALUES_EQUAL(columns.Size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(columns.Item(0).Value(), "timestamp");
+                const auto pushed = physical.FindInProcess("TKqpOlapAgg");
+                UNIT_ASSERT_C(pushed, ast);
+                const auto aggregates = NYql::NNodes::TKqpOlapAgg(pushed).Aggregates();
+                UNIT_ASSERT_VALUES_EQUAL(aggregates.Size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(aggregates.Item(0).Type().Value(), "count");
+                UNIT_ASSERT_VALUES_EQUAL(aggregates.Item(0).Column().Value(), "*");
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL_C(columns.Size(), read["ReadColumns"].GetArraySafe().size(), ast);
+                for (const auto& column : columns) {
+                    UNIT_ASSERT_C(std::ranges::any_of(read["ReadColumns"].GetArraySafe(), [&](const auto& value) {
+                        return value.GetStringSafe() == column.Value();
+                    }), ast);
+                }
+            }
+            const auto aggregate = FindPlanNodeByKv(planJson["Plan"], "Name", "Aggregate");
+            UNIT_ASSERT_C(aggregate.IsDefined() && !aggregate["Aggregation"].GetArraySafe().empty(), *planRes.PlanJson);
+            // Check actual column-shard aggregation when the test requests it.
+            // Other cases deliberately use a DQ combiner above the read.
+            if (std::ranges::find(expectedPlanNodes, "TKqpOlapAgg") != expectedPlanNodes.end()) {
+                const auto pushed = physical.FindInProcess("TKqpOlapAgg");
+                UNIT_ASSERT_C(pushed, ast);
+                const NYql::NNodes::TKqpOlapAgg aggregation(pushed);
+                UNIT_ASSERT_VALUES_EQUAL(aggregation.Aggregates().Size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(aggregation.Aggregates().Item(0).Type().Value(), "count");
+                UNIT_ASSERT_VALUES_EQUAL(aggregation.KeyColumns().Size(), 0);
+            } else {
+                UNIT_ASSERT_C(!aggregate["GroupBy"].GetArraySafe().empty(), *planRes.PlanJson);
+            }
+            return;
+        }
         auto readNode = FindPlanNodeByKv(planJson, "Node Type", readNodeType.c_str());
         UNIT_ASSERT(readNode.IsDefined());
 

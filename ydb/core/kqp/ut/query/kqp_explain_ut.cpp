@@ -2,6 +2,7 @@
 #include <functional>
 
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/common/kqp_olap_plan_helpers.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
@@ -894,8 +895,11 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         UNIT_ASSERT(sortColumns.at(0) == "Key (Asc)");
     }
 
-    Y_UNIT_TEST(SsaProgramInJsonPlan) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(SsaProgramInJsonPlan, NewRbo) {
+        NKikimrConfig::TAppConfig app;
+        app.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        app.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false));
         TStreamExecScanQuerySettings settings;
         settings.Explain(true);
 
@@ -924,6 +928,18 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::TJsonValue plan;
         NJson::ReadJsonTree(*streamRes.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
+
+        if (NewRbo) {
+            const auto read = GetRboOlapRead(plan, "/Root/OlapTable");
+            UNIT_ASSERT_VALUES_EQUAL(read["Name"].GetStringSafe(), "TableFullScan");
+            UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"].GetArraySafe().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"][0].GetStringSafe(), "Key");
+            UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"][1].GetStringSafe(), "Value");
+            UNIT_ASSERT_VALUES_EQUAL(read["Predicate"].GetStringSafe(), "/Root/OlapTable.Value > 0");
+            const TOlapPhysicalPlan physical(TString(streamRes.QueryStats->Getquery_ast()));
+            UNIT_ASSERT_C(physical.FindInProcess("KqpOlapFilter"), *streamRes.PlanJson);
+            return;
+        }
 
         auto readNode = FindPlanNodeByKv(plan, "Node Type", "Filter-TableFullScan");
         UNIT_ASSERT(readNode.IsDefined());

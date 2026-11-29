@@ -18,6 +18,7 @@ void TestOlapTableBase(const std::vector<TOlapTestCase>& cases, std::optional<bo
     auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardReaderClassName("SIMPLE");
     if (enableNewRbo) {
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(*enableNewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     }
     TKikimrRunner kikimr(settings);
 
@@ -45,7 +46,8 @@ void TestOlapTableBase(const std::vector<TOlapTestCase>& cases, std::optional<bo
                 CompareYson(result, i.GetExpectedReply());
             }
         }
-        CheckPlanForAggregatePushdown(queryFixed, tableClient, i.GetExpectedPlanOptions(), i.GetExpectedReadNodeType());
+        CheckPlanForAggregatePushdown(queryFixed, tableClient, i.GetExpectedPlanOptions(), i.GetExpectedReadNodeType(),
+            enableNewRbo.value_or(false));
     }
 }
 
@@ -57,6 +59,7 @@ void TestOlapTableInternal(const std::vector<TOlapTestCase>& cases, std::optiona
 
     if (enableNewRbo) {
         settings.AppConfig->MutableTableServiceConfig()->SetEnableNewRBO(*enableNewRbo);
+        settings.AppConfig->MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     }
     Tests::TServer::TPtr server = new Tests::TServer(settings);
 

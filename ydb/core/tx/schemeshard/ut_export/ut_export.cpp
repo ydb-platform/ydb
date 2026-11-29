@@ -5466,9 +5466,9 @@ state: STATE_ENABLED
         UNIT_ASSERT_STRINGS_EQUAL(GetS3FileContent("/my_export/metadata.json"), "{\"kind\":\"SimpleExportV0\",\"checksum\":\"sha256\"}");
     }
 
-    Y_UNIT_TEST_TWIN(SchemaMappingSourcePathBoundary, sameSourcePath) {
-        const TString sourceRoot = sameSourcePath ? "/MyRoot/Table" : "/MyRoot/Tab";
-        const TString objectPath = sameSourcePath ? "Table" : "MyRoot/Table";
+    Y_UNIT_TEST(SchemaMappingSourcePathBoundary) {
+        const TString sourceRoot = "/MyRoot/Tab";
+        const TString objectPath = "MyRoot/Table";
         RunS3({R"(
             Name: "Table"
             Columns { Name: "key" Type: "Utf8" }

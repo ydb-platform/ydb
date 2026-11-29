@@ -265,7 +265,8 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 && !HasCommonSourcePathPrefix(fullPath) && fullPath != CommonSourcePath) {
                 fullPath = CommonSourcePath + fullPath;
             }
-            if (IsExcludedFromExport(fullPath)) {
+            // The common source may be a directory that still needs to be expanded.
+            if (fullPath != CommonSourcePath && IsExcludedFromExport(fullPath)) {
                 continue;
             }
             paths.emplace_back(fullPath);
@@ -278,7 +279,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         }
 
         if constexpr (TTraits::HasSourcePath) {
-            if (settings.items_size() == 0 && !IsExcludedFromExport(CommonSourcePath)) { // expand all source path by default
+            if (settings.items_size() == 0) { // expand all source path by default
                 paths.emplace_back(CommonSourcePath);
                 ExportItems.insert({CommonSourcePath, TExportItemInfo{}});
             }
@@ -427,6 +428,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 }
                 if (IsLikeDirectory(kind)) {
                     DirectoryItems[path] = it->second;
+                } else if (path == CommonSourcePath && IsExcludedFromExport(path)) {
+                    ExportItems.erase(it);
+                    continue;
                 }
                 if (!IsItemSupportedInExport(entry)) {
                     if (IsLikeDirectory(kind)) { // If directories/databases are not supported => it is OK, they are expanded and then thrown

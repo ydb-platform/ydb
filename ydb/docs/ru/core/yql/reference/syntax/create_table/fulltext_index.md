@@ -1,7 +1,5 @@
 # Полнотекстовый индекс
 
-{% include [enable_fulltext_index_warning.md](../_includes/enable_fulltext_index_warning.md) %}
-
 {% if backend_name == 'YDB' %}[Полнотекстовые индексы](../../../../dev/fulltext-indexes.md){% else %}Полнотекстовые индексы{% endif %} в {% if backend_name == 'YDB' %}[строковых](../../../../concepts/datamodel/table.md#row-oriented-tables){% else %}строковых{% endif %} таблицах создаются с помощью того же синтаксиса, что и [вторичные индексы](secondary_index.md), при указании `fulltext_plain` или `fulltext_relevance` в качестве типа индекса. Подмножество доступного для полнотекстовых индексов синтаксиса:
 
 ```yql

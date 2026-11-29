@@ -1,6 +1,6 @@
 # INDEX
 
-Конструкция `INDEX` используется для определения индекса {% if backend_name == "YDB" and oss == true %}для [строковых](../../../../concepts/datamodel/table.md#row-oriented-tables) и [колоночных](../../../../concepts/datamodel/table.md#column-oriented-tables) таблиц{% else %}на таблице{% endif %}:
+Конструкция `INDEX` используется для определения {% if concept_secondary_index %}[вторичного индекса]({{ concept_secondary_index }}){% else %}вторичного индекса{% endif %} {% if backend_name == "YDB" and oss == true %}для [строковых](../../../../concepts/datamodel/table.md#row-oriented-tables) и [колоночных](../../../../concepts/datamodel/table.md#column-oriented-tables) таблиц{% else %}на таблице{% endif %}:
 
 ```yql
 CREATE TABLE `<table_name>` (

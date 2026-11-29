@@ -1,6 +1,6 @@
 # INDEX
 
-The `INDEX` construct defines an index {% if backend_name == "YDB" and oss == true %}on [row-oriented](../../../../concepts/datamodel/table.md#row-oriented-tables) and [column-oriented](../../../../concepts/datamodel/table.md#column-oriented-tables) tables{% else %}on a table{% endif %}:
+The `INDEX` construct defines a {% if concept_secondary_index %}[secondary index]({{ concept_secondary_index }}){% else %}secondary index{% endif %} {% if backend_name == "YDB" and oss == true %}on [row-oriented](../../../../concepts/datamodel/table.md#row-oriented-tables) and [column-oriented](../../../../concepts/datamodel/table.md#column-oriented-tables) tables{% else %}on a table{% endif %}:
 
 ```yql
 CREATE TABLE `<table_name>` (

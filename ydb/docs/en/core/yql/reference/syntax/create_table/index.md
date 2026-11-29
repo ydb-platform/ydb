@@ -83,16 +83,6 @@ Replace `<column_option>` with one of the options described below. Their order i
 
 ### INDEX
 
-{% include [enable_local_min_max_index_warning.md](../_includes/enable_local_min_max_index_warning.md) %}
-
-{% include [enable_local_bloom_filter_index_warning.md](../_includes/enable_local_bloom_filter_index_warning.md) %}
-
-{% include [enable_local_bloom_ngram_filter_index_warning.md](../_includes/enable_local_bloom_ngram_filter_index_warning.md) %}
-
-{% include [enable_fulltext_index_warning.md](../_includes/enable_fulltext_index_warning.md) %}
-
-{% include [enable_json_index_warning.md](../_includes/enable_json_index_warning.md) %}
-
 Index definition on the table. Supported:
 
 * [secondary indexes](secondary_index.md),

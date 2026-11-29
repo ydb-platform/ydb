@@ -1,13 +1,3 @@
-{% include [enable_local_min_max_index_warning.md](enable_local_min_max_index_warning.md) %}
-
-{% include [enable_local_bloom_filter_index_warning.md](enable_local_bloom_filter_index_warning.md) %}
-
-{% include [enable_local_bloom_ngram_filter_index_warning.md](enable_local_bloom_ngram_filter_index_warning.md) %}
-
-{% include [enable_fulltext_index_warning.md](enable_fulltext_index_warning.md) %}
-
-{% include [enable_json_index_warning.md](enable_json_index_warning.md) %}
-
 * `GLOBAL/LOCAL` requires choosing either a global or a local index. Depending on the index type (`<index_type>`), only one of them may be available:
 
   * `GLOBAL` — an index implemented as a separate table or a set of tables. Synchronous update of such an index requires distributed transactions.

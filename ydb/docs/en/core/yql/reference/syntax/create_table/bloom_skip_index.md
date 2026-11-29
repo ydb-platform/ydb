@@ -1,9 +1,5 @@
 # Bloom skip index
 
-{% include [enable_local_bloom_filter_index_warning.md](../_includes/enable_local_bloom_filter_index_warning.md) %}
-
-{% include [enable_local_bloom_ngram_filter_index_warning.md](../_includes/enable_local_bloom_ngram_filter_index_warning.md) %}
-
 {% if backend_name == 'YDB' %}[Bloom skip indexes](../../../../dev/bloom-skip-indexes.md){% else %}Bloom skip indexes{% endif %} are [local indexes](../../../../concepts/glossary.md#local-index) and must be declared with `LOCAL`. In the `INDEX` clause use `bloom_filter` or `bloom_ngram_filter` (similar to a [secondary index](secondary_index.md), but with `LOCAL` and the matching `USING` type). See also [local indexes](../../../../concepts/query_execution/local_indexes.md).
 
 ```yql

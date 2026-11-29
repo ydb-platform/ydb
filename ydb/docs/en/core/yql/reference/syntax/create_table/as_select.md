@@ -1,11 +1,5 @@
 # Creating a table filled with query results
 
-{% include [enable_local_min_max_index_warning.md](../_includes/enable_local_min_max_index_warning.md) %}
-
-{% include [enable_local_bloom_filter_index_warning.md](../_includes/enable_local_bloom_filter_index_warning.md) %}
-
-{% include [enable_local_bloom_ngram_filter_index_warning.md](../_includes/enable_local_bloom_ngram_filter_index_warning.md) %}
-
 {% include [not_allow_for_oltp](../../../../_includes/not_allow_for_oltp_note.md) %}
 
 `CREATE TABLE AS` creates a new table {% if concept_table %}[table]({{ concept_table }}){% else %}table{% endif %} filled with data from query results.

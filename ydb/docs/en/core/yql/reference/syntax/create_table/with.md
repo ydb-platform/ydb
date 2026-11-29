@@ -31,7 +31,7 @@ WITH (
 
 {% if backend_name == "YDB" %}
 
-A colum-oriented table is created by specifying the parameter `STORE = COLUMN` in the `WITH` clause:
+A column-oriented table is created using the `STORE = COLUMN` parameter in the `WITH` clause:
 
 ```sql
  CREATE TABLE table_name (
@@ -49,8 +49,6 @@ A colum-oriented table is created by specifying the parameter `STORE = COLUMN` i
 The properties and capabilities of columnar tables are described in the article [{#T}](../../../../concepts/datamodel/table.md), and the specifics of their creation through YQL are described on the page [{#T}](./index.md).
 
 ## Time to Live (TTL) {#time-to-live}
-
-{% include [enable_local_min_max_index_warning.md](../_includes/enable_local_min_max_index_warning.md) %}
 
 In the `WITH` clause, you can set TTL (Time to Live), the lifetime of a row in a row-oriented or column-oriented table. [TTL](../../../../concepts/ttl.md) automatically deletes rows or evicts them to external storage after the specified number of seconds has elapsed since the time recorded in the TTL column. You can set TTL when creating a row-oriented or column-oriented table, or add it later using [`ALTER TABLE`](../alter_table/set.md).
 

@@ -172,6 +172,20 @@ void TColumnFilter::Reset(const ui32 count) {
     Filter.reserve(count / 4);
 }
 
+void TColumnFilter::PopLast() {
+    Y_ABORT_UNLESS(RecordsCount > 0);
+    Y_ABORT_UNLESS(!Filter.empty());
+    if (Filter.back() > 1) {
+        --Filter.back();
+    } else {
+        Filter.pop_back();
+        if (!Filter.empty()) {
+            LastValue = !LastValue;
+        }
+    }
+    --RecordsCount;
+}
+
 void TColumnFilter::Add(const bool value, const ui32 count) {
     if (!count) {
         return;

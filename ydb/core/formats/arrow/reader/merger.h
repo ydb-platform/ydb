@@ -13,6 +13,7 @@ concept MergeResultBuilder = requires(const T& constT, T& mutT, const std::share
     { constT.ValidateDataSchema(schema) } -> std::same_as<void>;
     { mutT.AddRecord(cursor) } -> std::same_as<void>;
     { mutT.SkipRecord(cursor) } -> std::same_as<void>;
+    { mutT.RevokeLastAdded() } -> std::same_as<void>;
 };
 
 class TMergePartialStream {
@@ -49,7 +50,8 @@ private:
         Y_ABORT_UNLESS(!SortHeap.Current().IsControlPoint());
         CheckSequenceInDebug(SortHeap.Current().GetKeyColumns());
 
-        const ui64 startPosition = SortHeap.Current().GetKeyColumns().GetPosition();
+        const ui64 startKeyPosition = SortHeap.Current().GetKeyColumns().GetPosition();
+        ui64 winnerVersionPosition = SortHeap.Current().GetVersionColumns().GetPosition();
         const TSortableScanData* startSorting = SortHeap.Current().GetKeyColumns().GetSorting().get();
         const TSortableScanData* startVersion = SortHeap.Current().GetVersionColumns().GetSorting().get();
 
@@ -63,7 +65,7 @@ private:
                 }
                 SortHeap.Next();
                 if (SortHeap.Empty() ||
-                    SortHeap.Current().GetKeyColumns().Compare(*startSorting, startPosition) != std::partial_ordering::equivalent) {
+                    SortHeap.Current().GetKeyColumns().Compare(*startSorting, startKeyPosition) != std::partial_ordering::equivalent) {
                     skippedPk = true;
                 }
             }
@@ -91,23 +93,40 @@ private:
         SortHeap.Next();
 
         while (
-            SortHeap.Size() && (SortHeap.Current().GetKeyColumns().Compare(*startSorting, startPosition) == std::partial_ordering::equivalent)) {
-            if (builder) {
-                builder->SkipRecord(SortHeap.Current());
-            }
-            //            YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD, "",
-            //                {"keySkip1", SortHeap.Current().GetKeyColumns().DebugJson().GetStringRobust()});
+            SortHeap.Size() && !SortHeap.Current().IsControlPoint() &&
+            (SortHeap.Current().GetKeyColumns().Compare(*startSorting, startKeyPosition) == std::partial_ordering::equivalent)) {
             auto& anotherIterator = SortHeap.Current();
-            if (PossibleSameVersionFlag) {
-                YDB_LOG_VERIFY(anotherIterator.GetVersionColumns().Compare(*startVersion, startPosition) != std::partial_ordering::greater,
-                    {"r", startVersion->BuildCursor(startPosition).DebugJson()},
-                    {"a", anotherIterator.GetVersionColumns().DebugJson()},
-                    {"key", startSorting->BuildCursor(startPosition).DebugJson()});
+            const std::partial_ordering versionCmp = anotherIterator.GetVersionColumns().Compare(*startVersion, winnerVersionPosition);
+            if (versionCmp == std::partial_ordering::greater) {
+                // The portion is ordered by key, not by snapshot. A later duplicate can be the newest version.
+                if (foundResult && builder) {
+                    builder->RevokeLastAdded();
+                }
+                foundResult = false;
+                if (!anotherIterator.IsDeleted()) {
+                    foundResult = true;
+                    if (builder) {
+                        builder->AddRecord(anotherIterator);
+                    }
+                    if (resultScanData && resultPosition) {
+                        *resultScanData = anotherIterator.GetKeyColumns().GetSorting();
+                        *resultPosition = anotherIterator.GetKeyColumns().GetPosition();
+                    }
+                } else if (builder) {
+                    builder->SkipRecord(anotherIterator);
+                }
+                winnerVersionPosition = anotherIterator.GetVersionColumns().GetPosition();
+                startVersion = anotherIterator.GetVersionColumns().GetSorting().get();
             } else {
-                YDB_LOG_VERIFY(anotherIterator.GetVersionColumns().Compare(*startVersion, startPosition) == std::partial_ordering::less,
-                    {"r", startVersion->BuildCursor(startPosition).DebugJson()},
-                    {"a", anotherIterator.GetVersionColumns().DebugJson()},
-                    {"key", startSorting->BuildCursor(startPosition).DebugJson()});
+                if (builder) {
+                    builder->SkipRecord(anotherIterator);
+                }
+                if (!PossibleSameVersionFlag) {
+                    YDB_LOG_VERIFY(versionCmp == std::partial_ordering::less,
+                        {"r", startVersion->BuildCursor(winnerVersionPosition).DebugJson()},
+                        {"a", anotherIterator.GetVersionColumns().DebugJson()},
+                        {"key", startSorting->BuildCursor(startKeyPosition).DebugJson()});
+                }
             }
             SortHeap.Next();
         }

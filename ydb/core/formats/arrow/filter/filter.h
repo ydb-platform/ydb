@@ -113,6 +113,8 @@ public:
 
     void Append(const TColumnFilter& filter);
     void Add(const bool value, const ui32 count = 1);
+    // Drops the last record. Runs alternate, so the previous run has the opposite value.
+    void PopLast();
     std::optional<ui32> GetFilteredCount() const;
     ui32 GetFilteredCountVerified() const;
     const std::vector<bool>& BuildSimpleFilter() const;

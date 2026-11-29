@@ -534,6 +534,30 @@ std::shared_ptr<arrow::RecordBatch> ExtractBatch(std::shared_ptr<arrow::Table> t
     return batch;
 }
 
+std::shared_ptr<arrow::RecordBatch> MakeKeySnapBatch(const std::vector<ui64>& keys, const std::vector<ui64>& snaps) {
+    UNIT_ASSERT_VALUES_EQUAL(keys.size(), snaps.size());
+    arrow::UInt64Builder keyBuilder;
+    arrow::UInt64Builder snapBuilder;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        UNIT_ASSERT(keyBuilder.Append(keys[i]).ok());
+        UNIT_ASSERT(snapBuilder.Append(snaps[i]).ok());
+    }
+    auto schema = arrow::schema({arrow::field("key", arrow::uint64()), arrow::field("snap", arrow::uint64())});
+    return arrow::RecordBatch::Make(schema, keys.size(),
+        {keyBuilder.Finish().ValueOrDie(), snapBuilder.Finish().ValueOrDie()});
+}
+
+std::shared_ptr<arrow::RecordBatch> MergeKeySnap(const std::vector<std::shared_ptr<arrow::RecordBatch>>& batches) {
+    auto sortSchema = arrow::schema({arrow::field("key", arrow::uint64())});
+    NArrow::NMerger::TRecordBatchBuilder builder(batches.front()->schema()->fields());
+    NArrow::NMerger::TMergePartialStream merger(sortSchema, batches.front()->schema(), false, {"snap"}, std::nullopt, std::nullopt);
+    for (auto&& batch : batches) {
+        merger.AddSource(batch, nullptr, NArrow::NMerger::TIterationOrder::Forward(0));
+    }
+    merger.DrainAll(builder);
+    return builder.Finalize();
+}
+
 std::shared_ptr<arrow::RecordBatch> AddSnapColumn(const std::shared_ptr<arrow::RecordBatch>& batch, ui64 snap) {
     auto snapColumn = NArrow::MakeUI64Array(snap, batch->num_rows());
     auto result = batch->AddColumn(batch->num_columns(), "snap", snapColumn);
@@ -1058,6 +1082,46 @@ Y_UNIT_TEST_SUITE(ArrowTest) {
             auto counts = CountValues(std::static_pointer_cast<arrow::UInt64Array>(sorted->GetColumnByName("snap")));
             UNIT_ASSERT_VALUES_EQUAL(counts[1], 3);
         }
+    }
+
+    // Two portions, one key. The heap must emit the greater snapshot first, so compaction does not abort.
+    Y_UNIT_TEST(SameKeyNewerSnapshotFromAnotherPortion) {
+        const ui64 oldSnap = 1795718144970;
+        const ui64 newSnap = 1795971751700;
+        auto sorted = MergeKeySnap({MakeKeySnapBatch({1}, {oldSnap}), MakeKeySnapBatch({1}, {newSnap})});
+        UNIT_ASSERT_VALUES_EQUAL(sorted->num_rows(), 1);
+        auto snap = std::static_pointer_cast<arrow::UInt64Array>(sorted->GetColumnByName("snap"));
+        UNIT_ASSERT_VALUES_EQUAL(snap->Value(0), newSnap);
+    }
+
+    // One portion, same key, newer snapshot already first. The following duplicate is older, so the check passes.
+    Y_UNIT_TEST(SameKeyNewerSnapshotFirstInOnePortion) {
+        const ui64 oldSnap = 1795718144970;
+        const ui64 newSnap = 1795971751700;
+        auto sorted = MergeKeySnap({MakeKeySnapBatch({1, 1}, {newSnap, oldSnap})});
+        UNIT_ASSERT_VALUES_EQUAL(sorted->num_rows(), 1);
+        auto snap = std::static_pointer_cast<arrow::UInt64Array>(sorted->GetColumnByName("snap"));
+        UNIT_ASSERT_VALUES_EQUAL(snap->Value(0), newSnap);
+    }
+
+    // One portion stores the older snapshot first. The merge keeps the newest snapshot instead of aborting.
+    Y_UNIT_TEST(SameKeyOlderSnapshotFirstInOnePortionKeepsNewest) {
+        const ui64 oldSnap = 1795718144970;
+        const ui64 newSnap = 1795971751700;
+        auto sorted = MergeKeySnap({MakeKeySnapBatch({1, 1}, {oldSnap, newSnap})});
+        UNIT_ASSERT_VALUES_EQUAL(sorted->num_rows(), 1);
+        auto snap = std::static_pointer_cast<arrow::UInt64Array>(sorted->GetColumnByName("snap"));
+        UNIT_ASSERT_VALUES_EQUAL(snap->Value(0), newSnap);
+    }
+
+    Y_UNIT_TEST(SameKeyMaxSnapshotWinsInsidePortion) {
+        const ui64 oldest = 1;
+        const ui64 middle = 2;
+        const ui64 newest = 3;
+        auto sorted = MergeKeySnap({MakeKeySnapBatch({7, 7, 7}, {oldest, newest, middle})});
+        UNIT_ASSERT_VALUES_EQUAL(sorted->num_rows(), 1);
+        auto snap = std::static_pointer_cast<arrow::UInt64Array>(sorted->GetColumnByName("snap"));
+        UNIT_ASSERT_VALUES_EQUAL(snap->Value(0), newest);
     }
 }
 

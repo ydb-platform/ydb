@@ -80,7 +80,31 @@ TString TFiltersBuilder::DebugString() const {
 
 void TFiltersBuilder::AddRecord(const NArrow::NMerger::TBatchIterator& cursor) {
     AddImpl(cursor.GetSourceId(), true);
+    LastAddedPortion = cursor.GetSourceId();
     ++RowsAdded;
+}
+
+void TFiltersBuilder::RevokeLastAdded() {
+    YDB_LOG_VERIFY(LastAddedPortion);
+    const ui64 portionId = *LastAddedPortion;
+    auto filterIt = Filters.find(portionId);
+    if (filterIt == Filters.end()) {
+        auto readyIt = ReadyFilters.find(portionId);
+        YDB_LOG_VERIFY(readyIt != ReadyFilters.end());
+        const ui64 rowsCount = readyIt->second.GetRecordsCountVerified();
+        auto filter = std::move(readyIt->second);
+        ReadyFilters.erase(readyIt);
+        filterIt = Filters.emplace(portionId, TFilterInfo{ rowsCount, std::move(filter) }).first;
+    }
+    filterIt->second.Filter.PopLast();
+    filterIt->second.Filter.Add(false);
+    if (filterIt->second.RowsCount == filterIt->second.Filter.GetRecordsCount().value_or(0)) {
+        ReadyFilters.emplace(portionId, std::move(filterIt->second.Filter));
+        Filters.erase(filterIt);
+    }
+    --RowsAdded;
+    ++RowsSkipped;
+    LastAddedPortion.reset();
 }
 
 void TFiltersBuilder::SkipRecord(const NArrow::NMerger::TBatchIterator& cursor) {

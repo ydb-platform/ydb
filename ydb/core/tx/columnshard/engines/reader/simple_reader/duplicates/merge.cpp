@@ -8,6 +8,7 @@ namespace NKikimr::NOlap::NReader::NSimple::NDuplicateFiltering {
 class TFiltersBuilder {
 private:
     THashMap<ui64, NArrow::TColumnFilter> Filters;
+    std::optional<ui64> LastAddedPortion;
     YDB_READONLY(ui64, RowsAdded, 0);
     YDB_READONLY(ui64, RowsSkipped, 0);
     bool IsDone = false;
@@ -21,12 +22,24 @@ private:
 public:
     void AddRecord(const NArrow::NMerger::TBatchIterator& cursor) {
         AddImpl(cursor.GetSourceId(), true);
+        LastAddedPortion = cursor.GetSourceId();
         ++RowsAdded;
     }
 
     void SkipRecord(const NArrow::NMerger::TBatchIterator& cursor) {
         AddImpl(cursor.GetSourceId(), false);
         ++RowsSkipped;
+    }
+
+    void RevokeLastAdded() {
+        YDB_LOG_VERIFY(LastAddedPortion);
+        auto* filter = Filters.FindPtr(*LastAddedPortion);
+        YDB_LOG_VERIFY(filter);
+        filter->PopLast();
+        filter->Add(false);
+        --RowsAdded;
+        ++RowsSkipped;
+        LastAddedPortion.reset();
     }
 
     void ValidateDataSchema(const std::shared_ptr<arrow::Schema>& /*schema*/) const {

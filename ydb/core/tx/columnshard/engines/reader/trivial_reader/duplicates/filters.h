@@ -4,6 +4,8 @@
 
 #include <ydb/core/formats/arrow/reader/batch_iterator.h>
 
+#include <optional>
+
 namespace NKikimr::NOlap::NReader::NTrivial::NDuplicateFiltering {
 
 class TFilterAccumulator: TMoveOnly {
@@ -40,6 +42,7 @@ private:
 
     THashMap<ui64, TFilterInfo> Filters;
     THashMap<ui64, NArrow::TColumnFilter> ReadyFilters;
+    std::optional<ui64> LastAddedPortion;
     YDB_READONLY(ui64, RowsAdded, 0);
     YDB_READONLY(ui64, RowsSkipped, 0);
 
@@ -50,6 +53,7 @@ public:
 
     void AddRecord(const NArrow::NMerger::TBatchIterator& cursor);
     void SkipRecord(const NArrow::NMerger::TBatchIterator& cursor);
+    void RevokeLastAdded();
     void ValidateDataSchema(const std::shared_ptr<arrow::Schema>& /*schema*/) const;
     bool IsBufferExhausted() const;
     void AddSource(const ui64 portionId, ui64 rowsCount);

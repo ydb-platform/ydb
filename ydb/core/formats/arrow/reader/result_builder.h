@@ -15,6 +15,8 @@ namespace NKikimr::NArrow::NMerger {
 class TRecordBatchBuilder {
 private:
     std::vector<std::unique_ptr<arrow::ArrayBuilder>> Builders;
+    // Rows committed before the current builder, kept when the last added record is replaced.
+    std::vector<std::vector<std::shared_ptr<arrow::Array>>> FinishedColumns;
     YDB_READONLY_DEF(std::vector<std::shared_ptr<arrow::Field>>, Fields);
     YDB_READONLY(ui32, RecordsCount, 0);
     YDB_ACCESSOR_DEF(std::optional<ui32>, MemoryBufferLimit);
@@ -68,5 +70,6 @@ public:
     void ValidateDataSchema(const std::shared_ptr<arrow::Schema>& schema) const;
     void AddRecord(const TBatchIterator& cursor);
     void SkipRecord(const TBatchIterator& cursor);
+    void RevokeLastAdded();
 };
 }

@@ -101,8 +101,8 @@ class CodecovSuitesTest(unittest.TestCase):
                 ["ydb/public/sdk/cppx", "other/ydb/public/sdk/cpp"],
             ),
             "cli": (
-                ["ydb/apps/ydb", "ydb/apps/ydb/commands", "ydb/public/lib/ydb_cli"],
-                ["ydb/apps/ydbx", "ydb/public/lib/ydb_clix"],
+                ["ydb/apps/ydb", "ydb/apps/ydb/commands", "ydb/apps/ydb/experimental_tools", "ydb/public/lib/ydb_cli"],
+                ["ydb/apps/ydbx", "ydb/public/lib/ydb_clix", "ydb/apps/ydb/experimental", "ydb/apps/ydb/experimental/ydb"],
             ),
             "cli_workload": (
                 ["ydb/library/workload", "ydb/library/workload/tpcc"],
@@ -313,6 +313,7 @@ end_of_record
         }
         common_unowned = [
             "/repo/ydb/core/base/appdata.cpp",
+            "/repo/ydb/apps/ydb/experimental/ydb/main.cpp",
             "/repo/library/cpp/threading/future.cpp",
             "/repo/contrib/libs/abseil/status.cpp",
         ]
@@ -693,6 +694,7 @@ class WorkflowContractTest(unittest.TestCase):
             name: [f"{prefix}**" for prefix in cfg["lcov_prefixes"]]
             for name, cfg in SUITES.items()
         }
+        expected["cli"].append("!ydb/apps/ydb/experimental/**")
         self.assertEqual(flags, expected)
 
         expected_project_thresholds = {
@@ -760,6 +762,7 @@ class WorkflowContractTest(unittest.TestCase):
         expected_paths = [
             "ydb/public/sdk/cpp/**",
             "ydb/apps/ydb/**",
+            "!ydb/apps/ydb/experimental/**",
             "ydb/public/lib/ydb_cli/**",
             "ydb/tests/functional/ydb_cli/**",
             "ydb/library/workload/**",

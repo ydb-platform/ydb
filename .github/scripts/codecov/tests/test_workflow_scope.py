@@ -16,6 +16,7 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 PRODUCT_PATHS = [
     "ydb/public/sdk/cpp/**",
     "ydb/apps/ydb/**",
+    "!ydb/apps/ydb/experimental/**",
     "ydb/public/lib/ydb_cli/**",
     "ydb/tests/functional/ydb_cli/**",
     "ydb/library/workload/**",
@@ -129,6 +130,7 @@ class WorkflowScopeTest(unittest.TestCase):
             ".github/workflows/build.yml", ".github/scripts/unrelated_helper.py",
             ".github/config/muted_ya.txt", ".github/codecov.yml.bak",
             "ydb/apps/ydbx/main.cpp", "ydb/public/sdk/cppx/client.cpp",
+            "ydb/apps/ydb/experimental/ydb/main.cpp",
             "ydb/public/lib/ydb_clix/main.cpp", "ydb/library/workloads/main.cpp",
         ]
         for path in paths:

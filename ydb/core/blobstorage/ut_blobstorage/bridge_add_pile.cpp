@@ -2,6 +2,7 @@
 
 #include <ydb/core/blobstorage/base/blobstorage_console_events.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/library/ydb_issue/issue_helpers.h>
 
 #include <util/generic/scope.h>
 
@@ -55,10 +56,13 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
         const TString diagnostic = "FLAT_HIVE tablet 72057594037968897 has no eligible bootstrap node in pile 'pile_2'";
         auto checkWarning = [&](const TResult& result) {
             UNIT_ASSERT_EQUAL_C(result.GetStatus(), TResult::OK, result.GetErrorReason());
-            const auto& warnings = result.GetReplaceStorageConfig().GetWarnings();
-            UNIT_ASSERT_VALUES_EQUAL(warnings.size(), 1);
-            UNIT_ASSERT_STRING_CONTAINS(warnings.Get(0), diagnostic);
-            return warnings.Get(0);
+            const auto& issues = result.GetReplaceStorageConfig().GetIssues();
+            UNIT_ASSERT_VALUES_EQUAL(issues.size(), 1);
+            const auto& issue = issues.Get(0);
+            UNIT_ASSERT_VALUES_EQUAL(issue.severity(), static_cast<ui32>(NYql::TSeverityIds::S_WARNING));
+            UNIT_ASSERT_VALUES_EQUAL(issue.issue_code(), static_cast<ui32>(NKikimrIssues::TIssuesIds::WARNING));
+            UNIT_ASSERT_STRING_CONTAINS(issue.message(), diagnostic);
+            return issue.message();
         };
 
         const auto dryRun = replace(candidate, true, false);

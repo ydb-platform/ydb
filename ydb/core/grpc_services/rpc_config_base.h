@@ -209,7 +209,7 @@ protected:
         auto *self = Self();
         auto& record = ev->Get()->Record;
         if constexpr (std::is_same_v<TResultRecord, Ydb::Config::ReplaceConfigResult>) {
-            RaiseConfigWarnings(record.GetReplaceStorageConfig().GetWarnings());
+            RaiseConfigIssues(record.GetReplaceStorageConfig().GetIssues());
         }
         if (auto status = record.GetStatus(); status == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::CONTINUE_BSC) {
             // continue with BSC
@@ -224,11 +224,10 @@ protected:
         }
     }
 
-    void RaiseConfigWarnings(const google::protobuf::RepeatedPtrField<TString>& warnings) {
-        for (const auto& warning : warnings) {
-            TBase::Request_->RaiseIssue(NYql::TIssue(warning).SetCode(
-                NKikimrIssues::TIssuesIds::WARNING, NYql::TSeverityIds::S_WARNING));
-        }
+    void RaiseConfigIssues(const google::protobuf::RepeatedPtrField<TYdbIssueMessageType>& messages) {
+        NYql::TIssues issues;
+        NYql::IssuesFromMessage(messages, issues);
+        TBase::Request_->RaiseIssues(issues);
     }
 
     NTabletPipe::TClientConfig GetPipeConfig() {
@@ -354,7 +353,7 @@ protected:
         auto *self = Self();
         if constexpr (std::is_same_v<TResultRecord, Ydb::Config::ReplaceConfigResult>) {
             const auto& record = ev->Get()->Record;
-            RaiseConfigWarnings(record.GetWarnings());
+            RaiseConfigIssues(record.GetIssues());
             if (record.GetStatus() == NKikimrBlobStorage::TEvControllerReplaceConfigResponse::Success) {
                 TResultRecord result;
                 self->ReplyWithResult(Ydb::StatusIds::SUCCESS, result, self->ActorContext());

@@ -1,6 +1,7 @@
 #include "console_interaction.h"
 #include "impl.h"
 
+#include <ydb/library/ydb_issue/issue_helpers.h>
 #include <ydb/library/yaml_config/public/yaml_config.h>
 #include <ydb/library/yaml_config/yaml_config.h>
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
@@ -768,8 +769,8 @@ namespace NKikimr::NBsController {
         if (disabledConfigV2) {
             resp->Record.SetDisabledConfigV2(true);
         }
-        for (auto& warning : ReplaceConfigWarnings) {
-            resp->Record.AddWarnings(std::move(warning));
+        for (const auto& warning : ReplaceConfigWarnings) {
+            NYql::IssueToMessage(MakeIssue(NKikimrIssues::TIssuesIds::WARNING, warning), resp->Record.AddIssues());
         }
         ReplaceConfigWarnings.clear();
         Self.Send(ClientId, resp.release());

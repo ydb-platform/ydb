@@ -6,6 +6,7 @@
 #include <ydb/core/util/address_classifier.h>
 
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/ydb_issue/issue_helpers.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
@@ -655,8 +656,9 @@ namespace NKikimr::NStorage {
         if (callback) {
             callback(&record);
         }
-        for (auto& warning : ReplaceConfigWarnings) {
-            record.MutableReplaceStorageConfig()->AddWarnings(std::move(warning));
+        for (const auto& warning : ReplaceConfigWarnings) {
+            NYql::IssueToMessage(MakeIssue(NKikimrIssues::TIssuesIds::WARNING, warning),
+                record.MutableReplaceStorageConfig()->AddIssues());
         }
 
         YDB_LOG_DEBUG("Finish",

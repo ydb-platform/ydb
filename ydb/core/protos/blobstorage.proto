@@ -12,6 +12,7 @@ import "ydb/core/protos/node_whiteboard.proto";
 import "ydb/core/scheme/protos/pathid.proto";
 import "google/protobuf/any.proto";
 import "ydb/public/api/protos/annotations/sensitive.proto";
+import "ydb/public/api/protos/ydb_issue_message.proto";
 
 package NKikimrBlobStorage;
 option java_package = "ru.yandex.kikimr.proto";
@@ -1580,7 +1581,7 @@ message TEvControllerReplaceConfigResponse {
     optional EStatus Status = 1;
     optional string ErrorReason = 2;
     optional bool DisabledConfigV2 = 3; // set along with InvalidRequest when Configuration V2 is disabled and BSC can't process this query
-    repeated string Warnings = 4;
+    repeated Ydb.Issue.IssueMessage Issues = 4;
 }
 
 message TEvControllerValidateConfigRequest {

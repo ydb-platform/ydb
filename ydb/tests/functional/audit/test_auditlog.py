@@ -388,9 +388,12 @@ selector_config: []
     '''
 
 
+AUDIT_TEST_SECRET = 'audit-test-secret'
+
+
 @pytest.fixture(scope='module')
 def _bad_dynconfig():
-    return '''
+    return f'''
 ---
 123metadata:
   kind: MainConfig
@@ -398,6 +401,7 @@ def _bad_dynconfig():
   version: %s
 config:
   yaml_config_enabled: true
+  secret_key: {AUDIT_TEST_SECRET}
 allowed_labels:
   node_id:
     type: string
@@ -433,8 +437,10 @@ def test_broken_dynconfig(ydb_cluster, prepared_test_env, pool_fixture, config_f
             pass
 
     print(capture_audit.captured, file=sys.stderr)
-    cfg = json.dumps(config)
-    assert cfg in capture_audit.captured
+    records = [json.loads(line.split(': ', 1)[1]) for line in capture_audit.captured.splitlines()]
+    expected_config = '"[REDACTED]"' if config_fixture == '_bad_dynconfig' else config
+    assert {r['new_config'] for r in records if r.get('operation') == 'REPLACE DYNCONFIG'} == {expected_config}
+    assert AUDIT_TEST_SECRET not in capture_audit.captured
 
 
 def test_create_and_remove_tenant(ydb_cluster):

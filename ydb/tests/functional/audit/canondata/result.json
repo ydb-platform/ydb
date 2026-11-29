@@ -45,9 +45,14 @@
     "test_canonical_records.test_kill_tablet_using_developer_ui": {
         "uri": "file://test_canonical_records.test_kill_tablet_using_developer_ui/audit_log.json"
     },
-    "test_canonical_records.test_replace_config": {
-        "uri": "file://test_canonical_records.test_replace_config/audit_log.json"
-    },
+    "test_canonical_records.test_replace_config": [
+        {
+            "uri": "file://test_canonical_records.test_replace_config/audit_log.json"
+        },
+        {
+            "uri": "file://test_canonical_records.test_replace_config/audit_log.1.json"
+        }
+    ],
     "test_canonical_records.test_restart_pdisk": {
         "uri": "file://test_canonical_records.test_restart_pdisk/audit_log.json"
     },

@@ -164,11 +164,12 @@ def test_replace_config(ydb_cluster):
                 except Unauthorized:
                     pass
 
-    capture_audit = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path)
-    with capture_audit:
+    capture_grpc = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, ['grpc-proxy'])
+    capture_console = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, ['console'])
+    with capture_grpc, capture_console:
         call_replace_config(OTHER_TOKEN)
         call_replace_config(TOKEN)
-    return capture_audit.canonize()
+    return capture_grpc.canonize(), capture_console.canonize()
 
 
 def test_create_drop_and_alter_table(ydb_cluster):

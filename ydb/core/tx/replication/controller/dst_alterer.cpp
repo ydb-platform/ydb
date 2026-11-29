@@ -310,12 +310,16 @@ public:
                 return DestinationMissing();
             }
             if (DesiredState == TReplication::EState::Done
-                && FailoverMode != NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE
-                && YdbProxy)
+                && FailoverMode != NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE)
             {
                 // Consistent failover: detach only after the mirror consumer has
-                // consumed the whole source backlog.
-                return CheckDrained();
+                // consumed the whole source backlog. The alter resets credentials,
+                // so the proxy may not exist yet and arrives via TEvUpdateYdbProxy.
+                if (YdbProxy) {
+                    return CheckDrained();
+                }
+                WaitingForProxy = true;
+                return Become(&TThis::StateBase);
             }
             return AllocateTxId();
         }
@@ -338,6 +342,14 @@ public:
         case TReplication::EState::Error:
         case TReplication::EState::Removing:
             return Success();
+        }
+    }
+
+    void Handle(TEvPrivate::TEvUpdateYdbProxy::TPtr& ev) {
+        YdbProxy = ev->Get()->YdbProxy;
+        if (WaitingForProxy && YdbProxy) {
+            WaitingForProxy = false;
+            CheckDrained();
         }
     }
 
@@ -393,6 +405,7 @@ public:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
+            hFunc(TEvPrivate::TEvUpdateYdbProxy, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
@@ -407,13 +420,14 @@ private:
     const TPathId ReplicationPathId;
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
-    const TActorId YdbProxy;
+    TActorId YdbProxy;
     const ui8 FailoverMode;
     NKikimrSchemeOp::TModifyScheme TopicTx;
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     ui64 TxId = 0;
     bool WaitingForCompletion = false;
+    bool WaitingForProxy = false;
     TActorId PipeCache;
     TString AlterError;
     static constexpr auto RetryInterval = TDuration::Seconds(10);

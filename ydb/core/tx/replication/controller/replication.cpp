@@ -203,10 +203,14 @@ public:
         if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused)) {
             // Forced DONE only needs local destination cleanup. In particular,
             // unresolved source credentials must not prevent it after restart.
-            if (!Database) {
-                ResolveDatabase(ctx);
+            // Consistent DONE falls through: it needs the source proxy to watch
+            // the mirror consumer drain the backlog before detaching.
+            if (DoneFailoverMode == NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE) {
+                if (!Database) {
+                    ResolveDatabase(ctx);
+                }
+                return ProgressTargets(ctx);
             }
-            return ProgressTargets(ctx);
         }
 
         if (!YdbProxy && !(State == EState::Removing && !HasSourceStreams())) {

@@ -47,6 +47,7 @@ class TMirrorReaderFactory : public NPQ::TPersQueueMirrorReaderFactory {
         NThreading::TFuture<void> WaitEvent() override {
             TGuard<TMutex> guard(Factory.Mutex);
             if (Factory.IsPaused(Partition)) {
+                Factory.CountPauseHit();
                 return Factory.Resumed.GetFuture();
             }
             return Session->WaitEvent();
@@ -55,6 +56,7 @@ class TMirrorReaderFactory : public NPQ::TPersQueueMirrorReaderFactory {
         std::optional<TEvent> GetEvent(bool block, size_t maxByteSize) override {
             TGuard<TMutex> guard(Factory.Mutex);
             if (Factory.IsPaused(Partition)) {
+                Factory.CountPauseHit();
                 return std::nullopt;
             }
             return Session->GetEvent(block, maxByteSize);
@@ -118,14 +120,24 @@ public:
         }
     }
 
+    size_t GetPauseHits() const {
+        TGuard<TMutex> guard(Mutex);
+        return PauseHits;
+    }
+
 private:
     bool IsPaused(ui32 partition) const {
         return Resumed.Initialized() && (!PausedPartition || *PausedPartition == partition);
     }
 
+    void CountPauseHit() const {
+        ++PauseHits;
+    }
+
     mutable TMutex Mutex;
     std::optional<ui32> PausedPartition;
     NThreading::TPromise<void> Resumed;
+    mutable size_t PauseHits = 0;
 };
 
 class TTopicMirroringFixture {
@@ -299,7 +311,7 @@ public:
         UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
         for (const auto state : {TReplication::EState::Ready, TReplication::EState::Done}) {
             Destination.GetRuntime().Register(CreateDstTopicAlterer(Destination.GetSender(), SchemeShard,
-                1, 1, pathId, state, {}));
+                1, 1, pathId, state, {}, {}, NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE));
             const auto result = Destination.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(Destination.GetSender());
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, state == TReplication::EState::Ready
                 ? NKikimrScheme::StatusPathDoesNotExist : NKikimrScheme::StatusSuccess);
@@ -834,6 +846,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
 
         mirrorReader.Pause();
         Y_DEFER { mirrorReader.Resume(); };
+        test.Wait([&] { return mirrorReader.GetPauseHits() > 0; }, "mirror reader pause observed");
         test.Write({"pending"});
 
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'CONSISTENT');");
@@ -854,6 +867,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
 
         mirrorReader.Pause();
         Y_DEFER { mirrorReader.Resume(); };
+        test.Wait([&] { return mirrorReader.GetPauseHits() > 0; }, "mirror reader pause observed");
         test.Write({"pending"});
 
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");
@@ -872,6 +886,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
 
         mirrorReader.Pause();
         Y_DEFER { mirrorReader.Resume(); };
+        test.Wait([&] { return mirrorReader.GetPauseHits() > 0; }, "mirror reader pause observed");
         test.Write({"pending"});
 
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");

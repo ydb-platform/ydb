@@ -390,8 +390,8 @@ void THive::Handle(TEvHive::TEvRequestDrainInfo::TPtr& ev) {
     auto* node = FindNode(nodeId);
     auto tenantHive = GetPipeToTenantHive(node);
     if (tenantHive) {
-        auto sender = ev->Sender;
-        NTabletPipe::SendData(sender, *tenantHive, std::move(ev)->Get());
+        // The pipe takes ownership of the request; the tenant Hive replies to the original sender with its cookie.
+        NTabletPipe::SendData(ev->Sender, *tenantHive, ev->Release().Release(), ev->Cookie);
         return;
     }
     auto response = std::make_unique<TEvHive::TEvResponseDrainInfo>();

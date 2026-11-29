@@ -2,7 +2,6 @@
 
 #include <ydb/core/formats/arrow/program/aggr_keys.h>
 #include <ydb/core/formats/arrow/program/assign_internal.h>
-#include <ydb/core/formats/arrow/program/distinct_marker.h>
 #include <ydb/core/formats/arrow/program/filter.h>
 #include <ydb/core/formats/arrow/program/projection.h>
 #include <ydb/core/formats/arrow/program/short_circuit_logic.h>
@@ -479,9 +478,14 @@ TConclusionStatus TProgramBuilder::ReadDistinct(const NKikimrSSA::TProgram::TDis
     if (!distinct.HasKeyColumn() || !distinct.GetKeyColumn().HasId() || !distinct.GetKeyColumn().GetId()) {
         return TConclusionStatus::Fail("Distinct: KeyColumn is not set");
     }
-    // DISTINCT is handled at the reader level (distinct-limit sync point).
     GetColumnInfo(distinct.GetKeyColumn());
-    Builder.Add(std::make_shared<TDistinctMarkerProcessor>(distinct.GetKeyColumn().GetId()));
+    NAggregation::TWithKeysAggregationProcessor::TBuilder aggrBuilder;
+    aggrBuilder.AddKey(distinct.GetKeyColumn().GetId());
+    auto processor = aggrBuilder.Finish();
+    if (processor.IsFail()) {
+        return processor;
+    }
+    Builder.Add(processor.DetachResult());
     return TConclusionStatus::Success();
 }
 

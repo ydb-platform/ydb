@@ -1,4 +1,3 @@
-#include "distinct_marker.h"
 #include "assign_const.h"
 #include "assign_internal.h"
 #include "aggr_keys.h"
@@ -18,6 +17,7 @@
 #include <ydb/library/formats/arrow/switch/switch_type.h>
 
 #include <library/cpp/string_utils/quote/quote.h>
+#include <algorithm>
 #include <initializer_list>
 #include <memory>
 #include <util/string/builder.h>
@@ -94,9 +94,25 @@ TGraph::TGraph(std::vector<std::shared_ptr<IResourceProcessor>>&& processors, co
         }
     }
     ++NextResourceId;
+    const auto replacesInput = [](const IResourceProcessor& processor, const ui32 resourceId) {
+        if (processor.GetProcessorType() != EProcessorType::Aggregation) {
+            return false;
+        }
+        for (const auto& input : processor.GetInput()) {
+            if (input.GetColumnId() == resourceId) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (auto&& i : processors) {
         auto node = AddNode(i);
         for (auto&& output : i->GetOutput()) {
+            // Grouping replaces key arrays while retaining their public column ids.
+            // Keep their original producers for the aggregation inputs and source optimizations.
+            if (replacesInput(*i, output.GetColumnId())) {
+                continue;
+            }
             YDB_LOG_VERIFY(Producers.emplace(output.GetColumnId(), node.get()).second);
         }
         for (auto&& input : i->GetInput()) {
@@ -116,14 +132,31 @@ TGraph::TGraph(std::vector<std::shared_ptr<IResourceProcessor>>&& processors, co
             AddEdge(inputFetcher.get(), nodeInputAssembler.get(), input.GetColumnId());
         }
     }
-    for (auto&& [_, i] : Nodes) {
-        for (auto&& p : i->GetProcessor()->GetInput()) {
-            if (i->GetProcessor()->GetProcessorType() == EProcessorType::AssembleOriginalData ||
-                i->GetProcessor()->GetProcessorType() == EProcessorType::FetchOriginalData) {
-                continue;
+    THashMap<ui32, TGraphNode*> groupedKeyProducers;
+    const auto connectInputs = [&](TGraphNode& node) {
+        for (const auto& input : node.GetProcessor()->GetInput()) {
+            const ui32 resourceId = input.GetColumnId();
+            const auto it = groupedKeyProducers.find(resourceId);
+            auto* producer = it == groupedKeyProducers.end() ? GetProducerVerified(resourceId) : it->second;
+            AddEdge(producer, &node, resourceId);
+        }
+    };
+    for (auto&& [_, node] : Nodes) {
+        if (node->Is(EProcessorType::Projection) || node->Is(EProcessorType::AssembleOriginalData) ||
+            node->Is(EProcessorType::FetchOriginalData)) {
+            continue;
+        }
+        connectInputs(*node);
+        for (const auto& output : node->GetProcessor()->GetOutput()) {
+            if (replacesInput(*node->GetProcessor(), output.GetColumnId())) {
+                groupedKeyProducers[output.GetColumnId()] = node.get();
             }
-            auto node = GetProducerVerified(p.GetColumnId());
-            AddEdge(node, i.get(), p.GetColumnId());
+        }
+    }
+    // Projection consumes the final values even when the wire program lists it before DISTINCT.
+    for (auto&& [_, node] : Nodes) {
+        if (node->Is(EProcessorType::Projection)) {
+            connectInputs(*node);
         }
     }
 }
@@ -260,7 +293,7 @@ TConclusion<bool> TGraph::OptimizeMergeFetching(TGraphNode* baseNode) {
     }
     const auto attachReserveMemory = [&](TGraphNode* fetchNode) {
         std::shared_ptr<IMemoryCalculationPolicy> policy;
-        if (baseNode->Is(EProcessorType::Filter) || baseNode->Is(EProcessorType::DistinctMarker)) {
+        if (baseNode->Is(EProcessorType::Filter)) {
             policy = std::make_shared<TFilterCalculationPolicy>();
         } else if (baseNode->Is(EProcessorType::Projection)) {
             policy = std::make_shared<TFetchingCalculationPolicy>();
@@ -337,9 +370,8 @@ TGraphNode* GetSingleInputProducer(const TGraphNode* node, const ui32 resourceId
 
 }   // namespace
 
-TGraphNode* TGraph::FindSingleSubColumnJsonKeyFetch(TGraphNode* markerNode, const ui32 dataColumnId) const {
-    const auto marker = markerNode->GetProcessorAs<TDistinctMarkerProcessor>();
-    TGraphNode* calcNode = GetSingleInputProducer(markerNode, marker->GetKeyColumnId());
+TGraphNode* TGraph::FindSingleSubColumnJsonKeyFetch(TGraphNode* aggregationNode, const ui32 keyColumnId, const ui32 dataColumnId) const {
+    TGraphNode* calcNode = GetSingleInputProducer(aggregationNode, keyColumnId);
     if (!calcNode || !calcNode->Is(EProcessorType::Calculation)) {
         return nullptr;
     }
@@ -416,12 +448,10 @@ bool TGraph::SetDictionaryOnlyOnFetch(const ui32 columnId) {
     return false;
 }
 
-// Strict: only allow dictionary-only when the entire request needs exactly one data column, and either:
-// - aggregation: that column is a group key and every aggregate is SOME(columnId), or
-// - distinct marker: a stateless DISTINCT marker on that single column, or on JsonValue(column, path) computed
-//   over the dedicated single sub-column fetch of that column (the sub-column dictionary values are the DISTINCT domain).
+// Dictionary-only fetching preserves grouping by the source column, with no aggregates or only SOME(column).
+// A computed JSON_VALUE key must be the only key and use a dedicated single sub-column fetch.
 TConclusion<bool> TGraph::OptimizeForFetchDictionaryOnly(TGraphNode* node, const THashSet<ui32>& requiredDataColumnIds) {
-    if (requiredDataColumnIds.size() != 1) {
+    if (!node->Is(EProcessorType::Aggregation) || requiredDataColumnIds.size() != 1) {
         return false;
     }
     for (const auto& [_, graphNode] : Nodes) {
@@ -431,69 +461,34 @@ TConclusion<bool> TGraph::OptimizeForFetchDictionaryOnly(TGraphNode* node, const
     }
 
     const ui32 columnId = *requiredDataColumnIds.begin();
-
-    if (node->Is(EProcessorType::DistinctMarker)) {
-        const auto distinctMarker = node->GetProcessorAs<TDistinctMarkerProcessor>();
-        if (!distinctMarker) {
-            return false;
-        }
-        if (distinctMarker->GetKeyColumnId() != columnId) {
-            TGraphNode* fetchNode = FindSingleSubColumnJsonKeyFetch(node, columnId);
-            if (!fetchNode) {
-                return false;
-            }
-            auto proc = fetchNode->GetProcessorAs<TOriginalColumnDataProcessor>();
-            if (!proc) {
-                return false;
-            }
-            const auto& addrs = proc->GetDataAddresses();
-            auto it = addrs.find(columnId);
-            if (it == addrs.end() || it->second.GetUseDictionaryOnly()) {
-                // Already dictionary-only: report no graph change so the optimizer loop terminates.
-                return false;
-            }
-            proc->SetDictionaryOnlyForColumn(columnId);
-            return true;
-        }
-    } else if (node->Is(EProcessorType::Aggregation)) {
-        const auto aggrProc = node->GetProcessorAs<NAggregation::TWithKeysAggregationProcessor>();
-        if (!aggrProc) {
-            return false;
-        }
-
-        // True only if *all* aggregations are exactly SOME(columnId)
-        auto isKeyColumnOnlyUsedInSome = [aggrProc](const ui32 columnId) -> bool {
-            bool usedInAggr = false;
-            for (const auto& aggr : aggrProc->GetAggregations()) {
-                // Every aggregation must be SOME with exactly one input
-                if (aggr.GetAggregationId() != NAggregation::EAggregate::Some) {
-                    return false;
-                }
-                const auto& inputs = aggr.GetInputs();
-                if (inputs.size() != 1) {
-                    return false;
-                }
-                if (inputs[0].GetColumnId() != columnId) {
-                    return false;
-                }
-                usedInAggr = true;
-            }
-            return usedInAggr;
-        };
-
-        if (!isKeyColumnOnlyUsedInSome(columnId)) {
-            return false;
-        }
-
-        THashSet<ui32> keyIds;
-        for (const auto& k : aggrProc->GetAggregationKeys()) {
-            keyIds.insert(k.GetColumnId());
-        }
-        if (!keyIds.contains(columnId)) {
-            return false;
-        }
-    } else {
+    const auto aggregation = node->GetProcessorAs<NAggregation::TWithKeysAggregationProcessor>();
+    const auto& keys = aggregation->GetAggregationKeys();
+    const bool hasSourceKey = std::any_of(keys.begin(), keys.end(), [columnId](const auto& key) {
+        return key.GetColumnId() == columnId;
+    });
+    if (!hasSourceKey && keys.size() != 1) {
         return false;
+    }
+    const ui32 keyColumnId = hasSourceKey ? columnId : keys.front().GetColumnId();
+    for (const auto& aggregate : aggregation->GetAggregations()) {
+        if (aggregate.GetAggregationId() != NAggregation::EAggregate::Some || aggregate.GetInputs().size() != 1 ||
+            aggregate.GetInputs().front().GetColumnId() != keyColumnId) {
+            return false;
+        }
+    }
+
+    if (keyColumnId != columnId) {
+        TGraphNode* fetchNode = FindSingleSubColumnJsonKeyFetch(node, keyColumnId, columnId);
+        if (!fetchNode) {
+            return false;
+        }
+        const auto fetch = fetchNode->GetProcessorAs<TOriginalColumnDataProcessor>();
+        const auto it = fetch->GetDataAddresses().find(columnId);
+        if (it == fetch->GetDataAddresses().end() || it->second.GetUseDictionaryOnly()) {
+            return false;
+        }
+        fetch->SetDictionaryOnlyForColumn(columnId);
+        return true;
     }
 
     return SetDictionaryOnlyOnFetch(columnId);
@@ -944,7 +939,7 @@ TConclusionStatus TGraph::OptimizeDictionaryOnlyFetching() {
 TConclusionStatus TGraph::MergeFetching() {
     std::vector<TGraphNode*> nodesToOptimize;
     for (auto&& [_, n] : Nodes) {
-        if (n->Is(EProcessorType::Filter) || n->Is(EProcessorType::DistinctMarker)) {
+        if (n->Is(EProcessorType::Filter)) {
             nodesToOptimize.emplace_back(n.get());
         }
     }

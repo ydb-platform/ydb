@@ -55,7 +55,7 @@ void TExecutionContext::Stop() {
 void TExecutionContext::Start(
     IDataSource& source, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program, const TFetchingScriptCursor& step) {
     auto readMeta = source.GetContext()->GetCommonContext()->GetReadMetadata();
-    // ItemsLimit is a distinct-key cap when DistinctMarker is present (reader sync point). SSA CutFilter
+    // ItemsLimit is a distinct-key cap when the program has DISTINCT (reader sync point). SSA CutFilter
     // would otherwise keep only that many physical rows and hide later keys in the same source.
     const std::optional<i64> ssaLimit =
         readMeta->GetProgram().GetDistinctKeyColumnIdOptional() ? std::nullopt : readMeta->GetLimitRobustOptional();

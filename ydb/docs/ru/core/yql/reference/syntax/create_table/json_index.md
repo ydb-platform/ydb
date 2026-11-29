@@ -36,3 +36,22 @@ CREATE TABLE documents (
 ```
 
 В этом примере создаётся таблица `documents` с JSON-индексом `json_idx` по колонке `payload`. Индекс будет использоваться запросами, в предикате `WHERE` которых содержатся вызовы `JSON_EXISTS` или `JSON_VALUE` по колонке `payload`.
+<<<<<<< HEAD
+=======
+
+## Пример с колонкой фильтрации {#filtered}
+
+Чтобы искать в документах конкретного пользователя, укажите `user_id` перед JSON-колонкой:
+
+```yql
+CREATE TABLE documents (
+    id Uint64 NOT NULL,
+    user_id Uint64,
+    payload JsonDocument,
+    INDEX json_idx GLOBAL USING json ON (user_id, payload),
+    PRIMARY KEY (id)
+);
+```
+
+В запросе к такому индексу нужно указать `user_id = <value>` вместе с условием по JSON. См. [пример запроса](../select/json_index.md#filtered).
+>>>>>>> da0297e33c8 (docs: update CREATE TABLE syntax and examples (#61184))

@@ -399,8 +399,8 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
         scheduled.SetPartialPermissionAllowed(allowPartial);
         scheduled.SetSchedule(request.GetSchedule());
         scheduled.SetEvictVDisks(request.GetEvictVDisks());
-        if (request.HasEvictVDisksOptions()) {
-            scheduled.MutableEvictVDisksOptions()->CopyFrom(request.GetEvictVDisksOptions());
+        if (request.HasEvictVDisksPolicy()) {
+            scheduled.MutableEvictVDisksPolicy()->CopyFrom(request.GetEvictVDisksPolicy());
         }
         scheduled.SetReason(request.GetReason());
         if (request.HasDuration())
@@ -482,7 +482,7 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
 
         bool prepared = !request.GetEvictVDisks();
         if (!prepared) {
-            prepared = CheckEvictVDisks(action, request.GetEvictVDisksOptions(), error);
+            prepared = CheckEvictVDisks(action, request.GetEvictVDisksPolicy(), error);
         }
 
         if (prepared && CheckAction(action, opts, error, ctx)) {
@@ -718,7 +718,7 @@ bool TCms::CheckAccess(const TString &token,
     return false;
 }
 
-bool TCms::CheckEvictVDisks(const TAction &action, const TEvictVDisksOptions &options, TErrorInfo &error) const {
+bool TCms::CheckEvictVDisks(const TAction &action, const TEvictVDisksPolicy &policy, TErrorInfo &error) const {
     if (!State->Sentinel) {
         error.Code = TStatus::ERROR;
         error.Reason = "Unable to evict vdisks while Sentinel (self heal) is disabled";
@@ -745,7 +745,7 @@ bool TCms::CheckEvictVDisks(const TAction &action, const TEvictVDisksOptions &op
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
         for (const auto &vdiskId : node->VDisks) {
             // Only skip waiting; static VDisks still participate in availability checks.
-            if (options.GetSkipWaitingForStaticVDiskEviction() && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
+            if (policy.GetSkipWaitingForStaticVDiskEviction() && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
                 continue;
             }
 

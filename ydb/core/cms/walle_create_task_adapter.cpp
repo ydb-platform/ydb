@@ -130,7 +130,7 @@ private:
         request->Record.SetDryRun(task.GetDryRun());
         request->Record.SetEvictVDisks(task.GetDrainData());
         if (task.HasDrainPolicy()) {
-            request->Record.MutableEvictVDisksOptions()->SetSkipWaitingForStaticVDiskEviction(task.GetDrainPolicy().GetAllowStaticVDisksToRemain());
+            request->Record.MutableEvictVDisksPolicy()->SetSkipWaitingForStaticVDiskEviction(task.GetDrainPolicy().GetAllowStaticVDisksToRemain());
         }
         const auto &action = task.GetAction();
         if (action == "temporary-unreachable") {

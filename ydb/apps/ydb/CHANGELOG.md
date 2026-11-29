@@ -1,3 +1,4 @@
+* `ydb admin cluster config replace` rejects bridge configurations that leave a system tablet without an eligible bootstrap node in a pile. Use `--force` to proceed with a warning.
 
 ## 2.36.0 ##
 
@@ -17,7 +18,6 @@
 * Added `ydb admin cluster bridge destroy-pile` command to destroy a DISCONNECTED pile along with all its data.
 * Added `ydb admin cluster bridge provision-pile` command to provision a pile listed in the bridge config in a running bridged cluster.
 * Renamed `ydb admin cluster bridge rejoin` to `ydb admin cluster bridge join-pile`; `rejoin` remains available as an alias.
-* `ydb admin cluster config replace` rejects bridge configurations that leave a system tablet without an eligible bootstrap node in a pile. Use `--force` to proceed with a warning.
 
 ## 2.35.0 ##
 

@@ -1221,8 +1221,8 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_C(StringArrayFieldContains(*readOp, "ReadRanges", "({a: 5}, {a: +∞})"), plan);
         const auto& columns = readOp->GetMapSafe().at("Columns").GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL_C(columns.size(), 1, plan);
-        // The range-only key is not live after pushdown, so its display name retains an IU suffix.
-        UNIT_ASSERT_C(columns.front().GetStringSafe().StartsWith("t1.a_"), plan);
+        // The range-only key is not live after pushdown, but the scan still shows it: no IU suffix.
+        UNIT_ASSERT_VALUES_EQUAL_C(columns.front().GetStringSafe(), "t1.a", plan);
         UNIT_ASSERT_C(readOp->GetMapSafe().contains("A-Rows"), plan);
         UNIT_ASSERT_C(readOp->GetMapSafe().at("A-Rows").GetDoubleSafe() > 0, plan);
         UNIT_ASSERT_C(readOp->GetMapSafe().contains("A-Size"), plan);

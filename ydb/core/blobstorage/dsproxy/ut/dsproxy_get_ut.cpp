@@ -43,6 +43,8 @@ Y_UNIT_TEST(VGetTracePreservesPerItemNoData) {
         TVector<NWilson::NTraceProto::Span> spans;
         const auto observer = runtime.AddObserver<NWilson::TEvWilson>([&](NWilson::TEvWilson::TPtr& ev) {
             spans.push_back(ev->Get()->Span);
+            // Consume each export once instead of revisiting an edge event.
+            ev.Reset();
         });
         const TLogoBlobID id(1, 1, 1, 0, 1024, 0);
         auto request = state.CreateGetRequest({id}, false);

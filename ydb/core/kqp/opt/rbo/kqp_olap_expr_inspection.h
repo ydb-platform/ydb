@@ -48,8 +48,19 @@ TOlapFilterInspection InspectOlapProcessLambda(const NYql::TExprNode::TPtr& lamb
 
 TString FormatOlapFilter(const NYql::NNodes::TKqpOlapFilter& filter, const TOlapFormatOptions& options = {});
 
-// Renders Apply(Udf("Re2.Match"|"Re2.Grep", <pattern>), value) as `value [I]LIKE "p"` (pattern from Re2.PatternFromLike)
-// or `value REGEXP "p"`. formatValue renders the matched value; returns nullopt when the shape is not recognized.
+// Double-quoted string literal for plans; quotes and non-printable / non-UTF-8 bytes are escaped.
+TString QuoteExplainString(TStringBuf value);
+
+// True when the text cannot be embedded in a LIKE pattern as is: `%`, `_` and `\` would change its meaning.
+bool HasLikeMetacharacters(TStringBuf value);
+
+// Temporal literal atoms hold the epoch offset (Date: days, Datetime: seconds, Timestamp: microseconds).
+// Returns e.g. Date("1994-01-01"); a value that is not a non-negative integer is kept as is.
+TString FormatTemporalLiteral(TStringBuf type, TStringBuf value);
+
+// Renders Apply(Udf("Re2.Match"|"Re2.Grep", <pattern>), value) as `value [I]LIKE "p"` (pattern from Re2.PatternFromLike),
+// `value MATCH "p"` (Re2.Match) or `value REGEXP "p"` (Re2.Grep). formatValue renders the matched value;
+// returns nullopt when the shape is not recognized or an option has no infix YQL form.
 std::optional<TString> TryFormatRe2Match(
     const NYql::TExprNode::TPtr& node,
     const std::function<std::optional<TString>(const NYql::TExprNode::TPtr&)>& formatValue,

@@ -631,6 +631,23 @@ TString FormatPrettyTableDouble(TString stringValue) {
     return ToString(stream.str());
 }
 
+// Self CPU is in milliseconds and often below 1: keep up to 3 decimals instead of rounding to an integer.
+TString FormatPrettyTableMilliseconds(double value) {
+    if (value == 0 || value >= 1e8) {
+        return FormatPrettyTableDouble(std::to_string(value));
+    }
+    std::stringstream stream;
+    stream << std::fixed << std::setprecision(3) << value;
+    TString text = stream.str();
+    while (text.EndsWith('0')) {
+        text.pop_back();
+    }
+    if (text.EndsWith('.')) {
+        text.pop_back();
+    }
+    return text;
+}
+
 void TQueryPlanPrinter::PrintPrettyTableImpl(const NJson::TJsonValue& plan, TString& offset, TPrettyTable& table, bool isLast, TVector<bool> hasMore) {
     const auto& node = plan.GetMapSafe();
 
@@ -682,7 +699,7 @@ void TQueryPlanPrinter::PrintPrettyTableImpl(const NJson::TJsonValue& plan, TStr
                 if (key == "A-Cpu") {
                     aCpu = FormatPrettyTableDouble(std::to_string(value.GetDouble()));
                 } else if (key == "A-SelfCpu") {
-                    aSelfCpu = FormatPrettyTableDouble(std::to_string(value.GetDoubleRobust()));
+                    aSelfCpu = FormatPrettyTableMilliseconds(value.GetDoubleRobust());
                 } else if (key == "A-Rows") {
                     aRows = FormatPrettyTableDouble(std::to_string(value.GetDouble()));
                 } else if (key == "A-Size") {

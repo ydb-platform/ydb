@@ -154,7 +154,7 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
         // Own key (not "Predicate") so the CLI labels it: TableFullScan (..., OlapFilter: <pushed part>).
         res["OlapFilter"] = *pushedPredicate;
     } else if (OriginalPredicate && !RangeInfo) {
-        res["Predicate"] = OriginalPredicate->ToExplainString(registry);
+        res["Predicate"] = OriginalPredicate->ToExplainString(registry, true);
     }
 
     // Build ReadColumns: for range scans, list ranged key columns first, then remaining columns.
@@ -291,7 +291,7 @@ TString TOpFilter::ToString(TExprContext& ctx, const TInfoUnitRegistry&, TExplai
 
 NJson::TJsonValue TOpFilter::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
     auto res = IOperator::ToJson(explainFlags, registry, explain);
-    res["Predicate"] = FilterExpr.ToExplainString(registry);
+    res["Predicate"] = FilterExpr.ToExplainString(registry, true);
     return res;
 }
 
@@ -384,7 +384,7 @@ NJson::TJsonValue TOpJoin::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
     if (!JoinFilters.empty()) {
         NJson::TJsonValue filters(NJson::EJsonValueType::JSON_ARRAY);
         for (const auto& filter : JoinFilters) {
-            filters.AppendValue(filter.ToExplainString(registry));
+            filters.AppendValue(filter.ToExplainString(registry, true));
         }
         res["Filters"] = filters;
     }
@@ -513,7 +513,7 @@ NJson::TJsonValue TOpTableLookup::ToJson(ui32 explainFlags, const TInfoUnitRegis
         result["Condition"] = condition;
     }
     if (FetchedRowFilter) {
-        result["Predicate"] = FetchedRowFilter->ToExplainString(registry);
+        result["Predicate"] = FetchedRowFilter->ToExplainString(registry, true);
     }
     return result;
 }

@@ -1,9 +1,6 @@
 #include "../kqp_expression.h"
 #include "../kqp_olap_expr_inspection.h"
 
-#include <yql/essentials/ast/yql_ast_escaping.h>
-
-#include <util/stream/str.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/hash_set.h>
 #include <util/string/cast.h>
@@ -13,19 +10,24 @@ namespace {
 
 using namespace NYql::NNodes;
 
-TString QuoteString(TStringBuf value) {
-    // EscapeArbitraryAtom emits the surrounding quote characters itself.
-    TStringStream out;
-    EscapeArbitraryAtom(value, '"', &out);
-    return out.Str();
-}
-
-std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth = 0);
-
 constexpr ui32 MaxFormatDepth = 32;
 constexpr size_t MaxInListItems = 10;
+// Expressions are DAGs: a shared subtree is rendered once per path that reaches it, so depth alone
+// does not bound the work. Past these limits the caller prints the dependency summary instead.
+constexpr ui32 MaxFormatVisits = 2000;
+constexpr size_t MaxExplainLength = 4096;
 
-void CollectColumnNames(const TExprNode::TPtr& node, const TExprNode* row, const TInfoUnitRegistry& registry,
+struct TFormatState {
+    const TExprNode* Row;
+    const TInfoUnitRegistry& Registry;
+    ui32 VisitsLeft = MaxFormatVisits;
+};
+
+// predicate: the node sits where a row is kept only on TRUE (the filter root, or under AND/OR of it).
+// There NULL and false reject a row alike; under NOT or XOR, or as a projected value, they differ.
+std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, TFormatState& state, ui32 depth = 0, bool predicate = false);
+
+void CollectColumnNames(const TExprNode::TPtr& node, const TFormatState& state,
     TVector<TString>& names, THashSet<const TExprNode*>& visited, ui32 depth = 0)
 {
     // visited: expressions are DAGs, shared subtrees would otherwise be walked repeatedly.
@@ -33,22 +35,22 @@ void CollectColumnNames(const TExprNode::TPtr& node, const TExprNode* row, const
         return;
     }
     if (node->IsCallable("Member") && node->ChildrenSize() == 2 && node->Child(1)->IsAtom()) {
-        TString name = node->Child(0) == row ? registry.GetDisplayName(GetMemberId(*node)) : TString(node->Child(1)->Content());
+        TString name = node->Child(0) == state.Row ? state.Registry.GetDisplayName(GetMemberId(*node)) : TString(node->Child(1)->Content());
         if (Find(names, name) == names.end()) {
             names.push_back(std::move(name));
         }
         return;
     }
     for (const auto& child : node->Children()) {
-        CollectColumnNames(child, row, registry, names, visited, depth + 1);
+        CollectColumnNames(child, state, names, visited, depth + 1);
     }
 }
 
 // Fallback for a sub-expression the formatter does not understand: name only the columns it reads.
-TString FormatDependencies(const TExprNode::TPtr& node, const TExprNode* row, const TInfoUnitRegistry& registry) {
+TString FormatDependencies(const TExprNode::TPtr& node, const TFormatState& state) {
     TVector<TString> names;
     THashSet<const TExprNode*> visited;
-    CollectColumnNames(node, row, registry, names, visited);
+    CollectColumnNames(node, state, names, visited);
     if (names.empty()) {
         return "<expr>";
     }
@@ -73,6 +75,11 @@ std::optional<TString> GetStringLiteral(const TExprNode::TPtr& node) {
     return std::nullopt;
 }
 
+bool IsBoolFalse(const TExprNode& node) {
+    return node.IsCallable("Bool") && node.ChildrenSize() >= 1 && node.Child(0)->IsAtom() &&
+        (node.Child(0)->Content() == "false" || node.Child(0)->Content() == "0");
+}
+
 std::optional<TExprNode::TListType> GetListItems(const TExprNode::TPtr& node) {
     auto current = node;
     while (current->IsCallable({"Just", "ToDict", "ToSet", "DictKeys"}) && current->ChildrenSize() >= 1) {
@@ -93,18 +100,16 @@ std::optional<TExprNode::TListType> GetListItems(const TExprNode::TPtr& node) {
     return std::nullopt;
 }
 
-std::optional<TString> FormatInList(const TExprNode::TPtr& lookup, const TExprNode::TPtr& collection,
-    const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth)
-{
+std::optional<TString> FormatInList(const TExprNode::TPtr& lookup, const TExprNode::TPtr& collection, TFormatState& state, ui32 depth) {
     auto items = GetListItems(collection);
-    auto value = FormatSimpleExpression(lookup, row, registry, depth + 1);
+    auto value = FormatSimpleExpression(lookup, state, depth + 1);
     if (!items || !value) {
         return std::nullopt;
     }
     TStringBuilder result;
     result << *value << " IN (";
     for (size_t i = 0; i < items->size() && i < MaxInListItems; ++i) {
-        auto item = FormatSimpleExpression((*items)[i], row, registry, depth + 1);
+        auto item = FormatSimpleExpression((*items)[i], state, depth + 1);
         if (!item) {
             return std::nullopt;
         }
@@ -116,35 +121,36 @@ std::optional<TString> FormatInList(const TExprNode::TPtr& lookup, const TExprNo
     return result << ")";
 }
 
-std::optional<TString> FormatStringPredicate(const TExprNode::TPtr& node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth) {
+std::optional<TString> FormatStringPredicate(const TExprNode::TPtr& node, TFormatState& state, ui32 depth) {
     if (node->ChildrenSize() != 2) {
         return std::nullopt;
     }
-    auto value = FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1);
+    auto value = FormatSimpleExpression(node->ChildPtr(0), state, depth + 1);
     if (!value) {
         return std::nullopt;
     }
-    if (auto pattern = GetStringLiteral(node->ChildPtr(1))) {
+    // A literal `%` or `_` would read as a LIKE wildcard: such patterns keep the function form below.
+    if (auto pattern = GetStringLiteral(node->ChildPtr(1)); pattern && !NOpt::HasLikeMetacharacters(*pattern)) {
         const auto callable = node->Content();
         const TString prefix = callable == "StartsWith" ? "" : "%";
         const TString suffix = callable == "EndsWith" ? "" : "%";
-        return TStringBuilder() << *value << " LIKE " << QuoteString(prefix + *pattern + suffix);
+        return TStringBuilder() << *value << " LIKE " << NOpt::QuoteExplainString(prefix + *pattern + suffix);
     }
-    auto pattern = FormatSimpleExpression(node->ChildPtr(1), row, registry, depth + 1);
+    auto pattern = FormatSimpleExpression(node->ChildPtr(1), state, depth + 1);
     if (!pattern) {
         return std::nullopt;
     }
     return TStringBuilder() << node->Content() << "(" << *value << ", " << *pattern << ")";
 }
 
-std::optional<TString> FormatRe2Match(const TExprNode::TPtr& node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth, bool negated) {
+std::optional<TString> FormatRe2Match(const TExprNode::TPtr& node, TFormatState& state, ui32 depth, bool negated) {
     return NOpt::TryFormatRe2Match(node, [&](const TExprNode::TPtr& value) {
-        return FormatSimpleExpression(value, row, registry, depth + 1);
+        return FormatSimpleExpression(value, state, depth + 1);
     }, negated);
 }
 
 // Readable rendering for callables without a dedicated case, e.g. Substring(c_phone, 0, 2).
-std::optional<TString> FormatGenericCallable(const TExprNode::TPtr& node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth) {
+std::optional<TString> FormatGenericCallable(const TExprNode::TPtr& node, TFormatState& state, ui32 depth) {
     if (node->ChildrenSize() == 0) {
         return node->IsCallable("Null") ? TString("NULL") : TString(node->Content());
     }
@@ -155,7 +161,7 @@ std::optional<TString> FormatGenericCallable(const TExprNode::TPtr& node, const 
     result << node->Content() << "(";
     TStringBuf separator;
     for (const auto& child : node->Children()) {
-        auto arg = FormatSimpleExpression(child, row, registry, depth + 1);
+        auto arg = FormatSimpleExpression(child, state, depth + 1);
         if (!arg) {
             return std::nullopt;
         }
@@ -212,13 +218,13 @@ std::optional<TString> FormatAtomLiteral(TExprNode::TPtr node) {
     const auto callable = node->Content();
     const auto value = node->Child(0)->Content();
     if (callable == "String" || callable == "Utf8") {
-        return QuoteString(value);
+        return NOpt::QuoteExplainString(value);
     }
     if (callable == "Bool") {
         return ToString(value);
     }
     if (callable == "Date" || callable == "Datetime" || callable == "Timestamp") {
-        return TStringBuilder() << callable << "(" << value << ")";
+        return NOpt::FormatTemporalLiteral(callable, value);
     }
     if (callable == "Decimal") {
         return ToString(value);
@@ -233,13 +239,13 @@ std::optional<TString> FormatAtomLiteral(TExprNode::TPtr node) {
     return {};
 }
 
-std::optional<TString> FormatSimpleBinary(TExprNode::TPtr node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth) {
+std::optional<TString> FormatSimpleBinary(TExprNode::TPtr node, TFormatState& state, ui32 depth) {
     if (node->ChildrenSize() != 2) {
         return {};
     }
 
-    auto left = FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1);
-    auto right = FormatSimpleExpression(node->ChildPtr(1), row, registry, depth + 1);
+    auto left = FormatSimpleExpression(node->ChildPtr(0), state, depth + 1);
+    auto right = FormatSimpleExpression(node->ChildPtr(1), state, depth + 1);
     if (!left || !right) {
         return {};
     }
@@ -254,15 +260,16 @@ std::optional<TString> FormatSimpleBinary(TExprNode::TPtr node, const TExprNode*
     return TStringBuilder() << *left << " " << GetBinaryOperator(node->Content()) << " " << *right;
 }
 
-std::optional<TString> FormatSimpleLogic(TExprNode::TPtr node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth) {
+std::optional<TString> FormatSimpleLogic(TExprNode::TPtr node, TFormatState& state, ui32 depth, bool predicate) {
+    const bool childPredicate = predicate && !node->IsCallable("Xor");
     TVector<TString> parts;
     for (const auto& child : node->Children()) {
         // One unreadable operand must not hide the readable ones: fall back per operand.
-        auto part = FormatSimpleExpression(child, row, registry, depth + 1);
+        auto part = FormatSimpleExpression(child, state, depth + 1, childPredicate);
         if (part && child->IsCallable({"And", "Or", "Xor"}) && child->Content() != node->Content()) {
             part = TStringBuilder() << "(" << *part << ")";
         }
-        parts.push_back(part ? *part : FormatDependencies(child, row, registry));
+        parts.push_back(part ? *part : FormatDependencies(child, state));
     }
 
     TStringBuilder result;
@@ -276,12 +283,13 @@ std::optional<TString> FormatSimpleLogic(TExprNode::TPtr node, const TExprNode* 
     return result;
 }
 
-std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, const TExprNode* row, const TInfoUnitRegistry& registry, ui32 depth) {
-    if (!node || depth > MaxFormatDepth) {
+std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, TFormatState& state, ui32 depth, bool predicate) {
+    if (!node || depth > MaxFormatDepth || state.VisitsLeft == 0) {
         return {};
     }
+    --state.VisitsLeft;
     if (node->IsLambda()) {
-        return node->ChildrenSize() >= 2 ? FormatSimpleExpression(node->ChildPtr(1), row, registry, depth + 1) : std::optional<TString>();
+        return node->ChildrenSize() >= 2 ? FormatSimpleExpression(node->ChildPtr(1), state, depth + 1, predicate) : std::optional<TString>();
     }
     if (!node->IsCallable()) {
         return {};
@@ -291,47 +299,45 @@ std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, const TExprN
     }
     if (node->IsCallable("Member")) {
         if (node->ChildrenSize() == 2 && node->Child(1)->IsAtom()) {
-            if (node->Child(0) == row) {
-                return registry.GetDisplayName(GetMemberId(*node));
+            if (node->Child(0) == state.Row) {
+                return state.Registry.GetDisplayName(GetMemberId(*node));
             }
             return TString(node->Child(1)->Content());
         }
         return {};
     }
     if (node->IsCallable({"SafeCast", "Just", "Unwrap", "Convert"})) {
-        return node->ChildrenSize() >= 1 ? FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1) : std::optional<TString>();
+        return node->ChildrenSize() >= 1 ? FormatSimpleExpression(node->ChildPtr(0), state, depth + 1) : std::optional<TString>();
     }
     if (node->IsCallable("Coalesce")) {
         if (node->ChildrenSize() != 2) {
             return {};
         }
-        auto value = FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1);
-        if (value && node->Child(1)->IsCallable("Bool") && node->Child(1)->ChildrenSize() >= 1 &&
-            node->Child(1)->Child(0)->Content() == "false")
-        {
-            // Coalesce(pred, false) is how a nullable predicate reaches WHERE; it filters exactly like pred.
-            return value;
+        if (predicate && IsBoolFalse(*node->Child(1))) {
+            // Coalesce(pred, false) is how a nullable predicate reaches WHERE; in a filter position it filters like pred.
+            return FormatSimpleExpression(node->ChildPtr(0), state, depth + 1, true);
         }
-        auto fallback = FormatSimpleExpression(node->ChildPtr(1), row, registry, depth + 1);
+        auto value = FormatSimpleExpression(node->ChildPtr(0), state, depth + 1);
+        auto fallback = FormatSimpleExpression(node->ChildPtr(1), state, depth + 1);
         if (!value || !fallback) {
             return {};
         }
         return TStringBuilder() << "Coalesce(" << *value << ", " << *fallback << ")";
     }
     if (IsBinaryCallable(node->Content())) {
-        return FormatSimpleBinary(node, row, registry, depth);
+        return FormatSimpleBinary(node, state, depth);
     }
     if (node->IsCallable({"And", "Or", "Xor"})) {
-        return FormatSimpleLogic(node, row, registry, depth);
+        return FormatSimpleLogic(node, state, depth, predicate);
     }
     if (node->IsCallable("Not")) {
         if (node->ChildrenSize() != 1) {
             return {};
         }
-        if (auto notLike = FormatRe2Match(node->ChildPtr(0), row, registry, depth, true)) {
+        if (auto notLike = FormatRe2Match(node->ChildPtr(0), state, depth, true)) {
             return notLike;
         }
-        auto value = FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1);
+        auto value = FormatSimpleExpression(node->ChildPtr(0), state, depth + 1);
         if (!value) {
             return {};
         }
@@ -342,25 +348,25 @@ std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, const TExprN
     }
     if (node->IsCallable("SqlIn") && node->ChildrenSize() >= 2) {
         // SqlIn(collection, lookup, options)
-        return FormatInList(node->ChildPtr(1), node->ChildPtr(0), row, registry, depth);
+        return FormatInList(node->ChildPtr(1), node->ChildPtr(0), state, depth);
     }
     if (node->IsCallable({"Contains", "DictContains", "ListHas"}) && node->ChildrenSize() == 2) {
-        if (auto in = FormatInList(node->ChildPtr(1), node->ChildPtr(0), row, registry, depth)) {
+        if (auto in = FormatInList(node->ChildPtr(1), node->ChildPtr(0), state, depth)) {
             return in;
         }
     }
     if (node->IsCallable({"StartsWith", "EndsWith", "StringContains"})) {
-        return FormatStringPredicate(node, row, registry, depth);
+        return FormatStringPredicate(node, state, depth);
     }
     if (node->IsCallable("Exists") && node->ChildrenSize() == 1) {
-        auto value = FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1);
+        auto value = FormatSimpleExpression(node->ChildPtr(0), state, depth + 1);
         return value ? std::optional<TString>(TStringBuilder() << *value << " IS NOT NULL") : std::nullopt;
     }
     if (node->IsCallable("Apply")) {
-        return FormatRe2Match(node, row, registry, depth, false);
+        return FormatRe2Match(node, state, depth, false);
     }
 
-    return FormatGenericCallable(node, row, registry, depth);
+    return FormatGenericCallable(node, state, depth);
 }
 
 TString FormatExpressionDependencies(const TExpression& expr, const TInfoUnitRegistry& registry) {
@@ -380,9 +386,10 @@ TString FormatExpressionDependencies(const TExpression& expr, const TInfoUnitReg
 
 } // namespace
 
-TString TExpression::ToExplainString(const TInfoUnitRegistry& registry) const {
+TString TExpression::ToExplainString(const TInfoUnitRegistry& registry, bool predicate) const {
     const auto* row = Node && Node->IsLambda() && Node->Head().ChildrenSize() == 1 ? &Node->Head().Head() : nullptr;
-    if (auto simple = FormatSimpleExpression(Node, row, registry)) {
+    TFormatState state{.Row = row, .Registry = registry};
+    if (auto simple = FormatSimpleExpression(Node, state, 0, predicate); simple && simple->size() <= MaxExplainLength) {
         return *simple;
     }
     return FormatExpressionDependencies(*this, registry);

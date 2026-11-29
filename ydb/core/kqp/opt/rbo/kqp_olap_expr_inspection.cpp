@@ -2,13 +2,15 @@
 
 #include <ydb/library/yql/utils/plan/plan_utils.h>
 
+#include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 
+#include <util/datetime/base.h>
 #include <util/generic/hash.h>
-#include <util/string/printf.h>
-#include <util/string/subst.h>
+#include <util/string/cast.h>
+#include <util/stream/str.h>
 #include <util/string/vector.h>
 
 #include <utility>
@@ -32,14 +34,18 @@ const THashMap<TString, TString>& ComparisonSigns() {
     return signs;
 }
 
-const THashMap<TString, TString>& SubstringFormats() {
-    static const THashMap<TString, TString> formats = {
-        {"string_contains", "%s LIKE \"%%%s%%\""},
-        {"starts_with", "%s LIKE \"%s%%\""},
-        {"ends_with", "%s LIKE \"%%%s\""}
+// SSA substring operations and the YQL functions they come from.
+const THashMap<TString, TString>& SubstringFunctions() {
+    static const THashMap<TString, TString> functions = {
+        {"string_contains", "StringContains"},
+        {"starts_with", "StartsWith"},
+        {"ends_with", "EndsWith"}
     };
-    return formats;
+    return functions;
 }
+
+constexpr ui32 MaxOlapFormatDepth = 32;
+constexpr TStringBuf UnknownOlapOperand = "<expr>";
 
 bool IsAtomListComparison(const TCoAtomList& list, TString* columnName = nullptr) {
     const auto listPtr = list.Ptr();
@@ -49,7 +55,7 @@ bool IsAtomListComparison(const TCoAtomList& list, TString* columnName = nullptr
     }
 
     const auto op = TString(listPtr->Child(0)->Content());
-    if (!ComparisonSigns().contains(op) && !SubstringFormats().contains(op)) {
+    if (!ComparisonSigns().contains(op) && !SubstringFunctions().contains(op)) {
         return false;
     }
 
@@ -173,27 +179,50 @@ void InspectOlapExpressionImpl(const TExprNode::TPtr& node, TOlapFilterInspectio
     }
 }
 
-TString AtomListValue(const TExprNode& node, bool quoteString) {
-    // Optional literal in the OLAP program: '('just <literal>)
-    if (node.IsList() && node.ChildrenSize() == 2 && node.Child(0)->IsAtom() && node.Child(0)->Content() == "just") {
-        return AtomListValue(*node.Child(1), quoteString);
-    }
-    if (node.ChildrenSize() >= 1) {
-        auto value = TString(node.Child(0)->Content());
-        const TStringBuf type = node.Content();
-        if (quoteString && (type == "String" || type == "Utf8")) {
-            value = TStringBuilder() << '"' << value << '"';
-        } else if (type.StartsWith("Date") || type.StartsWith("Datetime") || type.StartsWith("Timestamp") || type.StartsWith("Interval")) {
-            value = TStringBuilder() << type << '(' << value << ')';
-        }
-        return value;
-    }
+// Operator atom of a pushed operation tuple '('op args...), empty for anything else.
+TStringBuf OlapOperator(const TExprNode& node) {
+    return node.IsList() && node.ChildrenSize() >= 2 && node.Child(0)->IsAtom() ? node.Child(0)->Content() : TStringBuf();
+}
 
-    if (node.ChildrenSize() == 0 && node.Content()) {
-        return TString(node.Content());
-    }
+bool IsOlapLogical(const TExprNode& node) {
+    return TKqpOlapAnd::Match(&node) || TKqpOlapOr::Match(&node) || TKqpOlapXor::Match(&node);
+}
 
-    return {};
+const TExprNode& StripOlapJust(const TExprNode& node) {
+    const TExprNode* current = &node;
+    while ((OlapOperator(*current) == "just" && current->ChildrenSize() == 2) ||
+        (current->IsCallable("Just") && current->ChildrenSize() == 1))
+    {
+        current = current->Children().back().Get();
+    }
+    return *current;
+}
+
+bool IsBoolFalse(const TExprNode& node) {
+    const auto& value = StripOlapJust(node);
+    return value.IsCallable("Bool") && value.ChildrenSize() >= 1 && value.Child(0)->IsAtom() &&
+        (value.Child(0)->Content() == "false" || value.Child(0)->Content() == "0");
+}
+
+std::optional<TString> FormatOlapLiteral(const TExprNode& node) {
+    if (!TCoDataCtor::Match(&node) || node.ChildrenSize() == 0 || !node.Child(0)->IsAtom()) {
+        return std::nullopt;
+    }
+    const TStringBuf type = node.Content();
+    const TStringBuf value = node.Child(0)->Content();
+    if (type == "String" || type == "Utf8") {
+        return QuoteExplainString(value);
+    }
+    if (type.StartsWith("Date") || type.StartsWith("Timestamp")) {
+        return FormatTemporalLiteral(type, value);
+    }
+    if (type == "Bool" || type == "Decimal" || type == "Float" || type == "Double" ||
+        type.StartsWith("Uint") || (type.StartsWith("Int") && !type.StartsWith("Interval")))
+    {
+        return TString(value);
+    }
+    // Interval, Uuid, Json, ...: keep the type next to the raw value.
+    return TStringBuilder() << type << '(' << QuoteExplainString(value) << ')';
 }
 
 using TColumnNames = THashMap<TString, TString>;
@@ -216,12 +245,9 @@ const TExprNode* StripAssumeStrict(const TExprNode* node) {
 }
 
 std::optional<TString> GetStringLiteral(const TExprNode& node) {
-    const TExprNode* current = &node;
-    while (current->IsCallable("Just") && current->ChildrenSize() == 1) {
-        current = current->Child(0);
-    }
-    if (current->IsCallable({"String", "Utf8"}) && current->ChildrenSize() >= 1 && current->Child(0)->IsAtom()) {
-        return TString(current->Child(0)->Content());
+    const auto& value = StripOlapJust(node);
+    if (value.IsCallable({"String", "Utf8"}) && value.ChildrenSize() >= 1 && value.Child(0)->IsAtom()) {
+        return TString(value.Child(0)->Content());
     }
     return std::nullopt;
 }
@@ -262,7 +288,7 @@ TString FormatOlapUdf(const TKqpOlapUdf& udf, const TOlapFormatOptions& opts) {
     return TStringBuilder() << "Udf(" << udf.KernelName().StringValue() << ")(" << JoinStrings(args, ", ") << ')';
 }
 
-std::optional<TString> FormatOlapApply(const TKqpOlapApply& apply, const TOlapFormatOptions& opts) {
+std::optional<TString> FormatOlapApply(const TKqpOlapApply& apply, const TOlapFormatOptions& opts, bool predicate) {
     const auto lambda = apply.Lambda();
     const auto& lambdaArgs = lambda.Args().Ref();
     const auto& applyArgs = *apply.Ref().Child(TKqpOlapApply::idx_Args);
@@ -289,7 +315,7 @@ std::optional<TString> FormatOlapApply(const TKqpOlapApply& apply, const TOlapFo
         };
 
     auto body = lambda.Body().Ptr();
-    if (body->IsCallable("Coalesce") && body->ChildrenSize() == 2) {
+    if (predicate && body->IsCallable("Coalesce") && body->ChildrenSize() == 2 && IsBoolFalse(*body->Child(1))) {
         body = body->ChildPtr(0);
     }
     bool negated = false;
@@ -307,80 +333,167 @@ std::optional<TString> FormatOlapApply(const TKqpOlapApply& apply, const TOlapFo
     }
 }
 
-TString FormatOlapFilterExpr(const TExprNode::TPtr& node, const TOlapFormatOptions& opts) {
-    if (!node) {
-        return {};
+// predicate: the node sits where the scan keeps a row only on TRUE (the condition root, or under AND/OR).
+// There NULL and false reject a row alike; under NOT or XOR, or as a value, they differ.
+std::optional<TString> FormatOlapExpr(const TExprNode::TPtr& node, const TOlapFormatOptions& opts, bool predicate, ui32 depth);
+
+TString FormatOlapValue(const TExprNode::TPtr& node, const TOlapFormatOptions& opts, ui32 depth) {
+    return FormatOlapExpr(node, opts, false, depth + 1).value_or(TString(UnknownOlapOperand));
+}
+
+// Operands that are operations themselves get parentheses: `(a + 1) == 2`.
+TString FormatOlapOperand(const TExprNode::TPtr& node, const TOlapFormatOptions& opts, ui32 depth) {
+    auto text = FormatOlapValue(node, opts, depth);
+    const auto op = OlapOperator(*node);
+    const bool infix = (node->ChildrenSize() == 3 || node->ChildrenSize() == 4) && !op.empty() && op != "??" &&
+        !SubstringFunctions().contains(op);
+    if (infix || IsOlapLogical(*node)) {
+        return TStringBuilder() << '(' << text << ')';
+    }
+    return text;
+}
+
+TString FormatOlapSubstring(TStringBuf op, const TExprNode::TPtr& value, const TExprNode::TPtr& pattern,
+    const TOlapFormatOptions& opts, bool negated, ui32 depth)
+{
+    const auto text = FormatOlapOperand(value, opts, depth);
+    // The negation is chosen here, never patched into the rendered text: the pattern may contain any words.
+    if (const auto literal = GetStringLiteral(*pattern); literal && !HasLikeMetacharacters(*literal)) {
+        const TString prefix = op == "starts_with" ? "" : "%";
+        const TString suffix = op == "ends_with" ? "" : "%";
+        return TStringBuilder() << text << (negated ? " NOT LIKE " : " LIKE ") << QuoteExplainString(prefix + *literal + suffix);
+    }
+    // A literal `%` or `_` would read as a LIKE wildcard: keep the function form.
+    return TStringBuilder() << (negated ? "NOT " : "") << SubstringFunctions().at(TString(op))
+        << '(' << text << ", " << FormatOlapValue(pattern, opts, depth) << ')';
+}
+
+std::optional<TString> FormatOlapOperation(const TExprNode::TPtr& node, const TOlapFormatOptions& opts, bool predicate, ui32 depth) {
+    // KqpOlapFilterExists: '(column)
+    if (node->ChildrenSize() == 1 && node->Child(0)->IsAtom()) {
+        return TStringBuilder() << MapColumn(TString(node->Child(0)->Content()), opts.ColumnNames) << " IS NOT NULL";
+    }
+    const auto op = OlapOperator(*node);
+    if (op.empty()) {
+        return std::nullopt;
     }
 
-    TVector<TString> parts;
-    if (auto maybeNot = TMaybeNode<TKqpOlapNot>(node)) {
-        const auto value = maybeNot.Cast().Value().Ptr();
-        if (auto maybeList = TMaybeNode<TCoAtomList>(value)) {
-            TString columnName;
-            const TString op(value->Child(0)->Content());
-            if (IsAtomListComparison(maybeList.Cast(), &columnName) && SubstringFormats().contains(op)) {
-                // NOT starts_with(...) -> `col NOT LIKE "p%"`
-                columnName = MapColumn(columnName, opts.ColumnNames);
-                const auto pattern = AtomListValue(*value->Child(2), false);
-                auto text = Sprintf(SubstringFormats().at(op).c_str(), columnName.c_str(), pattern.c_str());
-                SubstGlobal(text, " LIKE ", " NOT LIKE ");
-                return text;
-            }
+    if (node->ChildrenSize() == 2) {
+        const auto arg = node->ChildPtr(1);
+        if (op == "just") {
+            return FormatOlapExpr(arg, opts, predicate, depth + 1);
         }
-        const auto inner = FormatOlapFilterExpr(value, opts);
-        return inner.empty() ? inner : TString(TStringBuilder() << "NOT (" << inner << ')');
-    } else if (node->IsList() && node->ChildrenSize() >= 2 &&
-        node->Child(0)->IsAtom() && node->Child(0)->Content() == "??")
-    {
-        // '('?? <pred> <default>): nullable predicate coalesced to false; filters like <pred>.
-        return FormatOlapFilterExpr(node->ChildPtr(1), opts);
-    } else if (auto maybeList = TMaybeNode<TCoAtomList>(node)) {
-        auto listPtr = maybeList.Cast().Ptr();
-        TString columnName;
-        if (IsAtomListComparison(maybeList.Cast(), &columnName)) {
-            columnName = MapColumn(columnName, opts.ColumnNames);
-            const auto op = TString(listPtr->Child(0)->Content());
+        const auto operand = FormatOlapOperand(arg, opts, depth);
+        if (op == "exists") {
+            return TStringBuilder() << operand << " IS NOT NULL";
+        }
+        if (op == "empty") {
+            return TStringBuilder() << operand << " IS NULL";
+        }
+        if (op == "not") {
+            return TStringBuilder() << "NOT " << operand;
+        }
+        if (op == "minus") {
+            return TStringBuilder() << '-' << operand;
+        }
+        return TStringBuilder() << op << '(' << operand << ')';
+    }
 
-            if (ComparisonSigns().contains(op)) {
-                const auto value = AtomListValue(*listPtr->Child(2), true);
-                return TStringBuilder() << columnName << ComparisonSigns().at(op) << value;
-            }
-            if (SubstringFormats().contains(op)) {
-                const auto value = AtomListValue(*listPtr->Child(2), false);
-                return Sprintf(SubstringFormats().at(op).c_str(), columnName.c_str(), value.c_str());
-            }
+    if (node->ChildrenSize() == 5 && op == "if") {
+        return TStringBuilder() << "If(" << FormatOlapValue(node->ChildPtr(1), opts, depth) << ", "
+            << FormatOlapValue(node->ChildPtr(2), opts, depth) << ", " << FormatOlapValue(node->ChildPtr(3), opts, depth) << ')';
+    }
+
+    if (node->ChildrenSize() != 3 && node->ChildrenSize() != 4) {
+        return std::nullopt;
+    }
+    // '('op left right [type]): either side may be a column, a literal or a nested operation.
+    const auto left = node->ChildPtr(1);
+    const auto right = node->ChildPtr(2);
+    if (op == "??") {
+        if (predicate && IsBoolFalse(*right)) {
+            return FormatOlapExpr(left, opts, true, depth + 1);
         }
-    } else if (auto olapApply = TMaybeNode<TKqpOlapApply>(node)) {
-        auto text = FormatOlapApply(olapApply.Cast(), opts).value_or(TString());
-        if (opts.MarkApply && !text.empty()) {
-            text = TStringBuilder() << "OlapApply(" << text << ')';
+        return TStringBuilder() << "Coalesce(" << FormatOlapValue(left, opts, depth) << ", " << FormatOlapValue(right, opts, depth) << ')';
+    }
+    if (SubstringFunctions().contains(op)) {
+        return FormatOlapSubstring(op, left, right, opts, false, depth);
+    }
+    if (const auto it = ComparisonSigns().find(op); it != ComparisonSigns().end()) {
+        return TStringBuilder() << FormatOlapOperand(left, opts, depth) << it->second << FormatOlapOperand(right, opts, depth);
+    }
+    if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
+        return TStringBuilder() << FormatOlapOperand(left, opts, depth) << ' ' << op << ' ' << FormatOlapOperand(right, opts, depth);
+    }
+    return std::nullopt;
+}
+
+std::optional<TString> FormatOlapExpr(const TExprNode::TPtr& node, const TOlapFormatOptions& opts, bool predicate, ui32 depth) {
+    if (!node || depth > MaxOlapFormatDepth) {
+        return std::nullopt;
+    }
+    if (node->IsAtom()) {
+        return MapColumn(TString(node->Content()), opts.ColumnNames);
+    }
+    if (const auto column = TMaybeNode<TKqpOlapApplyColumnArg>(node)) {
+        return MapColumn(TString(column.Cast().ColumnName().StringValue()), opts.ColumnNames);
+    }
+    if (const auto json = TMaybeNode<TKqpOlapJsonOperationBase>(node); json && (TKqpOlapJsonValue::Match(node.Get()) || TKqpOlapJsonExists::Match(node.Get()))) {
+        const auto path = FormatOlapLiteral(json.Cast().Path().Ref()).value_or(TString(UnknownOlapOperand));
+        return TStringBuilder() << (TKqpOlapJsonValue::Match(node.Get()) ? "JSON_VALUE(" : "JSON_EXISTS(")
+            << MapColumn(TString(json.Cast().Column().StringValue()), opts.ColumnNames) << ", " << path << ')';
+    }
+    if (node->IsCallable("Null")) {
+        return TString("NULL");
+    }
+    if (node->IsCallable("Parameter") && node->ChildrenSize() >= 1 && node->Child(0)->IsAtom()) {
+        return TString(node->Child(0)->Content());
+    }
+
+    if (const auto maybeNot = TMaybeNode<TKqpOlapNot>(node)) {
+        const auto value = maybeNot.Cast().Value().Ptr();
+        const auto op = OlapOperator(*value);
+        if (SubstringFunctions().contains(op) && (value->ChildrenSize() == 3 || value->ChildrenSize() == 4)) {
+            return FormatOlapSubstring(op, value->ChildPtr(1), value->ChildPtr(2), opts, true, depth);
+        }
+        return TStringBuilder() << "NOT (" << FormatOlapValue(value, opts, depth) << ')';
+    }
+
+    if (IsOlapLogical(*node)) {
+        const bool isXor = TKqpOlapXor::Match(node.Get());
+        TVector<TString> parts;
+        for (const auto& child : node->Children()) {
+            auto part = FormatOlapExpr(child, opts, predicate && !isXor, depth + 1);
+            if (!part) {
+                // An operand that cannot be rendered stays visible: dropping it would change the predicate.
+                parts.emplace_back(UnknownOlapOperand);
+                continue;
+            }
+            // Without parentheses `A OR (B AND C)` and `(A OR B) AND C` print identically.
+            if (IsOlapLogical(*child) && child->ChildrenSize() > 1) {
+                part = TStringBuilder() << '(' << *part << ')';
+            }
+            parts.push_back(std::move(*part));
+        }
+        const TString delim = TKqpOlapAnd::Match(node.Get()) ? " AND " : (isXor ? " XOR " : " OR ");
+        return JoinStrings(parts, delim);
+    }
+
+    if (const auto olapApply = TMaybeNode<TKqpOlapApply>(node)) {
+        auto text = FormatOlapApply(olapApply.Cast(), opts, predicate);
+        if (text && opts.MarkApply) {
+            text = TStringBuilder() << "OlapApply(" << *text << ')';
         }
         return text;
-    } else if (auto olapUdf = TMaybeNode<TKqpOlapUdf>(node)) {
+    }
+    if (const auto olapUdf = TMaybeNode<TKqpOlapUdf>(node)) {
         return FormatOlapUdf(olapUdf.Cast(), opts);
     }
 
-    const bool isLogical = TKqpOlapAnd::Match(node.Get()) || TKqpOlapOr::Match(node.Get()) || TKqpOlapXor::Match(node.Get());
-    for (const auto& child : node->Children()) {
-        auto childStr = FormatOlapFilterExpr(child, opts);
-        if (childStr.empty()) {
-            continue;
-        }
-        // Without parentheses `A OR (B AND C)` and `(A OR B) AND C` print identically.
-        const bool childIsLogical = TKqpOlapAnd::Match(child.Get()) || TKqpOlapOr::Match(child.Get()) || TKqpOlapXor::Match(child.Get());
-        if (isLogical && childIsLogical && child->ChildrenSize() > 1) {
-            childStr = TStringBuilder() << '(' << childStr << ')';
-        }
-        parts.push_back(std::move(childStr));
+    if (node->IsList()) {
+        return FormatOlapOperation(node, opts, predicate, depth);
     }
-
-    TString delim = " ";
-    if (TMaybeNode<TKqpOlapAnd>(node)) {
-        delim = " AND ";
-    } else if (TMaybeNode<TKqpOlapOr>(node)) {
-        delim = " OR ";
-    }
-    return JoinStrings(parts, delim);
+    return FormatOlapLiteral(*node);
 }
 
 bool IsOlapColumnAtomPosition(const TExprNode& node, ui32 index) {
@@ -524,9 +637,16 @@ TExprNode::TPtr TOlapFilterInspector::RenameColumns(
 }
 
 TString TOlapFilterInspector::Format(const TKqpOlapFilter& filter, const TOlapFormatOptions& options) {
-    auto result = FormatOlapFilterExpr(filter.Condition().Ptr(), options);
+    // Empty result = nothing readable; the RBO scan then falls back to the original predicate.
+    auto result = FormatOlapExpr(filter.Condition().Ptr(), options, true, 0).value_or(TString());
     if (auto maybeInnerFilter = TMaybeNode<TKqpOlapFilter>(filter.Input().Ptr())) {
-        return TStringBuilder() << '(' << Format(maybeInnerFilter.Cast(), options) << ") AND (" << result << ')';
+        // Stacked filters are a conjunction.
+        auto inner = Format(maybeInnerFilter.Cast(), options);
+        if (inner.empty() && result.empty()) {
+            return {};
+        }
+        return TStringBuilder() << '(' << (inner.empty() ? TString(UnknownOlapOperand) : inner) << ") AND ("
+            << (result.empty() ? TString(UnknownOlapOperand) : result) << ')';
     }
     return result;
 }
@@ -541,6 +661,36 @@ TOlapFilterInspection InspectOlapProcessLambda(const TExprNode::TPtr& lambda) {
 
 TString FormatOlapFilter(const TKqpOlapFilter& filter, const TOlapFormatOptions& options) {
     return TOlapFilterInspector::Format(filter, options);
+}
+
+TString QuoteExplainString(TStringBuf value) {
+    // Escapes quotes, control and non-UTF-8 bytes; EscapeArbitraryAtom emits the surrounding quotes itself.
+    TStringStream out;
+    EscapeArbitraryAtom(value, '"', &out);
+    return out.Str();
+}
+
+bool HasLikeMetacharacters(TStringBuf value) {
+    return value.Contains('%') || value.Contains('_') || value.Contains('\\');
+}
+
+TString FormatTemporalLiteral(TStringBuf type, TStringBuf value) {
+    ui64 offset = 0;
+    if (!TryFromString(value, offset)) {
+        return TStringBuilder() << type << "(" << value << ")";
+    }
+    // Datetime must be tested before Date: both share the prefix.
+    TString iso;
+    if (type.StartsWith("Datetime")) {
+        iso = TInstant::Seconds(offset).ToStringUpToSeconds();
+    } else if (type.StartsWith("Date")) {
+        iso = TInstant::Days(offset).FormatGmTime("%Y-%m-%d");
+    } else if (type.StartsWith("Timestamp")) {
+        iso = TInstant::MicroSeconds(offset).ToString();
+    } else {
+        return TStringBuilder() << type << "(" << value << ")";
+    }
+    return TStringBuilder() << type << "(\"" << iso << "\")";
 }
 
 std::optional<TString> TryFormatRe2Match(
@@ -586,8 +736,13 @@ std::optional<TString> TryFormatRe2Match(
     }
 
     const bool caseInsensitive = config->ChildrenSize() > 1 && HasCaseInsensitiveOption(*config->Child(1));
-    const TString op = fromLike ? (caseInsensitive ? "ILIKE" : "LIKE") : "REGEXP";
-    return TStringBuilder() << *value << (negated ? " NOT " : " ") << op << " \"" << *pattern << '"';
+    if (!fromLike && caseInsensitive) {
+        // No infix YQL form carries the option; let the caller fall back.
+        return std::nullopt;
+    }
+    // YQL: MATCH -> Re2.Match (full match), REGEXP -> Re2.Grep (substring search).
+    const TString op = fromLike ? (caseInsensitive ? "ILIKE" : "LIKE") : (udfName == "Re2.Match" ? "MATCH" : "REGEXP");
+    return TStringBuilder() << *value << (negated ? " NOT " : " ") << op << ' ' << QuoteExplainString(*pattern);
 }
 
 } // namespace NKikimr::NKqp::NOpt

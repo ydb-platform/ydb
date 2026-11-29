@@ -2489,17 +2489,27 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             runtime.DispatchEvents(options);
         }
 
-        // The root Hive forwards the request for a tenant node to the tenant Hive.
-        // The reply must reach the original sender with the original cookie (CMS matches replies by cookie).
+        // The root Hive forwards the request for a tenant node to the tenant Hive. Until the root Hive sees the node
+        // in the tenant domain it answers by itself, so repeat until the tenant Hive replies. Every reply must reach
+        // the original sender with the original cookie (CMS matches replies by cookie).
         const ui32 nodeId = runtime.GetNodeId(0);
-        const ui64 cookie = 42;
-        runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestDrainInfo(nodeId), 0, GetPipeConfigWithRetries(), TActorId(), cookie);
-        TAutoPtr<IEventHandle> handle;
-        const TEvHive::TEvResponseDrainInfo* response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseDrainInfo>(handle, TDuration::Seconds(30));
-        UNIT_ASSERT(response);
-        UNIT_ASSERT_VALUES_EQUAL(handle->Cookie, cookie);
-        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetNodeId(), nodeId);
-        UNIT_ASSERT(response->Record.HasNotRunning());
+        const TActorId subHiveActor = GetHiveActor(runtime, subHiveTablet);
+        bool forwarded = false;
+        for (ui64 cookie = 1; cookie <= 100 && !forwarded; ++cookie) {
+            runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestDrainInfo(nodeId), 0, GetPipeConfigWithRetries(), TActorId(), cookie);
+            TAutoPtr<IEventHandle> handle;
+            const TEvHive::TEvResponseDrainInfo* response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseDrainInfo>(handle, TDuration::Seconds(30));
+            UNIT_ASSERT(response);
+            UNIT_ASSERT_VALUES_EQUAL(handle->Cookie, cookie);
+            forwarded = handle->Sender == subHiveActor;
+            if (forwarded) {
+                UNIT_ASSERT_VALUES_EQUAL(response->Record.GetNodeId(), nodeId);
+                UNIT_ASSERT(response->Record.HasNotRunning());
+            } else {
+                runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            }
+        }
+        UNIT_ASSERT_C(forwarded, "The root Hive did not forward TEvRequestDrainInfo to the tenant Hive");
     }
 
     void TestMigration(TSubDomainKey objectDomain, NKikimrHive::TEvInitMigration event) {

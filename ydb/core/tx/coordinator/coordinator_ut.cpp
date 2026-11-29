@@ -54,6 +54,9 @@ namespace NKikimr::NFlatTxCoordinator::NTest {
                     if (ev->Get()->Span.name() == "Coordinator acquire read step") {
                         spans.push_back(ev->Get()->Span);
                     }
+                    // Consume exports like a real uploader. An edge mailbox
+                    // retains unconsumed events and observers see them again.
+                    ev.Reset();
                 });
             for (ui8 verbosity : {0, 10, 11}) {
                 level = verbosity;

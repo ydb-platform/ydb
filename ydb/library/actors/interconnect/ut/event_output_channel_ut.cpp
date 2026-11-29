@@ -397,6 +397,8 @@ Y_UNIT_TEST_SUITE(EventOutputChannel) {
         TVector<NWilson::NTraceProto::Span> spans;
         const auto observer = runtime.AddObserver<NWilson::TEvWilson>([&](NWilson::TEvWilson::TPtr& ev) {
             spans.push_back(ev->Get()->Span);
+            // Edge mailboxes retain unconsumed events between dispatches.
+            ev.Reset();
         });
         for (ui8 level : {14, 15}) {
             spans.clear();

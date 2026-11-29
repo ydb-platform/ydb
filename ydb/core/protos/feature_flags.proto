@@ -524,5 +524,5 @@ message TFeatureFlags {
      // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
     optional bool EnableTopicSchemaReplication = 414 [default = false];
     optional bool EnableVDiskLeaderElection = 415 [default = false, (RequireRestart) = true];
-    optional bool EnableCsDeduplicationInSsa = 416 [default = false];
+    optional bool EnableCsDeduplicationInSsa = 416 [default = true];
 }

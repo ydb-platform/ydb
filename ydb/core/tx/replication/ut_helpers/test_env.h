@@ -13,8 +13,6 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/threading/future/async.h>
 
-#include <util/generic/scope.h>
-
 namespace NKikimr::NReplication::NTestHelpers {
 
 class TFeatureFlags: public TTestFeatureFlagsHolder<TFeatureFlags> {
@@ -217,20 +215,6 @@ public:
             Server.GetRuntime()->Send(new IEventHandle(MakeTicketParserID(), Sender,
                 new TEvTicketParser::TEvUpdateLoginSecurityState(secState)));
         }
-    }
-
-    ~TEnv() {
-        auto& runtime = GetRuntime();
-        const bool restoreFastTime = !runtime.IsRealThreads() && runtime.SetFastSimulatedTime(false);
-        Y_DEFER {
-            if (restoreFastTime) {
-                runtime.SetFastSimulatedTime(true);
-            }
-        };
-
-        RunCall([&] {
-            Server.ShutdownGRpc();
-        });
     }
 
     void RotatePassword(const TString& user, const TString& newPassword, const TString& oldPassword) {

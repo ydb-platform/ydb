@@ -1,5 +1,7 @@
 # JSON-индекс
 
+{% include [enable_json_index_warning.md](../_includes/enable_json_index_warning.md) %}
+
 {% if backend_name == 'YDB' %}[JSON-индексы](../../../../dev/json-indexes.md){% else %}JSON-индексы{% endif %} в {% if backend_name == 'YDB' %}[строковых](../../../../concepts/datamodel/table.md#row-oriented-tables){% else %}строковых{% endif %} таблицах создаются с помощью того же синтаксиса, что и [вторичные индексы](secondary_index.md), при указании `json` в качестве типа индекса. Подмножество доступного для JSON-индексов синтаксиса:
 
 ```yql

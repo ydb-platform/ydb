@@ -1,5 +1,11 @@
 # Создание и заполнение таблицы на основе результатов запроса
 
+{% include [enable_local_min_max_index_warning.md](../_includes/enable_local_min_max_index_warning.md) %}
+
+{% include [enable_local_bloom_filter_index_warning.md](../_includes/enable_local_bloom_filter_index_warning.md) %}
+
+{% include [enable_local_bloom_ngram_filter_index_warning.md](../_includes/enable_local_bloom_ngram_filter_index_warning.md) %}
+
 {% include [not_allow_for_oltp](../../../../_includes/not_allow_for_oltp_note.md) %}
 
 Вызов `CREATE TABLE AS` создает новую {% if concept_table %}[таблицу]({{ concept_table }}){% else %}таблицу{% endif %}, которая заполнена данными из результатов запроса.

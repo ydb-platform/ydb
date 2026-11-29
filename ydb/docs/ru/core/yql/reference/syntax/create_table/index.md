@@ -81,6 +81,16 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 
 ### INDEX
 
+{% include [enable_local_min_max_index_warning.md](../_includes/enable_local_min_max_index_warning.md) %}
+
+{% include [enable_local_bloom_filter_index_warning.md](../_includes/enable_local_bloom_filter_index_warning.md) %}
+
+{% include [enable_local_bloom_ngram_filter_index_warning.md](../_includes/enable_local_bloom_ngram_filter_index_warning.md) %}
+
+{% include [enable_fulltext_index_warning.md](../_includes/enable_fulltext_index_warning.md) %}
+
+{% include [enable_json_index_warning.md](../_includes/enable_json_index_warning.md) %}
+
 Определение индекса на таблице. Поддерживаются:
 
 * [вторичные индексы](secondary_index.md),

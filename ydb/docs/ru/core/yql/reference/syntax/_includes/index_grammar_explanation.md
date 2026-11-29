@@ -1,3 +1,13 @@
+{% include [enable_local_min_max_index_warning.md](enable_local_min_max_index_warning.md) %}
+
+{% include [enable_local_bloom_filter_index_warning.md](enable_local_bloom_filter_index_warning.md) %}
+
+{% include [enable_local_bloom_ngram_filter_index_warning.md](enable_local_bloom_ngram_filter_index_warning.md) %}
+
+{% include [enable_fulltext_index_warning.md](enable_fulltext_index_warning.md) %}
+
+{% include [enable_json_index_warning.md](enable_json_index_warning.md) %}
+
 * `GLOBAL/LOCAL` — обязательный выбор между глобальным и локальным индексом. В зависимости от типа индекса (`<index_type>`) может быть доступен только один из них:
 
     * `GLOBAL` — индекс, реализованный в виде отдельной таблицы или набора таблиц. Синхронное обновление такого индекса требует распределённых транзакций.

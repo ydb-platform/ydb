@@ -1,5 +1,7 @@
 # JSON-index
 
+{% include [enable_json_index_warning.md](../_includes/enable_json_index_warning.md) %}
+
 {% if backend_name == 'YDB' %} [JSON indexes](../../../../dev/json-indexes.md){% else %}JSON indexes{% endif %} in {% if backend_name == 'YDB' %}[row](../../../../concepts/datamodel/table.md#row-oriented-tables){% else %}row{% endif %} tables are created using the same syntax as [secondary indexes](secondary_index.md), by specifying `json` as the index type. A subset of the syntax available for JSON indexes:
 
 

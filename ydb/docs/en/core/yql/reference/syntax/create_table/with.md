@@ -50,7 +50,11 @@ The properties and capabilities of columnar tables are described in the article 
 
 ## Time to Live (TTL) {#time-to-live}
 
-The TTL (Time to Live) — the lifespan of a row — can be specified in the WITH clause for row-based and columnar tables. [TTL](../../../../concepts/ttl.md) automatically deletes rows or evicts them to external storage when the specified number of seconds has passed since the time recorded in the TTL column. TTL can be specified when creating row-based and columnar tables or added later using the `ALTER TABLE` command only for row-based tables.
+{% include [enable_local_min_max_index_warning.md](../_includes/enable_local_min_max_index_warning.md) %}
+
+In the `WITH` clause, you can set TTL (Time to Live), the lifetime of a row in a row-oriented or column-oriented table. [TTL](../../../../concepts/ttl.md) automatically deletes rows or evicts them to external storage after the specified number of seconds has elapsed since the time recorded in the TTL column. You can set TTL when creating a row-oriented or column-oriented table, or add it later using [`ALTER TABLE`](../alter_table/set.md).
+
+For a column-oriented table, the TTL column must be the first column of the primary key or have a [min_max index](min_max_index.md).
 
 The short form of the TTL value for specifying the time to delete rows:
 
@@ -98,6 +102,7 @@ Example of creating a row-oriented and column-oriented tables with TTL:
         a Uint64 NOT NULL,
         b Timestamp NOT NULL,
         c Float,
+        INDEX idx_b_min_max LOCAL USING min_max ON (b),
         PRIMARY KEY (a, b)
     )
     PARTITION BY HASH(b)
@@ -118,13 +123,14 @@ CREATE TABLE table_name (
     a Uint64 NOT NULL,
     b Timestamp NOT NULL,
     c Float,
+    INDEX idx_b_min_max LOCAL USING min_max ON (b),
     PRIMARY KEY (a, b)
 )
 PARTITION BY HASH(b)
 WITH (
     STORE = COLUMN,
     TTL =
-        Interval("PT1D") TO EXTERNAL DATA SOURCE `/Root/s3`,
+        Interval("P1D") TO EXTERNAL DATA SOURCE `/Root/s3`,
         Interval("P2D") DELETE
     ON b
 );

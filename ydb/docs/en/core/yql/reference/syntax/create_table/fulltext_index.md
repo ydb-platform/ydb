@@ -1,5 +1,7 @@
 # Fulltext index
 
+{% include [enable_fulltext_index_warning.md](../_includes/enable_fulltext_index_warning.md) %}
+
 [Fulltext indexes](../../../../dev/fulltext-indexes.md) in [row-oriented](../../../../concepts/datamodel/table.md#row-oriented-tables) tables are created using the same syntax as [secondary indexes](secondary_index.md), by specifying `fulltext_plain` or `fulltext_relevance` as the index type. Subset of syntax available for fulltext indexes:
 
 ```yql
@@ -8,7 +10,7 @@ CREATE TABLE `<table_name>` (
     INDEX `<index_name>`
         GLOBAL
         [SYNC]
-        USING fulltext_plain | fulltext_relevance
+        USING { fulltext_plain | fulltext_relevance }
         ON ( [<prefix_columns>,] <text_column> )
         [COVER ( <cover_columns> )]
         WITH ( <parameter_name> = <parameter_value>[, ...])

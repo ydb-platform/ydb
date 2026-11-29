@@ -10,6 +10,7 @@ struct TMoveDataQueueSizes {
     ui64 ConfirmedToMove = 0;
     ui64 RewriteStarted = 0;
     ui64 Uncommitted = 0;
+
     ui64 GetTotal() const {
         return Pending + ConfirmedToMove + RewriteStarted + Uncommitted;
     }

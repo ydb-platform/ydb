@@ -9,4 +9,4 @@
 namespace NKikimr::NOlap {
 class TWrittenPortionInfo;
 using TWrittenPortionsById = THashMap<ui64, std::shared_ptr<TWrittenPortionInfo>>;
-}
+}   // namespace NKikimr::NOlap

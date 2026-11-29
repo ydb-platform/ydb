@@ -34,6 +34,7 @@ private:
 
 public:
     std::vector<TCSMetadataRequest> CollectMetadataRequests(const THashMap<ui64, TPortionInfo::TPtr>& portions);
+
     bool IsStarted() const {
         return Actualizers.size();
     }

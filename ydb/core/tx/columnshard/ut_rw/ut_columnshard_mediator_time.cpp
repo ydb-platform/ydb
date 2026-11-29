@@ -1,5 +1,4 @@
 #include <ydb/core/base/counters.h>
-#include <ydb/core/base/tx_processing.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/counters/startup_timeline.h>
@@ -7,7 +6,6 @@
 #include <ydb/core/tx/columnshard/mediator_time/mediator_time.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/tracing/startup_probes.h>
-#include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tiering/fetcher.h>
 #include <ydb/core/tx/time_cast/time_cast.h>
@@ -123,7 +121,7 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         TTestBasicRuntime runtime;
         TTester::Setup(runtime);
         const auto sender = runtime.AllocateEdgeActor();
-        TMediatorTime time(TTestTxConfig::TxTablet0, {});
+        TMediatorTime time(TTestTxConfig::TxTablet0);
         UNIT_ASSERT(!time.Ready());
         UNIT_ASSERT(!runtime.RunCall([&] {
             const auto ctx = TActivationContext::ActorContextFor(sender);
@@ -216,7 +214,7 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         UNIT_ASSERT_VALUES_EQUAL(sampleCount(), beforeRestart + 1);
     }
 
-    Y_UNIT_TEST(WriteWaitsForCoordinatorStepAfterRestart) {
+    Y_UNIT_TEST(AcceptsPlanStepWhileCatchingUp) {
         auto csControllerGuard = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
         TTestBasicRuntime runtime;
         TActorId sender;
@@ -235,9 +233,6 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         auto mediatorStep = MakeIntrusive<TMediatorTimecastSharedEntry>();
         const auto shard = ReplyToRegistrationAndWaitForStep(runtime, proxy, mediatorStep, targetStep);
 
-        WriteData(runtime, sender, 1, TableId, MakeTestBlob({ 0, 100 }, table.Schema), table.Schema, false, nullptr,
-            NEvWrite::EModificationType::Upsert, /*lockId=*/0);
-
         const auto mediator = runtime.AllocateEdgeActor();
         auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>(targetStep, 0, tabletId);
         plan->Record.AddTransactions()->SetTxId(txId);
@@ -246,73 +241,23 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         UNIT_ASSERT(accepted);
         UNIT_ASSERT_VALUES_EQUAL(accepted->Get()->Record.GetStep(), targetStep);
         UNIT_ASSERT_VALUES_EQUAL(accepted->Get()->Record.GetTabletId(), tabletId);
-        UNIT_ASSERT(!runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(sender, TDuration::Seconds(1)));
-
-        mediatorStep->Set(targetStep);
-        runtime.Send(shard, proxy, new TEvMediatorTimecast::TEvNotifyPlanStep(tabletId, targetStep));
-        auto result = runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(sender, TDuration::Seconds(10));
-        UNIT_ASSERT(result);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
     }
 
-    Y_UNIT_TEST(LocalSchemeRequestWaitsForFirstRegistration) {
+    Y_UNIT_TEST(LocalSchemeRequestRunsBeforeFirstRegistration) {
         auto csControllerGuard = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
         TTestBasicRuntime runtime;
         TTester::Setup(runtime);
         auto sender = runtime.AllocateEdgeActor();
 
-        TBlockEvents<TEvMediatorTimecast::TEvRegisterTabletResult> registration(runtime, [](const auto& ev) {
-            return ev->Get()->TabletId == TTestTxConfig::TxTablet0;
-        });
         CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
         runtime.WaitFor("active shard", [&] {
             return csControllerGuard->IsActiveTablet(TTestTxConfig::TxTablet0);
         });
 
-        const TestTableDescription table;
-        const ui64 txId = 10;
-        const auto planStep = ProposeSchemaTx(runtime, sender, TTestSchema::CreateStandaloneTableTxBody(TableId, table.Schema, table.Pk), txId);
-        PlanSchemaTxStepOnly(runtime, sender, NOlap::TSnapshot(planStep, txId));
-        runtime.WaitFor("shard registration reply", [&] {
-            return !registration.empty();
-        });
-
         auto request = MakeHolder<TEvTablet::TEvLocalSchemeTx>();
         request->Record.SetDryRun(true);
         ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, request.Release());
-        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvTablet::TEvLocalSchemeTxResponse>(sender, TDuration::Seconds(1)));
-
-        UNIT_ASSERT_GT(GetSimpleCounter(runtime, sender, "ColumnShard/EventsWaitingMediatorTime"), 0);
-
-        registration.Unblock();
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvTablet::TEvLocalSchemeTxResponse>(sender, TDuration::Seconds(10)));
-        UNIT_ASSERT_VALUES_EQUAL(GetSimpleCounter(runtime, sender, "ColumnShard/EventsWaitingMediatorTime"), 0);
-    }
-
-    Y_UNIT_TEST(ProposalWithProcessingParamsWaitsAfterRestart) {
-        auto csControllerGuard = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
-        TTestBasicRuntime runtime;
-        TActorId sender;
-        StartShardWithProcessingParams(runtime, sender);
-        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> readSteps(runtime);
-        RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
-        runtime.WaitFor("coordinator reply", [&] {
-            return !readSteps.empty();
-        });
-
-        const TestTableDescription table;
-        const ui64 txId = 11;
-        auto proposal = MakeHolder<TEvColumnShard::TEvProposeTransaction>(NKikimrTxColumnShard::TX_KIND_SCHEMA, sender, txId,
-            TTestSchema::CreateTableTxBody(TableId + 1, table.Standalone, table.Schema, table.Pk, {}, /*generation=*/1));
-        *proposal->Record.MutableProcessingParams() = ExtractProcessingParams(*runtime.GetAppData().DomainsInfo->GetDomain());
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, proposal.Release());
-        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender, TDuration::Seconds(1)));
-
-        readSteps.Unblock();
-        auto result = runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender, TDuration::Seconds(10));
-        UNIT_ASSERT(result);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetTxId(), txId);
-        UNIT_ASSERT_EQUAL(result->Get()->Record.GetStatus(), NKikimrTxColumnShard::PREPARED);
     }
 
     Y_UNIT_TEST(SubDomainUnavailableStopsShardDuringCatchUp) {
@@ -339,7 +284,7 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         TTestBasicRuntime runtime;
         TTester::Setup(runtime);
         const auto sender = runtime.AllocateEdgeActor();
-        TMediatorTime time(TTestTxConfig::TxTablet0, {});
+        TMediatorTime time(TTestTxConfig::TxTablet0);
         NKikimrSubDomains::TProcessingParams params;
         params.AddCoordinators(1);
         params.AddCoordinators(2);

@@ -112,7 +112,7 @@ TColumnShard::TColumnShard(TTabletStorageInfo* info, const TActorId& tablet)
     , StoragesManager(std::make_shared<NOlap::TStoragesManager>(*this))
     , DataLocksManager(std::make_shared<NOlap::NDataLocks::TManager>())
     , DataStats(std::make_shared<TShardDataStats>(StoragesManager, info->TabletID))
-    , MediatorTime(info->TabletID, Counters.GetTabletCounters())
+    , MediatorTime(info->TabletID)
     , PeriodicWakeupActivationPeriod(NYDBTest::TControllers::GetColumnShardController()->GetPeriodicWakeupActivationPeriod())
     , StatsReportInterval(NYDBTest::TControllers::GetColumnShardController()->GetStatsReportInterval())
     , InFlightReadsTracker(StoragesManager, Counters.GetRequestsTracingCounters())
@@ -1953,9 +1953,6 @@ STFUNC(TColumnShard::StateWork) {
         {"selfId", SelfId()},
         {"ev", ev->GetTypeName()});
     TRACE_EVENT(NKikimrServices::TX_COLUMNSHARD);
-    if (HoldUntilMediatorTimeReady(ev)) {
-        return;
-    }
 
     switch (ev->GetTypeRewrite()) {
         HFunc(TEvTxProcessing::TEvReadSet, Handle);

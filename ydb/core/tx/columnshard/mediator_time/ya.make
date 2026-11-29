@@ -8,7 +8,6 @@ SRCS(
 PEERDIR(
     ydb/core/protos
     ydb/core/tablet
-    ydb/core/tx/columnshard/counters
     ydb/core/tx/time_cast
     ydb/library/actors/core
 )

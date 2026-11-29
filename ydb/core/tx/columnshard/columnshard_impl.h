@@ -598,7 +598,6 @@ private:
     ui32 JitterIntervalMS = 200;
     ui32 BaseStatsEvInflight = 0;
     ui32 ExecutorStatsEvInflight = 0;
-    bool HoldUntilMediatorTimeReady(TAutoPtr<IEventHandle>& ev);
     void TryMakeMediatorTimeReady(const TActorContext& ctx);
     void OnMediatorTimeReady();
 

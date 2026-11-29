@@ -745,19 +745,6 @@ void VerifyNoBackupOrRestoreArtifacts(TTestBasicRuntime& runtime, const NYDBTest
     UNIT_ASSERT_VALUES_EQUAL(CountBackgroundSessionsRows(runtime, tabletId), 0u);
 }
 
-ui64 GetSimpleCounter(TTestBasicRuntime& runtime, const TActorId& sender, const TString& name) {
-    ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvTablet::TEvGetCounters());
-    const auto ev = runtime.GrabEdgeEventRethrow<TEvTablet::TEvGetCountersResponse>(sender, TDuration::Seconds(10));
-    UNIT_ASSERT_C(ev, "no counter response for " << name);
-    for (const auto& counter : ev->Get()->Record.GetTabletCounters().GetAppCounters().GetSimpleCounters()) {
-        if (counter.GetName() == name) {
-            return counter.GetValue();
-        }
-    }
-    UNIT_FAIL("counter " << name << " not found");
-    return 0;
-}
-
 }   // namespace NKikimr::NTxUT
 
 namespace NKikimr::NColumnShard {

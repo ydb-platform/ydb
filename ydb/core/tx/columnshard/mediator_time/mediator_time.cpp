@@ -1,16 +1,10 @@
 #include "mediator_time.h"
 
-#include <ydb/core/tx/columnshard/counters/tablet_counters.h>
-
 #include <ydb/library/actors/core/log.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NColumnShard {
-
-void TMediatorTime::UpdateCounters() const {
-    TabletCounters->SetCounter(COUNTER_EVENTS_WAITING_MEDIATOR_TIME, HeldUntilReady.size());
-}
 
 void TMediatorTime::Register(const NKikimrSubDomains::TProcessingParams& processingParams, const NActors::TActorContext& ctx) {
     YDB_LOG_VERIFY(State == EState::Unregistered);
@@ -109,23 +103,10 @@ bool TMediatorTime::TryBecomeReady(const NActors::TActorContext& ctx) {
         YDB_LOG_INFO("",
             {"event", "mediator_time_caught_up"},
             {"targetStep", result.TargetStep},
-            {"mediatorStep", mediatorStep},
-            {"heldEvents", HeldUntilReady.size()});
+            {"mediatorStep", mediatorStep});
     }
     State = EState::Ready;
     return true;
-}
-
-void TMediatorTime::HoldEvent(TAutoPtr<NActors::IEventHandle> ev) {
-    HeldUntilReady.emplace_back(std::move(ev));
-    UpdateCounters();
-}
-
-std::vector<TAutoPtr<NActors::IEventHandle>> TMediatorTime::ExtractHeldEvents() {
-    std::vector<TAutoPtr<NActors::IEventHandle>> result;
-    result.swap(HeldUntilReady);
-    UpdateCounters();
-    return result;
 }
 
 }   // namespace NKikimr::NColumnShard

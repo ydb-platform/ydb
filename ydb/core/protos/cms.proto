@@ -193,13 +193,14 @@ message TPermissionRequest {
   // Availability mode is not preserved for scheduled events.
   optional EAvailabilityMode AvailabilityMode = 9 [default = MODE_MAX_AVAILABILITY];
   optional string MaintenanceTaskId = 10;
-  // Evict VDisks before granting permission, subject to DrainPolicy.
+  // Evict VDisks before granting permission, subject to SkipWaitingForStaticVDiskEviction.
   optional bool EvictVDisks = 11 [default = false];
   optional int32 Priority = 12;
   // Maximum number of permissions that may be issued by a single check of this request.
   // Unset means "no cap", 0 means "cap is zero".
   optional uint32 MaxPermissionCount = 13 [default = 0];
-  optional TDrainPolicy DrainPolicy = 14;
+  // Only skips waiting for static VDisk eviction, not relocation itself or availability checks.
+  optional bool SkipWaitingForStaticVDiskEviction = 14 [default = false];
 }
 
 enum EExtensionType {

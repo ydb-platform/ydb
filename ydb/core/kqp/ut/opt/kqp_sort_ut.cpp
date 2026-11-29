@@ -1055,23 +1055,44 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(LimitComputedFromSharedRead) {
+    Y_UNIT_TEST_QUAD(LimitComputedFromSharedRead, Ordered, Offset) {
         TKikimrRunner kikimr;
         auto db = kikimr.GetQueryClient();
-        const TString query = R"(
+        const TString query = TStringBuilder() << R"(
             DECLARE $pageSize AS Uint64;
             $rows = SELECT Key FROM EightShard WHERE Key > 1ul;
             $page = SELECT Key FROM $rows ORDER BY Key LIMIT $pageSize;
             $count = SELECT COUNT(*) FROM $page;
-            SELECT Key FROM $rows LIMIT $count;
-        )";
+            SELECT Key FROM $rows
+        )" << (Ordered ? " ORDER BY Key DESC" : "") << " LIMIT $count" << (Offset ? " OFFSET 1" : "");
 
-        for (ui64 pageSize : {0, 2}) {
+        for (ui64 pageSize : {0, 2, 24}) {
             const auto params = TParamsBuilder().AddParam("$pageSize").Uint64(pageSize).Build().Build();
             const auto result = db.ExecuteQuery(query, NQuery::TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), pageSize);
+            const auto& rows = result.GetResultSet(0);
+            // EightShard contains 24 rows, so skipping one leaves at most 23.
+            UNIT_ASSERT_VALUES_EQUAL(rows.RowsCount(), Offset && pageSize == 24 ? 23 : pageSize);
+            if (Ordered && pageSize == 2) {
+                CompareYson(Offset ? "[[[802u]];[[801u]]]" : "[[[803u]];[[802u]]]", FormatResultSetYson(rows));
+            }
         }
+    }
+
+    Y_UNIT_TEST(LimitComputedFromSharedReadBeforeSum) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetQueryClient();
+        const auto result = db.ExecuteQuery(R"(
+            $rows = SELECT Key FROM EightShard WHERE Key > 1ul;
+            $page = SELECT Key FROM $rows ORDER BY Key LIMIT 2;
+            $count = SELECT COUNT(*) FROM $page;
+            $items = PROCESS $rows;
+            $rank = ($row) -> (AsTuple($row.Key % 100u, $row.Key));
+            SELECT SUM(Key) FROM AS_TABLE(ListTopAsc($items, $count ?? 0ul, $rank));
+        )", NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        // Keys 101 and 201 are the first two with the smallest remainder.
+        CompareYson("[[[302u]]]", FormatResultSetYson(result.GetResultSet(0)));
     }
 
     // KIKIMR-11523

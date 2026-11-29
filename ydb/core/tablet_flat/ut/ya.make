@@ -55,6 +55,7 @@ SRCS(
     ut_proto.cpp
     ut_pages.cpp
     ut_redo.cpp
+    ut_redo_commit_copy.cpp
     ut_rename_table_column.cpp
     ut_rowlocks.cpp
     ut_other.cpp

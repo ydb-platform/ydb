@@ -8,6 +8,7 @@
 #include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <ydb/library/yql/dq/opt/dq_opt_join.h>
 #include <ydb/library/yql/dq/opt/dq_opt_phy.h>
+#include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <ydb/library/yql/providers/dq/common/yql_dq_settings.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 
@@ -136,6 +137,7 @@ public:
         AddHandler(1, &TCoTakeBase::Match, HNDL(BuildTakeSkipStage<true>));
         AddHandler(1, &TCoSortBase::Match, HNDL(BuildSortStage<true>));
         AddHandler(1, &TCoTakeBase::Match, HNDL(BuildTakeStage<true>));
+        AddHandler(1, &TCoTakeBase::Match, HNDL(BuildDependentTakeStage));
         AddHandler(1, &TCoLength::Match, HNDL(RewriteLengthOfStageOutput<true>));
         AddHandler(1, &TDqJoin::Match, HNDL(RewriteLeftPureJoin<true>));
         AddHandler(1, &TDqJoin::Match, HNDL(BuildJoin<true>));
@@ -632,6 +634,32 @@ protected:
     {
         TExprBase output = DqBuildTakeStage(node, ctx, optCtx, *getParents(), IsGlobal);
         DumpAppliedRule("BuildTakeStage", node.Ptr(), output.Ptr(), ctx);
+        return output;
+    }
+
+    TMaybeNode<TExprBase> BuildDependentTakeStage(TExprBase node, TExprContext& ctx, const TGetParents& getParents) {
+        const auto take = node.Cast<TCoTakeBase>();
+        const auto input = take.Input().Maybe<TDqCnUnionAll>();
+        if (!input || !IsSingleConsumerConnection(input.Cast(), *getParents()) ||
+            !IsDqCompletePureExpr(take.Count()) || !IsDqDependsOnStage(take.Count(), input.Cast().Output().Stage())) {
+            return node;
+        }
+
+        // The count is computed from the producer. Apply it after gathering the rows.
+        auto output = Build<TDqCnUnionAll>(ctx, take.Pos())
+            .Output()
+                .Stage<TDqStage>()
+                    .Inputs().Add(input.Cast()).Build()
+                    .Program()
+                        .Args({"rows"})
+                        .Body<TCoTake>().Input("rows").Count(take.Count()).Build()
+                        .Build()
+                    .Settings(TDqStageSettings().BuildNode(ctx, take.Pos()))
+                    .Build()
+                .Index().Build("0")
+                .Build()
+            .Done();
+        DumpAppliedRule("BuildDependentTakeStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
 

@@ -1055,6 +1055,25 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
+    Y_UNIT_TEST(LimitComputedFromSharedRead) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetQueryClient();
+        const TString query = R"(
+            DECLARE $pageSize AS Uint64;
+            $rows = SELECT Key FROM EightShard WHERE Key > 1ul;
+            $page = SELECT Key FROM $rows ORDER BY Key LIMIT $pageSize;
+            $count = SELECT COUNT(*) FROM $page;
+            SELECT Key FROM $rows LIMIT $count;
+        )";
+
+        for (ui64 pageSize : {0, 2}) {
+            const auto params = TParamsBuilder().AddParam("$pageSize").Uint64(pageSize).Build().Build();
+            const auto result = db.ExecuteQuery(query, NQuery::TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), pageSize);
+        }
+    }
+
     // KIKIMR-11523
     Y_UNIT_TEST(PassLimit) {
         TKikimrRunner kikimr;

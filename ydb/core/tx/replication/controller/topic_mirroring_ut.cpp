@@ -1,4 +1,5 @@
 #include "private_events.h"
+#include "public_events.h"
 #include "dst_alterer.h"
 #include "dst_remover.h"
 #include "stream_remover.h"
@@ -434,6 +435,21 @@ public:
         ReadBack({payload}, offset);
     }
 
+    NKikimrReplication::TReplicationState ControllerState() {
+        const auto controllerId = Destination.GetDescription("/Root/replication")
+            .GetPathDescription().GetReplicationDescription().GetControllerId();
+        const auto pathId = Destination.GetPathId("/Root/replication");
+        auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+        pathId.ToProto(request->Record.MutablePathId());
+        const auto result = Destination.Send<TEvController::TEvDescribeReplicationResult>(
+            controllerId, std::move(request));
+        return result->Get()->Record.GetState();
+    }
+
+    ui64 GetDestinationEndOffset(ui32 partitionId = 0) {
+        return GetOffsets(Destination, DestinationTopic, Consumer, partitionId).End;
+    }
+
 private:
     static NYdb::TStatus CommitConsumerOffset(TEnv<>& env, const TString& topic, ui64 offset, ui32 partitionId) {
         NYdb::NTopic::TTopicClient client(env.GetDriver());
@@ -809,6 +825,59 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
 
         test.ReadBack(burst, 1);
         test.WaitForOffsets(end, end);
+    }
+
+    Y_UNIT_TEST(DoneConsistentWaitsForBacklog) {
+        TMirrorReaderFactory mirrorReader;
+        TTopicMirroringFixture test("[::1]", false, &mirrorReader);
+        test.ReplicateFirstMessage();
+
+        mirrorReader.Pause();
+        Y_DEFER { mirrorReader.Resume(); };
+        test.Write({"pending"});
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'CONSISTENT');");
+        Sleep(TDuration::Seconds(3));
+        UNIT_ASSERT(!test.ControllerState().HasDone());
+        UNIT_ASSERT_VALUES_EQUAL(test.GetDestinationEndOffset(), 1);
+
+        mirrorReader.Resume();
+        test.Wait([&] { return test.ControllerState().HasDone(); }, "consistent DONE completion");
+        test.ReadBack({"pending"}, 1);
+        UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
+    }
+
+    Y_UNIT_TEST(DoneDefaultWaitsForBacklog) {
+        TMirrorReaderFactory mirrorReader;
+        TTopicMirroringFixture test("[::1]", false, &mirrorReader);
+        test.ReplicateFirstMessage();
+
+        mirrorReader.Pause();
+        Y_DEFER { mirrorReader.Resume(); };
+        test.Write({"pending"});
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");
+        Sleep(TDuration::Seconds(3));
+        UNIT_ASSERT(!test.ControllerState().HasDone());
+
+        mirrorReader.Resume();
+        test.Wait([&] { return test.ControllerState().HasDone(); }, "default DONE completion");
+        test.ReadBack({"pending"}, 1);
+    }
+
+    Y_UNIT_TEST(DoneForceCompletesWithBacklog) {
+        TMirrorReaderFactory mirrorReader;
+        TTopicMirroringFixture test("[::1]", false, &mirrorReader);
+        test.ReplicateFirstMessage();
+
+        mirrorReader.Pause();
+        Y_DEFER { mirrorReader.Resume(); };
+        test.Write({"pending"});
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        test.Wait([&] { return test.ControllerState().HasDone(); }, "forced DONE completion");
+        UNIT_ASSERT_VALUES_EQUAL(test.GetDestinationEndOffset(), 1);
+        UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
     }
 }
 }

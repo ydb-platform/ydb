@@ -392,6 +392,7 @@ private:
     EState State = EState::Ready;
     TString Issue;
     EState DesiredState = EState::Ready;
+    ui8 DoneFailoverMode = 0;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
     THashSet<ui64> PendingAlterTargets;
@@ -574,6 +575,14 @@ void TReplication::SetDesiredState(EState state) {
         ++Impl->CredentialsRevision;
     }
     Impl->DesiredState = state;
+}
+
+ui8 TReplication::GetDoneFailoverMode() const {
+    return Impl->DoneFailoverMode;
+}
+
+void TReplication::SetDoneFailoverMode(ui8 mode) {
+    Impl->DoneFailoverMode = mode;
 }
 
 void TReplication::SetNextTargetId(ui64 value) {

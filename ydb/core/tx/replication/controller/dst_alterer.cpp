@@ -9,6 +9,7 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -284,7 +285,9 @@ public:
             const TPathId& dstPathId,
             const TReplication::EState desiredState,
             const TPathId& replicationPathId,
-            TTopicMirrorSettings&& topicMirror)
+            TTopicMirrorSettings&& topicMirror,
+            const TActorId& ydbProxy = {},
+            ui8 failoverMode = 0)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
@@ -294,6 +297,8 @@ public:
         , ReplicationPathId(replicationPathId)
         , DesiredState(desiredState)
         , TopicMirror(std::move(topicMirror))
+        , YdbProxy(ydbProxy)
+        , FailoverMode(failoverMode)
         , LogPrefix(CreateActorLogPrefix("DstAlterer", ReplicationId, TargetId))
     {
     }
@@ -301,7 +306,18 @@ public:
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
         if (Kind == TReplication::ETargetKind::Topic) {
-            return DstPathId ? AllocateTxId() : DestinationMissing();
+            if (!DstPathId) {
+                return DestinationMissing();
+            }
+            if (DesiredState == TReplication::EState::Done
+                && FailoverMode != NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE
+                && YdbProxy)
+            {
+                // Consistent failover: detach only after the mirror consumer has
+                // consumed the whole source backlog.
+                return CheckDrained();
+            }
+            return AllocateTxId();
         }
         switch (DesiredState) {
         case TReplication::EState::Done:
@@ -325,6 +341,52 @@ public:
         }
     }
 
+    void CheckDrained() {
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeConsumerRequest(
+            TopicMirror.Config->GetTopic(), TopicMirror.Config->GetConsumer(),
+            NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true)));
+        Become(&TThis::StateCheckDrained);
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeConsumerResponse::TPtr& ev) {
+        const auto& result = ev->Get()->Result;
+        if (result.IsSuccess()) {
+            const auto& partitions = result.GetConsumerDescription().GetPartitions();
+            bool drained = !partitions.empty();
+            for (const auto& partition : partitions) {
+                const auto& consumerStats = partition.GetPartitionConsumerStats();
+                const auto& partitionStats = partition.GetPartitionStats();
+                if (!consumerStats || !partitionStats
+                    || consumerStats->GetCommittedOffset() < partitionStats->GetEndOffset())
+                {
+                    drained = false;
+                    break;
+                }
+            }
+            if (drained) {
+                return AllocateTxId();
+            }
+        }
+        Schedule(DrainCheckInterval, new TEvents::TEvWakeup);
+        Become(&TThis::StateWaitDrain);
+    }
+
+    STATEFN(StateCheckDrained) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvYdbProxy::TEvDescribeConsumerResponse, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    STATEFN(StateWaitDrain) {
+        switch (ev->GetTypeRewrite()) {
+            sFunc(TEvents::TEvWakeup, CheckDrained);
+        default:
+            return StateBase(ev);
+        }
+    }
+
     STATEFN(StateBase) {
         YDB_LOG_CREATE_CONTEXT(LogPrefix,
             {"actorState", "StateBase"});
@@ -345,6 +407,8 @@ private:
     const TPathId ReplicationPathId;
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
+    const TActorId YdbProxy;
+    const ui8 FailoverMode;
     NKikimrSchemeOp::TModifyScheme TopicTx;
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
@@ -353,6 +417,7 @@ private:
     TActorId PipeCache;
     TString AlterError;
     static constexpr auto RetryInterval = TDuration::Seconds(10);
+    static constexpr auto DrainCheckInterval = TDuration::Seconds(1);
 
 }; // TDstAlterer
 
@@ -365,8 +430,13 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
     if (target->GetKind() == TReplication::ETargetKind::Topic) {
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),
             target->GetSrcPath(), target->GetStreamConsumerName());
+        // DROP detaches immediately regardless of any previously requested DONE mode.
+        const ui8 failoverMode = replication->GetState() == TReplication::EState::Removing
+            ? NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE
+            : replication->GetDoneFailoverMode();
         return CreateDstTopicAlterer(ctx.SelfID, replication->GetSchemeShardId(),
-            replication->GetId(), target->GetId(), target->GetDstPathId(), desiredState, std::move(topicMirror));
+            replication->GetId(), target->GetId(), target->GetDstPathId(), desiredState, std::move(topicMirror),
+            replication->GetYdbProxy(), failoverMode);
     }
 
     return CreateDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
@@ -383,10 +453,10 @@ IActor* CreateDstAlterer(const TActorId& parent, ui64 schemeShardId,
 
 IActor* CreateDstTopicAlterer(const TActorId& parent, ui64 schemeShardId,
         ui64 rid, ui64 tid, const TPathId& dstPathId, TReplication::EState desiredState,
-        TTopicMirrorSettings&& topicMirror)
+        TTopicMirrorSettings&& topicMirror, const TActorId& ydbProxy, ui8 failoverMode)
 {
     return new TDstAlterer(parent, schemeShardId, rid, tid, TReplication::ETargetKind::Topic,
-        dstPathId, desiredState, {}, std::move(topicMirror));
+        dstPathId, desiredState, {}, std::move(topicMirror), ydbProxy, failoverMode);
 }
 
 }

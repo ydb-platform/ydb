@@ -2,52 +2,51 @@
 
 #include "flat_sausage_gut.h"
 
+#include <util/generic/noncopyable.h>
+
 #include <atomic>
 
 namespace NKikimr::NSharedCache {
 
-class TCacheAccounting;
-class TCachePendingBuffers;
-
-// Cache-owned counters borrowed by views and charge tokens
-class TCacheAccount {
+// Cache-owned counters
+class TCacheAccount : private TNonCopyable {
 public:
     TCacheAccount() = default;
     ~TCacheAccount();
-    TCacheAccount(const TCacheAccount&) = delete;
-    TCacheAccount& operator=(const TCacheAccount&) = delete;
+
+    void AddBufferBytes(ui64 bytes, bool metadata, bool prepaid) noexcept;
+    void RemoveBufferBytes(ui64 bytes, bool metadata) noexcept;
+    void RemovePendingBufferBytes(ui64 bytes) noexcept;
+    void AddMetadataBytes(ui64 bytes) noexcept;
+    void RemoveMetadataBytes(ui64 bytes) noexcept;
+
+    ui64 BufferBytes() const noexcept;
+    ui64 MetadataBytes() const noexcept;
+    ui64 GetMemoryUsage() const noexcept;
+    ui64 PendingBufferBytes() const noexcept;
 
 private:
-    friend class TCacheAccounting;
-    friend class TCachePendingBuffers;
-
-    void AddBufferBytes(ui64 bytes, bool metadata) noexcept;
-    void RemoveBufferBytes(ui64 bytes, bool metadata) noexcept;
-
     std::atomic<ui64> Buffers_{ 0 };
     std::atomic<ui64> MetadataBuffers_{ 0 };
     std::atomic<ui64> Metadata_{ 0 };
     std::atomic<ui64> PendingBuffers_{ 0 };
 };
 
-// Refunds a batch charge while the owning cache is alive
-class TCachePendingBuffers {
-public:
-    struct TBuffer;
+class TCacheAccounting;
 
+// A batch charge settled through the owning cache
+class TCachePendingBuffers : private TMoveOnly {
+public:
     TCachePendingBuffers() noexcept;
     ~TCachePendingBuffers();
     TCachePendingBuffers(TCachePendingBuffers&& other) noexcept;
     TCachePendingBuffers& operator=(TCachePendingBuffers&& other) noexcept;
-    TCachePendingBuffers(const TCachePendingBuffers&) = delete;
-    TCachePendingBuffers& operator=(const TCachePendingBuffers&) = delete;
 
     // Register each fresh fetch allocation once, while the caller owns its buffer
-    void AccountBuffer(const TSharedData& buffer) noexcept;
-    TBuffer Take(TSharedData& buffer) noexcept;
-    // The resident cache item takes over the charge
-    void Publish() noexcept;
-    void Reset() noexcept;
+    void AccountBuffer(TCacheAccounting accounting, const TSharedData& buffer) noexcept;
+    TCachePendingBuffers Take(const TSharedData& buffer) noexcept;
+    void Publish(TCacheAccounting accounting) noexcept;
+    void Reset(TCacheAccounting accounting) noexcept;
 
     explicit operator bool() const noexcept {
         return Bytes_ != 0;
@@ -56,18 +55,11 @@ public:
 private:
     friend class TCacheAccounting;
 
-    TCachePendingBuffers(
-        TCacheAccount& account, bool metadata, bool prepaid, ui64 bytes = 0) noexcept;
+    TCachePendingBuffers(bool metadata, bool prepaid, ui64 bytes = 0) noexcept;
 
-    TCacheAccount* Account_ = nullptr;
     ui64 Bytes_ = 0;
     bool Metadata_ = false;
     bool Prepaid_ = false;
-};
-
-struct TCachePendingBuffers::TBuffer {
-    TSharedData Data;
-    TCachePendingBuffers Pending;
 };
 
 // A borrowed view of the cache's accounting
@@ -91,6 +83,10 @@ public:
     ui64 MetadataBytes() const noexcept;
     ui64 GetMemoryUsage() const noexcept;
     ui64 PendingBufferBytes() const noexcept;
+
+    TCacheAccount& Account() const noexcept {
+        return Account_;
+    }
 
 private:
     TCacheAccount& Account_;

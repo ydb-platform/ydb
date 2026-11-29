@@ -100,25 +100,26 @@ Y_UNIT_TEST_SUITE(TCacheAccountingTest) {
         const ui64 bytes = second.GetAllocationSize();
         const auto* identity = second.data();
         auto pending = accounting.TrackPendingBuffers();
-        pending.AccountBuffer(first);
-        pending.AccountBuffer(second);
+        pending.AccountBuffer(accounting, first);
+        pending.AccountBuffer(accounting, second);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), 2 * bytes);
         UNIT_ASSERT_VALUES_EQUAL(accounting.PendingBufferBytes(), 2 * bytes);
         auto reply = std::move(pending);
-        auto loaded = reply.Take(second);
+        auto amount = reply.Take(second);
+        auto loaded = std::move(second);
         UNIT_ASSERT(!second);
-        UNIT_ASSERT(loaded.Data.data() == identity);
-        reply.Reset();
+        UNIT_ASSERT(loaded.data() == identity);
+        reply.Reset(accounting);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(accounting.PendingBufferBytes(), bytes);
-        loaded.Pending.Publish();
+        amount.Publish(accounting);
         UNIT_ASSERT_VALUES_EQUAL(accounting.PendingBufferBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(accounting.BufferBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(accounting.MetadataBytes(), 0);
-        accounting.ReleaseBuffer(loaded.Data);
+        accounting.ReleaseBuffer(loaded);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), 0);
-        UNIT_ASSERT(first && loaded.Data);
+        UNIT_ASSERT(first && loaded);
     }
 
     Y_UNIT_TEST(AbandonedReplyRefundsEvenWhileCallerOwnsTheBuffer) {
@@ -126,10 +127,10 @@ Y_UNIT_TEST_SUITE(TCacheAccountingTest) {
         TCacheAccount account;
         TCacheAccounting accounting(account);
         auto reply = TCacheAccounting(account).TrackPendingBuffers();
-        reply.AccountBuffer(buffer);
+        reply.AccountBuffer(accounting, buffer);
         const ui64 bytes = buffer.GetAllocationSize();
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), bytes);
-        reply.Reset();
+        reply.Reset(accounting);
         UNIT_ASSERT_VALUES_EQUAL(accounting.PendingBufferBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), 0);
         UNIT_ASSERT_VALUES_EQUAL(buffer.data()[0], 'x');
@@ -141,12 +142,12 @@ Y_UNIT_TEST_SUITE(TCacheAccountingTest) {
         TCacheAccount account;
         TCacheAccounting accounting(account);
         auto pending = accounting.TrackMetadataBuffers();
-        pending.AccountBuffer(raw);
+        pending.AccountBuffer(accounting, raw);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(accounting.MetadataBytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(accounting.BufferBytes(), 0);
         UNIT_ASSERT_VALUES_EQUAL(accounting.PendingBufferBytes(), 0);
-        pending.Reset();
+        pending.Reset(accounting);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), 0);
         UNIT_ASSERT(raw);
     }
@@ -158,9 +159,9 @@ Y_UNIT_TEST_SUITE(TCacheAccountingTest) {
         TCacheAccount account;
         TCacheAccounting accounting(account);
         auto pending = accounting.TrackPendingBuffers();
-        pending.AccountBuffer(trimmed);
+        pending.AccountBuffer(accounting, trimmed);
         TBackTracingOwner::FakeOwner(raw);
-        pending.Publish();
+        pending.Publish(accounting);
         UNIT_ASSERT_VALUES_EQUAL(accounting.BufferBytes(), raw.GetAllocationSize());
         accounting.ReleaseBuffer(trimmed);
         UNIT_ASSERT_VALUES_EQUAL(accounting.GetMemoryUsage(), 0);
@@ -185,7 +186,6 @@ Y_UNIT_TEST_SUITE(TCacheAccountingTest) {
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
         UNIT_ASSERT_VALUES_EQUAL(raw.data()[0], 'm');
     }
-
 }
 
 } // namespace NKikimr::NSharedCache

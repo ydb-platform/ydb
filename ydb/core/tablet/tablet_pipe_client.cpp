@@ -775,6 +775,11 @@ namespace NTabletPipe {
             THolder<TEvTabletPipe::TEvPush> ToRemotePush(ui64 tabletId, ui64 cookie, bool supportsDataInPayload) {
                 if (!Buffer) {
                     Y_ABORT_UNLESS(Event, "Sending an empty event without a buffer");
+                    if (!Event->IsSerializable()) {
+                        // Local events cannot cross node boundaries. Report the problem to the
+                        // caller instead of aborting the whole process during serialization.
+                        return nullptr;
+                    }
                     TAllocChunkSerializer serializer;
                     Event->SerializeToArcadiaStream(&serializer);
                     Buffer = serializer.Release(Event->CreateSerializationInfo(false));
@@ -825,8 +830,21 @@ namespace NTabletPipe {
                         Y_UNREACHABLE();
                 }
             } else {
-                THolder<TEvTabletPipe::TEvPush> msg = TEventParts(ev).ToRemotePush(TabletId, ev->Cookie,
+                TEventParts parts(ev);
+                THolder<TEvTabletPipe::TEvPush> msg = parts.ToRemotePush(TabletId, ev->Cookie,
                     SupportsDataInPayload);
+
+                if (!msg) {
+                    // A local (non-serializable) event was pushed into a pipe whose server lives on
+                    // another node. It cannot be delivered over interconnect. Drop it and keep the
+                    // pipe alive instead of crashing the node; the error log pinpoints the sender.
+                    YDB_LOG_ERROR_CTX(ctx, "Dropping non-serializable event pushed to a remote pipe",
+                        {"tabletId", TabletId},
+                        {"eventType", parts.Type},
+                        {"originalSender", parts.Sender},
+                        {"selfId", ctx.SelfID});
+                    return;
+                }
 
                 // Send a remote self -> server message
                 SendEvent(new IEventHandle(ServerId, SelfId(), msg.Release(), IEventHandle::FlagTrackDelivery, 0,

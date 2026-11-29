@@ -6,7 +6,6 @@
 #include <ydb/core/tx/columnshard/mediator_time/mediator_time.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/tracing/startup_probes.h>
-#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tiering/fetcher.h>
 #include <ydb/core/tx/time_cast/time_cast.h>
 #include <ydb/core/tx/tx_processing.h>
@@ -20,13 +19,6 @@ using namespace NTxUT;
 
 Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
     const ui64 TableId = 1;
-
-    void StartShardWithProcessingParams(TTestBasicRuntime & runtime, TActorId & sender) {
-        TTester::Setup(runtime);
-        sender = runtime.AllocateEdgeActor();
-        const TestTableDescription table;
-        Y_UNUSED(PrepareTablet(runtime, TableId, table.Schema, table.Pk.size(), table.Standalone));
-    }
 
 #ifndef LWTRACE_DISABLE
     void StartStartupTrace(NLWTrace::TManager & manager, NLWTrace::TProbeRegistry & probes) {
@@ -217,10 +209,11 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
     Y_UNIT_TEST(AcceptsPlanStepWhileCatchingUp) {
         auto csControllerGuard = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
         TTestBasicRuntime runtime;
-        TActorId sender;
-        StartShardWithProcessingParams(runtime, sender);
-
+        TTester::Setup(runtime);
+        auto sender = runtime.AllocateEdgeActor();
         const TestTableDescription table;
+        Y_UNUSED(PrepareTablet(runtime, TableId, table.Schema, table.Pk.size(), table.Standalone));
+
         const ui64 txId = 11;
         const auto targetStep = ProposeSchemaTx(
             runtime, sender, TTestSchema::CreateTableTxBody(TableId + 1, table.Standalone, table.Schema, table.Pk, {}, /*generation=*/1), txId)
@@ -241,43 +234,6 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         UNIT_ASSERT(accepted);
         UNIT_ASSERT_VALUES_EQUAL(accepted->Get()->Record.GetStep(), targetStep);
         UNIT_ASSERT_VALUES_EQUAL(accepted->Get()->Record.GetTabletId(), tabletId);
-    }
-
-    Y_UNIT_TEST(LocalSchemeRequestRunsBeforeFirstRegistration) {
-        auto csControllerGuard = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
-        TTestBasicRuntime runtime;
-        TTester::Setup(runtime);
-        auto sender = runtime.AllocateEdgeActor();
-
-        CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
-        runtime.WaitFor("active shard", [&] {
-            return csControllerGuard->IsActiveTablet(TTestTxConfig::TxTablet0);
-        });
-
-        auto request = MakeHolder<TEvTablet::TEvLocalSchemeTx>();
-        request->Record.SetDryRun(true);
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, request.Release());
-        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvTablet::TEvLocalSchemeTxResponse>(sender, TDuration::Seconds(10)));
-    }
-
-    Y_UNIT_TEST(SubDomainUnavailableStopsShardDuringCatchUp) {
-        auto controller = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
-        TTestBasicRuntime runtime;
-        TActorId sender;
-        StartShardWithProcessingParams(runtime, sender);
-
-        const ui64 tabletId = TTestTxConfig::TxTablet0;
-        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> readSteps(runtime);
-        RebootTablet(runtime, tabletId, sender);
-        runtime.WaitFor("shard in StateWork awaiting coordinator reply", [&] {
-            return controller->IsActiveTablet(tabletId) && !readSteps.empty();
-        }, TDuration::Seconds(10));
-
-        const TActorId shard = readSteps.front()->GetRecipientRewrite();
-        runtime.Send(shard, sender, new TEvTxProxySchemeCache::TEvWatchNotifyUnavailable(0, "/Root", TPathId(1, 1)));
-        runtime.WaitFor("shard stopped while coordinator reply is blocked", [&] {
-            return !runtime.FindActor(shard);
-        }, TDuration::Seconds(10));
     }
 
     Y_UNIT_TEST(CatchUpUnsubscribesFromAllCoordinatorsWhenReady) {

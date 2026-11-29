@@ -23,8 +23,9 @@ void TColumnShard::Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev
 void TColumnShard::Handle(TEvMediatorTimecast::TEvNotifyPlanStep::TPtr& ev, const TActorContext& ctx) {
     Y_ABORT_UNLESS(ev->Get()->TabletId == TabletID());
     MediatorTime.OnNotifyPlanStep();
-    TryMakeMediatorTimeReady(ctx);
-    if (CurrentStateFunc() == &TThis::StateWork) {
+    if (!MediatorTime.Ready()) {
+        TryMakeMediatorTimeReady(ctx);
+    } else if (CurrentStateFunc() == &TThis::StateWork) {
         RescheduleWaitingReads();
     }
 }
@@ -35,13 +36,13 @@ void TColumnShard::Handle(TEvMediatorTimecast::TEvSubscribeReadStepResult::TPtr&
 }
 
 void TColumnShard::OnMediatorTimeReady() {
+    RescheduleWaitingReads();
     EnqueueBackgroundActivities();
     BackgroundSessionsManager->Start();
 }
 
 void TColumnShard::WaitPlanStep(ui64 step) {
-    YDB_LOG_VERIFY(MediatorTime.Ready());
-    if (!ProgressTxController->GetPlannedTx()) {
+    if (MediatorTime.Ready() && !ProgressTxController->GetPlannedTx()) {
         MediatorTime.WaitStep(step, ActorContext());
     }
 }

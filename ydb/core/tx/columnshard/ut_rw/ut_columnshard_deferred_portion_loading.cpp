@@ -577,15 +577,40 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         UNIT_ASSERT_VALUES_EQUAL(shard.GetSimpleCounter("ColumnShard/ScansWaitingLoadedPortions"), 0);
     }
 
-    Y_UNIT_TEST(ScanWaitingForSnapshotIsCounted) {
-        TShardWithPortions shard;
-        TShardReader reader(
-            shard.Runtime, TTestTxConfig::TxTablet0, TableId, NOlap::TSnapshot(shard.Snapshot.GetPlanStep() + 1000000, Max<ui64>()));
+    Y_UNIT_TEST(ScanAtLastPlannedStepRunsDuringCatchUp) {
+        TShardWithPortions shard({ .DeferredLoading = false });
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(shard.Runtime);
+        shard.Reboot();
+        shard.Runtime.WaitFor("blocked coordinator reply", [&] {
+            return !coordinatorReplies.empty();
+        }, TDuration::Seconds(10));
+
+        auto reader = shard.StartScan({ 0, 99 });
+        UNIT_ASSERT(reader->WaitScannerAnswer(TDuration::Seconds(10)));
+        UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(*reader), 100);
+    }
+
+    Y_UNIT_TEST(FutureScanRequestsPlanStepAfterCatchUp) {
+        TShardWithPortions shard({ .DeferredLoading = false });
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(shard.Runtime);
+        shard.Reboot();
+        shard.Runtime.WaitFor("blocked coordinator reply", [&] {
+            return !coordinatorReplies.empty();
+        }, TDuration::Seconds(10));
+        const ui64 step = shard.Snapshot.GetPlanStep() + 1000000;
+        TBlockEvents<TEvMediatorTimecast::TEvWaitPlanStep> waits(shard.Runtime);
+        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, NOlap::TSnapshot::MaxForPlanStep(step));
         reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
         reader.AddRange(MakeTestRange({ 100, 200 }, true, true, shard.Table.Pk));
         reader.StartScanner();
         UNIT_ASSERT(!reader.WaitScannerAnswer(NoAnswerWait));
         UNIT_ASSERT_VALUES_EQUAL(shard.GetSimpleCounter("ColumnShard/ScansWaitingSnapshot"), 1);
+        UNIT_ASSERT(waits.empty());
+        coordinatorReplies.Unblock();
+        shard.Runtime.WaitFor("scan plan step request", [&] {
+            return !waits.empty();
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(waits.front()->Get()->PlanStep, step);
     }
 
     // an insert reads the rows it writes through an internal scan

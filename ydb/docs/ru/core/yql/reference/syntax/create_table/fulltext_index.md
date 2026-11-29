@@ -8,8 +8,13 @@ CREATE TABLE `<table_name>` (
     INDEX `<index_name>`
         GLOBAL
         [SYNC]
+<<<<<<< HEAD
         USING fulltext_plain | fulltext_relevance
         ON ( <text_column> )
+=======
+        USING { fulltext_plain | fulltext_relevance }
+        ON ( [<prefix_columns>,] <text_column> )
+>>>>>>> da0297e33c8 (docs: update CREATE TABLE syntax and examples (#61184))
         [COVER ( <cover_columns> )]
         [WITH ( <parameter_name> = <parameter_value>[, ...])]
     [,   ...]

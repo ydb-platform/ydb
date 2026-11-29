@@ -17,15 +17,16 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
   [<column_name> <column_data_type>] [FAMILY <family_name>] [NULL | NOT NULL] [DEFAULT <default_value>]
   [COMPRESSION([algorithm=<algorithm_name>[, level=<value>]])]
   [ENCODING([OFF|DICT])]
-  [, ...],
-    INDEX <index_name>
-      [GLOBAL|LOCAL]
-      [UNIQUE]
-      [SYNC|ASYNC]
-      [USING <index_type>]
+  [, ...]
+  [, INDEX <index_name>
+      { GLOBAL [SYNC | ASYNC]
+      | GLOBAL UNIQUE [SYNC]
+      | GLOBAL [SYNC] USING <index_type>
+      | LOCAL USING <index_type> }
       ON ( <index_columns> )
       [COVER ( <cover_columns> )]
       [WITH ( <parameter_name> = <parameter_value>[, ...])]
+<<<<<<< HEAD
     [, ...],
     STATISTICS <statistics_name>
       ON ( <column_name> [, ...] )
@@ -33,6 +34,15 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
     [, ...],
   PRIMARY KEY ( <column>[, ...]),
   [FAMILY <column_family> ( family_options[, ...])]
+=======
+    [, ...]]
+  [, STATISTICS <statistics_name>
+      ON ( <column_name> [, ...] )
+      [WITH ( <statistics_type> [, ...] )]
+    [, ...]],
+  PRIMARY KEY ( <column>[, ...])
+  [, FAMILY <column_family> ([<family_option> [, ...]]) [, ...]]
+>>>>>>> da0297e33c8 (docs: update CREATE TABLE syntax and examples (#61184))
 )
 [PARTITION BY HASH ( <column>[, ...])]
 [WITH (<setting_name> = <setting_value>[, ...])]
@@ -42,7 +52,13 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 
 {% if oss == true and backend_name == "YDB" %}
 
+<<<<<<< HEAD
 ## Параметры запроса {#request-parameters}
+=======
+Порядок элементов определения таблицы внутри скобок не фиксирован. Например, группу колонок можно объявить до или после колонок, которые к ней относятся.
+
+## Параметры запроса
+>>>>>>> da0297e33c8 (docs: update CREATE TABLE syntax and examples (#61184))
 
 ### table_name
 
@@ -63,6 +79,17 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 ### column_data_type
 
 Тип данных колонки. Полный список типов данных, которые поддерживает {{ ydb-short-name }} доступен в разделе [{#T}](../../types/index.md).
+
+### Опции колонки {#column-options}
+
+Опции колонки можно перечислять через пробелы или в скобках через запятую:
+
+```yql
+<column_name> <column_data_type> [<column_option> ...]
+<column_name> <column_data_type> (<column_option> [, ...])
+```
+
+Вместо `<column_option>` указывается одна из описанных ниже опций. Их порядок не фиксирован; каждую опцию можно указать не более одного раза.
 
 {% include [column_option_list.md](../_includes/column_option_list.md) %}
 
@@ -95,7 +122,7 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 
 ### FAMILY <column_family> (настройка группы колонок)
 
-Определение группы колонок с заданными параметрами. Подробнее в разделе [{#T}](family.md).
+Определение группы колонок с заданными параметрами. Можно объявить несколько групп с разными именами. `<family_option>` — параметр в форме `<parameter_name> = <parameter_value>`. Список параметров может быть пустым: `FAMILY <column_family> ()`. Подробнее в разделе [{#T}](family.md).
 
 ### WITH
 
@@ -111,7 +138,7 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 Тип таблицы при создании задается параметром `STORE` в блоке `WITH`, где `ROW` означает [строковую таблицу](../../../../concepts/datamodel/table.md#row-oriented-tables), а `COLUMN` — [колоночную](../../../../concepts/datamodel/table.md#column-oriented-tables):
 
 ```yql
-CREATE <table_name> (
+CREATE TABLE <table_name> (
   columns
   ...
 )
@@ -133,7 +160,24 @@ WITH (
 
 ### AS SELECT
 
-Создание и заполнение таблицы на основе результатов запроса `SELECT`. Подробнее в разделе [{#T}](as_select.md).
+Для создания и заполнения колоночной таблицы по результатам запроса `SELECT` используется отдельная форма:
+
+```yql
+CREATE TABLE <table_name> (
+  PRIMARY KEY ( <column>[, ...])
+  [, INDEX <index_name> LOCAL USING <index_type>
+      ON ( <index_columns> )
+      [WITH ( <parameter_name> = <parameter_value>[, ...])]
+    [, ...]]
+)
+[PARTITION BY HASH ( <column>[, ...])]
+WITH (STORE = COLUMN[, <setting_name> = <setting_value>[, ...]])
+AS SELECT ...
+```
+
+Имена и типы колонок определяются результатом `SELECT`. Для колонок неопционального типа устанавливается `NOT NULL`. Явные объявления колонок и `FAMILY` в этой форме не допускаются.
+
+В качестве `<index_type>` можно указать [`bloom_filter` или `bloom_ngram_filter`](bloom_skip_index.md), а также [`min_max`](min_max_index.md). Подробнее в разделе [{#T}](as_select.md).
 
 ## Примеры создания таблиц
 

@@ -9,6 +9,17 @@
 namespace NKikimr {
 namespace NTableIndex {
 
+ui64 GetHnswPostingPartitionLimit(const NSchemeShard::TSubDomainInfo& domain,
+        const NKikimrSchemeOp::TTableDescription& levelTable) {
+    const auto& limits = domain.GetSchemeLimits();
+    const ui64 used = domain.GetShardsInside() - domain.GetBackupShards();
+    const ui64 levelShards = NSchemeShard::TTableInfo::ShardsToCreate(levelTable);
+    if (used >= limits.MaxShards || levelShards >= limits.MaxShards - used) {
+        return 0;
+    }
+    return Min(limits.MaxShardsInPath, limits.MaxShards - used - levelShards);
+}
+
 void ConfigureHnswPostingPartitions(const NSchemeShard::TTableInfo::TPtr& baseTable,
         const Ydb::Table::KMeansTreeSettings& settings, ui64 maxPartitions,
         NKikimrSchemeOp::TTableDescription& posting) {

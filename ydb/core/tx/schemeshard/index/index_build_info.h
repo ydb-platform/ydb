@@ -78,15 +78,12 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
     virtual ~TIndexBuildInfo() = default;
 
     struct THnswBuildStatus {
+        bool ShardReady = false;
         bool StatisticsReady = false;
-        bool StatisticsDisabled = false;
         bool Building = false;
         bool Finished = false;
         bool Released = false;
         TString FallbackReason;
-        ui32 ShardState = 0;
-        ui64 DataSize = 0;
-        bool CanSplit = false;
     };
     THashMap<ui64, THnswBuildStatus> HnswBuildStatuses;
     TInstant HnswProbeSentAt;
@@ -94,6 +91,7 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
     EHnswPhase HnswPhase = EHnswPhase::Partitioning;
     TInstant HnswWaitStartedAt;
     ui64 HnswProbeRound = 0;
+    TActorId HnswProbeReplyTo;
     bool HnswProgressScheduled = false;
     TPathId HnswPostingPathId;
     THashSet<ui64> HnswProbeTablets;

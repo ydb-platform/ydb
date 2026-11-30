@@ -79,6 +79,14 @@ void TSchemeShard::Handle(TEvIndexBuilder::TEvGetIndexStatsResponse::TPtr& ev, c
     Execute(CreateTxReply(ev), ctx);
 }
 
+void TSchemeShard::ClearHnswProbeAlias(TIndexBuildInfo& buildInfo) {
+    if (buildInfo.HnswProbeReplyTo) {
+        HnswProbeAliases.erase(buildInfo.HnswProbeReplyTo);
+        UnregisterAlias(buildInfo.HnswProbeReplyTo);
+        buildInfo.HnswProbeReplyTo = {};
+    }
+}
+
 void TSchemeShard::Handle(TEvPrivate::TEvProgressHnswIndexBuild::TPtr& ev, const TActorContext& ctx) {
     if (const auto* build = IndexBuilds.FindPtr(TIndexBuildId(ev->Get()->BuildId))) {
         (*build)->HnswProgressScheduled = false;

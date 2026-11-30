@@ -168,13 +168,15 @@ const char* ToString(ESplitReason splitReason) {
 
 class TTxPartitionHistogram: public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {
     TEvDataShard::TEvGetTableStatsResult::TPtr Ev;
+    const TIndexBuildId HnswBuildId;
 
     TSideEffects SplitOpSideEffects;
 
 public:
-    explicit TTxPartitionHistogram(TSelf* self, TEvDataShard::TEvGetTableStatsResult::TPtr& ev)
+    TTxPartitionHistogram(TSelf* self, TEvDataShard::TEvGetTableStatsResult::TPtr& ev, TIndexBuildId hnswBuildId)
         : TBase(self)
         , Ev(ev)
+        , HnswBuildId(hnswBuildId)
         , DemandTracking(AppData()->FeatureFlags.GetEnableSplitMergeDemandTracking())
     {
     }
@@ -189,49 +191,20 @@ public:
     void Complete(const TActorContext& ctx) override;
 
 private:
+    bool RecordHnswBuildStatus();
+
     // Tx-level snapshot of the EnableSplitMergeDemandTracking feature flag.
     const bool DemandTracking;
 
 }; // TTxStorePartitionStats
 
 
-TSmallVec<NScheme::TTypeInfo> GetKeyColumnTypes(const TTableInfo& tableInfo);
-
 void TSchemeShard::Handle(TEvDataShard::TEvGetTableStatsResult::TPtr& ev, const TActorContext& ctx) {
     auto* msg = ev->Get();
     const auto& rec = msg->Record;
-    if (rec.HasHnswIndexBuildId()) {
-        const auto it = IndexBuilds.find(TIndexBuildId(rec.GetHnswIndexBuildId()));
-        if (it == IndexBuilds.end()) {
-            return;
-        }
-        auto& buildInfo = *it->second;
-        if (buildInfo.IndexType != NKikimrSchemeOp::EIndexTypeGlobalHnsw
-                || buildInfo.State != TIndexBuildInfo::EState::Applying || !buildInfo.ApplyTxDone
-                || buildInfo.HnswProbeRound != rec.GetHnswProbeRound()
-                || rec.GetFollowerId()
-                || !buildInfo.HnswProbeTablets.contains(rec.GetDatashardId())
-                || ui64(buildInfo.HnswPostingPathId.OwnerId) != rec.GetTableOwnerId()
-                || ui64(buildInfo.HnswPostingPathId.LocalPathId) != rec.GetTableLocalId()) {
-            return;
-        }
-        auto& status = buildInfo.HnswBuildStatuses[rec.GetDatashardId()];
-        status.StatisticsDisabled = rec.GetHnswStatisticsDisabled();
-        status.StatisticsReady = status.StatisticsDisabled || (rec.GetFullStatsReady() && rec.GetHnswStatsFresh());
-        status.Building = rec.GetHnswBuildInProgress();
-        status.Finished = rec.HasHnswBuildFinished() ? rec.GetHnswBuildFinished() : !status.Building;
-        status.Released = rec.HasHnswBuildReleased() ? rec.GetHnswBuildReleased() : true;
-        status.FallbackReason = rec.GetHnswFallbackReason();
-        status.ShardState = rec.GetShardState();
-        status.DataSize = rec.GetTableStats().GetDataSize();
-        if (const auto table = Tables.find(buildInfo.HnswPostingPathId); table != Tables.end()) {
-            status.CanSplit = !GetSplitBoundaryBySize(rec.GetTableStats(), GetKeyColumnTypes(*table->second)).GetBuffer().empty();
-        }
-        if (!rec.GetHnswStatsFresh() || rec.GetShardState() != NKikimrTxDataShard::Ready) {
-            return;
-        }
-        // Also pass fresh histograms through the ordinary split policy. This
-        // lets size splits settle before the build operation reports success.
+    const auto* buildId = HnswProbeAliases.FindPtr(ev->Recipient);
+    if (!buildId && (rec.HasHnswIndexBuildId() || rec.HasHnswProbeRound())) {
+        return;
     }
 
     TabletCounters->Percentile()[COUNTER_GET_TABLE_STATS_RESULT_ARENA_SPACE_USED].IncrementFor(msg->Arena->Get()->SpaceUsed());
@@ -250,7 +223,7 @@ void TSchemeShard::Handle(TEvDataShard::TEvGetTableStatsResult::TPtr& ev, const 
         {"schemeshard", TabletID()},
     );
 
-    Execute(new TTxPartitionHistogram(this, ev), ctx);
+    Execute(new TTxPartitionHistogram(this, ev, buildId ? *buildId : InvalidIndexBuildId), ctx);
 }
 
 
@@ -291,8 +264,40 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> SplitRequest(
     return request;
 }
 
+bool TTxPartitionHistogram::RecordHnswBuildStatus() {
+    const auto* build = Self->IndexBuilds.FindPtr(HnswBuildId);
+    if (!build) {
+        return false;
+    }
+    auto& buildInfo = **build;
+    const auto& rec = Ev->Get()->Record;
+    const bool legacy = !rec.HasHnswIndexBuildId() && !rec.HasHnswProbeRound();
+    if (buildInfo.HnswProbeReplyTo != Ev->Recipient
+            || (!legacy && (rec.GetHnswIndexBuildId() != ui64(HnswBuildId) || rec.GetHnswProbeRound() != buildInfo.HnswProbeRound))
+            || rec.GetFollowerId() || !buildInfo.HnswProbeTablets.contains(rec.GetDatashardId())
+            || buildInfo.HnswPostingPathId != TPathId(rec.GetTableOwnerId(), rec.GetTableLocalId())) {
+        return false;
+    }
+
+    auto& status = buildInfo.HnswBuildStatuses[rec.GetDatashardId()];
+    // Legacy tablets omit the shard state until their first statistics refresh.
+    status.ShardReady = rec.GetShardState() == NKikimrTxDataShard::Ready || (legacy && !rec.HasShardState());
+    status.StatisticsReady = legacy || rec.GetHnswStatisticsDisabled() || (rec.GetFullStatsReady() && rec.GetHnswStatsFresh());
+    status.Building = rec.GetHnswBuildInProgress();
+    status.Finished = rec.HasHnswBuildFinished() ? rec.GetHnswBuildFinished() : !status.Building;
+    status.Released = !rec.HasHnswBuildReleased() || rec.GetHnswBuildReleased();
+    status.FallbackReason = legacy ? "DataShard does not support coordinated HNSW construction" : rec.GetHnswFallbackReason();
+    return status.ShardReady && (legacy || rec.GetHnswStatsFresh());
+}
+
 bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContext& ctx) {
     const auto& rec = Ev->Get()->Record;
+
+    // Record the reply in the transaction that admits its split. Before the coordinator
+    // can advance, any accepted split is visible in the table's in-flight operations.
+    if (HnswBuildId != InvalidIndexBuildId && !RecordHnswBuildStatus()) {
+        return true;
+    }
 
     // NOTE: EvGetTableStatsResult must contain data for split-by-size or split-by-load decisions.
     //

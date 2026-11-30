@@ -504,16 +504,14 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateRebuildImplPropose(
     };
 
     using namespace NTableIndex::NKMeans;
-    addCreateTable(CalcVectorKmeansTreeLevelImplTableDesc(tableInfo->PartitionConfig(), {}));
+    auto level = CalcVectorKmeansTreeLevelImplTableDesc(tableInfo->PartitionConfig(), {});
     auto posting = CalcVectorKmeansTreePostingImplTableDesc(tableInfo, tableInfo->PartitionConfig(), indexDataColumns, {});
     if (buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw && !buildInfo.IsBuildPrefixedVectorIndex()) {
         const auto domain = TPath::Init(buildInfo.TablePathId, ss).DomainInfo();
-        const auto& limits = domain->GetSchemeLimits();
-        const ui64 used = domain->GetShardsInside() - domain->GetBackupShards();
-        const ui64 available = used + 1 < limits.MaxShards ? limits.MaxShards - used - 1 : 1;
         ConfigureHnswPostingPartitions(tableInfo, indexDesc.GetHnswIndexDescription().GetSettings(),
-            Min<ui64>(limits.MaxShardsInPath, available), posting);
+            GetHnswPostingPartitionLimit(*domain, level), posting);
     }
+    addCreateTable(std::move(level));
     addCreateTable(std::move(posting));
     if (buildInfo.IsBuildPrefixedVectorIndex()) {
         const auto& baseTableColumns = NTableIndex::ExtractInfo(tableInfo);
@@ -1202,6 +1200,7 @@ using namespace NTabletFlatExecutor;
 struct TSchemeShard::TIndexBuilder::TTxProgress: public TSchemeShard::TIndexBuilder::TTxBase {
 private:
     TMap<TTabletId, THolder<IEventBase>> ToTabletSend;
+    TActorId HnswProbeReplyTo;
     bool CloseHnswPipes = false;
     bool ScheduleHnswProgress = false;
 
@@ -1243,24 +1242,9 @@ private:
             && buildInfo.HnswBuildStatuses.size() == tablets.size();
         bool topologyReady = allReplied && table->GetSplitOpsInFlight().empty() && !posting.IsUnderOperation();
         bool partitionsReady = topologyReady;
-        bool sizeSplitPending = false;
-        const auto domain = posting.DomainInfo();
-        const auto& limits = domain->GetSchemeLimits();
-        const bool splitFitsQuota = posting->GetShardsInside() + 2 <= limits.MaxShardsInPath
-            && domain->GetShardsInside() - domain->GetBackupShards() + 2 <= limits.MaxShards;
         for (const auto& [_, status] : buildInfo.HnswBuildStatuses) {
-            TString reason;
-            if (status.ShardState != NKikimrTxDataShard::Ready) {
-                topologyReady = false;
-                partitionsReady = false;
-            }
-            if (!status.StatisticsReady) {
-                partitionsReady = false;
-            } else if (!status.StatisticsDisabled && splitFitsQuota && status.CanSplit
-                    && table->ShouldSplitBySize(status.DataSize, Self->SplitSettings.GetForceShardSplitSettings(), reason)) {
-                sizeSplitPending = true;
-                partitionsReady = false;
-            }
+            topologyReady &= status.ShardReady;
+            partitionsReady &= status.ShardReady && status.StatisticsReady;
         }
         using EPhase = TIndexBuildInfo::EHnswPhase;
         bool phaseChanged = false;
@@ -1277,8 +1261,8 @@ private:
         };
         // Once planned partitions are authorized, writes may keep statistics
         // changing. Wait for graphs and known topology work, not a quiet table.
-        bool finished = topologyReady && !sizeSplitPending;
-        bool released = topologyReady && !sizeSplitPending;
+        bool finished = topologyReady;
+        bool released = topologyReady;
         for (const auto& [_, status] : buildInfo.HnswBuildStatuses) {
             finished &= status.Finished && !status.Building;
             released &= status.Released;
@@ -1304,7 +1288,7 @@ private:
                 }
             }
             changePhase(EPhase::Releasing);
-        } else if (buildInfo.HnswPhase != EPhase::Partitioning && allReplied && (!topologyReady || sizeSplitPending)) {
+        } else if (buildInfo.HnswPhase != EPhase::Partitioning && allReplied && !topologyReady) {
             // New topology work needs another planning pass. Split children
             // inherit the deferred schema, not the parent's authorization.
             changePhase(EPhase::Partitioning);
@@ -1313,8 +1297,8 @@ private:
         // Re-probe after every partitioning change, and retry missing replies.
         // Rounds prevent a delayed response from a preceding probe from making
         // a replacement shard look ready. Only the round is persisted.
-        if (finishWithFallback || phaseChanged || !samePartitions || allReplied || !buildInfo.HnswProbeRound
-                || ctx.Now() >= buildInfo.HnswProbeSentAt + TDuration::Seconds(10)) {
+        const bool newRound = finishWithFallback || phaseChanged || !samePartitions || allReplied || !buildInfo.HnswProbeRound;
+        if (newRound) {
             CloseHnswPipes = !samePartitions;
             buildInfo.HnswPostingPathId = posting->PathId;
             buildInfo.HnswProbeTablets = std::move(tablets);
@@ -1323,8 +1307,20 @@ private:
             NIceDb::TNiceDb db(txc.DB);
             db.Table<Schema::IndexBuild>().Key(buildInfo.Id).Update(
                 NIceDb::TUpdate<Schema::IndexBuild::HnswProbeRound>(buildInfo.HnswProbeRound));
+            Self->ClearHnswProbeAlias(buildInfo);
+            if (!finishWithFallback) {
+                // Older DataShards reply to the sender without echoing the build id, round or cookie.
+                buildInfo.HnswProbeReplyTo = Self->RegisterAlias();
+                Self->HnswProbeAliases.emplace(buildInfo.HnswProbeReplyTo, BuildId);
+            }
+        }
+        if (newRound || ctx.Now() >= buildInfo.HnswProbeSentAt + TDuration::Seconds(10)) {
+            HnswProbeReplyTo = buildInfo.HnswProbeReplyTo;
             buildInfo.HnswProbeSentAt = ctx.Now();
             for (ui64 tabletId : buildInfo.HnswProbeTablets) {
+                if (buildInfo.HnswBuildStatuses.contains(tabletId)) {
+                    continue;
+                }
                 auto request = MakeHolder<TEvDataShard::TEvGetTableStats>(ui64(posting->PathId.LocalPathId));
                 request->Record.SetHnswIndexBuildId(ui64(BuildId));
                 request->Record.SetHnswProbeRound(buildInfo.HnswProbeRound);
@@ -4261,7 +4257,7 @@ public:
             ctx.Schedule(TDuration::Seconds(5), new TEvPrivate::TEvProgressHnswIndexBuild(ui64(BuildId)));
         }
         for (auto& [shardId, ev]: ToTabletSend) {
-            Self->IndexBuildPipes.Send(BuildId, shardId, std::move(ev), ctx);
+            Self->IndexBuildPipes.Send(BuildId, shardId, std::move(ev), ctx, HnswProbeReplyTo);
         }
         ToTabletSend.clear();
     }

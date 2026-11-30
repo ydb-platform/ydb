@@ -66,6 +66,27 @@ Y_UNIT_TEST_SUITE(HnswPostingPartitioning) {
         }
     }
 
+    Y_UNIT_TEST(ReservesEveryLevelShardBeforePlanningPostingPartitions) {
+        TSubDomainInfo domain;
+        TSchemeLimits limits;
+        limits.MaxShards = 10;
+        domain.SetSchemeLimits(limits);
+        for (const bool uniform : {false, true}) {
+            NKikimrSchemeOp::TTableDescription level;
+            if (uniform) {
+                level.SetUniformPartitionsCount(3);
+            } else {
+                for (ui64 key : {1, 2}) {
+                    level.AddSplitBoundary()->SetSerializedKeyPrefix(TSerializedCellVec::Serialize({TCell::Make(key)}));
+                }
+            }
+            NKikimrSchemeOp::TTableDescription posting;
+            NTableIndex::ConfigureHnswPostingPartitions(MakeBase(10000000), Settings(),
+                NTableIndex::GetHnswPostingPartitionLimit(domain, level), posting);
+            UNIT_ASSERT_VALUES_EQUAL(TTableInfo::ShardsToCreate(posting), 7u);
+        }
+    }
+
     Y_UNIT_TEST(SingleClusterUsesBasePrimaryKeyBoundaries) {
         NKikimrSchemeOp::TTableDescription posting;
         NTableIndex::ConfigureHnswPostingPartitions(MakeBase(10000000), Settings(1), 100, posting);

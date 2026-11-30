@@ -1971,6 +1971,8 @@ public:
     THashMap<TString, std::shared_ptr<TIndexBuildInfo>> IndexBuildsByUid;
     TSet<std::pair<TInstant, TIndexBuildId>> IndexBuildsByTime;
     THashMap<TTxId, TIndexBuildId> TxIdToIndexBuilds;
+    THashMap<TActorId, TIndexBuildId> HnswProbeAliases;
+    void ClearHnswProbeAlias(TIndexBuildInfo& buildInfo);
 
     // do not share pipes with operations
     // also do not share pipes between IndexBuilds

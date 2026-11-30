@@ -27,6 +27,9 @@ TIndexObjectCounts GetIndexObjectCounts(const NKikimrSchemeOp::TIndexCreationCon
 
 void FilterIndexTableTierIds(NKikimrSchemeOp::TPartitionConfig& config);
 
+ui64 GetHnswPostingPartitionLimit(const NSchemeShard::TSubDomainInfo& domain,
+    const NKikimrSchemeOp::TTableDescription& levelTable);
+
 // Non-prefixed HNSW posting keys are [flagged leaf id, base primary key...].
 // Explicit layouts are preserved; otherwise estimate construction memory and
 // spread partitions across populated leaf ids and existing base-key boundaries.

@@ -1,7 +1,9 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
+#include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
@@ -1801,6 +1803,108 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(postingActor));
         UNIT_ASSERT(shard);
         UNIT_ASSERT_VALUES_EQUAL(shard->GetUserTables().begin()->second->HnswInitialBuildId, 0);
+    }
+
+    Y_UNIT_TEST_TWIN(HnswBuildProgressWithLegacyShardOrRejectedSplit, LegacyShard) {
+        TCapturedLog log;
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
+        appConfig.MutableMemoryControllerConfig()->SetSharedCacheMaxBytes(64_MB);
+        TKikimrRunner kikimr{TKikimrSettings(appConfig).SetEnableHnswIndex(true)
+            .SetNeedsStatsCollectors(true).SetUseRealThreads(false).SetLogCapture(log)};
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        if (!LegacyShard) {
+            SetSplitMergePartCountLimit(&runtime, 0);
+        }
+        auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        const auto create = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(R"(
+            CREATE TABLE HnswProbe (pk Uint64 NOT NULL, emb String, PRIMARY KEY(pk));
+        )").ExtractValueSync(); });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        const auto write = kikimr.RunCall([&] { return ExecuteDataQuery(session, R"(
+            UPSERT INTO HnswProbe (pk, emb) VALUES
+                (1u, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector")),
+                (2u, Untag(Knn::ToBinaryStringFloat([0.0f, 1.0f]), "FloatVector"));
+        )"); });
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+
+        bool hold = true;
+        bool startRequested = false;
+        bool releaseRequested = false;
+        TActorId replyTo;
+        TAutoPtr<IEventHandle> heldReply;
+        const auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvDataShard::TEvGetTableStats::EventType) {
+                auto& req = ev->Get<TEvDataShard::TEvGetTableStats>()->Record;
+                if (req.HasHnswIndexBuildId()) {
+                    replyTo = ev->Sender;
+                    startRequested |= req.GetHnswStartBuild();
+                    releaseRequested |= req.GetHnswReleaseBuild();
+                    if (LegacyShard) {
+                        // Pass only the fields that a pre-upgrade DataShard understands.
+                        req.ClearHnswIndexBuildId();
+                        req.ClearHnswProbeRound();
+                        req.ClearHnswStartBuild();
+                        req.ClearHnswReleaseBuild();
+                    }
+                }
+            } else if (ev->GetTypeRewrite() == TEvDataShard::TEvGetTableStatsResult::EventType && ev->Recipient == replyTo) {
+                auto& rec = ev->Get<TEvDataShard::TEvGetTableStatsResult>()->Record;
+                if (LegacyShard) {
+                    UNIT_ASSERT(!rec.HasHnswIndexBuildId() && !rec.HasHnswProbeRound());
+                    rec.ClearShardState();
+                    rec.SetFullStatsReady(false);
+                    if (hold) {
+                        if (!heldReply) {
+                            heldReply = ev.Release();
+                        }
+                        return TTestActorRuntime::EEventAction::DROP;
+                    }
+                } else if (hold) {
+                    rec.SetHnswStatsFresh(false);
+                } else if (rec.GetHnswStatsFresh() && rec.GetFullStatsReady()) {
+                    auto* stats = rec.MutableTableStats();
+                    stats->SetDataSize(3_GB);
+                    stats->SetSplitProtocolVersion(3);
+                    stats->SetSplitBySizeSuggestedKey(TSerializedCellVec::Serialize(
+                        {TCell::Make(NTableIndex::NKMeans::SetPostingParentFlag(2))}));
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+        Y_DEFER { runtime.SetObserverFunc(observer); };
+
+        auto build = session.ExecuteSchemeQuery(R"(
+            ALTER TABLE HnswProbe ADD INDEX idx GLOBAL USING hnsw ON (emb)
+            WITH (distance=euclidean, vector_type=float, vector_dimension=2, levels=1, clusters=2, min_rows=1);
+        )");
+        const auto sender = runtime.AllocateEdgeActor();
+        if (LegacyShard) {
+            runtime.WaitFor("legacy stats reply", [&] { return bool(heldReply); }, TDuration::Seconds(60));
+            const auto& rec = heldReply->Get<TEvDataShard::TEvGetTableStatsResult>()->Record;
+            auto ordinary = MakeHolder<TEvDataShard::TEvGetTableStatsResult>();
+            ordinary->Record = rec;
+            runtime.SendToPipe(rec.GetTableOwnerId(), sender, ordinary.Release());
+            runtime.SimulateSleep(TDuration::Seconds(20));
+            UNIT_ASSERT_C(!startRequested, "An unrelated stats reply advanced partition planning");
+            hold = false;
+            runtime.Send(heldReply.Release());
+        } else {
+            runtime.WaitFor("posting stats request", [&] { return bool(replyTo); }, TDuration::Seconds(60));
+            // Let the periodic partition stats reach SchemeShard before proposing the split.
+            runtime.SimulateSleep(TDuration::Seconds(60));
+            hold = false;
+        }
+        runtime.WaitFor("completed index build", [&] { return build.HasValue(); }, TDuration::Seconds(90));
+        const auto result = build.ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(startRequested && releaseRequested);
+        if (!LegacyShard) {
+            UNIT_ASSERT_STRING_CONTAINS(log.Snapshot(), "too many src parts");
+            UNIT_ASSERT_VALUES_EQUAL(GetTableShards(&kikimr.GetTestServer(), sender,
+                "/Root/HnswProbe/idx/indexImplPostingTable").size(), 1u);
+        }
     }
 
     Y_UNIT_TEST_TWIN(HnswBuildWaitsForPostingShards, Split) {

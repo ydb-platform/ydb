@@ -1,4 +1,5 @@
 #include "kqp_compute_scheduler_service.h"
+#include "kqp_schedulable_task.h"
 #include "tree/dynamic.h"
 
 #include <ydb/core/cms/console/configs_dispatcher.h>
@@ -75,6 +76,21 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         const auto [unlimitedQuery, clearedLimit] = scheduler->GetReadQuery("db", "pool");
         UNIT_ASSERT(unlimitedQuery == query);
         UNIT_ASSERT(!clearedLimit);
+
+        runtime.Send(service, workload, new NScheduler::TEvAddPool("db", "sibling", settings));
+        const auto a = scheduler->AddOrUpdateQuery("db", "pool", 1, {});
+        const auto b = scheduler->AddOrUpdateQuery("db", "sibling", 2, {});
+        const auto taskA = std::make_shared<NScheduler::TSchedulableTask>(a);
+        const auto taskB = std::make_shared<NScheduler::TSchedulableTask>(b);
+        tick(2, 2);
+        UNIT_ASSERT_VALUES_EQUAL(a->GetSnapshot()->FairShare, 1);
+        UNIT_ASSERT_VALUES_EQUAL(b->GetSnapshot()->FairShare, 1);
+        tick(1, 1);
+        const auto first = a->GetSnapshot()->FairShare;
+        UNIT_ASSERT_VALUES_EQUAL(first + b->GetSnapshot()->FairShare, 1);
+        tick(1, 1);
+        UNIT_ASSERT_VALUES_EQUAL(a->GetSnapshot()->FairShare, 1 - first);
+        UNIT_ASSERT_VALUES_EQUAL(b->GetSnapshot()->FairShare, first);
     }
 
     /* Scenario:

@@ -1,4 +1,4 @@
-#include "base_otel_log_sinks.h"
+#include "base_otel_log_sink.h"
 
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/log_settings.h>

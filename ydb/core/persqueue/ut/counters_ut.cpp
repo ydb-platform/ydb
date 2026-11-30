@@ -18,6 +18,7 @@
 #include <ydb/core/testlib/fake_scheme_shard.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/persqueue_error_codes.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 
@@ -1162,7 +1163,7 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
 
         const auto publish = [&](ui64 tabletId, ui64 lag) {
             TAutoPtr<TTabletLabeledCountersBase> counters = new TTabletLabeledCountersBase(
-                CreateProtobufTabletLabeledCounters<EClientLabeledCounters_descriptor>("shared/0/topic", 0));
+                CreateProtobufTabletLabeledCounters<EClientLabeledCounters_descriptor>(TString("shared/0/topic"), 0));
             counters->GetCounters()[METRIC_COMMIT_MESSAGE_LAG].Set(lag);
             tc.Runtime->Send(new IEventHandle(aggregator, tc.Edge,
                 new TEvTabletCounters::TEvTabletAddLabeledCounters({}, tabletId, TTabletTypes::PersQueue, counters)));

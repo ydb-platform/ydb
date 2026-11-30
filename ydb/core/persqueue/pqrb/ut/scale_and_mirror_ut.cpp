@@ -38,6 +38,38 @@ void DropScaleRequestNoise(TTestContext& tc) {
 
 Y_UNIT_TEST_SUITE(TPqrbScaleRequest) {
 
+Y_UNIT_TEST(ReplicationConfigRequestDoesNotContainTopology) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+    PQTabletPrepare({}, {}, tc);
+    SendBalancerUpdate(tc, TBalancerUpdate{
+        .Partitions = {{0, {tc.TabletId, 1}}},
+    });
+    NotifyDatabasePath(tc);
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+    auto* config = request->Record.MutableTabletConfig();
+    config->SetVersion(1);
+    config->AddPartitionIds(0);
+    config->AddPartitions()->SetPartitionId(0);
+    config->AddAllPartitions()->SetPartitionId(0);
+    config->MutablePartitionConfig()->SetLifetimeSeconds(3600);
+    ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+    WaitProposes(tc, captured);
+
+    const auto& group = captured.Records.front().GetTransaction().GetModifyScheme().GetAlterPersQueueGroup();
+    UNIT_ASSERT(group.HasPQTabletConfig());
+    const auto& prepared = group.GetPQTabletConfig();
+    UNIT_ASSERT_VALUES_EQUAL(prepared.PartitionIdsSize(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(prepared.PartitionsSize(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(prepared.AllPartitionsSize(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedConfigVersion(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), 3600);
+}
+
 Y_UNIT_TEST(PoisonPillStopsActorWithoutDone) {
     TTestContext tc;
     tc.Prepare();

@@ -253,6 +253,50 @@ NMiniKQL::TBlockHashJoinSettings ParseHashJoinSettings(const TExprNode& settings
     return settings;
 }
 
+struct THashJoinFilterLambdas {
+    NMiniKQL::TDqProgramBuilder::TJoinFilterLambda Left;
+    NMiniKQL::TDqProgramBuilder::TJoinFilterLambda Right;
+    NMiniKQL::TDqProgramBuilder::TJoinCommonFilterLambda Common;
+};
+
+// BlockHashJoinCore and ScalarHashJoinCore keep optional filter lambdas at the same positions.
+// A lambda whose body is Void means "no filter".
+THashJoinFilterLambdas MakeHashJoinFilterLambdas(const TExprNode& node, TMkqlBuildContext& buildCtx) {
+    static_assert(TDqBlockHashJoinCore::idx_LeftFilter == TDqScalarHashJoinCore::idx_LeftFilter);
+    static_assert(TDqBlockHashJoinCore::idx_RightFilter == TDqScalarHashJoinCore::idx_RightFilter);
+    static_assert(TDqBlockHashJoinCore::idx_CommonFilter == TDqScalarHashJoinCore::idx_CommonFilter);
+
+    const auto filterAt = [&node](ui32 index) -> const TExprNode* {
+        if (node.ChildrenSize() <= index) {
+            return nullptr;
+        }
+        const TExprNode* lambda = node.Child(index);
+        if (TCoLambda(lambda).Body().Maybe<TCoVoid>()) {
+            return nullptr;
+        }
+        return lambda;
+    };
+
+    THashJoinFilterLambdas filters;
+    if (const auto* lambda = filterAt(TDqBlockHashJoinCore::idx_LeftFilter)) {
+        filters.Left = [lambda, &buildCtx](TRuntimeNode::TList leftInputs) {
+            return MkqlBuildLambda(*lambda, buildCtx, leftInputs);
+        };
+    }
+    if (const auto* lambda = filterAt(TDqBlockHashJoinCore::idx_RightFilter)) {
+        filters.Right = [lambda, &buildCtx](TRuntimeNode::TList rightInputs) {
+            return MkqlBuildLambda(*lambda, buildCtx, rightInputs);
+        };
+    }
+    if (const auto* lambda = filterAt(TDqBlockHashJoinCore::idx_CommonFilter)) {
+        filters.Common = [lambda, &buildCtx](TRuntimeNode::TList leftInputs, TRuntimeNode::TList rightInputs) {
+            leftInputs.insert(leftInputs.end(), rightInputs.begin(), rightInputs.end());
+            return MkqlBuildLambda(*lambda, buildCtx, leftInputs);
+        };
+    }
+    return filters;
+}
+
 TGraceJoinRenames MakeHashJoinRenames(int leftWidth, int rightWidth, NMiniKQL::EJoinKind joinKind) {
     TDqUserRenames renames{};
     for (int index = 0; index < leftWidth; ++index) {
@@ -411,60 +455,31 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
 
     compiler->AddCallable(
         TDqBlockHashJoinCore::CallableName(), [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
-            YQL_ENSURE(node.ChildrenSize() >= 8 && node.ChildrenSize() <= 11, "Invalid number of arguments for BlockHashJoinCore");
+            TDqBlockHashJoinCore join(&node);
+            auto leftInput = MkqlBuildExpr(join.LeftInput().Ref(), buildCtx);
+            auto rightInput = MkqlBuildExpr(join.RightInput().Ref(), buildCtx);
 
-            // Compile input streams
-            auto leftInput = MkqlBuildExpr(*node.Child(0), buildCtx);
-            auto rightInput = MkqlBuildExpr(*node.Child(1), buildCtx);
+            const auto joinKind = ParseHashJoinKind(join.JoinKind().Ref());
+            const auto leftKeyColumns = ExtractJoinColumnIndices(join.LeftKeyColumns().Ref());
+            const auto rightKeyColumns = ExtractJoinColumnIndices(join.RightKeyColumns().Ref());
 
-            const auto joinKind = ParseHashJoinKind(*node.Child(2));
-            auto leftKeyColumns = ExtractJoinColumnIndices(*node.Child(3));
-            auto rightKeyColumns = ExtractJoinColumnIndices(*node.Child(4));
-
-            // Get return type from node annotation
             TStringStream errorStream;
             auto returnType = NCommon::BuildType(*node.GetTypeAnn(), ctx.PgmBuilder(), errorStream);
             YQL_ENSURE(returnType, "Failed to build return type: " << errorStream.Str());
 
-            auto wideStreamComponentsSize = [](TRuntimeNode node)->int {
-                return AS_TYPE(TMultiType, AS_TYPE(TStreamType,node.GetStaticType())->GetItemType())->GetElementsCount();
+            auto wideStreamComponentsSize = [](TRuntimeNode node) -> int {
+                return AS_TYPE(TMultiType, AS_TYPE(TStreamType, node.GetStaticType())->GetItemType())->GetElementsCount();
             };
             // Block streams have an extra length column
-            auto graceJoinRenames = MakeHashJoinRenames(
+            const auto renames = MakeHashJoinRenames(
                 wideStreamComponentsSize(leftInput) - 1, wideStreamComponentsSize(rightInput) - 1, joinKind);
 
+            const auto settings = ParseHashJoinSettings(join.Settings().Ref(), leftKeyColumns.size());
+            const auto filters = MakeHashJoinFilterLambdas(node, buildCtx);
 
-            const auto settings = ParseHashJoinSettings(*node.Child(7), leftKeyColumns.size());
-
-            auto IsEmptyLambda = [](const TExprNode::TPtr input) -> bool {
-                auto lambda = TCoLambda(input);
-                return !!TMaybeNode<TCoVoid>(lambda.Body().Ptr());
-            };
-
-            NMiniKQL::TDqProgramBuilder::TJoinFilterLambda leftFilter;
-            if (node.ChildrenSize() > 8U && !IsEmptyLambda(node.ChildPtr(8U))) {
-                leftFilter = [&](TRuntimeNode::TList leftInputs) {
-                    return MkqlBuildLambda(*node.Child(8U), buildCtx, leftInputs);
-                };
-            }
-
-            NMiniKQL::TDqProgramBuilder::TJoinFilterLambda rightFilter;
-            if (node.ChildrenSize() > 9U && !IsEmptyLambda(node.ChildPtr(9U))) {
-                rightFilter = [&](TRuntimeNode::TList rightInputs) {
-                    return MkqlBuildLambda(*node.Child(9U), buildCtx, rightInputs);
-                };
-            }
-
-            NMiniKQL::TDqProgramBuilder::TJoinCommonFilterLambda commonFilter;
-            if (node.ChildrenSize() > 10U && !IsEmptyLambda(node.ChildPtr(10U))) {
-                commonFilter = [&](TRuntimeNode::TList leftInputs, TRuntimeNode::TList rightInputs) {
-                    leftInputs.insert(leftInputs.end(), rightInputs.begin(), rightInputs.end());
-                    return MkqlBuildLambda(*node.Child(10U), buildCtx, leftInputs);
-                };
-            }
-
-            return ctx.PgmBuilder().DqBlockHashJoin(leftInput, rightInput, joinKind, leftKeyColumns, rightKeyColumns, graceJoinRenames.Left,
-                                                    graceJoinRenames.Right, returnType, settings, leftFilter, rightFilter, commonFilter);
+            return ctx.PgmBuilder().DqBlockHashJoin(leftInput, rightInput, joinKind, leftKeyColumns, rightKeyColumns,
+                                                    renames.Left, renames.Right, returnType, settings,
+                                                    filters.Left, filters.Right, filters.Common);
         });
 
     compiler->AddCallable(
@@ -486,13 +501,13 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             };
             const auto renames = MakeHashJoinRenames(
                 wideFlowComponentsSize(leftInput), wideFlowComponentsSize(rightInput), joinKind);
-            NMiniKQL::TBlockHashJoinSettings settings;
-            if (const auto maybeSettings = join.Settings()) {
-                settings = ParseHashJoinSettings(maybeSettings.Cast().Ref(), leftKeyColumns.size());
-            }
+
+            const auto settings = ParseHashJoinSettings(join.Settings().Ref(), leftKeyColumns.size());
+            const auto filters = MakeHashJoinFilterLambdas(node, buildCtx);
 
             return ctx.PgmBuilder().DqScalarHashJoin(leftInput, rightInput, joinKind, leftKeyColumns, rightKeyColumns,
-                                                     renames.Left, renames.Right, returnType, settings);
+                                                     renames.Left, renames.Right, returnType, settings,
+                                                     filters.Left, filters.Right, filters.Common);
         });
 
     compiler->AddCallable(TDqPhyHashCombine::CallableName(), [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {

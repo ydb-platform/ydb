@@ -198,7 +198,8 @@ TStatus ConstraintDqBlockHashJoin(const TExprNode::TPtr& input, TExprContext& ct
     return TStatus::Ok;
 }
 
-TStatus ConstraintDqBlockHashJoinCore(const TExprNode::TPtr& input, TExprContext& ctx) {
+// Shared by BlockHashJoinCore and ScalarHashJoinCore: both may carry optional filter lambdas.
+TStatus ConstraintDqHashJoinCore(const TExprNode::TPtr& input, TExprContext& ctx) {
     if (const auto status = UpdateAllChildLambdasConstraints(*input); status != TStatus::Ok) {
         return status;
     }
@@ -206,7 +207,7 @@ TStatus ConstraintDqBlockHashJoinCore(const TExprNode::TPtr& input, TExprContext
     const auto& leftInputNode = *input->Child(0);
     const auto& rightInputNode = *input->Child(1);
     if (leftInputNode.GetConstraint<TStreamingConstraintNode>() || rightInputNode.GetConstraint<TStreamingConstraintNode>()) {
-        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Streaming inputs are not supported for BlockHashJoinCore"));
+        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), TStringBuilder() << "Streaming inputs are not supported for " << input->Content()));
         return TStatus::Error;
     }
     return TStatus::Ok;
@@ -326,11 +327,11 @@ public:
             TDqPhyBlockHashJoin::CallableName(),
             TDqPhyHashJoin::CallableName(),
         }, Hndl(&ConstraintDqBlockHashJoin));
-        AddHandler({TDqBlockHashJoinCore::CallableName()}, Hndl(&ConstraintDqBlockHashJoinCore));
         AddHandler({
-            TDqPhyScalarHashJoin::CallableName(),
+            TDqBlockHashJoinCore::CallableName(),
             TDqScalarHashJoinCore::CallableName(),
-        }, Hndl(&ConstraintDqScalarHashJoin));
+        }, Hndl(&ConstraintDqHashJoinCore));
+        AddHandler({TDqPhyScalarHashJoin::CallableName()}, Hndl(&ConstraintDqScalarHashJoin));
         AddHandler({
             TDqPrecompute::CallableName(),
             TDqPhyPrecompute::CallableName(),

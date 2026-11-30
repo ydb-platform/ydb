@@ -4,8 +4,9 @@
 
 namespace NYdb::inline Dev {
 
-TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client)
+TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client)
     : Provider_(provider)
+    , Client_(client)
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
     , BalancingPolicy_(client->GetBalancingSettings())
 {}
@@ -43,7 +44,6 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
     }
     auto handler = [this](const TAsyncListEndpointsResult& future) {
         TListEndpointsResult result = future.GetValue();
-        std::vector<std::string> removed;
         if (result.DiscoveryStatus.Status == EStatus::SUCCESS) {
             std::vector<TEndpointRecord> records;
             // Is used to convert float to integer load factor
@@ -117,7 +117,12 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
                 }
             }
             LastUpdateTime_ = TInstant::Now().MicroSeconds();
-            removed = Elector_.SetNewState(std::move(records));
+            [[maybe_unused]] auto removed = Elector_.SetNewState(std::move(records));
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+            if (!removed.empty()) {
+                Client_->DeleteChannels(removed);
+            }
+#endif
         }
         NThreading::TPromise<TEndpointUpdateResult> promise;
         {
@@ -132,7 +137,7 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
             }
             DiscoveryPromise_.Swap(promise);
         }
-        promise.SetValue({std::move(removed), result.DiscoveryStatus, result.Unchanged});
+        promise.SetValue({std::move(result.DiscoveryStatus), result.Unchanged});
     };
 
     Provider_().Subscribe(handler);

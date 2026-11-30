@@ -881,19 +881,12 @@ private:
                     --QueuedRequests_;
                     return retryCachedEndpoint();
                 }
-                const bool needUpdateChannels = asyncResult.second;
                 auto driverScope = DriverScope_;
-                asyncResult.first.Subscribe([this, callback = std::move(callback), needUpdateChannels, dbState, preferredEndpoint, endpointPolicy, driverScope = std::move(driverScope)]
+                auto resume = [this, callback = std::move(callback), dbState, preferredEndpoint, endpointPolicy, driverScope = std::move(driverScope)]
                     (const NThreading::TFuture<TEndpointUpdateResult>& future) mutable {
-                    --QueuedRequests_;
                     driverScope->RunGuarded(
                         [&] {
                             const auto& updateResult = future.GetValue();
-                            if (needUpdateChannels) {
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-                                DeleteChannels(updateResult.Removed);
-#endif
-                            }
                             auto discoveryStatus = updateResult.DiscoveryStatus;
                             if (discoveryStatus.Status == EStatus::SUCCESS) {
                                 WithServiceConnection<TService>(std::move(callback), dbState, preferredEndpoint, endpointPolicy);
@@ -905,6 +898,14 @@ private:
                             }
                         },
                         [&] { callback(MakeClientStoppedStatus(), TConnection{nullptr}, TEndpointKey{}); });
+                };
+                asyncResult.first.Subscribe([this, executor = ResponseQueue_, resume = std::move(resume)](const auto& future) mutable {
+                    --QueuedRequests_;
+                    if (NYdbGrpc::IsGRpcCompletionThread()) {
+                        executor->Post([resume = std::move(resume), future]() mutable { resume(future); });
+                    } else {
+                        resume(future);
+                    }
                 });
             }
             return;

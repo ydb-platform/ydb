@@ -181,10 +181,6 @@ public:
         return CurInFlightReqs_.load();
     }
 
-    TLimit GetLimit() const {
-        return Limit_;
-    }
-
 private:
     const TLimit Limit_;
     std::atomic<i64> CurInFlightReqs_ = 0;
@@ -286,10 +282,6 @@ public:
 
     virtual bool IncRequest();
     virtual void DecRequest();
-
-    bool HasCapacityForLongPoll() const {
-        return !Limiter_ || !Limiter_->GetLimit() || Limiter_->GetCurrentInFlight() <= Limiter_->GetLimit() / 2;
-    }
 
     TShutdownGuard ProtectShutdown() noexcept {
         ++GuardCount_;

@@ -53,7 +53,7 @@ public:
             options->Services.insert(request.service().begin(), request.service().end());
             options->Ssl = Request->SslServer();
             options->SnapshotHash = request.snapshot_hash();
-            options->AllowWait = Request->HasCapacityForLongPoll();
+            options->AllowWait = Request->AllowWait;
             Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
                 system->Send(self, new TEvents::TEvPoisonPill);
             });

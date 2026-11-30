@@ -161,9 +161,6 @@ TPeriodicCb CreatePeriodicDiscoveryTask(TDbDriverState::TPtr driverState) {
                         if (updateResult.Unchanged) {
                             return;
                         }
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-                        strong->Client->DeleteChannels(updateResult.Removed);
-#endif
                         if (strong->DiscoveryMode == EDiscoveryMode::Sync) {
                             std::unique_lock guard(strong->LastDiscoveryStatusRWLock);
                             strong->LastDiscoveryStatus = updateResult.DiscoveryStatus;

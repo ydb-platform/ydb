@@ -24,14 +24,13 @@ using TAsyncListEndpointsResult = NThreading::TFuture<TListEndpointsResult>;
 using TListEndpointsResultProvider = std::function<TAsyncListEndpointsResult()>;
 
 struct TEndpointUpdateResult {
-    std::vector<std::string> Removed;
     TPlainStatus DiscoveryStatus;
     bool Unchanged = false;
 };
 
 class TEndpointPool {
 public:
-    TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
+    TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client);
     ~TEndpointPool();
     std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(bool forUserRequest = false);
     std::string GetSnapshotHash(const std::shared_ptr<NYdbGrpc::IQueueClientContext>& poll = {});
@@ -59,6 +58,7 @@ private:
 
 private:
     TListEndpointsResultProvider Provider_;
+    IInternalClient* Client_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
     std::shared_ptr<NYdbGrpc::IQueueClientContext> PollContext_;

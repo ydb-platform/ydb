@@ -698,7 +698,7 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
     THolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult> SchemeCacheResponse;
 
     bool ResolveResources = false;
-    bool RecheckServerlessRoute = false;
+    TMaybe<TPathId> PolledDomain;
     ui64 LookupCookie = 0;
 
     void Reply(IEventBase* ev) {
@@ -724,10 +724,18 @@ public:
     {
     }
 
-    void PassAway() override {
+    void CancelPoll() {
         if (!PollPath.empty()) {
             Send(CacheId, new TEvDiscovery::TEvCancelPoll(PollPath));
+            PollPath.clear();
         }
+    }
+
+    void PassAway() override {
+        if (PolledDomain) {
+            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchRemove());
+        }
+        CancelPoll();
         TActorBootstrapped<TDiscoverer>::PassAway();
     }
 
@@ -743,6 +751,9 @@ public:
             hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
             hFunc(TEvDiscovery::TEvError, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            hFunc(TEvTxProxySchemeCache::TEvWatchNotifyUpdated, Handle);
+            sFunc(TEvTxProxySchemeCache::TEvWatchNotifyDeleted, ReplyDatabaseNotFound);
+            sFunc(TEvTxProxySchemeCache::TEvWatchNotifyUnavailable, ReplyDatabaseUnavailable);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
@@ -767,7 +778,7 @@ public:
         }
 
         LookupResponse.Reset(ev->Release().Release());
-        if (RecheckServerlessRoute && LookupResponse->Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
+        if (PolledDomain && LookupResponse->Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
             // A parked poll may have outlived a switch between shared and exclusive nodes.
             ResolveResources = false;
             return Navigate(Database, true);
@@ -776,7 +787,36 @@ public:
         MaybeReply();
     }
 
+    void ReplyDatabaseNotFound() {
+        Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::DATABASE_NOT_EXIST, "Requested database does not exist"));
+    }
+
+    void ReplyDatabaseUnavailable() {
+        Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR, "Database resolve failed with no certain result"));
+    }
+
+    void Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& ev) {
+        const auto& desc = ev->Get()->Result->GetPathDescription().GetDomainDescription();
+        if (!desc.HasDomainKey()) {
+            return ReplyDatabaseUnavailable();
+        }
+        const auto db = TPathId::FromDomainKey(desc.GetDomainKey());
+        const auto resources = desc.HasResourcesDomainKey() ? TPathId::FromDomainKey(desc.GetResourcesDomainKey()) : db;
+        const auto domain = GetEndpointsDomain(db, resources, desc.GetServerlessComputeResourcesMode());
+        if (PolledDomain != domain) {
+            PolledDomain = domain;
+            CancelPoll();
+            ++LookupCookie; // Ignore in-flight board and navigation replies for the previous route.
+            LookupResponse.Reset();
+            ResolveResources = false;
+            Navigate(Database, true);
+        }
+    }
+
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        if (ev->Get()->Request->Cookie != LookupCookie) {
+            return;
+        }
         SchemeCacheResponse.Reset(ev->Release().Release());
 
         const auto* response = SchemeCacheResponse.Get()->Request.Get();
@@ -792,21 +832,18 @@ public:
             switch (entry.Status) {
             case NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::RootUnknown:
-                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::DATABASE_NOT_EXIST,
-                    "Requested database does not exist"));
+                return ReplyDatabaseNotFound();
             default:
                 YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Unexpected status",
                     {"entry", entry.ToString()});
-                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
-                    "Database resolve failed with no certain result"));
+                return ReplyDatabaseUnavailable();
             }
         }
 
         if (!entry.DomainInfo) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Empty domain info",
                 {"entry", entry.ToString()});
-            return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
-                "Database resolve failed with no certain result"));
+            return ReplyDatabaseUnavailable();
         }
 
         const auto isDomain = entry.Path.size() == 1;
@@ -820,16 +857,21 @@ public:
                 "Requested path is not database name"));
         }
 
-        auto info = entry.DomainInfo;
-        if (!ResolveResources) {
-            RecheckServerlessRoute = Options && !Options->SnapshotHash.empty() && info->IsServerless();
+        const auto& info = entry.DomainInfo;
+        const auto domain = GetEndpointsDomain(info->DomainKey, info->ResourcesDomainKey,
+            info->ServerlessComputeResourcesMode.GetOrElse(NKikimrSubDomains::EServerlessComputeResourcesModeUnspecified));
+        if (!ResolveResources && Options && Options->AllowWait && !Options->SnapshotHash.empty() && info->IsServerless()) {
+            if (!PolledDomain) {
+                Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchPathId(info->DomainKey));
+            }
+            PolledDomain = domain;
         }
-        if (NeedResolveResources(info)) {
+        if (domain != info->DomainKey) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Resolve resources domain",
                 {"domainKey", info->DomainKey},
                 {"resourcesDomainKey", info->ResourcesDomainKey});
 
-            Navigate(info->ResourcesDomainKey);
+            Navigate(domain);
             ResolveResources = true;
         } else if (ResolveResources || Options) {
             Lookup(CanonizePath(entry.Path));
@@ -838,23 +880,8 @@ public:
         MaybeReply();
     }
 
-    static bool NeedResolveResources(TIntrusivePtr<NSchemeCache::TDomainInfo> domainInfo) {
-        if (!domainInfo->IsServerless()) {
-            return false;
-        }
-
-        if (domainInfo->ServerlessComputeResourcesMode.Empty()) {
-            return true;
-        }
-
-        switch (*domainInfo->ServerlessComputeResourcesMode) {
-            case NKikimrSubDomains::EServerlessComputeResourcesModeExclusive:
-                return false;
-            case NKikimrSubDomains::EServerlessComputeResourcesModeShared:
-                return true;
-            default:
-                return true;
-        }
+    static TPathId GetEndpointsDomain(TPathId database, TPathId resources, NKikimrSubDomains::EServerlessComputeResourcesMode mode) {
+        return mode == NKikimrSubDomains::EServerlessComputeResourcesModeExclusive ? database : resources;
     }
 
     void MaybeReply() {
@@ -928,6 +955,7 @@ public:
 
         auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
         request->DatabaseName = AppData()->DomainsInfo->GetDomain()->Name;
+        request->Cookie = LookupCookie;
 
         auto& entry = request->ResultSet.emplace_back();
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;

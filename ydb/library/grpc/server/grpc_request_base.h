@@ -138,8 +138,6 @@ public:
 
     virtual TString GetEndpointId() const = 0;
 
-    virtual bool HasCapacityForLongPoll() const { return true; }
-
     virtual TString GetRpcMethodName() const = 0;
 };
 

@@ -567,18 +567,14 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
 
     auto promise = NThreading::NewPromise<TListEndpointsResult>();
 
-    auto extractor = [promise, executor = ResponseQueue_, longPolling = DiscoveryLongPolling_]
+    auto extractor = [promise]
         (google::protobuf::Any* any, TPlainStatus status) mutable {
             Ydb::Discovery::ListEndpointsResult result;
             if (any) {
                 any->UnpackTo(&result);
             }
             TListEndpointsResult val{result, status};
-            if (longPolling && NYdbGrpc::IsGRpcCompletionThread()) {
-                executor->Post([promise, val = std::move(val)]() mutable { promise.SetValue(std::move(val)); });
-            } else {
-                promise.SetValue(std::move(val));
-            }
+            promise.SetValue(std::move(val));
         };
 
     TRpcRequestSettings rpcSettings;

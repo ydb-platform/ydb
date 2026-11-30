@@ -8,6 +8,7 @@
 #include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <ydb/library/yql/dq/opt/dq_opt_join.h>
 #include <ydb/library/yql/dq/opt/dq_opt_phy.h>
+#include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <ydb/library/yql/providers/dq/common/yql_dq_settings.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 
@@ -136,6 +137,8 @@ public:
         AddHandler(1, &TCoTakeBase::Match, HNDL(BuildTakeSkipStage<true>));
         AddHandler(1, &TCoSortBase::Match, HNDL(BuildSortStage<true>));
         AddHandler(1, &TCoTakeBase::Match, HNDL(BuildTakeStage<true>));
+        AddHandler(1, &TCoTakeBase::Match, HNDL(BuildDependentLimitStage));
+        AddHandler(1, &TCoTopBase::Match, HNDL(BuildDependentLimitStage));
         AddHandler(1, &TCoLength::Match, HNDL(RewriteLengthOfStageOutput<true>));
         AddHandler(1, &TDqJoin::Match, HNDL(RewriteLeftPureJoin<true>));
         AddHandler(1, &TDqJoin::Match, HNDL(BuildJoin<true>));
@@ -632,6 +635,47 @@ protected:
     {
         TExprBase output = DqBuildTakeStage(node, ctx, optCtx, *getParents(), IsGlobal);
         DumpAppliedRule("BuildTakeStage", node.Ptr(), output.Ptr(), ctx);
+        return output;
+    }
+
+    TMaybeNode<TExprBase> BuildDependentLimitStage(TExprBase node, TExprContext& ctx, const TGetParents& getParents) {
+        const auto input = node.Cast<TCoInputBase>().Input();
+        const auto skip = input.Maybe<TCoSkip>();
+        const auto connection = (skip ? skip.Cast().Input() : input).Maybe<TDqCnUnionAll>();
+        if (!connection || !IsSingleConsumerConnection(connection.Cast(), *getParents())) {
+            return node;
+        }
+
+        const auto top = node.Maybe<TCoTopBase>();
+        const auto count = top ? top.Cast().Count() : node.Cast<TCoTakeBase>().Count();
+        if (!IsDqCompletePureExpr(count) || !IsDqDependsOnStage(count, connection.Cast().Output().Stage())) {
+            return node;
+        }
+        if (skip && !IsDqCompletePureExpr(skip.Cast().Count())) {
+            return node;
+        }
+        if (top && !(IsDqCompletePureExpr(top.Cast().SortDirections()) && IsDqCompletePureExpr(top.Cast().KeySelectorLambda()))) {
+            return node;
+        }
+
+        // Leave the producer unlimited because its rows are needed to compute the count.
+        const auto rows = Build<TCoArgument>(ctx, node.Pos()).Name("rows").Done();
+        auto items = skip ? ctx.ChangeChild(skip.Cast().Ref(), TCoSkip::idx_Input, rows.Ptr()) : rows.Ptr();
+        auto body = ctx.ChangeChild(node.Ref(), TCoInputBase::idx_Input, std::move(items));
+        auto output = Build<TDqCnUnionAll>(ctx, node.Pos())
+            .Output()
+                .Stage<TDqStage>()
+                    .Inputs().Add(connection.Cast()).Build()
+                    .Program()
+                        .Args(rows)
+                        .Body(std::move(body))
+                        .Build()
+                    .Settings(TDqStageSettings().BuildNode(ctx, node.Pos()))
+                    .Build()
+                .Index().Build("0")
+                .Build()
+            .Done();
+        DumpAppliedRule("BuildDependentLimitStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
 

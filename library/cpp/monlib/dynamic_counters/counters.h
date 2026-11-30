@@ -244,6 +244,8 @@ namespace NMonitoring {
             friend bool operator <(const TChildId& x, const TChildId& y) {
                 return x.AsTuple() < y.AsTuple();
             }
+            friend bool operator <(const TChildId& id, TStringBuf name) { return id.LabelName < name; }
+            friend bool operator <(TStringBuf name, const TChildId& id) { return name < id.LabelName; }
             friend bool operator ==(const TChildId& x, const TChildId& y) {
                 return x.AsTuple() == y.AsTuple();
             }
@@ -252,7 +254,7 @@ namespace NMonitoring {
             }
         };
 
-        using TCounters = TMap<TChildId, TCountablePtr>;
+        using TCounters = TMap<TChildId, TCountablePtr, std::less<>>;
         using TLabels = TVector<TChildId>;
 
         /// XXX: hack for deferred removal of expired counters. Remove once Output* functions are not used for serialization
@@ -296,6 +298,31 @@ namespace NMonitoring {
             TReadGuard g(Lock);
             TStackVec<TCounters::value_type, 256> items(Counters.begin(), Counters.end());
             return items;
+        }
+
+        // Snapshot siblings outside one label range without copying the skipped children.
+        auto ReadSnapshotExcept(TStringBuf name) const {
+            RemoveExpired();
+            TReadGuard guard(Lock);
+            const auto [first, last] = Counters.equal_range(name);
+            TStackVec<TCounters::value_type, 256> result(Counters.begin(), first);
+            for (auto it = last; it != Counters.end(); ++it) {
+                result.push_back(*it);
+            }
+            return result;
+        }
+
+        // Continue strictly after the last value. Each page owns its entries after unlock.
+        auto ReadLabelPage(const TString& name, const TString* after) const {
+            constexpr size_t PageSize = 64;
+            TStackVec<TCounters::value_type, PageSize> page;
+            RemoveExpired();
+            TReadGuard guard(Lock);
+            auto it = after ? Counters.upper_bound(TChildId(name, *after)) : Counters.lower_bound(TStringBuf(name));
+            for (; it != Counters.end() && it->first.LabelName == name && page.size() < PageSize; ++it) {
+                page.push_back(*it);
+            }
+            return page;
         }
 
         // Get* return an existing entry as is: derivative, visibility, memOnly

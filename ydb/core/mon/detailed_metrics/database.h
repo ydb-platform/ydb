@@ -9,5 +9,6 @@ namespace NKikimr::NDetailedMetrics {
         // A report can add one role and retire another. Readers take the lock
         // only while collecting this database, never while encoding or sending.
         mutable TRWMutex ReportLock;
+        ui64 PublishedGeneration = 0; // protected by ReportLock
     };
 }

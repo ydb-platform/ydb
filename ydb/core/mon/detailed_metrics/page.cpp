@@ -2,6 +2,7 @@
 #include "database.h"
 
 #include <util/generic/hash_set.h>
+#include <util/generic/is_in.h>
 #include <util/generic/map.h>
 #include <util/generic/vector.h>
 
@@ -28,12 +29,14 @@ namespace NKikimr::NDetailedMetrics {
 
             // Eager UA SPACK input on 64-bit Linux. Metric slots grow by powers of two.
             // Each unique string occupies a length-prefixed buffer entry and one 32-bit
-            // hash index slot. Budget the index at its 7/8 load factor.
+            // hash index slot. Up to 63 slots the native 16-wide index leaves
+            // one slot empty at capacities 15, 31 and 63. Larger tables grow at 7/8.
             ui64 With(const TCharge& next) const {
                 const ui64 count = Series + next.Series;
                 const ui64 strings = Strings.size() + next.Strings.size();
                 const ui64 stringBytes = StringBytes + next.StringBytes;
-                const ui64 slots = strings ? std::bit_ceil(strings + (strings - 1) / 7 + 1) - 1 : 0;
+                const ui64 slack = strings < 15 ? 0 : strings < 63 ? 1 : (strings - 1) / 7;
+                const ui64 slots = std::bit_ceil(strings + slack + 1) - 1;
                 return 184 + (count ? 104 * std::bit_ceil(count) : 0) + Values + next.Values
                     + (stringBytes ? std::bit_ceil(stringBytes) : 0) + 4 * slots;
             }
@@ -83,6 +86,7 @@ namespace NKikimr::NDetailedMetrics {
 
         struct TDatabase {
             TIntrusivePtr<TDatabaseCounters> Owner;
+            ui64 Generation = 0;
             TVector<TTable> Tables;
         };
 
@@ -124,15 +128,24 @@ namespace NKikimr::NDetailedMetrics {
             }
 
             bool CaptureLeaves(const TDatabase& database) {
-                std::optional<TReadGuard> guard;
-                if (database.Owner) {
-                    guard.emplace(database.Owner->ReportLock);
-                }
                 for (const auto& table : database.Tables) {
                     auto path = table.Path;
-                    for (const auto& [key, child] : table.Group->ReadSnapshot()) {
-                        if (key.LabelName == "tablet_id" && IsVisible(child->Visibility(), Out.Visibility())) {
-                            if (auto* tablets = dynamic_cast<TDynamicCounters*>(child.Get())) {
+                    std::optional<TString> after;
+                    for (;;) {
+                        std::optional<TReadGuard> guard;
+                        if (database.Owner) {
+                            guard.emplace(database.Owner->ReportLock);
+                            if (database.Generation != database.Owner->PublishedGeneration) {
+                                return false;
+                            }
+                        }
+                        const auto page = table.Group->ReadLabelPage("tablet_id", after ? &*after : nullptr);
+                        if (page.empty()) {
+                            break;
+                        }
+                        for (const auto& [key, child] : page) {
+                            auto* tablets = dynamic_cast<TDynamicCounters*>(child.Get());
+                            if (tablets && IsVisible(child->Visibility(), Out.Visibility())) {
                                 path.emplace_back(key.LabelName, key.LabelValue);
                                 if (!Capture(*tablets, path, false)) {
                                     return false;
@@ -140,6 +153,7 @@ namespace NKikimr::NDetailedMetrics {
                                 path.pop_back();
                             }
                         }
+                        after = page.back().first.LabelValue;
                     }
                 }
                 return true;
@@ -163,18 +177,26 @@ namespace NKikimr::NDetailedMetrics {
                     }
                     auto& entry = Databases[database];
                     entry.Owner = owner;
+                    entry.Generation = owner ? owner->PublishedGeneration : 0;
                     entry.Tables.push_back({path, &node});
                 }
 
                 TGroup group;
-                for (const auto& [key, child] : node.ReadSnapshot()) {
+                TStackVec<TStringBuf, 8> pathNames;
+                auto chargeLabel = [&](const TString& name, const TString& value) {
+                    // Eager UA ingestion skips oversized labels and retains the first value per name.
+                    if (name.size() > 1024 || value.size() > 1024 || IsIn(pathNames, TStringBuf(name))) {
+                        return false;
+                    }
+                    Pending.Intern(name, Accepted);
+                    Pending.Intern(value, Accepted);
+                    return true;
+                };
+                for (const auto& [key, child] : table ? node.ReadSnapshotExcept("tablet_id") : node.ReadSnapshot()) {
                     if (!IsVisible(child->Visibility(), Out.Visibility())) {
                         continue;
                     }
                     if (auto* subgroup = dynamic_cast<TDynamicCounters*>(child.Get())) {
-                        if (table && key.LabelName == "tablet_id") {
-                            continue;
-                        }
                         path.emplace_back(key.LabelName, key.LabelValue);
                         if (!Capture(*subgroup, path, rollups, owner)) {
                             return false;
@@ -190,24 +212,29 @@ namespace NKikimr::NDetailedMetrics {
                     } else if (const auto* hist = dynamic_cast<const THistogramCounter*>(child.Get())) {
                         sample.Histogram = hist->Snapshot();
                         sample.Derivative = hist->ForDerivative();
-                        Pending.Values += 24 + 16ull * sample.Histogram->Count();
                     } else {
                         continue;
                     }
                     if (group.Samples.empty()) {
                         group.Path = path;
-                        for (const auto& [name, value] : path) {
-                            Pending.Intern(name, Accepted);
-                            Pending.Intern(value, Accepted);
+                        if (Limit) {
+                            for (const auto& [name, value] : group.Path) {
+                                if (chargeLabel(name, value)) {
+                                    pathNames.push_back(name);
+                                }
+                            }
                         }
                     }
-                    Pending.Intern(key.LabelName, Accepted);
-                    Pending.Intern(key.LabelValue, Accepted);
-                    ++Pending.Series;
-                    // One point; three label pairs fit inline, including the metric name.
-                    Pending.Values += 16 + 8 * (path.size() > 2 ? path.size() - 2 : 0);
-                    if (!rollups && Accepted.With(Pending) > Limit) {
-                        return false;
+                    if (Limit) {
+                        const size_t labels = pathNames.size() + chargeLabel(key.LabelName, key.LabelValue);
+                        ++Pending.Series;
+                        Pending.Values += 16 + 8 * (labels > 3 ? labels - 3 : 0);
+                        if (sample.Histogram) {
+                            Pending.Values += 24 + 16ull * sample.Histogram->Count();
+                        }
+                        if (!rollups && Accepted.With(Pending) > Limit) {
+                            return false;
+                        }
                     }
                     group.Samples.push_back(std::move(sample));
                 }
@@ -228,20 +255,19 @@ namespace NKikimr::NDetailedMetrics {
 
     TDetailedCountersPage::TDetailedCountersPage(const TString& path, const TString& title, TDynamicCounterPtr root, ui64 limit)
         : TDynamicCountersPage(path, title, root)
-        , Root(std::move(root))
         , Limit(limit)
-        , OversizedRollups(Root->GetSubgroup("counters", "utils")->GetSubgroup("subsystem", "detailed_metrics")
+        , OversizedRollups(root->GetSubgroup("counters", "utils")->GetSubgroup("subsystem", "detailed_metrics")
             ->GetCounter("DetailedMetricsRollupBudgetExceeded", true))
     {}
 
-    void TDetailedCountersPage::AcceptCounters(TDynamicCounters& counters, ICountableConsumer& consumer) const {
+    void TDetailedCountersPage::AcceptCounters(TDynamicCounters& counters, ICountableConsumer& consumer, TStringBuf serviceLabel) const {
         if (consumer.Visibility() == TCountableBase::EVisibility::Public &&
-            Root->FindSubgroup("counters", "ydb_detailed").Get() == &counters) {
+            serviceLabel == "counters=ydb_detailed" && IsVisible(counters.Visibility(), consumer.Visibility())) {
             if (TScrape(consumer, Limit).Write(counters)) {
                 ++*OversizedRollups;
             }
         } else {
-            TDynamicCountersPage::AcceptCounters(counters, consumer);
+            TDynamicCountersPage::AcceptCounters(counters, consumer, serviceLabel);
         }
     }
 }

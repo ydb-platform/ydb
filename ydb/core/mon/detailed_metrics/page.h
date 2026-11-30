@@ -12,9 +12,8 @@ namespace NKikimr::NDetailedMetrics {
 
     private:
         void AcceptCounters(NMonitoring::TDynamicCounters& counters,
-            NMonitoring::ICountableConsumer& consumer) const override;
+            NMonitoring::ICountableConsumer& consumer, TStringBuf serviceLabel) const override;
 
-        const NMonitoring::TDynamicCounterPtr Root;
         const ui64 Limit;
         const NMonitoring::TDynamicCounters::TCounterPtr OversizedRollups;
     };

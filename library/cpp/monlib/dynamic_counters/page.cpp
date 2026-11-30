@@ -104,6 +104,7 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
     }
 
     auto counters = Counters;
+    TString serviceLabel;
 
     for (const auto& escaped : parts) {
         const auto part = CGIUnescapeRet(escaped);
@@ -119,6 +120,9 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
                 labels.back())) {
 
             counters = child;
+            if (parts.size() == 1) {
+                serviceLabel = labels.front() + "=" + labels.back();
+            }
         } else {
             return HandleAbsentSubgroup(request);
         }
@@ -147,11 +151,11 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
         encoder = FilterCallback(set, std::move(encoder));
     }
 
-    AcceptCounters(*counters, *encoder);
+    AcceptCounters(*counters, *encoder, serviceLabel);
     out.Flush();
 }
 
-void TDynamicCountersPage::AcceptCounters(TDynamicCounters& counters, ICountableConsumer& consumer) const {
+void TDynamicCountersPage::AcceptCounters(TDynamicCounters& counters, ICountableConsumer& consumer, TStringBuf /* serviceLabel */) const {
     counters.Accept({}, {}, consumer);
 }
 

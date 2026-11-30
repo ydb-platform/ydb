@@ -22,6 +22,10 @@ namespace NKikimr {
         virtual void DropNode(ui32 nodeId) = 0;
 
         virtual void RecalculateAllCounters() = 0;
+        ui64 GetPublishedGeneration() const { return PublishedGeneration; }
+
+    protected:
+        ui64 PublishedGeneration = 0;
     };
 
     using TProcessorDatabaseMetricsAggregatorPtr = TIntrusivePtr<TProcessorDatabaseMetricsAggregator>;

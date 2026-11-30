@@ -23,10 +23,27 @@ namespace NKikimr::NDetailedMetrics {
             {}
 
             TStringBuf GetUri() const override { return Uri; }
+            IOutputStream& Output() override {
+                if (BeforeOutput) {
+                    std::exchange(BeforeOutput, {})();
+                }
+                return TMonService2HttpRequest::Output();
+            }
+            std::function<void()> BeforeOutput;
             TString Uri;
         };
 
+        struct TOnVisit : TDynamicCounters {
+            explicit TOnVisit(std::function<void()> visit) : Visit(std::move(visit)) {}
+            EVisibility Visibility() const override {
+                Visit();
+                return TDynamicCounters::Visibility();
+            }
+            std::function<void()> Visit;
+        };
+
         struct TFixture {
+            std::function<void()> BeforeOutput;
             TDynamicCounterPtr Root = MakeIntrusive<TDynamicCounters>();
             TDynamicCounterPtr Host = Root->GetSubgroup("counters", "ydb_detailed")->GetSubgroup("host", "");
 
@@ -45,6 +62,7 @@ namespace NKikimr::NDetailedMetrics {
                 TDetailedCountersPage page("counters", "Counters", Root, limit);
                 TStringStream out;
                 TRequest request(&out, path, uri);
+                request.BeforeOutput = BeforeOutput;
                 page.Output(request);
                 const auto endHeaders = out.Str().find("\r\n\r\n");
                 UNIT_ASSERT_UNEQUAL(endHeaders, TString::npos);
@@ -136,33 +154,122 @@ namespace NKikimr::NDetailedMetrics {
             }
         }
 
-        Y_UNIT_TEST(WholeReportVisibilityAndCumulativeValues) {
+        Y_UNIT_TEST(ReplacementAfterResolutionStillFoldsSelectedService) {
+            TFixture f;
+            f.AddLeaf(f.AddTable(f.Host->GetSubgroup("database", "A")), 1);
+            auto replacement = MakeIntrusive<TDynamicCounters>(TCountableBase::EVisibility::Private);
+            f.AddLeaf(f.AddTable(replacement->GetSubgroup("database", "B")), 2);
+            f.BeforeOutput = [&] { f.Root->ReplaceSubgroup("counters", "ydb_detailed", replacement); };
+            const auto scrape = f.Pull(0);
+            UNIT_ASSERT_VALUES_EQUAL(scrape.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(Leaves(scrape), 0);
+            f.BeforeOutput = {};
+            UNIT_ASSERT(f.Pull(10000).empty());
+        }
+
+        Y_UNIT_TEST(SplitBetweenPassesFoldsOnlyThatDatabaseForOnePull) {
+            TFixture f;
+            auto db = MakeIntrusive<TDatabaseCounters>();
+            f.Host->RegisterSubgroup("database", "A", db);
+            f.AddLeaf(f.AddTable(db), 1);
+            f.AddLeaf(f.AddTable(f.Host->GetSubgroup("database", "B")), 2);
+            // This sibling sorts after the databases. Its first visit forces a report
+            // after A's rollups were captured and before any leaves are admitted.
+            bool split = false;
+            f.Host->RegisterSubgroup("z", "after-databases", MakeIntrusive<TOnVisit>([&] {
+                if (!std::exchange(split, true)) {
+                    TWriteGuard guard(db->ReportLock);
+                    f.AddLeaf(f.AddTable(db, "new"), 3);
+                    ++db->PublishedGeneration;
+                }
+            }));
+            const auto first = f.Pull(10000);
+            UNIT_ASSERT(split);
+            UNIT_ASSERT_VALUES_EQUAL(first.size(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(Leaves(first, "A"), 0);
+            UNIT_ASSERT_VALUES_EQUAL(Leaves(first, "B"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(Leaves(f.Pull(10000), "A"), 2);
+        }
+
+        Y_UNIT_TEST(TabletPagesStopAtTheBudget) {
+            TFixture f;
+            auto table = f.AddTable(f.Host->GetSubgroup("database", "A"));
+            size_t visits = 0;
+            for (size_t i = 0; i < 150; ++i) {
+                auto tablet = MakeIntrusive<TOnVisit>([&] { ++visits; });
+                tablet->GetNamedCounter("name", "leaf")->Set(17);
+                table->RegisterSubgroup("tablet_id", ToString(i), tablet);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(f.Pull(0).size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(visits, 0);
+            UNIT_ASSERT_VALUES_EQUAL(f.Pull(1000).size(), 1);
+            UNIT_ASSERT(visits > 0 && visits < 64);
+            UNIT_ASSERT_VALUES_EQUAL(Leaves(f.Pull(1000000)), 150);
+        }
+
+        Y_UNIT_TEST(SmallStringIndexNativeBoundaries) {
+            TFixture f;
+            auto table = f.AddTable(f.Host->GetSubgroup("database", "A"));
+            auto leaf = table->GetSubgroup("tablet_id", "0")->GetSubgroup("follower_id", "0");
+            // These limits are native eager UA BytesSize() for 29 and 57 interned strings.
+            for (auto [count, limit] : {std::pair{18u, 4636u}, std::pair{46u, 9468u}}) {
+                for (ui32 i = 0; i < count; ++i) {
+                    leaf->GetNamedCounter("name", "m" + ToString(i))->Set(i);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(Leaves(f.Pull(limit)), count);
+                UNIT_ASSERT_VALUES_EQUAL(Leaves(f.Pull(limit - 1)), 0);
+            }
+        }
+
+        Y_UNIT_TEST(RepeatedAndOversizedWrapperLabelsUseNativeInputCharge) {
+            TFixture f;
+            auto service = f.Root->FindSubgroup("counters", "ydb_detailed");
+            auto wrapper = service->GetSubgroup("database", "outer")->GetSubgroup("host", "edge")
+                ->GetSubgroup("ignored", TString(1025, 'x'));
+            auto db = wrapper->GetSubgroup("host", "")->GetSubgroup("database", "inside");
+            f.AddLeaf(f.AddTable(db), 1);
+            // Native charge after the input discards the oversized label and repeated keys.
+            UNIT_ASSERT_VALUES_EQUAL(Leaves(f.Pull(644)), 1);
+            UNIT_ASSERT_VALUES_EQUAL(Leaves(f.Pull(643)), 0);
+        }
+
+        Y_UNIT_TEST(CumulativeHistogramPublishedAsOneValue) {
             TFixture f;
             auto db = MakeIntrusive<TDatabaseCounters>();
             f.Host->RegisterSubgroup("database", "A", db);
             auto table = f.AddTable(db);
-            for (size_t i = 0; i < 7; ++i) {
-                f.AddLeaf(table, i);
-            }
+            table->RegisterSubgroup("probe", "lock", MakeIntrusive<TOnVisit>([&] {
+                const bool unlocked = db->ReportLock.TryAcquireWrite();
+                if (unlocked) {
+                    db->ReportLock.ReleaseWrite();
+                }
+                UNIT_ASSERT_C(!unlocked, "histogram capture must hold the database read lock");
+            }));
+            auto hist = table->GetNamedHistogram("name", "latency", ExplicitHistogram({10, 100}), true);
+            hist->Collect(5.0, 2);
             TManualEvent started;
             std::future<TVector<TMetricData>> scrape;
             {
-                TWriteGuard report(db->ReportLock);
-                f.AddLeaf(table, 7);
+                TWriteGuard guard(db->ReportLock);
+                hist->Reset();
                 scrape = std::async(std::launch::async, [&] {
-                    started.Signal();
-                    return f.Pull(1650);
+                    f.BeforeOutput = [&] { started.Signal(); };
+                    return f.Pull(10000);
                 });
                 started.Wait();
-                table->RemoveSubgroup("tablet_id", "0");
+                hist->Collect(5.0, 7);
+                hist->Collect(50.0, 3);
+                ++db->PublishedGeneration;
             }
-            const auto received = scrape.get();
-            UNIT_ASSERT_VALUES_EQUAL(Leaves(received), 7);
-            for (const auto& metric : received) {
-                if (metric.Labels.Find("tablet_id")) {
-                    UNIT_ASSERT_VALUES_EQUAL((*metric.Values)[0].GetValue().AsUint64(), 17);
-                }
-            }
+            const auto result = scrape.get();
+            UNIT_ASSERT_VALUES_EQUAL(result.size(), 2);
+            const auto metric = std::find_if(result.begin(), result.end(), [](const auto& m) {
+                return m.Kind == EMetricType::HIST_RATE;
+            });
+            UNIT_ASSERT(metric != result.end());
+            const auto* snapshot = (*metric->Values)[0].GetValue().AsHistogram();
+            UNIT_ASSERT_VALUES_EQUAL(snapshot->Value(0), 7);
+            UNIT_ASSERT_VALUES_EQUAL(snapshot->Value(1), 3);
         }
     }
 }

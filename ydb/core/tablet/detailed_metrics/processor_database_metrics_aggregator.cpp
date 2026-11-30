@@ -253,6 +253,7 @@ namespace NKikimr {
             }
 
             void RecalculateAllCounters() override {
+                ++PublishedGeneration;
                 NProfiling::TMemoryTagScope memoryScope(ProcessorMemoryTag());
                 for (auto& [_, table] : Tables) {
                     for (auto& [key, bucket] : table.Buckets) {
@@ -285,6 +286,7 @@ namespace NKikimr {
                 }
                 auto& bucket = table.Buckets[key];
                 if (!bucket) {
+                    ++PublishedGeneration;
                     // A leaf's group is detached until published, inheriting the lookup counter as GetSubgroup does
                     auto mappedGroup = key
                         ? MakeIntrusive<NMonitoring::TDynamicCounters>(table.PublicGroup.Get())
@@ -332,6 +334,7 @@ namespace NKikimr {
                 }
                 // The last report may not have been published yet. Retain its cumulative
                 // values in the table rollup before detaching this source.
+                ++PublishedGeneration;
                 bucketIt->second->Publish();
                 table.Aggregator->RemoveSourceCountersGroup(SourceId(key));
                 table.Buckets.erase(bucketIt);

@@ -6,6 +6,8 @@
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
+#include <library/cpp/retry/retry_policy.h>
+
 namespace NKikimr::NTxProxy {
 namespace {
 
@@ -19,6 +21,7 @@ class TPublishChecksumResultReq: public TActorBootstrapped<TPublishChecksumResul
     TTableId TableId;
     ui64 Shard = 0;
     ui64 Attempt = 0;
+    IRetryPolicy<>::IRetryState::TPtr OverloadRetries;
     bool MayHavePublished = false;
 
     const NKikimrTxUserProxy::TPublishChecksumResult& Publication() const {
@@ -48,12 +51,22 @@ class TPublishChecksumResultReq: public TActorBootstrapped<TPublishChecksumResul
         PassAway();
     }
 
-    void Retry() {
-        if (Shard) {
+    void Retry(bool overloaded = false) {
+        auto delay = TDuration::MilliSeconds(100);
+        if (overloaded) {
+            if (!OverloadRetries) {
+                // Match read-iterator overload backoff: 5-10 ms initially, doubling up to 1 s with jitter.
+                static const auto policy = IRetryPolicy<>::GetExponentialBackoffPolicy([] {
+                    return ERetryErrorClass::ShortRetry;
+                }, TDuration::MilliSeconds(10), TDuration::MilliSeconds(10), TDuration::Seconds(1));
+                OverloadRetries = policy->CreateRetryState();
+            }
+            delay = *OverloadRetries->GetNextRetryDelay();
+        } else if (Shard) {
             Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(TableId, {}));
-            Shard = 0;
         }
-        Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup(1));
+        Shard = 0;
+        Schedule(delay, new TEvents::TEvWakeup(1));
     }
 
     void Handle(TEvResolveTablesResponse::TPtr& ev) {
@@ -101,7 +114,7 @@ class TPublishChecksumResultReq: public TActorBootstrapped<TPublishChecksumResul
             case Ydb::StatusIds::UNAVAILABLE:
                 return Retry();
             case Ydb::StatusIds::OVERLOADED:
-                return Reply(EStatus::ProxyShardOverloaded, TCodes::OVERLOADED);
+                return Retry(/* overloaded */ true);
             case Ydb::StatusIds::PRECONDITION_FAILED:
                 return Reply(EStatus::WrongRequest, TCodes::BAD_REQUEST);
             default:

@@ -13,6 +13,7 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/replication/checksum/checksum.h>
 #include <ydb/core/tx/replication/ut_helpers/test_replication.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/library/testlib/helpers.h>
@@ -20,6 +21,7 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/algorithm.h>
+#include <util/generic/scope.h>
 #include <util/string/builder.h>
 #include <util/string/escape.h>
 #include <util/string/printf.h>
@@ -198,6 +200,38 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                 resultRemoved = true;
             }
         });
+        constexpr size_t overloads = 10;
+        size_t attempts = 0;
+        TString payload;
+        TActorId proxy;
+        TVector<TDuration> retryDelays;
+        TTestActorRuntimeBase::TScheduledEventFilter previousFilter;
+        previousFilter = runtime.SetScheduledEventFilter([&](auto& runtime, auto& ev, TDuration delay, TInstant& deadline) {
+            if (ev->GetRecipientRewrite() == proxy && ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType) {
+                retryDelays.push_back(delay);
+            }
+            return previousFilter(runtime, ev, delay, deadline);
+        });
+        Y_DEFER {
+            runtime.SetScheduledEventFilter(previousFilter);
+        };
+        auto overload = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            const auto* request = dynamic_cast<const TEvDataShard::TEvPublishChecksumResult*>(ev->Get()->Ev.Get());
+            if (request) {
+                if (payload.empty()) {
+                    payload = request->Record.SerializeAsString();
+                }
+                UNIT_ASSERT_VALUES_EQUAL(request->Record.SerializeAsString(), payload);
+                proxy = ev->Sender;
+                if (++attempts <= overloads) {
+                    runtime.EnableScheduleForActor(ev->Sender);
+                    auto reply = MakeHolder<TEvDataShard::TEvPublishChecksumResultResponse>();
+                    reply->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
+                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.Release(), 0, ev->Cookie));
+                    ev.Reset();
+                }
+            }
+        });
         env.RunCall([&] {
             return Publish(session, "/Root/source", "feed", 0);
         });
@@ -207,6 +241,29 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(checkpointPartitions.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(resultPartitions.size(), 1);
         UNIT_ASSERT(checkpointPartitions.contains(*resultPartitions.begin()));
+        UNIT_ASSERT_VALUES_EQUAL(attempts, overloads + 1);
+        UNIT_ASSERT_VALUES_EQUAL(retryDelays.size(), overloads);
+        auto upper = TDuration::MilliSeconds(10);
+        for (const auto delay : retryDelays) {
+            UNIT_ASSERT_C(delay >= upper / 2 && delay <= upper, delay << " outside backoff range for " << upper);
+            upper = Min(upper * 2, TDuration::Seconds(1));
+        }
+
+        // Keep overloading a fresh publication until its own deadline expires during backoff.
+        attempts = 0;
+        runtime.EnableScheduleForActor(runtime.GetLocalServiceId(MakeTxProxyID()));
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        request->Record.SetDatabaseName("/Root");
+        request->Record.SetExecTimeoutPeriod(100);
+        auto* publish = request->Record.MutableTransaction()->MutablePublishChecksumResult();
+        publish->SetTablePath("/Root/source");
+        UNIT_ASSERT(publish->MutableResult()->ParseFromString(payload));
+        const auto reply = env.Send<TEvTxUserProxy::TEvProposeTransactionStatus>(MakeTxProxyID(), request.Release());
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NTxProxy::TResultStatus::ExecTimeout);
+        UNIT_ASSERT(attempts > 1 && attempts <= overloads);
+        const auto attemptsAtTimeout = attempts;
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(attempts, attemptsAtTimeout);
     }
 
     void CheckResultRetryAfterLostReply(bool merge) {
@@ -423,6 +480,97 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             UNIT_ASSERT_VALUES_EQUAL(terminal.GetStatus(), static_cast<Ydb::StatusIds::StatusCode>(status));
             UNIT_ASSERT_VALUES_EQUAL(terminal.GetMeta().GetSnapshotStep(), snapshot.Step);
             UNIT_ASSERT_VALUES_EQUAL(terminal.GetMeta().GetSnapshotTxId(), snapshot.TxId);
+            UNIT_ASSERT(!terminal.HasChecksum());
+        }
+    }
+
+    Y_UNIT_TEST(ScanTimeoutPublishesTerminalRecord) {
+        TEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        CreateSourceTable(env, "source");
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        const auto created = env.RunCall([&] {
+            return session
+                .AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription(
+                                                "feed", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json)))
+                .GetValueSync();
+        });
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        for (const bool scanTimesOutFirst : { true, false }) {
+            const auto deadline = runtime.GetCurrentTime() + TDuration::Seconds(10);
+            NChecksum::TSettings settings;
+            settings.Database = "/Root";
+            settings.Path = "/Root/source";
+            settings.Deadline = deadline;
+            TInstant retainUntil;
+            auto proposals = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
+                const auto& tx = ev->Get()->Record.GetTransaction();
+                if (tx.GetCreateVolatileSnapshot().HasChecksumCheckpoint()) {
+                    retainUntil = TInstant::MicroSeconds(tx.GetCreateVolatileSnapshot().GetChecksumCheckpoint().GetDeadlineUs());
+                } else if (tx.HasPublishChecksumResult()) {
+                    const auto budget = TDuration::MilliSeconds(ev->Get()->Record.GetExecTimeoutPeriod());
+                    UNIT_ASSERT(budget && runtime.GetCurrentTime() + budget <= retainUntil);
+                }
+            });
+            const auto publisher = runtime.Register(NChecksum::PublishChecksum(env.GetSender(), std::move(settings), { "feed" }));
+            TRowVersion version = TRowVersion::Min();
+            auto checkpoint = runtime.AddObserver<NChecksum::TEvSnapshot>([&](auto& ev) {
+                if (ev->Recipient == publisher && ev->Get()->Snapshot) {
+                    version = ev->Get()->Snapshot;
+                }
+            });
+            TActorId scan;
+            auto pauseScan = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
+                const auto& entries = ev->Get()->Request->ResultSet;
+                if (version && !scan && entries.size() == 1 && entries.front().Path == TVector<TString>{ "Root", "source" } &&
+                    entries.front().Access == (NACLib::DescribeSchema | NACLib::SelectRow)) {
+                    scan = ev->Sender;
+                    ev.Reset();
+                }
+            });
+            TEvPipeCache::TEvForward::TPtr pending;
+            auto pauseResult = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+                if (dynamic_cast<const TEvDataShard::TEvPublishChecksumResult*>(ev->Get()->Ev.Get())) {
+                    pending = ev.Release();
+                }
+            });
+            NKikimrChangeExchange::TCdcChecksumResult terminal;
+            auto writes = runtime.AddObserver<TEvPQ::TEvWrite>([&](auto& ev) {
+                for (const auto& msg : ev->Get()->Msgs) {
+                    NKikimrPQClient::TDataChunk chunk;
+                    NJson::TJsonValue json;
+                    if (chunk.ParseFromString(msg.Data) && NJson::ReadJsonTree(chunk.GetData(), &json) && json.Has("checksum_result")) {
+                        UNIT_ASSERT(NChangeExchange::ParseCdcChecksum(json, terminal));
+                    }
+                }
+            });
+            runtime.WaitFor("scan at the published checkpoint", [&] {
+                return bool(scan);
+            }, TDuration::Seconds(5));
+            UNIT_ASSERT(retainUntil > deadline);
+            runtime.AdvanceCurrentTime(deadline - runtime.GetCurrentTime() + TDuration::MilliSeconds(1));
+            runtime.Send(new IEventHandle(scanTimesOutFirst ? scan : publisher, env.GetSender(), new TEvents::TEvWakeup()));
+            runtime.WaitFor("timeout record routed to DataShard", [&] {
+                return bool(pending);
+            }, TDuration::Seconds(5));
+            if (scanTimesOutFirst) {
+                // The query deadline fires while the scan failure is being enqueued.
+                runtime.Send(new IEventHandle(publisher, env.GetSender(), new TEvents::TEvWakeup()));
+            }
+            const auto reply = runtime.GrabEdgeEvent<NChecksum::TEvResult>(env.GetSender());
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, Ydb::StatusIds::TIMEOUT);
+
+            pauseResult.Remove();
+            runtime.Send(pending.Release());
+            runtime.WaitFor("terminal timeout on the feed", [&] {
+                return terminal.HasStatus();
+            }, TDuration::Seconds(5));
+            UNIT_ASSERT_VALUES_EQUAL(terminal.GetStatus(), Ydb::StatusIds::TIMEOUT);
+            UNIT_ASSERT_VALUES_EQUAL(TRowVersion(terminal.GetMeta().GetSnapshotStep(), terminal.GetMeta().GetSnapshotTxId()), version);
             UNIT_ASSERT(!terminal.HasChecksum());
         }
     }

@@ -191,8 +191,6 @@ void TKqpQueuedComputeActor::DoBootstrap() {
 
     ContinueExecute();
     Become(&TKqpQueuedComputeActor::StateFunc);
-
-    TBase::DoBootstrap();
 }
 
 STFUNC(TKqpQueuedComputeActor::StateFunc) {

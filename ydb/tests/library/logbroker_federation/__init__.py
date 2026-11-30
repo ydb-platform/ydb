@@ -121,6 +121,15 @@ class LogbrokerFederation(object):
         cluster = self.__clusters[name]
         for node in list(cluster.slots.values()):
             node.start()
+        # Process startup does not mean that tenant endpoints are discoverable yet.
+        # Wait before returning so another scenario can safely reuse this cluster.
+        for account in self.__preinstalled_accounts + ("admin",):
+            with ydb.Driver(
+                endpoint=f"grpc://{self.ydb_cluster_endpoints[name]}",
+                database=f"/Root/logbroker-federation/{account}",
+                auth_token="root@builtin",
+            ) as driver:
+                driver.wait(timeout=60, fail_fast=False)
 
     @staticmethod
     def _forward_to_cm(method, request, context):

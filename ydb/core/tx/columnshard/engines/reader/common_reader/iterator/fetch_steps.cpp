@@ -92,6 +92,9 @@ bool TAllocateMemoryStep::TFetchingStepAllocation::DoOnAllocated(std::shared_ptr
     if (StageIndex == NArrow::NSSA::IMemoryCalculationPolicy::EStage::Accessors) {
         //        data->SetAccessorsGuard( std::move(guard));
     } else {
+        if (StageIndex == NArrow::NSSA::IMemoryCalculationPolicy::EStage::Fetching) {
+            data.RememberFetchingAllocation(guard);
+        }
         data.RegisterAllocationGuard(std::move(guard));
     }
     if (NeedNextStep) {

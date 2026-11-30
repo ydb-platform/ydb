@@ -319,7 +319,7 @@ TPipeMessageFragments MakePQProposeTransactionFragments(
     fragments.Items.push_back(configCommonPart); // refcount share, one buffer per pass
     fragments.Items.push_back(MakePipeMessageFragment(deltaRecord.SerializeAsString())); // per-shard delta
     if (!bootstrapPart.empty()) {
-        Y_ABORT_UNLESS(txType == TTxState::TxCreatePQGroup || txType == TTxState::TxAlterPQGroup);
+        Y_ABORT_UNLESS(txType == TTxState::TxCreatePQGroup);
         fragments.Items.push_back(bootstrapPart); // refcount share, one buffer per pass
     }
     fragments.Items.push_back(MakePipeMessageFragment(tailRecord.SerializeAsString())); // per-shard record fields
@@ -514,17 +514,11 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
 
     const bool create = txState->TxType == TTxState::TxCreatePQGroup;
     const bool cdcTopic = topicPath.Parent().IsCdcStream();
-    TString attachedCdcConsumer;
     {
         NKikimrPQ::TPQTabletConfig config;
         ParsePQTabletConfig(config, *pqGroup);
         if (SanitizeCdcReplication(config, cdcTopic && !create)) {
             Y_PROTOBUF_SUPPRESS_NODISCARD config.SerializeToString(&pqGroup->AlterData->TabletConfig);
-        } else if (config.GetCdcReplication()) {
-            const auto previous = pqGroup->GetTabletConfig();
-            if (!previous.GetCdcReplication() || previous.GetReplicationSourceConsumer().empty()) {
-                attachedCdcConsumer = config.GetReplicationSourceConsumer();
-            }
         }
     }
 
@@ -532,7 +526,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
     NKikimrPQ::TBootstrapConfig bootstrapConfig;
     TVector<TSerializedCellVec> sourceBounds;
     bool keyRangeHeartbeats = false;
-    if (cdcTopic && (create || !attachedCdcConsumer.empty())) {
+    if (create && cdcTopic) {
         auto tablePath = topicPath.Parent().Parent(); // table/cdc_stream/topic
         Y_ABORT_UNLESS(tablePath.IsResolved());
 
@@ -546,8 +540,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
             Y_ABORT_UNLESS(shardInfo != nullptr);
 
             auto& mg = *bootstrapConfig.AddExplicitMessageGroups();
-            const auto sourceId = NPQ::MakeCdcSourceId(ui64(shardInfo->TabletID), attachedCdcConsumer);
-            mg.SetId(NPQ::NSourceIdEncoding::EncodeSimple(sourceId));
+            mg.SetId(NPQ::NSourceIdEncoding::EncodeSimple(ToString(shardInfo->TabletID)));
 
             // Pass the DataShard key range to a key range CDC topic: PQ registers the source only in its partitions
             if (keyRangeHeartbeats) {

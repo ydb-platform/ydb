@@ -239,6 +239,10 @@ void TPDiskStatusComputer::SetMaintenanceStatus(EMaintenanceStatus::E status) {
     MaintenanceStatus = status;
 }
 
+EMaintenanceStatus::E TPDiskStatusComputer::GetRequiredMaintenanceStatus() const {
+    return MaintenanceStatus;
+}
+
 /// TPDiskStatus
 
 TPDiskStatus::TPDiskStatus(
@@ -1223,10 +1227,14 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
             bool hasGoodState = NKikimrBlobStorage::TPDiskState::Normal == info.GetState();
 
             info.ResetForcedStatus();
-            // CMS manages the maintenance status only if that is what VDisks are evicted with
-            info.SetMaintenanceStatus(Config.EvictVDisksStatus == EEvictVDisksStatus::Maintenance
-                ? EMaintenanceStatus::NO_REQUEST
-                : EMaintenanceStatus::NOT_SET);
+            // CMS manages the maintenance status only if that is what VDisks are evicted with. The request made before
+            // the eviction mode was changed is still to be withdrawn.
+            const bool maintenanceWasRequested =
+                info.GetRequiredMaintenanceStatus() == EMaintenanceStatus::LONG_TERM_MAINTENANCE_PLANNED;
+            info.SetMaintenanceStatus(
+                Config.EvictVDisksStatus == EEvictVDisksStatus::Maintenance || maintenanceWasRequested
+                    ? EMaintenanceStatus::NO_REQUEST
+                    : EMaintenanceStatus::NOT_SET);
 
             if (it->second.HasFaultyMarker()) {
                 switch (Config.EvictVDisksStatus) {

@@ -872,9 +872,42 @@ config:
         UNIT_ASSERT(repaired.Warnings.empty());
     }
 
+    Y_UNIT_TEST(NoExplicitBootstrapConfiguration) {
+        const auto result = ValidateBootstrapPlacement(R"(
+config:
+  bridge_config:
+    piles: [{name: pile1}, {name: pile2}]
+)");
+        UNIT_ASSERT(result.Error.empty());
+        UNIT_ASSERT(result.Warnings.empty());
+    }
+
+    Y_UNIT_TEST(OnlyResolvedLocalBootstrapEntriesCount) {
+        const auto result = ValidateBootstrapPlacement("config:\n" + StorageSections + R"(
+  bootstrap_config:
+    tablet: [{type: FLAT_HIVE, info: {tablet_id: 11}, node: [1]}]
+selector_config:
+- description: both nodes see tablet 10
+  selector: {node_kind: static}
+  config:
+    bootstrap_config:
+      tablet: [{type: FLAT_HIVE, info: {tablet_id: 10}, node: [1, 2]}]
+- description: node 2 lists only node 1
+  selector: {node_id: 2}
+  config:
+    bootstrap_config:
+      tablet: [{type: FLAT_HIVE, info: {tablet_id: 10}, node: [1]}]
+)");
+        UNIT_ASSERT_STRING_CONTAINS(result.Error, "FLAT_HIVE tablet 10 has no eligible bootstrap node in pile 'pile2'");
+        UNIT_ASSERT(!result.Error.Contains("tablet 11"));
+        UNIT_ASSERT(result.Warnings.empty());
+    }
+
     Y_UNIT_TEST(WalleLocationFallback) {
         const auto result = ValidateBootstrapPlacement(R"(
 config:
+  system_tablets:
+    flat_hive: [{node: [1, 2]}]
   bridge_config:
     piles: [{name: pile1}, {name: pile2}]
   hosts:
@@ -928,6 +961,45 @@ selector_config:
         UNIT_ASSERT_VALUES_EQUAL(ValidateBootstrapPlacement(main + selectors + omitHive, &storage).Error, missing.Error);
     }
 
+    Y_UNIT_TEST(SelectorOnlyBootstrapChecksTabletsFromBothNodeViews) {
+        const auto result = ValidateBootstrapPlacement("config:\n" + StorageSections + R"(
+selector_config:
+- description: node 1 replaces its generated bootstrap config
+  selector: {node_id: 1}
+  config:
+    bootstrap_config:
+      tablet: [{type: FLAT_HIVE, info: {tablet_id: 10}, node: [1, 2]}]
+)");
+        UNIT_ASSERT_STRING_CONTAINS(result.Error, "FLAT_HIVE tablet 10 has no eligible bootstrap node in pile 'pile2'");
+        UNIT_ASSERT_STRING_CONTAINS(result.Error, "FLAT_HIVE tablet 72057594037968897 has no eligible bootstrap node in pile 'pile1'");
+        UNIT_ASSERT(result.Warnings.empty());
+    }
+
+    Y_UNIT_TEST(SelectorOnlyBootstrapUsesTheLastApplicableReplacement) {
+        const auto result = ValidateBootstrapPlacement("config:\n" + StorageSections + R"(
+selector_config:
+- description: deployment-dependent placement
+  selector: {tenant: selected}
+  config:
+    bootstrap_config:
+      tablet: [{type: FLAT_HIVE, info: {tablet_id: 10}, node: [1, 2]}]
+- description: replace placement on every static node
+  selector: {node_kind: static, tenant: {not_in: []}}
+  config:
+    bootstrap_config:
+      tablet: [{type: KEYVALUEFLAT, info: {tablet_id: 20}, node: [1]}]
+- description: impossible placement
+  selector: {tenant: {in: []}}
+  config:
+    bootstrap_config:
+      tablet: [{type: FLAT_HIVE, info: {tablet_id: 30}, node: [1, 2]}]
+)");
+        UNIT_ASSERT_STRING_CONTAINS(result.Error, "KEYVALUEFLAT tablet 20 has no eligible bootstrap node in pile 'pile2'");
+        UNIT_ASSERT(!result.Error.Contains("tablet 10"));
+        UNIT_ASSERT(!result.Error.Contains("tablet 30"));
+        UNIT_ASSERT(result.Warnings.empty());
+    }
+
     Y_UNIT_TEST(UnknownDeploymentLabelMakesPlacementUncertain) {
         const auto unknown = ValidateBootstrapPlacement(MainConfig + StorageSections + R"(
 selector_config:
@@ -939,7 +1011,7 @@ selector_config:
 )");
         UNIT_ASSERT(unknown.Error.empty());
         UNIT_ASSERT_VALUES_EQUAL(unknown.Warnings.size(), 1);
-        UNIT_ASSERT_STRING_CONTAINS(unknown.Warnings.front(), "FLAT_HIVE tablet 72057594037968897 bootstrap placement in pile 'pile2' could not be verified");
+        UNIT_ASSERT_STRING_CONTAINS(unknown.Warnings.front(), "bootstrap placement in pile 'pile2' could not be verified because a placement selector depends on deployment label 'node_type'");
     }
 }
 

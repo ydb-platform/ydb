@@ -1116,26 +1116,16 @@ void BuildLabelDomain(
     NFyaml::TDocument& doc,
     const THashSet<TString>& usedNames,
     TVector<TString>& labelNames,
-    TVector<std::pair<TString, TSet<TLabel>>>& labels,
-    const TVector<TMap<TString, TString>>* knownLabels = nullptr)
+    TVector<std::pair<TString, TSet<TLabel>>>& labels)
 {
     auto namedLabels = CollectLabels(doc);
-    if (knownLabels) {
-        for (const auto& assignment : *knownLabels) {
-            for (const auto& [name, value] : assignment) {
-                if (usedNames.contains(name)) {
-                    namedLabels.at(name).Values.insert(value);
-                }
-            }
-        }
-    }
 
     for (auto& [name, values]: namedLabels) {
         if (!usedNames.contains(name)) {
             continue;
         }
         TSet<TLabel> set;
-        if (knownLabels || values.Class == EYamlConfigLabelTypeClass::Open) {
+        if (values.Class == EYamlConfigLabelTypeClass::Open) {
             set.insert(TLabel{TLabel::EType::Negative, {}});
         }
         for (auto& value: values.Values) {
@@ -1644,68 +1634,39 @@ void TIncompatibilityRules::ForEachActiveRule(
     }
 }
 
-static void EnumerateDistinctProjectionsImpl(
+void EnumerateDistinctProjections(
     NFyaml::TDocument& doc,
     const TVector<TString>& sectionPrefixes,
-    const TVector<TMap<TString, TString>>* knownLabels,
-    const std::function<void(NFyaml::TNodeRef, const TVector<size_t>&)>& onProjection)
+    const std::function<void(NFyaml::TNodeRef)>& onProjection)
 {
     auto model = ParseConfig(doc);
+    TVector<TString> names;
+    TVector<std::pair<TString, TSet<TLabel>>> labels;
+    BuildLabelDomain(doc, ComputeUsedNames(model), names, labels);
+    TLabelRegions regions(labels);
+    TLabelRegions::TId compatible = regions.All();
+    model.IncompatibilityRules.ForEachActiveRule([&](const TIncompatibilityRule& rule) {
+        TLabelRegions::TId forbidden = 1;
+        for (const auto& pattern : rule.Patterns) {
+            forbidden = regions.And(forbidden, regions.Match(pattern.Name, [&](const TLabel& label) {
+                return pattern.Matches(label, pattern.Name);
+            }));
+        }
+        compatible = regions.And(compatible, regions.Not(forbidden));
+        regions.CollectGarbage({&compatible});
+    });
+
     struct TOverlay {
         NFyaml::TDocument Config;
         const TSelector* Selector;
     };
     TVector<TOverlay> overlays;
-    auto usedNames = knownLabels ? THashSet<TString>{} : ComputeUsedNames(model);
     for (const auto& selector : model.Selectors) {
         auto overlay = ProjectSections(selector.Config, sectionPrefixes);
         if (overlay.Root().Map().size() == 0) {
             continue;
         }
-        if (knownLabels) {
-            for (const auto& [name, values] : selector.Selector.In) {
-                usedNames.insert(name);
-            }
-            for (const auto& [name, values] : selector.Selector.NotIn) {
-                usedNames.insert(name);
-            }
-        }
         overlays.push_back({std::move(overlay), &selector.Selector});
-    }
-
-    TVector<TString> names;
-    TVector<std::pair<TString, TSet<TLabel>>> labels;
-    BuildLabelDomain(doc, usedNames, names, labels, knownLabels);
-    TLabelRegions regions(labels);
-    TLabelRegions::TId compatible = regions.All();
-    // Startup applies selectors using the supplied node labels. Incompatibility rules constrain exhaustive validation.
-    if (!knownLabels) {
-        model.IncompatibilityRules.ForEachActiveRule([&](const TIncompatibilityRule& rule) {
-            TLabelRegions::TId forbidden = 1;
-            for (const auto& pattern : rule.Patterns) {
-                forbidden = regions.And(forbidden, regions.Match(pattern.Name, [&](const TLabel& label) {
-                    return pattern.Matches(label, pattern.Name);
-                }));
-            }
-            compatible = regions.And(compatible, regions.Not(forbidden));
-            regions.CollectGarbage({&compatible});
-        });
-    }
-
-    TVector<TLabelRegions::TId> assignments;
-    if (knownLabels) {
-        TLabelRegions::TId applicable = 0;
-        for (const auto& assignment : *knownLabels) {
-            auto region = compatible;
-            for (const auto& [name, value] : assignment) {
-                if (usedNames.contains(name)) {
-                    region = regions.And(region, regions.MatchValues(name, {value}));
-                }
-            }
-            assignments.push_back(region);
-            applicable = regions.Or(applicable, region);
-        }
-        compatible = applicable;
     }
 
     struct TState {
@@ -1736,9 +1697,6 @@ static void EnumerateDistinctProjectionsImpl(
         for (const auto& [name, values] : overlay.Selector->NotIn) {
             matches = regions.And(matches, regions.Not(regions.MatchValues(name, values.Values)));
         }
-        if (knownLabels && !regions.And(compatible, matches)) {
-            continue;
-        }
         const auto misses = regions.Not(matches);
         TMap<TString, TState> next;
         for (auto& [key, state] : states) {
@@ -1764,43 +1722,15 @@ static void EnumerateDistinctProjectionsImpl(
         }
         states = std::move(next);
         TVector<TLabelRegions::TId*> roots;
-        roots.reserve(states.size() + assignments.size() + 1);
-        roots.push_back(&compatible);
-        for (auto& assignment : assignments) {
-            roots.push_back(&assignment);
-        }
+        roots.reserve(states.size());
         for (auto& [key, state] : states) {
             roots.push_back(&state.Region);
         }
         regions.CollectGarbage(roots);
     }
     for (auto& [key, state] : states) {
-        TVector<size_t> matches;
-        for (size_t i = 0; i < assignments.size(); ++i) {
-            if (regions.And(state.Region, assignments[i])) {
-                matches.push_back(i);
-            }
-        }
-        onProjection(state.Config.Root(), matches);
+        onProjection(state.Config.Root());
     }
-}
-
-void EnumerateDistinctProjections(
-    NFyaml::TDocument& doc,
-    const TVector<TString>& sections,
-    const std::function<void(NFyaml::TNodeRef)>& onProjection)
-{
-    EnumerateDistinctProjectionsImpl(doc, sections, nullptr,
-        [&](NFyaml::TNodeRef config, const TVector<size_t>&) { onProjection(config); });
-}
-
-void EnumerateDistinctProjections(
-    NFyaml::TDocument& doc,
-    const TVector<TString>& sections,
-    const TVector<TMap<TString, TString>>& knownLabels,
-    const std::function<void(NFyaml::TNodeRef, const TVector<size_t>&)>& onProjection)
-{
-    EnumerateDistinctProjectionsImpl(doc, sections, &knownLabels, onProjection);
 }
 
 TSet<TString> CollectConfigSections(NFyaml::TDocument& doc) {

@@ -1,6 +1,7 @@
 #include "yaml_config.h"
 
 #include "yaml_config_parser.h"
+#include "public/yaml_config_impl.h"
 
 #include <ydb/core/base/appdata.h>
 
@@ -11,9 +12,7 @@
 #include <ydb/core/protos/netclassifier.pb.h>
 #include <ydb/core/config/validation/validators.h>
 
-#include <util/generic/is_in.h>
-
-#include <array>
+#include <util/digest/sequence.h>
 
 namespace NKikimr::NYamlConfig {
 
@@ -322,112 +321,158 @@ TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml
         }
 
         const TVector<TString> sections{"/hosts", "/nameservice_config", "/system_tablets", "/bootstrap_config"};
+        auto hasBootstrap = [](NFyaml::TNodeRef config) {
+            return config.Map().Has("bootstrap_config") || config.Map().Has("system_tablets");
+        };
+        auto model = ParseConfig(doc);
+        if (!hasBootstrap(model.Config) && !AnyOf(model.Selectors, [&](const auto& overlay) {
+                return hasBootstrap(overlay.Config);
+            })) {
+            return {};
+        }
+
+        struct TOverlay {
+            TSelector StaticSelector;
+            TString DeploymentLabel;
+            NFyaml::TDocument Patch;
+        };
+        TVector<TOverlay> overlays;
+        for (const auto& selector : model.Selectors) {
+            auto patch = ProjectSections(selector.Config, sections);
+            if (!patch.Root().Map().size() || AnyOf(selector.Selector.In, [](const auto& item) {
+                    return item.second.Values.empty();
+                })) {
+                continue;
+            }
+            TOverlay overlay{{}, {}, std::move(patch)};
+            auto split = [&](const auto& predicates, auto& known) {
+                for (const auto& [name, values] : predicates) {
+                    if (values.Values.empty()) {
+                        continue; // an empty not_in excludes nothing
+                    }
+                    if (name == "node_id" || name == "node_kind" || name == "dynamic") {
+                        known.emplace(name, values);
+                    } else {
+                        overlay.DeploymentLabel = name;
+                    }
+                }
+            };
+            split(selector.Selector.In, overlay.StaticSelector.In);
+            split(selector.Selector.NotIn, overlay.StaticSelector.NotIn);
+            overlays.push_back(std::move(overlay));
+        }
+
+        // The base nameservice identifies the cluster's static nodes independently of their bootstrap configurations.
         auto baseConfig = ProjectSections(config, sections);
-        const auto base = NYaml::ParseBootstrapPlacementConfig(ReadYamlNode(baseConfig.Root()));
+        auto base = NYaml::ParseBootstrapPlacementConfig(ReadYamlNode(baseConfig.Root()));
         const auto& nodes = base.GetNameserviceConfig().GetNode();
         Y_ENSURE(!nodes.empty(), "no static nodes are configured");
 
-        auto getPileName = [](const auto& node) -> const TString& {
-            const auto& location = node.HasLocation() ? node.GetLocation() : node.GetWalleLocation();
-            return location.GetBridgePileName();
-        };
+        THashMap<TVector<size_t>, THashMap<ui32, TString>, TSimpleRangeHash> groups;
+        TMap<TString, TString> unverifiedPiles;
         TSet<TString> emptyInactivePiles = inactivePiles;
-        THashMap<ui32, size_t> nodeIndexes;
-        TVector<TMap<TString, TString>> labels;
+        THashSet<ui32> nodeIds;
         for (const auto& node : nodes) {
-            Y_ENSURE(node.GetNodeId() && nodeIndexes.emplace(node.GetNodeId(), labels.size()).second,
-                "static nodes need unique node IDs");
-            labels.push_back({{"node_id", ToString(node.GetNodeId())}, {"node_kind", "static"}, {"dynamic", "false"}});
-            emptyInactivePiles.erase(getPileName(node));
+            const auto nodeId = node.GetNodeId();
+            Y_ENSURE(nodeId && nodeIds.insert(nodeId).second, "static nodes need unique node IDs");
+            const auto& location = node.HasLocation() ? node.GetLocation() : node.GetWalleLocation();
+            const auto& pile = location.GetBridgePileName();
+            emptyInactivePiles.erase(pile);
+
+            const TSet<TNamedLabel> labels{{"node_id", ToString(nodeId)}, {"node_kind", "static"}, {"dynamic", "false"}};
+            TVector<size_t> sequence;
+            TMap<TString, TString> unresolvedSections;
+            for (size_t i = 0; i < overlays.size(); ++i) {
+                auto& overlay = overlays[i];
+                if (!Fit(overlay.StaticSelector, labels)) {
+                    continue;
+                }
+                if (!overlay.DeploymentLabel) {
+                    sequence.push_back(i);
+                }
+                if (overlay.DeploymentLabel || !unresolvedSections.empty()) {
+                    for (auto pair : overlay.Patch.Root().Map()) {
+                        const TString section(pair.Key().Scalar());
+                        if (overlay.DeploymentLabel) {
+                            unresolvedSections[section] = overlay.DeploymentLabel;
+                        } else if (!pair.Value().Tag()) {
+                            // An unconditional replacement supersedes every earlier value for this section.
+                            unresolvedSections.erase(section);
+                        }
+                    }
+                }
+            }
+            if (unresolvedSections.empty()) {
+                groups[sequence].emplace(nodeId, pile);
+            } else {
+                unverifiedPiles.emplace(pile, unresolvedSections.begin()->second);
+            }
         }
 
         using TBootstrap = NKikimrConfig::TBootstrap;
-        static constexpr std::array systemTypes{
-            TBootstrap::FLAT_HIVE, TBootstrap::HIVE, TBootstrap::FLAT_BS_CONTROLLER, TBootstrap::BS_DOMAINCONTROLLER,
-            TBootstrap::FLAT_SCHEMESHARD, TBootstrap::SCHEMESHARD, TBootstrap::FLAT_TX_COORDINATOR, TBootstrap::TX_COORDINATOR,
-            TBootstrap::TX_MEDIATOR, TBootstrap::TX_ALLOCATOR, TBootstrap::TX_PROXY, TBootstrap::FLAT_TX_PROXY,
-            TBootstrap::CMS, TBootstrap::CONSOLE, TBootstrap::NODE_BROKER, TBootstrap::TENANT_SLOT_BROKER, TBootstrap::DBS_CONTROLLER,
-        };
-        struct TMatches {
-            size_t Last = 0;
-            size_t Count = 0;
-
-            void Add(size_t projection) {
-                if (Last != projection) {
-                    Last = projection;
-                    ++Count;
-                }
-            }
-        };
         struct TTablet {
             TBootstrap::ETabletType Type;
-            THashMap<size_t, TMatches> Eligible;
+            THashSet<ui32> EligibleNodes;
+            THashSet<TString> EligiblePiles;
         };
         TMap<ui64, TTablet> tablets;
-        TVector<TMatches> compatible(nodes.size());
-        size_t projection = 0;
-        auto collect = [&](const TBootstrap& bootstrap) {
-            for (const auto& tablet : bootstrap.GetTablet()) {
-                if (tablet.GetStandBy() || !tablet.GetInfo().HasTabletID() || !IsIn(systemTypes, tablet.GetType())) {
+        bool hasExplicitView = false;
+        auto collect = [&](const auto& members, const NKikimrConfig::TAppConfig& app, bool explicitBootstrap) {
+            hasExplicitView |= explicitBootstrap;
+            for (const auto& tablet : app.GetBootstrapConfig().GetTablet()) {
+                if (tablet.GetStandBy() || !tablet.GetInfo().HasTabletID()) {
                     continue;
                 }
-                auto& entry = tablets.try_emplace(tablet.GetInfo().GetTabletID(), TTablet{tablet.GetType(), {}}).first->second;
-                if (projection) {
-                    for (ui32 nodeId : tablet.GetNode()) {
-                        if (auto index = nodeIndexes.find(nodeId); index != nodeIndexes.end() &&
-                                compatible[index->second].Last == projection) {
-                            entry.Eligible[index->second].Add(projection);
-                        }
+                auto& coverage = tablets.try_emplace(tablet.GetInfo().GetTabletID(),
+                    TTablet{tablet.GetType(), {}, {}}).first->second;
+                for (ui32 nodeId : tablet.GetNode()) {
+                    if (const auto it = members.find(nodeId); it != members.end()) {
+                        coverage.EligiblePiles.insert(it->second);
+                        coverage.EligibleNodes.insert(nodeId);
                     }
                 }
             }
         };
-        // A selector can remove a tablet from every applicable variant of a pile.
-        collect(base.GetBootstrapConfig());
-        EnumerateDistinctProjections(doc, sections, labels, [&](NFyaml::TNodeRef config, const TVector<size_t>& matches) {
-            ++projection;
-            for (size_t i : matches) {
-                compatible[i].Add(projection);
+        for (const auto& [sequence, members] : groups) {
+            if (sequence.empty()) {
+                collect(members, base, hasBootstrap(model.Config));
+                continue;
             }
-            collect(NYaml::ParseBootstrapPlacementConfig(ReadYamlNode(config)).GetBootstrapConfig());
-        });
+            auto resolved = baseConfig.Clone();
+            auto root = resolved.Root();
+            for (size_t i : sequence) {
+                auto patch = overlays[i].Patch.Root().Copy(resolved);
+                Apply(root, patch.Ref());
+            }
+            collect(members, NYaml::ParseBootstrapPlacementConfig(ReadYamlNode(root)), hasBootstrap(root));
+        }
 
         TBootstrapPlacementValidation result;
+        for (const auto& [pile, label] : unverifiedPiles) {
+            result.Warnings.emplace_back(TStringBuilder() << "System tablet bootstrap placement in pile '" << pile
+                << "' could not be verified because a placement selector depends on deployment label '" << label << "'.");
+        }
+        if (!hasExplicitView) {
+            return result;
+        }
         for (const auto& [id, tablet] : tablets) {
-            TSet<TString> eligiblePiles;
-            TSet<TString> uncertainPiles;
-            size_t eligible = 0;
-            for (const auto& [index, matches] : tablet.Eligible) {
-                const auto& pile = getPileName(nodes.Get(index));
-                if (matches.Count == compatible[index].Count) {
-                    eligiblePiles.insert(pile);
-                    ++eligible;
-                } else {
-                    uncertainPiles.insert(pile);
-                }
-            }
             for (const auto& pile : piles) {
                 const auto& name = pile.GetName();
-                if (emptyInactivePiles.contains(name) || eligiblePiles.contains(name)) {
+                if (emptyInactivePiles.contains(name) || tablet.EligiblePiles.contains(name) || unverifiedPiles.contains(name)) {
                     continue;
                 }
                 TStringBuilder message;
-                message << TBootstrap::ETabletType_Name(tablet.Type) << " tablet " << id;
-                if (uncertainPiles.contains(name)) {
-                    message << " bootstrap placement in pile '" << name << "' could not be verified because it depends on deployment labels.";
+                message << TBootstrap::ETabletType_Name(tablet.Type) << " tablet " << id
+                    << " has no eligible bootstrap node in pile '" << name << "' and " << tablet.EligibleNodes.size()
+                    << " guaranteed eligible node(s) elsewhere. If pile '" << name << "' becomes primary, it cannot bootstrap this tablet."
+                    << " Include an eligible node from this pile in the tablet's bootstrap configuration.";
+                if (bypassChecks) {
                     result.Warnings.emplace_back(message);
                 } else {
-                    message << " has no eligible bootstrap node in pile '" << name << "' and " << eligible
-                        << " guaranteed eligible node(s) elsewhere. If pile '" << name << "' becomes primary, it cannot bootstrap this tablet."
-                        << " Include an eligible node from this pile in the tablet's bootstrap configuration.";
-                    if (bypassChecks) {
-                        result.Warnings.emplace_back(message);
-                    } else {
-                        if (result.Error) {
-                            result.Error += '\n';
-                        }
-                        result.Error += message;
+                    if (result.Error) {
+                        result.Error += '\n';
                     }
+                    result.Error += message;
                 }
             }
         }

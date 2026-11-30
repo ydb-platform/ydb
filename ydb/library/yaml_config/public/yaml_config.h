@@ -212,13 +212,6 @@ void EnumerateDistinctProjections(
     const TVector<TString>& sections,
     const std::function<void(NFyaml::TNodeRef)>& onProjection);
 
-// Match projections to sets of known labels. Unspecified labels may vary.
-void EnumerateDistinctProjections(
-    NFyaml::TDocument& doc,
-    const TVector<TString>& sections,
-    const TVector<TMap<TString, TString>>& knownLabels,
-    const std::function<void(NFyaml::TNodeRef, const TVector<size_t>&)>& onProjection);
-
 NFyaml::TDocument ProjectSections(NFyaml::TNodeRef config, const TVector<TString>& sections);
 
 // Collect top-level section paths from the base config and all selector overrides.

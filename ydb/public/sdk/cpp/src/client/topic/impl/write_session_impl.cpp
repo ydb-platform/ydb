@@ -319,6 +319,8 @@ TWriteSessionImpl::THandleResult TWriteSessionImpl::RestartImpl(const TPlainStat
         LOG_LAZY(DbDriverState->Log, TLOG_DEBUG, LogPrefixImpl() << "Write session is aborting and will not restart");
         return result;
     }
+    const bool writeOverloaded = CloseOnInactivePartition && status.Status == EStatus::OVERLOADED &&
+        SessionEstablished && !SentOriginalMessages.empty();
     SessionEstablished = false;
 
     // Keep DirectWriteToPartitionId value on temporary errors.
@@ -341,6 +343,7 @@ TWriteSessionImpl::THandleResult TWriteSessionImpl::RestartImpl(const TPlainStat
     }
 
     if (nextDelay) {
+        KeepRetryStateUntilAck = KeepRetryStateUntilAck || writeOverloaded;
         result.StartDelay = *nextDelay;
         result.DoRestart = true;
         LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Got error. " << status.ToDebugString());
@@ -1396,7 +1399,9 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
                 InitSeqNo = newLastSeqNo;
             }
 
-            OnErrorResolved();
+            if (!KeepRetryStateUntilAck) {
+                OnErrorResolved();
+            }
 
             if (Settings.DirectWriteToPartition_ && DirectWriteToPartitionId.has_value() && !prevDirectWriteToPartitionId.has_value()) {
                 result.HandleResult.DoRestart = true;
@@ -1479,6 +1484,9 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
                 if (CleanupOnAcknowledgedImpl(firstMsgId)) {
                     result.Events.emplace_back(TWriteSessionEvent::TReadyToAcceptEvent{IssueContinuationToken()});
                 }
+            }
+            if (KeepRetryStateUntilAck && !acksEvent.Acks.empty()) {
+                OnErrorResolved();
             }
             //EventsQueue->PushEvent(std::move(acksEvent));
             result.Events.emplace_back(std::move(acksEvent));

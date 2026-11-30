@@ -479,6 +479,7 @@ private:
 
     void OnErrorResolved() {
         RetryState = nullptr;
+        KeepRetryStateUntilAck = false;
     }
     void CheckHandleResultImpl(THandleResult& result);
     void ProcessHandleResult(THandleResult& result);
@@ -522,7 +523,8 @@ private:
     size_t ConnectionAttemptsDone = 0;
     TAdaptiveLock Lock;
     IProcessor::TPtr Processor;
-    IRetryPolicy::IRetryState::TPtr RetryState; // Current retry state (if now we are (re)connecting).
+    IRetryPolicy::IRetryState::TPtr RetryState;
+    bool KeepRetryStateUntilAck = false;
     std::shared_ptr<TServerMessage> ServerMessage; // Server message to write server response to.
 
     std::string SessionId;

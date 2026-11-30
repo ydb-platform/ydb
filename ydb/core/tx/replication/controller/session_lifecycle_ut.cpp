@@ -1223,6 +1223,38 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         UNIT_ASSERT(HasCompletedSplitMergeWorkerRow(s, s.Worker));
     }
 
+    Y_UNIT_TEST(ShouldNotCommitWhenControllerRestartsAfterPauseRemovesLaggingWorker) {
+        // given
+        TSetup s(1, false, false, true);
+        auto& runtime = s.Env.GetRuntime();
+        ui32 commits = 0;
+        auto proposals = DropCommits(runtime, commits);
+        const auto lagging = PartitionWorker(s, 1);
+        auto run = MakeHolder<TEvService::TEvRunWorker>();
+        lagging.Serialize(*run->Record.MutableWorker());
+        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], run.Release()));
+        s.Sync();
+        s.ProcessQueues();
+        UNIT_ASSERT(GrabRuns(s, 1).contains(lagging));
+        SendHeartbeat(s, s.Worker, TRowVersion(20000, 0));
+        SendHeartbeat(s, lagging, TRowVersion(5000, 0));
+        AssignWriteTx(s, TRowVersion(1, 0));
+        s.AlterState("Paused");
+        s.ProcessQueues();
+        UNIT_ASSERT(GrabStops(s, 2).contains(lagging));
+        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+            new TEvService::TEvWorkerStatus(lagging, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
+        s.Sync();
+        UNIT_ASSERT_VALUES_EQUAL(commits, 0);
+
+        // when
+        s.Reboot();
+
+        // then
+        s.ProcessQueues();
+        UNIT_ASSERT_VALUES_EQUAL(commits, 0);
+    }
+
     Y_UNIT_TEST(RecoveredWorkerAuthenticatesAndConsumesAfterDelayedSecret) {
         RecoverWithSecret(true, false, false, true);
     }

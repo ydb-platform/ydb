@@ -193,6 +193,13 @@ public:
             return true;
         }
 
+        if (!AllOf(Self->Workers, [this](const auto& item) {
+            return !Self->IsHeartbeatParticipant(item.first)
+                || Self->CompleteWorkerSets.contains(std::make_pair(item.first.ReplicationId(), item.first.TargetId()));
+        })) {
+            return true;
+        }
+
         Self->CommittingTxId = Self->AssignedTxIds.begin()->second;
         CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(Self->AssignedTxIds.begin()->first));
 
@@ -335,6 +342,13 @@ public:
         }
 
         if (!Self->CanCommitIndexBuilds(Self->AssignedTxIds.begin()->first)) {
+            return true;
+        }
+
+        if (!AllOf(Self->Workers, [this](const auto& item) {
+            return !Self->IsHeartbeatParticipant(item.first)
+                || Self->CompleteWorkerSets.contains(std::make_pair(item.first.ReplicationId(), item.first.TargetId()));
+        })) {
             return true;
         }
 

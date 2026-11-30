@@ -80,6 +80,9 @@ ISnapshotSchema::TPtr MakeSchema(const TColumnSpec& spec) {
     *proto.AddColumns() = dataColumn;
     proto.AddKeyColumnNames(spec.IsPrimaryKey ? "data" : "pk");
     proto.SetVersion(1);
+    proto.MutableOptions()->MutableCompactionPlannerConstructor()->SetClassName("l-buckets");
+    *proto.MutableOptions()->MutableCompactionPlannerConstructor()->MutableLBuckets() =
+        NKikimrSchemeOp::TCompactionPlannerConstructorContainer::TLOptimizer();
     auto info = TIndexInfo::BuildFromProto(1, proto, storages, cache);
     UNIT_ASSERT(info);
     return std::make_shared<TSnapshotSchema>(cache->UpsertIndexInfo(std::move(*info)), TSnapshot(1, 1));

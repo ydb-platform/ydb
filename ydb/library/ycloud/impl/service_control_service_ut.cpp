@@ -1,5 +1,6 @@
 #include <ydb/library/actors/core/event.h>
 #include <ydb/library/actors/core/event_local.h>
+#include <ydb/library/actors/core/scheduler_basic.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/library/testlib/service_mocks/service_control_service_mock.h>
 #include <ydb/library/testlib/service_mocks/operation_service_mock.h>
@@ -73,6 +74,37 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
         grpc::ClientContext revokeContext;
         UNIT_ASSERT_VALUES_EQUAL(mutation->RevokeDelegation(&revokeContext, {}, &response).error_code(), grpc::StatusCode::UNAVAILABLE);
         UNIT_ASSERT_VALUES_EQUAL(mutations.RevokeCalls(), 1u);
+    }
+
+    Y_UNIT_TEST(ExpiredSetupIsRejectedWhenSchedulerTimeLags) {
+        TTestActorRuntime runtime(1, true);
+        runtime.SetupNodeSubSystems = [](ui32, NActors::TActorSystemSetup* setup) {
+            // Publish the scheduler clock once, leaving executor threads free to dispatch requests.
+            setup->Scheduler.Reset(new NActors::TMockSchedulerThread());
+        };
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto sender = runtime.AllocateEdgeActor();
+
+        TServiceControlServiceMock mock;
+        grpc::ServerBuilder builder;
+        int port = 0;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(&mock);
+        auto server = builder.BuildAndStart();
+        UNIT_ASSERT(server);
+
+        const auto service = runtime.Register(NCloud::CreateServiceControlService(
+            NCloud::TServiceControlServiceSettings("127.0.0.1:" + ToString(port), "ydb-test")));
+        using TEvents = NCloud::TEvServiceControlService;
+        auto request = MakeHolder<TEvents::TEvSetupDelegationRequest>();
+        request->Deadline = TMonotonic::Now();
+        UNIT_ASSERT_LT(runtime.GetActorSystem(0)->Monotonic(), request->Deadline);
+        runtime.Send(new IEventHandle(service, sender, request.Release()));
+
+        auto result = runtime.GrabEdgeEvent<TEvents::TEvSetupDelegationResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Status.Msg, "before gRPC dispatch");
+        UNIT_ASSERT_VALUES_EQUAL(mock.SetupCalls(), 0u);
     }
 
     Y_UNIT_TEST(SetupAndRevokeDelegation) {

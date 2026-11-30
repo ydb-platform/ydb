@@ -249,16 +249,6 @@ namespace NKikimr {
 
         }
 
-        TSjOutcome TSyncerJobTask::HandleRestart(const TSyncState &newSyncState) {
-            SetSyncState(newSyncState);
-            EndOfStream = false;
-            Phase = EStart;
-            Y_VERIFY_S(Type == EJustSync, Ctx->SyncerCtx->VCtx->VDiskLogPrefix);
-
-            Sublog.Log() << "HandleRestart: newSyncState# " << newSyncState << "\n";
-            return NextRequest();
-        }
-
         template <typename TRecord>
         void TSyncerJobTask::HandleStatusFlags(const TRecord &record) {
             Y_VERIFY_DEBUG_S(record.GetStatus() == NKikimrProto::OK ||

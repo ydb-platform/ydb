@@ -565,13 +565,14 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
                 ++ordinaryConsumers;
                 const auto* mirrored = NPQ::GetConsumer(actual, consumer.GetName());
                 UNIT_ASSERT_C(mirrored, consumer.GetName());
-                UNIT_ASSERT_VALUES_EQUAL(mirrored->GetType(), consumer.GetType());
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(mirrored->GetType()), static_cast<int>(consumer.GetType()));
                 UNIT_ASSERT_VALUES_EQUAL(mirrored->GetImportant(), consumer.GetImportant());
             }
             UNIT_ASSERT_VALUES_EQUAL(actual.ConsumersSize(), ordinaryConsumers + 1);
             const auto* localConsumer = NPQ::GetConsumer(actual, "replicator");
             UNIT_ASSERT(localConsumer);
-            UNIT_ASSERT_VALUES_EQUAL(localConsumer->GetType(), NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(localConsumer->GetType()),
+                static_cast<int>(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION));
             UNIT_ASSERT_VALUES_EQUAL(actual.GetId().SerializeAsString(), localConfig.GetId().SerializeAsString());
             UNIT_ASSERT_VALUES_EQUAL(actual.GetTopicPath(), localConfig.GetTopicPath());
             UNIT_ASSERT_VALUES_EQUAL(actual.GetPartitionConfig().GetMirrorFrom().SerializeAsString(),

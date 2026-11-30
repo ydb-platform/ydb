@@ -405,6 +405,15 @@ TMaybeNode<TKqpPhysicalTx> PeepholeOptimize(const TKqpPhysicalTx& tx, TExprConte
 
     const auto topSortedStages = TopSortStages(tx.Stages());
     for (const auto& stage : topSortedStages) {
+        // TEMP product compile failure for Query Replay GenA. Not a plan-compare
+        // (extra_writing / write_columns_mismatch), not YDBBUGS-1180, and not
+        // the multi-input failure in pull/61203. Only single-input stages.
+        // Do not merge.
+        if (stage.Inputs().Size() == 1) {
+            YQL_ENSURE(false,
+                "KqpPeephole: single-input stage program rejected, inputs="
+                << stage.Inputs().Size());
+        }
         YQL_ENSURE(!optimizedStages.contains(stage.Ref().UniqueId()));
 
         TCoLambda lambda = stage.Program();

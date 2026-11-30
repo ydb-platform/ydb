@@ -2692,6 +2692,15 @@ message TImmediateControlsConfig {
             DefaultValue: 1 }];
     }
     optional TViewerControls ViewerControls = 24;
+
+    message TDetailedMetricsControls {
+        optional uint64 MaxNodeOutputBytes = 1 [(ControlOptions) = {
+            Description: "Budget in estimated bytes of labels and values for a node's ydb_detailed series. Table rollups always publish. Over budget, databases with the most leaf bytes fold first. Restoration after an overrun requires 12 qualifying ticks at or below 80% of the budget (rounded up). Zero forces table rollups only.",
+            MinValue: 0,
+            MaxValue: 9223372036854775807,
+            DefaultValue: 100000000 }];
+    }
+    optional TDetailedMetricsControls DetailedMetricsControls = 25;
 };
 
 message TMeteringConfig {

@@ -320,12 +320,15 @@ void TSysViewProcessor::AttachDetailedCounters() {
     }
 
     NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());
-    auto group = GetServiceCounters(AppData()->Counters, "ydb_detailed", false)
-        ->GetSubgroup("host", "");
-    if (MonitoringProjectId) {
-        group = group->GetSubgroup("monitoring_project_id", MonitoringProjectId);
+    const auto chain = MakeDetailedCountersChain();
+    auto group = GetServiceCounters(AppData()->Counters, "ydb_detailed", false);
+    for (size_t i = 0; i + 1 < chain.size(); ++i) {
+        group = group->GetSubgroup(chain[i].first, chain[i].second);
     }
-    group->RegisterSubgroup("database", Database, DetailedGroup);
+    group->RegisterSubgroup(chain.back().first, chain.back().second, DetailedGroup);
+    if (DetailedAggregator) {
+        DetailedAggregator->SetOutputPrefix(chain);
+    }
 }
 
 void TSysViewProcessor::DetachDetailedCounters() {
@@ -334,14 +337,17 @@ void TSysViewProcessor::DetachDetailedCounters() {
     }
 
     NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());
-    std::vector<std::pair<TString, TString>> chain{{"host", ""}};
+    GetServiceCounters(AppData()->Counters, "ydb_detailed", false)
+        ->RemoveSubgroupChain(MakeDetailedCountersChain());
+}
+
+NDetailedMetrics::TSubgroupPath TSysViewProcessor::MakeDetailedCountersChain() const {
+    NDetailedMetrics::TSubgroupPath chain{{"host", ""}};
     if (MonitoringProjectId) {
         chain.emplace_back("monitoring_project_id", MonitoringProjectId);
     }
     chain.emplace_back("database", Database);
-
-    GetServiceCounters(AppData()->Counters, "ydb_detailed", false)
-        ->RemoveSubgroupChain(chain);
+    return chain;
 }
 
 TProcessorDatabaseMetricsAggregator* TSysViewProcessor::GetDetailedAggregator() {
@@ -352,7 +358,9 @@ TProcessorDatabaseMetricsAggregator* TSysViewProcessor::GetDetailedAggregator() 
     // be built and fed on a plain db counters deployment.
     if (!DetailedAggregator && Database && AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics()) {
         NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());
-        DetailedAggregator = CreateProcessorDatabaseMetricsAggregator(DetailedGroup, Database);
+        DetailedAggregator = CreateProcessorDatabaseMetricsAggregator(DetailedGroup, Database, &GetDetailedMetricsDescriptor,
+            GetServiceCounters(AppData()->Counters, "ydb_detailed", false));
+        DetailedAggregator->SetOutputPrefix(MakeDetailedCountersChain());
     }
     return DetailedAggregator.Get();
 }
@@ -557,7 +565,7 @@ void TSysViewProcessor::Handle(TEvPrivate::TEvApplyCounters::TPtr&) {
     }
 
     if (auto* aggregator = DetailedAggregator.Get()) {
-        aggregator->RecalculateAllCounters();
+        aggregator->RecalculateAllCounters(DetailedMetricsMaxNodeOutputBytes);
     }
 
     YDB_LOG_DEBUG("Handle TEvPrivate::TEvApplyCounters: applying aggregated counters",

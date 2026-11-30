@@ -8,10 +8,15 @@
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/library/actors/core/log.h>
 
+#include <library/cpp/monlib/metrics/histogram_snapshot.h>
+
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
+#include <util/system/guard.h>
+#include <util/system/mutex.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SYSTEM_VIEWS
 
@@ -30,6 +35,76 @@ namespace NKikimr {
             return key ? TStringBuilder() << key->first << ':' << key->second : TString("table");
         }
 
+        // The estimated size of public series: their labels and values
+        struct TOutputSize {
+            ui64 Bytes = 0;
+            ui64 Series = 0;
+
+            // The same series under more labels
+            TOutputSize WithLabels(ui64 labelBytes) const {
+                return {Bytes + Series * labelBytes, Series};
+            }
+
+            TOutputSize& operator+=(const TOutputSize& other) {
+                Bytes += other.Bytes;
+                Series += other.Series;
+                return *this;
+            }
+
+            TOutputSize& operator-=(const TOutputSize& other) {
+                Bytes -= other.Bytes;
+                Series -= other.Series;
+                return *this;
+            }
+        };
+
+        ui64 LabelBytes(const TSubgroupPath& labels) {
+            ui64 bytes = 0;
+            for (const auto& [name, value] : labels) {
+                bytes += name.size() + value.size();
+            }
+            return bytes;
+        }
+
+        // Rollup and leaf groups are sized at creation, before they have subgroups.
+        TOutputSize EstimateSize(const NMonitoring::TDynamicCounters& group) {
+            TOutputSize size;
+            for (const auto& [label, value] : group.ReadSnapshot()) {
+                if (!NMonitoring::IsVisible(value->Visibility(), NMonitoring::TCountableBase::EVisibility::Public)) {
+                    continue;
+                }
+                if (const auto* histogram = dynamic_cast<const NMonitoring::THistogramCounter*>(value.Get())) {
+                    size.Bytes += histogram->Snapshot()->Count() * sizeof(NMonitoring::TBucket);
+                } else if (dynamic_cast<const NMonitoring::TCounterForPtr*>(value.Get())) {
+                    size.Bytes += sizeof(NMonitoring::TCounterForPtr::TValue);
+                } else {
+                    continue;
+                }
+                size.Bytes += label.LabelName.size() + label.LabelValue.size();
+                ++size.Series;
+            }
+            return size;
+        }
+
+        struct TOutputRegistry {
+            struct TReport {
+                TString Database;
+                ui64 Id;
+                ui64 Rollups = 0;
+                ui64 Leaves = 0;
+            };
+            using TReports = TMultiMap<const NMonitoring::TDynamicCounters*, TReport>;
+            TMutex Mutex;
+            TReports Reports;
+            ui64 LastId = 0;
+
+            static TOutputRegistry& Instance() {
+                // Processors can outlive static destruction.
+                static auto* registry = new TOutputRegistry;
+                return *registry;
+            }
+        };
+
         // A TABLE partial or a PARTITION leaf, fed with public metric values (see NKikimrSysView::TDbCounters).
         // Rate and derivative histogram deltas accumulate and outlive a removed node while the bucket is live.
         // Gauges and non-derivative histograms are the full values of each node, replaced by every report
@@ -42,7 +117,8 @@ namespace NKikimr {
                 NMonitoring::TDynamicCounterPtr targetGroup,
                 EYdbMetricNameScope nameScope,
                 bool isFollowerSource)
-                : Desc(desc)
+                : Group(targetGroup)
+                , Desc(desc)
                 , IsPartitionBucket(nameScope == EYdbMetricNameScope::Partition)
                 , RateTotals(desc.Rates.size(), 0)
                 , DerivativeTotals(desc.Histograms.size())
@@ -144,6 +220,11 @@ namespace NKikimr {
                 }
             }
 
+            // The mapped group: public under tablet_id/follower_id unless folded
+            const NMonitoring::TDynamicCounterPtr Group;
+            // The estimated output of a leaf, empty for the TABLE partial
+            TOutputSize Size;
+
         private:
             struct TNodeSnapshot {
                 TVector<ui64> Gauges;
@@ -204,6 +285,7 @@ namespace NKikimr {
             NMonitoring::TDynamicCounterPtr PublicGroup;
             TYdbMetricsAggregatorPtr Aggregator;
             THashMap<TBucketKey, THolder<TPublishedBucket>> Buckets;
+            TOutputSize RollupSize;
         };
 
         class TProcessorDatabaseMetricsAggregatorImpl: public TProcessorDatabaseMetricsAggregator {
@@ -211,11 +293,21 @@ namespace NKikimr {
             TProcessorDatabaseMetricsAggregatorImpl(
                 NMonitoring::TDynamicCounterPtr targetCounterGroup,
                 const TString& databasePath,
+                NMonitoring::TDynamicCounterPtr budgetScope,
                 TDetailedMetricsDescriptorGetter getDescriptor)
                 : TargetCounterGroup(targetCounterGroup)
                 , DatabasePrefix(ChopTrailingSlash(databasePath))
                 , GetDescriptor(getDescriptor)
+                , BudgetScope(std::move(budgetScope))
+                , LeafState(BudgetScope ? ELeafState::WarmingUp : ELeafState::Published)
             {
+                auto guard = Guard(Registry.Mutex);
+                Report = Registry.Reports.emplace(BudgetScope.Get(), TOutputRegistry::TReport{DatabasePrefix, ++Registry.LastId});
+            }
+
+            ~TProcessorDatabaseMetricsAggregatorImpl() override {
+                auto guard = Guard(Registry.Mutex);
+                Registry.Reports.erase(Report);
             }
 
             void ApplyFromNode(
@@ -244,16 +336,20 @@ namespace NKikimr {
                 // Register the new shape before retiring the old one, keeping the table
                 // and its rollup alive throughout a gradual metrics-level change.
                 ReconcileContributions({nodeId, isFollowerRole}, std::move(contributions));
+                UpdateBudget();
             }
 
             void DropNode(ui32 nodeId) override {
                 NProfiling::TMemoryTagScope memoryScope(ProcessorMemoryTag());
                 ReconcileContributions({nodeId, false}, {});
                 ReconcileContributions({nodeId, true}, {});
+                UpdateBudget();
             }
 
-            void RecalculateAllCounters() override {
+            void RecalculateAllCounters(ui64 limit) override {
                 NProfiling::TMemoryTagScope memoryScope(ProcessorMemoryTag());
+                Fit(limit);
+                // Folded leaves keep publishing: they feed the rollup
                 for (auto& [_, table] : Tables) {
                     for (auto& [key, bucket] : table.Buckets) {
                         bucket->Publish();
@@ -262,7 +358,83 @@ namespace NKikimr {
                 }
             }
 
+            void SetOutputPrefix(const TSubgroupPath& prefixLabels) override {
+                PrefixLabelBytes = LabelBytes(prefixLabels);
+                UpdateBudget();
+            }
+
+            ui64 GetEstimatedOutputBytes() const override {
+                return Bytes(Rollups) + Bytes(Leaves);
+            }
+
         private:
+            ui64 Bytes(const TOutputSize& size) const {
+                return size.WithLabels(PrefixLabelBytes).Bytes;
+            }
+
+            void UpdateBudget() {
+                auto guard = Guard(Registry.Mutex);
+                Report->second.Rollups = Bytes(Rollups);
+                Report->second.Leaves = Bytes(Leaves);
+            }
+
+            ui64 RankedOutput() const {
+                if (!BudgetScope) {
+                    return GetEstimatedOutputBytes();
+                }
+                auto guard = Guard(Registry.Mutex);
+                const auto& self = Report->second;
+                ui64 bytes = 0;
+                const auto [first, last] = Registry.Reports.equal_range(BudgetScope.Get());
+                for (auto it = first; it != last; ++it) {
+                    const auto& member = it->second;
+                    // Larger leaf outputs fold first. Break ties by database, then registration order.
+                    const bool keepLeaves = member.Leaves < self.Leaves || (member.Leaves == self.Leaves &&
+                        std::tie(member.Database, member.Id) >= std::tie(self.Database, self.Id));
+                    bytes += member.Rollups + (keepLeaves ? member.Leaves : 0);
+                }
+                return bytes;
+            }
+
+            // A leafless tick neither counts nor resets the fitting ticks
+            void Fit(ui64 limit) {
+                if (!Bytes(Leaves)) {
+                    return;
+                }
+                // Startup fits against the full limit using reports received so far.
+                const ui64 ranked = RankedOutput();
+                if (ranked > (LeafState == ELeafState::OverBudget ? limit - limit / 5 : limit)) {
+                    FitTicks = 0;
+                    if (LeafState == ELeafState::Published) {
+                        SetFolded(true);
+                    }
+                    LeafState = ELeafState::OverBudget;
+                } else if (LeafState != ELeafState::Published && ++FitTicks >= DETAILED_OUTPUT_RESTORE_TICKS) {
+                    SetFolded(false);
+                    LeafState = ELeafState::Published;
+                }
+            }
+
+            void SetFolded(bool fold) {
+                for (auto& [_, table] : Tables) {
+                    for (const auto& [key, bucket] : table.Buckets) {
+                        if (!key) {
+                            continue;
+                        }
+                        if (fold) {
+                            table.PublicGroup->RemoveSubgroupChain(MakeTabletPath(*key));
+                        } else {
+                            RegisterTabletGroup(table.PublicGroup, *key, bucket->Group);
+                        }
+                    }
+                }
+                // The start fold's restore is routine
+                YDB_LOG(fold || LeafState == ELeafState::OverBudget ? PRI_NOTICE : PRI_DEBUG, "Detailed metrics output level changed",
+                    {"database", DatabasePrefix},
+                    {"level", fold ? "TABLE" : "PARTITION"},
+                    {"estimatedBytes", GetEstimatedOutputBytes()});
+            }
+
             void ApplyContribution(
                 ui32 nodeId,
                 const TContribution& contribution,
@@ -280,6 +452,8 @@ namespace NKikimr {
                     table.PublicGroup = TargetCounterGroup->GetSubgroup(TABLE_LABEL, path);
                     table.Aggregator = CreateYdbMetricsAggregatorByTabletType(
                         type, table.PublicGroup, ECumulativeHistoryPolicy::RetainOnSourceRemoval);
+                    table.RollupSize = EstimateSize(*table.PublicGroup).WithLabels(TABLE_LABEL.size() + path.size());
+                    Rollups += table.RollupSize;
                 } else if (table.Type != type) {
                     return;
                 }
@@ -298,7 +472,15 @@ namespace NKikimr {
                     bucket = MakeHolder<TPublishedBucket>(*descriptor, mappedGroup, nameScope, isFollowerSource);
                     table.Aggregator->AddSourceCountersGroup(SourceId(key), mappedGroup, isFollowerSource, nameScope);
                     if (key) {
-                        RegisterTabletGroup(table.PublicGroup, *key, mappedGroup);
+                        auto [body, inserted] = LeafBodySizes.try_emplace(std::pair(descriptor, isFollowerSource));
+                        if (inserted) {
+                            body->second = EstimateSize(*mappedGroup);
+                        }
+                        bucket->Size = body->second.WithLabels(LabelBytes(MakeTabletPath(*key, {{TABLE_LABEL, path}})));
+                        Leaves += bucket->Size;
+                        if (LeafState == ELeafState::Published) {
+                            RegisterTabletGroup(table.PublicGroup, *key, mappedGroup);
+                        }
                     }
                 }
                 bucket->Apply(nodeId, values);
@@ -334,11 +516,13 @@ namespace NKikimr {
                 // values in the table rollup before detaching this source.
                 bucketIt->second->Publish();
                 table.Aggregator->RemoveSourceCountersGroup(SourceId(key));
+                Leaves -= bucketIt->second->Size;
                 table.Buckets.erase(bucketIt);
-                if (key) {
+                if (key && LeafState == ELeafState::Published) {
                     table.PublicGroup->RemoveSubgroupChain(MakeTabletPath(*key));
                 }
                 if (table.Buckets.empty()) {
+                    Rollups -= table.RollupSize;
                     TargetCounterGroup->RemoveSubgroup(TABLE_LABEL, path);
                     Tables.erase(tableIt);
                 }
@@ -347,8 +531,19 @@ namespace NKikimr {
             NMonitoring::TDynamicCounterPtr TargetCounterGroup;
             const TString DatabasePrefix;
             const TDetailedMetricsDescriptorGetter GetDescriptor;
+            // A leaf's series without their labels, per descriptor and follower flag
+            THashMap<std::pair<const TDetailedMetricsDescriptor*, bool>, TOutputSize> LeafBodySizes;
             THashMap<TString, TTableEntry> Tables;
             THashMap<TNodeRoleKey, TContributions> ContributionsByNodeRole;
+            TOutputRegistry& Registry = TOutputRegistry::Instance();
+            const NMonitoring::TDynamicCounterPtr BudgetScope;
+            TOutputRegistry::TReports::iterator Report;
+            TOutputSize Rollups;
+            TOutputSize Leaves;
+            ui64 PrefixLabelBytes = 0;
+            enum class ELeafState { Published, WarmingUp, OverBudget };
+            ELeafState LeafState;
+            ui32 FitTicks = 0;
         };
 
     } // namespace
@@ -356,9 +551,11 @@ namespace NKikimr {
     TProcessorDatabaseMetricsAggregatorPtr CreateProcessorDatabaseMetricsAggregator(
         NMonitoring::TDynamicCounterPtr targetCounterGroup,
         const TString& databasePath,
-        TDetailedMetricsDescriptorGetter getDescriptor) {
+        TDetailedMetricsDescriptorGetter getDescriptor,
+        NMonitoring::TDynamicCounterPtr budgetScope) {
         NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());
-        return MakeIntrusive<TProcessorDatabaseMetricsAggregatorImpl>(targetCounterGroup, databasePath, getDescriptor);
+        return MakeIntrusive<TProcessorDatabaseMetricsAggregatorImpl>(
+            targetCounterGroup, databasePath, std::move(budgetScope), getDescriptor);
     }
 
 } // namespace NKikimr

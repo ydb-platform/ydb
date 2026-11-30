@@ -1,6 +1,7 @@
 #pragma once
 
 #include "detailed_metrics_binding.h"
+#include "detailed_metrics_tree.h"
 
 #include <ydb/core/base/tablet_types.h>
 #include <ydb/core/protos/sys_view.pb.h>
@@ -21,8 +22,14 @@ namespace NKikimr {
 
         virtual void DropNode(ui32 nodeId) = 0;
 
-        virtual void RecalculateAllCounters() = 0;
+        virtual void RecalculateAllCounters(ui64 outputLimit = Max<ui64>()) = 0;
+        virtual void SetOutputPrefix(const NDetailedMetrics::TSubgroupPath& labels) = 0;
+        // Unfolded bytes of public series, including prefix labels.
+        virtual ui64 GetEstimatedOutputBytes() const = 0;
     };
+
+    // RecalculateAllCounters calls with leaves in a row that fit, before a folded database publishes its leaves
+    constexpr ui32 DETAILED_OUTPUT_RESTORE_TICKS = 12;
 
     using TProcessorDatabaseMetricsAggregatorPtr = TIntrusivePtr<TProcessorDatabaseMetricsAggregator>;
 
@@ -43,11 +50,14 @@ namespace NKikimr {
      *
      * Every TABLE partial and leaf feeds the public rollup, and leaves are published under tablet_id/follower_id.
      *
+     * @param[in] budgetScope The node's ydb_detailed group. Its processors share a byte budget and fold
+     * the largest leaf outputs first. Rollups always publish. A null scope is private and starts unfolded.
      * @param[in] getDescriptor Replaced by the tests only
      */
     TProcessorDatabaseMetricsAggregatorPtr CreateProcessorDatabaseMetricsAggregator(
         NMonitoring::TDynamicCounterPtr targetCounterGroup,
         const TString& databasePath,
-        TDetailedMetricsDescriptorGetter getDescriptor = &GetDetailedMetricsDescriptor);
+        TDetailedMetricsDescriptorGetter getDescriptor = &GetDetailedMetricsDescriptor,
+        NMonitoring::TDynamicCounterPtr budgetScope = nullptr);
 
 } // namespace NKikimr

@@ -439,6 +439,9 @@ private:
     };
     std::unordered_map<TNodeId, TNodeCountersState> NodeCountersStates;
     std::unordered_map<TNodeId, TNodeCountersState> NodeLabeledCountersStates;
+    using TLabeledGroups = std::unordered_map<NKikimrSysView::EDbCountersService, THashSet<TString>>;
+    // Keep membership after snapshot expiry: only a new report can withdraw a group.
+    std::unordered_map<TNodeId, TLabeledGroups> NodeLabeledGroups;
     TDbCountersServiceMap AggregatedCountersState;
     TDbCountersServiceMap AggregatedLabeledState;
 

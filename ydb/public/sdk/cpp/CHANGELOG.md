@@ -1,5 +1,7 @@
 ## v3.28.0
 
+* Added Topic reader metrics `ydb.topic.reader.received.messages`, `ydb.topic.reader.delivered.messages`, `ydb.topic.reader.commit.queued` and `ydb.topic.reader.commit.acknowledged`, published for readers with `TReadSessionSettings::ReaderName` set.
+
 * Fixed Topic producers to retry temporary overloads within the configured limits and reroute writes from inactive partitions.
 
 * Fixed endpoint pessimization percentages so unhealthy endpoint pools trigger discovery correctly, including pools with more than 100 endpoints.

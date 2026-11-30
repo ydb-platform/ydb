@@ -124,14 +124,17 @@ void TBaseOtelLogSink::SendLogRequest(TRequestSPtr request) {
     request->State = TRequest::TState::Sent;
     request->Context.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(Settings.RpcTimeout.MilliSeconds()));
 
-    const auto self = shared_from_this();
-    Stub->async()->Export(
-        &request->Context,
-        &request->Request,
-        &request->Response,
-        [self, request](const grpc::Status& status) {
-            self->ProcessLogResponse(request, status);
-        });
+    auto stub = Stub;
+    if (stub != nullptr) {
+        const auto self = shared_from_this();
+        stub->async()->Export(
+            &request->Context,
+            &request->Request,
+            &request->Response,
+            [self, request](const grpc::Status& status) {
+                self->ProcessLogResponse(request, status);
+            });
+    }
 }
 
 void TBaseOtelLogSink::RetryRequest(TRequestSPtr request, bool alarmExpired) {
@@ -152,8 +155,9 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request, TRetryReason r
 
     request->State = TRequest::TState::Pending;
 
-    if (request->RetryAlarm) {
-        request->RetryAlarm->Cancel();
+    auto retryAlarm = request->RetryAlarm;
+    if (retryAlarm != nullptr) {
+        retryAlarm->Cancel();
         request->RetryAlarm.reset();
     }
 
@@ -166,10 +170,12 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request, TRetryReason r
 
     const auto deadline = std::chrono::system_clock::now() + std::chrono::milliseconds(request->LastRetryBackoff.value().MilliSeconds());
     const auto self = shared_from_this();
-    request->RetryAlarm = std::make_unique<grpc::Alarm>();
-    request->RetryAlarm->Set(deadline, [self, request](bool expired) {
+
+    retryAlarm = std::make_shared<grpc::Alarm>();
+    retryAlarm->Set(deadline, [self, request](bool expired) {
         self->RetryRequest(request, expired);
     });
+    request->RetryAlarm = retryAlarm;
 }
 
 void TBaseOtelLogSink::ScheduleFlush() {
@@ -179,18 +185,18 @@ void TBaseOtelLogSink::ScheduleFlush() {
 
     const auto self = shared_from_this();
 
-    auto* alarm = new grpc::Alarm();
-    grpc::Alarm* expected = nullptr;
-    if (!FlushAlarm.compare_exchange_strong(expected, alarm)) {
-        delete alarm;
+    // Try to schedule alarm
+    bool expected = false;
+    if (!FlushScheduled.compare_exchange_strong(expected, true)) {
         return;
     }
+
+    // Create alarm
+    FlushAlarm = std::make_shared<grpc::Alarm>();
     const auto t = std::chrono::system_clock::now() + std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds());
-    alarm->Set(t, [self](bool expired) {
-        grpc::Alarm* toDelete = self->FlushAlarm.exchange(nullptr);
-        if (toDelete != nullptr) {
-            delete toDelete;
-        }
+    FlushAlarm->Set(t, [self](bool expired) {
+        self->FlushAlarm.reset();
+        self->FlushScheduled.store(false);
 
         if (!expired) {
             return;
@@ -270,7 +276,7 @@ void TBaseOtelLogSink::Flush() {
     while (offset < batch.size()) {
         // Calc next chunk size
         const size_t rest = batch.size() - offset;
-        const size_t count = std::min(rest, static_cast<size_t>(Settings.MaxFlushBatchSize));
+        const size_t count = (Settings.MaxFlushBatchSize !=0) ? std::min(rest, static_cast<size_t>(Settings.MaxFlushBatchSize)) : rest;
 
         TRequestSPtr logRequest;
         {
@@ -282,6 +288,11 @@ void TBaseOtelLogSink::Flush() {
                     Messages.begin(),
                     std::make_move_iterator(batch.begin() + static_cast<std::ptrdiff_t>(offset)),
                     std::make_move_iterator(batch.end()));
+
+                if (Messages.size() > Settings.MaxQueuedMessages) {
+                    Messages.erase(begin(Messages) + Settings.MaxQueuedMessages, end(Messages));
+                }
+
                 AutoFlushOnCompleteRequest = true;
                 break;
             } else {
@@ -315,22 +326,19 @@ void TBaseOtelLogSink::Stop() {
         for (auto& [id, req] : ActiveRequests) {
             active.push_back(req);
         }
+        ActiveRequests.clear();
     }
 
     for (const TRequestSPtr& request : active) {
-        if (request->RetryAlarm) {
-            request->RetryAlarm->Cancel();
+        auto retryAlarm = request->RetryAlarm;
+        if (retryAlarm != nullptr) {
+            retryAlarm->Cancel();
             request->RetryAlarm.reset();
         }
     }
 
-    {
-        grpc::Alarm* alarm = FlushAlarm.exchange(nullptr);
-        if (alarm != nullptr) {
-            alarm->Cancel();
-            delete alarm;
-        }
-    }
+    FlushAlarm.reset();
+    FlushScheduled.store(false);
 
     Stub.reset();
     Channel.reset();

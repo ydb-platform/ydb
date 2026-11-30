@@ -8,6 +8,7 @@ SRCS(
 PEERDIR(
     contrib/proto/opentelemetry
     library/cpp/svnversion
+    util/charset
     ydb/library/actors/core
     ydb/library/actors/struct_log
 )

@@ -4,6 +4,8 @@
 
 #include <opentelemetry/proto/common/v1/common.pb.h>
 
+#include <util/charset/utf8.h>
+
 #include <chrono>
 
 namespace NActors::NStructuredLog {
@@ -14,7 +16,12 @@ template <typename T>
 struct TOtelAnyValueBuilder {
     static TOtelAnyValue Build(const T& value) {
         TOtelAnyValue v;
-        v.set_string_value( TNativeTypeSupport<T>::ToString(value));
+        const TString text = TNativeTypeSupport<T>::ToString(value);
+        if (IsUtf(text)) {
+            v.set_string_value(text);
+        } else {
+            v.set_bytes_value(text.data(), text.size());
+        }
         return v;
     }
 };
@@ -33,6 +40,15 @@ struct TOtelAnyValueBuilder<i64> {
     static TOtelAnyValue Build(const i64& value) {
         TOtelAnyValue v;
         v.set_int_value(value);
+        return v;
+    }
+};
+
+template <>
+struct TOtelAnyValueBuilder<double> {
+    static TOtelAnyValue Build(const double& value) {
+        TOtelAnyValue v;
+        v.set_double_value(value);
         return v;
     }
 };
@@ -82,15 +98,17 @@ struct TOtelAnyValueBuilder<ui32> {
 template <>
 struct TOtelAnyValueBuilder<ui64> {
     static TOtelAnyValue Build(const ui64& value) {
-        return TOtelAnyValueBuilder<i64>::Build(static_cast<i64>(value));
-    }
-};
-
-template <>
-struct TOtelAnyValueBuilder<double> {
-    static TOtelAnyValue Build(const double& value) {
         TOtelAnyValue v;
-        v.set_double_value(value);
+        if (value <= std::numeric_limits<i64>::max()) {
+            v.set_int_value(static_cast<i64>(value));
+        } else {
+            const TString text = TNativeTypeSupport<ui64>::ToString(value);
+            if (IsUtf(text)) {
+                v.set_string_value(text);
+            } else {
+                v.set_bytes_value(text.data(), text.size());
+            }
+        }
         return v;
     }
 };
@@ -113,7 +131,11 @@ template <>
 struct TOtelAnyValueBuilder<TString> {
     static TOtelAnyValue Build(const TString& text) {
         TOtelAnyValue v;
-        v.set_string_value(text);
+        if (IsUtf(text)) {
+            v.set_string_value(text);
+        } else {
+            v.set_bytes_value(text.data(), text.size());
+        }
         return v;
     }
 };

@@ -117,7 +117,7 @@ private:
         grpc::ClientContext Context;
         otel_collector_logs_v1::ExportLogsServiceRequest Request;
         otel_collector_logs_v1::ExportLogsServiceResponse Response;
-        std::unique_ptr<grpc::Alarm> RetryAlarm;
+        std::shared_ptr<grpc::Alarm> RetryAlarm;
         std::optional<TDuration> LastRetryBackoff;
     };
     using TRequestSPtr = std::shared_ptr<TRequest>;
@@ -148,8 +148,9 @@ private:
     void ProcessLogResponse(TRequestSPtr request, const grpc::Status& status);
 
     std::shared_ptr<grpc::Channel> Channel;
-    std::unique_ptr<otel_collector_logs_v1::LogsService::Stub> Stub;
-    std::atomic<grpc::Alarm*> FlushAlarm{nullptr};
+    std::shared_ptr<otel_collector_logs_v1::LogsService::Stub> Stub;
+    std::shared_ptr<grpc::Alarm> FlushAlarm;
+    std::atomic<bool> FlushScheduled;
     std::atomic<bool> Stopped{false};
 };
 

@@ -1922,11 +1922,10 @@ void TKikimrRunner::InitializeLogSettings(const TKikimrRunConfig& runConfig)
         LogSettings->SetUseLocalTimestamps(logConfig.GetUseLocalTimestamps());
     }
 
-    if (LogSettings->Format == NLog::TSettings::JSON_FORMAT) {
-        TString fullHostName = HostName();
-        size_t firstDot = fullHostName.find_first_of('.');
-        LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
-    }
+    // Configure short host name in all log formats
+    TString fullHostName = HostName();
+    size_t firstDot = fullHostName.find_first_of('.');
+    LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
 }
 
 void TKikimrRunner::ApplyLogSettings(const TKikimrRunConfig& runConfig)

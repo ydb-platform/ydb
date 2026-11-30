@@ -5,7 +5,6 @@
 #include <ydb/core/cms/console/grpc_library_helper.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
-
 #include <ydb/library/actors/struct_log/otel/full_otel_log_sink.h>
 
 #include <util/system/file.h>
@@ -48,8 +47,6 @@ public:
                              const TActorContext &ctx);
     void ApplyComponentSettings(const TVector<NLog::TComponentSettings> &settings,
                                 const TActorContext &ctx);
-
-    static std::pair<TString, TString> GetDefaultStoreTableName(const TString& eventSource);
 
     static NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
     GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
@@ -230,28 +227,6 @@ void TLogSettingsConfigurator::ApplyComponentSettings(const TVector<NLog::TCompo
     }
 }
 
-std::pair<TString, TString> TLogSettingsConfigurator::GetDefaultStoreTableName(const TString& eventSource) {
-    std::map<TString, std::pair<TString, TString>> defValues = {
-        {"kqp-requests", {"kqp_requests", "kqp_requests"}},
-        {"tli-datashard", {"tli_datashard", "tli_datashard"}},
-        {"tli-session", {"tli_session", "tli_session"}},
-        {"audit-schemeshard", {"audit_schemeshard", "audit_schemeshard"}},
-        {"audit-grpc-proxy", {"audit_grpc_proxy", "audit_grpc_proxy"}},
-        {"audit-grpc-conn", {"audit_grpc_conn", "audit_grpc_conn"}},
-        {"audit-grpc-login", {"audit_grpc_login", "audit_grpc_login"}},
-        {"audit-monitoring", {"audit_monitoring", "audit_monitoring"}},
-        {"audit-heartbeat", {"audit_heartbeat", "audit_heartbeat"}},
-        {"audit-bsc", {"audit_bsc", "audit_bsc"}},
-        {"audit-distconf", {"audit_distconf", "audit_distconf"}},
-        {"audit-web-login", {"audit_web_login", "audit_web_login"}},
-        {"audit-console", {"audit_console", "audit_console"}}};
-    auto it = defValues.find(eventSource);
-    if (it == end(defValues)) {
-        return {};
-    }
-    return it->second;
-}
-
 #define SET_PROPERTY_FROM(P, FROM)                                          \
     if (sink.Has##FROM()) {                                                 \
         settings.P = sink.Get##FROM();                                      \
@@ -334,17 +309,19 @@ void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogCon
     }
 
     const NKikimrConfig::TLogConfig_TSink* defaultSinkPtr{nullptr};
+    TString defaultSinkConfig;
     for(const auto& sink: config.GetSink()) {
         if (sink.GetSource() == DefaultSinkName) {
-            auto sinkConfig = sink.ShortDebugString();
+            defaultSinkConfig = sink.ShortDebugString();
             YDB_LOG_INFO("LogSinksConfig: Found default sink settings",
-                {"sinkConfig", sinkConfig});
+                {"sinkConfig", defaultSinkConfig});
             defaultSinkPtr = & sink;
             break;
         }
     }
 
     std::map<TString, NKikimrConfig::TLogConfig_TSink> result;
+    std::set<TString> keys;
     for(const auto& sink: config.GetSink()) {
         if (&sink == defaultSinkPtr) {
             continue;
@@ -358,18 +335,27 @@ void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogCon
             continue;
         }
 
-        auto it = oldSinks.find(sinkConfig);
+        TStringBuilder key;
+        key << sinkConfig << " defaults: " << defaultSinkConfig;
+
+        if (keys.contains(key)) {
+            YDB_LOG_ERROR("LogSinksConfig: Configuration has duplicate sinks");
+            continue;
+        }
+        keys.insert(key);
+
+        auto it = oldSinks.find(key);
         if (it != end(oldSinks)) {
             YDB_LOG_INFO("LogSinksConfig: Don't reconfigure sink");
 
-            newSinks[sinkConfig] = it->second;
+            newSinks[key] = it->second;
             oldSinks.erase(it);
         } else {
             auto sinkPtr = CreateLogSink(sink, defaultSinkPtr);
             if (sinkPtr != nullptr) {
                 YDB_LOG_INFO("LogSinksConfig: Create sink");
 
-                newSinks[sinkConfig] = sinkPtr;
+                newSinks[key] = sinkPtr;
             } else {
                 YDB_LOG_ERROR("LogSinksConfig: Can't create sink");
             }

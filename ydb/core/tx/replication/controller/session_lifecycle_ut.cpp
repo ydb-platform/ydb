@@ -908,7 +908,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         UNIT_ASSERT(s.HasWorkerRow());
     }
 
-    bool HasCompletedTransitionRow(TSetup& s, const TWorkerId& worker) {
+    bool HasCompletedSplitMergeWorkerRow(TSetup& s, const TWorkerId& worker) {
         NKikimrMiniKQL::TResult result;
         const auto query = Sprintf(R"((
             (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
@@ -947,7 +947,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         // then
         UNIT_ASSERT(!s.HasWorkerRow());
-        UNIT_ASSERT(HasCompletedTransitionRow(s, s.Worker));
+        UNIT_ASSERT(HasCompletedSplitMergeWorkerRow(s, s.Worker));
     }
 
     Y_UNIT_TEST(ShouldNotRunRemovedParentWhenControllerRestarts) {
@@ -977,7 +977,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.Sync();
         s.ProcessQueues(true);
         UNIT_ASSERT_VALUES_EQUAL(removedParentRuns, 0);
-        UNIT_ASSERT(HasCompletedTransitionRow(s, s.Worker));
+        UNIT_ASSERT(HasCompletedSplitMergeWorkerRow(s, s.Worker));
     }
 
     Y_UNIT_TEST(ShouldRunRemovedParentAgainWhenReplicationIsResumed) {
@@ -985,7 +985,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         TSetup s(1, false, false, true);
         auto& runtime = s.Env.GetRuntime();
         const auto child = RemoveParentAfterChildHeartbeat(s);
-        UNIT_ASSERT(HasCompletedTransitionRow(s, s.Worker));
+        UNIT_ASSERT(HasCompletedSplitMergeWorkerRow(s, s.Worker));
 
         // when
         s.AlterState("Paused");
@@ -1001,7 +1001,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(s.Edges[0], TDuration::Seconds(10));
         UNIT_ASSERT_C(run, "removed parent does not start after resume");
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(run->Get()->Record.GetWorker()), s.Worker);
-        UNIT_ASSERT(!HasCompletedTransitionRow(s, s.Worker));
+        UNIT_ASSERT(!HasCompletedSplitMergeWorkerRow(s, s.Worker));
     }
 
     TWorkerId PartitionWorker(TSetup& s, ui64 offset) {
@@ -1087,7 +1087,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         SendHeartbeat(s, secondGrandchild, TRowVersion(11, 1));
         s.ProcessQueues();
         StopWorker(s, firstChild);
-        UNIT_ASSERT(HasCompletedTransitionRow(s, firstChild));
+        UNIT_ASSERT(HasCompletedSplitMergeWorkerRow(s, firstChild));
 
         // when
         SendHeartbeat(s, secondChild, TRowVersion(12, 1));
@@ -1095,7 +1095,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         // then
         StopWorker(s, s.Worker);
-        UNIT_ASSERT(HasCompletedTransitionRow(s, s.Worker));
+        UNIT_ASSERT(HasCompletedSplitMergeWorkerRow(s, s.Worker));
     }
 
     Y_UNIT_TEST(ShouldStopRemovedParentWhenNodeReconnects) {
@@ -1109,7 +1109,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.Disconnect(0);
         runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT(!s.HasWorkerRow());
-        UNIT_ASSERT(HasCompletedTransitionRow(s, s.Worker));
+        UNIT_ASSERT(HasCompletedSplitMergeWorkerRow(s, s.Worker));
 
         // when
         s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRestoreSession(s.Edges[0].NodeId()));
@@ -1177,9 +1177,11 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         UNIT_ASSERT_VALUES_EQUAL(commits, 0);
 
         TVector<TEvBlobStorage::TEvPut::TPtr> puts;
+        THashSet<ui32> heldCommitSteps;
         bool holdPuts = true;
-        auto log = runtime.AddObserver<TEvBlobStorage::TEvPut>([&](TEvBlobStorage::TEvPut::TPtr& ev) {
+        auto heldPuts = runtime.AddObserver<TEvBlobStorage::TEvPut>([&](TEvBlobStorage::TEvPut::TPtr& ev) {
             if (holdPuts && ev->Get()->Id.TabletID() == s.ControllerId) {
+                heldCommitSteps.insert(ev->Get()->Id.Step());
                 puts.push_back(std::move(ev));
             }
         });
@@ -1187,12 +1189,12 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         // when
         runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
-        runtime.WaitFor("parent removal commit", [&] { return puts.size() >= 1; });
+        runtime.WaitFor("parent removal commit", [&] { return heldCommitSteps.size() >= 1; }, TDuration::Seconds(30));
         auto heartbeat = MakeHolder<TEvService::TEvHeartbeat>();
         child.Serialize(*heartbeat->Record.MutableWorker());
         TRowVersion(20000, 0).ToProto(heartbeat->Record.MutableVersion());
         runtime.Send(new IEventHandle(s.Controller, s.Edges[0], heartbeat.Release()));
-        runtime.WaitFor("heartbeat commit", [&] { return puts.size() >= 2; });
+        runtime.WaitFor("heartbeat commit", [&] { return heldCommitSteps.size() >= 2; }, TDuration::Seconds(30));
         holdPuts = false;
         for (auto& put : puts) {
             runtime.Send(put.Release());
@@ -1218,7 +1220,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         // then
         runtime.WaitFor("covered writes commit", [&] { return commits == 2; }, TDuration::Seconds(30));
-        UNIT_ASSERT(HasCompletedTransitionRow(s, s.Worker));
+        UNIT_ASSERT(HasCompletedSplitMergeWorkerRow(s, s.Worker));
     }
 
     Y_UNIT_TEST(RecoveredWorkerAuthenticatesAndConsumesAfterDelayedSecret) {

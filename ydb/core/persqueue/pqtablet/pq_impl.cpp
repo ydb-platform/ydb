@@ -417,7 +417,15 @@ void TPersQueue::ApplyNewConfigAndReply(const TActorContext& ctx)
 void TPersQueue::ApplyNewConfig(const NKikimrPQ::TPQTabletConfig& newConfig,
                                 const TActorContext& ctx)
 {
+    const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
+    const bool metricsAreDisabled = newConfig.HasMetricsLevel() && newConfig.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     Config = newConfig;
+
+    if (!metricsWereDisabled && metricsAreDisabled) {
+        BytesWrittenFromDC.clear();
+        ctx.Send(MakeTabletCountersAggregatorID(ctx.SelfID.NodeId()),
+            new TEvTabletCounters::TEvTabletLabeledCountersForgetTablet(TabletID(), TTabletTypes::PersQueue));
+    }
 
     YDB_LOG_DEBUG_COMP(NKikimrServices::PERSQUEUE, "Apply new config",
         {"logPrefix", LogPrefix()},
@@ -1217,6 +1225,10 @@ void TPersQueue::Handle(TEvPQ::TEvConsumerBatchProcessorMetrics::TPtr& ev, const
 
 void TPersQueue::AggregateAndSendLabeledCountersFor(const TString& group, const TActorContext& ctx)
 {
+    if (Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED) {
+        return;
+    }
+
     if (CounterEventsInflight[group].RefCount() <= 1) {
         if (CounterEventsInflight[group].RefCount() == 0) {
             CounterEventsInflight[group] = new TEvTabletCounters::TInFlightCookie;
@@ -2072,7 +2084,8 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
     for (ui32 i = 0; i < req.CmdWriteSize(); ++i) {
         const auto& cmd = req.GetCmdWrite(i);
 
-        if (AppData(ctx)->Counters && !AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
+        if (AppData(ctx)->Counters && !AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+            && (!Config.HasMetricsLevel() || Config.GetMetricsLevel() != METRICS_LEVEL_DISABLED)) {
             auto counters = AppData(ctx)->Counters;
             TString clientDC = to_lower(cmd.HasClientDC() ? cmd.GetClientDC() : "unknown");
             clientDC.to_title();
@@ -3422,8 +3435,20 @@ void TPersQueue::AddCmdReadTransactionRange(TEvKeyValue::TEvRequest& request,
 }
 
 void TPersQueue::HandleWakeup(const TActorContext& ctx) {
+    const bool metricsDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     THashSet<TString> groups;
     for (auto& p : Partitions) {
+        if (metricsDisabled) {
+            auto& counters = p.second.LabeledCounters;
+            for (auto it = counters.begin(); it != counters.end();) {
+                if (it->second.GetDrop()) {
+                    counters.erase(it++);
+                } else {
+                    ++it;
+                }
+            }
+            continue;
+        }
         for (auto& m : p.second.LabeledCounters) {
             groups.insert(m.first);
         }

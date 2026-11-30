@@ -54,7 +54,8 @@ TUserInfo::TUserInfo(
     const ui32 partition, const TString& session, ui64 partitionSession, ui32 gen, ui32 step, i64 offset,
     const ui64 readOffsetRewindSum, const TString& dcId, TInstant readFromTimestamp,
     const TString& dbPath, bool meterRead, const TActorId& pipeClient, bool anyCommits,
-    const std::optional<TString>& committedMetadata
+    const std::optional<TString>& committedMetadata,
+    bool exportCounters
 )
     : TUserInfoBase{user, readRuleGeneration, session, gen, step, offset, anyCommits, important, availabilityPeriod,
                     readFromTimestamp, partitionSession, pipeClient, {}, committedMetadata}
@@ -87,13 +88,17 @@ TUserInfo::TUserInfo(
             LabeledCounters = CreateProtobufTabletLabeledCounters<EClientLabeledCounters_descriptor>(
                 EscapeBadChars(user) + "||" + EscapeBadChars(topicConverter->GetClientsideName()), partition, dbPath);
 
-            SetupStreamCounters(streamCountersSubgroup);
+            if (exportCounters) {
+                SetupStreamCounters(streamCountersSubgroup);
+            }
         } else {
             LabeledCounters = CreateProtobufTabletLabeledCounters<EClientLabeledCounters_descriptor>(
                 user + "/" + (ImporantOrExtendedAvailabilityPeriod(*this) ? "1" : "0") + "/" + topicConverter->GetClientsideName(),
                 partition);
 
-            SetupTopicCounters(ctx, dcId, ToString<ui32>(partition));
+            if (exportCounters) {
+                SetupTopicCounters(ctx, dcId, ToString<ui32>(partition));
+            }
         }
     }
 }
@@ -206,6 +211,16 @@ void TUserInfo::SetupDetailedMetrics(const TActorContext& ctx, TConstArrayRef<NM
 
 void TUserInfo::ResetDetailedMetrics() {
     PerPartitionCounters.clear();
+}
+
+void TUserInfo::ResetCounters() {
+    BytesRead = {};
+    MsgsRead = {};
+    BytesReadGrpc = {};
+    MsgsReadGrpc = {};
+    BytesReadFromDC.clear();
+    ReadTimeLag.reset();
+    Counter.ResetCounter();
 }
 
 void TUserInfo::SetupStreamCounters(NMonitoring::TDynamicCounterPtr subgroup) {
@@ -497,6 +512,9 @@ static bool DetailedMetricsAreEnabledForConsumer(const NKikimrPQ::TPQTabletConfi
 }
 
 TUsersInfoStorage::TDetailedCounterSubgroup TUsersInfoStorage::GetConsumerCounterSubgroup(const TActorContext& ctx, const NKikimrPQ::TPQTabletConfig_TConsumer& consumerConfig) const {
+    if (Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED) {
+        return {nullptr, consumerConfig.GetMonitoringProjectId()};
+    }
     if (!DetailedMetricsAreEnabledForConsumer(consumerConfig)) {
         return {nullptr, consumerConfig.GetMonitoringProjectId()};
     }
@@ -514,6 +532,19 @@ static TStackOnlyVec<::NMonitoring::TDynamicCounterPtr, 2> FilterDetailedMetrics
         }
     }
     return result;
+}
+
+void TUsersInfoStorage::SetupCounters(const TActorContext& ctx) {
+    const bool exportCounters = !Config.HasMetricsLevel() || Config.GetMetricsLevel() != METRICS_LEVEL_DISABLED;
+    for (auto&& [userName, userInfo] : GetAll()) {
+        if (!exportCounters) {
+            userInfo.ResetCounters();
+        } else if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
+            userInfo.SetupStreamCounters(StreamCountersSubgroup);
+        } else {
+            userInfo.SetupTopicCounters(ctx, DCId, ToString(Partition));
+        }
+    }
 }
 
 void TUsersInfoStorage::SetupDetailedMetrics(const TActorContext& ctx) {
@@ -575,7 +606,8 @@ TIntrusivePtr<TUserInfo> TUsersInfoStorage::CreateUserInfo(const TActorContext& 
         ctx, StreamCountersSubgroup, FilterDetailedMetricsSubgroups(partitionSubgroup, consumerSubgroup),
         user, readRuleGeneration, important, availabilityPeriod, TopicConverter, Partition,
         session, partitionSessionId, gen, step, offset, readOffsetRewindSum, DCId, readFromTimestamp, DbPath,
-        meterRead, pipeClient, anyCommits, committedMetadata
+        meterRead, pipeClient, anyCommits, committedMetadata,
+        !Config.HasMetricsLevel() || Config.GetMetricsLevel() != METRICS_LEVEL_DISABLED
     );
     if (consumerConfig) {
         userInfo->Type = consumerConfig->GetType();

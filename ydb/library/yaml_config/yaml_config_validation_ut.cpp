@@ -979,17 +979,17 @@ selector_config:
         const auto result = ValidateBootstrapPlacement("config:\n" + StorageSections + R"(
 selector_config:
 - description: deployment-dependent placement
-  selector: {tenant: selected}
+  selector: {deployment: selected}
   config:
     bootstrap_config:
       tablet: [{type: FLAT_HIVE, info: {tablet_id: 10}, node: [1, 2]}]
 - description: replace placement on every static node
-  selector: {node_kind: static, tenant: {not_in: []}}
+  selector: {node_kind: static, deployment: {not_in: []}}
   config:
     bootstrap_config:
       tablet: [{type: KEYVALUEFLAT, info: {tablet_id: 20}, node: [1]}]
 - description: impossible placement
-  selector: {tenant: {in: []}}
+  selector: {deployment: {in: []}}
   config:
     bootstrap_config:
       tablet: [{type: FLAT_HIVE, info: {tablet_id: 30}, node: [1, 2]}]
@@ -998,6 +998,36 @@ selector_config:
         UNIT_ASSERT(!result.Error.Contains("tablet 10"));
         UNIT_ASSERT(!result.Error.Contains("tablet 30"));
         UNIT_ASSERT(result.Warnings.empty());
+    }
+
+    Y_UNIT_TEST(StaticBootstrapperTenantIsEmpty) {
+        auto validate = [](TStringBuf selector, bool force = false) {
+            const TString yaml = TStringBuilder() << MainConfig << StorageSections << R"(
+  bootstrap_config: {enable_introspection: false}
+selector_config:
+- description: Allow Hive on node 2
+  selector: )" << selector << R"(
+  config:
+    system_tablets:
+      flat_hive: [{node: [1, 2]}]
+)";
+            return ValidateBootstrapPlacement(yaml, nullptr, force);
+        };
+        for (const auto selector : {R"({node_id: "2"})", R"({node_id: "2", tenant: ""})"}) {
+            const auto accepted = validate(selector);
+            UNIT_ASSERT_C(accepted.Error.empty(), accepted.Error);
+            UNIT_ASSERT(accepted.Warnings.empty());
+        }
+        const TStringBuf tenantSelector = R"({node_id: "2", tenant: "/Root/db"})";
+        const TString diagnostic = "FLAT_HIVE tablet 72057594037968897 has no eligible bootstrap node in pile 'pile2'";
+        const auto rejected = validate(tenantSelector);
+        UNIT_ASSERT_STRING_CONTAINS(rejected.Error, diagnostic);
+        UNIT_ASSERT(rejected.Warnings.empty());
+
+        const auto forced = validate(tenantSelector, true);
+        UNIT_ASSERT(forced.Error.empty());
+        UNIT_ASSERT_VALUES_EQUAL(forced.Warnings.size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(forced.Warnings.front(), diagnostic);
     }
 
     Y_UNIT_TEST(UnknownDeploymentLabelMakesPlacementUncertain) {

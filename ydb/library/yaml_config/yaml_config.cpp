@@ -350,7 +350,7 @@ TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml
                     if (values.Values.empty()) {
                         continue; // an empty not_in excludes nothing
                     }
-                    if (name == "node_id" || name == "node_kind" || name == "dynamic") {
+                    if (name == "node_id" || name == "node_kind" || name == "dynamic" || name == "tenant") {
                         known.emplace(name, values);
                     } else {
                         overlay.DeploymentLabel = name;
@@ -379,7 +379,9 @@ TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml
             const auto& pile = location.GetBridgePileName();
             emptyInactivePiles.erase(pile);
 
-            const TSet<TNamedLabel> labels{{"node_id", ToString(nodeId)}, {"node_kind", "static"}, {"dynamic", "false"}};
+            // Static YDB nodes that run tablet bootstrappers start with an empty tenant label.
+            const TSet<TNamedLabel> labels{
+                {"node_id", ToString(nodeId)}, {"node_kind", "static"}, {"dynamic", "false"}, {"tenant", ""}};
             TVector<size_t> sequence;
             TMap<TString, TString> unresolvedSections;
             for (size_t i = 0; i < overlays.size(); ++i) {

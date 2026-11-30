@@ -16,6 +16,7 @@ enum class EDelegationFailureReason {
 };
 
 bool IsRetryableGrpcStatus(const NYdbGrpc::TGrpcStatus& status);
+bool IsDelegationReferenceNotFound(const NYdbGrpc::TGrpcStatus& status);
 
 // A hint for the user for the ServiceControl failure types (ServiceControlFailureType in
 // service_control.proto) that the user can act on; empty for the rest.

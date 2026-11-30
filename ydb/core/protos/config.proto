@@ -3740,7 +3740,7 @@ message TUdfStoreConfig {
 
 // Identity of YDB as a Yandex Cloud service and the IAM endpoints it calls as that service.
 // Used by the IAM delegation secrets (IAM_DELEGATION secrets of external data sources).
-// TokenServiceEndpoint, ServiceId, MicroserviceId, ResourceType and EnableSsl fall back to
+// TokenServiceEndpoint, ServiceId, MicroserviceId and ResourceType fall back to
 // ReplicationConfig.IamServiceControl when left empty here, so a cluster that already has that
 // section configured needs ServiceControlEndpoint and SystemTokenName for delegation.
 message TIamConfig {
@@ -3752,6 +3752,7 @@ message TIamConfig {
     optional string ServiceId = 3;          // "ydb"
     optional string MicroserviceId = 4;     // "data-plane"
     optional string ResourceType = 5;       // "resource-manager.cloud"
+    // TLS for ServiceControlEndpoint, independent of the replication token-service endpoint.
     optional bool EnableSsl = 6 [default = true];
     // Reserved for cloud resolution. The delegation service ignores this endpoint and requires
     // the caller to supply CloudId for both setup and revoke.

@@ -21,6 +21,30 @@ void CheckAuthenticationFailure(const NYdbGrpc::TGrpcStatus& status, TStringBuf 
 } // namespace
 
 Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
+    Y_UNIT_TEST(OnlyAnUnambiguousMissingReferenceAcknowledgesRevoke) {
+        NYdbGrpc::TGrpcStatus status;
+        status.GRpcStatusCode = grpc::StatusCode::NOT_FOUND;
+        google::rpc::Status details;
+        details.set_code(grpc::StatusCode::NOT_FOUND);
+        details.add_details()->PackFrom(google::rpc::DebugInfo{});
+        google::rpc::PreconditionFailure failure;
+        failure.add_violations()->set_type("DELEGATION_REFERENCE_NOT_FOUND");
+        details.add_details()->PackFrom(failure);
+        status.Details = details.SerializeAsString();
+        UNIT_ASSERT(IsDelegationReferenceNotFound(status));
+
+        details.set_code(grpc::StatusCode::PERMISSION_DENIED);
+        status.Details = details.SerializeAsString();
+        UNIT_ASSERT(!IsDelegationReferenceNotFound(status));
+        details.set_code(grpc::StatusCode::NOT_FOUND);
+        failure.add_violations()->set_type("SERVICE_NOT_FOUND");
+        details.mutable_details(1)->PackFrom(failure);
+        status.Details = details.SerializeAsString();
+        UNIT_ASSERT(!IsDelegationReferenceNotFound(status));
+        status.Details = "malformed";
+        UNIT_ASSERT(!IsDelegationReferenceNotFound(status));
+    }
+
     Y_UNIT_TEST(AuthenticationAndPermissionFailuresHaveDifferentReasons) {
         NYdbGrpc::TGrpcStatus status;
         status.GRpcStatusCode = grpc::StatusCode::UNAUTHENTICATED;

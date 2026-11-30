@@ -91,8 +91,6 @@ PEERDIR(
 END()
 
 RECURSE_FOR_TESTS(
-    async_backoff_ut
     btree_benchmark
-    shared_backoff_ut
     ut
 )

@@ -8,6 +8,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <google/protobuf/empty.pb.h>
 #include <google/rpc/error_details.pb.h>
 
 #include <algorithm>
@@ -176,6 +177,9 @@ struct TFixture {
         auto response = MakeHolder<TResponse>();
         response->Response.set_id("operation");
         response->Response.set_done(done);
+        if (done && code == grpc::StatusCode::OK) {
+            response->Response.mutable_response()->PackFrom(google::protobuf::Empty{});
+        }
         response->Status.GRpcStatusCode = code;
         Runtime.Send(new IEventHandle(request.Sender, request.Recipient, response.Release(), 0, cookie.value_or(request.Cookie)));
     }
@@ -422,6 +426,7 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         const auto deadline = f.BeginPolling();
         f.Runtime.AdvanceCurrentTime(TIamDelegationSettings::OperationPollTimeout - TDuration::Seconds(2));
         auto poll = f.Take(f.Polls); // only two seconds remain, less than RequestTimeout
+        UNIT_ASSERT_VALUES_EQUAL(poll->Get<TOperation::TEvGetOperationRequest>()->Deadline, deadline);
         f.BeforeDeadline(deadline);
         f.ExpectDeadline(deadline);
         f.Reply<TOperation::TEvGetOperationResponse>(*poll); // late success must not create a second reply
@@ -547,6 +552,30 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         }
         UNIT_ASSERT(f.Now() < failedAt + TDuration::Seconds(2));
         UNIT_ASSERT(f.Setups.empty());
+    }
+
+    Y_UNIT_TEST(CredentialFailureReturnsUndispatchedRecoverySlot) {
+        TFixture f;
+        f.Update();
+        f.Setup();
+        auto first = f.Take(f.Setups);
+        f.Reply<TControl::TEvSetupDelegationResponse>(*first, false, grpc::StatusCode::UNAVAILABLE);
+        f.Result(Ydb::StatusIds::UNAVAILABLE);
+
+        f.Setup(44);
+        f.Runtime.SimulateSleep(TDuration::MicroSeconds(1));
+        f.Update(TTokenStatus::ECode::ERROR, {}, "token refresh failed during cooldown");
+        const auto failure = f.Result(Ydb::StatusIds::UNAVAILABLE, 44);
+        UNIT_ASSERT_STRING_CONTAINS(failure.Result.Issues.ToOneLineString(), "system service account token");
+        UNIT_ASSERT(f.Setups.empty());
+
+        f.Update(TTokenStatus::ECode::SUCCESS, "recovered-token");
+        f.Revoke();
+        auto probe = f.Take(f.Revokes);
+        UNIT_ASSERT_VALUES_EQUAL(f.Now(), failure.Time);
+        UNIT_ASSERT_VALUES_EQUAL(probe->Get<TControl::TEvRevokeDelegationRequest>()->Token, "recovered-token");
+        f.Reply<TControl::TEvRevokeDelegationResponse>(*probe);
+        f.Result(Ydb::StatusIds::SUCCESS, 43);
     }
 
     Y_UNIT_TEST(LocalCredentialFailureDoesNotChangeIamBackoff) {
@@ -693,6 +722,20 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         }
     }
 
+    Y_UNIT_TEST(CompletedOperationWithoutAResultDoesNotAcknowledgeTheMutation) {
+        TFixture f;
+        f.Update();
+        f.Setup();
+        auto request = f.Take(f.Setups);
+        auto reply = MakeHolder<TControl::TEvSetupDelegationResponse>();
+        reply->Response.set_id("operation");
+        reply->Response.set_done(true);
+        f.Runtime.Send(new IEventHandle(request->Sender, request->Recipient, reply.Release(), 0, request->Cookie));
+        const auto result = f.Result(Ydb::StatusIds::INTERNAL_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "outcome is unknown");
+        UNIT_ASSERT(f.Setups.empty());
+    }
+
     Y_UNIT_TEST(SuccessCodedTerminalErrorDoesNotReportSuccess) {
         TFixture f;
         f.Update();
@@ -830,6 +873,9 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         auto response = MakeHolder<TResponse>();
         response->Response.set_id("operation");
         response->Response.set_done(done);
+        if (done && code == grpc::StatusCode::OK) {
+            response->Response.mutable_response()->PackFrom(google::protobuf::Empty{});
+        }
         response->Status.GRpcStatusCode = code;
         f.Runtime.Send(new IEventHandle(request.Sender, request.Recipient, response.Release(), 0, request.Cookie), 0, true);
     }
@@ -1105,7 +1151,8 @@ Y_UNIT_TEST_SUITE(IamDelegationSettings) {
         UNIT_ASSERT_VALUES_EQUAL(settings.Config.GetMicroserviceId(), "data-plane");
         UNIT_ASSERT_VALUES_EQUAL(settings.Config.GetResourceType(), "resource-manager.cloud");
         UNIT_ASSERT_VALUES_EQUAL(settings.Config.GetSystemTokenName(), "system-account");
-        UNIT_ASSERT(!settings.Config.GetEnableSsl());
+        UNIT_ASSERT(settings.Config.GetEnableSsl());
+        UNIT_ASSERT(!settings.Config.HasEnableSsl());
         UNIT_ASSERT(!config.HasServiceId()); // normalization does not mutate caller config
 
         // A node normalizing settings must retain fields from newer versions.
@@ -1119,6 +1166,18 @@ Y_UNIT_TEST_SUITE(IamDelegationSettings) {
         UNIT_ASSERT_VALUES_EQUAL(explicitSettings.Config.SerializeAsString(), config.SerializeAsString());
         const auto copy = TIamDelegationSettings::FromConfig(config);
         UNIT_ASSERT_VALUES_EQUAL(copy.Config.SerializeAsString(), config.SerializeAsString());
+    }
+
+    Y_UNIT_TEST(ExplicitPlaintextForControlEndpoint) {
+        NKikimrConfig::TIamConfig config;
+        config.SetServiceControlEndpoint("control");
+        config.SetEnableSsl(false);
+        NKikimrReplication::TReplicationDefaults defaults;
+        defaults.MutableIamServiceControl()->SetEndpoint("token");
+        defaults.MutableIamServiceControl()->SetEnableSsl(true);
+        const auto settings = TIamDelegationSettings::FromConfig(config, defaults);
+        UNIT_ASSERT(settings.Config.HasEnableSsl());
+        UNIT_ASSERT(!settings.Config.GetEnableSsl());
     }
 
     Y_UNIT_TEST(ValidationRequiresControlPlaneAndSystemToken) {

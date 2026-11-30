@@ -63,6 +63,35 @@ Y_UNIT_TEST_SUITE(SharedBackoff) {
         UNIT_ASSERT(gate.OnFailure(*first, due) == TSharedBackoff::EUpdate::Stale);
     }
 
+    Y_UNIT_TEST(OnlyCurrentUnusedProbeCanBeReleasedAndFailureHistoryIsPreserved) {
+        TSharedBackoff gate;
+        const auto reservation = TDuration::Seconds(10);
+        auto now = TMonotonic::Seconds(100);
+        const auto healthy = gate.TryAcquire(now, reservation);
+        UNIT_ASSERT(healthy);
+        UNIT_ASSERT(!gate.ReleaseUnused(*healthy));
+        gate.OnFailure(*healthy, now);
+        now = gate.GetNextAllowedAt();
+        const auto first = gate.TryAcquire(now, reservation);
+        UNIT_ASSERT(first);
+        gate.OnFailure(*first, now);
+        now = gate.GetNextAllowedAt();
+        const auto unused = gate.TryAcquire(now, reservation);
+        UNIT_ASSERT(unused);
+        UNIT_ASSERT(!gate.ReleaseUnused(*first));
+        UNIT_ASSERT(!gate.TryAcquire(now, reservation));
+        UNIT_ASSERT(gate.ReleaseUnused(*unused));
+        UNIT_ASSERT(!gate.ReleaseUnused(*unused));
+        const auto next = gate.TryAcquire(now, reservation);
+        UNIT_ASSERT(next);
+        UNIT_ASSERT(!gate.TryAcquire(now, reservation));
+        UNIT_ASSERT(gate.OnSuccess(*unused) == TSharedBackoff::EUpdate::Stale);
+        UNIT_ASSERT(gate.OnFailure(*next, now) == TSharedBackoff::EUpdate::Applied);
+        const auto delay = gate.GetNextAllowedAt() - now;
+        UNIT_ASSERT(delay >= TDuration::Seconds(2));
+        UNIT_ASSERT(delay < TDuration::MilliSeconds(2500));
+    }
+
     Y_UNIT_TEST(RetiredWakeupCannotAdmitDuringNewerCooldown) {
         TSharedBackoff gate(TDuration::Seconds(20), TDuration::Seconds(20));
         gate.OnFailure(0, TMonotonic::Seconds(100));

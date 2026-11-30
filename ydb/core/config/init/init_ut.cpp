@@ -216,10 +216,17 @@ Y_UNIT_TEST_SUITE(IamStartupConfig) {
         ChannelProfileConfig {}
         IamConfig {
             ServiceControlEndpoint: "iam.example:4283"
-            ServiceId: "ydb"
-            MicroserviceId: "data-plane"
-            ResourceType: "resource-manager.cloud"
             SystemTokenName: "system-account"
+        }
+        ReplicationConfig {
+            RetentionPeriodSeconds: 609
+            IamServiceControl {
+                Endpoint: "token.example:443"
+                ServiceId: "ydb"
+                MicroserviceId: "data-plane"
+                ResourceType: "resource-manager.cloud"
+                EnableSsl: false
+            }
         }
     )";
 
@@ -228,6 +235,12 @@ Y_UNIT_TEST_SUITE(IamStartupConfig) {
         const auto config = TransformConfig({"server", "--node", "1", proto.Name()}, GetEnvMock());
         UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceControlEndpoint(), "iam.example:4283");
         UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetSystemTokenName(), "system-account");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), "ydb");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetMicroserviceId(), "data-plane");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetResourceType(), "resource-manager.cloud");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetTokenServiceEndpoint(), "token.example:443");
+        UNIT_ASSERT(config.GetIamConfig().GetEnableSsl());
+        UNIT_ASSERT(!config.HasReplicationConfig());
     }
 
     Y_UNIT_TEST(YamlIamConfigTakesPrecedenceOverPositionalFile) {
@@ -237,11 +250,30 @@ metadata: {kind: MainConfig, cluster: test, version: 1}
 config:
   domains_config:
     domain: [{domain_id: 1, name: Root}]
-  iam_config: {system_token_name: yaml-account}
+  iam_config: {system_token_name: yaml-account, service_id: yaml-service}
 )");
         const auto config = TransformConfig({"server", "--node", "1", "--yaml-config", yaml.Name(), proto.Name()}, GetEnvMock());
         UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetSystemTokenName(), "yaml-account");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), "yaml-service");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetMicroserviceId(), "data-plane");
         UNIT_ASSERT(!config.GetIamConfig().HasServiceControlEndpoint());
+    }
+
+    Y_UNIT_TEST(YamlReplicationSectionTakesPrecedenceOverPositionalFallback) {
+        auto proto = CreateConfigFile(PositionalConfig);
+        auto yaml = CreateConfigFile(R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  domains_config:
+    domain: [{domain_id: 1, name: Root}]
+  replication_config:
+    iam_service_control: {service_id: yaml-service}
+)");
+        const auto config = TransformConfig({"server", "--node", "1", "--yaml-config", yaml.Name(), proto.Name()}, GetEnvMock());
+        UNIT_ASSERT(!config.GetIamConfig().HasServiceId());
+        UNIT_ASSERT(!config.GetIamConfig().HasMicroserviceId());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationConfig().GetIamServiceControl().GetServiceId(), "yaml-service");
+        UNIT_ASSERT(!config.GetReplicationConfig().GetIamServiceControl().HasMicroserviceId());
     }
 }
 

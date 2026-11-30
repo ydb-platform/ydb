@@ -30,7 +30,7 @@ NActors::async<std::optional<ui64>> TAsyncBackoff::WaitUntil(NActors::TMonotonic
             // A notified waiter may itself expire before it can own the timer.
             // Hand it on when this caller leaves, including on cancellation.
             if (NActors::TlsActivationContext && !WakeupActive) {
-                Changed.NotifyOne();
+                Waiters.NotifyOne();
             }
         };
         co_await NActors::WithDeadline(deadline, [&]() -> NActors::async<void> {
@@ -44,7 +44,7 @@ NActors::async<std::optional<ui64>> TAsyncBackoff::WaitUntil(NActors::TMonotonic
 
 NActors::async<void> TAsyncBackoff::WaitForChange() {
     if (WakeupActive) {
-        co_await Changed.Wait();
+        co_await Waiters.Wait();
     } else {
         // One waiting coroutine owns the active timer. Cancelling it hands
         // that responsibility to a remaining waiter; no detached task lives
@@ -54,8 +54,14 @@ NActors::async<void> TAsyncBackoff::WaitForChange() {
             WakeupActive = false;
         };
         co_await NActors::WithDeadline(Backoff.GetNextAllowedAt(), [this]() -> NActors::async<void> {
-            co_await Changed.Wait();
+            co_await TimerChanged.Wait();
         });
+    }
+}
+
+void TAsyncBackoff::ReleaseUnused(ui64 version) {
+    if (Backoff.ReleaseUnused(version)) {
+        TimerChanged.NotifyOne();
     }
 }
 
@@ -64,7 +70,7 @@ TAsyncBackoff::EUpdate TAsyncBackoff::OnFailure(ui64 version) {
         return EUpdate::Stale;
     }
     Backoff.OnFailure(version, NActors::TActivationContext::Monotonic());
-    Changed.NotifyAll();
+    TimerChanged.NotifyOne();
     return EUpdate::Applied;
 }
 
@@ -75,7 +81,8 @@ TAsyncBackoff::EUpdate TAsyncBackoff::OnSuccess(ui64 version) {
     const auto previousVersion = Backoff.GetVersion();
     Backoff.OnSuccess(version);
     if (Backoff.GetVersion() != previousVersion) {
-        Changed.NotifyAll();
+        TimerChanged.NotifyOne();
+        Waiters.NotifyAll();
     }
     return EUpdate::Applied;
 }

@@ -1,7 +1,6 @@
 #include "settings.h"
 
-#include <ydb/core/protos/config.pb.h>
-#include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/base/iam_config.h>
 
 #include <util/string/builder.h>
 
@@ -15,22 +14,7 @@ TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrConfig::T
 
 TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrConfig::TIamConfig& iamConfig, const NKikimrReplication::TReplicationDefaults& replicationDefaults) {
     auto settings = FromConfig(iamConfig);
-    const auto& shared = replicationDefaults.GetIamServiceControl();
-    if (settings.Config.GetTokenServiceEndpoint().empty()) {
-        settings.Config.SetTokenServiceEndpoint(shared.GetEndpoint());
-    }
-    if (settings.Config.GetServiceId().empty()) {
-        settings.Config.SetServiceId(shared.GetServiceId());
-    }
-    if (settings.Config.GetMicroserviceId().empty()) {
-        settings.Config.SetMicroserviceId(shared.GetMicroserviceId());
-    }
-    if (settings.Config.GetResourceType().empty()) {
-        settings.Config.SetResourceType(shared.GetResourceType());
-    }
-    if (!iamConfig.HasEnableSsl()) {
-        settings.Config.SetEnableSsl(shared.GetEnableSsl());
-    }
+    ApplyIamServiceControlDefaults(settings.Config, replicationDefaults.GetIamServiceControl());
     return settings;
 }
 

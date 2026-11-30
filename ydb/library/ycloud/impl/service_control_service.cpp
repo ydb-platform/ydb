@@ -12,6 +12,8 @@ using namespace NKikimr;
 TServiceControlServiceSettings::TServiceControlServiceSettings(TString endpoint, TStringBuf userAgentHint) {
     Endpoint = std::move(endpoint);
     UserAgentPrefix = BuildUserAgentPrefix(userAgentHint);
+    // Setup and Revoke have no idempotency key. Resolver policies must not replay them.
+    Retries = NGrpcActorClient::EGrpcRetries::Disabled;
 }
 
 class TServiceControlService : public NActors::TActor<TServiceControlService>, public NActors::IActorExceptionHandler, NGrpcActorClient::TGrpcServiceClient<yandex::cloud::priv::iam::v1::ServiceControlService> {

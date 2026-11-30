@@ -66,6 +66,34 @@ constexpr TIamFailureType SafeFailureTypes[] = {
 };
 } // namespace
 
+bool IsDelegationReferenceNotFound(const NYdbGrpc::TGrpcStatus& status) {
+    if (status.InternalError || status.GRpcStatusCode != grpc::StatusCode::NOT_FOUND ||
+        status.Details.size() > MaxIamFailureDetailsBytes) {
+        return false;
+    }
+    google::rpc::Status details;
+    if (!details.ParseFromString(status.Details) || details.code() != grpc::StatusCode::NOT_FOUND) {
+        return false;
+    }
+    bool absent = false;
+    for (const auto& detail : details.details()) {
+        if (detail.Is<google::rpc::DebugInfo>() || detail.Is<google::rpc::RequestInfo>()) {
+            continue;
+        }
+        google::rpc::PreconditionFailure failure;
+        if (!detail.UnpackTo(&failure) || failure.violations().empty()) {
+            return false;
+        }
+        for (const auto& violation : failure.violations()) {
+            if (violation.type() != "DELEGATION_REFERENCE_NOT_FOUND") {
+                return false;
+            }
+            absent = true;
+        }
+    }
+    return absent;
+}
+
 TVector<EDelegationFailureReason> ExtractIamFailureReasons(const google::rpc::Status& status) {
     TVector<EDelegationFailureReason> reasons;
     if (status.code() == grpc::StatusCode::UNAUTHENTICATED) {

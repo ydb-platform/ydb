@@ -27,6 +27,7 @@ public:
     NActors::async<ui64> Wait(TDuration requestTimeout);
     // An expired caller leaves the recovery reservation available to the next waiter.
     NActors::async<std::optional<ui64>> WaitUntil(NActors::TMonotonic deadline, TDuration requestTimeout);
+    void ReleaseUnused(ui64 version);
     EUpdate OnFailure(ui64 version);
     EUpdate OnSuccess(ui64 version);
 
@@ -37,7 +38,8 @@ private:
     NActors::async<void> WaitForChange();
 
     TSharedBackoff Backoff;
-    NActors::TAsyncEvent Changed;
+    NActors::TAsyncEvent Waiters;
+    NActors::TAsyncEvent TimerChanged;
     bool WakeupActive = false;
 };
 

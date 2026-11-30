@@ -6,6 +6,7 @@
 #include <ydb/library/ycloud/api/service_control_service.h>
 #include <ydb/library/ycloud/impl/operation_service.h>
 #include <ydb/library/ycloud/impl/service_control_service.h>
+#include <util/generic/scope.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IAM_DELEGATION
 
@@ -144,11 +145,20 @@ private:
         // failures do not assert an IAM service outage.
         const auto dispatchDeadline = Min(deadline,
             Now() + Settings.RequestTimeout * 2 + TDuration::Seconds(1));
+        TDeferredOnceFunction releaseUnused([&]() noexcept {
+            if (TlsActivationContext) {
+                RetryBackoff.ReleaseUnused(*version);
+            }
+        });
         request->Token = co_await GetIamCallToken(Credentials, dispatchDeadline);
         request->RequestId = CreateGuidAsString();
         CheckIamCallDeadline(dispatchDeadline, EIamCallStage::BeforeDispatch);
-        auto response = co_await WithDeadline(Min(dispatchDeadline,
-                Now() + Settings.RequestTimeout + TDuration::Seconds(1)),
+        std::move(releaseUnused).Drop();
+        const auto responseDeadline = Min(dispatchDeadline, Now() + Settings.RequestTimeout + TDuration::Seconds(1));
+        if constexpr (std::same_as<TRequest, TOperationEvents::TEvGetOperationRequest>) {
+            request->Deadline = responseDeadline;
+        }
+        auto response = co_await WithDeadline(responseDeadline,
             &IamClientRequest, client, std::move(request));
         CheckIamCallDeadline(deadline, operationId.empty() ? EIamCallStage::MutationDispatched : EIamCallStage::Polling);
         if (!response) {
@@ -173,7 +183,7 @@ private:
             if (status.InternalError) {
                 throw TIamCallError(Ydb::StatusIds::UNAVAILABLE, EIamFailureKind::Transient) << "IAM client transport failed; outcome is unknown";
             }
-            if (operationId.empty() && call == ECall::Revoke && status.GRpcStatusCode == grpc::StatusCode::NOT_FOUND) {
+            if (operationId.empty() && call == ECall::Revoke && IsDelegationReferenceNotFound(status)) {
                 co_return std::nullopt;
             }
             throw TIamCallError(MapGrpcStatus(status.GRpcStatusCode),
@@ -249,6 +259,9 @@ private:
                 throw TIamCallError(MapGrpcStatus(operation->error().code()))
                     << "IAM operation failed with gRPC status " << operation->error().code()
                     << ExplainIamFailure(operation->error(), mutationMethod);
+            }
+            if (!operation->has_response()) {
+                throw TIamCallError(Ydb::StatusIds::INTERNAL_ERROR) << "IAM completed the operation without a result; outcome is unknown";
             }
             co_return TDelegationResult::Success();
         } catch (const TIamCallError& error) {

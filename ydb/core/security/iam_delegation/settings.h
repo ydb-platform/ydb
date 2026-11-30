@@ -26,9 +26,8 @@ struct TIamDelegationSettings {
 
     static TIamDelegationSettings FromConfig(const NKikimrConfig::TIamConfig& iamConfig);
 
-    // Fill empty identity/token-endpoint fields and an absent SSL setting from
-    // replication_config.iam_service_control for compatibility with existing configuration.
-    // Other protobuf fields remain unchanged.
+    // Fill empty identity and token-service endpoint fields from replication_config.iam_service_control.
+    // The control-plane endpoint and its TLS setting belong to IamConfig.
     static TIamDelegationSettings FromConfig(const NKikimrConfig::TIamConfig& iamConfig, const NKikimrReplication::TReplicationDefaults& replicationDefaults);
 
     // Requires the service identity, control-plane endpoint and system token provider ID

@@ -41,6 +41,7 @@ SRCS(
     hive.h
     http_database_param.cpp
     http_database_param.h
+    iam_config.h
     iam_delegation.h
     interconnect_channels.h
     kmeans_clusters.cpp

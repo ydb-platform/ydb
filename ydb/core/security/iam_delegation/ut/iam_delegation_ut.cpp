@@ -193,7 +193,19 @@ Y_UNIT_TEST_SUITE(IamDelegationService) {
         // an already revoked delegation is not an error
         f.ServiceControlMock.FailCount = 1;
         f.ServiceControlMock.FailStatus = grpc::StatusCode::NOT_FOUND;
+        f.ServiceControlMock.FailureType = "DELEGATION_REFERENCE_NOT_FOUND";
         ExpectSuccess(f.Revoke());
+    }
+
+    Y_UNIT_TEST(RevokePropagatesUnclassifiedOrUnrelatedNotFound) {
+        TFixture f;
+        f.ServiceControlMock.FailStatus = grpc::StatusCode::NOT_FOUND;
+        for (const auto* reason : {"SERVICE_NOT_FOUND", ""}) {
+            f.ServiceControlMock.FailCount = 1;
+            f.ServiceControlMock.FailureType = reason;
+            ExpectError(f.Revoke(), Ydb::StatusIds::NOT_FOUND, "gRPC status");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(f.ServiceControlMock.RevokeCalls(), 2u);
     }
 
     // An operation that is not done at once is polled until it is, for Setup and Revoke alike.

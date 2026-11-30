@@ -134,6 +134,50 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT(delay < TDuration::MilliSeconds(1250));
     }
 
+    Y_UNIT_TEST(ReturnedReservationWakesOneWaitingCaller) {
+        TFixture f;
+        f.Fail();
+        f.Wait();
+        f.Wait();
+        f.Wait();
+        f.AdvanceTo(f.Backoff.GetNextAllowedAt());
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 1);
+        const auto unused = f.Admitted.front();
+        f.Actor.RunSync([&] { f.Backoff.ReleaseUnused(unused); });
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 2);
+        f.Actor.RunSync([&] { f.Backoff.ReleaseUnused(unused); });
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 2);
+        f.Actor.RunSync([&] { f.Backoff.OnSuccess(f.Admitted.back()); });
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 3);
+    }
+
+    Y_UNIT_TEST(FailedProbeWakesOnlyTheTimerOwner) {
+        TFixture f;
+        f.Fail();
+        f.Wait();
+        f.AdvanceTo(f.Backoff.GetNextAllowedAt());
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 1);
+        f.Wait(); // Owns the timer for the outstanding probe.
+        size_t expired = 0;
+        const auto shortDeadline = f.Runtime.GetCurrentMonotonicTime() + TDuration::MilliSeconds(10);
+        for (size_t i = 0; i < 20; ++i) {
+            f.Actor.RunAsync([&]() -> async<void> {
+                const auto version = co_await f.Backoff.WaitUntil(shortDeadline, TFixture::RequestTimeout);
+                UNIT_ASSERT(!version);
+                ++expired;
+            });
+        }
+
+        // A wakeup is observable once these deadlines pass. Deliver the probe
+        // failure first and leave the parked callers' own timers in the scheduler.
+        f.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(10));
+        f.Fail();
+        UNIT_ASSERT_VALUES_EQUAL(expired, 0);
+        f.AdvanceTo(f.Backoff.GetNextAllowedAt());
+        UNIT_ASSERT_VALUES_EQUAL(expired, 20);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 2);
+    }
+
     Y_UNIT_TEST(MissingOutcomeAllowsAnotherCallAfterTheRequestTimeout) {
         TFixture f;
         f.Fail();

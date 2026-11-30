@@ -1,7 +1,7 @@
 LIBRARY()
 
 SRCS(
-    basic_otel_log_sink.cpp
+    base_otel_log_sink.cpp
     full_otel_log_sink.cpp
 )
 

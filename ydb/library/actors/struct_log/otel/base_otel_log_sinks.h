@@ -43,7 +43,7 @@ class TBaseOtelLogSink : public ILogSink, public std::enable_shared_from_this<TB
 public:
     struct TOtelSettings {
         TString CollectorUri;
-        TString ScopeName = "ydb_structured_log";
+        TString ScopeName = "ydb";
         TDuration RpcTimeout = TDuration::Seconds(5);
 
         ui64 MaxFlushBatchSize = 1000;

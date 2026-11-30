@@ -5,9 +5,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <iostream>
-#include <sstream>
-#include <thread>
 
 namespace NActors::NStructuredLog {
 

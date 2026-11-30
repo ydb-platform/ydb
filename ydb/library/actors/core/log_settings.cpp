@@ -238,8 +238,10 @@ namespace NActors {
         }
 
         TSettings::~TSettings() {
-            for (auto sink: *Sinks) {
-                sink.second->Stop();
+            if (Sinks) {
+                for (auto sink: *Sinks) {
+                    sink.second->Stop();
+                }
             }
         }
 

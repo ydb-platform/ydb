@@ -232,6 +232,8 @@ void TLogSettingsConfigurator::ApplyComponentSettings(const TVector<NLog::TCompo
         settings.P = sink.Get##FROM();                                      \
     } else if (defaultSink != nullptr && defaultSink->Has##FROM()) {        \
         settings.P = defaultSink->Get##FROM();                              \
+    } else {                                                                \
+        settings.P = sink.Get##FROM();                                      \
     }
 
 #define SET_MS_PROPERTY_FROM(P, FROM)                                       \
@@ -297,8 +299,6 @@ std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::Cre
 }
 
 void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, const TActorContext &ctx) {
-    Y_UNUSED(config);
-
     auto* logSettings = static_cast<NLog::TSettings*>(ctx.LoggerSettings());
 
     NActors::NLog::TSettings::TLogSinkMap oldSinks, newSinks;
@@ -320,7 +320,6 @@ void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogCon
         }
     }
 
-    std::map<TString, NKikimrConfig::TLogConfig_TSink> result;
     std::set<TString> keys;
     for(const auto& sink: config.GetSink()) {
         if (&sink == defaultSinkPtr) {

@@ -492,7 +492,7 @@ message TLogConfig {
     optional bool EnableStructuredLogInJson = 17 [default = false];
 
     message TSink {
-        // General sin description: source and destination
+        // General sink description: source and destination
         optional string Source = 1;
         optional string Destination = 2;
 
@@ -510,7 +510,6 @@ message TLogConfig {
         optional uint32 RpcTimeout = 11 [default = 5000];
         optional uint32 FirstRetryTimeout = 12 [default = 100];
         optional uint32 MaxRetryTimeout = 13 [default = 5000];
-
     }
     repeated TSink Sink = 18;
 }

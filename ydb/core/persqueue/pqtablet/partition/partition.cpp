@@ -4288,6 +4288,8 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     const bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config)
         || MirroringEnabled(Config) != MirroringEnabled(config)
         || Config.GetSplitByPartitionKey() != config.GetSplitByPartitionKey();
+    const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
+    const bool metricsAreDisabled = config.HasMetricsLevel() && config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
 
     Config = std::move(config);
     PartitionConfig = GetPartitionConfig(Config);
@@ -4317,6 +4319,15 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
 
     TopicConverter = topicConverter;
     NewPartition = false;
+
+    if (metricsWereDisabled != metricsAreDisabled && AppData(ctx)->Counters) {
+        if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
+            SetupStreamCounters(ctx);
+        } else {
+            SetupTopicCounters(ctx);
+        }
+        UsersInfoStorage->SetupCounters(ctx);
+    }
 
     PQ_ENSURE(Config.GetPartitionConfig().GetTotalPartitions() > 0);
 

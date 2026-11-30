@@ -628,9 +628,13 @@ Y_UNIT_TEST_SUITE(KqpOlapSysView) {
         auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
         TKikimrRunner kikimr(settings);
 
-        TLocalHelper(kikimr.GetTestServer()).CreateTestOlapTable();
+        auto helper = TLocalHelper(kikimr.GetTestServer());
+        helper.CreateTestOlapTable();
         const auto describe = kikimr.GetTestClient().Describe(kikimr.GetTestServer().GetRuntime(), "/Root/olapStore/olapTable");
         const auto tablePathId = describe.GetPathId();
+        // A table in a store cannot be asked to compact, and the default planner, tiling-s, would leave so few portions
+        // alone: the store gets the planner that merges them by itself.
+        helper.SetForcedCompaction();
 
         for (ui64 i = 0; i < 10; ++i) {
             WriteTestData(kikimr, "/Root/olapStore/olapTable", 0, 1000000 + i * 10000, 2000);

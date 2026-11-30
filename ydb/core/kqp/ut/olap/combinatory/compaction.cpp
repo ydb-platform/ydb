@@ -98,11 +98,14 @@ TConclusionStatus TOneCompactionCommand::DoExecute(TKikimrRunner& kikimr) {
     auto controller = NYDBTest::TControllers::GetControllerAs<NYDBTest::NColumnShard::TController>();
     YDB_LOG_VERIFY(controller);
     YDB_LOG_VERIFY(!controller->IsBackgroundEnable(NKikimr::NYDBTest::ICSController::EBackground::Compaction));
-    // TSchemaCommand command;
-    // command.DeserializeFromString("ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `COMPACTION_PLANNER.CLASS_NAME`=`tiling++`,`COMPACTION_PLANNER.FEATURES`=`{'accumulator_trigger_portions':2}`)");
-    // YDB_LOG_VERIFY(command.Execute(kikimr).IsSuccess());
     const i64 compactions = controller->GetCompactionFinishedCounter().Val();
     controller->EnableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
+    if (Request) {
+        // answered once the table is compacted
+        Cerr << "EXECUTE: " << Request << Endl;
+        const auto result = kikimr.GetQueryClient().ExecuteQuery(Request, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
     const TInstant start = TInstant::Now();
     while (TInstant::Now() - start < TDuration::Seconds(60)) {
         if (compactions < controller->GetCompactionFinishedCounter().Val()) {

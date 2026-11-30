@@ -38,6 +38,17 @@ void SleepUntil(TTestActorRuntime& runtime, const TInstant deadline) {
     }
 }
 
+// The default planner, tiling-s, merges so few portions only on request. The request is answered once the table is
+// compacted, so compaction has to be enabled.
+void CompactTable(TKikimrRunner& kikimr) {
+    const auto result = kikimr.RunCall([&] {
+        return kikimr.GetQueryClient()
+            .ExecuteQuery("ALTER TABLE `/Root/ColumnTable` COMPACT;", NYdb::NQuery::TTxControl::NoTx())
+            .ExtractValueSync();
+    });
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+}
+
 class TDelayedSnapshotCleanupController: public NYDBTest::NColumnShard::TController {
 public:
     ui64 TargetTabletId = 0;
@@ -161,6 +172,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScanCleanup) {
         runtime.SimulateSleep(TDuration::Seconds(1));
         upsert("new");
         csController->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        CompactTable(kikimr);
         runtime.WaitFor("both target versions are compacted", [&] {
             return csController->ReplacementSnapshot && csController->DelayedSnapshot < *csController->ReplacementSnapshot;
         }, TDuration::Seconds(30));
@@ -307,6 +319,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScanCleanup) {
             // snapshot but stay on disk until cleanup, which is still switched off.
             const i64 compactionsBefore = csController->GetCompactionFinishedCounter().Val();
             csController->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
+            CompactTable(kikimr);
             runtime.WaitFor(
                 "compaction", [&] { return csController->GetCompactionFinishedCounter().Val() > compactionsBefore; }, TDuration::Seconds(30));
             compactedAt = runtime.GetCurrentTime();
@@ -476,6 +489,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScanCleanup) {
         {
             const i64 compactionsBefore = csController->GetCompactionFinishedCounter().Val();
             csController->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
+            CompactTable(kikimr);
             runtime.WaitFor(
                 "compaction", [&] { return csController->GetCompactionFinishedCounter().Val() > compactionsBefore; }, TDuration::Seconds(30));
             compactedAt = runtime.GetCurrentTime();
@@ -634,6 +648,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScanCleanup) {
         {
             const i64 compactionsBefore = csController->GetCompactionFinishedCounter().Val();
             csController->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
+            CompactTable(kikimr);
             runtime.WaitFor(
                 "compaction", [&] { return csController->GetCompactionFinishedCounter().Val() > compactionsBefore; }, TDuration::Seconds(30));
             compactedAt = runtime.GetCurrentTime();
@@ -770,6 +785,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScanCleanup) {
         {
             const i64 compactionsBefore = csController->GetCompactionFinishedCounter().Val();
             csController->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
+            CompactTable(kikimr);
             runtime.WaitFor(
                 "compaction", [&] { return csController->GetCompactionFinishedCounter().Val() > compactionsBefore; }, TDuration::Seconds(30));
             compactedAt = runtime.GetCurrentTime();

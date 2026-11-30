@@ -1244,6 +1244,9 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
             UPSERT INTO `/Root/ColumnWithTTLAndMinMaxIndex` (`id`, `ts`)
             SELECT CAST(item+1 AS Int32) AS `id`, $prev_year as `ts` FROM AS_TABLE($data1);
             )");
+        // Only compacted portions carry the index the tiering reads, and the default planner, tiling-s, merges the two
+        // writes only on request.
+        testHelper.ExecuteQuery("ALTER TABLE `/Root/ColumnWithTTLAndMinMaxIndex` COMPACT;");
         auto tableClient = testHelper.GetKikimr().GetTableClient();
         const TString activeTiersQuery = TStringBuilder()
             << "SELECT DISTINCT TierName FROM `" << tablePath << "/.sys/primary_index_portion_stats` WHERE Activity == 1";

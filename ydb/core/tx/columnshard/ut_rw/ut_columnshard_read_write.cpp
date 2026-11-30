@@ -2291,10 +2291,8 @@ Y_UNIT_TEST_SUITE(TColumnShardInit) {
 
         RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         csControllerGuard->EnableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
-        for (ui32 i = 0; i < 60 && !csControllerGuard->GetCompactionFinishedCounter().Val(); ++i) {
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new NColumnShard::TEvPrivate::TEvPeriodicWakeup(true));
-            runtime.SimulateSleep(TDuration::Seconds(1));
-        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            CompactTable(runtime, sender, tableId, /*forcedCompactionTxId=*/1), NKikimrTxDataShard::TEvCompactTableResult::OK);
         UNIT_ASSERT_GT(csControllerGuard->GetCompactionFinishedCounter().Val(), 0);
     }
 
@@ -3204,16 +3202,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         // The schemeshard's request carries the id of the forced compaction: the same id again is a retry, another one
         // a new forced compaction. The shard holds the request while there is work for it.
         const auto compactAndWait = [&](const ui64 forcedCompactionTxId) {
-            auto request = std::make_unique<TEvDataShard::TEvCompactTable>(/*ownerId=*/1, tableId);
-            request->Record.SetTxId(forcedCompactionTxId);
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, request.release());
-            TEvDataShard::TEvCompactTableResult::TPtr ev;
-            for (int i = 0; i < 120 && !ev; ++i) {
-                wakeup();
-                ev = runtime.GrabEdgeEvent<TEvDataShard::TEvCompactTableResult>(sender, TDuration::MilliSeconds(1));
-            }
-            UNIT_ASSERT(ev);
-            return ev->Get()->Record.GetStatus();
+            return CompactTable(runtime, sender, tableId, forcedCompactionTxId);
         };
 
         // Five overlapping writes form a stack on level 2.

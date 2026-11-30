@@ -474,6 +474,11 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
         settings.FeatureFlags.SetEnableTopicSchemaReplication(true);
         settings.PQConfig.ClearValidWriteSpeedLimitsKbPerSec();
         TTopicReplicationEnv env(true, settings);
+        auto& runtime = env.Setup.GetRuntime();
+        runtime.SetLogPriority(NKikimrServices::PQ_MIRRORER, NActors::NLog::PRI_DEBUG);
+        for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+            UNIT_ASSERT(runtime.GetAppData(node).FeatureFlags.GetEnableTopicSchemaReplication());
+        }
         const TString source = "/Root/schema_replication_source";
         const TString destination = "/Root/schema_replication_destination";
         env.Create(source, true);
@@ -546,7 +551,11 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
                 }
                 Sleep(TDuration::MilliSeconds(100));
             } while (TInstant::Now() < deadline);
-            UNIT_ASSERT_VALUES_EQUAL(actual.GetReplicatedConfigVersion(), expected.GetAlterVersion());
+            UNIT_ASSERT_VALUES_EQUAL_C(actual.GetReplicatedConfigVersion(), expected.GetAlterVersion(),
+                "Destination config: " << actual.ShortDebugString()
+                << "; source config: " << expected.GetPQTabletConfig().ShortDebugString()
+                << "; written: " << written << "; source read: " << sourceRead
+                << "; destination read: " << destinationRead << "; committed: " << committed);
             UNIT_ASSERT_GE(sourceRead, trafficCheckpoint);
             UNIT_ASSERT_GE(destinationRead, trafficCheckpoint);
             UNIT_ASSERT_GE(committed, trafficCheckpoint);

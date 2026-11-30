@@ -1094,6 +1094,63 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
         waitForLag(20);
     }
 
+    Y_UNIT_TEST_TWIN(DisabledMetricsPruneDroppedSnapshots, dropBeforeDisable) {
+        TTestContext tc;
+        TFinalizer finalizer(tc);
+        bool activeZone = false;
+        tc.Prepare("", [](TTestActorRuntime&) {}, activeZone, false, true);
+        tc.Runtime->SetScheduledLimit(10000);
+        TTabletPreparationParameters parameters{
+            .partitions = 1,
+            .metricsLevel = dropBeforeDisable ? METRICS_LEVEL_OBJECT : METRICS_LEVEL_DISABLED,
+            .AddDefaultConsumer = false,
+        };
+        PQTabletPrepare(parameters, {}, tc);
+        PQGetPartInfo(0, 0, tc);
+
+        THashSet<TString> publishedGroups;
+        auto observer = tc.Runtime->AddObserver<TEvTabletCounters::TEvTabletAddLabeledCounters>([&](auto& ev) {
+            if (ev->Get()->TabletID == tc.TabletId) {
+                publishedGroups.insert(ev->Get()->LabeledCounters->GetGroup());
+            }
+        });
+        const auto pipe = tc.Runtime->ConnectToPipe(tc.TabletId, tc.Edge, 0, GetPipeConfigWithRetries());
+        const auto report = [&](const TString& group) {
+            auto counters = CreateProtobufTabletLabeledCounters<EClientLabeledCounters_descriptor>(group, 0);
+            counters.GetCounters()[METRIC_COMMIT_MESSAGE_LAG].Set(10);
+            tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPQ::TEvPartitionLabeledCounters(TPartitionId(0), counters));
+        };
+        const TString activeGroup = "active/0/topic";
+        report(activeGroup);
+        THashSet<TString> removedGroups;
+        for (ui32 i = 0; i < 64; ++i) {
+            const TString group = TStringBuilder() << "removed-" << i << "/0/topic";
+            removedGroups.insert(group);
+            report(group);
+            tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPQ::TEvPartitionLabeledCountersDrop(TPartitionId(0), group));
+        }
+        // A response on the same pipe ensures all snapshots and drops have reached the tablet.
+        tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPersQueue::TEvOffsets());
+        TAutoPtr<IEventHandle> handle;
+        tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvOffsetsResponse>(handle);
+
+        parameters.metricsLevel = METRICS_LEVEL_DISABLED;
+        PQTabletPrepare(parameters, {}, tc);
+        ReadExportedLabeledCounters(tc);
+        publishedGroups.clear();
+        tc.Runtime->SimulateSleep(TDuration::Seconds(15));
+        UNIT_ASSERT(publishedGroups.empty());
+
+        // These synthetic groups are never refreshed by a partition: only its cached snapshot can be sent.
+        parameters.metricsLevel = METRICS_LEVEL_OBJECT;
+        PQTabletPrepare(parameters, {}, tc);
+        tc.Runtime->SimulateSleep(TDuration::Seconds(15));
+        UNIT_ASSERT(publishedGroups.contains(activeGroup));
+        for (const auto& group : removedGroups) {
+            UNIT_ASSERT_C(!publishedGroups.contains(group), group);
+        }
+    }
+
     Y_UNIT_TEST(WithdrawLabeledCountersPreservesOtherTabletInGroup) {
         TTestContext tc;
         TFinalizer finalizer(tc);

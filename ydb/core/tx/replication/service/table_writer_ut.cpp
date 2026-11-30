@@ -281,6 +281,51 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(afterCommit), "key = 1, value = direct\nkey = 2, value = local");
     }
 
+    Y_UNIT_TEST_TWIN(IndexBuildConsumesChecksumControls, AfterSwitch) {
+        TEnv env;
+        CreateIndexBuildTable(env);
+        NKikimrReplication::TLocalTableWriterSettings settings;
+        settings.SetIndexBuild(true);
+        if (AfterSwitch) {
+            settings.MutableIndexBuildProgress()->SetSwitchOffset(0);
+        }
+        auto writer = StartIndexBuildWriter(env, settings);
+        const TTopicMessage checkpoint({ 0, "", 0, {}, {}, nullptr, nullptr, 0, "", 3 },
+            R"({"checksum_checkpoint":{"ts":[200,1],"algorithm":"CityHash64","algorithm_version":1,"partition_count":1}})");
+        const auto skipped = env.Send<TEvService::TEvIndexBuildProgress>(writer, new TEvWorker::TEvData(0, "TestSource", { checkpoint }));
+        auto expected = settings.GetIndexBuildProgress();
+        expected.SetOffset(3);
+        UNIT_ASSERT_VALUES_EQUAL(skipped->Get()->Record.GetProgress().SerializeAsString(), expected.SerializeAsString());
+
+        // Replay the durable prefix, then consume the result and apply the following row in the same batch.
+        env.SendAsync(writer, new TEvents::TEvPoison());
+        *settings.MutableIndexBuildProgress() = skipped->Get()->Record.GetProgress();
+        writer = StartIndexBuildWriter(env, settings);
+        env.SendAsync(writer,
+            new TEvWorker::TEvData(0, "TestSource",
+                {
+                    checkpoint,
+                    TRecord(3, R"({"checksum_result":{"ts":[200,1],"algorithm":"CityHash64","algorithm_version":1,"status":"TIMEOUT"}})"),
+                    TRecord(4, R"({"key":[1],"update":{"value":"after"},"ts":[205,2]})"),
+                }));
+        if (AfterSwitch) {
+            const auto request = env.GetRuntime().GrabEdgeEvent<TEvService::TEvGetTxId>(env.GetSender());
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->Record.VersionsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(request->Get()->Record.GetVersions(0)), TRowVersion(205, 2));
+            env.SendAsync(writer, MakeTxIdResult({ { TRowVersion(210, 0), 123 } }));
+        } else {
+            TRowVersion(205, 2).ToProto(expected.MutableMaxVersion());
+        }
+        const auto applied = env.GetRuntime().GrabEdgeEvent<TEvService::TEvIndexBuildProgress>(env.GetSender());
+        expected.SetOffset(5);
+        UNIT_ASSERT_VALUES_EQUAL(applied->Get()->Record.GetProgress().SerializeAsString(), expected.SerializeAsString());
+        if (AfterSwitch) {
+            CommitWrites(env.GetRuntime(), { "/Root/Table" }, 123);
+        }
+        auto content = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(content), "key = 1, value = after");
+    }
+
     Y_UNIT_TEST(IndexBuildSeparatesLocalAndGlobalAssignmentsInFlight) {
         TEnv env;
         CreateConsistentTable(env);

@@ -93,9 +93,9 @@ public:
 
 class TGeneralCompactionCounters: public NColumnShard::TCommonCountersOwner {
 public:
-    /// The compaction levels that the per-level counters exist for; a level beyond them is a verify. tiling-s persists
-    /// levels up to 11 on its portions.
-    static constexpr ui32 CompactionLevelsLimit = 12;
+    /// The compaction levels that the per-level counters exist for; a portion with a level beyond them is a verify, so a
+    /// planner must not persist one.
+    static constexpr ui32 CompactionLevelsLimit = 10;
 
 private:
     using TBase = NColumnShard::TCommonCountersOwner;

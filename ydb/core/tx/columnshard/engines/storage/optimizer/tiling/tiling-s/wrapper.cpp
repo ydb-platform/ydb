@@ -25,9 +25,6 @@ namespace {
 
 using TCore = TSnapshotTiling<NArrow::TSimpleRow, TPortionInfo, TSnapshot>;
 
-// The top tree level, which a level task persists on its outputs, must have its compaction counters.
-static_assert(FIRST_TREE_LEVEL + NTiling::TILING_LAYERS_COUNT - 1 < NChanges::TGeneralCompactionCounters::CompactionLevelsLimit);
-
 TInstant CurrentInstant() {
     return HasAppData() ? AppDataVerified().TimeProvider->Now() : TInstant::Now();
 }
@@ -118,7 +115,10 @@ private:
         if (!toMove.empty()) {
             result->AddMovePortions(toMove);
         }
-        result->SetTargetCompactionLevel(task.TargetLevel);
+        // The level is persisted on the outputs. Only the line's level means anything to the planner, and the engine
+        // has per-level counters for a fixed range and aborts on a level outside it, also on a binary rolled back to:
+        // the tree levels beyond the range are persisted as the last level inside it.
+        result->SetTargetCompactionLevel(std::min<ui32>(task.TargetLevel, NChanges::TGeneralCompactionCounters::CompactionLevelsLimit - 1));
         result->SetPortionExpectedSize(Settings.PortionExpectedSize);
         result->SetTaskReason(ReasonName(task.Reason));
         for (const auto& cut : task.CheckPoints) {
@@ -297,12 +297,20 @@ private:
                 {"description", "the settings are not valid JSON"});
             return false;
         }
-        const auto status = Settings.DeserializeFromJson(json);
+        // The stored settings may come from another version, and a failure here keeps the tablet from starting: an
+        // unknown key is ignored, and settings that do not pass the validation give way to the defaults.
+        std::vector<TString> unknownKeys;
+        const auto status = Settings.DeserializeFromJson(json, &unknownKeys);
+        for (const auto& key : unknownKeys) {
+            YDB_LOG_WARN("",
+                {"event", "tiling-s_unknown_setting_ignored"},
+                {"key", key});
+        }
         if (status.IsFail()) {
             YDB_LOG_ERROR("",
-                {"error", "cannot parse tiling-s compaction planner from proto"},
+                {"error", "tiling-s settings from proto are not usable, the defaults are taken"},
                 {"description", status.GetErrorDescription()});
-            return false;
+            Settings = TSnapshotTilingSettings();
         }
         return true;
     }

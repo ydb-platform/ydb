@@ -56,7 +56,7 @@ We use the following symbols as abbreviations:
 1. 🚧 ㉖ **Fast analytical joins**
     * Block and scalar execution for column-oriented and row-oriented tables
     * Disk spilling when intermediate data exceeds available RAM
-    * Support for INNER, LEFT, SEMI and ANTI joins
+    * Support for `INNER JOIN`, `LEFT JOIN`, `LEFT SEMI JOIN` and `LEFT ONLY JOIN`
     * Join filters, including non-equality conditions
     * Non-equi joins without equality keys and CROSS JOIN
     * Support for decorrelated subqueries, including NULL-safe join keys

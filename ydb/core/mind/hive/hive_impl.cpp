@@ -1102,10 +1102,6 @@ void THive::Handle(TEvInterconnect::TEvNodeInfo::TPtr &ev) {
 void THive::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev) {
     for (const TEvInterconnect::TNodeInfo& node : ev->Get()->Nodes) {
         NodesInfo[node.NodeId] = node;
-        auto dataCenterId = node.Location.GetDataCenterId();
-        if (dataCenterId) {
-            DataCenters[dataCenterId]; // just create entry in hash map
-        }
     }
     MaybeLoadEverything();
 }

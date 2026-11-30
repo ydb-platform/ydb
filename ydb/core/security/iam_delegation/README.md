@@ -18,6 +18,7 @@ Restart the nodes one at a time to load the settings, then enable the feature.
 Before starting an older binary, disable the flag and restore every startup
 file it reads to the prior configuration. Older binaries reject the new section
 in either format, including a positional file overridden by YAML.
+Check cluster health after each node restart in both directions.
 
 Setup, revoke and polling share one standard `TBackoff` in the node service.
 Healthy calls run concurrently. A failure advances the version and deadline;

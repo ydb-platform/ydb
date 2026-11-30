@@ -1801,13 +1801,19 @@ NKikimrSSA::TProgram BuildDictionaryDistinctFilterProgram(const TestTableDescrip
     const ui32 messageId = table.GetColumnIds({ "message" }).front();
     const ui32 requestId = table.GetColumnIds({ "request_id" }).front();
     NKikimrSSA::TProgram program;
-    const ui32 predicateId = table.Schema.size() + 1;
+    const ui32 comparisonId = table.Schema.size() + 1;
+    const ui32 predicateId = comparisonId + 1;
     auto* assignment = program.AddCommand()->MutableAssign();
-    assignment->MutableColumn()->SetId(predicateId);
+    assignment->MutableColumn()->SetId(comparisonId);
     auto* function = assignment->MutableFunction();
     function->SetId(NKikimrSSA::TProgram::TAssignment::FUNC_CMP_EQUAL);
     function->AddArguments()->SetId(messageId);
     function->AddArguments()->SetId(requestId);
+    // Match KQP's explicit conversion of Arrow Boolean predicates for SSA logical operations.
+    auto* cast = program.AddCommand()->MutableAssign();
+    cast->MutableColumn()->SetId(predicateId);
+    cast->MutableFunction()->SetId(NKikimrSSA::TProgram::TAssignment::FUNC_CAST_TO_UINT8);
+    cast->MutableFunction()->AddArguments()->SetId(comparisonId);
     program.AddCommand()->MutableFilter()->MutablePredicate()->SetId(predicateId);
     program.AddCommand()->MutableProjection()->AddColumns()->SetId(messageId);
     program.AddCommand()->MutableDistinct()->MutableKeyColumn()->SetId(messageId);

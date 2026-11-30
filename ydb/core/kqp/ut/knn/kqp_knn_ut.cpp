@@ -170,11 +170,11 @@ Y_UNIT_TEST_SUITE(KqpKnn) {
             CREATE TABLE `/Root/EmbedderInput` (id Int32, text String, PRIMARY KEY (id));
         )", NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(table.IsSuccess(), table.GetIssues().ToString());
-        auto wrongKind = client.ExecuteQuery(TStringBuilder() << R"(
-            SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '/Root/EmbedderInput', 0).Status;
+        auto missingSecret = client.ExecuteQuery(TStringBuilder() << R"(
+            SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '/Root/missing_embedder_token', 0).Status;
         )", NQuery::TTxControl::NoTx()).ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(wrongKind.GetStatus(), EStatus::BAD_REQUEST, wrongKind.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(wrongKind.GetIssues().ToString(), "/Root/EmbedderInput");
+        UNIT_ASSERT_VALUES_EQUAL_C(missingSecret.GetStatus(), EStatus::BAD_REQUEST, missingSecret.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(missingSecret.GetIssues().ToString(), "/Root/missing_embedder_token");
 
         auto insert = client.ExecuteQuery(R"(
             UPSERT INTO `/Root/EmbedderInput` (id, text) VALUES (1, 'Молоко');

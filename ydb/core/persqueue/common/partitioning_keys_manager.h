@@ -22,7 +22,7 @@ struct TBasicPartitioningKeysManager {
     void Add(TKey key, ui64 weight);
     void Add(TKey key, ui64 weight, TInstant now);
     TKey GetMedianKey();
-    TVector<std::pair<TKey, ui64>> GetKeys(TInstant now);
+    TKey GetMedianKey(TInstant now);
     bool MoreThanOneKey(TInstant since);
     void Merge(const TBasicPartitioningKeysManager& other);
 
@@ -96,16 +96,11 @@ void TBasicPartitioningKeysManager<TKey>::Merge(const TBasicPartitioningKeysMana
 
 template <class TKey>
 TKey TBasicPartitioningKeysManager<TKey>::GetMedianKey() {
-    auto keysWithWeights = GetKeys(Now());
-    if (keysWithWeights.empty()) {
-        return {};
-    }
-
-    return NKll::GetQuantile(keysWithWeights, 0.5);
+    return GetMedianKey(Now());
 }
 
 template <class TKey>
-TVector<std::pair<TKey, ui64>> TBasicPartitioningKeysManager<TKey>::GetKeys(TInstant now) {
+TKey TBasicPartitioningKeysManager<TKey>::GetMedianKey(TInstant now) {
     RemoveOldSketches(now);
 
     TVector<std::pair<TKey, ui64>> keysWithWeights;
@@ -117,7 +112,12 @@ TVector<std::pair<TKey, ui64>> TBasicPartitioningKeysManager<TKey>::GetKeys(TIns
             }
         }
     }
-    return keysWithWeights;
+
+    if (keysWithWeights.empty()) {
+        return {};
+    }
+
+    return NKll::GetQuantile(keysWithWeights, 0.5);
 }
 
 template <class TKey>

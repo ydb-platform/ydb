@@ -99,7 +99,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtMedianKey) {
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(51).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(50).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenAllLoadIsOnOneKey) {
@@ -128,7 +128,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldIgnoreKeysOutsidePartitionRan
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(250).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(150).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldOrderKeysByTypeWhenBytesOrderDiffers) {
@@ -136,6 +136,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldOrderKeysByTypeWhenBytesOrder
     auto manager = CreateManager();
     WriteKeys(*manager, 256, 257, 512);
     WriteKeys(*manager, 2, 3, 512);
+    WriteKeys(*manager, 1000, 1001, 512);
 
     // when
     const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
@@ -210,7 +211,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldKeepSplitBoundaryWithinOneSec
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(51).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(50).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldRefreshSplitBoundaryAfterOneSecond) {
@@ -226,5 +227,5 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldRefreshSplitBoundaryAfterOneS
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(1001).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(100).GetBuffer());
 }

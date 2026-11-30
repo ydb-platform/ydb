@@ -1,17 +1,15 @@
 #include "key_range_autopartitioning_manager.h"
+#include "key_range_partition_key.h"
 
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/persqueue/common/partitioning_keys_manager.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/public/utils.h>
-#include <ydb/core/scheme/scheme_borders.h>
-#include <ydb/core/scheme/scheme_types_defs.h>
 #include <ydb/library/actors/core/log.h>
 
 #include <library/cpp/time_provider/time_provider.h>
 
-#include <util/generic/algorithm.h>
-#include <util/generic/size_literals.h>
+#include <util/generic/utility.h>
 
 #include <optional>
 
@@ -21,72 +19,10 @@ namespace {
 
 using TSlidingWindow = NSlidingWindow::TSlidingWindow<NSlidingWindow::TSumOperation<ui64>>;
 
-constexpr size_t MaxPartitionKeySize = 1_KB;
-
-struct TPartitionKey {
-    TSerializedCellVec Key;
-    TConstArrayRef<NScheme::TTypeInfo> KeyTypes;
-
-    int Compare(const TSerializedCellVec& bound) const {
-        return ComparePrefixBorders(KeyTypes,
-            Key.GetCells(), PrefixModeLeftBorderInclusive,
-            bound.GetCells(), PrefixModeLeftBorderInclusive);
-    }
-
-    friend bool operator<(const TPartitionKey& lhs, const TPartitionKey& rhs) {
-        return lhs.Compare(rhs.Key) < 0;
-    }
-
-    friend bool operator==(const TPartitionKey& lhs, const TPartitionKey& rhs) {
-        return lhs.Compare(rhs.Key) == 0;
-    }
-};
-
-std::optional<TPartitionKey> ParsePartitionKey(const TString& key, TConstArrayRef<NScheme::TTypeInfo> keyTypes) {
-    TSerializedCellVec cells;
-    if (key.empty() || key.size() > MaxPartitionKeySize || !TSerializedCellVec::TryParse(key, cells)
-        || cells.GetCells().size() != keyTypes.size())
-    {
-        return std::nullopt;
-    }
-    for (size_t i = 0; i < keyTypes.size(); ++i) {
-        if (NScheme::HasUnexpectedValueSize(cells.GetCells()[i], keyTypes[i])) {
-            return std::nullopt;
-        }
-    }
-    return TPartitionKey{std::move(cells), keyTypes};
-}
-
-bool IsInside(const TPartitionKey& key, const TPartitionKeyRange& range) {
-    return (!range.FromBound || range.FromBound->GetCells().empty() || key.Compare(*range.FromBound) >= 0)
-        && (!range.ToBound || range.ToBound->GetCells().empty() || key.Compare(*range.ToBound) < 0);
-}
-
 TPartitionKeyRange GetPartitionKeyRange(const NKikimrPQ::TPQTabletConfig& config, ui32 partitionId) {
     const auto* partition = GetPartitionConfig(config, partitionId);
     AFL_ENSURE(partition)("partition_id", partitionId);
     return TPartitionKeyRange::Parse(partition->GetKeyRange());
-}
-
-std::optional<TString> FindSplitBoundary(TVector<std::pair<TPartitionKey, ui64>> keys) {
-    Sort(keys);
-    ui64 totalBytes = 0;
-    for (const auto& [_, bytes] : keys) {
-        totalBytes += bytes;
-    }
-
-    std::optional<TString> boundary;
-    ui64 bestHeavierBytes = totalBytes;
-    ui64 leftBytes = 0;
-    for (size_t i = 0; i < keys.size(); ++i) {
-        const ui64 heavierBytes = Max(leftBytes, totalBytes - leftBytes);
-        if (leftBytes && keys[i - 1].first < keys[i].first && heavierBytes < bestHeavierBytes) {
-            boundary = keys[i].first.Key.GetBuffer();
-            bestHeavierBytes = heavierBytes;
-        }
-        leftBytes += keys[i].second;
-    }
-    return boundary;
 }
 
 class TKeyRangeAutopartitioningManager : public IAutopartitioningManager {
@@ -106,8 +42,8 @@ public:
     void OnWrite(const TString&, ui64 bytes, ui64, const TString& key) override {
         const auto now = TAppData::TimeProvider->Now();
         WrittenBytes->Update(bytes, now);
-        auto partitionKey = ParsePartitionKey(key, KeyTypes);
-        if (partitionKey && IsInside(*partitionKey, Range)) {
+        auto partitionKey = TKeyRangePartitionKey::Parse(key, KeyTypes);
+        if (partitionKey && partitionKey->IsInside(Range)) {
             WrittenKeys->Add(std::move(*partitionKey), bytes, now);
         }
     }
@@ -124,7 +60,7 @@ public:
         }
         const auto now = TAppData::TimeProvider->Now();
         if (BoundaryTime + SplitBoundaryTtl <= now) {
-            Boundary = FindSplitBoundary(WrittenKeys->GetKeys(now));
+            Boundary = FindSplitBoundary(now);
             BoundaryTime = now;
         }
         return Boundary ? NKikimrPQ::EScaleStatus::NEED_SPLIT : NKikimrPQ::EScaleStatus::NORMAL;
@@ -164,6 +100,17 @@ private:
         return writeLoadPercent >= strategy.GetScaleUpPartitionWriteSpeedThresholdPercent();
     }
 
+    std::optional<TString> FindSplitBoundary(TInstant now) {
+        if (!WrittenKeys->MoreThanOneKey(now - GetWindow(Config))) {
+            return std::nullopt;
+        }
+        const auto median = WrittenKeys->GetMedianKey(now);
+        if (median.Key.GetCells().empty() || !median.IsStrictlyInside(Range)) {
+            return std::nullopt;
+        }
+        return median.Key.GetBuffer();
+    }
+
     void RecreateWindows() {
         const auto window = GetWindow(Config);
         WrittenBytes.ConstructInPlace(window, Precision);
@@ -175,7 +122,7 @@ private:
     const TPartitionKeyRange Range;
 
     TMaybe<TSlidingWindow> WrittenBytes;
-    TMaybe<TBasicPartitioningKeysManager<TPartitionKey>> WrittenKeys;
+    TMaybe<TBasicPartitioningKeysManager<TKeyRangePartitionKey>> WrittenKeys;
 
     std::optional<TString> Boundary;
     TInstant BoundaryTime;

@@ -2,8 +2,6 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <util/generic/algorithm.h>
-
 namespace NKikimr::NPQ {
 
 Y_UNIT_TEST_SUITE(TPartitioningKeysManagerCommonTest) {
@@ -72,7 +70,7 @@ Y_UNIT_TEST(CreatesNewSketchWhenWindowAdvances) {
     UNIT_ASSERT(m.GetMedianKey() != 0);
 }
 
-Y_UNIT_TEST(ShouldReturnKeysWithWeightsWhenTheyAreInsideWindow) {
+Y_UNIT_TEST(ShouldReturnMedianKeyWhenKeysAreInsideWindow) {
     // given
     TPartitioningKeysManager m(1, TDuration::Seconds(4));
     const TInstant t0 = TInstant::Now();
@@ -80,28 +78,23 @@ Y_UNIT_TEST(ShouldReturnKeysWithWeightsWhenTheyAreInsideWindow) {
     m.Add(9, 32, t0);
 
     // when
-    auto keys = m.GetKeys(t0 + TDuration::Seconds(1));
+    const auto median = m.GetMedianKey(t0 + TDuration::Seconds(1));
 
     // then
-    Sort(keys);
-    UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2u);
-    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(keys[0].first), 7u);
-    UNIT_ASSERT_VALUES_EQUAL(keys[0].second, 16u);
-    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(keys[1].first), 9u);
-    UNIT_ASSERT_VALUES_EQUAL(keys[1].second, 32u);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(median), 9u);
 }
 
-Y_UNIT_TEST(ShouldNotReturnKeysWhenWindowExpires) {
+Y_UNIT_TEST(ShouldReturnEmptyMedianKeyWhenWindowExpires) {
     // given
     TPartitioningKeysManager m(1, TDuration::Seconds(1));
     const TInstant t0 = TInstant::Now();
     m.Add(7, 16, t0);
 
     // when
-    const auto keys = m.GetKeys(t0 + TDuration::Seconds(2));
+    const auto median = m.GetMedianKey(t0 + TDuration::Seconds(2));
 
     // then
-    UNIT_ASSERT(keys.empty());
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(median), 0u);
 }
 
 } // Y_UNIT_TEST_SUITE(TPartitioningKeysManagerCommonTest)

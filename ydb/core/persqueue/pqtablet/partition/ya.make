@@ -5,6 +5,7 @@ SRCS(
     consumer_offset_tracker.cpp
     deduplication_write_queue.cpp
     key_range_autopartitioning_manager.cpp
+    key_range_partition_key.cpp
     message_id_deduplicator.cpp
     offload_actor.cpp
     ownerinfo.cpp

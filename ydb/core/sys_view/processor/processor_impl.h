@@ -314,13 +314,13 @@ private:
     static constexpr size_t BatchSizeLimit = 4 << 20;
     // interval of db counters processing
     static constexpr TDuration ProcessCountersInterval = TDuration::Seconds(5);
-    // interval of db labeled counters processing
-    static constexpr TDuration ProcessLabeledCountersInterval = TDuration::Seconds(60);
     // interval of sending next navigate request
     static constexpr TDuration SendNavigateInterval = TDuration::Seconds(5);
 
     const TDuration TotalInterval;
     const TDuration CollectInterval;
+    // Match the node service's labeled reporting interval, including FAST test mode.
+    const TDuration ProcessLabeledCountersInterval;
 
     TString Database;
 

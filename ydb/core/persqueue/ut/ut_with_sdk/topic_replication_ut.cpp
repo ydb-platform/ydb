@@ -427,7 +427,13 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
         TTopicReplicationEnv env;
 =======
     Y_UNIT_TEST(ReplicateSchemaWhileWritingReadingAndCommitting) {
-        using namespace NYdb::NTopic;
+        using NYdb::NTopic::ECodec;
+        using NYdb::NTopic::TAlterTopicSettings;
+        using NYdb::NTopic::TReadSessionEvent;
+        using NYdb::NTopic::TReadSessionSettings;
+        using NYdb::NTopic::TSessionClosedEvent;
+        using NYdb::NTopic::TTopicReadSettings;
+        using NYdb::NTopic::TWriteSessionSettings;
         auto settings = NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings();
         settings.FeatureFlags.SetEnableTopicSchemaReplication(true);
         settings.PQConfig.ClearValidWriteSpeedLimitsKbPerSec();
@@ -459,7 +465,7 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
             }
             return data;
         };
-        const auto drain = [&](const auto& reader, ui64& received, bool commit) {
+        const auto drain = [&](const std::shared_ptr<NYdb::NTopic::IReadSession>& reader, ui64& received, bool commit) {
             while (auto event = reader->GetEvent(false)) {
                 if (auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
                     start->Confirm(received);

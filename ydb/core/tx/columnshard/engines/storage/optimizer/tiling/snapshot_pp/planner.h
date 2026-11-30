@@ -115,8 +115,8 @@ struct TBySnapshot {
 /// The node's time as a snapshot, supplied by the adapter; SettledBefore is Now minus the settle time.
 template <std::totally_ordered TSnapshot>
 struct TClock {
-    /// The engine's snapshot has no default constructor but a Zero(); the tests use plain integers. A zero clock settles
-    /// nothing, so no advance target exists until the adapter has set the clock.
+    /// The engine's snapshot has no default constructor but a Zero(); the tests use plain integers. Before the adapter
+    /// sets the clock no real snapshot is settled, so the advance has no target.
     static TSnapshot Origin() {
         if constexpr (requires { TSnapshot::Zero(); }) {
             return TSnapshot::Zero();
@@ -198,8 +198,8 @@ struct TTask {
 /// old that intersects nothing in the line enters the line at once.
 /// The inputs of a task are handed out when it is taken: they leave the structures that tasks are composed from until
 /// the engine removes them, or until a task request finds them unlocked, which means that the task was aborted.
-/// A forced compaction (ALTER TABLE ... COMPACT) puts a marker at the clock: until S passes it the advance works
-/// whatever the delay settings say, and then the planner is back to its settings.
+/// A forced compaction (ALTER TABLE ... COMPACT) puts a marker at the snapshot of its request: until the request is
+/// answered the advance works up to the marker whatever the delay settings say.
 /// TPortion must provide GetPortionId, IndexKeyStart, IndexKeyEnd, GetTotalBlobBytes, GetTotalRawBytes, GetCompactionLevel,
 /// GetProduced and RecordSnapshotMin; the unit tests use a plain struct, the engine uses TPortionInfo.
 template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
@@ -268,13 +268,15 @@ public:
         RefreshCounters(touched);
     }
 
-    /// The advance as a source moves with the clock, so the node's overload level is published again. A stalled advance
-    /// is asked again after the retry period: a lock released without a portion change leaves no other trace.
+    /// The advance as a source moves with the clock, so the node's overload level is published again. The targets that
+    /// the scan found blocked are asked again once per retry period, stalled or not: a lock released without a portion
+    /// change leaves no other trace.
     void UpdateClock(const TClock& clock) {
         Clock = clock;
-        if (AdvanceStalled && StalledAt < Clock.Now && SnapshotDistanceSeconds(StalledAt, Clock.Now) >= Settings.StallRetry.Seconds()) {
-            AdvanceStalled = false;
+        if (AdvanceScanFrom && AdvanceScanSince < Clock.Now &&
+            SnapshotDistanceSeconds(AdvanceScanSince, Clock.Now) >= Settings.StallRetry.Seconds()) {
             ResetAdvanceScan();
+            AdvanceStalled = false;
         }
         PublishHighestLevel();
     }
@@ -306,7 +308,6 @@ public:
         const TLockMemo memo(isLocked);
         const TIsLocked cached(memo);
         Resync(cached);
-        CheckForcedCompaction();
 
         // The sources in priority order, composed one at a time until one succeeds; at equal priorities the tree levels
         // from the bottom, then the accumulator, then the advance. A level or the accumulator below the node's gap is
@@ -460,7 +461,6 @@ public:
     void StallAdvance() {
         if (!AdvanceStalled) {
             AdvanceStalled = true;
-            StalledAt = Clock.Now;
             PublishHighestLevel();
         }
     }
@@ -535,34 +535,36 @@ public:
         RefreshCounters(touched);
     }
 
-    /// A forced compaction (ALTER TABLE ... COMPACT) puts the marker at the clock: until S passes it the advance is a
-    /// source whatever the delay trigger, and the gap rule does not hold it back. The same operation again is a retry and
-    /// changes nothing; another operation moves the marker to the clock.
-    void StartForcedCompaction(const ui64 operationId) {
+    /// A forced compaction (ALTER TABLE ... COMPACT) puts the marker at the snapshot of its request: while the marker is
+    /// there the advance is a source for the targets at or below it whatever the delay trigger, and the gap rule does not
+    /// hold it back. The same operation again is a retry and changes nothing, also after its end; another operation
+    /// moves the marker.
+    void StartForcedCompaction(const ui64 operationId, const TSnapshot& marker) {
         if (ForcedOperationId == operationId) {
             return;
         }
         ForcedOperationId = operationId;
-        ForcedMarker = Clock.Now;
+        ForcedMarker = marker;
         // A new request asks the blocked targets again.
         AdvanceStalled = false;
         ResetAdvanceScan();
         PublishHighestLevel();
     }
 
+    /// The request is answered: back to the settings. The requester ends the mode, not the planner, because the request
+    /// may wait for more than compaction and get new portions below the marker meanwhile, as a CASCADE rewrite does.
+    void FinishForcedCompaction() {
+        if (ForcedMarker) {
+            ForcedMarker.reset();
+            PublishHighestLevel();
+        }
+    }
+
     /// Whether the forced compaction has work left: a portion outside the line at or below the marker, inputs of running
-    /// tasks included. Drops the marker when there is none, which ends the forced mode. Not to be asked in the middle
+    /// tasks included; a lone small portion has nothing to merge with and does not count. Not to be asked in the middle
     /// of a batch of changes, where a task's inputs may be gone while its outputs are still to come.
-    bool CheckForcedCompaction() {
-        if (!ForcedMarker) {
-            return false;
-        }
-        if (!IsSettledForForcedRequest() && !(*ForcedMarker < (*Outside.begin())->RecordSnapshotMin())) {
-            return true;
-        }
-        ForcedMarker.reset();
-        PublishHighestLevel();
-        return false;
+    bool NeedsForcedCompaction() const {
+        return ForcedMarker && !IsSettledForForcedRequest() && !(*ForcedMarker < (*Outside.begin())->RecordSnapshotMin());
     }
 
     const std::optional<TSnapshot>& GetForcedMarker() const {
@@ -799,10 +801,9 @@ private:
     std::optional<TSnapshot> Y;
     TClock Clock;
     bool FirstLoad = true;
-    /// Set when the advance was asked and composed nothing; cleared by any portion change or restored input, and by the
-    /// clock after the retry period.
+    /// Set when the advance was asked and composed nothing; cleared by any portion change or restored input, and when
+    /// the scan starts over.
     bool AdvanceStalled = false;
-    TSnapshot StalledAt = TClock::Origin();
     /// The marker of the forced compaction and the operation that put it, see StartForcedCompaction.
     std::optional<TSnapshot> ForcedMarker;
     std::optional<ui64> ForcedOperationId;
@@ -812,9 +813,10 @@ private:
     /// Where the advance's scan of the settled targets resumes. Every target before it was found blocked by the last scan
     /// and stays blocked until a removal, a restored input, an addition to the line or an addition that sorts before the
     /// position; each of those resets it. Fresh writes sort after it, so they do not bring the blocked targets back into
-    /// the scan. A lock released without any of those events is noticed at the next one, or when the stall retry
-    /// period passes. Mutable: the const composition path sets it.
+    /// the scan. A lock released without any of those events is noticed at the next one, or when the scan starts over,
+    /// one retry period after the position was first saved. Mutable: the const composition path sets it.
     mutable std::optional<TConstPtr> AdvanceScanFrom;
+    mutable TSnapshot AdvanceScanSince = TClock::Origin();
 
     static bool IsTracked(const TPortion& p) {
         switch (p.GetProduced()) {
@@ -878,6 +880,13 @@ private:
 
     void ResetAdvanceScan() const {
         AdvanceScanFrom.reset();
+    }
+
+    void SaveAdvanceScan(const TConstPtr& position) const {
+        if (!AdvanceScanFrom) {
+            AdvanceScanSince = Clock.Now;
+        }
+        AdvanceScanFrom = position;
     }
 
     /// The answers of the engine's locks manager, kept for one request: the lock state is fixed within it, the same
@@ -1128,16 +1137,16 @@ private:
                 continue;
             }
             if (auto task = ComposeAdvance(Registry.at(candidate->GetPortionId()), isLocked)) {
-                AdvanceScanFrom = candidate;
+                SaveAdvanceScan(candidate);
                 return std::make_pair(std::move(*task), candidate);
             }
         }
         // Blocked up to the first target that is not settled or is beyond the marker, or to the end: the last one is
         // looked at again, cheaply, so that the position stays inside the set.
         if (it != OutsideUnlocked.end()) {
-            AdvanceScanFrom = *it;
+            SaveAdvanceScan(*it);
         } else if (!OutsideUnlocked.empty()) {
-            AdvanceScanFrom = *std::prev(it);
+            SaveAdvanceScan(*std::prev(it));
         }
         return std::nullopt;
     }
@@ -1228,6 +1237,10 @@ private:
         std::vector<typename TStartSorted::const_iterator> StartNext;
         std::vector<std::optional<TCandidate>> StartHeads;
 
+        /// How many more heads may be passed over, and the start of the head the walk stopped at when none was left.
+        ui64 SkipsLeft;
+        std::optional<TKey> SkipLimitAt;
+
         TCandidate Make(const TConstPtr& p, const bool line) const {
             TKey effectiveStart = p->IndexKeyStart();
             if (effectiveStart < Left) {
@@ -1266,6 +1279,7 @@ private:
             , TargetId(targetId)
             , IsLocked(isLocked)
             , LineNext(owner.Line.lower_bound(left))
+            , SkipsLeft(owner.IdealSweepSteps())
         {
             for (ui8 level = FIRST_TREE_LEVEL; level <= Owner.Settings.TopLevel(); ++level) {
                 const TTreeLevel& treeLevel = Owner.TreeLevelAt(level);
@@ -1287,6 +1301,10 @@ private:
                 }
             }
             std::sort(Stack.begin(), Stack.end(), SweepsBefore);
+        }
+
+        const std::optional<TKey>& GetSkipLimitAt() const {
+            return SkipLimitAt;
         }
 
         /// The next candidate starting at or before the border, in sweep order; nothing when every remaining one starts
@@ -1319,6 +1337,11 @@ private:
                     return std::nullopt;
                 }
                 if (best->Skip) {
+                    if (SkipsLeft == 0) {
+                        SkipLimitAt = best->EffectiveStart;
+                        return std::nullopt;
+                    }
+                    --SkipsLeft;
                     StartHeads[source].reset();
                     continue;
                 }
@@ -1358,6 +1381,8 @@ private:
     /// the cut window would then hold nothing but a prefix of the target. When the portion that does not fit covers the left
     /// border itself, no cut leaves a non-empty window, so the window closes at the end of the first line portion, before
     /// it when none was taken, or at the target's end without the line.
+    /// Locked tree portions inside the window are passed over, up to as many as the dry sweep may consider; beyond that
+    /// the window is cut too.
     std::optional<TWindow> SweepWindow(TTask& task, const TConstPtr& target, TIsLocked isLocked) const {
         const TKey start = target->IndexKeyStart();
         const TKey end = target->IndexKeyEnd();
@@ -1405,6 +1430,17 @@ private:
                 window.Right = candidate->End;
             }
         }
+        // Too many locked portions inside the window to pass over: the window is cut where the walk stopped, which is
+        // as good a place as any, since everything that starts before it is taken or locked.
+        if (!window.Cut && cursors.GetSkipLimitAt()) {
+            if (!neighbourTaken) {
+                return std::nullopt;
+            }
+            window.Cut = *cursors.GetSkipLimitAt();
+            window.Complete = false;
+            window.IdealCapped = true;
+            task.StopCause = EStopCause::PortionsLimit;
+        }
         // Sweep on without taking anything, to learn what the uncut window would cost. The walk is diagnostic, hence
         // the caps.
         window.IdealBytes = task.Bytes;
@@ -1430,6 +1466,9 @@ private:
                     break;
                 }
                 consider(*candidate);
+            }
+            if (cursors.GetSkipLimitAt()) {
+                window.IdealCapped = true;
             }
         }
         if (window.Cut && !(window.Left < *window.Cut)) {
@@ -1488,7 +1527,8 @@ private:
         task.CheckPoints = std::move(kept);
     }
 
-    /// A normal-size target: the window swept from the target; a target that intersects nothing is a metadata move. The
+    /// A normal-size target: the window swept from the target; a target with nothing to take is a metadata move, and the
+    /// line is checked again when the move lands. The
     /// output carries the line's level when line portions were taken, so the slice inside the window enters the line
     /// whatever its snapshot; otherwise it keeps the target's level and the arrival rule admits the slice with the
     /// target's rows, old enough and free of the line.

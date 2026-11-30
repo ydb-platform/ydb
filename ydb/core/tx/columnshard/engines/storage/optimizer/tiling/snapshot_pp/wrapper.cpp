@@ -200,16 +200,19 @@ protected:
         return Core.GetSchedulingPriority().value_or(TOptimizationPriority::Zero());
     }
 
-    /// Forced compaction (ALTER TABLE ... COMPACT): the core puts its marker at the clock and compacts up to it whatever
-    /// the delay settings say; a repeated request of the same operation changes nothing.
-    void DoStartForcedCompaction(const ui64 operationId) override {
-        Core.UpdateClock(BuildClock());
-        Core.StartForcedCompaction(operationId);
+    /// Forced compaction (ALTER TABLE ... COMPACT): until the request is answered the core compacts up to the request's
+    /// snapshot whatever the delay settings say; a repeated request of the same operation changes nothing.
+    void DoStartForcedCompaction(const ui64 operationId, const TSnapshot& marker) override {
+        Core.StartForcedCompaction(operationId, marker);
     }
 
-    /// The request waits while a portion at or below the marker is outside the line, inputs of running tasks included.
+    void DoFinishForcedCompaction() override {
+        Core.FinishForcedCompaction();
+    }
+
+    /// The request waits while a portion at or below its snapshot is outside the line, inputs of running tasks included.
     bool DoNeedCompaction() const override {
-        return Core.CheckForcedCompaction();
+        return Core.NeedsForcedCompaction();
     }
 
     bool DoIsOverloaded() const override {

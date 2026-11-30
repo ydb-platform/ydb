@@ -7,6 +7,7 @@
 #include <ydb/core/tx/columnshard/common/limits.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
 #include <ydb/core/tx/columnshard/common/portion.h>
+#include <ydb/core/tx/columnshard/common/snapshot.h>
 
 #include <ydb/library/accessor/positive_integer.h>
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -242,9 +243,13 @@ protected:
         return TConclusionStatus::Success();
     }
 
-    // Forced compaction (ALTER TABLE ... COMPACT) is requested; the same operationId again is a retry of the request
-    // being served. For a planner with a forced mode (tiling-s), which lasts until NeedCompaction() answers false.
-    virtual void DoStartForcedCompaction(const ui64 /*operationId*/) {
+    // Forced compaction (ALTER TABLE ... COMPACT), for a planner with a forced mode (tiling-s). Start: the operation
+    // and the shard's snapshot at its first request; the same operationId again is a retry and changes nothing.
+    // Finish: the request is answered.
+    virtual void DoStartForcedCompaction(const ui64 /*operationId*/, const TSnapshot& /*requestSnapshot*/) {
+    }
+
+    virtual void DoFinishForcedCompaction() {
     }
 
     // Forced compaction (ALTER TABLE ... COMPACT): is there still something to compact before the request is answered?
@@ -335,8 +340,12 @@ public:
         return DoCheckWriteData();
     }
 
-    void StartForcedCompaction(const ui64 operationId) {
-        DoStartForcedCompaction(operationId);
+    void StartForcedCompaction(const ui64 operationId, const TSnapshot& requestSnapshot) {
+        DoStartForcedCompaction(operationId, requestSnapshot);
+    }
+
+    void FinishForcedCompaction() {
+        DoFinishForcedCompaction();
     }
 
     bool NeedCompaction() const {

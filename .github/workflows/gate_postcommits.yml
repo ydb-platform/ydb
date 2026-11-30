@@ -38,12 +38,6 @@ jobs:
             | select($waiting > 60 and $waiting <= $max_age)
           ] | length
         ' <<<"$queued_json")
-        ignored_stale=$(jq --argjson max_age "$max_age_seconds" '
-          [.workflow_runs[]
-            | select((.name // "") == "PR-check")
-            | select((now - (.updated_at | fromdate)) > $max_age)
-          ] | length
-        ' <<<"$queued_json")
         echo "Queue size: $queue_size"
         echo "Queue threshold: ${{ vars.POSTCOMMIT_QUEUE_THRESHOLD }}"
 
@@ -59,8 +53,6 @@ jobs:
 
         echo "gate_action=${gate_action}" >> "$GITHUB_OUTPUT"
         echo "queue_size=${queue_size}" >> "$GITHUB_OUTPUT"
-        echo "max_age_hours=${max_age_hours}" >> "$GITHUB_OUTPUT"
-        echo "ignored_stale=${ignored_stale}" >> "$GITHUB_OUTPUT"
 
         echo "Requesting a list of runners to update labels..."
         j1=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -Ls -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{secrets.GH_PERSONAL_ACCESS_TOKEN}}" \
@@ -98,6 +90,5 @@ jobs:
         GATE_ACTION: ${{ steps.gate.outputs.gate_action }}
         QUEUE_SIZE: ${{ steps.gate.outputs.queue_size }}
         QUEUE_THRESHOLD: ${{ vars.POSTCOMMIT_QUEUE_THRESHOLD }}
-        MAX_AGE_HOURS: ${{ steps.gate.outputs.max_age_hours }}
-        IGNORED_STALE: ${{ steps.gate.outputs.ignored_stale }}
+        POSTCOMMIT_GATE_CONFIG: ${{ vars.POSTCOMMIT_GATE_CONFIG }}
       run: bash .github/scripts/ci/postcommit_gate_summary.sh

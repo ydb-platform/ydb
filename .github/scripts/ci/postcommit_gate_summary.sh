@@ -8,12 +8,16 @@ set -euo pipefail
 : "${GATE_ACTION:?}"
 : "${QUEUE_SIZE:?}"
 : "${QUEUE_THRESHOLD:?}"
-: "${MAX_AGE_HOURS:?}"
-: "${IGNORED_STALE:?}"
 
 API_VERSION="${GITHUB_API_VERSION:-2022-11-28}"
 SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
-max_age_seconds=$(jq -n --argjson h "$MAX_AGE_HOURS" '$h * 3600')
+
+gate_config="${POSTCOMMIT_GATE_CONFIG:-}"
+if [ -z "$gate_config" ]; then
+  gate_config='{}'
+fi
+max_age_hours=$(jq -r '.ignore_pr_check_older_than_hours // 6' <<<"$gate_config")
+max_age_seconds=$(jq -n --argjson h "$max_age_hours" '$h * 3600')
 
 api_get() {
   local url=$1
@@ -49,6 +53,7 @@ pr_check_items=$(jq --argjson max_age "$max_age_seconds" '
   | sort_by(-.waiting_seconds)
 ' <<<"$queued_json")
 pr_check_queue_size=$(jq 'length' <<<"$pr_check_items")
+ignored_stale=$(jq '[.[] | select(.ignored)] | length' <<<"$pr_check_items")
 
 postcommit_fetch_ok=1
 postcommit_queued_json=$(api_get \
@@ -93,10 +98,10 @@ postcommit_queue_size=$(jq 'length' <<<"$postcommit_items")
   echo "|---|---|"
   echo "| Decision | **${GATE_ACTION}** |"
   echo "| Queue size | ${QUEUE_SIZE} (vars.POSTCOMMIT_QUEUE_THRESHOLD=${QUEUE_THRESHOLD}) |"
-  echo "| Max age filter | ${MAX_AGE_HOURS}h (vars.POSTCOMMIT_GATE_CONFIG.ignore_pr_check_older_than_hours) |"
-  echo "| Ignored stale PR-check | ${IGNORED_STALE} |"
+  echo "| Max age filter | ${max_age_hours}h (vars.POSTCOMMIT_GATE_CONFIG.ignore_pr_check_older_than_hours) |"
+  echo "| Ignored stale PR-check | ${ignored_stale} |"
   echo ""
-  echo "### Queued PR-check (>60s): ${pr_check_queue_size} total, ${QUEUE_SIZE} in queue, ${IGNORED_STALE} ignored"
+  echo "### Queued PR-check (>60s): ${pr_check_queue_size} total, ${QUEUE_SIZE} in queue, ${ignored_stale} ignored"
   echo ""
   if (( pr_check_queue_size > 0 )); then
     echo "| Gate | Waiting | Run |"

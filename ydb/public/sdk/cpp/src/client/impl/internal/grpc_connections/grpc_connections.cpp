@@ -558,79 +558,69 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
 TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
-    request.set_snapshot_hash(dbState->DiscoverySnapshotHash.data(), dbState->DiscoverySnapshotHash.size());
-    const bool polling = !request.snapshot_hash().empty();
-    const auto started = std::chrono::steady_clock::now();
-
-    TRpcRequestSettings rpcSettings;
     IQueueClientContextPtr context;
-    if (DiscoveryLongPolling_) {
-        if (!TryCreateContext(context)) {
-            return NThreading::MakeFuture(TListEndpointsResult{{}, MakeClientStoppedStatus()});
-        }
-        dbState->DiscoveryPollContext = context;
-        rpcSettings.DiscoveryRequest = polling ? TRpcRequestSettings::TDiscoveryRequest::LongPoll
-            : TRpcRequestSettings::TDiscoveryRequest::Snapshot;
+    if (DiscoveryLongPolling_ && !TryCreateContext(context)) {
+        return NThreading::MakeFuture(TListEndpointsResult{{}, MakeClientStoppedStatus()});
     }
+    const auto hash = dbState->EndpointPool.GetSnapshotHash(context);
+    request.set_snapshot_hash(hash.data(), hash.size());
 
     auto promise = NThreading::NewPromise<TListEndpointsResult>();
 
-    auto extractor = [promise]
+    auto extractor = [promise, executor = ResponseQueue_, longPolling = DiscoveryLongPolling_]
         (google::protobuf::Any* any, TPlainStatus status) mutable {
             Ydb::Discovery::ListEndpointsResult result;
             if (any) {
                 any->UnpackTo(&result);
             }
             TListEndpointsResult val{result, status};
-            promise.SetValue(std::move(val));
+            if (longPolling && NYdbGrpc::IsGRpcCompletionThread()) {
+                executor->Post([promise, val = std::move(val)]() mutable { promise.SetValue(std::move(val)); });
+            } else {
+                promise.SetValue(std::move(val));
+            }
         };
 
-    rpcSettings.Deadline = TDeadline::AfterDuration(polling ? TDeadline::SafeDurationCast(DiscoveryLongPollTimeout_) : GET_ENDPOINTS_TIMEOUT);
+    TRpcRequestSettings rpcSettings;
+    if (DiscoveryLongPolling_) {
+        rpcSettings.Discovery = hash.empty() ? TRpcRequestSettings::EDiscovery::Snapshot : TRpcRequestSettings::EDiscovery::LongPoll;
+    }
+    rpcSettings.Deadline = TDeadline::AfterDuration(hash.empty() ? GET_ENDPOINTS_TIMEOUT : TDeadline::SafeDurationCast(DiscoveryLongPollTimeout_));
     rpcSettings.IncludeObservabilityInBuildInfo = true;
 
     RunDeferred<Ydb::Discovery::V1::DiscoveryService, Ydb::Discovery::ListEndpointsRequest, Ydb::Discovery::ListEndpointsResponse>(
         std::move(request),
         extractor,
         &Ydb::Discovery::V1::DiscoveryService::Stub::AsyncListEndpoints,
-        dbState,
+        dbState->shared_from_this(),
         INITIAL_DEFERRED_CALL_DELAY,
-        rpcSettings,
-        context);
+        rpcSettings, context);
 
-    return promise.GetFuture().Apply([this, strong = std::move(dbState), driverScope = DriverScope_, started, polling, context = std::move(context)]
-        (NThreading::TFuture<TListEndpointsResult> future) mutable {
-        const bool pollCancelled = context && context->IsCancelled();
+    std::weak_ptr<TDbDriverState> weakState = dbState;
+
+    auto driverScope = DriverScope_;
+    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), longPoll = !hash.empty(), context = std::move(context)](NThreading::TFuture<TListEndpointsResult> future) mutable {
+        const bool cancelled = context && context->IsCancelled();
         context.reset();
+        auto strong = weakState.lock();
         auto result = future.ExtractValue();
-        driverScope->RunGuarded(
+        return driverScope->RunGuarded(
             [&] {
-                // A local deadline while waiting for credentials has no transport endpoint.
-                const bool rpcExpired = polling && !result.DiscoveryStatus.Endpoint.empty()
-                    && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED;
-                const bool cancelledLocally = pollCancelled && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED;
-                if (result.DiscoveryStatus.IsTransportError() && !rpcExpired && !cancelledLocally) {
+                if ((longPoll && !result.DiscoveryStatus.Endpoint.empty() && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED)
+                    || (cancelled && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED)) {
+                    result.Unchanged = true;
+                    return NThreading::MakeFuture<TListEndpointsResult>(std::move(result));
+                }
+                if (strong && result.DiscoveryStatus.IsTransportError()) {
                     strong->StatCollector.IncDiscoveryFailDueTransportError();
                 }
                 result = MutateDiscovery(std::move(result), strong.get());
-                const bool expired = rpcExpired && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED;
-                if (!expired) {
-                    if (strong->DiscoveryMode == EDiscoveryMode::Sync) {
-                        std::unique_lock lock(strong->LastDiscoveryStatusRWLock);
-                        strong->LastDiscoveryStatus = result.DiscoveryStatus;
-                    }
-                    if (!DiscoveryLongPolling_) {
-                        return;
-                    }
-                    strong->DiscoverySnapshotHash = result.DiscoveryStatus.Ok() ? std::string(result.Result.snapshot_hash()) : std::string{};
+                if (!DiscoveryLongPolling_) {
+                    result.Result.clear_snapshot_hash();
                 }
-                const bool repeat = expired || !strong->DiscoverySnapshotHash.empty();
-                if (repeat) {
-                    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started);
-                    result.NextPoll = ScheduleFuture(polling ? TDuration::MilliSeconds(100) - TDuration(elapsed) : TDuration::Zero());
-                }
+                return NThreading::MakeFuture<TListEndpointsResult>(std::move(result));
             },
-            [] {});
-        return result;
+            [&] { return NThreading::MakeFuture<TListEndpointsResult>(std::move(result)); });
     });
 }
 

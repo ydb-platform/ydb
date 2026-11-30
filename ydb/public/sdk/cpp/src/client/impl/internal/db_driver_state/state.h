@@ -62,11 +62,6 @@ public:
     const TSslCredentials SslCredentials;
     IInternalClient* Client;
     TEndpointPool EndpointPool;
-    std::atomic<bool> LongPolling{false};
-    // A background RPC keeps the state alive. Only a client owner can start the next poll.
-    std::weak_ptr<TDbDriverState> DiscoveryOwner;
-    std::weak_ptr<NYdbGrpc::IQueueClientContext> DiscoveryPollContext;
-    std::string DiscoverySnapshotHash;
     // StopCb allow client to subscribe for notifications from lower layer
     std::mutex NotifyCbsLock;
     std::array<std::vector<TCb>, static_cast<size_t>(ENotifyType::COUNT)> NotifyCbs;

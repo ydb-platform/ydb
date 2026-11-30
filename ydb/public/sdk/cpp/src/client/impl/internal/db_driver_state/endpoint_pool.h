@@ -9,7 +9,6 @@
 #include <ydb/public/sdk/cpp/src/client/impl/endpoints/endpoints.h>
 
 #include <library/cpp/threading/future/future.h>
-#include <util/generic/function_ref.h>
 
 #include <mutex>
 
@@ -18,22 +17,31 @@ namespace NYdb::inline Dev {
 struct TListEndpointsResult {
     Ydb::Discovery::ListEndpointsResult Result;
     TPlainStatus DiscoveryStatus;
-    NThreading::TFuture<bool> NextPoll = {};
+    bool Unchanged = false;
 };
 
 using TAsyncListEndpointsResult = NThreading::TFuture<TListEndpointsResult>;
+using TListEndpointsResultProvider = std::function<TAsyncListEndpointsResult()>;
+
+struct TEndpointUpdateResult {
+    std::vector<std::string> Removed;
+    TPlainStatus DiscoveryStatus;
+    bool Unchanged = false;
+};
 
 class TEndpointPool {
 public:
-    explicit TEndpointPool(TDbDriverState& state);
-    // Reserve a waiter only after checking the poll type. A skipped poll or refused reservation returns an empty future.
-    NThreading::TFuture<TPlainStatus> UpdateAsync(bool background = false, TFunctionRef<bool()> tryReserve = [] { return true; });
+    TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
+    ~TEndpointPool();
+    std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(bool forUserRequest = false);
+    std::string GetSnapshotHash(const std::shared_ptr<NYdbGrpc::IQueueClientContext>& poll = {});
+    void CancelLongPoll();
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
     TDuration TimeSinceLastUpdate() const;
     void BanEndpoint(const std::string& endpoint);
     void BanNodeId(std::uint64_t nodeId);
     int GetPessimizationRatio();
-    void RestorePriorities() { Elector_.RestorePriorities(); }
+    bool HasPessimizedEndpoints() const { return Elector_.HasPessimizedEndpoints(); }
     bool LinkObjToEndpoint(const TEndpointKey& endpoint, TEndpointObj* obj, const void* tag);
     void ForEachEndpoint(const TEndpointElectorSafe::THandleCb& cb, const void* tag) const;
     void ForEachLocalEndpoint(const TEndpointElectorSafe::THandleCb& cb, const void* tag) const;
@@ -50,10 +58,12 @@ private:
     EPileState GetPileState(const Ydb::Bridge::PileState::State& state) const;
 
 private:
-    TDbDriverState& State_;
+    TListEndpointsResultProvider Provider_;
     std::mutex Mutex_;
+    std::string SnapshotHash_;
+    std::shared_ptr<NYdbGrpc::IQueueClientContext> PollContext_;
     TEndpointElectorSafe Elector_;
-    NThreading::TPromise<TPlainStatus> DiscoveryPromise_;
+    NThreading::TPromise<TEndpointUpdateResult> DiscoveryPromise_;
     std::atomic_uint64_t LastUpdateTime_;
     const TBalancingPolicy::TImpl BalancingPolicy_;
 

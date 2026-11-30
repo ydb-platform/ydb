@@ -63,17 +63,7 @@ struct TListEndpointsOptions {
     TSet<TString> Services;
     bool Ssl = false;
     bool AllowWait = true;
-
-    bool HasFilter() const {
-        return !EndpointId.empty() || !Services.empty();
-    }
-
-    auto FilterKey() const {
-        return std::tie(EndpointId, Services);
-    }
 };
-
-struct TFilteredSnapshot;
 
 class TCachedMessageData {
 public:
@@ -85,7 +75,6 @@ public:
     TEvStateStorage::TEvBoardInfo::EStatus Status;
     TString SnapshotHash;
     TString SnapshotHashSsl;
-    std::shared_ptr<TFilteredSnapshot> FilteredView;
 
 public:
     TCachedMessageData(const TString& cachedMessage, const TString& cachedMessageSsl,
@@ -110,13 +99,12 @@ public:
         , BridgeInfo(bridgeInfo)
         , Status(status)
     {
-        UpdateCache(InfoEntries, nameserviceResponse, bridgeInfo, endpointId, services, longPolling);
+        UpdateCache(nameserviceResponse, bridgeInfo, endpointId, services, longPolling);
     }
 
-    bool UpdateEntries(TMap<TActorId, TEvStateStorage::TBoardInfoEntry>&& newInfoEntries);
+    void UpdateEntries(TMap<TActorId, TEvStateStorage::TBoardInfoEntry>&& newInfoEntries);
 
-    void UpdateCache(const TMap<TActorId, TEvStateStorage::TBoardInfoEntry>& entries,
-                        const THolder<TEvInterconnect::TEvNodeInfo>& nameserviceResponse,
+    void UpdateCache(const THolder<TEvInterconnect::TEvNodeInfo>& nameserviceResponse,
                         const TBridgeInfo::TPtr& bridgeInfo,
                         const TString& endpointId = {},
                         const TSet<TString>& services = {}, bool longPolling = false);
@@ -137,6 +125,8 @@ IActor* CreateDiscoverer(
     bool returnSerializedMessage,
     const TActorId& replyTo,
     const TActorId& cacheId, std::shared_ptr<const NDiscovery::TListEndpointsOptions> options = {});
+
+bool IsDiscoveryLongPollingEnabled();
 
 // Used to reduce number of requests to Board
 IActor* CreateDiscoveryCache(const TString& endpointId = {}, const TMaybe<TActorId>& nameserviceActorId = {}, bool longPolling = false);

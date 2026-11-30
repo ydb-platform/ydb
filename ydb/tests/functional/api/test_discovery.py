@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
 import abc
-from contextlib import ExitStack
 import six
 import time
 import logging
 
 import grpc
 import pytest
-import yatest.common
 from hamcrest import assert_that, is_, not_
 
 from ydb.public.api.grpc.ydb_discovery_v1_pb2_grpc import DiscoveryServiceStub
@@ -16,7 +14,7 @@ from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.common import types
-from ydb.tests.library.common.wait_for import wait_for
+from ydb.tests.library.common.wait_for import retry_assertions, wait_for
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 
@@ -68,71 +66,6 @@ def wait_until_discovery_includes_all_slot_ports(
             % (sorted(required), last_observed["ports"], last_observed["debug_details"])
         ),
     )
-
-
-def _discovery_snapshot(reply):
-    assert reply.operation.status == StatusIds.SUCCESS
-    result = discovery.ListEndpointsResult()
-    assert reply.operation.result.Unpack(result)
-    return result
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_discovery_long_poll_hash(enabled):
-    config = KikimrConfigGenerator(
-        nodes=2, erasure=types.Erasure.NONE,
-        extra_feature_flags=["enable_discovery_long_polling"] if enabled else [],
-    )
-    if enabled:
-        config.yaml_config["grpc_config"]["max_in_flight"] = 4
-    with ExitStack() as resources:
-        cluster = KiKiMR(config).start()
-        resources.callback(cluster.stop)
-        ports = {n.grpc_port for n in cluster.nodes.values()}
-        rpcs = [DiscoveryServiceStub(resources.enter_context(grpc.insecure_channel(n.endpoint))).ListEndpoints
-                for n in cluster.nodes.values()]
-
-        def request(snapshot_hash=b""):
-            return discovery.ListEndpointsRequest(database="/Root", snapshot_hash=snapshot_hash)
-
-        def snapshot_hash(reply):
-            result = _discovery_snapshot(reply)
-            assert ports <= {ep.port for ep in result.endpoints}
-            return result.snapshot_hash
-
-        def initial_hashes(expected=enabled):
-            try:
-                values = [snapshot_hash(rpc(request(), timeout=5)) for rpc in rpcs]
-                return values if len(set(values)) == 1 and bool(values[0]) == expected else None
-            except (grpc.RpcError, AssertionError):
-                return None
-
-        hashes = yatest.common.wait_for(initial_hashes, timeout=20, sleep_time=0.2)
-        for rpc, current in zip(rpcs, hashes):
-            assert snapshot_hash(rpc(request(b"stale"), timeout=5)) == current
-        long_component = "x" * 4101
-        for token in (b"", b"stale"):
-            for root, status in (("/Root", StatusIds.BAD_REQUEST), ("/UnknownDomain", StatusIds.NOT_FOUND)):
-                invalid = discovery.ListEndpointsRequest(database=f"{root}/{long_component}", snapshot_hash=token)
-                assert rpcs[0](invalid, timeout=5).operation.status == status
-        if not enabled:
-            cluster.client.add_config_item("FeatureFlags { EnableDiscoveryLongPolling: true }")
-            hashes = yatest.common.wait_for(lambda: initial_hashes(True), timeout=20, sleep_time=0.2)
-
-        polls = [rpc.future(request(peer), timeout=25) for rpc, peer in zip(rpcs, reversed(hashes))]
-        expiring = rpcs[0].future(request(hashes[0]), timeout=5)
-        if enabled:
-            with pytest.raises(grpc.FutureTimeoutError):
-                expiring.result(timeout=0.5)
-            assert rpcs[0](request(hashes[0]), timeout=2).operation.status == StatusIds.OVERLOADED
-            assert snapshot_hash(rpcs[0](request(b"stale"), timeout=2)) == hashes[0]
-            assert snapshot_hash(rpcs[0](request(), timeout=2)) == hashes[0]
-        with pytest.raises(grpc.RpcError) as expired:
-            expiring.result()
-        assert expired.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
-        assert polls[0].cancel()
-        cluster.client.add_config_item("FeatureFlags { EnableDiscoveryLongPolling: false }")
-        assert not snapshot_hash(polls[1].result(timeout=10))
 
 
 class TestDiscoveryExtEndpoint(object):
@@ -238,7 +171,7 @@ class TestDiscoveryExtEndpoint(object):
 class AbstractTestDiscoveryFaultInjection(object):
     @classmethod
     def setup_class(cls):
-        cls.cluster = KiKiMR(configurator=KikimrConfigGenerator(extra_feature_flags=["enable_discovery_long_polling"]))
+        cls.cluster = KiKiMR()
         cls.cluster.start()
         cls.database_name = '/Root/database'
         cls.logger = logger.getChild(cls.__name__)
@@ -360,22 +293,7 @@ class AbstractTestDiscoveryFaultInjection(object):
 
 class TestDiscoveryFaultInjectionSlotStop(AbstractTestDiscoveryFaultInjection):
     def inject_fault(self, slot):
-        with grpc.insecure_channel(self.cluster.nodes[1].endpoint) as channel:
-            list_endpoints = DiscoveryServiceStub(channel).ListEndpoints
-            request = discovery.ListEndpointsRequest(database=self.database_name)
-            request.snapshot_hash = _discovery_snapshot(list_endpoints(request, timeout=5)).snapshot_hash
-            assert request.snapshot_hash
-            pending = [list_endpoints.future(request, timeout=25) for _ in range(2)]
-            with pytest.raises(grpc.FutureTimeoutError):
-                pending[0].result(timeout=1)
-            slot.stop()
-            expected = {s.grpc_port for s in self.cluster.slots.values()} - {slot.grpc_port}
-            replies = [call.result() for call in pending]
-            replies.append(list_endpoints(request, timeout=5))  # Same hash, requested after the board changed.
-            for reply in replies:
-                result = _discovery_snapshot(reply)
-                assert {ep.port for ep in result.endpoints} == expected
-                assert result.snapshot_hash != request.snapshot_hash
+        slot.stop()
 
     def extract_fault(self, slot):
         slot.start()
@@ -388,7 +306,9 @@ class TestDiscoveryFaultInjectionSlotStop(AbstractTestDiscoveryFaultInjection):
 class TestMirror3DCDiscovery(object):
     @classmethod
     def setup_class(cls):
-        cls.cluster = KiKiMR(KikimrConfigGenerator(erasure=types.Erasure.MIRROR_3_DC, use_in_memory_pdisks=False))
+        cls.cluster = KiKiMR(KikimrConfigGenerator(
+            erasure=types.Erasure.MIRROR_3_DC, use_in_memory_pdisks=False, extra_feature_flags=["enable_discovery_long_polling"],
+        ))
         cls.cluster.start()
 
     @classmethod
@@ -429,8 +349,45 @@ class TestMirror3DCDiscovery(object):
 
         ensure_locality("Initial discovery")
 
-        for idx in range(1, 10, 3):
-            self.cluster.nodes[idx].stop()
+        def snapshot(reply):
+            assert reply.operation.status == StatusIds.SUCCESS
+            result = discovery.ListEndpointsResult()
+            assert reply.operation.result.Unpack(result)
+            return result
+
+        request = discovery.ListEndpointsRequest(database="/Root")
+        nodes = self.cluster.nodes
+        with grpc.insecure_channel(nodes[1].endpoint) as local, grpc.insecure_channel(nodes[2].endpoint) as remote:
+            discover = DiscoveryServiceStub(remote).ListEndpoints
+
+            def full_snapshot(rpc):
+                result = snapshot(rpc(request, timeout=5))
+                assert {ep.port for ep in result.endpoints} == {node.grpc_port for node in nodes.values()}
+                return result
+
+            first = retry_assertions(lambda: full_snapshot(DiscoveryServiceStub(local).ListEndpoints))
+            peer = retry_assertions(lambda: full_snapshot(discover))
+            assert first.self_location != peer.self_location
+            assert first.snapshot_hash and first.snapshot_hash == peer.snapshot_hash
+            request.snapshot_hash = first.snapshot_hash
+            with pytest.raises(grpc.RpcError) as expired:
+                discover(request, timeout=1)
+            assert expired.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+            cancelled = discover.future(request, timeout=30)
+            with pytest.raises(grpc.FutureTimeoutError):
+                cancelled.result(timeout=0.25)
+            assert cancelled.cancel()
+            pending = discover.future(request, timeout=30)
+            with pytest.raises(grpc.FutureTimeoutError):
+                pending.result(timeout=0.25)
+            stopped_ports = {nodes[idx].grpc_port for idx in range(1, 10, 3)}
+            for idx in range(1, 10, 3):
+                nodes[idx].stop()
+            changed = snapshot(pending.result())
+            missing = {ep.port for ep in first.endpoints} - {ep.port for ep in changed.endpoints}
+            assert missing and missing <= stopped_ports
+            assert changed.snapshot_hash and changed.snapshot_hash != first.snapshot_hash
+            assert snapshot(discover(request, timeout=5)).snapshot_hash != first.snapshot_hash
 
         for _ in range(6):
             try:

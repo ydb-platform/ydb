@@ -1,31 +1,49 @@
 #define INCLUDE_YDB_INTERNAL_H
 #include "endpoint_pool.h"
-#include "state.h"
+#include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
 namespace NYdb::inline Dev {
 
-TEndpointPool::TEndpointPool(TDbDriverState& state)
-    : State_(state)
+TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client)
+    : Provider_(provider)
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
-    , BalancingPolicy_(state.Client->GetBalancingSettings())
+    , BalancingPolicy_(client->GetBalancingSettings())
 {}
 
-NThreading::TFuture<TPlainStatus> TEndpointPool::UpdateAsync(bool background, TFunctionRef<bool()> tryReserve) {
-    NThreading::TFuture<TPlainStatus> future;
+TEndpointPool::~TEndpointPool() {
+    try {
+        NThreading::TFuture<TEndpointUpdateResult> future;
+        {
+            std::lock_guard guard(Mutex_);
+            if (DiscoveryPromise_.Initialized()) {
+               future = DiscoveryPromise_.GetFuture();
+            }
+        }
+        if (future.Initialized()) {
+            future.Wait();
+        }
+    } catch (...) {
+        Y_ABORT("Unexpected exception from endpoint pool dtor");
+    }
+}
+
+std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::UpdateAsync(bool forUserRequest) {
+    NThreading::TFuture<TEndpointUpdateResult> future;
     {
         std::lock_guard guard(Mutex_);
-        if (background != State_.LongPolling || !tryReserve()) {
+        if (forUserRequest && !SnapshotHash_.empty()) {
             return {};
         }
         if (DiscoveryPromise_.Initialized()) {
-            return DiscoveryPromise_.GetFuture();
+            return {DiscoveryPromise_.GetFuture(), false};
+        } else {
+            DiscoveryPromise_ = NThreading::NewPromise<TEndpointUpdateResult>();
+            future = DiscoveryPromise_.GetFuture();
         }
-        DiscoveryPromise_ = NThreading::NewPromise<TPlainStatus>();
-        future = DiscoveryPromise_.GetFuture();
     }
-    auto state = State_.shared_from_this();
-    state->Client->GetEndpoints(state).Subscribe([this, state = std::move(state)](const TAsyncListEndpointsResult& future) mutable {
+    auto handler = [this](const TAsyncListEndpointsResult& future) {
         TListEndpointsResult result = future.GetValue();
+        std::vector<std::string> removed;
         if (result.DiscoveryStatus.Status == EStatus::SUCCESS) {
             std::vector<TEndpointRecord> records;
             // Is used to convert float to integer load factor
@@ -99,36 +117,52 @@ NThreading::TFuture<TPlainStatus> TEndpointPool::UpdateAsync(bool background, TF
                 }
             }
             LastUpdateTime_ = TInstant::Now().MicroSeconds();
-            [[maybe_unused]] auto removed = Elector_.SetNewState(std::move(records));
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-            state->Client->DeleteChannels(removed);
-#endif
+            removed = Elector_.SetNewState(std::move(records));
         }
-        const bool repeat = result.NextPoll.Initialized();
-        if (state->LongPolling && !repeat && !result.DiscoveryStatus.Ok()) {
-            LastUpdateTime_ = 0;
-        }
-        NThreading::TPromise<TPlainStatus> promise;
+        NThreading::TPromise<TEndpointUpdateResult> promise;
         {
             std::lock_guard guard(Mutex_);
-            state->LongPolling = repeat;
+            if (!SnapshotHash_.empty() && !result.DiscoveryStatus.Ok() && !result.Unchanged) {
+                LastUpdateTime_ = 0; // Retry a failed poll with ordinary discovery.
+            }
+            const bool cancelled = PollContext_ && PollContext_->IsCancelled();
+            PollContext_.reset();
+            if (cancelled || !result.Unchanged) {
+                SnapshotHash_ = result.DiscoveryStatus.Ok() ? std::string(result.Result.snapshot_hash()) : std::string{};
+            }
             DiscoveryPromise_.Swap(promise);
         }
-        state->SignalDiscoveryCompleted();
-        promise.SetValue(std::move(result.DiscoveryStatus));
-        if (repeat) {
-            result.NextPoll.Subscribe([weak = state->DiscoveryOwner](const auto& ready) {
-                if (auto next = weak.lock(); ready.GetValue() && next) {
-                    next->EndpointPool.UpdateAsync(true);
-                }
-            });
-        }
-    });
-    return future;
+        promise.SetValue({std::move(removed), result.DiscoveryStatus, result.Unchanged});
+    };
+
+    Provider_().Subscribe(handler);
+    return {future, true};
 }
 
 TEndpointRecord TEndpointPool::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {
     return Elector_.GetEndpoint(preferredEndpoint, onlyPreferred);
+}
+
+std::string TEndpointPool::GetSnapshotHash(const std::shared_ptr<NYdbGrpc::IQueueClientContext>& poll) {
+    std::lock_guard guard(Mutex_);
+    if (poll) {
+        PollContext_ = poll;
+    }
+    return SnapshotHash_;
+}
+
+void TEndpointPool::CancelLongPoll() {
+    std::shared_ptr<NYdbGrpc::IQueueClientContext> poll;
+    {
+        std::lock_guard guard(Mutex_);
+        poll = PollContext_;
+        if (!poll) {
+            SnapshotHash_.clear();
+        }
+    }
+    if (poll) {
+        poll->Cancel();
+    }
 }
 
 TDuration TEndpointPool::TimeSinceLastUpdate() const {

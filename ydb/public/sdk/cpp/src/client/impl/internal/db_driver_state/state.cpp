@@ -40,7 +40,12 @@ TDbDriverState::TDbDriverState(
     , DiscoveryMode(discoveryMode)
     , SslCredentials(sslCredentials)
     , Client(client)
-    , EndpointPool(*this)
+    , EndpointPool([this, client]() mutable {
+        // this callback will be called just after shared_ptr initialization
+        // so this call is safe
+        auto self = shared_from_this();
+        return client->GetEndpoints(self);
+    }, client)
     , StatCollector(
         database,
         client->GetMetricRegistry(),
@@ -115,7 +120,7 @@ void TDbDriverState::SignalDiscoveryCompleted() {
 
 TPeriodicCb CreatePeriodicDiscoveryTask(TDbDriverState::TPtr driverState) {
     auto weak = std::weak_ptr<TDbDriverState>(driverState);
-    return [weak, nextRestore = TInstant::Zero()](NYdb::NIssue::TIssues&&, EStatus status) mutable {
+    return [weak, nextCheck = std::chrono::steady_clock::time_point{}](NYdb::NIssue::TIssues&&, EStatus status) mutable {
         if (status != EStatus::SUCCESS) {
             return false;
         }
@@ -125,27 +130,47 @@ TPeriodicCb CreatePeriodicDiscoveryTask(TDbDriverState::TPtr driverState) {
             return false;
         } else {
 
+            const bool longPoll = !strong->EndpointPool.GetSnapshotHash().empty();
+            if (!longPoll) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now < nextCheck) {
+                    return true;
+                }
+                nextCheck = now + DISCOVERY_RECHECK_PERIOD;
+            }
+
             bool pessThreshold = strong->EndpointPool.GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD;
             bool expiration = strong->EndpointPool.TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD;
 
-            if (strong->LongPolling) {
-                const auto now = TInstant::Now();
-                if (pessThreshold || (expiration && now >= nextRestore)) {
-                    strong->EndpointPool.RestorePriorities();
-                    nextRestore = now + ENDPOINT_UPDATE_PERIOD;
-                }
-                return true;
+            if (longPoll && (pessThreshold || (expiration && strong->EndpointPool.HasPessimizedEndpoints()))) {
+                strong->EndpointPool.CancelLongPoll(); // Refresh locally penalized endpoints with ordinary discovery.
             }
-
-            if (pessThreshold) {
+            if (!longPoll && pessThreshold) {
                 strong->StatCollector.IncDiscoveryDuePessimization();
             }
-            if (expiration) {
+            if (!longPoll && expiration) {
                 strong->StatCollector.IncDiscoveryDueExpiration();
             }
 
-            if (pessThreshold || expiration) {
-                strong->EndpointPool.UpdateAsync();
+            if (longPoll || pessThreshold || expiration) {
+                auto asyncResult = strong->EndpointPool.UpdateAsync();
+                // true - we were first who run UpdateAsync
+                if (asyncResult.second) {
+                    auto cb = [strong = strong->shared_from_this()](const NThreading::TFuture<TEndpointUpdateResult>& future) {
+                        const auto& updateResult = future.GetValue();
+                        if (updateResult.Unchanged) {
+                            return;
+                        }
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+                        strong->Client->DeleteChannels(updateResult.Removed);
+#endif
+                        if (strong->DiscoveryMode == EDiscoveryMode::Sync) {
+                            std::unique_lock guard(strong->LastDiscoveryStatusRWLock);
+                            strong->LastDiscoveryStatus = updateResult.DiscoveryStatus;
+                        }
+                    };
+                    asyncResult.first.Subscribe(std::move(cb));
+                }
             }
         }
         return true;
@@ -200,45 +225,35 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
             return strongState;
         }
         {
+            auto forget = [this, key] {
+                std::unique_lock lock(Lock_);
+                States_.erase(key);
+                Notify_.notify_all();
+            };
+
             auto [it, inserted] = States_.try_emplace(key); // creates empty weak_ptr
             auto& weakState = it->second;
             lock.unlock(); // temporarily release lock
 
             try {
                 Y_ABORT_UNLESS(inserted);
-                auto forget = [this, key] {
-                    std::unique_lock lock(Lock_);
-                    States_.erase(key);
-                    Notify_.notify_all();
-                };
-                auto state = std::make_unique<TDbDriverState>(
-                    quotedDatabase, discoveryEndpoint, discoveryMode, sslCredentials, DiscoveryClient_);
+                auto state = std::make_unique<TDbDriverState>(quotedDatabase, discoveryEndpoint, discoveryMode, sslCredentials, DiscoveryClient_);
                 if (discoveryLongPolling && discoveryMode != EDiscoveryMode::Off) {
-                    // Only an opted-in client needs ownership independent of a background poll.
-                    auto rpcState = TDbDriverStatePtr(std::move(state));
-                    strongState = TDbDriverStatePtr(rpcState.get(), [forget, rpcState](TDbDriverState*) mutable {
+                    // An in-flight poll owns its RPC state, but only client handles keep discovery running.
+                    auto rpc = TDbDriverStatePtr(std::move(state));
+                    strongState = TDbDriverStatePtr(rpc.get(), [rpc, forget](TDbDriverState*) mutable {
                         forget();
-                        if (auto poll = rpcState->DiscoveryPollContext.lock()) {
-                            poll->Cancel();
-                        }
-                        rpcState.reset();
+                        rpc->EndpointPool.CancelLongPoll();
+                        rpc.reset();
                     });
-                    rpcState->DiscoveryOwner = strongState;
                 } else {
-                    strongState = TDbDriverStatePtr(state.release(), [forget](TDbDriverState* state) {
-                        forget();
-                        delete state;
-                    });
+                    strongState = TDbDriverStatePtr(state.release(), [forget](TDbDriverState* p) { forget(); delete p; });
                 }
 
                 strongState->InitCredentials(
                     credentialsProviderFactory
                         ? std::move(credentialsProviderFactory)
                         : CreateInsecureCredentialsProviderFactory());
-
-                if (discoveryMode != EDiscoveryMode::Off) {
-                    DiscoveryClient_->AddPeriodicTask(CreatePeriodicDiscoveryTask(strongState), DISCOVERY_RECHECK_PERIOD);
-                }
             } catch (...) {
                 lock.lock();
                 Y_ABORT_UNLESS(weakState.expired());
@@ -255,12 +270,24 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
     }
 
     if (strongState->DiscoveryMode != EDiscoveryMode::Off) {
-        auto ready = strongState->DiscoveryCompleted();
-        if (!ready.IsReady()) {
-            strongState->EndpointPool.UpdateAsync();
+        auto updateResult = strongState->EndpointPool.UpdateAsync(/*forUserRequest=*/true);
+        if (updateResult.first.Initialized()) {
+            updateResult.first.Subscribe([state = strongState->shared_from_this()](const auto&) { state->SignalDiscoveryCompleted(); });
+        } else {
+            strongState->SignalDiscoveryCompleted(); // Another client has already populated the pool.
         }
-        if (strongState->DiscoveryMode == EDiscoveryMode::Sync) {
-            ready.GetValueSync();
+        DiscoveryClient_->AddPeriodicTask(CreatePeriodicDiscoveryTask(strongState),
+            discoveryLongPolling ? 250ms : DISCOVERY_RECHECK_PERIOD);
+
+        if (strongState->DiscoveryMode == EDiscoveryMode::Sync && updateResult.first.Initialized()) {
+            const auto& discoveryStatus = updateResult.first.GetValueSync().DiscoveryStatus;
+            // Almost always true, except the situation when the current thread was
+            // preempted just before UpdateAsync call and other one get
+            // state from cache and call UpdateAsync before us.
+            if (Y_LIKELY(updateResult.second)) {
+                std::unique_lock guard(strongState->LastDiscoveryStatusRWLock);
+                strongState->LastDiscoveryStatus = discoveryStatus;
+            }
         }
     }
 

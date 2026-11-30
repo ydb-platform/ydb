@@ -73,6 +73,11 @@ public:
         }
         std::optional<IChunkedArray::TFullChunkedArrayAddress> chunk;
         ui32 position = 0;
+        if (CurrentSubColumnsArray && CurrentChunk && CurrentChunk->GetAddress().GetGlobalStartPosition() == 0) {
+            result.emplace_back(CurrentSubColumnsArray);
+            chunk = CurrentChunk;
+            position = CurrentChunk->GetArray()->GetRecordsCount();
+        }
         while (position < OriginalArray->GetRecordsCount()) {
             chunk = OriginalArray->GetArray(chunk, position, OriginalArray);
             result.emplace_back(MaterializeSubColumnsArray(chunk->GetArray()));

@@ -1377,6 +1377,8 @@ void TPartition::SetupTopicCounters(const TActorContext& ctx) {
                 {{"host", DCId},
                 {"Partition", ToString<ui32>(Partition.InternalPartitionId)}},
                 {"sensor", "BufferFullTime" + suffix, true});
+    } else {
+        WriteBufferIsFullCounter.ResetCounter();
     }
 
     auto subGroup = getSubGroup("pqproxy|writeTimeLag");
@@ -1416,9 +1418,9 @@ void TPartition::SetupTopicCounters(const TActorContext& ctx) {
     subGroup = getSubGroup("pqproxy|SLI");
     WriteLatency = NKikimr::NPQ::CreateSLIDurationCounter(subGroup, aggr, "Write", border,
                                                           {100, 200, 500, 1000, 1500, 2000,
-                                                           5000, 10'000, 30'000, 99'999'999}, exportCounters);
-    SLIBigLatency = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WriteBigLatency"}, true, "sensor", false, exportCounters);
-    WritesTotal = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WritesTotal"}, true, "sensor", false, exportCounters);
+                                                           5000, 10'000, 30'000, 99'999'999}, exportCounters, true);
+    SLIBigLatency = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WriteBigLatency"}, true, "sensor", true, exportCounters);
+    WritesTotal = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WritesTotal"}, true, "sensor", true, exportCounters);
     if (IsQuotingEnabled()) {
         TopicWriteQuotaWaitCounter = THolder<NKikimr::NPQ::TPercentileCounter>(
             new NKikimr::NPQ::TPercentileCounter(
@@ -1436,9 +1438,11 @@ void TPartition::SetupTopicCounters(const TActorContext& ctx) {
 }
 
 void TPartition::SetupStreamCounters(const TActorContext& ctx) {
-    const auto topicName = TopicConverter->GetModernName();
+    const bool exportCounters = !Config.HasMetricsLevel() || Config.GetMetricsLevel() != METRICS_LEVEL_DISABLED;
     auto counters = AppData(ctx)->Counters;
+    auto streamCounters = exportCounters ? NPersQueue::GetCountersForTopic(counters, IsServerless) : nullptr;
     auto subgroups = NPersQueue::GetSubgroupsForTopic(TopicConverter, CloudId, DbId, DbPath, FolderId);
+
 /*
     WriteBufferIsFullCounter.SetCounter(
         NPersQueue::GetCountersForTopic(counters, IsServerless),
@@ -1456,22 +1460,24 @@ void TPartition::SetupStreamCounters(const TActorContext& ctx) {
     subgroups.push_back({"name", "topic.write.lag_milliseconds"});
 
     if (IsSupportive()) {
-        SupportivePartitionTimeLag = MakeHolder<TMultiBucketCounter>(
+        if (!SupportivePartitionTimeLag) {
+            SupportivePartitionTimeLag = MakeHolder<TMultiBucketCounter>(
                 TVector<ui64>{100, 200, 500, 1000, 2000, 5000, 10'000, 30'000, 60'000, 180'000, 9'999'999},
                 DEFAULT_BUCKET_COUNTER_MULTIPLIER, ctx.Now().MilliSeconds());
+        }
     } else {
         InputTimeLag = THolder<NKikimr::NPQ::TPercentileCounter>(new NKikimr::NPQ::TPercentileCounter(
-            NPersQueue::GetCountersForTopic(counters, IsServerless), {},
+            streamCounters, {},
                         subgroups, "bin",
-                        SLOW_LATENCY_INTERVALS, true));
+                        SLOW_LATENCY_INTERVALS, true, true, exportCounters));
 
     }
     subgroups.back().second = "topic.write.message_size_bytes";
     {
         std::unique_ptr<TPercentileCounter> percentileCounter(new TPercentileCounter(
-            NPersQueue::GetCountersForTopic(counters, IsServerless), {},
+            streamCounters, {},
             subgroups, "bin",
-            SIZE_INTERVALS, true));
+            SIZE_INTERVALS, true, true, exportCounters));
         MessageSize.Setup(IsSupportive(), std::move(percentileCounter));
     }
 
@@ -1481,62 +1487,65 @@ void TPartition::SetupStreamCounters(const TActorContext& ctx) {
     BytesWrittenGrpc.Setup(
         IsSupportive(), true,
         NKikimr::NPQ::TMultiCounter(
-        NPersQueue::GetCountersForTopic(counters, IsServerless), {}, subgroups,
-                    {"api.grpc.topic.stream_write." + bytesSuffix} , true, "name"));
+        streamCounters, {}, subgroups,
+                    {"api.grpc.topic.stream_write." + bytesSuffix} , true, "name", true, exportCounters));
     BytesWrittenTotal.Setup(
         IsSupportive(), true,
         NKikimr::NPQ::TMultiCounter(
-        NPersQueue::GetCountersForTopic(counters, IsServerless), {}, subgroups,
-                    {"topic.write." + bytesSuffix} , true, "name"));
+        streamCounters, {}, subgroups,
+                    {"topic.write." + bytesSuffix} , true, "name", true, exportCounters));
 
     MsgsWrittenGrpc.Setup(
         IsSupportive(), true,
         NKikimr::NPQ::TMultiCounter(
-        NPersQueue::GetCountersForTopic(counters, IsServerless), {}, subgroups,
-                    {"api.grpc.topic.stream_write." + messagesSuffix}, true, "name"));
+        streamCounters, {}, subgroups,
+                    {"api.grpc.topic.stream_write." + messagesSuffix}, true, "name", true, exportCounters));
     MsgsWrittenTotal.Setup(
         IsSupportive(), true,
         NKikimr::NPQ::TMultiCounter(
-        NPersQueue::GetCountersForTopic(counters, IsServerless), {}, subgroups,
-                    {"topic.write." + messagesSuffix}, true, "name"));
+        streamCounters, {}, subgroups,
+                    {"topic.write." + messagesSuffix}, true, "name", true, exportCounters));
 
     MsgsDiscarded = NKikimr::NPQ::TMultiCounter(
-        NPersQueue::GetCountersForTopic(counters, IsServerless), {}, subgroups,
-                    {"topic.write.discarded_messages"}, true, "name");
+        streamCounters, {}, subgroups,
+                    {"topic.write.discarded_messages"}, true, "name", true, exportCounters);
     BytesDiscarded = NKikimr::NPQ::TMultiCounter(
-        NPersQueue::GetCountersForTopic(counters, IsServerless), {}, subgroups,
-                    {"topic.write.discarded_bytes"} , true, "name");
+        streamCounters, {}, subgroups,
+                    {"topic.write.discarded_bytes"} , true, "name", true, exportCounters);
 
     BytesWrittenUncompressed.Setup(
         IsSupportive(), false,
         NKikimr::NPQ::TMultiCounter(
-        NPersQueue::GetCountersForTopic(counters, IsServerless), {}, subgroups,
-                    {"topic.write.uncompressed_bytes"}, true, "name"));
+        streamCounters, {}, subgroups,
+                    {"topic.write.uncompressed_bytes"}, true, "name", true, exportCounters));
 
     CompactionUnprocessedCount = TMultiCounter{
-        NPersQueue::GetCountersForTopic(counters, IsServerless),
+        streamCounters,
         {},
         subgroups,
         {"topic.partition.blobs.uncompacted_count_max"},
         false,
         "name",
-        false};
+        true,
+        exportCounters};
     CompactionUnprocessedBytes = TMultiCounter{
-        NPersQueue::GetCountersForTopic(counters, IsServerless),
+        streamCounters,
         {},
         subgroups,
         {"topic.partition.blobs.uncompacted_bytes_max"},
         false,
         "name",
-        false};
+        true,
+        exportCounters};
     CompactionTimeLag = TMultiCounter{
-        NPersQueue::GetCountersForTopic(counters, IsServerless),
+        streamCounters,
         {},
         subgroups,
         {"topic.partition.blobs.compaction_lag_milliseconds_max"},
         false, // not deriv
         "name",
-        false // not expiring
+        true, // expiring
+        exportCounters
     };
 
     // KeyCompactionReadCyclesTotal = TMultiCounter{
@@ -1561,19 +1570,19 @@ void TPartition::SetupStreamCounters(const TActorContext& ctx) {
 
     TVector<NPersQueue::TPQLabelsInfo> aggr = {{{{"Account", TopicConverter->GetAccount()}}, {"total"}}};
     ui32 border = AppData(ctx)->PQConfig.GetWriteLatencyBigMs();
-    auto subGroup = GetServiceCounters(counters, "pqproxy|SLI");
+    auto subGroup = exportCounters ? GetServiceCounters(counters, "pqproxy|SLI") : nullptr;
     WriteLatency = NKikimr::NPQ::CreateSLIDurationCounter(subGroup, aggr, "Write", border,
                                                           {100, 200, 500, 1000, 1500, 2000,
-                                                           5000, 10'000, 30'000, 99'999'999});
-    SLIBigLatency = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WriteBigLatency"}, true, "name", false);
-    WritesTotal = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WritesTotal"}, true, "name", false);
+                                                           5000, 10'000, 30'000, 99'999'999}, exportCounters, true);
+    SLIBigLatency = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WriteBigLatency"}, true, "name", true, exportCounters);
+    WritesTotal = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WritesTotal"}, true, "name", true, exportCounters);
     if (IsQuotingEnabled()) {
         subgroups.push_back({"name", "topic.write.topic_throttled_milliseconds"});
         TopicWriteQuotaWaitCounter = THolder<NKikimr::NPQ::TPercentileCounter>(
             new NKikimr::NPQ::TPercentileCounter(
-                NPersQueue::GetCountersForTopic(counters, IsServerless), {},
+                streamCounters, {},
                             subgroups, "bin",
-                            FAST_LATENCY_INTERVALS, true)
+                            FAST_LATENCY_INTERVALS, true, true, exportCounters)
         );
         subgroups.pop_back();
     }
@@ -1581,8 +1590,8 @@ void TPartition::SetupStreamCounters(const TActorContext& ctx) {
     subgroups.push_back({"name", "topic.write.partition_throttled_milliseconds"});
     PartitionWriteQuotaWaitCounter = THolder<NKikimr::NPQ::TPercentileCounter>(
         new NKikimr::NPQ::TPercentileCounter(
-            NPersQueue::GetCountersForTopic(counters, IsServerless), {}, subgroups, "bin",
-            FAST_LATENCY_INTERVALS, true)
+            streamCounters, {}, subgroups, "bin",
+            FAST_LATENCY_INTERVALS, true, true, exportCounters)
     );
 }
 

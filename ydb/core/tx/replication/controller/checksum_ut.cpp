@@ -174,6 +174,16 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         });
         UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
 
+        THashMap<TActorId, size_t> layoutLookups;
+        auto navigations = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
+            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+            for (const auto& entry : ev->Get()->Request->ResultSet) {
+                if (entry.Operation == TNavigate::OpTopic && entry.RequestType == TNavigate::TEntry::ERequestType::ByTableId &&
+                    entry.SyncVersion) {
+                    ++layoutLookups[ev->Sender];
+                }
+            }
+        });
         THashSet<TActorId> checkpointPartitions;
         THashSet<TActorId> resultPartitions;
         TMaybe<ui64> resultOrder;
@@ -241,6 +251,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(checkpointPartitions.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(resultPartitions.size(), 1);
         UNIT_ASSERT(checkpointPartitions.contains(*resultPartitions.begin()));
+        // Two broadcasting DataShards each validate once, and one also publishes the terminal result.
+        UNIT_ASSERT_VALUES_EQUAL(layoutLookups.size(), 2);
+        size_t lookups = 0;
+        for (const auto& [_, count] : layoutLookups) {
+            lookups += count;
+        }
+        UNIT_ASSERT(lookups >= 2 && lookups <= 3);
         UNIT_ASSERT_VALUES_EQUAL(attempts, overloads + 1);
         UNIT_ASSERT_VALUES_EQUAL(retryDelays.size(), overloads);
         auto upper = TDuration::MilliSeconds(10);

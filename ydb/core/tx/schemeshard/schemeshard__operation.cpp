@@ -296,17 +296,22 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
         return response;
     }
 
-    if (!AppData(context.Ctx)->FeatureFlags.GetEnableClientModifications()
-        && context.UserToken
-        && !context.UserToken->IsSystemUser()
-        && !IsAdministrator(AppData(context.Ctx), context.UserToken.Get())
-        && !(record.TransactionSize() && AllOf(record.GetTransaction(), [this](const auto& tx) {
-            return IsAsyncReplicationOperation(tx, this);
+    const auto* appData = AppData(context.Ctx);
+    const auto& flags = appData->FeatureFlags;
+    // TAlterPQ validates the effective config before changing state. Its successful
+    // propose cannot be undone if a later operation in a batch is refused.
+    const bool allowTopicConsumerMaintenance = record.TransactionSize() == 1
+        && flags.GetEnableClientSchemaRestrictions() && flags.GetEnableClientModifications();
+    if (!IsClientSchemaModificationAllowed(appData, context.UserToken.Get())
+        && !(record.TransactionSize() && AllOf(record.GetTransaction(), [this, allowTopicConsumerMaintenance](const auto& tx) {
+            return IsAsyncReplicationOperation(tx, this)
+                || (allowTopicConsumerMaintenance
+                    && tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup);
         })))
     {
         return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
             NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId),
-            "Client schema modifications are disabled for non-administrators");
+            ClientSchemaModificationsDisabled);
     }
 
     TOperation::TPtr operation = new TOperation(txId);

@@ -7,6 +7,7 @@
 #include <library/cpp/containers/absl/flat_hash_set.h>
 #include <library/cpp/containers/top_keeper/top_keeper.h>
 
+#include <ydb/core/base/auth.h>
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/persqueue/public/config.h>
@@ -18,6 +19,8 @@
 
 #include <ydb/services/lib/sharding/sharding.h>
 
+#include <google/protobuf/util/message_differencer.h>
+
 #include <format>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -26,6 +29,61 @@ namespace {
 
 using namespace NKikimr;
 using namespace NSchemeShard;
+
+// Compare effective configs after ParseParams has preserved SchemeShard-owned fields.
+// Dropping the replication consumers from both sides leaves every client-visible topic
+// setting and ordinary consumer protected, including mixed consumer/config alters.
+bool IsReplicationConsumerOnlyAlter(
+        NKikimrPQ::TPQTabletConfig oldConfig,
+        NKikimrPQ::TPQTabletConfig newConfig,
+        const TTopicInfo& topic,
+        const TTopicInfo& alterData,
+        const NKikimrSchemeOp::TPersQueueGroupDescription& alter)
+{
+    if ((alterData.TotalGroupCount && alterData.TotalGroupCount != topic.TotalGroupCount)
+        || (alterData.MaxPartsPerTablet && alterData.MaxPartsPerTablet != topic.MaxPartsPerTablet)
+        || !alterData.PartitionsToAdd.empty() || !alterData.PartitionsToDelete.empty()
+        || !alterData.KeyRangesToChange.empty()
+        || alter.SplitSize() || alter.MergeSize() || alter.RootPartitionBoundariesSize()
+        || alter.PartitionsToAddSize() || alter.PartitionsToDeleteSize())
+    {
+        return false;
+    }
+
+    bool hasReplicationConsumer = false;
+    auto normalize = [&](NKikimrPQ::TPQTabletConfig& config) {
+        NPQ::Migrate(config);
+        THashSet<TString> replicationConsumers;
+        auto* consumers = config.MutableConsumers();
+        for (int i = consumers->size() - 1; i >= 0; --i) {
+            if (consumers->Get(i).GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
+                replicationConsumers.insert(consumers->Get(i).GetName());
+                consumers->DeleteSubrange(i, 1);
+                hasReplicationConsumer = true;
+            }
+        }
+        // Older configs may omit the service type, which the public API fills on alter.
+        for (auto& consumer : *consumers) {
+            if (!consumer.HasServiceType()) {
+                consumer.SetServiceType(AppData()->PQConfig.GetDefaultClientServiceType().GetName());
+            }
+        }
+        auto* quotas = config.MutablePartitionConfig()->MutableReadQuota();
+        for (int i = quotas->size() - 1; i >= 0; --i) {
+            if (replicationConsumers.contains(quotas->Get(i).GetClientId())) {
+                quotas->DeleteSubrange(i, 1);
+            }
+        }
+        // These are populated by SchemeShard, not by the consumer alter.
+        config.ClearPartitionIds();
+        config.ClearPartitions();
+        config.ClearVersion();
+    };
+    normalize(oldConfig);
+    normalize(newConfig);
+    return hasReplicationConsumer
+        && google::protobuf::util::MessageDifferencer::Equivalent(oldConfig, newConfig);
+}
 
 bool IsTableKeyStrictlyInsidePartition(const TString& key, const TMaybe<TTopicTabletInfo::TKeyRange>& partition,
         const TTopicTabletInfo::TKeySchema& keyTypes)
@@ -744,6 +802,19 @@ public:
         if (!alterData) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;
+        }
+
+        if (AppData()->FeatureFlags.GetEnableClientSchemaRestrictions()
+            && !IsClientSchemaModificationAllowed(AppData(), context.UserToken.Get()))
+        {
+            const auto parent = path.Parent();
+            const bool replicationFeed = parent.IsResolved()
+                && parent.Base()->PathType == NKikimrSchemeOp::EPathTypeCdcStream
+                && parent.Base()->UserAttrs->Attrs.contains(ATTR_ASYNC_REPLICATION);
+            if (!replicationFeed && !IsReplicationConsumerOnlyAlter(tabletConfig, newTabletConfig, *topic, *alterData, alter)) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, ClientSchemaModificationsDisabled);
+                return result;
+            }
         }
 
         // do not change if not set

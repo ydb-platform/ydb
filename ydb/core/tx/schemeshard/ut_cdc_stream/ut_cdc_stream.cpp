@@ -3598,14 +3598,64 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         )", {NKikimrScheme::StatusPreconditionFailed});
     }
 
-    Y_UNIT_TEST(ClientModificationsAsyncReplicationFeed) {
+    Y_UNIT_TEST(ClientSchemaRestrictionsRejectTopicBatchesAndSplits) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableClientSchemaRestrictions(true);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        const auto token = NACLib::TUserToken("replication@builtin", {}).SerializeAsString();
+        ui64 txId = 100;
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "Topic"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {
+                PartitionConfig { LifetimeSeconds: 10 }
+                PartitionStrategy { PartitionStrategyType: CAN_SPLIT MinPartitionCount: 1 MaxPartitionCount: 10 }
+                Consumers { Name: "replication" Type: CONSUMER_TYPE_REPLICATION }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        auto alter = DescribePath(runtime, "/MyRoot/Topic").GetPathDescription().GetPersQueueGroup();
+        alter.MutablePQTabletConfig()->MutableConsumers(0)->SetReadFromTimestampsMs(1000);
+        auto* request = AlterPQGroupRequest(++txId, "/MyRoot", alter.ShortDebugString());
+        request->Record.SetUserToken(token);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+        const auto before = DescribePath(runtime, "/MyRoot/Topic").GetPathDescription().GetPersQueueGroup();
+
+        alter.MutablePQTabletConfig()->MutableConsumers(0)->SetReadFromTimestampsMs(2000);
+        request = AlterPQGroupRequest(++txId, "/MyRoot", alter.ShortDebugString());
+        request->Record.SetUserToken(token);
+        const auto first = request->Record.GetTransaction(0);
+        *request->Record.AddTransaction() = first;
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed}});
+        const auto after = DescribePath(runtime, "/MyRoot/Topic").GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(after.SerializeAsString(), before.SerializeAsString());
+
+        // A raw split carries no changed tablet config, but must not be mistaken for
+        // replication-consumer maintenance just because the topic has such a consumer.
+        request = AlterPQGroupRequest(++txId, "/MyRoot", R"(
+            Name: "Topic"
+            Split { Partition: 0 SplitBoundary: "boundary" }
+        )");
+        request->Record.SetUserToken(token);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed}});
+    }
+
+    Y_UNIT_TEST_FLAG(ClientModificationsAsyncReplicationFeed, schemaRestrictions) {
         // A fenced database still has to let the replication engine build and remove its own
         // changefeeds: the controller does that over the public API with the replication's own
         // credentials, which are least-privilege, not administrator. A refusal is not retryable,
         // so it would not wait for the fence to lift -- it would leave the replication in Error.
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableClientModifications(false);
+        runtime.GetAppData().FeatureFlags.SetEnableClientModifications(schemaRestrictions);
+        runtime.GetAppData().FeatureFlags.SetEnableClientSchemaRestrictions(schemaRestrictions);
         runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
         const auto replication = NACLib::TUserToken("replication@builtin", {}).SerializeAsString();
 
@@ -3648,6 +3698,56 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TestModificationResult(runtime, txId);
         env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathExist});
+
+        // A service operation must not authorize unrelated work in the same request.
+        request = CreateCdcStreamRequest(++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+              Name: "Mixed"
+              Mode: ECdcStreamModeUpdate
+              Format: ECdcStreamFormatJson
+              UserAttributes { Key: "__async_replication" Value: "{}" }
+            }
+        )");
+        request->Record.SetUserToken(replication);
+        THolder<TEvSchemeShard::TEvModifySchemeTransaction> unrelated(MkDirRequest(txId, "/MyRoot", "Forbidden"));
+        *request->Record.AddTransaction() = unrelated->Record.GetTransaction(0);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed}});
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Mixed"), {NLs::PathNotExist});
+        TestLs(runtime, "/MyRoot/Forbidden", false, NLs::PathNotExist);
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+              Name: "Ordinary"
+              Mode: ECdcStreamModeUpdate
+              Format: ECdcStreamFormatJson
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        auto* mixedDrop = DropCdcStreamRequest(++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamName: "Stream"
+            StreamName: "Ordinary"
+        )");
+        mixedDrop->Record.SetUserToken(replication);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, mixedDrop);
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed}});
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathExist});
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Ordinary"), {NLs::PathExist});
+
+        // The persisted marker must still authorize maintenance after SchemeShard restarts.
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        auto* disable = AlterCdcStreamRequest(++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamName: "Stream"
+            Disable {}
+        )");
+        disable->Record.SetUserToken(replication);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, disable);
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
 
         // Addressing an alter by PathId must not borrow the exemption from the working dir:
         // TAlterPQ::Propose lets the PathId decide the target, so an ordinary topic would be

@@ -100,6 +100,7 @@ public:
     }
 
     bool Replace(const TKqpCompileResult::TConstPtr& compileResult);
+    std::shared_ptr<const TPoolPlanTemplate> FindPoolTemplate(const TKqpQueryId& key);
 
     TKqpCompileResult::TConstPtr FindByQuery(const TKqpQueryId& query, bool promote) {
         TGuard<TAdaptiveLock> guard(Lock);
@@ -160,6 +161,8 @@ private:
         return Index.size();
     }
 
+    void ErasePoolTemplate(const TKqpCompileResult& compileResult);
+    void InsertPoolTemplate(const TKqpCompileResult& compileResult);
     void EraseQueryIndex(const TKqpCompileResult& compileResult);
     void InsertQuery(const TKqpCompileResult::TConstPtr& compileResult);
 
@@ -190,6 +193,7 @@ private:
     TList List;
     THashSet<TItem, TItem::THash> Index;
     THashMap<TKqpQueryId, TString, THash<TKqpQueryId>> QueryIndex;
+    THashMap<TKqpQueryId, TString> PoolTemplateIndex;
     ui64 ByteSize = 0;
     TDuration Ttl;
 
@@ -267,7 +271,8 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     bool collectFullDiagnostics = false,
     std::shared_ptr<NYql::TExprContext> ctx = nullptr,
     NYql::TExprNode::TPtr expr = nullptr,
-    bool usePessimisticLocks = false);
+    bool usePessimisticLocks = false,
+    std::shared_ptr<TPoolPlanRequest> poolPlan = {});
 
 IActor* CreateKqpCompileRequestActor(const TActorId& owner, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TMaybe<TString>& uid,
     TMaybe<TKqpQueryId>&& query, bool keepInCache, const TInstant& deadline, TKqpDbCountersPtr dbCounters,

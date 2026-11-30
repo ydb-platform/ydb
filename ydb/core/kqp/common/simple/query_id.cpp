@@ -146,6 +146,14 @@ TStringBuf TKqpQueryId::Field(EField field) const {
     return TStringBuf(Key_.data() + begin, ends[field] - begin);
 }
 
+TKqpQueryId TKqpQueryId::WithText(const TString& text) const {
+    auto result = *this;
+    result.Text_ = text;
+    result.TextHash_ = THash<TString>()(text);
+    result.Hash_ = CombineHashes(THash<TString>()(Key_), result.TextHash_);
+    return result;
+}
+
 void TKqpQueryId::SetUserSid(TStringBuf userSid) {
     if (userSid != UserSid()) {
         BuildKey(Cluster(), Database(), DatabaseId(), userSid, Field(FieldGUCSettings));

@@ -3,11 +3,13 @@ LIBRARY()
 SRCS(
     kqp_compile_actor.cpp
     kqp_compile_service.cpp
+    pool_plan.cpp
     kqp_compile_computation_pattern_service.cpp
     kqp_warmup_compile_actor.cpp
 )
 
 PEERDIR(
+    contrib/libs/re2
     library/cpp/protobuf/json
     ydb/core/actorlib_impl
     ydb/core/base

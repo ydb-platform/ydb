@@ -92,7 +92,7 @@ public:
         ECompileActorAction compileAction,
         std::shared_ptr<NYql::TExprContext> splitCtx,
         NYql::TExprNode::TPtr splitExpr,
-        bool usePessimisticLocks)
+        bool usePessimisticLocks, std::shared_ptr<TPoolPlanRequest> poolPlan)
         : Owner(owner)
         , ModuleResolverState(moduleResolverState)
         , Counters(counters)
@@ -121,6 +121,7 @@ public:
         , EnableNewRBO(ShouldUseNewRBO(tableServiceConfig, queryId))
         , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer())
         , UsePessimisticLocks(usePessimisticLocks)
+        , PoolPlan(std::move(poolPlan))
     {
         Config = BuildConfiguration(tableServiceConfig);
         // The compile actor works concurrently with the compile service that started it.
@@ -447,6 +448,11 @@ private:
         }
         prepareSettings.UsePessimisticLocks = UsePessimisticLocks;
         prepareSettings.CompileTrace = CompileTrace;
+        if (PoolPlan) {
+            PoolPlan->Reused = false;
+            PoolPlan->Captured.reset();
+            prepareSettings.PoolPlan = PoolPlan;
+        }
 
         switch (QueryId.Settings().Syntax) {
             case Ydb::Query::Syntax::SYNTAX_YQL_V1:
@@ -544,6 +550,10 @@ private:
         ReplayMessageUserView = std::nullopt;
         auto& stats = responseEv->Stats;
         stats.FromCache = false;
+        if (PoolPlan && PoolPlan->Reused && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
+            Counters->ReportPoolPlanHit(DbCounters);
+            CompileActorSpan.Attribute("ydb.compile.pool_plan_hit", true);
+        }
         stats.DurationUs = (TInstant::Now() - StartTime).MicroSeconds();
         stats.CpuTimeUs = CompileCpuTime.MicroSeconds();
 
@@ -625,6 +635,12 @@ private:
             return;
         }
 
+        if (PoolPlan && PoolPlan->Reused && (status == Ydb::StatusIds::INTERNAL_ERROR || status == Ydb::StatusIds::GENERIC_ERROR)) {
+            // При ошибке компиляции привязанного графа один раз построить обычный план тем же оптимизатором.
+            PoolPlan->Candidate.reset();
+            RebuildConfigAndStartCompilation(ctx, "Retry compilation without the pool plan template", status, kqpResult.Issues());
+            return;
+        }
         if (IsSuitableToFallbackToYqlOptimizer(status)) {
             Counters->ReportCompileNewRBOFailed(DbCounters);
             // Disable compilation with new RBO.
@@ -661,6 +677,9 @@ private:
         if (status == Ydb::StatusIds::SUCCESS) {
             YQL_ENSURE(kqpResult.PreparingQuery);
             FillCompileResult(std::move(kqpResult.PreparingQuery), queryType, kqpResult.AllowCache, true);
+            if (PoolPlan) {
+                KqpCompileResult->PoolTemplate = PoolPlan->Captured;
+            }
 
             auto now = TInstant::Now();
             auto duration = now - StartTime;
@@ -816,6 +835,7 @@ private:
     TMaybe<NYql::TIssue> FallbackToYqlOptimizerIssue;
     bool EnableFallbackToYqlOptimizer;
     bool UsePessimisticLocks;
+    std::shared_ptr<TPoolPlanRequest> PoolPlan;
 };
 
 IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstPtr& kqpSettings,
@@ -829,7 +849,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     NWilson::TTraceId traceId, TKqpTempTablesState::TConstPtr tempTablesState,
     ECompileActorAction compileAction, bool collectFullDiagnostics,
     std::shared_ptr<NYql::TExprContext> splitCtx, NYql::TExprNode::TPtr splitExpr,
-    bool usePessimisticLocks)
+    bool usePessimisticLocks, std::shared_ptr<TPoolPlanRequest> poolPlan)
 {
     return new TKqpCompileActor(owner, kqpSettings, tableServiceConfig, pathNormalizer, queryServiceConfig,
                                 moduleResolverState, counters, gUCSettings, applicationName,
@@ -837,7 +857,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
                                 federatedQuerySetup, userRequestContext,
                                 std::move(traceId), std::move(tempTablesState), collectFullDiagnostics,
                                 compileAction,
-                                std::move(splitCtx), std::move(splitExpr), usePessimisticLocks);
+                                std::move(splitCtx), std::move(splitExpr), usePessimisticLocks, std::move(poolPlan));
 }
 
 } // namespace NKikimr::NKqp

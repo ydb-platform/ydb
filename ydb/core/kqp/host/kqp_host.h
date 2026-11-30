@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/kqp/common/simple/pool_plan.h>
+
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
@@ -49,6 +51,7 @@ public:
     };
 
     struct TPrepareSettings: public TExecSettings {
+        std::shared_ptr<TPoolPlanRequest> PoolPlan;
         TMaybe<bool> IsInternalCall;
         TMaybe<bool> ConcurrentResults;
         bool UsePessimisticLocks = false;

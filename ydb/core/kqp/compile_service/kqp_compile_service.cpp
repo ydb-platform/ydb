@@ -1,4 +1,5 @@
 #include "kqp_compile_service.h"
+#include "pool_plan.h"
 #include "helpers/kqp_compile_service_helpers.h"
 
 #include <ydb/core/kqp/tracing/kqp_trace_flow.h>
@@ -36,6 +37,10 @@ namespace NKqp {
 
 using namespace NKikimrConfig;
 using namespace NYql;
+
+static size_t CachedPlanBytes(const TKqpCompileResult& result) {
+    return result.PreparedQuery->ByteSize() + (result.PoolTemplate ? result.PoolTemplate->ByteSize() : 0);
+}
 
 struct TKqpCompileSettings {
     TKqpCompileSettings(bool keepInCache, bool isQueryActionPrepare,
@@ -993,10 +998,22 @@ private:
 
     void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
         request.WaitSpan.EndOk();
+        std::shared_ptr<TPoolPlanRequest> poolPlan;
+        if (!request.RecompileByUid && !request.RevalidatePgCompatibility && !request.SplitExpr
+            && !request.CompileSettings.IsQueryActionPrepare
+            && !request.CompileSettings.IsWarmupCompilation && request.CompileSettings.Action == ECompileActorAction::COMPILE
+            && (request.Query.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
+                || request.Query.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY)) {
+            if (auto key = ExtractPoolPlanKey(request.Query.Text())) {
+                poolPlan = std::make_shared<TPoolPlanRequest>();
+                poolPlan->Paths = std::move(key->Paths);
+                poolPlan->Candidate = QueryCache->FindPoolTemplate(request.Query.WithText(key->Text));
+            }
+        }
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
             request.Uid, request.Query, request.UserToken, request.ClientAddress, FederatedQuerySetup, request.DbCounters, request.GUCSettings, request.ApplicationName, request.UserRequestContext,
             request.CompileServiceSpan.GetTraceId(), request.TempTablesState, request.CompileSettings.Action, request.CollectDiagnostics,
-            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks);
+            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, std::move(poolPlan));
         auto compileActorId = ctx.Register(compileActor, TMailboxType::HTSwap,
             AppData(ctx)->UserPoolId);
         request.WaitSpan = request.CompileServiceSpan.CreateChild(
@@ -1172,10 +1189,10 @@ bool TKqpQueryCache::Insert(const TKqpCompileResult::TConstPtr& compileResult) {
     auto removedItem = List.Insert(item);
 
     Snapshot.Insert(compileResult->Uid, item->Value.CompileResult, ts);
-    IncBytes(item->Value.CompileResult->PreparedQuery->ByteSize());
+    IncBytes(CachedPlanBytes(*item->Value.CompileResult));
 
     if (removedItem) {
-        DecBytes(removedItem->Value.CompileResult->PreparedQuery->ByteSize());
+        DecBytes(CachedPlanBytes(*removedItem->Value.CompileResult));
 
         Snapshot.Erase(removedItem->Value.CompileResult->Uid);
         EraseQueryIndex(*removedItem->Value.CompileResult);
@@ -1260,7 +1277,7 @@ bool TKqpQueryCache::EraseByUidImpl(const TString& uid) {
     TItem* item = &const_cast<TItem&>(*it);
     List.Erase(item);
 
-    DecBytes(item->Value.CompileResult->PreparedQuery->ByteSize());
+    DecBytes(CachedPlanBytes(*item->Value.CompileResult));
     DecBytes(item->Value.ReplayMessage.size());
 
     Y_ABORT_UNLESS(item->Value.CompileResult);
@@ -1288,9 +1305,12 @@ bool TKqpQueryCache::Replace(const TKqpCompileResult::TConstPtr& compileResult) 
         // Preserve the existing text lookup when this prepared UID changes mode.
         QueryIndex.try_emplace(*compileResult->Query, compileResult->Uid);
         EraseQueryIndex(previous);
-        DecBytes(previous.PreparedQuery->ByteSize());
-        IncBytes(compileResult->PreparedQuery->ByteSize());
+    } else {
+        ErasePoolTemplate(previous);
     }
+    InsertPoolTemplate(*compileResult);
+    DecBytes(CachedPlanBytes(previous));
+    IncBytes(CachedPlanBytes(*compileResult));
     Snapshot.Erase(previous.Uid);
     item.Value.CompileResult = compileResult;
     Snapshot.Insert(compileResult->Uid, compileResult, TInstant::Now());
@@ -1473,6 +1493,7 @@ void TKqpQueryCache::Clear() {
     List = TList(List.GetMaxSize());
     Index.clear();
     QueryIndex.clear();
+    PoolTemplateIndex.clear();
     ByteSize = 0;
     Snapshot.Clear();
     WarmupPendingHitUids.clear();
@@ -1515,7 +1536,37 @@ bool TKqpQueryCache::RefreshWarmupWindowStateImpl() {
     return true;
 }
 
+std::shared_ptr<const TPoolPlanTemplate> TKqpQueryCache::FindPoolTemplate(const TKqpQueryId& key) {
+    TGuard<TAdaptiveLock> guard(Lock);
+    const auto* uid = PoolTemplateIndex.FindPtr(key);
+    auto result = uid ? FindByUidImpl(*uid, false) : nullptr;
+    return result ? result->PoolTemplate : nullptr;
+}
+
+void TKqpQueryCache::ErasePoolTemplate(const TKqpCompileResult& compileResult) {
+    if (!compileResult.PoolTemplate) {
+        return;
+    }
+    auto key = ExtractPoolPlanKey(compileResult.Query->Text());
+    if (!key) {
+        return;
+    }
+    auto it = PoolTemplateIndex.find(compileResult.Query->WithText(key->Text));
+    if (it != PoolTemplateIndex.end() && it->second == compileResult.Uid) {
+        PoolTemplateIndex.erase(it);
+    }
+}
+
+void TKqpQueryCache::InsertPoolTemplate(const TKqpCompileResult& compileResult) {
+    if (compileResult.PoolTemplate) {
+        if (auto key = ExtractPoolPlanKey(compileResult.Query->Text())) {
+            PoolTemplateIndex[compileResult.Query->WithText(key->Text)] = compileResult.Uid;
+        }
+    }
+}
+
 void TKqpQueryCache::EraseQueryIndex(const TKqpCompileResult& compileResult) {
+    ErasePoolTemplate(compileResult);
     auto it = QueryIndex.find(*compileResult.Query);
     if (it != QueryIndex.end() && it->second == compileResult.Uid) {
         QueryIndex.erase(it);
@@ -1534,6 +1585,7 @@ void TKqpQueryCache::InsertQuery(const TKqpCompileResult::TConstPtr& compileResu
         QueryIndex.erase(query);
     }
     Y_ENSURE(queryIt.second);
+    InsertPoolTemplate(*compileResult);
 }
 
 //

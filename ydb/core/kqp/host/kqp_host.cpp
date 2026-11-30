@@ -1741,7 +1741,7 @@ private:
     IAsyncQueryResultPtr PrepareQueryInternal(const TKqpQueryRef& query, NYql::TExprNode::TPtr expr, EKikimrQueryType queryType,
         const TPrepareSettings& settings, TExprContext& ctx)
     {
-        SetupYqlTransformer(queryType, settings.CompileTrace);
+        SetupYqlTransformer(queryType, settings.CompileTrace, settings.PoolPlan);
         auto sqlVersion = SetupQueryParameters(settings, queryType);
 
         if (!expr) {
@@ -2411,9 +2411,10 @@ private:
             .Build();
     }
 
-    void SetupSession(EKikimrQueryType queryType, TCompileTrace::TPtr trace = {}) {
+    void SetupSession(EKikimrQueryType queryType, TCompileTrace::TPtr trace = {}, std::shared_ptr<TPoolPlanRequest> poolPlan = {}) {
         SessionCtx->Reset(KeepConfigChanges);
         SessionCtx->Query().Type = queryType;
+        SessionCtx->Query().PoolPlan = std::move(poolPlan);
         SessionCtx->Query().CompileTrace = std::move(trace);
         TCompileTraceScope traceScope(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Phase,
             "Set up compilation");
@@ -2434,8 +2435,8 @@ private:
         std::get<2>(TypesCtx->CachedRandom).reset();
     }
 
-    void SetupYqlTransformer(EKikimrQueryType queryType, TCompileTrace::TPtr trace = {}) {
-        SetupSession(queryType, std::move(trace));
+    void SetupYqlTransformer(EKikimrQueryType queryType, TCompileTrace::TPtr trace = {}, std::shared_ptr<TPoolPlanRequest> poolPlan = {}) {
+        SetupSession(queryType, std::move(trace), std::move(poolPlan));
 
         YqlTransformer->Rewind();
         YqlTransformerNewRBO->Rewind();

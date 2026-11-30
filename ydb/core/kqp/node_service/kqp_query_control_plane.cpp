@@ -12,8 +12,6 @@
 
 #include <contrib/libs/tcmalloc/tcmalloc/malloc_extension.h>
 
-#include <library/cpp/int128/int128.h>
-
 #include <util/generic/bitops.h>
 #include <util/generic/hash.h>
 #include <util/stream/format.h>
@@ -454,15 +452,29 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
     }
 
     void UpdateMemInfo(void* op, ui64 extraMemory, ui32 /* efficiency */) override {
+        ui64 previous = 0;
         if (extraMemory) {
-            const ui64 previous = std::exchange(ExtraMemoryByOperator[op], extraMemory);
-            OperatorsExtraMemory -= previous;
-            OperatorsExtraMemory += extraMemory;
+            previous = std::exchange(ExtraMemoryByOperator[op], extraMemory);
         } else if (auto it = ExtraMemoryByOperator.find(op); it != ExtraMemoryByOperator.end()) {
-            OperatorsExtraMemory -= it->second;
+            previous = it->second;
             ExtraMemoryByOperator.erase(it);
         }
-        TotalExtraMemory = static_cast<ui64>(std::min<ui128>(OperatorsExtraMemory, GetCurrentQuota()));
+
+        constexpr ui64 max = std::numeric_limits<ui64>::max();
+        if (OperatorsExtraMemory < max) {
+            OperatorsExtraMemory -= previous;
+            OperatorsExtraMemory += std::min(extraMemory, max - OperatorsExtraMemory);
+        } else if (extraMemory < previous) {
+            // A saturated sum may still exceed max after the decrease. Recompute it from the reports.
+            OperatorsExtraMemory = 0;
+            for (const auto& entry : ExtraMemoryByOperator) {
+                OperatorsExtraMemory += std::min(entry.second, max - OperatorsExtraMemory);
+                if (OperatorsExtraMemory == max) {
+                    break;
+                }
+            }
+        }
+        TotalExtraMemory = std::min(OperatorsExtraMemory, GetCurrentQuota());
     }
 
     i64 GetExtraMemoryAvailability() const override {
@@ -477,7 +489,7 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
 
 private:
     THashMap<void*, ui64> ExtraMemoryByOperator;
-    ui128 OperatorsExtraMemory = 0;
+    ui64 OperatorsExtraMemory = 0;
     ui64 TotalExtraMemory = 0;
 };
 

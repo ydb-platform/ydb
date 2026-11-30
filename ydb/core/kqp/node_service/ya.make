@@ -7,7 +7,6 @@ SRCS(
 )
 
 PEERDIR(
-    library/cpp/int128
     ydb/core/actorlib_impl
     ydb/core/base
     ydb/core/cms/console/events

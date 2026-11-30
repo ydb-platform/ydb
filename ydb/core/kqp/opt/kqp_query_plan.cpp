@@ -918,14 +918,20 @@ private:
                     || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompactRelevance);
 
                 auto& desc = std::get<NKikimrSchemeOp::TFulltextIndexDescription>(indexDesc->SpecializedIndexDescription);
-                for(const auto& column: readColumns) {
+                const bool compact = indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompact
+                    || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompactRelevance;
+                for(const auto& column: compact ? sourceSettings.QueryColumns() : columns) {
                     for(const auto& analyzer: desc.settings().columns()) {
-                        if (analyzer.column() == column) {
+                        if (analyzer.column() == column.Value()) {
                             TVector<TString> terms;
                             if (mode == "REGEX") {
                                 const auto candidates = NFulltext::BuildRegexCandidates(literal, analyzer.analyzers());
                                 op.Properties["RegexPostingFilters"].AppendValue(ExplainRegexCandidates(candidates));
                                 terms = candidates.UniqueTerms();
+                            } else if (compact && mode.empty()) {
+                                for (auto& term : NFulltext::BuildSearchTermsStructured(literal, analyzer.analyzers())) {
+                                    terms.push_back(std::move(term.Token));
+                                }
                             } else {
                                 terms = mode.empty() ? NFulltext::BuildSearchTerms(literal, analyzer.analyzers())
                                     : NFulltext::BuildStringMatchTerms(literal, mode, escape, analyzer.analyzers());

@@ -3342,7 +3342,7 @@ Y_UNIT_TEST(RegexNgramSearch) {
         UPSERT INTO `/Root/Texts` (Key, Text, Data, Severity) VALUES
             (1, "tim ime meo eou out", "a", 1), (2, "timeout", "b", 0), (3, "refused", "a", 1),
             (4, "timeout/refused", "b", 1), (5, "x socket", "a", 0), (6, NULL, "a", 0),
-            (7, "tim out ref sed", "a", 0), (8, "éclair", "a", 0);
+            (7, "tim out ref sed", "a", 0), (8, "éclair ก๑ab", "a", 0);
     )", NQuery::TTxControl::NoTx()).ExtractValueSync();
     UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
     AddIndexNGram(db);
@@ -3359,7 +3359,7 @@ Y_UNIT_TEST(RegexNgramSearch) {
                                  "FulltextMatch(Text, $p, 'Regex' AS Mode)"}) {
         const char* primary = TStringBuf(predicate) == "Text MATCH $p" ? "Text MATCH $p" : "Text REGEXP $p";
         for (const std::string& pattern : {"timeout|refused", "timeout|x", "(timeout|x).*socket", "absent|missing",
-                                           "^timeout$", "écl", "(?i)TIMEOUT", "\\xA9clair", "", "[", "timeout|refused"}) {
+                                           "^timeout$", "écl", "๑ab", "(?i)TIMEOUT", "\\xA9clair", "", "[", "timeout|refused"}) {
             const auto result = execute("fulltext_idx", predicate, pattern);
             const auto expected = execute("PRIMARY KEY", primary, pattern);
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected.GetStatus(), result.GetIssues().ToString());
@@ -3453,6 +3453,54 @@ Y_UNIT_TEST(CompactExactRegexPosting) {
     check("Text RLIKE 'foo'", "[[[1u]];[[2u]];[[6u]];[[7u]];[[8u]]]", 0, "Key", "ORDER BY Key");
     check("FulltextMatch(Text, 'foo', 'Regex' AS Mode)", "[[5u]]", 0);
     check("Text REGEXP 'foo' AND Data = 'yes'", "[[2u]]", 5);
+
+    for (const auto* where : {"", " WHERE Text REGEXP 'oob'"}) {
+        const auto project = [&](TStringBuf view, TStringBuf expr) {
+            return execute(TStringBuilder() << "SELECT Key, " << expr << " AS hit FROM Texts VIEW "
+                << view << where << " ORDER BY Key");
+        };
+        const auto primary = project("PRIMARY KEY", "Text REGEXP 'foo'");
+        UNIT_ASSERT_C(primary.IsSuccess(), primary.GetIssues().ToString());
+        for (const auto* expr : {"Text REGEXP 'foo'", "FulltextMatch(Text, 'foo', 'Regex' AS Mode)"}) {
+            const auto indexed = project("fulltext_idx", expr);
+            UNIT_ASSERT_C(indexed.IsSuccess(), indexed.GetIssues().ToString());
+            CompareYson(FormatResultSetYson(primary.GetResultSet(0)), FormatResultSetYson(indexed.GetResultSet(0)));
+        }
+    }
+
+    for (const auto* keyFilter : {"", "Key = 1 AND ", "Key = 999 AND "}) {
+        for (const auto* regex : {"Text REGEXP $p", "FulltextMatch(Text, $p, 'Regex' AS Mode)"}) {
+            const auto sql = TStringBuilder() << "DECLARE $op AS String; DECLARE $p AS Utf8; SELECT Key FROM Texts VIEW fulltext_idx WHERE "
+                << keyFilter << regex << " AND FulltextMatch(Text, '%', 'Wildcard' AS Mode, $op AS DefaultOperator) LIMIT 1";
+            for (const auto* pattern : {"foo", "x|y"}) {
+                const auto params = TParamsBuilder().AddParam("$op").String("invalid").Build().AddParam("$p").Utf8(pattern).Build().Build();
+                const auto invalid = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params).ExtractValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(invalid.GetStatus(), EStatus::BAD_REQUEST, invalid.GetIssues().ToString());
+                UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Unsupported default operator");
+            }
+        }
+    }
+    check("Key = 1 AND Text REGEXP 'foo' AND FulltextMatch(Text, '%foo%', 'Wildcard' AS Mode, 'and' AS DefaultOperator)",
+        "[[[1u]]]", 1, "Key");
+    const auto point = db.ExecuteQuery("DECLARE $op AS String; SELECT Key FROM Texts VIEW fulltext_idx WHERE Key = 1 "
+        "AND Text REGEXP 'foo' AND FulltextMatch(Text, '%foo%', 'Wildcard' AS Mode, $op AS DefaultOperator)",
+        NQuery::TTxControl::NoTx(), TParamsBuilder().AddParam("$op").String("AND").Build().Build(),
+        NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+    UNIT_ASSERT_C(point.IsSuccess(), point.GetIssues().ToString());
+    CompareYson("[[[1u]]]", FormatResultSetYson(point.GetResultSet(0)));
+    AssertTableStats(point, "/Root/Texts", {.ExpectedReads = 1});
+    AssertTableStats(point, "/Root/Texts/fulltext_idx/indexImplTable", {.ExpectedReads = 0});
+
+    auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+    for (const auto* predicate : {"Text REGEXP 'foo'", "FulltextMatch(Text, '+foo')"}) {
+        const auto explain = session.ExplainDataQuery(TStringBuilder()
+            << "SELECT COUNT(*) FROM Texts VIEW fulltext_idx WHERE " << predicate).ExtractValueSync();
+        UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+        NJson::TJsonValue plan;
+        NJson::ReadJsonTree(explain.GetPlan(), &plan, true);
+        const auto read = FindPlanNodeByKv(plan, "Name", "ReadFullTextIndex");
+        UNIT_ASSERT_VALUES_EQUAL_C(read["SearchTerms"].GetStringSafe(), "foo", predicate);
+    }
 
     const auto guarded = execute(R"(
         $guarded = ($text, $guard) -> (Coalesce(YQL::Map($guard, ($unused) -> ($text REGEXP 'foo')), false));
@@ -3635,6 +3683,11 @@ Y_UNIT_TEST(RegexNgramBinaryString) {
     const auto unwrap = execute("Unwrap(CAST(Text AS Utf8), 'invalid text') REGEXP 'timeout'");
     UNIT_ASSERT(!unwrap.IsSuccess());
     UNIT_ASSERT_STRING_CONTAINS(unwrap.GetIssues().ToString(), "invalid text");
+
+    const auto invalid = execute("Key = 99 AND Text REGEXP $p "
+        "AND FulltextMatch(Text, '%', 'Wildcard' AS Mode, 'invalid' AS DefaultOperator)");
+    UNIT_ASSERT_VALUES_EQUAL_C(invalid.GetStatus(), EStatus::BAD_REQUEST, invalid.GetIssues().ToString());
+    UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Unsupported default operator");
 
     const auto explain = db.ExecuteQuery(R"(
         SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text REGEXP "timeout";

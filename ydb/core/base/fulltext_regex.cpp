@@ -116,7 +116,7 @@ struct TExtractor {
     TRegexCandidates FilterLiterals(const TVector<TString>& literals) {
         TVector<TRegexCandidates> alternatives;
         for (const auto& literal : literals) {
-            auto grams = BuildStringMatchTerms(literal, "CONTAINS", {}, Settings);
+            auto grams = BuildStringMatchTerms(literal, "REGEX_LITERAL", {}, Settings);
             SortUnique(grams);
             if (grams.empty()) {
                 return {}; // Every alternative must constrain the index read.

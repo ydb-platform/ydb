@@ -1574,6 +1574,8 @@ namespace NKikimr::NFulltext {
             }
 
             settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::STANDARD);
+            UNIT_ASSERT(Analyze("ก๑ab", settings).empty());
+            UNIT_ASSERT(BuildRegexCandidates("๑ab", settings).Op == EOp::Any);
             auto checkBoundary = [&](const TString& pattern, const TString& prefix, const TString& absentGram) {
                 const TString text = prefix + pattern;
                 const re2::RE2 re(pattern);

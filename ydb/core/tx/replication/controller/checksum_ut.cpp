@@ -283,15 +283,8 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(attempts, attemptsAtTimeout);
     }
 
-    Y_UNIT_TEST(KeyRangeFeedDeliversChecksumResultToOnePartition) {
-        TEnv env(true, ERuntimeMode::Simulated);
+    void CreateKeyRangeChecksumFeed(TTestEnv & env, NYdb::NTable::TSession & session) {
         auto& runtime = env.GetRuntime();
-        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
-        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
-        CreateSourceTable(env, "source", 2);
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
         const auto feed =
             NYdb::NTable::TChangefeedDescription("feed", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json)
                 .WithVirtualTimestamps()
@@ -303,6 +296,18 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto stream = env.GetDescription("/Root/source/feed");
         UNIT_ASSERT_VALUES_EQUAL(
             stream.GetPathDescription().GetCdcStreamDescription().GetPartitioningMode(), NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange);
+    }
+
+    Y_UNIT_TEST(KeyRangeFeedDeliversChecksumResultToOnePartition) {
+        TEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        CreateSourceTable(env, "source", 2);
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        CreateKeyRangeChecksumFeed(env, session);
 
         THashSet<TActorId> checkpoints;
         THashSet<TActorId> results;
@@ -657,7 +662,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         }
     }
 
-    void SplitChecksumTopic(TTestEnv & env, const TString& streamPath) {
+    void SplitChecksumTopic(TTestEnv & env, const TString& streamPath, ui32 partition, const TString& boundary) {
         auto split = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
         auto& modify = *split->Record.MutableTransaction()->MutableModifyScheme();
         modify.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup);
@@ -665,13 +670,103 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         modify.SetAllowAccessToPrivatePaths(true);
         modify.MutableAlterPersQueueGroup()->SetName("streamImpl");
         auto& part = *modify.MutableAlterPersQueueGroup()->AddSplit();
-        part.SetPartition(0);
-        part.SetSplitBoundary(TString(1, '\x40'));
+        part.SetPartition(partition);
+        part.SetSplitBoundary(boundary);
         const auto response = env.Send<TEvTxUserProxy::TEvProposeTransactionStatus>(MakeTxProxyID(), split.Release());
         UNIT_ASSERT_VALUES_EQUAL_C(
             response->Get()->Record.GetStatus(), NTxProxy::TResultStatus::ExecInProgress, response->Get()->Record.DebugString());
         env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(
             env.GetSchemeshardId(streamPath), new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(response->Get()->Record.GetTxId()));
+    }
+
+    Y_UNIT_TEST(QueuedKeyRangeCheckpointSeesSplitOnAnotherPartition) {
+        TEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        CreateSourceTable(env, "source", 2);
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        CreateKeyRangeChecksumFeed(env, session);
+
+        TEvPersQueue::TEvRequest::TPtr heldRow;
+        bool holdRow = true;
+        TMaybe<TRowVersion> firstCheckpoint;
+        TMaybe<ui64> completedPartitionOrder;
+        THashSet<ui64> acknowledged;
+        bool sawQueuedCheckpoint = false;
+        auto writes = runtime.AddObserver<TEvPersQueue::TEvRequest>([&](auto& ev) {
+            const auto& part = ev->Get()->Record.GetPartitionRequest();
+            for (const auto& cmd : part.GetCmdWrite()) {
+                NKikimrPQClient::TDataChunk chunk;
+                NJson::TJsonValue json;
+                if (holdRow && part.GetPartition() == 0 && cmd.HasData() && chunk.ParseFromString(cmd.GetData()) &&
+                    NJson::ReadJsonTree(chunk.GetData(), &json) && json.Has("key")) {
+                    heldRow = ev.Release();
+                    return;
+                }
+                if (!cmd.HasSchemaChange()) {
+                    continue;
+                }
+                const auto& barrier = cmd.GetSchemaChange();
+                if (!chunk.ParseFromString(barrier.GetData()) || !NJson::ReadJsonTree(chunk.GetData(), &json)) {
+                    continue;
+                }
+                const TRowVersion version(barrier.GetStep(), barrier.GetTxId());
+                if (!firstCheckpoint && part.GetPartition() == 1 && json.Has("checksum_checkpoint")) {
+                    firstCheckpoint = version;
+                    completedPartitionOrder = cmd.GetSeqNo();
+                } else if (part.GetPartition() == 0 && firstCheckpoint && version == *firstCheckpoint) {
+                    UNIT_ASSERT_C(json.Has("checksum_result"), json.GetStringRobust());
+                    UNIT_ASSERT_VALUES_EQUAL(json["checksum_result"]["status"].GetString(), "PRECONDITION_FAILED");
+                    sawQueuedCheckpoint = true;
+                }
+            }
+        });
+        auto removed = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRemoveRecords>([&](auto& ev) {
+            acknowledged.insert(ev->Get()->Records.begin(), ev->Get()->Records.end());
+        });
+        THashMap<size_t, THashSet<TActorId>> layouts;
+        auto lookups = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
+            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+            for (const auto& entry : ev->Get()->Request->ResultSet) {
+                if (entry.Operation == TNavigate::OpTopic && entry.RequestType == TNavigate::TEntry::ERequestType::ByTableId &&
+                    entry.SyncVersion && entry.PQGroupInfo) {
+                    const auto count = CountIf(entry.PQGroupInfo->Description.GetPartitions(), [](const auto& p) {
+                        return p.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active;
+                    });
+                    layouts[count].insert(ev->Recipient);
+                }
+            }
+        });
+        const auto write = runtime.WaitFuture(
+            session.ExecuteDataQuery("UPSERT INTO source (key, value) VALUES (1u, 'hold'u)", NYdb::NTable::TTxControl::BeginTx().CommitTx()));
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        runtime.WaitFor("surviving partition busy with row", [&] {
+            return bool(heldRow);
+        }, TDuration::Seconds(30));
+        env.RunCall([&] {
+            return Publish(session, "/Root/source", "feed", 1);
+        });
+        runtime.WaitFor("both shards validated and the other range acknowledged its checkpoint", [&] {
+            return layouts[2].size() == 2 && completedPartitionOrder && acknowledged.contains(*completedPartitionOrder);
+        }, TDuration::Seconds(30));
+
+        const TVector<TCell> boundary{ TCell::Make<ui32>(3000000000u) };
+        SplitChecksumTopic(env, "/Root/source/feed", 1, TSerializedCellVec::Serialize(boundary));
+        // A second publication refreshes both senders while the first checkpoint is still queued.
+        env.RunCall([&] {
+            return Publish(session, "/Root/source", "feed", 1);
+        });
+        runtime.WaitFor("both senders observed the split", [&] {
+            return layouts[3] == layouts[2];
+        }, TDuration::Seconds(30));
+        holdRow = false;
+        runtime.Send(heldRow.Release());
+        runtime.WaitFor("surviving partition invalidated its queued checkpoint", [&] {
+            return sawQueuedCheckpoint;
+        }, TDuration::Seconds(30));
     }
 
     enum class ESplitCheckpointStage {
@@ -805,7 +900,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             return false;
         }, TDuration::Seconds(30));
 
-        SplitChecksumTopic(env, "/Root/source/feed");
+        SplitChecksumTopic(env, "/Root/source/feed", 0, TString(1, '\x40'));
         const auto split = env.GetDescription("/Root/source/feed/streamImpl").GetPathDescription().GetPersQueueGroup();
         UNIT_ASSERT_VALUES_EQUAL(split.PartitionsSize(), 4);
 
@@ -1374,7 +1469,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                 UNIT_ASSERT_VALUES_EQUAL(read.GetResultSet(0).RowsCount(), read.GetResultSet(1).RowsCount());
             }
             if (autoPartition && round == 1) {
-                SplitChecksumTopic(env, "/Root/table1/" + feed);
+                SplitChecksumTopic(env, "/Root/table1/" + feed, 0, TString(1, '\x40'));
             }
         }
     }

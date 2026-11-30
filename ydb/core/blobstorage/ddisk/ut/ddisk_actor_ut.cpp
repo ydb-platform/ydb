@@ -3813,7 +3813,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 for (ui32 i : order) {
                     const auto data = writes[i]->Get()->Data.ConvertToString();
                     const auto* header = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(data.data());
-                    UNIT_ASSERT(restored.AddBarrier(header, writes[i]->Get()->ChunkIdx, writes[i]->Get()->Offset / BlockSize));
+                    UNIT_ASSERT(restored.AddBarrier(header, writes[i]->Get()->ChunkIdx, writes[i]->Get()->Offset / BlockSize, NDDisk::TPersistentBufferFormat{}.MaxBarriersLimit));
                     chunks.insert(writes[i]->Get()->ChunkIdx);
                 }
                 for (ui32 chunk : chunks) {
@@ -12315,6 +12315,108 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto readResult = SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(
             ctx, disk2.PBServiceId, new NDDisk::TEvReadPersistentBuffer(creds2, selector, lsn, 1, {true}));
         AssertStatus(readResult, TReplyStatus::MISSING_RECORD);
+    }
+
+    // Writes records 1 and 2 with checksums disabled, lets `corrupt` damage the header sector of
+    // record 2 (after its identity fields, which still match), restarts the buffer and verifies that
+    // the damaged header is skipped while record 1 is restored. With a no-op `corrupt`, both records
+    // are expected to be restored (control case).
+    void CheckCorruptedHeaderIsSkippedOnRestore(ui32 pdiskId,
+            const std::function<void(NDDisk::TPersistentBufferHeader&, NDDisk::TPersistentBufferLsnRecordHeader&)>& corrupt,
+            bool corrupts = true) {
+        TTestContext ctx;
+        ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), ctx.Edge);
+        constexpr ui32 SlotId = 1;
+        constexpr ui64 TabletId = 90;
+        ui64 persistentBufferUniqueId = 0;
+        const NDDisk::TBlockSelector selector{1, 0, BlockSize};
+        std::unordered_map<ui32, TString> chunkData;
+        std::map<ui64, std::pair<ui32, ui32>> headerLocations;
+
+        NDDisk::TPersistentBufferFormat format;
+        format.EnableChecksums = false;
+        const TDiskHandle disk1 = ctx.CreateDDisk(pdiskId, SlotId, format);
+        const NDDisk::TQueryCredentials creds1 = Connect(ctx, disk1.PBServiceId, TabletId, 1);
+        chunkData = ctx.RegistrationImages.at(disk1.PBServiceId);
+        for (const ui64 lsn : {1, 2}) {
+            auto event = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                creds1, selector, lsn, NDDisk::TWriteInstruction(0));
+            event->AddPayloadThenChecksum(TRope(MakeData('A' + lsn, BlockSize)));
+            SendToDDisk(ctx, disk1.PBServiceId, event.release());
+            auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk1);
+            const TString data = raw->Get()->Data.ConvertToString();
+            const auto* header = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(data.data());
+            UNIT_ASSERT(header->Flags & NDDisk::TPersistentBufferHeader::CHECKSUMS_DISABLED);
+            UNIT_ASSERT_VALUES_EQUAL(header->BatchSize, 1u);
+            persistentBufferUniqueId = header->PersistentBufferUniqueId;
+            headerLocations[lsn] = {raw->Get()->ChunkIdx, raw->Get()->Offset};
+            auto& chunk = chunkData.try_emplace(raw->Get()->ChunkIdx, TTestContext::ChunkSize, '\0').first->second;
+            memcpy(chunk.Detach() + raw->Get()->Offset, data.data(), data.size());
+            ctx.SendPDiskResponse(disk1, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+        }
+        UNIT_ASSERT(persistentBufferUniqueId);
+        {
+            const auto [chunkIdx, offset] = headerLocations.at(2);
+            char* sector = chunkData.at(chunkIdx).Detach() + offset;
+            corrupt(*reinterpret_cast<NDDisk::TPersistentBufferHeader*>(sector),
+                *reinterpret_cast<NDDisk::TPersistentBufferLsnRecordHeader*>(
+                    sector + sizeof(NDDisk::TPersistentBufferHeader)));
+        }
+
+        std::vector<ui32> persistentBufferChunks;
+        for (ui32 i = 0; i < PersistentBufferInitChunks; ++i) {
+            persistentBufferChunks.push_back(disk1.FirstChunkId + i);
+        }
+        const TActorId ddiskActorId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk1.ServiceId);
+        const TActorId persistentBufferActorId =
+            ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk1.PBServiceId);
+        SendToDDisk(ctx, disk1.ServiceId, new TEvents::TEvPoison());
+        const auto gone = WaitFromDDisk<TEvents::TEvGone>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(gone->Sender, ddiskActorId);
+        ui32 eventsProcessed = 0;
+        ctx.Runtime.Sim([&] {
+            return (ctx.Runtime.WrapInActorContext(ddiskActorId, [](IActor*) {})
+                    || ctx.Runtime.WrapInActorContext(persistentBufferActorId, [](IActor*) {}))
+                && ++eventsProcessed <= 200;
+        });
+
+        const TDiskHandle disk2 = CreateDDiskWithRestoredChunkData(ctx, pdiskId, SlotId,
+            persistentBufferChunks, persistentBufferUniqueId, chunkData, format);
+        const NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, TabletId, 1);
+        auto list = SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(
+            ctx, disk2.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds2));
+        AssertStatus(list, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.RecordsSize(), corrupts ? 1 : 2);
+        UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.GetRecords(0).GetLsn(), 1u);
+    }
+
+    Y_UNIT_TEST(PersistentBufferRestoreKeepsIntactHeadersWithoutChecksums) {
+        CheckCorruptedHeaderIsSkippedOnRestore(120,
+            [](NDDisk::TPersistentBufferHeader&, NDDisk::TPersistentBufferLsnRecordHeader&) {}, false);
+    }
+
+    // BatchSize is read from disk: a value whose record headers do not fit in the header sector
+    // must make restore skip the header instead of reading past the sector buffer.
+    Y_UNIT_TEST(PersistentBufferRestoreSkipsHeaderWithBatchSizeBeyondSector) {
+        for (const ui32 batchSize : {100u, 1000u}) {
+            CheckCorruptedHeaderIsSkippedOnRestore(96 + batchSize % 7,
+                [&](NDDisk::TPersistentBufferHeader& header, NDDisk::TPersistentBufferLsnRecordHeader&) {
+                    header.BatchSize = batchSize;
+                });
+        }
+    }
+
+    // A record that claims more sectors than a record may span must not abort the node.
+    Y_UNIT_TEST(PersistentBufferRestoreSkipsHeaderWithTooManySectorsPerRecord) {
+        ui32 pdiskId = 110;
+        for (const ui32 size : {(NDDisk::TPersistentBufferLsnRecordHeader::MaxSectorsPerBufferRecord + 1) * BlockSize,
+                Max<ui32>() / BlockSize * BlockSize, Max<ui32>()}) {
+            CheckCorruptedHeaderIsSkippedOnRestore(pdiskId++,
+                [&](NDDisk::TPersistentBufferHeader&, NDDisk::TPersistentBufferLsnRecordHeader& record) {
+                    record.Size = size;
+                });
+        }
     }
 
     Y_UNIT_TEST(PersistentBufferRestoresMixedChecksumFormatsAcrossRestarts) {

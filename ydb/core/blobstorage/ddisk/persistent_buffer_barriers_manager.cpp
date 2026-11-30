@@ -254,9 +254,20 @@ namespace NKikimr::NDDisk {
         }
     }
 
-    bool TPersistentBufferBarriersManager::AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx) {
+    bool TPersistentBufferBarriersManager::AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx, ui32 barriersLimit) {
         if ((header->Flags & TPersistentBufferHeader::IS_BARRIER) == 0) {
             return false;
+        }
+        // RecordIdx is read from disk and, with checksums disabled, is not verified by anything else:
+        // it must not be used to grow the table beyond the number of slots the format allows.
+        if (header->RecordIdx >= barriersLimit) {
+            YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddBarrier barrier header with invalid RecordIdx is skipped",
+                {"marker", "BSDD46"},
+                {"recordIdx", header->RecordIdx},
+                {"barriersLimit", barriersLimit},
+                {"chunkIdx", chunkIdx},
+                {"sectorIdx", sectorIdx});
+            return true;
         }
         TPersistentBufferBarriers* barriersHeader = (TPersistentBufferBarriers*)header;
         auto idx = header->RecordIdx;
@@ -321,6 +332,10 @@ namespace NKikimr::NDDisk {
     }
 
     std::vector<ui64> TPersistentBufferBarriersManager::Uncompact(const ui8* data, bool isCompact) {
+        return TryUncompact(data, isCompact).value_or(std::vector<ui64>());
+    }
+
+    std::optional<std::vector<ui64>> TPersistentBufferBarriersManager::TryUncompact(const ui8* data, bool isCompact) {
         std::vector<ui64> res;
         constexpr size_t lsnSize = sizeof(ui64);
         ui64 first = 0;
@@ -347,18 +362,32 @@ namespace NKikimr::NDDisk {
         ui64 prev = first;
         size_t pos = lsnSize;
         while (pos < TPersistentBufferFastErases::ErasesBufferSize) {
+            // The deltas come from disk, so the encoding has to be validated: a delta that does not
+            // fit in ui64, an unterminated delta or an LSN overflow means the record is corrupted.
             ui64 delta = 0;
-            int shift = 0;
+            ui32 shift = 0;
+            bool terminated = false;
             while (pos < TPersistentBufferFastErases::ErasesBufferSize) {
-                ui8 byte = static_cast<ui8>(data[pos++]);
-                delta |= static_cast<ui64>(byte & 0x7F) << shift;
+                const ui8 byte = static_cast<ui8>(data[pos++]);
+                const ui64 payload = byte & 0x7F;
+                if (shift >= 64 || (shift == 63 && payload > 1)) {
+                    return std::nullopt;
+                }
+                delta |= payload << shift;
                 shift += 7;
                 if ((byte & 0x80) == 0) {
+                    terminated = true;
                     break;
                 }
             }
+            if (!terminated) {
+                return std::nullopt;
+            }
             if (delta == 0) {
                 return res;
+            }
+            if (delta > Max<ui64>() - prev) {
+                return std::nullopt;
             }
             prev += delta;
             res.push_back(prev);
@@ -415,6 +444,16 @@ namespace NKikimr::NDDisk {
         TPersistentBufferFastErases* erasesHeader = (TPersistentBufferFastErases*)header;
         auto tabletId = erasesHeader->TabletId;
         const TTabletKey key{tabletId, erasesHeader->DirectBlockGroupIndex};
+        auto lsns = TryUncompact(erasesHeader->CompactLsns, header->Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
+        if (!lsns) {
+            YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddErase malformed erase record is skipped",
+                {"marker", "BSDD47"},
+                {"tabletId", tabletId},
+                {"directBlockGroupIndex", erasesHeader->DirectBlockGroupIndex},
+                {"chunkIdx", chunkIdx},
+                {"sectorIdx", sectorIdx});
+            return false;
+        }
         auto& erase = Erases[key];
         if (erase.HeaderLsn > header->RecordLsn) {
             YDB_LOG_DEBUG("TPersistentBufferBarriersManager::AddErase deprecated HeaderLsn found",
@@ -429,7 +468,7 @@ namespace NKikimr::NDDisk {
         erase.SectorIdx = sectorIdx;
         erase.HeaderLsn = header->RecordLsn;
         erase.Generation = erasesHeader->Generation;
-        erase.Lsns = Uncompact(erasesHeader->CompactLsns, header->Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
+        erase.Lsns = std::move(*lsns);
         YDB_LOG_DEBUG("TPersistentBufferBarriersManager::AddErase",
             {"marker", "BSDD30"},
             {"tabletId", tabletId},

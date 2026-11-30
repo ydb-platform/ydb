@@ -692,10 +692,23 @@ namespace NKikimr::NDDisk {
                         {"VDiskSlotId", BaseInfo.VDiskSlotId});
                     continue;
                 }
+                // Batch layout fields are read from disk and are not covered by anything when checksums
+                // are disabled: do not trust them before they are known to fit the sector.
+                if (!(header->Flags & (TPersistentBufferHeader::IS_BARRIER | TPersistentBufferHeader::IS_ERASE))
+                        && !IsPersistentBufferBatchLayoutValid(*header, SectorSize)) {
+                    YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer header with invalid batch layout is skipped",
+                        {"marker", "BSPB"},
+                        {"PBufferId", SelfId()},
+                        {"chunkIdx", chunkIdx},
+                        {"sectorIdx", sectorIdx},
+                        {"batchSize", header->BatchSize},
+                        {"checksumsDisabled", checksumsDisabled});
+                    continue;
+                }
                 if (checksumsDisabled) {
                     NextPersistentBufferHeaderUniqueId = Max(NextPersistentBufferHeaderUniqueId, header->HeaderUniqueId + 1);
                 }
-                if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx)) {
+                if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx, PersistentBufferFormat.MaxBarriersLimit)) {
                     continue;
                 }
                 if (header->Flags & TPersistentBufferHeader::IS_ERASE) {

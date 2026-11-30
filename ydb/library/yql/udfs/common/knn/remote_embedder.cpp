@@ -34,8 +34,16 @@ namespace {
     constexpr size_t MaxBatchRows = 1024;
     constexpr size_t MaxBatchBytes = 1024 * 1024;
     constexpr size_t MaxEmbeddingBytes = 16 * 1024 * 1024;
-    constexpr auto BatchTimeout = TDuration::Minutes(2);
-    constexpr auto AttemptTimeout = TDuration::Seconds(60);
+    constexpr auto DefaultTimeout = TDuration::Seconds(60);
+
+    TDuration GetTimeout(const TUnboxedValuePod& value) {
+        if (!value) {
+            return DefaultTimeout;
+        }
+        const auto seconds = value.Get<ui32>();
+        Y_ENSURE(seconds > 0, "RemoteEmbedder: Timeout must be positive");
+        return TDuration::Seconds(seconds);
+    }
 
     bool IsSafeHttpRequestPart(TStringBuf part) {
         return std::ranges::none_of(part, [](unsigned char c) {
@@ -296,11 +304,14 @@ namespace {
     // Each invocation owns its retry budget and rate limiter.
     class TEmbedderClient {
     public:
-        TEmbedderClient(TString model, TStringBuf baseUrl, TString token, TStringBuf secretName, ui32 maxRetries, ui32 tokensPerSecond)
+        TEmbedderClient(TString model, TStringBuf baseUrl, TString token, TStringBuf secretName, ui32 maxRetries,
+                        ui32 tokensPerSecond, TDuration timeout)
             : Model_(std::move(model))
             , SecretName_(secretName)
             , MaxRetries_(maxRetries)
             , TokensPerSecond_(tokensPerSecond)
+            , AttemptTimeout_(timeout)
+            , BatchTimeout_(timeout * 2)
         {
             NUri::TUri url;
             Y_ENSURE(url.ParseAbs(baseUrl, NUri::TFeature::FeaturesDefaultOrSchemeKnown) == NUri::TState::ParsedOK &&
@@ -350,7 +361,7 @@ namespace {
             request["encoding_format"] = "float";
             request["input"] = std::move(input);
             const TString body = NJson::WriteJson(request);
-            const auto deadline = TMonotonic::Now() + BatchTimeout;
+            const auto deadline = TMonotonic::Now() + BatchTimeout_;
             for (ui64 attempt = 0;; ++attempt) {
                 Y_ENSURE(Throttle(estimatedTokens, deadline), "RemoteEmbedder: rate-limit wait exceeds the batch deadline");
                 const auto now = TMonotonic::Now();
@@ -358,7 +369,7 @@ namespace {
                     return {TransportError, {}};
                 }
                 auto pending = NKnn::PostRemoteEmbedderRequest(
-                    Authority_, UseTls_, Path_, Authorization_, body, Min(deadline - now, AttemptTimeout));
+                    Authority_, UseTls_, Path_, Authorization_, body, Min(deadline - now, AttemptTimeout_));
                 if (!WaitFor(pending, deadline)) {
                     return {TransportError, {}};
                 }
@@ -413,7 +424,8 @@ namespace {
             }
             if (TokensPerSecond_ && parser.GetPromptTokens() > estimatedTokens) {
                 const auto extraTokens = parser.GetPromptTokens() - estimatedTokens;
-                if (extraTokens >= TokensPerSecond_ * BatchTimeout.Seconds()) {
+                // Compare in whole seconds to avoid overflowing the token budget.
+                if (extraTokens / TokensPerSecond_ >= BatchTimeout_.Seconds()) {
                     return {InvalidResponse, {}};
                 }
                 NextRequest_ += TokenDuration(extraTokens);
@@ -429,6 +441,8 @@ namespace {
         bool UseTls_;
         ui32 MaxRetries_;
         ui32 TokensPerSecond_;
+        const TDuration AttemptTimeout_;
+        const TDuration BatchTimeout_;
         TMonotonic NextRequest_;
     };
 
@@ -506,7 +520,7 @@ namespace {
             : Builder_(builder)
             , Input_(args[0])
             , Client_(TString(args[1].AsStringRef()), args[2].AsStringRef(), GetToken(builder, args[3].AsStringRef()), args[3].AsStringRef(),
-                      args[6] ? args[6].Get<ui32>() : DefaultMaxRetries, args[5] ? args[5].Get<ui32>() : 0)
+                      args[6] ? args[6].Get<ui32>() : DefaultMaxRetries, args[5] ? args[5].Get<ui32>() : 0, GetTimeout(args[7]))
             , BatchSize_(args[4] ? args[4].Get<ui32>() : DefaultBatchSize)
             , TextIndex_(textIndex)
             , PassThroughIndex_(passThroughIndex)
@@ -615,7 +629,7 @@ namespace {
                 return TUnboxedValuePod(new TEmbedderStream(builder, args, TextIndex_, PassThroughIndex_, Pos_, TypeHelper_, PassThroughType_));
             }
             TEmbedderClient client(TString(args[1].AsStringRef()), args[2].AsStringRef(), GetToken(builder, args[3].AsStringRef()), args[3].AsStringRef(),
-                                   args[4] ? args[4].Get<ui32>() : DefaultMaxRetries, 0);
+                                   args[4] ? args[4].Get<ui32>() : DefaultMaxRetries, 0, GetTimeout(args[5]));
             return MakeResult(builder, client.Apply(TString(args[0].AsStringRef())), 0);
         } catch (const std::exception& e) {
             UdfTerminate((TStringBuilder() << builder->WithCalleePosition(Pos_) << " " << e.what()).c_str());
@@ -675,8 +689,8 @@ namespace {
         }
         result->AddField<ui32>("Status", nullptr);
         const auto resultType = result->Build();
-        builder.Returns(stream ? builder.Stream()->Item(resultType).Build() : resultType).OptionalArgs(stream ? 3 : 1);
-        auto args = builder.Args(stream ? 7 : 5);
+        builder.Returns(stream ? builder.Stream()->Item(resultType).Build() : resultType).OptionalArgs(stream ? 4 : 2);
+        auto args = builder.Args(stream ? 8 : 6);
         if (stream) {
             args->Add(inputType).Name("InputStream");
         } else {
@@ -690,6 +704,7 @@ namespace {
             args->Add<TOptional<ui32>>().Name("MaxTokensPerSecond");
         }
         args->Add<TOptional<ui32>>().Name("MaxRetries");
+        args->Add<TOptional<ui32>>().Name("Timeout");
         args->Done();
         if (!typesOnly) {
             builder.Implementation(new TApplyRemoteEmbedder(builder.GetSourcePosition(), stream, textIndex, passThroughIndex, helper, passThroughType));

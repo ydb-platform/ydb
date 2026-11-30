@@ -99,7 +99,7 @@ Y_UNIT_TEST_SUITE(KqpKnn) {
         UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
 
         auto scalar = client.ExecuteQuery(TStringBuilder() << R"(
-            SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '/Root/embedder_token', 0 AS MaxRetries).Status AS Status;
+            SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '/Root/embedder_token', 180 AS Timeout).Status AS Status;
         )", NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(scalar.IsSuccess(), scalar.GetIssues().ToString());
         auto scalarRows = TResultSetParser(scalar.GetResultSet(0));
@@ -124,7 +124,7 @@ Y_UNIT_TEST_SUITE(KqpKnn) {
         auto batch = client.ExecuteQuery(TStringBuilder() << R"(
             $requests = AsList(AsStruct('Молоко' AS Text, AsStruct(1 AS Id) AS PassThrough));
             PROCESS AS_TABLE($requests)
-            USING ApplyRemoteEmbedder(TableRows(), 'test-model', ')" << url << R"(', '/Root/embedder_token', 32, 10240, 5);
+            USING ApplyRemoteEmbedder(TableRows(), 'test-model', ')" << url << R"(', '/Root/embedder_token', 32, 10240, 5, 180);
         )", NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(batch.IsSuccess(), batch.GetIssues().ToString());
         auto batchRows = TResultSetParser(batch.GetResultSet(0));

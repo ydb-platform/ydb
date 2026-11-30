@@ -16,9 +16,11 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/time_provider/monotonic.h>
 
+#include <util/generic/scope.h>
 #include <util/system/event.h>
 
 #include <mutex>
+#include <optional>
 
 namespace {
 
@@ -40,6 +42,7 @@ namespace {
             TString Body;
             bool OmitContentLength = false;
             TString RawResponse = {};
+            TManualEvent* Release = nullptr;
         };
 
         explicit TServer(TVector<TReply> replies = {}, bool ipv6 = false)
@@ -115,6 +118,9 @@ namespace {
                     if (index < Owner_.Replies_.size()) {
                         reply = Owner_.Replies_[index];
                     }
+                }
+                if (reply.Release) {
+                    reply.Release->WaitT(TDuration::Seconds(5));
                 }
                 if (reply.RawResponse) {
                     params.Output.EnableBodyEncoding(false);
@@ -192,8 +198,10 @@ namespace {
             return Builder.NewString(text);
         }
 
-        NUdf::TUnboxedValue Scalar(const TServer& server, ui32 retries = 0, TStringBuf text = "Дом") {
-            const NUdf::TUnboxedValue args[] = {String(text), String("model"), String(server.Url()), String("secret"), NUdf::TUnboxedValuePod(retries)};
+        NUdf::TUnboxedValue Scalar(const TServer& server, ui32 retries = 0, TStringBuf text = "Дом",
+                                  std::optional<ui32> timeoutSeconds = std::nullopt) {
+            const NUdf::TUnboxedValue args[] = {String(text), String("model"), String(server.Url()), String("secret"),
+                NUdf::TUnboxedValuePod(retries), timeoutSeconds ? NUdf::TUnboxedValuePod(*timeoutSeconds) : NUdf::TUnboxedValuePod()};
             return Function(false).Run(&Builder, args);
         }
     };
@@ -234,11 +242,14 @@ namespace {
         bool Yielded_ = false;
     };
 
-    TVector<NUdf::TUnboxedValue> RunStream(TSetup& setup, const TServer& server, ui32 rows, ui32 batchSize, bool yield = false, ui32 rate = 0, ui32 retries = 0, TString text = "text") {
+    TVector<NUdf::TUnboxedValue> RunStream(TSetup& setup, const TServer& server, ui32 rows, ui32 batchSize,
+        bool yield = false, ui32 rate = 0, ui32 retries = 0, TString text = "text", std::optional<ui32> timeoutSeconds = std::nullopt)
+    {
         const NUdf::TUnboxedValue args[] = {
             NUdf::TUnboxedValuePod(new TInputStream(setup, rows, yield, std::move(text))),
             setup.String("model"), setup.String(server.Url()), setup.String("secret"),
-            NUdf::TUnboxedValuePod(batchSize), NUdf::TUnboxedValuePod(rate), NUdf::TUnboxedValuePod(retries)};
+            NUdf::TUnboxedValuePod(batchSize), NUdf::TUnboxedValuePod(rate), NUdf::TUnboxedValuePod(retries),
+            timeoutSeconds ? NUdf::TUnboxedValuePod(*timeoutSeconds) : NUdf::TUnboxedValuePod()};
         auto stream = setup.Function(true).Run(&setup.Builder, args);
         TVector<NUdf::TUnboxedValue> result;
         for (NUdf::TUnboxedValue row;;) {
@@ -283,6 +294,7 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
             setup.String(url),
             setup.String("secret"),
             NUdf::TUnboxedValuePod(ui32(0)),
+            {},
         };
         const auto result = setup.Function(false).Run(&setup.Builder, args);
         UNIT_ASSERT_VALUES_EQUAL(result.GetElement(1).Get<ui32>(), 200);
@@ -423,6 +435,7 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
             setup.String("secret"),
             {},
             {},
+            {},
             {}};
         auto stream = setup.Function(true).Run(&setup.Builder, args);
         size_t count = 0;
@@ -434,7 +447,7 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
         UNIT_ASSERT_VALUES_EQUAL(requests.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(requests[0].Body["input"].GetArray().size(), 32);
         UNIT_ASSERT_VALUES_EQUAL(requests[1].Body["input"].GetArray().size(), 1);
-        const NUdf::TUnboxedValue scalarArgs[] = {setup.String("text"), setup.String("model"), setup.String(server.Url()), setup.String("secret"), {}};
+        const NUdf::TUnboxedValue scalarArgs[] = {setup.String("text"), setup.String("model"), setup.String(server.Url()), setup.String("secret"), {}, {}};
         UNIT_ASSERT_VALUES_EQUAL(setup.Function(false).Run(&setup.Builder, scalarArgs).GetElement(1).Get<ui32>(), 200);
     }
 
@@ -442,8 +455,10 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
         TServer server;
         TSetup setup;
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunStream(setup, server, 1, 0), yexception, "BatchSize must be positive");
-        const NUdf::TUnboxedValue args[] = {setup.String("text"), setup.String("model"), setup.String(server.Url()), setup.String("missing-secret"), {}};
+        const NUdf::TUnboxedValue args[] = {setup.String("text"), setup.String("model"), setup.String(server.Url()), setup.String("missing-secret"), {}, {}};
         UNIT_ASSERT_EXCEPTION_CONTAINS(setup.Function(false).Run(&setup.Builder, args), yexception, "authentication secret is not available");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(setup.Scalar(server, 0, "text", 0), yexception, "Timeout must be positive");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunStream(setup, server, 1, 1, false, 0, 0, "text", 0), yexception, "Timeout must be positive");
         UNIT_ASSERT(server.Requests().empty());
     }
 
@@ -452,7 +467,7 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
         const auto port = ports.GetPort();
         TSetup setup;
         const NUdf::TUnboxedValue args[] = {setup.String("text"), setup.String("model"),
-                                            setup.String(TStringBuilder() << "http://localhost:" << port << "/v1"), setup.String("secret"), NUdf::TUnboxedValuePod(ui32(0))};
+                                            setup.String(TStringBuilder() << "http://localhost:" << port << "/v1"), setup.String("secret"), NUdf::TUnboxedValuePod(ui32(0)), {}};
         const auto result = setup.Function(false).Run(&setup.Builder, args);
         UNIT_ASSERT_VALUES_EQUAL(result.GetElement(1).Get<ui32>(), 0);
         UNIT_ASSERT_VALUES_EQUAL(EmbeddingSize(result), 0);
@@ -656,14 +671,46 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
         UNIT_ASSERT(NMonotonic::TMonotonic::Now() - start >= TDuration::MilliSeconds(200));
     }
 
+    Y_UNIT_TEST(TimeoutBoundsHttpAttempt) {
+        for (bool streaming : {false, true}) {
+            TManualEvent release;
+            TServer server({{.Status = HTTP_OK,
+                .Body = R"({"data":[{"index":0,"embedding":[1]}]})",
+                .Release = &release}});
+            Y_DEFER { release.Signal(); };
+            TSetup setup;
+            constexpr ui32 timeoutSeconds = 1;
+            if (streaming) {
+                const auto rows = RunStream(setup, server, 1, 1, false, 0, 0, "text", timeoutSeconds);
+                UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(rows[0].GetElement(2).Get<ui32>(), 0);
+            } else {
+                const auto result = setup.Scalar(server, 0, "text", timeoutSeconds);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetElement(1).Get<ui32>(), 0);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(server.Requests().size(), 1);
+        }
+    }
+
+    Y_UNIT_TEST(TimeoutExtendsStreamBatchBudget) {
+        TServer server({{HTTP_OK, R"({
+            "data": [{"index": 0, "embedding": [1]}],
+            "usage": {"prompt_tokens": 245}
+        })"}});
+        TSetup setup;
+        const auto rows = RunStream(setup, server, 1, 1, false, 1, 0, "text", 180);
+        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].GetElement(2).Get<ui32>(), 200);
+    }
+
     Y_UNIT_TEST(ResolveSignaturesAndRejectInvalidStream) {
         TSetup setup;
         auto scalar = setup.Resolve(setup.UserType(false), true);
-        UNIT_ASSERT_VALUES_EQUAL(scalar.FunctionType->GetArgumentsCount(), 5);
-        UNIT_ASSERT_VALUES_EQUAL(scalar.FunctionType->GetOptionalArgumentsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(scalar.FunctionType->GetArgumentsCount(), 6);
+        UNIT_ASSERT_VALUES_EQUAL(scalar.FunctionType->GetOptionalArgumentsCount(), 2);
         auto stream = setup.Resolve(setup.UserType(true), true);
-        UNIT_ASSERT_VALUES_EQUAL(stream.FunctionType->GetArgumentsCount(), 7);
-        UNIT_ASSERT_VALUES_EQUAL(stream.FunctionType->GetOptionalArgumentsCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(stream.FunctionType->GetArgumentsCount(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(stream.FunctionType->GetOptionalArgumentsCount(), 4);
         TStringBuilder out;
         NUdf::TTypePrinter(*NUdf::ITypeInfoHelper::TPtr(new TTypeInfoHelper()), stream.FunctionType->GetReturnType()).Out(out.Out);
         UNIT_ASSERT_VALUES_EQUAL(out, "Stream<Struct<'Embedding':String,'PassThrough':Uint64,'Status':Uint32>>");

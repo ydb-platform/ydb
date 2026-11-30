@@ -2106,7 +2106,7 @@ NMonitoring::IMonPage* TMon::RegisterActorPage(TRegisterActorPageFields fields) 
 }
 
 NMonitoring::IMonPage* TMon::RegisterCountersPage(const TString& path, const TString& title, TIntrusivePtr<::NMonitoring::TDynamicCounters> counters) {
-    CountersMonPage = new NKikimr::NDetailedMetrics::TDetailedCountersPage(path, title, std::move(counters), Config.DetailedMetricsMaxScrapeBytes);
+    CountersMonPage = NKikimr::NDetailedMetrics::MakeDetailedCountersPage(path, title, std::move(counters), Config.DetailedMetricsMaxScrapeBytes);
     CountersMonPage->SetUnknownGroupPolicy(EUnknownGroupPolicy::Ignore);
     Register(CountersMonPage.Get());
     return CountersMonPage.Get();

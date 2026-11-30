@@ -104,7 +104,7 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
     }
 
     auto counters = Counters;
-    TString serviceLabel;
+    bool exportSubgroup = false;
 
     for (const auto& escaped : parts) {
         const auto part = CGIUnescapeRet(escaped);
@@ -120,9 +120,7 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
                 labels.back())) {
 
             counters = child;
-            if (parts.size() == 1) {
-                serviceLabel = labels.front() + "=" + labels.back();
-            }
+            exportSubgroup = parts.size() == 1 && PublicExport.Write && labels.front() == PublicExport.Name && labels.back() == PublicExport.Value;
         } else {
             return HandleAbsentSubgroup(request);
         }
@@ -151,12 +149,12 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
         encoder = FilterCallback(set, std::move(encoder));
     }
 
-    AcceptCounters(*counters, *encoder, serviceLabel);
+    if (exportSubgroup && encoder->Visibility() == TCountableBase::EVisibility::Public && IsVisible(counters->Visibility(), encoder->Visibility())) {
+        PublicExport.Write(*counters, *encoder);
+    } else {
+        counters->Accept({}, {}, *encoder);
+    }
     out.Flush();
-}
-
-void TDynamicCountersPage::AcceptCounters(TDynamicCounters& counters, ICountableConsumer& consumer, TStringBuf /* serviceLabel */) const {
-    counters.Accept({}, {}, consumer);
 }
 
 THolder<ICountableConsumer> TDynamicCountersPage::CreateEncoder(IOutputStream* out, EFormat format, TStringBuf nameLabel, TCountableBase::EVisibility visibility) const {

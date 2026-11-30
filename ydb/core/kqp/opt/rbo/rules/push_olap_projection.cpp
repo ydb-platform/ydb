@@ -47,6 +47,11 @@ bool ReadsColumnBesideProjection(const TExprNode::TPtr& body, const TExprNode& p
     });
 }
 
+// The member of the row a projection candidate reads, see IsSuitableToCollectProjection.
+TCoMember GetProjectionMember(const TExprNode& projection) {
+    return TExprBase(projection.ChildPtr(0)).Cast<TCoMember>();
+}
+
 bool IsSuitableToPushProjectionToColumnTables(IOperator* input) {
     if (input->Kind != EOperator::Map) {
         return false;
@@ -159,11 +164,19 @@ TIntrusivePtr<IOperator> TPushOlapProjectionRule::SimpleMatchAndApply(const TInt
                 }
             } else {
                 inMapIds.push_back(output);
-                // The projection overwrites its column, so the rest of the expression must not read the column too, as in
-                // IF(c IS NULL, "none", JSON_VALUE(c, "$.a")).
+                // The first projection of a column overwrites it, so no expression may read the column beside a
+                // projection, as in IF(c IS NULL, "none", JSON_VALUE(c, "$.a")). The other projections of the column
+                // add a column each.
                 const auto& [colName, projection, replace, olapOperation] = projectionCandidates.back();
-                if (ReadsColumnBesideProjection(body, *projection, arg, colName, ctx.ExprCtx)) {
+                const TString column(GetProjectionMember(*projection).Name().Value());
+                if (ReadsColumnBesideProjection(body, *projection, arg, column, ctx.ExprCtx)) {
+                    notSuitableToPushMembers.insert(column);
+                }
+                // The ports of a shared read do not pass a column added to the read. That projection stays in compute
+                // and reads the stored column, so the first projection may not overwrite it.
+                if (port && colName != column) {
                     notSuitableToPushMembers.insert(colName);
+                    notSuitableToPushMembers.insert(column);
                 }
             }
         }
@@ -177,21 +190,38 @@ TIntrusivePtr<IOperator> TPushOlapProjectionRule::SimpleMatchAndApply(const TInt
     TMapIUs newMapElements;
     // The elements which read the projections, kept apart when they have to move below the remaining filter.
     TMapIUs projectedElements;
+    // The columns the projections add to the read.
+    TUnorderedIUs computedColumns;
     for (const auto output : mapElements.Keys()) {
         TMapElement mapElement = *map->GetMapElements().Find(output);
         bool projected = false;
         if (projectionIndex < inMapIds.size() && inMapIds[projectionIndex] == output) {
             const auto& [colName, projection, replace, olapOperation] = projectionCandidates[projectionIndex++];
-            Y_ENSURE(colName.find(NOpt::KqpOlapProjectionNamePrefix) == TString::npos, "Multiple projections for same column is not supported");
             if (!notSuitableToPushMembers.count(colName)) {
-                olapOperationsForProjections.emplace_back(colName, olapOperation);
+                auto projectionColumn = colName;
+                auto projectionReplace = replace;
+                // Another projection overwrites the column, so this one adds a column to the read, with a new ID. The
+                // read program names its field as the old optimizer does, see TPhysicalSourceBuilder.
+                const auto member = GetProjectionMember(*projection);
+                if (colName != member.Name().Value()) {
+                    const auto id = props.InfoUnitRegistry.AddGenerated("olap_projection");
+                    computedColumns.Add(id);
+                    projectionColumn = ToString(id);
+                    // clang-format off
+                    projectionReplace = Build<TCoMember>(ctx.ExprCtx, projection->Pos())
+                        .Struct(member.Struct())
+                        .Name().Build(projectionColumn)
+                    .Done().Ptr();
+                    // clang-format on
+                }
+                olapOperationsForProjections.emplace_back(projectionColumn, olapOperation);
                 // Replace old expression with new.
                 auto oldLambda = TCoLambda(mapElements.Find(output)->GetExpression().Node);
                 // clang-format off
                 auto newLambda = Build<TCoLambda>(ctx.ExprCtx, projection->Pos())
                     .Args({"arg"})
                     .Body<TExprApplier>()
-                        .Apply(TExprBase(ctx.ExprCtx.ReplaceNode(oldLambda.Body().Ptr(), *projection, replace)))
+                        .Apply(TExprBase(ctx.ExprCtx.ReplaceNode(oldLambda.Body().Ptr(), *projection, projectionReplace)))
                         .With(oldLambda.Args().Arg(0), "arg")
                     .Build()
                 .Done().Ptr();
@@ -248,9 +278,11 @@ TIntrusivePtr<IOperator> TPushOlapProjectionRule::SimpleMatchAndApply(const TInt
 
     YQL_CLOG(TRACE, ProviderKqp) << "Pushed OLAP projection: " << KqpExprToPrettyString(TExprBase(newLambda), ctx.ExprCtx);
 
-    TIntrusivePtr<IOperator> newInput =
-        MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), read->StorageType, read->TableCallable, newLambda, read->Limit,
-                               read->RangeInfo, read->OriginalPredicate, read->SortDir, read->Props, read->Pos);
+    auto readColumns = read->GetColumns();
+    readColumns.UnionWith(computedColumns);
+    TIntrusivePtr<IOperator> newInput = MakeIntrusive<TOpRead>(
+        read->Alias, std::move(readColumns), read->StorageType, read->TableCallable, newLambda, read->Limit,
+        read->RangeInfo, read->OriginalPredicate, read->SortDir, read->Props, read->Pos);
     if (port) {
         // Every port reads the new read. The others do not read the columns it overwrites.
         port->GetReplicate().SetInput(std::move(newInput));

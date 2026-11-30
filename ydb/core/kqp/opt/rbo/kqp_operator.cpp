@@ -4,6 +4,8 @@
 #include <ydb/core/kqp/opt/rbo/kqp_olap_expr_inspection.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 
+#include <util/generic/algorithm.h>
+
 #include <algorithm>
 #include <limits>
 
@@ -296,6 +298,21 @@ TUnorderedIUs TOpRead::GetRequiredColumns(TExprContext& ctx) const {
     return required;
 }
 
+TUnorderedIUs TOpRead::GetComputedColumns() const {
+    TUnorderedIUs computed;
+    if (!OlapFilterLambda) {
+        return computed;
+    }
+    // A projection which overwrites a stored column reads it too.
+    const auto inspection = NOpt::InspectOlapProcessLambda(OlapFilterLambda);
+    for (const auto id : Columns_) {
+        const auto name = ::ToString(id);
+        if (!inspection.Columns.contains(name) && IsIn(inspection.ProjectionColumns, name)) {
+            computed.Add(id);
+        }
+    }
+    return computed;
+}
 
 TInfoUnitId TMapElement::GetColumnAccess() const {
     Y_ENSURE(IsColumnAccess());

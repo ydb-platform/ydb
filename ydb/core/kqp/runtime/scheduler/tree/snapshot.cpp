@@ -207,7 +207,15 @@ void TTreeElement::DistributeFairShare() {
         unsatisfiedDemand.at(i) = children.at(i)->CpuMaxDemand - children.at(i)->CpuFairShare;
     }
 
-    FillDemand(children, unsatisfiedDemand, leftFairShare);
+    if (const ui64 idle = FillDemand(children, unsatisfiedDemand, leftFairShare)) {
+        // 3rd pass: all demand fits. Split the idle CPU by weight up to each child's
+        // limit so new work can start without waiting for the next snapshot.
+        for (size_t i = 0; i < children.size(); ++i) {
+            const auto* child = children.at(i);
+            unsatisfiedDemand.at(i) = child->GetCpuLimit() - child->CpuFairShare;
+        }
+        FillDemand(children, unsatisfiedDemand, idle);
+    }
 }
 
 TQueriesToResume TTreeElement::UpdateTopDown() {
@@ -397,7 +405,8 @@ TQueriesToResume TRoot::Update(const TRootPtr& previous) {
 
     UpdateBottomUp(TotalCpuLimit, period);
 
-    CpuFairShare = CpuMaxDemand;
+    // Only a finite effective limit tells us how much idle CPU is available.
+    CpuFairShare = GetCpuLimit() == Infinity() ? CpuMaxDemand.load() : GetCpuLimit();
 
     // Reduce the root's fair-share by default pools' usage
     ui64 defaultPoolsUsage = 0;

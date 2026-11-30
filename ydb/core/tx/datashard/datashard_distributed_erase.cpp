@@ -941,6 +941,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
             request->RequestId = state.RequestId;
             request->Vectors = state.Vectors;
             request->Prefixes = state.Prefixes;
+            request->NoNewPrefixes = true;
 
             YDB_LOG_DEBUG("[DistEraser] Resolve vector index",
                 {"selfId", SelfId()},

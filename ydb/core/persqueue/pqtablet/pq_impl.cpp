@@ -421,25 +421,14 @@ void TPersQueue::ApplyNewConfig(const NKikimrPQ::TPQTabletConfig& newConfig,
     const bool metricsAreDisabled = newConfig.HasMetricsLevel() && newConfig.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     Config = newConfig;
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-    YDB_LOG_DEBUG_COMP(NKikimrServices::PERSQUEUE, "Apply new config",
-        {"logPrefix", LogPrefix()},
-=======
-    if (Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED) {
-=======
     if (!metricsWereDisabled && metricsAreDisabled) {
-<<<<<<< HEAD
->>>>>>> 8ab105b7215 (fix after review)
-=======
         BytesWrittenFromDC.clear();
->>>>>>> 1de95440f63 (fix after review)
         ctx.Send(MakeTabletCountersAggregatorID(ctx.SelfID.NodeId()),
             new TEvTabletCounters::TEvTabletLabeledCountersForgetTablet(TabletID(), TTabletTypes::PersQueue));
     }
 
-    LOG_D("Apply new config",
->>>>>>> 024cbd7c220 (fix after review)
+    YDB_LOG_DEBUG_COMP(NKikimrServices::PERSQUEUE, "Apply new config",
+        {"logPrefix", LogPrefix()},
         {"config", Config.ShortDebugString()});
 
     ui32 cacheSize = CACHE_SIZE;

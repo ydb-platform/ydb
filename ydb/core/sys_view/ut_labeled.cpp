@@ -9,6 +9,8 @@
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/ut/common/pq_ut_common.h>
 
+#include <ydb/library/actors/core/monotonic.h>
+
 namespace NKikimr {
 namespace NSysView {
 

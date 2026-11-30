@@ -1,9 +1,6 @@
 #include <library/cpp/json/json_reader.h>
-<<<<<<< HEAD
-=======
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/monlib/dynamic_counters/encode.h>
->>>>>>> 024cbd7c220 (fix after review)
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/system/env.h>
 #include <ydb/core/base/tablet_pipecache.h>

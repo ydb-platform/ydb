@@ -34,11 +34,7 @@ struct TEvTabletCounters {
         EvTabletLabeledCountersRequest,
         EvTabletLabeledCountersResponse,
         EvRemoveDatabase,
-<<<<<<< HEAD
-=======
-        EvTabletSetTableInfo,
         EvTabletLabeledCountersForgetTablet,
->>>>>>> 024cbd7c220 (fix after review)
         EvEnd
     };
 

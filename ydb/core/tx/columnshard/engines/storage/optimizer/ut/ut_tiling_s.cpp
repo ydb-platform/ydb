@@ -268,8 +268,9 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         unknown["no_such_setting"] = 1;
         UNIT_ASSERT(!settings.DeserializeFromJson(unknown).IsSuccess());
         // Settings stored by another version are read with the unknown keys set aside.
+        TSnapshotTilingSettings stored;
         std::vector<TString> unknownKeys;
-        UNIT_ASSERT(settings.DeserializeFromJson(unknown, &unknownKeys).IsSuccess());
+        UNIT_ASSERT(stored.DeserializeFromJson(unknown, &unknownKeys).IsSuccess());
         UNIT_ASSERT_EQUAL(unknownKeys, (std::vector<TString>{ "no_such_setting" }));
     }
 }

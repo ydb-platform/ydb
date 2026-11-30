@@ -1210,9 +1210,6 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
         TConfig::kSqsFolderIdFieldNumber,
         TConfig::kSqsExportMetricsFieldNumber,
         TConfig::kSplitByPartitionKeyFieldNumber,
-        TConfig::kPartitionIdsFieldNumber,
-        TConfig::kPartitionsFieldNumber,
-        TConfig::kAllPartitionsFieldNumber,
     });
     preserveLocalFields(*config.MutablePartitionConfig(), *localConfig.MutablePartitionConfig(), {
         TPartitionConfig::kMirrorFromFieldNumber,
@@ -1238,6 +1235,10 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
         }
     }
 
+    // SchemeShard builds topology separately; it must not be persisted in the shared config blob.
+    config.ClearPartitionIds();
+    config.ClearPartitions();
+    config.ClearAllPartitions();
     // SchemeShard rejects an explicit key schema in an alter and retains the current one itself.
     config.ClearPartitionKeySchema();
     config.SetReplicatedConfigVersion(sourceConfig.GetVersion());

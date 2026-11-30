@@ -53,6 +53,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         static_assert(EvEnd < EventSpaceEnd(TEvents::ES_PRIVATE), "expect EvEnd < EventSpaceEnd(TEvents::ES_PRIVATE)");
     };
 
+    enum class ETabletRole { Leader, Follower };
+
     struct TTabletStateWatch {
         TAsyncCancellationScope Scope;
 
@@ -121,21 +123,23 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         TQueueInplace<TQueueEntry, 128> Queue;
         TActorId KnownLeader;
         TActorId KnownLeaderTablet;
+        // A lookup timeout can leave the leader watch live without a resolved leader route.
+        TActorId WatchedLeader;
         TTabletStateWatch LeaderWatch;
 
         TMonotonic LastResolved;
 
         absl::flat_hash_map<TActorId, TCachedFollower, THash<TActorId>> KnownFollowers;
-        absl::flat_hash_map<TActorId, TMonotonic, THash<TActorId>> DeadFollowers;
+        absl::flat_hash_map<TActorId, TMonotonic, THash<TActorId>> RetiredFollowers;
 
-        // Keep rejecting a terminated actor while either discovery source still reports it.
-        bool IgnoreDeadFollower(const TActorId& actorId, TMonotonic now) {
-            auto it = DeadFollowers.find(actorId);
-            if (it == DeadFollowers.end()) {
-                return false;
+        // Keep rejecting a terminated or promoted follower while either discovery source still reports it.
+        bool ShouldIgnoreFollower(const TActorId& actorId, TMonotonic now) {
+            auto it = RetiredFollowers.find(actorId);
+            if (it != RetiredFollowers.end()) {
+                it->second = now + TabletResolverFollowerRefreshPeriod;
+                return true;
             }
-            it->second = now + TabletResolverFollowerRefreshPeriod;
-            return true;
+            return actorId == WatchedLeader;
         }
 
         ui64 CacheEpoch = 0;
@@ -423,6 +427,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             if (!entry.KnownLeaderTablet) {
                 entry.KnownLeaderTablet = update.GetUserActorId();
             }
+        }
+        if (entry.WatchedLeader == actorId) {
             if (update.Record.ReadyFollowersSize()) {
                 OnReadyFollowers(entry, update);
                 if (entry.Queue) {
@@ -449,7 +455,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             const TActorId actorId = ActorIdFromProto(ready.GetActorId());
             const TActorId userActorId = ActorIdFromProto(ready.GetUserActorId());
             if (!actorId || !userActorId || !ready.GetFollowerId() ||
-                    actorId == entry.KnownLeader || entry.IgnoreDeadFollower(actorId, now)) {
+                    entry.ShouldIgnoreFollower(actorId, now)) {
                 continue;
             }
 
@@ -463,7 +469,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 follower.FollowerId = TEvStateStorage::TEvInfo::TFollowerIdHolder(ready.GetFollowerId());
             }
             if (!follower.Watch.Scope.HasSinks()) {
-                TabletStateSubscriptionLoop(entry.TabletId, actorId, &follower.Watch.Scope, /*watchFollowers=*/false);
+                TabletStateSubscriptionLoop(entry.TabletId, actorId, &follower.Watch.Scope, ETabletRole::Follower);
             }
         }
     }
@@ -508,7 +514,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                     {"tabletId", tabletId},
                     {"followerNodeId", it->first});
                 if (permanent) {
-                    entry.DeadFollowers[it->first] = TActivationContext::Monotonic() + TabletResolverFollowerRefreshPeriod;
+                    entry.RetiredFollowers[it->first] = TActivationContext::Monotonic() + TabletResolverFollowerRefreshPeriod;
                 }
                 entry.KnownFollowers.erase(it);
                 if (entry.State == TEntry::StNormal) {
@@ -520,7 +526,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         }
     }
 
-    void TabletStateSubscriptionLoop(ui64 tabletId, TActorId actorId, TAsyncCancellationScope* scope, bool watchFollowers) {
+    void TabletStateSubscriptionLoop(ui64 tabletId, TActorId actorId, TAsyncCancellationScope* scope, ETabletRole role) {
         // The cache owns cancellation. It may move or erase the watch while we are suspended.
         *scope = co_await TAsyncCancellationScope::WithCurrentHandler();
 
@@ -546,7 +552,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 {"actor", actorId},
                 {"seqNo", seqNo});
             auto request = MakeHolder<TEvTablet::TEvTabletStateSubscribe>(tabletId, seqNo);
-            request->Record.SetWatchFollowers(watchFollowers);
+            request->Record.SetWatchFollowers(role == ETabletRole::Leader);
             Send(actorId, request.Release(), flags, seqNo);
 
             bool subscribed = true;
@@ -591,7 +597,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                         YDB_LOG_TRACE("Tablet subscription undelivered",
                             {"tabletId", tabletId},
                             {"actorId", actorId});
-                        OnTabletProblem(tabletId, actorId, watchFollowers || IsTabletActorGone(*ev, SelfId().NodeId()));
+                        OnTabletProblem(tabletId, actorId, role == ETabletRole::Leader || IsTabletActorGone(*ev, SelfId().NodeId()));
                         co_return;
                     }
                     case TEvTablet::TEvTabletStateUpdate::EventType: {
@@ -602,6 +608,13 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                             {"actorId", actorId},
                             {"update", msg->ToString()});
                         switch (msg->Record.GetState()) {
+                            case NKikimrTabletBase::TEvTabletStateUpdate::StateBooting:
+                                // A follower is watched only after it was ready. It bootstraps again on promotion.
+                                if (role == ETabletRole::Leader) {
+                                    OnTabletAlive(tabletId, actorId);
+                                    break;
+                                }
+                                [[fallthrough]];
                             case NKikimrTabletBase::TEvTabletStateUpdate::StateTerminating:
                             case NKikimrTabletBase::TEvTabletStateUpdate::StateDead:
                                 OnTabletProblem(tabletId, actorId, /* permanent */ true);
@@ -854,9 +867,15 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
     }
 
     void ApplyEntryInfo(TEntry& entry, TEvStateStorage::TEvInfo& msg) {
-        const bool sameLeader = entry.KnownLeader && entry.KnownLeader == msg.CurrentLeader;
-        if (!sameLeader) {
+        const bool unknownLeader = !msg.CurrentLeader &&
+            (msg.Status == NKikimrProto::TIMEOUT || msg.Status == NKikimrProto::ERROR);
+        const bool changeWatch = !unknownLeader && entry.WatchedLeader != msg.CurrentLeader;
+        if (changeWatch) {
             entry.LeaderWatch.Scope.Cancel();
+            entry.WatchedLeader = msg.CurrentLeader;
+        }
+
+        if (!msg.CurrentLeader || entry.KnownLeader != msg.CurrentLeader) {
             entry.KnownLeader = msg.CurrentLeader;
             entry.KnownLeaderTablet = msg.CurrentLeaderTablet;
             if (entry.KnownLeader) {
@@ -886,12 +905,12 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         entry.CacheEpoch = ++LastCacheEpoch;
         for (auto& [actorId, follower] : entry.KnownFollowers) {
             follower.InStateStorage = false;
-            if (!sameLeader) {
+            if (changeWatch) {
                 follower.AnnouncedUntil = TMonotonic::Zero();
             }
         }
         for (const auto& follower : msg.Followers) {
-            if (follower.Follower == entry.KnownLeader || entry.IgnoreDeadFollower(follower.Follower, entry.LastResolved)) {
+            if (entry.ShouldIgnoreFollower(follower.Follower, entry.LastResolved)) {
                 continue;
             }
             auto& cached = entry.KnownFollowers[follower.Follower];
@@ -904,7 +923,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         absl::erase_if(entry.KnownFollowers, [&](const auto& item) {
             return !item.second.IsSelectable(entry.LastResolved);
         });
-        absl::erase_if(entry.DeadFollowers, [&](const auto& item) {
+        absl::erase_if(entry.RetiredFollowers, [&](const auto& item) {
             return item.second <= entry.LastResolved;
         });
         CheckDelayedNodeProblem(entry);
@@ -915,7 +934,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             {"followerCount", entry.KnownFollowers.size()});
 
         if (entry.KnownLeader && entry.InCache && !entry.LeaderWatch.Scope.HasSinks()) {
-            TabletStateSubscriptionLoop(entry.TabletId, entry.KnownLeader, &entry.LeaderWatch.Scope, /*watchFollowers=*/true);
+            TabletStateSubscriptionLoop(entry.TabletId, entry.KnownLeader, &entry.LeaderWatch.Scope, ETabletRole::Leader);
         }
 
         if (msg.Status == NKikimrProto::OK || !entry.KnownFollowers.empty()) {

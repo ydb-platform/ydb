@@ -4,7 +4,6 @@ import functools
 import json
 import logging
 import os
-import re
 import time
 import copy
 import pytest
@@ -59,12 +58,17 @@ CLUSTER_CONFIG = dict(
 )
 
 
-# regex matching error mesages when database exceeds its disk space quota
-RE_DISK_SPACE_QUOTA_EXCEEDED = re.compile(r'.*out of disk space.*')
+DATABASE_DISK_SPACE_QUOTA_EXCEEDED = 2033
 
 
-def is_disk_space_quota_exceeded_exception(e: BaseException):
-    return RE_DISK_SPACE_QUOTA_EXCEEDED.match(str(e))
+def is_disk_space_quota_exceeded_exception(e: ydb.Unavailable):
+    pending = list(e.issues or ())
+    while pending:
+        issue = pending.pop()
+        if issue.issue_code == DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
+            return True
+        pending.extend(issue.issues or ())
+    return False
 
 
 @pytest.fixture(scope='module', params=[True, False], ids=['enable_alter_database_create_hive_first--true', 'enable_alter_database_create_hive_first--false'])
@@ -492,10 +496,12 @@ def test_database_with_disk_quotas(ydb_hostel_db, ydb_disk_quoted_serverless_db,
 
         # Writes should be denied when database moves into DiskQuotaExceeded state
         time.sleep(1)
-        with pytest.raises(ydb.Unavailable, match=RE_DISK_SPACE_QUOTA_EXCEEDED):
+        with pytest.raises(ydb.Unavailable) as exc:
             IOLoop.current().run_sync(lambda: async_write_key(path, 0, 'test', ignore_out_of_space=False))
-        with pytest.raises(ydb.Unavailable, match=RE_DISK_SPACE_QUOTA_EXCEEDED):
+        assert is_disk_space_quota_exceeded_exception(exc.value), exc.value
+        with pytest.raises(ydb.Unavailable) as exc:
             IOLoop.current().run_sync(lambda: async_bulk_upsert(path, [BulkUpsertRow(0, 'test')]))
+        assert is_disk_space_quota_exceeded_exception(exc.value), exc.value
 
         # Preserve point deletes for the disk-space reclamation check.
         with caplog.at_level(logging.INFO, logger="ydb.connection"):
@@ -582,7 +588,9 @@ def test_database_with_column_disk_quotas(ydb_hostel_db, ydb_disk_small_quoted_s
                 rows = [BulkUpsertRow((now + datetime.timedelta(microseconds=dt))) for dt in range(i * bulk_size, (i + 1) * bulk_size)]
                 try:
                     driver.table_client.bulk_upsert(path, rows, column_types)
-                except ydb.issues.Unavailable:
+                except ydb.Unavailable as e:
+                    if not is_disk_space_quota_exceeded_exception(e):
+                        raise
                     described = ydb_cluster.client.describe(database, '')
                     logger.debug('database state when oveloaded: %s', described)
                     assert described.PathDescription.DomainDescription.DomainState.DiskQuotaExceeded, 'database did not move into DiskQuotaExceeded state'
@@ -592,10 +600,11 @@ def test_database_with_column_disk_quotas(ydb_hostel_db, ydb_disk_small_quoted_s
                 assert False, 'database did not move into Overloaded state'
 
         logger.info("Upsert data whith SQL")
-        with pytest.raises(ydb.issues.Unavailable, match=r'.*Column shard.*is overloaded.*'):
+        with pytest.raises(ydb.Unavailable) as exc:
             qpool.execute_with_retries(
                 "UPSERT INTO `{}` (ts, value_string) VALUES(Timestamp('2020-01-01T00:00:00.000000Z'), 'xxx')".format(path),
                 retry_settings=RetrySettings(max_retries=0))
+        assert is_disk_space_quota_exceeded_exception(exc.value), exc.value
 
         logger.info("Waiting for data deleted by TTL")
 

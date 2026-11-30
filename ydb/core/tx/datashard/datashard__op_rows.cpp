@@ -117,19 +117,19 @@ public:
     TTxType GetTxType() const override { return TXTYPE_ERASE_ROWS; }
 };
 
-static void OutOfSpace(TEvDataShard::TEvUploadRowsResponse& response) {
+static void OutOfSpace(const TDataShard&, TEvDataShard::TEvUploadRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TError::DISK_GROUP_OUT_OF_SPACE);
 }
 
-static void WrongShardState(TEvDataShard::TEvUploadRowsResponse& response) {
+static void WrongShardState(const TDataShard&, TEvDataShard::TEvUploadRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
 }
 
-static void Replicated(TEvDataShard::TEvUploadRowsResponse& response) {
+static void Replicated(const TDataShard&, TEvDataShard::TEvUploadRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TError::READONLY);
 }
 
-static void Overloaded(TEvDataShard::TEvUploadRowsResponse& response) {
+static void Overloaded(const TDataShard&, TEvDataShard::TEvUploadRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TError::SHARD_IS_BLOCKED);
 }
 
@@ -142,19 +142,19 @@ static bool TryDelayS3UploadRows(TDataShard*, TEvDataShard::TEvUploadRowsRequest
     return false;
 }
 
-static void OutOfSpace(TEvDataShard::TEvS3UploadRowsResponse& response) {
+static void OutOfSpace(const TDataShard&, TEvDataShard::TEvS3UploadRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TError::DISK_GROUP_OUT_OF_SPACE);
 }
 
-static void WrongShardState(TEvDataShard::TEvS3UploadRowsResponse& response) {
+static void WrongShardState(const TDataShard&, TEvDataShard::TEvS3UploadRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
 }
 
-static void Replicated(TEvDataShard::TEvS3UploadRowsResponse& response) {
+static void Replicated(const TDataShard&, TEvDataShard::TEvS3UploadRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TError::READONLY);
 }
 
-static void Overloaded(TEvDataShard::TEvS3UploadRowsResponse& response) {
+static void Overloaded(const TDataShard&, TEvDataShard::TEvS3UploadRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TError::SHARD_IS_BLOCKED);
 }
 
@@ -170,15 +170,15 @@ static bool TryDelayS3UploadRows(TDataShard* self, TEvDataShard::TEvS3UploadRows
     return false;
 }
 
-static void WrongShardState(TEvDataShard::TEvEraseRowsResponse& response) {
+static void WrongShardState(const TDataShard&, TEvDataShard::TEvEraseRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TEvEraseRowsResponse::WRONG_SHARD_STATE);
 }
 
-static void Replicated(TEvDataShard::TEvEraseRowsResponse& response) {
+static void Replicated(const TDataShard&, TEvDataShard::TEvEraseRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TEvEraseRowsResponse::EXEC_ERROR);
 }
 
-static void Overloaded(TEvDataShard::TEvEraseRowsResponse& response) {
+static void Overloaded(const TDataShard&, TEvDataShard::TEvEraseRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TEvEraseRowsResponse::SHARD_OVERLOADED);
 }
 
@@ -204,10 +204,21 @@ static bool AllowExecuteAtReplicated(TDataShard* self, TEvDataShard::TEvS3Upload
     return self->IsImportingReplica();
 }
 
+template <typename TEvResponse>
+static void DatabaseSpaceExhausted(const TDataShard& shard, TEvResponse& response) {
+    const bool quota = shard.IsSubDomainDiskQuotaExceeded();
+    const bool storage = shard.IsSubDomainStorageSpaceExhausted();
+    NKikimrTxDataShard::TEvUploadRowsResponse& record = response.Record;
+    record.SetStatus(quota
+        ? NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED
+        : NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED);
+    NYql::IssuesToMessage(NKikimr::NEvWrite::NErrorCodes::DatabaseSpaceIssues(quota, storage), record.MutableIssues());
+}
+
 template <typename TEvResponse, typename TEvRequest>
 static void Reject(TDataShard* self, TEvRequest& ev, const TString& txDesc,
         ERejectReasons rejectReasons, const TString& rejectDescription,
-        void(*setStatusFunc)(TEvResponse&), const TActorContext& ctx,
+        void(*setStatusFunc)(const TDataShard&, TEvResponse&), const TActorContext& ctx,
         TDataShard::ELogThrottlerType logThrottlerType)
 {
     if (self->GetLogThrottler(logThrottlerType).Kick()) {
@@ -219,16 +230,7 @@ static void Reject(TDataShard* self, TEvRequest& ev, const TString& txDesc,
     }
 
     auto response = MakeHolder<TEvResponse>();
-    if (setStatusFunc) {
-        setStatusFunc(*response);
-    } else if constexpr (requires { response->Record.MutableIssues(); }) {
-        const bool quota = self->IsSubDomainDiskQuotaExceeded();
-        const bool storage = self->IsSubDomainStorageSpaceExhausted();
-        response->Record.SetStatus(quota
-            ? NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED
-            : NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED);
-        NYql::IssuesToMessage(NKikimr::NEvWrite::NErrorCodes::DatabaseSpaceIssues(quota, storage), response->Record.MutableIssues());
-    }
+    setStatusFunc(*self, *response);
     response->Record.SetTabletID(self->TabletID());
     response->Record.SetErrorDescription(rejectDescription);
 
@@ -284,7 +286,7 @@ static bool MaybeReject(TDataShard* self, TEvRequest& ev, const TActorContext& c
             rejectReasons = ERejectReasons::DiskSpace;
             rejectDescription = NKikimr::NEvWrite::NErrorCodes::DatabaseSpaceErrorMessage(
                 self->IsSubDomainDiskQuotaExceeded(), self->IsSubDomainStorageSpaceExhausted());
-            Reject<TEvResponse, TEvRequest>(self, ev, txDesc, rejectReasons, rejectDescription, nullptr, ctx, logThrottlerType);
+            Reject<TEvResponse, TEvRequest>(self, ev, txDesc, rejectReasons, rejectDescription, &DatabaseSpaceExhausted<TEvResponse>, ctx, logThrottlerType);
             return true;
         }
     }

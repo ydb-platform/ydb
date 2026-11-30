@@ -86,14 +86,11 @@ void TDataShard::CancelS3DirectWrite(ui64 txId) {
 }
 
 void TDataShard::AbortDirectImportsForSpace() {
-    if (DirectImports.empty()) {
-        return;
-    }
-    if (!IsAnyChannelYellowStop() && !IsSubDomainOutOfSpace()) {
-        return;
-    }
     for (const auto& [txId, session] : DirectImports) {
         const auto error = CheckDirectImportSpace();
+        if (!error) {
+            return;
+        }
         Send(session.Actor, new TEvDataShard::TEvS3DirectWriteFinishResult(txId, false, error));
         Executor()->ReleaseWritePart(session.Step);
     }

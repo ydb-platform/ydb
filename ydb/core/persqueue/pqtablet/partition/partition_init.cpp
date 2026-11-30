@@ -363,6 +363,7 @@ void TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
         } else {
             Partition()->SubDomainDiskQuotaExceeded = quota;
             Partition()->SubDomainStorageSpaceExhausted = storage;
+            Partition()->SubDomainSpaceStatusDirty = false;
         }
         Partition()->EndWriteTimestamp = TInstant::MilliSeconds(meta.GetEndWriteTimestamp());
         Partition()->PendingWriteTimestamp = Partition()->EndWriteTimestamp;

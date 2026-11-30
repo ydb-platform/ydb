@@ -354,6 +354,11 @@ void AddCheckDiskRequest(TEvKeyValue::TEvRequest *request, ui32 numChannels) {
     }
 }
 
+static bool IsSubDomainSpaceStatusKnown(const NKikimrPQ::TEvSubDomainStatus& status) {
+    // A clear from a legacy balancer may be a startup placeholder.
+    return status.GetSubDomainDiskQuotaExceeded() || status.HasSubDomainStorageSpaceExhausted();
+}
+
 TPartition::TPartition(ui64 tabletId, const TPartitionId& partition, const TActorId& tablet, ui32 tabletGeneration, const TActorId& blobCache,
                        const NPersQueue::TTopicConverterPtr& topicConverter, TString dcId, bool isServerless,
                        const NKikimrPQ::TPQTabletConfig& tabletConfig, const std::shared_ptr<TTabletCountersBase>& counters,
@@ -388,7 +393,7 @@ TPartition::TPartition(ui64 tabletId, const TPartitionId& partition, const TActo
     , DiskIsFull(false)
     , SubDomainDiskQuotaExceeded(subDomainStatus.GetSubDomainDiskQuotaExceeded())
     , SubDomainStorageSpaceExhausted(subDomainStatus.GetSubDomainStorageSpaceExhausted())
-    , SubDomainSpaceStatusKnown(subDomainStatus.HasSubDomainDiskQuotaExceeded())
+    , SubDomainSpaceStatusKnown(IsSubDomainSpaceStatusKnown(subDomainStatus))
     , SubDomainSpaceStatusDirty(SubDomainDiskQuotaExceeded || SubDomainStorageSpaceExhausted)
     , HasDataReqNum(0)
     , WriteQuotaTrackerActor(writeQuoterActorId)
@@ -3348,7 +3353,7 @@ void TPartition::RunPersist() {
         && PersistRequest->Record.CmdWriteSize() == 0
         && PersistRequest->Record.CmdRenameSize() == 0;
 
-    if (haveChanges || !requestEmpty || SubDomainSpaceStatusDirty) {
+    if (haveChanges || !requestEmpty || (SubDomainSpaceStatusKnown && SubDomainSpaceStatusDirty)) {
         // EndOffset still describes the previous KV state: accepted messages may
         // already be buffered, including an incomplete multipart message at offset 0.
         const auto hasNoBufferedMessages = [](const TPartitionBlobEncoder& encoder) {
@@ -5398,22 +5403,24 @@ void TPartition::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
     const auto& status = ev->Get()->Record;
     const bool quota = status.GetSubDomainDiskQuotaExceeded();
     const bool storage = status.GetSubDomainStorageSpaceExhausted();
-    SubDomainSpaceStatusKnown = true;
-    if (SubDomainDiskQuotaExceeded == quota && SubDomainStorageSpaceExhausted == storage) {
-        return;
+    const bool statusKnown = IsSubDomainSpaceStatusKnown(status);
+    const bool statusBecameKnown = statusKnown && !SubDomainSpaceStatusKnown;
+    SubDomainSpaceStatusKnown = statusKnown;
+
+    const bool changed = SubDomainDiskQuotaExceeded != quota || SubDomainStorageSpaceExhausted != storage;
+    if (changed) {
+        SubDomainDiskQuotaExceeded = quota;
+        SubDomainStorageSpaceExhausted = storage;
+        SubDomainSpaceStatusDirty = true;
+        LOG_I("Topic subdomain space status changed",
+            {"topicName", TopicName()},
+            {"diskQuotaExceeded", quota},
+            {"storageSpaceExhausted", storage});
     }
 
-    SubDomainDiskQuotaExceeded = quota;
-    SubDomainStorageSpaceExhausted = storage;
-    SubDomainSpaceStatusDirty = true;
-    LOG_I("Topic subdomain space status changed",
-        {"topicName", TopicName()},
-        {"diskQuotaExceeded", quota},
-        {"storageSpaceExhausted", storage});
-
-    if (InitDone) {
+    if (InitDone && (changed || (statusBecameKnown && SubDomainSpaceStatusDirty))) {
         ProcessTxsAndUserActs(ctx);
-        if (!quota && !storage) {
+        if (changed && !quota && !storage) {
             ProcessReserveRequests(ctx);
         }
     }

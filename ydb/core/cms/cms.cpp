@@ -744,7 +744,6 @@ bool TCms::CheckEvictVDisks(const TAction &action, const TEvictVDisksPolicy &pol
 
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
         for (const auto &vdiskId : node->VDisks) {
-            // Only skip waiting; static VDisks still participate in availability checks.
             if (policy.GetSkipWaitingForStaticVDiskEviction() && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
                 continue;
             }

@@ -9,6 +9,7 @@ TTestServer<TKikimr, secure>::TTestServer(const TTestServerSettings& settings) {
     TString accessServiceEndpoint = "localhost:" + ToString(accessServicePort);
 
     NKikimrConfig::TAppConfig appConfig;
+    appConfig.MutableFeatureFlags()->SetEnableAlterDatabase(settings.EnableAlterDatabase);
     appConfig.MutableAuthConfig()->SetUseLoginProvider(true);
     appConfig.MutableAuthConfig()->SetUseBlackBox(false);
     appConfig.MutableAuthConfig()->SetUseBlackBox(false);

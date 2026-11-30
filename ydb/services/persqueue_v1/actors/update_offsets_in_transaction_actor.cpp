@@ -17,6 +17,20 @@ void TUpdateOffsetsInTransactionActor::Bootstrap(const NActors::TActorContext& c
             "Consumer offset commits are disabled", NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
     }
     Become(&TUpdateOffsetsInTransactionActor::StateWork);
+    ctx.Register(NPQ::NDescriber::CreateDatabaseReadOnlyChecker(
+        Request_->GetDatabaseName().GetOrElse(""), ctx.SelfID));
+}
+
+void TUpdateOffsetsInTransactionActor::Handle(NPQ::NDescriber::TEvDatabaseReadOnlyCheckResult::TPtr& ev,
+    const NActors::TActorContext& ctx)
+{
+    if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
+        return Reply(ev->Get()->Status, ev->Get()->Issue, NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
+    }
+    if (ev->Get()->ReadOnly) {
+        return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
+            "Consumer offset commits are disabled by DATA_READ_ONLY", NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
+    }
     Proceed(ctx);
 }
 

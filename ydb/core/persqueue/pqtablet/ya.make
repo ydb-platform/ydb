@@ -3,6 +3,7 @@ LIBRARY()
 SRCS(
     fix_transaction_states.cpp
     metering_sink.cpp
+    database_read_only.cpp
     pq_impl.cpp
     pq_impl_app.cpp
     pq_impl_app_sendreadset.cpp

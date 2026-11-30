@@ -1,6 +1,7 @@
 #include "kqp_gateway.h"
 #include "actors/kqp_ic_gateway_actors.h"
 #include "actors/analyze_actor.h"
+#include "actors/database_read_only.h"
 #include "actors/scheme.h"
 #include "kqp_metadata_loader.h"
 #include "local_rpc/helper.h"
@@ -928,8 +929,23 @@ public:
         return tablePromise.GetFuture();
     }
 
-    TFuture<TGenericResult> AlterDatabase(const TString&, const NYql::TAlterDatabaseSettings&) override {
-        return NotImplemented<TGenericResult>();
+    TFuture<TGenericResult> AlterDatabase(const TString& cluster, const NYql::TAlterDatabaseSettings& settings) override {
+        if (cluster != Cluster) {
+            return InvalidCluster<TGenericResult>(cluster);
+        }
+        if (!settings.DataReadOnly.has_value()) {
+            return NotImplemented<TGenericResult>();
+        }
+        if (NYql::TIssue issue; !NSchemeHelpers::Validate(settings, issue)) {
+            TGenericResult result;
+            result.SetStatus(NYql::TIssuesIds::KIKIMR_BAD_REQUEST);
+            result.AddIssue(issue);
+            return MakeFuture(result);
+        }
+        auto promise = NewPromise<TGenericResult>();
+        RegisterActor(CreateDatabaseReadOnlyActor(Database, settings.DatabasePath, *settings.DataReadOnly,
+            GetTokenCompat(), promise));
+        return promise.GetFuture();
     }
 
     TFuture<TGenericResult> TruncateTable(const TString&, const NYql::TTruncateTableSettings&) override {

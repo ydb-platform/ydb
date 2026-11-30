@@ -19,6 +19,7 @@ ENDIF()
 
 SRCS(
     kqp_client_data_writes_ut.cpp
+    kqp_database_read_only_ut.cpp
     kqp_acl_ut.cpp
     kqp_constraints_ut.cpp
     kqp_generated_columns_ut.cpp

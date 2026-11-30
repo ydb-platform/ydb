@@ -332,3 +332,25 @@ message TEvReplicationData {
     optional uint64 PartitionSessionId = 6;
     optional NActorsProto.TActorId PipeClient = 7;
 }
+
+// An addressable, durable fence installed by the owning SchemeShard. Epoch is
+// a database transition version, independent of the topic configuration version.
+message TDatabaseReadOnly {
+    optional uint64 Epoch = 1;
+    optional bool ReadOnly = 2;
+    optional uint64 SchemeShardId = 3;
+    optional uint64 DomainPathId = 4;
+    optional string DatabasePath = 5;
+    optional bool CdcTopic = 6;
+    repeated uint64 AcceptedTxIds = 7;
+    optional bool AsyncReplication = 8;
+}
+
+message TDatabaseReadOnlyResult {
+    optional uint64 TabletId = 1;
+    optional uint64 Epoch = 2;
+    optional bool ReadOnly = 3;
+    optional bool Ready = 4;
+    optional uint32 Status = 5; // Ydb.StatusIds.StatusCode
+    optional string Issue = 6;
+}

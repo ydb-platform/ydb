@@ -97,6 +97,35 @@ struct TFreezeEnv {
         return Runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvDatabaseFreezeResult>(sender)->Get()->Record;
     }
 
+    NKikimrScheme::TEvDatabaseFreezeResult ManagedRequest(const TString& id, bool freeze,
+        bool getOnly = false, const TString& token = {})
+    {
+        const auto sender = Runtime.AllocateEdgeActor();
+        auto request = MakeHolder<TEvSchemeShard::TEvDatabaseFreeze>();
+        request->Record.SetPathId(PathId);
+        request->Record.SetRequestId(id);
+        request->Record.SetUserToken(token);
+        request->Record.SetFreeze(freeze);
+        request->Record.SetGetOnly(getOnly);
+        ForwardToTablet(Runtime, Owner, sender, request.Release());
+        return Runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvDatabaseFreezeResult>(sender)->Get()->Record;
+    }
+
+    NKikimrScheme::TEvDatabaseFreezeResult WaitManaged(const TString& id, bool freeze,
+        const TString& token = {})
+    {
+        for (ui32 attempt = 0; attempt < 300; ++attempt) {
+            auto result = ManagedRequest(id, freeze, false, token);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), result.ShortDebugString());
+            if (result.GetReady()) {
+                return result;
+            }
+            Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_FAIL("Timed out waiting for managed DATA_READ_ONLY: " << id);
+        return {};
+    }
+
     void Wait(ui64 epoch, bool freeze, Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
         for (ui32 attempt = 0; attempt < 300; ++attempt) {
             const auto result = Request(epoch, freeze);
@@ -1783,4 +1812,111 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Wait(2, false);
         env.Write("Table", true, 2);
     }
+    Y_UNIT_TEST(ManagedFreezeAssignsEpochsAndKeepsHistoricalResults) {
+        TFreezeEnv env;
+        env.CreateTable();
+        env.Write();
+        const auto first = env.WaitManaged("first", true);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetEpoch(), 1);
+        env.Write("Table", false);
+        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        const auto repeated = env.ManagedRequest("first", true, true);
+        UNIT_ASSERT(repeated.GetReady());
+        UNIT_ASSERT_VALUES_EQUAL(repeated.GetEpoch(), first.GetEpoch());
+        UNIT_ASSERT_VALUES_EQUAL(repeated.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
+        UNIT_ASSERT_VALUES_EQUAL(env.ManagedRequest("first", false).GetStatus(), ui32(Ydb::StatusIds::BAD_REQUEST));
+        const auto second = env.WaitManaged("second", true);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetEpoch(), 2);
+        const auto opened = env.WaitManaged("open", false);
+        UNIT_ASSERT_VALUES_EQUAL(opened.GetEpoch(), 3);
+        env.Write();
+        const auto old = env.ManagedRequest("first", true, true);
+        UNIT_ASSERT(old.GetReady());
+        UNIT_ASSERT(old.GetFreeze());
+        UNIT_ASSERT_VALUES_EQUAL(old.GetEpoch(), 1);
+        env.Write();
+    }
+
+    Y_UNIT_TEST(ManagedFreezeResumesAfterRestartWithoutClientPoll) {
+        TFreezeEnv env;
+        env.CreateTable();
+        TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> acknowledgements(env.Runtime);
+        const auto started = env.ManagedRequest("freeze", true);
+        UNIT_ASSERT(!started.GetReady());
+        env.Runtime.WaitFor("write fence acknowledgement", [&] { return !acknowledgements.empty(); });
+        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        acknowledgements.Stop().Unblock();
+        env.Runtime.SimulateSleep(TDuration::Seconds(5));
+        // The first request after the reboot must already observe completion.
+        const auto result = env.ManagedRequest("freeze", true, true);
+        UNIT_ASSERT_C(result.GetReady(), result.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetEpoch(), started.GetEpoch());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
+        env.Write("Table", false);
+        env.WaitManaged("open", false);
+        env.Write();
+    }
+
+    Y_UNIT_TEST(ManagedThawSupersedesPendingFreezeAndRejectsLateAcks) {
+        TFreezeEnv env;
+        env.CreateTable();
+        TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> acknowledgements(env.Runtime);
+        const auto first = env.ManagedRequest("freeze", true);
+        UNIT_ASSERT(!first.GetReady());
+        const auto joined = env.ManagedRequest("joined", true);
+        UNIT_ASSERT_VALUES_EQUAL(joined.GetEpoch(), first.GetEpoch());
+        const auto thaw = env.ManagedRequest("open", false);
+        UNIT_ASSERT_VALUES_EQUAL(thaw.GetEpoch(), first.GetEpoch() + 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.ManagedRequest("freeze", true, true).GetStatus(), ui32(Ydb::StatusIds::CANCELLED));
+        UNIT_ASSERT_VALUES_EQUAL(env.ManagedRequest("joined", true, true).GetStatus(), ui32(Ydb::StatusIds::CANCELLED));
+        acknowledgements.Stop().Unblock();
+        env.WaitManaged("open", false);
+        env.Write();
+    }
+
+    Y_UNIT_TEST(ManagedFreezeAuthorizesInitialRequestAndCachedResult) {
+        TFreezeEnv env;
+        env.CreateTable();
+        env.Runtime.GetAppData().AdministrationAllowedSIDs = {"admin"};
+        const auto token = NACLib::TUserToken("admin", TVector<TString>{}).GetSerializedToken();
+        UNIT_ASSERT_VALUES_EQUAL(env.ManagedRequest("freeze", true).GetStatus(), ui32(Ydb::StatusIds::UNAUTHORIZED));
+        env.Write();
+        env.WaitManaged("freeze", true, token);
+        UNIT_ASSERT_VALUES_EQUAL(env.ManagedRequest("freeze", true, true).GetStatus(), ui32(Ydb::StatusIds::UNAUTHORIZED));
+        env.WaitManaged("open", false, token);
+        env.Write();
+    }
+
+    Y_UNIT_TEST(ManagedFreezeFencesParentAndTenantSchemeShards) {
+        TFreezeEnv env;
+        TestCreateExtSubDomain(env.Runtime, ++env.TxId, "/MyRoot", R"(Name: "Tenant")");
+        env.Env.TestWaitNotification(env.Runtime, env.TxId);
+        TestAlterExtSubDomain(env.Runtime, ++env.TxId, "/MyRoot", R"(
+            Name: "Tenant" ExternalSchemeShard: true
+            PlanResolution: 50 Coordinators: 1 Mediators: 1 TimeCastBucketsPerMediator: 2
+            StoragePools { Name: "pool-1" Kind: "pool-kind-1" }
+        )");
+        env.Env.TestWaitNotification(env.Runtime, env.TxId);
+        env.Root = "/MyRoot/Tenant";
+        const auto parentPathId = DescribePath(env.Runtime, env.Root).GetPathId();
+        TestDescribeResult(DescribePath(env.Runtime, env.Root), {NLs::ExtractTenantSchemeshard(&env.Owner)});
+        const auto tenant = env.Owner;
+        env.CreateTable();
+        env.Owner = TTestTxConfig::SchemeShard;
+        env.PathId = parentPathId;
+        env.WaitManaged("freeze", true);
+        TestForceDropExtSubDomain(env.Runtime, ++env.TxId, "/MyRoot", R"(Name: "Tenant")",
+            {{NKikimrScheme::StatusPreconditionFailed}});
+        env.Owner = tenant;
+        env.Write("Table", false);
+        env.CheckSchemaBlocked();
+        env.Owner = TTestTxConfig::SchemeShard;
+        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        UNIT_ASSERT(env.ManagedRequest("freeze", true, true).GetReady());
+        env.WaitManaged("open", false);
+        env.Owner = tenant;
+        env.Write();
+        env.CheckSchemaAvailable();
+    }
+
 }

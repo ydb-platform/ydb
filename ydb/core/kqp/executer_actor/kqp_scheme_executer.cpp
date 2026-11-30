@@ -3,6 +3,7 @@
 
 #include <ydb/core/base/auth.h>
 #include <ydb/core/kqp/gateway/actors/analyze_actor.h>
+#include <ydb/core/kqp/gateway/actors/database_read_only.h>
 #include <ydb/core/kqp/gateway/actors/scheme.h>
 #include <ydb/core/kqp/gateway/local_rpc/helper.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
@@ -673,6 +674,22 @@ public:
                 break;
             }
 
+            case NKqpProto::TKqpSchemeOperation::kSetDatabaseReadOnly: {
+                const auto& settings = schemeOp.GetSetDatabaseReadOnly();
+                auto promise = NewPromise<IKqpGateway::TGenericResult>();
+                AnalyzeActorId = RegisterWithSameMailbox(CreateDatabaseReadOnlyActor(Database,
+                    settings.GetDatabasePath(), settings.GetReadOnly(),
+                    UserToken ? UserToken->GetSerializedToken() : TString(), promise));
+                auto* actorSystem = TActivationContext::ActorSystem();
+                const auto self = SelfId();
+                promise.GetFuture().Subscribe([actorSystem, self](const auto& future) {
+                    auto result = MakeHolder<TEvPrivate::TEvResult>();
+                    result->Result = future.GetValue();
+                    actorSystem->Send(self, result.Release());
+                });
+                Become(&TKqpSchemeExecuter::ExecuteState);
+                return;
+            }
             case NKqpProto::TKqpSchemeOperation::kAlterDatabase: {
                 const auto& modifyScheme = schemeOp.GetAlterDatabase();
                 ev->Record.MutableTransaction()->MutableModifyScheme()->CopyFrom(modifyScheme);

@@ -44,6 +44,7 @@ SRCS(
     partition_chooser_ut.cpp
     partitioning_keys_manager_ut.cpp
     pq_ut.cpp
+    database_read_only_ut.cpp
     partition_ut.cpp
     partitiongraph_ut.cpp
     pqtablet_ut.cpp

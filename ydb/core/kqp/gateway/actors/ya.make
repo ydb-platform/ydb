@@ -3,6 +3,7 @@ LIBRARY()
 SRCS(
     scheme.cpp
     analyze_actor.cpp
+    database_read_only.cpp
 )
 
 PEERDIR(

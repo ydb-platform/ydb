@@ -707,6 +707,11 @@ message TKqpKillSession {
     }
 }
 
+message TKqpSetDatabaseReadOnly {
+    string DatabasePath = 1;
+    bool ReadOnly = 2;
+}
+
 message TKqpSchemeOperation {
     enum EFlags {
         FLAG_UNSPECIFIED = 0;
@@ -785,6 +790,7 @@ message TKqpSchemeOperation {
         NKikimrSchemeOp.TModifyScheme TruncateTable = 62;
         NKikimrForcedCompaction.TForcedCompactionSettings CompactTable = 63;
         TKqpKillSession KillSession = 64;
+        TKqpSetDatabaseReadOnly SetDatabaseReadOnly = 65;
     }
 }
 

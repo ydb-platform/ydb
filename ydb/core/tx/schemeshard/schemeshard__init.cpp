@@ -1617,6 +1617,28 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
+        // Restore SQL request results independently of the current transition.
+        {
+            Self->DatabaseReadOnlyRequests.clear();
+            Self->DatabaseReadOnlyPendingRequests.clear();
+            auto rows = db.Table<Schema::DatabaseReadOnlyRequests>().Range().Select();
+            if (!rows.IsReady()) {
+                return false;
+            }
+            while (!rows.EndOfSet()) {
+                const TPathId pathId(selfId, rows.GetValue<Schema::DatabaseReadOnlyRequests::PathId>());
+                const auto requestId = rows.GetValue<Schema::DatabaseReadOnlyRequests::RequestId>();
+                auto& result = Self->DatabaseReadOnlyRequests[{pathId, requestId}];
+                Y_ENSURE(result.ParseFromString(rows.GetValue<Schema::DatabaseReadOnlyRequests::Result>()));
+                if (!result.GetReady()) {
+                    Self->DatabaseReadOnlyPendingRequests[pathId].insert(requestId);
+                }
+                if (!rows.Next()) {
+                    return false;
+                }
+            }
+        }
+
         // Read SubDomains
         {
             Self->DatabaseFreezeStates.clear();
@@ -7011,6 +7033,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
             return;
         }
+
+        Self->ScheduleDatabaseFreezeResume(ctx);
 
         // flatten
         TVector<TPathId> cdcStreamScansToResume;

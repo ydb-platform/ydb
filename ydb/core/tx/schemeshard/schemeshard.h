@@ -116,11 +116,14 @@ namespace TEvSchemeShard {
 
         EvDatabaseFreeze,
         EvDatabaseFreezeResult,
+        EvResumeDatabaseFreezes,
 
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_FLAT_TX_SCHEMESHARD), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_FLAT_TX_SCHEMESHARD)");
+
+    struct TEvResumeDatabaseFreezes : public TEventLocal<TEvResumeDatabaseFreezes, EvResumeDatabaseFreezes> {};
 
     struct TEvDatabaseFreeze : public TEventPB<TEvDatabaseFreeze,
         NKikimrScheme::TEvDatabaseFreeze, EvDatabaseFreeze> {};

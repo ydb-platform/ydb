@@ -824,6 +824,7 @@ private:
     ui32 TabletGeneration;
     bool WriteSessionsQuoterNotified = false;
     const TPartitionId Partition;
+    bool DatabaseReadOnly = false;
     NKikimrPQ::TPQTabletConfig Config;
     NKikimrPQ::TPQTabletConfig TabletConfig;
     const NKikimrPQ::TPQTabletConfig::TPartition* PartitionConfig = nullptr;

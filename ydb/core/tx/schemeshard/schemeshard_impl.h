@@ -353,12 +353,18 @@ public:
     // One entry per database domain path; a SchemeShard may serve multiple databases.
     THashMap<TPathId, NKikimrScheme::TDatabaseFreezeState> DatabaseFreezeStates;
     THashMap<TPathId, TActorId> DatabaseFreezeWorkers;
+    THashMap<std::pair<TPathId, TString>, NKikimrScheme::TEvDatabaseFreezeResult> DatabaseReadOnlyRequests;
+    THashMap<TPathId, THashSet<TString>> DatabaseReadOnlyPendingRequests;
+    bool DatabaseFreezeResumeScheduled = false;
+    void ScheduleDatabaseFreezeResume(const TActorContext& ctx);
+    void Handle(TEvSchemeShard::TEvResumeDatabaseFreezes::TPtr&, const TActorContext& ctx);
     // Pending progress is rebuilt by the worker after a restart, unlike the
     // durable result in DatabaseFreezeStates.
     THashMap<TPathId, TString> DatabaseFreezeProgress;
     bool IsDatabaseFreezeBlocking(const NKikimrSchemeOp::TModifyScheme& transaction);
     bool IsDatabaseFreezeBlocking(const TPathId& pathId) const;
     bool HasDatabaseFreezeSchemaWork(const TPathId& domainId) const;
+    void Handle(TEvPersQueue::TEvGetDatabaseReadOnly::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvSchemeShard::TEvDatabaseFreeze::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
     struct TTxDatabaseFreeze;

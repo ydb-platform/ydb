@@ -3146,7 +3146,7 @@ private:
         }
 
         static const THashSet<TString> supportedSettings = {
-            "owner", "MAX_SHARDS", "MAX_SHARDS_IN_PATH", "MAX_PATHS", "MAX_CHILDREN_IN_DIR", "TABLES_METRICS_LEVEL"
+            "owner", "MAX_SHARDS", "MAX_SHARDS_IN_PATH", "MAX_PATHS", "MAX_CHILDREN_IN_DIR", "TABLES_METRICS_LEVEL", "DATA_READ_ONLY"
         };
 
         for (const auto& setting : node.Settings()) {
@@ -3159,6 +3159,10 @@ private:
                 return TStatus::Error;
             }
 
+            if (name == "DATA_READ_ONLY" && !value.Maybe<TCoBool>()) {
+                ctx.AddError(TIssue(ctx.GetPosition(value.Pos()), "DATA_READ_ONLY must be a boolean literal."));
+                return TStatus::Error;
+            }
             if (name == "owner" && !EnsureAtom(value.Ref(), ctx)) {
                 return TStatus::Error;
             }

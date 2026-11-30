@@ -2757,7 +2757,16 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<PathId, State>;
     };
 
+    struct DatabaseReadOnlyRequests : Table<142> {
+        struct PathId : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct RequestId : Column<2, NScheme::NTypeIds::String> {};
+        struct Result : Column<3, NScheme::NTypeIds::String> {};
+        using TKey = TableKey<PathId, RequestId>;
+        using TColumns = TableColumns<PathId, RequestId, Result>;
+    };
+
     using TTables = SchemaTables<
+        DatabaseReadOnlyRequests,
         DatabaseFreezes,
         Paths,
         TxInFlight,

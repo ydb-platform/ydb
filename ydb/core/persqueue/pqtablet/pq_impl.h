@@ -38,7 +38,17 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
         WRITE_STATE_COOKIE  = 4,
         WRITE_TX_COOKIE = 5,
         READ_TXS_COOKIE = 6,
+        WRITE_DATABASE_READ_ONLY_COOKIE = 7,
     };
+
+    NKikimrPQ::TDatabaseReadOnly DatabaseReadOnly;
+    bool DatabaseReadOnlyPersisting = false;
+    THashSet<ui64> ClientMutationCookies;
+    THashSet<ui64> DatabaseReadOnlyPendingCookies;
+    void Handle(TEvPersQueue::TEvDatabaseReadOnly::TPtr& ev, const TActorContext& ctx);
+    bool ReadDatabaseReadOnly(const NKikimrClient::TKeyValueResponse::TReadResult& read, const TActorContext& ctx);
+    void EndWriteDatabaseReadOnly(const NKikimrClient::TResponse& response, const TActorContext& ctx);
+    void NotifyPartitionsDatabaseReadOnly(const TActorContext& ctx);
 
     void CreatedHook(const TActorContext& ctx) override;
     bool HandleHook(STFUNC_SIG) override;

@@ -183,7 +183,7 @@ bool SeqnoViolation(TMaybe<i16> lastEpoch, ui64 lastSeqNo, TMaybe<i16> messageEp
 TDuration TPartition::GetOffsetsSnapshotSendInterval(const TActorContext& ctx) const {
     const auto& featureFlags = AppData(ctx)->FeatureFlags;
     bool isTopicMutateDisabled = featureFlags.GetEnableSourceTopicMutateRestricted() ||
-        !featureFlags.GetEnableClientModifications() ||
+        !featureFlags.GetEnableClientModifications() || DatabaseReadOnly ||
         Config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED ||
         Config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE;
 
@@ -5391,6 +5391,9 @@ void TPartition::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
 {
     const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
 
+    if (event.Record.HasDatabaseReadOnly()) {
+        DatabaseReadOnly = event.Record.GetDatabaseReadOnly();
+    }
     bool statusChanged = SubDomainOutOfSpace != event.SubDomainOutOfSpace();
     SubDomainOutOfSpace = event.SubDomainOutOfSpace();
 

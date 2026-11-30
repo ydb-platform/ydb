@@ -112,6 +112,11 @@ message TDomainState {
     optional bool DiskQuotaExceeded = 1; // also set when StorageSpaceExhausted is set
     optional bool SmallBlobsQuotaExceeded = 2;
     optional bool StorageSpaceExhausted = 3; // storage pools of the database are running out of space (reported by BS_CONTROLLER)
+    optional bool DataReadOnly = 4;
+    optional uint64 DataReadOnlyEpoch = 5;
+    optional bool DataReadOnlyReady = 6;
+    optional uint32 DataReadOnlyStatus = 7;
+    optional string DataReadOnlyIssue = 8;
 }
 
 // Disk space quotas exactly as SchemeShard enforces them, together with the usage it compares them against.

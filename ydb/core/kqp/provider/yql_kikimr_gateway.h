@@ -1295,6 +1295,7 @@ using TSetColumnConstraintSettings = NKikimrSchemeOp::TSetColumnConstraintSettin
 struct TAlterDatabaseSettings {
     TString DatabasePath;
     std::optional<TString> Owner;
+    std::optional<bool> DataReadOnly;
     std::optional<NKikimrSubDomains::TSchemeLimits> SchemeLimits;
     std::optional<NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel> TablesMetricsLevel;
 };

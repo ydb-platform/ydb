@@ -2868,8 +2868,17 @@ void TSchemeShard::PersistSubDomainSchemeQuotas(NIceDb::TNiceDb& db, const TPath
 void TSchemeShard::PersistRemoveSubDomain(NIceDb::TNiceDb& db, const TPathId& pathId) {
     Y_ABORT_UNLESS(IsLocalId(pathId));
 
+    for (auto it = DatabaseReadOnlyRequests.begin(); it != DatabaseReadOnlyRequests.end();) {
+        if (it->first.first == pathId) {
+            db.Table<Schema::DatabaseReadOnlyRequests>().Key(pathId.LocalPathId, it->first.second).Delete();
+            it = DatabaseReadOnlyRequests.erase(it);
+        } else {
+            ++it;
+        }
+    }
     db.Table<Schema::DatabaseFreezes>().Key(pathId.LocalPathId).Delete();
     DatabaseFreezeStates.erase(pathId);
+    DatabaseReadOnlyPendingRequests.erase(pathId);
     DatabaseFreezeProgress.erase(pathId);
     if (const auto worker = DatabaseFreezeWorkers.find(pathId); worker != DatabaseFreezeWorkers.end()) {
         Send(worker->second, new TEvents::TEvPoisonPill);
@@ -6217,7 +6226,9 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvProcessingRequest, Handle);
 
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
+        HFuncTraced(TEvPersQueue::TEvGetDatabaseReadOnly, Handle);
         HFuncTraced(TEvSchemeShard::TEvDatabaseFreeze, Handle);
+        HFuncTraced(TEvSchemeShard::TEvResumeDatabaseFreezes, Handle);
         HFuncTraced(TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);

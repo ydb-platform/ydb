@@ -444,7 +444,7 @@ void TPersQueue::HandleConfigReadResponse(NKikimrClient::TResponse&& resp, const
 {
     bool ok =
         (resp.GetStatus() == NMsgBusProxy::MSTATUS_OK) &&
-        (resp.ReadResultSize() == 3) &&
+        (resp.ReadResultSize() == 4) &&
         (resp.HasSetExecutorFastLogPolicyResult()) &&
         (resp.GetSetExecutorFastLogPolicyResult().GetStatus() == NKikimrProto::OK);
     if (!ok) {
@@ -511,6 +511,9 @@ void TPersQueue::HandleTransactionsReadResponse(NKikimrClient::TResponse&& resp,
         return;
     }
 
+    if (!ReadDatabaseReadOnly(ConfigReadResponse.GetReadResult(3), ctx)) {
+        return;
+    }
     ReadTxInfo(ConfigReadResponse.GetReadResult(2), ctx);
     ReadConfig(ConfigReadResponse.GetReadResult(0), TransactionsReadResults, ctx);
     ReadTxWrites(ConfigReadResponse.GetReadResult(2), ctx);
@@ -618,6 +621,9 @@ void TPersQueue::CreateOriginalPartition(const NKikimrPQ::TPQTabletConfig& confi
                        std::forward_as_tuple(partitionId),
                        std::forward_as_tuple(actorId));
     ++OriginalPartitionsCount;
+    auto status = MakeHolder<TEvPQ::TEvSubDomainStatus>(SubDomainOutOfSpace);
+    status->Record.SetDatabaseReadOnly(DatabaseReadOnly.GetReadOnly());
+    ctx.Send(actorId, status.Release());
 }
 
 void TPersQueue::PopTxFromQueue()
@@ -864,6 +870,7 @@ void TPersQueue::EndReadConfig(const TActorContext& ctx)
     }
 
     ConfigInited = true;
+    NotifyPartitionsDatabaseReadOnly(ctx);
 
     InitializeMeteringSink(ctx);
 
@@ -1038,6 +1045,9 @@ void TPersQueue::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext&
         break;
     case READ_TXS_COOKIE:
         HandleTransactionsReadResponse(std::move(resp), ctx);
+        break;
+    case WRITE_DATABASE_READ_ONLY_COOKIE:
+        EndWriteDatabaseReadOnly(resp, ctx);
         break;
     case WRITE_STATE_COOKIE:
         EndWriteTabletState(resp, ctx);
@@ -1282,6 +1292,8 @@ void TPersQueue::Handle(TEvPQ::TEvProxyResponse::TPtr& ev, const TActorContext& 
 void TPersQueue::FinishResponse(THashMap<ui64, TAutoPtr<TResponseBuilder>>::iterator it)
 {
     Counters->Percentile()[it->second->CounterId].IncrementFor((TAppData::TimeProvider->Now() - it->second->Timestamp).MilliSeconds());
+    ClientMutationCookies.erase(it->first);
+    DatabaseReadOnlyPendingCookies.erase(it->first);
     ResponseProxy.erase(it);
     Counters->Simple()[COUNTER_PQ_TABLET_INFLIGHT].Set(ResponseProxy.size());
 }
@@ -2778,6 +2790,22 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         }
     }
 
+    const bool clientWrite = req.CmdWriteSize() > 0 && !ev->Get()->FromMirrorer
+        && !(DatabaseReadOnly.GetCdcTopic() && req.GetFromCdc());
+    const bool clientCommit = req.HasCmdSetClientOffset() && !ev->Get()->FromMirrorer && [&] {
+        const auto* consumer = GetConsumer(Config, req.GetCmdSetClientOffset().GetClientId());
+        return req.GetKafkaApi() || (!DatabaseReadOnly.GetAsyncReplication()
+            && (!consumer || consumer->GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION));
+    }();
+    if (DatabaseReadOnly.GetReadOnly() && (clientWrite || clientCommit)) {
+        ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::PRECONDITION_FAILED,
+                   "Client modifications are disabled by DATA_READ_ONLY", true);
+        return;
+    }
+    if (clientWrite || clientCommit) {
+        ClientMutationCookies.insert(responseCookie);
+    }
+
     if (req.HasWriteId()) {
         HandleEventForSupportivePartition(responseCookie, ev, ev->Sender, ctx);
         return;
@@ -3090,6 +3118,7 @@ void TPersQueue::Handle(TEvInterconnect::TEvNodeInfo::TPtr& ev, const TActorCont
     request->Record.AddCmdRead()->SetKey(KeyConfig());
     request->Record.AddCmdRead()->SetKey(KeyState());
     request->Record.AddCmdRead()->SetKey(KeyTxInfo());
+    request->Record.AddCmdRead()->SetKey("_database_read_only");
 
     request->Record.MutableCmdSetExecutorFastLogPolicy()
                 ->SetIsAllowed(AppData(ctx)->PQConfig.GetTactic() == NKikimrClient::TKeyValueRequest::MIN_LATENCY);
@@ -3256,7 +3285,7 @@ void TPersQueue::Handle(TEvPersQueue::TEvProposeTransaction::TPtr& ev, const TAc
     switch (event.GetTxBodyCase()) {
     case NKikimrPQ::TEvProposeTransaction::kData:
         if (const auto error = GetWriteModeError(Config);
-            (IsTopicMutateDisabled(ctx) || error)
+            (DatabaseReadOnly.GetReadOnly() || IsTopicMutateDisabled(ctx) || error)
             && !Txs.contains(event.GetTxId())
             && !AnyOf(EvProposeTransactionQueue, [&](const auto& pending) {
                 return pending->GetRecord().GetTxId() == event.GetTxId();
@@ -6047,6 +6076,7 @@ bool TPersQueue::HandleHook(STFUNC_SIG)
     {
         HFuncTraced(TEvInterconnect::TEvNodeInfo, Handle);
         HFuncTraced(TEvPersQueue::TEvRequest, Handle);
+        HFuncTraced(TEvPersQueue::TEvDatabaseReadOnly, Handle);
         HFuncTraced(TEvPersQueue::TEvPartitionUpdateReadMetrics, Handle);
         HFuncTraced(TEvPersQueue::TEvOffsets, Handle);
         HFuncTraced(TEvPersQueue::TEvHasDataInfo, Handle);

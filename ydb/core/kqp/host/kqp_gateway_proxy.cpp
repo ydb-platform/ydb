@@ -957,6 +957,12 @@ public:
 
         modifyScheme.SetWorkingDir(dirname);
 
+        if (settings.DataReadOnly.has_value()) {
+            TGenericResult result;
+            result.SetSuccess();
+            return result;
+        }
+
         if (settings.Owner) {
             NSchemeHelpers::FillAlterDatabaseOwner(modifyScheme, basename, *settings.Owner);
 
@@ -996,6 +1002,11 @@ public:
                 phyTx.SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
                 auto& schemeOp = *phyTx.MutableSchemeOperation();
 
+                if (settings.DataReadOnly.has_value()) {
+                    auto& readOnly = *schemeOp.MutableSetDatabaseReadOnly();
+                    readOnly.SetDatabasePath(settings.DatabasePath);
+                    readOnly.SetReadOnly(*settings.DataReadOnly);
+                }
                 if (settings.Owner) {
                     *schemeOp.MutableModifyPermissions() = modifyScheme;
                 }
@@ -1006,6 +1017,9 @@ public:
                 return MakeFuture<TGenericResult>(preparation);
             }
 
+            if (settings.DataReadOnly.has_value()) {
+                return Gateway->AlterDatabase(cluster, settings);
+            }
             return Gateway->ModifyScheme(std::move(modifyScheme));
         }
         catch (yexception& e) {

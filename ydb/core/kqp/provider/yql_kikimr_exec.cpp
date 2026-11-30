@@ -124,6 +124,9 @@ namespace {
         for (auto setting : alterDatabase.Settings()) {
             const auto& name = setting.Name().Value();
 
+            if (name == "DATA_READ_ONLY") {
+                alterDatabaseSettings.DataReadOnly = setting.Value().Cast<TCoBool>().Literal().Value() == "true";
+            }
             if (name == "owner") {
                 alterDatabaseSettings.Owner = setting.Value().Cast<TCoAtom>().StringValue();
             }

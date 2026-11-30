@@ -12,8 +12,21 @@ namespace NKikimr::NPQ::NDescriber {
 
 enum class EEv : ui32 {
     EvDescribeTopicsResponse = InternalEventSpaceBegin(NPQ::NEvents::EServices::DESCRIBER_SERVICE),
+    EvDatabaseReadOnlyCheckResult,
     EvEnd
 };
+
+struct TEvDatabaseReadOnlyCheckResult : public NActors::TEventLocal<TEvDatabaseReadOnlyCheckResult,
+    static_cast<ui32>(EEv::EvDatabaseReadOnlyCheckResult)>
+{
+    Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::SUCCESS;
+    bool ReadOnly = false;
+    TString Issue;
+};
+
+// Query the owning SchemeShard, rather than a possibly stale proxy cache.
+NActors::IActor* CreateDatabaseReadOnlyChecker(const TString& database,
+    const NActors::TActorId& owner, ui64 cookie = 0);
 
 enum class EStatus {
     Success,

@@ -76,11 +76,13 @@ bool ValidateExportSourcePaths(const TSettings& settings, const TString& databas
     if (GetCommonDestination(settings).empty()) {
         return true;
     }
-    const TString sourceRoot = settings.source_path().empty() ? databaseRoot : CanonizePath(settings.source_path());
+    const TString sourceRoot = settings.source_path().empty()
+        ? databaseRoot
+        : CanonizePath(settings.source_path());
     for (const auto& item : settings.items()) {
         if (CanonizePath(item.source_path()) == sourceRoot) {
-            issues = TStringBuilder() << "Cannot export object '" << sourceRoot
-                << "' because its path equals the export source_path. "
+            issues = TStringBuilder() << "Cannot export object " << sourceRoot.Quote()
+                << " because its path equals the export source_path. "
                 << "Set source_path to the object's parent directory and select the object in items.";
             return false;
         }

@@ -16,6 +16,10 @@
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/random_provider/random_provider.h>
 
+#include <algorithm>
+#include <initializer_list>
+#include <vector>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PERSQUEUE_READ_BALANCER
 
 #define PQ_ENSURE(condition) AFL_ENSURE(condition)("tablet_id", TabletID())("path", Path)("topic", Topic)
@@ -178,6 +182,7 @@ void TPersQueueReadBalancer::HandleWakeup(TEvents::TEvWakeup::TPtr& ev, const TA
 
     switch (ev->Get()->Tag) {
         case TPartitionScaleManager::TRY_SCALE_REQUEST_WAKE_UP_TAG: {
+            TryApplyReplicationConfig(ctx);
             if (PartitionsScaleManager && SplitMergeEnabled(TabletConfig)) {
                 PartitionsScaleManager->TrySendScaleRequest(ctx);
             }
@@ -305,7 +310,7 @@ void TPersQueueReadBalancer::Handle(TEvPersQueue::TEvUpdateBalancerConfig::TPtr 
     std::vector<std::pair<ui32, ui32>> newGroups;
     std::vector<std::pair<ui64, TTabletInfo>> reallocatedTablets;
 
-    if (SplitMergeEnabled(TabletConfig)) {
+    if (SplitMergeEnabled(TabletConfig) || PartitionsScaleManager) {
         if (!PartitionsScaleManager) {
             PartitionsScaleManager = std::make_unique<TPartitionScaleManager>(Topic, Path, DatabaseInfo.DatabasePath, PathId, Version, TabletConfig, PartitionGraph);
         } else {
@@ -750,6 +755,7 @@ void TPersQueueReadBalancer::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated
     if (PartitionsScaleManager) {
         PartitionsScaleManager->UpdateDatabasePath(DatabaseInfo.DatabasePath);
     }
+    TryApplyReplicationConfig(ctx);
 
     if (SubDomainPathId && msg->PathId == *SubDomainPathId) {
         const bool outOfSpace = msg->Result->GetPathDescription()
@@ -868,12 +874,12 @@ void TPersQueueReadBalancer::Handle(TEvPersQueue::TEvBalancingUnsubscribe::TPtr&
 //
 
 void TPersQueueReadBalancer::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const TActorContext& ctx) {
+    const auto& record = ev->Get()->Record;
     if (!SplitMergeEnabled(TabletConfig)) {
         YDB_LOG_DEBUG("Skip TEvPartitionScaleStatusChanged: autopartitioning disabled",
             {"logPrefix", LogPrefix()});
         return;
     }
-    auto& record = ev->Get()->Record;
     auto* node = PartitionGraph.GetPartition(record.GetPartitionId());
     if (!node) {
         YDB_LOG_DEBUG("Skip TEvPartitionScaleStatusChanged: partition not found",
@@ -900,9 +906,14 @@ void TPersQueueReadBalancer::Handle(TPartitionScaleRequest::TEvPartitionScaleReq
     if (!SplitMergeEnabled(TabletConfig)) {
         return;
     }
+<<<<<<< HEAD
     if (PartitionsScaleManager) {
         PartitionsScaleManager->HandleScaleRequestResult(ev, ctx);
     }
+=======
+    PartitionsScaleManager->HandleScaleRequestResult(ev, ctx);
+    TryApplyReplicationConfig(ctx);
+>>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
 }
 
 void TPersQueueReadBalancer::Handle(TEvPQ::TEvMirrorTopicDescription::TPtr& ev, const TActorContext& ctx) {
@@ -1086,6 +1097,158 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvTopicSqsActionMetrics::TPtr& ev, c
     TopicMetricsHandler->AddSqsActionMetrics(ev->Get()->Record);
 }
 
+//
+// Replication
+//
+
+void TPersQueueReadBalancer::Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, const TActorContext& ctx) {
+    const auto& record = ev->Get()->Record;
+    if (!record.HasTabletConfig()) {
+        return;
+    }
+
+    const auto& sourceConfig = record.GetTabletConfig();
+    if (sourceConfig.GetVersion() <= TabletConfig.GetReplicatedConfigVersion()) {
+        return;
+    }
+
+    auto [it, inserted] = ReplicationSchemaChangedQueue.try_emplace(sourceConfig.GetVersion());
+    if (inserted) {
+        it->second.Swap(ev->Get()->Record.MutableTabletConfig());
+    }
+    TryApplyReplicationConfig(ctx);
+}
+
+bool TPersQueueReadBalancer::IsReplicationConfigReady(const NKikimrPQ::TPQTabletConfig& config) const {
+    const auto partitionsReady = [&](const auto& partitions) {
+        for (const auto& partition : partitions) {
+            const auto* current = PartitionGraph.GetPartition(partition.GetPartitionId());
+            if (!current) {
+                return false;
+            }
+            for (const auto childId : partition.GetChildPartitionIds()) {
+                if (std::none_of(current->DirectChildren.begin(), current->DirectChildren.end(), [childId](const auto* child) {
+                    return child->Id == childId;
+                })) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    return partitionsReady(config.GetPartitions()) && partitionsReady(config.GetAllPartitions());
+}
+
+void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx) {
+    if (!Inited || !WaitingResponse.empty()) {
+        return;
+    }
+    if (PartitionsScaleManager && PartitionsScaleManager->IsRequestInflight()) {
+        return;
+    }
+
+    const ui64 appliedVersion = TabletConfig.GetReplicatedConfigVersion();
+    while (!ReplicationSchemaChangedQueue.empty() && ReplicationSchemaChangedQueue.begin()->first <= appliedVersion) {
+        ReplicationSchemaChangedQueue.erase(ReplicationSchemaChangedQueue.begin());
+    }
+    if (ReplicationSchemaChangedQueue.empty()) {
+        return;
+    }
+
+    const auto& [version, config] = *ReplicationSchemaChangedQueue.begin();
+    if (!IsReplicationConfigReady(config)) {
+        return;
+    }
+
+    ApplyReplicationConfig(config, ctx);
+}
+
+NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(const NKikimrPQ::TPQTabletConfig& sourceConfig) const {
+    using TConfig = NKikimrPQ::TPQTabletConfig;
+    using TPartitionConfig = NKikimrPQ::TPartitionConfig;
+
+    // Copy settings by default, including newly added ones. Only local fields are replaced.
+    TConfig config = sourceConfig;
+    Migrate(config);
+    TConfig localConfig = TabletConfig;
+
+    // SwapFields also preserves absence of optional fields in the destination config.
+    const auto preserveLocalFields = [](auto& target, auto& local, std::initializer_list<int> fieldNumbers) {
+        std::vector<const google::protobuf::FieldDescriptor*> fields;
+        fields.reserve(fieldNumbers.size());
+        for (const int number : fieldNumbers) {
+            fields.push_back(target.GetDescriptor()->FindFieldByNumber(number));
+        }
+        target.GetReflection()->SwapFields(&target, &local, fields);
+    };
+
+    preserveLocalFields(config, localConfig, {
+        TConfig::kIdFieldNumber,
+        TConfig::kReplicationSourceConsumerFieldNumber,
+        TConfig::kVersionFieldNumber,
+        TConfig::kTopicNameFieldNumber,
+        TConfig::kTopicFieldNumber,
+        TConfig::kTopicPathFieldNumber,
+        TConfig::kLocalDCFieldNumber,
+        TConfig::kDCFieldNumber,
+        TConfig::kProducerFieldNumber,
+        TConfig::kAbcIdFieldNumber,
+        TConfig::kAbcSlugFieldNumber,
+        TConfig::kYcCloudIdFieldNumber,
+        TConfig::kYcFolderIdFieldNumber,
+        TConfig::kYdbDatabaseIdFieldNumber,
+        TConfig::kYdbDatabasePathFieldNumber,
+        TConfig::kFederationAccountFieldNumber,
+        TConfig::kMeteringModeFieldNumber,
+        TConfig::kMonitoringProjectIdFieldNumber,
+        TConfig::kOffloadConfigFieldNumber,
+        TConfig::kSqsQueueNameFieldNumber,
+        TConfig::kSqsAccountNameFieldNumber,
+        TConfig::kSqsCloudIdFieldNumber,
+        TConfig::kSqsFolderIdFieldNumber,
+        TConfig::kSqsExportMetricsFieldNumber,
+        TConfig::kSplitByPartitionKeyFieldNumber,
+        TConfig::kPartitionIdsFieldNumber,
+        TConfig::kPartitionsFieldNumber,
+        TConfig::kAllPartitionsFieldNumber,
+    });
+    preserveLocalFields(*config.MutablePartitionConfig(), *localConfig.MutablePartitionConfig(), {
+        TPartitionConfig::kMirrorFromFieldNumber,
+        TPartitionConfig::kTotalPartitionsFieldNumber,
+        TPartitionConfig::kExplicitChannelProfilesFieldNumber,
+    });
+
+    // Replication consumers belong to the local replication setup, not to the source schema.
+    THashSet<TString> localReplicationConsumers;
+    for (const auto& consumer : TabletConfig.GetConsumers()) {
+        if (consumer.GetType() == TConfig::CONSUMER_TYPE_REPLICATION) {
+            localReplicationConsumers.insert(consumer.GetName());
+        }
+    }
+    auto* consumers = config.MutableConsumers();
+    consumers->erase(std::remove_if(consumers->begin(), consumers->end(), [&](const auto& consumer) {
+        return consumer.GetType() == TConfig::CONSUMER_TYPE_REPLICATION
+            || localReplicationConsumers.contains(consumer.GetName());
+    }), consumers->end());
+    for (const auto& consumer : TabletConfig.GetConsumers()) {
+        if (consumer.GetType() == TConfig::CONSUMER_TYPE_REPLICATION) {
+            *config.AddConsumers() = consumer;
+        }
+    }
+
+    // SchemeShard rejects an explicit key schema in an alter and retains the current one itself.
+    config.ClearPartitionKeySchema();
+    config.SetReplicatedConfigVersion(sourceConfig.GetVersion());
+    return config;
+}
+
+void TPersQueueReadBalancer::ApplyReplicationConfig(const NKikimrPQ::TPQTabletConfig& config, const TActorContext& ctx) {
+    if (!PartitionsScaleManager) {
+        PartitionsScaleManager = std::make_unique<TPartitionScaleManager>(Topic, Path, DatabaseInfo.DatabasePath, PathId, Version, TabletConfig, PartitionGraph);
+    }
+    PartitionsScaleManager->TrySendConfigUpdate(PrepareReplicationConfig(config), ctx);
+}
+
 STFUNC(TPersQueueReadBalancer::StateInit) {
     auto ctx(ActorContext());
     TMetricsTimeKeeper keeper(ResourceMetrics, ctx);
@@ -1146,6 +1309,7 @@ STFUNC(TPersQueueReadBalancer::StateWork) {
         HFunc(TEvPersQueue::TEvBalancingUnsubscribe, Handle);
         // from PQ
         HFunc(TEvPQ::TEvPartitionScaleStatusChanged, Handle);
+        HFunc(TEvPQ::TEvApplyReplicationConfig, Handle);
         // from TPartitionScaleRequest
         HFunc(TPartitionScaleRequest::TEvPartitionScaleRequestDone, Handle);
         // from MirrorDescriber

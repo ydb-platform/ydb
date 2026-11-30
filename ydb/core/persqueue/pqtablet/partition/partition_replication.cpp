@@ -11,6 +11,23 @@ ui64 GetEffectiveReplicationOffset(ui64 offset, ui64 startOffset, const TUserInf
 } // namespace
 
 void TPartition::Handle(TEvPQ::TEvReplicationData::TPtr& ev, const TActorContext& ctx) {
+<<<<<<< HEAD
+=======
+    if (AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled()) {
+        LOG_W("Replication is disabled for topic");
+
+        DestroyMirrorer();
+
+        return;
+    }
+
+    if (const auto& tabletConfig = ev->Get()->TabletConfig; tabletConfig.Defined()) {
+        auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+        *request->Record.MutableTabletConfig() = *tabletConfig;
+        ctx.Send(TabletActorId, request.Release());
+    }
+
+>>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
     if (PendingReplicationData) {
         auto& pending = *(*PendingReplicationData)->Get();
         for (const auto& [consumer, offset] : ev->Get()->OffsetsByConsumers) {
@@ -138,11 +155,12 @@ void TPartition::RestoreReadSessionActor(TUserInfo& userInfo, const TString& ses
         {"readSessionActor", readSessionActor});
 
     if (userInfo.Type == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
-        SendOffsetsToReplicationConsumer(ctx);
+        SendDataToReplicationConsumers(ctx);
     }
 }
 
-void TPartition::SendOffsetsToReplicationConsumer(const TActorContext& ctx, TConstArrayRef<const TUserInfo*> userInfos) {
+void TPartition::SendDataToReplicationConsumers(const TActorContext& ctx, bool sendSchema,
+                                               TConstArrayRef<const TUserInfo*> userInfos) {
     NKikimrPQ::TReplicationDataPayload replicationData;
     if (userInfos.empty()) {
         for (const auto& [consumer, info] : UsersInfoStorage->ViewAll()) {
@@ -153,6 +171,11 @@ void TPartition::SendOffsetsToReplicationConsumer(const TActorContext& ctx, TCon
     for (const auto* userInfo : userInfos) {
         (*replicationData.MutableOffsetsByConsumers())[userInfo->User] = userInfo->Offset;
     }
+
+    if (sendSchema) {
+        *replicationData.MutableConfig() = Config;
+    }
+
     const TString payload = replicationData.SerializeAsString();
     for (const auto& [consumer, info] : UsersInfoStorage->ViewAll()) {
         if (info.Type != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION

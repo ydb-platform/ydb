@@ -342,11 +342,16 @@ namespace NDiscoveryPrivate {
             ui64 Cookie;
             bool ReturnSerializedMessage;
             std::shared_ptr<const NDiscovery::TListEndpointsOptions> Options;
+
+            void SetSlot(size_t slot) const {
+                if (Options) {
+                    Options->WaiterSlot = slot;
+                }
+            }
         };
 
-        struct TAwaitingRequest {
+        struct TAwaitingRequest : TWaiter {
             TString Database;
-            TWaiter Waiter;
         };
 
         THashMap<TString, TVector<TWaiter>> Requested;
@@ -387,6 +392,7 @@ namespace NDiscoveryPrivate {
 
         void Request(const TString& database, const TWaiter& waiter) {
             auto it = Request(database);
+            waiter.SetSlot(it->second.size());
             it->second.push_back(waiter);
         }
 
@@ -434,6 +440,9 @@ namespace NDiscoveryPrivate {
                 }
                 TReplyBatch batch;
                 EraseIf(it->second, [&](const TWaiter& waiter) { return ReplyIfChanged(waiter, data, batch); });
+                for (size_t i : xrange(it->second.size())) {
+                    it->second[i].SetSlot(i);
+                }
                 if (it->second.empty()) {
                     Requested.erase(it);
                 }
@@ -442,10 +451,22 @@ namespace NDiscoveryPrivate {
 
         void Handle(TEvDiscovery::TEvCancelPoll::TPtr& ev) {
             const auto& path = ev->Get()->Path;
-            EraseIf(AwaitingRequests, [&](const auto& request) { return request.Waiter.ActorId == ev->Sender; });
-            if (auto it = Requested.find(path); it != Requested.end()) {
-                EraseIf(it->second, [&](const TWaiter& waiter) { return waiter.ActorId == ev->Sender; });
-                if (it->second.empty() && CurrentCachedMessages.contains(path)) {
+            const size_t slot = ev->Get()->Options->WaiterSlot;
+            auto remove = [&](auto& waiters) {
+                if (slot >= waiters.size() || waiters[slot].ActorId != ev->Sender || waiters[slot].Cookie != ev->Cookie) {
+                    return false;
+                }
+                if (slot + 1 != waiters.size()) {
+                    waiters[slot] = std::move(waiters.back());
+                    waiters[slot].SetSlot(slot);
+                }
+                waiters.pop_back();
+                return true;
+            };
+            if (!AwaitingRequests.empty()) {
+                remove(AwaitingRequests);
+            } else if (auto it = Requested.find(path); it != Requested.end()) {
+                if (remove(it->second) && it->second.empty() && CurrentCachedMessages.contains(path)) {
                     Requested.erase(it);
                 }
             }
@@ -559,7 +580,9 @@ namespace NDiscoveryPrivate {
 
             const auto* msg = ev->Get();
 
-            AwaitingRequests.push_back(TAwaitingRequest{msg->Database, {ev->Sender, ev->Cookie, msg->ReturnSerializedMessage, msg->Options}});
+            TWaiter waiter{ev->Sender, ev->Cookie, msg->ReturnSerializedMessage, msg->Options};
+            waiter.SetSlot(AwaitingRequests.size());
+            AwaitingRequests.push_back({std::move(waiter), msg->Database});
         }
 
         void HandleOnWork(TEvPrivate::TEvRequest::TPtr& ev) {
@@ -600,7 +623,9 @@ namespace NDiscoveryPrivate {
             }
             TReplyBatch batch;
             if (!ReplyIfChanged(waiter, **cachedData, batch)) {
-                Requested[msg->Database].push_back(std::move(waiter));
+                auto& waiters = Requested[msg->Database];
+                waiter.SetSlot(waiters.size());
+                waiters.push_back(std::move(waiter));
             }
         }
 
@@ -654,7 +679,7 @@ namespace NDiscoveryPrivate {
             Become(&TThis::StateWork);
 
             for (const auto& request : AwaitingRequests) {
-                Request(request.Database, request.Waiter);
+                Request(request.Database, request);
             }
 
             AwaitingRequests.clear();
@@ -726,7 +751,7 @@ public:
 
     void CancelPoll() {
         if (!PollPath.empty()) {
-            Send(CacheId, new TEvDiscovery::TEvCancelPoll(PollPath));
+            Send(CacheId, new TEvDiscovery::TEvCancelPoll(PollPath, Options), 0, LookupCookie);
             PollPath.clear();
         }
     }
@@ -973,7 +998,7 @@ IActor* CreateDiscoverer(
         const TString& database,
         bool returnSerializedMessage,
         const TActorId& replyTo,
-        const TActorId& cacheId, std::shared_ptr<const NDiscovery::TListEndpointsOptions> options) {
+        const TActorId& cacheId, std::unique_ptr<NDiscovery::TListEndpointsOptions> options) {
     return new TDiscoverer(f, database, returnSerializedMessage, replyTo, cacheId, std::move(options));
 }
 

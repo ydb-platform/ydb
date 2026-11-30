@@ -12,6 +12,10 @@
 
 namespace NKikimr {
 
+namespace NDiscovery {
+    struct TListEndpointsOptions;
+}
+
 struct TEvDiscovery {
 
     enum EEv {
@@ -23,7 +27,9 @@ struct TEvDiscovery {
 
     struct TEvCancelPoll : TEventLocal<TEvCancelPoll, EvCancelPoll> {
         TString Path;
-        explicit TEvCancelPoll(const TString& path) : Path(path) {}
+        std::shared_ptr<const NDiscovery::TListEndpointsOptions> Options;
+        TEvCancelPoll(const TString& path, std::shared_ptr<const NDiscovery::TListEndpointsOptions> options)
+            : Path(path), Options(std::move(options)) {}
     };
 
     struct TEvError: public TEventLocal<TEvError, EvError> {
@@ -63,6 +69,7 @@ struct TListEndpointsOptions {
     TSet<TString> Services;
     bool Ssl = false;
     bool AllowWait = true;
+    mutable size_t WaiterSlot = 0; // Accessed only by the discovery cache actor.
 };
 
 class TCachedMessageData {
@@ -124,7 +131,7 @@ IActor* CreateDiscoverer(
     const TString& database,
     bool returnSerializedMessage,
     const TActorId& replyTo,
-    const TActorId& cacheId, std::shared_ptr<const NDiscovery::TListEndpointsOptions> options = {});
+    const TActorId& cacheId, std::unique_ptr<NDiscovery::TListEndpointsOptions> options = {});
 
 bool IsDiscoveryLongPollingEnabled();
 

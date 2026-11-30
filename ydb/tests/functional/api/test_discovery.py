@@ -8,17 +8,27 @@ import grpc
 import pytest
 from hamcrest import assert_that, is_, not_
 
+from ydb.core.protos import msgbus_pb2, subdomains_pb2
+from ydb.core.protos.schemeshard import operations_pb2
 from ydb.public.api.grpc.ydb_discovery_v1_pb2_grpc import DiscoveryServiceStub
 from ydb.public.api.protos import ydb_discovery_pb2 as discovery
 from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.common import types
+from ydb.tests.library.common.msgbus_types import MessageBusStatus
 from ydb.tests.library.common.wait_for import retry_assertions, wait_for
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 
 logger = logging.getLogger(__name__)
+
+
+def unpack_snapshot(reply):
+    assert reply.operation.status == StatusIds.SUCCESS, reply.operation
+    result = discovery.ListEndpointsResult()
+    assert reply.operation.result.Unpack(result)
+    return result
 
 
 def wait_until_discovery_includes_all_slot_ports(
@@ -71,7 +81,9 @@ def wait_until_discovery_includes_all_slot_ports(
 class TestDiscoveryExtEndpoint(object):
     @classmethod
     def setup_class(cls):
-        conf = KikimrConfigGenerator()
+        conf = KikimrConfigGenerator(
+            extra_feature_flags=["enable_discovery_long_polling", "enable_serverless_exclusive_dynamic_nodes"],
+        )
         cls.ext_port_1 = conf.port_allocator.get_node_port_allocator(0).ext_port
         cls.ext_port_2 = conf.port_allocator.get_node_port_allocator(1).ext_port
         conf.clone_grpc_as_ext_endpoint(cls.ext_port_1, "extserv1")
@@ -165,6 +177,59 @@ class TestDiscoveryExtEndpoint(object):
 
         for slot in self.cluster.slots.values():
             assert_that(slot.grpc_port not in endpoint_ports)
+
+    def test_pending_discovery_follows_serverless_route(self, request):
+        def start_slot(path):
+            request.addfinalizer(lambda: self.cluster.remove_database(path))
+            slots = self.cluster.register_and_start_slots(path)
+            request.addfinalizer(lambda: self.cluster.unregister_and_stop_slots(slots))
+            return slots[0].grpc_port
+
+        hostel = self.cluster.create_hostel_database("/Root/discovery_hostel", {"hdd": 1})
+        shared_port = start_slot(hostel)
+        self.cluster.wait_tenant_up(hostel)
+        database = self.cluster.create_serverless_database("/Root/discovery_serverless", hostel)
+        exclusive_port = start_slot(database)
+
+        def set_mode(mode):
+            tx = msgbus_pb2.TSchemeOperation()
+            alter = tx.Transaction.ModifyScheme
+            alter.OperationType = operations_pb2.ESchemeOpAlterExtSubDomain
+            alter.WorkingDir, alter.SubDomain.Name = database.rsplit("/", 1)
+            alter.SubDomain.ServerlessComputeResourcesMode = mode
+            response = self.cluster.client.send_and_poll_request(tx)
+            assert response.Status == MessageBusStatus.MSTATUS_OK, response
+
+        exclusive = subdomains_pb2.EServerlessComputeResourcesModeExclusive
+        shared = subdomains_pb2.EServerlessComputeResourcesModeShared
+        set_mode(exclusive)
+        with grpc.insecure_channel(self.cluster.nodes[1].endpoint) as channel:
+            discover = DiscoveryServiceStub(channel).ListEndpoints
+
+            def ready_hash(path, port):
+                result = unpack_snapshot(discover(discovery.ListEndpointsRequest(database=path), timeout=5))
+                assert [ep.port for ep in result.endpoints] == [port]
+                assert result.snapshot_hash
+                return result.snapshot_hash
+
+            current = retry_assertions(lambda: ready_hash(database, exclusive_port))
+            hostel_hash = retry_assertions(lambda: ready_hash(hostel, shared_port))
+            unchanged = discover.future(
+                discovery.ListEndpointsRequest(database=hostel, snapshot_hash=hostel_hash), timeout=120,
+            )
+            for mode, port in ((shared, shared_port), (exclusive, exclusive_port)):
+                pending = discover.future(
+                    discovery.ListEndpointsRequest(database=database, snapshot_hash=current), timeout=60,
+                )
+                with pytest.raises(grpc.FutureTimeoutError):
+                    pending.result(timeout=1)
+                set_mode(mode)
+                result = unpack_snapshot(pending.result())
+                assert [ep.port for ep in result.endpoints] == [port]
+                assert result.snapshot_hash and result.snapshot_hash != current
+                current = result.snapshot_hash
+            # The shared board stayed unchanged while the serverless polls switched routes.
+            assert unchanged.cancel()
 
 
 @six.add_metaclass(abc.ABCMeta)
@@ -349,19 +414,13 @@ class TestMirror3DCDiscovery(object):
 
         ensure_locality("Initial discovery")
 
-        def snapshot(reply):
-            assert reply.operation.status == StatusIds.SUCCESS
-            result = discovery.ListEndpointsResult()
-            assert reply.operation.result.Unpack(result)
-            return result
-
         request = discovery.ListEndpointsRequest(database="/Root")
         nodes = self.cluster.nodes
         with grpc.insecure_channel(nodes[1].endpoint) as local, grpc.insecure_channel(nodes[2].endpoint) as remote:
             discover = DiscoveryServiceStub(remote).ListEndpoints
 
             def full_snapshot(rpc):
-                result = snapshot(rpc(request, timeout=5))
+                result = unpack_snapshot(rpc(request, timeout=5))
                 assert {ep.port for ep in result.endpoints} == {node.grpc_port for node in nodes.values()}
                 return result
 
@@ -383,11 +442,11 @@ class TestMirror3DCDiscovery(object):
             stopped_ports = {nodes[idx].grpc_port for idx in range(1, 10, 3)}
             for idx in range(1, 10, 3):
                 nodes[idx].stop()
-            changed = snapshot(pending.result())
+            changed = unpack_snapshot(pending.result())
             missing = {ep.port for ep in first.endpoints} - {ep.port for ep in changed.endpoints}
             assert missing and missing <= stopped_ports
             assert changed.snapshot_hash and changed.snapshot_hash != first.snapshot_hash
-            assert snapshot(discover(request, timeout=5)).snapshot_hash != first.snapshot_hash
+            assert unpack_snapshot(discover(request, timeout=5)).snapshot_hash != first.snapshot_hash
 
         for _ in range(6):
             try:

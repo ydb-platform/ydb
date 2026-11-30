@@ -46,9 +46,9 @@ public:
 
     void Bootstrap() {
         const auto& request = *Request->GetProtoRequest();
-        std::shared_ptr<NDiscovery::TListEndpointsOptions> options;
+        std::unique_ptr<NDiscovery::TListEndpointsOptions> options;
         if (IsDiscoveryLongPollingEnabled() && !request.snapshot_hash().empty()) {
-            options = std::make_shared<NDiscovery::TListEndpointsOptions>();
+            options = std::make_unique<NDiscovery::TListEndpointsOptions>();
             options->EndpointId = Request->GetEndpointId();
             options->Services.insert(request.service().begin(), request.service().end());
             options->Ssl = Request->SslServer();
@@ -63,10 +63,10 @@ public:
         const TString resolvedDatabase = AppData()->FeatureFlags.GetEnableRelativePaths()
             ? PrependDomainIfNeeded(TString("/") + AppData()->DomainsInfo->GetDomain()->Name, database)
             : database;
+        const bool returnSerializedMessage = options || (Request->GetEndpointId().empty() && request.service().empty());
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
             Request->NormalizePath(resolvedDatabase),
-            options || (Request->GetEndpointId().empty() && request.service().empty()),
-            SelfId(), CacheId, options));
+            returnSerializedMessage, SelfId(), CacheId, std::move(options)));
 
         // request self node info
         Send(GetNameserviceActorId(), new TEvInterconnect::TEvGetNode(SelfId().NodeId()));

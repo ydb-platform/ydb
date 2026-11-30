@@ -1,9 +1,11 @@
 ydb/core/blob_depot/ut BlobDepotAgentDisconnect.DisconnectOfUncreditedWaiterUnblocksNextWrite
 ydb/core/blobstorage/ddisk/ut_large TPersistentBufferBenchmark.Zero4KiBFill32GiBAndRestartSectorMap
 ydb/core/blobstorage/ddisk/ut_large unittest.[*/*] chunk
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CheckIntegrityAfterMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CurrentKeyOverwrittenBeforeIndexUpdate
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.KeepDoesNotTouchMovingRecord
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.KeepFlagsDoNotNeedAnotherPass
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataBeforeIndexAndTrashLoaded
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataCanceledByYellowStop
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataGroupIdMismatch
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.RecordTouchedOnOverwrite
@@ -18,6 +20,7 @@ ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.VC
 ydb/core/client/ut TFlatTest.WriteMergeAndRead
 ydb/core/external_sources/hive_metastore/ut unittest.sole chunk
 ydb/core/external_sources/s3/ut unittest.sole chunk
+ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.CheckpointPropagationAfterSubgraphFinalization+LocalTopics+ModernChannels
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.OffsetsRecoveryAfterManualAndInternalRetry
 ydb/core/kqp/ut/query KqpLimits.QueryExecTimeout
 ydb/core/kqp/ut/query KqpLimits.StreamWrite+Allowed

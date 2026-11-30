@@ -91,6 +91,16 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         tick(1, 1);
         UNIT_ASSERT_VALUES_EQUAL(a->GetSnapshot()->FairShare, 1 - first);
         UNIT_ASSERT_VALUES_EQUAL(b->GetSnapshot()->FairShare, first);
+
+        const auto sleeper = first ? taskA : taskB;
+        const auto actor = runtime.AllocateEdgeActor();
+        sleeper->RegisterForResume(actor);
+        sleeper->IncreaseThrottle();
+        tick(2, 2);
+        auto wakeup = runtime.GrabEdgeEventIf<NActors::TEvents::TEvWakeup>(
+            actor, NScheduler::TSchedulableTask::IsResumeEvent, TDuration::MilliSeconds(1));
+        UNIT_ASSERT(wakeup);
+        sleeper->DecreaseThrottle();
     }
 
     /* Scenario:

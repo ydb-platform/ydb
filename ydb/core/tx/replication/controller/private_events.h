@@ -14,6 +14,7 @@
 #include <util/generic/hash.h>
 
 #include <optional>
+#include <variant>
 #include <vector>
 
 namespace NKikimr::NReplication::NController {
@@ -309,15 +310,16 @@ struct TEvPrivate {
     };
 
     struct TEvDescribeTargetsResult: public TEventLocal<TEvDescribeTargetsResult, EvDescribeTargetsResult> {
-        using TResult = THashMap<ui64, std::optional<NYdb::NTable::TDescribeTableResult>>;
-        using TTopicLags = THashMap<ui64, std::optional<ui64>>;
+        using TTableResult = std::optional<NYdb::NTable::TDescribeTableResult>;
+        using TTopicLagMs = std::optional<ui64>;
+        using TTargetResult = std::variant<TTableResult, TTopicLagMs>;
+        using TResult = THashMap<ui64, TTargetResult>;
 
         const TActorId Sender;
         const ui64 ReplicationId;
         TResult Result;
-        TTopicLags TopicLags;
 
-        explicit TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, TResult&& result, TTopicLags&& topicLags);
+        explicit TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, TResult&& result);
         TString ToString() const override;
     };
 

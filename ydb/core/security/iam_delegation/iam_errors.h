@@ -8,10 +8,11 @@
 
 namespace NKikimr::NIamDelegation {
 
-// Bounded diagnostic groups; remote text is never returned.
+// Bounded diagnostic reasons; remote text is never returned.
 enum class EDelegationFailureReason {
     WrongCloud, ServiceNotEnabled, CloudNotFound, ServiceAccountNotFound,
     SubjectNotDelegatable, AuthenticationFailed, PermissionDenied,
+    SystemFolderNotFound, AgentServiceAccountNotFound, ResourceContainerSettingsNotFound, BadSubjectType,
 };
 
 bool IsRetryableGrpcStatus(const NYdbGrpc::TGrpcStatus& status);

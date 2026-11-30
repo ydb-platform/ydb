@@ -136,11 +136,9 @@ private:
             TStringBuf method, ECall call, TString operationId = {}, TMonotonic deadline = TMonotonic::Max()) {
         deadline = Min(deadline, Now() + Settings.RequestRetryTimeout);
         co_await GetIamCallToken(Credentials, deadline);
-        const auto version = co_await WithDeadline(deadline, [this]() -> async<ui64> {
-            co_return co_await RetryBackoff.Wait(Settings.RequestTimeout * 2 + TDuration::Seconds(1));
-        });
+        const auto version = co_await RetryBackoff.WaitUntil(deadline, Settings.RequestTimeout * 2 + TDuration::Seconds(1));
         if (!version) {
-            throw TIamCallError(Ydb::StatusIds::TIMEOUT) << "IAM service retry deadline exceeded";
+            throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM service retry deadline exceeded before dispatch";
         }
         // Re-read after cooldown to observe token rotation. Local credential
         // failures do not assert an IAM service outage.
@@ -148,18 +146,18 @@ private:
             Now() + Settings.RequestTimeout * 2 + TDuration::Seconds(1));
         request->Token = co_await GetIamCallToken(Credentials, dispatchDeadline);
         request->RequestId = CreateGuidAsString();
-        CheckIamCallDeadline(dispatchDeadline);
+        CheckIamCallDeadline(dispatchDeadline, EIamCallStage::BeforeDispatch);
         auto response = co_await WithDeadline(Min(dispatchDeadline,
                 Now() + Settings.RequestTimeout + TDuration::Seconds(1)),
-            &IamClientRequest, client, request.Release());
-        CheckIamCallDeadline(deadline);
+            &IamClientRequest, client, std::move(request));
+        CheckIamCallDeadline(deadline, operationId.empty() ? EIamCallStage::MutationDispatched : EIamCallStage::Polling);
         if (!response) {
             RetryBackoff.OnFailure(*version);
-            throw TIamCallError(Ydb::StatusIds::TIMEOUT) << "IAM response was not received; outcome is unknown";
+            throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM response was not received; outcome is unknown";
         }
         if ((*response)->GetTypeRewrite() == TEvents::TEvUndelivered::EventType) {
             RetryBackoff.OnFailure(*version);
-            throw TIamCallError(Ydb::StatusIds::UNAVAILABLE) << "IAM client is unavailable; outcome is unknown";
+            throw TIamCallError(Ydb::StatusIds::UNAVAILABLE, EIamFailureKind::Transient) << "IAM client is unavailable; outcome is unknown";
         }
         if ((*response)->GetTypeRewrite() != TResponse::EventType) {
             throw TIamCallError(Ydb::StatusIds::INTERNAL_ERROR) << "Unexpected IAM response; outcome is unknown";
@@ -173,12 +171,13 @@ private:
         }
         if (!status.Ok()) {
             if (status.InternalError) {
-                throw TIamCallError(Ydb::StatusIds::UNAVAILABLE) << "IAM client transport failed; outcome is unknown";
+                throw TIamCallError(Ydb::StatusIds::UNAVAILABLE, EIamFailureKind::Transient) << "IAM client transport failed; outcome is unknown";
             }
             if (operationId.empty() && call == ECall::Revoke && status.GRpcStatusCode == grpc::StatusCode::NOT_FOUND) {
                 co_return std::nullopt;
             }
-            throw TIamCallError(MapGrpcStatus(status.GRpcStatusCode), static_cast<grpc::StatusCode>(status.GRpcStatusCode))
+            throw TIamCallError(MapGrpcStatus(status.GRpcStatusCode),
+                    IsRetryableGrpcStatus(status) ? EIamFailureKind::Transient : EIamFailureKind::Permanent)
                 << "IAM request failed with gRPC status " << status.GRpcStatusCode << ExplainIamFailure(status, method);
         }
         const auto& operation = typed->Get()->Response;
@@ -225,9 +224,9 @@ private:
             }
             const auto pollDeadline = Now() + Settings.OperationPollTimeout;
             while (!operation->done()) {
-                CheckIamCallDeadline(pollDeadline);
+                CheckIamCallDeadline(pollDeadline, EIamCallStage::Polling);
                 co_await AsyncSleepUntil(Min(pollDeadline, Now() + Settings.OperationPollInterval));
-                CheckIamCallDeadline(pollDeadline);
+                CheckIamCallDeadline(pollDeadline, EIamCallStage::Polling);
                 auto request = MakeHolder<TOperationEvents::TEvGetOperationRequest>();
                 request->Request.set_operation_id(operation->id());
                 try {
@@ -237,11 +236,10 @@ private:
                 } catch (const TIamCallError& error) {
                     // Repeating a read of a known operation is safe. Transient
                     // failures share the same gate; no per-operation counter.
-                    if (error.Status != Ydb::StatusIds::UNAVAILABLE && error.Status != Ydb::StatusIds::TIMEOUT
-                        && error.Status != Ydb::StatusIds::OVERLOADED && error.Status != Ydb::StatusIds::INTERNAL_ERROR) {
+                    if (error.Kind != EIamFailureKind::Transient) {
                         throw;
                     }
-                    CheckIamCallDeadline(pollDeadline);
+                    CheckIamCallDeadline(pollDeadline, EIamCallStage::Polling);
                 }
             }
             if (operation->has_error()) {

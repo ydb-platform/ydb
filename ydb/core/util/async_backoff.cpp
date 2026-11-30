@@ -11,35 +11,50 @@ TAsyncBackoff::TAsyncBackoff(TDuration initialDelay, TDuration maxDelay)
 }
 
 NActors::async<ui64> TAsyncBackoff::Wait(TDuration requestTimeout) {
-    Y_ABORT_UNLESS(requestTimeout > TDuration::Zero() && requestTimeout != TDuration::Max());
-    for (;;) {
-        const auto now = NActors::TActivationContext::Monotonic();
-        if (auto version = Backoff.TryAcquire(now, requestTimeout)) {
-            co_return *version;
-        }
+    co_return (co_await WaitUntil(NActors::TMonotonic::Max(), requestTimeout)).value();
+}
 
-        if (WakeupActive) {
-            co_await Changed.Wait();
-        } else {
-            // One waiting coroutine owns the active timer. Cancelling it hands
-            // that responsibility to a remaining waiter; no detached task lives
-            // beyond the callers' lifetimes.
-            WakeupActive = true;
-            Y_DEFER {
-                WakeupActive = false;
-                // Hard mailbox teardown destroys frames without actor TLS.
-                if (NActors::TlsActivationContext) {
-                    // Only ownership changed. Wake one successor; broadcasting
-                    // here makes clustered caller cancellations quadratic.
-                    Changed.NotifyOne();
-                }
-            };
-            co_await NActors::WithDeadline(Backoff.GetNextAllowedAt(), [this]() -> NActors::async<void> {
-                co_await Changed.Wait();
-            });
+NActors::async<std::optional<ui64>> TAsyncBackoff::WaitUntil(NActors::TMonotonic deadline, TDuration requestTimeout) {
+    Y_ABORT_UNLESS(requestTimeout > TDuration::Zero() && requestTimeout != TDuration::Max());
+    std::optional<ui64> version;
+    auto admittedOrExpired = [&] {
+        const auto now = NActors::TActivationContext::Monotonic();
+        if (now >= deadline) {
+            return true;
         }
-        // Outcomes, timeouts and cancellation of another waiter can all wake
-        // us. Always recheck shared state after suspension.
+        version = Backoff.TryAcquire(now, requestTimeout);
+        return version.has_value();
+    };
+    if (!admittedOrExpired()) {
+        co_await NActors::WithDeadline(deadline, [&]() -> NActors::async<void> {
+            do {
+                co_await WaitForChange();
+            } while (!admittedOrExpired());
+        });
+    }
+    co_return version;
+}
+
+NActors::async<void> TAsyncBackoff::WaitForChange() {
+    if (WakeupActive) {
+        co_await Changed.Wait();
+    } else {
+        // One waiting coroutine owns the active timer. Cancelling it hands
+        // that responsibility to a remaining waiter; no detached task lives
+        // beyond the callers' lifetimes.
+        WakeupActive = true;
+        Y_DEFER {
+            WakeupActive = false;
+            // Hard mailbox teardown destroys frames without actor TLS.
+            if (NActors::TlsActivationContext) {
+                // Only ownership changed. Wake one successor; broadcasting
+                // here makes clustered caller cancellations quadratic.
+                Changed.NotifyOne();
+            }
+        };
+        co_await NActors::WithDeadline(Backoff.GetNextAllowedAt(), [this]() -> NActors::async<void> {
+            co_await Changed.Wait();
+        });
     }
 }
 

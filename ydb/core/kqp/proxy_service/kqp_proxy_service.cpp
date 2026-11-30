@@ -2408,10 +2408,8 @@ private:
             return;
         }
         auto* actorSystem = TActivationContext::ActorSystem();
-        const auto running = [actorSystem](const TActorId& serviceId) {
-            return bool(actorSystem->LookupLocalService(serviceId));
-        };
-        if (running(NIamDelegation::MakeIamDelegationServiceId())) {
+        const auto localAddress = NIamDelegation::MakeIamDelegationServiceId();
+        if (actorSystem->LookupLocalService(localAddress)) {
             return;
         }
         const auto settings = NIamDelegation::TIamDelegationSettings::FromConfig(IamConfig, AppData()->ReplicationConfig);
@@ -2424,8 +2422,9 @@ private:
             YDB_LOG_WARN("IAM delegation service is not started", {"reason", "AuthConfig.TokenManager is disabled"});
             return;
         }
-        actorSystem->RegisterLocalService(NIamDelegation::MakeIamDelegationServiceId(),
-            TActivationContext::Register(NIamDelegation::CreateIamDelegationService(settings)));
+        const auto actorId = TActivationContext::Register(NIamDelegation::CreateIamDelegationService(settings));
+        actorSystem->RegisterLocalService(localAddress, actorId);
+        actorSystem->RegisterLocalService(NIamDelegation::MakeIamDelegationServiceId(SelfId().NodeId()), actorId);
     }
 
     void InitAccessServiceService() {

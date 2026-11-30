@@ -3,6 +3,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <google/rpc/error_details.pb.h>
 
+#include <utility>
+
 namespace NKikimr::NIamDelegation {
 namespace {
 
@@ -68,6 +70,30 @@ Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
         status.Details = details.SerializeAsString();
         CheckAuthenticationFailure(status, "authentication failed");
         UNIT_ASSERT(!ExplainIamFailure(status).Contains("subject"));
+    }
+
+    Y_UNIT_TEST(SharedHintsPreserveTheReportedFailureType) {
+        for (const auto& [reported, other] : {
+                std::pair{"SYSTEM_FOLDER_NOT_FOUND", "SERVICE_NOT_ENABLED"},
+                std::pair{"AGENT_SA_NOT_FOUND", "SERVICE_NOT_ENABLED"},
+                std::pair{"RESOURCE_CONTAINER_SETTINGS_NOT_FOUND", "SERVICE_NOT_ENABLED"},
+                std::pair{"BAD_SUBJECT_TYPE", "SUBJECT_NOT_FOUND"}}) {
+            google::rpc::PreconditionFailure details;
+            auto* violation = details.add_violations();
+            violation->set_type(reported);
+            violation->set_description(TString(Sentinel));
+            google::rpc::Status terminal;
+            terminal.set_code(grpc::StatusCode::FAILED_PRECONDITION);
+            terminal.add_details()->PackFrom(details);
+            NYdbGrpc::TGrpcStatus transport;
+            transport.GRpcStatusCode = terminal.code();
+            transport.Details = terminal.SerializeAsString();
+            for (const auto& issue : {ExplainIamFailure(terminal), ExplainIamFailure(transport)}) {
+                UNIT_ASSERT_STRING_CONTAINS(issue, reported);
+                UNIT_ASSERT(!issue.Contains(other));
+                UNIT_ASSERT(!issue.Contains(Sentinel));
+            }
+        }
     }
 
     Y_UNIT_TEST(InternalTransportErrorsDoNotBlameCredentialsOrPermissions) {

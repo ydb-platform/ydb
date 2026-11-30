@@ -1351,6 +1351,7 @@ public:
         Option("incrhuge-file", TCfg::TIncrHugeConfigFieldTag{});
         Option("alloc-file", TCfg::TAllocatorConfigFieldTag{});
         Option("fq-file", TCfg::TFederatedQueryConfigFieldTag{});
+        Option(nullptr, TCfg::TIamConfigFieldTag{});
         Option(nullptr, TCfg::TTracingConfigFieldTag{});
         Option(nullptr, TCfg::TFailureInjectionConfigFieldTag{});
 

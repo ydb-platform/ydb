@@ -373,8 +373,21 @@ Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
         UNIT_ASSERT(TProxyNode(config, true).Started());
     }
 
-    Y_UNIT_TEST(StartsWithFullConfig) {
-        UNIT_ASSERT(TProxyNode(FullConfig(), true).Started());
+    Y_UNIT_TEST(BothLocalAddressesDeliverToTheSameActor) {
+        TProxyNode node(FullConfig(), true);
+        const auto service = node.Service();
+        UNIT_ASSERT(service);
+        const auto localNodeId = node.Sender.NodeId();
+        UNIT_ASSERT(localNodeId);
+        for (const auto& address : {MakeIamDelegationServiceId(), MakeIamDelegationServiceId(localNodeId)}) {
+            UNIT_ASSERT_VALUES_EQUAL(node.Runtime->GetLocalServiceId(address), service);
+            // An incomplete binding gets a reply from the service without an external IAM call.
+            node.Runtime->Send(address, node.Sender, new TEvIamDelegation::TEvRevokeDelegation(TDelegationSpec{}));
+            auto reply = node.Runtime->GrabEdgeEvent<TEvIamDelegation::TEvRevokeDelegationResult>(node.Sender, TDuration::Seconds(10));
+            UNIT_ASSERT(reply);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Sender, service);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Result.Status, Ydb::StatusIds::BAD_REQUEST);
+        }
     }
 
     Y_UNIT_TEST(StartsWithIdentityFromTheReplicationSection) {

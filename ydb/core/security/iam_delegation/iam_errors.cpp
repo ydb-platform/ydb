@@ -56,13 +56,13 @@ struct TIamFailureType {
 constexpr TIamFailureType SafeFailureTypes[] = {
     {"BAD_SERVICE_ACCOUNT_CLOUD", EDelegationFailureReason::WrongCloud},
     {"SERVICE_NOT_ENABLED", EDelegationFailureReason::ServiceNotEnabled},
-    {"SYSTEM_FOLDER_NOT_FOUND", EDelegationFailureReason::ServiceNotEnabled},
-    {"AGENT_SA_NOT_FOUND", EDelegationFailureReason::ServiceNotEnabled},
-    {"RESOURCE_CONTAINER_SETTINGS_NOT_FOUND", EDelegationFailureReason::ServiceNotEnabled},
+    {"SYSTEM_FOLDER_NOT_FOUND", EDelegationFailureReason::SystemFolderNotFound},
+    {"AGENT_SA_NOT_FOUND", EDelegationFailureReason::AgentServiceAccountNotFound},
+    {"RESOURCE_CONTAINER_SETTINGS_NOT_FOUND", EDelegationFailureReason::ResourceContainerSettingsNotFound},
     {"RESOURCE_CONTAINER_NOT_FOUND", EDelegationFailureReason::CloudNotFound},
     {"SERVICE_ACCOUNT_NOT_FOUND", EDelegationFailureReason::ServiceAccountNotFound},
     {"SUBJECT_NOT_FOUND", EDelegationFailureReason::SubjectNotDelegatable},
-    {"BAD_SUBJECT_TYPE", EDelegationFailureReason::SubjectNotDelegatable},
+    {"BAD_SUBJECT_TYPE", EDelegationFailureReason::BadSubjectType},
 };
 } // namespace
 

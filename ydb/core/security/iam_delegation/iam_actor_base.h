@@ -29,17 +29,16 @@
 
 namespace NKikimr::NIamDelegation {
 
-// Error of an IAM request. GrpcCode is the code of
-// the last gRPC answer when there was one (grpc::StatusCode::OK when the failure was not a gRPC answer).
+enum class EIamFailureKind { Permanent, Transient };
 class TIamCallError : public yexception {
 public:
-    explicit TIamCallError(Ydb::StatusIds::StatusCode status, grpc::StatusCode grpcCode = grpc::StatusCode::OK)
+    explicit TIamCallError(Ydb::StatusIds::StatusCode status, EIamFailureKind kind = EIamFailureKind::Permanent)
         : Status(status)
-        , GrpcCode(grpcCode)
+        , Kind(kind)
     {}
 
     const Ydb::StatusIds::StatusCode Status;
-    const grpc::StatusCode GrpcCode;
+    const EIamFailureKind Kind;
 };
 
 // Owned by the long-lived subscribing actor and accessed only in its mailbox, including by
@@ -53,12 +52,14 @@ struct TIamCallCredentials {
 // The coroutines below are nested ones and must be awaited from a coroutine of the owning actor.
 NActors::async<TString> GetIamCallToken(TIamCallCredentials& credentials, TMonotonic deadline);
 
+enum class EIamCallStage { BeforeDispatch, MutationDispatched, Polling };
+
 // Reject work at or beyond its absolute deadline.
-void CheckIamCallDeadline(TMonotonic deadline);
+void CheckIamCallDeadline(TMonotonic deadline, EIamCallStage stage);
 
 // Sends the request to the client actor and waits for its reply of any type: the typed response, or
 // TEvUndelivered when the client actor is gone (a typed wait would never resume in that case).
-NActors::async<NActors::IEventHandle::TPtr> IamClientRequest(NActors::TActorId client, NActors::IEventBase* request);
+NActors::async<NActors::IEventHandle::TPtr> IamClientRequest(NActors::TActorId client, THolder<NActors::IEventBase> request);
 
 // Common part of the IAM delegation service actors: their calls are authorized with the system service
 // account token cached from token-manager updates, and an exception that escapes a handler or a

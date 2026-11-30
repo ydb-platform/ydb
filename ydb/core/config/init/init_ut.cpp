@@ -210,6 +210,41 @@ std::unique_ptr<NConfig::IEnv> GetEnvMock(const TString& hostName = "localhost",
 
 } // namespace
 
+Y_UNIT_TEST_SUITE(IamStartupConfig) {
+    const TString PositionalConfig = R"(
+        DomainsConfig { Domain { DomainId: 1 Name: "Root" } }
+        ChannelProfileConfig {}
+        IamConfig {
+            ServiceControlEndpoint: "iam.example:4283"
+            ServiceId: "ydb"
+            MicroserviceId: "data-plane"
+            ResourceType: "resource-manager.cloud"
+            SystemTokenName: "system-account"
+        }
+    )";
+
+    Y_UNIT_TEST(LoadsIamConfigFromPositionalFile) {
+        auto proto = CreateConfigFile(PositionalConfig);
+        const auto config = TransformConfig({"server", "--node", "1", proto.Name()}, GetEnvMock());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceControlEndpoint(), "iam.example:4283");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetSystemTokenName(), "system-account");
+    }
+
+    Y_UNIT_TEST(YamlIamConfigTakesPrecedenceOverPositionalFile) {
+        auto proto = CreateConfigFile(PositionalConfig);
+        auto yaml = CreateConfigFile(R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  domains_config:
+    domain: [{domain_id: 1, name: Root}]
+  iam_config: {system_token_name: yaml-account}
+)");
+        const auto config = TransformConfig({"server", "--node", "1", "--yaml-config", yaml.Name(), proto.Name()}, GetEnvMock());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetSystemTokenName(), "yaml-account");
+        UNIT_ASSERT(!config.GetIamConfig().HasServiceControlEndpoint());
+    }
+}
+
 Y_UNIT_TEST_SUITE(InitStructuredErrors) {
     Y_UNIT_TEST(ParseSeedNodesReportsMissingFileError) {
         TTempFileHandle configFile = CreateConfigFile("this content is never parsed");

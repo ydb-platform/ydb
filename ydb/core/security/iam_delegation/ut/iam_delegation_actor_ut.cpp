@@ -263,6 +263,20 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         UNIT_ASSERT_VALUES_EQUAL(f.Subscriptions, 1u);
     }
 
+    Y_UNIT_TEST(CachedTokenNeedsNoCredentialTimeout) {
+        TFixture f;
+        f.Update();
+        f.Setup();
+        auto request = f.Take(f.Setups);
+        const auto tokenDeadline = TInstant::MicroSeconds((f.Now() + TIamDelegationSettings::RequestTimeout).GetValue());
+        for (const auto& item : f.Runtime.CaptureScheduledEvents()) {
+            UNIT_ASSERT_C(item.Event->Recipient != f.Service || item.Deadline != tokenDeadline,
+                "A ready token left a credential timer in the scheduler");
+        }
+        f.Reply<TControl::TEvSetupDelegationResponse>(*request);
+        f.Result();
+    }
+
     Y_UNIT_TEST(RotationIsUsedOnNextIndependentRequest) {
         TFixture f;
         f.Update();
@@ -593,6 +607,47 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         f.Result();
     }
 
+    Y_UNIT_TEST(PollReturnsDataLossWithoutRetrying) {
+        TFixture f;
+        f.BeginPolling();
+        auto request = f.Take(f.Polls);
+        f.Reply<TOperation::TEvGetOperationResponse>(*request, false, grpc::StatusCode::DATA_LOSS);
+        const auto result = f.Result(Ydb::StatusIds::INTERNAL_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "gRPC status 15");
+        UNIT_ASSERT_VALUES_EQUAL(f.PollTimes.size(), 1u);
+    }
+
+    Y_UNIT_TEST(PollRejectsMismatchedOperationWithoutRetrying) {
+        TFixture f;
+        f.BeginPolling();
+        auto request = f.Take(f.Polls);
+        auto response = MakeHolder<TOperation::TEvGetOperationResponse>();
+        response->Response.set_id("other-operation");
+        response->Response.set_done(true);
+        f.Runtime.Send(new IEventHandle(request->Sender, request->Recipient, response.Release(), 0, request->Cookie));
+        const auto result = f.Result(Ydb::StatusIds::INTERNAL_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "operation ID");
+        UNIT_ASSERT_VALUES_EQUAL(f.PollTimes.size(), 1u);
+    }
+
+    Y_UNIT_TEST(PollRetriesInternalAndLocalTransportFailures) {
+        TFixture f;
+        f.BeginPolling();
+        auto first = f.Take(f.Polls);
+        f.Reply<TOperation::TEvGetOperationResponse>(*first, false, grpc::StatusCode::INTERNAL);
+        auto second = f.Take(f.Polls);
+        auto response = MakeHolder<TOperation::TEvGetOperationResponse>();
+        response->Status.InternalError = true;
+        response->Status.GRpcStatusCode = grpc::StatusCode::DATA_LOSS;
+        f.Runtime.Send(new IEventHandle(second->Sender, second->Recipient, response.Release(), 0, second->Cookie));
+        auto third = f.Take(f.Polls);
+        UNIT_ASSERT_VALUES_EQUAL(third->Get<TOperation::TEvGetOperationRequest>()->Request.operation_id(), "operation");
+        f.Reply<TOperation::TEvGetOperationResponse>(*third);
+        f.Result();
+        UNIT_ASSERT_VALUES_EQUAL(f.PollTimes.size(), 3u);
+        UNIT_ASSERT(f.Setups.empty());
+    }
+
     Y_UNIT_TEST(InternalTransportFailureNeverBecomesSuccessOrAnAuthRefusal) {
         for (auto code : {grpc::StatusCode::OK, grpc::StatusCode::UNAUTHENTICATED, grpc::StatusCode::PERMISSION_DENIED}) {
             TFixture f;
@@ -674,7 +729,7 @@ Y_UNIT_TEST_SUITE(IamEventLifecycle) {
         const auto result = f.Result(Ydb::StatusIds::TIMEOUT, 44);
         UNIT_ASSERT_VALUES_EQUAL(result.Time, tokenAt);
         UNIT_ASSERT(f.Setups.empty());
-        UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "polling deadline");
+        UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "before dispatch");
     }
 
     Y_UNIT_TEST(LatePollReplyCannotCompleteNewerAttempt) {
@@ -939,28 +994,28 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
             auto failed = f.Take(f.Setups);
             QueueReply<TControl::TEvSetupDelegationResponse>(f, *failed, false, grpc::StatusCode::UNAVAILABLE);
             f.Result(Ydb::StatusIds::UNAVAILABLE);
+            const auto deadline = f.Now() + TIamDelegationSettings::RequestRetryTimeout;
             f.Setup(44);
+            f.Runtime.SimulateSleep(TDuration::MilliSeconds(500));
+            f.Revoke(45);
             f.Runtime.SimulateSleep(TDuration::MicroSeconds(1));
             auto scheduled = f.Runtime.CaptureScheduledEvents();
             const auto gateLimit = TInstant::MicroSeconds((f.Now() + TDuration::Seconds(2)).GetValue());
-            f.Runtime.AdvanceCurrentTime(TDuration::Seconds(61));
+            f.Runtime.AdvanceCurrentTime(deadline - f.Now());
             for (bool gate : {order == EOrder::GateFirst, order != EOrder::GateFirst}) {
                 for (const auto& item : scheduled) {
-                    if ((item.Deadline < gateLimit) == gate) {
+                    if (item.Deadline <= TInstant::MicroSeconds(deadline.GetValue()) && (item.Deadline < gateLimit) == gate) {
                         Publish(f, item);
                     }
                 }
             }
             const auto result = f.Result(Ydb::StatusIds::TIMEOUT, 44);
-            UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(),
-                order == EOrder::GateFirst ? "polling deadline" : "service retry deadline");
+            UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "before dispatch");
             UNIT_ASSERT(f.Setups.empty());
-            const auto expiredAt = f.Now();
-            f.Setup(45);
-            auto next = f.Take(f.Setups);
-            const auto reservation = TIamDelegationSettings::RequestTimeout * 2 + TDuration::Seconds(1);
-            UNIT_ASSERT_VALUES_EQUAL(f.Now(), expiredAt + (order == EOrder::GateFirst ? reservation : TDuration::Zero()));
-            QueueReply<TControl::TEvSetupDelegationResponse>(f, *next);
+            // The queued revoke still has half a second. An unused recovery reservation would exhaust it.
+            auto next = f.Take(f.Revokes);
+            UNIT_ASSERT_VALUES_EQUAL(f.Now(), deadline);
+            QueueReply<TControl::TEvRevokeDelegationResponse>(f, *next);
             f.Result(Ydb::StatusIds::SUCCESS, 45);
         }
     }
@@ -1025,7 +1080,7 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         f.Runtime.AdvanceCurrentTime(TDuration::Seconds(61));
         f.Runtime.Send(new IEventHandle(f.Service, request->Recipient, new TEvents::TEvPing(), 0, request->Cookie), 0, true);
         const auto result = f.Result(Ydb::StatusIds::TIMEOUT);
-        UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "polling deadline");
+        UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "outcome is unknown");
     }
 }
 

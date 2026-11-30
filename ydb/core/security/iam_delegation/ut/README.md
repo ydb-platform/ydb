@@ -11,10 +11,10 @@ These scenarios define the shared contract for coroutine and classic event imple
 | Unrelated poll wake before queued credentials | The credential update can win over its own later timeout event; another request's wake cannot expire it. |
 | Retired wait timer delivered during a later poll | The timer cannot complete or expire the later wait. |
 | Obsolete RPC reply before queued recovery success | The obsolete event cannot admit another probe; the valid success releases all current waiters. |
-| Gate wake before an expired caller's own attempt-timeout event | Admission occurs first, then the absolute dispatch guard returns the polling-deadline error; its recovery reservation remains in effect. |
-| Attempt-timeout event before gate wake | Return the service-retry-deadline error without consuming a recovery reservation. |
+| Gate wake before an expired caller's own attempt-timeout event | The caller expires before dispatch and a queued caller with time left can immediately claim the recovery reservation. |
+| Attempt-timeout event before gate wake | The caller expires before dispatch and the gate wake admits a queued caller with time left. |
 | Expiring logical backoff timer owner before another mailbox event | Notify one FIFO successor in the same actor turn; cancelling an ordinary waiter does not grant admission. |
-| Unexpected correlated reply after the absolute attempt deadline | Return TIMEOUT before classifying the unexpected response. |
+| Unexpected correlated reply after the absolute attempt deadline | Return TIMEOUT and report the unknown mutation outcome. |
 
 Other suites retain request forwarding, cookie correlation, token invalidation and rotation, fixed/redacted authentication and permission diagnostics, known-operation polling, transient versus terminal failures, absolute poll boundaries, bulk waiter expiry, graceful poison and hard teardown. The eight arbitration tests supplement those assertions rather than replacing them.
 

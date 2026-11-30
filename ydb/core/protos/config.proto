@@ -3742,9 +3742,9 @@ message TUdfStoreConfig {
 // Used by the IAM delegation secrets (IAM_DELEGATION secrets of external data sources).
 // TokenServiceEndpoint, ServiceId, MicroserviceId, ResourceType and EnableSsl fall back to
 // ReplicationConfig.IamServiceControl when left empty here, so a cluster that already has that
-// section configured needs ServiceControlEndpoint, SystemTokenName (and ResourceManagerEndpoint, optionally).
+// section configured needs ServiceControlEndpoint and SystemTokenName for delegation.
 message TIamConfig {
-    // IAM Token Service, serves IamTokenService.CreateForService (ts.private-api.<env>:4282).
+    // IAM Token Service endpoint. The delegation service gets credentials from the token manager.
     optional string TokenServiceEndpoint = 1;
     // IAM control plane, serves ServiceControlService and OperationService
     // (iam.private-api.<env>:4283). A different service from the token service above.
@@ -3753,9 +3753,8 @@ message TIamConfig {
     optional string MicroserviceId = 4;     // "data-plane"
     optional string ResourceType = 5;       // "resource-manager.cloud"
     optional bool EnableSsl = 6 [default = true];
-    // Resource Manager, serves FolderService.Resolve (rm.private-api.<env>:4284). Used together with
-    // ServiceAccountService.Get on the control plane to find the cloud of a service account when a
-    // delegation secret is created without RESOURCE; when empty, the cloud of the database is used.
+    // Reserved for cloud resolution. The delegation service ignores this endpoint and requires
+    // the caller to supply CloudId for both setup and revoke.
     optional string ResourceManagerEndpoint = 7;
     // ID of the token-manager provider for YDB's system service account. Configure the provider
     // in AuthConfig.TokenManager (VM metadata or the node's token-agent factory). This identity

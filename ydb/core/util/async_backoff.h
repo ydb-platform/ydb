@@ -25,6 +25,8 @@ public:
     // before admitting one call; allow another after requestTimeout without an
     // outcome. Apply this same finite, positive timeout to the actual request.
     NActors::async<ui64> Wait(TDuration requestTimeout);
+    // An expired caller leaves the recovery reservation available to the next waiter.
+    NActors::async<std::optional<ui64>> WaitUntil(NActors::TMonotonic deadline, TDuration requestTimeout);
     EUpdate OnFailure(ui64 version);
     EUpdate OnSuccess(ui64 version);
 
@@ -32,6 +34,8 @@ public:
     NActors::TMonotonic GetNextAllowedAt() const;
 
 private:
+    NActors::async<void> WaitForChange();
+
     TSharedBackoff Backoff;
     NActors::TAsyncEvent Changed;
     bool WakeupActive = false;

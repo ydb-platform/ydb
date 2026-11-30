@@ -132,6 +132,29 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         absl::flat_hash_map<TActorId, TCachedFollower, THash<TActorId>> KnownFollowers;
         absl::flat_hash_map<TActorId, TMonotonic, THash<TActorId>> RetiredFollowers;
 
+        bool RefreshFollowersOnDemand = false;
+        TMonotonic NextFollowerCleanup = TMonotonic::Zero();
+
+        void PruneFollowers(TMonotonic now) {
+            absl::erase_if(KnownFollowers, [now](const auto& item) {
+                return !item.second.IsSelectable(now);
+            });
+            absl::erase_if(RetiredFollowers, [now](const auto& item) {
+                return item.second <= now;
+            });
+            NextFollowerCleanup = now + TabletResolverFollowerRefreshPeriod;
+        }
+
+        void MaybePruneFollowers(TMonotonic now) {
+            if (now >= NextFollowerCleanup) {
+                PruneFollowers(now);
+            }
+        }
+
+        void RetireFollower(const TActorId& actorId, TMonotonic now) {
+            RetiredFollowers[actorId] = now + TabletResolverFollowerRefreshPeriod;
+        }
+
         // Keep rejecting a terminated or promoted follower while either discovery source still reports it.
         bool ShouldIgnoreFollower(const TActorId& actorId, const TActorId& userActorId, TMonotonic now) {
             auto it = RetiredFollowers.find(actorId);
@@ -451,9 +474,6 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
     void OnReadyFollowers(TEntry& entry, const TEvTablet::TEvTabletStateUpdate& update) {
         const TMonotonic now = TActivationContext::Monotonic();
         const ui64 epoch = ++LastCacheEpoch;
-        absl::erase_if(entry.KnownFollowers, [now](const auto& item) {
-            return !item.second.IsSelectable(now);
-        });
         for (const auto& ready : update.Record.GetReadyFollowers()) {
             const TActorId actorId = ActorIdFromProto(ready.GetActorId());
             const TActorId userActorId = ActorIdFromProto(ready.GetUserActorId());
@@ -462,19 +482,19 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 continue;
             }
 
-            auto [it, inserted] = entry.KnownFollowers.try_emplace(actorId);
-            auto& follower = it->second;
+            auto& follower = entry.KnownFollowers[actorId];
+            // Preserve a live registration's ID, including an unknown ID from State Storage.
+            if (!follower.IsSelectable(now)) {
+                follower.FollowerId = TEvStateStorage::TEvInfo::TFollowerIdHolder(ready.GetFollowerId());
+            }
             follower.UserActorId = userActorId;
             follower.CacheEpoch = epoch;
             follower.AnnouncedUntil = now + TabletResolverFollowerRefreshPeriod;
-            // State Storage may have supplied a different or unknown ID for this actor.
-            if (inserted) {
-                follower.FollowerId = TEvStateStorage::TEvInfo::TFollowerIdHolder(ready.GetFollowerId());
-            }
             if (!follower.Watch.Scope.HasSinks()) {
                 TabletStateSubscriptionLoop(entry.TabletId, actorId, &follower.Watch.Scope, ETabletRole::Follower);
             }
         }
+        entry.MaybePruneFollowers(now);
     }
 
     void OnTabletProblem(ui64 tabletId, const TActorId& actorId, bool permanent = false) {
@@ -511,10 +531,14 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             return;
         }
 
-        InvalidateFollower(entry, actorId, permanent);
+        // Preserve the eager lookup after an explicit pipe failure.
+        if (InvalidateFollower(entry, actorId, permanent) && entry.State == TEntry::StNormal) {
+            entry.State = TEntry::StResolve;
+            entry.Wakeup.NotifyOne();
+        }
     }
 
-    void InvalidateFollower(TEntry& entry, TActorId actorId, bool permanent) {
+    bool InvalidateFollower(TEntry& entry, TActorId actorId, bool permanent) {
         // Pipe clients may know only the user actor when connecting via a hint.
         if (!entry.KnownFollowers.contains(actorId)) {
             for (const auto& [systemActorId, follower] : entry.KnownFollowers) {
@@ -524,19 +548,31 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 }
             }
         }
+        const bool removed = entry.KnownFollowers.erase(actorId) != 0;
         if (permanent) {
-            // Remember the role even if a lookup already removed this follower.
-            entry.RetiredFollowers[actorId] = TActivationContext::Monotonic() + TabletResolverFollowerRefreshPeriod;
+            // The route stays retired even if a lookup already removed it.
+            const auto now = TActivationContext::Monotonic();
+            entry.RetireFollower(actorId, now);
+            entry.MaybePruneFollowers(now);
         }
-        if (entry.KnownFollowers.erase(actorId) && entry.State == TEntry::StNormal) {
-            entry.State = TEntry::StResolve;
-            entry.Wakeup.NotifyOne();
+        if (removed) {
+            entry.RefreshFollowersOnDemand = true;
         }
+        return removed;
     }
 
     void TabletStateSubscriptionLoop(ui64 tabletId, TActorId actorId, TAsyncCancellationScope* scope, ETabletRole role) {
         // The cache owns cancellation. It may move or erase the watch while we are suspended.
         *scope = co_await TAsyncCancellationScope::WithCurrentHandler();
+
+        auto onProblem = [&](bool permanent) {
+            if (role == ETabletRole::Follower) {
+                // Defer a lookup until a caller needs followers.
+                InvalidateFollower(Tablets.at(tabletId), actorId, permanent);
+            } else {
+                OnTabletProblem(tabletId, actorId, permanent);
+            }
+        };
 
         ui32 retryNumber = 0;
         TDuration retryDelay;
@@ -587,7 +623,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                         {"connectionStatus", (stream.HadConnect() ? "disconnected" : "failed to connect")});
                     if (!stream.HadConnect()) {
                         // Mark tablet as having a problem only when connection fails
-                        OnTabletProblem(tabletId, actorId);
+                        onProblem(/*permanent=*/false);
                     }
                     break;
                 }
@@ -598,7 +634,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                         YDB_LOG_TRACE("Tablet subscription undelivered",
                             {"tabletId", tabletId},
                             {"actorId", actorId});
-                        OnTabletProblem(tabletId, actorId, role == ETabletRole::Leader || IsTabletActorGone(*ev, SelfId().NodeId()));
+                        onProblem(role == ETabletRole::Leader || IsTabletActorGone(*ev, SelfId().NodeId()));
                         co_return;
                     }
                     case TEvTablet::TEvTabletStateUpdate::EventType: {
@@ -610,7 +646,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                             {"update", msg->ToString()});
                         // A late subscription can miss StateBooting entirely.
                         if (role == ETabletRole::Follower && msg->Record.GetLeader()) {
-                            InvalidateFollower(Tablets.at(tabletId), actorId, /*permanent=*/true);
+                            onProblem(/*permanent=*/true);
                             co_return;
                         }
                         switch (msg->Record.GetState()) {
@@ -623,7 +659,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                                 [[fallthrough]];
                             case NKikimrTabletBase::TEvTabletStateUpdate::StateTerminating:
                             case NKikimrTabletBase::TEvTabletStateUpdate::StateDead:
-                                OnTabletProblem(tabletId, actorId, /* permanent */ true);
+                                onProblem(/*permanent=*/true);
                                 co_return;
 
                             case NKikimrTabletBase::TEvTabletStateUpdate::StateActive:
@@ -872,10 +908,15 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
     }
 
     void ApplyEntryInfo(TEntry& entry, TEvStateStorage::TEvInfo& msg) {
+        const auto now = TActivationContext::Monotonic();
         const bool unknownLeader = !msg.CurrentLeader &&
             (msg.Status == NKikimrProto::TIMEOUT || msg.Status == NKikimrProto::ERROR);
         const bool changeWatch = !unknownLeader && entry.WatchedLeader != msg.CurrentLeader;
         if (changeWatch) {
+            if (entry.WatchedLeader) {
+                // A former leader cannot become a follower under the same actor ID.
+                entry.RetireFollower(entry.WatchedLeader, now);
+            }
             entry.LeaderWatch.Scope.Cancel();
             entry.WatchedLeader = msg.CurrentLeader;
         }
@@ -906,7 +947,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             }
         }
 
-        entry.LastResolved = TActivationContext::Monotonic();
+        entry.LastResolved = now;
+        entry.RefreshFollowersOnDemand = false;
         entry.CacheEpoch = ++LastCacheEpoch;
         for (auto& [actorId, follower] : entry.KnownFollowers) {
             follower.InStateStorage = false;
@@ -925,12 +967,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             cached.InStateStorage = true;
         }
 
-        absl::erase_if(entry.KnownFollowers, [&](const auto& item) {
-            return !item.second.IsSelectable(entry.LastResolved);
-        });
-        absl::erase_if(entry.RetiredFollowers, [&](const auto& item) {
-            return item.second <= entry.LastResolved;
-        });
+        entry.PruneFollowers(now);
         CheckDelayedNodeProblem(entry);
 
         YDB_LOG_DEBUG("Applied tablet entry",
@@ -1033,7 +1070,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                     PushQueue(entry, ev);
                     needUpdate = true;
                 }
-                if (needUpdate) {
+                if (needUpdate || (entry.RefreshFollowersOnDemand && msg->ResolveFlags.AllowFollower())) {
                     entry.State = TEntry::StResolve;
                     entry.Wakeup.NotifyOne();
                 }

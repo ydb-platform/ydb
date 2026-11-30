@@ -270,6 +270,23 @@ Y_UNIT_TEST_SUITE(TabletState) {
         UNIT_ASSERT(refresh.empty());
     }
 
+    Y_UNIT_TEST_F(FollowerDeathRefreshesOnlyOnFollowerDemand, TFollowerDiscovery) {
+        const auto follower = StartFollower(1);
+        TBlockEvents<TEvStateStorage::TEvLookup> refresh(Runtime, [&](const auto& ev) {
+            return ev->Sender == Resolver && ev->Get()->TabletID == TabletId;
+        });
+        Runtime.Send(new IEventHandle(follower, Sender, new TEvents::TEvPoisonPill()), 0, true);
+        Runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletDead>(Sender);
+        Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(Resolve({})->Get()->Tablet, Leader);
+        UNIT_ASSERT(refresh.empty());
+
+        TFlags preferFollower;
+        preferFollower.SetAllowFollower(true);
+        UNIT_ASSERT_VALUES_EQUAL(Resolve(preferFollower)->Get()->Tablet, Leader);
+        Runtime.WaitFor("follower refresh", [&]{ return !refresh.empty(); }, TDuration::Seconds(1));
+    }
+
     Y_UNIT_TEST_F(DeadFollowerReplacedBeforeAnnouncementExpires, TFollowerDiscovery) {
         const auto old = StartFollower(1);
         UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(1))->Get()->Tablet, old);
@@ -357,7 +374,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
             const auto& tablets = response->Get()->Record.GetTabletStateInfo();
             const auto* follower = FindIfPtr(tablets, [&](const auto& row) { return row.GetFollowerId() == nodeId; });
             UNIT_ASSERT(follower);
-            UNIT_ASSERT_VALUES_EQUAL(follower->GetState(), expected);
+            UNIT_ASSERT_VALUES_EQUAL(TState::ETabletState_Name(follower->GetState()), TState::ETabletState_Name(expected));
         };
 
         const auto follower = StartFollower(nodeId);
@@ -465,6 +482,28 @@ Y_UNIT_TEST_SUITE(TabletState) {
         UNIT_ASSERT(!Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::MilliSeconds(1)));
         lookup.Stop().Unblock();
         ExpectResolveError(Sender, TDuration::Seconds(5));
+    }
+
+    Y_UNIT_TEST_F(FormerLeaderIsIgnoredInStaleFollowerRegistration, TFollowerDiscovery) {
+        auto subscribe = BlockFollowerSubscription();
+        const auto follower = StartFollower(1);
+        CheckRegisteredFollower(follower);
+        TBlockEvents<TEvStateStorage::TEvReplicaUnregFollower> unreg(Runtime, [&](const auto& ev) {
+            return ActorIdFromProto(ev->Get()->Record.GetFollower()) == follower;
+        });
+        PromoteFollower(follower);
+        CheckRegisteredFollower(follower);
+        UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(0))->Get()->Tablet, follower);
+
+        auto setup = MakeIntrusive<TTabletSetupInfo>(CreateUserTablet, TMailboxType::Simple, 0u, TMailboxType::Simple, 0u);
+        const auto next = Runtime.Register(CreateTablet(Sender,
+            CreateTestTabletInfo(TabletId, TTabletTypes::Dummy), setup.Get(), 0));
+        const auto ready = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvReady>(Sender, TDuration::Seconds(30));
+        UNIT_ASSERT(ready);
+        UNIT_ASSERT_VALUES_EQUAL(ready->Sender, next);
+        CheckRegisteredFollower(follower);
+        UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(0))->Get()->Tablet, next);
+        UNIT_ASSERT_UNEQUAL(Resolve(Follower(1))->Get()->Status, NKikimrProto::OK);
     }
 
     Y_UNIT_TEST_F(PromotedPipeRejectsDelayedFollowerRegistration, TFollowerDiscovery) {

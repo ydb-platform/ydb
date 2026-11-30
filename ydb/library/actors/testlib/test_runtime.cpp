@@ -305,6 +305,12 @@ namespace NActors {
             return Runtime;
         }
 
+        void GetExecutorPoolState(TExecutorPoolState& state) const override {
+            if (Runtime->StubExecutorPoolState) {
+                Runtime->StubExecutorPoolState(PoolId, state);
+            }
+        }
+
         // for threads
         TMailbox* GetReadyActivation(ui64 revolvingCounter) override {
             Y_UNUSED(revolvingCounter);

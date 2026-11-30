@@ -117,7 +117,8 @@ public:
         const auto timeout = Config.Timeout ? NYdb::TDeadline::SafeDurationCast(Config.Timeout) : NYdb::TDeadline::Duration::max();
         if (deadline != TMonotonic::Max()) {
             const auto grpcNow = NYdb::TDeadline::Now();
-            const auto now = NActors::TActivationContext::Monotonic();
+            // The scheduler caches its clock. Sample it directly at gRPC dispatch.
+            const auto now = TMonotonic::Now();
             if (deadline <= now) {
                 callback({grpc::StatusCode::DEADLINE_EXCEEDED, "Request deadline exceeded before gRPC dispatch"}, {});
                 return;

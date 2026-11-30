@@ -829,6 +829,94 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
         RunTestCreateTenantAlreadyExists(runtime);
     }
 
+    Ydb::Operations::Operation GetCreateOperation(TTenantTestRuntime& runtime, const TString& id) {
+        auto* request = new TEvConsole::TEvGetOperationRequest;
+        request->Record.MutableRequest()->set_id(id);
+        runtime.SendToConsole(request);
+        TAutoPtr<IEventHandle> handle;
+        auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGetOperationResponse>(handle);
+        return reply->Record.GetResponse().operation();
+    }
+
+    using TBscStatus = NKikimrBlobStorage::TConfigResponse::TStatus;
+
+    void CheckCreatePoolFailure(TMaybe<TBscStatus::EFailReason> reason) {
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        auto inject = runtime.AddObserver<TEvBlobStorage::TEvControllerConfigRequest>([&](auto&& ev) {
+            const auto& request = ev->Get()->Record.GetRequest();
+            if (!request.CommandSize() || !request.GetCommand(0).HasDefineStoragePool())
+                return;
+            auto response = std::make_unique<TEvBlobStorage::TEvControllerConfigResponse>();
+            auto* rec = response->Record.MutableResponse();
+            rec->SetSuccess(false);
+            auto* status = rec->AddStatus();
+            status->SetErrorDescription("allocation failed");
+            if (reason)
+                status->SetFailReason(*reason);
+            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie), 0);
+            ev.Reset();
+        });
+        TAutoPtr<IEventHandle> deleted;
+        bool holdCleanup = true;
+        auto hold = runtime.AddObserver<TTenantsManager::TEvPrivate::TEvPoolDeleted>([&](auto&& ev) {
+            if (holdCleanup)
+                deleted.Reset(ev.Release());
+        });
+        auto waitForCleanup = [&] {
+            runtime.WaitFor("pool cleanup", [&] { return bool(deleted); }, TDuration::Seconds(10));
+        };
+        const TString id = SendTenantCreationCommand(runtime, TENANT1_1_NAME);
+        auto checkResult = [&] {
+            auto op = GetCreateOperation(runtime, id);
+            UNIT_ASSERT_VALUES_EQUAL(op.id(), id);
+            UNIT_ASSERT(op.ready());
+            UNIT_ASSERT_VALUES_EQUAL(op.status(), Ydb::StatusIds::GENERIC_ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(op.issues_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(op.issues(0).message(), "allocation failed");
+            if (reason && *reason == TBscStatus::kInsufficientStorageCapacity) {
+                Ydb::Cms::CreateDatabaseOperationMetadata metadata;
+                UNIT_ASSERT(op.metadata().UnpackTo(&metadata));
+                UNIT_ASSERT_C(metadata.failure_reason() == Ydb::Cms::CreateDatabaseOperationMetadata::INSUFFICIENT_STORAGE_CAPACITY,
+                    metadata.DebugString());
+            } else {
+                UNIT_ASSERT(!op.has_metadata());
+            }
+        };
+        waitForCleanup();
+        checkResult();
+        deleted.Reset();
+        RestartConsole(runtime);
+        waitForCleanup();
+        checkResult();
+
+        holdCleanup = false;
+        runtime.Send(deleted.Release());
+        // Wait until the removed tenant record is the only source for GetOperation.
+        runtime.WaitFor("tenant removed", [&] {
+            for (ui32 i = 0; i < runtime.GetNodeCount(); ++i) {
+                auto tablets = GetServiceCounters(runtime.GetDynamicCounters(i), "tablets");
+                if (auto counters = tablets->FindSubgroup("type", "CONSOLE")) {
+                    return counters->GetCounter(TTenantsManager::TCounters::SensorName(
+                        TTenantsManager::COUNTER_TENANTS))->Val() == 0;
+                }
+            }
+            return false;
+        }, TDuration::Seconds(10));
+        CheckListTenants(runtime, {});
+        checkResult();
+        RestartConsole(runtime);
+        checkResult();
+    }
+
+    Y_UNIT_TEST(CreateOperationInsufficientStorageCapacity) {
+        CheckCreatePoolFailure(TBscStatus::kInsufficientStorageCapacity);
+    }
+
+    Y_UNIT_TEST(CreateOperationLegacyAndOtherPoolErrors) {
+        CheckCreatePoolFailure(Nothing());
+        CheckCreatePoolFailure(TBscStatus::kGroupNotFound);
+    }
+
     void RunTestGetUnknownTenantStatus(TTenantTestRuntime& runtime) {
         CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::NOT_FOUND,
                           Ydb::Cms::GetDatabaseStatusResult::STATE_UNSPECIFIED, {}, {});
@@ -1817,6 +1905,8 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
         // Now notification request should cause instant TEvOperationCompletionNotification
         // with no TEvNotifyOperationCompletionResponse.
         CheckNotificationRequest(runtime, id, Ydb::StatusIds::SUCCESS);
+
+        UNIT_ASSERT(!GetCreateOperation(runtime, id).has_metadata());
 
         // Create existing tenant using correct idempotency key, we should get the same operation id
         TString id2 = SendTenantCreationCommand(runtime, TENANT1_1_NAME, "create-1-key");

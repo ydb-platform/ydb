@@ -37,6 +37,7 @@ struct Schema : NIceDb::Schema {
         struct PathId : Column<16, NScheme::NTypeIds::Uint64> {};
         // } // DomainId
         struct ErrorCode : Column<17, NScheme::NTypeIds::Uint32> {};
+        struct CreateFailureReason : Column<32, NScheme::NTypeIds::Uint32> {};
         struct IsExternalSubDomain : Column<18, NScheme::NTypeIds::Bool> {};
         struct IsExternalHive : Column<19, NScheme::NTypeIds::Bool> {};
         struct AreResourcesShared : Column<20, NScheme::NTypeIds::Bool> {};
@@ -60,7 +61,7 @@ struct Schema : NIceDb::Schema {
             Attributes, Generation, SchemeShardId, PathId, ErrorCode, IsExternalSubDomain, IsExternalHive,
             AreResourcesShared, SharedDomainSchemeShardId, SharedDomainPathId, IsExternalSysViewProcessor,
             SchemaOperationQuotas, CreateIdempotencyKey, AlterIdempotencyKey, DatabaseQuotas, IsExternalStatisticsAggregator,
-            IsExternalBackupController, ScaleRecommenderPolicies, PeerName>;
+            IsExternalBackupController, ScaleRecommenderPolicies, PeerName, CreateFailureReason>;
     };
 
     struct TenantPools : Table<3> {
@@ -91,10 +92,11 @@ struct Schema : NIceDb::Schema {
         struct Issue : Column<3, NScheme::NTypeIds::Utf8> {};
         struct Code : Column<4, NScheme::NTypeIds::Uint32> {};
         struct ErrorCode : Column<17, NScheme::NTypeIds::Uint32> {};
+        struct CreateFailureReason : Column<32, NScheme::NTypeIds::Uint32> {};
         struct CreateIdempotencyKey : Column<25, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<Path>;
-        using TColumns = TableColumns<Path, TxId, Issue, Code, ErrorCode, CreateIdempotencyKey>;
+        using TColumns = TableColumns<Path, TxId, Issue, Code, ErrorCode, CreateIdempotencyKey, CreateFailureReason>;
     };
 
     struct RegisteredUnits : Table<6> {

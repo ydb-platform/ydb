@@ -260,10 +260,16 @@ public:
             {"logPrefix", LogPrefix},
             {"ev", rec.ShortDebugString()});
 
-        if (!rec.GetSuccess() || !rec.GetStatus(0).GetSuccess()) {
+        if (!rec.GetSuccess() || !rec.StatusSize() || !rec.GetStatus(0).GetSuccess()) {
             TString error = rec.GetErrorDescription();
-            if (rec.StatusSize() && rec.GetStatus(0).GetErrorDescription())
-                error = rec.GetStatus(0).GetErrorDescription();
+            auto reason = Ydb::Cms::CreateDatabaseOperationMetadata::FAILURE_REASON_UNSPECIFIED;
+            if (rec.StatusSize()) {
+                const auto& status = rec.GetStatus(0);
+                if (status.GetErrorDescription())
+                    error = status.GetErrorDescription();
+                if (status.GetFailReason() == NKikimrBlobStorage::TConfigResponse::TStatus::kInsufficientStorageCapacity)
+                    reason = Ydb::Cms::CreateDatabaseOperationMetadata::INSUFFICIENT_STORAGE_CAPACITY;
+            }
 
             YDB_LOG_ERROR("Cannot create pool",
                 {"logPrefix", LogPrefix},
@@ -271,7 +277,7 @@ public:
                 {"poolId", Pool->Config.GetStoragePoolId()},
                 {"error", error});
             Pool->Issue = error;
-            ReplyAndDie(new TTenantsManager::TEvPrivate::TEvPoolFailed(Tenant, Pool, error), ctx);
+            ReplyAndDie(new TTenantsManager::TEvPrivate::TEvPoolFailed(Tenant, Pool, error, reason), ctx);
             return;
         }
 
@@ -2015,6 +2021,7 @@ void TTenantsManager::RemoveTenant(TTenant::TPtr tenant)
     removed.ErrorCode = tenant->ErrorCode;
     removed.CreateIdempotencyKey = tenant->CreateIdempotencyKey;
     removed.Issue = tenant->Issue;
+    removed.CreateFailureReason = tenant->CreateFailureReason;
     removed.Code = Ydb::StatusIds::SUCCESS;
     RemovedTenants[tenant->Path] = removed;
 }
@@ -2028,6 +2035,7 @@ void TTenantsManager::RemoveTenantFailed(TTenant::TPtr tenant,
     removed.CreateIdempotencyKey = tenant->CreateIdempotencyKey;
     removed.TxId = tenant->TxId;
     removed.Issue = tenant->Issue;
+    removed.CreateFailureReason = tenant->CreateFailureReason;
     removed.Code = code;
     RemovedTenants[tenant->Path] = removed;
 
@@ -2640,6 +2648,16 @@ void TTenantsManager::ProcessTenantActions(TTenant::TPtr tenant, const TActorCon
     }
 }
 
+static void SetCreateFailureMetadata(Ydb::Operations::Operation& operation,
+                                     Ydb::Cms::CreateDatabaseOperationMetadata::FailureReason reason)
+{
+    if (reason != Ydb::Cms::CreateDatabaseOperationMetadata::FAILURE_REASON_UNSPECIFIED) {
+        Ydb::Cms::CreateDatabaseOperationMetadata metadata;
+        metadata.set_failure_reason(reason);
+        operation.mutable_metadata()->PackFrom(metadata);
+    }
+}
+
 TTenantsManager::TTenant::TPtr TTenantsManager::FillOperationStatus(const TString &id,
                                                                     Ydb::Operations::Operation &operation)
 {
@@ -2683,6 +2701,7 @@ TTenantsManager::TTenant::TPtr TTenantsManager::FillOperationStatus(const TStrin
                 auto issue = operation.add_issues();
                 issue->set_severity(NYql::TSeverityIds::S_ERROR);
                 issue->set_message(tenant->Issue);
+                SetCreateFailureMetadata(operation, tenant->CreateFailureReason);
             } else {
                 Y_ABORT_UNLESS(tenant->IsCreating() || tenant->IsConfiguring());
                 operation.set_ready(false);
@@ -2697,6 +2716,7 @@ TTenantsManager::TTenant::TPtr TTenantsManager::FillOperationStatus(const TStrin
             auto issue = operation.add_issues();
             issue->set_severity(NYql::TSeverityIds::S_ERROR);
             issue->set_message(removed.Issue);
+            SetCreateFailureMetadata(operation, removed.CreateFailureReason);
         } else {
             operation.set_ready(true);
             operation.set_status(Ydb::StatusIds::NOT_FOUND);
@@ -2733,6 +2753,8 @@ void TTenantsManager::SendTenantNotifications(TTenant::TPtr tenant,
         operation.set_id(ProtoToString(id));
         operation.set_ready(true);
         operation.set_status(code);
+        if (action == TTenant::CREATE && code != Ydb::StatusIds::SUCCESS)
+            SetCreateFailureMetadata(operation, tenant->CreateFailureReason);
 
         YDB_LOG_TRACE_CTX(ctx, "Send notification",
             {"tenantPath", tenant->Path},
@@ -2893,6 +2915,7 @@ void TTenantsManager::DbAddTenant(TTenant::TPtr tenant,
                 NIceDb::TUpdate<Schema::Tenants::PlanResolution>(tenant->PlanResolution),
                 NIceDb::TUpdate<Schema::Tenants::TimeCastBucketsPerMediator>(tenant->TimeCastBucketsPerMediator),
                 NIceDb::TUpdate<Schema::Tenants::Issue>(tenant->Issue),
+                NIceDb::TUpdate<Schema::Tenants::CreateFailureReason>(tenant->CreateFailureReason),
                 NIceDb::TUpdate<Schema::Tenants::TxId>(tenant->TxId),
                 NIceDb::TUpdate<Schema::Tenants::UserToken>(tenant->UserToken.SerializeAsString()),
                 NIceDb::TUpdate<Schema::Tenants::PeerName>(tenant->PeerName),
@@ -3037,6 +3060,8 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         tenant->SharedDomainId = sharedDomainId;
         tenant->ErrorCode = errorCode;
         tenant->Issue = issue;
+        tenant->CreateFailureReason = static_cast<Ydb::Cms::CreateDatabaseOperationMetadata::FailureReason>(
+            tenantRowset.GetValueOrDefault<Schema::Tenants::CreateFailureReason>(0));
         tenant->IsExternalSubdomain = isExternalSubDomain;
         tenant->IsExternalHive = isExternalHive;
         tenant->IsExternalSysViewProcessor = isExternalSysViewProcessor;
@@ -3090,6 +3115,8 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         tenant.Path = removedRowset.GetValue<Schema::RemovedTenants::Path>();
         tenant.TxId = removedRowset.GetValue<Schema::RemovedTenants::TxId>();
         tenant.Issue = removedRowset.GetValue<Schema::RemovedTenants::Issue>();
+        tenant.CreateFailureReason = static_cast<Ydb::Cms::CreateDatabaseOperationMetadata::FailureReason>(
+            removedRowset.GetValueOrDefault<Schema::RemovedTenants::CreateFailureReason>(0));
         tenant.Code = static_cast<Ydb::StatusIds::StatusCode>(removedRowset.GetValueOrDefault<Schema::RemovedTenants::Code>(Ydb::StatusIds::SUCCESS));
         tenant.ErrorCode = static_cast<Ydb::StatusIds::StatusCode>(removedRowset.GetValueOrDefault<Schema::RemovedTenants::ErrorCode>(0));
         tenant.CreateIdempotencyKey = removedRowset.GetValueOrDefault<Schema::RemovedTenants::CreateIdempotencyKey>(TString());
@@ -3418,6 +3445,7 @@ void TTenantsManager::DbUpdateRemovedTenant(TTenant::TPtr tenant,
     db.Table<Schema::RemovedTenants>().Key(tenant->Path)
         .Update<Schema::RemovedTenants::TxId>(tenant->TxId)
         .Update<Schema::RemovedTenants::Issue>(tenant->Issue)
+        .Update<Schema::RemovedTenants::CreateFailureReason>(tenant->CreateFailureReason)
         .Update<Schema::RemovedTenants::Code>(code)
         .Update<Schema::RemovedTenants::ErrorCode>(tenant->ErrorCode)
         .Update<Schema::RemovedTenants::CreateIdempotencyKey>(tenant->CreateIdempotencyKey);
@@ -3482,6 +3510,7 @@ void TTenantsManager::DbUpdateTenantState(TTenant::TPtr tenant,
         .Update(NIceDb::TUpdate<Schema::Tenants::State>(state),
                 NIceDb::TUpdate<Schema::Tenants::TxId>(tenant->TxId),
                 NIceDb::TUpdate<Schema::Tenants::Issue>(tenant->Issue),
+                NIceDb::TUpdate<Schema::Tenants::CreateFailureReason>(tenant->CreateFailureReason),
                 NIceDb::TUpdate<Schema::Tenants::ErrorCode>(tenant->ErrorCode));
 }
 
@@ -3853,6 +3882,7 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolFailed::TPtr &ev, const TActorCo
         pool->Worker = TActorId();
         pool->GroupFitErrors = 0;
         tenant->Issue = issue;
+        tenant->CreateFailureReason = ev->Get()->CreateFailureReason;
         TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path, TTenant::REMOVING_POOLS), ctx);
     } else {
         YDB_LOG_CRIT_CTX(ctx, "Couldn't update storage pool",

@@ -103,7 +103,7 @@ public:
         RecreateWindows();
     }
 
-    void OnWrite(const TString& /*sourceId*/, ui64 bytes, ui64 /*messages*/, const TString& key) override {
+    void OnWrite(const TString&, ui64 bytes, ui64, const TString& key) override {
         const auto now = TAppData::TimeProvider->Now();
         WrittenBytes->Update(bytes, now);
         auto partitionKey = ParsePartitionKey(key, KeyTypes);
@@ -112,13 +112,13 @@ public:
         }
     }
 
-    void AddKeysStats(ETag /*tag*/, const NPQ::TPartitioningKeysManager& /*keysManager*/) override {
+    void AddKeysStats(ETag, const NPQ::TPartitioningKeysManager&) override {
     }
 
     void CleanUp() override {
     }
 
-    NKikimrPQ::EScaleStatus GetScaleStatus(NKikimrPQ::EScaleStatus /*currentState*/) override {
+    NKikimrPQ::EScaleStatus GetScaleStatus(NKikimrPQ::EScaleStatus) override {
         if (!CanSplit() || !IsOverloaded()) {
             return NKikimrPQ::EScaleStatus::NORMAL;
         }

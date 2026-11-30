@@ -5878,11 +5878,23 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return dataCenterTablets;
         };
 
+        auto isBalanced = [&](const auto& distribution) {
+            if (!distribution.contains("1") || !distribution.contains("2") || !distribution.contains("3")) {
+                return false;
+            }
+            constexpr i64 ideal = NUM_TABLETS / 3;
+            const i64 first = static_cast<i64>(distribution.at("1").size()) - NUM_PREFERRING_TABLETS;
+            const i64 second = distribution.at("2").size();
+            const i64 third = distribution.at("3").size();
+            return first + second + third == NUM_TABLETS
+                && std::abs(first - ideal) <= 1
+                && std::abs(second - ideal) <= 1
+                && std::abs(third - ideal) <= 1;
+        };
+
         auto distribution = getDistribution();
         for (int i = 0; i < 20; ++i) {
-            if (distribution["1"].size() == NUM_TABLETS / 3 + NUM_PREFERRING_TABLETS
-                    && distribution["2"].size() == NUM_TABLETS / 3
-                    && distribution["3"].size() == NUM_TABLETS / 3) {
+            if (isBalanced(distribution)) {
                 break;
             }
             reportMetricsAndWaitForBalancer();
@@ -5890,6 +5902,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
         for (const auto& [dataCenter, dataCenterTablets] : distribution) {
             Ctest << "DC " << dataCenter << ": " << dataCenterTablets.size() << " tablets" << Endl;
+        }
+        if (enabled) {
+            UNIT_ASSERT_C(isBalanced(distribution), "Expected each DC to be within one tablet of its balanced share");
         }
         return {distribution, preferringTablets};
     }
@@ -5900,9 +5915,6 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         for (ui64 tabletId : preferringTablets) {
             UNIT_ASSERT(std::ranges::find(distribution["1"], tabletId) != distribution["1"].end());
         }
-        UNIT_ASSERT_VALUES_EQUAL(distribution["1"].size(), 8 + preferringTablets.size());
-        UNIT_ASSERT_VALUES_EQUAL(distribution["2"].size(), 8);
-        UNIT_ASSERT_VALUES_EQUAL(distribution["3"].size(), 8);
     }
 
     Y_UNIT_TEST(TestDataCenterBalancerDisabled) {

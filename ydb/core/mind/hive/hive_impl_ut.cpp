@@ -261,13 +261,25 @@ Y_UNIT_TEST_SUITE(THiveImplTest) {
             UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(4), 4);
         }
         {
+            // Moving to one empty data center still leaves the other empty.
+            auto stats = makeStats({{"1", 12, 2}, {"2", 0, 2}, {"3", 0, 2}});
+            UNIT_ASSERT_DOUBLES_EQUAL(stats.GetImbalance("1", "2", 6), 1, 1e-9);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(0), 6);
+        }
+        {
             // data centers of different sizes: 9 tablets on 3 nodes and 1 tablet on 1 node,
             // one move gives 8/3 and 2 per node, the second one would give 7/3 and 3
             auto stats = makeStats({{"1", 9, 3}, {"2", 1, 1}});
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(0), 2);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(1), 1);
+        }
+        {
+            // The equalizing count is below one, but one move improves the imbalance.
+            auto stats = makeStats({{"1", 3, 2}, {"2", 3, 3}});
             UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(0), 1);
         }
         {
-            // a move would only overshoot
+            // Moving one tablet swaps the loads without improving the imbalance.
             auto stats = makeStats({{"1", 2, 1}, {"2", 1, 1}});
             UNIT_ASSERT_DOUBLES_EQUAL(stats.GetImbalance(), 0.5, 1e-9);
             UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(0), 0);

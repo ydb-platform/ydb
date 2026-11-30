@@ -3207,12 +3207,26 @@ int TDataCenterBalanceStats::GetMovementsToBalance(int maxMovements) const {
     const auto [heaviest, lightest] = GetHeaviestAndLightest();
     const TDataCenterStat& heavy = DataCenters.at(heaviest);
     const TDataCenterStat& light = DataCenters.at(lightest);
-    // moves which make tablets per node of the two data centers equal, rounded down so they never swap places
-    const i64 movements = (heavy.Tablets * light.Nodes - light.Tablets * heavy.Nodes) / (heavy.Nodes + light.Nodes);
-    if (maxMovements != 0 && movements > maxMovements) {
-        return maxMovements;
+    const i64 numerator = heavy.Tablets * light.Nodes - light.Tablets * heavy.Nodes;
+    const i64 denominator = heavy.Nodes + light.Nodes;
+    const i64 wholeMovements = numerator / denominator;
+    const i64 limit = maxMovements == 0 ? std::numeric_limits<int>::max() : maxMovements;
+    const i64 roundedDown = std::min(wholeMovements, limit);
+    const i64 roundedUp = std::min(wholeMovements + (numerator % denominator != 0), limit);
+
+    const auto getPairImbalance = [&](i64 movements) {
+        const double from = static_cast<double>(heavy.Tablets - movements) / heavy.Nodes;
+        const double to = static_cast<double>(light.Tablets + movements) / light.Nodes;
+        const double maxLoad = std::max(from, to);
+        return maxLoad > 0 ? std::abs(from - to) / maxLoad : 0.0;
+    };
+    const double before = getPairImbalance(0);
+    const double afterDown = getPairImbalance(roundedDown);
+    const double afterUp = getPairImbalance(roundedUp);
+    if (afterUp < afterDown && afterUp < before) {
+        return static_cast<int>(roundedUp);
     }
-    return static_cast<int>(std::min<i64>(movements, std::numeric_limits<int>::max()));
+    return afterDown < before ? static_cast<int>(roundedDown) : 0;
 }
 
 template<std::forward_iterator TIter>
@@ -3292,17 +3306,18 @@ std::optional<TBalancerSettings> THive::CheckDataCenterBalance(const TSegmentId&
     const auto& heavyStat = stats.DataCenters.at(heaviest);
     const auto& lightStat = stats.DataCenters.at(lightest);
 
-    // when even a single move would only overshoot, the balancer is not started
+    // Skip balancing unless the chosen moves improve the predicted imbalance.
     const int movements = stats.GetMovementsToBalance(GetMaxMovementsOnDataCenterBalancer());
     if (movements == 0) {
         return std::nullopt;
     }
-    const double imbalanceAfter = stats.GetImbalance(heaviest, lightest, movements);
-
-    // the nodes of the lightest data center in this segment
     TNodeFilter targetNodeFilter(*this);
     targetNodeFilter.AllowedDomains = {std::get<TSubDomainKey>(segmentId)};
-    targetNodeFilter.AllowedDataCenters.AddDataCenter(lightest);
+    for (const auto& [dataCenterId, stat] : stats.DataCenters) {
+        if (stat.Tablets * lightStat.Nodes == lightStat.Tablets * stat.Nodes) {
+            targetNodeFilter.AllowedDataCenters.AddDataCenter(dataCenterId);
+        }
+    }
     targetNodeFilter.MustBePrimaryPile = false; // the tablets' own filters decide on piles
     YDB_LOG_DEBUG("ProcessTabletBalancer: data center imbalance triggered balancer",
         {"logPrefix", GetLogPrefix()},
@@ -3310,7 +3325,7 @@ std::optional<TBalancerSettings> THive::CheckDataCenterBalance(const TSegmentId&
         {"imbalance", imbalance},
         {"threshold", threshold},
         {"heaviestDataCenter", heaviest},
-        {"lightestDataCenter", lightest},
+        {"minTabletsPerNode", static_cast<double>(lightStat.Tablets) / lightStat.Nodes},
         {"movements", movements});
     return TBalancerSettings{
         .Type = EBalancerType::ScatterDataCenter,
@@ -3325,8 +3340,7 @@ std::optional<TBalancerSettings> THive::CheckDataCenterBalance(const TSegmentId&
             << " imbalance=" << Sprintf("%.3f", imbalance)
             << " threshold=" << Sprintf("%.3f", threshold)
             << " from=" << heaviest << " (" << heavyStat.Tablets << " tablets on " << heavyStat.Nodes << " nodes)"
-            << " to=" << lightest << " (" << lightStat.Tablets << " tablets on " << lightStat.Nodes << " nodes)"
-            << " expectedImbalance=" << Sprintf("%.3f", imbalanceAfter),
+            << " minTabletsPerNode=" << Sprintf("%.3f", static_cast<double>(lightStat.Tablets) / lightStat.Nodes),
     };
 }
 

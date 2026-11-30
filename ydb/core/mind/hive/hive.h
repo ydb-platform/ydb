@@ -441,6 +441,7 @@ struct TBalancerRunStats {
         ui64 TabletsOnNodes = 0;        // running tablets on the considered nodes
         ui64 TabletsEligible = 0;       // of them, candidates for a move
         ui64 SkippedPolicy = 0;         // balancer policy forbids or the tablet type is in the ignore list
+        ui64 SkippedDataCenterBalance = 0; // tablet is excluded from data center balancing
         ui64 SkippedCooldown = 0;       // moved by the balancer recently
         ui64 SkippedNoMetric = 0;       // no metric of the balanced resource
         ui64 SkippedPinned = 0;         // the tablet is the reason of its node's load
@@ -458,6 +459,7 @@ struct TBalancerRunStats {
         TabletsOnNodes,
         TabletsEligible,
         SkippedPolicy,
+        SkippedDataCenterBalance,
         SkippedCooldown,
         SkippedNoMetric,
         SkippedPinned,

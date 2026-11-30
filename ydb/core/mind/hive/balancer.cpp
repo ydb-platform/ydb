@@ -175,6 +175,7 @@ protected:
             {"tabletsOnNodes", RunStats.Raw.TabletsOnNodes},
             {"tabletsEligible", RunStats.Raw.TabletsEligible},
             {"skippedPolicy", RunStats.Raw.SkippedPolicy},
+            {"skippedDataCenterBalance", RunStats.Raw.SkippedDataCenterBalance},
             {"skippedCooldown", RunStats.Raw.SkippedCooldown},
             {"skippedNoMetric", RunStats.Raw.SkippedNoMetric},
             {"skippedPinned", RunStats.Raw.SkippedPinned},
@@ -188,6 +189,7 @@ protected:
             {"uniqueTabletsOnNodes", RunStats.Unique.TabletsOnNodes},
             {"uniqueTabletsEligible", RunStats.Unique.TabletsEligible},
             {"uniqueSkippedPolicy", RunStats.Unique.SkippedPolicy},
+            {"uniqueSkippedDataCenterBalance", RunStats.Unique.SkippedDataCenterBalance},
             {"uniqueSkippedCooldown", RunStats.Unique.SkippedCooldown},
             {"uniqueSkippedNoMetric", RunStats.Unique.SkippedNoMetric},
             {"uniqueSkippedPinned", RunStats.Unique.SkippedPinned},
@@ -334,7 +336,7 @@ protected:
         if (IsDataCenterBalancer()) {
             // only the tablets which are counted in data centers' balance, regardless of their metrics
             if (!tablet->CountedForDataCenterBalance) {
-                CountTablet(tablet, &TTabletCounters::SkippedPolicy, ETabletCounter::SkippedPolicy);
+                CountTablet(tablet, &TTabletCounters::SkippedDataCenterBalance, ETabletCounter::SkippedDataCenterBalance);
                 return false;
             }
         } else if (IsNamedResourceBalancer()) {

@@ -4198,6 +4198,11 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
         }
         case ERequestType::RequestChunkReadRaw: {
             auto& ev = *static_cast<TChunkReadRaw*>(request);
+            if (errStatus != NKikimrProto::OK) {
+                PCtx->ActorSystem->Send(ev.Sender, new TEvChunkReadRawResult(errStatus, err.Str()), 0, ev.Cookie);
+                delete request;
+                return false;
+            }
 
             auto errorPrefix = [&] {
                 return std::ref(err
@@ -4248,6 +4253,11 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
         }
         case ERequestType::RequestChunkWriteRaw: {
             auto& ev = *static_cast<TChunkWriteRaw*>(request);
+            if (errStatus != NKikimrProto::OK) {
+                PCtx->ActorSystem->Send(ev.Sender, new TEvChunkWriteRawResult(errStatus, err.Str()), 0, ev.Cookie);
+                delete request;
+                return false;
+            }
 
             auto errorPrefix = [&] {
                 return std::ref(err

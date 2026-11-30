@@ -167,6 +167,10 @@ namespace NKikimr::NDDisk {
     }
 
     void TDDiskActor::Handle(NPDisk::TEvCheckSpaceResult::TPtr ev) {
+        if (IsPDiskOwnerError(ev->Get()->Status)) {
+            CheckPDiskReply(ev->Get()->Status, ev->Get()->ErrorReason, "Handle(TEvCheckSpaceResult)");
+            return;
+        }
         if (ev->Get()->Status == NKikimrProto::EReplyStatus::OK) {
             NormalizedOccupancy = ev->Get()->NormalizedOccupancy;
         }

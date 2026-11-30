@@ -1,6 +1,9 @@
 from typing import Final
 
 import pytest
+import yatest.common
+
+from ydb.library.yql.providers.generic.connector.tests.utils.docker_compose import DockerComposeHelper
 
 from ydb.tests.fq.generic.utils.settings import Settings
 from ydb.tests.fq.generic.utils.ydb_helpers import create_external_data_source
@@ -49,11 +52,16 @@ def create_source(client, settings):
             "ydb": ("Ydb", 2136),
         }[kind]
         database = getattr(settings, kind)
+        host = f"tests-fq-generic-analytics-{kind}"
+        if kind == "ydb":
+            # KQP loads YDB metadata directly from the host, outside the Docker DNS network.
+            docker = DockerComposeHelper(yatest.common.source_path(docker_compose_file_path))
+            host = docker.get_internal_ip("ydb")
         create_external_data_source(
             client,
             name,
             source_type,
-            f"tests-fq-generic-analytics-{kind}:{port}",
+            f"{host}:{port}",
             database.dbname,
             token="root@builtin" if kind == "ydb" else None,
             login=database.username if kind != "ydb" else None,

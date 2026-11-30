@@ -82,6 +82,10 @@ public:
         return *OptimizerPlanner;
     }
 
+    void StartForcedCompaction(const ui64 operationId) {
+        OptimizerPlanner->StartForcedCompaction(operationId);
+    }
+
     std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector, TColumnEngineForLogs& engine);
 
     const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>& GetDataAccessorsManager() const {

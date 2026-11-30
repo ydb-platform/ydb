@@ -28,7 +28,6 @@ TInstant CurrentInstant() {
     return HasAppData() ? AppDataVerified().TimeProvider->Now() : TInstant::Now();
 }
 
-/// The reason label of the compaction counters (design.md, Observability): the advance is the snapshot family.
 TString ReasonName(const ETaskReason reason) {
     switch (reason) {
         case ETaskReason::Accumulator:
@@ -45,8 +44,8 @@ TString ReasonName(const ETaskReason reason) {
     return "generic";
 }
 
-/// The adapter between the engine's planner interface and the core (implementation_plan.md, "Layout"). The engine calls
-/// it through const methods; task requests hand portions out and re-sync the core, hence the mutable core.
+/// The adapter between the engine's planner interface and the core. The engine calls it through const methods; task
+/// requests hand portions out and re-sync the core, hence the mutable core.
 class TOptimizerPlannerAdapter: public IOptimizerPlanner {
 private:
     using TBase = IOptimizerPlanner;
@@ -58,8 +57,8 @@ private:
     static inline std::atomic<ui64> NextPlannerId{ 1 };
     const ui64 PlannerId = NextPlannerId++;
 
-    /// The node's clock as a plan step (decision 6, revised 2026-10-16). Plan steps are mediator milliseconds, so a skew
-    /// between the two clocks only delays the settle time, it never passes it early by more than the skew.
+    /// The node's clock as a plan step. Plan steps are mediator milliseconds, so a skew between the two clocks shifts the
+    /// settle time by at most the skew.
     TCore::TClock BuildClock() const {
         const TInstant now = CurrentInstant();
         return TCore::TClock{
@@ -68,20 +67,17 @@ private:
         };
     }
 
-    /// The node-wide gauges of S (design.md, Observability): the forced-request reading, or the clock minus L when nothing
-    /// is outside the line (decision 6), so that a settled table shows a delay of exactly L. At most once per second per
-    /// planner (2026-10-27): the registry behind the gauges is one mutex shared by every shard of the node, and taking it
-    /// on every portion change convoyed the shards' transaction Complete phases under a saturated CPU; the gauges are
-    /// scraped every few seconds, so a one-second staleness costs nothing.
+    /// The node-wide gauges of S: the forced-request reading, or the clock minus the settle time when nothing is outside
+    /// the line. An unchanged reading is published at most once per second: the registry behind the gauges is one mutex
+    /// shared by every shard of the node.
     static constexpr TDuration SnapshotsPublishPeriod = TDuration::Seconds(1);
     mutable TInstant SnapshotsPublished = TInstant::Zero();
     mutable ui64 PublishedSnapshotSeconds = 0;
     mutable bool PublishedSettled = false;
 
-    /// The throttle holds back only a report equal to the last one (2026-10-28): the engine hands a changed portion
-    /// to the planner as a removal and then an addition, two calls, and the first of them publishes S without the
-    /// portion; a throttled second call left that reading on the gauges until the shard's next change, minutes on
-    /// an idle shard, which read as the node's oldest S jumping forward and back.
+    /// The throttle holds back only a report equal to the last one. The engine hands a changed portion over as a removal
+    /// and then an addition, and the first call publishes S without the portion; were the second throttled, that reading
+    /// would stay on the gauges until the shard's next change.
     void PublishSnapshots(const TCore::TClock& clock) const {
         const TInstant now = TInstant::MilliSeconds(clock.Now.GetPlanStep());
         const auto s = Core.GetForcedCompactedSnapshot();
@@ -101,8 +97,8 @@ private:
         return dataLocksManager && dataLocksManager->IsLocked(*p, NDataLocks::ELockCategory::Compaction).has_value();
     }
 
-    /// One core task is one engine change: a merge with its checkpoints, or a metadata move, which reads no blobs
-    /// (TGeneralCompactColumnEngineChanges::NeedConstruction) and only rewrites the compaction level (decision 26).
+    /// One core task is one engine change: a merge with its checkpoints, or a metadata move, which reads no blobs and only
+    /// rewrites the compaction level.
     std::shared_ptr<TColumnEngineChanges> BuildChanges(const std::shared_ptr<TGranuleMeta>& granule, const TCore::TTask& task) const {
         std::vector<TPortionInfo::TConstPtr> toMerge;
         std::vector<TPortionInfo::TPtr> toMove;
@@ -122,8 +118,7 @@ private:
         result->SetPortionExpectedSize(Settings.PortionExpectedSize);
         result->SetTaskReason(ReasonName(task.Reason));
         for (const auto& cut : task.CheckPoints) {
-            // The merger's include flag puts a row equal to the key into the left slice (implementation_plan.md,
-            // "Verified in code", item 2), which is the core's KeyBelongsToLeft.
+            // The merger's include flag puts a row equal to the key into the left slice, as KeyBelongsToLeft says.
             NArrow::NMerger::TSortableBatchPosition position(cut.Key.ToBatch(), 0, PrimaryKeysSchema->field_names(), {}, false);
             result->AddCheckPoint(position, cut.KeyBelongsToLeft);
         }
@@ -143,7 +138,6 @@ private:
     }
 
 protected:
-    /// Collects the wall time of one adapter call into its histogram, in microseconds (2026-10-27).
     class TTimed {
         const NMonitoring::THistogramPtr& Histogram;
         const TMonotonic Start = TMonotonic::Now();
@@ -182,9 +176,6 @@ protected:
         const auto clock = BuildClock();
         Core.UpdateClock(clock);
         PublishSnapshots(clock);
-        // The request re-syncs the core first (decision 14) and takes the most urgent source: a level, the accumulator,
-        // or the advance once S lags the clock by the delay trigger (decision 18). Below the trigger nothing is compacted
-        // toward the line.
         const auto task = Core.TakeNextTask(isLocked);
         if (!task) {
             return nullptr;
@@ -200,8 +191,7 @@ protected:
         return {};
     }
 
-    /// Decisions 16 and 18: the highest source priority, the lag of S included, else the remembered priority of
-    /// handed-out tasks (decision 14), else nothing: below the delay trigger the table asks for no compaction.
+    /// Zero when no source is at its trigger and no task is running: the table asks for no compaction.
     TOptimizationPriority DoGetUsefulMetric() const override {
         TTimed timed(Counters.PlannerUsefulMetricUs);
         const auto clock = BuildClock();
@@ -210,11 +200,16 @@ protected:
         return Core.GetSchedulingPriority().value_or(TOptimizationPriority::Zero());
     }
 
-    /// Forced compaction (ALTER TABLE ... COMPACT): is there still something to compact before the request is answered?
-    /// PR 1 keeps the engine's rule, every portion in the line, with the inputs of running tasks still counted as
-    /// outside; PR 2 replaces it with S against R (design.md, "ALTER TABLE COMPACT").
+    /// Forced compaction (ALTER TABLE ... COMPACT): the core puts its marker at the clock and compacts up to it whatever
+    /// the delay settings say; a repeated request of the same operation changes nothing.
+    void DoStartForcedCompaction(const ui64 operationId) override {
+        Core.UpdateClock(BuildClock());
+        Core.StartForcedCompaction(operationId);
+    }
+
+    /// The request waits while a portion at or below the marker is outside the line, inputs of running tasks included.
     bool DoNeedCompaction() const override {
-        return !Core.IsSettledForForcedRequest();
+        return Core.CheckForcedCompaction();
     }
 
     bool DoIsOverloaded() const override {
@@ -223,7 +218,7 @@ protected:
     }
 
     void DoActualize(const TInstant /*currentInstant*/) override {
-        // Decision 14, revised 2026-10-16: the core learns the clock and the lock state at task requests, nothing here.
+        // Nothing to do: the core learns the clock and the lock state at task requests.
     }
 
     NArrow::NMerger::TIntervalPositions GetBucketPositions() const override {
@@ -257,8 +252,8 @@ public:
         , StoragesManager(storagesManager)
         , PrimaryKeysSchema(primaryKeysSchema)
     {
-        AFL_VERIFY(StoragesManager);
-        AFL_VERIFY(PrimaryKeysSchema);
+        YDB_LOG_VERIFY(StoragesManager);
+        YDB_LOG_VERIFY(PrimaryKeysSchema);
     }
 
     ~TOptimizerPlannerAdapter() override {

@@ -13,9 +13,7 @@
 namespace NKikimr::NOlap::NChanges {
 
 /// The counters of one compaction task reason, under the subgroup reason=<name> of GeneralCompaction: accumulator, level,
-/// snapshot_merge, snapshot_prefix and snapshot_move for tiling-s, generic for planners that give none. Rates as
-/// derivative counters, distributions as histograms with three buckets per doubling (THistorgamBorders), so that the monitoring
-/// system can take percentiles (histogram_percentile over Histogram/Tasks/...) within 25% of the true value.
+/// snapshot_merge, snapshot_prefix and snapshot_move for tiling-s, generic for planners that give none.
 class TCompactionTaskReasonCounters: public NColumnShard::TCommonCountersOwner {
 private:
     using TBase = NColumnShard::TCommonCountersOwner;
@@ -26,10 +24,10 @@ private:
     const NMonitoring::TDynamicCounters::TCounterPtr BytesIn;
     const NMonitoring::TDynamicCounters::TCounterPtr PortionsOut;
     const NMonitoring::TDynamicCounters::TCounterPtr BytesOut;
-    /// Raw (uncompressed) bytes, the size compaction holds in memory, per task and in total (2026-10-28).
+    /// Raw (uncompressed) bytes: the size compaction holds in memory.
     const NMonitoring::TDynamicCounters::TCounterPtr RawBytesIn;
     const NMonitoring::TDynamicCounters::TCounterPtr RawBytesOut;
-    /// Rows read and written: write amplification measured in rows is independent of compression (2026-10-28).
+    /// Rows: write amplification measured in rows is independent of compression.
     const NMonitoring::TDynamicCounters::TCounterPtr RowsIn;
     const NMonitoring::TDynamicCounters::TCounterPtr RowsOut;
     const NMonitoring::THistogramPtr HistogramRawBytesIn;
@@ -64,7 +62,7 @@ public:
     {
     }
 
-    /// The task starts: its inputs, and the wait between its generation by the planner and its start.
+    /// `wait` is the time between the task's generation by the planner and its start.
     void OnStart(const ui64 portionsIn, const ui64 bytesIn, const ui64 rawBytesIn, const ui64 rowsIn, const TDuration wait) const {
         TasksStarted->Inc();
         PortionsIn->Add(portionsIn);
@@ -77,7 +75,6 @@ public:
         HistogramWaitMs->Collect(wait.MilliSeconds());
     }
 
-    /// The task's outputs reached the index.
     void OnWritten(const ui64 portionsOut, const ui64 bytesOut, const ui64 rawBytesOut, const ui64 rowsOut) const {
         RowsOut->Add(rowsOut);
         PortionsOut->Add(portionsOut);
@@ -87,18 +84,10 @@ public:
         RawBytesOut->Add(rawBytesOut);
     }
 
-    /// The task ended, in success or in failure, after this long since its start.
+    /// `duration` is counted from the task's start.
     void OnFinish(const bool success, const TDuration duration) const {
         (success ? TasksFinished : TasksFailed)->Inc();
         HistogramDurationMs->Collect(duration.MilliSeconds());
-    }
-
-    i64 GetTasksStarted() const {
-        return TasksStarted->Val();
-    }
-
-    i64 GetTasksFinished() const {
-        return TasksFinished->Val();
     }
 };
 
@@ -141,8 +130,6 @@ public:
             MovePortionsToLevel.emplace(
                 i, TPortionGroupCounters("level=" + ::ToString(i), CreateSubGroup("action", "move").CreateSubGroup("direction", "to")));
         }
-        // Histograms with exponential borders, so that the monitoring system can take percentiles; the bucket counters
-        // these replace could not.
         HistogramRepackPortionsRawBytes = TBase::GetHistogram("RepackPortions/Raw/Bytes", NMonitoring::ExponentialHistogram(25, 2, 1024));
         HistogramRepackPortionsBlobBytes = TBase::GetHistogram("RepackPortions/Blob/Bytes", NMonitoring::ExponentialHistogram(25, 2, 1024));
         HistogramRepackPortionsCount = TBase::GetHistogram("RepackPortions/Count", NMonitoring::ExponentialHistogram(15, 2));
@@ -152,15 +139,13 @@ public:
         HistogramCompactionDuration = TBase::GetHistogram("Compaction/DurationMs", NMonitoring::ExponentialHistogram(25, 2));
         HistogramTaskGenerationDuration = TBase::GetHistogram("TaskGeneration/DurationUs", NMonitoring::ExponentialHistogram(25, 2));
         HistogramTaskGenerationCount = TBase::GetHistogram("TaskGeneration/Count", NMonitoring::LinearHistogram(20, 0, 1));
-        // Every reason the planners emit exists from the start (2026-11-06), so that a ratio over a reason that has
-        // not run yet, the levels on a fresh node, draws zero instead of nothing: the monitoring system has no series
-        // to sum until the first task of that reason creates them.
+        // Every known reason exists from the start, so that a graph over a reason that has not run yet shows zero
+        // instead of no data.
         for (const char* reason : { "accumulator", "level", "snapshot_merge", "snapshot_prefix", "snapshot_move", "generic" }) {
             ByReason.emplace(reason, std::make_shared<TCompactionTaskReasonCounters>(CreateSubGroup("reason", reason)));
         }
     }
 
-    /// The counters of a task reason: the known ones exist from the start, an unknown one is created on first use.
     static const TCompactionTaskReasonCounters& ForReason(const TString& reason) {
         auto* self = Singleton<TGeneralCompactionCounters>();
         TGuard<TMutex> guard(self->ReasonsMutex);

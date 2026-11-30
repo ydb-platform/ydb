@@ -138,7 +138,7 @@ struct TTestSchema {
         std::vector<TStorageTier> Tiers;
         bool WaitEmptyAfter = false;
         std::optional<TString> CompactionPlanner;   // the planner class of the table; the node default when not set
-        TString CompactionPlannerFeatures = "{}";   // the settings of a tiling-family planner as the JSON blob of its container
+        TString CompactionPlannerFeatures = "{}";   // JSON settings of a tiling-family planner
 
         TTableSpecials() noexcept = default;
 

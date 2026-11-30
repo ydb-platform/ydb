@@ -242,8 +242,14 @@ protected:
         return TConclusionStatus::Success();
     }
 
+    // Forced compaction (ALTER TABLE ... COMPACT) is requested; the same operationId again is a retry of the request
+    // being served. For a planner with a forced mode (tiling-s), which lasts until NeedCompaction() answers false.
+    virtual void DoStartForcedCompaction(const ui64 /*operationId*/) {
+    }
+
     // Forced compaction (ALTER TABLE ... COMPACT): is there still something to compact before the request is answered?
-    // Only tiling++ has an end state to wait for (no intersections left); the other planners answer false.
+    // tiling++ waits until no intersections are left, tiling-s until it has compacted up to the request; the other
+    // planners answer false.
     virtual bool DoNeedCompaction() const {
         return false;
     }
@@ -327,6 +333,10 @@ public:
 
     TConclusionStatus CheckWriteData() const {
         return DoCheckWriteData();
+    }
+
+    void StartForcedCompaction(const ui64 operationId) {
+        DoStartForcedCompaction(operationId);
     }
 
     bool NeedCompaction() const {

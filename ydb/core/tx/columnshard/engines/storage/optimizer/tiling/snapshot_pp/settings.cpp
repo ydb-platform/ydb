@@ -52,6 +52,9 @@ TConclusionStatus TSnapshotTilingSettings::Validate() const {
     if (DelayTrigger == TDuration::Zero() || DelayOverload <= DelayTrigger) {
         return TConclusionStatus::Fail("tiling-s: delay_trigger_seconds must be positive and below delay_overload_seconds");
     }
+    if (StallRetry == TDuration::Zero()) {
+        return TConclusionStatus::Fail("tiling-s: stall_retry_seconds must be positive");
+    }
     return TConclusionStatus::Success();
 }
 
@@ -76,6 +79,7 @@ NJson::TJsonValue TSnapshotTilingSettings::SerializeToJson() const {
     json["settle_time_seconds"] = SettleTime.Seconds();
     json["delay_trigger_seconds"] = DelayTrigger.Seconds();
     json["delay_overload_seconds"] = DelayOverload.Seconds();
+    json["stall_retry_seconds"] = StallRetry.Seconds();
     json["compaction_threads"] = static_cast<ui64>(CompactionThreads);
     json["max_priority_gap"] = static_cast<ui64>(MaxPriorityGap);
     return json;
@@ -162,6 +166,12 @@ TConclusionStatus TSnapshotTilingSettings::DeserializeFromJson(const NJson::TJso
             status = readUnsigned(name, value, Max<ui64>() / 1'000'000, seconds);
             if (status.IsSuccess()) {
                 DelayOverload = TDuration::Seconds(seconds);
+            }
+        } else if (name == "stall_retry_seconds") {
+            ui64 seconds = 0;
+            status = readUnsigned(name, value, Max<ui64>() / 1'000'000, seconds);
+            if (status.IsSuccess()) {
+                StallRetry = TDuration::Seconds(seconds);
             }
         } else if (name == "compaction_threads") {
             status = readUnsigned(name, value, Max<ui32>(), CompactionThreads);

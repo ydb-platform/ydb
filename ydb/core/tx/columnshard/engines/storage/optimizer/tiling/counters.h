@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <set>
 
 namespace NKikimr::NOlap::NStorageOptimizer::NTiling {
 
@@ -122,30 +123,25 @@ public:
     }
 };
 
-/// The node-wide view of the compacted snapshot S of the tiling-s planners (design.md, Observability): the oldest S over
-/// the node's tables, the clock, and their difference, all in seconds since the epoch, so that the compaction delay can
-/// be graphed. Every planner reports its own S into a small registry under a mutex, at most once per second (the adapter
-/// throttles it, 2026-10-27): the mutex is shared by every shard of the node and must stay off the per-portion path.
+/// The node-wide view of the compacted snapshot S of the tiling-s planners: the oldest and the newest S over the node's
+/// tables, the clock, and the delays, in seconds. Every planner reports its own S into a registry under a mutex shared
+/// by every shard of the node; the adapter throttles the reports that change nothing.
 class TCompactedSnapshotCounters {
 private:
-    /// A planner's last report. A settled planner, nothing outside its line, reports the clock minus L (decision 6): its
-    /// delay is L for as long as it stays settled, so between reports its delay is kept rather than its snapshot; a
-    /// planner with portions outside keeps its snapshot, so its delay grows with the clock as it should (2026-10-27).
+    /// A planner's last report. A settled planner, nothing outside its line, reports the clock minus the settle time, so
+    /// between reports its delay is kept rather than its snapshot; a planner with portions outside keeps its snapshot,
+    /// so its delay grows with the clock.
     struct TReport {
-        ui64 SnapshotSeconds = 0;
-        ui64 ReportedAtSeconds = 0;
+        /// The snapshot, or for a settled planner the delay.
+        ui64 Seconds = 0;
         bool Settled = false;
-
-        ui64 SnapshotAt(const ui64 nowSeconds) const {
-            if (Settled && ReportedAtSeconds <= nowSeconds) {
-                return nowSeconds - (ReportedAtSeconds - SnapshotSeconds);
-            }
-            return SnapshotSeconds;
-        }
     };
 
     TMutex Mutex;
-    THashMap<ui64, TReport> SnapshotSecondsByPlanner;
+    THashMap<ui64, TReport> Reports;
+    /// The reports in order, so that publishing costs a lookup of the extremes, not a pass over the node's planners.
+    std::multiset<ui64> Snapshots;
+    std::multiset<ui64> SettledDelays;
     const NMonitoring::TDynamicCounters::TCounterPtr OldestSnapshotSeconds;
     const NMonitoring::TDynamicCounters::TCounterPtr NewestSnapshotSeconds;
     const NMonitoring::TDynamicCounters::TCounterPtr CurrentSnapshotSeconds;
@@ -153,25 +149,34 @@ private:
     const NMonitoring::TDynamicCounters::TCounterPtr MinDelaySeconds;
     const NMonitoring::TDynamicCounters::TCounterPtr Planners;
 
-    /// The oldest and the newest S over the planners, and the delays they make with the clock: the band every shard's
-    /// lag lies in (the minimum added 2026-10-28 for the write-amplification dashboard).
+    void Forget(const ui64 plannerId) {
+        const auto it = Reports.find(plannerId);
+        if (it == Reports.end()) {
+            return;
+        }
+        auto& ordered = it->second.Settled ? SettledDelays : Snapshots;
+        ordered.erase(ordered.find(it->second.Seconds));
+        Reports.erase(it);
+    }
+
+    /// The oldest and the newest S over the planners and their delays: the band every shard's lag lies in.
     void Publish(const ui64 nowSeconds) {
         ui64 oldest = nowSeconds;
-        ui64 newest = 0;
-        for (const auto& [_, report] : SnapshotSecondsByPlanner) {
-            const ui64 seconds = std::min(nowSeconds, report.SnapshotAt(nowSeconds));
-            oldest = std::min(oldest, seconds);
-            newest = std::max(newest, seconds);
+        ui64 newest = Reports.empty() ? nowSeconds : 0;
+        if (!Snapshots.empty()) {
+            oldest = std::min(oldest, *Snapshots.begin());
+            newest = std::max(newest, std::min(nowSeconds, *Snapshots.rbegin()));
         }
-        if (SnapshotSecondsByPlanner.empty()) {
-            newest = nowSeconds;
+        if (!SettledDelays.empty()) {
+            oldest = std::min(oldest, nowSeconds - std::min(nowSeconds, *SettledDelays.rbegin()));
+            newest = std::max(newest, nowSeconds - std::min(nowSeconds, *SettledDelays.begin()));
         }
         OldestSnapshotSeconds->Set(oldest);
         NewestSnapshotSeconds->Set(newest);
         CurrentSnapshotSeconds->Set(nowSeconds);
         MaxDelaySeconds->Set(nowSeconds - oldest);
         MinDelaySeconds->Set(nowSeconds - newest);
-        Planners->Set(SnapshotSecondsByPlanner.size());
+        Planners->Set(Reports.size());
     }
 
 public:
@@ -187,13 +192,17 @@ public:
 
     void Set(const ui64 plannerId, const ui64 snapshotSeconds, const ui64 nowSeconds, const bool settled = false) {
         TGuard<TMutex> guard(Mutex);
-        SnapshotSecondsByPlanner[plannerId] = TReport{ .SnapshotSeconds = snapshotSeconds, .ReportedAtSeconds = nowSeconds, .Settled = settled };
+        Forget(plannerId);
+        const ui64 seconds = settled ? nowSeconds - std::min(nowSeconds, snapshotSeconds) : snapshotSeconds;
+        const TReport report{ .Seconds = seconds, .Settled = settled };
+        (settled ? SettledDelays : Snapshots).insert(report.Seconds);
+        Reports.emplace(plannerId, report);
         Publish(nowSeconds);
     }
 
     void Remove(const ui64 plannerId, const ui64 nowSeconds) {
         TGuard<TMutex> guard(Mutex);
-        SnapshotSecondsByPlanner.erase(plannerId);
+        Forget(plannerId);
         Publish(nowSeconds);
     }
 
@@ -214,8 +223,8 @@ public:
     }
 };
 
-/// Why the composition of a task stopped (tiling-s, 2026-11-07), per task kind, so that a graph tells whether tasks end
-/// on the portion cap, the byte cap, a run-out of portions, or, for the advance, a line portion another task holds.
+/// Why the composition of a tiling-s task stopped, per task kind: the portion cap, the byte cap, a run-out of portions,
+/// or, for the advance, a line portion another task holds.
 class TTaskStopCounters {
 public:
     const NMonitoring::TDynamicCounters::TCounterPtr Exhausted;
@@ -241,23 +250,22 @@ private:
     std::shared_ptr<TLevelAgents> Tiling;
     const NMonitoring::TDynamicCounters::TCounterPtr TasksSkippedByPriorityGap;
     const NMonitoring::THistogramPtr GeneratedTasksPriorityLevel;
-    /// The memory shortage of the advance (tiling-s, 2026-10-26): the bytes an advance would have taken had the budget
-    /// not cut its window, the shortfall against the budget summed over cut windows, the number of cut windows, and the
-    /// windows whose dry sweep stopped at its cap (2026-11-08), so that their ideal is a lower bound.
+    /// What the budget costs the tiling-s advance: the bytes an advance would have taken had the budget not cut its
+    /// window, the shortfall summed over cut windows, the number of cut windows, and the windows whose dry sweep stopped
+    /// at its cap, so that their ideal is a lower bound.
     const NMonitoring::THistogramPtr AdvanceIdealTaskBytes;
     const NMonitoring::TDynamicCounters::TCounterPtr AdvanceMemoryShortageBytes;
     const NMonitoring::TDynamicCounters::TCounterPtr AdvanceBudgetCuts;
     const NMonitoring::TDynamicCounters::TCounterPtr AdvanceIdealCapped;
-    /// Outcome of a committed metadata move (decision 26, 2026-10-28): the portion landed in the line, or its
-    /// destination was taken while it ran and the arrival rule put it back outside the line, to be advanced again.
+    /// Outcome of a committed metadata move: the portion landed in the line, or its place was taken while the move ran
+    /// and the arrival rule put it back outside the line.
     const NMonitoring::TDynamicCounters::TCounterPtr AdvanceMoveLanded;
     const NMonitoring::TDynamicCounters::TCounterPtr AdvanceMoveReturned;
-    /// Stop causes per task kind (2026-11-07), under the subgroup kind=accumulator|level|snapshot.
+    /// Stop causes per task kind, under the subgroup kind=accumulator|level|snapshot.
     const std::shared_ptr<TTaskStopCounters> AccumulatorStops;
     const std::shared_ptr<TTaskStopCounters> LevelStops;
     const std::shared_ptr<TTaskStopCounters> SnapshotStops;
-    /// Time spent inside the tiling-s adapter per engine call, in microseconds (2026-10-27): the planner's share of the
-    /// shard's transaction Complete phases.
+    /// Time spent inside the tiling-s adapter per engine call, in microseconds.
     const NMonitoring::THistogramPtr PlannerModifyPortionsUs;
     const NMonitoring::THistogramPtr PlannerUsefulMetricUs;
     const NMonitoring::THistogramPtr PlannerNextTaskUs;
@@ -405,11 +413,8 @@ public:
     const NMonitoring::TDynamicCounters::TCounterPtr AdvanceMemoryShortageBytes;
     const NMonitoring::TDynamicCounters::TCounterPtr AdvanceBudgetCuts;
     const NMonitoring::TDynamicCounters::TCounterPtr AdvanceIdealCapped;
-    /// Outcome of a committed metadata move (decision 26, 2026-10-28): the portion landed in the line, or its
-    /// destination was taken while it ran and the arrival rule put it back outside the line, to be advanced again.
     const NMonitoring::TDynamicCounters::TCounterPtr AdvanceMoveLanded;
     const NMonitoring::TDynamicCounters::TCounterPtr AdvanceMoveReturned;
-    /// Stop causes per task kind (2026-11-07), under the subgroup kind=accumulator|level|snapshot.
     const std::shared_ptr<TTaskStopCounters> AccumulatorStops;
     const std::shared_ptr<TTaskStopCounters> LevelStops;
     const std::shared_ptr<TTaskStopCounters> SnapshotStops;

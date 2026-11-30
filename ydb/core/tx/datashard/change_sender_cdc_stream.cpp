@@ -103,6 +103,8 @@ struct TTopicLayout {
 
 // All partitions of a broadcast share this record. A redelivery gets a new validation.
 class TValidatedChecksum final: public TChangeRecord {
+    using TCmdWrite = NKikimrClient::TPersQueuePartitionRequest::TCmdWrite;
+
 public:
     TValidatedChecksum(const TChangeRecord& record, std::shared_ptr<const TTopicLayout> layout, IChangeRecordSerializer& serializer)
         : TChangeRecord(record)
@@ -114,47 +116,41 @@ public:
         const bool checkpoint = proto.HasCdcChecksumCheckpoint();
         const auto& metadata = checkpoint ? proto.GetCdcChecksumCheckpoint().GetMeta() : proto.GetCdcChecksumResult().GetMeta();
         const auto* stream = metadata.StreamsSize() == 1 ? &metadata.GetStreams(0) : nullptr;
+        serializer.Serialize(Command, record);
+        if (stream) {
+            TopicId = TPathId::FromProto(stream->GetTopicId());
+        }
         if (checkpoint && stream) {
             Members.insert(stream->GetPartitionIds().begin(), stream->GetPartitionIds().end());
         }
-        if (stream && TPathId::FromProto(stream->GetTopicId()) == Layout->TopicId &&
+        if (stream && TopicId == Layout->TopicId &&
             (!checkpoint || (Members.size() == Layout->PartitionToShard.size() && AllOf(Members, [&](ui32 id) {
                 return Layout->PartitionToShard.contains(id);
             })))) {
-            serializer.Serialize(Command, record);
             return;
         }
 
         SetLayoutFailure(metadata, serializer);
     }
 
-    i64 GetWriteSeqNo(IChangeRecordSerializer& serializer) {
-        if (Command.HasSchemaChange() && MembershipVersion != Layout->MembershipVersion) {
+    const TCmdWrite* NextWrite(ui32 partitionId, i64 maxSeqNo, IChangeRecordSerializer& serializer) {
+        if (!LayoutFailure && Command.HasSchemaChange() && MembershipVersion != Layout->MembershipVersion) {
             NKikimrChangeExchange::TChangeRecord proto;
             Serialize(proto);
             SetLayoutFailure(proto.GetCdcChecksumCheckpoint().GetMeta(), serializer);
         }
-        return Command.GetSeqNo();
-    }
-
-    bool PrepareWrite(ui32 partitionId, i64 maxSeqNo, NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd) const {
-        cmd = Command;
-        if (GetKind() == EKind::CdcChecksumCheckpoint) {
-            if (cmd.HasSchemaChange()) {
-                // A stale partition sender must refresh its route before writing the checkpoint.
-                return Members.contains(partitionId);
+        if (LayoutFailure) {
+            if (Command.HasSchemaChange() && TopicId == Layout->TopicId && Members.contains(partitionId) && maxSeqNo < GetSeqNo()) {
+                // A surviving partition may still need our vote. Replay the original
+                // barrier at its own sequence number, then append the failure after its ACK.
+                return &Command;
             }
-            if (Members.contains(partitionId) && maxSeqNo < GetSeqNo()) {
-                // Join the quorum if our checkpoint is outstanding. Once PQ has
-                // acknowledged it, a regular write makes the failure visible.
-                auto& barrier = *cmd.MutableSchemaChange();
-                barrier.SetStep(GetStep());
-                barrier.SetTxId(GetTxId());
-                barrier.SetData(cmd.GetData());
-                cmd.ClearData();
-            }
+            return &*LayoutFailure;
         }
-        return true;
+        if (Command.HasSchemaChange() && !Members.contains(partitionId)) {
+            return nullptr;   // Refresh the stale writer's route.
+        }
+        return &Command;
     }
 
 private:
@@ -169,14 +165,15 @@ private:
                                 .WithTxId(GetTxId())
                                 .WithBody(failure.SerializeAsString())
                                 .Build();
-        Command.Clear();
-        serializer.Serialize(Command, *result);
+        serializer.Serialize(LayoutFailure.emplace(), *result);
     }
 
     const std::shared_ptr<const TTopicLayout> Layout;
     const ui64 MembershipVersion;
+    TPathId TopicId;
     THashSet<ui32> Members;
-    NKikimrClient::TPersQueuePartitionRequest::TCmdWrite Command;
+    TCmdWrite Command;
+    std::optional<TCmdWrite> LayoutFailure;
 };
 
 } // anonymous
@@ -255,21 +252,29 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
     void Handle(NChangeExchange::TEvChangeExchange::TEvRecords::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
-        const auto& records = ev->Get()->Records;
+        WriteRecords(ev->Get()->Records);
+    }
+
+    void WriteRecords(const TVector<NChangeExchange::IChangeRecord::TPtr>& records) {
         NKikimrClient::TPersQueueRequest request;
         for (const auto& recordPtr : records) {
             auto& record = *recordPtr;
             auto* checksum = IsChecksumRecord(record) ? static_cast<TValidatedChecksum*>(&record) : nullptr;
-            const i64 seqNo = checksum ? checksum->GetWriteSeqNo(*Serializer) : static_cast<i64>(record.GetOrder());
+            const auto* command = checksum ? checksum->NextWrite(PartitionId, MaxSeqNo, *Serializer) : nullptr;
+            if (checksum && !command) {
+                return Leave();
+            }
+            const i64 seqNo = command ? command->GetSeqNo() : static_cast<i64>(record.GetOrder());
 
             if (seqNo <= MaxSeqNo) {
                 continue;
             }
 
             auto& cmd = *request.MutablePartitionRequest()->AddCmdWrite();
-            if (checksum) {
-                if (!checksum->PrepareWrite(PartitionId, MaxSeqNo, cmd)) {
-                    return Leave();
+            if (command) {
+                cmd = *command;
+                if (cmd.HasSchemaChange()) {
+                    InFlightCheckpoint = checksum;
                 }
             } else {
                 Serializer->Serialize(cmd, record);
@@ -349,6 +354,12 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
             return Leave();
         }
 
+        // A refresh may have invalidated the checkpoint while PQ was writing it.
+        // Finish the reserved invalidation write before acknowledging the broadcast.
+        if (auto checkpoint = std::exchange(InFlightCheckpoint, {})) {
+            Pending.clear();
+            return WriteRecords({ std::move(checkpoint) });
+        }
         Ready();
     }
 
@@ -457,6 +468,7 @@ private:
     TActorId Writer;
     i64 MaxSeqNo = 0;
     TVector<i64> Pending;
+    TIntrusivePtr<TValidatedChecksum> InFlightCheckpoint;
     ui64 Cookie = 0;
 
 }; // TCdcChangeSenderPartition

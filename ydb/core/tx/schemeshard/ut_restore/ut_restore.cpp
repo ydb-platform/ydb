@@ -32,12 +32,8 @@
 #include <ydb/library/testlib/backup_test_enums/backup_test_enums.h>
 #include <ydb/library/testlib/parquet_helpers/parquet_helpers.h>
 
-<<<<<<< HEAD
-=======
 #include <parquet/file_reader.h>
 
-#include <yql/essentials/public/issue/protos/issue_severity.pb.h>
->>>>>>> 77b0e637255 (32 Mb per row group export limit (#54568))
 #include <yql/essentials/public/udf/udf_data_type.h>
 #include <yql/essentials/types/binary_json/write.h>
 #include <yql/essentials/types/dynumber/dynumber.h>

@@ -17,6 +17,7 @@
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
+#include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_remove.h>
 #include <ydb/public/lib/ydb_cli/common/retry_func.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
@@ -1691,10 +1692,12 @@ void BackupFolder(const TDriver& driver, const TString& database, const TString&
     const TString canonicalDatabase = database.empty() || database.StartsWith('/')
         ? database
         : JoinDatabasePath(FindClusterRootPath(driver), database);
-    const TString dbPrefix = JoinDatabasePath(canonicalDatabase,
+    TString dbPrefix = JoinDatabasePath(canonicalDatabase,
         !canonicalDatabase.empty() && relDbPath.StartsWith('/') && relDbPath != "/"
             ? RelPathFromAbsolute(canonicalDatabase, relDbPath)
             : relDbPath);
+    const TString normalizedPrefix = NConsoleClient::NormalizePath(dbPrefix);
+    dbPrefix = normalizedPrefix.empty() && dbPrefix.StartsWith('/') ? "/" : normalizedPrefix;
 
     TString temporalBackupPostfix = CreateTemporalBackupName();
     if (!folderPath) {

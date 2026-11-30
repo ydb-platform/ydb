@@ -2416,6 +2416,37 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         };
     }
 
+    Y_UNIT_TEST(DumpTableWithDotComponents) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableRelativePaths(true);
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        TTableClient tableClient(driver);
+        auto session = tableClient.GetSession().ExtractValueSync().GetSession();
+        ExecuteDataDefinitionQuery(session, R"(
+            CREATE TABLE `/Root/orders` (Key Uint32, Value Utf8, PRIMARY KEY (Key));
+        )");
+        ExecuteDataModificationQuery(session, R"(
+            UPSERT INTO `/Root/orders` (Key, Value) VALUES (1u, "one"), (2u, "two");
+        )");
+
+        NDump::TClient client(driver);
+        const auto settings = NDump::TDumpSettings().Database("/Root").AvoidCopy(true).Ordered(true);
+        TTempDir expected;
+        const auto result = client.Dump("orders", expected.Path(), settings);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        for (const TString source : {"orders/.", "./orders", "orders/./", "orders//.", "/Root/orders/."}) {
+            TTempDir actual;
+            const auto dump = client.Dump(source, actual.Path(), settings);
+            UNIT_ASSERT_C(dump.IsSuccess(), source << ": " << dump.GetIssues().ToString());
+            for (const TString file : {"scheme.pb", "data_00.csv"}) {
+                UNIT_ASSERT_VALUES_EQUAL(
+                    TFileInput(TFsPath(actual.Path()) / "orders" / file).ReadAll(),
+                    TFileInput(TFsPath(expected.Path()) / "orders" / file).ReadAll());
+            }
+        }
+    }
+
     Y_UNIT_TEST(RestoreTablePartitioningSettings) {
         TKikimrWithGrpcAndRootSchema server;
         auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));

@@ -1548,8 +1548,6 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
-<<<<<<< HEAD
-=======
     struct TLocalProtocolTest {
         TTestBasicRuntime Runtime{1, false};
         const ui64 HiveTablet = MakeDefaultHiveID();
@@ -1704,7 +1702,6 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(test.Syncs, 1);
     }
 
->>>>>>> b3eb272e310104e06928de149e46aa43f5812976
     Y_UNIT_TEST(TestCreateTablet) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true);

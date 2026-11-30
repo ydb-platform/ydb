@@ -124,14 +124,11 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     ui64 TabletMetricsInFlightCookie = 0;
     ui64 TabletMetricsScheduleGeneration = 0;
     bool TabletMetricsAckCookiesSupported = false;
-<<<<<<< HEAD
-=======
     // Promotion keeps the same actor online as a follower and in boot as a
     // leader, so each state needs its own reverse index.
     THashMap<TActorId, TTabletId> InbootTabletsByActor;
     THashMap<TActorId, TTabletId> OnlineTabletsByActor;
 
->>>>>>> b3eb272e310104e06928de149e46aa43f5812976
     bool SendTabletMetricsInProgress;
     TInstant SendTabletMetricsTime;
     TDuration LastSendTabletMetricsDuration = {};
@@ -506,10 +503,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
                 for (const auto &x : OnlineTablets)
                     ctx.Send(x.second.Tablet, new TEvents::TEvPoisonPill());
                 OnlineTablets.clear();
-<<<<<<< HEAD
-=======
                 OnlineTabletsByActor.clear();
->>>>>>> b3eb272e310104e06928de149e46aa43f5812976
                 UpdatedTabletMetrics.clear();
             }
 
@@ -575,14 +569,10 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     void FinishPromotion(TTabletId tabletId, TTabletEntry& entry) {
         TTabletId promotedTablet{tabletId.first, entry.PromotingFromFollower};
         UpdatedTabletMetrics.erase(promotedTablet);
-<<<<<<< HEAD
-        OnlineTablets.erase(promotedTablet);
-=======
         auto it = OnlineTablets.find(promotedTablet);
         if (it != OnlineTablets.end()) {
             EraseTablet(OnlineTablets, OnlineTabletsByActor, it);
         }
->>>>>>> b3eb272e310104e06928de149e46aa43f5812976
         entry.IsPromoting = false;
         entry.PromotingFromFollower = 0;
     }
@@ -638,11 +628,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
                 }
                 ctx.Send(it->second.Tablet, new TEvTablet::TEvTabletStop(tabletId.first, TEvTablet::TEvTabletStop::ReasonStop));
                 UpdatedTabletMetrics.erase(tabletId);
-<<<<<<< HEAD
-                OnlineTablets.erase(it);
-=======
                 EraseTablet(OnlineTablets, OnlineTabletsByActor, it);
->>>>>>> b3eb272e310104e06928de149e46aa43f5812976
             }
         }
 
@@ -1217,11 +1203,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
                 }
             }
             UpdatedTabletMetrics.erase(onlineIt->first);
-<<<<<<< HEAD
-            OnlineTablets.erase(onlineIt);
-=======
             EraseTablet(OnlineTablets, OnlineTabletsByActor, onlineIt);
->>>>>>> b3eb272e310104e06928de149e46aa43f5812976
             UpdateEstimate();
             return;
         }

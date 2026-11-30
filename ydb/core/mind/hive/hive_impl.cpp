@@ -10,10 +10,7 @@
 #include <library/cpp/random_provider/random_provider.h>
 #include <library/cpp/time_provider/time_provider.h>
 #include <util/generic/array_ref.h>
-<<<<<<< HEAD
-=======
 #include <cmath>
->>>>>>> b3eb272e310104e06928de149e46aa43f5812976
 #include <util/generic/strbuf.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE

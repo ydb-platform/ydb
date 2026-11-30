@@ -1,5 +1,6 @@
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/sys_view/common/registry.h>
+#include <ydb/core/tablet/tablet_metrics.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
@@ -511,9 +512,14 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
 
         shard.AllowBatches(std::nullopt);
         shard.WaitBatchesLoaded(3);
-        shard.Runtime.WaitFor("essentials recalculated", [&] {
-            return shard.GetTableStats().GetRowCount() == 310;
+        auto* executor = dynamic_cast<NTabletFlatExecutor::NFlatExecutorSetup::IExecutor*>(
+            shard.Runtime.FindActor(shard.Controller->GetTheOnlyShard()->ExecutorID()));
+        UNIT_ASSERT(executor && executor->GetResourceMetrics());
+        const ui64 expectedBytes = shard.RecountTableStats().GetDataSize();
+        shard.Runtime.WaitFor("recounted storage size published", [&] {
+            return executor->GetResourceMetrics()->StorageUser.GetValue() == expectedBytes;
         }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetTableStats().GetRowCount(), 310);
         UNIT_ASSERT_VALUES_EQUAL(shard.GetTableStats(TableWithoutPortions).GetRowCount(), 0);
     }
 

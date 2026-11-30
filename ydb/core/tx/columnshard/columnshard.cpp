@@ -424,25 +424,17 @@ ui64 TColumnShard::MemoryUsage() const {
     return memory;
 }
 
-void TColumnShard::UpdateResourceMetrics(const TActorContext& ctx, const TUsage& usage) {
+void TColumnShard::PublishTabletResourceUsage(const TActorContext& ctx) {
     auto* metrics = Executor()->GetResourceMetrics();
     if (!metrics) {
         return;
     }
 
-    ui64 blobStorageBytes = DataStats->GetBlobStorageBytes();
-
-    ui64 memory = MemoryUsage();
-
-    TInstant now = TAppData::TimeProvider->Now();
-    metrics->CPU.Increment(usage.CPUExecTime, now);
-    metrics->Network.Increment(usage.Network, now);
-    //metrics->StorageSystem
-    metrics->StorageUser.Set(blobStorageBytes);
-    metrics->Memory.Set(memory);
-    //metrics->ReadThroughput
-    //metrics->WriteThroughput
-
+    const TInstant now = TAppData::TimeProvider->Now();
+    metrics->CPU.Increment(0, now);
+    metrics->Network.Increment(0, now);
+    metrics->StorageUser.Set(DataStats->GetBlobStorageBytes());
+    metrics->Memory.Set(MemoryUsage());
     metrics->TryUpdate(ctx);
 }
 

@@ -651,7 +651,7 @@ private:
     void SetupGC();
 
     void PublishShardCounters();
-    void UpdateResourceMetrics(const TActorContext& ctx, const TUsage& usage);
+    void PublishTabletResourceUsage(const TActorContext& ctx);
     ui64 MemoryUsage() const;
 
     void SendPeriodicStats(bool);

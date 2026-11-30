@@ -41,7 +41,8 @@ public:
         return true;
     }
 
-    void Complete(const TActorContext& /*ctx*/) override {
+    void Complete(const TActorContext& ctx) override {
+        Self->PublishTabletResourceUsage(ctx);
     }
 
     TTxType GetTxType() const override {

@@ -97,7 +97,7 @@ bool TTxInit::Execute(TTransactionContext& txc, const TActorContext& ctx) {
             Self->DataStats->RecalculateEssentials(db);
             Self->PublishShardCounters();
         }
-        Self->UpdateResourceMetrics(ctx, {});
+        Self->PublishTabletResourceUsage(ctx);
     } catch (const TNotReadyTabletException&) {
         YDB_LOG_ERROR_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "",
             {"event", "tablet not ready"});

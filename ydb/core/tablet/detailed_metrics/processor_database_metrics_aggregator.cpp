@@ -209,7 +209,7 @@ namespace NKikimr {
         class TProcessorDatabaseMetricsAggregatorImpl: public TProcessorDatabaseMetricsAggregator {
         public:
             TProcessorDatabaseMetricsAggregatorImpl(
-                NMonitoring::TDynamicCounterPtr targetCounterGroup,
+                TIntrusivePtr<NDetailedMetrics::TDatabaseCounters> targetCounterGroup,
                 const TString& databasePath,
                 TDetailedMetricsDescriptorGetter getDescriptor)
                 : TargetCounterGroup(targetCounterGroup)
@@ -253,7 +253,7 @@ namespace NKikimr {
             }
 
             void RecalculateAllCounters() override {
-                ++PublishedGeneration;
+                ++TargetCounterGroup->PublishedGeneration;
                 NProfiling::TMemoryTagScope memoryScope(ProcessorMemoryTag());
                 for (auto& [_, table] : Tables) {
                     for (auto& [key, bucket] : table.Buckets) {
@@ -286,7 +286,7 @@ namespace NKikimr {
                 }
                 auto& bucket = table.Buckets[key];
                 if (!bucket) {
-                    ++PublishedGeneration;
+                    ++TargetCounterGroup->PublishedGeneration;
                     // A leaf's group is detached until published, inheriting the lookup counter as GetSubgroup does
                     auto mappedGroup = key
                         ? MakeIntrusive<NMonitoring::TDynamicCounters>(table.PublicGroup.Get())
@@ -334,7 +334,7 @@ namespace NKikimr {
                 }
                 // The last report may not have been published yet. Retain its cumulative
                 // values in the table rollup before detaching this source.
-                ++PublishedGeneration;
+                ++TargetCounterGroup->PublishedGeneration;
                 bucketIt->second->Publish();
                 table.Aggregator->RemoveSourceCountersGroup(SourceId(key));
                 table.Buckets.erase(bucketIt);
@@ -347,7 +347,7 @@ namespace NKikimr {
                 }
             }
 
-            NMonitoring::TDynamicCounterPtr TargetCounterGroup;
+            TIntrusivePtr<NDetailedMetrics::TDatabaseCounters> TargetCounterGroup;
             const TString DatabasePrefix;
             const TDetailedMetricsDescriptorGetter GetDescriptor;
             THashMap<TString, TTableEntry> Tables;
@@ -357,7 +357,7 @@ namespace NKikimr {
     } // namespace
 
     TProcessorDatabaseMetricsAggregatorPtr CreateProcessorDatabaseMetricsAggregator(
-        NMonitoring::TDynamicCounterPtr targetCounterGroup,
+        TIntrusivePtr<NDetailedMetrics::TDatabaseCounters> targetCounterGroup,
         const TString& databasePath,
         TDetailedMetricsDescriptorGetter getDescriptor) {
         NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());

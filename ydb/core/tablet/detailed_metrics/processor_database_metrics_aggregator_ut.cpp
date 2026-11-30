@@ -199,7 +199,7 @@ namespace {
         {
         }
 
-        NMonitoring::TDynamicCounterPtr PublicRoot = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        TIntrusivePtr<NDetailedMetrics::TDatabaseCounters> PublicRoot = MakeIntrusive<NDetailedMetrics::TDatabaseCounters>();
         TProcessorDatabaseMetricsAggregatorPtr Processor;
 
         void ApplyNode(ui32 nodeId, TSimulatedNode& node) {

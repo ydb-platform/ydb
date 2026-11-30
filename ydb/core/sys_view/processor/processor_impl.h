@@ -6,7 +6,6 @@
 #include <ydb/core/protos/counters_sysview_processor.pb.h>
 
 #include <ydb/core/base/tablet_pipe.h>
-#include <ydb/core/base/detailed_metrics_counters.h>
 #include <ydb/core/sys_view/common/common.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/sys_view/common/db_counters.h>

@@ -443,7 +443,6 @@ void TSysViewProcessor::Handle(TEvSysView::TEvSendDbCountersRequest::TPtr& ev) {
         if (!hasFollowerRole) {
             aggregator->ApplyFromNode(nodeId, /* isFollowerRole = */ true, {});
         }
-        DetailedGroup->PublishedGeneration = aggregator->GetPublishedGeneration();
     }
 
     YDB_LOG_DEBUG("Handle TEvSysView::TEvSendDbCountersRequest: applying counters from node",
@@ -528,7 +527,6 @@ void TSysViewProcessor::Handle(TEvPrivate::TEvApplyCounters::TPtr&) {
             if (auto* aggregator = DetailedAggregator.Get()) {
                 TWriteGuard guard(DetailedGroup->ReportLock);
                 aggregator->DropNode(it->first);
-                DetailedGroup->PublishedGeneration = aggregator->GetPublishedGeneration();
             }
             it = NodeCountersStates.erase(it);
             continue;
@@ -563,7 +561,6 @@ void TSysViewProcessor::Handle(TEvPrivate::TEvApplyCounters::TPtr&) {
     if (auto* aggregator = DetailedAggregator.Get()) {
         TWriteGuard guard(DetailedGroup->ReportLock);
         aggregator->RecalculateAllCounters();
-        DetailedGroup->PublishedGeneration = aggregator->GetPublishedGeneration();
     }
 
     YDB_LOG_DEBUG("Handle TEvPrivate::TEvApplyCounters: applying aggregated counters",

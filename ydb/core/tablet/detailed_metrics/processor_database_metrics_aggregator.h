@@ -5,7 +5,7 @@
 #include <ydb/core/base/tablet_types.h>
 #include <ydb/core/protos/sys_view.pb.h>
 
-#include <library/cpp/monlib/dynamic_counters/counters.h>
+#include <ydb/core/base/detailed_metrics_counters.h>
 
 #include <util/generic/ptr.h>
 #include <util/generic/string.h>
@@ -22,10 +22,6 @@ namespace NKikimr {
         virtual void DropNode(ui32 nodeId) = 0;
 
         virtual void RecalculateAllCounters() = 0;
-        ui64 GetPublishedGeneration() const { return PublishedGeneration; }
-
-    protected:
-        ui64 PublishedGeneration = 0;
     };
 
     using TProcessorDatabaseMetricsAggregatorPtr = TIntrusivePtr<TProcessorDatabaseMetricsAggregator>;
@@ -50,7 +46,7 @@ namespace NKikimr {
      * @param[in] getDescriptor Replaced by the tests only
      */
     TProcessorDatabaseMetricsAggregatorPtr CreateProcessorDatabaseMetricsAggregator(
-        NMonitoring::TDynamicCounterPtr targetCounterGroup,
+        TIntrusivePtr<NDetailedMetrics::TDatabaseCounters> targetCounterGroup,
         const TString& databasePath,
         TDetailedMetricsDescriptorGetter getDescriptor = &GetDetailedMetricsDescriptor);
 

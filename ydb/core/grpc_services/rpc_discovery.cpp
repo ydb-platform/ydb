@@ -52,10 +52,9 @@ public:
             : database;
         const auto& request = *Request->GetProtoRequest();
         const bool longPolling = IsDiscoveryLongPollingEnabled();
-        const bool useCachedResponse = Request->GetEndpointId().empty() && request.service().empty()
-            && (Request->AllowLongPolling || !longPolling);
+        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty();
         NDiscovery::TDiscoveryPoll poll;
-        if (useCachedResponse && longPolling && !request.snapshot_hash().empty()) {
+        if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
             poll = {request.snapshot_hash(), Request->SslServer()};
             Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
                 system->Send(self, new TEvents::TEvPoisonPill);
@@ -63,7 +62,7 @@ public:
         }
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
             Request->NormalizePath(resolvedDatabase),
-            useCachedResponse, SelfId(), CacheId, std::move(poll)));
+            unfiltered && (Request->AllowLongPolling || !longPolling), SelfId(), CacheId, std::move(poll)));
 
         // request self node info
         Send(GetNameserviceActorId(), new TEvInterconnect::TEvGetNode(SelfId().NodeId()));

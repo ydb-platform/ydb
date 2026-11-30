@@ -390,7 +390,7 @@ namespace NDiscoveryPrivate {
                 if (!poll) {
                     return true;
                 }
-                if (data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok
+                if (waiter.ReturnSerializedMessage && data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok
                         && poll->SnapshotHash == (poll->Ssl ? data.SnapshotHashSsl : data.SnapshotHash)) {
                     return false;
                 }

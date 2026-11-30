@@ -12,13 +12,18 @@
 
 #include <contrib/libs/tcmalloc/tcmalloc/malloc_extension.h>
 
+#include <library/cpp/int128/int128.h>
+
 #include <util/generic/bitops.h>
+#include <util/generic/hash.h>
 #include <util/stream/format.h>
 #include <util/system/backtrace.h>
 
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <mutex>
+#include <utility>
 
 namespace NKikimr::NKqp {
 
@@ -64,10 +69,14 @@ public:
         // uncounted before the release: never more than the tx holds
         const ui64 prevUnits = ExecutionUnits.fetch_sub(executionUnits);
         const ui64 prevExternal = ExternalMemory.fetch_sub(externalMemory);
-        const ui64 prevAllocated = AllocatedMemory.fetch_sub(externalMemory);
-        Y_DEBUG_ABORT_UNLESS(prevUnits >= executionUnits && prevExternal >= externalMemory && prevAllocated >= externalMemory,
-            "TxId: %" PRIu64 ", freeing %" PRIu64 " execution units of %" PRIu64 ", %" PRIu64 " bytes of external memory of %" PRIu64,
-            Tx->TxId, executionUnits, prevUnits, externalMemory, prevExternal);
+        {
+            std::lock_guard lock(MemoryMutex);
+            const ui64 prevAllocated = AllocatedMemory.fetch_sub(externalMemory);
+            Y_DEBUG_ABORT_UNLESS(prevUnits >= executionUnits && prevExternal >= externalMemory && prevAllocated >= externalMemory,
+                "TxId: %" PRIu64 ", freeing %" PRIu64 " execution units of %" PRIu64 ", %" PRIu64 " bytes of external memory of %" PRIu64,
+                Tx->TxId, executionUnits, prevUnits, externalMemory, prevExternal);
+            TotalExtraMemory = std::min(TotalExtraMemory, prevAllocated - externalMemory);
+        }
         Tx->ResourceManager->FreeResources(*Tx, 0, NRm::TKqpResourcesRequest{
             .ExecutionUnits = executionUnits,
             .ExternalMemory = externalMemory,
@@ -94,16 +103,33 @@ public:
             return false;
         }
 
-        Allocated(memorySize);
+        Allocated(memorySize, isOptional);
         return true;
     }
 
     void FreeQuota(ui64 memorySize) override {
         // uncounted before the release: never more than the tx holds
-        const ui64 prev = AllocatedMemory.fetch_sub(memorySize);
-        Y_DEBUG_ABORT_UNLESS(prev >= memorySize, "TxId: %" PRIu64 ", freeing %" PRIu64 " bytes of %" PRIu64 " allocated",
-            Tx->TxId, memorySize, prev);
+        {
+            std::lock_guard lock(MemoryMutex);
+            const ui64 prev = AllocatedMemory.fetch_sub(memorySize);
+            Y_DEBUG_ABORT_UNLESS(prev >= memorySize, "TxId: %" PRIu64 ", freeing %" PRIu64 " bytes of %" PRIu64 " allocated",
+                Tx->TxId, memorySize, prev);
+            TotalExtraMemory -= std::min(TotalExtraMemory, memorySize);
+        }
         Tx->ResourceManager->FreeResources(*Tx, 0, NRm::TKqpResourcesRequest{.Memory = memorySize});
+    }
+
+    void UpdateMemInfo(void* op, ui64 extraMemory, ui32 /* efficiency */) override {
+        std::lock_guard lock(MemoryMutex);
+        if (extraMemory) {
+            const ui64 previous = std::exchange(ExtraMemoryByOperator[op], extraMemory);
+            OperatorsExtraMemory -= previous;
+            OperatorsExtraMemory += extraMemory;
+        } else if (auto it = ExtraMemoryByOperator.find(op); it != ExtraMemoryByOperator.end()) {
+            OperatorsExtraMemory -= it->second;
+            ExtraMemoryByOperator.erase(it);
+        }
+        TotalExtraMemory = static_cast<ui64>(std::min<ui128>(OperatorsExtraMemory, AllocatedMemory.load()));
     }
 
     ui64 GetCurrentQuota() const override {
@@ -124,10 +150,12 @@ public:
 
 private:
     // counted after the grant: never more than the tx holds
-    void Allocated(ui64 bytes) {
+    void Allocated(ui64 bytes, bool isOptional = false) {
+        std::lock_guard lock(MemoryMutex);
         const ui64 allocated = AllocatedMemory.fetch_add(bytes) + bytes;
-        ui64 peak = MaxAllocatedMemory.load();
-        while (peak < allocated && !MaxAllocatedMemory.compare_exchange_weak(peak, allocated)) {
+        MaxAllocatedMemory.store(std::max(MaxAllocatedMemory.load(), allocated));
+        if (isOptional) {
+            TotalExtraMemory += bytes;
         }
     }
 
@@ -135,9 +163,14 @@ private:
     // not returned yet
     std::atomic<ui64> ExecutionUnits = 0;
     std::atomic<ui64> ExternalMemory = 0;
+    // Quota writes and extra-memory accounting are serialized by MemoryMutex.
+    std::mutex MemoryMutex;
     // Memory + ExternalMemory
     std::atomic<ui64> AllocatedMemory = 0;
     std::atomic<ui64> MaxAllocatedMemory = 0;
+    THashMap<void*, ui64> ExtraMemoryByOperator;
+    ui128 OperatorsExtraMemory = 0;
+    ui64 TotalExtraMemory = 0;
 };
 
 // The execution units are taken from the resource manager, the memory - from the compute scheduler
@@ -433,6 +466,10 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
 
     void FreeExtraQuota(ui64 extraSize) override {
         Query->FreeQuota(extraSize);
+    }
+
+    void UpdateMemInfo(void* op, ui64 extraMemory, ui32 efficiency) override {
+        Query->UpdateMemInfo(op, extraMemory, efficiency);
     }
 
     i64 GetExtraMemoryAvailability() const override {

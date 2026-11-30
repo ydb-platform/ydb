@@ -18,6 +18,9 @@ public:
     // Returns true when the limit was raised.
     virtual bool RequestExtraMemory(ui64 bytes, bool isOptional) = 0;
 
+    // Replace the operator's extra-memory report. Report zero to remove the operator's entry.
+    virtual void UpdateMemInfo(void* op, ui64 extraMemory, ui32 efficiency) = 0;
+
     // > 0: bytes that may still be requested; 0: do not request optional memory;
     // < 0: over target, please give |value| bytes back (free memory, then call TryShrinkMemory()).
     virtual i64 GetMemoryAvailability() const = 0;

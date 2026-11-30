@@ -24,8 +24,8 @@ NActors::IActor* CreateKqpQueryManager(TIntrusivePtr<TKqpCounters>& counters, st
 // of the started tasks, see AllocateTasks(); the task and channel quota managers keep it alive and take Memory from it
 // through AllocateQuota() and FreeQuota(). GetCurrentQuota() is what the query holds: Memory + ExternalMemory.
 // Called from compute actors and from the channel service (under its locks), so it must never wait for an actor: its
-// own state is atomics, and the resource manager calls it makes take short mutexes (resource manager, resource broker)
-// and at most post events.
+// own state uses atomics and short mutexes, and the resource manager calls it makes take short mutexes (resource
+// manager, resource broker) and at most post events.
 class IQueryQuotaManager : public NYql::NDq::IMemoryQuotaManager {
 public:
     // The execution units and the external memory (M) of the tasks of a start request. The task and channel quota

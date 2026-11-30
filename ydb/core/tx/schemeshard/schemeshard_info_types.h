@@ -73,6 +73,9 @@ namespace NKikimr {
 namespace NSchemeShard {
 using namespace NTableIndex;
 
+// DELETE schedules conditional erases; MOVE-only settings are handled by compaction.
+bool IsDeleteTtlEnabled(const NKikimrSchemeOp::TTTLSettings& ttl);
+
 class TSchemeShard;
 
 struct TForceShardSplitSettings {
@@ -1054,13 +1057,7 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
     bool HasTTLSettings() const { return TableDescription.HasTTLSettings(); }
     const NKikimrSchemeOp::TTTLSettings& TTLSettings() const { return TableDescription.GetTTLSettings(); }
     bool IsTTLEnabled() const {
-        if (!HasTTLSettings() || !TTLSettings().HasEnabled()) {
-            return false;
-        }
-        const auto& settings = TTLSettings().GetEnabled();
-        return !settings.TiersSize() || AnyOf(settings.GetTiers(), [](const auto& tier) {
-            return tier.HasDelete();
-        });
+        return IsDeleteTtlEnabled(TTLSettings());
     }
 
     NKikimrSchemeOp::TTTLSettings& MutableTTLSettings() {

@@ -3,6 +3,7 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 
 #include <google/protobuf/util/message_differencer.h>
+#include <google/protobuf/text_format.h>
 
 #include <util/generic/algorithm.h>
 
@@ -88,6 +89,96 @@ const TString CoolingTable = R"(
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
+    Y_UNIT_TEST_FLAG(CopyPolicyOverrideReplacesInheritedCooling, WithDelete) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
+        ui64 txId = 100;
+
+        NKikimrSchemeOp::TTableDescription definition;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(CoolingTable, &definition));
+        definition.MutableColumns(1)->SetType("Uint64");
+        auto* sourceTtl = definition.MutableTTLSettings()->MutableEnabled();
+        sourceTtl->SetColumnUnit(NKikimrSchemeOp::TTTLSettings::UNIT_SECONDS);
+        if (WithDelete) {
+            auto* deletion = sourceTtl->AddTiers();
+            deletion->SetApplyAfterSeconds(86400);
+            deletion->MutableDelete();
+        }
+        TestCreateTable(runtime, ++txId, "/MyRoot", definition.DebugString());
+        env.TestWaitNotification(runtime, txId);
+        const auto source = DescribePath(runtime, "/MyRoot/Table", true);
+        const auto& sourceTable = source.GetPathDescription().GetTable();
+        const auto sourcePolicy = sourceTable.GetPartitionConfig().GetTieringPolicy();
+        const auto* updated = FindIfPtr(sourceTable.GetColumns(),
+            [](const auto& column) { return column.GetName() == "updated"; });
+        UNIT_ASSERT(updated);
+        auto expected = RelativePolicy(updated->GetId());
+        expected.MutableRules()->RemoveLast();
+        UNIT_ASSERT_VALUES_UNEQUAL(expected.GetColumnTag(), sourcePolicy.GetColumnTag());
+
+        const ui64 copyTxId = ++txId;
+        auto request = THolder<TEvSchemeShard::TEvModifySchemeTransaction>(
+            CopyTableRequest(copyTxId, "/MyRoot", "Copy", "/MyRoot/Table"));
+        auto* replacement = request->Record.MutableTransaction(0)->MutableCreateTable()
+            ->MutablePartitionConfig()->MutableTieringPolicy();
+        replacement->CopyFrom(expected);
+        replacement->ClearColumnTag();
+        replacement->SetColumnName("updated");
+        replacement->MutableRules(0)->ClearTierId();
+        replacement->MutableRules(0)->SetTierName("archive");
+        const auto sender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.Release());
+        TestModificationResult(runtime, copyTxId);
+        env.TestWaitNotification(runtime, copyTxId);
+        const auto copyShards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Copy");
+        UNIT_ASSERT_VALUES_EQUAL(copyShards.size(), 2);
+
+        const auto checkTtl = [&](const NKikimrSchemeOp::TTableDescription& table) {
+            const auto& ttl = table.GetTTLSettings();
+            if (WithDelete) {
+                UNIT_ASSERT(ttl.HasEnabled());
+                const auto& settings = ttl.GetEnabled();
+                UNIT_ASSERT_VALUES_EQUAL(settings.GetColumnName(), "created");
+                UNIT_ASSERT_VALUES_EQUAL(settings.GetColumnUnit(), NKikimrSchemeOp::TTTLSettings::UNIT_SECONDS);
+                UNIT_ASSERT_VALUES_EQUAL(settings.TiersSize(), 1);
+                UNIT_ASSERT(settings.GetTiers(0).HasDelete());
+                UNIT_ASSERT_VALUES_EQUAL(settings.GetTiers(0).GetApplyAfterSeconds(), 86400);
+                const auto expiry = GetExpireAfter(settings, true);
+                UNIT_ASSERT_C(expiry.IsSuccess(), expiry.GetErrorMessage());
+                UNIT_ASSERT_VALUES_EQUAL(*expiry, TDuration::Days(1));
+            } else {
+                UNIT_ASSERT(ttl.HasDisabled());
+            }
+        };
+        const auto check = [&] {
+            const auto copied = DescribePath(runtime, "/MyRoot/Copy", true);
+            const auto& table = copied.GetPathDescription().GetTable();
+            CheckPolicy(table.GetPartitionConfig(), expected);
+            checkTtl(table);
+            for (const ui64 shard : copyShards) {
+                const auto local = GetDatashardSchema(runtime, shard, copied.GetPathId());
+                CheckPolicy(local.GetPartitionConfig(), expected);
+                checkTtl(local);
+                CheckLocalPolicy(runtime, shard, expected);
+            }
+            const auto original = DescribePath(runtime, "/MyRoot/Table", true);
+            UNIT_ASSERT_VALUES_EQUAL(original.GetPathDescription().GetTable().GetPartitionConfig().DebugString(),
+                sourceTable.GetPartitionConfig().DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(original.GetPathDescription().GetTable().GetTTLSettings().DebugString(),
+                sourceTable.GetTTLSettings().DebugString());
+            for (const ui64 shard : GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table")) {
+                CheckLocalPolicy(runtime, shard, sourcePolicy);
+            }
+        };
+        check();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        for (const ui64 shard : copyShards) {
+            RebootTablet(runtime, shard, sender);
+        }
+        check();
+    }
+
     Y_UNIT_TEST(CoolingPolicyReachesEveryShardAndSurvivesAlterAndRestart) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

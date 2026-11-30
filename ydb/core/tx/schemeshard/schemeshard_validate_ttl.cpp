@@ -19,6 +19,16 @@ static inline NScheme::TTypeInfo GetType(const TTableInfo::TColumn& col) {
 
 }
 
+bool IsDeleteTtlEnabled(const NKikimrSchemeOp::TTTLSettings& ttl) {
+    if (!ttl.HasEnabled()) {
+        return false;
+    }
+    const auto& enabled = ttl.GetEnabled();
+    return !enabled.TiersSize() || AnyOf(enabled.GetTiers(), [](const auto& tier) {
+        return tier.HasDelete();
+    });
+}
+
 bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
@@ -113,10 +123,7 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
             }
         }
 
-        const bool hasDelete = !enabled.TiersSize() || AnyOf(enabled.GetTiers(), [](const auto& tier) {
-            return tier.HasDelete();
-        });
-        if (hasDelete) {
+        if (IsDeleteTtlEnabled(ttl)) {
             const auto expireAfter = GetExpireAfter(enabled, enableDataTiering);
             if (expireAfter.IsFail()) {
                 errStr = expireAfter.GetErrorMessage();

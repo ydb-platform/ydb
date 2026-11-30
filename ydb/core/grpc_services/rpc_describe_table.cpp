@@ -178,6 +178,12 @@ private:
                 const auto& tableDescription = pathDescription.GetTable();
                 // The dump schema format cannot represent generated-column definitions.
                 if (Request_->GetRequestType().GetOrElse("") == "dump") {
+                    if (HasDataTieringSettings(tableDescription)) {
+                        Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
+                            << "Cannot dump table " << TablePath.Quote()
+                            << ": exporting tables with data tiering settings is not supported"));
+                        return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
+                    }
                     for (const auto& column : tableDescription.GetColumns()) {
                         if (column.HasDefaultFromExpression()) {
                             Request_->RaiseIssue(NYql::TIssue(TStringBuilder()

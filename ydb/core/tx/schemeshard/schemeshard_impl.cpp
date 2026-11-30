@@ -1200,9 +1200,10 @@ bool TSchemeShard::GetBindingsRooms(
             return false;
         }
     }
-    if (channelsBinding.size() > TLogoBlobID::MaxChannel + 1) {
+    // Channel 255 is reserved by the local DB cookie allocator.
+    if (channelsBinding.size() > TLogoBlobID::MaxChannel) {
         errorMsg = TStringBuilder() << "Table storage requires " << channelsBinding.size()
-            << " channels, maximum is " << TLogoBlobID::MaxChannel + 1;
+            << " channels, maximum is " << TLogoBlobID::MaxChannel;
         return false;
     }
 

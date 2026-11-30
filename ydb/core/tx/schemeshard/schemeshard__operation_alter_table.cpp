@@ -267,7 +267,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         return nullptr;
     }
 
-    if (copyAlter.HasTTLSettings() && copyAlter.GetTTLSettings().HasEnabled()) {
+    if (IsDeleteTtlEnabled(copyAlter.GetTTLSettings())) {
         for (const auto& [_, childPathId] : path.Base()->GetChildren()) {
             if (!context.SS->PathsById.contains(childPathId)) {
                 continue;

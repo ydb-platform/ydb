@@ -35,6 +35,11 @@ message TEvPartitionScaleStatusChanged {
     required EScaleStatus ScaleStatus = 2;
     optional TPartitionScaleParticipants ParticipatingPartitions = 3;
     optional string SplitBoundary = 4;
+    optional uint64 SplitVersion = 5; // Source topic version at which the split occurred.
+};
+
+message TEvApplyReplicationConfig {
+    optional TPQTabletConfig TabletConfig = 1;
 };
 
 message TBroadcastPartitionError {

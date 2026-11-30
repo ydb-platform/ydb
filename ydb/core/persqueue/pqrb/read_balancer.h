@@ -185,6 +185,11 @@ class TPersQueueReadBalancer : public TActor<TPersQueueReadBalancer>,
     void Handle(TEvPersQueue::TEvStatus::TPtr& ev, const TActorContext& ctx);
 
     void Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, const TActorContext& ctx);
+    bool IsReplicationConfigReady(const NKikimrPQ::TPQTabletConfig& config) const;
+    void TryApplyReplicationConfig(const TActorContext& ctx);
+    NKikimrPQ::TPQTabletConfig PrepareReplicationConfig(const NKikimrPQ::TPQTabletConfig& sourceConfig) const;
+    void ApplyReplicationConfig(const NKikimrPQ::TPQTabletConfig& config, const TActorContext& ctx);
     void Handle(TPartitionScaleRequest::TEvPartitionScaleRequestDone::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvMirrorTopicDescription::TPtr& ev, const TActorContext& ctx);
 
@@ -324,6 +329,8 @@ private:
 
     TPartitionGraph PartitionGraph;
     std::vector<ui32> ActivePartitions;
+
+    TMap<ui64, NKikimrPQ::TPQTabletConfig> ReplicationSchemaChangedQueue;
 
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {

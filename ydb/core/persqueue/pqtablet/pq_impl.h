@@ -203,6 +203,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     void ProcessCheckMessageDeduplicationRequests(const TPartitionId& partitionId);
 
     void Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TBroadcastPartitionError::TPtr& ev, const TActorContext& ctx);
 
     TStructuredMessage LogPrefix() const override;

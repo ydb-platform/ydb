@@ -36,7 +36,6 @@ message TEvPartitionScaleStatusChanged {
     optional TPartitionScaleParticipants ParticipatingPartitions = 3;
     optional string SplitBoundary = 4;
     reserved 5;
-    reserved "SplitVersion";
 };
 
 message TEvApplyReplicationConfig {

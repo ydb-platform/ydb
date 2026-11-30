@@ -21,7 +21,7 @@ class TDescribeSecretRPC : public TRpcSchemeRequestActor<TDescribeSecretRPC, TEv
 public:
     using TBase::TBase;
 
-    void Bootstrap(const TActorContext& ctx) {
+    void Bootstrap() {
         const auto secretPath = Request_->NormalizePath(GetProtoRequest()->path());
 
         if (!AppData()->FeatureFlags.GetEnableReadSecretRpcHandler() || !Request_->GetInternalToken()) {

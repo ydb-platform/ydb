@@ -5,6 +5,7 @@
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
+#include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
@@ -22,6 +23,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
+#include <util/generic/set.h>
 #include <util/string/builder.h>
 #include <util/string/escape.h>
 #include <util/string/printf.h>
@@ -158,6 +160,25 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         }
     }
 
+    using TSourceRecord = std::pair<TString, ui64>;   // PQ producer ID and DataShard change-record order
+
+    auto ObserveRemovedSourceRecords(TTestEnv & env, THashSet<TSourceRecord> & removed) {
+        auto& runtime = env.GetRuntime();
+        THashMap<TActorId, TString> producers;
+        const auto table = env.GetDescription("/Root/source");
+        for (const auto& partition : table.GetPathDescription().GetTablePartitions()) {
+            const auto tablet = partition.GetDatashardId();
+            producers.emplace(ResolveTablet(runtime, tablet), NPQ::NSourceIdEncoding::EncodeSimple(ToString(tablet)));
+        }
+        return runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRemoveRecords>([producers = std::move(producers), &removed](auto& ev) {
+            if (const auto* producer = producers.FindPtr(ev->Recipient)) {
+                for (const auto order : ev->Get()->Records) {
+                    removed.emplace(*producer, order);
+                }
+            }
+        });
+    }
+
     Y_UNIT_TEST(ResultIsDeliveredToOnePartition) {
         TEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
@@ -186,8 +207,9 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         });
         THashSet<TActorId> checkpointPartitions;
         THashSet<TActorId> resultPartitions;
-        TMaybe<ui64> resultOrder;
-        bool resultRemoved = false;
+        TMaybe<TSourceRecord> terminalRecord;
+        THashSet<TSourceRecord> removed;
+        auto removals = ObserveRemovedSourceRecords(env, removed);
         auto writes = runtime.AddObserver<TEvPQ::TEvWrite>([&](TEvPQ::TEvWrite::TPtr& ev) {
             for (const auto& msg : ev->Get()->Msgs) {
                 NKikimrPQClient::TDataChunk chunk;
@@ -201,13 +223,8 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                 } else {
                     UNIT_ASSERT(!msg.SchemaChangeVersion);
                     resultPartitions.insert(ev->GetRecipientRewrite());
-                    resultOrder = msg.SeqNo;
+                    terminalRecord.ConstructInPlace(msg.SourceId, msg.SeqNo);
                 }
-            }
-        });
-        auto removed = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRemoveRecords>([&](auto& ev) {
-            if (resultOrder && Find(ev->Get()->Records, *resultOrder) != ev->Get()->Records.end()) {
-                resultRemoved = true;
             }
         });
         constexpr size_t overloads = 10;
@@ -246,7 +263,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             return Publish(session, "/Root/source", "feed", 0);
         });
         runtime.WaitFor("checksum result acknowledgement", [&] {
-            return resultRemoved;
+            return terminalRecord && removed.contains(*terminalRecord);
         }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(checkpointPartitions.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(resultPartitions.size(), 1);
@@ -679,7 +696,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             env.GetSchemeshardId(streamPath), new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(response->Get()->Record.GetTxId()));
     }
 
-    Y_UNIT_TEST(QueuedKeyRangeCheckpointSeesSplitOnAnotherPartition) {
+    void CheckKeyRangeSplitDuringWrite(bool holdCheckpoint) {
         TEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
@@ -690,42 +707,53 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         auto session = CreateTableSession(env, client);
         CreateKeyRangeChecksumFeed(env, session);
 
-        TEvPersQueue::TEvRequest::TPtr heldRow;
-        bool holdRow = true;
+        TEvPersQueue::TEvRequest::TPtr delayed;
+        bool hold = true;
         TMaybe<TRowVersion> firstCheckpoint;
-        TMaybe<ui64> completedPartitionOrder;
-        THashSet<ui64> acknowledged;
-        bool sawQueuedCheckpoint = false;
+        TMaybe<i64> survivingCheckpointSeqNo;
+        TMaybe<TSourceRecord> otherCheckpoint;
+        THashSet<TSourceRecord> removed;
+        auto removals = ObserveRemovedSourceRecords(env, removed);
+        bool sawInvalidation = false;
+        bool sawResult = false;
         auto writes = runtime.AddObserver<TEvPersQueue::TEvRequest>([&](auto& ev) {
             const auto& part = ev->Get()->Record.GetPartitionRequest();
             for (const auto& cmd : part.GetCmdWrite()) {
                 NKikimrPQClient::TDataChunk chunk;
                 NJson::TJsonValue json;
-                if (holdRow && part.GetPartition() == 0 && cmd.HasData() && chunk.ParseFromString(cmd.GetData()) &&
-                    NJson::ReadJsonTree(chunk.GetData(), &json) && json.Has("key")) {
-                    heldRow = ev.Release();
+                if (!chunk.ParseFromString(cmd.HasSchemaChange() ? cmd.GetSchemaChange().GetData() : cmd.GetData()) ||
+                    !NJson::ReadJsonTree(chunk.GetData(), &json)) {
+                    continue;
+                }
+                if (part.GetPartition() == 0 && json.Has("checksum_checkpoint") && !survivingCheckpointSeqNo) {
+                    UNIT_ASSERT(cmd.HasSchemaChange());
+                    survivingCheckpointSeqNo = cmd.GetSeqNo();
+                }
+                if (hold && part.GetPartition() == 0 && json.Has(holdCheckpoint ? "checksum_checkpoint" : "key")) {
+                    delayed = ev.Release();
                     return;
                 }
-                if (!cmd.HasSchemaChange()) {
-                    continue;
-                }
-                const auto& barrier = cmd.GetSchemaChange();
-                if (!chunk.ParseFromString(barrier.GetData()) || !NJson::ReadJsonTree(chunk.GetData(), &json)) {
-                    continue;
-                }
-                const TRowVersion version(barrier.GetStep(), barrier.GetTxId());
                 if (!firstCheckpoint && part.GetPartition() == 1 && json.Has("checksum_checkpoint")) {
-                    firstCheckpoint = version;
-                    completedPartitionOrder = cmd.GetSeqNo();
-                } else if (part.GetPartition() == 0 && firstCheckpoint && version == *firstCheckpoint) {
-                    UNIT_ASSERT_C(json.Has("checksum_result"), json.GetStringRobust());
-                    UNIT_ASSERT_VALUES_EQUAL(json["checksum_result"]["status"].GetString(), "PRECONDITION_FAILED");
-                    sawQueuedCheckpoint = true;
+                    firstCheckpoint = TRowVersion(cmd.GetSchemaChange().GetStep(), cmd.GetSchemaChange().GetTxId());
+                    otherCheckpoint.ConstructInPlace(cmd.GetSourceId(), cmd.GetSeqNo());
+                }
+                NKikimrChangeExchange::TCdcChecksumResult result;
+                if (part.GetPartition() == 0 && firstCheckpoint && json.Has("checksum_result") &&
+                    NChangeExchange::ParseCdcChecksum(json, result) &&
+                    *firstCheckpoint == TRowVersion(result.GetMeta().GetSnapshotStep(), result.GetMeta().GetSnapshotTxId())) {
+                    if (result.GetStatus() == Ydb::StatusIds::SUCCESS) {
+                        UNIT_ASSERT_C(sawInvalidation, "Successful result overtook the invalidation");
+                        sawResult = true;
+                    } else {
+                        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+                        UNIT_ASSERT(!cmd.HasSchemaChange());
+                        UNIT_ASSERT(survivingCheckpointSeqNo);
+                        UNIT_ASSERT_VALUES_EQUAL(cmd.GetSeqNo(), *survivingCheckpointSeqNo + 1);
+                        UNIT_ASSERT(!sawInvalidation);
+                        sawInvalidation = true;
+                    }
                 }
             }
-        });
-        auto removed = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRemoveRecords>([&](auto& ev) {
-            acknowledged.insert(ev->Get()->Records.begin(), ev->Get()->Records.end());
         });
         THashMap<size_t, THashSet<TActorId>> layouts;
         auto lookups = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
@@ -743,33 +771,43 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto write = runtime.WaitFuture(
             session.ExecuteDataQuery("UPSERT INTO source (key, value) VALUES (1u, 'hold'u)", NYdb::NTable::TTxControl::BeginTx().CommitTx()));
         UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
-        runtime.WaitFor("surviving partition busy with row", [&] {
-            return bool(heldRow);
-        }, TDuration::Seconds(30));
+        if (!holdCheckpoint) {
+            runtime.WaitFor("surviving partition busy with row", [&] {
+                return bool(delayed);
+            }, TDuration::Seconds(30));
+        }
         env.RunCall([&] {
             return Publish(session, "/Root/source", "feed", 1);
         });
         runtime.WaitFor("both shards validated and the other range acknowledged its checkpoint", [&] {
-            return layouts[2].size() == 2 && completedPartitionOrder && acknowledged.contains(*completedPartitionOrder);
+            return delayed && layouts[2].size() == 2 && otherCheckpoint && removed.contains(*otherCheckpoint);
         }, TDuration::Seconds(30));
 
         const TVector<TCell> boundary{ TCell::Make<ui32>(3000000000u) };
         SplitChecksumTopic(env, "/Root/source/feed", 1, TSerializedCellVec::Serialize(boundary));
-        // A second publication refreshes both senders while the first checkpoint is still queued.
+        // A second publication refreshes both senders while the first checkpoint is outstanding.
         env.RunCall([&] {
             return Publish(session, "/Root/source", "feed", 1);
         });
         runtime.WaitFor("both senders observed the split", [&] {
             return layouts[3] == layouts[2];
         }, TDuration::Seconds(30));
-        holdRow = false;
-        runtime.Send(heldRow.Release());
-        runtime.WaitFor("surviving partition invalidated its queued checkpoint", [&] {
-            return sawQueuedCheckpoint;
+        hold = false;
+        runtime.Send(delayed.Release());
+        runtime.WaitFor("surviving partition sent the invalidation and the terminal result", [&] {
+            return sawResult;
         }, TDuration::Seconds(30));
     }
 
-    Y_UNIT_TEST(LostCheckpointAckOnSurvivingKeyRange) {
+    Y_UNIT_TEST(QueuedKeyRangeCheckpointSeesSplitOnAnotherPartition) {
+        CheckKeyRangeSplitDuringWrite(false);
+    }
+
+    Y_UNIT_TEST(InFlightKeyRangeCheckpointSeesSplitOnAnotherPartition) {
+        CheckKeyRangeSplitDuringWrite(true);
+    }
+
+    void CheckLostCheckpointAckOnSurvivingKeyRange(bool reboot) {
         TEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
@@ -789,11 +827,12 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         THashMap<std::pair<TActorId, ui64>, std::pair<ui32, EWrite>> requests;
         TMaybe<i64> checkpointSeqNo;
         TMaybe<i64> invalidationSeqNo;
-        TMaybe<ui64> otherOrder;
+        TMaybe<TSourceRecord> otherCheckpoint;
         TMaybe<TRowVersion> version;
         TAck::TPtr lostCheckpointAck;
         TAck::TPtr lostInvalidationAck;
-        bool otherRemoved = false;
+        THashSet<TSourceRecord> removed;
+        auto removals = ObserveRemovedSourceRecords(env, removed);
         bool resultDelivered = false;
         auto writes = runtime.AddObserver<TEvPersQueue::TEvRequest>([&](auto& ev) {
             const auto& part = ev->Get()->Record.GetPartitionRequest();
@@ -808,9 +847,14 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                 if (json.Has("checksum_checkpoint")) {
                     kind = EWrite::Checkpoint;
                     if (part.GetPartition() == 0) {
-                        UNIT_ASSERT(!checkpointSeqNo);
+                        const TRowVersion checkpoint(cmd.GetSchemaChange().GetStep(), cmd.GetSchemaChange().GetTxId());
+                        if (checkpointSeqNo) {
+                            UNIT_ASSERT(reboot && lostCheckpointAck && !invalidationSeqNo);
+                            UNIT_ASSERT_VALUES_EQUAL(*checkpointSeqNo, cmd.GetSeqNo());
+                            UNIT_ASSERT_VALUES_EQUAL(*version, checkpoint);
+                        }
                         checkpointSeqNo = cmd.GetSeqNo();
-                        version = TRowVersion(cmd.GetSchemaChange().GetStep(), cmd.GetSchemaChange().GetTxId());
+                        version = checkpoint;
                     }
                 } else {
                     UNIT_ASSERT_VALUES_EQUAL(part.GetPartition(), 0);
@@ -821,7 +865,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                     if (result.GetStatus() == Ydb::StatusIds::PRECONDITION_FAILED) {
                         kind = EWrite::Invalidation;
                         UNIT_ASSERT(!invalidationSeqNo);
-                        UNIT_ASSERT(cmd.GetSeqNo() > *checkpointSeqNo);
+                        UNIT_ASSERT_VALUES_EQUAL(cmd.GetSeqNo(), *checkpointSeqNo + 1);
                         invalidationSeqNo = cmd.GetSeqNo();
                     } else {
                         kind = EWrite::Result;
@@ -841,43 +885,59 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             const auto [partition, kind] = it->second;
             requests.erase(it);
             const auto& ack = part.GetCmdWriteResult(part.CmdWriteResultSize() - 1);
-            UNIT_ASSERT(!ack.GetAlreadyWritten());
             if (kind == EWrite::Checkpoint && partition == 1) {
-                otherOrder = ack.GetSeqNo();
+                otherCheckpoint.ConstructInPlace(ack.GetSourceId(), ack.GetSeqNo());
             } else if (kind == EWrite::Checkpoint) {
-                lostCheckpointAck = ev.Release();
+                if (!lostCheckpointAck) {
+                    lostCheckpointAck = ev.Release();
+                }
             } else if (kind == EWrite::Invalidation) {
+                UNIT_ASSERT(!ack.GetAlreadyWritten());
                 lostInvalidationAck = ev.Release();
             } else {
+                UNIT_ASSERT(!ack.GetAlreadyWritten());
                 resultDelivered = true;
-            }
-        });
-        auto removals = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRemoveRecords>([&](auto& ev) {
-            if (otherOrder && Find(ev->Get()->Records, *otherOrder) != ev->Get()->Records.end()) {
-                otherRemoved = true;
             }
         });
         env.RunCall([&] {
             return Publish(session, "/Root/source", "feed", 0);
         });
         runtime.WaitFor("only the surviving range has a pending checkpoint", [&] {
-            return lostCheckpointAck && otherRemoved;
+            return lostCheckpointAck && otherCheckpoint && removed.contains(*otherCheckpoint);
         }, TDuration::Seconds(30));
 
         const TVector<TCell> boundary{ TCell::Make<ui32>(3000000000u) };
         SplitChecksumTopic(env, "/Root/source/feed", 1, TSerializedCellVec::Serialize(boundary));
-        const auto disconnect = [&](const TAck::TPtr& ack) {
-            runtime.Send(new IEventHandle(
-                ack->Recipient, ack->Sender, new TAck("", "", TAck::EErrorCode::PartitionDisconnected, "lost acknowledgement", {})));
+        const auto retry = [&](const TAck::TPtr& ack) {
+            if (reboot) {
+                const auto topic = env.GetDescription("/Root/source/feed/streamImpl");
+                const auto& partitions = topic.GetPathDescription().GetPersQueueGroup().GetPartitions();
+                const auto survivor = FindIf(partitions, [](const auto& p) {
+                    return p.GetPartitionId() == 0;
+                });
+                UNIT_ASSERT(survivor != partitions.end());
+                RebootTablet(runtime, survivor->GetTabletId(), env.GetSender());
+            } else {
+                runtime.Send(new IEventHandle(
+                    ack->Recipient, ack->Sender, new TAck("", "", TAck::EErrorCode::PartitionDisconnected, "lost acknowledgement", {})));
+            }
         };
-        disconnect(lostCheckpointAck);
+        retry(lostCheckpointAck);
         runtime.WaitFor("invalidation persisted on the surviving range", [&] {
             return bool(lostInvalidationAck);
         }, TDuration::Seconds(30));
-        disconnect(lostInvalidationAck);
+        retry(lostInvalidationAck);
         runtime.WaitFor("later result delivered after retrying the invalidation", [&] {
             return resultDelivered;
         }, TDuration::Seconds(30));
+    }
+
+    Y_UNIT_TEST(LostCheckpointAckOnSurvivingKeyRange) {
+        CheckLostCheckpointAckOnSurvivingKeyRange(false);
+    }
+
+    Y_UNIT_TEST(LostCheckpointAckAfterSurvivingTabletReboot) {
+        CheckLostCheckpointAckOnSurvivingKeyRange(true);
     }
 
     enum class ESplitCheckpointStage {
@@ -909,12 +969,14 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(original.GetPQTabletConfig().GetPartitionStrategy().GetPartitionStrategyType()),
             static_cast<int>(NKikimrPQ::TPQTabletConfig::CAN_SPLIT));
 
-        THashSet<ui64> checkpointOrders;
-        THashSet<ui64> removedOrders;
+        THashSet<TSourceRecord> checkpoints;
+        THashSet<TSourceRecord> removed;
+        auto removals = ObserveRemovedSourceRecords(env, removed);
         THashSet<ui32> resultPartitions;
         THashMap<std::pair<TActorId, ui64>, ui32> resultWrites;
-        TVector<Ydb::StatusIds::StatusCode> statuses;
-        TMaybe<ui64> resultOrder;
+        TSet<TRowVersion> invalidated;
+        TRowVersion resultVersion = TRowVersion::Min();
+        TMaybe<TSourceRecord> terminalRecord;
         auto writes = runtime.AddObserver<TEvPQ::TEvWrite>([&](TEvPQ::TEvWrite::TPtr& ev) {
             for (const auto& msg : ev->Get()->Msgs) {
                 NKikimrPQClient::TDataChunk chunk;
@@ -923,20 +985,21 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                     continue;
                 }
                 if (json.Has("checksum_checkpoint")) {
-                    checkpointOrders.insert(msg.SeqNo);
+                    checkpoints.emplace(msg.SourceId, msg.SeqNo);
                 } else {
-                    const auto& result = json["checksum_result"];
-                    Ydb::StatusIds::StatusCode status;
-                    UNIT_ASSERT(Ydb::StatusIds::StatusCode_Parse(result["status"].GetString(), &status));
-                    statuses.push_back(status);
-                    if (!msg.SchemaChangeVersion && status == Ydb::StatusIds::SUCCESS) {
-                        resultOrder = msg.SeqNo;
+                    NKikimrChangeExchange::TCdcChecksumResult result;
+                    UNIT_ASSERT(NChangeExchange::ParseCdcChecksum(json, result));
+                    UNIT_ASSERT(!msg.SchemaChangeVersion);
+                    const TRowVersion version(result.GetMeta().GetSnapshotStep(), result.GetMeta().GetSnapshotTxId());
+                    if (result.GetStatus() == Ydb::StatusIds::PRECONDITION_FAILED) {
+                        invalidated.insert(version);
+                    } else {
+                        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), Ydb::StatusIds::SUCCESS);
+                        terminalRecord.ConstructInPlace(msg.SourceId, msg.SeqNo);
+                        resultVersion = version;
                     }
                 }
             }
-        });
-        auto removed = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRemoveRecords>([&](auto& ev) {
-            removedOrders.insert(ev->Get()->Records.begin(), ev->Get()->Records.end());
         });
         auto resultRequests = runtime.AddObserver<TEvPersQueue::TEvRequest>([&](auto& ev) {
             const auto& request = ev->Get()->Record.GetPartitionRequest();
@@ -977,7 +1040,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         auto loseAck = runtime.AddObserver<NPQ::TEvPartitionWriter::TEvWriteResponse>([&](auto& ev) {
             const auto& part = ev->Get()->Record.GetPartitionResponse();
             if (ev->Get()->IsSuccess() && AnyOf(part.GetCmdWriteResult(), [&](const auto& result) {
-                    return checkpointOrders.contains(result.GetSeqNo());
+                    return checkpoints.contains(TSourceRecord(result.GetSourceId(), result.GetSeqNo()));
                 })) {
                 checkpointAcknowledgements.insert(ev->Recipient);
                 if (stage == ESplitCheckpointStage::LostAcknowledgement) {
@@ -1002,7 +1065,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                 case ESplitCheckpointStage::Captured:
                     return bool(captured);
                 case ESplitCheckpointStage::Delivering:
-                    return snapshot && !delayedWrites.empty() && !checkpointOrders.empty();
+                    return snapshot && !delayedWrites.empty() && !checkpoints.empty();
                 case ESplitCheckpointStage::Published:
                     return snapshot && checkpointAcknowledgements.size() == 4;
                 case ESplitCheckpointStage::LostAcknowledgement:
@@ -1046,29 +1109,25 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto result = runtime.GrabEdgeEvent<NChecksum::TEvResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
         runtime.WaitFor("terminal result delivered after split", [&] {
-            return resultOrder && removedOrders.contains(*resultOrder);
+            return terminalRecord && removed.contains(*terminalRecord);
         }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(resultPartitions.size(), 1);
-        // A lost acknowledgement leaves publication pending. Retrying against
-        // the changed layout invalidates the attempt even after durable emission.
-        UNIT_ASSERT_VALUES_EQUAL(Find(statuses, Ydb::StatusIds::PRECONDITION_FAILED) == statuses.end(),
-            stage == ESplitCheckpointStage::Published);
+        // A lost acknowledgement leaves publication pending, so a retry can emit a layout failure.
+        UNIT_ASSERT_VALUES_EQUAL(invalidated.contains(resultVersion), stage != ESplitCheckpointStage::Published);
 
         // A later attempt captures the children and completes normally.
-        statuses.clear();
+        const auto firstVersion = resultVersion;
         resultPartitions.clear();
         resultWrites.clear();
-        resultOrder.Clear();
+        terminalRecord.Clear();
         env.RunCall([&] {
             return Publish(session, "/Root/source", "feed", 0);
         });
         runtime.WaitFor("next checksum result", [&] {
-            return resultOrder && removedOrders.contains(*resultOrder);
+            return resultVersion > firstVersion && terminalRecord && removed.contains(*terminalRecord);
         }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(resultPartitions.size(), 1);
-        UNIT_ASSERT(AllOf(statuses, [](auto status) {
-            return status == Ydb::StatusIds::SUCCESS;
-        }));
+        UNIT_ASSERT(!invalidated.contains(resultVersion));
     }
 
     Y_UNIT_TEST(SplitAfterMembershipCapture) {
@@ -1082,6 +1141,76 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
     Y_UNIT_TEST(SplitAfterLostCheckpointAcknowledgement) {
         CheckPartitionSplit(ESplitCheckpointStage::LostAcknowledgement);
+    }
+
+    Y_UNIT_TEST(ChildInvalidationReleasesSurvivingCheckpointWorker) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableChecksumTable(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        flags.FeatureFlags.SetEnableTopicAutopartitioningForReplication(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags, true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        THashSet<ui64> workers;
+        auto starts = runtime.AddObserver<TEvService::TEvRunWorker>([&](auto& ev) {
+            workers.insert(TWorkerId::Parse(ev->Get()->Record.GetWorker()).WorkerId());
+        });
+        const auto info = StartReplication(env, 1, "root@builtin", false, false, NKikimrSchemeOp::EIndexTypeGlobal, false, true, {}, 2);
+        runtime.WaitFor("both original workers", [&] {
+            return workers.contains(0) && workers.contains(1);
+        }, TDuration::Minutes(1));
+        const auto description = DescribeReplication(env, info);
+        const TString feed = description->Get()->Record.GetTargets(0).GetSrcStreamName();
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+
+        TVector<TEvPersQueue::TEvRequest::TPtr> delayed;
+        auto hold = runtime.AddObserver<TEvPersQueue::TEvRequest>([&](auto& ev) {
+            const auto& part = ev->Get()->Record.GetPartitionRequest();
+            if (part.GetPartition() == 0 && AnyOf(part.GetCmdWrite(), [](const auto& cmd) {
+                    return cmd.HasSchemaChange();
+                })) {
+                delayed.emplace_back(ev.Release());
+            }
+        });
+        bool survivorWaiting = false;
+        bool childReportedFailure = false;
+        bool survivorCompleted = false;
+        auto reports = runtime.AddObserver<TEvService::TEvSchemaChangeReport>([&](auto& ev) {
+            const auto& report = ev->Get()->Record;
+            if (!report.HasWorker()) {
+                return;
+            }
+            const auto partition = TWorkerId::Parse(report.GetWorker()).WorkerId();
+            if (partition == 1 && report.GetSchema().HasChecksumCheckpoint()) {
+                survivorWaiting = true;
+                if (report.GetCompleted()) {
+                    UNIT_ASSERT(childReportedFailure);
+                    survivorCompleted = true;
+                }
+            } else if (partition > 1 && report.GetSchema().GetChecksumResult().GetStatus() == Ydb::StatusIds::PRECONDITION_FAILED) {
+                childReportedFailure = true;
+            }
+        });
+        env.RunCall([&] {
+            return Publish(session, "/Root/table1", feed, 0);
+        });
+        runtime.WaitFor("surviving worker at checkpoint while other partition has no checkpoint", [&] {
+            return survivorWaiting && !delayed.empty();
+        }, TDuration::Minutes(1));
+        SplitChecksumTopic(env, "/Root/table1/" + feed, 0, TString(1, '\x40'));
+        hold.Remove();
+        for (auto& write : delayed) {
+            runtime.Send(write.Release());
+        }
+        runtime.WaitFor("child invalidation released the surviving worker", [&] {
+            return survivorCompleted;
+        }, TDuration::Minutes(2));
+        const auto finished = DescribeReplication(env, info);
+        const auto& status = finished->Get()->Record.GetTargets(0).GetChecksumStatus();
+        UNIT_ASSERT_VALUES_EQUAL(status.status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT(status.has_finished_at());
+        UNIT_ASSERT(!status.last_results_size());
     }
 
     Y_UNIT_TEST(CheckpointWaitsForFutureWorkers) {

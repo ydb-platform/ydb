@@ -1792,6 +1792,8 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         UNIT_ASSERT(target->GetNodeId());
         response = env.Invoke(request);
         UNIT_ASSERT(!response.GetSuccess());
+        UNIT_ASSERT_C(response.GetStatus(0).GetFailReason() !=
+            NKikimrBlobStorage::TConfigResponse::TStatus::kInsufficientStorageCapacity, response.DebugString());
         checkPlacement(1, "1", 2);
 
         // Different locations with identical disk properties survive update and deletion independently.
@@ -2007,6 +2009,51 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
                         UNIT_ASSERT_EQUAL(kv.second, 8);
                     }
                 } });
+    }
+
+    Y_UNIT_TEST(InsufficientStorageCapacity) {
+        using TStatus = NKikimrBlobStorage::TConfigResponse::TStatus;
+        TEnvironmentSetup env(10, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        NKikimrBlobStorage::TConfigRequest request;
+        env.DefineBox(1, "box", {{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}},
+            env.GetNodes(), request);
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+
+        request.Clear();
+        env.DefineStoragePool(1, 1, "pool", 1, NKikimrBlobStorage::SSD, {}, request);
+        auto response = env.Invoke(request);
+        auto checkCapacity = [](const auto& response) {
+            UNIT_ASSERT_C(!response.GetSuccess(), response.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(response.StatusSize(), 1);
+            const auto& status = response.GetStatus(0);
+            UNIT_ASSERT_C(status.GetFailReason() == TStatus::kInsufficientStorageCapacity, status.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(status.FailParamSize(), 1);
+            UNIT_ASSERT(status.GetFailParam(0).HasGroupMapperError());
+        };
+        checkCapacity(response);
+        UNIT_ASSERT_STRING_CONTAINS(response.GetStatus(0).GetErrorDescription(), "Group fit error");
+
+        // The same pool fits on rotational disks, but leaves too little reserve.
+        request.Clear();
+        request.AddCommand()->MutableUpdateSettings()->AddGroupReserveMin(1000);
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        request.Clear();
+        env.DefineStoragePool(1, 1, "pool", 1, NKikimrBlobStorage::ROT, {}, request);
+        response = env.Invoke(request);
+        checkCapacity(response);
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(0).GetErrorDescription(), "group reserve constraint hit");
+
+        request.SetIgnoreGroupReserve(true);
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        UNIT_ASSERT_C(response.GetStatus(0).GetFailReason() == TStatus::kGeneric, response.DebugString());
+
+        // The pool now exists, so its original config generation is stale.
+        response = env.Invoke(request);
+        UNIT_ASSERT(!response.GetSuccess());
+        UNIT_ASSERT_C(response.GetStatus(0).GetFailReason() == TStatus::kItemConfigGenerationMismatch, response.DebugString());
     }
 
     Y_UNIT_TEST(ExtendBoxAndStoragePool) {

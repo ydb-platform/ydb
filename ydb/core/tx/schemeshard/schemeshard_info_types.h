@@ -3620,7 +3620,7 @@ struct TCdcStreamSettings {
     using EFormat = NKikimrSchemeOp::ECdcStreamFormat;
     using EState = NKikimrSchemeOp::ECdcStreamState;
     using ECompression = NKikimrSchemeOp::ECdcStreamCompression;
-    using EHeartbeatMode = NKikimrSchemeOp::ECdcStreamHeartbeatMode;
+    using EPartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningMode;
 
     #define OPTION(type, name) \
         TSelf&& With##name(type value) && { \
@@ -3640,7 +3640,7 @@ struct TCdcStreamSettings {
     OPTION(bool, TraceIds);
     OPTION(ECompression, Compression);
     OPTION(i32, CompressionLevel);
-    OPTION(EHeartbeatMode, HeartbeatMode);
+    OPTION(EPartitioningMode, PartitioningMode);
 
     #undef OPTION
 };
@@ -3694,7 +3694,7 @@ struct TCdcStreamInfo
             .WithCompressionLevel(desc.HasCompressionLevel()
                 ? desc.GetCompressionLevel()
                 : (desc.GetCompression() == NKikimrSchemeOp::ECdcStreamCompressionZstd ? 3 : 0))
-            .WithHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect)
+            .WithPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
         );
         TPtr alterData = result->CreateNextVersion();
         alterData->State = EState::ECdcStreamStateReady;
@@ -3725,7 +3725,7 @@ struct TCdcStreamInfo
         if (CompressionLevel) {
             desc.SetCompressionLevel(CompressionLevel);
         }
-        desc.SetHeartbeatMode(HeartbeatMode);
+        desc.SetPartitioningMode(PartitioningMode);
     }
 
     void FinishAlter() {

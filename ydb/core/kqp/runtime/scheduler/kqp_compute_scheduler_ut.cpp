@@ -128,6 +128,26 @@ Y_UNIT_TEST_SUITE(KqpReadQuotaRegression) {
 
 Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
 
+    Y_UNIT_TEST(ResumeWithoutActorContext) {
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+        TComputeScheduler scheduler(counters, TOptions{.DelayParams = kDefaultDelayParams});
+        scheduler.SetTotalCpuLimit(1);
+        scheduler.AddOrUpdateDatabase("db", {});
+        scheduler.AddOrUpdatePool("db", "pool", {.CpuLimit = 0});
+        auto query = scheduler.AddOrUpdateQuery("db", "pool", 1, {});
+        auto task = std::make_shared<TSchedulableTask>(query);
+        task->RegisterForResume({});
+        task->IncreaseThrottle();
+        scheduler.UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->FairShare, 0);
+
+        scheduler.AddOrUpdatePool("db", "pool", {.CpuLimit = 1});
+        scheduler.UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->FairShare, 1);
+        UNIT_ASSERT_VALUES_EQUAL(query->ResumeTasks(1), 0);
+        task->DecreaseThrottle();
+    }
+
     Y_UNIT_TEST(PoolsKeepRoundingBalanceWhenDatabaseGetsNoCpu) {
         auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
         TComputeScheduler scheduler(counters, TOptions{.DelayParams = kDefaultDelayParams});

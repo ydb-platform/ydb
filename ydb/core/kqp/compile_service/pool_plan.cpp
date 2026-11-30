@@ -12,6 +12,10 @@ const RE2& SimpleJoin() {
     static const std::string id = R"((?:[a-z_]\w*|`[a-z_]\w*`))";
     static const std::string column = id + R"(\s*\.\s*)" + id;
     static const std::string projection = column + R"((?:\s+AS\s+)" + id + ")?";
+    // The PostgreSQL FDW uses _temp/_pool_<number> for local pools and _temp/_pool_<UUIDv4> for shared pools.
+    // An MVP using an unmodified FDW could recognize these paths in FROM and JOIN to look up a plan template.
+    // KQP would still check the schema for each table before reusing the template.
+    // The current matcher requires a ydb_pg_pool_v1 marker before each path.
     static const std::string relation =
         R"(/\*ydb_pg_pool_v1:([01])\*/`((?:/[a-z0-9_-]+)*/_temp/[a-z0-9_-]+|_temp/[a-z0-9_-]+)`\s+AS\s+)" + id;
     static const std::string order = column + R"((?:\s+(?:ASC|DESC))?)";

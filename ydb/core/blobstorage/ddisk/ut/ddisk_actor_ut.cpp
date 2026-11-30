@@ -3863,6 +3863,35 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
     }
 
+    // https://github.com/ydb-platform/ydb/issues/60344
+    // A persistent buffer may own more chunks than the configured MaxChunks (e.g. MaxChunks was lowered
+    // across a restart, or InitChunks > MaxChunks). The free space must stay in [0, 1] and the erase
+    // reply must not abort the process.
+    Y_UNIT_TEST(PersistentBufferFreeSpaceWhenOwnedChunksExceedMaxChunks) {
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat format;
+        format.MaxChunks = 2;
+        format.InitChunks = PersistentBufferInitChunks;
+        UNIT_ASSERT(format.MaxChunks < format.InitChunks);
+        const auto disk = ctx.CreateDDisk(96, 1, format);
+        const auto creds = Connect(ctx, disk.PBServiceId, 100, 1);
+        const auto actorId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
+
+        SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvErasePersistentBuffer(creds, 10));
+        auto erase = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        ctx.SendPDiskResponse(disk, *erase, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+
+        UNIT_ASSERT(ctx.Runtime.WrapInActorContext(actorId, [](IActor* actor) {
+            auto* ddisk = static_cast<NDDisk::TDDiskActor*>(actor);
+            UNIT_ASSERT_GT(ddisk->PersistentBufferSpaceAllocator.OwnedChunks.size(),
+                ddisk->PersistentBufferFormat.MaxChunks);
+            const double freeSpace = ddisk->GetPersistentBufferFreeSpace();
+            UNIT_ASSERT_GE(freeSpace, 0.0);
+            UNIT_ASSERT_LE(freeSpace, 1.0);
+        }));
+    }
+
     Y_UNIT_TEST(PoisonFailsReservationWaitersBeforeGone) {
         TTestContext ctx;
         NDDisk::NTesting::IgnoreShutdownChunkForget(ctx.Runtime);

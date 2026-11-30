@@ -1,6 +1,7 @@
 LIBRARY()
 
 SRCS(
+    async_backoff.cpp
     actor_monotonic_time_provider.cpp
     actor_monotonic_time_provider.h
     activeactors.h
@@ -50,6 +51,7 @@ SRCS(
     queue_inplace.h
     queue_oneone_inplace.h
     random.cpp
+    shared_backoff.cpp
     simple_cache.h
     source_location.cpp
     spsc_circular_queue.h
@@ -68,6 +70,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/library/actors/async
     ydb/library/actors/core
     ydb/library/actors/util
     ydb/library/actors/wilson

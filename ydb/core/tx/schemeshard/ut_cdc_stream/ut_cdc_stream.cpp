@@ -487,7 +487,12 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         )");
         env.TestWaitNotification(runtime, txId);
 
-        for (const auto& rp : {TDuration::Hours(12), TDuration::Days(7), TDuration::Seconds(TSchemeShard::MaxPQLifetimeSeconds), TDuration::Days(60)}) {
+        for (const auto& rp : {
+            TDuration::Hours(12),
+            TDuration::Days(7),
+            TDuration::Seconds(TSchemeShard::MaxPQLifetimeSeconds),
+            TDuration::Days(60),
+        }) {
             const auto status = rp.Seconds() <= TSchemeShard::MaxPQLifetimeSeconds
                 ? NKikimrScheme::StatusAccepted
                 : NKikimrScheme::StatusInvalidParameter;
@@ -516,7 +521,11 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // The CDC request uses uint64, while the generated topic config uses int32.
         // The overflow value would become a valid one-day retention if narrowed first.
         constexpr ui64 overflowingRetention = (ui64(1) << 32) + 86400;
-        for (const ui64 retention : {ui64(0), ui64(TSchemeShard::MaxPQLifetimeSeconds) + 1, overflowingRetention}) {
+        for (const ui64 retention : {
+            ui64(0),
+            ui64(TSchemeShard::MaxPQLifetimeSeconds) + 1,
+            overflowingRetention,
+        }) {
             const TString streamName = TStringBuilder() << "InvalidRetention" << retention;
             TestCreateCdcStream(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
                 TableName: "Table"

@@ -275,12 +275,14 @@ public:
             }
         }
         if (alter.HasPartitionPerTablet()) {
-            ui32 maxPartsPerTablet = alter.GetPartitionPerTablet();
+            const ui32 maxPartsPerTablet = alter.GetPartitionPerTablet();
             // A value inherited unchanged from the stored config may predate
             // the cap (older versions had no upper bound); reject only a
             // genuine change above the cap.
-            if (!maxPartsPerTablet || (maxPartsPerTablet > TSchemeShard::MaxPQTabletPartitionsCount
-                    && maxPartsPerTablet != topic->MaxPartsPerTablet)) {
+            const bool isZero = maxPartsPerTablet == 0;
+            const bool isStoredValue = maxPartsPerTablet == topic->MaxPartsPerTablet;
+            const bool aboveCap = maxPartsPerTablet > TSchemeShard::MaxPQTabletPartitionsCount;
+            if (isZero || (aboveCap && !isStoredValue)) {
                 errStr = Sprintf("Invalid partition per tablet count specified: %u", maxPartsPerTablet);
                 return nullptr;
             }
@@ -1238,10 +1240,11 @@ public:
         // PQTabletConfig at all). Such a value may predate the cap (older
         // versions truncated the field to ui32); enforce the cap only when
         // the alter changes it.
-        if (partConfig.GetWriteSpeedInBytesPerSecond() != tabletConfig.GetPartitionConfig().GetWriteSpeedInBytesPerSecond()
-                && partConfig.GetWriteSpeedInBytesPerSecond() > TSchemeShard::MaxPQWriteSpeedPerPartition) {
+        const ui64 writeSpeed = partConfig.GetWriteSpeedInBytesPerSecond();
+        const bool writeSpeedChanged = writeSpeed != tabletConfig.GetPartitionConfig().GetWriteSpeedInBytesPerSecond();
+        if (writeSpeedChanged && writeSpeed > TSchemeShard::MaxPQWriteSpeedPerPartition) {
             errStr = TStringBuilder() << "Invalid write speed"
-                << ": specified: " << partConfig.GetWriteSpeedInBytesPerSecond() << "bps"
+                << ": specified: " << writeSpeed << "bps"
                 << ", max: " << TSchemeShard::MaxPQWriteSpeedPerPartition << "bps";
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;

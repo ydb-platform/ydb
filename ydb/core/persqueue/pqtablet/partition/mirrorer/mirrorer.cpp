@@ -446,7 +446,8 @@ void TMirrorer::Handle(TEvPQ::TEvUpdateCounters::TPtr& /*ev*/, const TActorConte
 
 void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, const TActorContext& ctx) {
     const auto& tabletConfig = ev->Get()->Config;
-    if (NewTabletConfig && NewTabletConfig->GetVersion() <= tabletConfig.GetReplicatedConfigVersion()) {
+    if (NewTabletConfig && tabletConfig.HasReplicatedConfigVersion()
+        && NewTabletConfig->GetVersion() <= tabletConfig.GetReplicatedConfigVersion()) {
         NewTabletConfig = Nothing();
     }
     bool equalConfigs = google::protobuf::util::MessageDifferencer::Equals(

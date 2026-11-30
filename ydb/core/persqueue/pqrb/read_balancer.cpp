@@ -1128,7 +1128,8 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, 
     }
 
     const auto& sourceConfig = record.GetTabletConfig();
-    if (sourceConfig.GetVersion() <= TabletConfig.GetReplicatedConfigVersion()) {
+    if (TabletConfig.HasReplicatedConfigVersion()
+        && sourceConfig.GetVersion() <= TabletConfig.GetReplicatedConfigVersion()) {
         return;
     }
 
@@ -1168,7 +1169,8 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
     }
 
     const ui64 appliedVersion = TabletConfig.GetReplicatedConfigVersion();
-    while (!ReplicationSchemaChangedQueue.empty() && ReplicationSchemaChangedQueue.begin()->first <= appliedVersion) {
+    while (TabletConfig.HasReplicatedConfigVersion() && !ReplicationSchemaChangedQueue.empty()
+        && ReplicationSchemaChangedQueue.begin()->first <= appliedVersion) {
         ReplicationSchemaChangedQueue.erase(ReplicationSchemaChangedQueue.begin());
     }
     if (ReplicationSchemaChangedQueue.empty()) {

@@ -1780,7 +1780,8 @@ class GnuCompiler(Compiler):
                     self.optimize = '-Os'
 
                 # Generate sections with address significance tables for ICF linker pass
-                if self.tc.is_clang and self.tc.version_at_least(7):
+                # Cadence's Xtensa assembler does not support address significance directives.
+                if self.tc.is_clang and self.tc.version_at_least(7) and not self.target.is_xtensa:
                     self.c_foptions.extend(['-faddrsig'])
             else:
                 self.optimize = '-O3'
@@ -2556,6 +2557,10 @@ class CudaToolkit(object):
             required_host_version='11.8',
         ),
     }
+    # CUDA toolkits available only for Linux x86-64 builds.
+    LINUX_X86_64 = {
+        '13.5': CudaSdk(host_tools_json='cuda_13.5.json', target_sdk_json='cuda_target_13.5.json'),
+    }
     WINDOWS_X86_64 = {
         '11.4': CudaSdk(host_tools_json='cuda_11.4.json', target_sdk_json=None),
     }
@@ -2575,7 +2580,12 @@ class CudaToolkit(object):
         if not (host.is_linux_x86_64 or host.is_linux_armv8 or host.is_linux_armv9a):
             return {}
         if target.is_linux_x86_64:
-            return cls.with_aliases(cls.LINUX)
+            sdks = dict(cls.LINUX)
+            # LINUX_X86_64 toolkits ship only x86-64 host tools.
+            # An ARM host needs ARM tools even when cross-compiling for an x86-64 target.
+            if host.is_linux_x86_64:
+                sdks.update(cls.LINUX_X86_64)
+            return cls.with_aliases(sdks)
         if target.is_linux_armv8 or target.is_linux_armv9a:
             sdks = dict(cls.LINUX)
             sdks.update(cls.LEGACY_JETPACK)
@@ -2745,6 +2755,7 @@ class Cuda(object):
         self.cuda_target_root.emit()
         self.cuda_version.emit()
         self.cuda_architectures.emit()
+        emit('CUDA_ARCHITECTURES_FROM_USER', self.cuda_architectures.from_user)
         self.use_arcadia_cuda.emit()
         self.use_arcadia_cuda_host_compiler.emit()
         self.cuda_sanitize.emit()

@@ -291,6 +291,7 @@ class TDataShard
     friend class TDataShardEngineHost;
     friend class TExecuteKqpScanTxUnit;
     friend class TAlterTableUnit;
+    friend class TFinalizeBuildIndexUnit;
     friend class TTableScan;
     friend class TKqpScan;
 
@@ -2957,7 +2958,8 @@ private:
 
         void DoSplit(const TActorContext& ctx) {
             Y_ENSURE(DstTabletIds);
-            Worker = ctx.Register(CreateChangeExchangeSplit(Self, TVector<ui64>(DstTabletIds.begin(), DstTabletIds.end())));
+            Worker = ctx.Register(CreateChangeExchangeSplit(Self, TVector<ui64>(DstTabletIds.begin(), DstTabletIds.end()),
+                *Self->SrcSplitDescription));
             Acked = false;
         }
 

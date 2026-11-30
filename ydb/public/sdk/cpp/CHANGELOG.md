@@ -1,3 +1,9 @@
+## v3.28.0
+
+* Fixed Topic producers to retry temporary overloads within the configured limits and reroute writes from inactive partitions.
+
+* Fixed endpoint pessimization percentages so unhealthy endpoint pools trigger discovery correctly, including pools with more than 100 endpoints.
+
 * Added draft `TTabletClient::ReassignTablets()` and `TReassignTabletsOperation`, with progress available through `TOperationClient::Get()`.
 
 * Added `TOperation::HasMetadata()` to check whether operation metadata is available.

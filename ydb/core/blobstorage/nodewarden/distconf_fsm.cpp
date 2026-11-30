@@ -180,10 +180,12 @@ namespace NKikimr::NStorage {
         // The previous root may have lost a selfheal actor mid-reconfiguration.
         // Pull fresh statuses even if Sentinel has observed no node changes.
         StartStateStorageSelfHealRefresh();
+        RefreshStaticGroupRepairs();
     }
 
     void TDistributedConfigKeeper::UnbecomeRoot() {
         AbortRootProbe();
+        StopStaticGroupRepairs();
         CancelStateStorageSelfHealRefresh();
         StateStorageSelfHealRefreshStarted = false;
         if (StateStorageSelfHealActor) {
@@ -443,7 +445,7 @@ namespace NKikimr::NStorage {
             }
         }
         const bool configQuorum = HasConfigQuorum(quorumConfig, successfulDisks, TBridgePileId(),
-            *Cfg, false, &err);
+            *Cfg, nullptr, &err);
 
         YDB_LOG_DEBUG("ProcessCollectConfigs",
             {"marker", "NWDC31"},
@@ -548,7 +550,7 @@ namespace NKikimr::NStorage {
                     && IsBootstrapProposition(r.Config) && !ValidateConfig(r.Config)
                     && HasDiskQuorum(r.Config, *havingDisksPtr, TBridgePileId(), *Cfg, nullptr, "bootstrap");
                 if (published || bootstrapQuorum
-                    || HasConfigQuorum(r.Config, *havingDisksPtr, TBridgePileId(), *Cfg, false)) {
+                    || HasConfigQuorum(r.Config, *havingDisksPtr, TBridgePileId(), *Cfg)) {
                     admittedConfigs.insert(meta);
                     const ui64 generation = r.Config.GetGeneration();
                     auto& [committed, configPtr] = configsWithQuorum[generation];
@@ -628,7 +630,7 @@ namespace NKikimr::NStorage {
                     }
                 });
                 if (requiredParents.contains(meta)
-                    || HasConfigQuorum(config, possibleDisks, TBridgePileId(), *Cfg, false)) {
+                    || HasConfigQuorum(config, possibleDisks, TBridgePileId(), *Cfg)) {
                     if (const auto error = ValidateConfig(config)) {
                         return {.ErrorReason = TStringBuilder() << "Invalid possibly chosen configuration: " << *error};
                     }
@@ -691,9 +693,11 @@ namespace NKikimr::NStorage {
         }
 
         if (recoveryProposal) {
+            // The ancestry check found the immediate parent as an independent record in this collection.
+            const auto& parent = persistentConfigs.at(TStorageConfigMeta(recoveryProposal->GetPrevConfig())).Config;
             return {.RecoveredConfig = *persistedConfig,
                     .RequiresRecoveryProposition = true,
-                    .PropositionBase = *recoveryProposal,
+                    .PropositionBase = parent,
                     .ConfigToPropose = *recoveryProposal};
         }
 
@@ -703,7 +707,7 @@ namespace NKikimr::NStorage {
                 emptyDisks.emplace_back(TNodeIdentifier(disk.GetNodeId()), disk.GetPath(),
                     disk.HasGuid() ? std::make_optional(disk.GetGuid()) : std::nullopt);
             }
-            if (!HasConfigQuorum(*StorageConfig, emptyDisks, TBridgePileId(), *Cfg, false)) {
+            if (!HasConfigQuorum(*StorageConfig, emptyDisks, TBridgePileId(), *Cfg)) {
                 THashSet<std::pair<TNodeIdentifier, TString>> readableDrives;
                 for (const auto& [node, path, guid] : emptyDisks) {
                     readableDrives.emplace(node, path);
@@ -848,7 +852,7 @@ namespace NKikimr::NStorage {
             finishWithError("Configuration changed while proposing; configuration recovery is required");
             ScheduleConfigRecovery();
         } else if (TStringStream err; HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(),
-                *Cfg, proposition.MindPrev, &err)) {
+                *Cfg, proposition.MindPrev ? proposition.Base.get() : nullptr, &err)) {
             // apply configuration and spread it
             if (advancesConflict || proposition.RecoveryProposition) {
                 ConfigRecoveryRequired = false;
@@ -856,7 +860,7 @@ namespace NKikimr::NStorage {
             ApplyCommittedStorageConfig(proposition.StorageConfig);
 
             // this proposition came from actor -- we notify that actor and finish operation
-            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::nullopt));
+            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(proposition.StorageConfig)));
         } else {
             YDB_LOG_DEBUG("No quorum for ProposedStorageConfig",
                 {"marker", "NWDC47"},
@@ -1012,7 +1016,6 @@ namespace NKikimr::NStorage {
                 && !bootstrap && !task.TargetedPropositionAdmitted) {
                 const auto containsSelf = [this](const auto& node) { return node.GetNodeId() == SelfNode.NodeId(); };
                 if (!task.Request.HasCookie() || !task.Request.HasTaskId() || !proposed.HasPrevConfig()
-                    || std::ranges::any_of(proposed.GetPrevConfig().GetAllNodes(), containsSelf)
                     || !std::ranges::any_of(proposed.GetAllNodes(), containsSelf)) {
                     auto *status = task.Response.MutableProposeStorageConfig()->AddStatus();
                     SelfNode.Serialize(status->MutableNodeId());
@@ -1222,7 +1225,7 @@ namespace NKikimr::NStorage {
         auto addPerDiskConfig = [&](const TEvGather::TCollectConfigs::TPersistentConfig& item, auto addFunc, auto& set,
                 const auto& nodesToIgnore, bool configValidated) {
             const auto& config = item.GetConfig();
-            if (metadataOnly && !configValidated && !CheckFingerprint(config)) {
+            if (!configValidated && !CheckFingerprint(config)) {
                 for (const auto& disk : item.GetDisks()) {
                     if (!nodesToIgnore.contains(TNodeIdentifier(disk.GetNodeId()))) {
                         response->AddErrors()->CopyFrom(disk);
@@ -1435,7 +1438,7 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> TDistributedConfigKeeper::StartProposition(NKikimrBlobStorage::TStorageConfig *configToPropose,
-            const NKikimrBlobStorage::TStorageConfig *propositionBase, TActorId actorId, bool mindPrev,
+            TStorageConfigPtr propositionBase, TActorId actorId, bool mindPrev,
             bool advancesConflictingGeneration, bool recoveryProposition) {
         // ensure we are not proposing any other config right now
         Y_ABORT_UNLESS(!CurrentProposition);
@@ -1444,19 +1447,13 @@ namespace NKikimr::NStorage {
             if (!CheckFingerprint(*configToPropose)) {
                 return "Recovery proposition fingerprint is incorrect";
             }
-            propositionBase = configToPropose->HasPrevConfig() ? &configToPropose->GetPrevConfig() : nullptr;
         } else {
-            if (propositionBase) {
-                if (propositionBase->GetGeneration() == configToPropose->GetGeneration()) {
-                    configToPropose->SetGeneration(propositionBase->GetGeneration() + 1);
-                } else {
-                    Y_VERIFY_S(propositionBase->GetGeneration() < configToPropose->GetGeneration(),
-                        "PropositionBase# " << NKikimr::SecureDebugString(*propositionBase)
-                        << " ConfigToPropose# " << NKikimr::SecureDebugString(*configToPropose));
-                }
-
-                configToPropose->MutablePrevConfig()->CopyFrom(*propositionBase);
-                configToPropose->MutablePrevConfig()->ClearPrevConfig();
+            if (propositionBase->GetGeneration() == configToPropose->GetGeneration()) {
+                configToPropose->SetGeneration(propositionBase->GetGeneration() + 1);
+            } else {
+                Y_VERIFY_S(propositionBase->GetGeneration() < configToPropose->GetGeneration(),
+                    "PropositionBase# " << NKikimr::SecureDebugString(*propositionBase)
+                    << " ConfigToPropose# " << NKikimr::SecureDebugString(*configToPropose));
             }
 
             if (StorageConfig->GetGeneration()) {
@@ -1464,10 +1461,11 @@ namespace NKikimr::NStorage {
                 configToPropose->SetGeneration(Max(configToPropose->GetGeneration(), observedGeneration + 1));
             }
 
-            if (auto error = TransformConfigBeforeCommit(configToPropose)) {
+            if (auto error = TransformConfigBeforeCommit(configToPropose, *propositionBase)) {
                 return error;
             }
 
+            SetStorageConfigParent(*configToPropose, *propositionBase);
             UpdateFingerprint(configToPropose);
         }
 
@@ -1485,26 +1483,23 @@ namespace NKikimr::NStorage {
         YDB_LOG_INFO("StartProposition",
             {"marker", "NWDC60"},
             {"configToPropose", *configToPropose},
-            {"propositionBase", propositionBase},
+            {"propositionBase", propositionBase.get()},
             {"storageConfig", StorageConfig.get()},
             {"actorId", actorId});
 
-        if (propositionBase) {
-            if (auto error = ValidateConfig(*propositionBase)) {
-                return TStringBuilder() << "failed to propose configuration, base config contains errors: " << *error;
-            }
-            if (auto error = ValidateConfigUpdate(*propositionBase, *configToPropose)) {
-                return TStringBuilder() << "incorrect config proposed: " << *error
-                    << " Base# " << NKikimr::SecureDebugString(*propositionBase)
-                    << " Proposed# " << NKikimr::SecureDebugString(*configToPropose);
-            }
-        } else if (auto error = ValidateConfig(*configToPropose)) {
-            return TStringBuilder() << "incorrect config proposed: " << *error;
+        if (auto error = ValidateConfig(*propositionBase)) {
+            return TStringBuilder() << "failed to propose configuration, base config contains errors: " << *error;
+        }
+        if (auto error = ValidateConfigUpdate(*propositionBase, *configToPropose)) {
+            return TStringBuilder() << "incorrect config proposed: " << *error
+                << " Base# " << NKikimr::SecureDebugString(*propositionBase)
+                << " Proposed# " << NKikimr::SecureDebugString(*configToPropose);
         }
 
         // remember proposition
         CurrentProposition.emplace(TProposition{
             .StorageConfig = *configToPropose,
+            .Base = std::move(propositionBase),
             .ActorId = actorId,
             .MindPrev = mindPrev,
             .ConfigRecoveryGeneration = ConfigRecoveryGeneration,

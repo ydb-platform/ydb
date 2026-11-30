@@ -70,6 +70,13 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(output->Reopens, 1);
     }
 
+    Y_UNIT_TEST(MutationErrorSummaryIncludesStatusAndIssue) {
+        TDiagnosticStore store("boot");
+        store.Log("error", R"({"event":"mutation_outcome","message":"Mutation completed","status":"INTERNAL_ERROR","issues":"No quorum"})", TInstant::Seconds(1));
+        const auto logs = store.ReadLogs({}, "error");
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["summary"].GetString(), "mutation_outcome · Mutation completed · INTERNAL_ERROR: No quorum");
+    }
+
     Y_UNIT_TEST(RetentionAndCursorsReportEvictionAndBootGaps) {
         TDiagnosticStore store("boot");
         for (ui64 n = 1; n <= 1005; ++n) {

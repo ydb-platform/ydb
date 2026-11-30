@@ -32,6 +32,7 @@ PEERDIR(
     ydb/core/base
     ydb/core/docapi
     ydb/core/external_sources
+    ydb/core/kqp/common/pg_policy
     ydb/core/kqp/common/simple
     ydb/core/kqp/expr_nodes
     ydb/core/kqp/opt/cbo
@@ -84,6 +85,7 @@ PEERDIR(
     yql/essentials/sql/v1/translation
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber
+    yql/essentials/utils
     yql/essentials/utils/log
 )
 

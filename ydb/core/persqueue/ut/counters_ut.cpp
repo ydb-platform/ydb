@@ -222,7 +222,7 @@ Y_UNIT_TEST_TWIN(PartitionCountersConfigChange, firstClass) {
     const auto readSli = [&] {
         return NMonitoring::ToJson(*GetServiceCounters(tc.Runtime->GetAppData(0).Counters, "pqproxy|SLI"));
     };
-    TString sliBeforeDisable;
+    TString sliWhileDisabled;
     const auto checkCounters = [&](bool enabled) {
         NJson::TJsonValue json;
         const auto output = NMonitoring::ToJson(*tc.Runtime->GetAppData(0).Counters);
@@ -252,16 +252,17 @@ Y_UNIT_TEST_TWIN(PartitionCountersConfigChange, firstClass) {
             UNIT_ASSERT_C(exported.contains(name), name);
         }
         if (!enabled) {
-            UNIT_ASSERT_VALUES_EQUAL(readSli(), sliBeforeDisable);
+            UNIT_ASSERT_VALUES_EQUAL(readSli(), sliWhileDisabled);
         }
         UNIT_ASSERT_VALUES_EQUAL(hasWrittenBytes, enabled);
         UNIT_ASSERT_VALUES_EQUAL(hasWrittenBytesFromDC, enabled && !firstClass);
     };
     checkCounters(true);
-    sliBeforeDisable = readSli();
 
     parameters.metricsLevel = METRICS_LEVEL_DISABLED;
     PQTabletPrepare(parameters, {}, tc);
+    // Persisting the config is counted before the partition applies the disabled level.
+    sliWhileDisabled = readSli();
     checkCounters(false);
     CmdWrite(0, "sourceid1", TestData(), tc, false);
     PQGetPartInfo(0, 20, tc);
@@ -274,7 +275,7 @@ Y_UNIT_TEST_TWIN(PartitionCountersConfigChange, firstClass) {
     CmdWrite(0, "sourceid2", TestData(), tc, false);
     PQGetPartInfo(0, 30, tc);
     checkCounters(true);
-    UNIT_ASSERT(readSli() != sliBeforeDisable);
+    UNIT_ASSERT(readSli() != sliWhileDisabled);
 }
 
 Y_UNIT_TEST(Partition) {
@@ -1068,6 +1069,13 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
         UNIT_ASSERT_C(jsonStart != TString::npos, response->Answer);
         NJson::TJsonValue json;
         UNIT_ASSERT_C(NJson::ReadJsonTree(TStringBuf(response->Answer).SubStr(jsonStart), &json), response->Answer);
+        UNIT_ASSERT_C(json.IsMap(), response->Answer);
+        if (!json.Has("sensors")) {
+            // The encoder emits {} when there are no metrics.
+            UNIT_ASSERT_C(json.GetMapSafe().empty(), response->Answer);
+            json["sensors"] = NJson::TJsonValue(NJson::JSON_ARRAY);
+        }
+        UNIT_ASSERT_C(json["sensors"].IsArray(), response->Answer);
         return json;
     }
 

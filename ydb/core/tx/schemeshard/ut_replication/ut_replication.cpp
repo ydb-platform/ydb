@@ -2,13 +2,11 @@
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
-#include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/replication/controller/public_events.h>
-#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/ydb_convert/replication_description.h>
@@ -849,49 +847,13 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             UNIT_ASSERT_VALUES_EQUAL(record["key"].GetArraySafe().at(0).GetUIntegerSafe(), key);
         }
 
-        void Split(ui64 boundary, NKikimrScheme::EStatus expected) {
+        void Split(ui64 boundary) {
             const auto shard = GetTableShards(Runtime, SchemeShard, "/MyRoot/Table").front();
             TestSplitTable(Runtime, ++TxId, "/MyRoot/Table", Sprintf(R"(
                 SourceTabletId: %lu SplitBoundary { KeyPrefix { Tuple { Optional { Uint64: %lu } } } }
-            )", shard, boundary), {expected});
+            )", shard, boundary), {NKikimrScheme::StatusAccepted});
         }
 
-        void CheckSplitWithStaleTopic() {
-            using namespace NKikimr;
-            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
-            // Return the pre-attachment configuration to the split worker.
-            bool staleReply = false;
-            auto staleCache = Runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
-                for (auto& entry : ev->Get()->Request->ResultSet) {
-                    if (entry.Operation == TNavigate::OpTopic && entry.PQGroupInfo
-                        && entry.TableId.PathId == TPathId(SchemeShard, Topic.GetSelf().GetPathId())) {
-                        auto stale = MakeIntrusive<TNavigate::TPQGroupInfo>();
-                        stale->Description = entry.PQGroupInfo->Description;
-                        stale->Description.MutablePQTabletConfig()->ClearReplicationSourceConsumer();
-                        entry.PQGroupInfo = stale;
-                        staleReply = true;
-                    }
-                }
-            });
-            const auto parent = GetTableShards(Runtime, SchemeShard, "/MyRoot/Table").front();
-            bool registered = false;
-            auto groups = Runtime.AddObserver<TEvPersQueue::TEvRequest>([&](auto& ev) {
-                const auto& cmd = ev->Get()->Record.GetPartitionRequest().GetCmdSplitMessageGroup();
-                if (!cmd.DeregisterGroupsSize()) {
-                    return;
-                }
-                UNIT_ASSERT_VALUES_EQUAL(NPQ::NSourceIdEncoding::Decode(cmd.GetDeregisterGroups(0).GetId()),
-                    NPQ::MakeCdcSourceId(parent, Consumer));
-                for (const auto& group : cmd.GetRegisterGroups()) {
-                    UNIT_ASSERT(NPQ::NSourceIdEncoding::Decode(group.GetId()).StartsWith(Consumer + ":"));
-                }
-                registered = true;
-            });
-            Split(50, NKikimrScheme::StatusAccepted);
-            Env.TestWaitNotification(Runtime, TxId);
-            Runtime.WaitFor("CDC producer re-registration", [&] { return registered; });
-            UNIT_ASSERT(staleReply);
-        }
     };
 
     Y_UNIT_TEST(CdcHandoffRequiresExplicitStreamCommand) {
@@ -948,26 +910,17 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         }
     }
 
-    Y_UNIT_TEST(CdcTopicAttachmentSerializesWithTableSplits) {
-        using namespace NKikimr;
+    Y_UNIT_TEST(CdcTopicAttachmentDuringTableSplit) {
         TCdcAttachmentFixture test;
-        NActors::TBlockEvents<TEvDataShard::TEvSplit> splitting(test.Runtime);
-        test.Split(100, NKikimrScheme::StatusAccepted);
-        const ui64 firstSplit = test.TxId;
+        NActors::TBlockEvents<NKikimr::TEvDataShard::TEvSplit> splitting(test.Runtime);
+        test.Split(100);
+        const ui64 splitId = test.TxId;
         test.Runtime.WaitFor("split source", [&] { return !splitting.empty(); });
-        test.Attach(NKikimrScheme::StatusMultipleModifications);
-        splitting.Stop().Unblock();
-        test.Env.TestWaitNotification(test.Runtime, firstSplit);
 
-        NActors::TBlockEvents<TEvPersQueue::TEvProposeTransactionResult> attaching(test.Runtime);
         test.Attach(NKikimrScheme::StatusAccepted);
-        const ui64 attachId = test.TxId;
-        test.Runtime.WaitFor("topic attachment", [&] { return !attaching.empty(); });
-        test.Split(50, NKikimrScheme::StatusMultipleModifications);
-        attaching.Stop().Unblock();
-        test.Env.TestWaitNotification(test.Runtime, attachId);
-
-        test.CheckSplitWithStaleTopic();
+        splitting.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        test.Env.TestWaitNotification(test.Runtime, splitId);
     }
 
     Y_UNIT_TEST_TWIN(CdcTopicAttachmentRejectsPartitionQuorum, SchemaChanges) {

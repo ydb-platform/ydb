@@ -790,11 +790,6 @@ public:
             }
 
             const auto table = context.SS->Tables.at(tablePath.Base()->PathId);
-            if (attachCdcTopic && !table->GetSplitOpsInFlight().empty()) {
-                result->SetError(NKikimrScheme::StatusMultipleModifications, "Table split or merge is in progress");
-                return result;
-            }
-
             const auto& config = table->ReplicationConfig();
             const auto stream = context.SS->CdcStreams.at(streamPath.Base()->PathId);
             const auto expectedOwner = TPathId::FromProto(Transaction.GetExpectedReplicationOwnerPathId());
@@ -810,7 +805,6 @@ public:
 
             const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero()
                 && stream->HeartbeatMode != NKikimrSchemeOp::ECdcStreamHeartbeatModeAggregated;
-            // Attachment keeps the bare producer groups, which cannot contribute to the partition quorum.
             if (attachCdcTopic && (partitionHeartbeats || stream->SchemaChanges)) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
                     "Managed CDC attachment does not support partition heartbeats or schema changes");

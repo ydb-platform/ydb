@@ -1,5 +1,6 @@
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tablet.h>
+#include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -151,8 +152,30 @@ Y_UNIT_TEST_SUITE(TTabletResolver) {
         UNIT_ASSERT_VALUES_EQUAL(resolved->Tablet, follower);
         UNIT_ASSERT_VALUES_EQUAL(resolved->TabletActor, userFollower);
 
-        DoSendNodeProblem(runtime, follower.NodeId(), resolved->CacheEpoch);
+        using TSubscribe = TEvTablet::TEvTabletStateSubscribe;
+        auto initialWatch = runtime.GrabEdgeEventRethrow<TSubscribe>(follower, TDuration::Seconds(5));
+        UNIT_ASSERT(initialWatch);
+        const auto pipeOwner = runtime.AllocateEdgeActor();
+        NTabletPipe::TClientConfig config;
+        config.FollowerId = followerId;
+        const auto pipe = runtime.Register(NTabletPipe::CreateClient(pipeOwner, tabletId, config));
+        auto connect = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvConnect>(follower, TDuration::Seconds(5));
+        UNIT_ASSERT(connect);
+        // Delivery to a vanished local interconnect session preserves the original remote sender.
+        runtime.Send(new IEventHandle(pipe, follower, new TEvents::TEvUndelivered(
+            TEvTabletPipe::TEvConnect::EventType, TEvents::TEvUndelivered::ReasonActorUnknown), 0, connect->Cookie));
+        auto failed = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(pipeOwner, TDuration::Seconds(5));
+        UNIT_ASSERT(failed);
+        UNIT_ASSERT_UNEQUAL(failed->Get()->Status, NKikimrProto::OK);
         UNIT_ASSERT_UNEQUAL(DoResolveTablet(runtime, tabletId, flags)->Status, NKikimrProto::OK);
+
+        auto probe = runtime.GrabEdgeEventRethrow<TSubscribe>(follower, TDuration::Seconds(5));
+        UNIT_ASSERT(probe);
+        UNIT_ASSERT_UNEQUAL(probe->Cookie, initialWatch->Cookie);
+        auto active = MakeHolder<TEvTablet::TEvTabletStateUpdate>(tabletId, probe->Get()->Record.GetSeqNo(),
+            NKikimrTabletBase::TEvTabletStateUpdate::StateActive, userFollower);
+        runtime.Send(new IEventHandle(probe->Sender, follower, active.Release(), 0, probe->Cookie), 1, true);
+        UNIT_ASSERT_VALUES_EQUAL(DoResolveTablet(runtime, tabletId, flags)->Tablet, follower);
     }
 
     Y_UNIT_TEST(NodeProblem) {

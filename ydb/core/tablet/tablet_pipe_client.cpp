@@ -1,3 +1,5 @@
+#include "tablet_delivery.h"
+
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -290,7 +292,11 @@ namespace NTabletPipe {
             }
             NotifyNodeProblem(ctx);
             ForgetNetworkSession();
-            TryToReconnect(ctx);
+            if (LastCacheEpoch) {
+                Retry(ctx);
+            } else {
+                TryToReconnect(ctx);
+            }
         }
 
         void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr& ev, const TActorContext &ctx) {
@@ -424,6 +430,10 @@ namespace NTabletPipe {
             YDB_LOG_DEBUG_CTX(ctx, "Connect request undelivered",
                 {"tabletId", TabletId},
                 {"selfId", ctx.SelfID});
+            if (NotifyUndeliveredNodeProblem(*ev, ctx)) {
+                UnsubscribeNetworkSession(ctx);
+                return Retry(ctx);
+            }
             TryToReconnect(ctx);
         }
 
@@ -439,8 +449,9 @@ namespace NTabletPipe {
                 return;
             }
 
-            // Server usually closes pipes because there's a problem or a restart
-            NotifyTabletProblem(ctx);
+            if (!NotifyUndeliveredNodeProblem(*ev, ctx)) {
+                NotifyTabletProblem(ctx);
+            }
 
             YDB_LOG_DEBUG_CTX(ctx, "Pipe event not delivered, drop pipe",
                 {"tabletId", TabletId},
@@ -659,6 +670,14 @@ namespace NTabletPipe {
                 {"selfId", ctx.SelfID});
             ctx.Send(Owner, new TEvTabletPipe::TEvClientDestroyed(TabletId, ctx.SelfID, ServerId));
             return Die(ctx);
+        }
+
+        bool NotifyUndeliveredNodeProblem(IEventHandle& ev, const TActorContext& ctx) {
+            if (InterconnectNodeId && LastCacheEpoch && !IsTabletActorGone(ev, ctx.SelfID.NodeId())) {
+                NotifyNodeProblem(ctx);
+                return true;
+            }
+            return false;
         }
 
         void NotifyNodeProblem(const TActorContext &ctx) {

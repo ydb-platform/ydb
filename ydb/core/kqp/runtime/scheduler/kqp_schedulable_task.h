@@ -14,7 +14,7 @@ struct TSchedulableTask : public std::enable_shared_from_this<TSchedulableTask> 
     ~TSchedulableTask();
 
     void RegisterForResume(const NActors::TActorId& actorId);
-    void Resume();
+    bool TryResume();
 
     using TResumeEventType = NActors::TEvents::TEvWakeup;
     static bool IsResumeEvent(const TResumeEventType::TPtr& ev) {

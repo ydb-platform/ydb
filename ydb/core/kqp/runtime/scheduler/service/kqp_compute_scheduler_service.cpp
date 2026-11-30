@@ -5,6 +5,7 @@
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
 
 #include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/memory_controller_iface.h>
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/path.h>
@@ -36,6 +37,39 @@ namespace {
 bool IsValidWeight(double weight) {
     return std::isfinite(weight) && weight > 0.0;
 }
+
+class TBackgroundWritePoolGuard : public NActors::TActorBootstrapped<TBackgroundWritePoolGuard> {
+public:
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+        Tick();
+    }
+
+    void Tick() {
+        const auto* app = AppData();
+        if (app->FeatureFlags.GetEnableDataShardBackgroundWriteThrottling() && !app->TenantName.empty()) {
+            const auto database = CanonizePath(app->TenantName);
+            const auto& scheduler = app->KqpComputeScheduler;
+            if (!ObservedLimitMs) {
+                ObservedLimitMs = GetServiceCounters(app->Counters, "kqp")->GetCounter("BackgroundWrite/ObservedLimitMs");
+            }
+            auto limit = scheduler->IsEnabled() ? scheduler->GetPoolReadLimitMs(database, BackgroundWritePoolName) : std::nullopt;
+            ObservedLimitMs->Set(limit ? static_cast<i64>(*limit) : -1);
+            Send(MakeKqpSchedulerServiceId(SelfId().NodeId()),
+                new TEvAddPool(database, BackgroundWritePoolName));
+        } else if (ObservedLimitMs) {
+            ObservedLimitMs->Set(-1);
+        }
+        Schedule(TDuration::Seconds(30), new NActors::TEvents::TEvWakeup());
+    }
+
+    STRICT_STFUNC(StateWork,
+        cFunc(NActors::TEvents::TEvWakeup::EventType, Tick);
+        cFunc(NActors::TEvents::TEvPoison::EventType, PassAway);
+    )
+private:
+    NMonitoring::TDynamicCounters::TCounterPtr ObservedLimitMs;
+};
 
 class TComputeSchedulerService : public NActors::TActorBootstrapped<TComputeSchedulerService> {
 public:
@@ -460,6 +494,10 @@ private:
 } // namespace
 
 namespace NKikimr::NKqp {
+
+IActor* CreateBackgroundWritePoolGuard() {
+    return new TBackgroundWritePoolGuard();
+}
 
 IActor* CreateKqpComputeSchedulerService(TDuration updateFairSharePeriod) {
     Y_ENSURE(updateFairSharePeriod > TDuration::Zero());

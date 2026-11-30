@@ -191,6 +191,7 @@ JOIN_SRCS(
     datashard__s3_upload_txs.cpp
     datashard_s3_download.cpp
     datashard_s3_downloads.cpp
+    background_write_throttler.cpp
     datashard_s3_upload_rows.cpp
 )
 

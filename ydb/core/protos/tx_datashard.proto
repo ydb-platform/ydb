@@ -1174,6 +1174,10 @@ message TSerializedRowToLoad {
 }
 
 message TEvUploadRowsRequest {
+    enum ESource {
+        SOURCE_UNSPECIFIED = 0;
+        SOURCE_INDEX_BUILD = 1;
+    }
     optional uint64 TableId = 1;
     optional TSerializedRowColumnsScheme RowScheme = 2;
     repeated TSerializedRowToLoad Rows = 3;
@@ -1184,6 +1188,7 @@ message TEvUploadRowsRequest {
     optional uint64 SchemaVersion = 9;
     optional string UserSID = 10;
     optional bool DisableChangeCollection = 11 [ default = false ];
+    optional ESource Source = 12;
 }
 
 message TEvUploadRowsResponse {

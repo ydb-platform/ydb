@@ -1,6 +1,7 @@
 #include "defs.h"
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include "datashard_ut_common_kqp.h"
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_read.h>
 
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -29,7 +30,8 @@ static void DoStartUploadTestRows(
         const TString& database,
         const TString& tableName,
         Ydb::Type::PrimitiveTypeId typeId,
-        TBackoff backoff = TBackoff(0))
+        TBackoff backoff = TBackoff(0),
+        bool indexBuild = false)
 {
     auto& runtime = *server->GetRuntime();
 
@@ -47,7 +49,7 @@ static void DoStartUploadTestRows(
         rows->emplace_back(serializedKey, serializedValue);
     }
 
-    auto actor = NTxProxy::CreateUploadRowsInternal(sender, database, tableName, types, rows, NTxProxy::EUploadRowsMode::Normal, false, false, false, 0, backoff);
+    auto actor = NTxProxy::CreateUploadRowsInternal(sender, database, tableName, types, rows, NTxProxy::EUploadRowsMode::Normal, false, false, false, 0, backoff, indexBuild);
     runtime.Register(actor);
 }
 
@@ -130,6 +132,77 @@ static void DoUploadRows(
 } // namespace
 
 Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
+
+    Y_UNIT_TEST(BackgroundWriteLimitsOnlyIndexUploader) {
+        TPortManager ports;
+        TServerSettings settings(ports.GetPort());
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableFeatureFlags()->SetEnableResourcePools(true);
+        settings.AppConfig->MutableFeatureFlags()->SetEnableResourcePoolsScheduler(true);
+        settings.AppConfig->MutableFeatureFlags()->SetEnableDataShardBackgroundWriteThrottling(true);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", 1, false);
+        const auto scheduler = runtime.GetAppData().KqpComputeScheduler;
+        auto execDdl = [&](const TString& sql) {
+            auto request = MakeSQLRequest(sql, false);
+            request->Record.MutableRequest()->SetDatabase("/Root");
+            runtime.Send(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release());
+            auto response = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS,
+                response->Get()->Record.DebugString());
+        };
+        execDdl("CREATE RESOURCE POOL background_write WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE = \"0\");");
+        runtime.SimulateSleep(TDuration::Seconds(31));
+        runtime.WaitFor("zero write quota", [&] { return scheduler->GetPoolReadLimitMs("/Root", "background_write") == 0; });
+
+        DoStartUploadTestRows(server, sender, "/Root", "/Root/table-1", Ydb::Type::UINT32, TBackoff(0), true);
+        DoWaitUploadTestRows(server, sender, Ydb::StatusIds::GENERIC_ERROR);
+        DoUploadTestRows(server, sender, "/Root", "/Root/table-1", Ydb::Type::UINT32, Ydb::StatusIds::SUCCESS);
+
+        execDdl("ALTER RESOURCE POOL background_write SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE = \"1\");");
+        runtime.WaitFor("positive write quota", [&] { return scheduler->GetPoolReadLimitMs("/Root", "background_write") == 10; });
+        NKqp::NScheduler::TSchedulableReadFactory factory(scheduler);
+        auto holder = factory.Get("/Root", "background_write");
+        UNIT_ASSERT(holder && holder->ForceConsumeQuota(TDuration::MilliSeconds(10)));
+        bool subscribed = false;
+        auto responses = runtime.AddObserver<TEvDataShard::TEvUploadRowsResponse>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetStatus() == NKikimrTxDataShard::TError::SHARD_IS_BLOCKED) {
+                UNIT_ASSERT(record.HasOverloadSubscribed());
+                subscribed = true;
+            }
+        });
+        bool notified = false;
+        auto notifications = runtime.AddObserver<TEvDataShard::TEvOverloadReady>([&](auto&) { notified = true; });
+        DoStartUploadTestRows(server, sender, "/Root", "/Root/table-1", Ydb::Type::UINT32, TBackoff(0), true);
+        runtime.WaitFor("index upload subscribes to quota", [&] { return subscribed; });
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(!notified);
+        holder->ReturnQuota();
+        DoWaitUploadTestRows(server, sender, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(notified);
+
+        UNIT_ASSERT(holder->ForceConsumeQuota(TDuration::MilliSeconds(10)));
+        subscribed = false;
+        notified = false;
+        DoStartUploadTestRows(server, sender, "/Root", "/Root/table-1", Ydb::Type::UINT32, TBackoff(0), true);
+        runtime.WaitFor("index upload waits before pool update", [&] { return subscribed; });
+        execDdl("ALTER RESOURCE POOL background_write SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE = \"0\");");
+        runtime.WaitFor("zero write quota", [&] { return scheduler->GetPoolReadLimitMs("/Root", "background_write") == 0; });
+        DoWaitUploadTestRows(server, sender, Ydb::StatusIds::GENERIC_ERROR);
+        UNIT_ASSERT(notified);
+        holder->ReturnQuota();
+        bool sawColumnUpload = false;
+        auto columns = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](auto& ev) {
+            sawColumnUpload = true;
+            UNIT_ASSERT(!ev->Get()->Record.HasSource());
+        });
+        execDdl("ALTER TABLE `/Root/table-1` ADD COLUMN filled Uint32 DEFAULT 7;");
+        UNIT_ASSERT(sawColumnUpload);
+    }
 
     Y_UNIT_TEST(TestUploadRows) {
         TPortManager pm;

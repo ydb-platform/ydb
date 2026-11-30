@@ -1,4 +1,5 @@
 #include "datashard_impl.h"
+#include <ydb/core/base/path.h>
 #include "datashard_txs.h"
 #include "datashard_locks_db.h"
 #include "memory_state_migration.h"
@@ -424,6 +425,7 @@ void TDataShard::OnActivateExecutor(const TActorContext& ctx) {
         // In tests the scheduler may be uninitialized
         if (auto scheduler = AppData()->KqpComputeScheduler) {
             SchedulableReadFactory = std::make_unique<NKqp::NScheduler::TSchedulableReadFactory>(scheduler);
+            BackgroundWriteThrottler.emplace(SchedulableReadFactory.get(), CanonizePath(AppData()->TenantName));
         }
     } else {
         SyncConfig();

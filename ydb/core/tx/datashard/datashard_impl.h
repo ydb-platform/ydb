@@ -1,5 +1,7 @@
 #pragma once
 
+#include "background_write_throttler.h"
+
 #include "datashard.h"
 #include "cdc_stream_heartbeat.h"
 #include "cdc_stream_scan.h"
@@ -398,6 +400,7 @@ class TDataShard
             EvRebuildHnswIndex,
             EvStartHnswSnapshotScan,
             EvHnswSnapshotFinished,
+            EvBackgroundWriteWakeup,
             EvEnd
         };
 
@@ -421,6 +424,7 @@ class TDataShard
         struct TEvProgressOperationHistogramScan : public TEventLocal<TEvProgressOperationHistogramScan, EvProgressOperationHistogramScan> {};
 
         struct TEvPeriodicWakeup : public TEventLocal<TEvPeriodicWakeup, EvPeriodicWakeup> {};
+        struct TEvBackgroundWriteWakeup : public TEventLocal<TEvBackgroundWriteWakeup, EvBackgroundWriteWakeup> {};
 
         struct TEvAdvanceSequencesTimeout
             : public TEventLocal<TEvAdvanceSequencesTimeout, EvAdvanceSequencesTimeout>
@@ -2255,6 +2259,9 @@ public:
     bool ReassignChannelsEnabled() const override;
     void OnYellowChannelsChanged() override;
     void DelayS3UploadRows(TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev);
+    void DeferBackgroundWrite(TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev, const TBackgroundWriteThrottler::TResult& result, const TActorContext& ctx);
+    void DeferBackgroundWrite(TEvDataShard::TEvUploadRowsRequest::TPtr& ev, const TBackgroundWriteThrottler::TResult& result, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvBackgroundWriteWakeup::TPtr&, const TActorContext& ctx);
     void OnRejectProbabilityRelaxed() override;
     void OnFollowersCountChanged() override;
     void OnFollowerDataUpdated() override;
@@ -2269,7 +2276,7 @@ public:
     void SetOverloadSubscribed(const std::optional<ui64>& overloadSubscribe, const TActorId& recipient, const TActorId& sender, const ERejectReasons rejectReasons, TResponseRecord& responseRecord) {
         if (overloadSubscribe && HasPipeServer(recipient)) {
             ui64 seqNo = overloadSubscribe.value();
-            auto allowed = (ERejectReasons::OverloadByProbability | ERejectReasons::YellowChannels | ERejectReasons::ChangesQueueOverflow);
+            auto allowed = (ERejectReasons::OverloadByProbability | ERejectReasons::YellowChannels | ERejectReasons::ChangesQueueOverflow | ERejectReasons::BackgroundWrite);
             if ((rejectReasons & allowed) != ERejectReasons::None &&
                 (rejectReasons - allowed) == ERejectReasons::None)
             {
@@ -3748,6 +3755,8 @@ private:
     TVector<ui64> GlobalTxIdCache;
 
     NKqp::NScheduler::TSchedulableReadFactoryPtr SchedulableReadFactory;
+    std::optional<TBackgroundWriteThrottler> BackgroundWriteThrottler;
+    bool BackgroundWriteWakeupPending = false;
 
 public:
     struct TBreakerInfo {
@@ -3936,6 +3945,7 @@ protected:
             HFunc(TEvDataShard::TEvUploadRowsRequest, Handle);
             HFunc(TEvDataShard::TEvEraseRowsRequest, Handle);
             HFunc(TEvDataShard::TEvOverloadUnsubscribe, Handle);
+            HFunc(TEvPrivate::TEvBackgroundWriteWakeup, Handle);
             HFunc(TEvDataShard::TEvConditionalEraseRowsRequest, Handle);
             HFunc(TEvPrivate::TEvConditionalEraseRowsRegistered, Handle);
             HFunc(TEvDataShard::TEvRead, Handle);

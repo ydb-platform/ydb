@@ -13,6 +13,7 @@ struct TSchedulableRead : TSchedulableTask {
         double QuotaPerSecond = 1.0;
         i64 AvailableQuotaMs = 1000;
         ui64 RefillRemainder = 0;
+        double WriteRemainderMs = 0;
         TMonotonic LastRefill = TMonotonic::Now();
 
         void Refill();
@@ -26,7 +27,9 @@ struct TSchedulableRead : TSchedulableTask {
     // pipeline dependencies. Reserve and charge its attempts even over quota.
     // Returns false only if the current policy prohibits reading.
     bool ConsumeQuotaForAdmittedRead(TDuration expectedQuota);
+    bool ForceConsumeQuota(TDuration expectedQuota);
     void ReturnQuota(NHPTimer::STime elapsedCycles = 0);
+    void ReturnWriteQuota(NHPTimer::STime elapsedCycles);
 
     // Estimate delay until quota becomes available.
     // Must be called only after refilling is already done, i.e. TryConsumeQuota or HasAvailableQuota fails.
@@ -44,6 +47,8 @@ struct TSchedulableRead : TSchedulableTask {
 private:
     void RefreshQuota();
     void ReserveQuota(ui64 expectedQuotaMs);
+    bool ForceReserve(ui64 expectedQuotaMs);
+    void ReturnQuotaMs(ui64 elapsedMs);
 
     // Milliseconds precision - because THPTimer::STime to TDuration has the same precision
     const std::shared_ptr<TQuotaState> Quota;

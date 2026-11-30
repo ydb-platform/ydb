@@ -72,12 +72,21 @@ bool TSchedulableRead::TryConsumeQuota(TDuration expectedQuota) {
 
 bool TSchedulableRead::ConsumeQuotaForAdmittedRead(TDuration expectedQuota) {
     RefreshQuota();
+    return ForceReserve(std::min(expectedQuota.MilliSeconds(), Quota->MaxQuotaMs));
+}
+
+bool TSchedulableRead::ForceConsumeQuota(TDuration expectedQuota) {
+    RefreshQuota();
+    return ForceReserve(expectedQuota.MilliSeconds());
+}
+
+bool TSchedulableRead::ForceReserve(ui64 expectedQuotaMs) {
     if (!Quota->MaxQuotaMs) {
         return false;
     }
     Quota->Refill();
     IncreaseUsage();
-    ReserveQuota(std::min(expectedQuota.MilliSeconds(), Quota->MaxQuotaMs));
+    ReserveQuota(expectedQuotaMs);
     return true;
 }
 
@@ -94,10 +103,19 @@ void TSchedulableRead::ReserveQuota(ui64 expectedQuotaMs) {
 
 void TSchedulableRead::ReturnQuota(NHPTimer::STime elapsedCycles) {
     static const double msPerCycle = 1000.0 / NHPTimer::GetCyclesPerSecond();
+    ReturnQuotaMs(static_cast<ui64>(elapsedCycles * msPerCycle));
+}
 
+void TSchedulableRead::ReturnWriteQuota(NHPTimer::STime elapsedCycles) {
+    static const double msPerCycle = 1000.0 / NHPTimer::GetCyclesPerSecond();
+    const double elapsed = Quota->WriteRemainderMs + elapsedCycles * msPerCycle;
+    const auto ms = static_cast<ui64>(elapsed);
+    Quota->WriteRemainderMs = elapsed - ms;
+    ReturnQuotaMs(ms);
+}
+
+void TSchedulableRead::ReturnQuotaMs(ui64 ms) {
     Y_ENSURE(ReservedQuotaMs);
-
-    auto ms = static_cast<ui64>(elapsedCycles * msPerCycle);
     Quota->AvailableQuotaMs = std::min<i64>(Quota->MaxQuotaMs, Quota->AvailableQuotaMs + ReservedQuotaMs - ms);
     ReservedQuotaMs = 0;
 

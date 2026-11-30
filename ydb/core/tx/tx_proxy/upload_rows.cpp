@@ -21,7 +21,8 @@ public:
         bool writeToIndexImplTable,
         bool disableChangeCollection,
         ui64 cookie,
-        TBackoff backoff)
+        TBackoff backoff,
+        bool indexBuild)
         : TUploadRowsBase(std::move(rows), userCtx)
         , Sender(sender)
         , Database(database)
@@ -32,6 +33,7 @@ public:
         AllowWriteToPrivateTable = writeToPrivateTable;
         AllowWriteToIndexImplTable = writeToIndexImplTable;
         DisableChangeCollection = disableChangeCollection;
+        IndexBuild = indexBuild;
 
         switch (mode) {
             case EUploadRowsMode::Normal:
@@ -111,7 +113,8 @@ IActor* CreateUploadRowsInternal(const TActorId& sender,
     bool writeToIndexImplTable,
     bool disableChangeCollection,
     ui64 cookie,
-    TBackoff backoff)
+    TBackoff backoff,
+    bool indexBuild)
 {
     return new TUploadRowsInternal(sender,
         database,
@@ -124,7 +127,8 @@ IActor* CreateUploadRowsInternal(const TActorId& sender,
         writeToIndexImplTable,
         disableChangeCollection,
         cookie,
-        backoff);
+        backoff,
+        indexBuild);
 }
 
 } // namespace NTxProxy

@@ -2,6 +2,53 @@
 
 namespace NKikimr::NDataShard {
 
+void TDataShard::DeferBackgroundWrite(TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev,
+        const TBackgroundWriteThrottler::TResult& result, const TActorContext& ctx) {
+    if (auto* delay = std::get_if<TBackgroundWriteThrottler::TDelay>(&result)) {
+        ev->Get()->QuotaRetry = true;
+        TActivationContext::Schedule(delay->Delay, TAutoPtr<IEventHandle>(ev.Release()));
+        return;
+    }
+    auto response = MakeHolder<TEvDataShard::TEvS3UploadRowsResponse>(TabletID(), NKikimrTxDataShard::TError::PROGRAM_ERROR);
+    response->Record.SetErrorDescription("Zero CPU quota for background_write");
+    ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+}
+
+void TDataShard::DeferBackgroundWrite(TEvDataShard::TEvUploadRowsRequest::TPtr& ev,
+        const TBackgroundWriteThrottler::TResult& result, const TActorContext& ctx) {
+    auto response = MakeHolder<TEvDataShard::TEvUploadRowsResponse>();
+    auto& record = response->Record;
+    record.SetTabletID(TabletID());
+    if (auto* delay = std::get_if<TBackgroundWriteThrottler::TDelay>(&result)) {
+        record.SetStatus(NKikimrTxDataShard::TError::SHARD_IS_BLOCKED);
+        record.SetErrorDescription("Waiting for background_write CPU quota");
+        const auto& request = ev->Get()->Record;
+        if (request.HasOverloadSubscribe()) {
+            SetOverloadSubscribed(request.GetOverloadSubscribe(), ev->Recipient, ev->Sender, ERejectReasons::BackgroundWrite, record);
+        }
+        if (record.HasOverloadSubscribed() && !BackgroundWriteWakeupPending) {
+            BackgroundWriteWakeupPending = true;
+            ctx.Schedule(delay->Delay, new TEvPrivate::TEvBackgroundWriteWakeup());
+        }
+    } else {
+        record.SetStatus(NKikimrTxDataShard::TError::PROGRAM_ERROR);
+        record.SetErrorDescription("Zero CPU quota for background_write");
+    }
+    ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+}
+
+void TDataShard::Handle(TEvPrivate::TEvBackgroundWriteWakeup::TPtr&, const TActorContext& ctx) {
+    if (OverloadSubscribersByReason[RejectReasonIndex(ERejectReason::BackgroundWrite)]) {
+        auto result = BackgroundWriteThrottler->Check();
+        if (auto* delay = std::get_if<TBackgroundWriteThrottler::TDelay>(&result)) {
+            ctx.Schedule(delay->Delay, new TEvPrivate::TEvBackgroundWriteWakeup());
+            return;
+        }
+        NotifyOverloadSubscribers(ERejectReason::BackgroundWrite);
+    }
+    BackgroundWriteWakeupPending = false;
+}
+
 void TDataShard::OnYellowChannelsChanged() {
     if (!IsAnyChannelYellowStop()) {
         NotifyOverloadSubscribers(ERejectReason::YellowChannels);

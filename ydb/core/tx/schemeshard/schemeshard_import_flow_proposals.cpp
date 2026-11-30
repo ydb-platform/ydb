@@ -468,6 +468,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
             FillRestoreEncryptionSettings(task, settings, item);
             task.SetNumberOfRetries(settings.number_of_retries());
             auto& restoreSettings = *task.MutableS3Settings();
+            if (ss->S3ImportReadBatchSizeBytes) {
+                restoreSettings.MutableLimits()->SetReadBatchSize(ss->S3ImportReadBatchSizeBytes);
+            }
             restoreSettings.SetEndpoint(settings.endpoint());
             restoreSettings.SetBucket(settings.bucket());
             restoreSettings.SetAccessKey(settings.access_key());

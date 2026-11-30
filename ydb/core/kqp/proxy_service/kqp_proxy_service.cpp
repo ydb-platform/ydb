@@ -491,6 +491,7 @@ public:
         KqpComputeSchedulerService = TActivationContext::Register(CreateKqpComputeSchedulerService(updateFairSharePeriod));
         TActivationContext::ActorSystem()->RegisterLocalService(
             NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId()), KqpComputeSchedulerService);
+        BackgroundWritePoolGuard = TActivationContext::Register(CreateBackgroundWritePoolGuard());
 
         if (auto gateway = FederatedQuerySetup ? FederatedQuerySetup->HttpGateway : nullptr) {
             if (auto scheduler = AppData()->KqpComputeScheduler) {
@@ -638,6 +639,7 @@ public:
         Send(SpillingService, new TEvents::TEvPoison);
         Send(KqpNodeService, new TEvents::TEvPoison);
 
+        Send(BackgroundWritePoolGuard, new TEvents::TEvPoison());
         Send(KqpComputeSchedulerService, new TEvents::TEvPoison());
         Send(KqpQueryTextCacheService, new TEvents::TEvPoison());
         if (RowDispatcherService) {
@@ -2470,6 +2472,7 @@ private:
     TActorId KqpNodeService;
     TActorId SpillingService;
     TActorId WhiteBoardService;
+    TActorId BackgroundWritePoolGuard;
     TActorId KqpComputeSchedulerService;
     TActorId KqpQueryTextCacheService;
     TActorId RowDispatcherService;

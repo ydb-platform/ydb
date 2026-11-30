@@ -1,4 +1,5 @@
 #include "datashard_txs.h"
+#include <util/generic/scope.h>
 
 namespace NKikimr::NDataShard {
 
@@ -10,6 +11,24 @@ TDataShard::TTxS3UploadRows::TTxS3UploadRows(TDataShard* ds, TEvDataShard::TEvS3
 }
 
 bool TDataShard::TTxS3UploadRows::Execute(TTransactionContext& txc, const TActorContext&) {
+    auto& throttler = Self->BackgroundWriteThrottler;
+    if (throttler) {
+        if (Started) {
+            throttler->ForceBegin();
+        } else {
+            Admission = throttler->TryBegin();
+            if (!std::holds_alternative<TBackgroundWriteThrottler::TGo>(Admission)) {
+                return true;
+            }
+        }
+    }
+    Started = true;
+    const auto start = GetCycleCountFast();
+    Y_DEFER {
+        if (throttler) {
+            throttler->End(GetCycleCountFast() - start);
+        }
+    };
     auto mvccVersion = Self->GetMvccVersion();
     
     // NOTE: will not throw TNeedGlobalTxId since we set breakLocks to false
@@ -32,8 +51,13 @@ bool TDataShard::TTxS3UploadRows::Execute(TTransactionContext& txc, const TActor
     return true;
 }
 
-void TDataShard::TTxS3UploadRows::Complete(const TActorContext&) {
+void TDataShard::TTxS3UploadRows::Complete(const TActorContext& ctx) {
     --Self->DatabaseFreezeLocalWrites;
+    if (!Started) {
+        auto ev = ReleaseRequest();
+        Self->DeferBackgroundWrite(ev, Admission, ctx);
+        return;
+    }
     TActorId target;
     THolder<IEventBase> event;
     ui64 cookie;

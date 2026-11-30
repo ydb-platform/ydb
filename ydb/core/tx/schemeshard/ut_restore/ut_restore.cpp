@@ -14,6 +14,7 @@
 #include <ydb/core/metering/metering.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/utils.h>
+#include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
@@ -4377,6 +4378,32 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             }
             primary_key: "key"
         )";
+    }
+
+    Y_UNIT_TEST_TWIN(S3ImportReadBatchSize, Configured) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        constexpr ui32 readBatchSize = 2 * 1024 * 1024;
+        if (Configured) {
+            auto config = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            config->Record.MutableConfig()->MutableSchemeShardConfig()->SetS3ImportReadBatchSizeBytes(readBatchSize);
+            SetConfig(runtime, TTestTxConfig::SchemeShard, std::move(config));
+        }
+
+        bool sawRestore = false;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpRestore) {
+                    const auto& limits = tx.GetRestore().GetS3Settings().GetLimits();
+                    UNIT_ASSERT_VALUES_EQUAL(limits.HasReadBatchSize(), Configured);
+                    UNIT_ASSERT_VALUES_EQUAL(limits.GetReadBatchSize(), Configured ? readBatchSize : 8 * 1024 * 1024);
+                    sawRestore = true;
+                }
+            }
+        });
+        auto data = GenerateTestData(Utf8KeyValueScheme(), {{"a", 1}});
+        Run(runtime, env, ConvertTestData(data), ImportTableRequest());
+        UNIT_ASSERT(sawRestore);
     }
 
     void CreateReplicaPlaceholder(TTestBasicRuntime& runtime, TTestEnv& env, ui64 txId,

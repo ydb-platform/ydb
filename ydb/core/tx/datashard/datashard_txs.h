@@ -298,6 +298,8 @@ public:
     TTxType GetTxType() const override { return TXTYPE_S3_UPLOAD_ROWS; }
 
 private:
+    bool Started = false;
+    TBackgroundWriteThrottler::TResult Admission = TBackgroundWriteThrottler::TGo{};
     TRowVersion MvccVersion = TRowVersion::Min();
 };
 

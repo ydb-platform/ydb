@@ -3123,8 +3123,20 @@ void TPersQueue::AddCmdReadTransactionRange(TEvKeyValue::TEvRequest& request,
 }
 
 void TPersQueue::HandleWakeup(const TActorContext& ctx) {
+    const bool metricsDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     THashSet<TString> groups;
     for (auto& p : Partitions) {
+        if (metricsDisabled) {
+            auto& counters = p.second.LabeledCounters;
+            for (auto it = counters.begin(); it != counters.end();) {
+                if (it->second.GetDrop()) {
+                    counters.erase(it++);
+                } else {
+                    ++it;
+                }
+            }
+            continue;
+        }
         for (auto& m : p.second.LabeledCounters) {
             groups.insert(m.first);
         }

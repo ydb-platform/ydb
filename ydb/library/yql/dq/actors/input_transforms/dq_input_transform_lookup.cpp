@@ -85,17 +85,6 @@ public:
         static_cast<TDerived*>(this)->ExtraInitialize();
     }
 
-    ~TInputTransformStreamLookupCommonBase() override {
-        if (TaskCountersGroup && TaskCountersRoot) {
-            // XXX Group will be removed by each task of query (repeatedly);
-            // Should be mostly harmless (as all of them removed approximately at once,
-            // even though not completely synchronously);
-            // Though, there are some racing potential on query restart;
-            // This is common problem with solomon sink, pq source, pq sink and this actor
-            TaskCountersRoot->RemoveSubgroup(TaskCountersGroup->first, TaskCountersGroup->second);
-        }
-    }
-
 protected:
     virtual NUdf::EFetchStatus FetchWideInputValue(NUdf::TUnboxedValue* inputRowItems) = 0;
     virtual void PushOutputValue(NKikimr::NMiniKQL::TUnboxedValueBatch& batch, NUdf::TUnboxedValue* outputRowItems) = 0;
@@ -219,7 +208,7 @@ private:   //IDqComputeActorAsyncInput
     }
 
     void InitMonCounters(const IDqAsyncIoFactory::TInputTransformArguments& args) {
-        TaskCounters = TaskCountersRoot = args.TaskCounters;
+        TaskCounters = args.TaskCounters;
         if (!TaskCounters) {
             return;
         }
@@ -238,11 +227,8 @@ private:   //IDqComputeActorAsyncInput
             case TCollectStatsLevel::Full:
                 [[fallthrough]];
             case TCollectStatsLevel::Profile:
-                TaskCountersGroup = std::pair{ "tx_id", ToString(txId) };
-                // XXX this nests counters twice by $TxId, ("operation_id", $TxId)->("tx_id", $TxId) in (obsolete) yqv1
-                TaskCounters = TaskCounters->GetSubgroup(TaskCountersGroup->first, TaskCountersGroup->second)
-                                   ->GetSubgroup("task_id", ToString(args.TaskId))
-                                   ->GetSubgroup("input", ToString(args.InputIndex));
+                TaskCountersRoot = TaskCounters->GetExpiringSubgroup("tx_id", ToString(txId));
+                TaskCounters = TaskCountersRoot->GetExpiringSubgroup("task_id", ToString(args.TaskId))->GetSubgroup("input", ToString(args.InputIndex));
                 break;
         }
         auto component = TaskCounters->GetSubgroup("component", "Lookup");
@@ -295,7 +281,6 @@ protected:
     const TCollectStatsLevel StatsLevel;
     ::NMonitoring::TDynamicCounterPtr TaskCounters;
     ::NMonitoring::TDynamicCounterPtr TaskCountersRoot;
-    std::optional<std::pair<TString, TString>> TaskCountersGroup;
     IDqAsyncIoFactory::TPtr Factory;
     NDqProto::TDqInputTransformLookupSettings Settings;
     const THashMap<TString, TString> SecureParams;

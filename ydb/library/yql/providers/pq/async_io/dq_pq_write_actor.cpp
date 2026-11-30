@@ -112,9 +112,8 @@ class TDqPqWriteActor final: public TActor<TDqPqWriteActor>, public IActorExcept
             , SubGroup(counters ? counters->GetSubgroup("sink", "PqSink") : MakeIntrusive<NMonitoring::TDynamicCounters>())
         {
             auto task = SubGroup;
-
-            if (enableStreamingQueriesCounters) {
-                task = task->GetSubgroup("tx_id", TxId);
+            if (enableStreamingQueriesCounters && counters) {
+                task = SubGroup = SubGroup->GetExpiringSubgroup("tx_id", TxId);
 
                 if (enableCountersPerTask) {
                     task = task->GetSubgroup("task_id", ToString(taskId));
@@ -144,10 +143,6 @@ class TDqPqWriteActor final: public TActor<TDqPqWriteActor>, public IActorExcept
                 InFlyPendingCommitPublications = task->GetCounter("DeferredPublication/InFlyPendingCommit");
                 UnpublishedDataSize = task->GetCounter("DeferredPublication/UnpublishedDataSize");
             }
-        }
-
-        ~TMetrics() {
-            SubGroup->RemoveSubgroup("tx_id", TxId);
         }
 
         void ReportFirstContinuationToken() const {
@@ -188,7 +183,7 @@ class TDqPqWriteActor final: public TActor<TDqPqWriteActor>, public IActorExcept
     private:
         const TInstant StartTime = TInstant::Now();
         const TString TxId;
-        const NMonitoring::TDynamicCounterPtr SubGroup;
+        NMonitoring::TDynamicCounterPtr SubGroup;
 
         NMonitoring::TDynamicCounters::TCounterPtr FirstContinuationTokenMs;
         TDuration TotalCancelLatency;

@@ -210,11 +210,9 @@ private:
                   }, txId))
         {
             auto subgroup = counters->GetSubgroup("sink", "SolomonSink");
-            ;
 
             if (enableStreamingQueriesCounters) {
-                CountersRoot = subgroup;
-                subgroup = subgroup->GetSubgroup("tx_id", TxId);
+                Counters = subgroup = subgroup->GetExpiringSubgroup("tx_id", TxId);
                 if (enableCountersPerTask) {
                     subgroup = subgroup->GetSubgroup("task_id", ToString(taskId));
                 }
@@ -229,16 +227,6 @@ private:
             Errors = subgroup->GetCounter("Errors", true);
         }
 
-        ~TDqSolomonWriteActorMetrics() {
-            if (CountersRoot) {
-                // XXX Group will be removed by each task of query (repeatedly);
-                // Should be mostly harmless (as all of them removed at once at query termination);
-                // Though, there are some racing potential on query restart;
-                // This is common problem with solomon sink, pq source, pq sink and dq slj actor
-                CountersRoot->RemoveSubgroup("tx_id", TxId);
-            }
-        }
-
         TString TxId;
         ::NMonitoring::TDynamicCounters::TCounterPtr SendingBufferSize;
         ::NMonitoring::TDynamicCounters::TCounterPtr WindowMinSendingBufferSize;
@@ -247,7 +235,7 @@ private:
         ::NMonitoring::TDynamicCounters::TCounterPtr SentMetrics;
         ::NMonitoring::TDynamicCounters::TCounterPtr ConfirmedMetrics;
         ::NMonitoring::TDynamicCounters::TCounterPtr Errors;
-        ::NMonitoring::TDynamicCounterPtr CountersRoot;
+        ::NMonitoring::TDynamicCounterPtr Counters;
 
     public:
         void ReportSendingBufferSize(size_t size) {

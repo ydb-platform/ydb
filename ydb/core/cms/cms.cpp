@@ -387,6 +387,12 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
     bool allowPartial = request.GetPartialPermissionAllowed();
     bool schedule = (request.GetSchedule() || request.GetEvictVDisks()) && !request.GetDryRun();
 
+    if (request.HasEvictVDisksPolicy() && !request.GetEvictVDisks()) {
+        response.MutableStatus()->SetCode(TStatus::WRONG_REQUEST);
+        response.MutableStatus()->SetReason("EvictVDisksPolicy requires EvictVDisks=true");
+        return false;
+    }
+
     if (request.GetEvictVDisks() && request.ActionsSize() > 1) {
         response.MutableStatus()->SetCode(TStatus::WRONG_REQUEST);
         response.MutableStatus()->SetReason("Cannot perform several actions and evict vdisks");

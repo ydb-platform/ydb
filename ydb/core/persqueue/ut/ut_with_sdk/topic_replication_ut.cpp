@@ -452,7 +452,7 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
             .ConsumerName("reader").AppendTopics(TTopicReadSettings(source)));
         // Read every mirrored message, independently of the replicated consumer offset.
         auto destinationReader = env.Client.CreateReadSession(TReadSessionSettings()
-            .WithoutConsumer().AppendTopics(TTopicReadSettings(destination)));
+            .WithoutConsumer().AppendTopics(TTopicReadSettings(destination).AppendPartitionIds(0)));
 
         ui64 written = 0;
         ui64 sourceRead = 0;

@@ -98,15 +98,19 @@ private:
             }
             auto *policy = request->Record.MutableDrainPolicy();
             for (const auto &[name, value] : map["drain_policy"].GetMap()) {
-                if (name != "allow_static_vdisks_to_remain") {
+                if (name != "allow_static_vdisks_to_remain" && name != "wait_for_donor_vdisks_release") {
                     ReplyWithError(TString("HTTP/1.1 400 Bad Request\r\n\r\nUnknown drain_policy field: ") + name, ctx);
                     return;
                 }
                 if (!value.IsBoolean()) {
-                    ReplyWithError("HTTP/1.1 400 Bad Request\r\n\r\ndrain_policy.allow_static_vdisks_to_remain must be a boolean", ctx);
+                    ReplyWithError(TString("HTTP/1.1 400 Bad Request\r\n\r\ndrain_policy.") + name + " must be a boolean", ctx);
                     return;
                 }
-                policy->SetAllowStaticVDisksToRemain(value.GetBoolean());
+                if (name == "allow_static_vdisks_to_remain") {
+                    policy->SetAllowStaticVDisksToRemain(value.GetBoolean());
+                } else {
+                    policy->SetWaitForDonorVDisksRelease(value.GetBoolean());
+                }
             }
         }
 
@@ -388,6 +392,11 @@ private:
             }
             if (CreateTaskRequest->Record.HasDrainPolicy() && !versionInfo.GetSupportWalleDrainPolicy()) {
                 ReplyWithError("HTTP/1.1 400 Bad Request\r\n\r\nCMS does not support drain_policy", ctx);
+                return;
+            }
+            if (CreateTaskRequest->Record.GetDrainPolicy().GetWaitForDonorVDisksRelease()
+                && !versionInfo.GetSupportWalleDonorVDisksRelease()) {
+                ReplyWithError("HTTP/1.1 400 Bad Request\r\n\r\nCMS does not support drain_policy.wait_for_donor_vdisks_release", ctx);
                 return;
             }
             NTabletPipe::SendData(ctx, CmsPipe, CreateTaskRequest.Release());

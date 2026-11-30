@@ -580,6 +580,13 @@ void TClusterInfo::UpdatePDiskState(const TPDiskID &id, const NKikimrWhiteboard:
 
 void TClusterInfo::AddVDisk(const NKikimrBlobStorage::TBaseConfig::TVSlot &info)
 {
+    // BSC reports dynamic donors separately from current group members.
+    for (const auto &donor : info.GetDonors()) {
+        const ui32 nodeId = donor.GetVSlotId().GetNodeId();
+        if (HasNode(nodeId)) {
+            NodeRef(nodeId).DonorVDisks.insert(VDiskIDFromVDiskID(donor.GetVDiskId()));
+        }
+    }
     ui32 nodeId = info.GetVSlotId().GetNodeId();
     if (!HasNode(nodeId)) {
         YDB_LOG_ERROR("Got VDisk info from BSC base config for unknown node",
@@ -633,6 +640,10 @@ void TClusterInfo::UpdateVDiskState(const TVDiskID &id, const NKikimrWhiteboard:
     }
 
     auto &vdisk = VDiskRef(id);
+    // Static donors may still be listed as VSlots, outside the current group membership.
+    if (info.GetDonorMode()) {
+        NodeRef(vdisk.NodeId).DonorVDisks.insert(id);
+    }
     if (info.GetVDiskState() == NKikimrWhiteboard::OK && info.GetReplicated())
         vdisk.State = UP;
     else

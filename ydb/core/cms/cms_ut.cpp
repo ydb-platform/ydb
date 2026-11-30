@@ -4112,6 +4112,142 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckWalleRemoveTask("eviction");
     }
 
+    Y_UNIT_TEST(WalleDrainPolicyWaitsForDonorRelease)
+    {
+        TCmsTestEnv env(TTestEnvOpts(9).WithSentinel().WithDynamicGroups());
+        const ui32 source = env.GetNodeId(0);
+        const ui32 target = env.GetNodeId(8);
+        const auto targetPDisk = env.PDiskId(8);
+
+        const TString policy = R"({"wait_for_donor_vdisks_release":true})";
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            MakeWalleDrainDataJson(source, "true", "redeploy", "eviction", policy)), "in-process", source);
+
+        // Move current group members to a spare node, keeping dynamic donors on the source.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            for (auto& slot : *config.MutableVSlot()) {
+                const ui32 oldNode = slot.GetVSlotId().GetNodeId();
+                const TVDiskID oldId(slot.GetGroupId(), slot.GetGroupGeneration(),
+                    slot.GetFailRealmIdx(), slot.GetFailDomainIdx(), slot.GetVDiskIdx());
+                auto& oldStates = TFakeNodeWhiteboardService::Info.at(oldNode).VDiskStateInfo;
+                auto state = oldStates.at(oldId);
+                oldStates.erase(oldId);
+
+                if (oldNode == source) {
+                    if (!TClusterInfo::IsStaticGroupVDisk(oldId)) {
+                        auto* donor = slot.AddDonors();
+                        donor->MutableVSlotId()->CopyFrom(slot.GetVSlotId());
+                        VDiskIDFromVDiskID(oldId, donor->MutableVDiskId());
+                    }
+                    slot.MutableVSlotId()->SetNodeId(target);
+                    slot.MutableVSlotId()->SetPDiskId(targetPDisk.DiskId);
+                    state.SetReplicated(false);
+                }
+
+                slot.SetGroupGeneration(oldId.GroupGeneration + 1);
+                auto newId = oldId;
+                ++newId.GroupGeneration;
+                VDiskIDFromVDiskID(newId, state.MutableVDiskId());
+                state.SetPDiskId(slot.GetVSlotId().GetPDiskId());
+                state.SetVDiskSlotId(slot.GetVSlotId().GetVSlotId());
+                TFakeNodeWhiteboardService::Info.at(slot.GetVSlotId().GetNodeId()).VDiskStateInfo[newId] = state;
+            }
+            for (auto& group : *config.MutableGroup()) {
+                group.SetGroupGeneration(group.GetGroupGeneration() + 1);
+                for (auto& slot : *group.MutableVSlotId()) {
+                    if (slot.GetNodeId() == source) {
+                        slot.SetNodeId(target);
+                        slot.SetPDiskId(targetPDisk.DiskId);
+                    }
+                }
+            }
+        }
+
+        // The donor inventory comes from BSC even when the source reports no VDisks.
+        env.Register(CreateInfoCollector(env.GetSender(), TDuration::Minutes(1)));
+        TAutoPtr<IEventHandle> handle;
+        const auto* reply = env.GrabEdgeEventRethrow<TCms::TEvPrivate::TEvClusterInfo>(handle);
+        UNIT_ASSERT(reply->Success);
+        UNIT_ASSERT(reply->Info->Node(source).VDisks.empty());
+        UNIT_ASSERT_VALUES_EQUAL(reply->Info->Node(source).DonorVDisks.size(), 3);
+        for (const auto& id : reply->Info->Node(source).DonorVDisks) {
+            UNIT_ASSERT(!TClusterInfo::IsStaticGroupVDisk(id));
+            UNIT_ASSERT(!reply->Info->HasVDisk(id));
+        }
+        // Omitted, empty and explicit false policies preserve the existing donor behavior.
+        for (const TString defaultPolicy : {"", "{}", R"({"wait_for_donor_vdisks_release":false})"}) {
+            CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+                MakeWalleDrainDataJson(source, "true", "redeploy", "eviction", defaultPolicy)), "ok", source);
+        }
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(source, "true", "redeploy", "eviction", policy)), "in-process", source);
+        env.RestartCms();
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"),
+            "in-process", source);
+
+        // Wait for BSC to release the donors, even if whiteboard already reports replication complete.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            for (auto& [id, state] : TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo) {
+                state.SetReplicated(true);
+            }
+        }
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"),
+            "in-process", source);
+        // BSC may release donors before replacement replication finishes; CMS waits only for donor release.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            for (auto& [id, state] : TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo) {
+                state.SetReplicated(false);
+            }
+            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            for (auto& slot : *config.MutableVSlot()) {
+                slot.ClearDonors();
+            }
+        }
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "ok", source);
+        env.CheckWalleRemoveTask("eviction");
+    }
+
+    Y_UNIT_TEST(WalleDrainPolicyWaitsForStaticDonorRelease)
+    {
+        TCmsTestEnv env(MakeWalleStaticGroupTestOptions(false));
+        const auto source = env.GetNodeId(0);
+        const auto target = env.GetNodeId(8);
+        const auto relocatedId = SimulateStaticVDiskRelocation(0, source, target);
+        const TString policy = R"({"allow_static_vdisks_to_remain":true,"wait_for_donor_vdisks_release":true})";
+
+        // Allowing static VDisks to remain must not bypass the explicit wait for donors.
+        const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(source, "true", "redeploy", "eviction", policy));
+        CheckWalleHttpTask(response, "in-process", source);
+        UNIT_ASSERT_C(ParseHttpOkJson(response)["message"].GetString().Contains("Donor VDisks release"), response);
+
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto& states = TFakeNodeWhiteboardService::Info.at(source).VDiskStateInfo;
+            for (auto it = states.begin(); it != states.end();) {
+                if (it->second.GetDonorMode()) {
+                    it = states.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            for (int i = config.VSlotSize() - 1; i >= 0; --i) {
+                const auto& slot = config.GetVSlot(i);
+                if (slot.GetGroupId() == relocatedId.GroupID.GetRawId() && slot.GetVSlotId().GetNodeId() == source) {
+                    config.MutableVSlot()->DeleteSubrange(i, 1);
+                }
+            }
+            UNIT_ASSERT(!TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo.at(relocatedId).GetReplicated());
+        }
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "ok", source);
+        env.CheckWalleRemoveTask("eviction");
+    }
+
     Y_UNIT_TEST(WalleDrainPolicyPreservesStaticGroupAvailabilityBlock42)
     {
         TestWalleDrainPolicyPreservesStaticGroupAvailability(false);
@@ -4181,6 +4317,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
         ui32 createRequests = 0;
         bool supportsDrainData = false;
+        bool supportsDrainPolicy = false;
         TTestActorRuntime::TEventObserver prev = env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvTabletPipe::EvClientConnected) {
                 auto *msg = ev->Get<TEvTabletPipe::TEvClientConnected>();
@@ -4188,6 +4325,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
                     if (supportsDrainData) {
                         NKikimrCms::TVersionInfo versionInfo;
                         versionInfo.SetSupportWalleDrainData(true);
+                        versionInfo.SetSupportWalleDrainPolicy(supportsDrainPolicy);
                         msg->VersionInfo = versionInfo.SerializeAsString();
                     } else {
                         // Older CMS tablets do not provide version information on connection.
@@ -4221,6 +4359,16 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         }
         UNIT_ASSERT_VALUES_EQUAL(createRequests, 0);
         env.CheckWalleListTasks(0);
+        // Tablets that support only the original policy must not silently skip donor waiting.
+        supportsDrainPolicy = true;
+        for (const TString uri : {"/api/walle/v11/tasks", "/api/walle/v11/tasks?dry_run=true"}) {
+            const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, uri,
+                MakeWalleDrainDataJson(nodeId, "true", "redeploy", "eviction",
+                    R"({"wait_for_donor_vdisks_release":true})"));
+            UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 400"), response);
+            UNIT_ASSERT_C(response.Contains("CMS does not support drain_policy.wait_for_donor_vdisks_release"), response);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(createRequests, 0);
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
             MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
 
@@ -4243,12 +4391,14 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 400"), response);
             UNIT_ASSERT_C(response.Contains("drain_policy must be an object"), response);
         }
-        for (const TString value : {"1", "null", "{}", "[]", R"("false")"}) {
-            const TString policy = Sprintf(R"({"allow_static_vdisks_to_remain":%s})", value.c_str());
-            const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
-                MakeWalleDrainDataJson(nodeId, "true", "redeploy", "eviction", policy));
-            UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 400"), response);
-            UNIT_ASSERT_C(response.Contains("drain_policy.allow_static_vdisks_to_remain must be a boolean"), response);
+        for (const TString field : {"allow_static_vdisks_to_remain", "wait_for_donor_vdisks_release"}) {
+            for (const TString value : {"1", "null", "{}", "[]", R"("false")"}) {
+                const TString policy = Sprintf(R"({"%s":%s})", field.c_str(), value.c_str());
+                const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+                    MakeWalleDrainDataJson(nodeId, "true", "redeploy", "eviction", policy));
+                UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 400"), response);
+                UNIT_ASSERT_C(response.Contains(TString("drain_policy.") + field + " must be a boolean"), response);
+            }
         }
         const auto unknownField = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
             MakeWalleDrainDataJson(nodeId, "true", "redeploy", "eviction", R"({"unknown":false})"));

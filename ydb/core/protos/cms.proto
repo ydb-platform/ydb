@@ -178,6 +178,8 @@ enum EAvailabilityMode {
 message TEvictVDisksPolicy {
   // Only skips waiting for static VDisk eviction, not relocation itself or availability checks.
   optional bool AllowStaticVDisksToRemain = 1 [default = false];
+  // Wait for donor VDisks to be released, including donors from static groups.
+  optional bool WaitForDonorVDisksRelease = 2 [default = false];
 }
 
 message TPermissionRequest {
@@ -579,6 +581,7 @@ message TVersionInfo {
     // Component health, configured slot inventory, and DDisk list filters/grouping.
     optional bool SupportDDiskDiagnostics = 2;
     optional bool SupportWalleDrainPolicy = 3;
+    optional bool SupportWalleDonorVDisksRelease = 4;
 }
 
 message TGetConfigRequest {

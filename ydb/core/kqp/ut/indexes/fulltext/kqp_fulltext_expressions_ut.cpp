@@ -1211,8 +1211,44 @@ Y_UNIT_TEST_TWIN(WildcardDoesNotEvaluateFailingResidualWithoutCandidates, Compac
     }
 }
 
-Y_UNIT_TEST_TWIN(ImplicitPatternDoesNotEvaluateFailingResidualWithoutCandidates, Compact) {
-    TExpressionFixture fixture({.Compact = Compact, .Ngram = true});
+Y_UNIT_TEST_TWIN(WildcardUsesComputedPrefixForIndexRead, Compact) {
+    TExpressionFixture fixture({.Compact = Compact, .Utf8 = false, .Ngram = true, .Empty = true});
+    fixture.Execute(R"sql(
+        UPSERT INTO `/Root/Docs` (Id, Text) VALUES
+            (1ul, "alpha"), (2ul, "bravo"), (3ul, "charlie"), (4ul, "delta");
+    )sql");
+    const TString query = fixture.Query("\"%\"", "", false, ", \"Wildcard\" AS Mode",
+        "StartsWith(Text, $q || \"pha\")");
+    const auto result = fixture.ExpectResult(query, {1}, fixture.Parameters("al"),
+        std::nullopt, NYdb::NQuery::EStatsMode::Full);
+    AssertTableStats(result, "/Root/Docs", {.ExpectedReads = 1});
+}
+
+Y_UNIT_TEST_TWIN(ComputedOnlyPatternsPreserveIndexReads, Compact) {
+    TExpressionFixture fixture({.Compact = Compact, .Utf8 = false, .Ngram = true, .Empty = true});
+    fixture.Execute(R"sql(
+        UPSERT INTO `/Root/Docs` (Id, Text) VALUES
+            (1ul, "alpha beta"), (2ul, "bravo"), (3ul, "charlie"), (4ul, "delta");
+    )sql");
+    const TString query = R"sql(
+        DECLARE $choose AS Bool;
+        DECLARE $suffix AS String;
+        DECLARE $length AS Uint32;
+        SELECT Id FROM `/Root/Docs` VIEW fulltext_idx
+        WHERE StartsWith(Text, IF($choose, "a", "b"))
+            AND EndsWith(Text, SUBSTRING($suffix, 0u, $length));
+    )sql";
+    const auto params = NYdb::TParamsBuilder()
+        .AddParam("$choose").Bool(true).Build()
+        .AddParam("$suffix").String("beta").Build()
+        .AddParam("$length").Uint32(4).Build()
+        .Build();
+    const auto result = fixture.ExpectResult(query, {1}, params, std::nullopt, NYdb::NQuery::EStatsMode::Full);
+    AssertTableStats(result, "/Root/Docs", {.ExpectedReads = 1});
+}
+
+Y_UNIT_TEST_QUAD(ImplicitPatternDoesNotEvaluateFailingResidualWithoutCandidates, Compact, Ngram) {
+    TExpressionFixture fixture({.Compact = Compact, .Ngram = Ngram});
     const TString setup = R"sql(
         DECLARE $prefix AS Utf8;
         DECLARE $suffixA AS Utf8?;
@@ -1233,26 +1269,33 @@ Y_UNIT_TEST_TWIN(ImplicitPatternDoesNotEvaluateFailingResidualWithoutCandidates,
             const TString residual = "EndsWith(Text, $suffix)";
             return setup + (reverse ? residual + " AND " + driver : driver + " AND " + residual) + " ORDER BY Id;";
         };
-        fixture.ExpectIds(query("\"zzzzzz\"u"), {}, parameters("zzzzzz"));
-        fixture.ExpectError(query("\"alpha\"u"), "Failed to unwrap empty optional", parameters("alpha"),
+        const TString missing = Ngram ? "\"zzzzzz\"u" : "\"nevermatches \"u";
+        const TString present = Ngram ? "\"alpha\"u" : "\"alpha \"u";
+        fixture.ExpectIds(query(missing), {}, parameters("zzzzzz"));
+        fixture.ExpectError(query(present), "Failed to unwrap empty optional", parameters("alpha"),
             NYdb::EStatus::PRECONDITION_FAILED);
-        fixture.ExpectIds(query("$prefix"), {}, parameters("zzzzzz"));
-        fixture.ExpectError(query("$prefix"), "Failed to unwrap empty optional", parameters("alpha"),
-            NYdb::EStatus::PRECONDITION_FAILED);
-        fixture.ExpectIds(query("$prefix"), {5}, parameters("alpha", "beta"));
-        fixture.ExpectIds(query("$prefix"), {5}, parameters("a", "beta"));
+        fixture.ExpectIds(query(present), {5}, parameters("alpha", "beta"));
+        if (Ngram) {
+            fixture.ExpectIds(query("$prefix"), {}, parameters("zzzzzz"));
+            fixture.ExpectError(query("$prefix"), "Failed to unwrap empty optional", parameters("alpha"),
+                NYdb::EStatus::PRECONDITION_FAILED);
+            fixture.ExpectIds(query("$prefix"), {5}, parameters("alpha", "beta"));
+            fixture.ExpectIds(query("$prefix"), {5}, parameters("a", "beta"));
+        }
     }
 }
 
 Y_UNIT_TEST_TWIN(ImplicitPatternsPreserveNonNgramSearchTerms, Compact) {
     TExpressionFixture fixture({.Compact = Compact});
-    const TString query = fixture.Declarations() + R"sql(
-        SELECT Id FROM `/Root/Docs` VIEW fulltext_idx
-        WHERE StartsWith(Text, $q) AND EndsWith(Text, IF($choose, $other, $q))
-        ORDER BY Id;
-    )sql";
     // The prefix supplies no whole tokens. The computed suffix supplies "beta".
-    fixture.ExpectIds(query, {5}, fixture.Parameters("alpha", " beta"));
+    for (const char* prefix : {"$q", "\"alpha\"u"}) {
+        const TString query = fixture.Declarations() + Sprintf(R"sql(
+            SELECT Id FROM `/Root/Docs` VIEW fulltext_idx
+            WHERE StartsWith(Text, %s) AND EndsWith(Text, IF($choose, $other, $q))
+            ORDER BY Id;
+        )sql", prefix);
+        fixture.ExpectIds(query, {5}, fixture.Parameters("alpha", " beta"));
+    }
 }
 
 Y_UNIT_TEST_TWIN(DiscardedWildcardKeepsPostfilter, Compact) {
@@ -1294,18 +1337,19 @@ Y_UNIT_TEST_TWIN(DiscardedPatternSharesNestedSourceQuery, Compact) {
     }
 }
 
-Y_UNIT_TEST_TWIN(DiscardedPatternSharesSubstringInput, Compact) {
+Y_UNIT_TEST_QUAD(DiscardedPatternSharesEagerScalarInput, Compact, Udf) {
     TExpressionFixture fixture({.Compact = Compact, .Utf8 = false, .Ngram = true, .Empty = true});
     fixture.Execute(R"sql(
-        UPSERT INTO `/Root/Docs` (Id, Text) VALUES (1ul, "alpha"), (2ul, "beta");
+        UPSERT INTO `/Root/Docs` (Id, Text) VALUES (1ul, "alpha"), (2ul, "bravo");
     )sql");
     const auto params = NYdb::TParamsBuilder().AddParam("$length").Uint32(5).Build().Build();
-    const TString match = "FulltextMatch(Text, SUBSTRING($search, 0u, $length))";
+    const TString match = Udf ? "FulltextMatch(Text, String::AsciiToLower($search))"
+        : "FulltextMatch(Text, SUBSTRING($search, 0u, $length))";
     const TString residual = "StartsWith(Text, $search)";
     for (bool reverse : {false, true}) {
         const TString query = R"sql(
             DECLARE $length AS Uint32;
-            $search = IF(Random(1) < 0.5, "alpha", "beta");
+            $search = IF(Random(1) < 0.5, "alpha", "bravo");
             SELECT Id, $search AS Search FROM `/Root/Docs` VIEW fulltext_idx WHERE
         )sql" + (reverse ? residual + " AND " + match : match + " AND " + residual) + ";";
         for (ui32 iteration = 0; iteration < 16; ++iteration) {
@@ -1316,10 +1360,30 @@ Y_UNIT_TEST_TWIN(DiscardedPatternSharesSubstringInput, Compact) {
             NYdb::TResultSetParser parser(rows);
             UNIT_ASSERT(parser.TryNextRow());
             const TString search(parser.ColumnParser("Search").GetString());
-            UNIT_ASSERT_C(search == "alpha" || search == "beta", search);
+            UNIT_ASSERT_C(search == "alpha" || search == "bravo", search);
             UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Id").GetUint64(), search == "alpha" ? 1ul : 2ul);
         }
     }
+}
+
+Y_UNIT_TEST_TWIN(DiscardedPatternStaysLazyUnderScalarCall, Compact) {
+    TExpressionFixture fixture({.Compact = Compact, .Utf8 = false, .Ngram = true});
+    const TString query = R"sql(
+        DECLARE $choose AS Bool;
+        DECLARE $missing AS String?;
+        $pattern = Unwrap($missing);
+        SELECT Id FROM `/Root/Docs` VIEW fulltext_idx
+        WHERE FulltextMatch(Text, String::AsciiToLower(IF($choose, "absent", $pattern)))
+            AND StartsWith(Text, $pattern);
+    )sql";
+    const auto params = [](bool choose) {
+        return NYdb::TParamsBuilder()
+            .AddParam("$choose").Bool(choose).Build()
+            .AddParam("$missing").OptionalString(std::nullopt).Build()
+            .Build();
+    };
+    fixture.ExpectIds(query, {}, params(true));
+    fixture.ExpectError(query, "Failed to unwrap empty optional", params(false), NYdb::EStatus::PRECONDITION_FAILED);
 }
 
 Y_UNIT_TEST(CompactRelevanceViewPrimaryKeyOnlyRead) {

@@ -2,6 +2,7 @@
 #include "kqp_opt_log_impl.h"
 
 #include <ydb/core/base/fulltext.h>
+#include <ydb/core/base/fulltext_query.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/common/kqp_expr_helpers.h>
@@ -2237,7 +2238,29 @@ void CollectEagerFulltextQueryNodes(const TExprNode& node, TNodeSet& eagerNodes)
     } else if (node.IsCallable({"If", "IfPresent", "Coalesce", "Just", "SafeCast", "StrictCast",
         "Substring", "ToString", "Unwrap"})) {
         CollectEagerFulltextQueryNodes(node.Head(), eagerNodes);
+    } else if (TCoApply::Match(&node) && TCoUdf::Match(&SkipCallables(node.Head(), {"AssumeStrict"}))) {
+        // Native UDF application evaluates its scalar arguments before calling the function.
+        for (ui32 i = 1; i < node.ChildrenSize(); ++i) {
+            const auto& arg = *node.Child(i);
+            if (!TCoDependsOnBase::Match(&arg) && IsDataOrOptionalOfData(arg.GetTypeAnn())) {
+                CollectEagerFulltextQueryNodes(arg, eagerNodes);
+            }
+        }
     }
+}
+
+bool CanPrecomputeImplicitFulltextPattern(const TExprNode& pattern)
+{
+    // Recognize scalar operations that can run before the index has found any rows.
+    bool safe = true;
+    VisitExpr(pattern, [&](const TExprNode& node) {
+        if (!safe || TCoDataCtor::Match(&node) || TCoParameter::Match(&node) || node.IsCallable({"Null", "Nothing"})) {
+            return false;
+        }
+        safe = node.IsCallable({"Concat", "If", "Coalesce", "Just"});
+        return safe;
+    });
+    return safe;
 }
 
 void BuildFulltextQueryPrecomputes(const TExprNode::TListType& queries,
@@ -2545,21 +2568,29 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
     const auto driver = MaxElementBy(result.Queries, [](const auto& query) { return query.Priority(); });
     const auto priority = driver->Priority();
     std::iter_swap(result.Queries.begin(), driver);
-    const auto isLiteralOrParameter = [](const TFulltextQuery& query) {
-        const auto value = TExprBase(query.Query);
-        const auto pattern = value.Maybe<TCoJust>() ? value.Cast<TCoJust>().Input() : value;
-        return pattern.Maybe<TCoDataCtor>().IsValid() || pattern.Maybe<TCoParameter>().IsValid();
+    const auto& analyzers = textColumn.analyzers();
+    const auto isSafePattern = [](const TFulltextQuery& query) {
+        return CanPrecomputeImplicitFulltextPattern(*query.Query);
     };
-    // A computed implicit pattern may fail. Evaluate it on candidate rows when the
-    // n-gram read can use another pattern and fall back if that pattern supplies no terms.
-    const bool isNgram = textColumn.analyzers().use_filter_ngram() || textColumn.analyzers().use_filter_edge_ngram();
-    const bool restrictImplicitPatterns = priority == 1
-        || (priority == 0 && isNgram && AnyOf(result.Queries, isLiteralOrParameter));
+    const bool isNgram = analyzers.use_filter_ngram() || analyzers.use_filter_edge_ngram();
+    const auto canDriveImplicitRead = [&](const TFulltextQuery& query) {
+        const auto pattern = TExprBase(&SkipCallables(*query.Query, {"Just"}));
+        const auto literal = pattern.Maybe<TCoDataCtor>();
+        if (isNgram) {
+            return literal.IsValid() || pattern.Maybe<TCoParameter>().IsValid();
+        }
+        return literal && !NFulltext::BuildStringMatchTerms(
+            literal.Cast().Literal().Value(), query.PatternMode, query.Escape, analyzers).empty();
+    };
+    // N-gram reads have a scan fallback for termless literals and parameters.
+    // Other reads need a literal with usable search terms.
+    const bool restrictImplicitPatterns = priority == 1 || (priority == 0 && result.Queries.size() > 1
+        && AnyOf(result.Queries, canDriveImplicitRead));
     TVector<TFulltextQuery> residualQueries;
     std::erase_if(result.Queries, [&](const auto& query) {
         // Free-text queries use only their own terms for scoring and minimum-should-match.
         const bool keep = query.Priority() == 0 && restrictImplicitPatterns
-            ? isLiteralOrParameter(query)
+            ? isSafePattern(query)
             : query.Priority() == priority;
         if (keep) {
             return false;

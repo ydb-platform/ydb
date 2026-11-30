@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import contextlib
 import functools
+import grpc
 import json
 import logging
 import os
@@ -17,10 +18,13 @@ from ydb.retries import (
     RetrySettings,
 )
 
-from hamcrest import assert_that, contains_inanyorder, not_none, not_, only_contains, is_in
+from hamcrest import assert_that, contains_inanyorder, not_none
 from tornado import gen
 from tornado.ioloop import IOLoop
 
+from ydb.public.api.grpc.ydb_discovery_v1_pb2_grpc import DiscoveryServiceStub
+from ydb.public.api.protos import ydb_discovery_pb2 as discovery
+from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.oss.ydb_sdk_import import ydb
 from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.harness.util import LogLevels
@@ -39,7 +43,7 @@ CLUSTER_CONFIG = dict(
         'SCHEME_BOARD_SUBSCRIBER': LogLevels.ERROR,
         'TX_PROXY_SCHEME_CACHE': LogLevels.ERROR,
     },
-    extra_feature_flags=['enable_serverless_exclusive_dynamic_nodes'],
+    extra_feature_flags=['enable_serverless_exclusive_dynamic_nodes', 'enable_discovery_long_polling'],
     datashard_config={
         'keep_snapshot_timeout': 5000,
         'stats_report_interval_seconds': 1,
@@ -692,30 +696,51 @@ def test_discovery_exclusive_nodes(ydb_hostel_db, ydb_serverless_db_with_exclusi
         "EServerlessComputeResourcesModeShared"
     )
 
-    hostel_db_endpoints = None
-    serverless_db_shared_endpoints = None
-    for _ in range(60):
-        hostel_db_endpoints = list_endpoints(ydb_endpoint, ydb_hostel_db)
-        serverless_db_shared_endpoints = list_endpoints(ydb_endpoint, ydb_serverless_db_with_exclusive_nodes)
-        if None in [hostel_db_endpoints, serverless_db_shared_endpoints]:
-            break
-        if len(hostel_db_endpoints) == len(serverless_db_shared_endpoints):
-            break
-        time.sleep(1)
+    database = ydb_serverless_db_with_exclusive_nodes
 
-    assert_that(hostel_db_endpoints, not_none())
-    assert_that(serverless_db_shared_endpoints, not_none())
-    assert_that(serverless_db_shared_endpoints, contains_inanyorder(*hostel_db_endpoints))
+    def slot_ports(tenant):
+        return {s.grpc_port for s in ydb_cluster.slots.values() if s._tenant_affiliation == tenant}
 
-    alter_database_serverless_compute_resources_mode(
-        ydb_cluster,
-        ydb_serverless_db_with_exclusive_nodes,
-        "EServerlessComputeResourcesModeExclusive"
-    )
-    serverless_db_exclusive_endpoints = list_endpoints(ydb_endpoint, ydb_serverless_db_with_exclusive_nodes)
+    shared_ports, exclusive_ports = slot_ports(ydb_hostel_db), slot_ports(database)
+    assert shared_ports and exclusive_ports and shared_ports.isdisjoint(exclusive_ports)
 
-    assert_that(serverless_db_exclusive_endpoints, not_none())
-    assert_that(serverless_db_exclusive_endpoints, only_contains(not_(is_in(serverless_db_shared_endpoints))))
+    def snapshot(reply):
+        assert reply.operation.status == StatusIds.SUCCESS
+        result = discovery.ListEndpointsResult()
+        assert reply.operation.result.Unpack(result)
+        assert result.snapshot_hash
+        return result
+
+    with grpc.insecure_channel(ydb_endpoint) as channel:
+        discover = DiscoveryServiceStub(channel).ListEndpoints
+        for _ in range(60):
+            replies = [discover(discovery.ListEndpointsRequest(database=db), timeout=5) for db in (ydb_hostel_db, database)]
+            if all(reply.operation.status != StatusIds.UNAVAILABLE for reply in replies):
+                hostel, current = map(snapshot, replies)
+                if {ep.port for ep in hostel.endpoints} == shared_ports == {ep.port for ep in current.endpoints}:
+                    break
+            time.sleep(1)
+        else:
+            pytest.fail("shared endpoints did not become ready")
+        assert {(ep.address, ep.port) for ep in current.endpoints} == {(ep.address, ep.port) for ep in hostel.endpoints}
+
+        for mode in ("Exclusive", "Shared"):
+            request = discovery.ListEndpointsRequest(database=database, snapshot_hash=current.snapshot_hash)
+            poll = discover.future(request, timeout=30)
+            with pytest.raises(grpc.FutureTimeoutError):
+                poll.result(timeout=1)
+            alter_database_serverless_compute_resources_mode(ydb_cluster, database, "EServerlessComputeResourcesMode" + mode)
+            current = snapshot(poll.result())
+            assert current.snapshot_hash != request.snapshot_hash
+            expected = exclusive_ports if mode == "Exclusive" else shared_ports
+            deadline = time.monotonic() + 60
+            # Dedicated nodes can publish one at a time after the route switches.
+            while {ep.port for ep in current.endpoints} != expected:
+                assert {ep.port for ep in current.endpoints} <= expected
+                remaining = deadline - time.monotonic()
+                assert remaining > 0
+                request.snapshot_hash = current.snapshot_hash
+                current = snapshot(discover(request, timeout=remaining))
 
 
 def test_create_table_using_exclusive_nodes(ydb_serverless_db_with_exclusive_nodes, ydb_cluster, ydb_client):

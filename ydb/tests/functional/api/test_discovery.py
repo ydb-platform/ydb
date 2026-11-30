@@ -83,6 +83,8 @@ def test_discovery_long_poll_hash(enabled):
         nodes=2, erasure=types.Erasure.NONE,
         extra_feature_flags=["enable_discovery_long_polling"] if enabled else [],
     )
+    if enabled:
+        config.yaml_config["grpc_config"]["max_in_flight"] = 4
     with ExitStack() as resources:
         cluster = KiKiMR(config).start()
         resources.callback(cluster.stop)
@@ -101,22 +103,32 @@ def test_discovery_long_poll_hash(enabled):
         def initial_hashes(expected=enabled):
             try:
                 values = [snapshot_hash(rpc(request(), timeout=5)) for rpc in rpcs]
-                return values if all(bool(value) == expected for value in values) else None
+                return values if len(set(values)) == 1 and bool(values[0]) == expected else None
             except (grpc.RpcError, AssertionError):
                 return None
 
         hashes = yatest.common.wait_for(initial_hashes, timeout=20, sleep_time=0.2)
-        for rpc, current, peer in zip(rpcs, hashes, reversed(hashes)):
+        for rpc, current in zip(rpcs, hashes):
             assert snapshot_hash(rpc(request(b"stale"), timeout=5)) == current
-            if peer != current:
-                assert snapshot_hash(rpc(request(peer), timeout=5)) == current
+        long_component = "x" * 4101
+        for token in (b"", b"stale"):
+            for root, status in (("/Root", StatusIds.BAD_REQUEST), ("/UnknownDomain", StatusIds.NOT_FOUND)):
+                invalid = discovery.ListEndpointsRequest(database=f"{root}/{long_component}", snapshot_hash=token)
+                assert rpcs[0](invalid, timeout=5).operation.status == status
         if not enabled:
             cluster.client.add_config_item("FeatureFlags { EnableDiscoveryLongPolling: true }")
             hashes = yatest.common.wait_for(lambda: initial_hashes(True), timeout=20, sleep_time=0.2)
 
-        polls = [rpc.future(request(current), timeout=25) for rpc, current in zip(rpcs, hashes)]
+        polls = [rpc.future(request(peer), timeout=25) for rpc, peer in zip(rpcs, reversed(hashes))]
+        expiring = rpcs[0].future(request(hashes[0]), timeout=5)
+        if enabled:
+            with pytest.raises(grpc.FutureTimeoutError):
+                expiring.result(timeout=0.5)
+            assert rpcs[0](request(hashes[0]), timeout=2).operation.status == StatusIds.OVERLOADED
+            assert snapshot_hash(rpcs[0](request(b"stale"), timeout=2)) == hashes[0]
+            assert snapshot_hash(rpcs[0](request(), timeout=2)) == hashes[0]
         with pytest.raises(grpc.RpcError) as expired:
-            rpcs[0](request(hashes[0]), timeout=1)
+            expiring.result()
         assert expired.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
         assert polls[0].cancel()
         cluster.client.add_config_item("FeatureFlags { EnableDiscoveryLongPolling: false }")

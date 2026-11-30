@@ -200,6 +200,10 @@ public:
         return Server_->GetEndpointId();
     }
 
+    bool HasCapacityForLongPoll() const override {
+        return Server_->HasCapacityForLongPoll();
+    }
+
     //! Get pointer to the request's message.
     const NProtoBuf::Message* GetRequest() const override {
         return Request_;

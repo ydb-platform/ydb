@@ -10,10 +10,13 @@ TEndpointPool::TEndpointPool(TDbDriverState& state)
     , BalancingPolicy_(state.Client->GetBalancingSettings())
 {}
 
-NThreading::TFuture<TPlainStatus> TEndpointPool::UpdateAsync() {
+NThreading::TFuture<TPlainStatus> TEndpointPool::UpdateAsync(bool background, TFunctionRef<bool()> tryReserve) {
     NThreading::TFuture<TPlainStatus> future;
     {
         std::lock_guard guard(Mutex_);
+        if (background != State_.LongPolling || !tryReserve()) {
+            return {};
+        }
         if (DiscoveryPromise_.Initialized()) {
             return DiscoveryPromise_.GetFuture();
         }
@@ -101,28 +104,24 @@ NThreading::TFuture<TPlainStatus> TEndpointPool::UpdateAsync() {
             state->Client->DeleteChannels(removed);
 #endif
         }
-        if (result.RetryDiscovery) {
+        const bool repeat = result.NextPoll.Initialized();
+        if (state->LongPolling && !repeat && !result.DiscoveryStatus.Ok()) {
             LastUpdateTime_ = 0;
         }
-        auto finish = [this, status = std::move(result.DiscoveryStatus)]() mutable {
-            NThreading::TPromise<TPlainStatus> promise;
-            {
-                std::lock_guard guard(Mutex_);
-                DiscoveryPromise_.Swap(promise);
-            }
-            promise.SetValue(std::move(status));
-        };
-        if (result.NextPoll.Initialized()) {
-            auto weak = state->weak_from_this();
-            result.NextPoll.Subscribe([weak, state = std::move(state), finish = std::move(finish)](const auto& ready) mutable {
-                finish();
-                state.reset();
-                if (auto next = weak.lock(); ready.GetValue() && next && next->LongPolling) {
-                    next->EndpointPool.UpdateAsync();
+        NThreading::TPromise<TPlainStatus> promise;
+        {
+            std::lock_guard guard(Mutex_);
+            state->LongPolling = repeat;
+            DiscoveryPromise_.Swap(promise);
+        }
+        state->SignalDiscoveryCompleted();
+        promise.SetValue(std::move(result.DiscoveryStatus));
+        if (repeat) {
+            result.NextPoll.Subscribe([weak = state->DiscoveryOwner](const auto& ready) {
+                if (auto next = weak.lock(); ready.GetValue() && next) {
+                    next->EndpointPool.UpdateAsync(true);
                 }
             });
-        } else {
-            finish();
         }
     });
     return future;

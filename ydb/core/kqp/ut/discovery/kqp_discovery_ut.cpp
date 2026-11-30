@@ -151,27 +151,119 @@ Y_UNIT_TEST_SUITE(Discovery) {
         UNIT_ASSERT(!data.UpdateEntries({{owner, {"", true}}}));
     }
 
+    Y_UNIT_TEST(LongPollReturnsCoalescedBoardUpdates) {
+        TKikimrRunner kikimr(TKikimrSettings{}.SetUseRealThreads(false).SetWithSampleTables(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        runtime.GetAppData(0).FeatureFlags.SetEnableDiscoveryLongPolling(true);
+        runtime.GetAppData(0).FeatureFlags.SetEnableSubscriptionsInDiscovery(false);
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto cache = runtime.Register(CreateDiscoveryCache({}, edge, true));
+        runtime.EnableScheduleForActor(cache, false);
+        runtime.GrabEdgeEvent<TEvInterconnect::TEvGetNode>(edge);
+        runtime.Send(cache, edge, new TEvInterconnect::TEvNodeInfo(runtime.GetNodeId(0)));
+
+        auto lookupPath = [](const TString&) { return MakeEndpointsBoardPath("/Root/test-poll"); };
+        const TString path = lookupPath("/Root");
+        NKikimrStateStorage::TEndpointBoardEntry endpoint;
+        endpoint.SetAddress("host");
+        endpoint.SetPort(2135);
+        const auto initialPayload = endpoint.SerializeAsString();
+        size_t lookups = 0;
+        auto board = runtime.AddObserver<TEvStateStorage::TEvBoardInfo>([&](TEvStateStorage::TEvBoardInfo::TPtr& ev) {
+            if (ev->Recipient == cache) {
+                ++lookups;
+                ev->Get()->InfoEntries[edge] = {initialPayload, false};
+            }
+        });
+        runtime.Register(CreateDiscoverer(lookupPath, "/Root", true, edge, cache));
+        auto read = [&] {
+            return UnpackDiscoveryData(runtime.GrabEdgeEvent<TEvDiscovery::TEvDiscoveryData>(edge)->Get()->CachedMessage);
+        };
+        auto poll = std::make_shared<TListEndpointsOptions>();
+        poll->SnapshotHash = read().snapshot_hash();
+        UNIT_ASSERT(!poll->SnapshotHash.empty());
+        const auto discoverer = runtime.Register(CreateDiscoverer(lookupPath, "/Root", true, edge, cache, poll));
+        bool parked = false;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (ev->Recipient == cache && ev->Sender == discoverer) {
+                parked = true;
+            }
+        });
+        runtime.WaitFor("long poll to reach the cache", [&] { return parked; });
+
+        auto tick = [&] { runtime.Send(cache, edge, new TEvents::TEvWakeup()); };
+        tick();
+        tick();
+        for (ui32 port : {2136, 2137}) {
+            endpoint.SetPort(port);
+            auto delta = MakeHolder<TEvStateStorage::TEvBoardInfoUpdate>(TEvStateStorage::TEvBoardInfo::EStatus::Ok, path);
+            delta->Updates[edge] = {endpoint.SerializeAsString(), false};
+            runtime.Send(cache, edge, delta.Release());
+        }
+        auto stale = std::make_shared<TListEndpointsOptions>();
+        stale->SnapshotHash = "stale";
+        runtime.Register(CreateDiscoverer(lookupPath, "/Root", true, edge, cache, stale));
+        UNIT_ASSERT_VALUES_EQUAL(read().snapshot_hash(), poll->SnapshotHash);
+        tick();
+        const auto result = read();
+        UNIT_ASSERT_VALUES_EQUAL(result.endpoints_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.endpoints(0).port(), 2137);
+        UNIT_ASSERT_UNEQUAL(result.snapshot_hash(), poll->SnapshotHash);
+        UNIT_ASSERT_VALUES_EQUAL(lookups, 1);
+
+        // The last waiter received its change. An idle subscription expires after the grace tick.
+        tick();
+        tick();
+        runtime.Register(CreateDiscoverer(lookupPath, "/Root", true, edge, cache, stale));
+        UNIT_ASSERT_VALUES_EQUAL(read().snapshot_hash(), poll->SnapshotHash);
+        UNIT_ASSERT_VALUES_EQUAL(lookups, 2);
+    }
+
     Y_UNIT_TEST(SnapshotHashUsesVisibleEndpoints) {
         const TActorId first(1, 42), second(2, 42);
         const auto node = MakeHolder<TEvInterconnect::TEvNodeInfo>(1);
         NKikimrStateStorage::TEndpointBoardEntry a, b;
         a.SetAddress("a");
-        a.AddServices("read");
-        a.AddServices("write");
-        b.SetAddress("b");
-        b.AddServices("read");
+        a.AddServices("a");
+        a.AddServices("z");
+        a.AddAddressesV4("192.0.2.1");
+        a.AddAddressesV4("192.0.2.3");
+        a.AddAddressesV6("2001:db8::1");
+        a.AddAddressesV6("2001:db8::3");
+        a.SetNodeId(1);
+        a.SetDataCenter("dc-a");
+        b.SetAddress("a");
+        b.AddServices("a");
+        b.SetNodeId(2);
+        b.SetDataCenter("dc-b");
         auto snapshot = [&](bool swap, const TSet<TString>& services = {}) {
             return TCachedMessageData({{first, {(swap ? b : a).SerializeAsString(), false}},
                                        {second, {(swap ? a : b).SerializeAsString(), false}}},
                 node, nullptr, {}, services, TEvStateStorage::TEvBoardInfo::EStatus::Ok, true);
         };
+        node->Node = MakeHolder<TEvInterconnect::TNodeInfo>();
+        node->Node->Location = TNodeLocation("dc-a");
         const auto initial = snapshot(false);
+        node->Node->Location = TNodeLocation("dc-b");
+        const auto peer = snapshot(false);
+        UNIT_ASSERT_VALUES_EQUAL(UnpackDiscoveryData(initial.CachedMessage).self_location(), "dc-a");
+        UNIT_ASSERT_VALUES_EQUAL(UnpackDiscoveryData(peer.CachedMessage).self_location(), "dc-b");
+        UNIT_ASSERT_VALUES_EQUAL(initial.SnapshotHash, peer.SnapshotHash);
+        UNIT_ASSERT_VALUES_EQUAL(initial.SnapshotHashSsl, peer.SnapshotHashSsl);
+        UNIT_ASSERT_VALUES_EQUAL(UnpackDiscoveryData(initial.CachedMessage).endpoints_size(), 1);
         a.MutableServices()->SwapElements(0, 1);
+        a.MutableAddressesV4()->SwapElements(0, 1);
+        a.MutableAddressesV6()->SwapElements(0, 1);
         UNIT_ASSERT_VALUES_EQUAL(initial.SnapshotHash, snapshot(true).SnapshotHash);
-        const auto filtered = snapshot(false, {"write"});
+        b.SetPort(0);
+        UNIT_ASSERT_VALUES_EQUAL(initial.SnapshotHash, snapshot(true).SnapshotHash);
+        b.ClearPort();
+        b.AddServices("a");
+        UNIT_ASSERT_VALUES_EQUAL(initial.SnapshotHash, snapshot(true).SnapshotHash);
+        const auto filtered = snapshot(false, {"z"});
         b.SetPort(2345);
         UNIT_ASSERT_UNEQUAL(initial.SnapshotHash, snapshot(false).SnapshotHash);
-        UNIT_ASSERT_VALUES_EQUAL(filtered.SnapshotHash, snapshot(false, {"write"}).SnapshotHash);
+        UNIT_ASSERT_VALUES_EQUAL(filtered.SnapshotHash, snapshot(false, {"z"}).SnapshotHash);
         UNIT_ASSERT_VALUES_EQUAL(initial.SnapshotHashSsl, snapshot(false).SnapshotHashSsl);
     }
 

@@ -1,30 +1,26 @@
 #include "grpc_request_proxy.h"
 
 #include "rpc_calls.h"
-#include "rpc_kqp_base.h"
 
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/base/location.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/discovery/discovery.h>
 
-#include <yql/essentials/public/issue/yql_issue_message.h>
-#include <yql/essentials/public/issue/yql_issue.h>
-
-#include <ydb/library/actors/core/interconnect.h>
-#include <ydb/library/actors/interconnect/interconnect.h>
+#include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/wilson_ids/wilson.h>
+#include <ydb/library/ydb_issue/issue_helpers.h>
 
 namespace NKikimr::NGRpcService {
 
 using namespace NActors;
-using namespace Ydb;
-using namespace NKqp;
 
 class TListEndpointsRPC : public TActorBootstrapped<TListEndpointsRPC> {
     THolder<TEvListEndpointsRequest> Request;
     const TActorId CacheId;
     TActorId Discoverer;
+    THolder<TEvDiscovery::TEvDiscoveryData> RawEndpoints;
+    THolder<TEvInterconnect::TEvNodeInfo> NodeInfo;
 
     NWilson::TSpan Span;
 
@@ -41,9 +37,14 @@ public:
 
     void Bootstrap() {
         const auto& request = *Request->GetProtoRequest();
-        const bool wait = AppData()->FeatureFlags.GetEnableDiscoveryLongPolling() && !request.snapshot_hash().empty();
+        const bool longPolling = AppData()->FeatureFlags.GetEnableDiscoveryLongPolling();
+        const bool wait = longPolling && !request.snapshot_hash().empty();
+        const bool filtered = !Request->GetEndpointId().empty() || !request.service().empty();
+        const bool legacyFilter = filtered && !longPolling;
         std::shared_ptr<NDiscovery::TListEndpointsOptions> options;
-        if (wait || !Request->GetEndpointId().empty() || !request.service().empty()) {
+        if (legacyFilter) {
+            Send(GetNameserviceActorId(), new TEvInterconnect::TEvGetNode(SelfId().NodeId()));
+        } else if (wait || filtered) {
             options = std::make_shared<NDiscovery::TListEndpointsOptions>();
             options->EndpointId = Request->GetEndpointId();
             options->Services.insert(request.service().begin(), request.service().end());
@@ -51,6 +52,7 @@ public:
         }
         if (wait) {
             options->SnapshotHash = request.snapshot_hash();
+            options->AllowWait = Request->HasCapacityForLongPoll();
             Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
                 system->Send(self, new TEvents::TEvPoisonPill);
             });
@@ -60,68 +62,79 @@ public:
             ? PrependDomainIfNeeded(TString("/") + AppData()->DomainsInfo->GetDomain()->Name, database)
             : database;
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
-            Request->NormalizePath(resolvedDatabase), true, SelfId(), CacheId, std::move(options)));
+            Request->NormalizePath(resolvedDatabase), !legacyFilter, SelfId(), CacheId, std::move(options)));
 
         Become(&TThis::StateWait);
     }
 
     void PassAway() override {
-        if (Discoverer) {
-            Send(Discoverer, new TEvents::TEvPoisonPill());
-        }
         Span.EndOk();
-
         TActorBootstrapped<TListEndpointsRPC>::PassAway();
     }
 
     STATEFN(StateWait) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
+            hFunc(TEvInterconnect::TEvNodeInfo, Handle);
             hFunc(TEvDiscovery::TEvError, Handle);
             sFunc(TEvents::TEvPoison, Cancel);
         }
     }
 
     void Cancel() {
+        Send(Discoverer, new TEvents::TEvPoisonPill);
         Request->ReplyWithRpcStatus(grpc::StatusCode::CANCELLED, {}, {});
         PassAway();
     }
 
     void Handle(TEvDiscovery::TEvDiscoveryData::TPtr &ev) {
-        Discoverer = {};
-
         auto* result = ev->Get();
-        Request->SendSerializedResult(Request->SslServer() ? std::move(result->CachedMessageSsl) : std::move(result->CachedMessage),
-            Ydb::StatusIds::SUCCESS);
+        if (result->CachedMessage.empty()) {
+            RawEndpoints = ev->Release();
+            return MaybeReplyFiltered();
+        }
+        Reply(std::move(Request->SslServer() ? result->CachedMessageSsl : result->CachedMessage));
+    }
+
+    void Handle(TEvInterconnect::TEvNodeInfo::TPtr& ev) {
+        NodeInfo = ev->Release();
+        MaybeReplyFiltered();
+    }
+
+    void MaybeReplyFiltered() {
+        if (RawEndpoints && NodeInfo) {
+            const auto& services = Request->GetProtoRequest()->service();
+            NDiscovery::TCachedMessageData result(std::move(RawEndpoints->InfoEntries), NodeInfo, RawEndpoints->BridgeInfo,
+                Request->GetEndpointId(), TSet<TString>(services.begin(), services.end()));
+            Reply(std::move(Request->SslServer() ? result.CachedMessageSsl : result.CachedMessage));
+        }
+    }
+
+    void Reply(TString&& message) {
+        Request->SendSerializedResult(std::move(message), Ydb::StatusIds::SUCCESS);
         PassAway();
     }
 
     void Handle(TEvDiscovery::TEvError::TPtr &ev) {
-        Discoverer = {};
-
-        auto issue = MakeIssue(ErrorToIssueCode(ev->Get()->Status), ev->Get()->Error);
-        Request->RaiseIssue(issue);
-        Request->ReplyWithYdbStatus(ErrorToStatusCode(ev->Get()->Status));
+        const auto& error = *ev->Get();
+        const auto [status, issue] = ErrorCodes(error.Status);
+        Request->RaiseIssue(MakeIssue(issue, error.Error));
+        Request->ReplyWithYdbStatus(status);
         PassAway();
     }
 
-    static NKikimrIssues::TIssuesIds::EIssueCode ErrorToIssueCode(TEvDiscovery::TEvError::EStatus status) {
-        switch (status) {
-            case TEvDiscovery::TEvError::KEY_PARSE_ERROR: return NKikimrIssues::TIssuesIds::KEY_PARSE_ERROR;
-            case TEvDiscovery::TEvError::RESOLVE_ERROR: return NKikimrIssues::TIssuesIds::GENERIC_RESOLVE_ERROR;
-            case TEvDiscovery::TEvError::DATABASE_NOT_EXIST: return NKikimrIssues::TIssuesIds::DATABASE_NOT_EXIST;
-            case TEvDiscovery::TEvError::ACCESS_DENIED: return NKikimrIssues::TIssuesIds::ACCESS_DENIED;
-            default: return NKikimrIssues::TIssuesIds::DEFAULT_ERROR;
-        }
-    }
+    using TError = TEvDiscovery::TEvError;
+    using TIssue = NKikimrIssues::TIssuesIds;
+    using TStatus = Ydb::StatusIds;
 
-    static Ydb::StatusIds::StatusCode ErrorToStatusCode(TEvDiscovery::TEvError::EStatus status) {
+    static std::pair<TStatus::StatusCode, TIssue::EIssueCode> ErrorCodes(TError::EStatus status) {
         switch (status) {
-            case TEvDiscovery::TEvError::KEY_PARSE_ERROR: return Ydb::StatusIds::BAD_REQUEST;
-            case TEvDiscovery::TEvError::RESOLVE_ERROR: return Ydb::StatusIds::UNAVAILABLE;
-            case TEvDiscovery::TEvError::DATABASE_NOT_EXIST: return Ydb::StatusIds::NOT_FOUND;
-            case TEvDiscovery::TEvError::ACCESS_DENIED: return Ydb::StatusIds::NOT_FOUND;
-            default: return Ydb::StatusIds::BAD_REQUEST;
+            case TError::KEY_PARSE_ERROR: return {TStatus::BAD_REQUEST, TIssue::KEY_PARSE_ERROR};
+            case TError::RESOLVE_ERROR: return {TStatus::UNAVAILABLE, TIssue::GENERIC_RESOLVE_ERROR};
+            case TError::DATABASE_NOT_EXIST: return {TStatus::NOT_FOUND, TIssue::DATABASE_NOT_EXIST};
+            case TError::ACCESS_DENIED: return {TStatus::NOT_FOUND, TIssue::ACCESS_DENIED};
+            case TError::OVERLOADED: return {TStatus::OVERLOADED, TIssue::DEFAULT_ERROR};
+            default: return {TStatus::BAD_REQUEST, TIssue::DEFAULT_ERROR};
         }
     }
 };

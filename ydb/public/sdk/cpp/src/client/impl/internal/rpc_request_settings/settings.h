@@ -21,7 +21,7 @@ struct TRpcRequestSettings {
     bool IncludeObservabilityInBuildInfo = false;
     NYdb::TDeadline Deadline = NYdb::TDeadline::Max();
     std::string TraceParent;
-    bool DiscoveryLongPoll = false;
+    enum class TDiscoveryRequest { None, Snapshot, LongPoll } DiscoveryRequest = TDiscoveryRequest::None;
 
     template <typename TRequestSettings>
     static TRpcRequestSettings Make(const TRequestSettings& settings,

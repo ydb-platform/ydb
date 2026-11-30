@@ -16,105 +16,59 @@
 #include <library/cpp/digest/md5/md5.h>
 
 #include <util/generic/algorithm.h>
-#include <util/generic/xrange.h>
 #include <util/random/shuffle.h>
 
 namespace NKikimr {
 
 namespace NDiscovery {
-    using TEndpointKey = std::pair<TString, ui32>;
-    struct TEndpointState {
-        int Index = -1;
-        int Count = 0;
-        float LoadFactor = 0;
-        THashSet<TString> Locations;
-        THashSet<TString> Services;
+    struct TFilteredSnapshot {
+        std::tuple<TString, TSet<TString>> Filter;
+        TCachedMessageData Data;
     };
 
-    bool CheckServices(const TSet<TString> &req, const NKikimrStateStorage::TEndpointBoardEntry &entry) {
-        if (req.empty())
-            return true;
-
-        for (const auto &x : entry.GetServices())
-            if (req.count(x))
-                return true;
-
-        return false;
-    }
-
-    bool CheckEndpointId(const TString& endpointId, const NKikimrStateStorage::TEndpointBoardEntry &entry) {
-        if (endpointId.empty() && !entry.HasEndpointId())
-            return true;
-
-        if (entry.HasEndpointId() && entry.GetEndpointId() == endpointId)
-            return true;
-
-        return false;
-    }
+    using TBoardEntry = NKikimrStateStorage::TEndpointBoardEntry;
 
     bool IsSafeLocationMarker(TStringBuf location) {
-        const ui8* isrc = reinterpret_cast<const ui8*>(location.data());
-        for (auto idx : xrange(location.size())) {
-            if (isrc[idx] >= 0x80)
-                return false;
-        }
-        return true;
+        return AllOf(location, [](unsigned char c) { return c < 0x80; });
     }
 
-    void AddEndpoint(
-            Ydb::Discovery::ListEndpointsResult& result,
-            THashMap<TEndpointKey, TEndpointState>& states,
-            const NKikimrStateStorage::TEndpointBoardEntry& entry) {
-        Ydb::Discovery::EndpointInfo *xres;
+    struct TEndpointGroup {
+        Ydb::Discovery::EndpointInfo* Endpoint = nullptr;
+        const TString* FirstPayload = nullptr;
+        THashSet<TString> Locations;
+        THashSet<TString> Services;
 
-        auto& state = states[TEndpointKey(entry.GetAddress(), entry.GetPort())];
-        if (state.Index >= 0) {
-            xres = result.mutable_endpoints(state.Index);
-            ++state.Count;
-            // FIXME: do we want a mean or a sum here?
-            // xres->set_load_factor(xres->load_factor() + (entry.GetLoad() - xres->load_factor()) / state.Count);
-            xres->set_load_factor(xres->load_factor() + entry.GetLoad());
-        } else {
-            state.Index = result.endpoints_size();
-            state.Count = 1;
-            xres = result.add_endpoints();
-            xres->set_address(entry.GetAddress());
-            xres->set_port(entry.GetPort());
-            if (entry.GetSsl())
-                xres->set_ssl(true);
-            xres->set_load_factor(entry.GetLoad());
-            xres->set_node_id(entry.GetNodeId());
-            if (entry.AddressesV4Size()) {
-                xres->mutable_ip_v4()->Reserve(entry.AddressesV4Size());
-                for (const auto& addr : entry.GetAddressesV4()) {
-                    xres->add_ip_v4(addr);
-                }
+        void Add(const TBoardEntry& entry, const TString& payload) {
+            if (!FirstPayload) {
+                FirstPayload = &payload;
+                Endpoint->set_address(entry.GetAddress());
+                Endpoint->set_port(entry.GetPort());
+                Endpoint->set_ssl(entry.GetSsl());
+                Endpoint->set_node_id(entry.GetNodeId());
+                Endpoint->set_load_factor(entry.GetLoad());
+                *Endpoint->mutable_ip_v4() = entry.GetAddressesV4();
+                *Endpoint->mutable_ip_v6() = entry.GetAddressesV6();
+                Endpoint->set_ssl_target_name_override(entry.GetTargetNameOverride());
+                Endpoint->set_bridge_pile_name(entry.GetBridgePileName());
+            } else {
+                Endpoint->set_load_factor(Endpoint->load_factor() + entry.GetLoad());
             }
-            if (entry.AddressesV6Size()) {
-                xres->mutable_ip_v6()->Reserve(entry.AddressesV6Size());
-                for (const auto& addr : entry.GetAddressesV6()) {
-                    xres->add_ip_v6(addr);
-                }
+            const auto& location = entry.GetDataCenter();
+            if (IsSafeLocationMarker(location) && Locations.insert(location).second) {
+                Endpoint->set_location(Endpoint->location().empty() ? location : Endpoint->location() + "/" + location);
             }
-            xres->set_ssl_target_name_override(entry.GetTargetNameOverride());
-            xres->set_bridge_pile_name(entry.GetBridgePileName());
-        }
-
-        if (IsSafeLocationMarker(entry.GetDataCenter())) {
-            if (state.Locations.insert(entry.GetDataCenter()).second) {
-                if (xres->location().empty()) {
-                    xres->set_location(entry.GetDataCenter());
-                } else {
-                    xres->set_location(xres->location() + "/" + entry.GetDataCenter());
+            for (const auto& service : entry.GetServices()) {
+                if (Services.insert(service).second) {
+                    Endpoint->add_service(service);
                 }
             }
         }
+    };
 
-        for (auto &service : entry.GetServices()) {
-            if (state.Services.insert(service).second) {
-                xres->add_service(service);
-            }
-        }
+    void NormalizeEndpoint(Ydb::Discovery::EndpointInfo& endpoint) {
+        Sort(*endpoint.mutable_service());
+        Sort(*endpoint.mutable_ip_v4());
+        Sort(*endpoint.mutable_ip_v6());
     }
 
     void AddPileState(Ydb::Discovery::ListEndpointsResult& result, const TBridgeInfo::TPile& pile) {
@@ -154,16 +108,11 @@ namespace NDiscovery {
 
     TString SerializeResult(const Ydb::Discovery::ListEndpointsResult& result) {
         Ydb::Discovery::ListEndpointsResponse response;
-        TString out;
-        auto deferred = response.mutable_operation();
-        deferred->set_ready(true);
-        deferred->set_status(Ydb::StatusIds::SUCCESS);
-
-        auto data = deferred->mutable_result();
-        data->PackFrom(result);
-
-        Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&out);
-        return out;
+        auto* op = response.mutable_operation();
+        op->set_ready(true);
+        op->set_status(Ydb::StatusIds::SUCCESS);
+        op->mutable_result()->PackFrom(result);
+        return response.SerializeAsString();
     }
 
     bool TCachedMessageData::UpdateEntries(TMap<TActorId, TEvStateStorage::TBoardInfoEntry>&& newInfoEntries) {
@@ -185,44 +134,32 @@ namespace NDiscovery {
                                          const TBridgeInfo::TPtr& bridgeInfo,
                                          const TString& endpointId,
                                          const TSet<TString>& services, bool longPolling) {
-        FilteredViews.clear();
+        FilteredView.reset();
         TStackVec<const TString*> entries;
         entries.reserve(infoEntries.size());
         for (const auto& xpair : infoEntries) {
             entries.emplace_back(&xpair.second.Payload);
         }
-        if (longPolling) {
-            // Merge records for the same endpoint in a stable order, independently of their board owners.
-            Sort(entries, [](const TString* a, const TString* b) { return *a < *b; });
-        } else {
+        if (!longPolling) {
             Shuffle(entries.begin(), entries.end());
         }
 
-        Ydb::Discovery::ListEndpointsResult cachedMessage;
-        cachedMessage.mutable_endpoints()->Reserve(infoEntries.size());
-        cachedMessage.mutable_pile_states()->Reserve(BridgeInfo ? BridgeInfo->Piles.size() : 0);
-
-        Ydb::Discovery::ListEndpointsResult cachedMessageSsl;
-        cachedMessageSsl.mutable_endpoints()->Reserve(infoEntries.size());
-        cachedMessageSsl.mutable_pile_states()->Reserve(BridgeInfo ? BridgeInfo->Piles.size() : 0);
-
-        THashMap<TEndpointKey, TEndpointState> states;
-        THashMap<TEndpointKey, TEndpointState> statesSsl;
-
-        NKikimrStateStorage::TEndpointBoardEntry entry;
-        for (const TString *xpayload : entries) {
-            Y_PROTOBUF_SUPPRESS_NODISCARD entry.ParseFromString(*xpayload);
-            if (!CheckServices(services, entry)) {
-                continue;
-            }
-
-            if (!CheckEndpointId(endpointId, entry)) {
-                continue;
-            }
-            if (const auto implicitPileId = NBridge::GetImplicitPileId(bridgeInfo.get());
-                    implicitPileId && entry.GetBridgePileName().empty()) {
-                // single-pile cluster (converted from non-bridged one) may contain nodes without pile name
+        Ydb::Discovery::ListEndpointsResult results[2]; // plain and TLS
+        THashMap<std::pair<TString, ui32>, TEndpointGroup> groups[2];
+        THashMap<TEndpointGroup*, TVector<std::pair<TString, const TString*>>> duplicates;
+        TBoardEntry entry;
+        const auto implicitPileId = NBridge::GetImplicitPileId(bridgeInfo.get());
+        auto parse = [&](const TString& payload) {
+            Y_PROTOBUF_SUPPRESS_NODISCARD entry.ParseFromString(payload);
+            if (implicitPileId && entry.GetBridgePileName().empty()) {
                 entry.SetBridgePileName(bridgeInfo->GetPile(implicitPileId)->Name);
+            }
+        };
+        for (const auto* payload : entries) {
+            parse(*payload);
+            if (entry.GetEndpointId() != endpointId || (!services.empty() &&
+                    !AnyOf(entry.GetServices(), [&](const auto& service) { return services.contains(service); }))) {
+                continue;
             }
             if (bridgeInfo) {
                 const auto *pile = bridgeInfo->ResolvePile(entry.GetBridgePileName());
@@ -232,54 +169,67 @@ namespace NDiscovery {
                     continue;
                 }
             }
-            if (entry.GetSsl()) {
-                AddEndpoint(cachedMessageSsl, statesSsl, entry);
-            } else {
-                AddEndpoint(cachedMessage, states, entry);
-            }
-        }
-
-        const auto &nodeInfo = nameserviceResponse->Node;
-        if (nodeInfo && nodeInfo->Location.GetDataCenterId()) {
-            const auto &location = nodeInfo->Location.GetDataCenterId();
-            if (IsSafeLocationMarker(location)) {
-                cachedMessage.set_self_location(location);
-                cachedMessageSsl.set_self_location(location);
-            }
-        }
-
-        if (bridgeInfo) {
-            for (const auto& pile : bridgeInfo->Piles) {
-                if (pile.State == NKikimrBridge::TClusterState::INACTIVE) {
-                    continue; // the pile is not part of the cluster, it has no endpoints for clients
+            auto& group = groups[entry.GetSsl()][std::pair{entry.GetAddress(), entry.GetPort()}];
+            if (!group.Endpoint) {
+                group.Endpoint = results[entry.GetSsl()].add_endpoints();
+            } else if (longPolling) {
+                // Duplicate publishers take some fields from the first record. Order them by
+                // the public singleton they produce, ignoring invisible board fields.
+                auto& publishers = duplicates[&group];
+                if (publishers.empty()) {
+                    NormalizeEndpoint(*group.Endpoint);
+                    publishers.emplace_back(group.Endpoint->SerializeAsString(), group.FirstPayload);
                 }
-                AddPileState(cachedMessage, pile);
-                AddPileState(cachedMessageSsl, pile);
+                Ydb::Discovery::EndpointInfo singleton;
+                TEndpointGroup projection{.Endpoint = &singleton};
+                projection.Add(entry, *payload);
+                NormalizeEndpoint(singleton);
+                publishers.emplace_back(singleton.SerializeAsString(), payload);
+                continue;
+            }
+            group.Add(entry, *payload);
+        }
+        for (auto& [group, publishers] : duplicates) {
+            SortBy(publishers, [](const auto& publisher) -> const auto& { return publisher.first; });
+            group->Endpoint->Clear();
+            TEndpointGroup merged{.Endpoint = group->Endpoint};
+            for (const auto& [_, payload] : publishers) {
+                parse(*payload);
+                merged.Add(entry, *payload);
             }
         }
 
-        if (longPolling) {
-            auto stamp = [](auto& result) {
+        const auto& node = nameserviceResponse->Node;
+        const auto location = node ? node->Location.GetDataCenterId() : TString{};
+        for (bool ssl : {false, true}) {
+            auto& result = results[ssl];
+            if (bridgeInfo) {
+                for (const auto& pile : bridgeInfo->Piles) {
+                    if (pile.State != NKikimrBridge::TClusterState::INACTIVE) {
+                        AddPileState(result, pile);
+                    }
+                }
+            }
+            if (longPolling) {
                 auto* endpoints = result.mutable_endpoints();
                 Sort(*endpoints, [](const auto& a, const auto& b) {
                     return a.address() == b.address() ? a.port() < b.port() : a.address() < b.address();
                 });
                 for (auto& ep : *endpoints) {
-                    Sort(*ep.mutable_service());
-                    Sort(*ep.mutable_ip_v4());
-                    Sort(*ep.mutable_ip_v6());
+                    NormalizeEndpoint(ep);
                 }
                 SortBy(*result.mutable_pile_states(), [](const auto& pile) -> const auto& { return pile.pile_name(); });
-                auto hash = MD5::CalcRaw(result.SerializeAsString());
+                auto& hash = ssl ? SnapshotHashSsl : SnapshotHash;
+                hash = MD5::CalcRaw(result.SerializeAsString());
                 result.set_snapshot_hash(hash);
                 Shuffle(endpoints->pointer_begin(), endpoints->pointer_end());
-                return hash;
-            };
-            SnapshotHash = stamp(cachedMessage);
-            SnapshotHashSsl = stamp(cachedMessageSsl);
+            }
+            // The serving node's location is local to this response and is excluded from the hash.
+            if (IsSafeLocationMarker(location)) {
+                result.set_self_location(location);
+            }
+            (ssl ? CachedMessageSsl : CachedMessage) = SerializeResult(result);
         }
-        CachedMessage = SerializeResult(cachedMessage);
-        CachedMessageSsl = SerializeResult(cachedMessageSsl);
         BridgeInfo = bridgeInfo;
     }
 
@@ -327,7 +277,7 @@ namespace NDiscoveryPrivate {
         const bool SupportLongPolling;
         bool LongPolling = false;
         THashMap<TString, std::shared_ptr<NDiscovery::TCachedMessageData>> CurrentCachedMessages;
-        THashMap<TString, std::shared_ptr<NDiscovery::TCachedMessageData>> DirtyCachedMessages;
+        THashMap<TString, TMap<TActorId, TEvStateStorage::TBoardInfoEntry>> DirtyCachedMessages;
 
         THashMap<TString, std::shared_ptr<NDiscovery::TCachedMessageData>> OldCachedMessages; // when subscriptions are disabled
         THashMap<TString, std::shared_ptr<NDiscovery::TCachedMessageData>> CachedNotAvailable; // for subscriptions
@@ -344,19 +294,24 @@ namespace NDiscoveryPrivate {
 
         THashMap<TString, THashMap<TActorId, TWaiter>> Waiters;
 
-        TMaybe<TString> EndpointId;
+        const TString EndpointId;
         TMaybe<TActorId> NameserviceActorId;
 
         THashMap<TString, TMonotonic> InFlightLookups; // board path to lookup start time
-        THashSet<TActorId> BoardActors;
+        THashMap<TActorId, TString> BoardActors;
+        THashSet<TString> RecentlyUsed;
         ui64 LastCookie = 0;
-
-        NMonitoring::TDynamicCounterPtr Counters;
 
         NMonitoring::THistogramPtr BoardLookupLatency;
 
         bool UseBoardSubscriptions() const {
             return LongPolling || AppData()->FeatureFlags.GetEnableSubscriptionsInDiscovery();
+        }
+
+        void MarkUsed(const TString& path) {
+            if (LongPolling && !AppData()->FeatureFlags.GetEnableSubscriptionsInDiscovery()) {
+                RecentlyUsed.insert(path);
+            }
         }
 
         void Request(const TString& database) {
@@ -369,7 +324,7 @@ namespace NDiscoveryPrivate {
                 YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY_CACHE, "Lookup",
                     {"path", database},
                     {"cookie", cookie});
-                BoardActors.insert(Register(CreateBoardLookupActor(database, SelfId(), mode, {}, cookie)));
+                BoardActors.emplace(Register(CreateBoardLookupActor(database, SelfId(), mode, {}, cookie)), database);
             }
         }
 
@@ -382,6 +337,9 @@ namespace NDiscoveryPrivate {
             LongPolling = enabled;
             for (const auto& [path, data] : CurrentCachedMessages) {
                 if (Waiters.contains(path)) {
+                    if (auto* dirty = DirtyCachedMessages.FindPtr(path)) {
+                        data->UpdateEntries(std::move(*dirty));
+                    }
                     RefreshSnapshot(*data);
                     NotifyWaiters(path, *data);
                 }
@@ -397,11 +355,12 @@ namespace NDiscoveryPrivate {
         }
 
         void StopLookups() {
-            for (const auto& actor : BoardActors) {
+            for (const auto& [actor, _] : BoardActors) {
                 Send(actor, new TEvents::TEvPoisonPill);
             }
             BoardActors.clear();
             InFlightLookups.clear();
+            RecentlyUsed.clear();
         }
 
         void PassAway() override {
@@ -409,31 +368,31 @@ namespace NDiscoveryPrivate {
             TActorBootstrapped::PassAway();
         }
 
-        bool ReplyIfChanged(const TString& path, NDiscovery::TCachedMessageData& data, const TWaiter& waiter, bool notifying = false) {
-            if ((LongPolling && DirtyCachedMessages.erase(path)) || data.BridgeInfo != BridgeInfo) {
-                RefreshSnapshot(data);
-            }
+        bool ReplyIfChanged(NDiscovery::TCachedMessageData& data, const TWaiter& waiter) {
             const auto& options = waiter.Options;
-            const auto* view = &data;
-            if (data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok &&
-                options && (!options->EndpointId.empty() || !options->Services.empty())) {
-                auto key = std::pair{options->EndpointId, options->Services};
-                auto& views = data.FilteredViews;
-                if (!notifying && !views.contains(key)) {
-                    views.clear(); // Keep the latest filter between requests.
-                }
-                auto [it, added] = views.try_emplace(std::move(key), TString{}, TString{}, decltype(data.InfoEntries){}, data.BridgeInfo, data.Status);
-                if (added) {
-                    it->second.UpdateCache(data.InfoEntries, NameserviceResponse, data.BridgeInfo, options->EndpointId, options->Services, LongPolling);
-                }
-                view = &it->second;
-            }
             const bool hasHash = options && !options->SnapshotHash.empty();
+            const auto* view = &data;
+            if (data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok && options && options->HasFilter()) {
+                auto& filtered = data.FilteredView;
+                if ((!LongPolling && !hasHash) || !filtered || filtered->Filter != options->FilterKey()) {
+                    filtered = std::make_shared<NDiscovery::TFilteredSnapshot>(options->FilterKey(),
+                        NDiscovery::TCachedMessageData({}, {}, {}, data.BridgeInfo, data.Status));
+                    filtered->Data.UpdateCache(data.InfoEntries, NameserviceResponse, data.BridgeInfo,
+                        options->EndpointId, options->Services, LongPolling);
+                }
+                view = &filtered->Data;
+            }
             if (LongPolling && hasHash && data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok &&
                 options->SnapshotHash == (options->Ssl ? view->SnapshotHashSsl : view->SnapshotHash)) {
+                if (!options->AllowWait) {
+                    Send(waiter.ActorId, new TEvDiscovery::TEvError(TEvDiscovery::TEvError::OVERLOADED,
+                        "Too many in-flight requests to wait for discovery"), 0, waiter.Cookie);
+                    return true;
+                }
                 return false;
             }
-            Send(waiter.ActorId, view->ToEvent(waiter.ReturnSerializedMessage, hasHash || !data.InfoEntries.empty()), 0, waiter.Cookie);
+            const auto& reply = waiter.ReturnSerializedMessage ? *view : data;
+            Send(waiter.ActorId, reply.ToEvent(waiter.ReturnSerializedMessage, hasHash || !data.InfoEntries.empty()), 0, waiter.Cookie);
             return true;
         }
 
@@ -442,23 +401,38 @@ namespace NDiscoveryPrivate {
             auto it = Waiters.find(path);
             if (it != Waiters.end() && it->second.erase(ev->Sender) && it->second.empty()) {
                 Waiters.erase(it);
+                MarkUsed(path);
             }
         }
 
         void NotifyWaiters(const TString& path, NDiscovery::TCachedMessageData& data) {
             if (auto it = Waiters.find(path); it != Waiters.end()) {
-                EraseNodesIf(it->second, [&](const auto& item) { return ReplyIfChanged(path, data, item.second, true); });
-                if (data.FilteredViews.size() > 1) {
-                    data.FilteredViews.clear();
+                auto& waiters = it->second;
+                TVector<const TWaiter*> filtered;
+                EraseNodesIf(waiters, [&](const auto& item) {
+                    const auto& waiter = item.second;
+                    const auto& options = waiter.Options;
+                    if (options && options->HasFilter() && (LongPolling || !options->SnapshotHash.empty())) {
+                        filtered.push_back(&waiter);
+                        return false;
+                    }
+                    return ReplyIfChanged(data, waiter);
+                });
+                SortBy(filtered, [](const TWaiter* waiter) { return waiter->Options->FilterKey(); });
+                for (const auto* waiter : filtered) {
+                    if (ReplyIfChanged(data, *waiter)) {
+                        waiters.erase(waiter->ActorId);
+                    }
                 }
-                if (it->second.empty()) {
+                if (waiters.empty()) {
                     Waiters.erase(it);
+                    MarkUsed(path);
                 }
             }
         }
 
         void RefreshSnapshot(NDiscovery::TCachedMessageData& data) {
-            data.UpdateCache(data.InfoEntries, NameserviceResponse, BridgeInfo, EndpointId.GetOrElse({}), {}, LongPolling);
+            data.UpdateCache(data.InfoEntries, NameserviceResponse, BridgeInfo, EndpointId, {}, LongPolling);
         }
 
         void Handle(TEvInterconnect::TEvNodeInfo::TPtr &ev) {
@@ -492,10 +466,15 @@ namespace NDiscoveryPrivate {
             }
             auto& currentCachedMessage = *current;
 
-            if (currentCachedMessage->UpdateEntries(std::move(msg->Updates))) {
-                currentCachedMessage->FilteredViews.clear();
-                DirtyCachedMessages[path] = currentCachedMessage;
-                NotifyWaiters(path, *currentCachedMessage);
+            if (LongPolling) {
+                // Readers keep a consistent published snapshot until the next cache tick.
+                auto& updates = DirtyCachedMessages[path];
+                for (auto& [owner, entry] : msg->Updates) {
+                    updates[owner] = std::move(entry);
+                }
+            } else if (currentCachedMessage->UpdateEntries(std::move(msg->Updates))) {
+                currentCachedMessage->FilteredView.reset();
+                DirtyCachedMessages.try_emplace(path);
             }
 
             Y_ABORT_UNLESS(!InFlightLookups.contains(path));
@@ -525,7 +504,7 @@ namespace NDiscoveryPrivate {
             Y_ABORT_UNLESS(!IsBridgeMode(ActorContext()) || BridgeInfo);
 
             auto newCachedData = std::make_shared<NDiscovery::TCachedMessageData>(std::move(msg->InfoEntries),
-                NameserviceResponse, BridgeInfo, EndpointId.GetOrElse({}), TSet<TString>{}, msg->Status, LongPolling);
+                NameserviceResponse, BridgeInfo, EndpointId, TSet<TString>{}, msg->Status, LongPolling);
 
             DirtyCachedMessages.erase(path);
 
@@ -541,22 +520,40 @@ namespace NDiscoveryPrivate {
         }
 
         void Wakeup() {
+            Y_ABORT_UNLESS(NameserviceResponse);
+            Y_ABORT_UNLESS(!IsBridgeMode(ActorContext()) || BridgeInfo);
+
+            for (auto& [path, updates] : DirtyCachedMessages) {
+                auto& data = *CurrentCachedMessages.at(path);
+                if (data.UpdateEntries(std::move(updates)) || !LongPolling || data.BridgeInfo != BridgeInfo) {
+                    RefreshSnapshot(data);
+                    NotifyWaiters(path, data);
+                }
+            }
+
+            DirtyCachedMessages.clear();
+
+            if (LongPolling && !AppData()->FeatureFlags.GetEnableSubscriptionsInDiscovery()) {
+                // A subscription created for long polling can be released once no RPC needs it.
+                // Keep it warm for the next poll across at least one cache tick.
+                EraseNodesIf(BoardActors, [&](const auto& lookup) {
+                    const auto& [actor, path] = lookup;
+                    if (Waiters.contains(path) || RecentlyUsed.contains(path)) {
+                        return false;
+                    }
+                    Send(actor, new TEvents::TEvPoisonPill);
+                    InFlightLookups.erase(path);
+                    CurrentCachedMessages.erase(path);
+                    return true;
+                });
+                RecentlyUsed.clear();
+            }
             if (UseBoardSubscriptions()) {
                 CachedNotAvailable.clear();
             } else {
                 OldCachedMessages.swap(CurrentCachedMessages);
                 CurrentCachedMessages.clear();
             }
-
-            Y_ABORT_UNLESS(NameserviceResponse);
-            Y_ABORT_UNLESS(!IsBridgeMode(ActorContext()) || BridgeInfo);
-
-            for (auto& [_, cachedData] : DirtyCachedMessages) {
-                RefreshSnapshot(*cachedData);
-            }
-
-            DirtyCachedMessages.clear();
-
             Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
         }
 
@@ -566,6 +563,7 @@ namespace NDiscoveryPrivate {
 
             const auto* msg = ev->Get();
             TWaiter waiter{ev->Sender, ev->Cookie, msg->ReturnSerializedMessage, msg->Options};
+            MarkUsed(msg->Database);
 
             const auto* cachedData = CurrentCachedMessages.FindPtr(msg->Database);
             if (!cachedData) {
@@ -576,7 +574,11 @@ namespace NDiscoveryPrivate {
                 }
             }
 
-            if (!cachedData || !ReplyIfChanged(msg->Database, **cachedData, waiter)) {
+            if (cachedData && (*cachedData)->BridgeInfo != BridgeInfo) {
+                RefreshSnapshot(**cachedData);
+                NotifyWaiters(msg->Database, **cachedData);
+            }
+            if (!cachedData || !ReplyIfChanged(**cachedData, waiter)) {
                 Waiters[msg->Database][ev->Sender] = std::move(waiter);
             }
         }
@@ -593,9 +595,8 @@ namespace NDiscoveryPrivate {
                 {"ev", ev->Get()->ToString()});
             if (BridgeInfo != ev->Get()->BridgeInfo) {
                 BridgeInfo = ev->Get()->BridgeInfo;
-                for (const auto& [path, data] : CurrentCachedMessages) {
-                    DirtyCachedMessages[path] = data;
-                    NotifyWaiters(path, *data);
+                for (const auto& [path, _] : CurrentCachedMessages) {
+                    DirtyCachedMessages.try_emplace(path);
                 }
             }
         }
@@ -619,9 +620,9 @@ namespace NDiscoveryPrivate {
                 Send(wardenId, new TEvNodeWardenQueryStorageConfig(true));
             }
 
-            Counters = GetServiceCounters(AppData()->Counters, "grpc")->GetSubgroup("subsystem", "discovery");
+            const auto counters = GetServiceCounters(AppData()->Counters, "grpc")->GetSubgroup("subsystem", "discovery");
 
-            BoardLookupLatency = Counters->GetNamedHistogram("sensor", "BoardLookupLatency_us",
+            BoardLookupLatency = counters->GetNamedHistogram("sensor", "BoardLookupLatency_us",
                 NMonitoring::ExponentialHistogram(20, 2, 1));
 
             Become(&TThis::Initializing);
@@ -682,9 +683,10 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
     std::shared_ptr<const NDiscovery::TListEndpointsOptions> Options;
     const bool WaitForChange;
     TString PollPath;
+    TMaybe<TPathId> PolledDomain;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
-    THolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult> SchemeCacheResponse;
+    bool Resolved = false;
 
     bool ResolveResources = false;
     ui64 LookupCookie = 0;
@@ -713,18 +715,36 @@ public:
     {
     }
 
-    void PassAway() override {
+    void CancelPoll() {
         if (!PollPath.empty()) {
             Send(CacheId, new TEvDiscovery::TEvCancelPoll(PollPath));
+            PollPath.clear();
         }
+    }
+
+    void PassAway() override {
+        if (PolledDomain) {
+            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchRemove());
+        }
+        CancelPoll();
         TActorBootstrapped<TDiscoverer>::PassAway();
     }
 
     void Bootstrap() {
-        if (!WaitForChange) {
-            Lookup(Database);
+        const auto path = NKikimr::SplitPath(Database);
+        const auto domainName = path ? path[0] : TString();
+        if (!AppData()->DomainsInfo->GetDomainByName(domainName)) {
+            return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::DATABASE_NOT_EXIST,
+                "Database " + domainName + " does not exist"));
         }
-        Navigate(Database);
+        if (AnyOf(path, [](const TString& token) { return token.size() > 4100; })) {
+            return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::KEY_PARSE_ERROR,
+                "Requested database name too long"));
+        }
+        if (!WaitForChange) {
+            Lookup(path);
+        }
+        Navigate();
 
         Become(&TThis::StateWork);
     }
@@ -732,8 +752,18 @@ public:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
+            hFunc(TEvDiscovery::TEvError, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            hFunc(TEvTxProxySchemeCache::TEvWatchNotifyUpdated, Handle);
+            sFunc(TEvTxProxySchemeCache::TEvWatchNotifyDeleted, ReplyDatabaseNotFound);
+            sFunc(TEvTxProxySchemeCache::TEvWatchNotifyUnavailable, ReplyDatabaseUnavailable);
             sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+    void Handle(TEvDiscovery::TEvError::TPtr& ev) {
+        if (ev->Cookie == LookupCookie) {
+            Reply(ev->Release().Release());
         }
     }
 
@@ -755,37 +785,64 @@ public:
         MaybeReply();
     }
 
-    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-        SchemeCacheResponse.Reset(ev->Release().Release());
+    void ReplyDatabaseNotFound() {
+        Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::DATABASE_NOT_EXIST, "Requested database does not exist"));
+    }
 
-        const auto* response = SchemeCacheResponse.Get()->Request.Get();
+    void ReplyDatabaseUnavailable() {
+        Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR, "Database resolve failed with no certain result"));
+    }
+
+    void Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& ev) {
+        const auto& desc = ev->Get()->Result->GetPathDescription().GetDomainDescription();
+        if (!PolledDomain) {
+            return;
+        }
+        if (!desc.HasDomainKey()) {
+            return ReplyDatabaseUnavailable();
+        }
+        const auto db = TPathId::FromDomainKey(desc.GetDomainKey());
+        const auto resources = desc.HasResourcesDomainKey() ? TPathId::FromDomainKey(desc.GetResourcesDomainKey()) : db;
+        const auto domain = GetEndpointsDomain(db, resources, desc.GetServerlessComputeResourcesMode());
+        if (*PolledDomain != domain) {
+            PolledDomain = domain;
+            CancelPoll();
+            ++LookupCookie; // Discard board or navigation replies for the previous domain.
+            // Confirm the route with a fresh navigation in case the watch replayed an older description.
+            ResolveResources = false;
+            Navigate(ev->Get()->PathId, true);
+        }
+    }
+
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        if (ev->Get()->Request->Cookie != LookupCookie) {
+            return;
+        }
+        const auto* response = ev->Get()->Request.Get();
 
         Y_ABORT_UNLESS(response->ResultSet.size() == 1);
         const auto& entry = response->ResultSet.front();
 
         YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY, "Handle",
-            {"ev", SchemeCacheResponse->ToString()},
+            {"ev", ev->Get()->ToString()},
             {"entry", entry.ToString()});
 
         if (response->ErrorCount > 0) {
             switch (entry.Status) {
             case NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::RootUnknown:
-                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::DATABASE_NOT_EXIST,
-                    "Requested database does not exist"));
+                return ReplyDatabaseNotFound();
             default:
                 YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Unexpected status",
                     {"entry", entry.ToString()});
-                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
-                    "Database resolve failed with no certain result"));
+                return ReplyDatabaseUnavailable();
             }
         }
 
         if (!entry.DomainInfo) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Empty domain info",
                 {"entry", entry.ToString()});
-            return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
-                "Database resolve failed with no certain result"));
+            return ReplyDatabaseUnavailable();
         }
 
         const auto isDomain = entry.Path.size() == 1;
@@ -799,42 +856,36 @@ public:
                 "Requested path is not database name"));
         }
 
-        auto info = entry.DomainInfo;
-        if (NeedResolveResources(info)) {
+        Resolved = true;
+        const auto& info = entry.DomainInfo;
+        const auto domain = GetEndpointsDomain(info->DomainKey, info->ResourcesDomainKey,
+            info->ServerlessComputeResourcesMode.GetOrElse(NKikimrSubDomains::EServerlessComputeResourcesModeUnspecified));
+        if (WaitForChange && !ResolveResources && info->IsServerless()) {
+            if (!PolledDomain) {
+                Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchPathId(info->DomainKey));
+            }
+            PolledDomain = domain;
+        }
+        if (!ResolveResources && domain != info->DomainKey) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Resolve resources domain",
                 {"domainKey", info->DomainKey},
                 {"resourcesDomainKey", info->ResourcesDomainKey});
 
-            Navigate(info->ResourcesDomainKey);
+            Navigate(domain);
             ResolveResources = true;
         } else if (ResolveResources || WaitForChange) {
-            Lookup(CanonizePath(entry.Path));
+            Lookup(entry.Path);
         }
 
         MaybeReply();
     }
 
-    static bool NeedResolveResources(TIntrusivePtr<NSchemeCache::TDomainInfo> domainInfo) {
-        if (!domainInfo->IsServerless()) {
-            return false;
-        }
-
-        if (domainInfo->ServerlessComputeResourcesMode.Empty()) {
-            return true;
-        }
-
-        switch (*domainInfo->ServerlessComputeResourcesMode) {
-            case NKikimrSubDomains::EServerlessComputeResourcesModeExclusive:
-                return false;
-            case NKikimrSubDomains::EServerlessComputeResourcesModeShared:
-                return true;
-            default:
-                return true;
-        }
+    static TPathId GetEndpointsDomain(TPathId db, TPathId resources, NKikimrSubDomains::EServerlessComputeResourcesMode mode) {
+        return mode == NKikimrSubDomains::EServerlessComputeResourcesModeExclusive ? db : resources;
     }
 
     void MaybeReply() {
-        if (!LookupResponse || !SchemeCacheResponse) {
+        if (!LookupResponse || !Resolved) {
             return;
         }
 
@@ -848,29 +899,12 @@ public:
         Reply(LookupResponse.Release());
     }
 
-    void Lookup(const TString& db) {
+    void Lookup(const TVector<TString>& path) {
+        const auto db = CanonizePath(path);
         YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY, "Lookup",
             {"path", db});
 
-        const auto path = NKikimr::SplitPath(db);
-        const auto domainName = path ? path[0] : TString();
-        auto* domainInfo = AppData()->DomainsInfo->GetDomainByName(domainName);
-        if (!domainInfo) {
-            return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::DATABASE_NOT_EXIST,
-                "Database " + domainName + " does not exist"));
-        }
-
-        TString database;
-        for (const auto& token : path) {
-            if (token.size() > 4100) {
-                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::KEY_PARSE_ERROR,
-                    "Requested database name too long"));
-            }
-
-            database.append("/").append(token);
-        }
-
-        const auto reqPath = MakeLookupPath(database);
+        const auto reqPath = MakeLookupPath(db);
         if (WaitForChange) {
             PollPath = reqPath;
         }
@@ -878,31 +912,27 @@ public:
         LookupResponse.Reset();
     }
 
-    static void FillNavigateKey(const TString& path, NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
-        entry.Path = NKikimr::SplitPath(path);
-        entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByPath;
-    }
-
-    static void FillNavigateKey(const TPathId& pathId, NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
-        entry.TableId = TTableId(pathId.OwnerId, pathId.LocalPathId);
-        entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
-    }
-
-    template <typename T>
-    void Navigate(const T& id) {
+    void Navigate(TPathId pathId = {}, bool syncVersion = false) {
         YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY, "Navigate",
-            {"path", id});
+            {"database", Database}, {"pathId", pathId});
 
         auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
         request->DatabaseName = AppData()->DomainsInfo->GetDomain()->Name;
+        request->Cookie = LookupCookie;
 
         auto& entry = request->ResultSet.emplace_back();
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.RedirectRequired = false;
-        FillNavigateKey(id, entry);
+        entry.SyncVersion = syncVersion;
+        if (pathId) {
+            entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
+            entry.TableId = TTableId(pathId);
+        } else {
+            entry.Path = NKikimr::SplitPath(Database);
+        }
 
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
-        SchemeCacheResponse.Reset();
+        Resolved = false;
     }
 };
 

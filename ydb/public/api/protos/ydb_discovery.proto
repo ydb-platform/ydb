@@ -12,8 +12,9 @@ message ListEndpointsRequest {
     string database = 1;
     repeated string service = 2;
 
-    // A matching hash waits for a change until the gRPC deadline.
-    // An empty or stale hash returns the current snapshot immediately.
+    // A server supporting long polling may wait on a matching hash until the gRPC deadline.
+    // An empty or stale hash requests the current snapshot immediately.
+    // Before the first endpoint is published, retry an initial UNAVAILABLE without a hash.
     bytes snapshot_hash = 3;
 }
 
@@ -50,7 +51,8 @@ message ListEndpointsResult {
     // This field is empty if cluster is not in bridge mode.
     repeated Ydb.Bridge.PileState pile_states = 3;
 
-    // Echo this opaque hash in the next request to wait for a change.
+    // Echo this opaque hash in the next request to wait for a change in database topology.
+    // The hash is stable across endpoint shuffles and different values of self_location.
     // An empty hash means the server does not offer long polling.
     bytes snapshot_hash = 4;
 }

@@ -368,6 +368,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
             DefaultDatabase_,
             DefaultDiscoveryEndpoint_,
             DefaultDiscoveryMode_,
+            DiscoveryLongPolling_,
             SslCredentials_,
             DefaultCredentialsProviderFactory_
         );
@@ -491,6 +492,7 @@ TDbDriverStatePtr TGRpcConnectionsImpl::GetDriverState(
         database.value_or(DefaultDatabase_),
         discoveryEndpoint.value_or(DefaultDiscoveryEndpoint_),
         discoveryMode.value_or(DefaultDiscoveryMode_),
+        DiscoveryLongPolling_,
         sslCredentials.value_or(SslCredentials_),
         credentialsProviderFactory.value_or(DefaultCredentialsProviderFactory_));
 }
@@ -560,6 +562,17 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
     const bool polling = !request.snapshot_hash().empty();
     const auto started = std::chrono::steady_clock::now();
 
+    TRpcRequestSettings rpcSettings;
+    IQueueClientContextPtr context;
+    if (DiscoveryLongPolling_) {
+        if (!TryCreateContext(context)) {
+            return NThreading::MakeFuture(TListEndpointsResult{{}, MakeClientStoppedStatus()});
+        }
+        dbState->DiscoveryPollContext = context;
+        rpcSettings.DiscoveryRequest = polling ? TRpcRequestSettings::TDiscoveryRequest::LongPoll
+            : TRpcRequestSettings::TDiscoveryRequest::Snapshot;
+    }
+
     auto promise = NThreading::NewPromise<TListEndpointsResult>();
 
     auto extractor = [promise]
@@ -572,8 +585,6 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
             promise.SetValue(std::move(val));
         };
 
-    TRpcRequestSettings rpcSettings;
-    rpcSettings.DiscoveryLongPoll = polling;
     rpcSettings.Deadline = TDeadline::AfterDuration(polling ? TDeadline::SafeDurationCast(DiscoveryLongPollTimeout_) : GET_ENDPOINTS_TIMEOUT);
     rpcSettings.IncludeObservabilityInBuildInfo = true;
 
@@ -581,27 +592,27 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         std::move(request),
         extractor,
         &Ydb::Discovery::V1::DiscoveryService::Stub::AsyncListEndpoints,
-        dbState->shared_from_this(),
+        dbState,
         INITIAL_DEFERRED_CALL_DELAY,
-        rpcSettings);
+        rpcSettings,
+        context);
 
-    std::weak_ptr<TDbDriverState> weakState = dbState;
-
-    auto driverScope = DriverScope_;
-    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), started, polling](NThreading::TFuture<TListEndpointsResult> future){
-        auto strong = weakState.lock();
+    return promise.GetFuture().Apply([this, strong = std::move(dbState), driverScope = DriverScope_, started, polling, context = std::move(context)]
+        (NThreading::TFuture<TListEndpointsResult> future) mutable {
+        const bool pollCancelled = context && context->IsCancelled();
+        context.reset();
         auto result = future.ExtractValue();
-        if (!strong) {
-            return result;
-        }
         driverScope->RunGuarded(
             [&] {
-                if (result.DiscoveryStatus.IsTransportError() &&
-                    !(polling && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED)) {
+                // A local deadline while waiting for credentials has no transport endpoint.
+                const bool rpcExpired = polling && !result.DiscoveryStatus.Endpoint.empty()
+                    && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED;
+                const bool cancelledLocally = pollCancelled && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED;
+                if (result.DiscoveryStatus.IsTransportError() && !rpcExpired && !cancelledLocally) {
                     strong->StatCollector.IncDiscoveryFailDueTransportError();
                 }
                 result = MutateDiscovery(std::move(result), strong.get());
-                const bool expired = polling && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED;
+                const bool expired = rpcExpired && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED;
                 if (!expired) {
                     if (strong->DiscoveryMode == EDiscoveryMode::Sync) {
                         std::unique_lock lock(strong->LastDiscoveryStatusRWLock);
@@ -613,7 +624,6 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
                     strong->DiscoverySnapshotHash = result.DiscoveryStatus.Ok() ? std::string(result.Result.snapshot_hash()) : std::string{};
                 }
                 const bool repeat = expired || !strong->DiscoverySnapshotHash.empty();
-                result.RetryDiscovery = strong->LongPolling.exchange(repeat) && !repeat && !result.DiscoveryStatus.Ok();
                 if (repeat) {
                     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started);
                     result.NextPoll = ScheduleFuture(polling ? TDuration::MilliSeconds(100) - TDuration(elapsed) : TDuration::Zero());

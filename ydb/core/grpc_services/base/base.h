@@ -1636,6 +1636,10 @@ public:
         return Ctx_->GetEndpointId();
     }
 
+    bool HasCapacityForLongPoll() const {
+        return Ctx_->HasCapacityForLongPoll();
+    }
+
 private:
     void Reply(NProtoBuf::Message* resp, ui32 status) override {
         // End Of Request for non streaming requests

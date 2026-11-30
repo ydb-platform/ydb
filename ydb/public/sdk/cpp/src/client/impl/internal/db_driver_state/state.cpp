@@ -160,6 +160,7 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
     const std::string& database,
     const std::string& discoveryEndpoint,
     EDiscoveryMode discoveryMode,
+    bool discoveryLongPolling,
     const TSslCredentials& sslCredentials,
     std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory
 ) {
@@ -199,29 +200,36 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
             return strongState;
         }
         {
-            auto deleter = [this, key](TDbDriverState* p) {
-                {
-                    std::unique_lock lock(Lock_);
-                    States_.erase(key);
-                    Notify_.notify_all();
-                }
-                delete p;
-            };
-
             auto [it, inserted] = States_.try_emplace(key); // creates empty weak_ptr
             auto& weakState = it->second;
             lock.unlock(); // temporarily release lock
 
             try {
                 Y_ABORT_UNLESS(inserted);
-                strongState = std::shared_ptr<TDbDriverState>(
-                    new TDbDriverState(
-                        quotedDatabase,
-                        discoveryEndpoint,
-                        discoveryMode,
-                        sslCredentials,
-                        DiscoveryClient_),
-                    deleter);
+                auto forget = [this, key] {
+                    std::unique_lock lock(Lock_);
+                    States_.erase(key);
+                    Notify_.notify_all();
+                };
+                auto state = std::make_unique<TDbDriverState>(
+                    quotedDatabase, discoveryEndpoint, discoveryMode, sslCredentials, DiscoveryClient_);
+                if (discoveryLongPolling && discoveryMode != EDiscoveryMode::Off) {
+                    // Only an opted-in client needs ownership independent of a background poll.
+                    auto rpcState = TDbDriverStatePtr(std::move(state));
+                    strongState = TDbDriverStatePtr(rpcState.get(), [forget, rpcState](TDbDriverState*) mutable {
+                        forget();
+                        if (auto poll = rpcState->DiscoveryPollContext.lock()) {
+                            poll->Cancel();
+                        }
+                        rpcState.reset();
+                    });
+                    rpcState->DiscoveryOwner = strongState;
+                } else {
+                    strongState = TDbDriverStatePtr(state.release(), [forget](TDbDriverState* state) {
+                        forget();
+                        delete state;
+                    });
+                }
 
                 strongState->InitCredentials(
                     credentialsProviderFactory
@@ -247,10 +255,12 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
     }
 
     if (strongState->DiscoveryMode != EDiscoveryMode::Off) {
-        auto update = strongState->EndpointPool.UpdateAsync();
-        update.Subscribe([strongState](const auto&) { strongState->SignalDiscoveryCompleted(); });
+        auto ready = strongState->DiscoveryCompleted();
+        if (!ready.IsReady()) {
+            strongState->EndpointPool.UpdateAsync();
+        }
         if (strongState->DiscoveryMode == EDiscoveryMode::Sync) {
-            update.GetValueSync();
+            ready.GetValueSync();
         }
     }
 

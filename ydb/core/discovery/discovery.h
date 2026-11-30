@@ -1,5 +1,7 @@
 #pragma once
 
+#include <tuple>
+
 #include <ydb/core/base/events.h>
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/bridge.h>
@@ -30,6 +32,7 @@ struct TEvDiscovery {
             RESOLVE_ERROR,
             DATABASE_NOT_EXIST,
             ACCESS_DENIED,
+            OVERLOADED,
         };
 
         EStatus Status;
@@ -59,7 +62,18 @@ struct TListEndpointsOptions {
     TString EndpointId;
     TSet<TString> Services;
     bool Ssl = false;
+    bool AllowWait = true;
+
+    bool HasFilter() const {
+        return !EndpointId.empty() || !Services.empty();
+    }
+
+    auto FilterKey() const {
+        return std::tie(EndpointId, Services);
+    }
 };
+
+struct TFilteredSnapshot;
 
 class TCachedMessageData {
 public:
@@ -71,7 +85,7 @@ public:
     TEvStateStorage::TEvBoardInfo::EStatus Status;
     TString SnapshotHash;
     TString SnapshotHashSsl;
-    TMap<std::pair<TString, TSet<TString>>, TCachedMessageData> FilteredViews;
+    std::shared_ptr<TFilteredSnapshot> FilteredView;
 
 public:
     TCachedMessageData(const TString& cachedMessage, const TString& cachedMessageSsl,

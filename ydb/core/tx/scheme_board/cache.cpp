@@ -453,10 +453,13 @@ namespace {
                 : EntriesByWatcher.equal_range(TWatcher(ev->Sender, msg->Key));
 
             for (auto it = range.first; it != range.second; ++it) {
-                auto watcher = it->first;
                 auto* entry = it->second;
-                entry->Watchers.erase(watcher);
-                // TODO: probably want to cleanup entries that have no watchers in the future
+                entry->Watchers.erase(it->first);
+                if (entry->Watchers.empty()) {
+                    Send(entry->Subscriber, new TEvents::TEvPoison);
+                    EntriesBySubscriber.erase(entry->Subscriber);
+                    EntriesByPathId.erase(entry->PathId);
+                }
             }
             EntriesByWatcher.erase(range.first, range.second);
         }

@@ -9,6 +9,7 @@
 #include <ydb/public/sdk/cpp/src/client/impl/endpoints/endpoints.h>
 
 #include <library/cpp/threading/future/future.h>
+#include <util/generic/function_ref.h>
 
 #include <mutex>
 
@@ -17,7 +18,6 @@ namespace NYdb::inline Dev {
 struct TListEndpointsResult {
     Ydb::Discovery::ListEndpointsResult Result;
     TPlainStatus DiscoveryStatus;
-    bool RetryDiscovery = false;
     NThreading::TFuture<bool> NextPoll = {};
 };
 
@@ -26,7 +26,8 @@ using TAsyncListEndpointsResult = NThreading::TFuture<TListEndpointsResult>;
 class TEndpointPool {
 public:
     explicit TEndpointPool(TDbDriverState& state);
-    NThreading::TFuture<TPlainStatus> UpdateAsync();
+    // Reserve a waiter only after checking the poll type. A skipped poll or refused reservation returns an empty future.
+    NThreading::TFuture<TPlainStatus> UpdateAsync(bool background = false, TFunctionRef<bool()> tryReserve = [] { return true; });
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
     TDuration TimeSinceLastUpdate() const;
     void BanEndpoint(const std::string& endpoint);

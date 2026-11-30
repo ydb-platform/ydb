@@ -170,7 +170,7 @@ Y_UNIT_TEST(PartitionDisabledExport) {
 
         PQTabletPrepare({.partitions = 1, .metricsLevel = metricsLevel}, {}, tc);
         PQGetPartInfo(0, 0, tc);
-        const auto checkCounters = [&] {
+        const auto checkCounters = [&](bool hasWrites) {
             TStringStream output;
             GetServiceCounters(tc.Runtime->GetAppData(0).Counters, "pqproxy")->OutputHtml(output);
             for (const TString sensor : {
@@ -185,13 +185,17 @@ Y_UNIT_TEST(PartitionDisabledExport) {
                     TStringBuilder() << "MetricsLevel=" << metricsLevel << ", sensor=" << sensor
                                      << ", counters=" << output.Str());
             }
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                output.Str().Contains("sensor=BytesWrittenFromDC:"),
+                hasWrites && metricsLevel != METRICS_LEVEL_DISABLED,
+                output.Str());
         };
 
-        checkCounters();
+        checkCounters(false);
         CmdWrite(0, "sourceid0", TestData(), tc, false, {}, true);
         CmdWrite(0, "sourceid1", TestData(), tc, false);
         PQGetPartInfo(0, 20, tc);
-        checkCounters();
+        checkCounters(true);
     }
 }
 
@@ -214,7 +218,7 @@ Y_UNIT_TEST_TWIN(PartitionCountersConfigChange, firstClass) {
                           "topic.partition.blobs.compaction_lag_milliseconds_max", "topic.partition.write.bytes"}
         : TVector<TString>{"BytesWrittenOriginal", "MessagesWrittenOriginal", "MessageSizeOriginal",
                           "PartitionWriteQuotaWaitOriginal", "BufferFullTimeOriginal", "BytesRead", "MessagesRead",
-                          "WriteTimeLagMsByLastWrite", "BytesWrittenPerPartition"};
+                          "WriteTimeLagMsByLastWrite", "BytesWrittenPerPartition", "BytesWrittenFromDC"};
     const auto readSli = [&] {
         return NMonitoring::ToJson(*GetServiceCounters(tc.Runtime->GetAppData(0).Counters, "pqproxy|SLI"));
     };
@@ -225,6 +229,7 @@ Y_UNIT_TEST_TWIN(PartitionCountersConfigChange, firstClass) {
         UNIT_ASSERT(NJson::ReadJsonTree(TStringBuf(output), &json));
         THashSet<TString> exported;
         bool hasWrittenBytes = false;
+        bool hasWrittenBytesFromDC = false;
         for (const auto& sensor : json["sensors"].GetArraySafe()) {
             for (const auto& [key, value] : sensor["labels"].GetMapSafe()) {
                 if (key != "sensor" && key != "name") {
@@ -234,6 +239,9 @@ Y_UNIT_TEST_TWIN(PartitionCountersConfigChange, firstClass) {
                 exported.insert(name);
                 if (name == sensors.front() && sensor["value"].GetDoubleRobust() > 0) {
                     hasWrittenBytes = true;
+                }
+                if (name == "BytesWrittenFromDC" && sensor["value"].GetDoubleRobust() > 0) {
+                    hasWrittenBytesFromDC = true;
                 }
             }
         }
@@ -247,6 +255,7 @@ Y_UNIT_TEST_TWIN(PartitionCountersConfigChange, firstClass) {
             UNIT_ASSERT_VALUES_EQUAL(readSli(), sliBeforeDisable);
         }
         UNIT_ASSERT_VALUES_EQUAL(hasWrittenBytes, enabled);
+        UNIT_ASSERT_VALUES_EQUAL(hasWrittenBytesFromDC, enabled && !firstClass);
     };
     checkCounters(true);
     sliBeforeDisable = readSli();

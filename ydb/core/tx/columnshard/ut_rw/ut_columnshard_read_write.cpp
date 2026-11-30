@@ -993,6 +993,7 @@ static NKikimrSSA::TProgram MakeSelect(TAssignment::EFunction compareId = TAssig
 
     std::vector<ui32> columnIds = { 1, 9, 5 };
     ui32 tmpColumnId = 100;
+    const ui32 predicateId = tmpColumnId + 1;
 
     auto* line1 = ssa.AddCommand();
     auto* l1_assign = line1->MutableAssign();
@@ -1002,8 +1003,14 @@ static NKikimrSSA::TProgram MakeSelect(TAssignment::EFunction compareId = TAssig
     l1_func->AddArguments()->SetId(columnIds[0]);
     l1_func->AddArguments()->SetId(columnIds[1]);
 
+    // Match KQP's conversion of Arrow Boolean predicates for SSA logical operations.
+    auto* cast = ssa.AddCommand()->MutableAssign();
+    cast->MutableColumn()->SetId(predicateId);
+    cast->MutableFunction()->SetId(TAssignment::FUNC_CAST_TO_UINT8);
+    cast->MutableFunction()->AddArguments()->SetId(tmpColumnId);
+
     auto* line2 = ssa.AddCommand();
-    line2->MutableFilter()->MutablePredicate()->SetId(tmpColumnId);
+    line2->MutableFilter()->MutablePredicate()->SetId(predicateId);
 
     auto* line3 = ssa.AddCommand();
     line3->MutableProjection()->AddColumns()->SetId(columnIds[2]);
@@ -1030,8 +1037,13 @@ static NKikimrSSA::TProgram MakeSelectLike(TAssignment::EFunction likeId, const 
     l2_func->AddArguments()->SetId(columnIds[0]);
     l2_func->AddArguments()->SetId(100);
 
+    auto* cast = ssa.AddCommand()->MutableAssign();
+    cast->MutableColumn()->SetId(102);
+    cast->MutableFunction()->SetId(TAssignment::FUNC_CAST_TO_UINT8);
+    cast->MutableFunction()->AddArguments()->SetId(101);
+
     auto* line3 = ssa.AddCommand();
-    line3->MutableFilter()->MutablePredicate()->SetId(101);
+    line3->MutableFilter()->MutablePredicate()->SetId(102);
 
     auto* line4 = ssa.AddCommand();
     line4->MutableProjection()->AddColumns()->SetId(columnIds[0]);
@@ -1102,8 +1114,13 @@ NKikimrSSA::TProgram MakeSelectAggregatesWithFilter(
     l2_func->AddArguments()->SetId(filterColumnId);
     l2_func->AddArguments()->SetId(50);
 
+    auto* cast = ssa.AddCommand()->MutableAssign();
+    cast->MutableColumn()->SetId(52);
+    cast->MutableFunction()->SetId(TAssignment::FUNC_CAST_TO_UINT8);
+    cast->MutableFunction()->AddArguments()->SetId(51);
+
     auto* line3 = ssa.AddCommand();
-    line3->MutableFilter()->MutablePredicate()->SetId(51);
+    line3->MutableFilter()->MutablePredicate()->SetId(52);
 
     auto* line4 = ssa.AddCommand();
     auto* groupBy = line4->MutableGroupBy();

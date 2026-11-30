@@ -29,4 +29,3 @@ protected:
 };
 
 } // namespace NActors::NStructuredLog
-

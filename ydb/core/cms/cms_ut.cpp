@@ -203,7 +203,8 @@ void SetVDisksMoved(TCmsTestEnv &env, const TTestEnvOpts &opts, ui32 nodeId, boo
 
 void CheckWalleDrainPolicyPreservesAvailabilityChecks(TCmsTestEnv &env, ui32 nodeId,
     const TString &expectedStatus = {}, bool blockedByGroup = false) {
-    // Dry runs compare both requests against the same placement and existing permissions.
+    // The policy must preserve the availability decision made without evacuation.
+    // Dry runs keep placement and existing permissions unchanged between requests.
     const TString uri = "/api/walle/v11/tasks?dry_run=true";
     const auto ordinaryResponse = SendWalleHttpRequest(env, HTTP_METHOD_POST, uri,
         MakeWalleDrainDataJson(nodeId, "false", "redeploy", "ordinary"));
@@ -239,8 +240,8 @@ void TestWalleDrainPolicyPreservesStaticGroupAvailability(bool mirror3dc) {
     const auto first = env.GetNodeId(0);
     const TString policy = R"({"allow_static_vdisks_to_remain":true})";
 
-    // Model the CMS-visible state when automatic static relocation is unavailable:
-    // the static VDisks stay in place throughout maintenance requests.
+    // Existing permissions and failed static VDisks must still block maintenance.
+    // Static VDisks stay in place; this test does not check BSC relocation settings.
     CheckWalleDrainPolicyPreservesAvailabilityChecks(env, first, "ok");
     CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
         MakeWalleDrainDataJson(first, "true", "redeploy", "first", policy)), "ok", first);
@@ -4083,6 +4084,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
             MakeWalleDrainDataJson(nodeId, "true", "redeploy", "eviction", policy)), "in-process", nodeId);
+        // The saved policy must still allow static VDisks to remain after a restart.
         env.RestartCms();
         env.CheckWalleCheckTask("eviction", TStatus::DISALLOW_TEMP, nodeId);
 

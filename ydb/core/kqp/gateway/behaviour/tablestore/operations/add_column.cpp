@@ -18,7 +18,7 @@ TConclusionStatus TAddColumnOperation::DoDeserialize(NYql::TObjectSettingsImpl::
     }
     if (StorageId && !NKikimr::NOlap::NBlobOperations::IsValidColumnStorageId(*StorageId)) {
         return TConclusionStatus::Fail("Unsupported STORAGE_ID '" + *StorageId
-            + "': only '__DEFAULT' or an empty value are allowed for column tables");
+            + "': only '__DEFAULT', '__MEMORY' or an empty value are allowed for column tables");
     }
     {
         auto fValue = features.Extract("TYPE");

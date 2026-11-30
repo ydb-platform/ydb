@@ -417,13 +417,19 @@ void TPersQueue::ApplyNewConfigAndReply(const TActorContext& ctx)
 void TPersQueue::ApplyNewConfig(const NKikimrPQ::TPQTabletConfig& newConfig,
                                 const TActorContext& ctx)
 {
+    const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
+    const bool metricsAreDisabled = newConfig.HasMetricsLevel() && newConfig.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     Config = newConfig;
 
+<<<<<<< HEAD
 <<<<<<< HEAD
     YDB_LOG_DEBUG_COMP(NKikimrServices::PERSQUEUE, "Apply new config",
         {"logPrefix", LogPrefix()},
 =======
     if (Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED) {
+=======
+    if (!metricsWereDisabled && metricsAreDisabled) {
+>>>>>>> 8ab105b7215 (fix after review)
         ctx.Send(MakeTabletCountersAggregatorID(ctx.SelfID.NodeId()),
             new TEvTabletCounters::TEvTabletLabeledCountersForgetTablet(TabletID(), TTabletTypes::PersQueue));
     }

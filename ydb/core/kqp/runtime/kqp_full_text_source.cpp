@@ -2624,6 +2624,7 @@ private:
         const bool isJsonIndex = Settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextJson
             || Settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextJsonCompact;
         bool isNgram = false;
+        bool hasRegex = false;
 
         YQL_ENSURE(IndexTableReader, "Index table reader is not initialized");
         if (isJsonIndex) {
@@ -2654,6 +2655,7 @@ private:
             for (const auto& query : queries.GetPatternQueries()) {
                 using TPatternQuery = NKqpProto::TKqpFullTextSource::TKqpQuerySettings::TPatternQuery;
                 if (query.GetMode() == TPatternQuery::REGEX) {
+                    hasRegex = true;
                     if (!IndexTableReader->GetIsCompact()) {
                         RuntimeError("Regex full-text search requires a compact index", NYql::NDqProto::StatusIds::BAD_REQUEST);
                         return false;
@@ -2692,6 +2694,13 @@ private:
         }
 
         if (Words.empty()) {
+            if (hasRegex && Settings->HasDefaultOperator()) {
+                TString error;
+                if (DefaultOperatorFromString(Settings->GetDefaultOperator(), error) == EDefaultOperator::Invalid) {
+                    RuntimeError(error, NYql::NDqProto::StatusIds::BAD_REQUEST);
+                    return false;
+                }
+            }
             if (isJsonIndex || isNgram) {
                 NotifyCA();
             } else {

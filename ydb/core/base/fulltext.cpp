@@ -974,8 +974,9 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
         return {};
     }
     const bool like = mode == "LIKE" || mode == "ILIKE";
-    const bool startsWithAny = mode == "ENDS_WITH" || mode == "CONTAINS";
-    const bool endsWithAny = mode == "STARTS_WITH" || mode == "CONTAINS";
+    const bool contains = mode == "CONTAINS" || mode == "REGEX_LITERAL";
+    const bool startsWithAny = mode == "ENDS_WITH" || contains;
+    const bool endsWithAny = mode == "STARTS_WITH" || contains;
     Y_ENSURE(like || mode == "EXACT" || startsWithAny || endsWithAny, "Unknown string match mode: " << mode);
     // Preserve legacy Re2::PatternFromLike's ignored escapes and avoid unsafe
     // terms from its escaped-backslash and NUL quoting bugs.
@@ -1083,6 +1084,10 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
                     mayBeJoined = symbol == 0x200D;
                     ptr += bytes;
                     continue;
+                }
+                if (mode == "REGEX_LITERAL" && IsDecdigit(symbol) && IsSouthEastAsian(symbol)) {
+                    // A preceding Southeast Asian token can absorb this digit and split it from the next letter.
+                    return;
                 }
                 if (IsALetter(symbol) || IsDecdigit(symbol) ||
                     (IsWhitespace(symbol) && !IsKatakanaOrSymbol(symbol)) || !mayBeJoined) {

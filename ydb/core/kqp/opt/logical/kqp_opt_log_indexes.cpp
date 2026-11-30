@@ -2363,7 +2363,7 @@ struct TFulltextQuery {
     }
 
     ui32 Priority() const {
-        if (!IsMatchQuery() && !IsScoreQuery()) {
+        if (PatternMode == "REGEX" || (!IsMatchQuery() && !IsScoreQuery())) {
             return 0;
         }
         return PatternMode.empty() ? 2 : 1;
@@ -2749,18 +2749,34 @@ TFullTextApplyParseResult FindMatchingApply(const TExprBase& node, TExprContext&
         return it->second ? &it->second : nullptr;
     };
 
-    bool regexWithoutNgrams = false;
-    VisitExprSkipOptionalIfValue(node.Ptr(), [&] (const TExprNode::TPtr& expr) {
-        bool isGreenNode = false;
-        if (AllowedFulltextExprs.contains(expr->Content())) {
-            isGreenNode = true;
-        } else if (expr->IsCallable("Coalesce") && expr->ChildrenSize() == 2 && IsFalseBool(expr->Tail()))
-        {
-            isGreenNode = true;
-        } else {
-            isGreenNode = false;
+    bool hasRegex = false;
+    ui64 regexMatches = 0;
+    TStringBuf explain;
+    VisitExpr(node.Ptr(), [&] (const TExprNode::TPtr& expr) {
+        if (const auto* match = matchQuery(expr)) {
+            if (explain.empty()) {
+                explain = match->RegexModeError(matchContext);
+            }
+            if (match->PatternMode == "REGEX" && matchContext.HasNgrams()) {
+                hasRegex = true;
+                if (match->IsMatchQuery()) {
+                    ++regexMatches;
+                    result.Replaces.emplace(expr.Get(), BuildRegexPostfilter(ctx, node.Pos(), match->Query, match->Text));
+                }
+            }
+            if (match->IsScoreQuery()) {
+                result.FulltextScore++;
+            } else if (match->IsMatchQuery()) {
+                result.FulltextMatch++;
+            }
+            return false;
         }
 
+        return true;
+    });
+
+    bool regexWithoutNgrams = false;
+    auto collectMatch = [&](const TExprNode::TPtr& expr) {
         TryExtractPrefixValues(expr, prefixColumnsSet, result.PrefixColumns, matchContext.Row);
 
         if (const auto* match = matchQuery(expr)) {
@@ -2778,11 +2794,9 @@ TFullTextApplyParseResult FindMatchingApply(const TExprBase& node, TExprContext&
                 result.IsScoreApply = true;
             }
 
-            if (match->IsMatchQuery()) {
+            if (match->IsMatchQuery() && match->PatternMode != "REGEX") {
                 if (!match->PatternMode.empty()) {
-                    auto postfilter = match->PatternMode == "REGEX"
-                        ? BuildRegexPostfilter(ctx, node.Pos(), match->Query, match->Text)
-                        : BuildWildcardPostfilter(ctx, node.Pos(), match->Query, match->Column);
+                    auto postfilter = BuildWildcardPostfilter(ctx, node.Pos(), match->Query, match->Column);
                     result.Replaces.emplace(match->Node.Get(), postfilter);
                 } else {
                     auto newMember = Build<TCoBool>(ctx, node.Pos()).Literal().Build("true").Done();
@@ -2794,29 +2808,13 @@ TFullTextApplyParseResult FindMatchingApply(const TExprBase& node, TExprContext&
             return false;
         }
 
-        if (!isGreenNode) {
-            return false;
-        }
-
-        return true;
-    }, visitedNodes, result.ScoreRestriction);
-
-    TStringBuf explain;
-    VisitExpr(node.Ptr(), [&] (const TExprNode::TPtr& expr) {
-        if (const auto* match = matchQuery(expr)) {
-            if (explain.empty()) {
-                explain = match->RegexModeError(matchContext);
-            }
-            if (match->IsScoreQuery()) {
-                result.FulltextScore++;
-            } else if (match->IsMatchQuery()) {
-                result.FulltextMatch++;
-            }
-            return false;
-        }
-
-        return true;
-    });
+        return (hasRegex ? expr->IsCallable({"And", "Just", ">", "<"}) : AllowedFulltextExprs.contains(expr->Content()))
+            || (expr->IsCallable("Coalesce") && expr->ChildrenSize() == 2 && IsFalseBool(expr->Tail()));
+    };
+    // Only required filter predicates may restrict a regex read. Projections still run on each row.
+    if (!hasRegex || IsPredicateFlatMap(node.Ref())) {
+        VisitExprSkipOptionalIfValue(hasRegex ? node.Ref().HeadPtr() : node.Ptr(), collectMatch, visitedNodes, result.ScoreRestriction);
+    }
 
     bool scoreRestrictionFound = result.ScoreRestriction != nullptr;
     if (!result.IsScoreApply) {
@@ -2851,7 +2849,7 @@ TFullTextApplyParseResult FindMatchingApply(const TExprBase& node, TExprContext&
     } else if (ordinaryMatches > 1 && matchContext.Analyzers->tokenizer() == Ydb::Table::FulltextIndexSettings::KEYWORD) {
         result.HasErrors = true;
         explain = " Multiple fulltext match predicates with the keyword tokenizer are not supported.";
-    } else if (result.Queries.empty()) {
+    } else if (result.Queries.empty() && (!hasRegex || result.FulltextMatch != regexMatches || result.FulltextScore)) {
         result.HasErrors = true;
         explain = regexWithoutNgrams ? " Regex index search requires an n-gram index."
             : " FulltextMatch/FulltextScore node is not reachable by conjunctions.";
@@ -3034,7 +3032,7 @@ bool IsSmallRegexPrimaryRange(const IPredicateRangeExtractor::TBuildResult& rang
 TExprBase BuildFulltextFallbackScan(const TCoFlatMap& flatMap, const TReadMatch& read,
     const TVector<TString>& prefixColumns, const TVector<std::pair<TString, TExprNode::TPtr>>& prefixBindings,
     TExprNode::TPtr scanCondition, TStringBuf reason, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx,
-    TTypeAnnotationContext& typesCtx, bool* preferPrimary = nullptr)
+    TTypeAnnotationContext& typesCtx, bool* preferPrimary = nullptr, TExprNode::TPtr primaryCondition = {})
 {
     const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
     TExprNode::TPtr prefixFilter;
@@ -3093,7 +3091,7 @@ TExprBase BuildFulltextFallbackScan(const TCoFlatMap& flatMap, const TReadMatch&
             if (extracted.ComputeNode) {
                 if (preferPrimary && IsSmallRegexPrimaryRange(extracted, tableDesc, settings.MaxRanges)) {
                     *preferPrimary = true;
-                    scanCondition = MakeBool<true>(flatMap.Pos(), ctx);
+                    scanCondition = primaryCondition;
                     reason = "bounded primary-key read for regex search";
                 }
                 fullRange = ctx.NewCallable(flatMap.Pos(), "RangeIntersect", {fullRange, extracted.ComputeNode->HeadPtr()});
@@ -3182,14 +3180,6 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
         return {};
     }
 
-    YQL_ENSURE(result.Queries.size() >= 1);
-    // Keep the driving query first so its named options are used.
-    const auto driver = MaxElementBy(result.Queries, [](const auto& query) { return query.Priority(); });
-    const auto priority = driver->Priority();
-    std::iter_swap(result.Queries.begin(), driver);
-    // Only free-text Match/Score needs other predicates to remain residual for scoring/MSM.
-    std::erase_if(result.Queries, [priority](const auto& query) { return priority == 2 && query.Priority() < priority; });
-
     auto filterRows = [&](TExprBase input) {
         auto lambda = flatMap.Lambda();
         TExprBase body(ctx.ReplaceNodes(lambda.Body().Ptr(), result.Replaces));
@@ -3199,14 +3189,20 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
             .Lambda(NewLambdaFrom(ctx, lambda.Pos(), argReplaces, lambda.Args().Ref(), body))
             .Done();
     };
-    const auto columnType = RemoveOptionalType(tableDesc.GetColumnType(matchContext.Column))->Cast<TDataExprType>();
-    for (const auto& query : result.Queries) {
-        if (const auto reason = query.RegexScanReason(columnType->GetSlot() == EDataSlot::String)) {
-            auto scan = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, result.PrefixColumns,
-                Build<TCoBool>(ctx, node.Pos()).Literal().Build("true").Done().Ptr(), reason, ctx, kqpCtx, typesCtx);
-            return filterRows(scan);
-        }
+    if (result.Queries.empty()) {
+        auto scan = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, result.PrefixColumns,
+            MakeBool<true>(node.Pos(), ctx), "fallback because regex is not a required predicate", ctx, kqpCtx, typesCtx);
+        return filterRows(scan);
     }
+
+    // Keep the driving query first so its named options are used.
+    const auto driver = MaxElementBy(result.Queries, [](const auto& query) { return query.Priority(); });
+    const auto priority = driver->Priority();
+    std::iter_swap(result.Queries.begin(), driver);
+    // Only free-text Match/Score needs other predicates to remain residual for scoring/MSM.
+    std::erase_if(result.Queries, [priority](const auto& query) { return priority == 2 && query.Priority() < priority; });
+
+    const auto columnType = RemoveOptionalType(tableDesc.GetColumnType(matchContext.Column))->Cast<TDataExprType>();
     TVector<const TExprNode*> exactMatchers;
     const TFulltextQuery* boundRegex = nullptr;
     if (matchContext.CompactIndex && columnType->GetSlot() == EDataSlot::Utf8
@@ -3227,14 +3223,17 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
             }
         }
     }
+    auto patternQuery = [&](TExprBase pattern, TStringBuf mode, std::optional<char> escape = {}) {
+        return Build<TExprList>(ctx, node.Pos())
+            .Add(pattern)
+            .Add(Build<TCoString>(ctx, node.Pos()).Literal().Build(escape ? TString(1, *escape) : TString()).Done())
+            .Add(Build<TCoAtom>(ctx, node.Pos()).Value(mode).Done())
+            .Done();
+    };
     TVector<TExprBase> queryData;
     for(const auto& query : result.Queries) {
         if (!query.PatternMode.empty()) {
-            queryData.push_back(Build<TExprList>(ctx, node.Pos())
-                .Add(TExprBase(query.Query))
-                .Add(Build<TCoString>(ctx, node.Pos()).Literal().Build(query.Escape ? TString(1, *query.Escape) : TString()).Done())
-                .Add(Build<TCoAtom>(ctx, node.Pos()).Value(query.PatternMode).Done())
-                .Done());
+            queryData.push_back(patternQuery(TExprBase(query.Query), query.PatternMode, query.Escape));
             continue;
         }
 
@@ -3288,8 +3287,31 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
     const auto& lastKey = tableDesc.Metadata->KeyColumnNames.back();
     const bool compactRegex = matchContext.CompactIndex
         && AnyOf(result.Queries, [](const auto& query) { return query.PatternMode == "REGEX"; });
+    const auto& options = result.Queries.front().NamedOptions;
+    const auto defaultOperator = options ? GetSetting(*options, TKqpReadTableFullTextIndexSettings::DefaultOperatorSettingName) : nullptr;
+    auto primaryCondition = MakeBool<true>(node.Pos(), ctx);
+    if (compactRegex && defaultOperator) {
+        TString value, error;
+        if (!ExtractLiteral(defaultOperator->TailPtr(), value) ||
+            NTableIndex::NFulltext::DefaultOperatorFromString(value, error) == NTableIndex::NFulltext::EDefaultOperator::Invalid) {
+            // Validate before opening the primary range, even if it is empty. An empty regex reads no postings.
+            const auto emptyRegex = patternQuery(Build<TCoString>(ctx, node.Pos()).Literal().Build("").Done(), "REGEX");
+            const auto validation = ctx.ChangeChild(indexRead.Ref(), TKqlReadTableFullTextIndex::idx_Query,
+                ctx.NewList(node.Pos(), {emptyRegex.Ptr()}));
+            primaryCondition = ctx.NewCallable(node.Pos(), "Not", {ctx.NewCallable(node.Pos(), "HasItems", {validation})});
+        }
+    }
+    for (const auto& query : result.Queries) {
+        if (const auto reason = query.RegexScanReason(columnType->GetSlot() == EDataSlot::String)) {
+            auto scan = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, result.PrefixColumns,
+                primaryCondition, reason, ctx, kqpCtx, typesCtx);
+            return filterRows(scan);
+        }
+    }
+    // Pattern options include Mode. Other settings may depend on how many terms the reader extracts.
     const bool checkPrimaryKey = compactRegex && (IsIn(matchContext.PrefixColumns, lastKey)
-        || AnyOf(read.Columns(), [&](const auto& column) { return column.Value() == lastKey; }));
+        || AnyOf(read.Columns(), [&](const auto& column) { return column.Value() == lastKey; }))
+        && (!options || options->ChildrenSize() <= (defaultOperator ? 2u : 1u));
     if (canUseScanFallback && (exactMatchers.empty() || checkPrimaryKey)) {
         // Use exactly the source's pattern extraction, including escapes and literal modes.
         TString analyzers;
@@ -3314,7 +3336,7 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
         bool preferPrimary = false;
         auto scanInput = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, result.PrefixColumns,
             noSearchTerms, "fallback when analyzer extracts no search terms", ctx, kqpCtx, typesCtx,
-            checkPrimaryKey ? &preferPrimary : nullptr);
+            checkPrimaryKey ? &preferPrimary : nullptr, primaryCondition);
         if (preferPrimary) {
             return filterRows(scanInput);
         }

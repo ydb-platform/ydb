@@ -550,4 +550,66 @@ Y_UNIT_TEST_SUITE(DDiskLoadRangeAdmission) {
     }
 }
 
+Y_UNIT_TEST_SUITE(DDiskLoadSimulatedRequestSize) {
+    constexpr ui32 SimulatedBufferBytes = 128u << 20;
+
+    // Builds a simulated load config; the actor is only constructed, never started.
+    TLoadConfig MakeSimulatedConfig(ui32 ioSizeBytes, bool readLoad = false, ui32 backgroundWriteSizeKiB = 0) {
+        TLoadConfig cmd;
+        cmd.SetDurationSeconds(3600);
+        cmd.SetDelayBeforeMeasurementsSeconds(0);
+        cmd.SetInFlight(1);
+        cmd.SetInitInFlight(1);
+        cmd.SetExpectedChunkSize(ioSizeBytes);
+        cmd.SetIoSizeBytes(ioSizeBytes);
+        cmd.SetIsReadLoad(readLoad);
+        cmd.SetSimulate(true);
+        if (backgroundWriteSizeKiB) {
+            cmd.SetBackgroundWriteRatio(1);
+            cmd.SetBackgroundWriteSizeKiB(backgroundWriteSizeKiB);
+        }
+        auto* id = cmd.MutableDDiskId();
+        id->SetNodeId(1);
+        id->SetPDiskId(1);
+        id->SetDDiskSlotId(1);
+        auto* area = cmd.AddAreas();
+        area->SetAreaSize(ioSizeBytes);
+        area->SetSequential(true);
+        return cmd;
+    }
+
+    std::unique_ptr<IActor> CreateLoad(const TLoadConfig& cmd) {
+        return std::unique_ptr<IActor>(CreateDDiskLoadTest(cmd, TActorId(),
+            MakeIntrusive<::NMonitoring::TDynamicCounters>(), 0, 77, false));
+    }
+
+    Y_UNIT_TEST(SimulatedWriteLargerThanBufferIsRejected) {
+        // A 256 MiB request would be copied past the 128 MiB simulator buffer.
+        UNIT_ASSERT_EXCEPTION(CreateLoad(MakeSimulatedConfig(2 * SimulatedBufferBytes)), TLoadActorException);
+    }
+
+    Y_UNIT_TEST(SimulatedReadLargerThanBufferIsRejected) {
+        const auto cmd = MakeSimulatedConfig(2 * SimulatedBufferBytes, true);
+        UNIT_ASSERT_EXCEPTION(CreateLoad(cmd), TLoadActorException);
+    }
+
+    Y_UNIT_TEST(SimulatedBackgroundWriteLargerThanBufferIsRejected) {
+        // Read load with a small IoSizeBytes but a 256 MiB background write.
+        auto cmd = MakeSimulatedConfig(4096, true, 256u << 10);
+        cmd.SetExpectedChunkSize(256u << 20);
+        cmd.MutableAreas(0)->SetAreaSize(256u << 20);
+        UNIT_ASSERT_EXCEPTION(CreateLoad(cmd), TLoadActorException);
+    }
+
+    Y_UNIT_TEST(SimulatedRequestEqualToBufferIsAccepted) {
+        UNIT_ASSERT(CreateLoad(MakeSimulatedConfig(SimulatedBufferBytes)));
+    }
+
+    Y_UNIT_TEST(NonSimulatedLargeRequestIsStillAccepted) {
+        auto cmd = MakeSimulatedConfig(2 * SimulatedBufferBytes);
+        cmd.SetSimulate(false);
+        UNIT_ASSERT(CreateLoad(cmd));
+    }
+}
+
 } // namespace NKikimr

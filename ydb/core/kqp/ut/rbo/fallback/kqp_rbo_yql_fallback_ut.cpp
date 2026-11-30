@@ -321,20 +321,16 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"SELECT a, c FROM `/Root/t1` VIEW idx_b ORDER BY a;", "[[1;[100]];[2;[200]];[3;[300]]]"},
         };
         for (const auto& [query, expected] : cases) {
-            // A compilation failure without retry can close the query session.
             auto readSession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
             const auto before = GetNewRBOCompileCounters(kikimr);
             auto selected = readSession.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(selected.IsSuccess(), !FallbackOnRowTables || FallbackToYql,
-                query << ": " << selected.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(selected.GetIssues()), FallbackOnRowTables && FallbackToYql,
+            UNIT_ASSERT_C(selected.IsSuccess(), query << ": " << selected.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(selected.GetIssues()), FallbackOnRowTables,
                 query << ": " << selected.GetIssues().ToString());
             if (FallbackOnRowTables) {
                 UNIT_ASSERT_STRING_CONTAINS(selected.GetIssues().ToString(), "Fallback due to row table flag");
             }
-            if (selected.IsSuccess()) {
-                UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(selected.GetResultSet(0)), expected, query);
-            }
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(selected.GetResultSet(0)), expected, query);
             const auto after = GetNewRBOCompileCounters(kikimr);
             UNIT_ASSERT_VALUES_EQUAL_C(after.first, before.first + (FallbackOnRowTables ? 0 : 1), query);
             UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second + (FallbackOnRowTables ? 1 : 0), query);
@@ -371,7 +367,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_VALUES_EQUAL(after.second, before.second + 1);
     }
 
-    Y_UNIT_TEST_TWIN(RowTableFallbackWithoutYqlRetry, FallbackOnRowTables) {
+    Y_UNIT_TEST_TWIN(RowTableFallbackEnablesYqlRetry, FallbackOnRowTables) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
@@ -382,17 +378,52 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         const auto before = GetNewRBOCompileCounters(kikimr);
         auto selected = session.ExecuteQuery("SELECT a FROM `/Root/t1`;", NQuery::TTxControl::NoTx()).ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(selected.IsSuccess(), !FallbackOnRowTables, selected.GetIssues().ToString());
-        UNIT_ASSERT_C(!HasFallbackIssue(selected.GetIssues()), selected.GetIssues().ToString());
+        UNIT_ASSERT_C(selected.IsSuccess(), selected.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(selected.GetIssues()), FallbackOnRowTables, selected.GetIssues().ToString());
         if (FallbackOnRowTables) {
             UNIT_ASSERT_STRING_CONTAINS(selected.GetIssues().ToString(), "Fallback due to row table flag");
-        } else {
-            UNIT_ASSERT_VALUES_EQUAL(selected.GetResultSets().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(selected.GetResultSet(0).RowsCount(), 0);
         }
+        UNIT_ASSERT_VALUES_EQUAL(selected.GetResultSets().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(selected.GetResultSet(0).RowsCount(), 0);
         const auto after = GetNewRBOCompileCounters(kikimr);
         UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + (FallbackOnRowTables ? 0 : 1));
         UNIT_ASSERT_VALUES_EQUAL(after.second, before.second + (FallbackOnRowTables ? 1 : 0));
+    }
+
+    Y_UNIT_TEST_QUAD(DetailedFallbackFlagsEnableYqlRetry, FallbackOnDML, FallbackOnMultipleStatements) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnDML(FallbackOnDML);
+        config->SetEnableFallbackOnMultipleStatements(FallbackOnMultipleStatements);
+        config->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        CreateSimpleTable(kikimr);
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto execute = [&](const TString& query, bool expectFallback, const TString& reason) {
+            const auto before = GetNewRBOCompileCounters(kikimr);
+            auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(result.GetIssues()), expectFallback,
+                query << ": " << result.GetIssues().ToString());
+            if (expectFallback) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), reason);
+            }
+            const auto after = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.first, before.first + (expectFallback ? 0 : 1), query);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second + (expectFallback ? 1 : 0), query);
+            return result;
+        };
+
+        execute("INSERT INTO `/Root/t1` (a, b, c) VALUES (1, 2, 3);",
+            FallbackOnDML, "Fallback due to DML fallback flag");
+        auto selected = execute("SELECT a FROM `/Root/t1`; SELECT b FROM `/Root/t1`;",
+            FallbackOnMultipleStatements, "Fallback due to multiple statements flag");
+        UNIT_ASSERT_VALUES_EQUAL(selected.GetResultSets().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(selected.GetResultSet(0)), "[[1]]");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(selected.GetResultSet(1)), "[[[2]]]");
     }
 
     Y_UNIT_TEST(RowTableFallbackLeavesColumnTablesOnNewRBO) {

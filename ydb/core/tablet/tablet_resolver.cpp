@@ -471,6 +471,12 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         }
     }
 
+    void WatchFollower(TEntry& entry, const TActorId& actorId, TCachedFollower& follower) {
+        if (entry.InCache && !follower.Watch.Scope.HasSinks()) {
+            TabletStateSubscriptionLoop(entry.TabletId, actorId, &follower.Watch.Scope, ETabletRole::Follower);
+        }
+    }
+
     void OnReadyFollowers(TEntry& entry, const TEvTablet::TEvTabletStateUpdate& update) {
         const TMonotonic now = TActivationContext::Monotonic();
         const ui64 epoch = ++LastCacheEpoch;
@@ -490,9 +496,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             follower.UserActorId = userActorId;
             follower.CacheEpoch = epoch;
             follower.AnnouncedUntil = now + TabletResolverFollowerRefreshPeriod;
-            if (!follower.Watch.Scope.HasSinks()) {
-                TabletStateSubscriptionLoop(entry.TabletId, actorId, &follower.Watch.Scope, ETabletRole::Follower);
-            }
+            WatchFollower(entry, actorId, follower);
         }
         entry.MaybePruneFollowers(now);
     }
@@ -965,6 +969,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             cached.FollowerId = follower.FollowerId;
             cached.CacheEpoch = entry.CacheEpoch;
             cached.InStateStorage = true;
+            // State Storage returns active registrations and may restore a route after a transient failure.
+            WatchFollower(entry, follower.Follower, cached);
         }
 
         entry.PruneFollowers(now);

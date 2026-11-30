@@ -289,6 +289,21 @@ Y_UNIT_TEST_SUITE(TabletState) {
         Runtime.WaitFor("follower refresh", [&]{ return !refresh.empty(); }, TDuration::Seconds(1));
     }
 
+    Y_UNIT_TEST_F(StateStorageRestoresFollowerWatchAfterPipeFailure, TFollowerDiscovery) {
+        const auto follower = StartFollower(1);
+        CheckRegisteredFollower(follower);
+
+        Runtime.Send(new IEventHandle(Resolver, Sender,
+            new TEvTabletResolver::TEvTabletProblem(TabletId, follower)), 0, true);
+        CheckRegisteredFollower(follower);
+        UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(1))->Get()->Tablet, follower);
+
+        Runtime.Send(new IEventHandle(follower, Sender, new TEvents::TEvPoisonPill()), 0, true);
+        Runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletDead>(Sender);
+        Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_UNEQUAL(Resolve(Follower(1))->Get()->Status, NKikimrProto::OK);
+    }
+
     Y_UNIT_TEST_F(DeadFollowerReplacedBeforeAnnouncementExpires, TFollowerDiscovery) {
         const auto old = StartFollower(1);
         UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(1))->Get()->Tablet, old);

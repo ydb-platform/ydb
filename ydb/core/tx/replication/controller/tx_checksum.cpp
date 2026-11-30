@@ -15,6 +15,13 @@ bool SameAlgorithm(const NKikimrChangeExchange::TCdcChecksumMetadata& lhs, const
     return lhs.GetAlgorithm() == rhs.GetAlgorithm() && lhs.GetAlgorithmVersion() == rhs.GetAlgorithmVersion();
 }
 
+bool SupportsChecksum(const TReplication::ITarget& target) {
+    using EKind = TReplication::ETargetKind;
+    // Ordinary and unique synchronous indexes use the logical index as their source path.
+    return !target.IsIndexBuild() &&
+           (target.GetKind() == EKind::Table || (target.GetKind() == EKind::IndexTable && !target.GetConfig()->GetSrcIsImpl()));
+}
+
 void Fail(TAttempt& attempt, Ydb::StatusIds::StatusCode status, const TString& error) {
     attempt.SetLocalStatus(status);
     attempt.AddIssues()->set_message(error);
@@ -117,7 +124,7 @@ bool TController::ObserveChecksum(const TKey& key, const NKikimrReplication::TSc
         attempt->SetDeadlineUs((now + TDuration::Hours(1)).MicroSeconds());
         auto* target = FindTarget(TWorkerId(key.first, key.second, 0));
         if (!AppData()->FeatureFlags.GetEnableChecksumTable() || !AppData()->FeatureFlags.GetEnableAsyncReplicationChecksumCheck() || !target ||
-            target->GetKind() != TReplication::ETargetKind::Table || target->IsIndexBuild())
+            !SupportsChecksum(*target))
         {
             Fail(*attempt, Ydb::StatusIds::UNSUPPORTED, "Checksum comparisons are disabled or unsupported for this target");
         }

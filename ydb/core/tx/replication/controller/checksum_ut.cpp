@@ -1301,6 +1301,95 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         CheckCdcPublicationWithData(false);
     }
 
+    Y_UNIT_TEST(RowSyncIndexChecksums) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableChecksumTable(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        TEnv env(flags);
+        auto& runtime = env.GetRuntime();
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        const auto scheme = [&](const TString& query) {
+            const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        scheme(R"(
+            CREATE TABLE source (
+                key Uint32, value Utf8, code Uint32, PRIMARY KEY (key),
+                INDEX by_value GLOBAL SYNC ON (value),
+                INDEX by_code GLOBAL UNIQUE SYNC ON (code)
+            );
+        )");
+        scheme(Sprintf(R"(
+            CREATE ASYNC REPLICATION replication FOR `/Root/source` AS `/Root/replica` WITH (
+                CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE
+            );
+        )", env.GetEndpoint().c_str()));
+        TReplicationTestInfo info;
+        info.ControllerId = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
+        info.PathId = env.GetPathId("/Root/replication");
+
+        const TString byValue = "/Root/source/by_value";
+        const TString byCode = "/Root/source/by_code";
+        THashMap<TString, TString> feeds;
+        UNIT_ASSERT_C(WaitFor([&] {
+            const auto description = DescribeReplication(env, info);
+            const auto& record = description->Get()->Record;
+            UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
+            for (const auto& item : record.GetTargets()) {
+                const auto& index = item.GetSrcPath();
+                if ((index == byValue || index == byCode) && item.HasSrcStreamName()) {
+                    const auto stream = env.GetDescription(index + "/indexImplTable/" + item.GetSrcStreamName());
+                    if (stream.GetPathDescription().GetCdcStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady) {
+                        feeds[index] = item.GetSrcStreamName();
+                    }
+                }
+            }
+            return feeds.size() == 2;
+        }, 600), DescribeReplication(env, info)->Get()->Record.DebugString());
+
+        const auto write = [&](const TString& query) {
+            const auto result = session.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        write("UPSERT INTO source (key, value, code) VALUES (1u, 'old'u, 10u)");
+        write("UPDATE source SET value = 'new'u, code = 11u WHERE key = 1u");
+        const auto valueHash = Publish(session, byValue + "/indexImplTable", feeds.at(byValue), 1);
+        write("UPSERT INTO source (key, value, code) VALUES (2u, 'new'u, 20u)");
+        const auto codeHash = Publish(session, byCode + "/indexImplTable", feeds.at(byCode), 2);
+        write("DELETE FROM source WHERE key = 1u");
+
+        UNIT_ASSERT_C(WaitFor([&] {
+            const auto description = DescribeReplication(env, info);
+            const auto& record = description->Get()->Record;
+            UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
+            size_t finished = 0;
+            for (const auto& item : record.GetTargets()) {
+                if (item.GetSrcPath() == "/Root/source") {
+                    UNIT_ASSERT(!item.HasChecksumStatus());
+                    continue;
+                }
+                const auto& status = item.GetChecksumStatus();
+                UNIT_ASSERT_C(status.status() == Ydb::StatusIds::STATUS_CODE_UNSPECIFIED || status.status() == Ydb::StatusIds::SUCCESS,
+                    status.DebugString());
+                if (!status.last_results_size()) {
+                    continue;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(status.last_results_size(), 1);
+                const auto& result = status.last_results(0);
+                const bool isByValue = item.GetSrcPath() == byValue;
+                UNIT_ASSERT(isByValue || item.GetSrcPath() == byCode);
+                UNIT_ASSERT_C(result.matches(), status.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(result.destination().row_count(), isByValue ? 1 : 2);
+                UNIT_ASSERT_VALUES_EQUAL(result.destination().hash(), isByValue ? valueHash : codeHash);
+                ++finished;
+            }
+            return finished == 2;
+        }, 600), DescribeReplication(env, info)->Get()->Record.DebugString());
+    }
+
     Y_UNIT_TEST(RowAutoPartitionedCdcPublicationWithData) {
         CheckCdcPublicationWithData(false, true);
     }

@@ -321,9 +321,11 @@ Y_UNIT_TEST_QUAD(DependentReads, Compact, Utf8) {
     }
 
     // The same read is used by both the index query and an ordinary predicate.
-    fixture.ExpectIds(fixture.Query("IF($count > 0, $q, $other)", R"sql(
+    const TString sharedCount = fixture.Query("IF($count > 0, $q, $other)", R"sql(
         $count = (SELECT COUNT(*) FROM `/Root/Patterns` WHERE Id >= $lo AND Id < $hi);
-    )sql", false, "", "Id >= $count"), {1, 5});
+    )sql", false, "", "Id >= $count");
+    fixture.ExpectIds(sharedCount, {1, 5});
+    fixture.ExpectIds(sharedCount, {5}, fixture.Parameters("alpha", "beta", true, 1, 3));
 
     const TString indexedRead = fixture.Query("COALESCE($search, $other)", R"sql(
         $search = (SELECT Pattern FROM `/Root/Patterns` VIEW pattern_idx WHERE Pattern = $q AND Id = $lo);
@@ -1234,6 +1236,7 @@ Y_UNIT_TEST_TWIN(WildcardUsesComputedPrefixForIndexRead, Compact) {
     for (const auto& [pattern, value] : TVector<std::pair<TString, TString>>{
             {"$q || \"pha\"", "al"},
             {"String::AsciiToLower($q)", "ALPHA"},
+            {"String::Strip($q)", "  alpha  "},
         }) {
         const TString query = fixture.Query("$other", "", false, ", \"Wildcard\" AS Mode",
             "StartsWith(Text, " + pattern + ")");
@@ -1241,6 +1244,26 @@ Y_UNIT_TEST_TWIN(WildcardUsesComputedPrefixForIndexRead, Compact) {
             std::nullopt, NYdb::NQuery::EStatsMode::Full);
         AssertTableStats(result, "/Root/Docs", {.ExpectedReads = 1});
     }
+
+    const TString query = R"sql(
+        DECLARE $prefix AS String;
+        DECLARE $suffix AS String?;
+        SELECT Id FROM `/Root/Docs` VIEW fulltext_idx
+        WHERE FulltextMatch(Text, "%", "Wildcard" AS Mode)
+            AND StartsWith(Text, String::Strip($prefix))
+            AND EndsWith(Text, String::Strip(Unwrap($suffix)));
+    )sql";
+    const auto params = [](const TString& prefix, std::optional<std::string> suffix = std::nullopt) {
+        return NYdb::TParamsBuilder()
+            .AddParam("$prefix").String(prefix).Build()
+            .AddParam("$suffix").OptionalString(suffix).Build()
+            .Build();
+    };
+    fixture.ExpectIds(query, {}, params(" absent "));
+    fixture.ExpectError(query, "Failed to unwrap empty optional", params(" alpha "),
+        NYdb::EStatus::PRECONDITION_FAILED);
+    fixture.ExpectIds(query, {}, params(" alpha ", " avo "));
+    fixture.ExpectIds(query, {1}, params(" alpha ", " pha "));
 }
 
 Y_UNIT_TEST_TWIN(ComputedOnlyPatternsPreserveIndexReads, Compact) {
@@ -1327,6 +1350,23 @@ Y_UNIT_TEST_TWIN(ImplicitPatternsPreserveNonNgramSearchTerms, Compact) {
         )sql", prefix);
         fixture.ExpectIds(query, {5}, fixture.Parameters("alpha", " beta"));
     }
+
+    const TString declarations = R"sql(
+        DECLARE $prefix AS Utf8;
+        DECLARE $suffix AS Utf8?;
+    )sql";
+    const auto params = NYdb::TParamsBuilder()
+        .AddParam("$prefix").Utf8("alpha").Build()
+        .AddParam("$suffix").OptionalUtf8(std::string(" beta")).Build()
+        .Build();
+    for (const char* prefix : {"$prefix", "\"alpha\"u"}) {
+        const TString query = declarations + Sprintf(R"sql(
+            SELECT Id FROM `/Root/Docs` VIEW fulltext_idx
+            WHERE StartsWith(Text, %s) AND EndsWith(Text, Unwrap($suffix))
+            ORDER BY Id;
+        )sql", prefix);
+        fixture.ExpectIds(query, {5}, params);
+    }
 }
 
 Y_UNIT_TEST_TWIN(DiscardedWildcardKeepsPostfilter, Compact) {
@@ -1401,26 +1441,74 @@ Y_UNIT_TEST_QUAD(DiscardedPatternSharesEagerScalarInput, Compact, Udf) {
 Y_UNIT_TEST_TWIN(DiscardedPatternSharesIfConditionOperand, Compact) {
     TExpressionFixture fixture({.Compact = Compact, .Utf8 = false, .Ngram = true, .Empty = true});
     fixture.Execute(R"sql(
-        UPSERT INTO `/Root/Docs` (Id, Text) VALUES
-            (1ul, "alpha"), (2ul, "bravo"), (3ul, "first alpha"), (4ul, "first bravo");
+        UPSERT INTO `/Root/Docs` (Id, Text, OtherText) VALUES
+            (1ul, "alpha", "alpha"), (2ul, "bravo", "bravo"),
+            (3ul, "first alpha", "other"), (4ul, "first bravo", "other");
     )sql");
-    const TString query = R"sql(
-        DECLARE $alpha AS String;
-        $search = IF(Random(1) < 0.5, "alpha", "bravo");
-        $keyword = IF($search = $alpha, "alpha", "bravo");
-        SELECT Id FROM `/Root/Docs` VIEW fulltext_idx
-        WHERE FulltextMatch(Text, $keyword) AND StartsWith(Text, $search);
+    const auto params = NYdb::TParamsBuilder().AddParam("$bravo").String("bravo").Build().Build();
+    for (const auto& [comparison, residual] : TVector<std::pair<TString, TString>>{
+            {"$search = $bravo", "StartsWith(Text, $search)"},
+            {"$search >= $bravo", "StartsWith(Text, $search)"},
+            {"$search = $bravo", "OtherText = $search"},
+        }) {
+        const TString query = Sprintf(R"sql(
+            DECLARE $bravo AS String;
+            $search = IF(Random(1) < 0.5, "alpha", "bravo");
+            $keyword = IF(%s, "bravo", "alpha");
+            SELECT Id FROM `/Root/Docs` VIEW fulltext_idx
+            WHERE FulltextMatch(Text, $keyword) AND %s;
+        )sql", comparison.c_str(), residual.c_str());
+        for (ui32 iteration = 0; iteration < 16; ++iteration) {
+            const auto result = fixture.Db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), params).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+            const auto& rows = result.GetResultSet(0);
+            UNIT_ASSERT_VALUES_EQUAL_C(rows.RowsCount(), 1, query << "\n" << NYdb::FormatResultSetYson(rows));
+            NYdb::TResultSetParser parser(rows);
+            UNIT_ASSERT(parser.TryNextRow());
+            const ui64 id = parser.ColumnParser("Id").GetUint64();
+            UNIT_ASSERT_C(id == 1 || id == 2, id);
+        }
+    }
+}
+
+Y_UNIT_TEST_TWIN(VolatileFulltextQueryIsSharedWithPagination, Compact) {
+    TExpressionFixture fixture({.Compact = Compact, .Empty = true});
+    fixture.Execute(R"sql(
+        UPSERT INTO `/Root/Docs` (Id, Text) VALUES
+            (1ul, "alpha one"), (2ul, "alpha two"), (3ul, "alpha three"),
+            (4ul, "bravo one"), (5ul, "bravo two"), (6ul, "bravo three");
+    )sql");
+    const TString select = R"sql(
+        $search = IF(Random(1) < 0.5, "alpha"u, "bravo"u);
+        SELECT Id, $search AS Search FROM `/Root/Docs` VIEW fulltext_idx
+        WHERE FulltextMatch(Text, $search) ORDER BY Id
     )sql";
-    const auto params = NYdb::TParamsBuilder().AddParam("$alpha").String("alpha").Build().Build();
-    for (ui32 iteration = 0; iteration < 16; ++iteration) {
-        const auto result = fixture.Db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), params).ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
-        const auto& rows = result.GetResultSet(0);
-        UNIT_ASSERT_VALUES_EQUAL_C(rows.RowsCount(), 1, NYdb::FormatResultSetYson(rows));
-        NYdb::TResultSetParser parser(rows);
-        UNIT_ASSERT(parser.TryNextRow());
-        const ui64 id = parser.ColumnParser("Id").GetUint64();
-        UNIT_ASSERT_C(id == 1 || id == 2, id);
+    for (bool offset : {false, true}) {
+        const TString query = select + (offset
+            ? "LIMIT 1 OFFSET IF($search = \"alpha\"u, 0ul, 2ul);"
+            : "LIMIT IF($search = \"alpha\"u, 1ul, 3ul);");
+        for (ui32 iteration = 0; iteration < 16; ++iteration) {
+            const auto result = fixture.Db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+            const auto& rows = result.GetResultSet(0);
+            UNIT_ASSERT_C(rows.RowsCount(), query);
+            NYdb::TResultSetParser parser(rows);
+            TVector<ui64> ids;
+            TString search;
+            while (parser.TryNextRow()) {
+                ids.push_back(parser.ColumnParser("Id").GetUint64());
+                const TString current(parser.ColumnParser("Search").GetUtf8());
+                if (search.empty()) {
+                    search = current;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(current, search);
+            }
+            UNIT_ASSERT_C(search == "alpha" || search == "bravo", search);
+            const TVector<ui64> expected = search == "alpha"
+                ? TVector<ui64>{1}
+                : (offset ? TVector<ui64>{6} : TVector<ui64>{4, 5, 6});
+            UNIT_ASSERT_VALUES_EQUAL_C(ids, expected, query << "\n" << NYdb::FormatResultSetYson(rows));
+        }
     }
 }
 
@@ -1904,6 +1992,9 @@ Y_UNIT_TEST_TWIN(NamedArgumentsWithExpression, Score) {
     fixture.ExpectIds(fixture.Query(expression, "", Score, scoreOptions
         + ", Just(\"or\"u) AS DefaultOperator, Just(\"1\"u) AS MinimumShouldMatch"),
         {1, 2, 3, 5}, fixture.Parameters("alpha beta"));
+    fixture.ExpectIds(fixture.Query(expression, "", Score, scoreOptions
+        + ", Just(\"or\"u) AS DefaultOperator, Just(\"2\"u) AS MinimumShouldMatch"),
+        {5}, fixture.Parameters("alpha beta"));
 
     for (bool floatB : {false, true}) {
         for (bool utf8Options : {false, true}) {
@@ -1919,7 +2010,9 @@ Y_UNIT_TEST_TWIN(NamedArgumentsWithExpression, Score) {
             const TString namedOptions = (Score ? TString(", $b AS B, $k1 AS K1") : TString())
                 + ", $operator AS DefaultOperator, $minimum AS MinimumShouldMatch";
             const TString query = declarations + fixture.Select("IF($choose, $words, \"absent\")", Score, namedOptions);
-            for (bool choose : {false, true}) {
+            for (const auto& [choose, minimum] : TVector<std::pair<bool, TString>>{
+                    {false, "1"}, {true, "1"}, {true, "2"},
+                }) {
                 NYdb::TParamsBuilder builder;
                 builder.AddParam("$words").String("alpha beta").Build();
                 builder.AddParam("$choose").Bool(choose).Build();
@@ -1932,12 +2025,15 @@ Y_UNIT_TEST_TWIN(NamedArgumentsWithExpression, Score) {
                 }
                 if (utf8Options) {
                     builder.AddParam("$operator").Utf8("or").Build();
-                    builder.AddParam("$minimum").Utf8("1").Build();
+                    builder.AddParam("$minimum").Utf8(minimum).Build();
                 } else {
                     builder.AddParam("$operator").String("or").Build();
-                    builder.AddParam("$minimum").String("1").Build();
+                    builder.AddParam("$minimum").String(minimum).Build();
                 }
-                fixture.ExpectIds(query, choose ? TVector<ui64>{1, 2, 3, 5} : TVector<ui64>{}, builder.Build());
+                const TVector<ui64> expected = choose
+                    ? (minimum == "1" ? TVector<ui64>{1, 2, 3, 5} : TVector<ui64>{5})
+                    : TVector<ui64>{};
+                fixture.ExpectIds(query, expected, builder.Build());
             }
         }
     }

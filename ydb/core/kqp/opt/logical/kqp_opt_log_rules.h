@@ -2,6 +2,8 @@
 
 #include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
 
+#include <functional>
+
 /*
  * This file contains declaration of all rule functions for logical optimizer
  */
@@ -62,8 +64,11 @@ NYql::NNodes::TMaybeNode<NYql::NNodes::TExprBase> KqpRewriteTopSortOverIndexRead
 
 NYql::NNodes::TMaybeNode<NYql::NNodes::TExprBase> KqpPushLimitOverFullText(const NYql::NNodes::TExprBase& node, NYql::TExprContext& ctx);
 
+bool KqpMatchFulltextReadRewrite(const NYql::TExprNode* node);
+
 NYql::NNodes::TMaybeNode<NYql::NNodes::TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TExprBase& node, NYql::TExprContext& ctx,
-    const TKqpOptimizeContext& kqpCtx, NYql::TTypeAnnotationContext& typesCtx);
+    const TKqpOptimizeContext& kqpCtx, NYql::TTypeAnnotationContext& typesCtx,
+    const std::function<const NYql::TParentsMap*()>& getParents);
 
 NYql::NNodes::TMaybeNode<NYql::NNodes::TExprBase> KqpSelectJsonIndex(const NYql::NNodes::TExprBase& node, NYql::TExprContext& ctx,
     const TKqpOptimizeContext& kqpCtx);

@@ -2852,7 +2852,7 @@ TFullTextApplyParseResult FindMatchingApply(const TExprBase& node, TExprContext&
     return result;
 }
 
-TExprNode::TPtr BuildFulltextQueryPrecompute(const TExprNode::TPtr& original,
+TExprNode::TPtr BuildFulltextScalarPrecompute(const TExprNode::TPtr& original,
     TNodeOnNodeOwnedMap& replacements, TExprContext& ctx)
 {
     if (const auto existing = replacements.find(original.Get()); existing != replacements.end()) {
@@ -2860,19 +2860,37 @@ TExprNode::TPtr BuildFulltextQueryPrecompute(const TExprNode::TPtr& original,
     }
 
     auto value = TExprBase(ctx.ReplaceNodes(TExprNode::TPtr(original), replacements));
-    if (value.Maybe<TCoJust>()) {
-        value = value.Cast<TCoJust>().Input();
-    }
     if (!value.Maybe<TCoDataCtor>() && !value.Maybe<TCoParameter>() && !value.Maybe<TDqPrecompute>()) {
-        // The fulltext source accepts only literals and parameters, so even a cheap
-        // deterministic expression needs materialization. Share that required precompute
-        // with residual predicates and projections to also evaluate volatile queries once.
-        value = Build<TDqPrecompute>(ctx, value.Pos()).Input(value).Done();
+        const auto pos = value.Pos();
+        if (original->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Optional) {
+            // DqBuildPrecompute materializes data or lists. The single item
+            // keeps a null scalar distinct from an empty connection.
+            auto packed = ctx.NewCallable(pos, "AsList", {value.Ptr()});
+            auto precompute = Build<TDqPrecompute>(ctx, pos).Input(packed).Done();
+            value = TExprBase(ctx.NewCallable(pos, "Unwrap", {ctx.NewCallable(pos, "Head", {precompute.Ptr()})}));
+        } else {
+            value = Build<TDqPrecompute>(ctx, pos).Input(value).Done();
+        }
     }
     if (value.Raw() != original.Get()) {
         replacements.emplace(original.Get(), value.Ptr());
     }
     return value.Ptr();
+}
+
+TExprBase UnwrapFulltextQuery(const TExprNode::TPtr& original)
+{
+    const auto value = TExprBase(original);
+    const auto just = value.Maybe<TCoJust>();
+    return just ? just.Cast().Input() : value;
+}
+
+TExprNode::TPtr BuildFulltextQueryPrecompute(const TExprNode::TPtr& original,
+    TNodeOnNodeOwnedMap& replacements, TExprContext& ctx)
+{
+    // The source takes a non-optional string. Share the value inside Just so
+    // the other consumers keep their optional type.
+    return BuildFulltextScalarPrecompute(UnwrapFulltextQuery(original).Ptr(), replacements, ctx);
 }
 
 void CollectEagerFulltextQueryNodes(const TExprNode& node, TNodeSet& eagerNodes)
@@ -2881,14 +2899,14 @@ void CollectEagerFulltextQueryNodes(const TExprNode& node, TNodeSet& eagerNodes)
         return;
     }
 
-    // Scalar equality evaluates both operands. Comparisons on containers can
+    // Scalar comparisons evaluate both operands. Comparisons on containers can
     // skip elements after finding a mismatch.
-    const bool scalarEquality = node.IsCallable({"==", "!="})
+    const bool scalarComparison = node.IsCallable({"==", "!=", "<", "<=", ">", ">="})
         && IsDataOrOptionalOfData(node.Head().GetTypeAnn())
         && IsDataOrOptionalOfData(node.Tail().GetTypeAnn());
     // Only follow inputs known to be evaluated. Even a callable such as Replicate
     // can skip its value when the count is zero.
-    if (node.IsCallable("Concat") || scalarEquality) {
+    if (node.IsCallable("Concat") || scalarComparison) {
         for (const auto& child : node.Children()) {
             CollectEagerFulltextQueryNodes(*child, eagerNodes);
         }
@@ -2918,7 +2936,7 @@ bool CanPrecomputeImplicitFulltextPattern(const TExprNode& pattern)
 
         if (TCoApply::Match(&node) && node.ChildrenSize() == 2) {
             const auto udf = TExprBase(&SkipCallables(node.Head(), {"AssumeStrict"})).Maybe<TCoUdf>();
-            if (udf && IsIn({"String.AsciiToLower", "String.AsciiToUpper", "String.AsciiToTitle"},
+            if (udf && IsIn({"String.AsciiToLower", "String.AsciiToUpper", "String.AsciiToTitle", "String.Strip"},
                     udf.Cast().MethodName().Value()))
             {
                 VisitExpr(node.Tail(), visit, visited);
@@ -2935,22 +2953,37 @@ bool CanPrecomputeImplicitFulltextPattern(const TExprNode& pattern)
 
 void BuildFulltextQueryPrecomputes(const TExprNode::TListType& queries,
     TNodeOnNodeOwnedMap& replacements, TExprContext& ctx,
-    const TExprNode::TListType& residualQueries = {})
+    const TExprNode::TListType& consumers)
 {
+    if (queries.empty()) {
+        return;
+    }
+
     TNodeSet queryRoots;
+    TNodeSet eagerNodes;
     for (const auto& query : queries) {
         queryRoots.insert(query.Get());
+        CollectEagerFulltextQueryNodes(*query, eagerNodes);
     }
-    if (!residualQueries.empty()) {
-        TNodeSet eagerNodes;
-        for (const auto& query : queries) {
-            CollectEagerFulltextQueryNodes(*query, eagerNodes);
+
+    TNodeSet sharedInputs;
+    TNodeSet visitedConsumers;
+    for (const auto& consumer : consumers) {
+        if (!consumer) {
+            continue;
         }
-        for (const auto& query : residualQueries) {
-            if (eagerNodes.contains(query.Get())) {
-                queryRoots.insert(query.Get());
+        VisitExpr(consumer, [&](const TExprNode::TPtr& node) {
+            // Reusing a source query does not make its inputs consumers in their
+            // own right. Sibling queries can still evaluate those inputs independently.
+            if (queryRoots.contains(node.Get())) {
+                return false;
             }
-        }
+            if (eagerNodes.contains(node.Get()) && IsDataOrOptionalOfData(node->GetTypeAnn()) && node->IsComplete()) {
+                sharedInputs.insert(UnwrapFulltextQuery(node).Raw());
+                return false;
+            }
+            return true;
+        }, visitedConsumers);
     }
 
     // Postorder makes a dependent query consume the shared precompute of every nested
@@ -2961,6 +2994,8 @@ void BuildFulltextQueryPrecomputes(const TExprNode::TListType& queries,
         VisitExpr(query, [](const TExprNode::TPtr&) { return true; }, [&](const TExprNode::TPtr& node) {
             if (queryRoots.contains(node.Get())) {
                 BuildFulltextQueryPrecompute(node, replacements, ctx);
+            } else if (sharedInputs.contains(node.Get())) {
+                BuildFulltextScalarPrecompute(node, replacements, ctx);
             }
             return true;
         }, visitedNodes);
@@ -2968,19 +3003,15 @@ void BuildFulltextQueryPrecomputes(const TExprNode::TListType& queries,
 }
 
 void BuildFulltextPredicateReplacements(TFullTextApplyParseResult& result,
-    const TVector<TFulltextQuery>& residualQueries, TExprContext& ctx, TPositionHandle pos)
+    const TVector<TFulltextQuery>& residualQueries, const TExprNode::TListType& consumers,
+    TExprContext& ctx, TPositionHandle pos)
 {
     TExprNode::TListType queryRoots;
     queryRoots.reserve(result.Queries.size());
     for (const auto& query : result.Queries) {
         queryRoots.push_back(query.Query);
     }
-    TExprNode::TListType residualRoots;
-    residualRoots.reserve(residualQueries.size());
-    for (const auto& query : residualQueries) {
-        residualRoots.push_back(query.Query);
-    }
-    BuildFulltextQueryPrecomputes(queryRoots, result.Replaces, ctx, residualRoots);
+    BuildFulltextQueryPrecomputes(queryRoots, result.Replaces, ctx, consumers);
 
     for (auto& query : result.Queries) {
         const auto original = query.Query;
@@ -3013,6 +3044,61 @@ void BuildFulltextPredicateReplacements(TFullTextApplyParseResult& result,
     if (result.ScoreRestriction) {
         result.Replaces.emplace(result.ScoreRestriction.Get(),
             Build<TCoBool>(ctx, pos).Literal().Build("true").Done().Ptr());
+    }
+}
+
+TExprNode::TPtr BuildNoFulltextPatternTerms(const std::vector<TFulltextQuery>& queries,
+    const Ydb::Table::FulltextIndexSettings::Analyzers& analyzers, TExprContext& ctx, TPositionHandle pos)
+{
+    TString serializedAnalyzers;
+    YQL_ENSURE(analyzers.SerializeToString(&serializedAnalyzers));
+    const auto settings = Build<TCoString>(ctx, pos).Literal().Build(serializedAnalyzers).Done().Ptr();
+    const auto mode = ctx.NewAtom(pos, ToString(static_cast<ui32>(NFulltext::EIndexMode::FulltextQuery)));
+    TExprNode::TListType emptyPatterns;
+    for (const auto& query : queries) {
+        YQL_ENSURE(!query.PatternMode.empty());
+        auto tokens = ctx.NewCallable(pos, "FulltextAnalyze", {
+            query.Query, settings, mode, ctx.NewAtom(pos, query.PatternMode),
+            Build<TCoString>(ctx, pos).Literal().Build(query.Escape ? TString(1, *query.Escape) : TString()).Done().Ptr()});
+        emptyPatterns.push_back(ctx.NewCallable(pos, "Not", {ctx.NewCallable(pos, "HasItems", {tokens})}));
+    }
+    return emptyPatterns.size() == 1 ? emptyPatterns.front() : ctx.NewCallable(pos, "And", std::move(emptyPatterns));
+}
+
+void AddDeferredFulltextPatterns(TFullTextApplyParseResult& result, TVector<TFulltextQuery>& residualQueries,
+    const TExprNode::TPtr& noSearchTerms, TExprContext& ctx, TPositionHandle pos)
+{
+    TNodeSet roots;
+    for (const auto& query : residualQueries) {
+        roots.insert(UnwrapFulltextQuery(query.Query).Raw());
+    }
+
+    // When the safe patterns yield terms, pass empty patterns to the source
+    // and leave the original expressions in the row filter. Otherwise the
+    // source needs the deferred patterns and the filter reuses those values.
+    auto sourceReplacements = result.Replaces;
+    TNodeSet visited;
+    for (const auto& query : residualQueries) {
+        VisitExpr(query.Query, [](const TExprNode::TPtr&) { return true; }, [&](const TExprNode::TPtr& node) {
+            if (roots.contains(node.Get())) {
+                const auto slot = node->GetTypeAnn()->Cast<TDataExprType>()->GetSlot();
+                const auto empty = slot == EDataSlot::Utf8
+                    ? Build<TCoUtf8>(ctx, pos).Literal().Build("").Done().Ptr()
+                    : Build<TCoString>(ctx, pos).Literal().Build("").Done().Ptr();
+                auto deferred = Build<TDqPrecompute>(ctx, pos)
+                    .Input(ctx.NewCallable(pos, "If", {noSearchTerms,
+                        ctx.ReplaceNodes(TExprNode::TPtr(node), sourceReplacements), empty}))
+                    .Done().Ptr();
+                sourceReplacements.insert_or_assign(node.Get(), deferred);
+                auto inFilter = ctx.ReplaceNodes(TExprNode::TPtr(node), result.Replaces);
+                result.Replaces.emplace(node.Get(), ctx.NewCallable(pos, "If", {noSearchTerms, deferred, inFilter}));
+            }
+            return true;
+        }, visited);
+    }
+    for (auto& query : residualQueries) {
+        query.Query = sourceReplacements.at(UnwrapFulltextQuery(query.Query).Raw());
+        result.Queries.push_back(std::move(query));
     }
 }
 
@@ -3189,19 +3275,57 @@ TExprBase BuildFulltextFallbackScan(const TCoFlatMap& flatMap, const TReadMatch&
     return scanInput;
 }
 
-TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TExprBase& node, NYql::TExprContext& ctx,
-    const TKqpOptimizeContext& kqpCtx, TTypeAnnotationContext& typesCtx)
+static bool IsFulltextReadWrapper(const TExprNode* node)
 {
-    if (!node.Maybe<TCoFlatMap>()) {
+    return TCoCountBase::Match(node) || TCoTopBase::Match(node) || TCoSort::Match(node)
+        || TCoExtractMembers::Match(node) || TCoMapBase::Match(node) || TCoUnorderedBase::Match(node);
+}
+
+bool KqpMatchFulltextReadRewrite(const TExprNode* node)
+{
+    return TCoFlatMap::Match(node) || IsFulltextReadWrapper(node);
+}
+
+TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TExprBase& node, NYql::TExprContext& ctx,
+    const TKqpOptimizeContext& kqpCtx, TTypeAnnotationContext& typesCtx,
+    const std::function<const TParentsMap*()>& getParents)
+{
+    const auto* candidate = node.Raw();
+    while (IsFulltextReadWrapper(candidate)) {
+        candidate = &candidate->Head();
+    }
+    const auto maybeFlatMap = TExprBase(candidate).Maybe<TCoFlatMap>();
+    if (!maybeFlatMap) {
         return node;
     }
-
-    auto flatMap = node.Maybe<TCoFlatMap>().Cast();
-
+    const auto flatMap = maybeFlatMap.Cast();
     auto read = TReadMatch::MatchFullTextRead(flatMap.Input(), kqpCtx);
     if (!read) {
         return node;
     }
+
+    const auto& parents = *getParents();
+    const auto singleParent = [&](const TExprNode* child) -> const TExprNode* {
+        const auto it = parents.find(child);
+        return it != parents.end() && it->second.size() == 1 ? *it->second.begin() : nullptr;
+    };
+    // Lower the read with its projections and pagination as one result. A
+    // shared row stream can have unrelated consumers, so stop at that boundary.
+    if (const auto* parent = singleParent(node.Raw());
+        parent && IsFulltextReadWrapper(parent) && &parent->Head() == node.Raw())
+    {
+        return node;
+    }
+    TExprNode::TListType consumers{flatMap.Lambda().Body().Ptr()};
+    for (const auto* wrapper = node.Raw(); wrapper != candidate; wrapper = &wrapper->Head()) {
+        if (singleParent(&wrapper->Head()) != wrapper) {
+            return node;
+        }
+        for (ui32 i = 1; i < wrapper->ChildrenSize(); ++i) {
+            consumers.push_back(wrapper->ChildPtr(i));
+        }
+    }
+    const auto pos = flatMap.Pos();
 
     const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
     YQL_ENSURE(tableDesc.Metadata);
@@ -3243,19 +3367,16 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
         return CanPrecomputeImplicitFulltextPattern(*query.Query);
     };
     const bool isNgram = analyzers.use_filter_ngram() || analyzers.use_filter_edge_ngram();
-    const auto canDriveImplicitRead = [&](const TFulltextQuery& query) {
-        if (isNgram) {
-            return isSafePattern(query);
-        }
-        const auto pattern = TExprBase(&SkipCallables(*query.Query, {"Just"}));
-        const auto literal = pattern.Maybe<TCoDataCtor>();
-        return pattern.Maybe<TCoParameter>() || (literal && !NFulltext::BuildStringMatchTerms(
-            literal.Cast().Literal().Value(), query.PatternMode, query.Escape, analyzers).empty());
-    };
-    // N-gram reads have a scan fallback when the precomputed patterns yield no terms.
-    // Standard indexes can use parameters or literals with usable search terms.
+    const bool hasLiteralTerms = !isNgram && priority == 0 && AnyOf(result.Queries, [&](const TFulltextQuery& query) {
+        const auto literal = UnwrapFulltextQuery(query.Query).Maybe<TCoDataCtor>();
+        return literal && !NFulltext::BuildStringMatchTerms(
+            literal.Cast().Literal().Value(), query.PatternMode, query.Escape, analyzers).empty();
+    });
+    const bool hasParameterPattern = !isNgram && priority == 0 && AnyOf(result.Queries, [](const TFulltextQuery& query) {
+        return UnwrapFulltextQuery(query.Query).Maybe<TCoParameter>().IsValid();
+    });
     const bool restrictImplicitPatterns = priority == 1 || (priority == 0 && result.Queries.size() > 1
-        && AnyOf(result.Queries, canDriveImplicitRead));
+        && (isNgram ? AnyOf(result.Queries, isSafePattern) : hasLiteralTerms || hasParameterPattern));
     TVector<TFulltextQuery> residualQueries;
     std::erase_if(result.Queries, [&](const auto& query) {
         // Free-text queries use only their own terms for scoring and minimum-should-match.
@@ -3268,21 +3389,26 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
         residualQueries.push_back(query);
         return true;
     });
-    BuildFulltextPredicateReplacements(result, residualQueries, ctx, node.Pos());
+    BuildFulltextPredicateReplacements(result, residualQueries, consumers, ctx, pos);
+
+    if (hasParameterPattern && !hasLiteralTerms && !residualQueries.empty()) {
+        const auto noSearchTerms = BuildNoFulltextPatternTerms(result.Queries, analyzers, ctx, pos);
+        AddDeferredFulltextPatterns(result, residualQueries, noSearchTerms, ctx, pos);
+    }
 
     TVector<TExprBase> queryData;
     for(const auto& query : result.Queries) {
         if (!query.PatternMode.empty()) {
-            queryData.push_back(Build<TExprList>(ctx, node.Pos())
+            queryData.push_back(Build<TExprList>(ctx, pos)
                 .Add(TExprBase(query.Query))
-                .Add(Build<TCoString>(ctx, node.Pos()).Literal().Build(query.Escape ? TString(1, *query.Escape) : TString()).Done())
-                .Add(Build<TCoAtom>(ctx, node.Pos()).Value(query.PatternMode).Done())
+                .Add(Build<TCoString>(ctx, pos).Literal().Build(query.Escape ? TString(1, *query.Escape) : TString()).Done())
+                .Add(Build<TCoAtom>(ctx, pos).Value(query.PatternMode).Done())
                 .Done());
             continue;
         }
 
         if (!queryData.empty()) {
-            queryData.push_back(Build<TCoString>(ctx, node.Pos()).Literal().Build(" ").Done());
+            queryData.push_back(Build<TCoString>(ctx, pos).Literal().Build(" ").Done());
         }
 
         queryData.push_back(TExprBase(query.Query));
@@ -3290,8 +3416,8 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
 
     auto searchColumn = TExprBase(result.Queries[0].Column).Maybe<TCoMember>().Cast();
 
-    auto searchColumns = Build<TCoAtomList>(ctx, node.Pos())
-        .Add(Build<TCoAtom>(ctx, node.Pos())
+    auto searchColumns = Build<TCoAtomList>(ctx, pos)
+        .Add(Build<TCoAtom>(ctx, pos)
             .Value(searchColumn.Name().StringValue())
             .Done())
         .Done();
@@ -3302,18 +3428,18 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
     }
 
     if (result.Queries[0].IsScoreQuery()) {
-        resultColumnsVector.push_back(Build<TCoAtom>(ctx, node.Pos())
+        resultColumnsVector.push_back(Build<TCoAtom>(ctx, pos)
             .Value(NTableIndex::NFulltext::FullTextRelevanceColumn)
             .Done());
     }
 
-    auto settings = result.Settings(ctx, node.Pos());
+    auto settings = result.Settings(ctx, pos);
 
-    auto resultColumns = Build<TCoAtomList>(ctx, node.Pos())
+    auto resultColumns = Build<TCoAtomList>(ctx, pos)
         .Add(resultColumnsVector)
         .Done();
 
-    auto indexRead = Build<TKqlReadTableFullTextIndex>(ctx, node.Pos())
+    auto indexRead = Build<TKqlReadTableFullTextIndex>(ctx, pos)
         .Table(read.Table())
         .Index(read.Index())
         .Columns(resultColumns.Ptr())
@@ -3328,38 +3454,26 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
     });
     TExprBase input = indexRead;
     if (canUseScanFallback) {
-        // Use exactly the source's pattern extraction, including escapes and literal modes.
-        TString analyzers;
-        YQL_ENSURE(textColumn.analyzers().SerializeToString(&analyzers));
-        auto analyzerSettings = Build<TCoString>(ctx, node.Pos()).Literal().Build(analyzers).Done().Ptr();
-        TExprNode::TListType emptyPatterns;
-        for (const auto& query : result.Queries) {
-            auto tokens = ctx.NewCallable(node.Pos(), "FulltextAnalyze", {
-                query.Query,
-                analyzerSettings,
-                ctx.NewAtom(node.Pos(), ToString(static_cast<ui32>(NFulltext::EIndexMode::FulltextQuery))),
-                ctx.NewAtom(node.Pos(), query.PatternMode),
-                Build<TCoString>(ctx, node.Pos()).Literal().Build(query.Escape ? TString(1, *query.Escape) : TString()).Done().Ptr()});
-            emptyPatterns.push_back(ctx.NewCallable(node.Pos(), "Not", {ctx.NewCallable(node.Pos(), "HasItems", {tokens})}));
-        }
-        auto noSearchTerms = emptyPatterns.size() == 1 ? emptyPatterns.front()
-            : ctx.NewCallable(node.Pos(), "And", std::move(emptyPatterns));
-
+        const auto noSearchTerms = BuildNoFulltextPatternTerms(result.Queries, analyzers, ctx, pos);
         auto scanInput = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, result.PrefixColumns,
             noSearchTerms, result.Replaces, ctx, kqpCtx, typesCtx);
         // The guards select the access path, not Extend: the index returns no rows without terms,
         // and the scan has empty ranges with terms. Both use the same query and analyzer.
-        input = Build<TCoExtend>(ctx, node.Pos()).Add(indexRead).Add(scanInput).Done();
+        input = Build<TCoExtend>(ctx, pos).Add(indexRead).Add(scanInput).Done();
     }
 
-    auto newLambdaBody = TCoLambda{ctx.NewLambda(
-        flatMap.Lambda().Pos(),
-        std::move(flatMap.Lambda().Args().Ptr()),
-        ctx.ReplaceNodes(TExprNode::TListType{flatMap.Lambda().Body().Ptr()}, result.Replaces))};
-    return Build<TCoFlatMap>(ctx, read.Pos())
+    const auto lambda = flatMap.Lambda();
+    const auto body = TExprBase(ctx.ReplaceNodes(lambda.Body().Ptr(), result.Replaces));
+    TNodeOnNodeOwnedMap lambdaArguments;
+    auto rewritten = Build<TCoFlatMap>(ctx, read.Pos())
         .Input(input)
-        .Lambda(NewLambdaFrom(ctx, flatMap.Lambda().Pos(), result.Replaces, flatMap.Lambda().Args().Ref(), newLambdaBody.Body()))
+        .Lambda(NewLambdaFrom(ctx, lambda.Pos(), lambdaArguments, lambda.Args().Ref(), body))
         .Done();
+    if (flatMap.Raw() == node.Raw()) {
+        return rewritten;
+    }
+    result.Replaces.emplace(flatMap.Raw(), rewritten.Ptr());
+    return TExprBase(ctx.ReplaceNodes(node.Ptr(), result.Replaces));
 }
 
 TMaybeNode<TExprBase> KqpSelectJsonIndex(const NYql::NNodes::TExprBase& node, NYql::TExprContext& ctx, const TKqpOptimizeContext& kqpCtx) {
@@ -4207,12 +4321,19 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
     }
 
     TExprNode::TListType fulltextQueries;
+    TExprNode::TListType fulltextConsumers{origPred, origProj, settings.CustomLambda(), top.Count().Ptr()};
+    if (skip) {
+        fulltextConsumers.push_back(skip.Cast().Count().Ptr());
+        fulltextConsumers.push_back(take.Cast().Count().Ptr());
+    }
     for (const auto& branch : branches) {
         if (branch.FulltextQuery) {
             fulltextQueries.push_back(branch.FulltextQuery);
+        } else {
+            fulltextConsumers.push_back(branch.ScoreExpr);
         }
     }
-    BuildFulltextQueryPrecomputes(fulltextQueries, fulltextQueryReplacements, ctx);
+    BuildFulltextQueryPrecomputes(fulltextQueries, fulltextQueryReplacements, ctx, fulltextConsumers);
     for (auto& branch : branches) {
         if (branch.FulltextQuery) {
             branch.FulltextQuery = BuildFulltextQueryPrecompute(

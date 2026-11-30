@@ -1017,9 +1017,8 @@ Y_UNIT_TEST_SUITE(KqpHybridSearch) {
             const TString second = reverse ? "$search" : "$extended";
             const TString query = SearchPragma + R"sql(
                 $search = IF(Random(true) < 0.5, "cats"u, "dogs"u);
-                $extended = $search || " love"u;
+                $extended = IF($search = "cats"u, "birds"u, "love"u);
                 SELECT Key, $search AS Search, $extended AS Extended FROM `/Root/Docs`
-                WHERE Text LIKE ("%"u || $search || "%"u)
                 ORDER BY HybridRank(
             )sql" + "FullTextScore(Text, " + first + "), FullTextScore(Text, " + second
                 + "), (4, 4) AS Limits) LIMIT 4;";
@@ -1037,17 +1036,43 @@ Y_UNIT_TEST_SUITE(KqpHybridSearch) {
                         search = current;
                     }
                     UNIT_ASSERT_VALUES_EQUAL(current, search);
-                    UNIT_ASSERT_VALUES_EQUAL(TString(parser.ColumnParser("Extended").GetUtf8()), search + " love");
+                    UNIT_ASSERT_VALUES_EQUAL(TString(parser.ColumnParser("Extended").GetUtf8()),
+                        search == "cats" ? "birds" : "love");
                 }
                 UNIT_ASSERT_C(search == "cats" || search == "dogs", NYdb::FormatResultSetYson(result.GetResultSet(0)));
-                // The cats branch supplies 1 and 3, and cats/love supplies only 1.
-                // The dogs branch supplies 2, and dogs/love supplies no candidates.
                 if (search == "cats") {
-                    AssertKeySet(keys, {1u, 3u});
+                    AssertKeySet(keys, {1u, 3u, 4u});
                 } else {
-                    AssertKeySet(keys, {2u});
+                    AssertKeySet(keys, {1u, 2u});
                 }
             }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(VolatileFulltextQueryIsSharedWithUnindexedFilter, Compact) {
+        auto kikimr = MakeRunnerWithCompact(Compact);
+        auto db = kikimr.GetQueryClient();
+        SetupDocs(db);
+        ExecOk(db, R"sql(
+            UPDATE `/Root/Docs` ON (Key, Category) VALUES
+                (1u, "cats"u), (2u, "dogs"u), (3u, "cats"u), (4u, "birds"u);
+        )sql");
+
+        const TString query = SearchPragma + R"sql(
+            DECLARE $dogs AS Utf8;
+            $search = IF(Random(true) < 0.5, "cats"u, "dogs"u);
+            $keyword = IF($search = $dogs, "dogs"u, "cats"u);
+            SELECT Key FROM `/Root/Docs`
+            WHERE Category = $search
+            ORDER BY HybridRank(
+                FullTextScore(Text, $keyword), FullTextScore(Text, "birds"u), (4, 4) AS Limits)
+            LIMIT 4;
+        )sql";
+        const auto params = TParamsBuilder().AddParam("$dogs").Utf8("dogs").Build().Build();
+        for (ui32 iteration = 0; iteration < 16; ++iteration) {
+            const auto keys = RunKeys(db, query, params);
+            UNIT_ASSERT(!keys.empty());
+            AssertKeySet(keys, keys.front() == 2 ? std::set<ui64>{2u} : std::set<ui64>{1u, 3u});
         }
     }
 

@@ -226,15 +226,15 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
             {
                 TInactiveZone inactive(activeZone);
                 TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-                    NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeAggregated),
+                    NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeAggregated),
                     NLs::StreamHasAggregatorTabletId(true),
                 });
             }
         });
     }
 
-    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateStreamWithKeyRangeHeartbeats, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
-        t.GetTestEnvOptions().EnableCdcKeyRangeHeartbeats(true);
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateStreamWithKeyRangePartitioning, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
+        t.GetTestEnvOptions().EnableCdcKeyRangePartitioning(true);
 
         RunWithoutDefaultDirectory(t, [&](TTestActorRuntime& runtime, bool& activeZone) {
             {
@@ -267,7 +267,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
             {
                 TInactiveZone inactive(activeZone);
                 TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-                    NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
+                    NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
                 });
             }
         });

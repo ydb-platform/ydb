@@ -9,7 +9,7 @@
 #include <util/generic/vector.h>
 
 namespace NKikimrSchemeOp {
-    enum ECdcStreamHeartbeatMode : int;
+    enum ECdcStreamPartitioningMode : int;
 }
 
 namespace NKikimrTxDataShard {
@@ -18,7 +18,9 @@ namespace NKikimrTxDataShard {
 
 namespace NKikimr::NDataShard {
 
-bool ShouldUseKeyRangeHeartbeats(NKikimrSchemeOp::ECdcStreamHeartbeatMode heartbeatMode, TConstArrayRef<NScheme::TTypeInfo> topicKeySchema);
+bool ShouldUseKeyRangePartitioning(
+    NKikimrSchemeOp::ECdcStreamPartitioningMode partitioningMode,
+    TConstArrayRef<NScheme::TTypeInfo> topicKeySchema);
 
 NPQ::TPartitionKeyRange MakeKeyRange(const TSerializedCellVec& from, const TSerializedCellVec& to);
 

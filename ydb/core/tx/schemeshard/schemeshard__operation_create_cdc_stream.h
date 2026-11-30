@@ -46,7 +46,7 @@ void DoCreateStream(
 
 bool ShouldAggregateHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc);
 
-std::pair<std::optional<NKikimrSchemeOp::ECdcStreamHeartbeatMode>, TString> ChooseHeartbeatMode(
+std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
     const NKikimrSchemeOp::TCreateCdcStream& op,
     const TFeatureFlags& featureFlags);
 

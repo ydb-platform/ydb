@@ -8,8 +8,11 @@
 
 namespace NKikimr::NDataShard {
 
-bool ShouldUseKeyRangeHeartbeats(NKikimrSchemeOp::ECdcStreamHeartbeatMode heartbeatMode, TConstArrayRef<NScheme::TTypeInfo> topicKeySchema) {
-    return heartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange
+bool ShouldUseKeyRangePartitioning(
+    NKikimrSchemeOp::ECdcStreamPartitioningMode partitioningMode,
+    TConstArrayRef<NScheme::TTypeInfo> topicKeySchema)
+{
+    return partitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange
         && !topicKeySchema.empty();
 }
 

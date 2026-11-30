@@ -325,9 +325,9 @@ public:
             return result;
         }
 
-        if (newStreamDesc.HasHeartbeatMode() || newStreamDesc.HasAggregatorTabletId()) {
+        if (newStreamDesc.HasPartitioningMode() || newStreamDesc.HasAggregatorTabletId()) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "HeartbeatMode and AggregatorTabletId are assigned by SchemeShard and cannot be set in a request");
+                "PartitioningMode and AggregatorTabletId are assigned by SchemeShard and cannot be set in a request");
             return result;
         }
 
@@ -391,9 +391,9 @@ public:
             return result;
         }
 
-        const auto [heartbeatMode, heartbeatModeError] = ChooseHeartbeatMode(newStreamOp, AppData()->FeatureFlags);
-        if (!heartbeatMode) {
-            result->SetError(NKikimrScheme::StatusInvalidParameter, heartbeatModeError);
+        const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(newStreamOp, AppData()->FeatureFlags);
+        if (!partitioningMode) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, partitioningModeError);
             return result;
         }
 
@@ -454,7 +454,7 @@ public:
 
         context.SS->CdcStreams.Set(pathId, newStream);
 
-        newStream->AlterData->HeartbeatMode = *heartbeatMode;
+        newStream->AlterData->PartitioningMode = *partitioningMode;
 
         if (aggregatorChannels) {
             PlanCdcAggregatorCreation(OperationId, newStreamPath, *aggregatorChannels, context);

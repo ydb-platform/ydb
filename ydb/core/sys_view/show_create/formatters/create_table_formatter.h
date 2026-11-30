@@ -80,7 +80,7 @@ private:
 
     void Format(const Ydb::TypedValue& value, bool isPartition = false);
     void FormatValue(NYdb::TValueParser& parser, bool isPartition = false, TString del = "");
-    void FormatPrimitive(NYdb::TValueParser& parser);
+    void FormatPrimitive(NYdb::TValueParser& parser, bool isPartition);
 
     TString ValueToString(const NKikimrColumnShardColumnDefaults::TColumnDefault& defaultValue);
 

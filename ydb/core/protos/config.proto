@@ -746,6 +746,8 @@ message TMonitoringConfig {
     optional string MonitoringCaFile = 23;
     repeated string CompressContentTypes = 24; // by default most text types are compressed
     optional bool ClientCertificateRequired = 25 [default = false];
+    // Decoded bytes per public ydb_detailed scrape. Zero exports table rollups only.
+    optional uint64 DetailedMetricsMaxScrapeBytes = 26 [default = 100000000];
 }
 
 message TRestartsCountConfig {
@@ -2693,14 +2695,6 @@ message TImmediateControlsConfig {
     }
     optional TViewerControls ViewerControls = 24;
 
-    message TDetailedMetricsControls {
-        optional uint64 MaxNodeOutputBytes = 1 [(ControlOptions) = {
-            Description: "Budget in estimated bytes of labels and values for a node's ydb_detailed series. Table rollups always publish. Over budget, databases with the most leaf bytes fold first. Restoration after an overrun requires 12 qualifying ticks at or below 80% of the budget (rounded up). Zero forces table rollups only.",
-            MinValue: 0,
-            MaxValue: 9223372036854775807,
-            DefaultValue: 100000000 }];
-    }
-    optional TDetailedMetricsControls DetailedMetricsControls = 25;
 };
 
 message TMeteringConfig {

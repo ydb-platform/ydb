@@ -73,6 +73,12 @@ namespace NMonitoring {
             const TString& labelName, const TString& labelValue,
             IHistogramSnapshotPtr snapshot, bool derivative) = 0;
 
+        // Replay an already captured histogram with its original export flags.
+        virtual void OnHistogramSnapshot(const TString& name, const TString& value,
+            IHistogramSnapshotPtr snapshot, bool derivative, bool /* memOnly */) {
+            OnHistogram(name, value, std::move(snapshot), derivative);
+        }
+
         // Called by THistogramCounter::Accept. Forwarding consumers must override it, or memOnly is lost.
         virtual void OnHistogramCounter(
             const TString& labelName, const TString& labelValue,

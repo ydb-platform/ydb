@@ -53,6 +53,7 @@ namespace NMonitoring {
         void SetUnknownGroupPolicy(EUnknownGroupPolicy value);
 
     protected:
+        virtual void AcceptCounters(TDynamicCounters& counters, ICountableConsumer& consumer) const;
         virtual THolder<ICountableConsumer> CreateEncoder(IOutputStream* out, EFormat format, TStringBuf nameLabel, TCountableBase::EVisibility visibility) const;
     };
 }

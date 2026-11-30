@@ -17,6 +17,7 @@ PEERDIR(
     ydb/core/grpc_services/base
     ydb/core/grpc_services/counters
     ydb/core/mon/audit
+    ydb/core/mon/detailed_metrics
     ydb/core/path_aliasing
     ydb/core/protos
     ydb/library/aclib
@@ -31,6 +32,7 @@ END()
 
 RECURSE(
     audit
+    detailed_metrics
     ut_utils
 )
 

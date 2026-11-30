@@ -147,8 +147,12 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
         encoder = FilterCallback(set, std::move(encoder));
     }
 
-    counters->Accept(TString(), TString(), *encoder);
+    AcceptCounters(*counters, *encoder);
     out.Flush();
+}
+
+void TDynamicCountersPage::AcceptCounters(TDynamicCounters& counters, ICountableConsumer& consumer) const {
+    counters.Accept({}, {}, consumer);
 }
 
 THolder<ICountableConsumer> TDynamicCountersPage::CreateEncoder(IOutputStream* out, EFormat format, TStringBuf nameLabel, TCountableBase::EVisibility visibility) const {

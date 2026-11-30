@@ -1,4 +1,5 @@
 #include "mon.h"
+#include "detailed_metrics/page.h"
 #include "mon_impl.h"
 #include "mon_events.h"
 #include "counters_adapter_impl.h"
@@ -2105,7 +2106,7 @@ NMonitoring::IMonPage* TMon::RegisterActorPage(TRegisterActorPageFields fields) 
 }
 
 NMonitoring::IMonPage* TMon::RegisterCountersPage(const TString& path, const TString& title, TIntrusivePtr<::NMonitoring::TDynamicCounters> counters) {
-    CountersMonPage = new TDynamicCountersPage(path, title, counters);
+    CountersMonPage = new NKikimr::NDetailedMetrics::TDetailedCountersPage(path, title, std::move(counters), Config.DetailedMetricsMaxScrapeBytes);
     CountersMonPage->SetUnknownGroupPolicy(EUnknownGroupPolicy::Ignore);
     Register(CountersMonPage.Get());
     return CountersMonPage.Get();

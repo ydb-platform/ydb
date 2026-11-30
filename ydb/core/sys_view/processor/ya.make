@@ -24,6 +24,7 @@ PEERDIR(
     ydb/core/engine/minikql
     ydb/core/grpc_services/counters
     ydb/core/kqp/counters
+    ydb/core/mon/detailed_metrics
     ydb/core/protos
     ydb/core/sys_view/service
     ydb/core/tablet

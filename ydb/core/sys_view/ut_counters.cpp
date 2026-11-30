@@ -3,8 +3,6 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
-#include <ydb/core/tablet/detailed_metrics/processor_database_metrics_aggregator.h>
-#include <ydb/library/actors/core/monotonic.h>
 
 namespace NKikimr {
 namespace NSysView {
@@ -334,8 +332,6 @@ Y_UNIT_TEST_SUITE(DbCounters) {
     Y_UNIT_TEST(DetailedTables) {
         TTestEnv env(1, 2, {.EnableSVP = true, .EnableDetailedMetrics = true});
 
-        // The first qualifying tick may be immediate. Eleven more ticks must elapse before leaves publish.
-        const auto earliestLeaves = TMonotonic::Now() + TDuration::Seconds(5) * (DETAILED_OUTPUT_RESTORE_TICKS - 1);
         CreateDetailedDatabase(env, "Database1");
         UNIT_ASSERT_VALUES_EQUAL(NMsgBusProxy::MSTATUS_OK,
             env.GetClient().AlterUserAttributes("/Root", "Database1",
@@ -346,12 +342,10 @@ Y_UNIT_TEST_SUITE(DbCounters) {
         const TString relativeTablePath = "Table1";
         const TString projectId = "proj1";
 
-        bool foldRequested = false;
-        for (size_t iter = 0; iter < 30 + DETAILED_OUTPUT_RESTORE_TICKS + 6; ++iter) {
+        for (size_t iter = 0; iter < 30; ++iter) {
             Cerr << "iteration " << iter << Endl;
 
             bool isGood = false;
-            bool hasLeaves = false;
 
             for (ui32 nodeId = 0; nodeId < env.GetServer().GetRuntime()->GetNodeCount(); ++nodeId) {
                 auto counters = env.GetServer().GetRuntime()->GetAppData(nodeId).Counters;
@@ -368,22 +362,15 @@ Y_UNIT_TEST_SUITE(DbCounters) {
                     Cerr << "node " << nodeId << ", table group:" << Endl << ss.Str() << Endl;
                 }
 
-                auto tabletGroup = FindAnyTabletIdGroup(tableGroup);
-                UNIT_ASSERT_C(!tabletGroup || TMonotonic::Now() >= earliestLeaves, "partition leaves published during startup");
-                hasLeaves |= bool(tabletGroup);
-                // The three inserted rows stay visible in the table rollup throughout folding.
+                // A table-level metric present and > 0 directly on table=
                 auto rowCount = tableGroup->FindNamedCounter("name", "table.datashard.row_count");
-                if (!rowCount || rowCount->Val() != 3) {
-                    continue;
-                }
-
-                if (foldRequested) {
-                    isGood = true;
+                if (!rowCount || rowCount->Val() <= 0) {
                     continue;
                 }
 
                 // A partition leaf: some tablet_id=<id>/follower_id=0 carrying
                 // the metric under its partition-scope name
+                auto tabletGroup = FindAnyTabletIdGroup(tableGroup);
                 if (!tabletGroup) {
                     continue;
                 }
@@ -405,15 +392,8 @@ Y_UNIT_TEST_SUITE(DbCounters) {
                 break;
             }
 
-            if (isGood && foldRequested && !hasLeaves) {
+            if (isGood) {
                 return;
-            }
-            if (isGood && !foldRequested) {
-                auto* runtime = env.GetServer().GetRuntime();
-                for (ui32 node = 0; node < runtime->GetNodeCount(); ++node) {
-                    TControlBoard::SetValue(0, runtime->GetAppData(node).Icb->DetailedMetricsControls.MaxNodeOutputBytes);
-                }
-                foldRequested = true;
             }
 
             Sleep(TDuration::Seconds(5));

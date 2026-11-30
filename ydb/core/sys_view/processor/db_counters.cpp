@@ -320,15 +320,12 @@ void TSysViewProcessor::AttachDetailedCounters() {
     }
 
     NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());
-    const auto chain = MakeDetailedCountersChain();
-    auto group = GetServiceCounters(AppData()->Counters, "ydb_detailed", false);
-    for (size_t i = 0; i + 1 < chain.size(); ++i) {
-        group = group->GetSubgroup(chain[i].first, chain[i].second);
+    auto group = GetServiceCounters(AppData()->Counters, "ydb_detailed", false)
+        ->GetSubgroup("host", "");
+    if (MonitoringProjectId) {
+        group = group->GetSubgroup("monitoring_project_id", MonitoringProjectId);
     }
-    group->RegisterSubgroup(chain.back().first, chain.back().second, DetailedGroup);
-    if (auto* aggregator = GetDetailedAggregator()) {
-        aggregator->SetOutputPrefix(chain);
-    }
+    group->RegisterSubgroup("database", Database, DetailedGroup);
 }
 
 void TSysViewProcessor::DetachDetailedCounters() {
@@ -337,20 +334,14 @@ void TSysViewProcessor::DetachDetailedCounters() {
     }
 
     NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());
-    GetServiceCounters(AppData()->Counters, "ydb_detailed", false)
-        ->RemoveSubgroupChain(MakeDetailedCountersChain());
-    if (DetailedAggregator) {
-        DetailedAggregator->SetOutputPrefix({});
-    }
-}
-
-NDetailedMetrics::TSubgroupPath TSysViewProcessor::MakeDetailedCountersChain() const {
-    NDetailedMetrics::TSubgroupPath chain{{"host", ""}};
+    std::vector<std::pair<TString, TString>> chain{{"host", ""}};
     if (MonitoringProjectId) {
         chain.emplace_back("monitoring_project_id", MonitoringProjectId);
     }
     chain.emplace_back("database", Database);
-    return chain;
+
+    GetServiceCounters(AppData()->Counters, "ydb_detailed", false)
+        ->RemoveSubgroupChain(chain);
 }
 
 TProcessorDatabaseMetricsAggregator* TSysViewProcessor::GetDetailedAggregator() {
@@ -361,8 +352,7 @@ TProcessorDatabaseMetricsAggregator* TSysViewProcessor::GetDetailedAggregator() 
     // be built and fed on a plain db counters deployment.
     if (!DetailedAggregator && Database && AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics()) {
         NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());
-        DetailedAggregator = CreateProcessorDatabaseMetricsAggregator(DetailedGroup, Database, &GetDetailedMetricsDescriptor,
-            GetServiceCounters(AppData()->Counters, "ydb_detailed", false));
+        DetailedAggregator = CreateProcessorDatabaseMetricsAggregator(DetailedGroup, Database);
     }
     return DetailedAggregator.Get();
 }
@@ -423,6 +413,7 @@ void TSysViewProcessor::Handle(TEvSysView::TEvSendDbCountersRequest::TPtr& ev) {
     }
 
     if (auto* aggregator = GetDetailedAggregator()) {
+        TWriteGuard guard(DetailedGroup->ReportLock);
         bool hasLeaderRole = false;
         bool hasFollowerRole = false;
         for (const auto& roleCounters : record.GetDetailedCounters()) {
@@ -452,7 +443,6 @@ void TSysViewProcessor::Handle(TEvSysView::TEvSendDbCountersRequest::TPtr& ev) {
         if (!hasFollowerRole) {
             aggregator->ApplyFromNode(nodeId, /* isFollowerRole = */ true, {});
         }
-        aggregator->FinishNodeReport();
     }
 
     YDB_LOG_DEBUG("Handle TEvSysView::TEvSendDbCountersRequest: applying counters from node",
@@ -535,6 +525,7 @@ void TSysViewProcessor::Handle(TEvPrivate::TEvApplyCounters::TPtr&) {
         auto& state = it->second;
         if (state.FreshCount > 1) {
             if (auto* aggregator = DetailedAggregator.Get()) {
+                TWriteGuard guard(DetailedGroup->ReportLock);
                 aggregator->DropNode(it->first);
             }
             it = NodeCountersStates.erase(it);
@@ -568,7 +559,7 @@ void TSysViewProcessor::Handle(TEvPrivate::TEvApplyCounters::TPtr&) {
     }
 
     if (auto* aggregator = DetailedAggregator.Get()) {
-        aggregator->RecalculateAllCounters(DetailedMetricsMaxNodeOutputBytes);
+        aggregator->RecalculateAllCounters();
     }
 
     YDB_LOG_DEBUG("Handle TEvPrivate::TEvApplyCounters: applying aggregated counters",

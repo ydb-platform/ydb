@@ -215,6 +215,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
 
         const ui64 currentLimit = Cache.GetLimit();
         const ui64 targetLimit = GetTargetCacheLimitBytes();
+        const ui64 decreaseStep = Config.GetMaxLimitDecreaseStepBytes();
         ui64 newLimit;
         if (targetLimit >= currentLimit) {
             // Limit increased, no problem, do it right away.
@@ -222,13 +223,13 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         } else if (LimitDecreaseScheduled) {
             // Limit decreased, but we can't update it yet.
             newLimit = currentLimit;
-        } else if (targetLimit + Config.GetMaxLimitDecreaseStepBytes() >= currentLimit) {
-            // Limit decreased by a small amount, do it right away.
+        } else if (!decreaseStep || currentLimit - targetLimit <= decreaseStep) {
+            // Apply the decrease immediately when there is no intervening step
             newLimit = targetLimit;
         } else {
             // A large decrease in target limit, decrease the current limit for a bit
             // and schedule another decrease after we process the current event queue.
-            newLimit = currentLimit - Config.GetMaxLimitDecreaseStepBytes();
+            newLimit = currentLimit - decreaseStep;
             LimitDecreaseScheduled = true;
             Send(SelfId(), new TKikimrEvents::TEvWakeup(static_cast<ui64>(EWakeupTag::DoLimitDecrease)));
         }
@@ -1489,8 +1490,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
             Cache.GetLimit() > GetStatAllBytes() ? Cache.GetLimit() - GetStatAllBytes() : 0,                               // available in cache
             Config.GetInMemoryInFlyLimit() > InFlyInMemoryBytes ? Config.GetInMemoryInFlyLimit() - InFlyInMemoryBytes : 0  // available in in-fly limit
         );
-        // A preloaded page is inserted into the tier on arrival, so it must fit or it evicts a partner.
-        remainBytes = Min(remainBytes, InMemoryTierRoomBytes());
+        // Reserve room for preloads already in flight, or their arrivals would evict each other.
+        const ui64 tierRoomBytes = InMemoryTierRoomBytes();
+        remainBytes = Min(remainBytes, tierRoomBytes > InFlyInMemoryBytes ? tierRoomBytes - InFlyInMemoryBytes : 0);
 
         while (PendingInMemoryPages) {
             auto it = PendingInMemoryPages.begin();
@@ -1605,8 +1607,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
             evictedBytes += pageSize;
         }
 
-        Counters.EvictedPages->Add(evictedPages);
-        Counters.EvictedBytes->Add(evictedBytes);
+        if (evictedPages) {
+            Counters.EvictedPages->Add(evictedPages);
+            Counters.EvictedBytes->Add(evictedBytes);
+        }
     }
 
     void EvictNow(TPage* page, THashSet<TCollection*>& recheck) {

@@ -149,6 +149,12 @@ Y_UNIT_TEST_SUITE(TabletState) {
             });
         }
 
+        auto BlockResolverLookups() {
+            return TBlockEvents<TEvStateStorage::TEvLookup>(Runtime, [&](const auto& ev) {
+                return ev->Sender == Resolver && ev->Get()->TabletID == TabletId;
+            });
+        }
+
         auto BlockFollowerSubscription() {
             return TBlockEvents<TEvTablet::TEvTabletStateSubscribe>(Runtime, [&](const auto& ev) {
                 return ev->Sender == Resolver && !ev->Get()->Record.GetWatchFollowers();
@@ -262,9 +268,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         UNIT_ASSERT_UNEQUAL(Resolve(Follower(2), TDuration::Seconds(35))->Get()->Status, NKikimrProto::OK);
         timeout.Wait(TDuration::Seconds(1));
 
-        TBlockEvents<TEvStateStorage::TEvLookup> refresh(Runtime, [&](const auto& ev) {
-            return ev->Sender == Resolver && ev->Get()->TabletID == TabletId;
-        });
+        auto refresh = BlockResolverLookups();
         UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(1), TDuration::Seconds(1))->Get()->Tablet, follower);
         ReattachFollower(follower, restored->Get()->Generation);
         UNIT_ASSERT(refresh.empty());
@@ -272,9 +276,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
 
     Y_UNIT_TEST_F(FollowerDeathRefreshesOnlyOnFollowerDemand, TFollowerDiscovery) {
         const auto follower = StartFollower(1);
-        TBlockEvents<TEvStateStorage::TEvLookup> refresh(Runtime, [&](const auto& ev) {
-            return ev->Sender == Resolver && ev->Get()->TabletID == TabletId;
-        });
+        auto refresh = BlockResolverLookups();
         Runtime.Send(new IEventHandle(follower, Sender, new TEvents::TEvPoisonPill()), 0, true);
         Runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletDead>(Sender);
         Runtime.SimulateSleep(TDuration::MilliSeconds(1));
@@ -566,9 +568,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         UNIT_ASSERT_UNEQUAL(Resolve(Follower(1))->Get()->Status, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(0))->Get()->Tablet, follower);
         Runtime.SimulateSleep(TDuration::MilliSeconds(1));
-        TBlockEvents<TEvStateStorage::TEvLookup> refresh(Runtime, [&](const auto& ev) {
-            return ev->Sender == Resolver && ev->Get()->TabletID == TabletId;
-        });
+        auto refresh = BlockResolverLookups();
         connect.Stop().Unblock();
         handshake.Wait(TDuration::Seconds(5));
         const auto result = Runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(Sender, TDuration::Seconds(5));

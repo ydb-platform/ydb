@@ -10,6 +10,7 @@
 /.cursorindexingignore-personal @ydb-platform/ai-reviewers
 
 /.github/ @ydb-platform/ci
+/.github/config/nbs_sync_tags.json @ydb-platform/nbsreleaseapprovers
 /.github/workflows/docs_* @ydb-platform/docs
 /.github/workflows/ydbdoc-* @ydb-platform/docs
 /.github/config/cpp_format/.clang-format @ydb-platform/cs @ydb-platform/fq

@@ -281,7 +281,8 @@ Y_UNIT_TEST(ConfigUpdateWithoutScaling) {
     const auto& modify = proposal.GetTransaction().GetModifyScheme();
     const auto& group = modify.GetAlterPersQueueGroup();
     UNIT_ASSERT_VALUES_EQUAL(proposal.GetDatabaseName(), "/Root");
-    UNIT_ASSERT_VALUES_EQUAL(modify.GetOperationType(), NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(modify.GetOperationType()),
+        static_cast<int>(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup));
     UNIT_ASSERT(modify.GetInternal());
     UNIT_ASSERT_VALUES_EQUAL(modify.ApplyIfSize(), 1);
     UNIT_ASSERT_VALUES_EQUAL(modify.GetApplyIf(0).GetPathId(), 1);

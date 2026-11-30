@@ -12,10 +12,10 @@ PEERDIR(
 )
 
 SRCS(
+    allocated_tx_ids_ut.cpp
     assign_tx_id_ut.cpp
     global_write_txs_ut.cpp
     transactions_ut.cpp
-    write_tx_id_pool_ut.cpp
 )
 
 YQL_LAST_ABI_VERSION()

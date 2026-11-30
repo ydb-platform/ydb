@@ -1,5 +1,4 @@
 #include "controller_impl.h"
-#include "global_write_txs_repository.h"
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
@@ -45,7 +44,7 @@ bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
 }
 
 bool TController::HasPendingTargetFlushTxId(const TSchemaBarrier& barrier) const {
-    return AnyOf(GlobalWriteTxs.GetOpenWriteTxs(), [&barrier](const auto& assigned) {
+    return AnyOf(GlobalWriteTxs.GetAssignedTxIds(), [&barrier](const auto& assigned) {
         return ::Find(barrier.TargetFlushTxIds, assigned.second) != barrier.TargetFlushTxIds.end();
     });
 }
@@ -307,7 +306,7 @@ public:
             NIceDb::TUpdate<Schema::Replications::CommittedTxId>(frontier.TxId)
         );
         Self->GlobalWriteTxs.ConfirmWriteTxCommit(Self->CommittingTxId);
-        TGlobalWriteTxsRepository::SaveChanges(db, Self->GlobalWriteTxs);
+        Self->SaveGlobalWriteTxs(db);
         const auto nextWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
         Self->CommittingTxId = 0;
         if (Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
@@ -346,7 +345,7 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
-        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetOpenWriteTxs().size();
+        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetAssignedTxIds().size();
 
         if (CommitProposal && !Self->ReplicationsWithSourceOffsetMismatch.empty()) {
             Self->CommittingTxId = 0;

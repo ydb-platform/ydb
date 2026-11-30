@@ -1,13 +1,13 @@
-#include "write_tx_id_pool.h"
+#include "allocated_tx_ids.h"
 
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NReplication::NController {
 
-Y_UNIT_TEST_SUITE(WriteTxIdPool) {
-    Y_UNIT_TEST(ShouldNeedRefillWhenFewerThanMinimumAreFree) {
+Y_UNIT_TEST_SUITE(AllocatedTxIds) {
+    Y_UNIT_TEST(ShouldNeedRefillWhenFewerThanMinimumAreAllocated) {
         // given
-        TWriteTxIdPool pool(TWriteTxIdPoolConfig{.MinFreeWriteTxIds = 3});
+        TAllocatedTxIds pool(TAllocatedTxIdsConfig{.MinTxIds = 3});
 
         // when
         pool.Add({1, 2});
@@ -18,7 +18,7 @@ Y_UNIT_TEST_SUITE(WriteTxIdPool) {
 
     Y_UNIT_TEST(ShouldNotNeedRefillWhenMinimumIsFree) {
         // given
-        TWriteTxIdPool pool(TWriteTxIdPoolConfig{.MinFreeWriteTxIds = 3});
+        TAllocatedTxIds pool(TAllocatedTxIdsConfig{.MinTxIds = 3});
 
         // when
         pool.Add({1, 2, 3});
@@ -27,9 +27,9 @@ Y_UNIT_TEST_SUITE(WriteTxIdPool) {
         UNIT_ASSERT(!pool.NeedsRefill());
     }
 
-    Y_UNIT_TEST(ShouldExtractFirstAddedWriteTxIdWhenPoolHasSeveral) {
+    Y_UNIT_TEST(ShouldExtractFirstAddedWriteTxIdWhenSeveralAreAllocated) {
         // given
-        TWriteTxIdPool pool(TWriteTxIdPoolConfig{.MinFreeWriteTxIds = 1});
+        TAllocatedTxIds pool(TAllocatedTxIdsConfig{.MinTxIds = 1});
         pool.Add({1, 2});
 
         // when
@@ -41,9 +41,9 @@ Y_UNIT_TEST_SUITE(WriteTxIdPool) {
         UNIT_ASSERT_VALUES_EQUAL(pool.Count(), 1);
     }
 
-    Y_UNIT_TEST(ShouldExtractNothingWhenPoolIsEmpty) {
+    Y_UNIT_TEST(ShouldExtractNothingWhenNoTxIdsAreAllocated) {
         // given
-        TWriteTxIdPool pool(TWriteTxIdPoolConfig{.MinFreeWriteTxIds = 1});
+        TAllocatedTxIds pool(TAllocatedTxIdsConfig{.MinTxIds = 1});
 
         // when
         const auto writeTxId = pool.Extract();

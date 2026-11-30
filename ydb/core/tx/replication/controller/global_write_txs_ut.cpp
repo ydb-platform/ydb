@@ -18,18 +18,18 @@ TPendingWriteVersions Pending(std::initializer_list<TRowVersion> versions) {
     return pending;
 }
 
-TWriteTxIdPool::TPtr MakePool(const TVector<ui64>& freeWriteTxIds) {
-    auto pool = MakeIntrusive<TWriteTxIdPool>(TWriteTxIdPoolConfig{.MinFreeWriteTxIds = 1});
-    pool->Add(freeWriteTxIds);
-    return pool;
+TAllocatedTxIds::TPtr MakeAllocatedTxIds(const TVector<ui64>& txIds) {
+    auto allocatedTxIds = MakeIntrusive<TAllocatedTxIds>(TAllocatedTxIdsConfig{.MinTxIds = 1});
+    allocatedTxIds->Add(txIds);
+    return allocatedTxIds;
 }
 
-TGlobalWriteTxs MakeWriteTxsWithPool(ui64 maxOpenWriteTxs, TWriteTxIdPool::TPtr pool) {
-    return TGlobalWriteTxs(TGlobalWriteTxsConfig{.MaxOpenWriteTxs = maxOpenWriteTxs}, std::move(pool));
+TGlobalWriteTxs MakeWriteTxsWithAllocatedTxIds(ui64 maxOpenWriteTxs, TAllocatedTxIds::TPtr allocatedTxIds) {
+    return TGlobalWriteTxs(TGlobalWriteTxsConfig{.MaxOpenWriteTxs = maxOpenWriteTxs}, std::move(allocatedTxIds));
 }
 
-TGlobalWriteTxs MakeWriteTxs(ui64 maxOpenWriteTxs, const TVector<ui64>& freeWriteTxIds) {
-    return MakeWriteTxsWithPool(maxOpenWriteTxs, MakePool(freeWriteTxIds));
+TGlobalWriteTxs MakeWriteTxs(ui64 maxOpenWriteTxs, const TVector<ui64>& txIds) {
+    return MakeWriteTxsWithAllocatedTxIds(maxOpenWriteTxs, MakeAllocatedTxIds(txIds));
 }
 
 }
@@ -45,7 +45,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingVersionToWriteTxId.at(Version(20)), 1);
-        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetOpenWriteTxs().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 1);
     }
 
     Y_UNIT_TEST(ShouldExtendLastWriteTxToPendingVersionWhenLimitIsReached) {
@@ -58,10 +58,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingVersionToWriteTxId.at(Version(30)), 1);
-        UNIT_ASSERT(assignment.StopReason == EWriteTxAssignStop::OpenWriteTxLimit);
-        const auto& openWriteTxs = writeTxs.GetOpenWriteTxs();
-        UNIT_ASSERT_VALUES_EQUAL(openWriteTxs.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(openWriteTxs.begin()->first, Version(30));
+        UNIT_ASSERT(assignment.StopReason == EWriteTxAssignStop::TooManyOpenTxIds);
+        const auto& assignedTxIds = writeTxs.GetAssignedTxIds();
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.begin()->first, Version(30));
     }
 
     Y_UNIT_TEST(ShouldAssignByNextVersionWhenLimitIsReachedBelowLastVersion) {
@@ -90,10 +90,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingVersionToWriteTxId.at(Version(40)), 2);
-        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetOpenWriteTxs().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 2);
     }
 
-    Y_UNIT_TEST(ShouldLeaveVersionUnassignedWhenBoundaryNeedsWriteTxAndPoolIsEmpty) {
+    Y_UNIT_TEST(ShouldLeaveVersionUnassignedWhenBoundaryNeedsWriteTxAndTxIdsAreExhausted) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1});
         writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, false);
@@ -103,8 +103,8 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
 
         // then
         UNIT_ASSERT(assignment.PendingVersionToWriteTxId.empty());
-        UNIT_ASSERT(assignment.StopReason == EWriteTxAssignStop::OpenWriteTxLimit);
-        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetOpenWriteTxs().size(), 1);
+        UNIT_ASSERT(assignment.StopReason == EWriteTxAssignStop::TooManyOpenTxIds);
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 1);
     }
 
     Y_UNIT_TEST(ShouldAssignEveryOverflowVersionToExtendedWriteTxWhenLimitIsReached) {
@@ -118,9 +118,9 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingVersionToWriteTxId.at(Version(30)), 1);
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingVersionToWriteTxId.at(Version(40)), 1);
-        const auto& openWriteTxs = writeTxs.GetOpenWriteTxs();
-        UNIT_ASSERT_VALUES_EQUAL(openWriteTxs.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(openWriteTxs.at(Version(40)), 1);
+        const auto& assignedTxIds = writeTxs.GetAssignedTxIds();
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.at(Version(40)), 1);
     }
 
     Y_UNIT_TEST(ShouldAssignEveryOverflowVersionToSeparateWriteTxWhenExtensionCrossesBoundary) {
@@ -134,12 +134,12 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingVersionToWriteTxId.at(Version(25)), 3);
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingVersionToWriteTxId.at(Version(40)), 3);
-        const auto& openWriteTxs = writeTxs.GetOpenWriteTxs();
-        UNIT_ASSERT_VALUES_EQUAL(openWriteTxs.size(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(openWriteTxs.at(Version(20)), 2);
+        const auto& assignedTxIds = writeTxs.GetAssignedTxIds();
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.at(Version(20)), 2);
     }
 
-    Y_UNIT_TEST(ShouldReportNoFreeWriteTxIdsWhenPoolIsEmpty) {
+    Y_UNIT_TEST(ShouldReportTxIdsExhaustedWhenNoTxIdsAreAllocated) {
         // given
         auto writeTxs = MakeWriteTxs(5, TVector<ui64>{});
 
@@ -148,10 +148,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
 
         // then
         UNIT_ASSERT(assignment.PendingVersionToWriteTxId.empty());
-        UNIT_ASSERT(assignment.StopReason == EWriteTxAssignStop::NoFreeWriteTxIds);
+        UNIT_ASSERT(assignment.StopReason == EWriteTxAssignStop::TxIdsExhausted);
     }
 
-    Y_UNIT_TEST(ShouldAssignPendingVersionsUntilFreeWriteTxIdsAreExhausted) {
+    Y_UNIT_TEST(ShouldAssignPendingVersionsUntilTxIdsAreExhausted) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1});
 
@@ -161,7 +161,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingVersionToWriteTxId.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingVersionToWriteTxId.at(Version(10)), 1);
-        UNIT_ASSERT(assignment.StopReason == EWriteTxAssignStop::NoFreeWriteTxIds);
+        UNIT_ASSERT(assignment.StopReason == EWriteTxAssignStop::TxIdsExhausted);
     }
 
     Y_UNIT_TEST(ShouldAssignLaterWriteTxWhenLaterMatchIsRequested) {
@@ -174,7 +174,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingVersionToWriteTxId.at(Version(20)), 1);
-        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetOpenWriteTxs().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 1);
     }
 
     Y_UNIT_TEST(ShouldWriteOnlyExtendedVersionWhenWriteTxIsOpenedAndExtendedInOneAssignment) {
@@ -241,7 +241,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT(changes.Inserted.empty());
         UNIT_ASSERT_VALUES_EQUAL(changes.Deleted.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(changes.Deleted.at(0), Version(20));
-        UNIT_ASSERT(writeTxs.GetOpenWriteTxs().empty());
+        UNIT_ASSERT(writeTxs.GetAssignedTxIds().empty());
     }
 
     Y_UNIT_TEST(ShouldStartWithoutChangesWhenCreatedFromSavedWriteTxs) {
@@ -249,15 +249,15 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         TMap<TRowVersion, ui64> savedWriteTxs{{Version(50), 7}};
 
         // when
-        TGlobalWriteTxs writeTxs(TGlobalWriteTxsConfig{.MaxOpenWriteTxs = 5}, MakePool({}), std::move(savedWriteTxs));
+        TGlobalWriteTxs writeTxs(TGlobalWriteTxsConfig{.MaxOpenWriteTxs = 5}, MakeAllocatedTxIds({}), std::move(savedWriteTxs));
 
         // then
         const auto changes = writeTxs.ExtractChanges();
         UNIT_ASSERT(changes.Inserted.empty());
         UNIT_ASSERT(changes.Deleted.empty());
-        const auto& openWriteTxs = writeTxs.GetOpenWriteTxs();
-        UNIT_ASSERT_VALUES_EQUAL(openWriteTxs.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(openWriteTxs.at(Version(50)), 7);
+        const auto& assignedTxIds = writeTxs.GetAssignedTxIds();
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.at(Version(50)), 7);
     }
 
     Y_UNIT_TEST(ShouldReturnFoundVersionForIndexWhenLaterWriteTxExists) {
@@ -286,7 +286,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT(writeTx);
         UNIT_ASSERT_VALUES_EQUAL(writeTx->WriteTxId, 1);
         UNIT_ASSERT_VALUES_EQUAL(writeTx->Version, Version(30));
-        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetOpenWriteTxs().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 1);
     }
 
     Y_UNIT_TEST(ShouldOpenWriteTxForIndexWhenLastWriteTxIsCommitting) {
@@ -300,10 +300,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         // then
         UNIT_ASSERT(writeTx);
         UNIT_ASSERT_VALUES_EQUAL(writeTx->WriteTxId, 2);
-        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetOpenWriteTxs().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 2);
     }
 
-    Y_UNIT_TEST(ShouldNotAssignIndexWriteTxWhenLastWriteTxEndsBeforeJoinAndPoolIsEmpty) {
+    Y_UNIT_TEST(ShouldNotAssignIndexWriteTxWhenLastWriteTxEndsBeforeJoinAndTxIdsAreExhausted) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1});
         writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, false);
@@ -313,13 +313,13 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
 
         // then
         UNIT_ASSERT(!writeTx);
-        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetOpenWriteTxs().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 1);
     }
 
     Y_UNIT_TEST(ShouldNotAssignIndexWriteTxWhenOpenWriteTxsAreAboveLimit) {
         // given
-        const auto pool = MakePool({1, 2, 3});
-        auto writeTxs = MakeWriteTxsWithPool(1, pool);
+        const auto allocatedTxIds = MakeAllocatedTxIds({1, 2, 3});
+        auto writeTxs = MakeWriteTxsWithAllocatedTxIds(1, allocatedTxIds);
         writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, false);
         writeTxs.AssignIndexWriteTx(Version(30), Version(10), 1);
 
@@ -328,8 +328,8 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
 
         // then
         UNIT_ASSERT(!writeTx);
-        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetOpenWriteTxs().size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(pool->Count(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(allocatedTxIds->Count(), 1);
     }
 
     Y_UNIT_TEST(ShouldOpenWriteTxAtJoinWhenIndexJoinStarts) {
@@ -341,12 +341,12 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
 
         // then
         UNIT_ASSERT(started);
-        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetOpenWriteTxs().at(Version(30)), 1);
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().at(Version(30)), 1);
         const auto changes = writeTxs.ExtractChanges();
         UNIT_ASSERT_VALUES_EQUAL(changes.Inserted.at(Version(30)), 1);
     }
 
-    Y_UNIT_TEST(ShouldNotStartIndexJoinWhenPoolIsEmpty) {
+    Y_UNIT_TEST(ShouldNotStartIndexJoinWhenTxIdsAreExhausted) {
         // given
         auto writeTxs = MakeWriteTxs(5, TVector<ui64>{});
 
@@ -355,7 +355,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
 
         // then
         UNIT_ASSERT(!started);
-        UNIT_ASSERT(writeTxs.GetOpenWriteTxs().empty());
+        UNIT_ASSERT(writeTxs.GetAssignedTxIds().empty());
         UNIT_ASSERT(writeTxs.ExtractChanges().Inserted.empty());
     }
 }

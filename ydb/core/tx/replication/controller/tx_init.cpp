@@ -1,5 +1,4 @@
 #include "controller_impl.h"
-#include "global_write_txs_repository.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
@@ -9,6 +8,36 @@
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
+
+namespace {
+
+std::optional<TMap<TRowVersion, ui64>> LoadAssignedTxIds(NIceDb::TNiceDb& db) {
+    using Schema = TControllerSchema;
+    auto rowset = db.Table<Schema::TxIds>().Select();
+    if (!rowset.IsReady()) {
+        return std::nullopt;
+    }
+
+    TMap<TRowVersion, ui64> assignedTxIds;
+    while (!rowset.EndOfSet()) {
+        const auto txId = rowset.GetValue<Schema::TxIds::WriteTxId>();
+        const auto version = TRowVersion(
+            rowset.GetValue<Schema::TxIds::VersionStep>(),
+            rowset.GetValue<Schema::TxIds::VersionTxId>()
+        );
+
+        auto res = assignedTxIds.emplace(version, txId);
+        Y_VERIFY_S(res.second, "Duplicate version: " << version);
+
+        if (!rowset.Next()) {
+            return std::nullopt;
+        }
+    }
+
+    return assignedTxIds;
+}
+
+}
 
 class TController::TTxInit: public TTxBase {
     template <typename TRowset>
@@ -207,12 +236,12 @@ class TController::TTxInit: public TTxBase {
     }
 
     bool LoadTxIds(NIceDb::TNiceDb& db) {
-        auto writeTxs = TGlobalWriteTxsRepository::Load(db, GlobalWriteTxsConfig, Self->WriteTxIdPool);
-        if (!writeTxs) {
+        auto assignedTxIds = LoadAssignedTxIds(db);
+        if (!assignedTxIds) {
             return false;
         }
 
-        Self->GlobalWriteTxs = std::move(*writeTxs);
+        Self->GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, Self->AllocatedTxIds, std::move(*assignedTxIds));
         return true;
     }
 

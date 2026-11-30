@@ -1,9 +1,24 @@
 #include "controller_impl.h"
-#include "global_write_txs_repository.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
+
+namespace {
+
+void SaveAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& changes) {
+    using Schema = TControllerSchema;
+    for (const auto& version : changes.Deleted) {
+        db.Table<Schema::TxIds>().Key(version.Step, version.TxId).Delete();
+    }
+    for (const auto& [version, writeTxId] : changes.Inserted) {
+        db.Table<Schema::TxIds>().Key(version.Step, version.TxId).Update(
+            NIceDb::TUpdate<Schema::TxIds::WriteTxId>(writeTxId)
+        );
+    }
+}
+
+}
 
 class TController::TTxAssignTxId: public TTxBase {
     THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
@@ -53,8 +68,8 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Execute",
             {"pending", Self->PendingTxId.size()},
-            {"assigned", Self->GlobalWriteTxs.GetOpenWriteTxs().size()},
-            {"allocated", Self->WriteTxIdPool->Count()});
+            {"assigned", Self->GlobalWriteTxs.GetAssignedTxIds().size()},
+            {"allocated", Self->AllocatedTxIds->Count()});
 
         const auto replication = Self->GetSingle();
         if (replication && Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
@@ -65,14 +80,14 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(
             Self->PendingTxId, GetIndexBuildJoinVersions(), !Self->IndexBuilds.empty());
-        TGlobalWriteTxsRepository::SaveChanges(db, Self->GlobalWriteTxs);
+        Self->SaveGlobalWriteTxs(db);
         Reply(assignment.PendingVersionToWriteTxId);
 
         switch (assignment.StopReason) {
-        case EWriteTxAssignStop::OpenWriteTxLimit:
+        case EWriteTxAssignStop::TooManyOpenTxIds:
             Self->TabletCounters->Cumulative()[COUNTER_TOO_MANY_OPEN_TX_IDS] += 1;
             break;
-        case EWriteTxAssignStop::NoFreeWriteTxIds:
+        case EWriteTxAssignStop::TxIdsExhausted:
             Self->TabletCounters->Cumulative()[COUNTER_TX_IDS_EXHAUSTED] += 1;
             break;
         case EWriteTxAssignStop::None:
@@ -86,13 +101,13 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete",
             {"pending", Self->PendingTxId.size()},
-            {"assigned", Self->GlobalWriteTxs.GetOpenWriteTxs().size()},
-            {"allocated", Self->WriteTxIdPool->Count()},
+            {"assigned", Self->GlobalWriteTxs.GetAssignedTxIds().size()},
+            {"allocated", Self->AllocatedTxIds->Count()},
             {"exhausted", TxIdsExhausted});
 
         Self->TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = Self->PendingTxId.size();
-        Self->TabletCounters->Simple()[COUNTER_ALLOCATED_TX_IDS] = Self->WriteTxIdPool->Count();
-        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetOpenWriteTxs().size();
+        Self->TabletCounters->Simple()[COUNTER_ALLOCATED_TX_IDS] = Self->AllocatedTxIds->Count();
+        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetAssignedTxIds().size();
 
         if (Self->ReplicationsWithSourceOffsetMismatch.empty()) {
             for (auto& [nodeId, ev] : Result) {
@@ -116,12 +131,16 @@ void TController::AllocateTxIds(const TActorContext& ctx) {
     if (replication && ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
         return;
     }
-    if (AllocateTxIdInFlight || !WriteTxIdPool->NeedsRefill()) {
+    if (AllocateTxIdInFlight || !AllocatedTxIds->NeedsRefill()) {
         return;
     }
 
     AllocateTxIdInFlight = true;
     ctx.Send(TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(MaxOpenTxIds));
+}
+
+void TController::SaveGlobalWriteTxs(NIceDb::TNiceDb& db) {
+    SaveAssignedTxIds(db, GlobalWriteTxs.ExtractChanges());
 }
 
 void TController::RunTxAssignTxId(const TActorContext& ctx) {
@@ -135,10 +154,10 @@ void TController::Handle(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev, cons
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
 
-    WriteTxIdPool->Add(ev->Get()->TxIds);
+    AllocatedTxIds->Add(ev->Get()->TxIds);
     AllocateTxIdInFlight = false;
 
-    TabletCounters->Simple()[COUNTER_ALLOCATED_TX_IDS] = WriteTxIdPool->Count();
+    TabletCounters->Simple()[COUNTER_ALLOCATED_TX_IDS] = AllocatedTxIds->Count();
     RunTxAssignTxId(ctx);
     RunTxIndexBuild(ctx);
 }

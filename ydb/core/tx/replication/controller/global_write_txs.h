@@ -1,6 +1,6 @@
 #pragma once
 
-#include "write_tx_id_pool.h"
+#include "allocated_tx_ids.h"
 
 #include <ydb/core/base/row_version.h>
 
@@ -18,15 +18,15 @@ struct TGlobalWriteTxsConfig {
     ui64 MaxOpenWriteTxs = 0;
 };
 
-struct TOpenWriteTx {
+struct TAssignedWriteTx {
     ui64 WriteTxId = 0;
     TRowVersion Version;
 };
 
 enum class EWriteTxAssignStop {
     None,
-    OpenWriteTxLimit,
-    NoFreeWriteTxIds,
+    TooManyOpenTxIds,
+    TxIdsExhausted,
 };
 
 struct TWriteTxAssignment {
@@ -41,44 +41,44 @@ struct TGlobalWriteTxsDiff {
 
 class TGlobalWriteTxs {
 public:
-    TGlobalWriteTxs(const TGlobalWriteTxsConfig& config, TWriteTxIdPool::TPtr writeTxIdPool);
+    TGlobalWriteTxs(const TGlobalWriteTxsConfig& config, TAllocatedTxIds::TPtr allocatedTxIds);
     TGlobalWriteTxs(
         const TGlobalWriteTxsConfig& config,
-        TWriteTxIdPool::TPtr writeTxIdPool,
-        TMap<TRowVersion, ui64> versionToWriteTxId);
+        TAllocatedTxIds::TPtr allocatedTxIds,
+        TMap<TRowVersion, ui64> assignedTxIds);
 
     TWriteTxAssignment AssignTableWriteTxs(
         const TPendingWriteVersions& pendingVersions,
         const TVector<TRowVersion>& boundaryVersions,
         bool matchLaterWriteTx);
-    std::optional<TOpenWriteTx> AssignIndexWriteTx(
+    std::optional<TAssignedWriteTx> AssignIndexWriteTx(
         const TRowVersion& version,
         const TRowVersion& joinVersion,
         ui64 committingWriteTxId);
     bool StartIndexJoin(const TRowVersion& joinVersion);
 
-    std::optional<TOpenWriteTx> GetWriteTxToCommit() const;
+    std::optional<TAssignedWriteTx> GetWriteTxToCommit() const;
     void ConfirmWriteTxCommit(ui64 writeTxId);
 
-    const TMap<TRowVersion, ui64>& GetOpenWriteTxs() const;
+    const TMap<TRowVersion, ui64>& GetAssignedTxIds() const;
     TGlobalWriteTxsDiff ExtractChanges();
 
 private:
-    std::optional<TOpenWriteTx> FindOrOpenTableWriteTx(
+    std::optional<TAssignedWriteTx> FindOrOpenTableWriteTx(
         const TRowVersion& version,
         bool matchLaterWriteTx);
     TMap<TRowVersion, ui64> AssignOverflowVersions(
         const TPendingWriteVersions& pendingVersions,
         const TRowVersion& firstOverflowVersion,
         const TVector<TRowVersion>& boundaryVersions);
-    std::optional<TOpenWriteTx> OpenWriteTx(const TRowVersion& version);
-    TOpenWriteTx ExtendLastWriteTx(const TRowVersion& version);
+    std::optional<TAssignedWriteTx> OpenWriteTx(const TRowVersion& version);
+    TAssignedWriteTx ExtendLastWriteTx(const TRowVersion& version);
     void InsertWriteTx(const TRowVersion& version, ui64 writeTxId);
     void EraseWriteTx(const TRowVersion& version);
 
     TGlobalWriteTxsConfig Config;
-    TWriteTxIdPool::TPtr WriteTxIdPool;
-    TMap<TRowVersion, ui64> VersionToWriteTxId;
+    TAllocatedTxIds::TPtr AllocatedTxIds;
+    TMap<TRowVersion, ui64> AssignedTxIds;
     TGlobalWriteTxsDiff Changes;
 };
 

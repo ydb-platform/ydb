@@ -31,13 +31,13 @@ PEERDIR(
 )
 
 SRCS(
+    allocated_tx_ids.cpp
     controller.cpp
     dst_alterer.cpp
     dst_creator.cpp
     dst_remover.cpp
     event_util.cpp
     global_write_txs.cpp
-    global_write_txs_repository.cpp
     lag_provider.cpp
     logging.cpp
     monitoring.cpp
@@ -84,7 +84,6 @@ SRCS(
     tx_worker_error.cpp
     tx_source_offset_report.cpp
     worker_lag_expiry_queue.cpp
-    write_tx_id_pool.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(replication.h)

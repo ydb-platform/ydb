@@ -443,7 +443,8 @@ void TComputeScheduler::UpdateFairShare() {
     }
 
     snapshot->UpdateBottomUp(snapshot->TotalLimit);
-    snapshot->UpdateTopDown(FairShareMode, Root->GetSnapshot().get());
+    NHdrf::NSnapshot::TQueriesToResume queriesToResume;
+    snapshot->UpdateTopDown(FairShareMode, Root->GetSnapshot().get(), queriesToResume);
 
     {
         TWriteGuard lock(Mutex);
@@ -452,6 +453,9 @@ void TComputeScheduler::UpdateFairShare() {
         }
     }
 
+    for (const auto& [query, share] : queriesToResume) {
+        query->ResumeTasks(Min<ui64>(share, Max<ui32>()));
+    }
     Counters.UpdateFairShare->Add((TMonotonic::Now() - startTime).MicroSeconds());
 }
 

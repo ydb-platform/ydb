@@ -42,7 +42,7 @@ void TTreeElement::UpdateBottomUp(ui64 totalLimit) {
     CpuGuarantee = Min<ui64>(GetCpuGuarantee(), CpuDemand);
 }
 
-void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode, const TPool* previous) {
+void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode, const TPool* previous, TQueriesToResume& queriesToResume) {
     if (IsRoot()) {
         FairShare = CpuDemand;
     }
@@ -95,7 +95,7 @@ void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode, const TPool* prev
             --left;
         }
         ForEachChild<TPool>([&](TPool* child, size_t) {
-            child->UpdateTopDown(fairShareMode, previousChild(child));
+            child->UpdateTopDown(fairShareMode, previousChild(child), queriesToResume);
         });
     }
     // All-equal variant (when children are queries)
@@ -106,9 +106,7 @@ void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode, const TPool* prev
                 query->FairShare = FairShare;
             }
 
-            if (auto originalQuery = query->Origin.lock()) {
-                originalQuery->SetSnapshot(query->shared_from_this());
-            }
+            query->Publish(queriesToResume);
         });
     }
     // FIFO variant (when children are queries)
@@ -138,9 +136,7 @@ void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode, const TPool* prev
             query->FairShare += Min(leftFairShare, demand);
             leftFairShare = leftFairShare <= demand ? 0 : leftFairShare - demand;
 
-            if (auto originalQuery = query->Origin.lock()) {
-                originalQuery->SetSnapshot(query->shared_from_this());
-            }
+            query->Publish(queriesToResume);
         });
     }
 }
@@ -148,6 +144,15 @@ void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode, const TPool* prev
 ///////////////////////////////////////////////////////////////////////////////
 // TQuery
 ///////////////////////////////////////////////////////////////////////////////
+
+void TQuery::Publish(TQueriesToResume& queriesToResume) {
+    if (auto origin = Origin.lock()) {
+        auto previous = origin->SetSnapshot(shared_from_this());
+        if (previous && previous->FairShare == 0 && FairShare > 0) {
+            queriesToResume.emplace_back(std::move(origin), FairShare);
+        }
+    }
+}
 
 TQuery::TQuery(const TQueryId& id, const NDynamic::TQueryPtr& query)
     : NHdrf::TTreeElementBase<ETreeType::SNAPSHOT>(id, *query)

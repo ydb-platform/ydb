@@ -1393,19 +1393,21 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     }
 
     Y_UNIT_TEST(OlapRejected) {
-        TTestFixture fixture;
+        auto appConfig = DefaultExprAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableCsDefaultValues(true);
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
         fixture.Rejects(TStringBuilder() << R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
                 v Uint64 DEFAULT )" << DefaultExpr << R"(,
                 PRIMARY KEY (k)
             ) WITH (STORE = COLUMN);
-        )", "column tables");
+        )", "DEFAULT expressions are not supported in column tables");
         fixture.Exec(R"(
-            CREATE TABLE TestTable (k Uint64 NOT NULL, v Uint64, PRIMARY KEY (k)) WITH (STORE = COLUMN);
+            CREATE TABLE TestTable (k Uint64 NOT NULL, v Uint64 DEFAULT 7ul, PRIMARY KEY (k)) WITH (STORE = COLUMN);
         )");
         fixture.Rejects(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << DefaultExpr << ";",
-            "Default values are not supported in column tables");
+            "are not supported in column tables");
     }
 
     Y_UNIT_TEST(ExternalTableRejectsExpressionDefault) {

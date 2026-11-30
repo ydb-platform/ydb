@@ -25,7 +25,7 @@ namespace NTable {
 
         Tail = 1,
         Head = 17,
-        Edge = 30,
+        Edge = 32,
     };
 
     /* The least evolution required to read savepoint seq nums of deltas.
@@ -104,6 +104,12 @@ namespace NTable {
             (ERedo::UpdateTxSavepointSeqNum) and in parts (EPage::DataPage
             version 2). Only written when used, such redo chunks and parts
             require at least this evolution to read.
+     ---------------------------------------------------------------------
+       31   Parts with a separate descriptor page collection, data pages
+            of each group in its own page collection, indexes in the
+            descriptor or with data of their group
+     ---------------------------------------------------------------------
+       32   Parts with ZSTD compressed data pages
      */
 
 }

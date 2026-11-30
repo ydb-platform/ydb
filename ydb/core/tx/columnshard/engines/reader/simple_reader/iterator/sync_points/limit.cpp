@@ -3,6 +3,8 @@
 #include <ydb/core/tx/columnshard/engines/reader/simple_reader/iterator/collections/ordered_result_with_limit.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/data_source_probes.h>
 
+#include <ydb/library/actors/struct_log/log_stack.h>
+
 namespace NKikimr::NOlap::NReader::NSimple {
 
 LWTRACE_USING(YDB_CS_DATA_SOURCE);
@@ -13,7 +15,7 @@ TSyncPointLimitControl::TSyncPointLimitControl(const ui32 limit, const ui32 poin
     , Limit(limit)
     , Collection(collection)
 {
-    AFL_VERIFY(Collection);
+    YDB_LOG_VERIFY(Collection);
 }
 
 bool TSyncPointLimitControl::DrainToLimit() {
@@ -42,7 +44,9 @@ bool TSyncPointLimitControl::DrainToLimit() {
 }
 
 std::unique_ptr<NCommon::TDataSourceLease> TSyncPointLimitControl::OnAddSource(std::unique_ptr<NCommon::TDataSourceLease> lease) {
-    AFL_VERIFY(FetchedCount < Limit)("fetched", FetchedCount)("limit", Limit);
+    YDB_LOG_VERIFY(FetchedCount < Limit,
+        {"fetched", FetchedCount},
+        {"limit", Limit});
     UnfilledIterators.emplace_back(TSourceIterator(lease->ShareReadOnly()));
 
     return TBase::OnAddSource(std::move(lease));
@@ -50,8 +54,8 @@ std::unique_ptr<NCommon::TDataSourceLease> TSyncPointLimitControl::OnAddSource(s
 
 ISyncPoint::ESourceAction TSyncPointLimitControl::OnSourceReady(const NCommon::TDataSourceLease& lease, TPlainReadData& /*reader*/) {
     auto& source = lease.GetSource();
-    const NActors::TLogContextGuard verifyContext =
-        NActors::TLogContextBuilder::Build()("source_schema", source.GetSourceSchema()->DebugString());
+    YDB_LOG_CREATE_CONTEXT(
+        {"sourceSchema", source.GetSourceSchema()->DebugString()});
     LWTRACK(LimitSyncPoint, source.GetDataSourceOrbit(), source.GetRawPathId(), source.GetTabletId(), source.GetTxId(), source.GetSourceId(),
         GetPointName(), source.GetFilteredRowsCount(), source.GetReservedMemory(), source.GetSourcesAheadQueueWaitDuration(),
         source.GetSourcesAhead(), DebugString());
@@ -59,7 +63,7 @@ ISyncPoint::ESourceAction TSyncPointLimitControl::OnSourceReady(const NCommon::T
         return ESourceAction::Finish;
     }
 
-    AFL_VERIFY(UnfilledIterators.size());
+    YDB_LOG_VERIFY(UnfilledIterators.size());
 
     if (UnfilledIterators.front().GetSourceIdx() != source.GetSourceIdx()) {
         for (auto it : UnfilledIterators) {
@@ -77,19 +81,28 @@ ISyncPoint::ESourceAction TSyncPointLimitControl::OnSourceReady(const NCommon::T
         if (FindIf(UnfilledIterators, [&](const auto& item) {
                 return item.GetSourceIdx() == source.GetSourceIdx();
             }) != UnfilledIterators.end()) {
-            AFL_VERIFY(UnfilledIterators.front().GetSourceIdx() == source.GetSourceIdx())("issue #28037", "portion is in UnfilledIterators")("front", UnfilledIterators.front().DebugString())(
-                    "back", UnfilledIterators.back().DebugString())("source", source.GetAs<IDataSource>()->GetFirstPK().DebugString())(
-                    "source_idx", source.GetSourceIdx());
+            YDB_LOG_VERIFY(UnfilledIterators.front().GetSourceIdx() == source.GetSourceIdx(),
+                {"issue28037", "portion is in UnfilledIterators"},
+                {"front", UnfilledIterators.front().DebugString()},
+                {"back", UnfilledIterators.back().DebugString()},
+                {"source", source.GetAs<IDataSource>()->GetFirstPK().DebugString()},
+                {"sourceIdx", source.GetSourceIdx()});
         } else if (FindIf(FilledIterators, [&](const auto& item) {
                        return item.GetSourceIdx() == source.GetSourceIdx();
                    }) != FilledIterators.end()) {
-            AFL_VERIFY(UnfilledIterators.front().GetSourceIdx() == source.GetSourceIdx())("issue #28037", "portion is in FilledIterators")("front", UnfilledIterators.front().DebugString())(
-                    "back", UnfilledIterators.back().DebugString())("source", source.GetAs<IDataSource>()->GetFirstPK().DebugString())(
-                    "source_idx", source.GetSourceIdx());
+            YDB_LOG_VERIFY(UnfilledIterators.front().GetSourceIdx() == source.GetSourceIdx(),
+                {"issue28037", "portion is in FilledIterators"},
+                {"front", UnfilledIterators.front().DebugString()},
+                {"back", UnfilledIterators.back().DebugString()},
+                {"source", source.GetAs<IDataSource>()->GetFirstPK().DebugString()},
+                {"sourceIdx", source.GetSourceIdx()});
         } else {
-            AFL_VERIFY(UnfilledIterators.front().GetSourceIdx() == source.GetSourceIdx())("issue #28037", "unknown portion")("front", UnfilledIterators.front().DebugString())(
-                    "back", UnfilledIterators.back().DebugString())("source", source.GetAs<IDataSource>()->GetFirstPK().DebugString())(
-                    "source_idx", source.GetSourceIdx());
+            YDB_LOG_VERIFY(UnfilledIterators.front().GetSourceIdx() == source.GetSourceIdx(),
+                {"issue28037", "unknown portion"},
+                {"front", UnfilledIterators.front().DebugString()},
+                {"back", UnfilledIterators.back().DebugString()},
+                {"source", source.GetAs<IDataSource>()->GetFirstPK().DebugString()},
+                {"sourceIdx", source.GetSourceIdx()});
         }
     }
 
@@ -107,11 +120,13 @@ ISyncPoint::ESourceAction TSyncPointLimitControl::OnSourceReady(const NCommon::T
             }
             arrs.emplace_back(acc);
         }
-        AFL_VERIFY(arrs.size());
+        YDB_LOG_VERIFY(arrs.size());
         if (!PKPrefixSize) {
             PKPrefixSize = arrs.size();
         } else {
-            AFL_VERIFY(*PKPrefixSize == arrs.size())("prefix", PKPrefixSize)("arr", arrs.size());
+            YDB_LOG_VERIFY(*PKPrefixSize == arrs.size(),
+                {"prefix", PKPrefixSize},
+                {"arr", arrs.size()});
         }
         YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
             {"event", "DoOnSourceCheckLimitFillIterator"},
@@ -119,7 +134,7 @@ ISyncPoint::ESourceAction TSyncPointLimitControl::OnSourceReady(const NCommon::T
             {"fetched", FetchedCount},
             {"limit", Limit});
         TSourceIterator iterator(arrs, source.GetStageResult().GetNotAppliedFilter(), lease.ShareReadOnly());
-        AFL_VERIFY(iterator.IsFilled());
+        YDB_LOG_VERIFY(iterator.IsFilled());
         if (iterator.IsValid()) {
             hasRows = true;
             FilledIterators.emplace_back(std::move(iterator));

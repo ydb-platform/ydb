@@ -1,6 +1,8 @@
 #pragma once
 
 #include "dedicated_pipe_pool.h"
+
+#include <ydb/core/persqueue/public/constants.h>
 #include "olap/manager/manager.h"
 #include "operation_queue_timer.h"
 #include "schemeshard.h"
@@ -71,6 +73,7 @@
 
 #include <ydb/library/login/login.h>
 
+#include <util/generic/list.h>
 #include <util/generic/ptr.h>
 
 #include <library/cpp/containers/absl/flat_hash_map.h>
@@ -224,7 +227,7 @@ private:
 public:
     static constexpr ui32 DefaultPQTabletPartitionsCount = 1;
     static constexpr ui32 MaxPQTabletPartitionsCount = 1000;
-    static constexpr ui32 MaxPQWriteSpeedPerPartition = 50*1024*1024;
+    static constexpr ui64 MaxPQWriteSpeedPerPartition = NPQ::MAX_WRITE_SPEED_PER_PARTITION;
     static constexpr ui32 MaxPQLifetimeSeconds = 31 * 86400;
     static constexpr ui32 PublishChunkSize = 1000;
 
@@ -311,7 +314,7 @@ public:
     TDbRefMap<TReplicationInfo::TPtr> Replications{"Replications", this, DbRefMaps};
     TDbRefMap<TBlobDepotInfo::TPtr> BlobDepots{"BlobDepots", this, DbRefMaps};
 
-    THashMap<TPathId, TTxId> TablesWithSnapshots;
+    THashMap<TPathId, TSet<TTxId>> TablesWithSnapshots;
     THashMap<TTxId, TSet<TPathId>> SnapshotTables;
     THashMap<TTxId, TStepId> SnapshotsStepIds;
 
@@ -347,8 +350,27 @@ public:
     THashMap<TTxId, TOperation::TPtr> Operations;
     THashMap<TTxId, TPublicationInfo> Publications;
     THashMap<TOperationId, TTxState> TxInFlight;
+    // One entry per database domain path; a SchemeShard may serve multiple databases.
+    THashMap<TPathId, NKikimrScheme::TDatabaseFreezeState> DatabaseFreezeStates;
+    THashMap<TPathId, TActorId> DatabaseFreezeWorkers;
+    // Pending progress is rebuilt by the worker after a restart, unlike the
+    // durable result in DatabaseFreezeStates.
+    THashMap<TPathId, TString> DatabaseFreezeProgress;
+    bool IsDatabaseFreezeBlocking(const NKikimrSchemeOp::TModifyScheme& transaction);
+    bool IsDatabaseFreezeBlocking(const TPathId& pathId) const;
+    bool HasDatabaseFreezeSchemaWork(const TPathId& domainId) const;
+    void Handle(TEvSchemeShard::TEvDatabaseFreeze::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
+    struct TTxDatabaseFreeze;
+    struct TTxDatabaseFreezeDone;
     THashMap<TPathId, TPathDbRef> OwnDbRefs; // path's own type info record ref
     THashMap<TOperationId, NKikimrSchemeOp::TLongIncrementalRestoreOp> LongIncrementalRestoreOps;
+    // Inventory of durable rows, independent of active restore bookkeeping.
+    // Completed headers remain until FORGET/DROP; legacy items may have no state.
+    // Rebuilt on init and maintained by the persistence helpers below, so DROP
+    // can remove all owned records without reads in its plan callback.
+    THashMap<ui64, TPathId> PersistedIncrementalRestoreOps;
+    THashMap<ui64, THashSet<ui32>> PersistedIncrementalRestoreItems;
 
     // Simplified state tracking for sequential incremental restore
 
@@ -418,10 +440,19 @@ public:
 
     THashSet<TShardIdx> ShardsWithBorrowed; // shards have parts from another shards
     THashSet<TShardIdx> ShardsWithLoaned;   // shards have parts loaned to another shards
+
+    // Split/merge candidacy memory + cross-table fair scheduler (EnableSplitMergeDemandTracking /
+    // EnableSplitMergeFairScheduling). All in-memory, lost on restart. Empty/zero when the flag is off.
+    TList<TPathId> SplitMergeRevisitQueue;          // round-robin FIFO of tables with deferred candidates
+    bool SplitMergeRevisitScheduled = false;        // at most one TEvRevisitSplitMerge in flight
+    THashSet<TPathId> TablesWithDeferredSplitMerge; // tables with a non-empty deferred set (counter source)
+
+
     bool EnableBackgroundCompaction = false;
     bool EnableBackgroundCompactionServerless = false;
     bool EnableBorrowedSplitCompaction = false;
     bool EnableMoveIndex = true;
+    bool EnableRebuildIndex = false;
     bool EnableAlterDatabaseCreateHiveFirst = false;
     bool EnableStatistics = false;
     bool EnableWasmCompileController = false;
@@ -433,6 +464,8 @@ public:
     bool EnableInitialUniqueIndex = false;
     bool EnableAddUniqueIndex = false;
     bool EnableOnlineAddUniqueIndex = false;
+    bool EnableConsistentVectorIndexBuild = false;
+    bool EnableHnswIndex = false;
     bool EnableFulltextIndex = false;
     bool EnableCompactFulltextIndex = false;
     bool EnableJsonIndex = false;
@@ -477,6 +510,7 @@ public:
     bool SysViewsRosterUpdateStarted = false;
     bool LocalIndexMigrationStarted = false;
     TActorId LocalIndexMigratorId;
+    TActorId IndexShadowDataRepairerId;
 
     TSet<TPathId> CleanDroppedPathsCandidates;
     TSet<TPathId> CleanDroppedSubDomainsCandidates;
@@ -747,7 +781,16 @@ public:
     bool CheckLocks(const TPathId pathId, const NKikimrSchemeOp::TModifyScheme& scheme, TString& errStr) const;
     bool CheckInFlightLimit(TTxState::ETxType txType, TString& errStr, ui64 count = 1) const;
     bool CheckInFlightLimit(NKikimrSchemeOp::EOperationType opType, TString& errStr) const;
-    bool CanCreateSnapshot(const TPathId& tablePathId, TTxId txId, NKikimrScheme::EStatus& status, TString& errStr) const;
+    bool CanCreateSingleSnapshot(const TPathId& tablePathId, TTxId txId, NKikimrScheme::EStatus& status, TString& errStr) const;
+
+    // A table may hold several snapshots at once (e.g. a build snapshot and a vector-delta snapshot).
+    bool HasTableSnapshot(const TPathId& tablePathId) const;
+    bool HasTableSnapshot(const TPathId& tablePathId, TTxId txId) const;
+    // Returns the only snapshot of a table. Only valid where exactly one snapshot
+    // is guaranteed (e.g. the index impl table during unique-index validation).
+    TTxId GetSingleTableSnapshot(const TPathId& tablePathId) const;
+    void AddTableSnapshot(const TPathId& tablePathId, TTxId txId);
+    void RemoveTableSnapshot(const TPathId& tablePathId, TTxId txId);
 
     TShardIdx ReserveShardIdxs(ui64 count);
     TShardIdx NextShardIdx(const TShardIdx& shardIdx, ui64 inc) const;
@@ -807,7 +850,9 @@ public:
         TTableInfo::TPtr tableInfo,
         TVector<TTableShardInfo>&& dstPartitions,
         const TVector<TShardIdx>& removedShards,
-        ui64 splitStartIdx
+        ui64 splitStartIdx,
+        bool trackSplitMergeDemand,
+        bool loadSplitLineage
     );
     void OnShardRemoved(const TShardIdx& shardIdx);
     auto BuildStatsForCollector(TPathId tableId, TShardIdx shardIdx, TTabletId datashardId, ui32 followerId,
@@ -1028,6 +1073,8 @@ public:
     void PersistExternalDataSource(NIceDb::TNiceDb &db, TPathId pathId);
     void PersistExternalDataSource(NIceDb::TNiceDb &db, TPathId pathId, const TExternalDataSourceInfo::TPtr externalDataSource);
     void PersistRemoveExternalDataSource(NIceDb::TNiceDb& db, TPathId pathId);
+    void AddExternalDataSourceReference(TPathId pathId, const TPath& referrer);
+    void RemoveExternalDataSourceReference(TPathId pathId, TPathId referrer);
     void PersistExternalDataSourceReference(NIceDb::TNiceDb &db, TPathId pathId, const TPath& referrer);
     void PersistRemoveExternalDataSourceReference(NIceDb::TNiceDb &db, TPathId pathId, TPathId referrer);
 
@@ -1059,6 +1106,9 @@ public:
     void PersistRemoveTestShardSet(NIceDb::TNiceDb& db, TPathId pathId);
 
     void PersistLongIncrementalRestoreOp(NIceDb::TNiceDb& db, const NKikimrSchemeOp::TLongIncrementalRestoreOp& op);
+    void PersistRemoveLongIncrementalRestoreOp(NIceDb::TNiceDb& db, ui64 operationId);
+    void PersistIncrementalRestoreItem(NIceDb::TNiceDb& db, ui64 operationId, const TIncrementalRestoreState::TItem& item);
+    void PersistRemoveIncrementalRestoreItem(NIceDb::TNiceDb& db, ui64 operationId, ui32 itemSeq);
 
     // Secret
     void PersistSecret(NIceDb::TNiceDb& db, TPathId pathId, const TSecretInfo& secretInfo);
@@ -1107,6 +1157,7 @@ public:
         TVector<ui64> ImportsIds;
         TVector<TPathId> CdcStreamScans;
         TVector<TPathId> TablesToClean;
+        TVector<TPathId> TablesWithShadowData;
         TDeque<TPathId> BlockStoreVolumesToClean;
         TVector<TPathId> RestoreTablesToUnmark;
         TVector<ui64> IncrementalBackupIds;
@@ -1119,6 +1170,8 @@ public:
     void CollectSysViewUpdates(const TActorContext& ctx);
 
     void CollectLocalIndexMigrations(const TActorContext& ctx);
+
+    void StartIndexShadowDataRepair(const TActorContext& ctx, TVector<TPathId>&& paths);
 
     void ActivateAfterInitialization(const TActorContext& ctx, TActivationOpts&& opts);
 
@@ -1159,6 +1212,56 @@ public:
 
     void UpdateShardMetrics(const TShardIdx& shardIdx, const TPartitionStats& newStats, TInstant now);
     void RemoveShardMetrics(const TShardIdx& shardIdx);
+
+    // --- Split/merge candidacy memory (EnableSplitMergeDemandTracking). All no-ops when the flag is off. ---
+    // The Record* family is per-direction: each entry point names the direction explicitly
+    // instead of taking a boolean, so a call site where the direction is not (yet) known
+    // is visible as such. All take (pathId, table, shardIdx, ...).
+    // Record that a partition became a split/merge candidate this stats cycle.
+    void RecordSplitDemand(const TPathId& pathId, TTableInfo& table, const TShardIdx& shardIdx, bool byLoad, TInstant now);
+    void RecordMergeDemand(const TPathId& pathId, TTableInfo& table, const TShardIdx& shardIdx, bool byLoad, TInstant now);
+    // Record that a wanted split/merge was deferred (blocked); enqueues the table for fair re-eval.
+    // `demandTracking` must be the caller's tx-level snapshot of EnableSplitMergeDemandTracking
+    // (not re-read here): the flag is reloadable at runtime, and re-reading it inside this
+    // function could disagree with the snapshot the caller used to decide whether to call at
+    // all, desyncing the deferral counters from the fair-revisit enqueue decision.
+    void RecordSplitDeferral(const TPathId& pathId, TTableInfo& table, const TShardIdx& shardIdx,
+        TPartitionSplitMergeState::EDeferralReason reason, TInstant now, bool demandTracking);
+    void RecordMergeDeferral(const TPathId& pathId, TTableInfo& table, const TShardIdx& shardIdx,
+        TPartitionSplitMergeState::EDeferralReason reason, TInstant now, bool demandTracking);
+    // Record that a split/merge actually fired for a partition (clears its "stuck" counters).
+    void RecordSplitApplied(const TPathId& pathId, TTableInfo& table, const TShardIdx& shardIdx, TInstant now);
+    void RecordMergeApplied(const TPathId& pathId, TTableInfo& table, const TShardIdx& shardIdx, TInstant now);
+    // Shared per-direction bodies (direction passed explicitly; a re-deferral with a
+    // changed direction corrects the aggregate counts).
+    void RecordSplitMergeDeferralImpl(const TPathId& pathId, TTableInfo& table, const TShardIdx& shardIdx,
+        bool wantsSplit, TPartitionSplitMergeState::EDeferralReason reason, TInstant now, bool demandTracking);
+    void RecordSplitMergeAppliedImpl(const TPathId& pathId, TTableInfo& table, const TShardIdx& shardIdx,
+        bool wasSplit, TInstant now);
+    // Drop a partition from the deferred set, keeping per-table aggregate and global totals consistent.
+    void RemoveDeferredPartition(const TPathId& pathId, TTableInfo& table, const TShardIdx& shardIdx);
+    // Set the COUNTER_PARTITIONS_* / COUNTER_TABLES_WITH_DEFERRED_SPLIT_MERGE sensors from the totals.
+    void UpdateSplitMergeCounters();
+    // Zero the split/merge gauges (used when EnableSplitMergeDemandTracking is off).
+    void ResetSplitMergeCounters();
+
+    // --- Always-on split/merge demand observability (independent of the feature flags). ---
+    // Monotonic counters at the same decision points the Record* family uses, so the
+    // demand pressure is measurable with the feature off (the A/B baseline). Observation only.
+    // Note: a stats cycle detected split/merge demand for a partition.
+    void NoteSplitDemandDetected();
+    void NoteMergeDemandDetected();
+    // Note a slot-limit deferral (direction is not evaluated at the deferral stage).
+    void NoteSplitMergeDeferral();
+
+    // --- Cross-table fair scheduler (EnableSplitMergeFairScheduling). ---
+    bool IsSplitMergeFairSchedulingEnabled(bool demandTracking) const {
+        return demandTracking && ui64(SplitSettings.EnableSplitMergeFairScheduling) != 0;
+    }
+    // Append a table to the round-robin re-eval queue (once, guarded by QueuedForRevisit) and ensure a
+    // single TEvRevisitSplitMerge is in flight.
+    void EnqueueSplitMergeRevisit(const TPathId& pathId, TTableInfo& table, const TActorContext& ctx, bool demandTracking);
+    void ScheduleSplitMergeRevisit(const TActorContext& ctx);
 
     NOperationQueue::EStartStatus StartBackgroundCompaction(const TShardCompactionInfo& info);
     void OnBackgroundCompactionTimeout(const TShardCompactionInfo& info);
@@ -1577,6 +1680,7 @@ public:
     void ExecuteTableStatsBatch(const TActorContext& ctx);
     void ScheduleTableStatsBatch(const TActorContext& ctx);
     void Handle(TEvPrivate::TEvPersistTableStats::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvRevisitSplitMerge::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvPeriodicTableStats::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvPeriodicTableStatsParsed::TPtr& ev, const TActorContext& ctx);
     void HandlePeriodicTableStats(TEvDataShard::TEvPeriodicTableStats::TPtr& ev, const TActorContext& ctx);
@@ -1680,6 +1784,7 @@ public:
     NTabletFlatExecutor::ITransaction* CreateTxProgressExport(TTxId completedTxId);
     NTabletFlatExecutor::ITransaction* CreateTxProgressExport(TEvPrivate::TEvExportSchemeUploadResult::TPtr& ev);
     NTabletFlatExecutor::ITransaction* CreateTxProgressExport(TEvPrivate::TEvExportUploadMetadataResult::TPtr& ev);
+    NTabletFlatExecutor::ITransaction* CreateTxProgressExport(TEvPrivate::TEvExportCompletionUploadResult::TPtr& ev);
 
     void Handle(TEvExport::TEvCreateExportRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvExport::TEvGetExportRequest::TPtr& ev, const TActorContext& ctx);
@@ -1689,6 +1794,7 @@ public:
     void Handle(TAutoPtr<TEventHandle<NSchemeShard::NBackground::TEvListRequest>>& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvExportSchemeUploadResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvExportUploadMetadataResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvExportCompletionUploadResult::TPtr& ev, const TActorContext& ctx);
 
     void ResumeExports(const TVector<ui64>& exportIds, const TActorContext& ctx);
     // } // NExport
@@ -1700,6 +1806,7 @@ public:
     THashMap<TTxId, std::pair<ui64, ui32>> TxIdToImport;
     THashSet<TActorId> RunningImportSchemeGetters;
     THashSet<TActorId> RunningImportSchemeQueryExecutors;
+    THashSet<TActorId> RunningImportKesusRestorers;
 
     void FromXxportInfo(NKikimrImport::TImport& exprt, const TImportInfo& importInfo);
     void AddImport(const TImportInfo::TPtr& importInfo);
@@ -1739,6 +1846,7 @@ public:
     NTabletFlatExecutor::ITransaction* CreateTxProgressImport(TEvPrivate::TEvImportSchemeReady::TPtr& ev);
     NTabletFlatExecutor::ITransaction* CreateTxProgressImport(TEvPrivate::TEvImportSchemaMappingReady::TPtr& ev);
     NTabletFlatExecutor::ITransaction* CreateTxProgressImport(TEvPrivate::TEvImportSchemeQueryResult::TPtr& ev);
+    NTabletFlatExecutor::ITransaction* CreateTxProgressImport(TEvPrivate::TEvImportKesusResult::TPtr& ev);
     NTabletFlatExecutor::ITransaction* CreateTxProgressImport(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev);
     NTabletFlatExecutor::ITransaction* CreateTxProgressImport(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev);
     NTabletFlatExecutor::ITransaction* CreateTxProgressImport(TEvIndexBuilder::TEvCreateResponse::TPtr& ev);
@@ -1753,6 +1861,7 @@ public:
     void Handle(TEvPrivate::TEvImportSchemeReady::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvImportSchemaMappingReady::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvImportSchemeQueryResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvImportKesusResult::TPtr& ev, const TActorContext& ctx);
 
     void ResumeImports(const TVector<ui64>& ids, const TActorContext& ctx);
     // } // NImport
@@ -1934,6 +2043,7 @@ public:
         struct TTxReplyRecomputeKMeans;
         struct TTxReplyFilterKMeans;
         struct TTxReplyLocalKMeans;
+        struct TTxReplyDeltaKMeans;
         struct TTxReplyPrefixKMeans;
         struct TTxReplyUploadSample;
         struct TTxReplyValidateUniqueIndex;
@@ -1967,6 +2077,7 @@ public:
     NTabletFlatExecutor::ITransaction* CreateTxReply(TEvDataShard::TEvRecomputeKMeansResponse::TPtr& recompute);
     NTabletFlatExecutor::ITransaction* CreateTxReply(TEvDataShard::TEvFilterKMeansResponse::TPtr& filter);
     NTabletFlatExecutor::ITransaction* CreateTxReply(TEvDataShard::TEvLocalKMeansResponse::TPtr& local);
+    NTabletFlatExecutor::ITransaction* CreateTxReply(TEvDataShard::TEvDeltaKMeansResponse::TPtr& delta);
     NTabletFlatExecutor::ITransaction* CreateTxReply(TEvDataShard::TEvPrefixKMeansResponse::TPtr& prefix);
     NTabletFlatExecutor::ITransaction* CreateTxReply(TEvIndexBuilder::TEvUploadSampleKResponse::TPtr& upload);
     NTabletFlatExecutor::ITransaction* CreateTxReply(TEvDataShard::TEvValidateUniqueIndexResponse::TPtr& response);
@@ -1988,6 +2099,7 @@ public:
     void Handle(TEvDataShard::TEvRecomputeKMeansResponse::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvFilterKMeansResponse::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvLocalKMeansResponse::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvDataShard::TEvDeltaKMeansResponse::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvPrefixKMeansResponse::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvIndexBuilder::TEvUploadSampleKResponse::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvValidateUniqueIndexResponse::TPtr& ev, const TActorContext& ctx);

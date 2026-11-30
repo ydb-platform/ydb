@@ -4,6 +4,7 @@
 #include "kqp_query_state.h"
 #include "kqp_query_stats.h"
 
+#include <ydb/core/base/request_types.h>
 #include <ydb/core/kqp/common/buffer/buffer.h>
 #include <ydb/core/kqp/common/buffer/events.h>
 #include <ydb/core/kqp/common/kqp_data_integrity_trails.h>
@@ -15,7 +16,8 @@
 #include <ydb/core/kqp/common/kqp_tx.h>
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/services/workload_manager/events.h>
-#include <ydb/core/kqp/common/simple/query_ast.h>
+#include <ydb/services/workload_manager/gateway.h>
+#include <ydb/core/kqp/common/simple/mvcc_version.h>
 #include <ydb/core/kqp/compile_service/kqp_compile_service.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/kqp/executer_actor/kqp_locks_helper.h>
@@ -28,6 +30,7 @@
 #include <ydb/core/kqp/provider/yql_kikimr_results.h>
 #include <ydb/services/workload_manager/query_classifier.h>
 #include <ydb/core/kqp/rm_service/kqp_snapshot_manager.h>
+#include <ydb/core/kqp/session_actor/kqp_snapshot_tables.h>
 #include <ydb/core/kqp/tracing/kqp_query_stats_rendering.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -36,7 +39,6 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 
 #include <ydb/core/util/ulid.h>
-#include <ydb/core/util/stlog.h>
 
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
@@ -44,6 +46,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/wilson_ids/wilson.h>
+#include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/sys_view/service/sysview_service.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -83,30 +86,15 @@ void FillColumnsMeta(const NKqpProto::TKqpPhyQuery& phyQuery, NKikimrKqp::TQuery
     }
 }
 
-template<typename TSinkProto>
-bool FillTableSinkSettings(NKikimrKqp::TKqpTableSinkSettings& settings, const TSinkProto& sink) {
-    if (sink.GetTypeCase() == TSinkProto::kInternalSink
-        && sink.GetInternalSink().GetSettings().template Is<NKikimrKqp::TKqpTableSinkSettings>())
-    {
-        return sink.GetInternalSink().GetSettings().UnpackTo(&settings);
+bool HasWrites(const TKqpPhyTxHolder& tx) {
+    if (tx.GetHasEffects()) {
+        return true;
     }
-    return false;
-}
 
-bool IsBatchQuery(const NKqpProto::TKqpPhyQuery& physicalQuery) {
-    NKikimrKqp::TKqpTableSinkSettings sinkSettings;
-    for (const auto& tx : physicalQuery.GetTransactions()) {
-        for (const auto& stage : tx.GetStages()) {
-            for (auto& sink : stage.GetSinks()) {
-                if (FillTableSinkSettings(sinkSettings, sink) && sinkSettings.HasIsBatch() && sinkSettings.GetIsBatch()) {
-                    return true;
-                }
-            }
-            for (auto& transform : stage.GetOutputTransforms()) {
-                if (FillTableSinkSettings(sinkSettings, transform) && sinkSettings.HasIsBatch() && sinkSettings.GetIsBatch()) {
-                    AFL_ENSURE(false);
-                }
-            }
+    // External sinks can publish data without setting HasEffects.
+    for (const auto& stage : tx.GetStages()) {
+        if (stage.SinksSize() || stage.OutputTransformsSize()) {
+            return true;
         }
     }
     return false;
@@ -328,6 +316,7 @@ public:
     void MakeNewQueryState(TEvKqp::TEvQueryRequest::TPtr& ev) {
         ++QueryId;
         YQL_ENSURE(!QueryState);
+        YQL_ENSURE(!QueryClassifier);
         auto selfId = SelfId();
         auto as = TActivationContext::ActorSystem();
         ev->Get()->SetClientLostAction(selfId, as);
@@ -374,6 +363,7 @@ public:
                 FederatedQuerySetup, ModuleResolverState, Counters, Settings.QueryService, GUCSettings));
             WorkerId = RegisterWithSameMailbox(workerActor.release());
         }
+        QueryState->RequestEv->DisablePgCompatibility = QueryState->GetDisablePgCompatibility();
         WorkerStatsMode = QueryState->GetStatsMode();
         TlsActivationContext->Send(new IEventHandle(*WorkerId, SelfId(), QueryState->RequestEv.release(), ev->Flags, ev->Cookie,
                     nullptr, QueryState->KqpSessionSpan.GetTraceId()));
@@ -532,6 +522,10 @@ public:
         YQL_ENSURE(QueryState->GetDatabase() == Settings.Database,
                 "Wrong database, expected:" << Settings.Database << ", got: " << QueryState->GetDatabase());
 
+        if (!ValidateMvccVersion()) {
+            return;
+        }
+
         auto action = QueryState->GetAction();
 
         LWTRACK(KqpSessionQueryRequest,
@@ -603,7 +597,17 @@ public:
                 return AddOffsetsToTransaction();
         }
 
+        if (QueryState->GetDisablePgCompatibility()) {
+            try {
+                TQueryData::ValidateNoPgParameters(QueryState->GetYdbParameters());
+            } catch (const yexception& e) {
+                ythrow TRequestFail(Ydb::StatusIds::BAD_REQUEST) << e.what();
+            }
+        }
+
         QueryState->UpdateTempTablesState(TempTablesState);
+
+        QueryClassifier = TryCreateQueryClassifier();
 
         if (WmPreCompileClassify()) {
             return;
@@ -615,12 +619,30 @@ public:
     void NotifyWmClassification(const TString& poolId,
                                 const NWorkloadManager::TResolver& resolver = NWorkloadManager::TResolver::Default()) {
         if (auto updater = QueryState->RequestEv->GetWmSessionUpdater()) {
-            updater->SetPoolContext(poolId, resolver.ToSysViewString());
+            updater->SetPoolContext({poolId, resolver.ToSysViewString()});
         }
     }
 
+    std::shared_ptr<NWorkloadManager::IQueryClassifier> TryCreateQueryClassifier() const {
+        const auto& request = *QueryState->RequestEv;
+        if (request.IsInternalCall() || request.GetIsWarmupCompilation()) {
+            return nullptr;
+        }
+
+        const auto& gateway = AppData()->WorkloadManagerGateway;
+        if (!gateway) {
+            return nullptr;
+        }
+
+        return gateway->TryCreateQueryClassifier(request.GetDatabaseId(), NWorkloadManager::TClassifyContext{
+            .PoolId = request.GetPoolId(),
+            .AppName = Settings.ApplicationName.GetOrElse(""),
+            .UserToken = QueryState->UserToken,
+        });
+    }
+
     bool WmPreCompileClassify() {
-        auto classifier = QueryState->QueryClassifier;
+        auto classifier = QueryClassifier;
 
         if (!classifier) {
             QueryState->UserRequestContext->PoolId = NResourcePool::DEFAULT_POOL_ID;
@@ -738,7 +760,9 @@ public:
         QueryState->ContinueTime = TInstant::Now();
         EndQueryTraceSpan(QueryState->AdmissionSpan, ev->Get()->Status);
 
-        if (ev->Get()->Status == Ydb::StatusIds::UNSUPPORTED) {
+        using EAdmissionResult = NWorkloadManager::TEvContinueRequest::EAdmissionResult;
+        const auto admissionResult = ev->Get()->GetAdmissionResult();
+        if (admissionResult == EAdmissionResult::ContinueWithoutPool) {
             YDB_LOG_TRACE("Failed to place request in resource pool, feature flag is disabled",
                 {"marker", "KQPSA"},
                 {"logPrefix", LogPrefix()},
@@ -749,7 +773,7 @@ public:
         }
 
         const TString& poolId = ev->Get()->PoolId;
-        if (ev->Get()->Status != Ydb::StatusIds::SUCCESS && !ev->Get()->IsDiskFull()) {
+        if (admissionResult == EAdmissionResult::Reject) {
             google::protobuf::RepeatedPtrField<Ydb::Issue::IssueMessage> issues;
             NYql::IssuesToMessage(std::move(ev->Get()->Issues), &issues);
             ReplyQueryError(ev->Get()->Status, TStringBuilder() << "Query failed during adding/waiting in workload pool " << poolId, issues);
@@ -782,9 +806,9 @@ public:
     // PassRequestToResourcePool(), which requires a classifier — null here is a
     // caller-side invariant violation, not a runtime edge case to handle.
     void ContinueAfterWmAdmission() {
-        Y_VALIDATE(QueryState->QueryClassifier, "ContinueAfterWmAdmission called without QueryClassifier");
+        Y_VALIDATE(QueryClassifier, "ContinueAfterWmAdmission called without QueryClassifier");
 
-        auto classifier = QueryState->QueryClassifier;
+        auto classifier = QueryClassifier;
         auto state = classifier->GetState();
 
         if (state == NWorkloadManager::IQueryClassifier::EState::PreCompileDone) {
@@ -801,7 +825,7 @@ public:
             OnSuccessCompileRequest();
         } else {
             Y_VALIDATE(false, TStringBuilder()
-                << "WmQueryClassifier with invalid state after admission: "
+                << "QueryClassifier with invalid state after admission: "
                 << static_cast<int>(state));
         }
     }
@@ -902,8 +926,10 @@ public:
 
         auto txCtx = GetTxContextForCompilation();
 
+        auto query = BuildQueryId(txCtx);
+
         // quick path
-        if (QueryState->TryGetFromCache(*QueryCache, GUCSettings, Counters, SelfId(), txCtx, QuickPathWarmupAttribution()) && !QueryState->CompileResult->NeedToSplit) {
+        if (QueryState->TryGetFromCache(*QueryCache, query, Counters, SelfId(), QuickPathWarmupAttribution()) && !QueryState->CompileResult->NeedToSplit) {
             LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
 
             // even if we have successfully compilation result, it doesn't mean anything
@@ -923,7 +949,7 @@ public:
         // TODO: in some cases we could reply right here (e.g. there is uid and query is missing), but
         // for extra sanity we make extra hop to the compile service, which might handle the issue better
 
-        auto ev = QueryState->BuildCompileRequest(CompilationCookie, GUCSettings, txCtx);
+        auto ev = QueryState->BuildCompileRequest(CompilationCookie, GUCSettings, std::move(query), txCtx);
         YDB_LOG_DEBUG("Sending CompileQuery request",
             {"marker", "KQPSA"},
             {"logPrefix", LogPrefix()},
@@ -936,7 +962,7 @@ public:
     void CompileSplittedQuery() {
         YQL_ENSURE(QueryState);
         auto txCtx = GetTxContextForCompilation();
-        auto ev = QueryState->BuildCompileSplittedRequest(CompilationCookie, GUCSettings, txCtx);
+        auto ev = QueryState->BuildCompileSplittedRequest(CompilationCookie, GUCSettings, GetEncodedGUCSettings(), txCtx);
         YDB_LOG_DEBUG("Sending CompileSplittedQuery request",
             {"marker", "KQPSA"},
             {"logPrefix", LogPrefix()},
@@ -970,7 +996,7 @@ public:
             }
 
             auto txCtx = GetTxContextForCompilation();
-            auto ev = QueryState->BuildReCompileRequest(CompilationCookie, GUCSettings, txCtx);
+            auto ev = QueryState->BuildReCompileRequest(CompilationCookie, GUCSettings, BuildQueryId(txCtx), txCtx);
             Send(MakeKqpCompileServiceID(SelfId().NodeId()), ev.release(), 0, QueryState->QueryId,
                 QueryState->KqpSessionSpan.GetTraceId());
             return;
@@ -997,7 +1023,7 @@ public:
             if (QueryState->CompileResult->NeedToSplit) {
                 if (!QueryState->HasTxControl()) {
                     YQL_ENSURE(QueryState->GetAction() == NKikimrKqp::QUERY_ACTION_EXECUTE || QueryState->GetAction() == NKikimrKqp::QUERY_ACTION_EXPLAIN);
-                    auto ev = QueryState->BuildSplitRequest(CompilationCookie, GUCSettings);
+                    auto ev = QueryState->BuildSplitRequest(CompilationCookie, GUCSettings, GetEncodedGUCSettings());
                     Send(MakeKqpCompileServiceID(SelfId().NodeId()), ev.release(), 0, QueryState->QueryId,
                         QueryState->KqpSessionSpan.GetTraceId());
                 } else {
@@ -1025,45 +1051,6 @@ public:
         }
 
         OnSuccessCompileRequest();
-    }
-
-    void Handle(TEvKqp::TEvParseResponse::TPtr& ev) {
-        QueryState->SaveAndCheckParseResult(std::move(*ev->Get()));
-        CompileStatement();
-    }
-
-    void CompileStatement() {
-        auto txCtx = GetTxContextForCompilation();
-
-        // quick path
-        if (QueryState->TryGetFromCache(*QueryCache, GUCSettings, Counters, SelfId(), txCtx, QuickPathWarmupAttribution()) && !QueryState->CompileResult->NeedToSplit) {
-            LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
-
-            QueryState->CompileResult->IncUsage();
-            // even if we have successfully compilation result, it doesn't mean anything
-            // in terms of current schema version of the table if response of compilation is from the cache.
-            // because of that, we are forcing to run schema version check
-            if (QueryState->NeedCheckTableVersions()) {
-                auto ev = QueryState->BuildNavigateKeySet();
-                Send(MakeSchemeCacheID(), ev.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
-                return;
-            }
-
-            OnSuccessCompileRequest();
-            return;
-        }
-
-        // TODO: in some cases we could reply right here (e.g. there is uid and query is missing), but
-        // for extra sanity we make extra hop to the compile service, which might handle the issue better
-
-        auto request = QueryState->BuildCompileRequest(CompilationCookie, GUCSettings, txCtx);
-        YDB_LOG_DEBUG("Sending CompileQuery request (statement)",
-            {"marker", "KQPSA"},
-            {"logPrefix", LogPrefix()},
-            {"traceId", TraceId()});
-
-        Send(MakeKqpCompileServiceID(SelfId().NodeId()), request.release(), 0, QueryState->QueryId,
-            QueryState->KqpSessionSpan.GetTraceId());
     }
 
     void Handle(TEvKqp::TEvSplitResponse::TPtr& ev) {
@@ -1095,7 +1082,7 @@ public:
     }
 
     bool WmPostCompileClassify() {
-        auto classifier = QueryState->QueryClassifier;
+        auto classifier = QueryClassifier;
 
         if (!classifier || classifier->GetState() != NWorkloadManager::IQueryClassifier::EState::WaitCompile) {
             return false;
@@ -1165,6 +1152,11 @@ public:
             for (const auto& tx : QueryState->PreparedQuery->GetTransactions()) {
                 for (const auto& secretName : tx->GetSecretNames()) {
                     secureParams.emplace(secretName, "");
+                }
+
+                // Unsafe truncate is executed outside the tasks graph.
+                if (tx->HasUnsafeTruncate()) {
+                    continue;
                 }
 
                 txs.emplace_back(tx, QueryState->QueryData);
@@ -1284,10 +1276,8 @@ public:
     }
 
     void AcquirePersistentSnapshot() {
-        YDB_LOG_DEBUG("Acquire persistent snapshot",
-            {"marker", "KQPSA"},
-            {"logPrefix", LogPrefix()},
-            {"traceId", TraceId()});
+        YDB_LOG_ENSURE(QueryState->UserRequestContext);
+        YDB_LOG_ENSURE(!QueryState->UserRequestContext->IsStreamingQuery);
         QueryState->AcquireSnapshotSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::SessionAcquireSnapshot,
             QueryState->KqpSessionSpan.GetTraceId(), {
                 .Name = "Acquire persistent snapshot",
@@ -1300,7 +1290,20 @@ public:
         auto* snapMgr = CreateKqpSnapshotManager(Settings.Database, timeout);
         auto snapMgrActorId = RegisterWithSameMailbox(snapMgr);
 
-        auto ev = std::make_unique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(QueryState->PreparedQuery->GetQueryTables(), QueryId, std::move(QueryState->Orbit));
+        auto tables = BuildSnapshotTables(*QueryState->PreparedQuery, *QueryState->QueryData);
+        YDB_LOG_DEBUG("Acquire persistent snapshot",
+            {"marker", "KQPSA"},
+            {"logPrefix", LogPrefix()},
+            {"tables", tables.size()},
+            {"boundedTables", CountBoundedTables(tables)},
+            {"traceId", TraceId()});
+        if (QueryState->AcquireSnapshotSpan) {
+            QueryState->AcquireSnapshotSpan
+                .Attribute("tables", static_cast<i64>(tables.size()))
+                .Attribute("bounded_tables", static_cast<i64>(CountBoundedTables(tables)));
+        }
+        auto ev = std::make_unique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(
+            std::move(tables), QueryId, std::move(QueryState->Orbit));
         Send(snapMgrActorId, ev.release(), 0, 0, QueryState->AcquireSnapshotSpan.GetTraceId());
 
         QueryState->TxCtx->SnapshotHandle.ManagingActor = snapMgrActorId;
@@ -1377,6 +1380,15 @@ public:
 
         QueryState->TxCtx->SnapshotHandle.Snapshot = response->Snapshot;
         QueryState->TxCtx->SnapshotHandle.Handle = std::move(response->SnapshotHandle);
+
+        YDB_LOG_ENSURE(QueryState->UserRequestContext);
+        if (QueryState->UserRequestContext->IsStreamingQuery) {
+            // Streaming queries are long-running: the snapshot must not be pinned for
+            // their whole lifetime. Reads at the acquired step stay valid via the
+            // datashard KeepSnapshotTimeout grace window and are executed right away;
+            // per-event lookups use inconsistent reads instead of a stale snapshot.
+            QueryState->TxCtx->SnapshotHandle.Handle = NKqp::TSnapshotHandle();
+        }
 
         // Can reply inside (in case of deferred-only transactions) and become ReadyState
         ExecuteOrDefer();
@@ -1497,7 +1509,7 @@ public:
             QueryState->ImplicitTxId = QueryState->TxId;
         }
         Ydb::Table::TransactionControl control;
-        control.set_commit_tx(QueryState->ProcessingLastStatement() && QueryState->ProcessingLastStatementPart());
+        control.set_commit_tx(QueryState->ProcessingLastStatementPart());
         control.set_tx_id(QueryState->ImplicitTxId->GetValue().GetHumanStr());
         return control;
     }
@@ -1562,13 +1574,131 @@ public:
         return true;
     }
 
+    bool ValidateMvccVersion() {
+        const auto value = QueryState->RequestEv->GetMvccVersion();
+        if (!value) {
+            return true;
+        }
+        if (!QueryState->IsInternalCall()) {
+            ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "x-ydb-mvcc-version is only supported for internal calls");
+            return false;
+        }
+        const auto version = ParseMvccVersion(*value);
+        if (!version) {
+            ReplyQueryError(Ydb::StatusIds::BAD_REQUEST,
+                "Invalid x-ydb-mvcc-version: expected <step>:<txId> with unsigned 64-bit decimal components, "
+                "a finite step, and a nonzero version");
+            return false;
+        }
+        const auto action = QueryState->GetAction();
+        if (action != NKikimrKqp::QUERY_ACTION_EXECUTE && action != NKikimrKqp::QUERY_ACTION_EXECUTE_PREPARED) {
+            ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "x-ydb-mvcc-version is only supported for query execution");
+            return false;
+        }
+        switch (QueryState->GetType()) {
+            case NKikimrKqp::QUERY_TYPE_SQL_DML:
+            case NKikimrKqp::QUERY_TYPE_AST_DML:
+            case NKikimrKqp::QUERY_TYPE_PREPARED_DML:
+                if (!QueryState->HasTxControl()
+                    || (QueryState->GetTxControl().has_begin_tx()
+                        && !QueryState->GetTxControl().begin_tx().has_snapshot_read_only()))
+                {
+                    ReplyQueryError(Ydb::StatusIds::BAD_REQUEST,
+                        "x-ydb-mvcc-version requires a snapshot-read-only transaction");
+                    return false;
+                }
+                break;
+            default:
+                ReplyQueryError(Ydb::StatusIds::BAD_REQUEST,
+                    "x-ydb-mvcc-version is only supported for Table Service data queries");
+                return false;
+        }
+        QueryState->ExternalMvccVersion = *version;
+        return true;
+    }
+
+    bool ApplyMvccVersion() {
+        if (!QueryState->ExternalMvccVersion) {
+            return true;
+        }
+
+        auto& txCtx = *QueryState->TxCtx;
+        if (txCtx.EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_SNAPSHOT_RO) {
+            ReplyQueryError(Ydb::StatusIds::BAD_REQUEST,
+                "x-ydb-mvcc-version requires a snapshot-read-only transaction");
+            return false;
+        }
+        for (const auto& tx : QueryState->PreparedQuery->GetPhysicalQuery().GetTransactions()) {
+            if (tx.GetHasEffects() || tx.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME) {
+                ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "x-ydb-mvcc-version does not support writes");
+                return false;
+            }
+        }
+
+        const auto& version = *QueryState->ExternalMvccVersion;
+        const IKqpGateway::TKqpSnapshot snapshot(version.Step, version.TxId);
+        const bool continuing = QueryState->HasTxControl() && QueryState->GetTxControl().has_tx_id();
+        if (continuing || txCtx.GetSnapshot().IsValid()) {
+            if (!(txCtx.GetSnapshot() == snapshot)) {
+                ReplyQueryError(Ydb::StatusIds::BAD_REQUEST,
+                    "x-ydb-mvcc-version cannot change the snapshot of an existing transaction");
+                return false;
+            }
+        } else {
+            // Retention belongs to the caller; do not acquire a handle or a managing actor.
+            txCtx.SnapshotHandle.Snapshot = snapshot;
+        }
+        return true;
+    }
+
+    void SetBackupReadHint() {
+        const auto& request = *QueryState->RequestEv;
+        auto& hints = QueryState->UserRequestContext->ReadHints;
+        const auto backupReadHint = NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY;
+        hints &= ~backupReadHint;
+        const auto& user = request.GetUserToken();
+        if (QueryState->IsInternalCall()
+            && request.GetRequestType() == NRequestTypes::ChecksumTable
+            && user
+            && user->GetUserSID() == BUILTIN_ACL_METADATA
+            && !QueryState->ExternalMvccVersion) {
+            hints |= backupReadHint;
+        }
+    }
+
     bool PrepareQueryContext() {
         YQL_ENSURE(QueryState);
         if (!PrepareQueryTransaction()) {
             return false;
         }
+        if (!ApplyMvccVersion()) {
+            return false;
+        }
 
+        SetBackupReadHint();
         const NKqpProto::TKqpPhyQuery& phyQuery = QueryState->PreparedQuery->GetPhysicalQuery();
+
+        const bool allowModifications = QueryState->IsInternalCall() || QueryState->IsCreateTableAs()
+            || AppData()->FeatureFlags.GetEnableClientModifications();
+        if (!allowModifications) {
+            for (const auto& op : phyQuery.GetTableOps()) {
+                if (TYdbOperation(op.GetOperation()) & KikimrModifyOps()) {
+                    const TPosition pos(op.GetPosition().GetColumn(), op.GetPosition().GetRow());
+                    std::vector<TIssue> issues{YqlIssue(pos, TIssuesIds::KIKIMR_PRECONDITION_FAILED,
+                        "Client data writes are disabled")};
+                    ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "", MessageFromIssues(issues));
+                    return false;
+                }
+            }
+
+            // Unsafe truncate is represented by a sink and has no entry in TableOps.
+            for (const auto& tx : phyQuery.GetTransactions()) {
+                if (FindTableTruncateSink(tx)) {
+                    ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Client data writes are disabled");
+                    return false;
+                }
+            }
+        }
 
         auto checkSchemeTx = [&]() {
             for (const auto &tx : phyQuery.GetTransactions()) {
@@ -1589,7 +1719,7 @@ public:
                 return false;
             }
         } else {
-            AFL_ENSURE(checkSchemeTx());
+            YDB_LOG_ENSURE(checkSchemeTx());
         }
 
         if (phyQuery.HasEnableHtapTx()) {
@@ -1602,7 +1732,7 @@ public:
                 return false;
             }
         } else {
-            AFL_ENSURE(checkSchemeTx());
+            YDB_LOG_ENSURE(checkSchemeTx());
         }
 
         // Only modes that promise repeatable reads are aborted: the rest are documented to
@@ -1644,14 +1774,11 @@ public:
             }
         }
 
-        const bool hasOlapWrite = ::NKikimr::NKqp::HasOlapTableWriteInTx(phyQuery);
-        const bool hasOltpWrite = ::NKikimr::NKqp::HasOltpTableWriteInTx(phyQuery);
-        const bool hasOlapRead = ::NKikimr::NKqp::HasOlapTableReadInTx(phyQuery);
-        const bool hasOltpRead = ::NKikimr::NKqp::HasOltpTableReadInTx(phyQuery);
-        QueryState->TxCtx->HasOlapTable |= hasOlapWrite || hasOlapRead;
-        QueryState->TxCtx->HasOltpTable |= hasOltpWrite || hasOltpRead;
-        QueryState->TxCtx->HasTableWrite |= hasOlapWrite || hasOltpWrite;
-        QueryState->TxCtx->HasTableRead |= hasOlapRead || hasOltpRead;
+        const auto& access = QueryState->PreparedQuery->GetTableAccess();
+        QueryState->TxCtx->HasOlapTable |= access.HasOlapWrite || access.HasOlapRead;
+        QueryState->TxCtx->HasOltpTable |= access.HasOltpWrite || access.HasOltpRead;
+        QueryState->TxCtx->HasTableWrite |= access.HasOlapWrite || access.HasOltpWrite;
+        QueryState->TxCtx->HasTableRead |= access.HasOlapRead || access.HasOltpRead;
 
         if (QueryState->TxCtx->EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_SERIALIZABLE
                 && QueryState->TxCtx->EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_STRICT_SERIALIZABLE
@@ -1728,14 +1855,6 @@ public:
         try {
             const auto& parameters = QueryState->GetYdbParameters();
             QueryState->QueryData->ParseParameters(parameters);
-            if (QueryState->CompileResult && QueryState->CompileResult->GetAst() && QueryState->CompileResult->GetAst()->PgAutoParamValues) {
-                const auto& params = dynamic_cast<TKqpAutoParamBuilder*>(QueryState->CompileResult->GetAst()->PgAutoParamValues.Get())->Values;
-                for(const auto& [name, param] : params) {
-                    if (!parameters.contains(name)) {
-                        QueryState->QueryData->AddTypedValueParam(name, param);
-                    }
-                }
-            }
         } catch(const yexception& ex) {
             ythrow TRequestFail(Ydb::StatusIds::BAD_REQUEST) << ex.what();
         } catch(const TMemoryLimitExceededException&) {
@@ -1773,7 +1892,7 @@ public:
             request.OutputChunkMaxSize = queryState->GetOutputChunkMaxSize();
             if (Y_LIKELY(queryState->PreparedQuery)) {
                 ui64 resultSetsCount = queryState->PreparedQuery->GetPhysicalQuery().ResultBindingsSize();
-                request.AllowTrailingResults = (resultSetsCount == 1 && queryState->Statements.size() <= 1);
+                request.AllowTrailingResults = (resultSetsCount == 1);
                 request.AllowTrailingResults &= (QueryState->RequestEv->GetSupportsStreamTrailingResult());
                 request.DisablePessimisticLocks =
                     queryState->PreparedQuery->GetPhysicalQuery().GetDisablePessimisticLocks();
@@ -1822,7 +1941,7 @@ public:
     IKqpGateway::TExecPhysicalRequest PrepareGenericRequest(TKqpQueryState *queryState) {
         auto request = PrepareBaseRequest(queryState, queryState->TxCtx->TxAlloc);
 
-        AFL_ENSURE(queryState);
+        YDB_LOG_ENSURE(queryState);
         request.Snapshot = queryState->TxCtx->GetSnapshot();
         request.IsolationLevel = *queryState->TxCtx->EffectiveIsolationLevel;
 
@@ -1832,7 +1951,7 @@ public:
     IKqpGateway::TExecPhysicalRequest PrepareRequest(const TKqpPhyTxHolder::TConstPtr& tx, bool literal,
         TKqpQueryState *queryState)
     {
-        AFL_ENSURE(queryState && QueryState);
+        YDB_LOG_ENSURE(queryState && QueryState);
         if (literal) {
             YQL_ENSURE(tx);
             return PrepareLiteralRequest(QueryState.get());
@@ -1858,38 +1977,30 @@ public:
 
     bool CheckTransactionLocks(const TKqpPhyTxHolder::TConstPtr& tx) {
         const auto& txCtx = *QueryState->TxCtx;
-        AFL_ENSURE(txCtx.TxManager);
+        YDB_LOG_ENSURE(txCtx.TxManager);
         const bool broken = !!txCtx.TxManager->GetLockIssue();
 
-        if ((!txCtx.DeferredEffects.Empty() || txCtx.HasUnflushedEffectsInBuffer) && broken) {
+        if ((txCtx.TxHasEffects() && broken) || txCtx.TxManager->BrokenLocks()) {
             EmitVictimTliLog(
                 txCtx.TxManager->GetVictimQuerySpanId(),
                 std::nullopt,
                 txCtx.TxManager->GetBrokenLocksCount());
-            ReplyQueryError(Ydb::StatusIds::ABORTED, "tx has deferred effects, but locks are broken",
-                MessageFromIssues(std::vector<TIssue>{*txCtx.TxManager->GetLockIssue()}));
+
+            if ((!txCtx.DeferredEffects.Empty() || txCtx.HasUnflushedEffectsInBuffer) && broken) {
+                ReplyQueryError(Ydb::StatusIds::ABORTED, "tx has deferred effects, but locks are broken",
+                    MessageFromIssues(std::vector<TIssue>{*txCtx.TxManager->GetLockIssue()}));
+            } else if (txCtx.TxHasEffects() && broken) {
+                ReplyQueryError(Ydb::StatusIds::ABORTED, "tx has effects, but locks are broken",
+                    MessageFromIssues(std::vector<TIssue>{*txCtx.TxManager->GetLockIssue()}));
+            } else {
+                YDB_LOG_ENSURE(txCtx.TxManager->BrokenLocks());
+                ReplyQueryError(Ydb::StatusIds::ABORTED, "transaction locks invalidated",
+                    MessageFromIssues(std::vector<TIssue>{*txCtx.TxManager->GetLockIssue()}));
+            }
             return false;
         }
 
-        if (tx && tx->GetHasEffects() && broken) {
-            EmitVictimTliLog(
-                txCtx.TxManager->GetVictimQuerySpanId(),
-                std::nullopt,
-                txCtx.TxManager->GetBrokenLocksCount());
-            ReplyQueryError(Ydb::StatusIds::ABORTED, "tx has effects, but locks are broken",
-                MessageFromIssues(std::vector<TIssue>{*txCtx.TxManager->GetLockIssue()}));
-            return false;
-        }
-
-        if (txCtx.TxManager->BrokenLocks()) {
-            EmitVictimTliLog(
-                txCtx.TxManager->GetVictimQuerySpanId(),
-                std::nullopt,
-                txCtx.TxManager->GetBrokenLocksCount());
-            ReplyQueryError(Ydb::StatusIds::ABORTED, "transaction locks invalidated",
-                MessageFromIssues(std::vector<TIssue>{*txCtx.TxManager->GetLockIssue()}));
-            return false;
-        }
+        YDB_LOG_ENSURE(!tx || !tx->GetHasEffects() || !broken);
 
         return true;
     }
@@ -1925,13 +2036,13 @@ public:
         }
 
         const auto& phyQuery = QueryState->PreparedQuery->GetPhysicalQuery();
-        if (IsBatchQuery(phyQuery)) {
+        if (QueryState->PreparedQuery->IsBatchQuery()) {
             ReplyQueryError(Ydb::StatusIds::UNSUPPORTED, "Save state of query is not supported for batch queries");
             return false;
         }
 
         if (QueryState->IsSplitted()) {
-            ReplyQueryError(Ydb::StatusIds::UNSUPPORTED, "Save state of query is not supported for perstatement query execution");
+            ReplyQueryError(Ydb::StatusIds::UNSUPPORTED, "Save state of query is not supported for split queries");
             return false;
         }
 
@@ -1950,17 +2061,7 @@ public:
 
         for (size_t i = 0; i + 1 < txCount; ++i) {
             const auto tx = QueryState->PreparedQuery->GetPhyTx(i);
-            bool hasWrites = tx->GetHasEffects();
-            if (!hasWrites) {
-                for (const auto& stage : tx->GetStages()) {
-                    if (stage.SinksSize() || stage.OutputTransformsSize()) {
-                        hasWrites = true;
-                        break;
-                    }
-                }
-            }
-
-            if (hasWrites) {
+            if (HasWrites(*tx)) {
                 ReplyQueryError(Ydb::StatusIds::UNSUPPORTED, "Save state of query is not supported for queries with intermediate writes");
                 return false;
             }
@@ -1997,6 +2098,11 @@ public:
 
         if (tx->ResultsSize()) {
             ReplyQueryError(Ydb::StatusIds::UNSUPPORTED, "Save state of query is not supported for queries with results");
+            return false;
+        }
+
+        if (tx->HasUnsafeTruncate()) {
+            ReplyQueryError(Ydb::StatusIds::UNSUPPORTED, "Save state of query is not supported for unsafe truncate");
             return false;
         }
 
@@ -2048,11 +2154,13 @@ public:
             return;
         }
 
-        const bool isBatchQuery = IsBatchQuery(QueryState->PreparedQuery->GetPhysicalQuery());
+        const bool isBatchQuery = QueryState->PreparedQuery->IsBatchQuery();
         if (isBatchQuery && (!tx || !tx->IsLiteralTx())) {
             ExecutePartitioned(tx);
         } else if (QueryState->TxCtx->ShouldExecuteDeferredEffects()) {
             ExecuteDeferredEffectsImmediately(tx);
+        } else if (tx && tx->HasUnsafeTruncate()) {
+            ExecuteUnsafeTruncate(tx);
         } else if (auto commit = QueryState->ShouldCommitWithCurrentTx(tx); commit || tx) {
             ExecutePhyTx(tx, commit);
         } else {
@@ -2098,6 +2206,17 @@ public:
 
         SendToPartitionedExecuter(QueryState->TxCtx.Get(), std::move(request));
         QueryState->CurrentTx += 1;
+    }
+
+    void ExecuteUnsafeTruncate(const TKqpPhyTxHolder::TConstPtr& tx) {
+        // Unsafe truncate runs in its own distributed transaction, applied
+        // immediately and never rolled back with the surrounding user transaction.
+        if (QueryState->TxCtx->Readonly) {
+            return ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED,
+                "Unsafe TRUNCATE TABLE cannot be executed in a read-only transaction");
+        }
+
+        SendToUnsafeTruncateExecuter(tx);
     }
 
     void ExecuteDeferredEffectsImmediately(const TKqpPhyTxHolder::TConstPtr& tx) {
@@ -2269,12 +2388,15 @@ public:
             request.AcquireLocksTxId = txCtx.LockHandle.GetLockId();
 
             if (!txCtx.CanDeferEffects()) {
-                request.FlushEffects = true;
+                // Read Committed waits for each writing phase to flush before starting the next phase.
+                // A read uses the same lock id to see those writes on the shards.
+                request.FlushEffects = txCtx.EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW
+                    || HasWrites(*tx);
             } else {
                 // When CanDeferEffects() is true, GetCurrentPhyTx() defers all
                 // effect-only txs (ResultsSize() == 0), so the remaining tx
                 // must have results (RETURNING clause).
-                AFL_ENSURE(tx->ResultsSize() > 0);
+                YDB_LOG_ENSURE(tx->ResultsSize() > 0);
             }
         }
 
@@ -2345,12 +2467,20 @@ public:
         ++QueryState->CurrentTx;
     }
 
-    static ui32 GetResultsCount(const IKqpGateway::TExecPhysicalRequest& req) {
-        ui32 results = 0;
-        for (const auto& transaction : req.Transactions) {
-            results += transaction.Body->ResultsSize();
-        }
-        return results;
+    void SendToUnsafeTruncateExecuter(const TKqpPhyTxHolder::TConstPtr& tx) {
+        YQL_ENSURE(QueryState);
+
+        // The lock id of the user transaction, so the shards spare its locks while breaking
+        // everyone else's. Zero when the truncate is the first statement and no lock exists yet.
+        const ui64 userLockTxId = QueryState->TxCtx->LockHandle.GetLockId();
+
+        auto executerActor = CreateKqpUnsafeTruncateExecuter(
+            tx, SelfId(), Settings.Database, QueryState->UserToken, userLockTxId,
+            QueryState->UserRequestContext->TraceId, QueryState->QueryData->GetAllocState());
+
+        ExecuterId = RegisterWithSameMailbox(executerActor);
+
+        ++QueryState->CurrentTx;
     }
 
     TIntrusivePtr<NACLib::TUserContext> CreateUserContext() {
@@ -2372,7 +2502,6 @@ public:
         bool allowSaveState = false;
         if (QueryState) {
             request.Orbit = std::move(QueryState->Orbit);
-            QueryState->StatementResultSize = GetResultsCount(request);
 
             if (const auto& preparedQuery = QueryState->PreparedQuery) {
                 allowSaveState = !isRollback && QueryState->CurrentTx + 1 == preparedQuery->GetPhysicalQuery().TransactionsSize();
@@ -2385,6 +2514,7 @@ public:
         request.CaFactory_ = CaFactory_;
         request.ResourceManager_ = ResourceManager_;
         request.SaveQueryPhysicalGraph = allowSaveState && QueryState->SaveQueryPhysicalGraph;
+        request.CompiledWithPgCompatibilityDisabled = request.SaveQueryPhysicalGraph && QueryState->GetDisablePgCompatibility();
         request.QueryPhysicalGraph = allowSaveState ? QueryState->QueryPhysicalGraph : nullptr;
         YDB_LOG_DEBUG("Sending to Executer",
             {"marker", "KQPSA"},
@@ -2400,7 +2530,7 @@ public:
             txCtx->TxManager->AddTopicsToShards();
 
             auto alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(
-                __LOCATION__, NKikimr::TAlignedPagePoolCounters(), true, false);
+                __LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
 
             const auto& queryLimitsProto = Settings.TableService.GetQueryLimits();
             const auto& bufferLimitsProto = queryLimitsProto.GetBufferLimits();
@@ -2455,7 +2585,7 @@ public:
             tableIdsForSnapshot = QueryState->GetTableIdsForSnapshot();
         }
 
-        AFL_ENSURE(txCtx->TxManager);
+        YDB_LOG_ENSURE(txCtx->TxManager);
         auto* executerActor = CreateKqpExecuter(
             std::move(request), Settings.Database,
             QueryState ? QueryState->UserToken : TIntrusiveConstPtr<NACLib::TUserToken>(),
@@ -2463,7 +2593,7 @@ public:
             RequestCounters, TExecuterConfig(Settings.MutableExecuterConfig, Settings.TableService, Settings.TliConfig, CreateUserContext()),
             AsyncIoFactory, SelfId(),
             QueryState ? QueryState->UserRequestContext : MakeIntrusive<TUserRequestContext>("", Settings.Database, SessionId),
-            QueryState ? QueryState->StatementResultIndex : 0, FederatedQuerySetup,
+            FederatedQuerySetup,
             nullptr, TPartitionPrunerConfig{}, std::move(tableIdsForSnapshot), txCtx->ShardIdToTableInfo, txCtx->TxManager, txCtx->BufferActorId, /* batchOperationSettings */ Nothing(),
             llvmSettings, Settings.QueryService, ChannelService,
             (QueryState && QueryState->PreparedQuery)
@@ -2496,7 +2626,6 @@ public:
 
         if (QueryState) {
             request.Orbit = std::move(QueryState->Orbit);
-            QueryState->StatementResultSize = GetResultsCount(request);
         }
 
         request.LocksOp = ELocksOp::Commit;
@@ -2535,9 +2664,6 @@ public:
             .UserRequestContext = QueryState
                 ? QueryState->UserRequestContext
                 : MakeIntrusive<TUserRequestContext>("", Settings.Database, SessionId),
-            .StatementResultIndex = QueryState
-                ? QueryState->StatementResultIndex
-                : 0,
             .FederatedQuerySetup = FederatedQuerySetup,
             .GUCSettings = GUCSettings,
             .ShardIdToTableInfo = txCtx->ShardIdToTableInfo,
@@ -2562,10 +2688,22 @@ public:
     void HandleNoop(T&) {
     }
 
+    const TKqpEncodedGUC& GetEncodedGUCSettings() {
+        return EncodedGUCSettings.Get(*GUCSettings);
+    }
+
+    // Encodes GUC settings only when the query needs a key.
+    TMaybe<TKqpQueryId> BuildQueryId(TKqpTransactionContext* txCtx) {
+        if (!QueryState->NeedQueryId()) {
+            return {};
+        }
+        return QueryState->BuildQueryId(GetEncodedGUCSettings(), txCtx);
+    }
+
     void InvalidateQuery() {
         if (QueryState->CompileResult) {
             auto invalidateEv = MakeHolder<TEvKqp::TEvCompileInvalidateRequest>(
-                QueryState->CompileResult->Uid, Settings.DbCounters);
+                QueryState->CompileResult, Settings.DbCounters);
 
             Send(MakeKqpCompileServiceID(SelfId().NodeId()), invalidateEv.Release());
         }
@@ -2654,7 +2792,7 @@ public:
                 executionStats.Swap(&stats);
                 stats = QueryState->QueryStats.ToProto();
                 stats.MutableExecutions()->MergeFrom(executionStats.GetExecutions());
-                ev->Get()->Record.SetQueryPlan(SerializeAnalyzePlan(stats, QueryState->UsedNewRbo(), QueryState->UserRequestContext->PoolId));
+                ev->Get()->Record.SetQueryPlan(SerializeAnalyzePlan(stats, QueryState->UserRequestContext->PoolId));
                 stats.SetDurationUs((TInstant::Now() - QueryState->StartTime).MicroSeconds());
 
                 if (QueryState->GetStatsMode() >= Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL) {
@@ -2942,7 +3080,7 @@ public:
         EmitBreakerLogs(ev);
         EmitDeferredBreakerLogs(ev);
 
-        AFL_ENSURE(QueryState->TxCtx->TxManager);
+        YDB_LOG_ENSURE(QueryState->TxCtx->TxManager);
         QueryState->ParticipantNodes = QueryState->TxCtx->TxManager->GetParticipantNodes();
 
         if (response->GetStatus() != Ydb::StatusIds::SUCCESS) {
@@ -2994,6 +3132,17 @@ public:
 
                 default:
                     break;
+            }
+
+            if (status == Ydb::StatusIds::ABORTED && QueryState->ExternalMvccVersion) {
+                // A new attempt cannot restore a caller-owned snapshot that is no longer readable.
+                for (const auto& issue : issues) {
+                    WalkThroughIssues(issue, false, [&](const TIssue& nested, ui16) {
+                        if (nested.GetCode() == TIssuesIds::KIKIMR_PRECONDITION_FAILED) {
+                            status = Ydb::StatusIds::PRECONDITION_FAILED;
+                        }
+                    });
+                }
             }
 
             ReplyQueryError(status, "", MessageFromIssues(issues));
@@ -3103,7 +3252,7 @@ public:
         } else {
             // No executer to forward to; emit victim TLI stats directly since
             // ProcessExecuterResult (which normally handles this) won't be called.
-            AFL_ENSURE(QueryState->TxCtx->TxManager);
+            YDB_LOG_ENSURE(QueryState->TxCtx->TxManager);
             if (QueryState->TxCtx->TxManager->BrokenLocks()) {
                 auto brokenLockQuerySpanId = QueryState->TxCtx->TxManager->GetVictimQuerySpanId();
                 auto victimCount = QueryState->TxCtx->TxManager->GetBrokenLocksCount();
@@ -3127,10 +3276,10 @@ public:
                 {"traceId", TraceId()});
         }
 
-        AFL_ENSURE(ExecuterId); // ExecuterId can't be empty during cleanup if TransactionsToBeAborted is not empty.
+        YDB_LOG_ENSURE(ExecuterId); // ExecuterId can't be empty during cleanup if TransactionsToBeAborted is not empty.
 
         const auto& txCtx = CleanupCtx->TransactionsToBeAborted.front();
-        AFL_ENSURE(txCtx);
+        YDB_LOG_ENSURE(txCtx);
         if (txCtx->BufferActorId != ev->Sender) {
             YDB_LOG_ERROR("Ignored error. Current BufferActorId is not sender",
                 {"marker", "KQPSA"},
@@ -3192,6 +3341,7 @@ public:
             stats->Compilation->FromCache = (QueryState->CompileStats.FromCache);
             stats->Compilation->DurationUs = (QueryState->CompileStats.DurationUs);
             stats->Compilation->CpuTimeUs = (QueryState->CompileStats.CpuTimeUs);
+            stats->Compilation->UsedNewRbo = QueryState->CompileResult->UsedNewRbo;
         }
 
         if (IsExecuteAction(QueryState->GetAction())) {
@@ -3229,7 +3379,7 @@ public:
         if (QueryState->ReportStats()) {
             auto stats = QueryState->QueryStats.ToProto();
             if (QueryState->GetStatsMode() >= Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL) {
-                response->SetQueryPlan(SerializeAnalyzePlan(stats, QueryState->UsedNewRbo(), QueryState->UserRequestContext->PoolId));
+                response->SetQueryPlan(SerializeAnalyzePlan(stats, QueryState->UserRequestContext->PoolId));
                 if (const auto compileResult = QueryState->CompileResult) {
                     if (const auto preparedQuery = compileResult->PreparedQuery) {
                         if (const auto& queryAst = preparedQuery->GetPhysicalQuery().GetQueryAst()) {
@@ -3281,6 +3431,17 @@ public:
                 response->SetEffectivePoolId(NResourcePool::DEFAULT_POOL_ID);
             } else {
                 response->SetEffectivePoolId(QueryState->UserRequestContext->PoolId);
+            }
+        }
+        if (!QueryState->RequestEv) {
+            return;
+        }
+        if (auto updater = QueryState->RequestEv->GetWmSessionUpdater()) {
+            const auto state = updater->GetState();
+            response->SetWmState(NWorkloadManager::WmStateToProto(state));
+            const auto classifiedBy = updater->GetClassifiedBy();
+            if (!classifiedBy.empty()) {
+                response->SetWmClassifiedBy(classifiedBy);
             }
         }
     }
@@ -3456,12 +3617,12 @@ public:
         QueryResponse = std::move(resEv);
 
 
-        ProcessNextStatement();
+        ProcessNextStatementPart();
     }
 
-    void ProcessNextStatement() {
+    void ProcessNextStatementPart() {
         if (AdministrativeTerminationReason) {
-            if (!QueryState->ProcessingLastStatementPart() || !QueryState->ProcessingLastStatement()) {
+            if (!QueryState->ProcessingLastStatementPart()) {
                 ReplyQueryError(Ydb::StatusIds::CANCELLED, AdministrativeTerminationReason);
             } else {
                 // Keep the result of a completed operation, including a committed write.
@@ -3473,12 +3634,7 @@ public:
             return;
         }
 
-        if (QueryState->ProcessingLastStatement()) {
-            Cleanup();
-            return;
-        }
-        QueryState->PrepareNextStatement();
-        CompileStatement();
+        Cleanup();
     }
 
     void ReplyQueryCompileError() {
@@ -3960,7 +4116,7 @@ public:
                 {"traceId", TraceId()});
 
             for (const auto& txCtx : CleanupCtx->TransactionsToBeAborted) {
-                AFL_ENSURE(txCtx);
+                YDB_LOG_ENSURE(txCtx);
                 // Terminate BufferActors without waiting
                 TerminateBufferActor(txCtx);
             }
@@ -4034,6 +4190,7 @@ public:
             ExecuterId = TActorId{};
             bool doNotKeepSession = QueryState && !QueryState->KeepSession;
             QueryState.reset();
+            QueryClassifier.reset();
             if (doNotKeepSession) {
                 // TEvCloseSessionRequest was received in final=false CleanupState, so actor should rerun Cleanup with final=true
                 CleanupAndPassAway();
@@ -4216,7 +4373,6 @@ public:
 
                 // forgotten messages from previous aborted request
                 hFunc(TEvKqp::TEvCompileResponse, Handle);
-                hFunc(TEvKqp::TEvParseResponse, Handle);
                 hFunc(TEvKqp::TEvSplitResponse, Handle);
                 hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
 
@@ -4470,6 +4626,7 @@ private:
     TActorId ExecuterId;
 
     std::shared_ptr<TKqpQueryState> QueryState;
+    std::shared_ptr<NWorkloadManager::IQueryClassifier> QueryClassifier;
     std::unique_ptr<TKqpCleanupCtx> CleanupCtx;
     ui32 QueryId = 0;
     ui64 LastAcceptedWmAdmissionQueryId = 0;
@@ -4488,6 +4645,7 @@ private:
     std::shared_ptr<std::atomic<bool>> CompilationCookie;
 
     TGUCSettings::TPtr GUCSettings;
+    TKqpEncodedGUCSettings EncodedGUCSettings;
     std::shared_ptr<NYql::NDq::IDqChannelService> ChannelService;
     TIntrusivePtr<NACLib::TUserContext> UserCtx;
 };

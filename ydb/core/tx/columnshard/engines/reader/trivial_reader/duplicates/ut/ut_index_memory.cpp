@@ -84,7 +84,7 @@ TSchemaBundle MakeSchemaWithBloom() {
     auto indexInfo = TIndexInfo::BuildFromProto(1, proto, TTestStoragesManager::GetInstance(), cache);
     UNIT_ASSERT(indexInfo);
     auto indexInfoCache = std::make_shared<TObjectCache<TSchemaVersionId, TIndexInfo>>();
-    auto entry = indexInfoCache->Upsert(TSchemaVersionId(1, 1), std::move(*indexInfo));
+    auto entry = indexInfoCache->GetOrInsert(TSchemaVersionId(1, 1), std::move(*indexInfo));
     auto versionedIndex = std::make_shared<TVersionedIndex>();
     versionedIndex->AddIndex(TSnapshot(1, 1), std::move(entry));
     return TSchemaBundle{ versionedIndex, versionedIndex->GetLastSchema() };
@@ -103,14 +103,15 @@ ui64 ReservedMemory(NTrivial::TPortionDataSource& source, const THashMap<ui32, N
 
 NArrow::NSSA::IDataSource::TFetchIndexContext IndexFetch(const NArrow::NSSA::TIndexCheckOperation::EOperation operation) {
     NArrow::NSSA::IDataSource::TFetchIndexContext::TOperationsBySubColumn operations;
-    operations.Add("", NArrow::NSSA::TIndexCheckOperation(operation, true));
+    operations.Add({}, NArrow::NSSA::TIndexCheckOperation(operation, true));
     return NArrow::NSSA::IDataSource::TFetchIndexContext(PkColumnId, operations);
 }
 
 NArrow::NSSA::IDataSource::TFetchIndexContext IndexFetchPaths(const std::vector<TString>& paths) {
     NArrow::NSSA::IDataSource::TFetchIndexContext::TOperationsBySubColumn operations;
     for (const auto& path : paths) {
-        operations.Add(path, NArrow::NSSA::TIndexCheckOperation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true));
+        operations.Add(NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName::Parse(path),
+            NArrow::NSSA::TIndexCheckOperation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true));
     }
     return NArrow::NSSA::IDataSource::TFetchIndexContext(PkColumnId, operations);
 }

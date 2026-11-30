@@ -1,6 +1,8 @@
 #include "distconf_invoke.h"
+#include "distconf_quorum.h"
 #include "node_warden_impl.h"
 
+#include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/config/validation/validators.h>
 #include <ydb/core/mind/bscontroller/bsc.h>
 
@@ -13,6 +15,8 @@
 #include <library/cpp/protobuf/json/proto2json.h>
 #include <library/cpp/streams/zstd/zstd.h>
 
+#include <google/protobuf/util/message_differencer.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
 namespace NKikimr::NStorage {
@@ -20,6 +24,26 @@ namespace NKikimr::NStorage {
     using TInvokeRequestHandlerActor = TDistributedConfigKeeper::TInvokeRequestHandlerActor;
 
     namespace {
+        bool IsDisablingDistconf(const NKikimrBlobStorage::TStorageConfig& config) {
+            return !config.GetSelfManagementConfig().GetEnabled()
+                && config.GetPrevConfig().GetSelfManagementConfig().GetEnabled();
+        }
+
+        bool IsGenerationOnlySuccessor(const NKikimrBlobStorage::TStorageConfig& config,
+                                       const NKikimrBlobStorage::TStorageConfig& parent) {
+            if (config.GetGeneration() <= parent.GetGeneration() || !config.HasPrevConfig()
+                    || TStorageConfigMeta(config.GetPrevConfig()) != TStorageConfigMeta(parent)) {
+                return false;
+            }
+            using TConfig = NKikimrBlobStorage::TStorageConfig;
+            google::protobuf::util::MessageDifferencer diff;
+            for (int field : {TConfig::kGenerationFieldNumber, TConfig::kFingerprintFieldNumber,
+                    TConfig::kPrevConfigFieldNumber}) {
+                diff.IgnoreField(TConfig::descriptor()->FindFieldByNumber(field));
+            }
+            return diff.Compare(config, parent);
+        }
+
         YAML::Node Json2Yaml(const NJson::TJsonValue& json) {
             YAML::Node res;
 
@@ -262,7 +286,69 @@ namespace NKikimr::NStorage {
             {"selfId", SelfId()});
     }
 
+    void TInvokeRequestHandlerActor::HandleWakeup(STFUNC_SIG) {
+        if (ev->Cookie == DataCenterRetryCookie) {
+            if (DataCenterReconciliationDeadline) {
+                SendDataCenterSnapshot();
+            }
+            return;
+        }
+        if (ev->Cookie == DataCenterTimeoutCookie) {
+            if (DataCenterReconciliationDeadline && TActivationContext::Monotonic() >= DataCenterReconciliationDeadline) {
+                if (DataCenterPreflight) {
+                    throw TExError() << "Timed out waiting for BSC to acknowledge the previous DC state snapshot";
+                }
+                throw TExError() << "Timed out waiting for BSC to acknowledge the committed DC state snapshot";
+            }
+            return;
+        }
+        if (ev->Cookie == VStatusTimeoutCookie) {
+            if (!PendingVDiskIds.empty()) {
+                if (DropAllDonorsBase) {
+                    throw TExRace() << "Timed out waiting for the donor recipient status";
+                }
+                throw TExError() << "Timed out waiting for VDisk status before group reassignment";
+            }
+            return;
+        }
+        if (ev->Cookie == ConfigValidationTimeoutCookie) {
+            if (WaitingForConfigValidation) {
+                throw TExError() << "Timed out waiting for BSC or Console before config proposition"
+                    << (ControllerOp == EControllerOp::OTHER ? "" : "; BSC request may already be applied");
+            }
+            return;
+        }
+        HandleWakeup();
+    }
+
     void TInvokeRequestHandlerActor::HandleWakeup() {
+        if (RecoveryProposition) {
+            return;
+        }
+        if (ConfigAwaitingCommit) {
+            const auto now = TActivationContext::Monotonic();
+            if (now >= CommitConfirmationDeadline) {
+                if (!ScatterTasks.empty()) {
+                    return;
+                }
+                return RetrySelfHealConfirmationOrFinish(TResult::NO_QUORUM,
+                    "Committed configuration quorum was not confirmed; update may already be applied");
+            }
+            if (Self->Scepter && IsDisablingDistconf(*ConfigAwaitingCommit)
+                    && now >= CommitConfirmationDeadline - CommitConfirmationTimeout + NextDisableRetryOffset
+                    && Self->StorageConfig == ConfigAwaitingCommit && Self->CommittedStorageConfig
+                    && TStorageConfigMeta(*Self->CommittedStorageConfig) == TStorageConfigMeta(*ConfigAwaitingCommit)) {
+                NextDisableRetryOffset *= 2;
+                InvokeOtherActor(*Self, &TDistributedConfigKeeper::FanOutReversePush, Self->CommittedStorageConfig.get(), true);
+            }
+            if (ScatterTasks.empty()) {
+                CollectCommittedConfig();
+            }
+            TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+                                                                              SelfId(), {}, nullptr, 0));
+            return;
+        }
+
         YDB_LOG_DEBUG("FetchStorageConfig: timed out",
             {"marker", "NWDC87"},
             {"selfId", SelfId()});
@@ -298,6 +384,23 @@ namespace NKikimr::NStorage {
         TActivationContext::Send(handle.release());
     }
 
+    NKikimrConfig::TBridgeConfig GetMergedBridgeConfig(const NJson::TJsonValue& mainConfig,
+            const NJson::TJsonValue *storageConfig, bool allowUnknownFields) {
+        NJson::TJsonValue json(NJson::JSON_MAP);
+        for (const NJson::TJsonValue *item : {&mainConfig, storageConfig}) {
+            const NJson::TJsonValue *config;
+            const NJson::TJsonValue *bridgeConfig;
+            if (item && item->GetValuePointer("config", &config) &&
+                    config->GetValuePointer("bridge_config", &bridgeConfig)) {
+                json["bridge_config"] = *bridgeConfig;
+                break; // main config has precedence, the same way as when the node starts
+            }
+        }
+        NKikimrConfig::TAppConfig appConfig;
+        NYaml::Parse(json, NYaml::GetJsonToProtoConfig(allowUnknownFields), appConfig, false);
+        return appConfig.GetBridgeConfig();
+    }
+
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
         RunCommonChecks();
 
@@ -317,6 +420,9 @@ namespace NKikimr::NStorage {
         if (!NewYaml && !NewStorageYaml) {
             if (request.HasSwitchDedicatedStorageSection()) {
                 throw TExError() << "Switching dedicated storage section mode without providing any new config";
+            } else if (!IsDryRun && Self->StorageConfig->GetGeneration()
+                    && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {
+                return StartCommitConfirmation();
             } else { // finish this request prematurely: no configs are actually changed
                 return Finish(TResult::OK, std::nullopt);
             }
@@ -325,6 +431,7 @@ namespace NKikimr::NStorage {
         // start deriving a config from current one
         TString state;
         NKikimrBlobStorage::TStorageConfig config(*Self->StorageConfig);
+        bool pileListChanged = false;
 
         try {
             auto load = [&](const TString& yaml, ui64& version, const char *expectedKind) {
@@ -383,6 +490,33 @@ namespace NKikimr::NStorage {
                     throw TExError() << "Error while deriving StorageConfig: " << errorReason;
                 }
             }
+
+            // nodes take bridge config from the main config merged with the storage one, so piles are checked against
+            // this view whichever of the configs is replaced; bridged cluster can't lose its bridge config
+            if (config.HasClusterState()) {
+                state = "checking bridge config";
+                auto parse = [](const TString& yaml) { return NYaml::Yaml2Json(YAML::Load(yaml), true); };
+                const NJson::TJsonValue currentMain = Self->MainConfigYaml ? parse(Self->MainConfigYaml)
+                    : NJson::TJsonValue();
+                const NJson::TJsonValue currentStorage = Self->StorageConfigYaml ? parse(*Self->StorageConfigYaml)
+                    : NJson::TJsonValue();
+                if (!NewYaml) {
+                    main = currentMain;
+                }
+                const bool dedicatedStorageSection = request.GetDedicatedStorageSectionConfigMode();
+                if (!NewStorageYaml && dedicatedStorageSection) {
+                    storage = currentStorage;
+                }
+                const auto bridgeConfig = GetMergedBridgeConfig(main, dedicatedStorageSection ? &storage : nullptr,
+                    request.GetAllowUnknownFields());
+                // the bridge config of the configs being replaced, to see if positions of piles change
+                const auto currentBridgeConfig = GetMergedBridgeConfig(currentMain,
+                    Self->StorageConfigYaml ? &currentStorage : nullptr, true);
+                if (auto error = UpdatePileRegistry(bridgeConfig, &config, Self->Cfg->BridgeConfig.get(),
+                        Self->MainConfigYaml ? &currentBridgeConfig : nullptr, &pileListChanged)) {
+                    throw TExError() << *error;
+                }
+            }
         } catch (const TExError& ex) {
             throw ex;
         } catch (const std::exception& ex) {
@@ -395,25 +529,61 @@ namespace NKikimr::NStorage {
         // make it proposed one
         ProposedStorageConfig = std::move(config);
 
-        // check if we are enabling distconf by this operation and handle it accordingly
-        if (!Self->SelfManagementEnabled && ProposedStorageConfig.GetSelfManagementConfig().GetEnabled()) {
-            if (IsDryRun) {
-                throw TExError() << "DryRun is not supported when enabling distconf";
-            }
-            ControllerOp = EControllerOp::ENABLE_DISTCONF;
-            TryEnableDistconf(); // collect quorum of configs first to see if we have to do rolling restart of the cluster
-        } else {
-            if (Self->SelfManagementEnabled && !ProposedStorageConfig.GetSelfManagementConfig().GetEnabled()) {
-                ControllerOp = EControllerOp::DISABLE_DISTCONF;
+        auto proceed = [this] {
+            // check if we are enabling distconf by this operation and handle it accordingly
+            if (!Self->SelfManagementEnabled && ProposedStorageConfig.GetSelfManagementConfig().GetEnabled()) {
+                if (IsDryRun) {
+                    throw TExError() << "DryRun is not supported when enabling distconf";
+                }
+                ControllerOp = EControllerOp::ENABLE_DISTCONF;
+                // collect quorum of configs first to see if we have to do rolling restart of the cluster
+                TryEnableDistconf();
             } else {
-                ControllerOp = EControllerOp::OTHER;
+                if (Self->SelfManagementEnabled && !ProposedStorageConfig.GetSelfManagementConfig().GetEnabled()) {
+                    ControllerOp = EControllerOp::DISABLE_DISTCONF;
+                } else {
+                    ControllerOp = EControllerOp::OTHER;
+                }
+                ConnectToController();
             }
-            ConnectToController();
+        };
+
+        const ui32 requiredFeatureLevel = GetRequiredBridgeFeatureLevel(ProposedStorageConfig);
+        if (pileListChanged || requiredFeatureLevel > GetRequiredBridgeFeatureLevel(*Self->StorageConfig)) {
+            // every node connected to the cluster must take pile ids from pile registry; static nodes being removed
+            // from the config, as well as the nodes of piles not allowing connections (INACTIVE and DISCONNECTED ones),
+            // don't take part in the cluster; the ones of lower feature level are refused when their pile is back
+            THashSet<ui32> staticNodeIds;
+            for (const auto& node : Self->StorageConfig->GetAllNodes()) {
+                staticNodeIds.insert(node.GetNodeId());
+            }
+            const auto registry = Self->GetConfigPileRegistry(ProposedStorageConfig);
+            THashSet<ui32> requiredNodeIds;
+            for (const auto& node : ProposedStorageConfig.GetAllNodes()) {
+                const auto bridgePileId = ResolveNodePileId(registry, TNodeLocation(node.GetLocation()));
+                const bool outside = bridgePileId && *bridgePileId && !NBridge::PileStateTraits(NBridge::GetPileState(
+                    ProposedStorageConfig.GetClusterState(), *bridgePileId)).AllowsConnection;
+                if (staticNodeIds.contains(node.GetNodeId()) && !outside) {
+                    requiredNodeIds.insert(node.GetNodeId());
+                }
+                staticNodeIds.insert(node.GetNodeId());
+            }
+            THashSet<ui32> ignoredNodeIds;
+            for (const ui32 nodeId : staticNodeIds) {
+                if (!requiredNodeIds.contains(nodeId)) {
+                    ignoredNodeIds.insert(nodeId);
+                }
+            }
+            RequireBridgeCapability(Max<ui32>(BridgeFeatureLevelPileOps, requiredFeatureLevel),
+                std::move(requiredNodeIds), std::move(ignoredNodeIds),
+                std::move(proceed));
+        } else {
+            proceed();
         }
     }
 
-    void TInvokeRequestHandlerActor::ReplaceStorageConfigResume(const std::optional<TString>& storageConfigYaml,
-            ui64 expectedMainYamlVersion, ui64 expectedStorageYamlVersion, bool enablingDistconf) {
+    void TInvokeRequestHandlerActor::ValidateReplaceStorageConfig(const std::optional<TString>& storageConfigYaml,
+            ui64 expectedMainYamlVersion, ui64 expectedStorageYamlVersion) {
         auto *op = std::get_if<TInvokeExternalOperation>(&Query);
         Y_ABORT_UNLESS(op);
         const auto& request = op->Command.GetReplaceStorageConfig();
@@ -460,6 +630,18 @@ namespace NKikimr::NStorage {
         } else if (auto error = ValidateConfigUpdate(*Self->StorageConfig, ProposedStorageConfig)) {
             throw TExError() << "ReplaceStorageConfig config validation failed: " << *error;
         }
+    }
+
+    void TInvokeRequestHandlerActor::ReplaceStorageConfigResume(const std::optional<TString>& storageConfigYaml,
+            ui64 expectedMainYamlVersion, ui64 expectedStorageYamlVersion, bool enablingDistconf) {
+        ValidateReplaceStorageConfig(storageConfigYaml, expectedMainYamlVersion, expectedStorageYamlVersion);
+
+        auto *op = std::get_if<TInvokeExternalOperation>(&Query);
+        Y_ABORT_UNLESS(op);
+        const auto& request = op->Command.GetReplaceStorageConfig();
+        const bool targetDedicatedStorageSection = request.HasSwitchDedicatedStorageSection()
+            ? request.GetSwitchDedicatedStorageSection()
+            : storageConfigYaml.has_value();
 
         // update main config yaml in the StorageConfig
         if (NewYaml) {
@@ -490,6 +672,7 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfigExecute() {
         Y_ABORT_UNLESS(!LifetimeToken.expired());
+        WaitingForConfigValidation = false;
 
         if (IsDryRun) {
             return Finish(TResult::OK, std::nullopt);
@@ -502,6 +685,158 @@ namespace NKikimr::NStorage {
 
         return StartProposition(&ProposedStorageConfig, /*mindPrev=*/ true, /*propositionBase=*/ nullptr,
             /*fromBootstrap=*/ EnablingDistconf);
+    }
+
+    void TInvokeRequestHandlerActor::StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected) {
+        if (!Self->StorageConfig || !Self->StorageConfig->GetGeneration()) {
+            throw TExNoQuorum() << "No initialized configuration to confirm committed quorum";
+        }
+        const TStorageConfigMeta current(*Self->StorageConfig);
+        if (expected && TStorageConfigMeta(*expected) != current) {
+            auto& op = std::get<TInvokeExternalOperation>(Query);
+            if (!Self->IsCurrentStateStorageSelfHealActor(op.Sender)
+                    || (op.ObservedNewerCommit && *op.ObservedNewerCommit != current)
+                    || !IsGenerationOnlySuccessor(*Self->StorageConfig, *expected)) {
+                throw TExRace() << "Configuration changed before confirming the proposed configuration";
+            }
+            op.ObservedNewerCommit.reset();
+        }
+        if (ControllerPipeId) {
+            NTabletPipe::CloseAndForgetClient(SelfId(), ControllerPipeId);
+        }
+        ConfigAwaitingCommit = Self->StorageConfig;
+        CommitConfirmationDeadline = TActivationContext::Monotonic() + CommitConfirmationTimeout;
+        HandleWakeup();
+    }
+
+    void TInvokeRequestHandlerActor::RetrySelfHealConfirmationOrFinish(TResult::EStatus status, TStringBuf reason) {
+        auto *op = std::get_if<TInvokeExternalOperation>(&Query);
+        const bool retry = ConfigAwaitingCommit && op && Self->IsCurrentStateStorageSelfHealActor(op->Sender);
+        if (retry) {
+            op->SelfHealCommitToConfirm = ConfigAwaitingCommit;
+            InvokeOtherActor(*Self, &TDistributedConfigKeeper::Invoke, TInvokeQuery{std::move(*op)});
+        }
+        Finish(status, reason, {}, !retry);
+    }
+
+    void TInvokeRequestHandlerActor::CollectCommittedConfig() {
+        auto needsRecovery = [this] {
+            return !Self->IsBridged() && (Self->ConfigRecoveryRequired
+                || Self->IsBelowKnownAppliedConfig(*ConfigAwaitingCommit));
+        };
+        auto& op = std::get<TInvokeExternalOperation>(Query);
+        op.FullCommitConfirmationNeeded |= needsRecovery();
+        const bool metadataOnly = !std::exchange(StartWithFullCommitRead, false) && !op.FullCommitConfirmationNeeded;
+        TEvScatter task;
+        task.MutableCollectConfigs()->SetMetadataOnly(metadataOnly);
+        const ui64 recoveryGeneration = Self->ConfigRecoveryGeneration;
+        IssueScatterTask(std::move(task), [this, &op, recoveryGeneration, metadataOnly, needsRecovery](TEvGather *res) {
+            if (TActivationContext::Monotonic() >= CommitConfirmationDeadline) {
+                Send(SelfId(), new TEvents::TEvWakeup);
+            }
+            if (!res->HasCollectConfigs() || res->GetCollectConfigs().GetMetadataOnly() != metadataOnly) {
+                throw TExError() << "Incorrect CollectConfigs response";
+            }
+            const TStorageConfigMeta expected(*ConfigAwaitingCommit);
+            op.FullCommitConfirmationNeeded |= needsRecovery();
+            const auto& committedConfigs = res->GetCollectConfigs().GetCommittedConfigs();
+            const auto& proposedConfigs = res->GetCollectConfigs().GetProposedConfigs();
+            auto observe = [&](const auto& configs) {
+                bool conflict = false;
+                for (const auto& item : configs) {
+                    const auto& config = item.GetConfig();
+                    Self->MaxObservedConfigGeneration = Max(Self->MaxObservedConfigGeneration, config.GetGeneration());
+                    conflict |= config.GetGeneration() == expected.GetGeneration()
+                        && config.GetFingerprint() != expected.GetFingerprint();
+                    op.FullCommitConfirmationNeeded |= config.GetGeneration() > expected.GetGeneration();
+                }
+                op.FullCommitConfirmationNeeded |= conflict;
+                return conflict;
+            };
+            observe(proposedConfigs);
+            if (observe(committedConfigs)) {
+                throw TExError() << "Conflicting committed configurations of generation " << expected.GetGeneration();
+            }
+
+            const bool selfHeal = Self->IsCurrentStateStorageSelfHealActor(op.Sender);
+            auto& newerCommit = op.ObservedNewerCommit;
+            auto extendsStep = [&](const auto& item) {
+                return IsGenerationOnlySuccessor(item.GetConfig(), *ConfigAwaitingCommit);
+            };
+            for (const auto& item : committedConfigs) {
+                const auto& config = item.GetConfig();
+                if (config.GetGeneration() <= expected.GetGeneration()) {
+                    continue;
+                }
+                if (newerCommit && newerCommit->GetGeneration() == config.GetGeneration()
+                        && newerCommit->GetFingerprint() != config.GetFingerprint()) {
+                    throw TExError() << "Conflicting committed configurations of generation " << config.GetGeneration();
+                }
+                if (!selfHeal || (newerCommit && *newerCommit != TStorageConfigMeta(config))
+                        || (!metadataOnly && !extendsStep(item))) {
+                    throw TExRace() << "Newer committed configuration found; update may already be applied";
+                }
+                if (!newerCommit) {
+                    newerCommit.emplace(config);
+                }
+            }
+            if (newerCommit && !selfHeal) {
+                throw TExRace() << "State Storage self-heal was superseded";
+            }
+            if (TStorageConfigMeta(*Self->StorageConfig) != expected) {
+                return RetrySelfHealConfirmationOrFinish(TResult::RACE,
+                    "Configuration changed while confirming committed quorum; update may already be applied");
+            }
+            if (recoveryGeneration != Self->ConfigRecoveryGeneration || (metadataOnly && op.FullCommitConfirmationNeeded)) {
+                return;
+            }
+            std::vector<TSuccessfulDisk> successfulDisks;
+            for (const auto& item : committedConfigs) {
+                if (item.GetConfig().GetGeneration() == expected.GetGeneration()) {
+                    for (const auto& disk : item.GetDisks()) {
+                        successfulDisks.emplace_back(disk.GetNodeId(), disk.GetPath(),
+                            disk.HasGuid() ? std::make_optional(disk.GetGuid()) : std::nullopt);
+                    }
+                }
+            }
+            const bool committedQuorum = HasConfigQuorum(*ConfigAwaitingCommit, successfulDisks,
+                TBridgePileId(), *Self->Cfg);
+            const bool checkRecovery = !Self->IsBridged() && op.FullCommitConfirmationNeeded
+                && (committedQuorum || Self->ConfigRecoveryRequired);
+            if (checkRecovery || newerCommit || (selfHeal && !metadataOnly && std::ranges::any_of(proposedConfigs, extendsStep))) {
+                auto result = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), std::nullopt, true);
+                if (result.ErrorReason || !result.RecoveredConfig) {
+                    return;
+                }
+                if (!checkRecovery || newerCommit) {
+                    const auto& selected = result.RequiresRecoveryProposition ? *result.ConfigToPropose : *result.RecoveredConfig;
+                    if (newerCommit && selected.GetGeneration() < newerCommit->GetGeneration()) {
+                        return;
+                    }
+                    if ((newerCommit && *newerCommit != TStorageConfigMeta(selected))
+                            || (TStorageConfigMeta(selected) != expected
+                                && !IsGenerationOnlySuccessor(selected, *ConfigAwaitingCommit))) {
+                        throw TExRace() << "Recovered configuration does not preserve the State Storage self-heal step";
+                    }
+                }
+                if (result.RequiresRecoveryProposition) {
+                    return StartRecoveryProposition(result);
+                }
+                op.FullCommitConfirmationNeeded = false;
+                const bool targetChanged = TStorageConfigMeta(*result.RecoveredConfig) != expected;
+                if (checkRecovery || targetChanged) {
+                    Self->ConfigRecoveryRequired = false;
+                    InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, *result.RecoveredConfig);
+                }
+                if (targetChanged) {
+                    return RetrySelfHealConfirmationOrFinish(TResult::RACE,
+                        "Configuration changed while confirming committed quorum; update may already be applied");
+                }
+            }
+            if (committedQuorum) {
+                FinishConfigChange();
+            }
+        }, CommitConfirmationDeadline);
     }
 
     void TInvokeRequestHandlerActor::TryEnableDistconf() {
@@ -529,7 +864,30 @@ namespace NKikimr::NStorage {
         });
     }
 
+    void TInvokeRequestHandlerActor::StartDataCenterReconciliation(TStorageConfigMeta config) {
+        DataCenterConfigToConfirm = std::move(config);
+        DataCenterReconciliationDeadline = TActivationContext::Monotonic() + TDuration::Minutes(10);
+        TActivationContext::Schedule(DataCenterReconciliationDeadline, new IEventHandle(TEvents::TSystem::Wakeup, 0,
+            SelfId(), {}, nullptr, DataCenterTimeoutCookie));
+        ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),
+            NTabletPipe::TClientRetryPolicy::WithRetries()));
+        SendDataCenterSnapshot();
+    }
+
+    void TInvokeRequestHandlerActor::SendDataCenterSnapshot() {
+        if (*DataCenterConfigToConfirm != TStorageConfigMeta(*Self->StorageConfig)) {
+            throw TExRace() << "Configuration changed while reconciling DC state with BSC";
+        }
+        auto request = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
+        auto *command = request->Record.MutableRequest()->AddCommand()->MutableDefineDataCenterStates();
+        command->MutableDataCenter()->CopyFrom(Self->StorageConfig->GetDataCenterStates().GetDataCenter());
+        NTabletPipe::SendData(SelfId(), ControllerPipeId, request.release());
+    }
+
     void TInvokeRequestHandlerActor::ConnectToController() {
+        WaitingForConfigValidation = true;
+        TActivationContext::Schedule(TDuration::Minutes(10), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+            SelfId(), {}, nullptr, ConfigValidationTimeoutCookie));
         ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),
             NTabletPipe::TClientRetryPolicy::WithRetries()));
         auto ev = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
@@ -539,6 +897,9 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::Handle(TEvTabletPipe::TEvClientConnected::TPtr ev) {
         auto& msg = *ev->Get();
+        if (msg.ClientId != ControllerPipeId) {
+            return; // the pipe has already been closed
+        }
         YDB_LOG_DEBUG("Received TEvClientConnected",
             {"marker", "NWDC65"},
             {"selfId", SelfId()},
@@ -554,6 +915,9 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev) {
         auto& msg = *ev->Get();
+        if (msg.ClientId != ControllerPipeId) {
+            return; // the pipe has been closed by this actor
+        }
         YDB_LOG_DEBUG("Received TEvClientDestroyed",
             {"marker", "NWDC79"},
             {"selfId", SelfId()},
@@ -564,8 +928,53 @@ namespace NKikimr::NStorage {
         throw TExError() << "Pipe to BSC disconnected";
     }
 
+    std::optional<TInvokeRequestHandlerActor::TBridgePileControllerOp>
+            TInvokeRequestHandlerActor::GetBridgePileControllerOp() const {
+        using T = NKikimrBlobStorage::TEvControllerDistconfRequest;
+        switch (ControllerOp) {
+            case EControllerOp::ADD_BRIDGE_PILE:
+                return TBridgePileControllerOp(BSC_INTERFACE_BRIDGE_PILE_OPS, T::ValidateAddBridgePile, "add piles");
+            case EControllerOp::REMOVE_BRIDGE_PILE:
+                return TBridgePileControllerOp(BSC_INTERFACE_REMOVE_BRIDGE_PILE, T::ValidateRemoveBridgePile,
+                    "remove piles");
+            case EControllerOp::BRIDGE_ROLLBACK:
+                return TBridgePileControllerOp(BSC_INTERFACE_BRIDGE_ROLLBACK, T::ValidateBridgeRollback,
+                    "roll the bridged cluster back");
+            case EControllerOp::UNSET:
+            case EControllerOp::ENABLE_DISTCONF:
+            case EControllerOp::DISABLE_DISTCONF:
+            case EControllerOp::OTHER:
+                return std::nullopt;
+        }
+        Y_UNREACHABLE();
+    }
+
     void TInvokeRequestHandlerActor::Handle(TEvBlobStorage::TEvControllerConfigResponse::TPtr ev) {
         const auto& response = ev->Get()->Record.GetResponse();
+        if (DataCenterReconciliationDeadline) {
+            if (!response.GetSuccess()) {
+                TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+                    SelfId(), {}, nullptr, DataCenterRetryCookie));
+                return;
+            }
+            if (*DataCenterConfigToConfirm != TStorageConfigMeta(*Self->StorageConfig)) {
+                throw TExRace() << "Configuration changed while reconciling DC state with BSC";
+            }
+            std::expected<TDataCenterStates, TString> applied = ParseDataCenterStates(response.GetAppliedDataCenterStates());
+            std::expected<TDataCenterStates, TString> desired = ParseDataCenterStates(Self->StorageConfig->GetDataCenterStates());
+            if (!response.HasAppliedDataCenterStates() || !applied || !desired || *applied != *desired) {
+                throw TExError() << "BSC did not acknowledge the current DC state snapshot";
+            }
+            DataCenterReconciliationDeadline = {};
+            if (DataCenterPreflight) {
+                DataCenterPreflight = false;
+                NTabletPipe::CloseAndForgetClient(SelfId(), ControllerPipeId);
+                return StartProposition(&ProposedStorageConfig);
+            }
+            AppliedDataCenterStates.emplace(response.GetAppliedDataCenterStates());
+            return StartCommitConfirmation();
+        }
+
         YDB_LOG_DEBUG("Received TEvControllerConfigResponse",
             {"marker", "NWDC80"},
             {"selfId", SelfId()},
@@ -576,6 +985,21 @@ namespace NKikimr::NStorage {
 
         auto request = std::make_unique<TEvBlobStorage::TEvControllerDistconfRequest>();
         auto& record = request->Record;
+
+        if (const auto bridgeOp = GetBridgePileControllerOp()) {
+            const auto& [minInterfaceVersion, operation, what] = *bridgeOp;
+            if (response.GetStatus(0).GetInterfaceVersion() < minInterfaceVersion) {
+                throw TExError() << "BS_CONTROLLER is way too old to " << what;
+            }
+            record.SetOperation(operation);
+            BridgePileOpPileId.CopyToProto(&record, &NKikimrBlobStorage::TEvControllerDistconfRequest::SetBridgePileId);
+            if (ControllerOp == EControllerOp::ADD_BRIDGE_PILE) {
+                record.MutableStorageConfig()->PackFrom(ProposedStorageConfig); // with static VDisks in the pile
+            }
+            NTabletPipe::SendData(SelfId(), ControllerPipeId, request.release());
+            return;
+        }
+
         auto *op = std::get_if<TInvokeExternalOperation>(&Query);
         Y_ABORT_UNLESS(op);
         const auto& replaceStorageConfig = op->Command.GetReplaceStorageConfig();
@@ -603,6 +1027,9 @@ namespace NKikimr::NStorage {
                 break;
 
             case EControllerOp::DISABLE_DISTCONF:
+                ValidateReplaceStorageConfig(Self->StorageConfigYaml,
+                    Self->MainConfigYamlVersion ? *Self->MainConfigYamlVersion + 1 : 0,
+                    Self->StorageConfig->GetExpectedStorageYamlVersion());
                 record.SetOperation(NKikimrBlobStorage::TEvControllerDistconfRequest::DisableDistconf);
                 record.SetDryRun(IsDryRun);
                 if (ProposedStorageConfig.HasExpectedStorageYamlVersion()) {
@@ -617,6 +1044,9 @@ namespace NKikimr::NStorage {
                 record.MutableStorageConfig()->PackFrom(ProposedStorageConfig);
                 break;
 
+            case EControllerOp::ADD_BRIDGE_PILE:
+            case EControllerOp::REMOVE_BRIDGE_PILE:
+            case EControllerOp::BRIDGE_ROLLBACK:
             case EControllerOp::UNSET:
                 Y_DEBUG_ABORT();
         }
@@ -652,6 +1082,20 @@ namespace NKikimr::NStorage {
             {"selfId", SelfId()},
             {"record", getRecord()});
 
+        if (GetBridgePileControllerOp()) {
+            if (record.GetStatus() != NKikimrBlobStorage::TEvControllerDistconfResponse::OK) {
+                throw TExError() << (ControllerOp == EControllerOp::ADD_BRIDGE_PILE
+                    ? "Can't add pile to the cluster: BSC can't add parts of its groups to the pile: "
+                    : ControllerOp == EControllerOp::REMOVE_BRIDGE_PILE
+                    ? "Can't remove pile from the cluster: BSC can't delete parts of its groups in the pile: "
+                    : "Can't roll the bridged cluster back: BSC can't make its groups ordinary ones: ")
+                    << record.GetErrorReason();
+            }
+            WaitingForConfigValidation = false;
+            NTabletPipe::CloseAndForgetClient(SelfId(), ControllerPipeId); // BSC is not needed anymore
+            return StartProposition(&ProposedStorageConfig);
+        }
+
         if (const auto& status = record.GetStatus(); status != NKikimrBlobStorage::TEvControllerDistconfResponse::OK) {
             throw TExError() << "Failed to interact with BSC to update configuration"
                 << " Status# " << NKikimrBlobStorage::TEvControllerDistconfResponse::EStatus_Name(status)
@@ -682,6 +1126,9 @@ namespace NKikimr::NStorage {
                 break;
             }
 
+            case EControllerOp::ADD_BRIDGE_PILE:
+            case EControllerOp::REMOVE_BRIDGE_PILE:
+            case EControllerOp::BRIDGE_ROLLBACK:
             case EControllerOp::UNSET:
                 Y_DEBUG_ABORT();
         }
@@ -722,7 +1169,8 @@ namespace NKikimr::NStorage {
         const auto& selfAssemblyUUID = request.GetSelfAssemblyUUID();
         if (Self->StorageConfig->GetGeneration()) {
             if (Self->StorageConfig->GetSelfAssemblyUUID() == selfAssemblyUUID) { // repeated command, it's ok
-                return Finish(TResult::OK, std::nullopt);
+                StartWithFullCommitRead = true;
+                return StartCommitConfirmation();
             } else {
                 throw TExError() << "Bootstrap on already bootstrapped cluster";
             }
@@ -744,6 +1192,11 @@ namespace NKikimr::NStorage {
                 throw TExRace() << "Storage config generation regenerated while collecting configs";
             } else if (auto r = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), selfAssemblyUUID); r.ErrorReason) {
                 throw TExError() << *r.ErrorReason;
+            } else if (r.RequiresRecoveryProposition) {
+                return StartRecoveryProposition(r);
+            } else if (r.RecoveredConfig && r.RecoveredConfig->GetGeneration()
+                    && r.RecoveredConfig->GetSelfAssemblyUUID() != selfAssemblyUUID) {
+                throw TExError() << "Bootstrap on already bootstrapped cluster";
             } else if (r.ConfigToPropose) {
                 // config validation, which is basically done in Console
                 TString mainYaml;
@@ -757,7 +1210,7 @@ namespace NKikimr::NStorage {
                 StartProposition(&r.ConfigToPropose.value(), /*mindPrev=*/ true, /*propositionBase=*/ nullptr,
                     /*fromBootstrap=*/ true);
             } else { // no new proposition has been made
-                Finish(TResult::OK, std::nullopt);
+                StartCommitConfirmation();
             }
         };
 

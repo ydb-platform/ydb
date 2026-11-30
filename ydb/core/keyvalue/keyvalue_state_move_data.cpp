@@ -2,7 +2,8 @@
 
 #include <ydb/core/protos/counters_keyvalue.pb.h>
 #include <ydb/core/base/tablet.h>
-#include <ydb/core/util/stlog.h>
+
+#include <ydb/library/actors/core/log.h>
 
 namespace NKikimr {
 namespace NKeyValue {
@@ -18,6 +19,7 @@ void TKeyValueState::ClearMoveDataBlobMovingStage() {
 }
 
 void TKeyValueState::ClearMoveDataTrashCheckingStage() {
+    MoveDataTrashCheckingVacuumResetGeneration = VacuumResetGeneration;
     MoveDataTrashCheckingVacuumGeneration = {};
     MoveDataTrashCheckingBlobId = TLogoBlobID();
     MoveDataTrashCheckingWaitingForGC = false;
@@ -119,7 +121,7 @@ std::unique_ptr<TEvKeyValue::TEvAdvanceMoveDataResult> TKeyValueState::AdvanceMo
             Dereference(blobId, db, false);
 
             item.LogoBlobId = newBlobId;
-            ++RefCounts[newBlobId];
+            ++GetOrCreateRefCount(newBlobId);
 
             MoveDataBlobMovingIsInProgress = false;
             UpdateKeyValue(*MoveDataKey, record, db);
@@ -243,7 +245,7 @@ std::unique_ptr<TEvKeyValue::TEvAdvanceMoveDataResult> TKeyValueState::BlobCopie
     }
 
     item.LogoBlobId = newBlobId;
-    RefCounts[newBlobId] = 1;
+    GetOrCreateRefCount(newBlobId) = 1;
 
     MoveDataBlobMovingIsInProgress = false;
     UpdateKeyValue(*MoveDataKey, record, db);
@@ -285,6 +287,12 @@ std::unique_ptr<TEvKeyValue::TEvAdvanceMoveDataResult> TKeyValueState::CheckTras
     YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE, "CheckTrash",
         {"keyValue", TabletId},
         {"marker", "KV96"});
+
+    if (MoveDataTrashCheckingVacuumResetGeneration != VacuumResetGeneration) {
+        // A vacuum reset moves blobs between bins and may reuse older generations.
+        // Restart here, after GC has woken the check, to preserve its pending wakeup.
+        ClearMoveDataTrashCheckingStage();
+    }
 
     TSet<TLogoBlobID>* trashBin = &Trash;
 

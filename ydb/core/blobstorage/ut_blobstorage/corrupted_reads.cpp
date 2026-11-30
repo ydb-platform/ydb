@@ -1,7 +1,113 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/scrub/blob_recovery.h>
 #include <ydb/core/util/lz4_data_generator.h>
 
 Y_UNIT_TEST_SUITE(CorruptedReads) {
+    Y_UNIT_TEST(SuppressCorruptedBlobRestoration) {
+        TEnvironmentSetup env(TEnvironmentSetup::TSettings{
+            .NodeCount = 8,
+            .VDiskReplPausedAtStart = true,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        });
+        env.CreateBoxAndPool(1, 1, 0, NKikimrBlobStorage::EPDiskType::NVME);
+        env.Sim(TDuration::Minutes(1));
+        const auto groups = env.GetGroups();
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+        const auto info = env.GetGroupInfo(groups.front());
+        const TString data(1024 * 1024, 'x');
+        const TLogoBlobID fullId(1, 1, 1, 0, data.size(), 0);
+        const TLogoBlobID partId(fullId, 1);
+        const auto writer = env.Runtime->AllocateEdgeActor(1);
+        env.Runtime->WrapInActorContext(writer, [&] {
+            SendToBSProxy(writer, info->GroupID, new TEvBlobStorage::TEvPut(fullId, data, TInstant::Max(),
+                NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticMaxThroughput, /*issueKeepFlag=*/ true));
+        });
+        UNIT_ASSERT_VALUES_EQUAL(env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(writer)->Get()->Status,
+            NKikimrProto::OK);
+        TDataPartSet parts;
+        info->Type.SplitData(TErasureType::CrcModeNone, data, parts);
+        const auto vdiskId = info->GetVDiskInSubgroup(0, fullId.Hash());
+        const auto actorId = info->GetActorId(TVDiskIdShort(vdiskId));
+
+        TIntrusivePtr<TPDiskMockState> state;
+        for (const auto& [pdiskId, ptr] : env.PDiskMockStates) {
+            if (std::get<0>(pdiskId) == actorId.NodeId()) {
+                UNIT_ASSERT(!state);
+                state = ptr;
+            }
+        }
+        UNIT_ASSERT(state);
+        const auto layout = env.SyncQuery<TEvBlobStorage::TEvCaptureVDiskLayoutResult,
+            TEvBlobStorage::TEvCaptureVDiskLayout>(actorId);
+        ui32 corruptedParts = 0;
+        for (const auto& item : layout->Layout) {
+            if (item.BlobId == fullId) {
+                UNIT_ASSERT(item.RecordType == TEvBlobStorage::TEvCaptureVDiskLayoutResult::ERecordType::HugeBlob);
+                const auto& location = item.Location;
+                state->SetCorruptedArea(location.ChunkIdx, location.Offset, location.Offset + location.Size, true);
+                ++corruptedParts;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(corruptedParts, 1);
+
+        auto read = [&](bool suppressRestoration, NKikimrProto::EReplyStatus status, bool expectDoNotKeep) {
+            const auto edge = env.Runtime->AllocateEdgeActor(actorId.NodeId(), __FILE__, __LINE__);
+            auto get = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskId, TInstant::Max(),
+                NKikimrBlobStorage::FastRead, TEvBlobStorage::TEvVGet::EFlags::None, {}, {partId});
+            get->IsInternal = true;
+            get->SuppressCorruptedBlobRestoration = suppressRestoration;
+            // Bypass the queue, which clones TEvVGet without its local flags.
+            auto ev = std::make_unique<IEventHandle>(actorId, edge, get.release());
+            ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
+            env.Runtime->Send(ev.release(), edge.NodeId());
+            const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
+            const auto& record = result->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), 1);
+            const auto& item = record.GetResult(0);
+            UNIT_ASSERT_VALUES_EQUAL(item.GetStatus(), status);
+            UNIT_ASSERT_VALUES_EQUAL(item.GetKeep(), !expectDoNotKeep);
+            UNIT_ASSERT_VALUES_EQUAL(item.GetDoNotKeep(), expectDoNotKeep);
+            if (status == NKikimrProto::OK) {
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->GetBlobData(item).ConvertToString(),
+                    parts.Parts[0].OwnedString.ConvertToString());
+            }
+        };
+        read(true, NKikimrProto::CORRUPTED, false);
+
+        // The first recovery attempt sees a released Keep on peers that cannot supply bytes.
+        // The retry sees the old Keep on the peers that supply the payload.
+        ui32 recoveryAttempts = 0;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (!recoveryAttempts && ev->GetTypeRewrite() == TEvBlobStorage::EvVGetResult) {
+                const auto* recipient = env.Runtime->GetActor(ev->GetRecipientRewrite());
+                if (recipient && recipient->GetActivityType() == NKikimrServices::TActivity::BS_BLOB_RECOVERY_ACTOR) {
+                    for (auto& item : *ev->Get<TEvBlobStorage::TEvVGetResult>()->Record.MutableResult()) {
+                        if (LogoBlobIDFromLogoBlobID(item.GetBlobID()).FullID() == fullId) {
+                            item.SetStatus(NKikimrProto::NODATA);
+                            item.ClearPayload();
+                            item.ClearKeep();
+                            item.SetDoNotKeep(true);
+                        }
+                    }
+                }
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvRecoverBlobResult) {
+                for (const auto& item : ev->Get<TEvRecoverBlobResult>()->Items) {
+                    if (item.BlobId == fullId) {
+                        UNIT_ASSERT_VALUES_EQUAL(item.Status, recoveryAttempts ? NKikimrProto::OK : NKikimrProto::NODATA);
+                        UNIT_ASSERT_VALUES_EQUAL(item.DoNotKeep, recoveryAttempts == 0);
+                        ++recoveryAttempts;
+                    }
+                }
+            }
+            return true;
+        };
+        read(false, NKikimrProto::OK, true);
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(recoveryAttempts, 2);
+        read(true, NKikimrProto::OK, false);
+    }
+
     Y_UNIT_TEST(Basic) {
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
             .NodeCount = 8,

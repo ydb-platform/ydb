@@ -158,7 +158,7 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
         {}
 
         std::string GetAuthInfo() const override {
-            return AuthInfo_.GetFuture().GetValueSync();
+            throw TAuthenticationError("Synchronous credentials access");
         }
 
         NThreading::TFuture<std::string> GetAuthInfoAsync() const override {
@@ -528,6 +528,8 @@ not-base64
             };
 
         client.CreateSession().Apply(handler).GetValueSync();
+        // The final future can be ready before the SDK callback releases its client.
+        driver.Stop(true);
         UNIT_ASSERT_EQUAL(counter, 5);
     }
 

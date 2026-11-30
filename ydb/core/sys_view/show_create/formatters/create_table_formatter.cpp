@@ -4,7 +4,10 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/formats/arrow/accessor/common/const.h>
+#include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/formats/arrow/serializer/parsing.h>
+#include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/tx/columnshard/engines/scheme/defaults/common/scalar.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_parameters.h>
@@ -25,6 +28,9 @@
 #include <util/generic/yexception.h>
 #include <util/string/builder.h>
 
+#include <cmath>
+#include <limits>
+
 namespace NKikimr {
 namespace NSysView {
 
@@ -41,6 +47,26 @@ namespace {
             return descr.GetUniformPartitionsCount();
         }
         return descr.SplitBoundarySize() + 1;
+    }
+
+    bool IsGlobalIndex(const TableIndex& index) {
+        switch (index.type_case()) {
+            case TableIndex::kGlobalIndex:
+            case TableIndex::kGlobalAsyncIndex:
+            case TableIndex::kGlobalUniqueIndex:
+            case TableIndex::kGlobalVectorKmeansTreeIndex:
+            case TableIndex::kGlobalHnswIndex:
+            case TableIndex::kGlobalFulltextPlainIndex:
+            case TableIndex::kGlobalFulltextRelevanceIndex:
+            case TableIndex::kGlobalJsonIndex:
+                return true;
+            case TableIndex::kLocalBloomFilterIndex:
+            case TableIndex::kLocalBloomNgramFilterIndex:
+            case TableIndex::kLocalMinMaxIndex:
+            case TableIndex::TYPE_NOT_SET:
+                return false;
+        }
+        Y_UNREACHABLE();
     }
 }
 
@@ -94,6 +120,16 @@ void TCreateTableFormatter::FormatValue(NYdb::TValueParser& parser, bool isParti
             ythrow TFormatFail(Ydb::StatusIds::UNSUPPORTED, "Unsupported value type for SHOW CREATE TABLE");
     }
 }
+static void FormatFloating(const TString& typeName, const bool isFinite, const TString& value, TStringStream& stream) {
+    if (isFinite) {
+        stream << value;
+        return;
+    }
+    stream << typeName << "(";
+    EscapeString(value, stream);
+    stream << ")";
+}
+
 void TCreateTableFormatter::FormatPrimitive(NYdb::TValueParser& parser) {
     switch (parser.GetPrimitiveType()) {
         case NYdb::EPrimitiveType::Bool: {
@@ -153,15 +189,17 @@ void TCreateTableFormatter::FormatPrimitive(NYdb::TValueParser& parser) {
             break;
         }
         case NYdb::EPrimitiveType::Float: {
-            const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Float, NUdf::TUnboxedValuePod(parser.GetFloat()));
+            const float value = parser.GetFloat();
+            const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Float, NUdf::TUnboxedValuePod(value));
             Y_ENSURE(str.HasValue(), "Failed to convert Float value to string");
-            Stream << TString(str.AsStringRef());
+            FormatFloating("Float", std::isfinite(value), TString(str.AsStringRef()), Stream);
             break;
         }
         case NYdb::EPrimitiveType::Double: {
-            const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Double, NUdf::TUnboxedValuePod(parser.GetDouble()));
+            const double value = parser.GetDouble();
+            const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Double, NUdf::TUnboxedValuePod(value));
             Y_ENSURE(str.HasValue(), "Failed to convert Double value to string");
-            Stream << TString(str.AsStringRef());
+            FormatFloating("Double", std::isfinite(value), TString(str.AsStringRef()), Stream);
             break;
         }
         case NYdb::EPrimitiveType::Utf8: {
@@ -238,6 +276,12 @@ void TCreateTableFormatter::FormatPrimitive(NYdb::TValueParser& parser) {
         case NYdb::EPrimitiveType::DyNumber: {
             Stream << "DyNumber(";
             EscapeString(TString(parser.GetDyNumber()), Stream);
+            Stream << ")";
+            break;
+        }
+        case NYdb::EPrimitiveType::JsonDocument: {
+            Stream << "JsonDocument(";
+            EscapeString(TString(parser.GetJsonDocument()), Stream);
             Stream << ")";
             break;
         }
@@ -326,12 +370,13 @@ TFormatResult TCreateTableFormatter::Format(const TString& tablePath, const TStr
     }
 
     if (!createRequest.indexes().empty()) {
-        Stream << ",\n";
         try {
-            Format(createRequest.indexes(0));
-            for (int i = 1; i < createRequest.indexes().size(); i++) {
-                Stream << ",\n";
-                Format(createRequest.indexes(i));
+            for (const auto& index : createRequest.indexes()) {
+                if (SeparateGlobalIndexes && IsGlobalIndex(index)) {
+                    continue;
+                }
+                Stream << ",\n\t";
+                Format(index);
             }
         } catch (const TFormatFail& ex) {
             return TFormatResult(ex.Status, ex.Error);
@@ -454,6 +499,25 @@ TFormatResult TCreateTableFormatter::Format(const TString& tablePath, const TStr
 
     Stream << ";";
 
+    if (SeparateGlobalIndexes) {
+        try {
+            for (const auto& index : createRequest.indexes()) {
+                if (!IsGlobalIndex(index)) {
+                    continue;
+                }
+                Stream << "\nALTER TABLE ";
+                EscapeName(tablePath, Stream);
+                Stream << " ADD ";
+                Format(index);
+                Stream << ";";
+            }
+        } catch (const TFormatFail& ex) {
+            return TFormatResult(ex.Status, ex.Error);
+        } catch (const yexception& e) {
+            return TFormatResult(Ydb::StatusIds::UNSUPPORTED, e.what());
+        }
+    }
+
     if (!tableDesc.GetCdcStreams().empty()) {
         Y_ENSURE((ui32)tableDesc.GetCdcStreams().size() == persQueues.size(),
             "Number of CDC streams does not match the number of resolved changefeed topic descriptions");
@@ -487,6 +551,7 @@ TFormatResult TCreateTableFormatter::Format(const TString& tablePath, const TStr
                 // Row-table local indexes represented as named scheme objects (e.g. prefix bloom
                 // filter) have no impl table. (Column-table/OLAP local indexes use a separate path.)
                 if (indexDesc.GetType() != NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree
+                    && indexDesc.GetType() != NKikimrSchemeOp::EIndexType::EIndexTypeGlobalHnsw
                     && indexDesc.IndexImplTableDescriptionsSize() > 0) {
                     FormatIndexImplTable(tablePath, indexDesc.GetName(), indexDesc.GetIndexImplTableDescriptions(0));
                 }
@@ -561,7 +626,7 @@ void TCreateTableFormatter::Format(const NKikimrSchemeOp::TColumnDescription& co
 }
 
 void TCreateTableFormatter::Format(const TableIndex& index) {
-    Stream << "\tINDEX ";
+    Stream << "INDEX ";
     EscapeName(index.name(), Stream);
     std::optional<KMeansTreeSettings> kMeansTreeSettings;
     std::optional<FulltextIndexSettings> fulltextIndexSettings;
@@ -583,6 +648,11 @@ void TCreateTableFormatter::Format(const TableIndex& index) {
         case TableIndex::kGlobalVectorKmeansTreeIndex: {
             Stream << " GLOBAL USING vector_kmeans_tree ON ";
             kMeansTreeSettings = index.global_vector_kmeans_tree_index().vector_settings();
+            break;
+        }
+        case TableIndex::kGlobalHnswIndex: {
+            Stream << " GLOBAL USING hnsw ON ";
+            kMeansTreeSettings = index.global_hnsw_index().vector_settings();
             break;
         }
         case Ydb::Table::TableIndex::kGlobalFulltextPlainIndex: {
@@ -642,7 +712,8 @@ void TCreateTableFormatter::Format(const TableIndex& index) {
 
         switch (kMeansTreeSettings->settings().metric()) {
             case Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT:
-                Stream << "similarity=product";
+                // Use the SQL parser's spelling for both HNSW and existing KMeans indexes.
+                Stream << "similarity=inner_product";
                 break;
             case Ydb::Table::VectorIndexSettings::SIMILARITY_COSINE:
                 Stream << "similarity=cosine";
@@ -672,6 +743,12 @@ void TCreateTableFormatter::Format(const TableIndex& index) {
             case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_INT8:
                 Stream << del << "vector_type=\"int8\"";
                 break;
+            case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT4:
+                Stream << del << "vector_type=\"uint4\"";
+                break;
+            case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_INT4:
+                Stream << del << "vector_type=\"int4\"";
+                break;
             case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT8:
                 Stream << del << "vector_type=\"uint8\"";
                 break;
@@ -683,6 +760,12 @@ void TCreateTableFormatter::Format(const TableIndex& index) {
                 break;
             case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_BFLOAT16:
                 Stream << del << "vector_type=\"bfloat16\"";
+                break;
+            case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT8_E4M3:
+                Stream << del << "vector_type=\"float8_e4m3\"";
+                break;
+            case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT8_E5M2:
+                Stream << del << "vector_type=\"float8_e5m2\"";
                 break;
             default:
                 ythrow TFormatFail(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected Ydb::Table::VectorIndexSettings");
@@ -715,6 +798,38 @@ void TCreateTableFormatter::Format(const TableIndex& index) {
         if (kMeansTreeSettings->overlap_ratio() != 0) {
             Stream << del << "overlap_ratio=\"" << kMeansTreeSettings->overlap_ratio() << "\"";
             del = ", ";
+        }
+
+        if (kMeansTreeSettings->has_adaptive_clusters()) {
+            Stream << del << "adaptive_clusters=" << (kMeansTreeSettings->adaptive_clusters() ? "true" : "false");
+            del = ", ";
+        }
+
+        if (kMeansTreeSettings->has_autoupdate()) {
+            Stream << del << "autoupdate=" << (kMeansTreeSettings->autoupdate() ? "true" : "false");
+            del = ", ";
+        }
+
+        if (index.has_global_hnsw_index()) {
+            const auto& vectorSettings = kMeansTreeSettings->settings();
+            if (vectorSettings.has_min_rows()) {
+                Stream << del << "min_rows="
+                    << vectorSettings.min_rows();
+                del = ", ";
+            }
+            if (vectorSettings.has_m()) {
+                Stream << del << "M=" << vectorSettings.m();
+                del = ", ";
+            }
+            if (vectorSettings.has_ef_construction()) {
+                Stream << del << "ef_construction=" << vectorSettings.ef_construction();
+                del = ", ";
+            }
+            if (vectorSettings.has_delta_rows()) {
+                Stream << del << "delta_rows="
+                    << vectorSettings.delta_rows();
+                del = ", ";
+            }
         }
 
         Stream << ")";
@@ -965,6 +1080,11 @@ bool TCreateTableFormatter::Format(const TFamilyDescription& familyDesc) {
 
     if (compression) {
         Stream << del << "COMPRESSION = " << "\"" << compression << "\"";
+        del = ", ";
+    }
+
+    if (familyDesc.HasColumnCodecLevel()) {
+        Stream << del << "COMPRESSION_LEVEL = " << familyDesc.GetColumnCodecLevel();
         del = ", ";
     }
 
@@ -1347,6 +1467,24 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
     const auto& pqConfig = persQueue.GetPQTabletConfig();
     const auto& partitionConfig = pqConfig.GetPartitionConfig();
 
+    if (const ui64 resolvedTimestampsIntervalMs = cdcStream.GetResolvedTimestampsIntervalMs()) {
+        Stream << del << "BARRIERS_INTERVAL = INTERVAL(";
+
+        Y_ENSURE(resolvedTimestampsIntervalMs <= static_cast<ui64>(std::numeric_limits<i64>::max()) / 1000,
+            "Resolved timestamps interval is too large");
+
+        TGuard<NMiniKQL::TScopedAlloc> guard(Alloc);
+
+        const i64 resolvedTimestampsIntervalUs = static_cast<i64>(resolvedTimestampsIntervalMs) * 1000;
+        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(
+            NUdf::EDataSlot::Interval, NUdf::TUnboxedValuePod(resolvedTimestampsIntervalUs));
+        Y_ENSURE(str.HasValue(), "Failed to convert resolved timestamps interval to string");
+
+        EscapeString(TString(str.AsStringRef()), Stream);
+        Stream << ")";
+        del = ", ";
+    }
+
     if (partitionConfig.HasLifetimeSeconds()) {
         Stream << del << "RETENTION_PERIOD = ";
         TGuard<NMiniKQL::TScopedAlloc> guard(Alloc);
@@ -1359,17 +1497,52 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
         del = ", ";
     }
 
-    if (persQueue.HasTotalGroupCount()) {
+    const auto& partitionStrategy = pqConfig.GetPartitionStrategy();
+    bool autoPartitioning = false;
+    const char* autoPartitioningStrategy = nullptr;
+    switch (partitionStrategy.GetPartitionStrategyType()) {
+        case NKikimrPQ::TPQTabletConfig::DISABLED:
+            break;
+        case NKikimrPQ::TPQTabletConfig::CAN_SPLIT:
+            autoPartitioning = true;
+            autoPartitioningStrategy = "scale_up";
+            break;
+        case NKikimrPQ::TPQTabletConfig::CAN_SPLIT_AND_MERGE:
+            autoPartitioning = true;
+            autoPartitioningStrategy = "scale_up_and_down";
+            break;
+        case NKikimrPQ::TPQTabletConfig::PAUSED:
+            autoPartitioning = true;
+            autoPartitioningStrategy = "paused";
+            break;
+    }
+
+    if (autoPartitioning) {
+        Stream << del << "TOPIC_AUTO_PARTITIONING = 'ENABLED'";
+        del = ", ";
+    }
+
+    const bool canFormatExplicitPartitionCount = [&] {
         switch (firstColumnTypeId) {
             case NScheme::NTypeIds::Uint32:
             case NScheme::NTypeIds::Uint64:
-            case NScheme::NTypeIds::Uuid: {
-                Stream << del << "TOPIC_MIN_ACTIVE_PARTITIONS = ";
-                Stream << persQueue.GetTotalGroupCount();
-                del = ", ";
-                break;
-            }
+            case NScheme::NTypeIds::Uuid:
+                return true;
+            default:
+                return false;
         }
+    }();
+
+    if (canFormatExplicitPartitionCount && (autoPartitioning || persQueue.HasTotalGroupCount())) {
+        Stream << del << "TOPIC_MIN_ACTIVE_PARTITIONS = ";
+        Stream << (autoPartitioning ? partitionStrategy.GetMinPartitionCount() : persQueue.GetTotalGroupCount());
+        del = ", ";
+    }
+
+    if (autoPartitioning) {
+        Stream << del << "TOPIC_MAX_ACTIVE_PARTITIONS = ";
+        Stream << partitionStrategy.GetMaxPartitionCount();
+        del = ", ";
     }
 
     if (cdcStream.GetState() == NKikimrSchemeOp::ECdcStreamState::ECdcStreamStateScan || cdcStream.HasScanProgress()) {
@@ -1377,6 +1550,34 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
     }
 
     Stream << ");";
+
+    if (autoPartitioning) {
+        Y_ENSURE(autoPartitioningStrategy, "Unexpected auto partitioning strategy");
+
+        Stream << "ALTER TOPIC ";
+        EscapeName(JoinPath({tablePath, cdcStream.GetName()}), Stream);
+        Stream << " SET (min_active_partitions = " << partitionStrategy.GetMinPartitionCount();
+        Stream << ", max_active_partitions = " << partitionStrategy.GetMaxPartitionCount();
+        Stream << ", auto_partitioning_strategy = ";
+        EscapeString(autoPartitioningStrategy, Stream);
+        Stream << ", auto_partitioning_stabilization_window = INTERVAL(";
+
+        {
+            TGuard<NMiniKQL::TScopedAlloc> guard(Alloc);
+            const i64 stabilizationWindowUs = static_cast<i64>(partitionStrategy.GetScaleThresholdSeconds()) * 1000000;
+            const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(
+                NUdf::EDataSlot::Interval, NUdf::TUnboxedValuePod(stabilizationWindowUs));
+            Y_ENSURE(str.HasValue(), "Failed to convert auto partitioning stabilization window to string");
+            EscapeString(TString(str.AsStringRef()), Stream);
+        }
+
+        Stream << ")";
+        Stream << ", auto_partitioning_up_utilization_percent = "
+            << partitionStrategy.GetScaleUpPartitionWriteSpeedThresholdPercent();
+        Stream << ", auto_partitioning_down_utilization_percent = "
+            << partitionStrategy.GetScaleDownPartitionWriteSpeedThresholdPercent();
+        Stream << ");";
+    }
 }
 
 void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrSchemeOp::TSequenceDescription& sequence, const THashMap<TPathId, THolder<NSequenceProxy::TEvSequenceProxy::TEvGetSequenceResult>>& sequences) {
@@ -1669,6 +1870,26 @@ void TCreateTableFormatter::Format(const TOlapColumnDescription& olapColumnDesc)
         Stream << " NOT NULL";
     }
 
+    const bool hasDefault = olapColumnDesc.HasDefaultValue() && olapColumnDesc.GetDefaultValue().HasScalar();
+    if (hasDefault) {
+        NOlap::TColumnDefaultScalarValue scalar;
+        if (scalar.DeserializeFromProto(olapColumnDesc.GetDefaultValue()).IsFail() || !scalar.GetValue()) {
+            ythrow TFormatFail(Ydb::StatusIds::UNSUPPORTED, "Unsupported default value");
+        }
+        const auto typeInfoMod = NScheme::TypeInfoModFromProtoColumnType(olapColumnDesc.GetTypeId(),
+            olapColumnDesc.HasTypeInfo() ? &olapColumnDesc.GetTypeInfo() : nullptr);
+        const auto arrowType = NArrow::GetArrowType(typeInfoMod.TypeInfo);
+        if (arrowType.ok()) {
+            scalar.AlignToColumnType(*arrowType);
+        }
+        auto typed = scalar.SerializeToTypedValue(typeInfoMod.TypeInfo);
+        if (typed.IsFail()) {
+            ythrow TFormatFail(Ydb::StatusIds::UNSUPPORTED, typed.GetErrorMessage());
+        }
+        Stream << " DEFAULT ";
+        Format(typed.GetResult());
+    }
+
     if (olapColumnDesc.HasStorageId() && !olapColumnDesc.GetStorageId().empty()) {
         ythrow TFormatFail(Ydb::StatusIds::UNSUPPORTED, "Unsupported setting: STORAGE_ID");
     }
@@ -1706,90 +1927,6 @@ void TCreateTableFormatter::Format(const TOlapColumnDescription& olapColumnDesc)
         }
         Stream << ')';
     }
-}
-
-TString TCreateTableFormatter::ValueToString(const NKikimrColumnShardColumnDefaults::TColumnDefault& defaultValue) {
-    TStringStream stream;
-    if (!defaultValue.HasScalar()) {
-        return "";
-    }
-
-    TGuard<NMiniKQL::TScopedAlloc> guard(Alloc);
-    const auto& scalar = defaultValue.GetScalar();
-    if (scalar.HasBool()) {
-        if (scalar.GetBool() == true) {
-            stream << "true";
-        } else {
-            stream << "false";
-        }
-    } else if (scalar.HasUint8()) {
-        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Uint8, NUdf::TUnboxedValuePod(scalar.GetUint8()));
-        Y_ENSURE(str.HasValue(), "Failed to convert Uint8 value to string");
-        stream << TString(str.AsStringRef());
-    } else if (scalar.HasUint16()) {
-        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Uint16, NUdf::TUnboxedValuePod(scalar.GetUint16()));
-        Y_ENSURE(str.HasValue(), "Failed to convert Uint16 value to string");
-        stream << TString(str.AsStringRef());
-    } else if (scalar.HasUint32()) {
-        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Uint32, NUdf::TUnboxedValuePod(scalar.GetUint32()));
-        Y_ENSURE(str.HasValue(), "Failed to convert Uint32 value to string");
-        stream << TString(str.AsStringRef());
-    } else if (scalar.HasUint64()) {
-        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Uint64, NUdf::TUnboxedValuePod(static_cast<ui64>(scalar.GetUint64())));
-        Y_ENSURE(str.HasValue(), "Failed to convert Uint64 value to string");
-        stream << TString(str.AsStringRef());
-    } else if (scalar.HasInt8()) {
-        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Int8, NUdf::TUnboxedValuePod(scalar.GetInt8()));
-        Y_ENSURE(str.HasValue(), "Failed to convert Int8 value to string");
-        stream << TString(str.AsStringRef());
-    } else if (scalar.HasInt16()) {
-        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Int16, NUdf::TUnboxedValuePod(scalar.GetInt16()));
-        Y_ENSURE(str.HasValue(), "Failed to convert Int16 value to string");
-        stream << TString(str.AsStringRef());
-    } else if (scalar.HasInt32()) {
-        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Int32, NUdf::TUnboxedValuePod(scalar.GetInt32()));
-        Y_ENSURE(str.HasValue(), "Failed to convert Int32 value to string");
-        stream << TString(str.AsStringRef());
-    } else if (scalar.HasInt64()) {
-        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Int64, NUdf::TUnboxedValuePod(static_cast<i64>(scalar.GetInt64())));
-        Y_ENSURE(str.HasValue(), "Failed to convert Int64 value to string");
-        stream << TString(str.AsStringRef());
-    } else if (scalar.HasDouble()) {
-        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Double, NUdf::TUnboxedValuePod(scalar.GetDouble()));
-        Y_ENSURE(str.HasValue(), "Failed to convert Double value to string");
-        stream << TString(str.AsStringRef());
-    } else if (scalar.HasFloat()) {
-        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Float, NUdf::TUnboxedValuePod(scalar.GetFloat()));
-        Y_ENSURE(str.HasValue(), "Failed to convert Float value to string");
-        stream << TString(str.AsStringRef());
-    } else if (scalar.HasTimestamp()) {
-        ui64 value = scalar.GetTimestamp().GetValue();
-        arrow::TimeUnit::type unit = arrow::TimeUnit::type(scalar.GetTimestamp().GetUnit());
-        switch (unit) {
-            case arrow::TimeUnit::SECOND:
-                value *= 1000000;
-                break;
-            case arrow::TimeUnit::MILLI:
-                value *= 1000;
-                break;
-            case arrow::TimeUnit::MICRO:
-                break;
-            case arrow::TimeUnit::NANO:
-                value /= 1000;
-                break;
-        }
-        stream << "TIMESTAMP(";
-        const NUdf::TUnboxedValue str = NMiniKQL::ValueToString(NUdf::EDataSlot::Timestamp, NUdf::TUnboxedValuePod(value));
-        Y_ENSURE(str.HasValue(), "Failed to convert Timestamp value to string");
-        EscapeString(TString(str.AsStringRef()), stream);
-        stream << ")";
-    } else if (scalar.HasString()) {
-        EscapeString(TString(scalar.GetString()), stream);
-    } else {
-        ythrow TFormatFail(Ydb::StatusIds::UNSUPPORTED, "Unsupported type for default value");
-    }
-
-    return stream.Str();
 }
 
 void TCreateTableFormatter::Format(const NKikimrSchemeOp::TColumnTableSharding& sharding) {
@@ -1877,16 +2014,6 @@ void TCreateTableFormatter::Format(const NKikimrSchemeOp::TColumnDataLifeCycle& 
 void TCreateTableFormatter::FormatAlterColumn(const TString& fullPath, const NKikimrSchemeOp::TOlapColumnDescription& columnDesc) {
     TStringStream paramsStr;
     TString del = "";
-
-    if (columnDesc.HasDefaultValue()) {
-        auto defaultValue = ValueToString(columnDesc.GetDefaultValue());
-        if (defaultValue) {
-            EscapeName("DEFAULT_VALUE", paramsStr);
-            paramsStr << "=";
-            EscapeValue(defaultValue, paramsStr);
-            del = ", ";
-        }
-    }
 
     if (columnDesc.HasStorageId() && !columnDesc.GetStorageId().empty()) {
         paramsStr << del;
@@ -2066,28 +2193,6 @@ void TCreateTableFormatter::FormatUpsertIndex(const TString& tablePath, const TS
 
             if (bloomFilter.HasFalsePositiveProbability()) {
                 json[NIndexParameters::FalsePositiveProbability] = bloomFilter.GetFalsePositiveProbability();
-            }
-
-            EscapeValue(NJson::WriteJson(json, /*formatOutput*/ false), Stream);
-            Stream << ");";
-            break;
-        }
-        case NKikimrSchemeOp::TOlapIndexDescription::kMaxIndex: {
-            const auto& maxIndex = indexDesc.GetMaxIndex();
-            Stream << "ALTER OBJECT ";
-            EscapeName(fullPath, Stream);
-            Stream << " (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=";
-            Stream << indexDesc.GetName();
-            Stream << ", TYPE=MAX, ";
-            Stream << "FEATURES=";
-            NJson::TJsonValue json;
-
-            if (maxIndex.HasColumnId()) {
-                const auto& columnName = columns.at(maxIndex.GetColumnId())->GetName();
-                json[NIndexParameters::ColumnName] = columnName;
-            } else {
-                ythrow TFormatFail(Ydb::StatusIds::UNSUPPORTED,
-                    TStringBuilder() << "ColumnId have to be in MAX index description");
             }
 
             EscapeValue(NJson::WriteJson(json, /*formatOutput*/ false), Stream);

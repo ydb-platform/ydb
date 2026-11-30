@@ -16,6 +16,11 @@ from .._grpc.grpcwrapper.common_utils import IToProto
 from .._grpc.grpcwrapper.ydb_topic_public_types import PublicCodec
 from .. import connection
 
+try:
+    from ydb.public.api.protos import ydb_topic_pb2
+except ImportError:
+    from contrib.ydb.public.api.protos import ydb_topic_pb2
+
 Message = typing.Union["PublicMessage", "PublicMessage.SimpleSourceType"]
 
 
@@ -42,21 +47,28 @@ class PublicWriterSettings:
     # Backpressure is enabled when at least one of the limits above is set.
     # None = wait indefinitely for buffer space; positive value = raise TopicWriterBufferFullError on timeout.
     buffer_wait_timeout_sec: Optional[float] = None
+    # Internal hook used by the multi-partition writer. Called with a connection error
+    # before the default retry classification; returning True force-stops the writer
+    # (used to catch OVERLOADED on a split partition). Not part of the public writer() API.
+    _on_check_retriable_error: Optional[typing.Callable[[BaseException], bool]] = None
 
     def __post_init__(self):
         if self.producer_id is None:
             self.producer_id = uuid.uuid4().hex
-        if self.max_buffer_size_bytes is not None and self.max_buffer_size_bytes <= 0:
-            raise ValueError("max_buffer_size_bytes must be a positive integer, got %d" % self.max_buffer_size_bytes)
-        if self.max_buffer_messages is not None and self.max_buffer_messages <= 0:
-            raise ValueError("max_buffer_messages must be a positive integer, got %d" % self.max_buffer_messages)
-        if self.buffer_wait_timeout_sec is not None and (
-            self.buffer_wait_timeout_sec < 0
-            or self.buffer_wait_timeout_sec != self.buffer_wait_timeout_sec  # NaN check
-        ):
-            raise ValueError(
-                "buffer_wait_timeout_sec must be a non-negative number, got %r" % self.buffer_wait_timeout_sec
-            )
+        validate_buffer_limits(self.max_buffer_size_bytes, self.max_buffer_messages, self.buffer_wait_timeout_sec)
+
+
+def validate_buffer_limits(
+    max_buffer_size_bytes: Optional[int], max_buffer_messages: Optional[int], buffer_wait_timeout_sec: Optional[float]
+) -> None:
+    if max_buffer_size_bytes is not None and max_buffer_size_bytes <= 0:
+        raise ValueError("max_buffer_size_bytes must be a positive integer, got %d" % max_buffer_size_bytes)
+    if max_buffer_messages is not None and max_buffer_messages <= 0:
+        raise ValueError("max_buffer_messages must be a positive integer, got %d" % max_buffer_messages)
+    if buffer_wait_timeout_sec is not None and (
+        buffer_wait_timeout_sec < 0 or buffer_wait_timeout_sec != buffer_wait_timeout_sec  # NaN check
+    ):
+        raise ValueError("buffer_wait_timeout_sec must be a non-negative number, got %r" % buffer_wait_timeout_sec)
 
 
 @dataclass
@@ -122,6 +134,7 @@ class PublicMessage:
     created_at: Optional[datetime.datetime]
     data: "PublicMessage.SimpleSourceType"
     metadata_items: Optional[Dict[str, "PublicMessage.SimpleSourceType"]]
+    key: Optional[str] = None
 
     SimpleSourceType = Union[str, bytes]  # Will be extend
 
@@ -132,11 +145,13 @@ class PublicMessage:
         metadata_items: Optional[Dict[str, "PublicMessage.SimpleSourceType"]] = None,
         seqno: Optional[int] = None,
         created_at: Optional[datetime.datetime] = None,
+        key: Optional[str] = None,
     ):
         self.seqno = seqno
         self.created_at = created_at
         self.data = data
         self.metadata_items = metadata_items
+        self.key = key
 
     @staticmethod
     def _create_message(data: Message) -> "PublicMessage":
@@ -240,6 +255,17 @@ class TopicWriterBufferFullError(TopicWriterError):
     pass
 
 
+class TopicWriterPartitionSplitError(TopicWriterRepeatableError):
+    """Raised internally when the partition targeted by the writer has split.
+
+    Used by the multi-partition writer to stop a per-partition sub-writer so its
+    messages can be re-routed to the child partitions.
+    """
+
+    def __init__(self):
+        super().__init__("topic writer partition was split")
+
+
 def default_serializer_message_content(data: Any) -> bytes:
     if data is None:
         return bytes()
@@ -255,70 +281,38 @@ def default_serializer_message_content(data: Any) -> bytes:
 def messages_to_proto_requests(
     messages: List[InternalMessage],
     tx_identity: Optional[TransactionIdentity],
-) -> List[StreamWriteMessage.FromClient]:
+) -> List[ydb_topic_pb2.StreamWriteMessage.FromClient]:
+    tx_proto = tx_identity.to_proto() if tx_identity is not None else None
 
-    groups = _split_messages_for_send(messages)
+    def new_request(codec: int) -> ydb_topic_pb2.StreamWriteMessage.FromClient:
+        request = ydb_topic_pb2.StreamWriteMessage.FromClient()
+        request.write_request.codec = codec
+        if tx_proto is not None:
+            request.write_request.tx.CopyFrom(tx_proto)
+        return request
 
-    res = []  # type: List[StreamWriteMessage.FromClient]
-    for group in groups:
-        req = StreamWriteMessage.FromClient(
-            StreamWriteMessage.WriteRequest(
-                messages=list(map(InternalMessage.to_message_data, group)),
-                codec=group[0].codec,
-                tx_identity=tx_identity,
-            )
-        )
-        res.append(req)
+    limit = connection._DEFAULT_MAX_GRPC_MESSAGE_SIZE
+    res: List[ydb_topic_pb2.StreamWriteMessage.FromClient] = []
+    for codec, codec_messages in itertools.groupby(messages, lambda msg: msg.codec):
+        request = new_request(codec)
+        base_size = request.write_request.ByteSize()
+        group_size = base_size
+        for msg in codec_messages:
+            message_proto = msg.to_message_data().to_proto()
+            message_size = _protobuf_field_size(message_proto.ByteSize())
+            if request.write_request.messages and _protobuf_field_size(group_size + message_size) > limit:
+                res.append(request)
+                request = new_request(codec)
+                group_size = base_size
+            request.write_request.messages.append(message_proto)
+            group_size += message_size
+        res.append(request)
     return res
 
 
-_max_int = 2**63 - 1
-
-_message_data_overhead = (
-    StreamWriteMessage.FromClient(
-        StreamWriteMessage.WriteRequest(
-            messages=[
-                StreamWriteMessage.WriteRequest.MessageData(
-                    seq_no=_max_int,
-                    created_at=datetime.datetime(3000, 1, 1, 1, 1, 1, 1),
-                    data=bytes(1),
-                    metadata_items={},
-                    uncompressed_size=_max_int,
-                    partitioning=StreamWriteMessage.PartitioningMessageGroupID(
-                        message_group_id="a" * 100,
-                    ),
-                ),
-            ],
-            codec=20000,
-            tx_identity=None,
-        )
-    )
-    .to_proto()
-    .ByteSize()
-)
-
-
-def _split_messages_for_send(
-    messages: List[InternalMessage],
-) -> List[List[InternalMessage]]:
-    codec_groups: List[List[InternalMessage]] = []
-    for _, group_iter in itertools.groupby(messages, lambda x: x.codec):
-        codec_groups.append(list(group_iter))
-
-    res: List[List[InternalMessage]] = []
-    for codec_group in codec_groups:
-        group_by_size = _split_messages_by_size_with_default_overhead(codec_group)
-        res.extend(group_by_size)
-    return res
-
-
-def _split_messages_by_size_with_default_overhead(
-    messages: List[InternalMessage],
-) -> List[List[InternalMessage]]:
-    def get_message_size(msg: InternalMessage):
-        return len(msg.data) + _message_data_overhead
-
-    return _split_messages_by_size(messages, connection._DEFAULT_MAX_GRPC_MESSAGE_SIZE, get_message_size)
+def _protobuf_field_size(size: int) -> int:
+    """Size of a length-delimited protobuf field with a one-byte tag."""
+    return 1 + max(1, (size.bit_length() + 6) // 7) + size
 
 
 def internal_message_size_bytes(msg: InternalMessage) -> int:
@@ -328,32 +322,3 @@ def internal_message_size_bytes(msg: InternalMessage) -> int:
     """
     meta_len = sum(len(k) + len(v) for k, v in msg.metadata_items.items()) if msg.metadata_items else 0
     return msg.uncompressed_size + meta_len + 64  # 64 bytes overhead per message (seq_no, timestamps, etc.)
-
-
-def _split_messages_by_size(
-    messages: List[InternalMessage],
-    split_size: int,
-    get_msg_size: typing.Callable[[InternalMessage], int],
-) -> List[List[InternalMessage]]:
-    res: List[List[InternalMessage]] = []
-    group: List[InternalMessage] = []
-    group_size = 0
-
-    for msg in messages:
-        msg_size = get_msg_size(msg)
-
-        if len(group) == 0:
-            group.append(msg)
-            group_size += msg_size
-        elif group_size + msg_size <= split_size:
-            group.append(msg)
-            group_size += msg_size
-        else:
-            res.append(group)
-            group = [msg]
-            group_size = msg_size
-
-    if len(group) > 0:
-        res.append(group)
-
-    return res

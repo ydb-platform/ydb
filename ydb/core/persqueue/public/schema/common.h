@@ -48,7 +48,8 @@ TClientServiceTypes GetSupportedClientServiceTypes();
 TResult ValidatePartitionStrategy(const NKikimrPQ::TPQTabletConfig& config);
 TResult ValidateConfig(
     const NKikimrPQ::TPQTabletConfig& config,
-    const EOperation operation
+    const EOperation operation,
+    const NKikimrPQ::TPQTabletConfig* oldConfig = nullptr
 );
 
 TResult ValidateConsumersConfig(
@@ -79,6 +80,13 @@ TResult ProcessTopicAttributes(
     const EOperation operation,
     const bool topicsAreFirstClassCitizen,
     NGRpcProxy::V1::TConsumersAdvancedMonitoringSettings& consumersAdvancedMonitoringSettings // out parameter
+);
+
+// Apply after rebuilding consumers. An absent attribute preserves existing types;
+// an empty value removes the replication consumer designation.
+TResult ApplyReplicationConsumerAttribute(
+    const ::google::protobuf::Map<TProtoStringType, TProtoStringType>& attributes,
+    NKikimrPQ::TPQTabletConfig& config
 );
 
 TResult AddConsumer(

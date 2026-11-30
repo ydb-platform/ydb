@@ -3,11 +3,16 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 
+#include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/subdomain.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>  // for IsAllowedKeyType
+
+#include <util/generic/algorithm.h>
+#include <util/generic/is_in.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -93,14 +98,19 @@ bool InitPartitioning(const NKikimrSchemeOp::TTableDescription& op,
     partitions.emplace_back(InvalidShardIdx, TString());
 
     // Check that range ends are sorted in ascending order
-    TVector<TCell> prevKey(keyColTypeIds.size()); // Start from (NULL, NULL, .., NULL)
+    // Start from (NULL, NULL, .., NULL)
+    // The parsed cells point directly into the source buffers
+    // (partitions elements), which are alive and unmodified for the
+    // whole scope of this check.
+    TVector<TCell> prevKey(keyColTypeIds.size());
+    TVector<TCell> key;
     for (ui32 i = 0; i < partitions.size(); ++i) {
-        TSerializedCellVec key(partitions[i].EndOfRange);
-        if (CompareBorders<true, true>(prevKey, key.GetCells(), true, true, keyColTypeIds) >= 0) {
+        Y_ENSURE(TSerializedCellVec::TryParseCells(partitions[i].EndOfRange, key));
+        if (CompareBorders<true, true>(prevKey, key, true, true, keyColTypeIds) >= 0) {
             errStr = Sprintf("Partition ranges are not sorted at index %u", i);
             return false;
         }
-        prevKey.assign(key.GetCells().begin(), key.GetCells().end());
+        prevKey.swap(key);
     }
 
     return true;
@@ -183,6 +193,35 @@ std::optional<TString> InferDefaultPoolKind(const TStoragePools& storagePools, c
     return result;
 }
 
+void FillInitialHnswCentroid(const TSchemeShard& ss, TPathId tableId, TTxId txId,
+        NKikimrTxDataShard::TFlatSchemeTransaction& tx)
+{
+    const auto& path = ss.PathsById.at(tableId);
+    if (path->Name != NTableIndex::NKMeans::LevelTable) {
+        return;
+    }
+    const auto indexIt = ss.Indexes.find(path->ParentPathId);
+    if (indexIt == ss.Indexes.end()) {
+        return;
+    }
+    const auto& indexPath = ss.PathsById.at(path->ParentPathId);
+    const auto& basePath = ss.PathsById.at(indexPath->ParentPathId);
+    if (indexPath->CreateTxId != txId || basePath->CreateTxId != txId) {
+        // Online index builds populate their own level table.
+        return;
+    }
+    const auto index = indexIt->second->AlterData ? indexIt->second->AlterData : indexIt->second;
+    if (index->Type != NKikimrSchemeOp::EIndexTypeGlobalHnsw || index->IndexKeys.size() != 1) {
+        return;
+    }
+    const auto& hnsw = std::get<NKikimrSchemeOp::THnswIndexDescription>(index->SpecializedIndexDescription);
+    TString error;
+    auto clusters = NKikimr::NKMeans::CreateClusters(
+        NKikimr::NKMeans::MakeDistanceSettings(hnsw.GetSettings().settings()), 0, error);
+    Y_ENSURE(clusters, error);
+    tx.SetInitialHnswCentroid(clusters->GetEmptyRow());
+}
+
 class TConfigureParts: public TSubOperationState {
     virtual const char* Name() const override final { return "TConfigureParts"; }
 
@@ -213,6 +252,7 @@ public:
 
         NKikimrTxDataShard::TFlatSchemeTransaction txTemplate;
         context.SS->FillAsyncIndexInfo(txState->TargetPathId, txTemplate);
+        FillInitialHnswCentroid(*context.SS, txState->TargetPathId, OperationId.GetTxId(), txTemplate);
 
         txState->ClearShardsInProgress();
 
@@ -356,6 +396,7 @@ class TCreateTable: public TSubOperation {
     virtual const char* Name() const override final { return "TCreateTable"; }
 
     bool AllowShadowData = false;
+    bool AllowPgForBackup = false;
     THashSet<TString> LocalSequences;
 
     static TTxState::ETxState NextState() {
@@ -401,6 +442,10 @@ public:
 
     void SetAllowShadowDataForBuildIndex() {
         AllowShadowData = true;
+    }
+
+    void SetAllowPgForBackup(bool allowPgForBackup) {
+        AllowPgForBackup = allowPgForBackup;
     }
 
     void SetLocalSequences(const THashSet<TString>& localSequences) {
@@ -588,7 +633,8 @@ public:
 
         std::optional<TString> defaultPoolKind = InferDefaultPoolKind(domainInfo->EffectiveStoragePools(), schema.GetPartitionConfig());
         NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
-        if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind), schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
+        if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
+                schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
             || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;
@@ -602,8 +648,13 @@ public:
 
         const NScheme::TTypeRegistry* typeRegistry = AppData()->TypeRegistry;
         const TSchemeLimits& limits = domainInfo->GetSchemeLimits();
+        const bool disablePgCompatibility = !AllowPgForBackup && AppData()->FeatureFlags.GetDisablePgCompatibility();
+        const bool checkIndexPgCompatibility = disablePgCompatibility && parentPath.Base()->IsTableIndex()
+            && (Transaction.GetInternal() || (context.IsAllowedPrivateTables
+                && Transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpInitiateBuildIndexImplTable));
         const TTableInfo::TCreateAlterDataFeatureFlags featureFlags = {
             .EnableTablePgTypes = AppData()->FeatureFlags.GetEnableTablePgTypes(),
+            .DisablePgCompatibility = disablePgCompatibility && !checkIndexPgCompatibility,
             .EnableTableDatetime64 = AppData()->FeatureFlags.GetEnableTableDatetime64(),
             .EnableParameterizedDecimal = AppData()->FeatureFlags.GetEnableParameterizedDecimal(),
             .EnableDetailedMetrics = AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics(),
@@ -624,6 +675,26 @@ public:
         if (!alterData.Get()) {
             result->SetError(NKikimrScheme::StatusSchemeError, errStr);
             return result;
+        }
+
+        if (checkIndexPgCompatibility) {
+            const auto& indexInfo = *context.SS->Indexes.at(parentPath.Base()->PathId);
+            const auto& index = indexInfo.AlterData ? *indexInfo.AlterData : indexInfo;
+            const auto& baseTable = *context.SS->Tables.at(parentPath.Parent().Base()->PathId);
+            for (const auto& [_, column] : alterData->Columns) {
+                if (column.PType.GetTypeId() != NScheme::NTypeIds::Pg) {
+                    continue;
+                }
+                const bool inheritedKey = AnyOf(baseTable.KeyColumnIds, [&](ui32 keyId) {
+                    const auto& key = baseTable.Columns.at(keyId);
+                    return key.Name == column.Name && key.PType == column.PType && key.PTypeMod == column.PTypeMod;
+                });
+                if (!inheritedKey || IsIn(index.IndexKeys, column.Name) || IsIn(index.IndexDataColumns, column.Name)) {
+                    result->SetError(NKikimrScheme::StatusSchemeError,
+                        TStringBuilder() << "PostgreSQL compatibility is disabled for index column '" << column.Name << "'");
+                    return result;
+                }
+            }
         }
 
         TTableInfo::TPtr tableInfo = new TTableInfo(std::move(*alterData));
@@ -822,9 +893,11 @@ bool SetName<TTag>(
 
 } // namespace NOperation
 
-ISubOperation::TPtr CreateNewTable(TOperationId id, const TTxTransaction& tx, const THashSet<TString>& localSequences) {
+ISubOperation::TPtr CreateNewTable(TOperationId id, const TTxTransaction& tx, const THashSet<TString>& localSequences, bool allowPgForBackup) {
     auto obj = MakeSubOperation<TCreateTable>(id, tx);
-    static_cast<TCreateTable*>(obj.Get())->SetLocalSequences(localSequences);
+    auto* table = static_cast<TCreateTable*>(obj.Get());
+    table->SetLocalSequences(localSequences);
+    table->SetAllowPgForBackup(allowPgForBackup);
     return obj;
 }
 

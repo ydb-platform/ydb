@@ -21,7 +21,7 @@
 
 #include <library/cpp/yt/compact_containers/compact_set.h>
 
-#include <library/cpp/yt/threading/rw_spin_lock.h>
+#include <library/cpp/yt/system/rw_spin_lock.h>
 
 #include <util/random/shuffle.h>
 
@@ -134,6 +134,12 @@ public:
         }));
     }
 
+    bool ContainsPeer(TStringBuf address) const
+    {
+        auto guard = ReaderGuard(SpinLock_);
+        return ActiveAddresses_.contains(address) || BannedAddresses_.contains(address);
+    }
+
     void SetPeers(std::vector<std::string> addresses)
     {
         SortUnique(addresses);
@@ -216,7 +222,7 @@ private:
 
     const TPromise<void> PeersSetPromise_ = NewPromise<void>();
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, SpinLock_);
     bool Terminated_ = false;
     TDiscoverySessionPtr CurrentDiscoverySession_;
     TDelayedExecutorCookie RediscoveryCookie_;
@@ -278,7 +284,7 @@ private:
         std::atomic<bool> Finished_ = false;
         std::atomic<bool> Success_ = false;
 
-        YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+        YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
         THashSet<std::string> RequestedAddresses_;
         THashSet<std::string> RequestingAddresses_;
 
@@ -952,6 +958,11 @@ TFuture<IChannelPtr> TDynamicChannelPool::GetChannel(
     const std::optional<THedgingChannelOptions>& hedgingOptions)
 {
     return Impl_->GetChannel(request, hedgingOptions);
+}
+
+bool TDynamicChannelPool::ContainsPeer(TStringBuf address) const
+{
+    return Impl_->ContainsPeer(address);
 }
 
 void TDynamicChannelPool::SetPeers(const std::vector<std::string>& addresses)

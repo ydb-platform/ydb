@@ -64,6 +64,29 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
     }
 
+    Y_UNIT_TEST(EnvelopePreservesExternalPayloadOwnership) {
+        struct TEvSerializable : TEvTracked {
+            using TEvTracked::TEvTracked;
+            bool IsSerializable() const override { return true; }
+        };
+        std::atomic<unsigned> destroyed = 0;
+        for (bool serializable : {false, true}) {
+            TEvTracked* original = serializable
+                ? new TEvSerializable(destroyed)
+                : new TEvTracked(destroyed);
+            std::unique_ptr<IEventHandle> handle(NEventBundle::CreateEnvelope({}, {}, original, 0, 37));
+            UNIT_ASSERT_VALUES_EQUAL(handle->Cookie, 37);
+            auto payload = handle->ReleaseBase();
+            UNIT_ASSERT_VALUES_EQUAL(payload.Get(), static_cast<IEventBase*>(original));
+            handle.reset();
+            payload.Reset();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
+        unsigned failed = 0;
+        UNIT_ASSERT_EXCEPTION(NEventBundle::CreateEnvelope({}, {}, new TEvThrowing(failed, false)), yexception);
+        UNIT_ASSERT_VALUES_EQUAL(failed, 1);
+    }
+
     Y_UNIT_TEST(OrdinaryLocalEventSupportsStructuredBinding) {
         struct TEvPair final : TEventLocal<TEvPair, 3> {
             int First = 1;

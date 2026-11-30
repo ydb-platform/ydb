@@ -22,6 +22,11 @@ namespace NActors {
     };
 
     namespace NEventBundle {
+        // The caller transfers ownership of an already constructed event.
+        IEventHandle* CreateEnvelope(const TActorId& recipient, const TActorId& sender, IEventBase* event,
+            IEventHandle::TEventFlags flags = 0, ui64 cookie = 0, const TActorId* forwardOnNondelivery = nullptr,
+            NWilson::TTraceId traceId = {});
+
         struct TAllocation {
             enum ESlot : unsigned {
                 Handle = 1 << 0,
@@ -32,6 +37,7 @@ namespace NActors {
             static TAllocation* Allocate(size_t size, size_t alignment);
             static TAllocation* FromHandle(IEventHandle* handle) noexcept;
             void* Payload() noexcept;
+            bool HasEmbeddedPayload() const noexcept { return Live.load(std::memory_order_relaxed) & Event; }
             void RegisterDetachedPayload() noexcept;
             void AddBeforePublish(ESlot slot) noexcept;
             void Release(unsigned slots) noexcept;

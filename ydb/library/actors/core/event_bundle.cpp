@@ -127,8 +127,10 @@ namespace NActors {
                 return ::new (storage) IEventHandle(options.Recipient, options.Sender, std::move(event),
                     options.Flags, options.Cookie, options.ForwardOnNondelivery, std::move(options.TraceId), true);
             } catch (...) {
-                event.Release()->~IEventBase();
-                Release(Event);
+                if (HasEmbeddedPayload()) {
+                    event.Release()->~IEventBase();
+                    Release(Event);
+                }
                 throw;
             }
         }
@@ -179,6 +181,24 @@ namespace NActors {
             return true;
         }
 
+        IEventHandle* CreateEnvelope(const TActorId& recipient, const TActorId& sender, IEventBase* event,
+                IEventHandle::TEventFlags flags, ui64 cookie, const TActorId* forwardOnNondelivery, NWilson::TTraceId traceId) {
+            THolder<IEventBase> owner(event);
+            if (event->IsSerializable()) {
+                return new IEventHandle(recipient, sender, owner.Release(), flags, cookie,
+                    forwardOnNondelivery, std::move(traceId));
+            }
+            auto* allocation = TAllocation::Allocate(HandleOffset + sizeof(IEventHandle),
+                std::max(alignof(TAllocation), alignof(IEventHandle)));
+            try {
+                return allocation->ConstructHandle({recipient, sender, flags, cookie, forwardOnNondelivery,
+                    std::move(traceId)}, std::move(owner));
+            } catch (...) {
+                allocation->Release(TAllocation::Handle);
+                throw;
+            }
+        }
+
         void TCookie::Destroy() noexcept {
             auto* allocation = Allocation;
             this->~TCookie();
@@ -188,7 +208,7 @@ namespace NActors {
 
     void IEventHandle::RegisterDetachedPayload() noexcept {
         auto* allocation = NEventBundle::TAllocation::FromHandle(this);
-        if (dynamic_cast<void*>(Event.Get()) == allocation->Payload()) {
+        if (allocation->HasEmbeddedPayload() && dynamic_cast<void*>(Event.Get()) == allocation->Payload()) {
             allocation->RegisterDetachedPayload();
         }
     }
@@ -196,7 +216,7 @@ namespace NActors {
     void IEventHandle::DestroyBundled(IEventHandle* event) noexcept {
         auto* allocation = NEventBundle::TAllocation::FromHandle(event);
         unsigned slots = NEventBundle::TAllocation::Handle;
-        if (event->Event && dynamic_cast<void*>(event->Event.Get()) == allocation->Payload()) {
+        if (event->Event && allocation->HasEmbeddedPayload() && dynamic_cast<void*>(event->Event.Get()) == allocation->Payload()) {
             event->Event.Release()->~IEventBase();
             slots |= NEventBundle::TAllocation::Event;
         }

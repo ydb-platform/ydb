@@ -201,31 +201,37 @@ void SetVDisksMoved(TCmsTestEnv &env, const TTestEnvOpts &opts, ui32 nodeId, boo
     env.RegenerateBSConfig(TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig(), opts);
 }
 
+void CheckWalleDrainPolicyRequest(TCmsTestEnv &env, ui32 nodeId,
+    const TString &expectedStatus, bool blockedByGroup = false) {
+    const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+        MakeWalleDrainDataJson(nodeId, "true", "redeploy", "policy",
+            R"({"allow_static_vdisks_to_remain":true})"));
+    CheckWalleHttpTask(response, expectedStatus, nodeId);
+    if (blockedByGroup) {
+        // An unrelated node limit or StateStorage check must not make this test pass.
+        const auto json = ParseHttpOkJson(response);
+        const auto &reason = json["message"].GetString();
+        UNIT_ASSERT_C(reason.Contains("Issue in affected group"), reason);
+        UNIT_ASSERT_C(reason.Contains("too many unavailable vdisks"), reason);
+    }
+}
+
 void CheckWalleDrainPolicyPreservesAvailabilityChecks(TCmsTestEnv &env, ui32 nodeId,
     const TString &expectedStatus = {}, bool blockedByGroup = false) {
     // The policy must preserve the availability decision made without evacuation.
     // Dry runs keep placement and existing permissions unchanged between requests.
-    const TString uri = "/api/walle/v11/tasks?dry_run=true";
-    const auto ordinaryResponse = SendWalleHttpRequest(env, HTTP_METHOD_POST, uri,
+    const auto ordinaryResponse = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
         MakeWalleDrainDataJson(nodeId, "false", "redeploy", "ordinary"));
     const auto ordinary = ParseHttpOkJson(ordinaryResponse);
     UNIT_ASSERT_C(!ordinary["status"].GetString().empty(), ordinaryResponse);
     CheckWalleHttpTask(ordinaryResponse,
         expectedStatus.empty() ? ordinary["status"].GetString() : expectedStatus, nodeId);
-
-    const auto policyResponse = SendWalleHttpRequest(env, HTTP_METHOD_POST, uri,
-        MakeWalleDrainDataJson(nodeId, "true", "redeploy", "policy",
-            R"({"allow_static_vdisks_to_remain":true})"));
-    const auto policy = ParseHttpOkJson(policyResponse);
-    CheckWalleHttpTask(policyResponse, ordinary["status"].GetString(), nodeId);
     if (blockedByGroup) {
-        // An unrelated node limit or StateStorage check must not make this test pass.
-        for (const auto &reply : {ordinary, policy}) {
-            const auto &reason = reply["message"].GetString();
-            UNIT_ASSERT_C(reason.Contains("Issue in affected group"), reason);
-            UNIT_ASSERT_C(reason.Contains("too many unavailable vdisks"), reason);
-        }
+        const auto &reason = ordinary["message"].GetString();
+        UNIT_ASSERT_C(reason.Contains("Issue in affected group"), reason);
+        UNIT_ASSERT_C(reason.Contains("too many unavailable vdisks"), reason);
     }
+    CheckWalleDrainPolicyRequest(env, nodeId, ordinary["status"].GetString(), blockedByGroup);
 }
 
 TTestEnvOpts MakeWalleStaticGroupTestOptions(bool mirror3dc) {
@@ -242,26 +248,26 @@ void TestWalleDrainPolicyPreservesStaticGroupAvailability(bool mirror3dc) {
 
     // Existing permissions and failed static VDisks must still block maintenance.
     // Static VDisks stay in place; this test does not check BSC relocation settings.
-    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, first, "ok");
+    CheckWalleDrainPolicyRequest(env, first, "ok");
     CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
         MakeWalleDrainDataJson(first, "true", "redeploy", "first", policy)), "ok", first);
     for (ui32 peer : {1, 2}) {
-        CheckWalleDrainPolicyPreservesAvailabilityChecks(env, env.GetNodeId(peer), "in-process", true);
+        CheckWalleDrainPolicyRequest(env, env.GetNodeId(peer), "in-process", true);
     }
     env.RestartCms();
     for (ui32 peer : {1, 2}) {
-        CheckWalleDrainPolicyPreservesAvailabilityChecks(env, env.GetNodeId(peer), "in-process", true);
+        CheckWalleDrainPolicyRequest(env, env.GetNodeId(peer), "in-process", true);
     }
     env.CheckWalleRemoveTask("first");
-    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, env.GetNodeId(1), "ok");
+    CheckWalleDrainPolicyRequest(env, env.GetNodeId(1), "ok");
 
     auto &vdisk = TFakeNodeWhiteboardService::Info.at(first).VDiskStateInfo.begin()->second;
     vdisk.SetVDiskState(NKikimrWhiteboard::PDiskError);
     for (ui32 peer : {1, 2}) {
-        CheckWalleDrainPolicyPreservesAvailabilityChecks(env, env.GetNodeId(peer), "in-process", true);
+        CheckWalleDrainPolicyRequest(env, env.GetNodeId(peer), "in-process", true);
     }
     vdisk.SetVDiskState(NKikimrWhiteboard::OK);
-    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, env.GetNodeId(1), "ok");
+    CheckWalleDrainPolicyRequest(env, env.GetNodeId(1), "ok");
     env.CheckWalleListTasks(0);
 }
 

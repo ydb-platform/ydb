@@ -439,7 +439,6 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
         settings.PQConfig.ClearValidWriteSpeedLimitsKbPerSec();
         TTopicReplicationEnv env(true, settings);
         auto& runtime = env.Setup.GetRuntime();
-        runtime.SetLogPriority(NKikimrServices::PQ_MIRRORER, NActors::NLog::PRI_DEBUG);
         for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
             UNIT_ASSERT(runtime.GetAppData(node).FeatureFlags.GetEnableTopicSchemaReplication());
         }
@@ -501,21 +500,22 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
             drain(sourceReader, sourceRead, true);
             drain(destinationReader, destinationRead, false);
         };
-        const auto waitForSchema = [&](const NKikimrSchemeOp::TPersQueueGroupDescription& expected) {
+        const auto waitForSchema = [&](const NKikimrSchemeOp::TPersQueueGroupDescription& expected, ui64 expectedVersion) {
             NKikimrPQ::TPQTabletConfig actual;
             const ui64 trafficCheckpoint = written + 2;
             const auto deadline = TInstant::Now() + TDuration::Seconds(90);
             do {
                 pumpTraffic();
                 actual = env.DescribeScheme(destination).GetPQTabletConfig();
-                if (actual.GetReplicatedConfigVersion() == expected.GetAlterVersion()
+                if (actual.HasReplicatedConfigVersion() && actual.GetReplicatedConfigVersion() == expectedVersion
                     && sourceRead >= trafficCheckpoint && destinationRead >= trafficCheckpoint
                     && committed >= trafficCheckpoint) {
                     break;
                 }
                 Sleep(TDuration::MilliSeconds(100));
             } while (TInstant::Now() < deadline);
-            UNIT_ASSERT_VALUES_EQUAL_C(actual.GetReplicatedConfigVersion(), expected.GetAlterVersion(),
+            UNIT_ASSERT_C(actual.HasReplicatedConfigVersion(), "Source config has not been applied");
+            UNIT_ASSERT_VALUES_EQUAL_C(actual.GetReplicatedConfigVersion(), expectedVersion,
                 "Destination config: " << actual.ShortDebugString()
                 << "; source config: " << expected.GetPQTabletConfig().ShortDebugString()
                 << "; written: " << written << "; source read: " << sourceRead
@@ -552,7 +552,8 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
                 localConfig.GetPartitionConfig().GetMirrorFrom().SerializeAsString());
         };
 
-        waitForSchema(env.DescribeScheme(source));
+        // Create sends tablet config version 0; SchemeShard reports AlterVersion 1 after completing it.
+        waitForSchema(env.DescribeScheme(source), 0);
         for (ui32 stage = 0; stage < 3; ++stage) {
             TAlterTopicSettings alter;
             alter.SetRetentionPeriod(TDuration::Hours(12 + stage))
@@ -575,7 +576,8 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
             UNIT_ASSERT_C(altered.HasValue(), "Source alter timed out");
             const auto result = altered.GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            waitForSchema(env.DescribeScheme(source));
+            const auto expected = env.DescribeScheme(source);
+            waitForSchema(expected, expected.GetAlterVersion());
         }
 
         UNIT_ASSERT(writer->Close(TDuration::Seconds(30)));
@@ -612,7 +614,7 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
             env.Read(source, stage * 10, 10, (stage + 1) * 10);
             env.WaitForOffsets(destination, (stage + 1) * 10, (stage + 1) * 10);
             const auto config = env.DescribeScheme(destination).GetPQTabletConfig();
-            UNIT_ASSERT_VALUES_EQUAL(config.GetReplicatedConfigVersion(), 0);
+            UNIT_ASSERT(!config.HasReplicatedConfigVersion());
             UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().GetLifetimeSeconds(), TDuration::Days(1).Seconds());
             UNIT_ASSERT(!NPQ::GetConsumer(config, "extra-" + ToString(stage)));
         }

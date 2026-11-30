@@ -647,9 +647,11 @@ struct TMirrorerEnv {
         Dispatch();
     }
 
-    void SendChangeConfig(const NKikimrPQ::TMirrorPartitionConfig& mirrorFrom, ui64 replicatedConfigVersion = 0) {
+    void SendChangeConfig(const NKikimrPQ::TMirrorPartitionConfig& mirrorFrom, TMaybe<ui64> replicatedConfigVersion = Nothing()) {
         NKikimrPQ::TPQTabletConfig config;
-        config.SetReplicatedConfigVersion(replicatedConfigVersion);
+        if (replicatedConfigVersion) {
+            config.SetReplicatedConfigVersion(*replicatedConfigVersion);
+        }
         config.SetYdbDatabasePath(Database);
         config.SetTopicPath(TopicPath);
         *config.MutablePartitionConfig()->MutableMirrorFrom() = mirrorFrom;
@@ -948,6 +950,33 @@ Y_UNIT_TEST(ConfigChangeClearsOnlyAppliedReplicationConfig) {
             UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), 15);
         }
     }
+}
+
+Y_UNIT_TEST(InitialConfigIsRetainedUntilVersionZeroIsApplied) {
+    TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+    env.Advance(TDuration::Seconds(1));
+    env.StartSession(0, 10, 10);
+
+    NKikimrPQ::TPQTabletConfig config;
+    config.SetVersion(0);
+    env.PushReplicationData(5, &config);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+
+    auto mirrorFrom = MakeMirrorConfig();
+    mirrorFrom.SetMirrorConsumerOffsets(true);
+    env.SendChangeConfig(mirrorFrom);
+    env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
+        new TEvPQ::TEvReadBalancerChanged()), 0, true);
+    env.Dispatch();
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), 0);
+
+    env.SendChangeConfig(mirrorFrom, ui64(0));
+    env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
+        new TEvPQ::TEvReadBalancerChanged()), 0, true);
+    env.Dispatch();
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
 }
 
 Y_UNIT_TEST(ReplicationDataSendsConsumerOffsetsWithoutAck) {

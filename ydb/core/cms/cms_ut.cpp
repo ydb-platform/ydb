@@ -201,7 +201,7 @@ void SetVDisksMoved(TCmsTestEnv &env, const TTestEnvOpts &opts, ui32 nodeId, boo
     env.RegenerateBSConfig(TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig(), opts);
 }
 
-void CheckWalleDrainPolicyMatchesOrdinaryRequest(TCmsTestEnv &env, ui32 nodeId,
+void CheckWalleDrainPolicyPreservesAvailabilityChecks(TCmsTestEnv &env, ui32 nodeId,
     const TString &expectedStatus = {}, bool blockedByGroup = false) {
     // Dry runs compare both requests against the same placement and existing permissions.
     const TString uri = "/api/walle/v11/tasks?dry_run=true";
@@ -227,44 +227,44 @@ void CheckWalleDrainPolicyMatchesOrdinaryRequest(TCmsTestEnv &env, ui32 nodeId,
     }
 }
 
-TTestEnvOpts WalleStaticGroupTestOptions(bool mirror3dc) {
+TTestEnvOpts MakeWalleStaticGroupTestOptions(bool mirror3dc) {
     TTestEnvOpts opts(mirror3dc ? 18 : 16);
     opts.UseMirror3dcErasure = mirror3dc;
     opts.DataCenterCount = mirror3dc ? 3 : 1;
     return opts.WithSentinel();
 }
 
-void TestWalleDrainPolicyStaticGroupAvailability(bool mirror3dc) {
-    TCmsTestEnv env(WalleStaticGroupTestOptions(mirror3dc));
+void TestWalleDrainPolicyPreservesStaticGroupAvailability(bool mirror3dc) {
+    TCmsTestEnv env(MakeWalleStaticGroupTestOptions(mirror3dc));
     const auto first = env.GetNodeId(0);
     const TString policy = R"({"allow_static_vdisks_to_remain":true})";
 
     // Model the CMS-visible state when automatic static relocation is unavailable:
     // the static VDisks stay in place throughout maintenance requests.
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, first, "ok");
+    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, first, "ok");
     CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
         MakeWalleDrainDataJson(first, "true", "redeploy", "first", policy)), "ok", first);
     for (ui32 peer : {1, 2}) {
-        CheckWalleDrainPolicyMatchesOrdinaryRequest(env, env.GetNodeId(peer), "in-process", true);
+        CheckWalleDrainPolicyPreservesAvailabilityChecks(env, env.GetNodeId(peer), "in-process", true);
     }
     env.RestartCms();
     for (ui32 peer : {1, 2}) {
-        CheckWalleDrainPolicyMatchesOrdinaryRequest(env, env.GetNodeId(peer), "in-process", true);
+        CheckWalleDrainPolicyPreservesAvailabilityChecks(env, env.GetNodeId(peer), "in-process", true);
     }
     env.CheckWalleRemoveTask("first");
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, env.GetNodeId(1), "ok");
+    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, env.GetNodeId(1), "ok");
 
     auto &vdisk = TFakeNodeWhiteboardService::Info.at(first).VDiskStateInfo.begin()->second;
     vdisk.SetVDiskState(NKikimrWhiteboard::PDiskError);
     for (ui32 peer : {1, 2}) {
-        CheckWalleDrainPolicyMatchesOrdinaryRequest(env, env.GetNodeId(peer), "in-process", true);
+        CheckWalleDrainPolicyPreservesAvailabilityChecks(env, env.GetNodeId(peer), "in-process", true);
     }
     vdisk.SetVDiskState(NKikimrWhiteboard::OK);
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, env.GetNodeId(1), "ok");
+    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, env.GetNodeId(1), "ok");
     env.CheckWalleListTasks(0);
 }
 
-TVDiskID StartStaticVDiskRelocation(ui32 groupId, ui32 source, ui32 target) {
+TVDiskID SimulateStaticVDiskRelocation(ui32 groupId, ui32 source, ui32 target) {
     TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
     auto &config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
     const ui32 targetPDisk = TFakeNodeWhiteboardService::Info.at(target).PDiskStateInfo.begin()->first;
@@ -327,25 +327,25 @@ TVDiskID StartStaticVDiskRelocation(ui32 groupId, ui32 source, ui32 target) {
     return *relocatedId;
 }
 
-void TestWalleDrainPolicyDuringStaticRelocation(bool mirror3dc) {
-    TCmsTestEnv env(WalleStaticGroupTestOptions(mirror3dc));
+void TestWalleDrainPolicyChecksAvailabilityDuringStaticVDiskRelocation(bool mirror3dc) {
+    TCmsTestEnv env(MakeWalleStaticGroupTestOptions(mirror3dc));
     const auto source = env.GetNodeId(0);
     const auto peer = env.GetNodeId(1);
     const auto target = env.GetNodeId(mirror3dc ? 9 : 8);
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, peer, "ok");
+    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, peer, "ok");
 
-    const auto relocatedId = StartStaticVDiskRelocation(0, source, target);
+    const auto relocatedId = SimulateStaticVDiskRelocation(0, source, target);
     // The new copy is not replicated. Taking another member must be blocked by the group.
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, peer, "in-process", true);
+    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, peer, "in-process", true);
     // Compare the donor host too; parity with the ordinary request alone is not a
     // proof that stopping a donor during relocation is safe in BlobStorage.
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, source);
+    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, source);
 
     {
         TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
         TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo.at(relocatedId).SetReplicated(true);
     }
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, peer, "ok");
+    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, peer, "ok");
 }
 
 } // anonymous namespace
@@ -4046,7 +4046,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckWalleListTasks(0);
     }
 
-    Y_UNIT_TEST(WalleDrainPolicyWithStaticVDisks)
+    Y_UNIT_TEST(WalleDrainPolicyAllowsStaticVDisksToRemain)
     {
         // Without WithDynamicGroups(), all generated groups are static.
         TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
@@ -4125,24 +4125,24 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckWalleRemoveTask("eviction");
     }
 
-    Y_UNIT_TEST(WalleDrainPolicyStaticGroupAvailabilityBlock42)
+    Y_UNIT_TEST(WalleDrainPolicyPreservesStaticGroupAvailabilityBlock42)
     {
-        TestWalleDrainPolicyStaticGroupAvailability(false);
+        TestWalleDrainPolicyPreservesStaticGroupAvailability(false);
     }
 
-    Y_UNIT_TEST(WalleDrainPolicyStaticGroupAvailabilityMirror3dc)
+    Y_UNIT_TEST(WalleDrainPolicyPreservesStaticGroupAvailabilityMirror3dc)
     {
-        TestWalleDrainPolicyStaticGroupAvailability(true);
+        TestWalleDrainPolicyPreservesStaticGroupAvailability(true);
     }
 
-    Y_UNIT_TEST(WalleDrainPolicyDuringStaticRelocationBlock42)
+    Y_UNIT_TEST(WalleDrainPolicyChecksAvailabilityDuringStaticVDiskRelocationBlock42)
     {
-        TestWalleDrainPolicyDuringStaticRelocation(false);
+        TestWalleDrainPolicyChecksAvailabilityDuringStaticVDiskRelocation(false);
     }
 
-    Y_UNIT_TEST(WalleDrainPolicyDuringStaticRelocationMirror3dc)
+    Y_UNIT_TEST(WalleDrainPolicyChecksAvailabilityDuringStaticVDiskRelocationMirror3dc)
     {
-        TestWalleDrainPolicyDuringStaticRelocation(true);
+        TestWalleDrainPolicyChecksAvailabilityDuringStaticVDiskRelocation(true);
     }
 
     Y_UNIT_TEST(WalleDrainDataDryRun)

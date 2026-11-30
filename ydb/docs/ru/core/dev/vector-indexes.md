@@ -109,7 +109,7 @@ ALTER TABLE my_table
 В данном примере каждый вектор будет добавлен в 3 ближайших кластера вместо 1.
 
 Использование такого индекса позволяет значительно улучшить полноту поиска даже с небольшими значениями PRAGMA
-[KMeansTreeSearchTopSize](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize) (например, 3).
+[KMeansTreeSearchTopSize](../yql/reference/syntax/select/vector_index.md#KMeansTreeSearchTopSize) (например, 3).
 
 ## Создание векторных индексов {#creation}
 

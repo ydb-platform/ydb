@@ -9,6 +9,7 @@
 
 namespace NYql::NDq {
 
+<<<<<<< HEAD
 std::pair<IDqComputeActorAsyncOutput*, NActors::IActor*> CreateS3WriteActor(
     const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv,
     const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,
@@ -23,5 +24,14 @@ std::pair<IDqComputeActorAsyncOutput*, NActors::IActor*> CreateS3WriteActor(
     IDqComputeActorAsyncOutput::ICallbacks* callbacks,
     IStructuredTokenCredentialsFactory::TPtr credentialsFactory,
     const IHTTPGateway::TRetryPolicy::TPtr& retryPolicy);
+=======
+struct TS3WriteRetryPolicies;
+
+std::pair<IDqComputeActorAsyncOutput*, NActors::IActor*> CreateS3WriteActor(const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv,
+    const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry, IRandomProvider*, IHTTPGateway::TPtr gateway, NS3::TSink&& params,
+    ui64 outputIndex, TCollectStatsLevel statsLevel, const TTxId& txId, const TString& prefix, const THashMap<TString, TString>& secureParams,
+    IDqComputeActorAsyncOutput::ICallbacks* callbacks, IStructuredTokenCredentialsFactory::TPtr credentialsFactory,
+    const TS3WriteRetryPolicies& retryPolicies);
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
 
 } // namespace NYql::NDq

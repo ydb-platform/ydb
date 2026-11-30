@@ -514,4 +514,6 @@ message TFeatureFlags {
     // ChooseProxy and ListEndpoints route PQConfig.GoodBalancers clients to even node IDs,
     // and all other clients to odd node IDs.
     optional bool EnableBalancerNodeSplit = 411 [default = false];
+    // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
+    optional bool EnableTopicSchemaReplication = 411 [default = false];
 }

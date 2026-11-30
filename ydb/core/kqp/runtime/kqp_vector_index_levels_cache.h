@@ -69,6 +69,8 @@ inline size_t EstimateCachedDataBytes(const TEvKqp::TCachedLevelTableData& data)
 
 class TVectorIndexLevelsCache : public TEvKqp::IVectorIndexLevelsCache {
 public:
+    // Cached row format: [cluster id (Uint64), centroid (String)]
+    // Rows should be ordered by id, Put() sorts them automatically if they aren't
 
     // Try to get cached data - returns shared pointer (zero-copy)
     TEvKqp::TCachedLevelTableDataPtr Get(const TPathId& tableId, const TString& serializedKeys) override;

@@ -2,11 +2,7 @@
 
 #include <yql/essentials/public/udf/udf_registrator.h>
 
-#include <util/generic/strbuf.h>
-
 namespace NKnn {
-
-    void ValidateRemoteEmbedderDestination(TStringBuf secretName, TStringBuf host, ui16 port, bool useTls);
 
     struct TRemoteEmbedder {
         using TTypeAwareMarker = void;

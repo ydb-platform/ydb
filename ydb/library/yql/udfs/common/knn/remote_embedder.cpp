@@ -294,12 +294,8 @@ namespace {
             }
             Path_ += "/embeddings";
             UseTls_ = url.GetScheme() == NUri::TScheme::SchemeHTTPS;
-            Port_ = url.GetPort();
-            const auto host = url.GetHost();
-            DialHost_ = host.StartsWith('[') && host.EndsWith(']') ? host.SubStr(1, host.size() - 2) : host;
-            NKnn::ValidateRemoteEmbedderDestination(SecretName_, DialHost_, Port_, UseTls_);
             // Include the port in the proxy DNS cache key even for a default port.
-            Authority_ = TStringBuilder() << host << ':' << Port_;
+            Authority_ = TStringBuilder() << url.GetHost() << ':' << url.GetPort();
             Y_ENSURE(Path_.size() <= NHttp::THttpRequestParser::MaxURLSize && IsSafeHttpRequestPart(Path_) && IsSafeHttpRequestPart(Authority_),
                      "RemoteEmbedder: invalid HTTP request target");
             Authorization_ = "Bearer " + token;
@@ -334,7 +330,6 @@ namespace {
             const auto deadline = TMonotonic::Now() + BatchTimeout;
             for (ui64 attempt = 0;; ++attempt) {
                 Y_ENSURE(Throttle(estimatedTokens, deadline), "RemoteEmbedder: rate-limit wait exceeds the batch deadline");
-                NKnn::ValidateRemoteEmbedderDestination(SecretName_, DialHost_, Port_, UseTls_);
                 const auto now = TMonotonic::Now();
                 if (now >= deadline) {
                     return {TransportError, {}};
@@ -406,10 +401,8 @@ namespace {
         TString Model_;
         TString SecretName_;
         TString Path_;
-        TString DialHost_;
         TString Authority_;
         TString Authorization_;
-        ui16 Port_;
         bool UseTls_;
         ui32 MaxRetries_;
         ui32 TokensPerSecond_;

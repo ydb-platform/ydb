@@ -1415,7 +1415,7 @@ message TQueryServiceConfig {
     reserved 24;
     optional TStreamingQueriesConfig StreamingQueries = 25;
     reserved 26;
-    // Absolute database secret path to approved HTTPS origin for ApplyRemoteEmbedder.
+    // Legacy field retained for configuration compatibility. The embedder ignores it.
     map<string, string> RemoteEmbedderSecretOrigins = 27;
 }
 

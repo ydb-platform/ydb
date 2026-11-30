@@ -28,13 +28,9 @@ Y_UNIT_TEST_SUITE(KqpKnn) {
     Y_UNIT_TEST_TWIN(RemoteEmbedderYieldsDuringHttp, streaming) {
         TOidcTestServer server;
         const TString url(server.Issuer());
-        const TString origin(url.substr(0, url.rfind('/')));
         server.Enqueue(R"({"data":[{"index":0,"embedding":[1]}]})", HTTP_OK);
 
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
-        auto* queryConfig = settings.AppConfig.MutableQueryServiceConfig();
-        queryConfig->AddHostnamePatterns("^localhost$");
-        (*queryConfig->MutableRemoteEmbedderSecretOrigins())["/Root/embedder_token"] = origin;
         TKikimrRunner kikimr(settings);
         auto* runtime = kikimr.GetTestServer().GetRuntime();
         auto client = kikimr.GetQueryClient();
@@ -90,25 +86,17 @@ Y_UNIT_TEST_SUITE(KqpKnn) {
     Y_UNIT_TEST(RemoteEmbedderRfcSyntax) {
         TOidcTestServer server;
         const TString url(server.Issuer());
-        const TString origin(url.substr(0, url.rfind('/')));
         for (size_t i = 0; i < 4; ++i) {
             server.Enqueue(R"({"data":[{"index":0,"embedding":[0.5,-0.25]}]})", HTTP_OK);
         }
 
         auto settings = TKikimrSettings().SetWithSampleTables(false);
-        auto* queryConfig = settings.AppConfig.MutableQueryServiceConfig();
-        queryConfig->AddHostnamePatterns("^localhost$");
-        (*queryConfig->MutableRemoteEmbedderSecretOrigins())["/Root/embedder_token"] = origin;
         TKikimrRunner kikimr(settings);
         auto client = kikimr.GetQueryClient();
         auto create = client.ExecuteQuery(R"(
             CREATE SECRET `/Root/embedder_token` WITH (value = 'embedder-token');
         )", NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
-        auto unbound = client.ExecuteQuery(R"(
-            CREATE SECRET `/Root/unbound_embedder_token` WITH (value = 'unbound-token');
-        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
-        UNIT_ASSERT_C(unbound.IsSuccess(), unbound.GetIssues().ToString());
 
         auto scalar = client.ExecuteQuery(TStringBuilder() << R"(
             SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '/Root/embedder_token', 0 AS MaxRetries).Status AS Status;
@@ -143,22 +131,6 @@ Y_UNIT_TEST_SUITE(KqpKnn) {
         UNIT_ASSERT(batchRows.TryNextRow());
         UNIT_ASSERT_VALUES_EQUAL(batchRows.ColumnParser("Status").GetUint32(), 200);
         UNIT_ASSERT(!batchRows.TryNextRow());
-
-        for (const auto& [destination, expected] : std::initializer_list<std::pair<TString, TStringBuf>>{
-            {TString("http://") + origin.substr(8), "HTTPS is required"},
-            {"https://localhost:1", "destination does not match the approved HTTPS origin"},
-        }) {
-            auto blocked = client.ExecuteQuery(TStringBuilder() << R"(
-                SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << destination << R"(', '/Root/embedder_token', 0).Status;
-            )", NQuery::TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT(!blocked.IsSuccess());
-            UNIT_ASSERT_STRING_CONTAINS(blocked.GetIssues().ToString(), expected);
-        }
-        auto noBinding = client.ExecuteQuery(TStringBuilder() << R"(
-            SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '/Root/unbound_embedder_token', 0).Status;
-        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
-        UNIT_ASSERT(!noBinding.IsSuccess());
-        UNIT_ASSERT_STRING_CONTAINS(noBinding.GetIssues().ToString(), "no approved HTTPS origin");
 
         auto invalid = client.ExecuteQuery(TStringBuilder() << R"(
             SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '').Status;

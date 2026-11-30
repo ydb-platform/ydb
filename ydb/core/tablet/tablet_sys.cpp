@@ -1,4 +1,5 @@
 #include "tablet_sys.h"
+#include "tablet_delivery.h"
 #include "tablet_tracing_signals.h"
 
 #include <ydb/core/base/appdata.h>
@@ -635,10 +636,8 @@ TMap<TActorId, TTablet::TLeaderInfo>::iterator TTablet::HandleFollowerConnection
     followerInfo.InterconnectSession = {};
     followerInfo.LastCookie = -1;
     followerInfo.Unlink();
-    if (permanent) {
-        followerInfo.FollowerTablet = {};
-        followerInfo.TabletFollowerId = 0;
-    }
+    followerInfo.FollowerTablet = {};
+    followerInfo.TabletFollowerId = 0;
 
     auto moveToIgnore = [&]() {
         shouldEraseEntry = !followerInfo.PresentInList;
@@ -753,13 +752,7 @@ void TTablet::HandleByLeader(TEvents::TEvUndelivered::TPtr &ev) {
 
     auto followerIt = LeaderInfo.find(ev->Sender);
     if (followerIt != LeaderInfo.end() && followerIt->second.LastCookie == ev->Cookie) {
-        // When TEvUndelivered has ReasonActorUnknown and it's either a local
-        // follower or event was received via interconnect (otherwise it was a
-        // forward to a disconnected session) we know it's permanent and actor
-        // no longer exists.
-        bool permanent = (ev->Get()->Reason == TEvents::TEvUndelivered::ReasonActorUnknown &&
-            (ev->Sender.NodeId() == SelfId().NodeId() || ev->InterconnectSession));
-        HandleFollowerConnectionProblem(followerIt, permanent);
+        HandleFollowerConnectionProblem(followerIt, IsTabletActorGone(*ev, SelfId().NodeId()));
         return;
     }
 }
@@ -889,6 +882,7 @@ void TTablet::UpdateReadyFollower(TLeaderInfo& follower, const NKikimrTabletBase
     const TActorId userActorId = ActorIdFromProto(ready.GetUserActorId());
     const ui32 followerId = ready.GetFollowerId();
     if (!userActorId || !followerId ||
+            (follower.SyncState != EFollowerSyncState::Pending && follower.SyncState != EFollowerSyncState::Active) ||
             (follower.FollowerTablet == userActorId && follower.TabletFollowerId == followerId)) {
         return;
     }

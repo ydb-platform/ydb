@@ -683,9 +683,10 @@ private:
                 {"tabletId", TabletInfo->TabletID},
                 {"tabletType", GetTabletTypeName()});
             TTabletSetupInfo* x = BootstrapperInfo->SetupInfo.Get();
+            // Each bootstrapper runs at most one follower for this tablet on its node.
             FollowerActorID = x->Follower(TabletInfo.Get(),
                 SelfId(), TActivationContext::ActorContextFor(SelfId()),
-                0, AppData()->ResourceProfiles);
+                SelfId().NodeId(), AppData()->ResourceProfiles);
         }
     }
 

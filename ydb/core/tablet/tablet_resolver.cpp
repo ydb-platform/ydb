@@ -1,3 +1,5 @@
+#include "tablet_delivery.h"
+
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/core/base/counters.h>
@@ -68,9 +70,13 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         TActorId UserActorId;
         TEvStateStorage::TEvInfo::TFollowerIdHolder FollowerId;
         ui64 CacheEpoch = 0;
-        // State Storage confirms the entry until the next lookup.
-        TMonotonic ExpiresAt = TMonotonic::Zero();
+        bool InStateStorage = false;
+        TMonotonic AnnouncedUntil = TMonotonic::Zero();
         TTabletStateWatch Watch;
+
+        bool IsSelectable(TMonotonic now) const {
+            return InStateStorage || now < AnnouncedUntil;
+        }
     };
 
     struct TEntry {
@@ -120,6 +126,17 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         TMonotonic LastResolved;
 
         absl::flat_hash_map<TActorId, TCachedFollower, THash<TActorId>> KnownFollowers;
+        absl::flat_hash_map<TActorId, TMonotonic, THash<TActorId>> DeadFollowers;
+
+        // Keep rejecting a terminated actor while either discovery source still reports it.
+        bool IgnoreDeadFollower(const TActorId& actorId, TMonotonic now) {
+            auto it = DeadFollowers.find(actorId);
+            if (it == DeadFollowers.end()) {
+                return false;
+            }
+            it->second = now + TabletResolverFollowerRefreshPeriod;
+            return true;
+        }
 
         ui64 CacheEpoch = 0;
         ui64 LastCheckEpoch = 0;
@@ -426,22 +443,24 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         const TMonotonic now = TActivationContext::Monotonic();
         const ui64 epoch = ++LastCacheEpoch;
         absl::erase_if(entry.KnownFollowers, [now](const auto& item) {
-            return item.second.ExpiresAt <= now;
+            return !item.second.IsSelectable(now);
         });
         for (const auto& ready : update.Record.GetReadyFollowers()) {
             const TActorId actorId = ActorIdFromProto(ready.GetActorId());
             const TActorId userActorId = ActorIdFromProto(ready.GetUserActorId());
-            if (!actorId || !userActorId || !ready.GetFollowerId()) {
+            if (!actorId || !userActorId || !ready.GetFollowerId() ||
+                    actorId == entry.KnownLeader || entry.IgnoreDeadFollower(actorId, now)) {
                 continue;
             }
 
-            auto& follower = entry.KnownFollowers[actorId];
+            auto [it, inserted] = entry.KnownFollowers.try_emplace(actorId);
+            auto& follower = it->second;
             follower.UserActorId = userActorId;
             follower.CacheEpoch = epoch;
-            if (follower.ExpiresAt != TMonotonic::Max()) {
-                // Keep the ID (including an unknown ID) once State Storage has supplied it.
+            follower.AnnouncedUntil = now + TabletResolverFollowerRefreshPeriod;
+            // State Storage may have supplied a different or unknown ID for this actor.
+            if (inserted) {
                 follower.FollowerId = TEvStateStorage::TEvInfo::TFollowerIdHolder(ready.GetFollowerId());
-                follower.ExpiresAt = now + TabletResolverFollowerRefreshPeriod;
             }
             if (!follower.Watch.Scope.HasSinks()) {
                 TabletStateSubscriptionLoop(entry.TabletId, actorId, &follower.Watch.Scope, /*watchFollowers=*/false);
@@ -488,6 +507,9 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 YDB_LOG_TRACE("Removing follower",
                     {"tabletId", tabletId},
                     {"followerNodeId", it->first});
+                if (permanent) {
+                    entry.DeadFollowers[it->first] = TActivationContext::Monotonic() + TabletResolverFollowerRefreshPeriod;
+                }
                 entry.KnownFollowers.erase(it);
                 if (entry.State == TEntry::StNormal) {
                     entry.State = TEntry::StResolve;
@@ -565,12 +587,11 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
                 switch (ev->GetTypeRewrite()) {
                     case TEvents::TEvUndelivered::EventType: {
-                        // Tablet actor doesn't exist (note: this will not be delivered after a disconnect)
                         subscribed = false;
-                        YDB_LOG_TRACE("Event undelivered, tablet actor permanently unavailable",
+                        YDB_LOG_TRACE("Tablet subscription undelivered",
                             {"tabletId", tabletId},
                             {"actorId", actorId});
-                        OnTabletProblem(tabletId, actorId, /* permanent */ true);
+                        OnTabletProblem(tabletId, actorId, watchFollowers || IsTabletActorGone(*ev, SelfId().NodeId()));
                         co_return;
                     }
                     case TEvTablet::TEvTabletStateUpdate::EventType: {
@@ -685,7 +706,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
         if (allowFollowers) {
             for (const auto& [actorId, followerInfo] : entry.KnownFollowers) {
-                if (followerInfo.ExpiresAt <= info.Now) {
+                if (!followerInfo.IsSelectable(info.Now)) {
                     continue;
                 }
 
@@ -863,19 +884,28 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
         entry.LastResolved = TActivationContext::Monotonic();
         entry.CacheEpoch = ++LastCacheEpoch;
+        for (auto& [actorId, follower] : entry.KnownFollowers) {
+            follower.InStateStorage = false;
+            if (!sameLeader) {
+                follower.AnnouncedUntil = TMonotonic::Zero();
+            }
+        }
         for (const auto& follower : msg.Followers) {
+            if (follower.Follower == entry.KnownLeader || entry.IgnoreDeadFollower(follower.Follower, entry.LastResolved)) {
+                continue;
+            }
             auto& cached = entry.KnownFollowers[follower.Follower];
             cached.UserActorId = follower.FollowerTablet;
             cached.FollowerId = follower.FollowerId;
             cached.CacheEpoch = entry.CacheEpoch;
-            cached.ExpiresAt = TMonotonic::Max();
+            cached.InStateStorage = true;
         }
 
-        // Only a live announcement from this leader may outlast a lookup that omits it.
         absl::erase_if(entry.KnownFollowers, [&](const auto& item) {
-            const auto& follower = item.second;
-            return follower.CacheEpoch != entry.CacheEpoch &&
-                (!sameLeader || follower.ExpiresAt == TMonotonic::Max() || follower.ExpiresAt <= entry.LastResolved);
+            return !item.second.IsSelectable(entry.LastResolved);
+        });
+        absl::erase_if(entry.DeadFollowers, [&](const auto& item) {
+            return item.second <= entry.LastResolved;
         });
         CheckDelayedNodeProblem(entry);
 

@@ -4208,9 +4208,7 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                     << ": ");
             };
 
-            if (errStatus != NKikimrProto::OK) {
-                errorPrefix() << "invalid owner or round";
-            } else if (ev.Offset % Format.SectorSize) {
+            if (ev.Offset % Format.SectorSize) {
                 errorPrefix() << "unaligned offset";
             } else if (ev.Size % Format.SectorSize) {
                 errorPrefix() << "unaligned size";
@@ -4244,8 +4242,7 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 return false;
             }
 
-            PCtx->ActorSystem->Send(ev.Sender, new TEvChunkReadRawResult(
-                errStatus == NKikimrProto::OK ? NKikimrProto::ERROR : errStatus, err.Str()), 0, ev.Cookie);
+            PCtx->ActorSystem->Send(ev.Sender, new TEvChunkReadRawResult(NKikimrProto::ERROR, err.Str()), 0, ev.Cookie);
             delete request;
             return false;
         }
@@ -4261,9 +4258,7 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                     << ": ");
             };
 
-            if (errStatus != NKikimrProto::OK) {
-                errorPrefix() << "invalid owner or round";
-            } else if (ev.Offset % Format.SectorSize) {
+            if (ev.Offset % Format.SectorSize) {
                 errorPrefix() << "unaligned offset";
             } else if (ev.Data.size() % Format.SectorSize) {
                 errorPrefix() << "unaligned size";
@@ -4307,8 +4302,7 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 return false;
             }
 
-            PCtx->ActorSystem->Send(ev.Sender, new TEvChunkWriteRawResult(
-                errStatus == NKikimrProto::OK ? NKikimrProto::ERROR : errStatus, err.Str()), 0, ev.Cookie);
+            PCtx->ActorSystem->Send(ev.Sender, new TEvChunkWriteRawResult(NKikimrProto::ERROR, err.Str()), 0, ev.Cookie);
             delete request;
             return false;
         }

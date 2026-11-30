@@ -1225,7 +1225,6 @@ enum ECdcStreamCompression {
 
 enum ECdcStreamPartitioningMode {
     ECdcStreamPartitioningModeDirect = 0;
-    ECdcStreamPartitioningModeAggregated = 1;
     ECdcStreamPartitioningModeKeyRange = 2;
 }
 

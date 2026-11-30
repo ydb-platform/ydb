@@ -772,7 +772,7 @@ public:
     explicit TCdcChangeSenderMain(
             const TDataShardId& dataShard,
             const TPathId& streamPathId,
-            const TUserTable::TCdcStream& stream,
+            const TUserTable::TCdcStream&,
             const TSerializedTableRange& shardKeyRange)
         : TActorBootstrapped()
         , TChangeSender(this, this, this, this, dataShard.ActorId)
@@ -781,9 +781,6 @@ public:
         , ShardKeyRange(shardKeyRange)
         , TopicVersion(0)
     {
-        if (stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeAggregated) {
-            AggregatedHeartbeats.emplace(CreateCdcStreamSerializer(stream, dataShard.TabletId), dataShard.TabletId);
-        }
     }
 
     TPathId GetChangeSenderIdentity() const override final {

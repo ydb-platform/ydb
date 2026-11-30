@@ -1040,62 +1040,6 @@ bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcSt
 
 } // anonymous
 
-TMaybe<TChannelsBindings> CheckCdcAggregatorCanBeCreated(
-        const NKikimrSchemeOp::TCreateCdcStream& op,
-        const TPath& streamPath,
-        TOperationContext& context,
-        const THolder<TProposeResponse>& result)
-{
-    const auto checks = streamPath.Check();
-    checks.ShardsLimit(1);
-
-    if (!checks) {
-        result->SetError(checks.GetStatus(), checks.GetError());
-        return Nothing();
-    }
-
-    if (op.GetTopicAutoPartitioning()) {
-        result->SetError(NKikimrScheme::StatusInvalidParameter,
-            "RESOLVED_TIMESTAMPS with topic autopartitioning are not supported when CDC heartbeats are aggregated");
-        return Nothing();
-    }
-
-    TChannelsBindings channelsBindings;
-    if (!context.SS->ResolveTabletChannels(0, streamPath.GetPathIdForDomain(), channelsBindings)) {
-        result->SetError(NKikimrScheme::StatusInvalidParameter,
-            "Unable to construct channel binding for CDC aggregator with the storage pool");
-        return Nothing();
-    }
-
-    return channelsBindings;
-}
-
-void PlanCdcAggregatorCreation(
-        const TOperationId& opId,
-        const TPath& streamPath,
-        const TChannelsBindings& channelsBindings,
-        TProposeContext& context)
-{
-    auto* txState = context.SS->FindTx(opId);
-    Y_ABORT_UNLESS(txState);
-    const auto& stream = context.SS->CdcStreams.at(streamPath.Base()->PathId);
-
-    const auto shardIdx = context.SS->RegisterShardInfo(
-        TShardInfo::CdcAggregatorInfo(opId.GetTxId(), streamPath.Base()->PathId)
-            .WithBindedChannels(channelsBindings));
-    context.MemChanges.GrabNewShard(context.SS, shardIdx);
-    context.DbChanges.PersistShard(shardIdx);
-
-    stream->AlterData->PartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningModeAggregated;
-    stream->AlterData->AggregatorShardIdx = shardIdx;
-
-    txState->Shards.emplace_back(shardIdx, ETabletType::CdcAggregator, TTxState::CreateParts);
-    txState->State = TTxState::CreateParts;
-
-    streamPath.Base()->IncShardsInside();
-    streamPath.DomainInfo()->AddInternalShards(*txState, context.SS);
-}
-
 TConfigureParts::TConfigureParts(TOperationId id)
     : OperationId(id)
 {

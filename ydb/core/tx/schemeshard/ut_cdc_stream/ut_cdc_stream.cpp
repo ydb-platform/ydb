@@ -1643,7 +1643,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         env.TestWaitNotification(runtime, txId);
 
         for (const char* setting : TVector<const char*>{
-            "PartitioningMode: ECdcStreamPartitioningModeAggregated",
+            "PartitioningMode: ECdcStreamPartitioningModeKeyRange",
             "PartitioningMode: ECdcStreamPartitioningModeDirect",
             "AggregatorTabletId: 72075186224037888",
         }) {
@@ -1760,7 +1760,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
                 ))
             )
         )", streamSelf.GetSchemeshardId(), streamSelf.GetPathId(),
-            static_cast<ui32>(NKikimrSchemeOp::ECdcStreamPartitioningModeAggregated),
+            static_cast<ui32>(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
             aggregatorShardIdx, aggregatorTabletId, streamSelf.GetSchemeshardId(), streamSelf.GetPathId(), txId,
             static_cast<ui32>(TTabletTypes::CdcAggregator), Schema::SysParam_NextShardIdx,
             aggregatorShardIdx + 1, channelWrites.c_str()));
@@ -1782,7 +1782,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         const auto recovered = DescribePrivatePath(runtime, "/MyRoot/Table/Stream");
         TestDescribeResult(recovered, {
             NLs::StreamState(NKikimrSchemeOp::ECdcStreamStateReady),
-            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeAggregated),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
             NLs::StreamHasAggregatorTabletId(true),
         });
         UNIT_ASSERT_VALUES_EQUAL(recovered.GetPathDescription().GetCdcStreamDescription().GetAggregatorTabletId(), aggregatorTabletId);

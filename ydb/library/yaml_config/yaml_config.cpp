@@ -390,7 +390,9 @@ TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml
             TSet<TString> uncertainPiles;
             size_t eligible = 0;
             for (const auto& [index, matches] : tablet.Eligible) {
-                const auto& pile = nodes.Get(index).GetLocation().GetBridgePileName();
+                const auto& node = nodes.Get(index);
+                const auto& location = node.HasLocation() ? node.GetLocation() : node.GetWalleLocation();
+                const auto& pile = location.GetBridgePileName();
                 if (matches.Count == compatible[index].Count) {
                     eligiblePiles.insert(pile);
                     ++eligible;

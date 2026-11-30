@@ -853,6 +853,22 @@ config:
         UNIT_ASSERT(repaired.Warnings.empty());
     }
 
+    Y_UNIT_TEST(WalleLocationFallback) {
+        const auto result = ValidateBootstrapPlacement(R"(
+config:
+  bridge_config:
+    piles: [{name: pile1}, {name: pile2}]
+  hosts:
+  - host: host1
+    location: {bridge_pile_name: pile1}
+    walle_location: {bridge_pile_name: pile2}
+  - host: host2
+    walle_location: {bridge_pile_name: pile2}
+)");
+        UNIT_ASSERT_C(result.Error.empty(), result.Error);
+        UNIT_ASSERT(result.Warnings.empty());
+    }
+
     Y_UNIT_TEST(OnlyApplicableSelectorsDeclareAndPlaceTablets) {
         const TString main = R"(
 config:

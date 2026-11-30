@@ -10045,8 +10045,10 @@ selector_config: []
 
         replaceEdge = runtime.AllocateEdgeActor(1);
         auto replace = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-        replace->Record.MutableReplaceStorageConfig()->SetYAML(yaml);
-        replace->Record.MutableReplaceStorageConfig()->SetSkipConsoleValidation(true);
+        auto *request = replace->Record.MutableReplaceStorageConfig();
+        request->SetYAML(yaml);
+        request->SetSkipConsoleValidation(true);
+        request->SetBypassChecks(changePileList); // pile2 has no configured hosts
         runtime.Send(new IEventHandle(fixture.Keepers.front(), replaceEdge, replace.release()), 1);
         UNIT_ASSERT_C(SimUntil(runtime, [&] { return !targeted.empty() || replaceResponse; }),
             "Replace did not reach the added-node proposal");

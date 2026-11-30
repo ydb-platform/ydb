@@ -31,12 +31,13 @@ namespace NBridgeTest {
     }
 
     inline NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult ReplaceMainConfig(TEnvironmentSetup& env,
-            const std::function<void(YAML::Node&)>& modify, ui32 nodeId = 1) {
+            const std::function<void(YAML::Node&)>& modify, ui32 nodeId = 1, bool bypassChecks = false) {
         const TString text = MakeNextMainConfigYaml(env, modify, nodeId);
         return InvokeDistconf(env, [&](auto& record) {
             auto *cmd = record.MutableReplaceStorageConfig();
             cmd->SetYAML(text);
             cmd->SetSkipConsoleValidation(true);
+            cmd->SetBypassChecks(bypassChecks);
         }, nodeId);
     }
 

@@ -82,7 +82,6 @@ ui64 IOptimizerPlanner::GetBadPortionsLimit() const {
 }
 
 std::shared_ptr<IOptimizerPlannerConstructor> IOptimizerPlannerConstructor::BuildDefault() {
-    // EXPERIMENT, DO NOT COMMIT: tiling-s as the default planner (the real switch is the default of DefaultCompactionPreset in config.proto)
     return BuildDefault(TString("tiling-s"));
 }
 

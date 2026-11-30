@@ -1,6 +1,5 @@
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/persqueue/pqtablet/partition/key_range_autopartitioning_manager.h>
-#include <ydb/core/persqueue/pqtablet/partition/sourceid.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 
 #include <library/cpp/testing/gtest/gtest.h>
@@ -72,12 +71,8 @@ protected:
         range.Serialize(*partition->MutableKeyRange());
     }
 
-    void RegisterSource(const TString& sourceId, TPartitionKeyRange range) {
-        Sources.RegisterSourceId(sourceId, 0, 0, TimeProvider->Now(), MakeMaybe(std::move(range)));
-    }
-
     std::unique_ptr<IAutopartitioningManager> CreateManager() {
-        return std::unique_ptr<IAutopartitioningManager>(CreateKeyRangeAutopartitioningManager(Config, 0, Sources));
+        return std::unique_ptr<IAutopartitioningManager>(CreateKeyRangeAutopartitioningManager(Config, 0));
     }
 
     static void WriteKeys(IAutopartitioningManager& manager, ui64 from, ui64 to, ui64 bytesPerKey) {
@@ -89,14 +84,12 @@ protected:
     TIntrusivePtr<TMockTimeProvider> TimeProvider = MakeIntrusive<TMockTimeProvider>();
     TIntrusivePtr<ITimeProvider> PreviousTimeProvider;
     NKikimrPQ::TPQTabletConfig Config;
-    TSourceIdStorage Sources;
 };
 
 } // anonymous
 
-TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtMedianKeyWhenPartitionHasOneSource) {
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtMedianKey) {
     // given
-    RegisterSource("ds1", MakeRange(std::nullopt, std::nullopt));
     auto manager = CreateManager();
     WriteKeys(*manager, 1, 101, 16);
 
@@ -108,28 +101,8 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtMedianKeyWhenPartition
     EXPECT_EQ(manager->SplitBoundary(), MakeKey(51).GetBuffer());
 }
 
-TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtSourceBoundaryWhenItHalvesLoad) {
-    // given
-    RegisterSource("ds1", MakeRange(std::nullopt, 100));
-    RegisterSource("ds2", MakeRange(100, 200));
-    RegisterSource("ds3", MakeRange(200, std::nullopt));
-    auto manager = CreateManager();
-    WriteKeys(*manager, 10, 20, 32);
-    WriteKeys(*manager, 110, 120, 48);
-    WriteKeys(*manager, 210, 220, 80);
-
-    // when
-    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
-
-    // then
-    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(200).GetBuffer());
-}
-
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenAllLoadIsOnOneKey) {
     // given
-    RegisterSource("ds1", MakeRange(std::nullopt, 100));
-    RegisterSource("ds2", MakeRange(100, std::nullopt));
     auto manager = CreateManager();
     WriteKeys(*manager, 150, 151, 1024);
 
@@ -143,7 +116,6 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenAllLoadIsOnOneKey
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldIgnoreKeysOutsidePartitionRange) {
     // given
     SetPartition(MakeRange(100, 300), 1);
-    RegisterSource("ds1", MakeRange(100, 300));
     auto manager = CreateManager();
     WriteKeys(*manager, 50, 51, 1024);
     WriteKeys(*manager, 150, 151, 16);
@@ -170,23 +142,6 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldOrderKeysByTypeWhenBytesOrder
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
     EXPECT_EQ(manager->SplitBoundary(), MakeKey(256).GetBuffer());
-}
-
-TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldPadSourceBoundaryWithNullsWhenItIsKeyPrefix) {
-    // given
-    SetPartition(MakeRange(std::nullopt, std::nullopt), 2);
-    RegisterSource("ds1", MakeRange(std::nullopt, 5));
-    RegisterSource("ds2", MakeRange(5, std::nullopt));
-    auto manager = CreateManager();
-    manager->OnWrite("ds1", 512, 1, MakePairKey(4, 1).GetBuffer());
-    manager->OnWrite("ds2", 512, 1, MakePairKey(6, 1).GetBuffer());
-
-    // when
-    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
-
-    // then
-    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakePairKey(5, std::nullopt).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenWrittenKeysAreNotPartitionKeys) {

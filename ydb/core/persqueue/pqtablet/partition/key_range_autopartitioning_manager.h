@@ -4,7 +4,6 @@
 
 namespace NKikimr::NPQ {
 
-IAutopartitioningManager* CreateKeyRangeAutopartitioningManager(const NKikimrPQ::TPQTabletConfig& config, ui32 partitionId,
-    const TSourceIdStorage& sourceIds);
+IAutopartitioningManager* CreateKeyRangeAutopartitioningManager(const NKikimrPQ::TPQTabletConfig& config, ui32 partitionId);
 
 }

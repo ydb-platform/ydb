@@ -1,5 +1,4 @@
 #include "key_range_autopartitioning_manager.h"
-#include "sourceid.h"
 
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/persqueue/common/partitioning_keys_manager.h>
@@ -62,12 +61,6 @@ bool IsInside(const TSerializedCellVec& key, const TPartitionKeyRange& range, TC
 bool IsStrictlyInside(const TSerializedCellVec& boundary, const TPartitionKeyRange& range, TConstArrayRef<NScheme::TTypeInfo> keyTypes) {
     return (IsUnbounded(range.FromBound) || CompareBounds(boundary, *range.FromBound, keyTypes) > 0)
         && (IsUnbounded(range.ToBound) || CompareBounds(boundary, *range.ToBound, keyTypes) < 0);
-}
-
-TSerializedCellVec MakeFullKey(const TSerializedCellVec& bound, size_t keySize) {
-    TVector<TCell> cells(bound.GetCells().begin(), bound.GetCells().end());
-    cells.resize(keySize);
-    return TSerializedCellVec(TSerializedCellVec::Serialize(cells));
 }
 
 struct TPartitionKey {
@@ -157,34 +150,21 @@ struct TSplitPlan {
 };
 
 std::optional<TSplitPlan> PlanSplit(const TPartitionKeyRange& range, TConstArrayRef<NScheme::TTypeInfo> keyTypes,
-    const TPartitionKeyLoad& load, TConstArrayRef<TSerializedCellVec> sourceBoundaries)
+    const TPartitionKeyLoad& load)
 {
     std::optional<TSplitPlan> best;
-    bool bestIsSourceBoundary = false;
-    auto consider = [&](const TSerializedCellVec& boundary, bool isSourceBoundary) {
+    for (const auto& boundary : load.GetMedianKeys()) {
         if (!IsStrictlyInside(boundary, range, keyTypes)) {
-            return;
+            continue;
         }
         const ui64 leftBytes = load.GetBytesBefore(boundary);
         const ui64 rightBytes = load.GetTotalBytes() - leftBytes;
         if (!leftBytes || !rightBytes) {
-            return;
+            continue;
         }
-        const ui64 heavierPart = Max(leftBytes, rightBytes);
-        const ui64 bestHeavierPart = best ? Max(best->LeftBytes, best->RightBytes) : 0;
-        if (!best || heavierPart < bestHeavierPart
-            || (heavierPart == bestHeavierPart && isSourceBoundary && !bestIsSourceBoundary))
-        {
+        if (!best || Max(leftBytes, rightBytes) < Max(best->LeftBytes, best->RightBytes)) {
             best = TSplitPlan{boundary, leftBytes, rightBytes};
-            bestIsSourceBoundary = isSourceBoundary;
         }
-    };
-
-    for (const auto& key : load.GetMedianKeys()) {
-        consider(key, false);
-    }
-    for (const auto& boundary : sourceBoundaries) {
-        consider(boundary, true);
     }
     return best;
 }
@@ -195,10 +175,9 @@ class TKeyRangeAutopartitioningManager : public IAutopartitioningManager, public
     static constexpr TDuration SplitBoundaryTtl = TDuration::Seconds(1);
 
 public:
-    TKeyRangeAutopartitioningManager(const NKikimrPQ::TPQTabletConfig& config, ui32 partitionId, const TSourceIdStorage& sourceIds)
+    TKeyRangeAutopartitioningManager(const NKikimrPQ::TPQTabletConfig& config, ui32 partitionId)
         : Config(config)
         , PartitionId(partitionId)
-        , Sources(sourceIds)
         , KeyTypes(MakePartitionKeyTypes(config))
     {
         RecreateWindows();
@@ -290,7 +269,7 @@ private:
             return std::nullopt;
         }
         const TPartitionKeyLoad load(WrittenPartitionKeys->GetKeys(now), range, KeyTypes);
-        const auto plan = PlanSplit(range, KeyTypes, load, GetSourceBoundaries());
+        const auto plan = PlanSplit(range, KeyTypes, load);
         if (!plan) {
             return std::nullopt;
         }
@@ -307,24 +286,8 @@ private:
         return TPartitionKeyRange::Parse(partition->GetKeyRange());
     }
 
-    TVector<TSerializedCellVec> GetSourceBoundaries() const {
-        TVector<TSerializedCellVec> boundaries;
-        for (const auto& [_, sourceIdInfo] : Sources.GetInMemorySourceIds()) {
-            if (!sourceIdInfo.KeyRange || !IsValidKeyRange(*sourceIdInfo.KeyRange, KeyTypes)) {
-                continue;
-            }
-            for (const auto* bound : {sourceIdInfo.KeyRange->FromBound.Get(), sourceIdInfo.KeyRange->ToBound.Get()}) {
-                if (bound && !bound->GetCells().empty()) {
-                    boundaries.push_back(MakeFullKey(*bound, KeyTypes.size()));
-                }
-            }
-        }
-        return boundaries;
-    }
-
     const NKikimrPQ::TPQTabletConfig& Config;
     const ui32 PartitionId;
-    const TSourceIdStorage& Sources;
     const TVector<NScheme::TTypeInfo> KeyTypes;
 
     TMaybe<TSlidingWindow> WrittenBytes;
@@ -336,10 +299,8 @@ private:
 
 } // anonymous
 
-IAutopartitioningManager* CreateKeyRangeAutopartitioningManager(const NKikimrPQ::TPQTabletConfig& config, ui32 partitionId,
-    const TSourceIdStorage& sourceIds)
-{
-    return new TKeyRangeAutopartitioningManager(config, partitionId, sourceIds);
+IAutopartitioningManager* CreateKeyRangeAutopartitioningManager(const NKikimrPQ::TPQTabletConfig& config, ui32 partitionId) {
+    return new TKeyRangeAutopartitioningManager(config, partitionId);
 }
 
 }

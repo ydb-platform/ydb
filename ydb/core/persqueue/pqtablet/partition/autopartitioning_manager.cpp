@@ -569,7 +569,7 @@ private:
     TStatefulAutopartitioningManager AutopartitioningManager;
 };
 
-IAutopartitioningManager* CreateAutopartitioningManager(const NKikimrPQ::TPQTabletConfig& config, const TPartitionId& partitionId, const TSourceIdStorage& sourceIds) {
+IAutopartitioningManager* CreateAutopartitioningManager(const NKikimrPQ::TPQTabletConfig& config, const TPartitionId& partitionId) {
     auto withAutopartitioning = SplitMergeEnabled(config) && !MirroringEnabled(config);
     if (!withAutopartitioning) {
         return new TNoneAutopartitioningManager(config);
@@ -580,7 +580,7 @@ IAutopartitioningManager* CreateAutopartitioningManager(const NKikimrPQ::TPQTabl
     }
 
     if (config.GetSplitByPartitionKey()) {
-        return CreateKeyRangeAutopartitioningManager(config, partitionId.OriginalPartitionId, sourceIds);
+        return CreateKeyRangeAutopartitioningManager(config, partitionId.OriginalPartitionId);
     }
 
     return new TStatefulAutopartitioningManager(config, partitionId.OriginalPartitionId);

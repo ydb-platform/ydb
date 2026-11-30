@@ -4116,10 +4116,19 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
         }
     }
 
+<<<<<<< HEAD
     if (replicationSessionEstablished) {
         SendOffsetsToReplicationConsumer(ctx);
     } else if (!changedUsers.empty()) {
         SendOffsetsToReplicationConsumer(ctx, changedUsers);
+=======
+    if (replicationSessionEstablished || ctx.Now() - LastOffsetsSnapshotSentTime > GetOffsetsSnapshotSendInterval(ctx)) {
+        SendDataToReplicationConsumers(ctx);
+        LastOffsetsSnapshotSentTime = ctx.Now();
+    } else if (!changedUsers.empty()) {
+        SendDataToReplicationConsumers(ctx, false, changedUsers);
+        LastOffsetsSnapshotSentTime = ctx.Now();
+>>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
     }
     ChangeConfigActs.clear();
     AnswerCurrentReplies(ctx);
@@ -4229,6 +4238,8 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     MonitoringProjectId = Config.GetMonitoringProjectId();
     SetupDetailedMetrics();
     UsersInfoStorage->SetupDetailedMetrics(ActorContext());
+
+    SendDataToReplicationConsumers(ctx);
 }
 
 

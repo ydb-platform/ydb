@@ -438,18 +438,36 @@ public:
 
     size_t GetReservedSize() const override { return GetSizeLimit(); }
 private:
+<<<<<<< HEAD
     void Fail(CURLcode result, const TIssue& error) final  {
         TIssues issues{error};
+=======
+    void Fail(CURLcode result, const TIssue& error) final {
+        Fail(result, error, 0);
+    }
+
+    void Fail(CURLcode result, const TIssue& error, long httpResponseCode) {
+        TIssues issues{ error };
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
         const std::unique_lock lock(SyncCallbacks);
         while (!Callbacks.empty()) {
-            Callbacks.top()(IHTTPGateway::TResult(result, issues));
+            IHTTPGateway::TResult response(result, issues);
+            response.Content.HttpResponseCode = httpResponseCode;
+            Callbacks.top()(std::move(response));
             Callbacks.pop();
         }
     }
 
     void Done(CURLcode result, long httpResponseCode) final {
+<<<<<<< HEAD
         if (CURLE_OK != result)
             return Fail(result, TIssue( TStringBuilder{} << curl_easy_strerror(result) << ". Detailed: " << GetDetailedErrorText()));
+=======
+        if (CURLE_OK != result) {
+            return Fail(
+                result, TIssue(TStringBuilder{} << curl_easy_strerror(result) << ". Detailed: " << GetDetailedErrorText()), httpResponseCode);
+        }
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
 
         const std::unique_lock lock(SyncCallbacks);
         while (!Callbacks.empty()) {
@@ -896,8 +914,10 @@ private:
                 easy = std::move(it->second);
                 TString codeLabel;
                 TString codeValue;
+                // A curl error can still carry an HTTP response, e.g. 417 with
+                // CURLE_SEND_FAIL_REWIND. Both retry layers need that status.
+                curl_easy_getinfo(easy->GetHandle(), CURLINFO_RESPONSE_CODE, &httpResponseCode);
                 if (CURLE_OK == result) {
-                    curl_easy_getinfo(easy->GetHandle(), CURLINFO_RESPONSE_CODE, &httpResponseCode);
                     codeLabel = "code";
                     codeValue = ToString(httpResponseCode);
                 } else {

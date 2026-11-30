@@ -211,6 +211,7 @@ public:
 
     static constexpr char ActorName[] = "S3_APPLICATOR_ACTOR";
 
+<<<<<<< HEAD
     TS3ApplicatorActor(
         NActors::TActorId parentId,
         IHTTPGateway::TPtr gateway,
@@ -233,6 +234,26 @@ public:
     , ActorSystem(NActors::TActivationContext::ActorSystem())
     , RetryPolicy(NYql::GetFqHTTPRetryPolicy())
     , RetryCount(GLOBAL_RETRY_LIMIT) {
+=======
+    TS3ApplicatorActor(NActors::TActorId parentId, IHTTPGateway::TPtr gateway, const TString& queryId, const TString& jobId,
+        std::optional<ui32> restartNumber, bool commit, const THashMap<TString, TString>& secureParams,
+        IStructuredTokenCredentialsFactory::TPtr credentialsFactory, const NYql::NDqProto::TExternalEffect& externalEffect)
+        : ParentId(parentId)
+        , Gateway(gateway)
+        , QueryId(queryId)
+        , KeyPrefix(jobId ? jobId + "_" : "")
+        , KeySubPrefix(restartNumber ? ToString(*restartNumber) + "_" : "")
+        , Commit(commit)
+        , SecureParams(secureParams)
+        , CredentialsFactory(credentialsFactory)
+        , ExternalEffect(externalEffect)
+        , ActorSystem(NActors::TActivationContext::ActorSystem())
+        // Use the same restriction in the gateway and the applicator: replaying
+        // CompleteMultipartUpload can turn an aborted upload into a successful 404.
+        , RetryPolicy(NYql::GetFqHTTPRetryPolicy())
+        , RetryCount(GLOBAL_RETRY_LIMIT)
+    {
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
         // ^^^ 3 retries in HTTP GW per operation
         // up to 100 retries at app level for all operations ^^^
     }

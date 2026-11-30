@@ -443,7 +443,7 @@ void TComputeScheduler::UpdateFairShare() {
     }
 
     snapshot->UpdateBottomUp(snapshot->TotalLimit);
-    snapshot->UpdateTopDown(FairShareMode);
+    snapshot->UpdateTopDown(FairShareMode, Root->GetSnapshot().get());
 
     {
         TWriteGuard lock(Mutex);

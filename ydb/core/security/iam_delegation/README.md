@@ -11,13 +11,13 @@ enabled token-manager provider. The feature flag can start the node service
 dynamically; configuration changes require restart. Turning the flag off leaves
 an already running service available for outstanding requests.
 
-For clusters started with an explicit `--yaml-config` file, keep the previous
-YAML during the rolling binary upgrade. Once every node using the file runs a
-binary that recognizes `iam_config`, add the stanza, restart the nodes one at a
-time to load it, then enable `EnableIamDelegationSecrets`. Before rolling back,
-disable the flag and restore the previous YAML before starting any older binary.
-Older binaries reject the stanza even with the feature disabled. Check cluster
-health after each node restart in both directions.
+During a rolling upgrade, keep startup files compatible with every binary that
+reads them. Once those nodes recognize the new settings, add `iam_config` to
+explicit `--yaml-config` files or `IamConfig` to positional protobuf files.
+Restart the nodes one at a time to load the settings, then enable the feature.
+Before starting an older binary, disable the flag and restore every startup
+file it reads to the prior configuration. Older binaries reject the new section
+in either format, including a positional file overridden by YAML.
 
 Setup, revoke and polling share one standard `TBackoff` in the node service.
 Healthy calls run concurrently. A failure advances the version and deadline;

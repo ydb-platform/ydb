@@ -245,6 +245,27 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 2);
     }
 
+    Y_UNIT_TEST(ExpiredWaiterHandsCooldownTimerToNextWaiter) {
+        TFixture f;
+        f.Fail();
+        const auto due = f.Backoff.GetNextAllowedAt();
+        const auto deadline = due - TDuration::MilliSeconds(1);
+        size_t expired = 0;
+        for (size_t i = 0; i < 2; ++i) {
+            f.Actor.RunAsync([&]() -> async<void> {
+                const auto version = co_await f.Backoff.WaitUntil(deadline, TFixture::RequestTimeout);
+                UNIT_ASSERT(!version);
+                ++expired;
+            });
+        }
+        f.Wait();
+        f.AdvanceTo(deadline);
+        UNIT_ASSERT_VALUES_EQUAL(expired, 2u);
+        UNIT_ASSERT(f.Admitted.empty());
+        f.AdvanceTo(due);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 1u);
+    }
+
     Y_UNIT_TEST(BulkDeadlineExpiryHandsTimerToSurvivingCaller) {
         for (const size_t callers : {512, 4096}) {
             TFixture f(TDuration::Seconds(20), TDuration::Seconds(20));

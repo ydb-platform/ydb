@@ -26,6 +26,13 @@ NActors::async<std::optional<ui64>> TAsyncBackoff::WaitUntil(NActors::TMonotonic
         return version.has_value();
     };
     if (!admittedOrExpired()) {
+        Y_DEFER {
+            // A notified waiter may itself expire before it can own the timer.
+            // Hand it on when this caller leaves, including on cancellation.
+            if (NActors::TlsActivationContext && !WakeupActive) {
+                Changed.NotifyOne();
+            }
+        };
         co_await NActors::WithDeadline(deadline, [&]() -> NActors::async<void> {
             do {
                 co_await WaitForChange();
@@ -45,12 +52,6 @@ NActors::async<void> TAsyncBackoff::WaitForChange() {
         WakeupActive = true;
         Y_DEFER {
             WakeupActive = false;
-            // Hard mailbox teardown destroys frames without actor TLS.
-            if (NActors::TlsActivationContext) {
-                // Only ownership changed. Wake one successor; broadcasting
-                // here makes clustered caller cancellations quadratic.
-                Changed.NotifyOne();
-            }
         };
         co_await NActors::WithDeadline(Backoff.GetNextAllowedAt(), [this]() -> NActors::async<void> {
             co_await Changed.Wait();

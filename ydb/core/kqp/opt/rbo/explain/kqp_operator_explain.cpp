@@ -153,7 +153,11 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
         }
     }
     // Choose a deterministic presentation order, not a logical column order.
+    const auto computedColumns = GetComputedColumns();
     for (const auto id : Columns_) {
+        if (computedColumns.Contains(id)) {
+            continue;
+        }
         const auto column = registry.Get(id).GetColumnName();
         if (addedColumns.insert(column).second) {
             readColumns.AppendValue(column);

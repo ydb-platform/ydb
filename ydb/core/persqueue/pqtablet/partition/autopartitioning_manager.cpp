@@ -569,21 +569,21 @@ private:
     TStatefulAutopartitioningManager AutopartitioningManager;
 };
 
-std::unique_ptr<IAutopartitioningManager> CreateAutopartitioningManager(const NKikimrPQ::TPQTabletConfig& config, const TPartitionId& partitionId, const TSourceIdStorage& sourceIds) {
+IAutopartitioningManager* CreateAutopartitioningManager(const NKikimrPQ::TPQTabletConfig& config, const TPartitionId& partitionId, const TSourceIdStorage& sourceIds) {
     auto withAutopartitioning = SplitMergeEnabled(config) && !MirroringEnabled(config);
     if (!withAutopartitioning) {
-        return std::make_unique<TNoneAutopartitioningManager>(config);
+        return new TNoneAutopartitioningManager(config);
     }
 
     if (partitionId.IsSupportivePartition()) {
-        return std::make_unique<TSupportiveAutopartitioningManager>(config, partitionId.OriginalPartitionId);
+        return new TSupportiveAutopartitioningManager(config, partitionId.OriginalPartitionId);
     }
 
     if (config.GetSplitByPartitionKey()) {
         return CreateKeyRangeAutopartitioningManager(config, partitionId.OriginalPartitionId, sourceIds);
     }
 
-    return std::make_unique<TStatefulAutopartitioningManager>(config, partitionId.OriginalPartitionId);
+    return new TStatefulAutopartitioningManager(config, partitionId.OriginalPartitionId);
 }
 
 }

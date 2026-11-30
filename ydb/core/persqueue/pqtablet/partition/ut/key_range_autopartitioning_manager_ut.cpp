@@ -77,7 +77,7 @@ protected:
     }
 
     std::unique_ptr<IAutopartitioningManager> CreateManager() {
-        return CreateKeyRangeAutopartitioningManager(Config, 0, Sources);
+        return std::unique_ptr<IAutopartitioningManager>(CreateKeyRangeAutopartitioningManager(Config, 0, Sources));
     }
 
     static void WriteKeys(IAutopartitioningManager& manager, ui64 from, ui64 to, ui64 bytesPerKey) {

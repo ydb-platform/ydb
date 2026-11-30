@@ -4295,7 +4295,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorPageFaults) {
         RebootTablet(runtime, shard, sender);
         SimulateSleep(runtime, TDuration::Seconds(1));
 
-        auto query = runtime.GetAppData().KqpComputeScheduler->GetReadQuery("/Root", "read_pool");
+        auto query = runtime.GetAppData().KqpComputeScheduler->GetReadQuery("/Root", "read_pool").first;
         UNIT_ASSERT(query);
         bool replied = false;
         auto observer = runtime.AddObserver<TEvDataShard::TEvReadResult>(

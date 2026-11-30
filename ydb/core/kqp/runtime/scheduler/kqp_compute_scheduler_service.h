@@ -6,6 +6,9 @@
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/resource_pools/resource_pool_settings.h>
 
+#include <optional>
+#include <utility>
+
 namespace NKikimr::NKqp::NScheduler {
 
 class TComputeScheduler : public std::enable_shared_from_this<TComputeScheduler> {
@@ -27,7 +30,7 @@ public:
     void AddOrUpdatePool(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId, const NHdrf::TStaticAttributes& attrs);
 
     NHdrf::NDynamic::TQueryPtr AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId, const NHdrf::TQueryId& queryId, const NHdrf::TStaticAttributes& attrs);
-    NHdrf::NDynamic::TQueryPtr GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) const;
+    std::pair<NHdrf::NDynamic::TQueryPtr, std::optional<TDuration>> GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) const;
     bool RemoveQuery(const NHdrf::TQueryId& queryId);
 
     void UpdateFairShare();

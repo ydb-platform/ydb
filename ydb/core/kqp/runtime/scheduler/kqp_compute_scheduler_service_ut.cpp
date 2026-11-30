@@ -36,7 +36,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         settings.TotalCpuLimitPercentPerNode = 50;
         settings.ResourceWeight = 1;
         runtime.Send(service, workload, new NScheduler::TEvAddPool("db", "pool", settings));
-        auto query = scheduler->GetReadQuery("db", "pool");
+        auto query = scheduler->GetReadQuery("db", "pool").first;
         UNIT_ASSERT(query);
         auto* pool = query->GetParent();
         UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 4);

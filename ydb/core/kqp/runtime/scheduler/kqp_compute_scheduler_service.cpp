@@ -364,7 +364,7 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
     return query;
 }
 
-NHdrf::NDynamic::TQueryPtr TComputeScheduler::GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) const {
+std::pair<NHdrf::NDynamic::TQueryPtr, std::optional<TDuration>> TComputeScheduler::GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) const {
     if (!IsEnabled()) {
         return {};
     }
@@ -372,7 +372,8 @@ NHdrf::NDynamic::TQueryPtr TComputeScheduler::GetReadQuery(const NHdrf::TDatabas
     TReadGuard lock(Mutex);
 
     if (auto queryIt = ReadQueries.find(NHdrf::TFullPoolId{databaseId, poolId}); queryIt != ReadQueries.end()) {
-        return queryIt->second;
+        const auto& query = queryIt->second;
+        return {query, query->GetParent()->ReadLimit};
     }
 
     return {};

@@ -188,7 +188,7 @@ struct TSchedulerTestHelper {
     }
 
     NKqp::NScheduler::NHdrf::NDynamic::TQueryPtr ReadQuery(const TString& poolId = TEST_POOL_ID) const {
-        auto query = Server->GetRuntime()->GetAppData().KqpComputeScheduler->GetReadQuery(TEST_DATABASE_ID, poolId);
+        auto query = Server->GetRuntime()->GetAppData().KqpComputeScheduler->GetReadQuery(TEST_DATABASE_ID, poolId).first;
         UNIT_ASSERT(query);
         return query;
     }

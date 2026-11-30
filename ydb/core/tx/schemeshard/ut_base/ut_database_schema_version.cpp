@@ -1,0 +1,177 @@
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/tx/tx.h>
+
+using namespace NKikimr;
+using namespace NSchemeShard;
+using namespace NSchemeShardUT_Private;
+
+namespace {
+
+ui64 SchemaVersion(TTestActorRuntime& runtime, ui64 schemeShard = TTestTxConfig::SchemeShard, const TString& path = "/MyRoot") {
+    const auto describe = DescribePath(runtime, schemeShard, path);
+    const auto& domain = describe.GetPathDescription().GetDomainDescription();
+    UNIT_ASSERT_C(domain.HasDatabaseSchemaVersion(), describe.ShortDebugString());
+    return domain.GetDatabaseSchemaVersion();
+}
+
+// A tenant SchemeShard runs operations of its own right after it starts.
+ui64 WaitStableSchemaVersion(TTestActorRuntime& runtime, TTestEnv& env, ui64 schemeShard, const TString& path) {
+    for (ui64 seen = SchemaVersion(runtime, schemeShard, path);;) {
+        env.SimulateSleep(runtime, TDuration::Seconds(1));
+        const ui64 now = SchemaVersion(runtime, schemeShard, path);
+        if (now == seen) {
+            return now;
+        }
+        seen = now;
+    }
+}
+
+} // anonymous namespace
+
+Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSchemaVersion) {
+
+    Y_UNIT_TEST(GrowsOnAcceptAndOnCompletion) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        const ui64 initial = SchemaVersion(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), initial);
+
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plan(runtime);
+
+        TestMkDir(runtime, ++txId, "/MyRoot", "dir");
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), initial + 1);
+        UNIT_ASSERT(!plan.empty());
+
+        plan.Stop().Unblock();
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), initial + 2);
+    }
+
+    Y_UNIT_TEST(GrowsTwiceWhenDoneAtPropose) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestMkDir(runtime, ++txId, "/MyRoot", "dir");
+        env.TestWaitNotification(runtime, txId);
+        const ui64 before = SchemaVersion(runtime);
+
+        TestModifyACL(runtime, ++txId, "/MyRoot", "dir", TString(), "user0");
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), before + 2);
+    }
+
+    Y_UNIT_TEST(RolledBackProposeKeepsIt) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TControlWrapper maxCommitRedoMB;
+        TControlBoard::RegisterSharedControl(maxCommitRedoMB, runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+        maxCommitRedoMB.Reset(200, 1, 4096);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const ui64 before = SchemaVersion(runtime);
+
+        maxCommitRedoMB = 1;
+        AsyncCopyTable(runtime, ++txId, "/MyRoot", "table-copy", "/MyRoot/table");
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusSchemeError, "local tx commit redo size"}});
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), before);
+    }
+
+    Y_UNIT_TEST(RejectedProposeKeepsIt) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestMkDir(runtime, ++txId, "/MyRoot", "dir");
+        env.TestWaitNotification(runtime, txId);
+        const ui64 before = SchemaVersion(runtime);
+
+        TestMkDir(runtime, ++txId, "/MyRoot", "dir", {NKikimrScheme::StatusAlreadyExists});
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), before);
+    }
+
+    Y_UNIT_TEST(SurvivesReboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestMkDir(runtime, ++txId, "/MyRoot", "dir");
+        env.TestWaitNotification(runtime, txId);
+        const ui64 before = SchemaVersion(runtime);
+        UNIT_ASSERT_GT(before, 0);
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), before);
+    }
+
+    Y_UNIT_TEST(SplitKeepsIt) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "Key" Type: "Utf8" }
+            Columns { Name: "Value" Type: "Utf8" }
+            KeyColumnNames: ["Key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const ui64 before = SchemaVersion(runtime);
+
+        TestSplitTable(runtime, ++txId, "/MyRoot/Table", TStringBuilder()
+            << "SourceTabletId: " << TTestTxConfig::FakeHiveTablets
+            << R"( SplitBoundary { KeyPrefix { Tuple { Optional { Text: "A" } } } })");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), before);
+    }
+
+    Y_UNIT_TEST(TenantSchemeShardHasItsOwn) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "USER_0")");
+        TestAlterExtSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "USER_0"
+            StoragePools { Name: "pool-1" Kind: "pool-kind-1" }
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+            ExternalSchemeShard: true
+        )");
+        env.TestWaitNotification(runtime, {txId, txId - 1});
+
+        ui64 tenantSchemeShard = 0;
+        const auto parentView = DescribePath(runtime, "/MyRoot/USER_0");
+        TestDescribeResult(parentView, {NLs::PathExist, NLs::ExtractTenantSchemeshard(&tenantSchemeShard)});
+        UNIT_ASSERT(!parentView.GetPathDescription().GetDomainDescription().HasDatabaseSchemaVersion());
+
+        const ui64 rootBefore = SchemaVersion(runtime);
+        const ui64 tenantBefore = WaitStableSchemaVersion(runtime, env, tenantSchemeShard, "/MyRoot/USER_0");
+
+        TestMkDir(runtime, tenantSchemeShard, ++txId, "/MyRoot/USER_0", "dir");
+        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0"), tenantBefore + 2);
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), rootBefore);
+
+        // a change the parent pushes into the tenant is not a tenant operation
+        TestUserAttrs(runtime, ++txId, "/MyRoot", "USER_0", AlterUserAttrs({{"user__attr_1", "value"}}));
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/USER_0"),
+            {NLs::UserAttrsEqual({{"user__attr_1", "value"}})});
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0"), tenantBefore + 3);
+    }
+}

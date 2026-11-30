@@ -186,6 +186,9 @@ message TDomainDescription {
     // Set only by the SchemeShard that enforces the quotas of the database. Absent in older SchemeShard versions
     // and in the parent SchemeShard's description of an external subdomain: describe it via its tenant SchemeShard.
     optional TDiskSpaceQuotaUsage DiskSpaceQuotaUsage = 27;
+
+    // Grows when a scheme operation is accepted or completes. Set only by the database's own SchemeShard.
+    optional uint64 DatabaseSchemaVersion = 28;
 }
 
 message TSchemeQuotas {

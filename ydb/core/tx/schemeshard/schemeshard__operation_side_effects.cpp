@@ -1032,6 +1032,19 @@ void TSideEffects::DoFireFullBackupItemDone(TSchemeShard* ss, const TActorContex
     PendingFullBackupItemDone.clear();
 }
 
+static bool IsSplitMergeOnly(TSchemeShard* ss, TTxId txId, const TOperation& operation) {
+    for (ui32 partId = 0; partId < operation.Parts.size(); ++partId) {
+        const auto* txState = ss->FindTx(TOperationId(txId, partId));
+        if (!txState) {
+            return false;
+        }
+        if (txState->TxType != TTxState::TxSplitTablePartition && txState->TxType != TTxState::TxMergeTablePartition) {
+            return false;
+        }
+    }
+    return !operation.Parts.empty();
+}
+
 void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTransactionContext &txc, const TActorContext &ctx) {
     for (auto& txId: DoneTransactions) {
 
@@ -1045,6 +1058,10 @@ void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTr
         }
 
         NIceDb::TNiceDb db(txc.DB);
+
+        if (!IsSplitMergeOnly(ss, txId, *operation)) {
+            ss->BumpDatabaseSchemaVersion(db);
+        }
 
         for (auto& item: operation->ReleasePathAtDone) {
             TPathId pathId = item.first;

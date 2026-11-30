@@ -258,6 +258,7 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
         }
 
         if (HasSync()) {
+            Self->BumpDatabaseSchemaVersion(db);
             SideEffects.Send(Ev->Sender, ReleaseSync());
         }
 

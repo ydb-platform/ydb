@@ -209,7 +209,8 @@ public:
     // dictionary encoded (DISTINCT needs the distinct values, not the rows). Chunks that store the key differently
     // (plain/sparsed column, or in "others") fall back to the regular row-aligned read.
     void InitReading(const std::shared_ptr<IBlobsReadingAction>& reading, const std::vector<TString>& subColumns,
-        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, const bool dictionaryOnly) {
+        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, const bool dictionaryOnly,
+        const ui32 headerPrefetchBytes) {
         YDB_LOG_VERIFY(!HeaderRange);
         if (!!PartialArray) {
             ReadingInitialized = true;
@@ -246,7 +247,7 @@ public:
                 }
             }
         } else {
-            HeaderRange = FullChunkRange.BuildSubset(0, std::min<ui32>(FullChunkRange.GetSize(), 4096));
+            HeaderRange = FullChunkRange.BuildSubset(0, std::min<ui32>(FullChunkRange.GetSize(), headerPrefetchBytes));
             reading->AddRange(*HeaderRange);
         }
     }
@@ -328,6 +329,7 @@ private:
     // column where a chunk stores it dictionary encoded. Rows of such chunks are dictionary entries, so the resulting
     // accessor is not row-aligned with the portion (marked via MarkDictionaryOnlyFetch).
     bool DictionaryOnly = false;
+    const ui32 HeaderPrefetchBytes;
 
     static const NArrow::NAccessor::NSubColumns::TSettings& GetSettings(const NArrow::NAccessor::TConstructorContainer& accessor) {
         const auto* subColumnsAccessor = dynamic_cast<const NArrow::NAccessor::NSubColumns::TConstructor*>(accessor.GetObjectPtr().get());
@@ -498,7 +500,7 @@ private:
             }
             for (auto&& i : ColumnChunks) {
                 if (!i.GetReadingInitialized() && i.GetFullChunkRange().GetSize()) {
-                    i.InitReading(reading, SubColumns, ParsedPaths, useDict);
+                    i.InitReading(reading, SubColumns, ParsedPaths, useDict, HeaderPrefetchBytes);
                 }
             }
         }
@@ -548,7 +550,7 @@ private:
                     ColumnChunks.back().InitPartialReader(chunks[resChunkIdx]);
                     ++resChunkIdx;
                 }
-                ColumnChunks.back().InitReading(reading, SubColumns, ParsedPaths, DictionaryOnly);
+                ColumnChunks.back().InitReading(reading, SubColumns, ParsedPaths, DictionaryOnly, HeaderPrefetchBytes);
             } else {
                 ColumnChunks.emplace_back(TColumnChunkRestoreInfo::BuildEmpty(ChunkExternalInfo.GetSubset(meta.GetRecordsCount()), Settings));
             }
@@ -565,7 +567,7 @@ private:
 
 public:
     TSubColumnsFetchLogic(const ui32 columnId, IDataSource& source, const std::shared_ptr<ISnapshotSchema>& sourceSchema,
-        const ui32 recordsCount, const std::vector<TString>& subColumns, const bool dictionaryOnly = false)
+        const ui32 recordsCount, const std::vector<TString>& subColumns, const ui32 headerPrefetchBytes, const bool dictionaryOnly = false)
         : TBase(columnId, source.GetContext()->GetCommonContext()->GetStoragesManager())
         , ChunkExternalInfo(sourceSchema->GetColumnLoaderVerified(GetEntityId())->BuildAccessorContext(recordsCount))
         , Settings(GetSettings(sourceSchema->GetColumnLoaderVerified(GetEntityId())->GetAccessorConstructor()))
@@ -573,6 +575,7 @@ public:
         , Source(source)
         , SourceSchema(sourceSchema)
         , DictionaryOnly(dictionaryOnly)
+        , HeaderPrefetchBytes(headerPrefetchBytes)
     {
         JsonPaths.reserve(SubColumns.size());
         ParsedPaths.reserve(SubColumns.size());
@@ -591,8 +594,10 @@ public:
             {"type", loader->GetAccessorConstructor()->GetType()});
     }
 
-    TSubColumnsFetchLogic(const ui32 columnId, IDataSource& source, const std::vector<TString>& subColumns, const bool dictionaryOnly = false)
-        : TSubColumnsFetchLogic(columnId, source, source.GetSourceSchema(), source.GetRecordsCount(), subColumns, dictionaryOnly)
+    TSubColumnsFetchLogic(const ui32 columnId, IDataSource& source, const std::vector<TString>& subColumns, const ui32 headerPrefetchBytes,
+        const bool dictionaryOnly = false)
+        : TSubColumnsFetchLogic(
+              columnId, source, source.GetSourceSchema(), source.GetRecordsCount(), subColumns, headerPrefetchBytes, dictionaryOnly)
     {
     }
 };

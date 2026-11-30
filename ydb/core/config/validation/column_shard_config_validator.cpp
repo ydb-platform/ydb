@@ -42,11 +42,27 @@ EValidationResult ValidateDefaultCompression(const NKikimrConfig::TColumnShardCo
     return EValidationResult::Ok;
 }
 
+EValidationResult ValidateSubColumnsHeaderPrefetch(const NKikimrConfig::TColumnShardConfig& columnShardConfig, std::vector<TString>& msg) {
+    if (!columnShardConfig.HasSubColumnsHeaderPrefetchBytes()) {
+        return EValidationResult::Ok;
+    }
+    const ui32 value = columnShardConfig.GetSubColumnsHeaderPrefetchBytes();
+    if (value < sizeof(ui32)) {
+        msg.push_back(TStringBuilder() << "ColumnShardConfig: SubColumnsHeaderPrefetchBytes must be at least " << sizeof(ui32));
+        return EValidationResult::Error;
+    }
+    return EValidationResult::Ok;
+}
+
 }  // namespace
 
 EValidationResult ValidateColumnShardConfig(const NKikimrConfig::TColumnShardConfig& columnShardConfig, std::vector<TString>& msg) {
     EValidationResult validateDefaultCompressionResult = ValidateDefaultCompression(columnShardConfig, msg);
     if (validateDefaultCompressionResult == EValidationResult::Error) {
+        return EValidationResult::Error;
+    }
+    EValidationResult validatePrefetchResult = ValidateSubColumnsHeaderPrefetch(columnShardConfig, msg);
+    if (validatePrefetchResult == EValidationResult::Error) {
         return EValidationResult::Error;
     }
     return EValidationResult::Ok;

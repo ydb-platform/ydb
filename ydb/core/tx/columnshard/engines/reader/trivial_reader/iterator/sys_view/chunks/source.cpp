@@ -366,8 +366,9 @@ TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> TSourceData::DoStartFetc
             }
             if (PortionSchema->GetColumnLoaderVerified(i.GetEntityId())->GetAccessorConstructor()->GetType() ==
                 NArrow::NAccessor::IChunkedArray::EType::SubColumnsArray) {
-                composite->Add(std::make_shared<NCommon::TSubColumnsFetchLogic>(
-                    i.GetEntityId(), *this, PortionSchema, GetPortionAccessor().GetPortionInfo().GetRecordsCount(), std::vector<TString>()));
+                composite->Add(std::make_shared<NCommon::TSubColumnsFetchLogic>(i.GetEntityId(), *this, PortionSchema,
+                    GetPortionAccessor().GetPortionInfo().GetRecordsCount(), std::vector<TString>(),
+                    GetContext()->GetSubColumnsHeaderPrefetchBytes()));
                 break;
             }
         }

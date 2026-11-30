@@ -1,5 +1,4 @@
 #include "controller_impl.h"
-#include "partition_split_merge_transitions_repository.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
@@ -9,6 +8,35 @@
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
+
+namespace {
+
+bool LoadCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, TPartitionSplitMergeTransitions& transitions) {
+    using Schema = TControllerSchema;
+    auto rowset = db.Table<Schema::CompletedSplitMergeWorkers>().Select();
+    if (!rowset.IsReady()) {
+        return false;
+    }
+    while (!rowset.EndOfSet()) {
+        transitions.CompleteTransition(TWorkerId(
+            rowset.GetValue<Schema::CompletedSplitMergeWorkers::ReplicationId>(),
+            rowset.GetValue<Schema::CompletedSplitMergeWorkers::TargetId>(),
+            rowset.GetValue<Schema::CompletedSplitMergeWorkers::WorkerId>()));
+        if (!rowset.Next()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorkerId>& parents) {
+    using Schema = TControllerSchema;
+    for (const auto& parent : parents) {
+        db.Table<Schema::CompletedSplitMergeWorkers>().Key(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()).Delete();
+    }
+}
+
+}
 
 class TController::TTxInit: public TTxBase {
     template <typename TRowset>
@@ -346,7 +374,7 @@ class TController::TTxInit: public TTxBase {
             }
         }
         Self->SplitMergeTransitions.ForgetTransitions(parents);
-        TPartitionSplitMergeTransitionsRepository::DeleteCompleted(db, parents);
+        DeleteCompletedSplitMergeWorkers(db, parents);
         return true;
     }
 
@@ -358,7 +386,7 @@ class TController::TTxInit: public TTxBase {
             && LoadSrcStreams(db)
             && LoadTxIds(db)
             && LoadWorkers(db)
-            && TPartitionSplitMergeTransitionsRepository::Load(db, Self->SplitMergeTransitions)
+            && LoadCompletedSplitMergeWorkers(db, Self->SplitMergeTransitions)
             && LoadSchemaBarrierWorkers(db)
             && LoadIndexBuildWorkers(db)
             && LoadProcessedSourceOffsets(db)

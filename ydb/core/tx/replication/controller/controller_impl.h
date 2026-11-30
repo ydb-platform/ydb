@@ -388,6 +388,7 @@ private:
     THashSet<TWorkerId> WorkersWithHeartbeat;
     TMap<TRowVersion, THashSet<TWorkerId>> WorkersByHeartbeat;
     THashMap<TWorkerId, TRowVersion> PendingHeartbeats;
+    bool PendingRecheck = false;
     bool ProcessHeartbeatsInFlight = false;
     ui64 CommittingTxId = 0;
     THashMap<ui64, std::pair<ui64, ui64>> SchemaTargetFlushes;

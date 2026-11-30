@@ -912,7 +912,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         NKikimrMiniKQL::TResult result;
         const auto query = Sprintf(R"((
             (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
-            (return (AsList (SetResult 'Worker (SelectRow 'CompletedSplitMergeTransitions key '('WorkerId)))))
+            (return (AsList (SetResult 'Worker (SelectRow 'CompletedSplitMergeWorkers key '('WorkerId)))))
         ))", worker.ReplicationId(), worker.TargetId(), worker.WorkerId());
         UNIT_ASSERT_VALUES_EQUAL(LocalQuery(s.Env.GetRuntime(), s.ControllerId, query, result), NKikimrProto::OK);
         return result.GetValue().GetStruct(0).GetOptional().HasOptional();
@@ -1139,6 +1139,86 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.ProcessQueues(true);
         UNIT_ASSERT_VALUES_EQUAL(stops, 0);
         UNIT_ASSERT(s.HasWorkerRow());
+    }
+
+    void AssignWriteTx(TSetup& s, const TRowVersion& version) {
+        auto& runtime = s.Env.GetRuntime();
+        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], new TEvService::TEvGetTxId(TVector<TRowVersion>{version})));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvTxIdResult>(s.Edges[0]));
+    }
+
+    TTestActorRuntime::TEventObserverHolder DropCommits(TTestActorRuntime& runtime, ui32& commits) {
+        return runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&commits](TEvTxUserProxy::TEvProposeTransaction::TPtr& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                ++commits;
+                ev.Reset();
+            }
+        });
+    }
+
+    TWorkerId RequestParentRemovalWithCoveredWrites(TSetup& s) {
+        SendHeartbeat(s, s.Worker, TRowVersion(5000, 0));
+        AssignWriteTx(s, TRowVersion(1, 0));
+        const auto child = EndWorkerWithChild(s);
+        SendHeartbeat(s, child, TRowVersion(10000, 0));
+        s.ProcessQueues();
+        return child;
+    }
+
+    Y_UNIT_TEST(ShouldCommitCoveredWritesWhenParentRemovalCompletesDuringHeartbeat) {
+        // given
+        TSetup s(1, false, false, true);
+        auto& runtime = s.Env.GetRuntime();
+        ui32 commits = 0;
+        auto proposals = DropCommits(runtime, commits);
+        const auto child = RequestParentRemovalWithCoveredWrites(s);
+        s.ExpectStop(0);
+        s.Sync();
+        UNIT_ASSERT_VALUES_EQUAL(commits, 0);
+
+        TVector<TEvBlobStorage::TEvPut::TPtr> puts;
+        bool holdPuts = true;
+        auto log = runtime.AddObserver<TEvBlobStorage::TEvPut>([&](TEvBlobStorage::TEvPut::TPtr& ev) {
+            if (holdPuts && ev->Get()->Id.TabletID() == s.ControllerId) {
+                puts.push_back(std::move(ev));
+            }
+        });
+
+        // when
+        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+            new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
+        runtime.WaitFor("parent removal commit", [&] { return puts.size() >= 1; });
+        auto heartbeat = MakeHolder<TEvService::TEvHeartbeat>();
+        child.Serialize(*heartbeat->Record.MutableWorker());
+        TRowVersion(20000, 0).ToProto(heartbeat->Record.MutableVersion());
+        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], heartbeat.Release()));
+        runtime.WaitFor("heartbeat commit", [&] { return puts.size() >= 2; });
+        holdPuts = false;
+        for (auto& put : puts) {
+            runtime.Send(put.Release());
+        }
+
+        // then
+        runtime.WaitFor("covered writes commit", [&] { return commits == 1; }, TDuration::Seconds(30));
+        UNIT_ASSERT(!s.HasWorkerRow());
+    }
+
+    Y_UNIT_TEST(ShouldCommitCoveredWritesWhenControllerRestartsAfterParentRemoval) {
+        // given
+        TSetup s(1, false, false, true);
+        auto& runtime = s.Env.GetRuntime();
+        ui32 commits = 0;
+        auto proposals = DropCommits(runtime, commits);
+        RequestParentRemovalWithCoveredWrites(s);
+        StopWorker(s, s.Worker);
+        runtime.WaitFor("commit before restart", [&] { return commits == 1; }, TDuration::Seconds(30));
+
+        // when
+        s.Reboot();
+
+        // then
+        runtime.WaitFor("covered writes commit", [&] { return commits == 2; }, TDuration::Seconds(30));
+        UNIT_ASSERT(HasCompletedTransitionRow(s, s.Worker));
     }
 
     Y_UNIT_TEST(RecoveredWorkerAuthenticatesAndConsumesAfterDelayedSecret) {

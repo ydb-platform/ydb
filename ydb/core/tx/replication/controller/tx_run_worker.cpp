@@ -1,9 +1,24 @@
 #include "controller_impl.h"
-#include "partition_split_merge_transitions_repository.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
+
+namespace {
+
+void SaveCompletedSplitMergeWorker(NIceDb::TNiceDb& db, const TWorkerId& parent) {
+    using Schema = TControllerSchema;
+    db.Table<Schema::CompletedSplitMergeWorkers>().Key(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()).Update();
+}
+
+void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorkerId>& parents) {
+    using Schema = TControllerSchema;
+    for (const auto& parent : parents) {
+        db.Table<Schema::CompletedSplitMergeWorkers>().Key(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()).Delete();
+    }
+}
+
+}
 
 class TController::TTxRunWorker: public TTxBase {
     TEvService::TEvRunWorker::TPtr Event;
@@ -92,14 +107,14 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         if (Self->SplitMergeTransitions.IsParentRemovalRequested(Id)) {
-            TPartitionSplitMergeTransitionsRepository::SaveCompleted(db, Id);
+            SaveCompletedSplitMergeWorker(db, Id);
         } else {
             // Once any worker leaves, the persisted worker set is no longer
             // complete. Keep schema reports blocked until
             // the next registration pass recreates it.
             db.Table<Schema::Targets>().Key(Id.ReplicationId(), Id.TargetId()).Update(
                 NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(false));
-            TPartitionSplitMergeTransitionsRepository::DeleteCompleted(db,
+            DeleteCompletedSplitMergeWorkers(db,
                 Self->SplitMergeTransitions.ClearTarget(Id.ReplicationId(), Id.TargetId()));
         }
         db.Table<Schema::Workers>().Key(Id.ReplicationId(), Id.TargetId(), Id.WorkerId()).Delete();

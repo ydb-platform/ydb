@@ -104,6 +104,7 @@ public:
         YDB_LOG_DEBUG_CTX(ctx, "Execute",
             {"pending", Self->PendingHeartbeats.size()});
 
+        Self->PendingRecheck = false;
         HadHeartbeats = !Self->PendingHeartbeats.empty();
         if (Self->Workers.empty()) {
             YDB_LOG_WARN_CTX(ctx, "There are no workers");
@@ -230,7 +231,7 @@ public:
             Self->RemoveParentsWithReadyChildren(ctx);
         }
 
-        if (Self->PendingHeartbeats) {
+        if (Self->PendingHeartbeats || Self->PendingRecheck) {
             Self->Execute(new TTxHeartbeat(Self), ctx);
         } else {
             Self->ProcessHeartbeatsInFlight = false;
@@ -240,6 +241,7 @@ public:
 }; // TTxHeartbeat
 
 void TController::RunTxHeartbeat(const TActorContext& ctx) {
+    PendingRecheck = true;
     if (!ProcessHeartbeatsInFlight) {
         ProcessHeartbeatsInFlight = true;
         Execute(new TTxHeartbeat(this), ctx);

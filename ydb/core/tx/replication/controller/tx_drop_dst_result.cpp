@@ -1,9 +1,19 @@
 #include "controller_impl.h"
-#include "partition_split_merge_transitions_repository.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
+
+namespace {
+
+void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorkerId>& parents) {
+    using Schema = TControllerSchema;
+    for (const auto& parent : parents) {
+        db.Table<Schema::CompletedSplitMergeWorkers>().Key(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()).Delete();
+    }
+}
+
+}
 
 class TController::TTxDropDstResult: public TTxBase {
     TEvPrivate::TEvDropDstResult::TPtr Ev;
@@ -107,7 +117,7 @@ void TController::RunTxDropDstResult(TEvPrivate::TEvDropDstResult::TPtr& ev, con
 void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId) {
     const auto rid = replication.GetId();
     DeleteProcessedSourceOffsets(rid, targetId, db);
-    TPartitionSplitMergeTransitionsRepository::DeleteCompleted(db, SplitMergeTransitions.ClearTarget(rid, targetId));
+    DeleteCompletedSplitMergeWorkers(db, SplitMergeTransitions.ClearTarget(rid, targetId));
     db.Table<Schema::Targets>().Key(rid, targetId).Delete();
     db.Table<Schema::SrcStreams>().Key(rid, targetId).Delete();
     for (const auto wid : replication.FindTarget(targetId)->GetWorkers()) {

@@ -203,6 +203,9 @@ void TController::SwitchToWork(const TActorContext& ctx) {
         }
     }
     RunTxIndexBuild(ctx);
+    if (!AssignedTxIds.empty()) {
+        RunTxHeartbeat(ctx);
+    }
     for (const auto replicationId : DeferredAlters) {
         if (!HasPendingAlter(replicationId)) {
             ctx.Send(SelfId(), new TEvPrivate::TEvResumeDeferredAlter(replicationId));

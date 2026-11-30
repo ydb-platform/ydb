@@ -8,13 +8,8 @@ CREATE TABLE `<table_name>` (
     INDEX `<index_name>`
         GLOBAL
         [SYNC]
-<<<<<<< HEAD
-        USING fulltext_plain | fulltext_relevance
-        ON ( <text_column> )
-=======
         USING { fulltext_plain | fulltext_relevance }
         ON ( [<prefix_columns>,] <text_column> )
->>>>>>> da0297e33c8 (docs: update CREATE TABLE syntax and examples (#61184))
         [COVER ( <cover_columns> )]
         [WITH ( <parameter_name> = <parameter_value>[, ...])]
     [,   ...]
@@ -25,7 +20,8 @@ CREATE TABLE `<table_name>` (
 
 * `<index_name>` - уникальное имя индекса для доступа к данным
 * `SYNC` - указывает на синхронную запись данных в индекс. Это единственная доступная на данный момент опция, явно указывать не обязательно.
-* `<text_column>` - одна колонка таблицы с текстовым содержимым (на данный момент поддерживается только одна индексируемая колонка)
+* `<prefix_columns>` - необязательные колонки фильтрации для [полнотекстового индекса с фильтрацией](../../../../dev/fulltext-indexes.md#filtered); в запросе требуется равенство для каждой колонки префикса
+* `<text_column>` - одна колонка типа `String` или `Utf8`, указанная последней в `ON`
 * `<cover_columns>` - список дополнительных колонок создаваемой таблицы, которые будут сохранены в индексе для возможности их извлечения без обращения к основной таблице
 * `<parameter_name>` и `<parameter_value>` - список параметров в формате ключ-значение:
 

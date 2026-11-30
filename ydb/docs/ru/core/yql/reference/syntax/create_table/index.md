@@ -26,15 +26,6 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
       ON ( <index_columns> )
       [COVER ( <cover_columns> )]
       [WITH ( <parameter_name> = <parameter_value>[, ...])]
-<<<<<<< HEAD
-    [, ...],
-    STATISTICS <statistics_name>
-      ON ( <column_name> [, ...] )
-      WITH ( <statistics_type> )
-    [, ...],
-  PRIMARY KEY ( <column>[, ...]),
-  [FAMILY <column_family> ( family_options[, ...])]
-=======
     [, ...]]
   [, STATISTICS <statistics_name>
       ON ( <column_name> [, ...] )
@@ -42,7 +33,6 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
     [, ...]],
   PRIMARY KEY ( <column>[, ...])
   [, FAMILY <column_family> ([<family_option> [, ...]]) [, ...]]
->>>>>>> da0297e33c8 (docs: update CREATE TABLE syntax and examples (#61184))
 )
 [PARTITION BY HASH ( <column>[, ...])]
 [WITH (<setting_name> = <setting_value>[, ...])]
@@ -52,13 +42,9 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 
 {% if oss == true and backend_name == "YDB" %}
 
-<<<<<<< HEAD
-## Параметры запроса {#request-parameters}
-=======
 Порядок элементов определения таблицы внутри скобок не фиксирован. Например, группу колонок можно объявить до или после колонок, которые к ней относятся.
 
-## Параметры запроса
->>>>>>> da0297e33c8 (docs: update CREATE TABLE syntax and examples (#61184))
+## Параметры запроса {#request-parameters}
 
 ### table_name
 

@@ -8,13 +8,8 @@ CREATE TABLE `<table_name>` (
     INDEX `<index_name>`
         GLOBAL
         [SYNC]
-<<<<<<< HEAD
-        USING fulltext_plain | fulltext_relevance
-        ON ( <text_column> )
-=======
         USING { fulltext_plain | fulltext_relevance }
         ON ( [<prefix_columns>,] <text_column> )
->>>>>>> da0297e33c8 (docs: update CREATE TABLE syntax and examples (#61184))
         [COVER ( <cover_columns> )]
         [WITH ( <parameter_name> = <parameter_value>[, ...])]
     [,   ...]
@@ -25,7 +20,8 @@ Where:
 
 * `<index_name>` - unique index name for data access
 * `SYNC` - indicates synchronous data writing to the index. This is the only currently available option, and it is used by default.
-* `<text_column>` - a single table column with text content (currently only one indexed column is supported)
+* `<prefix_columns>` - optional filter columns for a [filtered fulltext index](../../../../dev/fulltext-indexes.md#filtered); queries require equality on every prefix column
+* `<text_column>` - a single `String` or `Utf8` column, specified last in `ON`
 * `<cover_columns>` - list of additional table columns stored in the index to enable retrieval without accessing the main table
 * `<parameter_name>` and `<parameter_value>` - list of key-value parameters:
 

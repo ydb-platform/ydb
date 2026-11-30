@@ -3536,14 +3536,15 @@ Y_UNIT_TEST_SUITE(TOlap) {
         env.TestWaitNotification(runtime, txId);
 
         TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "BadTable"
+            Name: "MemoryTable"
             ColumnShardCount: 1
             Schema {
                 Columns { Name: "timestamp" Type: "Timestamp" NotNull: true StorageId: "__MEMORY" }
                 Columns { Name: "data" Type: "Utf8" }
                 KeyColumnNames: "timestamp"
             }
-        )", {TExpectedResult(NKikimrScheme::StatusSchemeError, "Unsupported STORAGE_ID '__MEMORY' for column 'timestamp'")});
+        )");
+        env.TestWaitNotification(runtime, txId);
 
         TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
             Name: "BadTable"

@@ -1029,6 +1029,15 @@ void ConsumerDetailedMetrics(const TConsumerDetailedPartitionLevelMetricsTestPar
 } // Y_UNIT_TEST_SUITE(PQCountersSimple)
 
 Y_UNIT_TEST_SUITE(PQCountersLabeled) {
+    void WakeupPqTablet(TTestContext& tc) {
+        const auto pipe = tc.Runtime->ConnectToPipe(tc.TabletId, tc.Edge, 0, GetPipeConfigWithRetries());
+        tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvents::TEvWakeup());
+        tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPersQueue::TEvOffsets());
+        TAutoPtr<IEventHandle> handle;
+        tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvOffsetsResponse>(handle);
+        tc.Runtime->ClosePipe(pipe, tc.Edge, 0);
+    }
+
     NJson::TJsonValue ReadExportedLabeledCounters(TTestContext& tc) {
         THttpRequest httpReq(HTTP_METHOD_GET);
         NMonitoring::TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, nullptr, "", nullptr);
@@ -1069,6 +1078,7 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
 
         const auto waitForLag = [&](ui64 expected) {
             for (ui32 attempt = 0; attempt < 12; ++attempt) {
+                WakeupPqTablet(tc);
                 const auto lag = GetExportedCommittedLag(ReadExportedLabeledCounters(tc), "user");
                 if (lag && *lag == expected) {
                     return;
@@ -1087,6 +1097,7 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
         CmdWrite(0, "sourceid1", TestData(), tc, false);
         PQGetPartInfo(0, 20, tc);
         tc.Runtime->SimulateSleep(TDuration::Seconds(15));
+        WakeupPqTablet(tc);
         UNIT_ASSERT(ReadExportedLabeledCounters(tc)["sensors"].GetArraySafe().empty());
 
         parameters.metricsLevel = METRICS_LEVEL_OBJECT;
@@ -1138,13 +1149,18 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
         PQTabletPrepare(parameters, {}, tc);
         ReadExportedLabeledCounters(tc);
         publishedGroups.clear();
-        tc.Runtime->SimulateSleep(TDuration::Seconds(15));
+        // The first periodic wakeup can be filtered out during runtime initialization.
+        // Explicit wakeups exercise cleanup without relying on that timer.
+        WakeupPqTablet(tc);
+        WakeupPqTablet(tc);
+        ReadExportedLabeledCounters(tc);
         UNIT_ASSERT(publishedGroups.empty());
 
         // These synthetic groups are never refreshed by a partition: only its cached snapshot can be sent.
         parameters.metricsLevel = METRICS_LEVEL_OBJECT;
         PQTabletPrepare(parameters, {}, tc);
-        tc.Runtime->SimulateSleep(TDuration::Seconds(15));
+        WakeupPqTablet(tc);
+        ReadExportedLabeledCounters(tc);
         UNIT_ASSERT(publishedGroups.contains(activeGroup));
         for (const auto& group : removedGroups) {
             UNIT_ASSERT_C(!publishedGroups.contains(group), group);

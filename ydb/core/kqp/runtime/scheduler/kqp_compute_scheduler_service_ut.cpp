@@ -4,6 +4,7 @@
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/library/actors/core/mon_stats.h>
 #include <ydb/services/workload_manager/service/service.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
 
@@ -16,8 +17,16 @@ using namespace NWorkloadManager;
 Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
 
     Y_UNIT_TEST(WakeupRescalesExistingPool) {
+        float potential = 4;
         TTestBasicRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());
+        const auto userPoolId = runtime.GetAppData().UserPoolId;
+        runtime.StubExecutorPoolState = [&](ui32 id, NActors::TExecutorPoolState& state) {
+            UNIT_ASSERT_VALUES_EQUAL(id, userPoolId);
+            state.CurrentLimit = 1;
+            state.MaxLimit = 16;
+            state.PossibleMaxLimit = potential;
+        };
         auto scheduler = std::make_shared<NScheduler::TComputeScheduler>(
             MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()), NScheduler::TOptions{});
         runtime.GetAppData().KqpComputeScheduler = scheduler;
@@ -28,9 +37,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         const auto service = runtime.Register(CreateKqpComputeSchedulerService(TDuration::Hours(1)));
         runtime.GrabEdgeEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(config);
 
-        // The test executor reports no potential CPU: bootstrap and wakeup must both use one.
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), 1);
-        scheduler->SetTotalCpuLimit(8);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), 4);
         scheduler->AddOrUpdateDatabase("db", {});
         NResourcePool::TPoolSettings settings;
         settings.TotalCpuLimitPercentPerNode = 50;
@@ -39,11 +46,18 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         auto query = scheduler->GetReadQuery("db", "pool").first;
         UNIT_ASSERT(query);
         auto* pool = query->GetParent();
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 2);
+
+        auto tick = [&](float capacity, ui64 expected) {
+            potential = capacity;
+            runtime.Send(service, workload, new NActors::TEvents::TEvWakeup());
+            UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), expected);
+            UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->TotalLimit, expected);
+        };
+        tick(7.25f, 8);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 4);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuGuarantee(), 8);
-
-        runtime.Send(service, workload, new NActors::TEvents::TEvWakeup());
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), 1);
+        tick(0, 1);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 1);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuGuarantee(), 1);
     }

@@ -6,7 +6,7 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
-void SaveAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& changes) {
+void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& changes) {
     using Schema = TControllerSchema;
     for (const auto& version : changes.Deleted) {
         db.Table<Schema::TxIds>().Key(version.Step, version.TxId).Delete();
@@ -24,19 +24,9 @@ class TController::TTxAssignTxId: public TTxBase {
     THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
 
-    TVector<TRowVersion> GetIndexBuildJoinVersions() const {
-        TVector<TRowVersion> versions;
-        for (const auto& [_, build] : Self->IndexBuilds) {
-            if (build.HasJoinVersion()) {
-                versions.push_back(TRowVersion::FromProto(build.GetJoinVersion()));
-            }
-        }
-        return versions;
-    }
-
-    void Reply(const TMap<TRowVersion, ui64>& pendingVersionToWriteTxId) {
-        for (const auto& [version, writeTxId] : pendingVersionToWriteTxId) {
-            const auto it = Self->PendingTxId.find(version);
+    void Reply(const TVector<ui64>& writeTxIds) {
+        auto it = Self->PendingTxId.begin();
+        for (const auto writeTxId : writeTxIds) {
             Y_ABORT_UNLESS(it != Self->PendingTxId.end());
 
             for (const auto nodeId : it->second) {
@@ -46,11 +36,11 @@ class TController::TTxAssignTxId: public TTxBase {
                 }
 
                 auto& item = *ev->Record.AddVersionTxIds();
-                version.ToProto(item.MutableVersion());
+                it->first.ToProto(item.MutableVersion());
                 item.SetTxId(writeTxId);
             }
 
-            Self->PendingTxId.erase(it);
+            Self->PendingTxId.erase(it++);
         }
     }
 
@@ -78,10 +68,9 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(
-            Self->PendingTxId, GetIndexBuildJoinVersions(), !Self->IndexBuilds.empty());
+        const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(Self->PendingTxId, Self->IndexBuilds);
         Self->SaveGlobalWriteTxs(db);
-        Reply(assignment.PendingVersionToWriteTxId);
+        Reply(assignment.WriteTxIds);
 
         switch (assignment.StopReason) {
         case EWriteTxAssignStop::TooManyOpenTxIds:
@@ -140,7 +129,7 @@ void TController::AllocateTxIds(const TActorContext& ctx) {
 }
 
 void TController::SaveGlobalWriteTxs(NIceDb::TNiceDb& db) {
-    SaveAssignedTxIds(db, GlobalWriteTxs.ExtractChanges());
+    PersistAssignedTxIds(db, GlobalWriteTxs.ExtractChanges());
 }
 
 void TController::RunTxAssignTxId(const TActorContext& ctx) {

@@ -40,13 +40,18 @@ bool CanExtendLastWriteTx(
     return lastVersion > joinVersion && lastWriteTxId != committingWriteTxId;
 }
 
-bool CrossesBoundary(
-    const TVector<TRowVersion>& boundaryVersions,
+bool CrossesIndexJoin(
+    const TIndexBuilds& indexBuilds,
     const TRowVersion& from,
     const TRowVersion& to)
 {
-    return AnyOf(boundaryVersions, [&](const TRowVersion& boundary) {
-        return from <= boundary && boundary < to;
+    return AnyOf(indexBuilds, [&](const auto& item) {
+        const auto& build = item.second;
+        if (!build.HasJoinVersion()) {
+            return false;
+        }
+        const auto join = TRowVersion::FromProto(build.GetJoinVersion());
+        return from <= join && join < to;
     });
 }
 
@@ -72,26 +77,36 @@ TGlobalWriteTxs::TGlobalWriteTxs(
 
 TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     const TPendingWriteVersions& pendingVersions,
-    const TVector<TRowVersion>& boundaryVersions,
-    bool matchLaterWriteTx)
+    const TIndexBuilds& indexBuilds)
 {
     TWriteTxAssignment result;
-    for (const auto& [version, _] : pendingVersions) {
-        const auto writeTx = FindOrOpenTableWriteTx(version, matchLaterWriteTx);
-        if (writeTx) {
-            result.PendingVersionToWriteTxId.emplace(version, writeTx->WriteTxId);
-            continue;
+    auto it = pendingVersions.begin();
+    for (; it != pendingVersions.end(); ++it) {
+        const auto writeTx = FindOrOpenTableWriteTx(it->first, !indexBuilds.empty());
+        if (!writeTx) {
+            break;
         }
+        result.WriteTxIds.push_back(writeTx->WriteTxId);
+    }
 
-        if (AssignedTxIds.size() < Config.MaxOpenWriteTxs) {
-            result.StopReason = EWriteTxAssignStop::TxIdsExhausted;
-            return result;
-        }
-
-        result.StopReason = EWriteTxAssignStop::TooManyOpenTxIds;
-        const auto overflow = AssignOverflowVersions(pendingVersions, version, boundaryVersions);
-        result.PendingVersionToWriteTxId.insert(overflow.begin(), overflow.end());
+    if (it == pendingVersions.end()) {
         return result;
+    }
+
+    if (AssignedTxIds.size() < Config.MaxOpenWriteTxs) {
+        result.StopReason = EWriteTxAssignStop::TxIdsExhausted;
+        return result;
+    }
+
+    result.StopReason = EWriteTxAssignStop::TooManyOpenTxIds;
+    if (!CoverOverflowVersions(pendingVersions.rbegin()->first, indexBuilds)) {
+        return result;
+    }
+
+    for (; it != pendingVersions.end(); ++it) {
+        const auto writeTx = FindWriteTxForVersion(AssignedTxIds, it->first);
+        Y_ABORT_UNLESS(writeTx);
+        result.WriteTxIds.push_back(writeTx->WriteTxId);
     }
 
     return result;
@@ -160,30 +175,22 @@ std::optional<TAssignedWriteTx> TGlobalWriteTxs::FindOrOpenTableWriteTx(
     return OpenWriteTx(version);
 }
 
-TMap<TRowVersion, ui64> TGlobalWriteTxs::AssignOverflowVersions(
-    const TPendingWriteVersions& pendingVersions,
-    const TRowVersion& firstOverflowVersion,
-    const TVector<TRowVersion>& boundaryVersions)
+bool TGlobalWriteTxs::CoverOverflowVersions(
+    const TRowVersion& lastOverflowVersion,
+    const TIndexBuilds& indexBuilds)
 {
     const auto lastVersion = AssignedTxIds.rbegin()->first;
-    const auto& lastOverflowVersion = pendingVersions.rbegin()->first;
-    if (lastVersion < lastOverflowVersion && !CrossesBoundary(boundaryVersions, lastVersion, lastOverflowVersion)) {
+    if (lastVersion < lastOverflowVersion && !CrossesIndexJoin(indexBuilds, lastVersion, lastOverflowVersion)) {
         ExtendLastWriteTx(lastOverflowVersion);
     }
 
     // C is a fixed boundary. At the open-transaction limit a
     // separate suffix is necessary instead of extending across C.
     if (AssignedTxIds.rbegin()->first < lastOverflowVersion && !OpenWriteTx(lastOverflowVersion)) {
-        return {};
+        return false;
     }
 
-    TMap<TRowVersion, ui64> assigned;
-    for (auto it = pendingVersions.lower_bound(firstOverflowVersion); it != pendingVersions.end(); ++it) {
-        const auto writeTx = FindWriteTxForVersion(AssignedTxIds, it->first);
-        Y_ABORT_UNLESS(writeTx);
-        assigned.emplace(it->first, writeTx->WriteTxId);
-    }
-    return assigned;
+    return true;
 }
 
 std::optional<TAssignedWriteTx> TGlobalWriteTxs::OpenWriteTx(const TRowVersion& version) {

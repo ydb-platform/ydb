@@ -373,7 +373,7 @@ private:
     TActorId TxAllocatorClient;
     bool AllocateTxIdInFlight = false;
     TAllocatedTxIds::TPtr AllocatedTxIds = MakeIntrusive<TAllocatedTxIds>(AllocatedTxIdsConfig); // got from tx allocator
-    TMap<std::pair<ui64, ui64>, NKikimrReplication::TIndexBuildState> IndexBuilds;
+    TIndexBuilds IndexBuilds;
     THashMap<TWorkerId, NKikimrReplication::TIndexBuildProgress> IndexBuildProgress;
     TDeque<TEvService::TEvIndexBuildProgress::TPtr> PendingIndexBuildProgress;
     TDeque<TEvService::TEvGetTxId::TPtr> PendingIndexTxIds;

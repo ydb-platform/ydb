@@ -3,16 +3,19 @@
 #include "allocated_tx_ids.h"
 
 #include <ydb/core/base/row_version.h>
+#include <ydb/core/protos/replication.pb.h>
 
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
 #include <util/generic/vector.h>
 
 #include <optional>
+#include <utility>
 
 namespace NKikimr::NReplication::NController {
 
 using TPendingWriteVersions = TMap<TRowVersion, THashSet<ui32>>;
+using TIndexBuilds = TMap<std::pair<ui64, ui64>, NKikimrReplication::TIndexBuildState>;
 
 struct TGlobalWriteTxsConfig {
     ui64 MaxOpenWriteTxs = 0;
@@ -30,7 +33,7 @@ enum class EWriteTxAssignStop {
 };
 
 struct TWriteTxAssignment {
-    TMap<TRowVersion, ui64> PendingVersionToWriteTxId;
+    TVector<ui64> WriteTxIds;
     EWriteTxAssignStop StopReason = EWriteTxAssignStop::None;
 };
 
@@ -49,8 +52,7 @@ public:
 
     TWriteTxAssignment AssignTableWriteTxs(
         const TPendingWriteVersions& pendingVersions,
-        const TVector<TRowVersion>& boundaryVersions,
-        bool matchLaterWriteTx);
+        const TIndexBuilds& indexBuilds);
     std::optional<TAssignedWriteTx> AssignIndexWriteTx(
         const TRowVersion& version,
         const TRowVersion& joinVersion,
@@ -67,10 +69,9 @@ private:
     std::optional<TAssignedWriteTx> FindOrOpenTableWriteTx(
         const TRowVersion& version,
         bool matchLaterWriteTx);
-    TMap<TRowVersion, ui64> AssignOverflowVersions(
-        const TPendingWriteVersions& pendingVersions,
-        const TRowVersion& firstOverflowVersion,
-        const TVector<TRowVersion>& boundaryVersions);
+    bool CoverOverflowVersions(
+        const TRowVersion& lastOverflowVersion,
+        const TIndexBuilds& indexBuilds);
     std::optional<TAssignedWriteTx> OpenWriteTx(const TRowVersion& version);
     TAssignedWriteTx ExtendLastWriteTx(const TRowVersion& version);
     void InsertWriteTx(const TRowVersion& version, ui64 writeTxId);

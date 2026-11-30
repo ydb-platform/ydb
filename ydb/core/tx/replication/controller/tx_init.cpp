@@ -9,36 +9,6 @@
 
 namespace NKikimr::NReplication::NController {
 
-namespace {
-
-std::optional<TMap<TRowVersion, ui64>> LoadAssignedTxIds(NIceDb::TNiceDb& db) {
-    using Schema = TControllerSchema;
-    auto rowset = db.Table<Schema::TxIds>().Select();
-    if (!rowset.IsReady()) {
-        return std::nullopt;
-    }
-
-    TMap<TRowVersion, ui64> assignedTxIds;
-    while (!rowset.EndOfSet()) {
-        const auto txId = rowset.GetValue<Schema::TxIds::WriteTxId>();
-        const auto version = TRowVersion(
-            rowset.GetValue<Schema::TxIds::VersionStep>(),
-            rowset.GetValue<Schema::TxIds::VersionTxId>()
-        );
-
-        auto res = assignedTxIds.emplace(version, txId);
-        Y_VERIFY_S(res.second, "Duplicate version: " << version);
-
-        if (!rowset.Next()) {
-            return std::nullopt;
-        }
-    }
-
-    return assignedTxIds;
-}
-
-}
-
 class TController::TTxInit: public TTxBase {
     template <typename TRowset>
     class TSysParamLoader: public ISysParamLoader {
@@ -236,12 +206,28 @@ class TController::TTxInit: public TTxBase {
     }
 
     bool LoadTxIds(NIceDb::TNiceDb& db) {
-        auto assignedTxIds = LoadAssignedTxIds(db);
-        if (!assignedTxIds) {
+        auto rowset = db.Table<Schema::TxIds>().Select();
+        if (!rowset.IsReady()) {
             return false;
         }
 
-        Self->GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, Self->AllocatedTxIds, std::move(*assignedTxIds));
+        TMap<TRowVersion, ui64> assignedTxIds;
+        while (!rowset.EndOfSet()) {
+            const auto txId = rowset.GetValue<Schema::TxIds::WriteTxId>();
+            const auto version = TRowVersion(
+                rowset.GetValue<Schema::TxIds::VersionStep>(),
+                rowset.GetValue<Schema::TxIds::VersionTxId>()
+            );
+
+            auto res = assignedTxIds.emplace(version, txId);
+            Y_VERIFY_S(res.second, "Duplicate version: " << version);
+
+            if (!rowset.Next()) {
+                return false;
+            }
+        }
+
+        Self->GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, Self->AllocatedTxIds, std::move(assignedTxIds));
         return true;
     }
 

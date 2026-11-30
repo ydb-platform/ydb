@@ -68,8 +68,9 @@ struct TDqSolomonWriteParams {
 };
 
 struct TPendingBatch {
-    TUnboxedValueBatch Rows;
-    i64 DataSize = 0;
+    TUnboxedValueVector Rows;
+    size_t NextRow = 0;
+    i64 ReservedBytes = 0;
 };
 
 struct TMetricsToSend {
@@ -130,6 +131,10 @@ public:
 public:
     void SendData(
         NKikimr::NMiniKQL::TUnboxedValueBatch&& batch, i64 dataSize, const TMaybe<NDqProto::TCheckpoint>& checkpoint, bool finished) override {
+        if (Failed) {
+            return;
+        }
+
         YQL_ENSURE(!batch.IsWide(), "Wide streams are not supported");
         SINK_LOG_T("Got " << batch.RowCount() << " items to send. Checkpoint: " << checkpoint.Defined()
                           << ". Send queue: " << SendingBuffer.size() << ". Inflight: " << InflightBuffer.size()
@@ -141,31 +146,38 @@ public:
 
         if (!batch.empty()) {
             YQL_ENSURE(dataSize >= 0, "Negative input batch size");
-            if (dataSize == 0) {
-                // Direct callers may omit the upstream size estimate.
-                dataSize = batch.RowCount() * (1 + WriteParams.Shard.GetScheme().LabelsSize() + WriteParams.Shard.GetScheme().SensorsSize()) *
-                           sizeof(NUdf::TUnboxedValue);
-                batch.ForEachRow([&](const NUdf::TUnboxedValue& value) {
-                    for (const auto& label : WriteParams.Shard.GetScheme().GetLabels()) {
-                        const auto labelValue = value.GetElement(label.GetIndex());
-                        dataSize += labelValue.AsStringRef().Size();
-                    }
-                });
-            }
+            i64 estimatedRowsSize = batch.RowCount() *
+                                    (1 + WriteParams.Shard.GetScheme().LabelsSize() + WriteParams.Shard.GetScheme().SensorsSize()) *
+                                    sizeof(NUdf::TUnboxedValue);
+            batch.ForEachRow([&](const NUdf::TUnboxedValue& value) {
+                for (const auto& label : WriteParams.Shard.GetScheme().GetLabels()) {
+                    const auto labelValue = value.GetElement(label.GetIndex());
+                    estimatedRowsSize += labelValue.AsStringRef().Size();
+                }
+            });
+            dataSize = Max(dataSize, estimatedRowsSize);
 
             FreeSpace -= dataSize;
             EgressStats.Rows += batch.RowCount();
             auto* pending = SendingBuffer.empty() ? nullptr : std::get_if<TPendingBatch>(&SendingBuffer.back());
             const auto sensorsPerRow = WriteParams.Shard.GetScheme().SensorsSize();
-            if (pending && (pending->Rows.RowCount() + batch.RowCount()) * sensorsPerRow <= MaxPointsPerRequest) {
-                // Compact small inputs instead of retaining a separate MiniKQL page per SendData call.
-                batch.ForEachRow([&](NUdf::TUnboxedValue& value) {
-                    pending->Rows.emplace_back(std::move(value));
-                });
-                pending->DataSize += dataSize;
-            } else {
-                SendingBuffer.emplace(TPendingBatch{ std::move(batch), dataSize });
+            if (!pending || (pending->Rows.size() - pending->NextRow + batch.RowCount()) * sensorsPerRow > MaxPointsPerRequest) {
+                SendingBuffer.emplace(TPendingBatch{});
+                pending = &std::get<TPendingBatch>(SendingBuffer.back());
             }
+
+            const auto capacityBefore = pending->Rows.capacity();
+            if (pending->Rows.empty()) {
+                pending->Rows.reserve(batch.RowCount());
+            }
+            pending->ReservedBytes += dataSize;
+            batch.ForEachRow([&](NUdf::TUnboxedValue& value) {
+                pending->Rows.emplace_back(std::move(value));
+            });
+            batch.clear();
+            const i64 storageGrowth = (pending->Rows.capacity() - capacityBefore) * sizeof(NUdf::TUnboxedValue);
+            pending->ReservedBytes += storageGrowth;
+            FreeSpace -= storageGrowth;
         }
 
         if (checkpoint) {
@@ -185,7 +197,9 @@ public:
     }
 
     void CommitState(const NDqProto::TCheckpoint& checkpoint) override {
-        Callbacks->OnAsyncOutputStateCommitted(OutputIndex, checkpoint);
+        if (!Failed) {
+            Callbacks->OnAsyncOutputStateCommitted(OutputIndex, checkpoint);
+        }
     }
 
     i64 GetFreeSpace() const override {
@@ -287,6 +301,10 @@ private:
     };
 
     void Handle(TEvHttpBase::TEvSendResult::TPtr& ev) {
+        if (Failed) {
+            return;
+        }
+
         const auto* res = ev->Get();
         const TString& error = res->HttpIncomingResponse->Get()->GetError();
 
@@ -351,7 +369,7 @@ private:
         auto guard = Guard(*Alloc);
         while (!SendingBuffer.empty()) {
             if (const auto* pending = std::get_if<TPendingBatch>(&SendingBuffer.front())) {
-                FreeSpace += pending->DataSize;
+                FreeSpace += pending->ReservedBytes;
             }
             SendingBuffer.pop();
         }
@@ -365,13 +383,14 @@ private:
         while (!SendingBuffer.empty() && std::holds_alternative<TPendingBatch>(SendingBuffer.front()) &&
                result.MetricsCount + sensorsPerRow <= MaxPointsPerRequest) {
             auto& pending = std::get<TPendingBatch>(SendingBuffer.front());
-            auto value = std::move(*pending.Rows.Head());
-            result.MetricsCount += UserMetricsEncoder.Append(value);
-            pending.Rows.Pop();
-            if (pending.Rows.empty()) {
-                // Keep the whole input reservation until its last row is consumed:
-                // dataSize is an upstream estimate, not an exact per-row allocation size.
-                FreeSpace += pending.DataSize;
+            auto& row = pending.Rows[pending.NextRow];
+            result.MetricsCount += UserMetricsEncoder.Append(row);
+            row.Clear();
+            ++pending.NextRow;
+            if (pending.NextRow == pending.Rows.size()) {
+                // Keep the complete reservation, including vector capacity, until the batch is removed:
+                // the upstream size estimate cannot be safely released proportionally to consumed rows.
+                FreeSpace += pending.ReservedBytes;
                 SendingBuffer.pop();
             }
         }
@@ -423,7 +442,11 @@ private:
     }
 
     void SendPendingBatches() {
-        while (TryToSendNextBatch()) {
+        while (!Failed && TryToSendNextBatch()) {
+        }
+
+        if (Failed) {
+            return;
         }
 
         // Encoding pending rows can consume the space released by an ACK.
@@ -465,6 +488,10 @@ private:
             try {
                 metricsToSend = BuildMetricsBatch();
             } catch (const yexception& e) {
+                // The compute actor handles the error asynchronously; stop before another ACK can drain the queue.
+                Failed = true;
+                ClearPendingBatches();
+
                 TIssues issues{ TIssue(TStringBuilder() << "Error while encoding solomon metrics: " << e.what()) };
                 Callbacks->OnAsyncOutputError(OutputIndex, issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
                 return false;
@@ -592,7 +619,7 @@ private:
     }
 
     void CheckFinished() {
-        if (Finished && InflightBuffer.empty() && SendingBuffer.empty()) {
+        if (!Failed && Finished && InflightBuffer.empty() && SendingBuffer.empty()) {
             Callbacks->OnAsyncOutputFinished(OutputIndex);
         }
     }
@@ -612,6 +639,7 @@ private:
     const std::shared_ptr<TScopedAlloc> Alloc;
     TActorId HttpProxyId;
     bool Finished = false;
+    bool Failed = false;
 
     TString SourceId;
     bool ShouldNotifyNewFreeSpace = false;

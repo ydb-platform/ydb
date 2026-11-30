@@ -98,7 +98,6 @@ TMirrorer::TMirrorer(
     , ConfirmedEndOffset(endOffset)
     , OffsetToRead(endOffset)
     , Config(config)
-    , ReplicationEnabled(config.GetMirrorConsumerOffsets())
 {
     Counters.Populate(counters);
     Counters.ResetCounters();
@@ -445,10 +444,13 @@ void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, co
     if (!equalConfigs || !equalPathsContext) {
         Config = tabletConfig.GetPartitionConfig().GetMirrorFrom();
 <<<<<<< HEAD
+<<<<<<< HEAD
         YDB_LOG_NOTICE("Changing config",
             {"logPrefix", NPQ_LOG_PREFIX});
 =======
         ReplicationEnabled = Config.GetMirrorConsumerOffsets();
+=======
+>>>>>>> 426ed42e169 (LOGBROKER-10854 Better)
         LOG_N("Changing config");
 >>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
 
@@ -528,6 +530,7 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
         return;
     }
 <<<<<<< HEAD
+<<<<<<< HEAD
     const ::NKikimrPQ::EScaleStatus value = isSplit ? NKikimrPQ::EScaleStatus::NEED_SPLIT : NKikimrPQ::EScaleStatus::NEED_MERGE;
     THolder request = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>();
     request->Record.SetPartitionId(Partition);
@@ -544,6 +547,11 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
         request->Record.SetSplitVersion(*SplitVersion);
     }
 >>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
+=======
+    THolder request = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>();
+    request->Record.SetPartitionId(Partition);
+    request->Record.SetScaleStatus(NKikimrPQ::EScaleStatus::NEED_SPLIT);
+>>>>>>> 426ed42e169 (LOGBROKER-10854 Better)
     auto* relation = request->Record.MutableParticipatingPartitions();
     for (const auto& p : EndPartitionSessionEvent->GetChildPartitionIds()) {
         relation->AddChildPartitionIds(p);
@@ -826,33 +834,6 @@ void TMirrorer::TryUpdateWriteTimetsamp(const TActorContext &ctx) {
     ctx.Send(TabletActorId, request.Release());
 }
 
-void TMirrorer::UpdateSplitVersion(const NKikimrPQ::TPQTabletConfig& config) {
-    const auto& partitions = config.GetPartitions();
-    const auto partition = std::find_if(partitions.begin(), partitions.end(), [this](const auto& partition) {
-        return partition.GetPartitionId() == Partition;
-    });
-    if (partition == partitions.end() || partition->ChildPartitionIdsSize() == 0) {
-        return;
-    }
-
-    TMaybe<ui64> splitVersion;
-    const auto& allPartitions = config.GetAllPartitions();
-    for (const auto childId : partition->GetChildPartitionIds()) {
-        const auto child = std::find_if(allPartitions.begin(), allPartitions.end(), [childId](const auto& partition) {
-            return partition.GetPartitionId() == childId;
-        });
-        if (child == allPartitions.end() || !child->HasCreateVersion() || child->GetCreateVersion() == 0) {
-            return;
-        }
-        if (splitVersion && *splitVersion != child->GetCreateVersion()) {
-            return;
-        }
-        splitVersion = child->GetCreateVersion();
-    }
-
-    SplitVersion = splitVersion;
-}
-
 void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage>&& messages) {
     for (auto& msg : messages) {
         ui64 offset = msg.GetOffset();
@@ -867,7 +848,6 @@ void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceive
                     OffsetsByConsumers[consumer] = offset;
                 }
                 if (replicationData.HasConfig()) {
-                    UpdateSplitVersion(replicationData.GetConfig());
                     NewTabletConfig = std::move(*replicationData.MutableConfig());
                 }
             } else {

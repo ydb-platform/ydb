@@ -3,6 +3,7 @@
 #include "yql_kikimr_settings.h"
 #include "yql_kikimr_type_ann_pg.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 
 #include <ydb/core/base/fulltext.h>
@@ -436,7 +437,7 @@ private:
         return TStatus::Error;
     }
 
-    TStatus HandleRead(TExprBase node, TExprContext& ctx) override {
+    TStatus HandleRead(TExprBase node, TExprNode::TPtr&, TExprContext& ctx) override {
         ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "Failed to annotate Read!, IO rewrite should handle this"));
         return TStatus::Error;
     }
@@ -757,6 +758,8 @@ namespace {
                 sessionCtx.Query().Type, cluster, generatedQuery, sessionCtx.Config().GetYqlBindingsMode(), nullptr);
             settingsBuilder.SetFromConfig(sessionCtx.Config());
 
+            // CREATE metadata can outlive ctx in asynchronous gateway callbacks.
+            // Keep the validation lambda local; persist only its text and dependencies.
             auto lambda = CompileGeneratedExpr(generatedQuery, columnName, ctx, settingsBuilder, typeCtx.Modules);
             if (!lambda) {
                 return IGraphTransformer::TStatus::Error;
@@ -823,8 +826,6 @@ namespace {
                     lambda = ctx.NewLambda(lambda->Pos(), lambda->HeadPtr(), std::move(converted));
                 }
             }
-
-            columnMeta.DefaultExpression->Expr = lambda;
         }
 
         return IGraphTransformer::TStatus::Ok;
@@ -2470,9 +2471,9 @@ private:
                             return TStatus::Error;
                         }
                     } else if (alterColumnAction == "setDefaultValue") {
-                        if (table->Metadata->Kind == EKikimrTableKind::Olap) {
+                        if (table->Metadata->Kind == EKikimrTableKind::Olap && !NKikimr::AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
                             ctx.AddError(TIssue(ctx.GetPosition(alterColumnList.Pos()),
-                                "Default values are not supported in column tables"));
+                                "Default values for column tables are disabled"));
                             return TStatus::Error;
                         }
 
@@ -2510,9 +2511,9 @@ private:
                         }
                     } else if (alterColumnAction == "dropDefault") {
                         auto* column = table->Metadata->Columns.FindPtr(name);
-                        if (table->Metadata->Kind == EKikimrTableKind::Olap) {
+                        if (table->Metadata->Kind == EKikimrTableKind::Olap && !NKikimr::AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
                             ctx.AddError(TIssue(ctx.GetPosition(alterColumnList.Pos()),
-                                "Default values are not supported in column tables"));
+                                "Default values for column tables are disabled"));
                             return TStatus::Error;
                         }
 

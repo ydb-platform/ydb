@@ -1236,6 +1236,18 @@ namespace NKikimr::NDDisk {
                 if constexpr (NPrivate::THasWriteInstructionField<TRecord>::value) {
                     const TWriteInstruction instruction(record.GetInstruction());
                     size_t size = 0;
+                    if (instruction.PayloadId && *instruction.PayloadId >= ev.Get()->GetPayloadCount()) {
+                        TStringStream ss;
+                        ss << "payload id is out of range: PayloadId=" << *instruction.PayloadId
+                            << ", payloadCount=" << ev.Get()->GetPayloadCount() << ", ";
+                        selector.Print(ss);
+                        logError(ss.Str());
+                        SendReply(ev, std::make_unique<typename TEvent::TResult>(
+                            NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST,
+                            ss.Str()));
+                        registerError();
+                        return false;
+                    }
                     if (instruction.PayloadId) {
                         const TRope& data = ev.Get()->GetPayload(*instruction.PayloadId);
                         size = data.size();

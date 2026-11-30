@@ -60,6 +60,7 @@ namespace NSchemeShardUT_Private {
         OPTION(std::optional<bool>, EnableRebuildIndex, std::nullopt);
         OPTION(std::optional<bool>, EnableChangefeedInitialScan, std::nullopt);
         OPTION(std::optional<bool>, EnableCdcAggregator, std::nullopt);
+        OPTION(std::optional<bool>, EnableCdcKeyRangeHeartbeats, std::nullopt);
         OPTION(std::optional<bool>, EnableNotNullDataColumns, std::nullopt);
         OPTION(std::optional<bool>, EnableAlterDatabaseCreateHiveFirst, std::nullopt);
         OPTION(std::optional<bool>, EnableTopicDiskSubDomainQuota, std::nullopt);
@@ -70,6 +71,7 @@ namespace NSchemeShardUT_Private {
         OPTION(std::optional<bool>, DisablePgCompatibility, std::nullopt);
         OPTION(std::optional<bool>, EnableServerlessExclusiveDynamicNodes, std::nullopt);
         OPTION(std::optional<bool>, EnableAddColumsWithDefaults, std::nullopt);
+        OPTION(std::optional<bool>, EnableCsDefaultValues, std::nullopt);
         OPTION(std::optional<bool>, EnableReplaceIfExistsForExternalEntities, std::nullopt);
         OPTION(std::optional<TString>, GraphBackendType, std::nullopt);
         OPTION(std::optional<bool>, EnableChangefeedsOnIndexTables, std::nullopt);

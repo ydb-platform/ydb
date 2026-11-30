@@ -1,6 +1,7 @@
 #include "kqp_rbo_physical_source_builder.h"
 
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/opt/physical/kqp_opt_phy_olap_filter.h>
 #include <ydb/core/kqp/opt/rbo/kqp_olap_expr_inspection.h>
 #include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 
@@ -214,6 +215,32 @@ TExprNode::TPtr TPhysicalSourceBuilder::BuildOlapAverageState(const TOlapAggrega
     // clang-format on
 }
 
+THashMap<TString, TString>
+TPhysicalSourceBuilder::GetOlapComputedFields(const THashMap<TString, TString>& olapNames) const {
+    THashMap<TString, TString> fields;
+    if (!Read.OlapFilterLambda) {
+        return fields;
+    }
+    // As in the old optimizer, a computed field is named after the stored column its projection reads, with a number
+    // that counts the computed fields of the program.
+    const auto inspection = NOpt::InspectOlapProcessLambda(Read.OlapFilterLambda);
+    const auto projections = FindNodes(
+        Read.OlapFilterLambda, [](const TExprNode::TPtr& node) { return TKqpOlapProjection::Match(node.Get()); });
+    for (const auto& node : projections) {
+        const auto projection = TKqpOlapProjection(node);
+        const TString name(projection.ColumnName().StringValue());
+        if (inspection.Columns.contains(name) || fields.contains(name)) {
+            continue;
+        }
+        const auto inputs = NOpt::InspectOlapExpression(projection.OlapOperation().Ptr()).Columns;
+        const auto* column = inputs.size() == 1 ? olapNames.FindPtr(*inputs.begin()) : nullptr;
+        const auto field = TStringBuilder()
+                           << NOpt::KqpOlapProjectionNamePrefix << "_" << (column ? *column : name) << fields.size();
+        fields.emplace(name, field);
+    }
+    return fields;
+}
+
 TExprNode::TPtr TPhysicalSourceBuilder::AddOlapComputeSharding(TExprNode::TPtr settings) const {
     TExprNode::TListType columns;
     for (const auto& column : OlapComputeSharding->Columns) {
@@ -228,12 +255,22 @@ NPhysicalConvertionUtils::TStageBody TPhysicalSourceBuilder::BuildPhysicalOp() {
     TVector<TString> storageColumns;
     TVector<std::pair<TString, TString>> renames;
     THashMap<TString, TString> olapNames;
+    const auto computedColumns = Read.GetComputedColumns();
     for (const auto id : Read.GetColumns()) {
+        if (computedColumns.Contains(id)) {
+            continue;
+        }
         const auto column = Registry.Get(id).GetColumnName();
         storageColumns.push_back(column);
         renames.emplace_back(column, Names.Get(id));
         olapNames.emplace(Ctx.GetIndexAsString(id), column);
     }
+    // The program computes these columns, column shards do not fetch them.
+    const auto computedFields = GetOlapComputedFields(olapNames);
+    for (const auto id : computedColumns) {
+        renames.emplace_back(computedFields.at(TString(Ctx.GetIndexAsString(id))), Names.Get(id));
+    }
+    olapNames.insert(computedFields.begin(), computedFields.end());
     // OLAP execution needs a nonempty storage projection to retain row counts.
     // The carrier has no logical ID and is dropped by the NarrowMap below.
     if (storageColumns.empty() && Read.GetTableStorageType() == NYql::EStorageType::ColumnStorage) {
@@ -346,7 +383,8 @@ NPhysicalConvertionUtils::TStageBody TPhysicalSourceBuilder::BuildPhysicalOp() {
                 if (outputFields.empty()) {
                     outputFields.push_back(storageColumns.front());
                 }
-                if (outputFields.size() < storageColumns.size()) {
+                // The program row holds the fetched columns and those the program computes, used or not.
+                if (outputFields.size() < storageColumns.size() + computedFields.size()) {
                     const TCoLambda program(processLambda);
                     if (program.Body().Raw() != program.Args().Arg(0).Raw()) {
                         processLambda = AddOlapExtractMembers(processLambda, outputFields);

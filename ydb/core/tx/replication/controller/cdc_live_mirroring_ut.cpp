@@ -196,7 +196,8 @@ public:
         const auto mirrored = ReadTopic(Destination, DestinationFeed, 1).front();
         UNIT_ASSERT_VALUES_EQUAL(mirrored.Data, first.Data);
         UNIT_ASSERT_VALUES_EQUAL(mirrored.Offset, first.Offset);
-        UNIT_ASSERT_VALUES_EQUAL(mirrored.Producer, first.Producer);
+        UNIT_ASSERT(!first.Producer.empty());
+        UNIT_ASSERT(mirrored.Producer.empty());
         UNIT_ASSERT_VALUES_EQUAL(mirrored.SeqNo, first.SeqNo);
         CheckOffsets(1);
 
@@ -216,7 +217,7 @@ public:
         for (size_t i = 0; i < source.size(); ++i) {
             UNIT_ASSERT_VALUES_EQUAL(destination[i].Data, source[i].Data);
             UNIT_ASSERT_VALUES_EQUAL(destination[i].Offset, i);
-            UNIT_ASSERT_VALUES_EQUAL(destination[i].Producer, source[i].Producer);
+            UNIT_ASSERT(destination[i].Producer.empty());
             UNIT_ASSERT_VALUES_EQUAL(destination[i].SeqNo, source[i].SeqNo);
         }
         CheckOffsets(2); // Initial scan must not add another CDC record for the existing row.
@@ -258,6 +259,7 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(records[0].Data, R"({"update":{"value":10},"key":[1]})");
         UNIT_ASSERT_VALUES_EQUAL(records[1].Data, R"({"update":{"value":20},"key":[2]})");
         UNIT_ASSERT_VALUES_EQUAL(records[2].Offset, 2);
+        UNIT_ASSERT(!records[2].Producer.empty());
         UNIT_ASSERT_VALUES_EQUAL(records[2].Data, R"({"update":{"value":40},"key":[4]})");
         CheckOffsets(3);
     }

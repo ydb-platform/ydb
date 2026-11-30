@@ -197,7 +197,11 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
                 return Error(NKikimrScheme::StatusInvalidParameter, TopicMirror.Error);
             }
 
-            partition.MutableMirrorFrom()->CopyFrom(*TopicMirror.Config);
+            auto& mirror = *partition.MutableMirrorFrom();
+            mirror.CopyFrom(*TopicMirror.Config);
+            if (Kind == TReplication::ETargetKind::CdcTopic) {
+                mirror.SetMirrorProducerId(false);
+            }
         } else {
             partition.ClearMirrorFrom();
         }

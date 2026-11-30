@@ -25,10 +25,7 @@
 
 #include <util/generic/yexception.h>
 #include <util/string/builder.h>
-#include <util/string/join.h>
-#include <util/string/subst.h>
 
-#include <algorithm>
 #include <limits>
 
 namespace NKikimr {
@@ -41,50 +38,6 @@ namespace NIndexParameters = NKikimr::NOlap::NIndexes::NIndexParameters;
 
 namespace {
     const ui64 defaultSizeToSplit = 2ul << 30; // 2048 Mb
-
-    TString QuoteRawString(TStringBuf value) {
-        TString escaped(value);
-        SubstGlobal(escaped, "@@", "@@@@");
-        return TStringBuilder() << "@@" << escaped << "@@";
-    }
-
-    void FormatStringLiteral(TStringBuf value, TStringStream& stream) {
-        constexpr TStringBuf escapeChars = "'\\";
-        if (value.find_first_of(escapeChars) == TStringBuf::npos) {
-            stream << "'" << value << "'";
-            return;
-        }
-
-        // A quoted span between two raw literals can add this much SQL syntax.
-        constexpr size_t splitOverhead = TStringBuf("() || '' || @@@@").size();
-        TVector<TString> parts;
-        size_t rawStart = 0;
-        for (size_t start = 0; start < value.size();) {
-            const size_t end = std::min(value.find_first_of(escapeChars, start), value.size());
-            const TStringBuf plain = value.SubStr(start, end - start);
-            size_t extraBytes = 0;
-            for (size_t pair = plain.find("@@"); pair != TStringBuf::npos && extraBytes <= splitOverhead;
-                    pair = plain.find("@@", pair + 2)) {
-                extraBytes += 2;
-            }
-            if (extraBytes > splitOverhead) {
-                if (rawStart < start) {
-                    parts.push_back(QuoteRawString(value.SubStr(rawStart, start - rawStart)));
-                }
-                parts.emplace_back(TStringBuilder() << "'" << plain << "'");
-                rawStart = end;
-            }
-            start = value.find_first_not_of(escapeChars, end);
-        }
-        if (parts.empty()) {
-            stream << QuoteRawString(value);
-        } else {
-            if (rawStart < value.size()) {
-                parts.push_back(QuoteRawString(value.SubStr(rawStart)));
-            }
-            stream << "(" << JoinSeq(" || ", parts) << ")";
-        }
-    }
 
     ui32 ShardsToCreate(const NKikimrSchemeOp::TTableDescription& descr) {
         if (descr.HasUniformPartitionsCount()) {
@@ -119,7 +72,7 @@ void TCreateTableFormatter::FormatValue(NYdb::TValueParser& parser, bool isParti
     switch (parser.GetKind()) {
         case NYdb::TTypeParser::ETypeKind::Primitive: {
             Stream << del;
-            FormatPrimitive(parser, isPartition);
+            FormatPrimitive(parser);
             return;
         }
         case NYdb::TTypeParser::ETypeKind::Optional: {
@@ -164,7 +117,7 @@ void TCreateTableFormatter::FormatValue(NYdb::TValueParser& parser, bool isParti
             ythrow TFormatFail(Ydb::StatusIds::UNSUPPORTED, "Unsupported value type for SHOW CREATE TABLE");
     }
 }
-void TCreateTableFormatter::FormatPrimitive(NYdb::TValueParser& parser, bool isPartition) {
+void TCreateTableFormatter::FormatPrimitive(NYdb::TValueParser& parser) {
     switch (parser.GetPrimitiveType()) {
         case NYdb::EPrimitiveType::Bool: {
             if (parser.GetBool()) {
@@ -296,27 +249,9 @@ void TCreateTableFormatter::FormatPrimitive(NYdb::TValueParser& parser, bool isP
             Stream << ")";
             break;
         }
-        case NYdb::EPrimitiveType::String: {
-            const auto& value = parser.GetString();
-            if (isPartition) {
-                EscapeString(TString(value), Stream);
-                break;
-            }
-
-            const bool hasControlBytes = std::any_of(value.begin(), value.end(), [](unsigned char byte) {
-                return (byte < ' ' && byte != '\t' && byte != '\r' && byte != '\n') || byte == 0x7f;
-            });
-            if (hasControlBytes || !NMiniKQL::IsValidStringValue(NUdf::EDataSlot::Utf8, value)) {
-                TStringStream escaped;
-                NYql::EscapeArbitraryAtom(value, '"', &escaped);
-                Stream << "EvaluateExpr(String::UnescapeC(";
-                FormatStringLiteral(TStringBuf(escaped.Str()).SubStr(1, escaped.Size() - 2), Stream);
-                Stream << "))";
-            } else {
-                FormatStringLiteral(value, Stream);
-            }
+        case NYdb::EPrimitiveType::String:
+            EscapeString(TString(parser.GetString()), Stream);
             break;
-        }
         case NYdb::EPrimitiveType::Yson:
             EscapeString(TString(parser.GetYson()), Stream);
             break;

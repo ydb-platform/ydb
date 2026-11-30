@@ -102,8 +102,7 @@ public:
         return ShowCreate(session, "EXTERNAL TABLE", tableName);
     }
 
-    void CheckShowCreateTable(const std::string& query, const std::string& tableName, TString formatQuery = "",
-            bool temporary = false, bool initialScan = false, std::string_view replayPrefix = {}) {
+    void CheckShowCreateTable(const std::string& query, const std::string& tableName, TString formatQuery = "", bool temporary = false, bool initialScan = false) {
         auto session = QueryClient.GetSession().GetValueSync().GetSession();
 
         ExecuteQuery(session, query);
@@ -132,13 +131,12 @@ public:
 
         DropTable(session, tableName);
 
-        const auto replayQuery = std::format("{}{}", replayPrefix, showCreateTableQuery);
-        ExecuteQuery(session, replayQuery);
+        ExecuteQuery(session, showCreateTableQuery);
         auto describeResultNew = DescribeTable(tableName, tempDir);
 
         DropTable(session, tableName);
 
-        CompareDescriptions(describeResultOrig, describeResultNew, replayQuery);
+        CompareDescriptions(describeResultOrig, describeResultNew, showCreateTableQuery);
     }
 
     void CheckChangefeedRoundTrip(const std::string& query, const std::string& tableName,
@@ -647,69 +645,6 @@ Y_UNIT_TEST(ViewWithTwoTablePathPrefixes) {
                 ;
         )"
     );
-}
-
-Y_UNIT_TEST_TWIN(TableDefaultStringReplay, Apostrophe) {
-    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
-    TShowCreateChecker checker(env);
-    const auto literal = Apostrophe ? R"("it's")" : R"(@@C:\tmp@@)";
-    const auto query = std::format(R"(
-        CREATE TABLE test_show_create (
-            Key Uint32,
-            Value String DEFAULT {},
-            PRIMARY KEY (Key)
-        );
-    )", literal);
-
-    checker.CheckShowCreateTable(query, "test_show_create");
-    checker.CheckShowCreateTable(query, "test_show_create", "", false, false, "--!ansi_lexer\n");
-}
-
-Y_UNIT_TEST(TableDefaultStringBinary) {
-    TTestEnvSettings settings{.StoragePools = 3, .ShowCreateTable = true};
-    settings.TableServiceConfig.SetEnableCompileTimeDefaults(false);
-    settings.TableServiceConfig.SetQueryLimitBytes(8192);
-    TTestEnv env(1, 4, settings);
-    TShowCreateChecker checker(env);
-    std::string unicode;
-    for (size_t i = 0; i < 1200; ++i) {
-        unicode += "一";
-    }
-    for (const auto& largeValue : {std::string(5000, '@'), unicode}) {
-        const auto query = std::format(R"(
-            CREATE TABLE test_show_create (
-                Key Uint32,
-                Value String NOT NULL DEFAULT "\xFFit's@@\\\x00\x80",
-                NullByte String DEFAULT "\x00",
-                EncodedSurrogate String DEFAULT "\xED\xA0\x80",
-                LargeValue String DEFAULT "{}\x00",
-                PRIMARY KEY (Key)
-            );
-        )", largeValue);
-        checker.CheckShowCreateTable(query, "test_show_create");
-        checker.CheckShowCreateTable(query, "test_show_create", "", false, false, "--!ansi_lexer\n");
-    }
-}
-
-Y_UNIT_TEST(TableDefaultStringText) {
-    TTestEnvSettings settings{.StoragePools = 3, .ShowCreateTable = true};
-    settings.TableServiceConfig.SetQueryLimitBytes(8192);
-    TTestEnv env(1, 4, settings);
-    TShowCreateChecker checker(env);
-    const auto query = std::format(R"(
-        CREATE TABLE test_show_create (
-            Key Uint32,
-            Path String DEFAULT "C:\\{}\\tail",
-            EmptyValue String DEFAULT "",
-            DoubleQuote String DEFAULT @@a"b@@,
-            Newlines String DEFAULT "first\r\nsecond",
-            Delimited String DEFAULT "@@@it's@@@",
-            UnicodeValue String DEFAULT "café\\folder",
-            PRIMARY KEY (Key)
-        );
-    )", std::string(5000, '@'));
-    checker.CheckShowCreateTable(query, "test_show_create");
-    checker.CheckShowCreateTable(query, "test_show_create", "", false, false, "--!ansi_lexer\n");
 }
 
 Y_UNIT_TEST(TableDefaultLiteral) {

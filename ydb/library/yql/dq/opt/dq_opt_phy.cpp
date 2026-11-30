@@ -1605,7 +1605,8 @@ TExprBase DqNarrowPartitionsByKeysInput(TExprBase node, TExprContext& ctx, const
 
     TSet<TStringBuf> fields;
     const auto collect = [&](const TExprNode& lambda) {
-        return HaveFieldsSubset(lambda.TailPtr(), lambda.Head().Head(), fields, parentsMap);
+        // DependsOn(row) has the type and value of row, so Member(DependsOn(row), ...) reads a field too.
+        return HaveFieldsSubset(lambda.TailPtr(), lambda.Head().Head(), fields, parentsMap, /*allowDependsOn=*/false);
     };
     const auto* switchLambda = condense->Child(TCoCondense1::idx_SwitchHandler);
     const auto& row = switchLambda->Head().Head();

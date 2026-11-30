@@ -111,6 +111,7 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
     ctx.Send(SelfId(), new TEvPrivate::TEvReportExecutorStatistics);
     ScheduleBaseStatistics();
 
+    BackgroundSessionsManager->Start();
     NYDBTest::TControllers::GetColumnShardController()->OnSwitchToWork(TabletID());
     ui64 portionsCount = 0;
     if (!DeferredPortionLoader.IsEnabled() && TablesManager.HasPrimaryIndex()) {

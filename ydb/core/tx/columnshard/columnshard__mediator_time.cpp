@@ -1,7 +1,5 @@
 #include "columnshard_impl.h"
 
-#include "bg_tasks/manager/manager.h"
-
 namespace NKikimr::NColumnShard {
 
 void TColumnShard::TryMakeMediatorTimeReady(const TActorContext& ctx) {
@@ -37,7 +35,6 @@ void TColumnShard::Handle(TEvMediatorTimecast::TEvSubscribeReadStepResult::TPtr&
 
 void TColumnShard::OnMediatorTimeReady() {
     EnqueueBackgroundActivities();
-    BackgroundSessionsManager->Start();
 
     RescheduleWaitingReads();
     DrainWriteQueue(ActorContext());

@@ -128,6 +128,37 @@ Y_UNIT_TEST_SUITE(KqpReadQuotaRegression) {
 
 Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
 
+    Y_UNIT_TEST(PoolsKeepRoundingBalanceWhenDatabaseGetsNoCpu) {
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+        TComputeScheduler scheduler(counters, TOptions{.DelayParams = kDefaultDelayParams});
+        scheduler.SetTotalCpuLimit(1);
+        scheduler.AddOrUpdateDatabase("db1", {.CpuLimit = 1});
+        scheduler.AddOrUpdateDatabase("db2", {.CpuLimit = 1});
+
+        auto addTask = [&](const TString& db, const TString& pool, ui64 id) {
+            scheduler.AddOrUpdatePool(db, pool, {});
+            return std::make_shared<TSchedulableTask>(scheduler.AddOrUpdateQuery(db, pool, id, {}));
+        };
+        auto a = addTask("db1", "a", 1);
+        auto b = addTask("db1", "b", 2);
+        auto c = addTask("db2", "c", 3);
+
+        ui64 slotsA = 0, slotsB = 0, slotsC = 0;
+        for (size_t tick = 0; tick < 4; ++tick) {
+            scheduler.UpdateFairShare();
+            const auto shareA = a->Query->GetSnapshot()->FairShare;
+            const auto shareB = b->Query->GetSnapshot()->FairShare;
+            const auto shareC = c->Query->GetSnapshot()->FairShare;
+            UNIT_ASSERT_VALUES_EQUAL(shareA + shareB + shareC, 1);
+            slotsA += shareA;
+            slotsB += shareB;
+            slotsC += shareC;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(slotsA, 1);
+        UNIT_ASSERT_VALUES_EQUAL(slotsB, 1);
+        UNIT_ASSERT_VALUES_EQUAL(slotsC, 2);
+    }
+
     Y_UNIT_TEST_TWIN(SingleDatabasePoolQueryStructure, DefaultFairShareMode) {
         /*
             Scenario:

@@ -1,4 +1,9 @@
 #include <library/cpp/json/json_reader.h>
+<<<<<<< HEAD
+=======
+#include <library/cpp/json/json_writer.h>
+#include <library/cpp/monlib/dynamic_counters/encode.h>
+>>>>>>> 024cbd7c220 (fix after review)
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/system/env.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -9,9 +14,11 @@
 #include <ydb/core/persqueue/pqtablet/partition/partition.h>
 #include <ydb/core/quoter/public/quoter.h>
 #include <ydb/core/sys_view/service/sysview_service.h>
+#include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/core/testlib/fake_scheme_shard.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/persqueue_error_codes.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 
@@ -83,6 +90,196 @@ struct THttpRequest : NMonitoring::IHttpRequest {
 
 } // anonymous namespace
 Y_UNIT_TEST_SUITE(PQCountersSimple) {
+
+Y_UNIT_TEST(DisabledExportDoesNotChangeSharedCounters) {
+    auto root = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    TMultiCounter enabled(root, {}, {}, {"Shared"}, true);
+    enabled.Inc(5);
+    TStringStream before;
+    root->OutputHtml(before);
+
+    TMultiCounter disabled(root, {}, {}, {"Shared", "Hidden"}, true, "sensor", true, false);
+    disabled.Inc(10);
+    disabled.Dec(2);
+    disabled.Set(20);
+    auto latency = CreateSLIDurationCounter(root, {}, "Write", 100, {100, 200}, false);
+    latency.IncFor(150);
+
+    TStringStream after;
+    root->OutputHtml(after);
+    UNIT_ASSERT_VALUES_EQUAL(after.Str(), before.Str());
+}
+
+Y_UNIT_TEST(DisabledExportPreservesSupportiveCountersAndHistogramRanges) {
+    TPartitionCounterWrapper bytes;
+    bytes.Setup(true, true, TMultiCounter(nullptr, {}, {}, {"Bytes"}, true, "sensor", true, false));
+    bytes.SetSavedValue(7);
+    bytes.Inc(5);
+    bytes.Setup(true, true, TMultiCounter(nullptr, {}, {}, {"Bytes"}, true, "sensor", true, false));
+    UNIT_ASSERT_VALUES_EQUAL(bytes.Value(), 12);
+
+    const TVector<std::pair<ui64, TString>> intervals = {{10, "10"}, {20, "20"}};
+    auto makeHistogram = [&] {
+        return std::make_unique<TPercentileCounter>(nullptr,
+            TVector<NPersQueue::TPQLabelsInfo>{}, TVector<std::pair<TString, TString>>{},
+            "Interval", intervals, true, true, false);
+    };
+    TPartitionHistogramWrapper supportive;
+    supportive.Setup(true, makeHistogram());
+    supportive.IncFor(5, 2);
+    supportive.IncFor(100, 3);
+    supportive.Setup(true, makeHistogram());
+    auto values = supportive.GetValues();
+    UNIT_ASSERT_VALUES_EQUAL(values.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(values[0], 2);
+    UNIT_ASSERT_VALUES_EQUAL(values[1], 3);
+
+    TPartitionHistogramWrapper regular;
+    regular.Setup(false, makeHistogram());
+    const auto& ranges = regular.GetRanges();
+    UNIT_ASSERT_VALUES_EQUAL(ranges.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(ranges[0], 10);
+    UNIT_ASSERT_VALUES_EQUAL(ranges[1], Max<ui64>());
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        regular.IncFor(ranges[i], values[i]);
+    }
+}
+
+Y_UNIT_TEST(DisablingCounterExportPreservesOtherOwner) {
+    auto root = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    TMultiCounter enabled(root, {}, {}, {"Shared"}, true);
+    TMultiCounter disabled(root, {}, {}, {"Shared", "DisabledOnly"}, true);
+    enabled.Inc(5);
+    disabled.Inc(7);
+    disabled = TMultiCounter(nullptr, {}, {}, {"Shared", "DisabledOnly"}, true, "sensor", true, false);
+    disabled.Inc(10);
+
+    const auto output = NMonitoring::ToJson(*root);
+    UNIT_ASSERT(!output.Contains("DisabledOnly"));
+    auto shared = root->FindNamedCounter("sensor", "Shared");
+    UNIT_ASSERT(shared);
+    UNIT_ASSERT_VALUES_EQUAL(shared->Val(), 12);
+    enabled.Inc(3);
+    UNIT_ASSERT_VALUES_EQUAL(shared->Val(), 15);
+}
+
+Y_UNIT_TEST(PartitionDisabledExport) {
+    for (const auto metricsLevel : {METRICS_LEVEL_DISABLED, METRICS_LEVEL_OBJECT}) {
+        TTestContext tc;
+        TFinalizer finalizer(tc);
+        bool activeZone{false};
+        tc.Prepare("", [](TTestActorRuntime&) {}, activeZone, false, true);
+        tc.Runtime->SetScheduledLimit(100);
+
+        PQTabletPrepare({.partitions = 1, .metricsLevel = metricsLevel}, {}, tc);
+        PQGetPartInfo(0, 0, tc);
+        const auto checkCounters = [&](bool hasWrites) {
+            TStringStream output;
+            GetServiceCounters(tc.Runtime->GetAppData(0).Counters, "pqproxy")->OutputHtml(output);
+            for (const TString sensor : {
+                "BytesWrittenOriginal", "UncompressedBytesWrittenOriginal", "CompactedBytesWrittenOriginal",
+                "MessagesWrittenOriginal", "DiscardedMessages", "DiscardedBytes",
+                "MessageSizeOriginal", "TimeLagsOriginal", "BufferFullTimeOriginal",
+                "Write", "WriteBigLatency", "WritesTotal", "PartitionWriteQuotaWaitOriginal"
+            }) {
+                UNIT_ASSERT_VALUES_EQUAL_C(
+                    output.Str().Contains("sensor=" + sensor + ":"),
+                    metricsLevel != METRICS_LEVEL_DISABLED,
+                    TStringBuilder() << "MetricsLevel=" << metricsLevel << ", sensor=" << sensor
+                                     << ", counters=" << output.Str());
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                output.Str().Contains("sensor=BytesWrittenFromDC:"),
+                hasWrites && metricsLevel != METRICS_LEVEL_DISABLED,
+                output.Str());
+        };
+
+        checkCounters(false);
+        CmdWrite(0, "sourceid0", TestData(), tc, false, {}, true);
+        CmdWrite(0, "sourceid1", TestData(), tc, false);
+        PQGetPartInfo(0, 20, tc);
+        checkCounters(true);
+    }
+}
+
+Y_UNIT_TEST_TWIN(PartitionCountersConfigChange, firstClass) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    bool activeZone = false;
+    tc.Prepare("", [](TTestActorRuntime&) {}, activeZone, firstClass, true);
+    tc.Runtime->SetScheduledLimit(10000);
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableMetricsLevel(true);
+    TTabletPreparationParameters parameters{.partitions = 1, .metricsLevel = METRICS_LEVEL_DETAILED};
+    PQTabletPrepare(parameters, {}, tc);
+    CmdWrite(0, "sourceid0", TestData(), tc, false, {}, true);
+    PQGetPartInfo(0, 10, tc);
+
+    const TVector<TString> sensors = firstClass
+        ? TVector<TString>{"topic.write.bytes", "topic.write.messages", "topic.write.message_size_bytes",
+                          "topic.write.partition_throttled_milliseconds", "topic.read.bytes", "topic.read.messages",
+                          "topic.partition.blobs.uncompacted_count_max", "topic.partition.blobs.uncompacted_bytes_max",
+                          "topic.partition.blobs.compaction_lag_milliseconds_max", "topic.partition.write.bytes"}
+        : TVector<TString>{"BytesWrittenOriginal", "MessagesWrittenOriginal", "MessageSizeOriginal",
+                          "PartitionWriteQuotaWaitOriginal", "BufferFullTimeOriginal", "BytesRead", "MessagesRead",
+                          "WriteTimeLagMsByLastWrite", "BytesWrittenPerPartition", "BytesWrittenFromDC"};
+    const auto readSli = [&] {
+        return NMonitoring::ToJson(*GetServiceCounters(tc.Runtime->GetAppData(0).Counters, "pqproxy|SLI"));
+    };
+    TString sliWhileDisabled;
+    const auto checkCounters = [&](bool enabled) {
+        NJson::TJsonValue json;
+        const auto output = NMonitoring::ToJson(*tc.Runtime->GetAppData(0).Counters);
+        UNIT_ASSERT(NJson::ReadJsonTree(TStringBuf(output), &json));
+        THashSet<TString> exported;
+        bool hasWrittenBytes = false;
+        bool hasWrittenBytesFromDC = false;
+        for (const auto& sensor : json["sensors"].GetArraySafe()) {
+            for (const auto& [key, value] : sensor["labels"].GetMapSafe()) {
+                if (key != "sensor" && key != "name") {
+                    continue;
+                }
+                const auto& name = value.GetStringSafe();
+                exported.insert(name);
+                if (name == sensors.front() && sensor["value"].GetDoubleRobust() > 0) {
+                    hasWrittenBytes = true;
+                }
+                if (name == "BytesWrittenFromDC" && sensor["value"].GetDoubleRobust() > 0) {
+                    hasWrittenBytesFromDC = true;
+                }
+            }
+        }
+        for (const auto& name : sensors) {
+            UNIT_ASSERT_VALUES_EQUAL_C(exported.contains(name), enabled, name);
+        }
+        for (const auto& name : {"Write", "WriteBigLatency", "WritesTotal"}) {
+            UNIT_ASSERT_C(exported.contains(name), name);
+        }
+        if (!enabled) {
+            UNIT_ASSERT_VALUES_EQUAL(readSli(), sliWhileDisabled);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(hasWrittenBytes, enabled);
+        UNIT_ASSERT_VALUES_EQUAL(hasWrittenBytesFromDC, enabled && !firstClass);
+    };
+    checkCounters(true);
+
+    parameters.metricsLevel = METRICS_LEVEL_DISABLED;
+    PQTabletPrepare(parameters, {}, tc);
+    // Persisting the config is counted before the partition applies the disabled level.
+    sliWhileDisabled = readSli();
+    checkCounters(false);
+    CmdWrite(0, "sourceid1", TestData(), tc, false);
+    PQGetPartInfo(0, 20, tc);
+    checkCounters(false);
+    PQTabletPrepare(parameters, {}, tc);
+    checkCounters(false);
+
+    parameters.metricsLevel = METRICS_LEVEL_DETAILED;
+    PQTabletPrepare(parameters, {}, tc);
+    CmdWrite(0, "sourceid2", TestData(), tc, false);
+    PQGetPartInfo(0, 30, tc);
+    checkCounters(true);
+    UNIT_ASSERT(readSli() != sliWhileDisabled);
+}
 
 Y_UNIT_TEST(Partition) {
     TTestContext tc;
@@ -854,6 +1051,186 @@ void ConsumerDetailedMetrics(const TConsumerDetailedPartitionLevelMetricsTestPar
 } // Y_UNIT_TEST_SUITE(PQCountersSimple)
 
 Y_UNIT_TEST_SUITE(PQCountersLabeled) {
+    void WakeupPqTablet(TTestContext& tc) {
+        const auto pipe = tc.Runtime->ConnectToPipe(tc.TabletId, tc.Edge, 0, GetPipeConfigWithRetries());
+        tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvents::TEvWakeup());
+        tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPersQueue::TEvOffsets());
+        TAutoPtr<IEventHandle> handle;
+        tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvOffsetsResponse>(handle);
+        tc.Runtime->ClosePipe(pipe, tc.Edge, 0);
+    }
+
+    NJson::TJsonValue ReadExportedLabeledCounters(TTestContext& tc) {
+        THttpRequest httpReq(HTTP_METHOD_GET);
+        NMonitoring::TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, nullptr, "", nullptr);
+        tc.Runtime->Send(new IEventHandle(MakeTabletCountersAggregatorID(tc.Runtime->GetNodeId()),
+            tc.Edge, new NMon::TEvHttpInfo(monReq)));
+
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = tc.Runtime->GrabEdgeEvent<NMon::TEvHttpInfoRes>(handle);
+        const auto jsonStart = response->Answer.find('{');
+        UNIT_ASSERT_C(jsonStart != TString::npos, response->Answer);
+        NJson::TJsonValue json;
+        UNIT_ASSERT_C(NJson::ReadJsonTree(TStringBuf(response->Answer).SubStr(jsonStart), &json), response->Answer);
+        UNIT_ASSERT_C(json.IsMap(), response->Answer);
+        if (!json.Has("sensors")) {
+            // The encoder emits {} when there are no metrics.
+            UNIT_ASSERT_C(json.GetMapSafe().empty(), response->Answer);
+            json["sensors"] = NJson::TJsonValue(NJson::JSON_ARRAY);
+        }
+        UNIT_ASSERT_C(json["sensors"].IsArray(), response->Answer);
+        return json;
+    }
+
+    TMaybe<ui64> GetExportedCommittedLag(const NJson::TJsonValue& json, const TString& consumer) {
+        for (const auto& sensor : json["sensors"].GetArraySafe()) {
+            const auto& labels = sensor["labels"];
+            if (labels["sensor"].GetStringSafe() == "PQ/MessageLagByCommitted"
+                && labels["client"].GetStringSafe() == consumer) {
+                return sensor["value"].GetUIntegerSafe();
+            }
+        }
+        return Nothing();
+    }
+
+    Y_UNIT_TEST(DisableMetricsWithdrawsExportedLabeledCounters) {
+        TTestContext tc;
+        TFinalizer finalizer(tc);
+        bool activeZone = false;
+        tc.Prepare("", [](TTestActorRuntime&) {}, activeZone, false, true);
+        tc.Runtime->SetScheduledLimit(10000);
+
+        TTabletPreparationParameters parameters{.partitions = 1, .metricsLevel = METRICS_LEVEL_OBJECT};
+        PQTabletPrepare(parameters, {}, tc);
+        CmdWrite(0, "sourceid0", TestData(), tc, false, {}, true);
+        PQGetPartInfo(0, 10, tc);
+
+        const auto waitForLag = [&](ui64 expected) {
+            for (ui32 attempt = 0; attempt < 12; ++attempt) {
+                WakeupPqTablet(tc);
+                const auto lag = GetExportedCommittedLag(ReadExportedLabeledCounters(tc), "user");
+                if (lag && *lag == expected) {
+                    return;
+                }
+                tc.Runtime->SimulateSleep(TDuration::Seconds(5));
+            }
+            UNIT_FAIL("Expected exported PQ/MessageLagByCommitted=" << expected);
+        };
+        waitForLag(10);
+
+        parameters.metricsLevel = METRICS_LEVEL_DISABLED;
+        PQTabletPrepare(parameters, {}, tc);
+        UNIT_ASSERT(ReadExportedLabeledCounters(tc)["sensors"].GetArraySafe().empty());
+
+        // Updates from partitions and subsequent tablet wakeups must not republish the counters.
+        CmdWrite(0, "sourceid1", TestData(), tc, false);
+        PQGetPartInfo(0, 20, tc);
+        tc.Runtime->SimulateSleep(TDuration::Seconds(15));
+        WakeupPqTablet(tc);
+        UNIT_ASSERT(ReadExportedLabeledCounters(tc)["sensors"].GetArraySafe().empty());
+
+        parameters.metricsLevel = METRICS_LEVEL_OBJECT;
+        PQTabletPrepare(parameters, {}, tc);
+        waitForLag(20);
+    }
+
+    Y_UNIT_TEST_TWIN(DisabledMetricsPruneDroppedSnapshots, dropBeforeDisable) {
+        TTestContext tc;
+        TFinalizer finalizer(tc);
+        bool activeZone = false;
+        tc.Prepare("", [](TTestActorRuntime&) {}, activeZone, false, true);
+        tc.Runtime->SetScheduledLimit(10000);
+        TTabletPreparationParameters parameters{
+            .partitions = 1,
+            .metricsLevel = dropBeforeDisable ? METRICS_LEVEL_OBJECT : METRICS_LEVEL_DISABLED,
+            .AddDefaultConsumer = false,
+        };
+        PQTabletPrepare(parameters, {}, tc);
+        PQGetPartInfo(0, 0, tc);
+
+        THashSet<TString> publishedGroups;
+        auto observer = tc.Runtime->AddObserver<TEvTabletCounters::TEvTabletAddLabeledCounters>([&](auto& ev) {
+            if (ev->Get()->TabletID == tc.TabletId) {
+                publishedGroups.insert(ev->Get()->LabeledCounters->GetGroup());
+            }
+        });
+        const auto pipe = tc.Runtime->ConnectToPipe(tc.TabletId, tc.Edge, 0, GetPipeConfigWithRetries());
+        const auto report = [&](const TString& group) {
+            auto counters = CreateProtobufTabletLabeledCounters<EClientLabeledCounters_descriptor>(group, 0);
+            counters.GetCounters()[METRIC_COMMIT_MESSAGE_LAG].Set(10);
+            tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPQ::TEvPartitionLabeledCounters(TPartitionId(0), counters));
+        };
+        const TString activeGroup = "active/0/topic";
+        report(activeGroup);
+        THashSet<TString> removedGroups;
+        for (ui32 i = 0; i < 64; ++i) {
+            const TString group = TStringBuilder() << "removed-" << i << "/0/topic";
+            removedGroups.insert(group);
+            report(group);
+            tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPQ::TEvPartitionLabeledCountersDrop(TPartitionId(0), group));
+        }
+        // A response on the same pipe ensures all snapshots and drops have reached the tablet.
+        tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPersQueue::TEvOffsets());
+        TAutoPtr<IEventHandle> handle;
+        tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvOffsetsResponse>(handle);
+
+        parameters.metricsLevel = METRICS_LEVEL_DISABLED;
+        PQTabletPrepare(parameters, {}, tc);
+        ReadExportedLabeledCounters(tc);
+        publishedGroups.clear();
+        // The first periodic wakeup can be filtered out during runtime initialization.
+        // Explicit wakeups exercise cleanup without relying on that timer.
+        WakeupPqTablet(tc);
+        WakeupPqTablet(tc);
+        ReadExportedLabeledCounters(tc);
+        UNIT_ASSERT(publishedGroups.empty());
+
+        // These synthetic groups are never refreshed by a partition: only its cached snapshot can be sent.
+        parameters.metricsLevel = METRICS_LEVEL_OBJECT;
+        PQTabletPrepare(parameters, {}, tc);
+        WakeupPqTablet(tc);
+        ReadExportedLabeledCounters(tc);
+        UNIT_ASSERT(publishedGroups.contains(activeGroup));
+        for (const auto& group : removedGroups) {
+            UNIT_ASSERT_C(!publishedGroups.contains(group), group);
+        }
+    }
+
+    Y_UNIT_TEST(WithdrawLabeledCountersPreservesOtherTabletInGroup) {
+        TTestContext tc;
+        TFinalizer finalizer(tc);
+        bool activeZone = false;
+        tc.Prepare("", [](TTestActorRuntime&) {}, activeZone, false, true);
+        const auto aggregator = MakeTabletCountersAggregatorID(tc.Runtime->GetNodeId());
+
+        const auto publish = [&](ui64 tabletId, ui64 lag) {
+            TAutoPtr<TTabletLabeledCountersBase> counters = new TTabletLabeledCountersBase(
+                CreateProtobufTabletLabeledCounters<EClientLabeledCounters_descriptor>(TString("shared/0/topic"), 0));
+            counters->GetCounters()[METRIC_COMMIT_MESSAGE_LAG].Set(lag);
+            tc.Runtime->Send(new IEventHandle(aggregator, tc.Edge,
+                new TEvTabletCounters::TEvTabletAddLabeledCounters({}, tabletId, TTabletTypes::PersQueue, counters)));
+        };
+        const auto withdraw = [&](ui64 tabletId) {
+            tc.Runtime->Send(new IEventHandle(aggregator, tc.Edge,
+                new TEvTabletCounters::TEvTabletLabeledCountersForgetTablet(tabletId, TTabletTypes::PersQueue)));
+        };
+        const auto checkLag = [&](ui64 expected) {
+            const auto lag = GetExportedCommittedLag(ReadExportedLabeledCounters(tc), "shared");
+            UNIT_ASSERT(lag);
+            UNIT_ASSERT_VALUES_EQUAL(*lag, expected);
+        };
+
+        publish(10001, 10);
+        publish(10002, 3);
+        checkLag(10);
+        withdraw(10001);
+        checkLag(3);
+        withdraw(10001);
+        checkLag(3);
+        withdraw(10002);
+        UNIT_ASSERT(!GetExportedCommittedLag(ReadExportedLabeledCounters(tc), "shared"));
+    }
+
     void CompareJsons(const TString& inputStr, const TString& referenceStr) {
         NJson::TJsonValue referenceJson;
         UNIT_ASSERT(NJson::ReadJsonTree(TStringBuf(referenceStr), &referenceJson));

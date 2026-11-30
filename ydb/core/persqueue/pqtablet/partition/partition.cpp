@@ -4141,7 +4141,22 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
                                           NPersQueue::TTopicConverterPtr topicConverter,
                                           const TActorContext& ctx)
 {
+<<<<<<< HEAD
     bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config);
+=======
+    bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config)
+        || Config.GetSplitByPartitionKey() != config.GetSplitByPartitionKey();
+    const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
+    const bool metricsAreDisabled = config.HasMetricsLevel() && config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
+
+    TVector<TString> consumersToResendOffsets;
+    for (const auto& consumer : config.GetConsumers()) {
+        const auto* previous = GetConsumer(Config, consumer.GetName());
+        if (previous && !previous->GetReplicateOffsets() && consumer.GetReplicateOffsets()) {
+            consumersToResendOffsets.push_back(consumer.GetName());
+        }
+    }
+>>>>>>> 024cbd7c220 (fix after review)
 
     Config = std::move(config);
     PartitionConfig = GetPartitionConfig(Config);
@@ -4163,6 +4178,15 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
 
     TopicConverter = topicConverter;
     NewPartition = false;
+
+    if (metricsWereDisabled != metricsAreDisabled && AppData(ctx)->Counters) {
+        if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
+            SetupStreamCounters(ctx);
+        } else {
+            SetupTopicCounters(ctx);
+        }
+        UsersInfoStorage->SetupCounters(ctx);
+    }
 
     PQ_ENSURE(Config.GetPartitionConfig().GetTotalPartitions() > 0);
 

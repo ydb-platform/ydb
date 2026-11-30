@@ -131,20 +131,25 @@ public:
         SetLayoutFailure(metadata, serializer);
     }
 
-    bool PrepareWrite(ui32 partitionId, NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd, IChangeRecordSerializer& serializer) {
+    i64 GetWriteSeqNo(IChangeRecordSerializer& serializer) {
         if (Command.HasSchemaChange() && MembershipVersion != Layout->MembershipVersion) {
             NKikimrChangeExchange::TChangeRecord proto;
             Serialize(proto);
             SetLayoutFailure(proto.GetCdcChecksumCheckpoint().GetMeta(), serializer);
         }
+        return Command.GetSeqNo();
+    }
+
+    bool PrepareWrite(ui32 partitionId, i64 maxSeqNo, NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd) const {
         cmd = Command;
         if (GetKind() == EKind::CdcChecksumCheckpoint) {
             if (cmd.HasSchemaChange()) {
                 // A stale partition sender must refresh its route before writing the checkpoint.
                 return Members.contains(partitionId);
             }
-            if (Members.contains(partitionId)) {
-                // Original members may be waiting for the producer at the barrier.
+            if (Members.contains(partitionId) && maxSeqNo < GetSeqNo()) {
+                // Join the quorum if our checkpoint is outstanding. Once PQ has
+                // acknowledged it, a regular write makes the failure visible.
                 auto& barrier = *cmd.MutableSchemaChange();
                 barrier.SetStep(GetStep());
                 barrier.SetTxId(GetTxId());
@@ -162,7 +167,7 @@ private:
         failure.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
         failure.AddIssues()->set_message("Changefeed partition layout changed during delivery");
         const auto result = TChangeRecordBuilder(EKind::CdcChecksumResult)
-                                .WithOrder(GetOrder())
+                                .WithOrder(GetKind() == EKind::CdcChecksumCheckpoint ? GetOrder() + 1 : GetOrder())
                                 .WithStep(GetStep())
                                 .WithTxId(GetTxId())
                                 .WithBody(failure.SerializeAsString())
@@ -257,15 +262,16 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
         NKikimrClient::TPersQueueRequest request;
         for (const auto& recordPtr : records) {
             auto& record = *recordPtr;
-            const auto seqNo = static_cast<i64>(record.GetOrder());
+            auto* checksum = IsChecksumRecord(record) ? static_cast<TValidatedChecksum*>(&record) : nullptr;
+            const i64 seqNo = checksum ? checksum->GetWriteSeqNo(*Serializer) : static_cast<i64>(record.GetOrder());
 
             if (seqNo <= MaxSeqNo) {
                 continue;
             }
 
             auto& cmd = *request.MutablePartitionRequest()->AddCmdWrite();
-            if (IsChecksumRecord(record)) {
-                if (!static_cast<TValidatedChecksum&>(record).PrepareWrite(PartitionId, cmd, *Serializer)) {
+            if (checksum) {
+                if (!checksum->PrepareWrite(PartitionId, MaxSeqNo, cmd)) {
                     return Leave();
                 }
             } else {

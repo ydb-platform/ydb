@@ -769,6 +769,117 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         }, TDuration::Seconds(30));
     }
 
+    Y_UNIT_TEST(LostCheckpointAckOnSurvivingKeyRange) {
+        TEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangeHeartbeats(true);
+        CreateSourceTable(env, "source", 2);
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        CreateKeyRangeChecksumFeed(env, session);
+
+        enum class EWrite {
+            Checkpoint,
+            Invalidation,
+            Result
+        };
+        using TAck = NPQ::TEvPartitionWriter::TEvWriteResponse;
+        THashMap<std::pair<TActorId, ui64>, std::pair<ui32, EWrite>> requests;
+        TMaybe<i64> checkpointSeqNo;
+        TMaybe<i64> invalidationSeqNo;
+        TMaybe<ui64> otherOrder;
+        TMaybe<TRowVersion> version;
+        TAck::TPtr lostCheckpointAck;
+        TAck::TPtr lostInvalidationAck;
+        bool otherRemoved = false;
+        bool resultDelivered = false;
+        auto writes = runtime.AddObserver<TEvPersQueue::TEvRequest>([&](auto& ev) {
+            const auto& part = ev->Get()->Record.GetPartitionRequest();
+            for (const auto& cmd : part.GetCmdWrite()) {
+                NKikimrPQClient::TDataChunk chunk;
+                NJson::TJsonValue json;
+                if (!chunk.ParseFromString(cmd.HasSchemaChange() ? cmd.GetSchemaChange().GetData() : cmd.GetData()) ||
+                    !NJson::ReadJsonTree(chunk.GetData(), &json) || !NChangeExchange::IsCdcChecksum(json)) {
+                    continue;
+                }
+                EWrite kind;
+                if (json.Has("checksum_checkpoint")) {
+                    kind = EWrite::Checkpoint;
+                    if (part.GetPartition() == 0) {
+                        UNIT_ASSERT(!checkpointSeqNo);
+                        checkpointSeqNo = cmd.GetSeqNo();
+                        version = TRowVersion(cmd.GetSchemaChange().GetStep(), cmd.GetSchemaChange().GetTxId());
+                    }
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(part.GetPartition(), 0);
+                    UNIT_ASSERT(!cmd.HasSchemaChange());
+                    NKikimrChangeExchange::TCdcChecksumResult result;
+                    UNIT_ASSERT(NChangeExchange::ParseCdcChecksum(json, result));
+                    UNIT_ASSERT(version && *version == TRowVersion(result.GetMeta().GetSnapshotStep(), result.GetMeta().GetSnapshotTxId()));
+                    if (result.GetStatus() == Ydb::StatusIds::PRECONDITION_FAILED) {
+                        kind = EWrite::Invalidation;
+                        UNIT_ASSERT(!invalidationSeqNo);
+                        UNIT_ASSERT(cmd.GetSeqNo() > *checkpointSeqNo);
+                        invalidationSeqNo = cmd.GetSeqNo();
+                    } else {
+                        kind = EWrite::Result;
+                        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), Ydb::StatusIds::SUCCESS);
+                        UNIT_ASSERT_C(invalidationSeqNo && cmd.GetSeqNo() > *invalidationSeqNo, "Successful result overtook invalidation");
+                    }
+                }
+                requests[{ ev->Sender, part.GetCookie() }] = { part.GetPartition(), kind };
+            }
+        });
+        auto acks = runtime.AddObserver<TAck>([&](auto& ev) {
+            const auto& part = ev->Get()->Record.GetPartitionResponse();
+            auto it = requests.find(std::make_pair(ev->Sender, part.GetCookie()));
+            if (!ev->Get()->IsSuccess() || it == requests.end()) {
+                return;
+            }
+            const auto [partition, kind] = it->second;
+            requests.erase(it);
+            const auto& ack = part.GetCmdWriteResult(part.CmdWriteResultSize() - 1);
+            UNIT_ASSERT(!ack.GetAlreadyWritten());
+            if (kind == EWrite::Checkpoint && partition == 1) {
+                otherOrder = ack.GetSeqNo();
+            } else if (kind == EWrite::Checkpoint) {
+                lostCheckpointAck = ev.Release();
+            } else if (kind == EWrite::Invalidation) {
+                lostInvalidationAck = ev.Release();
+            } else {
+                resultDelivered = true;
+            }
+        });
+        auto removals = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRemoveRecords>([&](auto& ev) {
+            if (otherOrder && Find(ev->Get()->Records, *otherOrder) != ev->Get()->Records.end()) {
+                otherRemoved = true;
+            }
+        });
+        env.RunCall([&] {
+            return Publish(session, "/Root/source", "feed", 0);
+        });
+        runtime.WaitFor("only the surviving range has a pending checkpoint", [&] {
+            return lostCheckpointAck && otherRemoved;
+        }, TDuration::Seconds(30));
+
+        const TVector<TCell> boundary{ TCell::Make<ui32>(3000000000u) };
+        SplitChecksumTopic(env, "/Root/source/feed", 1, TSerializedCellVec::Serialize(boundary));
+        const auto disconnect = [&](const TAck::TPtr& ack) {
+            runtime.Send(new IEventHandle(
+                ack->Recipient, ack->Sender, new TAck("", "", TAck::EErrorCode::PartitionDisconnected, "lost acknowledgement", {})));
+        };
+        disconnect(lostCheckpointAck);
+        runtime.WaitFor("invalidation persisted on the surviving range", [&] {
+            return bool(lostInvalidationAck);
+        }, TDuration::Seconds(30));
+        disconnect(lostInvalidationAck);
+        runtime.WaitFor("later result delivered after retrying the invalidation", [&] {
+            return resultDelivered;
+        }, TDuration::Seconds(30));
+    }
+
     enum class ESplitCheckpointStage {
         Captured,
         Delivering,

@@ -266,6 +266,71 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(attempts, attemptsAtTimeout);
     }
 
+    Y_UNIT_TEST(KeyRangeFeedDeliversChecksumResultToOnePartition) {
+        TEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        CreateSourceTable(env, "source", 2);
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        const auto feed =
+            NYdb::NTable::TChangefeedDescription("feed", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json)
+                .WithVirtualTimestamps()
+                .WithResolvedTimestamps(TDuration::Seconds(1))
+                .AddAttribute("__async_replication", R"({"supports_key_range_autopartitioning":true})");
+        const auto created =
+            runtime.WaitFuture(session.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(feed)));
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        const auto stream = env.GetDescription("/Root/source/feed");
+        UNIT_ASSERT_VALUES_EQUAL(
+            stream.GetPathDescription().GetCdcStreamDescription().GetPartitioningMode(), NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange);
+
+        THashSet<TActorId> checkpoints;
+        THashSet<TActorId> results;
+        THashMap<ui64, TActorId> rows;
+        TString resultHash;
+        auto writes = runtime.AddObserver<TEvPQ::TEvWrite>([&](auto& ev) {
+            const auto partition = ev->GetRecipientRewrite();
+            for (const auto& msg : ev->Get()->Msgs) {
+                NKikimrPQClient::TDataChunk chunk;
+                NJson::TJsonValue json;
+                if (!chunk.ParseFromString(msg.Data) || !NJson::ReadJsonTree(chunk.GetData(), &json)) {
+                    continue;
+                }
+                if (json.Has("checksum_checkpoint")) {
+                    UNIT_ASSERT(msg.SchemaChangeVersion);
+                    UNIT_ASSERT_VALUES_EQUAL(json["checksum_checkpoint"]["partition_count"].GetUInteger(), 2);
+                    checkpoints.insert(partition);
+                } else if (json.Has("checksum_result")) {
+                    UNIT_ASSERT(!msg.SchemaChangeVersion);
+                    UNIT_ASSERT(msg.ChoosePartitionKey.empty());
+                    UNIT_ASSERT_VALUES_EQUAL(json["checksum_result"]["status"].GetString(), "SUCCESS");
+                    resultHash = json["checksum_result"]["hash"].GetString();
+                    results.insert(partition);
+                } else if (json.Has("key")) {
+                    UNIT_ASSERT(!msg.ChoosePartitionKey.empty());
+                    rows[json["key"][0].GetUInteger()] = partition;
+                }
+            }
+        });
+        const auto hash = env.RunCall([&] {
+            return Publish(session, "/Root/source", "feed", 0);
+        });
+        const auto write = runtime.WaitFuture(session.ExecuteDataQuery(
+            "UPSERT INTO source (key, value) VALUES (1u, 'left'u), (3000000000u, 'right'u)", NYdb::NTable::TTxControl::BeginTx().CommitTx()));
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        runtime.WaitFor("checksum and subsequent rows on both key ranges", [&] {
+            return !results.empty() && checkpoints.size() == 2 && rows.size() == 2;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(resultHash, hash);
+        UNIT_ASSERT_VALUES_UNEQUAL(rows.at(1), rows.at(3000000000u));
+        UNIT_ASSERT(checkpoints.contains(rows.at(1)) && checkpoints.contains(rows.at(3000000000u)));
+        UNIT_ASSERT(results.contains(rows.at(1)));
+    }
+
     void CheckResultRetryAfterLostReply(bool merge) {
         TEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();

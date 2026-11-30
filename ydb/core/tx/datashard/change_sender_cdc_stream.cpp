@@ -8,6 +8,7 @@
 
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/change_sender_monitoring.h>
+#include <ydb/core/change_exchange/resolve_partition.h>
 #include <ydb/core/change_exchange/util.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/writer/common.h>
@@ -459,6 +460,28 @@ private:
     std::shared_ptr<NPQ::IPartitionChooser> Chooser;
 };
 
+class TKeyRangePartitionResolver final: public NChangeExchange::TBasePartitionResolver {
+public:
+    TKeyRangePartitionResolver(const TKeyDesc& keyDesc, ui64 checksumResultPartition)
+        : KeyDesc(keyDesc)
+        , ChecksumResultPartition(checksumResultPartition)
+    {
+    }
+
+    void Visit(const TChangeRecord& record) override {
+        if (record.GetKind() == TChangeRecord::EKind::CdcChecksumResult) {
+            // A terminal result has no row key. Use the first partition intersecting this shard.
+            SetPartitionId(ChecksumResultPartition);
+            return;
+        }
+        SetPartitionId(NChangeExchange::ResolveSchemaBoundaryPartitionId(KeyDesc, record.GetKey()));
+    }
+
+private:
+    const TKeyDesc& KeyDesc;
+    const ui64 ChecksumResultPartition;
+};
+
 class TCdcChangeSenderMain
     : public TActorBootstrapped<TCdcChangeSenderMain>
     , public NChangeExchange::TChangeSender
@@ -719,8 +742,11 @@ class TCdcChangeSenderMain
         KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
 
         const bool shouldUseKeyRangePartitioning = ShouldUseKeyRangePartitioning(Stream.PartitioningMode, entry.PQGroupInfo->Schema);
+        const auto partitionIds = shouldUseKeyRangePartitioning
+                                      ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
+                                      : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions());
         if (shouldUseKeyRangePartitioning) {
-            SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
+            SetPartitionResolver(new TKeyRangePartitionResolver(*KeyDesc.Get(), partitionIds.at(0)));
         } else if (topicAutoPartitioning) {
             Y_ENSURE(entry.PQGroupInfo->PartitionChooser);
             SetPartitionResolver(new TBoundaryPartitionResolver(entry.PQGroupInfo->PartitionChooser));
@@ -730,9 +756,7 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
-        CreateSenders(shouldUseKeyRangePartitioning
-            ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
-            : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
+        CreateSenders(partitionIds);
         Become(&TThis::StateMain);
     }
 

@@ -177,7 +177,7 @@ enum EAvailabilityMode {
 
 message TEvictVDisksPolicy {
   // Only skips waiting for static VDisk eviction, not relocation itself or availability checks.
-  optional bool SkipWaitingForStaticVDiskEviction = 1 [default = false];
+  optional bool AllowStaticVDisksToRemain = 1 [default = false];
 }
 
 message TPermissionRequest {

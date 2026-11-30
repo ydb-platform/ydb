@@ -744,7 +744,7 @@ bool TCms::CheckEvictVDisks(const TAction &action, const TEvictVDisksPolicy &pol
 
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
         for (const auto &vdiskId : node->VDisks) {
-            if (policy.GetSkipWaitingForStaticVDiskEviction() && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
+            if (policy.GetAllowStaticVDisksToRemain() && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
                 continue;
             }
 

@@ -1370,6 +1370,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableChecksumTable(true);
         flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
         TEnv env(flags);
         auto& runtime = env.GetRuntime();
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
@@ -1398,6 +1399,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
 
         const TString byValue = "/Root/source/by_value";
         const TString byCode = "/Root/source/by_code";
+        ui64 droppedTarget = 0;
         THashMap<TString, TString> feeds;
         UNIT_ASSERT_C(WaitFor([&] {
             const auto description = DescribeReplication(env, info);
@@ -1405,6 +1407,9 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
             for (const auto& item : record.GetTargets()) {
                 const auto& index = item.GetSrcPath();
+                if (index == byValue) {
+                    droppedTarget = item.GetId();
+                }
                 if ((index == byValue || index == byCode) && item.HasSrcStreamName()) {
                     const auto stream = env.GetDescription(index + "/indexImplTable/" + item.GetSrcStreamName());
                     if (stream.GetPathDescription().GetCdcStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady) {
@@ -1453,6 +1458,42 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             }
             return finished == 2;
         }, 600), DescribeReplication(env, info)->Get()->Record.DebugString());
+        const auto countDroppedTargetMembers = [&] {
+            const auto result = ReadControllerQuery(runtime, info.ControllerId, Sprintf(R"((
+                (let range '('('ReplicationId (Uint64 '1) (Uint64 '1)) '('TargetId (Uint64 '%lu) (Uint64 '%lu)) '('WorkerId (Null) (Void))))
+                (return (AsList (SetResult 'Rows (SelectRange 'SchemaBarrierWorkers range '('WorkerId) '())))))
+            )", droppedTarget, droppedTarget));
+            return result.GetValue().GetStruct(0).GetOptional().GetStruct(0).ListSize();
+        };
+        UNIT_ASSERT(countDroppedTargetMembers() > 0);
+        scheme("ALTER TABLE source DROP INDEX by_value");
+        UNIT_ASSERT_C(WaitFor([&] {
+            const auto description = DescribeReplication(env, info);
+            const auto& record = description->Get()->Record;
+            UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
+            return record.TargetsSize() == 2 && AllOf(record.GetTargets(), [&](const auto& item) {
+                return item.GetId() != droppedTarget;
+            });
+        }, 600), DescribeReplication(env, info)->Get()->Record.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(countDroppedTargetMembers(), 0);
+
+        const auto previous = ResolveTablet(runtime, info.ControllerId);
+        env.SendAsync(info.ControllerId, new TEvents::TEvPoisonPill());
+        UNIT_ASSERT(WaitFor([&] {
+            InvalidateTabletResolverCache(runtime, info.ControllerId);
+            return ResolveTablet(runtime, info.ControllerId) != previous;
+        }));
+        const auto restarted = DescribeReplication(env, info);
+        const auto& record = restarted->Get()->Record;
+        UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(record.TargetsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(countDroppedTargetMembers(), 0);
+        const auto sibling = FindIf(record.GetTargets(), [&](const auto& item) {
+            return item.GetSrcPath() == byCode;
+        });
+        UNIT_ASSERT(sibling != record.GetTargets().end());
+        UNIT_ASSERT_VALUES_EQUAL(sibling->GetChecksumStatus().last_results_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sibling->GetChecksumStatus().last_results(0).destination().hash(), codeHash);
     }
 
     Y_UNIT_TEST(RowAutoPartitionedCdcPublicationWithData) {

@@ -1076,6 +1076,8 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         const auto state = CurrentStateFunc();
         if (state == &TThis::StateDescribeSrcPath) {
             DescribeSrcPath();
+        } else if (state == &TThis::StateDescribeStream) {
+            DescribeStream();
         } else if (state == &TThis::StateDescribeDstPath) {
             DescribeDstPath();
         } else if (state == &TThis::StateExecuteSchemeTx) {
@@ -1098,11 +1100,14 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         YdbProxy = ev->Get()->YdbProxy;
+        // The old proxy discards its outstanding requests on shutdown.
+        // Ignore late replies/retries and validate using the new credentials.
         if (CurrentStateFunc() == &TThis::StateDescribeSrcPath) {
-            // The old proxy discards its outstanding requests on shutdown.
-            // Ignore late replies/retries and validate using the new credentials.
             ++RetryGeneration;
             DescribeSrcPath();
+        } else if (CurrentStateFunc() == &TThis::StateDescribeStream) {
+            ++RetryGeneration;
+            DescribeStream();
         }
         // Other states either have not used the source yet or are already
         // reconciling local DDL. Keep their requests and retries intact.
@@ -1178,7 +1183,7 @@ public:
     }
 
     void DescribeStream() {
-        Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(StreamPath, {}));
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(StreamPath, {}), 0, RetryGeneration);
         Become(&TThis::StateDescribeStream);
     }
 
@@ -1187,19 +1192,23 @@ public:
             {"actorState", "StateDescribeStream"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
-            sFunc(TEvents::TEvWakeup, DescribeStream);
+            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
     }
 
     void Handle(TEvYdbProxy::TEvDescribePathResponse::TPtr& ev) {
+        if (ev->Cookie != RetryGeneration) {
+            return;
+        }
+
         const auto& result = ev->Get()->Result;
         if (result.IsSuccess()) {
             const auto& createdAt = result.GetEntry().CreatedAt;
             StreamCreated.emplace(createdAt.PlanStep, createdAt.TxId);
         } else if (IsRetryableError(result)) {
-            return Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+            return Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(RetryGeneration));
         } else {
             // Left unset: the check refuses rather than guesses.
             YDB_LOG_WARN("Cannot describe changefeed",

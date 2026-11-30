@@ -638,6 +638,39 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }
     }
 
+    Y_UNIT_TEST(SnapshotProvenanceRetriedOnProxyUpdate) {
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationSnapshotProvenance(true);
+        TEnv env(flags);
+        auto& runtime = env.GetRuntime();
+        auto table = TTestTableDescription{
+            .Name = "Source",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}},
+            .ReplicationConfig = Nothing(),
+        };
+        env.CreateTable("/Root", *MakeTableDescription(table));
+        const auto ours = AddFeed(env, "/Root/Source", "stream-x");
+        table.Name = "Dst";
+        env.CreateTable("/Root", *MakeTableDescription(table));
+        StampProvenance(env, "/Root/Dst", TVector<TFeed>{ours});
+
+        const auto oldProxy = runtime.AllocateEdgeActor();
+        const auto creator = runtime.Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root/Source"), oldProxy,
+            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
+            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Row,
+            false, TReplication::EState::Ready, false, "stream-x", "/Root/Source/stream-x"));
+        const auto stale = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(oldProxy);
+
+        runtime.Send(new IEventHandle(creator, env.GetSender(), new TEvPrivate::TEvUpdateYdbProxy(env.GetYdbProxy())));
+        runtime.Send(new IEventHandle(creator, oldProxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {}), NYdb::NScheme::TSchemeEntry()), 0, stale->Cookie));
+
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+    }
+
     Y_UNIT_TEST(SnapshotProvenanceIgnoredWhenDisabled) {
         TEnv env;
         const auto result = AttachStamped(env, TReplication::ETargetKind::Table,

@@ -12545,7 +12545,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
 
     public:
-        TDummyBridge(TTestBasicRuntime& runtime) : Runtime(runtime)
+        TDummyBridge(TTestBasicRuntime& runtime, NKikimrBridge::EPileType secondPileType = NKikimrBridge::REGULAR)
+            : Runtime(runtime)
         {
             std::vector<ui32> nodeIds(Runtime.GetNodeCount());
             for (ui32 i = 0; i < Runtime.GetNodeCount(); ++i) {
@@ -12561,6 +12562,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 });
                 BridgeInfos[pile]->Piles.push_back(TBridgeInfo::TPile{
                     .BridgePileId = TBridgePileId::FromPileIndex(1),
+                    .Type = secondPileType,
                     .State = NKikimrBridge::TClusterState::SYNCHRONIZED,
                     .IsPrimary = false,
                     .IsBeingPromoted = false,
@@ -12697,6 +12699,89 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return num;
         }
     };
+
+    Y_UNIT_TEST(TestBridgeForcedReassignAfterPoolExpansion) {
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime, NKikimrBridge::BACKUP);
+        Setup(runtime, true, 1, [](TAppPrepare& app) {
+            app.SetHiveStoragePoolFreshPeriod(TDuration::Hours(1).MilliSeconds());
+        });
+        TBridgeHiveTablets cluster(runtime, bridge, 1);
+        const auto tabletId = cluster.Tablets.front();
+        const auto sender = cluster.Sender;
+
+        auto tabletInfo = [&] {
+            runtime.SendToPipe(cluster.HiveTablet, sender, new TEvHive::TEvRequestHiveInfo({
+                .TabletId = tabletId,
+                .ReturnChannelHistory = true,
+            }), 0, GetPipeConfigWithRetries());
+            return runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(sender)->Get()->Record.GetTablets(0);
+        };
+        const auto before = tabletInfo();
+        const auto oldGroup = before.GetTabletChannels(0).GetHistory(0).GetGroup();
+        const auto dataGroup = before.GetTabletChannels(2).GetHistory(0).GetGroup();
+
+        auto configure = [&](auto fill) {
+            auto request = MakeHolder<TEvBlobStorage::TEvControllerConfigRequest>();
+            fill(*request->Record.MutableRequest()->AddCommand());
+            runtime.SendToPipe(MakeBSControllerID(), sender, request.Release());
+            auto response = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerConfigResponse>(sender);
+            const auto& result = response->Get()->Record.GetResponse();
+            UNIT_ASSERT_C(result.GetSuccess(), result.ShortDebugString());
+            return result.GetStatus(0);
+        };
+        auto pool = configure([](auto& command) {
+            auto* read = command.MutableReadStoragePool();
+            read->SetBoxId(1);
+            read->AddName("def1");
+        }).GetStoragePool(0);
+        pool.SetNumGroups(2);
+        configure([&](auto& command) { command.MutableDefineStoragePool()->CopyFrom(pool); });
+        auto select = MakeHolder<TEvBlobStorage::TEvControllerSelectGroups>();
+        select->Record.SetReturnAllMatchingGroups(true);
+        select->Record.AddGroupParameters()->MutableStoragePoolSpecifier()->SetName("def1");
+        runtime.SendToPipe(MakeBSControllerID(), sender, select.Release());
+        auto selected = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerSelectGroupsResult>(sender);
+        const auto& groups = selected->Get()->Record.GetMatchingGroups(0).GetGroups();
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
+        const auto newGroup = groups[groups[0].GetGroupID() == oldGroup ? 1 : 0].GetGroupID();
+
+        auto monitor = [&](const TString& query, HTTP_METHOD method) {
+            runtime.Send(new IEventHandle(GetHiveActor(runtime, cluster.HiveTablet), sender,
+                new NMon::TEvRemoteHttpInfo("/app?" + query, method)));
+            auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender, TDuration::Seconds(10));
+            UNIT_ASSERT_C(response, query);
+            NJson::TJsonValue result;
+            UNIT_ASSERT(ReadJsonTree(response->Get()->Json, &result, false));
+            return result;
+        };
+        const auto reassigned = monitor(TStringBuilder() << "page=ReassignTablet&tablet=" << tabletId
+            << "&channel=2,0&forcedGroup=" << dataGroup << "," << newGroup, HTTP_METHOD_POST);
+        UNIT_ASSERT_VALUES_EQUAL(reassigned["total"].GetIntegerSafe(), 1);
+        RebootTablet(runtime, cluster.HiveTablet, sender);
+        const auto after = tabletInfo();
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletChannels(0).GetHistory(1).GetGroup(), newGroup);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletChannels(2).GetHistory(1).GetGroup(), dataGroup);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletChannels(1).GetHistory().size(), 1);
+
+        // The same forced target is valid for the other tablet's channel 0.
+        const auto owner = MakeTabletID(false, 1);
+        auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, 1, TTabletTypes::Dummy,
+            TVector<TChannelBind>(3, GetChannelBind("def3")));
+        const auto other = SendCreateTestTablet(runtime, cluster.HiveTablet, owner, std::move(create), 0, true);
+        MakeSureTabletIsUp(runtime, other, 0);
+
+        auto balance = MakeHolder<TEvHive::TEvReassignTablet>(tabletId, TVector<ui32>{1}, TVector<ui32>{}, true);
+        balance->Record.SetReassignReason(NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_BALANCE);
+        runtime.SendToPipe(cluster.HiveTablet, sender, balance.Release(), 0, GetPipeConfigWithRetries());
+
+        const auto batch = monitor(TStringBuilder() << "page=ReassignTablet&tablet=all&type=" << ui32(TTabletTypes::Dummy)
+            << "&inflight=1&channel=0&forcedGroup=" << dataGroup, HTTP_METHOD_POST);
+        UNIT_ASSERT_VALUES_EQUAL(batch["total"].GetIntegerSafe(), 1);
+        const auto state = monitor(TStringBuilder() << "page=TabletInfo&tablet=" << tabletId, HTTP_METHOD_GET);
+        UNIT_ASSERT_VALUES_EQUAL(state["ChannelProfileReassignReason"].GetStringSafe(), "HIVE_REASSIGN_REASON_BALANCE");
+        UNIT_ASSERT(state["ChannelProfileNewGroup"].GetStringSafe().EndsWith("010"));
+    }
 
     Y_UNIT_TEST(TestBridgeCreateTablet) {
         TTestBasicRuntime runtime(2, false);

@@ -8,14 +8,17 @@ namespace NHive {
 
 class TTxUpdateTabletGroups : public TTransactionBase<THive> {
     TTabletId TabletId;
-    TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> Groups;
+    THive::TForcedGroups Groups;
+    NKikimrHive::TEvReassignTablet::EHiveReassignReason Reason;
     TSideEffects SideEffects;
 
 public:
-    TTxUpdateTabletGroups(TTabletId tabletId, TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> groups, THive *hive)
+    TTxUpdateTabletGroups(TTabletId tabletId, THive::TForcedGroups groups,
+            NKikimrHive::TEvReassignTablet::EHiveReassignReason reason, THive* hive)
         : TBase(hive)
         , TabletId(tabletId)
         , Groups(std::move(groups))
+        , Reason(reason)
     {}
 
     TTxType GetTxType() const override { return NHive::TXTYPE_UPDATE_TABLET_GROUPS; }
@@ -64,27 +67,26 @@ public:
                 {"tabletId", TabletId});
             return true;
         }
+        if (!Groups.empty()) {
+            tablet->ChannelProfileNewGroup.reset();
+            for (const auto& [channel, _] : Groups) {
+                tablet->ChannelProfileNewGroup.set(channel);
+            }
+            tablet->ChannelProfileReassignReason = Reason;
+            if (!std::exchange(tablet->IsMarkedForReassign, true)) {
+                Self->UpdateCounterTabletsReassigning(+1);
+            }
+        }
         YDB_LOG_DEBUG("THive::TTxUpdateTabletGroups::Execute updating tablet groups",
             {"logPrefix", GetLogPrefix()},
             {"tabletId", tablet->Id},
             {"reassignReason", tablet->ChannelProfileReassignReason},
-            {"groups", Groups});
+            {"channels", tablet->ChannelProfileNewGroup});
 
         Y_ABORT_UNLESS(tablet->TabletStorageInfo);
         TIntrusivePtr<TTabletStorageInfo>& tabletStorageInfo(tablet->TabletStorageInfo);
         ui32 channels = tablet->GetChannelCount();
         NIceDb::TNiceDb db(txc.DB);
-
-        if (tablet->ChannelProfileNewGroup.count() != Groups.size() && !Groups.empty()) {
-            YDB_LOG_ERROR("THive::TTxUpdateTabletGroups::Execute channel profile new group has incorrect size",
-                {"logPrefix", GetLogPrefix()},
-                {"tabletId", tablet->Id});
-            db.Table<Schema::Tablet>().Key(tablet->Id).Update<Schema::Tablet::State>(ETabletState::ReadyToWork);
-            tablet->State = ETabletState::ReadyToWork;
-            tablet->TryToBoot();
-            NotifyCancel(tablet);
-            return true;
-        }
 
         if (!tablet->ChannelProfileNewGroup.any()) {
             YDB_LOG_WARN("THive::TTxUpdateTabletGroups::Execute channel profile new group is empty",
@@ -126,7 +128,6 @@ public:
 
         // updating tablet channels
         TVector<TTabletChannelInfo>& tabletChannels = tablet->TabletStorageInfo->Channels;
-        ui32 orderNumber = 0;
         for (ui32 channelId = 0; channelId < channels; ++channelId) {
             if (!tablet->ChannelProfileNewGroup.test(channelId)) {
                 // we are skipping this channel because we haven't asked for it
@@ -135,8 +136,8 @@ public:
 
             const NKikimrBlobStorage::TGroupMetrics::TGroupParameters* group;
 
-            if (Groups.size() > orderNumber) {
-                group = &Groups[orderNumber];
+            if (!Groups.empty()) {
+                group = &Groups.at(channelId);
             } else {
                 group = tablet->FindFreeAllocationUnit(channelId);
                 if (group == nullptr) {
@@ -152,7 +153,6 @@ public:
                         tabletBootState << ", ";
                         tabletBootState << channelId;
                     }
-                    ++orderNumber;
                     continue;
                 } else {
                     YDB_LOG_DEBUG("THive::TTxUpdateTabletGroups::Execute channel assigned to group",
@@ -245,8 +245,6 @@ public:
                     {"channelId", channelId});
             }
             tablet->ChannelProfileNewGroup.reset(channelId);
-
-            ++orderNumber;
         }
 
         bool hasEmptyChannel = false;
@@ -380,8 +378,9 @@ public:
     }
 };
 
-ITransaction* THive::CreateUpdateTabletGroups(TTabletId tabletId, TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> groups) {
-    return new TTxUpdateTabletGroups(tabletId, std::move(groups), this);
+ITransaction* THive::CreateUpdateTabletGroups(TTabletId tabletId, TForcedGroups groups,
+        NKikimrHive::TEvReassignTablet::EHiveReassignReason reason) {
+    return new TTxUpdateTabletGroups(tabletId, std::move(groups), reason, this);
 }
 
 } // NHive

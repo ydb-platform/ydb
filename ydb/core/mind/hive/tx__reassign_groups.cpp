@@ -12,6 +12,7 @@ protected:
     TActorId Sender;
     std::bitset<MAX_TABLET_CHANNELS> ChannelProfileNewGroup;
     bool Async;
+    NKikimrHive::TEvReassignTablet::EHiveReassignReason Reason;
 
     TSideEffects SideEffects;
 
@@ -20,12 +21,14 @@ public:
                       const TActorId& sender,
                       const std::bitset<MAX_TABLET_CHANNELS>& channelProfileNewGroup,
                       bool async,
+                      NKikimrHive::TEvReassignTablet::EHiveReassignReason reason,
                       THive *hive)
         : TBase(hive)
         , TabletId(tabletId)
         , Sender(sender)
         , ChannelProfileNewGroup(channelProfileNewGroup)
         , Async(async)
+        , Reason(reason)
     {}
 
     TTxType GetTxType() const override { return NHive::TXTYPE_REASSIGN_GROUPS; }
@@ -43,6 +46,7 @@ public:
                 if (!std::exchange(tablet->IsMarkedForReassign, true)) {
                     Self->UpdateCounterTabletsReassigning(+1);
                 }
+                tablet->ChannelProfileReassignReason = Reason;
                 tablet->ChannelProfileNewGroup |= ChannelProfileNewGroup;
                 tablet->ActorsToNotify.push_back(Sender);
                 db.Table<Schema::Tablet>().Key(tablet->Id).Update(
@@ -82,8 +86,9 @@ public:
 ITransaction* THive::CreateReassignGroups(TTabletId tabletId,
                                           const TActorId& actorToNotify,
                                           const std::bitset<MAX_TABLET_CHANNELS>& channelProfileNewGroup,
-                                          bool async) {
-    return new TTxReassignGroups(tabletId, actorToNotify, channelProfileNewGroup, async, this);
+                                          bool async,
+                                          NKikimrHive::TEvReassignTablet::EHiveReassignReason reason) {
+    return new TTxReassignGroups(tabletId, actorToNotify, channelProfileNewGroup, async, reason, this);
 }
 
 } // NHive

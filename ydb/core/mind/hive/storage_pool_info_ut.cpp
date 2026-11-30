@@ -22,7 +22,7 @@ Y_UNIT_TEST_SUITE(StoragePool) {
         group.SetStoragePoolName("local");
         group.SetGroupID(1);
         group.SetPhysicalGroup(true);
-        group.SetBackupPileId(TBridgePileId::FromPileIndex(1).GetLocalDb());
+        TBridgePileId::FromPileIndex(1).CopyToProto(&group, &TGroupMetrics::TGroupParameters::SetBackupPileId);
         pool.UpdateStorageGroup(1, group);
 
         TGroupFilter filter;

@@ -199,7 +199,6 @@ protected:
     friend class TTxReassignGroupsOnDecommit;
     friend class TTxStartTablet;
     friend class TTxCreateTablet;
-    friend struct TNodeFilter;
     friend class TTxCutTabletHistory;
     friend class TTxBlockStorageResult;
     friend class TTxAdoptTablet;
@@ -326,7 +325,9 @@ protected:
                                            TEvTablet::TEvTabletDead::EReason reason);
     ITransaction* CreateBootTablet(TTabletId tabletId);
     ITransaction* CreateKillNode(TNodeId nodeId, const TActorId& local, EHiveEventReason reason, TString reasonDetails);
-    ITransaction* CreateUpdateTabletGroups(TTabletId tabletId, TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> groups = {});
+    using TForcedGroups = std::map<ui32, NKikimrBlobStorage::TGroupMetrics::TGroupParameters>;
+    ITransaction* CreateUpdateTabletGroups(TTabletId tabletId, TForcedGroups groups = {},
+        NKikimrHive::TEvReassignTablet::EHiveReassignReason reason = NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO);
     ITransaction* CreateCheckTablets();
     ITransaction* CreateSyncTablets(const TActorId &local, NKikimrLocal::TEvSyncTablets& rec);
     ITransaction* CreateStopTablet(TTabletId tabletId, const TActorId& actorToNotify);
@@ -335,7 +336,8 @@ protected:
     ITransaction* CreateResumeTabletByTenant(TTabletId tabletId);
     ITransaction* CreateStartTablet(TFullTabletId tabletId, const TActorId& local, ui64 cookie, bool external = false);
     ITransaction* CreateUpdateTabletMetrics(TEvHive::TEvTabletMetrics::TPtr& ev);
-    ITransaction* CreateReassignGroups(TTabletId tabletId, const TActorId& actorToNotify, const std::bitset<MAX_TABLET_CHANNELS>& channelProfileNewGroup, bool async);
+    ITransaction* CreateReassignGroups(TTabletId tabletId, const TActorId& actorToNotify, const std::bitset<MAX_TABLET_CHANNELS>& channelProfileNewGroup, bool async,
+        NKikimrHive::TEvReassignTablet::EHiveReassignReason reason);
     ITransaction* CreateReassignGroupsOnDecommit(ui32 groupId, std::unique_ptr<IEventHandle> reply);
     ITransaction* CreateLockTabletExecution(const NKikimrHive::TEvLockTabletExecution& rec, const TActorId& sender, const ui64 cookie);
     ITransaction* CreateUnlockTabletExecution(const NKikimrHive::TEvUnlockTabletExecution& rec, const TActorId& sender, const ui64 cookie);
@@ -371,6 +373,7 @@ public:
 
 protected:
     TActorId BSControllerPipeClient;
+    std::unordered_map<ui64, TEvHive::TEvReassignTablet::TPtr> ForcedReassignsWaitingForGroups;
     TActorId RootHivePipeClient;
     TActorId ConsolePipeClient;
     TActorId ShrinkPoolInitiator;
@@ -657,6 +660,8 @@ protected:
     void Handle(TEvents::TEvUndelivered::TPtr&);
     void Handle(TEvHive::TEvTabletMetrics::TPtr&);
     void Handle(TEvHive::TEvReassignTablet::TPtr&);
+    void ReassignForcedGroups(TEvHive::TEvReassignTablet::TPtr& ev,
+        const NKikimrBlobStorage::TEvControllerSelectGroupsResult* refresh = nullptr);
     void Handle(TEvReassignTablets::TEvCreateRequest::TPtr&);
     void Handle(TEvReassignTablets::TEvCancelRequest::TPtr&);
     void Handle(TEvReassignTablets::TEvGetRequest::TPtr&);
@@ -757,7 +762,7 @@ protected:
     STATEFN(StateInit);
     STATEFN(StateWork);
 
-    void SendToBSControllerPipe(IEventBase* payload, bool track);
+    ui32 SendToBSControllerPipe(IEventBase* payload, bool track);
     void SendToRootHivePipe(IEventBase* payload, bool track);
     void SendToConsolePipe(IEventBase* payload, bool track);
     void RestartBSControllerPipe();
@@ -895,6 +900,7 @@ public:
     void ProcessPendingResumeTablet();
     bool IsPrimaryPile(TBridgePileId pile) const; // NOTE: this counts promoted pile as primary
     TBridgePileInfo& GetPile(TBridgePileId pileId);
+    const TBridgeInfo::TPile* FindBackupPile(TBridgePileId pileId, ui64 addedGeneration) const;
     const TBridgePileInfo* FindPile(TBridgePileId pileId) const;
     void UpdatePiles();
 

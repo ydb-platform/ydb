@@ -577,6 +577,10 @@ TVector<TTabletId> THive::UpdateStoragePools(const google::protobuf::RepeatedPtr
 void THive::Handle(TEvBlobStorage::TEvControllerSelectGroupsResult::TPtr& ev) {
     Requests.FinishRequest(ev->Cookie);
     NKikimrBlobStorage::TEvControllerSelectGroupsResult& rec = ev->Get()->Record;
+    if (auto pending = ForcedReassignsWaitingForGroups.extract(ev->Cookie)) {
+        ReassignForcedGroups(pending.mapped(), &rec);
+        return;
+    }
     if (rec.GetStatus() == NKikimrProto::OK) {
         YDB_LOG_DEBUG("THive::Handle TEvControllerSelectGroupsResult: success",
             {"logPrefix", GetLogPrefix()},
@@ -1275,57 +1279,100 @@ void THive::Handle(TEvHive::TEvReassignTablet::TPtr &ev) {
     YDB_LOG_DEBUG("THive::Handle TEvHive::TEvReassignTablet:",
         {"logPrefix", GetLogPrefix()},
         {"record", ev->Get()->Record.ShortUtf8DebugString()});
-    TLeaderTabletInfo* tablet = FindTablet(ev->Get()->Record.GetTabletID());
-    if (tablet != nullptr) {
-        tablet->ChannelProfileReassignReason = ev->Get()->Record.GetReassignReason();
-        std::bitset<MAX_TABLET_CHANNELS> channelProfileNewGroup;
-        const auto& record(ev->Get()->Record);
-        auto channels = tablet->GetChannelCount();
+    const auto& record = ev->Get()->Record;
+    if (record.ForcedGroupIDsSize()) {
+        ReassignForcedGroups(ev);
+    } else if (auto* tablet = FindTablet(record.GetTabletID())) {
+        std::bitset<MAX_TABLET_CHANNELS> channels;
         for (ui32 channel : record.GetChannels()) {
-            if (channel >= channels) {
+            if (channel >= tablet->GetChannelCount()) {
                 break;
             }
-            channelProfileNewGroup.set(channel);
+            channels.set(channel);
         }
-        auto forcedGroupsSize = record.ForcedGroupIDsSize();
-        if (forcedGroupsSize > 0) {
-            const bool checkPoolOwnership = BridgeInfo && std::ranges::any_of(BridgeInfo->Piles, [](const auto& pile) {
-                return pile.Type == NKikimrBridge::BACKUP;
-            });
-            TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> groups;
-            groups.resize(forcedGroupsSize);
-            for (ui32 i = 0; i < forcedGroupsSize; ++i) {
-                ui32 channel = record.GetChannels(i);
-                Y_ABORT_UNLESS(channel < channels);
-                auto parameters = BuildGroupParametersForChannel(*tablet, channel);
-                const auto& groupParameters = parameters->GroupParameters;
-                if (groupParameters.HasStoragePoolSpecifier()) {
-                    groups[i].SetStoragePoolName(groupParameters.GetStoragePoolSpecifier().GetName());
-                }
-                if (groupParameters.HasErasureSpecies()) {
-                    groups[i].SetErasureSpecies(groupParameters.GetErasureSpecies());
-                }
-                groups[i].SetGroupID(record.GetForcedGroupIDs(i));
-                if (checkPoolOwnership || parameters->BackupPileId) {
-                    const auto& pool = tablet->GetStoragePool(channel);
-                    const auto group = pool.Groups.find(groups[i].GetGroupID());
-                    if (group == pool.Groups.end() || !group->second.IsMatchesParameters(*parameters)) {
-                        YDB_LOG_WARN("Forced channel reassignment violates storage pool ownership or placement",
-                            {"tabletId", tablet->Id}, {"channel", channel}, {"groupId", groups[i].GetGroupID()});
-                        return;
-                    }
-                    groups[i].CopyFrom(group->second.GroupParameters);
+        Execute(CreateReassignGroups(tablet->Id, ev->Sender, channels, record.GetAsync(), record.GetReassignReason()));
+    }
+}
+
+void THive::ReassignForcedGroups(TEvHive::TEvReassignTablet::TPtr& ev,
+        const NKikimrBlobStorage::TEvControllerSelectGroupsResult* refresh) {
+    const auto& record = ev->Get()->Record;
+    const auto tabletId = record.GetTabletID();
+    auto cancel = [&] {
+        Send(ev->Sender, new TEvPrivate::TEvRestartCancelled({tabletId, 0}));
+    };
+    auto* tablet = FindTablet(tabletId);
+    if (!tablet || record.ChannelsSize() != record.ForcedGroupIDsSize() || (refresh && refresh->GetStatus() != NKikimrProto::OK)) {
+        return cancel();
+    }
+    const bool checkOwnership = tablet->NodeFilter.BackupPileId || (BridgeInfo &&
+        std::ranges::any_of(BridgeInfo->Piles, [](const auto& pile) { return pile.Type == NKikimrBridge::BACKUP; }));
+    THashMap<ui32, const NKikimrBlobStorage::TGroupMetrics::TGroupParameters*> refreshedGroups;
+    if (refresh) {
+        for (ui32 groupId : record.GetForcedGroupIDs()) {
+            refreshedGroups.emplace(groupId, nullptr);
+        }
+        for (const auto& match : refresh->GetMatchingGroups()) {
+            for (const auto& group : match.GetGroups()) {
+                if (auto it = refreshedGroups.find(group.GetGroupID()); it != refreshedGroups.end()) {
+                    it->second = &group;
                 }
             }
-            tablet->ChannelProfileNewGroup = channelProfileNewGroup;
-            if (!std::exchange(tablet->IsMarkedForReassign, true)) {
-                UpdateCounterTabletsReassigning(+1);
-            }
-            Execute(CreateUpdateTabletGroups(tablet->Id, std::move(groups)));
-        } else {
-            Execute(CreateReassignGroups(tablet->Id, ev.Get()->Sender, channelProfileNewGroup, ev->Get()->Record.GetAsync()));
         }
     }
+    TForcedGroups groups;
+    bool needsRefresh = false;
+    for (ui32 i = 0; i < record.ChannelsSize(); ++i) {
+        const ui32 channel = record.GetChannels(i);
+        const ui32 groupId = record.GetForcedGroupIDs(i);
+        auto [targetIt, inserted] = groups.try_emplace(channel);
+        if (channel >= tablet->GetChannelCount() || !inserted) {
+            return cancel();
+        }
+        auto& target = targetIt->second;
+        if (!checkOwnership) {
+            target.SetGroupID(groupId);
+            target.SetStoragePoolName(tablet->GetChannelStoragePoolName(channel));
+            continue;
+        }
+        auto& pool = tablet->GetStoragePool(channel);
+        if (refresh) {
+            const auto* reported = refreshedGroups.at(groupId);
+            if (!reported || reported->GetStoragePoolName() != pool.Name) {
+                YDB_LOG_WARN("Forced reassignment group missing from storage pool",
+                    {"tabletId", tabletId}, {"channel", channel}, {"groupId", groupId}, {"pool", pool.Name});
+                return cancel();
+            }
+            pool.UpdateStorageGroup(groupId, *reported);
+        }
+        const auto group = pool.Groups.find(groupId);
+        if (!refresh && (!pool.IsFresh() || pool.ConfigurationGeneration != ConfigurationGeneration ||
+                group == pool.Groups.end() || !group->second.GroupParameters.HasGroupID())) {
+            needsRefresh = true;
+            continue;
+        }
+        if (!group->second.IsMatchesParameters(*BuildGroupParametersForChannel(*tablet, channel))) {
+            YDB_LOG_WARN("Forced channel reassignment violates storage pool ownership or placement",
+                {"tabletId", tabletId}, {"channel", channel}, {"groupId", groupId});
+            return cancel();
+        }
+        target = group->second.GroupParameters;
+    }
+    if (needsRefresh) {
+        auto request = MakeHolder<TEvBlobStorage::TEvControllerSelectGroups>();
+        request->Record.SetReturnAllMatchingGroups(true);
+        THashSet<TString> poolNames;
+        for (ui32 channel : record.GetChannels()) {
+            const auto& pool = tablet->GetStoragePool(channel);
+            if (poolNames.insert(pool.Name).second) {
+                request->Record.MutableGroupParameters()->AddAllocated(pool.BuildRefreshRequest().Release());
+            }
+        }
+        const auto cookie = SendToBSControllerPipe(request.Release(), true);
+        ForcedReassignsWaitingForGroups.emplace(cookie, std::move(ev));
+        return;
+    }
+    Execute(CreateUpdateTabletGroups(tabletId, std::move(groups), record.GetReassignReason()));
 }
 
 void THive::OnActivateExecutor(const TActorContext&) {
@@ -1411,7 +1458,7 @@ void THive::AssignTabletGroups(TLeaderTabletInfo& tablet) {
     }
 }
 
-void THive::SendToBSControllerPipe(IEventBase* payload, bool track) {
+ui32 THive::SendToBSControllerPipe(IEventBase* payload, bool track) {
     if (!BSControllerPipeClient) {
         NTabletPipe::TClientConfig pipeConfig;
         pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
@@ -1422,6 +1469,7 @@ void THive::SendToBSControllerPipe(IEventBase* payload, bool track) {
         cookie = Requests.AddRequest(payload, BSControllerPipeClient);
     }
     NTabletPipe::SendData(SelfId(), BSControllerPipeClient, payload, cookie);
+    return cookie;
 }
 
 void THive::SendToRootHivePipe(IEventBase* payload, bool track) {
@@ -1457,6 +1505,10 @@ void THive::RestartBSControllerPipe() {
         NTabletPipe::CloseClient(SelfId(), BSControllerPipeClient);
         BSControllerPipeClient = TActorId();
     }
+    for (const auto& [_, request] : ForcedReassignsWaitingForGroups) {
+        Send(request->Sender, new TEvPrivate::TEvRestartCancelled({request->Get()->Record.GetTabletID(), 0}));
+    }
+    ForcedReassignsWaitingForGroups.clear();
     RequestPoolsInformation();
     for (auto it = Tablets.begin(); it != Tablets.end(); ++it) {
         TLeaderTabletInfo& tablet(it->second);
@@ -3984,6 +4036,11 @@ bool THive::IsPrimaryPile(TBridgePileId pile) const {
 TBridgePileInfo& THive::GetPile(TBridgePileId pileId) {
     auto it = BridgePiles.emplace(pileId, pileId).first;
     return it->second;
+}
+
+const TBridgeInfo::TPile* THive::FindBackupPile(TBridgePileId pileId, ui64 addedGeneration) const {
+    const auto* pile = BridgeInfo ? BridgeInfo->FindPile(pileId) : nullptr;
+    return pile && pile->Type == NKikimrBridge::BACKUP && pile->AddedGeneration == addedGeneration ? pile : nullptr;
 }
 
 const TBridgePileInfo* THive::FindPile(TBridgePileId pileId) const {

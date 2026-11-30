@@ -212,15 +212,13 @@ public:
         SideEffects.Reset(Self->SelfId());
         ErrorReason = NKikimrHive::ERROR_REASON_UNKNOWN;
         if (BackupPileId) {
-            const auto* pile = Self->BridgeInfo ? Self->BridgeInfo->FindPile(BackupPileId) : nullptr;
             if (OwnerId != MakeBSControllerID() || TabletType != TTabletTypes::BlobDepot || Self->AreWeSubDomainHive() ||
                     !RequestData.GetBackupPileAddedGeneration() || !FollowerGroups.empty()) {
                 ErrorReason = NKikimrHive::ERROR_REASON_INVALID_ARGUMENTS;
                 ReplyToSender(NKikimrProto::ERROR);
                 return true;
             }
-            if (!pile || pile->Type != NKikimrBridge::BACKUP ||
-                    pile->AddedGeneration != RequestData.GetBackupPileAddedGeneration()) {
+            if (!Self->FindBackupPile(BackupPileId, RequestData.GetBackupPileAddedGeneration())) {
                 ReplyToSender(NKikimrProto::NOTREADY);
                 return true;
             }

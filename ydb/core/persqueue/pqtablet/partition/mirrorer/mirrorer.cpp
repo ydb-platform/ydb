@@ -447,6 +447,9 @@ void TMirrorer::Handle(TEvPQ::TEvUpdateCounters::TPtr& /*ev*/, const TActorConte
 
 void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, const TActorContext& ctx) {
     const auto& tabletConfig = ev->Get()->Config;
+    if (NewTabletConfig && NewTabletConfig->GetVersion() <= tabletConfig.GetReplicatedConfigVersion()) {
+        NewTabletConfig = Nothing();
+    }
     bool equalConfigs = google::protobuf::util::MessageDifferencer::Equals(
         Config,
         tabletConfig.GetPartitionConfig().GetMirrorFrom()
@@ -585,8 +588,7 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
     }
 
     if (NewTabletConfig) {
-        event->TabletConfig = std::move(*NewTabletConfig);
-        NewTabletConfig = Nothing();
+        event->TabletConfig = *NewTabletConfig;
     }
 
     if (MirroredOffsetToSend) {
@@ -609,6 +611,10 @@ void TMirrorer::Handle(TEvPQ::TEvPersistDone::TPtr& ev, const TActorContext& ctx
         return;
     }
     ConfirmedEndOffset = Max(ConfirmedEndOffset, ev->Get()->EndOffset);
+    TryToSendReplicationData(ctx);
+}
+
+void TMirrorer::Handle(TEvPQ::TEvReadBalancerChanged::TPtr&, const TActorContext& ctx) {
     TryToSendReplicationData(ctx);
 }
 

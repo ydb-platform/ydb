@@ -298,10 +298,14 @@ TReadSessionEvent::TDataReceivedEvent MakeDataEvent(
 }
 
 TReadSessionEvent::TDataReceivedEvent MakeReplicationDataEvent(
-    const TIntrusivePtr<TMockPartitionSession>& partition, ui64 consumerOffset)
+    const TIntrusivePtr<TMockPartitionSession>& partition, ui64 consumerOffset,
+    const NKikimrPQ::TPQTabletConfig* config = nullptr)
 {
     NKikimrPQ::TReplicationDataPayload payload;
     (*payload.MutableOffsetsByConsumers())["consumer"] = consumerOffset;
+    if (config) {
+        *payload.MutableConfig() = *config;
+    }
     auto message = MakeCompressed(partition, 0, payload.SerializeAsString());
     message.GetMessageMeta()->Fields.emplace_back("_ydb_service_replication_message", "true");
     std::vector<TReadSessionEvent::TDataReceivedEvent::TCompressedMessage> messages;
@@ -632,9 +636,9 @@ struct TMirrorerEnv {
         Dispatch();
     }
 
-    void PushReplicationData(ui64 consumerOffset = 0) {
+    void PushReplicationData(ui64 consumerOffset = 0, const NKikimrPQ::TPQTabletConfig* config = nullptr) {
         Factory.Session(0).PushEvent(MakeReplicationDataEvent(
-            Factory.Session(0).Partition, consumerOffset));
+            Factory.Session(0).Partition, consumerOffset, config));
         Dispatch();
     }
 
@@ -643,8 +647,9 @@ struct TMirrorerEnv {
         Dispatch();
     }
 
-    void SendChangeConfig(const NKikimrPQ::TMirrorPartitionConfig& mirrorFrom) {
+    void SendChangeConfig(const NKikimrPQ::TMirrorPartitionConfig& mirrorFrom, ui64 replicatedConfigVersion = 0) {
         NKikimrPQ::TPQTabletConfig config;
+        config.SetReplicatedConfigVersion(replicatedConfigVersion);
         config.SetYdbDatabasePath(Database);
         config.SetTopicPath(TopicPath);
         *config.MutablePartitionConfig()->MutableMirrorFrom() = mirrorFrom;
@@ -899,6 +904,62 @@ Y_UNIT_TEST(StatusWrongSessionIgnored) {
     ));
     env.Dispatch();
     UNIT_ASSERT(env.Factory.CommitPromises.empty());
+}
+
+Y_UNIT_TEST(ReadBalancerChangedResendsLatestConfig) {
+    TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+    env.Advance(TDuration::Seconds(1));
+    env.StartSession(0, 10, 10);
+
+    const auto notifyReadBalancerChanged = [&] {
+        env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
+            new TEvPQ::TEvReadBalancerChanged()), 0, true);
+        env.Dispatch();
+    };
+    notifyReadBalancerChanged();
+    UNIT_ASSERT(env.CapturedReplicationData.empty());
+
+    NKikimrPQ::TPQTabletConfig config;
+    config.SetVersion(10);
+    env.PushReplicationData(5, &config);
+    config.SetVersion(15);
+    env.PushReplicationData(5, &config);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+
+    for (size_t i = 0; i < 2; ++i) {
+        notifyReadBalancerChanged();
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u + i);
+        const auto& resent = env.CapturedReplicationData.back();
+        UNIT_ASSERT(resent->TabletConfig);
+        UNIT_ASSERT_VALUES_EQUAL(resent->TabletConfig->SerializeAsString(), config.SerializeAsString());
+        UNIT_ASSERT(resent->OffsetsByConsumers.empty());
+    }
+}
+
+Y_UNIT_TEST(ConfigChangeClearsOnlyAppliedReplicationConfig) {
+    for (const ui64 appliedVersion : {14, 15, 16}) {
+        TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+        env.Advance(TDuration::Seconds(1));
+        env.StartSession(0, 10, 10);
+
+        NKikimrPQ::TPQTabletConfig config;
+        config.SetVersion(15);
+        env.PushReplicationData(5, &config);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+
+        auto mirrorFrom = MakeMirrorConfig();
+        mirrorFrom.SetMirrorConsumerOffsets(true);
+        env.SendChangeConfig(mirrorFrom, appliedVersion);
+        env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
+            new TEvPQ::TEvReadBalancerChanged()), 0, true);
+        env.Dispatch();
+
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), appliedVersion < 15 ? 2u : 1u);
+        if (appliedVersion < 15) {
+            UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+            UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), 15);
+        }
+    }
 }
 
 Y_UNIT_TEST(ReplicationDataSendsConsumerOffsetsWithoutAck) {

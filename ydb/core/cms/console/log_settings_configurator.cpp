@@ -241,6 +241,8 @@ void TLogSettingsConfigurator::ApplyComponentSettings(const TVector<NLog::TCompo
         settings.P = TDuration::MilliSeconds(sink.Get##FROM());             \
     } else if (defaultSink != nullptr && defaultSink->Has##FROM()) {        \
         settings.P = TDuration::MilliSeconds(defaultSink->Get##FROM());     \
+    } else {                                                                \
+        settings.P = TDuration::MilliSeconds(sink.Get##FROM());             \
     }
 
 #define SET_PROPERTY(P) SET_PROPERTY_FROM(P, P)

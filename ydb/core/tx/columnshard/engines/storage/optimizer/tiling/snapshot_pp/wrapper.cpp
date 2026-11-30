@@ -210,10 +210,11 @@ protected:
         return Core.GetSchedulingPriority().value_or(TOptimizationPriority::Zero());
     }
 
-    /// PR 1 keeps the engine's rule for a forced compaction, every portion in the line, with the inputs of running tasks
-    /// still counted as outside; PR 2 replaces it with S against R (design.md, "ALTER TABLE COMPACT").
-    TConclusion<bool> DoCheckNoIntersections() const override {
-        return Core.IsSettledForForcedRequest();
+    /// Forced compaction (ALTER TABLE ... COMPACT): is there still something to compact before the request is answered?
+    /// PR 1 keeps the engine's rule, every portion in the line, with the inputs of running tasks still counted as
+    /// outside; PR 2 replaces it with S against R (design.md, "ALTER TABLE COMPACT").
+    bool DoNeedCompaction() const override {
+        return !Core.IsSettledForForcedRequest();
     }
 
     bool DoIsOverloaded() const override {

@@ -507,8 +507,11 @@ public:
         for (const auto& snapshot : record.GetPersistentSnapshots()) {
             TSnapshotKey key(snapshot.GetOwnerId(), snapshot.GetPathId(), snapshot.GetStep(), snapshot.GetTxId());
             if (!isFirstSnapshot) {
-                // The same key should have the same data
                 receivedKeys.insert(key);
+                // Only one source shard enqueues the terminal result for the whole table.
+                if ((snapshot.GetFlags() & TSnapshot::FlagChecksumResultPublished) && Self->GetSnapshotManager().GetSnapshots().contains(key)) {
+                    Self->GetSnapshotManager().PersistAddSnapshotFlags(db, key, TSnapshot::FlagChecksumResultPublished);
+                }
                 continue;
             }
 

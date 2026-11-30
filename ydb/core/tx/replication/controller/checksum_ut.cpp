@@ -209,7 +209,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT(checkpointPartitions.contains(*resultPartitions.begin()));
     }
 
-    Y_UNIT_TEST(ResultRetriesAfterSourceShardSplitAndLostReply) {
+    void CheckResultRetryAfterLostReply(bool merge) {
         TEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         // Allow the explicit split before the first periodic shard stats report.
@@ -227,7 +227,22 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         });
         UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
 
-        TEvPipeCache::TEvForward::TPtr first;
+        THashSet<std::pair<TString, ui64>> terminalWrites;
+        bool rowDelivered = false;
+        auto writes = runtime.AddObserver<TEvPQ::TEvWrite>([&](TEvPQ::TEvWrite::TPtr& ev) {
+            for (const auto& msg : ev->Get()->Msgs) {
+                NKikimrPQClient::TDataChunk chunk;
+                NJson::TJsonValue json;
+                if (chunk.ParseFromString(msg.Data) && NJson::ReadJsonTree(chunk.GetData(), &json)) {
+                    if (json.Has("checksum_result")) {
+                        terminalWrites.emplace(msg.SourceId, msg.SeqNo);
+                    }
+                    rowDelivered |= json.Has("key");
+                }
+            }
+        });
+        TEvPipeCache::TEvForward::TPtr first, retry;
+        bool holdRetry = false;
         TVector<ui64> attempts;
         TString payload;
         auto forwards = runtime.AddObserver<TEvPipeCache::TEvForward>([&](TEvPipeCache::TEvForward::TPtr& ev) {
@@ -242,6 +257,10 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                 first = ev.Release();
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(request->Record.SerializeAsString(), payload);
+                if (holdRetry) {
+                    holdRetry = false;
+                    retry = ev.Release();
+                }
             }
         });
         auto query = session.ExecuteDataQuery(
@@ -250,34 +269,87 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             return bool(first);
         }, TDuration::Seconds(30));
 
-        auto split = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
-        auto* modify = split->Record.MutableTransaction()->MutableModifyScheme();
-        modify->SetOperationType(NKikimrSchemeOp::ESchemeOpSplitMergeTablePartitions);
-        auto* partitions = modify->MutableSplitMergeTablePartitions();
-        partitions->SetTablePath("/Root/source");
-        partitions->AddSourceTabletId(attempts.front());
-        partitions->AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetUint32(10);
-        const auto response = env.Send<TEvTxUserProxy::TEvProposeTransactionStatus>(MakeTxProxyID(), split.Release());
-        UNIT_ASSERT_VALUES_EQUAL_C(
-            response->Get()->Record.GetStatus(), NTxProxy::TResultStatus::ExecInProgress, response->Get()->Record.DebugString());
-        env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(
-            env.GetSchemeshardId("/Root/source"), new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(response->Get()->Record.GetTxId()));
+        auto repartition = [&](NKikimrSchemeOp::TSplitMergeTablePartitions partitions) {
+            auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+            auto* modify = request->Record.MutableTransaction()->MutableModifyScheme();
+            modify->SetOperationType(NKikimrSchemeOp::ESchemeOpSplitMergeTablePartitions);
+            partitions.SetTablePath("/Root/source");
+            *modify->MutableSplitMergeTablePartitions() = std::move(partitions);
+            const auto response = env.Send<TEvTxUserProxy::TEvProposeTransactionStatus>(MakeTxProxyID(), request.Release());
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                response->Get()->Record.GetStatus(), NTxProxy::TResultStatus::ExecInProgress, response->Get()->Record.DebugString());
+            env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(env.GetSchemeshardId("/Root/source"),
+                new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(response->Get()->Record.GetTxId()));
+        };
+        NKikimrSchemeOp::TSplitMergeTablePartitions split;
+        split.AddSourceTabletId(attempts.front());
+        split.AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetUint32(10);
+        repartition(std::move(split));
 
-        size_t committed = 0;
+        size_t acknowledgements = 0;
         auto replies =
             runtime.AddObserver<TEvDataShard::TEvPublishChecksumResultResponse>([&](TEvDataShard::TEvPublishChecksumResultResponse::TPtr& ev) {
-                if (ev->Get()->Record.GetStatus() == Ydb::StatusIds::SUCCESS && ++committed == 1) {
+                if (ev->Get()->Record.GetStatus() == Ydb::StatusIds::SUCCESS && ++acknowledgements == 1) {
                     UNIT_ASSERT_UNEQUAL(attempts.front(), attempts.back());
                     // The child committed, but its pipe disconnected before the acknowledgement.
+                    holdRetry = true;
                     runtime.Send(new IEventHandle(
                         ev->Recipient, ev->Sender, new TEvPipeCache::TEvDeliveryProblem(attempts.back(), false), 0, ev->Cookie));
                     ev.Reset();
                 }
             });
         runtime.Send(first.Release());
+        runtime.WaitFor("retry after lost result acknowledgement", [&] {
+            return bool(retry);
+        }, TDuration::Seconds(30));
+        const auto publishingShard = retry->Get()->TabletId;
+        if (merge) {
+            // Deliver the unmarked sibling's snapshot first to exercise merge order.
+            TEvDataShard::TEvSplitTransferSnapshot::TPtr delayed;
+            bool siblingReceived = false;
+            auto transfers = runtime.AddObserver<TEvDataShard::TEvSplitTransferSnapshot>([&](auto& ev) {
+                if (ev->Get()->Record.GetSrcTabletId() != publishingShard) {
+                    siblingReceived = true;
+                    if (delayed) {
+                        runtime.Send(delayed.Release());
+                    }
+                } else if (!siblingReceived) {
+                    delayed = ev.Release();
+                }
+            });
+            NKikimrSchemeOp::TSplitMergeTablePartitions children;
+            const auto description = env.GetDescription("/Root/source");
+            for (const auto& part : description.GetPathDescription().GetTablePartitions()) {
+                children.AddSourceTabletId(part.GetDatashardId());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(children.SourceTabletIdSize(), 2);
+            repartition(std::move(children));
+            UNIT_ASSERT(siblingReceived);
+        } else {
+            RebootTablet(runtime, publishingShard, env.GetSender());
+        }
+        runtime.Send(retry.Release());
         const auto result = runtime.WaitFuture(query);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(committed, 2);
+        UNIT_ASSERT_VALUES_EQUAL(acknowledgements, 2);
+        UNIT_ASSERT_VALUES_EQUAL(attempts.back() != publishingShard, merge);
+
+        // This row follows every result enqueue on the same changefeed partition.
+        const auto write = runtime.WaitFuture(
+            session.ExecuteDataQuery("UPSERT INTO source (key, value) VALUES (1u, 'after'u)", NYdb::NTable::TTxControl::BeginTx().CommitTx()));
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        runtime.WaitFor("row following the terminal result", [&] {
+            return rowDelivered;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(terminalWrites.size(), 1);
+    }
+
+    Y_UNIT_TEST(ResultRetriesAfterSourceShardSplitAndLostReply) {
+        CheckResultRetryAfterLostReply(false);
+    }
+
+    Y_UNIT_TEST(ResultRetryAfterSourceShardMerge) {
+        CheckResultRetryAfterLostReply(true);
     }
 
     Y_UNIT_TEST(FailureAfterCheckpointPublishesTerminalStatus) {

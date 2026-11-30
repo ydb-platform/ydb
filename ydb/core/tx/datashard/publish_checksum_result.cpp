@@ -68,6 +68,16 @@ public:
             Status = Ydb::StatusIds::BAD_REQUEST;
             return true;
         }
+        const TSnapshotKey checkpoint(tableId, meta.GetSnapshotStep(), meta.GetSnapshotTxId());
+        auto& snapshots = Self->GetSnapshotManager();
+        const auto* snapshot = snapshots.FindAvailable(checkpoint);
+        if (!snapshot) {
+            Status = Ydb::StatusIds::PRECONDITION_FAILED;
+            return true;
+        }
+        if (snapshot->HasFlags(TSnapshot::FlagChecksumResultPublished)) {
+            return true;
+        }
         if (Self->CheckChangesQueueOverflow()) {
             Status = Ydb::StatusIds::OVERLOADED;
             return true;
@@ -94,6 +104,7 @@ public:
                     (*table)->GetTableSchemaVersion(), TPathId::FromProto(stream.GetPathId()), perFeed.SerializeAsString()));
             }
         }
+        snapshots.PersistAddSnapshotFlags(db, checkpoint, TSnapshot::FlagChecksumResultPublished);
         return true;
     }
 

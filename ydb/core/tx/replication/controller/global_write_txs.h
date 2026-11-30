@@ -33,7 +33,7 @@ enum class EWriteTxAssignStop {
 };
 
 struct TWriteTxAssignment {
-    TVector<ui64> WriteTxIds;
+    TVector<ui64> PendingWriteTxIds;
     EWriteTxAssignStop StopReason = EWriteTxAssignStop::None;
 };
 

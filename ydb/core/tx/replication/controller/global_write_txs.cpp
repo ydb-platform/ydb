@@ -86,7 +86,7 @@ TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
         if (!writeTx) {
             break;
         }
-        result.WriteTxIds.push_back(writeTx->WriteTxId);
+        result.PendingWriteTxIds.push_back(writeTx->WriteTxId);
     }
 
     if (it == pendingVersions.end()) {
@@ -106,7 +106,7 @@ TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     for (; it != pendingVersions.end(); ++it) {
         const auto writeTx = FindWriteTxForVersion(AssignedTxIds, it->first);
         Y_ABORT_UNLESS(writeTx);
-        result.WriteTxIds.push_back(writeTx->WriteTxId);
+        result.PendingWriteTxIds.push_back(writeTx->WriteTxId);
     }
 
     return result;

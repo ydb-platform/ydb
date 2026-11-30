@@ -24,9 +24,9 @@ class TController::TTxAssignTxId: public TTxBase {
     THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
 
-    void Reply(const TVector<ui64>& writeTxIds) {
+    void Reply(const TVector<ui64>& pendingWriteTxIds) {
         auto it = Self->PendingTxId.begin();
-        for (const auto writeTxId : writeTxIds) {
+        for (const auto writeTxId : pendingWriteTxIds) {
             Y_ABORT_UNLESS(it != Self->PendingTxId.end());
 
             for (const auto nodeId : it->second) {
@@ -70,7 +70,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(Self->PendingTxId, Self->IndexBuilds);
         Self->SaveGlobalWriteTxs(db);
-        Reply(assignment.WriteTxIds);
+        Reply(assignment.PendingWriteTxIds);
 
         switch (assignment.StopReason) {
         case EWriteTxAssignStop::TooManyOpenTxIds:

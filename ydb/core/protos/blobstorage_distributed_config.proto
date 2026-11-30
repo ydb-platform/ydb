@@ -34,12 +34,13 @@ message TStorageConfig { // contents of storage metadata
     string SelfAssemblyUUID = 7; // self-assembly UUID generated when config is first created
     optional bytes ConfigComposite = 12; // compressed stored storage config YAML (if stored)
     NKikimrConfig.TSelfManagementConfig SelfManagementConfig = 13;
-    TStorageConfig PrevConfig = 100; // previous version of StorageConfig (if any)
+    TStorageConfig PrevConfig = 100; // parent identity and membership, bootstrap drive definitions and transition state for retries
     optional bytes CompressedStorageYaml = 14; // compressed storage YAML config (if dual-config is enabled)
     optional uint64 ExpectedStorageYamlVersion = 15;
     NKikimrBridge.TClusterState ClusterState = 16; // for bridged clusters; not set for ordinary ones
     NKikimrBridge.TClusterStateDetails ClusterStateDetails = 17; // history of unsynced state changes
     NKikimrBridge.TBridgeRollbackRecord BridgeRollback = 18; // set when the bridged cluster has been rolled back
+    TDataCenterStates DataCenterStates = 19;
 }
 
 message TPDiskMetadataRecord {
@@ -445,6 +446,7 @@ message TEvNodeConfigInvokeOnRoot {
         TQueryPileConnectivity QueryPileConnectivity = 31;
         TQueryBridgeRollbackStatus QueryBridgeRollbackStatus = 32;
         TRollbackBridge RollbackBridge = 33;
+        TDataCenterStates ApplyDataCenterStates = 34;
     }
 }
 
@@ -529,6 +531,7 @@ message TEvNodeConfigInvokeOnRootResult {
         TValidateTargetedProposition ValidateTargetedProposition = 14;
         TPileConnectivity PileConnectivity = 15;
         TBridgeRollbackStatus BridgeRollbackStatus = 16;
+        TDataCenterStates AppliedDataCenterStates = 17; // DC policy acknowledged by BSC
     }
 }
 

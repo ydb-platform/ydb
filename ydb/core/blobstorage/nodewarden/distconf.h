@@ -6,6 +6,7 @@
 
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/blobstorage/base/blobstorage_console_events.h>
+#include <ydb/core/blobstorage/syncer/group_state.h>
 
 #include <ydb/core/protos/config.pb.h>
 
@@ -62,6 +63,8 @@ namespace NKikimr::NStorage {
     };
 
     using TStorageConfigPtr = std::shared_ptr<const NKikimrBlobStorage::TStorageConfig>;
+
+    void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
 
 } // NKikimr::NStorage
 
@@ -150,8 +153,13 @@ namespace NKikimr::NStorage {
 
             struct TEvConfigProposed : TEventLocal<TEvConfigProposed, EvConfigProposed> {
                 std::optional<TString> ErrorReason;
+                NKikimrBlobStorage::TStorageConfig ProposedConfig;
 
-                TEvConfigProposed(std::optional<TString> errorReason)
+                explicit TEvConfigProposed(NKikimrBlobStorage::TStorageConfig&& config)
+                    : ProposedConfig(std::move(config))
+                {}
+
+                explicit TEvConfigProposed(TString errorReason)
                     : ErrorReason(std::move(errorReason))
                 {}
             };
@@ -201,7 +209,7 @@ namespace NKikimr::NStorage {
             ui64 Cookie; // cookie presented in original TEvNodeConfig push message
             TActorId SessionId; // interconnect session for this peer
             THashSet<ui64> ScatterTasks; // unanswered scatter queries
-            THashSet<ui64> ExpiredScatterTasks;
+            THashMap<ui64, TMonotonic> ExpiredScatterTasks;
             THashSet<TNodeIdentifier> BoundNodeIds; // subtree nodes, including this peer
             ui32 LastReportedRootNodeId;
             std::optional<ui32> ReportedSubtreeHeight;
@@ -274,6 +282,10 @@ namespace NKikimr::NStorage {
                 if (Request.HasCookie()) {
                     Response.SetCookie(Request.GetCookie());
                 }
+            }
+
+            TMonotonic GetRequestDeadline() const {
+                return StartTimestamp + TDuration::MicroSeconds(Request.GetTimeoutUs());
             }
         };
 
@@ -392,11 +404,18 @@ namespace NKikimr::NStorage {
         std::set<std::tuple<ui32, ui64>> AddedNodesScatterTasks;
 
         std::optional<TActorId> StateStorageSelfHealActor;
+        bool IsCurrentStateStorageSelfHealActor(TActorId actorId) const;
         class TStateStorageSelfHealRefreshActor;
         std::optional<TActorId> StateStorageSelfHealRefreshActor;
         bool StateStorageSelfHealRefreshStarted = false;
         void StartStateStorageSelfHealRefresh();
         void CancelStateStorageSelfHealRefresh();
+
+        TActorId StaticGroupStateActor;
+        THashMap<ui32, ui32> StaticGroupRepairGenerations;
+        void RefreshStaticGroupRepairs();
+        void StopStaticGroupRepairs();
+        void Handle(NGroupSyncer::TEvGroupState::TEvPropose::TPtr ev);
 
         // root node operation
         enum class ERootState {
@@ -412,6 +431,7 @@ namespace NKikimr::NStorage {
 
         struct TProposition {
             NKikimrBlobStorage::TStorageConfig StorageConfig; // storage config being proposed
+            TStorageConfigPtr Base;
             TActorId ActorId; // actor id waiting for this operation to complete
             bool MindPrev; // mind previous configuration quorum
             ui64 ConfigRecoveryGeneration;
@@ -674,16 +694,20 @@ namespace NKikimr::NStorage {
         void StopRootActivities(const TString& reason);
 
         std::optional<TString> StartProposition(NKikimrBlobStorage::TStorageConfig *configToPropose,
-            const NKikimrBlobStorage::TStorageConfig *propositionBase, TActorId actorId, bool mindPrev,
+            TStorageConfigPtr propositionBase, TActorId actorId, bool mindPrev,
             bool advancesConflictingGeneration = false, bool recoveryProposition = false);
 
         void CheckForConfigUpdate();
 
-        static std::optional<TString> TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config);
+        static std::optional<TString> TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config,
+            const NKikimrBlobStorage::TStorageConfig& prev);
         static std::optional<TString> CheckSynchronizedPiles(NKikimrBlobStorage::TStorageConfig *config);
-        static std::optional<TString> UpdateClusterStateGeneration(NKikimrBlobStorage::TStorageConfig *config);
-        static std::optional<TString> TrimHistoryEntries(NKikimrBlobStorage::TStorageConfig *config);
-        static std::optional<TString> UpdateBridgeGroupStateGenerations(NKikimrBlobStorage::TStorageConfig *config);
+        static std::optional<TString> UpdateClusterStateGeneration(NKikimrBlobStorage::TStorageConfig *config,
+            const NKikimrBlobStorage::TStorageConfig& prev);
+        static std::optional<TString> TrimHistoryEntries(NKikimrBlobStorage::TStorageConfig *config,
+            const NKikimrBlobStorage::TStorageConfig& prev);
+        static std::optional<TString> UpdateBridgeGroupStateGenerations(NKikimrBlobStorage::TStorageConfig *config,
+            const NKikimrBlobStorage::TStorageConfig& prev);
         static std::optional<TString> ExtractStateStorageConfig(NKikimrBlobStorage::TStorageConfig *config);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -728,7 +752,8 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Scatter/gather logic
 
-        void IssueScatterTask(TScatterTaskOrigin&& origin, TEvScatter&& request, std::span<const TNodeIdentifier> targetedNodes = {});
+        void IssueScatterTask(TScatterTaskOrigin&& origin, TEvScatter&& request, std::span<const TNodeIdentifier> targetedNodes = {},
+            TMonotonic gatherDeadline = TMonotonic::Max());
         void PrepareScatterTaskRequest(ui64 cookie, const TScatterTask& task, ui32 subtreeHeight, TEvScatter& request);
         void IssueAddedNodeScatterTask(ui32 nodeId, ui64 cookie, TScatterTask& task);
         void CheckCompleteScatterTask(TScatterTasks::iterator it);
@@ -750,6 +775,9 @@ namespace NKikimr::NStorage {
             TActorId Sender;
             TActorId SessionId;
             ui64 Cookie;
+            TStorageConfigPtr SelfHealCommitToConfirm = {};
+            std::optional<TStorageConfigMeta> ObservedNewerCommit = {};
+            bool FullCommitConfirmationNeeded = false;
         };
 
         struct TFreshConfigQueryGroup {
@@ -768,10 +796,19 @@ namespace NKikimr::NStorage {
             NKikimrBlobStorage::TStorageConfig Config;
         };
 
+        struct TPromoteStaticGroup {
+            TActorId Sender;
+            ui64 Cookie;
+            ui32 GroupId;
+            ui32 Generation;
+            TMirror3dcGroupConfiguration Next;
+        };
+
         using TInvokeQuery = std::variant<
             TInvokeExternalOperation,
             TCollectConfigsAndPropose,
-            TProposeConfig
+            TProposeConfig,
+            TPromoteStaticGroup
         >;
 
         struct TInvokeOperation {
@@ -1061,6 +1098,10 @@ namespace NKikimr::NStorage {
     // that requests routed by older group state are refused by VDisks.
     void ResetStaticGroupPileParts(NKikimrBlobStorage::TStorageConfig *config, const std::vector<TBridgePileId>& pileIds,
         ui64 becameUnsyncedGeneration);
+
+    // Applies DC availability to ordinary static mirror-3-dc groups on a private config copy.
+    bool ApplyStaticDataCenterStates(NKikimrBlobStorage::TStorageConfig *config,
+        const NKikimrBlobStorage::TDataCenterStates& command);
 
 } // NKikimr::NStorage
 

@@ -33,6 +33,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <tuple>
 
 namespace NKikimr {
 namespace {
@@ -1084,6 +1085,98 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         AssertNoDiskWrite(ctx, {disk.PDiskEdge});
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "ChecksumMismatch")->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "WritesWithoutChecksums")->Val(), 0);
+    }
+
+    // A write instruction whose PayloadId points past the attached payloads is a malformed request:
+    // it must be rejected with INCORRECT_REQUEST instead of throwing from TEventPB::GetPayload().
+    Y_UNIT_TEST(PBWriteOutOfRangePayloadId) {
+        TTestContext ctx;
+        const TDiskHandle disk = ctx.CreateDDisk(74, 1);
+        NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 142, 1);
+        const TString payload = MakeData('P', BlockSize);
+        const NDDisk::TBlockSelector selector{3, 0, BlockSize};
+
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+            creds, selector, 1, NDDisk::TWriteInstruction(0));
+        write->AddPayloadThenChecksum(MakeAlignedRope(payload));
+        write->Record.MutableInstruction()->SetPayloadId(1); // only payload 0 is attached
+        auto result = SendToDDiskAndWait<NDDisk::TEvWritePersistentBufferResult>(
+            ctx, disk.PBServiceId, write.release());
+
+        AssertStatus(result, TReplyStatus::INCORRECT_REQUEST);
+        AssertNoDiskWrite(ctx, {disk.PDiskEdge});
+    }
+
+    Y_UNIT_TEST(PBWriteOutOfRangePayloadIdWithoutPayloads) {
+        TTestContext ctx;
+        const TDiskHandle disk = ctx.CreateDDisk(75, 1);
+        NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 143, 1);
+        const NDDisk::TBlockSelector selector{3, 0, BlockSize};
+
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+            creds, selector, 1, NDDisk::TWriteInstruction(0)); // no payload attached at all
+        auto result = SendToDDiskAndWait<NDDisk::TEvWritePersistentBufferResult>(
+            ctx, disk.PBServiceId, write.release());
+
+        AssertStatus(result, TReplyStatus::INCORRECT_REQUEST);
+        AssertNoDiskWrite(ctx, {disk.PDiskEdge});
+    }
+
+    Y_UNIT_TEST(PlainWriteOutOfRangePayloadId) {
+        TTestContext ctx;
+        const TDiskHandle disk = ctx.CreateDDisk(76, 1);
+        NDDisk::TQueryCredentials creds = Connect(ctx, disk.ServiceId, 144, 1);
+        const TString payload = MakeData('W', BlockSize);
+        const NDDisk::TBlockSelector selector{3, 0, BlockSize};
+
+        auto write = std::make_unique<NDDisk::TEvWrite>(creds, selector, NDDisk::TWriteInstruction(0));
+        write->AddPayloadThenChecksum(MakeAlignedRope(payload));
+        write->Record.MutableInstruction()->SetPayloadId(1); // only payload 0 is attached
+        auto result = SendToDDiskAndWait<NDDisk::TEvWriteResult>(
+            ctx, disk.ServiceId, write.release());
+
+        AssertStatus(result, TReplyStatus::INCORRECT_REQUEST);
+        AssertNoDiskWrite(ctx, {disk.PDiskEdge});
+    }
+
+    // The TEvWritePersistentBuffers coordinator reads the payload before fanning out, so an
+    // out-of-range PayloadId must be rejected for every target PB before reaching the fan-out actor.
+    Y_UNIT_TEST(MultiPBWriteOutOfRangePayloadId) {
+        TTestContext ctx;
+        const TDiskHandle disk1 = ctx.CreateDDisk(77, 1);
+        const TDiskHandle disk2 = ctx.CreateDDisk(78, 1);
+        const TDiskHandle disk3 = ctx.CreateDDisk(79, 1);
+        NDDisk::TQueryCredentials creds = Connect(ctx, disk1.PBServiceId, 145, 1);
+        Connect(ctx, disk2.PBServiceId, 145, 1);
+        Connect(ctx, disk3.PBServiceId, 145, 1);
+        const TString payload = MakeData('M', BlockSize);
+        const NDDisk::TBlockSelector selector{3, 0, BlockSize};
+        const std::vector<std::tuple<ui32, ui32, ui32>> pbs{
+            {NodeId, disk1.PDiskId, disk1.SlotId},
+            {NodeId, disk2.PDiskId, disk2.SlotId},
+            {NodeId, disk3.PDiskId, disk3.SlotId},
+        };
+
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(
+            creds, selector, 1, NDDisk::TWriteInstruction(0), pbs, 1000);
+        write->AddPayloadThenChecksum(MakeAlignedRope(payload));
+        write->Record.MutableInstruction()->SetPayloadId(1); // only payload 0 is attached
+        auto result = SendToDDiskAndWait<NDDisk::TEvWritePersistentBuffersResult>(
+            ctx, disk1.PBServiceId, write.release());
+
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), 3);
+        std::set<std::tuple<ui32, ui32, ui32>> rejected;
+        for (const auto& item : result->Get()->Record.GetResult()) {
+            const auto status = static_cast<TReplyStatus::E>(item.GetResult().GetStatus());
+            UNIT_ASSERT_C(status == TReplyStatus::INCORRECT_REQUEST, TStringBuilder()
+                << "expected INCORRECT_REQUEST, got " << TReplyStatus::E_Name(status));
+            const auto& pbId = item.GetPersistentBufferId();
+            rejected.emplace(pbId.GetNodeId(), pbId.GetPDiskId(), pbId.GetDDiskSlotId());
+        }
+        // every requested target must be answered exactly once (the client tracks replies by PB id)
+        UNIT_ASSERT_C(rejected == (std::set<std::tuple<ui32, ui32, ui32>>(pbs.begin(), pbs.end())),
+            "rejected PB ids do not match the requested targets");
+        AssertNoDiskWrite(ctx, {disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
     }
 
     // 6. Plain TEvWrite with a mismatched checksum: rejected with CORRUPTED and never reaches PDisk,

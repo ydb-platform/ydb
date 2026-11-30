@@ -333,7 +333,7 @@ void TDDiskDataCopier::OnRangeRead(
 
         Client->EndRangeSync(copyRangeState->SyncId, false);
         if (IsNeverRetriableError(response.Error)) {
-            Complete.SetValue(EResult::Error);
+            CompleteWithError();
         } else {
             ScheduleStartCopyRange(BackoffDelayProvider.GetDelayAndIncrease());
         }
@@ -385,7 +385,7 @@ void TDDiskDataCopier::OnRangeWritten(
 
         Client->EndRangeSync(copyRangeState->SyncId, false);
         if (IsNeverRetriableError(response.Error)) {
-            Complete.SetValue(EResult::Error);
+            CompleteWithError();
         } else {
             ScheduleStartCopyRange(BackoffDelayProvider.GetDelayAndIncrease());
         }
@@ -403,6 +403,17 @@ void TDDiskDataCopier::OnRangeWritten(
         Client->OnCopyProgress(BytesCopied);
     }
     StartCopyRange();
+}
+
+void TDDiskDataCopier::CompleteWithError()
+{
+    // A terminal failure ends the copy run (either Running or Stopping) just
+    // like a normal completion does. Update the state before fulfilling the
+    // promise since its subscribers may call Start() or Stop() reentrantly.
+    Y_ABORT_UNLESS(State != EState::Stopped);
+    State = EState::Stopped;
+    auto complete = Complete;
+    complete.SetValue(EResult::Error);
 }
 
 void TDDiskDataCopier::ScheduleStartCopyRange(TDuration delay)

@@ -1262,20 +1262,27 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
         }
         ForcedCompactionActualizeSchema = cascade;
         ++ForcedCompactionOperation;
+        ForcedCompactionSnapshot = GetOutdatedSnapshot();
     }
     // a planner with a forced mode (tiling-s) starts it for a new operation and ignores a retry
-    granule->StartForcedCompaction(ForcedCompactionOperation);
+    if (ForcedCompactionSnapshot) {
+        granule->StartForcedCompaction(ForcedCompactionOperation, *ForcedCompactionSnapshot);
+    }
 
     // the latest request supersedes the held one: a cancelled operation's waiter must not answer for the next
     ForcedCompactionWaiter.reset();
 
-    if (!granule->GetOptimizerPlanner().NeedCompaction() && (!ForcedCompactionActualizeSchema || granule->IsSchemeActualizationFinished())) {
+    // a table that is still loading its portions (deferred loading) cannot tell
+    if (engine.AreAllPortionsLoaded(*internalPathId) && !granule->GetOptimizerPlanner().NeedCompaction() &&
+        (!ForcedCompactionActualizeSchema || granule->IsSchemeActualizationFinished())) {
         // nothing to do: NOT_NEEDED at once; OK is for a request that waited for some work
         YDB_LOG_DEBUG("Forced compaction not needed",
             {"tablet", TabletID()},
             {"pathId", pathId},
             {"requestedFrom", ev->Sender});
         FinishForcedCompactionActualization();
+        granule->FinishForcedCompaction();
+        ForcedCompactionSnapshot.reset();
         reply(NKikimrTxDataShard::TEvCompactTableResult::NOT_NEEDED);
         return;
     }
@@ -1303,9 +1310,15 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
     if (!granule) {
         // The table has gone away (e.g. dropped): fail the pending request.
         status = NKikimrTxDataShard::TEvCompactTableResult::FAILED;
-    } else if (!granule->GetOptimizerPlanner().NeedCompaction() &&
-               (!ForcedCompactionActualizeSchema || granule->IsSchemeActualizationFinished())) {
-        status = NKikimrTxDataShard::TEvCompactTableResult::OK;
+    } else {
+        // a planner rebuilt since the request (a settings change) learns the operation here; the others ignore it
+        if (ForcedCompactionSnapshot) {
+            granule->StartForcedCompaction(ForcedCompactionOperation, *ForcedCompactionSnapshot);
+        }
+        if (engine.AreAllPortionsLoaded(waiter.InternalPathId) && !granule->GetOptimizerPlanner().NeedCompaction() &&
+            (!ForcedCompactionActualizeSchema || granule->IsSchemeActualizationFinished())) {
+            status = NKikimrTxDataShard::TEvCompactTableResult::OK;
+        }
     }
     if (!status) {
         return;
@@ -1318,6 +1331,10 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
     auto response = MakeHolder<TEvDataShard::TEvCompactTableResult>(TabletID(), waiter.SchemePathId, *status);
     ctx.Send(waiter.Sender, response.Release(), 0, waiter.Cookie);
     FinishForcedCompactionActualization();   // the request is over whatever the answer
+    if (granule) {
+        granule->FinishForcedCompaction();
+    }
+    ForcedCompactionSnapshot.reset();
     ForcedCompactionWaiter.reset();
 }
 

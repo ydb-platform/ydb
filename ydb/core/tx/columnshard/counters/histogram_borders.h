@@ -18,8 +18,8 @@ struct THistorgamBorders {
     static const std::set<i64> PortionWidthBorders;
 
     /// Bounds at 1, 1.25 and 1.5 times each power of two. The monitoring system interpolates a percentile linearly inside
-    /// a bucket, so with power-of-two buckets every task of 1000 portions would read as 768; here a value is read within
-    /// 25%, and the counts up to 8 have a bucket each.
+    /// a bucket, so with power-of-two buckets every task of 1000 portions would read as 768; here the reading is within
+    /// about 25% of the value, and the counts up to 8 have a bucket each.
     static NMonitoring::IHistogramCollectorPtr TaskCountHistogram();   // 1 .. 8, 10, 12, 16 .. 16384, +inf
     static NMonitoring::IHistogramCollectorPtr TaskBytesHistogram();   // 1 MiB .. 48 GiB, +inf
 };

@@ -926,11 +926,10 @@ Y_UNIT_TEST_SUITE(SnapshotTilingForcedCompaction) {
         f.Load({ Portion(1, 0, 9, 10) });
         f.Add(Portion(2, 5, 6, 900));
         UNIT_ASSERT(!f.Core.GetTaskPriority());
-        UNIT_ASSERT(!f.Core.CheckForcedCompaction());
-        // The request puts the marker at the clock, 1000: the portion written at 900 is below it.
-        f.Core.StartForcedCompaction(1);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedMarker(), 1'000);
-        UNIT_ASSERT(f.Core.CheckForcedCompaction());
+        UNIT_ASSERT(!f.Core.NeedsForcedCompaction());
+        // The marker is the snapshot of the request: the portion written at 900 is below it.
+        f.Core.StartForcedCompaction(1, 1'000);
+        UNIT_ASSERT(f.Core.NeedsForcedCompaction());
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTaskPriority()->GetLevel(), 1);
         UNIT_ASSERT(!f.Core.IsOverloaded());
         const auto task = f.Take();
@@ -938,16 +937,24 @@ Y_UNIT_TEST_SUITE(SnapshotTilingForcedCompaction) {
         UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
         // The inputs of the running task still count: the request waits for the task.
         UNIT_ASSERT(!f.Core.GetTaskPriority());
-        UNIT_ASSERT(f.Core.CheckForcedCompaction());
-        f.Finish(*task, { LinePortion(3, 0, 9, 10) });
-        // Nothing at or below the marker is outside the line: the request is done and the marker is gone.
-        UNIT_ASSERT(!f.Core.CheckForcedCompaction());
+        UNIT_ASSERT(f.Core.NeedsForcedCompaction());
+        // A part of the output comes back outside the line, as a remainder beyond a cut does: still below the marker.
+        f.Finish(*task, { LinePortion(3, 0, 5, 10), Portion(4, 5, 9, 900) });
+        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(4), FIRST_TREE_LEVEL);
+        UNIT_ASSERT(f.Core.NeedsForcedCompaction());
+        const auto rest = f.Take();
+        UNIT_ASSERT(rest);
+        UNIT_ASSERT_EQUAL(f.Ids(*rest), (std::vector<ui64>{ 3, 4 }));
+        f.Finish(*rest, { LinePortion(5, 0, 9, 10) });
+        // Nothing at or below the marker is outside the line: the shard answers the request, which ends the forced mode.
+        UNIT_ASSERT(!f.Core.NeedsForcedCompaction());
+        f.Core.FinishForcedCompaction();
         UNIT_ASSERT(!f.Core.GetForcedMarker());
         // Back to the settings: a later write waits for the delay trigger, and a repeat of the finished operation
         // changes nothing.
         f.Core.UpdateClock({ .Now = 1'100, .SettledBefore = 1'090 });
-        f.Add(Portion(4, 20, 29, 1'050));
-        f.Core.StartForcedCompaction(1);
+        f.Add(Portion(6, 20, 29, 1'050));
+        f.Core.StartForcedCompaction(1, 1'100);
         UNIT_ASSERT(!f.Core.GetForcedMarker());
         UNIT_ASSERT(!f.Core.GetTaskPriority());
         UNIT_ASSERT(!f.Take());
@@ -957,13 +964,12 @@ Y_UNIT_TEST_SUITE(SnapshotTilingForcedCompaction) {
         TFixture f;
         f.Load({ Portion(1, 0, 9, 10) });
         f.Add(Portion(2, 5, 6, 900));
-        f.Core.StartForcedCompaction(7);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedMarker(), 1'000);
-        // A write after the request is above the marker, and the schemeshard repeats the request while it waits: the
-        // marker stays.
+        f.Core.StartForcedCompaction(7, 1'000);
+        // A write after the request is above the marker, and a repeat of the request does not move the marker,
+        // whatever snapshot comes with it.
         f.Core.UpdateClock({ .Now = 1'100, .SettledBefore = 1'090 });
         f.Add(Portion(3, 20, 29, 1'050));
-        f.Core.StartForcedCompaction(7);
+        f.Core.StartForcedCompaction(7, 1'100);
         UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedMarker(), 1'000);
         const auto task = f.Take();
         UNIT_ASSERT(task);
@@ -971,35 +977,76 @@ Y_UNIT_TEST_SUITE(SnapshotTilingForcedCompaction) {
         f.Finish(*task, { LinePortion(4, 0, 9, 10) });
         // The later write is not the request's business.
         UNIT_ASSERT(!f.Core.GetTaskPriority());
-        UNIT_ASSERT(!f.Core.CheckForcedCompaction());
-        // Another operation puts the marker at the clock, above that write.
-        f.Core.StartForcedCompaction(8);
+        UNIT_ASSERT(!f.Core.NeedsForcedCompaction());
+        // Another operation moves the marker, here above that write.
+        f.Core.StartForcedCompaction(8, 1'100);
         UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedMarker(), 1'100);
-        UNIT_ASSERT(f.Core.CheckForcedCompaction());
+        UNIT_ASSERT(f.Core.NeedsForcedCompaction());
         const auto move = f.Take();
         UNIT_ASSERT(move && move->Kind == ETaskKind::MetadataMove);
         UNIT_ASSERT_EQUAL(f.Ids(*move), (std::vector<ui64>{ 3 }));
-        // And one more moves a marker that is still there.
-        f.Core.UpdateClock({ .Now = 1'200, .SettledBefore = 1'190 });
-        f.Core.StartForcedCompaction(9);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedMarker(), 1'200);
+    }
+
+    Y_UNIT_TEST(MarkerLastsUntilTheRequestIsAnswered) {
+        TFixture f;
+        const auto line = Portion(1, 0, 9, 10);
+        f.Load({ line, Portion(2, 20, 29, 10) });
+        f.Core.StartForcedCompaction(1, 1'000);
+        // Nothing to compact, but the request waits for something else, a CASCADE rewrite, say: the marker stays.
+        UNIT_ASSERT(!f.Core.NeedsForcedCompaction());
+        UNIT_ASSERT(f.Core.GetForcedMarker());
+        // The rewrite returns a line portion as a small one with its old snapshot: work for the forced compaction.
+        f.Remove(line);
+        f.Add(Portion(3, 0, 9, 10, SMALL));
+        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(3), ACCUMULATOR_LEVEL);
+        UNIT_ASSERT(f.Core.NeedsForcedCompaction());
+        const auto task = f.Take();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 2, 3 }));
+        f.Finish(*task, { LinePortion(4, 0, 29, 10) });
+        UNIT_ASSERT(!f.Core.NeedsForcedCompaction());
     }
 
     Y_UNIT_TEST(DoesNotAdvanceBeyondTheMarker) {
         TFixture f;
         f.Load({ Portion(1, 0, 9, 10) });
         f.Add(Portion(2, 5, 6, 900));
-        f.Core.StartForcedCompaction(1);
-        // The target below the marker is locked by something else; a portion written after the request is free.
-        f.Core.UpdateClock({ .Now = 1'100, .SettledBefore = 1'090 });
-        f.Add(Portion(3, 20, 29, 1'050));
+        f.Add(Portion(3, 20, 29, 960));
+        f.Core.StartForcedCompaction(1, 950);
+        // The target below the marker is locked by something else; the portion above the marker is free, and is left.
         f.Locked.insert(2);
         UNIT_ASSERT(!f.Take());
         UNIT_ASSERT(f.Core.IsAdvanceStalled());
-        UNIT_ASSERT(f.Core.CheckForcedCompaction());
-        // The lock is released, and another request finds the advance stalled: it asks again at once.
+        UNIT_ASSERT(f.Core.NeedsForcedCompaction());
+        // The lock is released, and another request asks the blocked targets again at once.
         f.Locked.erase(2);
-        f.Core.StartForcedCompaction(2);
+        f.Core.StartForcedCompaction(2, 950);
+        const auto task = f.Take();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
+    }
+
+    Y_UNIT_TEST(ArrivalsDoNotPostponeTheRescanOfBlockedTargets) {
+        auto settings = TestSettings();
+        settings.StallRetry = TDuration::Seconds(30);
+        TFixture f(std::move(settings));
+        f.Load({ Portion(1, 0, 9, 10) });
+        f.Add(Portion(2, 5, 6, 900));
+        f.Add(Portion(3, 20, 29, 960));
+        f.Core.StartForcedCompaction(1, 950);
+        // The target is locked by something else; the scan stops at the portion above the marker and remembers the place.
+        f.Locked.insert(2);
+        UNIT_ASSERT(!f.Take());
+        f.Locked.erase(2);
+        // Writes keep arriving more often than the retry period: each ends the stall, and the next request stalls again
+        // at the remembered place.
+        for (ui64 i = 1; i <= 2; ++i) {
+            f.Core.UpdateClock({ .Now = 1'000 + 10 * i, .SettledBefore = 990 + 10 * i });
+            f.Add(Portion(10 + i, 100 * i, 100 * i + 9, 995 + 10 * i));
+            UNIT_ASSERT(!f.Take());
+        }
+        // The period is counted from the first of those scans, not from the last stall.
+        f.Core.UpdateClock({ .Now = 1'030, .SettledBefore = 1'020 });
         const auto task = f.Take();
         UNIT_ASSERT(task);
         UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
@@ -1016,8 +1063,8 @@ Y_UNIT_TEST_SUITE(SnapshotTilingForcedCompaction) {
         f.Load({ Portion(1, 0, 9, 10) });
         // Written five seconds ago, with a settle time of ten.
         f.Add(Portion(2, 5, 6, 995));
-        f.Core.StartForcedCompaction(1);
-        UNIT_ASSERT(f.Core.CheckForcedCompaction());
+        f.Core.StartForcedCompaction(1, 1'000);
+        UNIT_ASSERT(f.Core.NeedsForcedCompaction());
         UNIT_ASSERT(!f.Core.GetTaskPriority());
         UNIT_ASSERT(!f.Take());
         UNIT_ASSERT(!f.Core.IsAdvanceStalled());
@@ -1375,6 +1422,29 @@ Y_UNIT_TEST_SUITE(SnapshotTilingAdvance) {
             UNIT_ASSERT(second->Kind == ETaskKind::Merge);
             UNIT_ASSERT_EQUAL(f.Ids(*second), (std::vector<ui64>{ 4, 5 }));
         }
+    }
+
+    Y_UNIT_TEST(WindowIsCutAfterTooManyLockedPortionsInside) {
+        // The walk passes over as many locked portions as the dry sweep may consider: two portion budgets of four here.
+        auto settings = TestSettings();
+        settings.SnapshotTaskPortions = 4;
+        settings.IdealSweepBudgets = 2;
+        TFixture f(std::move(settings));
+        f.Load({ Portion(1, 0, 999, 10) });
+        f.Add(Portion(2, 0, 500, 11));
+        for (ui64 i = 0; i < 20; ++i) {
+            f.Add(Portion(100 + i, 10 + 10 * i, 15 + 10 * i, 12));
+            f.Locked.insert(100 + i);
+        }
+        f.LockQueries = 0;
+        const auto task = f.TakeAdvance();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
+        // Eight are passed over; the window is cut at the start of the ninth.
+        UNIT_ASSERT(task->Reason == ETaskReason::AdvancePrefix);
+        UNIT_ASSERT(task->StopCause == EStopCause::PortionsLimit);
+        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "[90 ");
+        UNIT_ASSERT_C(f.LockQueries <= 12, f.LockQueries);
     }
 
     Y_UNIT_TEST(LockedPortionsBeyondTheWindowAreNotWalked) {

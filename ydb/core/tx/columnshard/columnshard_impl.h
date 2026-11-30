@@ -587,8 +587,11 @@ private:
     // the forced compaction served (TEvCompactTable::TxId): the same id again is a retry, another one a new forced
     // compaction; nullopt also for an operation started without an id
     std::optional<ui64> ForcedCompactionTxId;
-    // the number of the forced compaction served: tells the planner a retry (the same number) from a new operation
+    // the number of the forced compaction served and the shard's snapshot at its first request, for a planner with a
+    // forced mode (tiling-s): the same number again is a retry, and the planner compacts up to the snapshot; the
+    // snapshot is dropped with the answer, so that a late retry of an answered operation starts nothing
     ui64 ForcedCompactionOperation = 0;
+    std::optional<NOlap::TSnapshot> ForcedCompactionSnapshot;
     bool ForcedCompactionActualizeSchema = false;   // its Cascade: the reply also waits for the rewrite
     void FinishForcedCompactionActualization();
     ui32 JitterIntervalMS = 200;

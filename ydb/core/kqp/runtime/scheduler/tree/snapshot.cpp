@@ -71,13 +71,16 @@ void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode, const TPool* prev
         ui64 left = FairShare;
         std::vector<TPool*> candidates;
         ForEachChild<TPool>([&](TPool* child, size_t) {
-            if (totalWeightedDemand > 0) {
+            if (child->CpuDemand > 0 && totalWeightedDemand > 0) {
+                // Keep accrued credit even on ticks when the parent receives no CPU.
+                if (const auto* old = previousChild(child)) {
+                    child->RoundingBalance = old->RoundingBalance;
+                }
                 const double share = child->GetWeight() * child->CpuDemand / totalWeightedDemand * FairShare;
                 child->FairShare = Min<ui64>(share, left);
                 left -= child->FairShare;
                 if (share > child->FairShare && child->FairShare < child->CpuDemand) {
-                    const auto* old = previousChild(child);
-                    child->RoundingBalance = (old ? old->RoundingBalance : 0) + (share - child->FairShare);
+                    child->RoundingBalance += share - child->FairShare;
                     candidates.push_back(child);
                 }
             }

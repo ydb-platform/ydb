@@ -114,7 +114,7 @@ TPercentileCounter::operator bool() {
 
 NKikimr::NPQ::TPercentileCounter CreateSLIDurationCounter(
         TIntrusivePtr<::NMonitoring::TDynamicCounters> counters, TVector<NPersQueue::TPQLabelsInfo> aggr, const TString name, ui32 border,
-        TVector<ui32> durations, bool exportCounters
+        TVector<ui32> durations, bool exportCounters, bool expiring
 ) {
     bool found = false;
     for (auto it = durations.begin(); it != durations.end(); ++it) {
@@ -135,7 +135,7 @@ NKikimr::NPQ::TPercentileCounter CreateSLIDurationCounter(
         buckets.emplace_back(dur, TStringBuilder() << dur << "ms");
     }
     auto subgroup = exportCounters ? counters->GetSubgroup("sensor", name) : nullptr;
-    return NKikimr::NPQ::TPercentileCounter(subgroup, aggr, {}, "Duration", buckets, true, false, exportCounters);
+    return NKikimr::NPQ::TPercentileCounter(subgroup, aggr, {}, "Duration", buckets, true, expiring, exportCounters);
 }
 
 TPartitionCounterWrapper::TPartitionCounterWrapper(NKikimr::NPQ::TMultiCounter&& counter, bool isSupportivePartition, bool doReport) {

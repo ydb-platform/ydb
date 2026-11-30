@@ -336,6 +336,11 @@ public:
             return *CurrentArray;
         }
 
+        ui32 GetCurrentChunkIndex() const {
+            AFL_VERIFY(CurrentChunk);
+            return CurrentChunk->GetAddress().GetAddress(0).GetChunkIndex();
+        }
+
         [[nodiscard]] bool MoveToPosition(const ui32 globalPosition) {
             if (GlobalPosition == globalPosition) {
                 return GlobalPosition < Input->GetRecordsCount();

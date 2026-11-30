@@ -22,7 +22,7 @@ NActors::async<std::optional<ui64>> TAsyncBackoff::WaitUntil(NActors::TMonotonic
         if (now >= deadline) {
             return true;
         }
-        version = Backoff.TryAcquire(now, requestTimeout);
+        version = Backoff.TryAcquire(now, Min(requestTimeout, deadline - now));
         return version.has_value();
     };
     if (!admittedOrExpired()) {

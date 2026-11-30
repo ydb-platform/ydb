@@ -13,6 +13,7 @@ enum class EDelegationFailureReason {
     WrongCloud, ServiceNotEnabled, CloudNotFound, ServiceAccountNotFound,
     SubjectNotDelegatable, AuthenticationFailed, PermissionDenied,
     SystemFolderNotFound, AgentServiceAccountNotFound, ResourceContainerSettingsNotFound, BadSubjectType,
+    ServiceNotFound, BadResourceType,
 };
 
 bool IsRetryableGrpcStatus(const NYdbGrpc::TGrpcStatus& status);
@@ -22,8 +23,8 @@ bool IsDelegationReferenceNotFound(const NYdbGrpc::TGrpcStatus& status);
 // service_control.proto) that the user can act on; empty for the rest.
 TStringBuf HintForIamFailureType(TStringBuf type);
 
-// Explain authoritative authentication/permission codes and allowlisted
-// google.rpc.PreconditionFailure types using fixed text. Known method names
+// Explain authoritative authentication/permission codes, allowlisted PreconditionFailure
+// violations and disabled-service details using fixed text. Known method names
 // add the corresponding IAM requirements; remote text is never returned.
 TString ExplainIamFailure(const google::rpc::Status& status, TStringBuf method = {});
 

@@ -19,6 +19,7 @@ PEERDIR(
     ydb/library/services
     ydb/library/ycloud/api
     ydb/library/ycloud/impl
+    ydb/public/api/client/yc_private/iam
     ydb/public/api/protos
     ydb/public/sdk/cpp/src/library/grpc/client
     yql/essentials/public/issue

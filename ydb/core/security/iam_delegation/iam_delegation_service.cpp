@@ -155,9 +155,7 @@ private:
         CheckIamCallDeadline(dispatchDeadline, EIamCallStage::BeforeDispatch);
         std::move(releaseUnused).Drop();
         const auto responseDeadline = Min(dispatchDeadline, Now() + Settings.RequestTimeout + TDuration::Seconds(1));
-        if constexpr (std::same_as<TRequest, TOperationEvents::TEvGetOperationRequest>) {
-            request->Deadline = responseDeadline;
-        }
+        request->Deadline = responseDeadline;
         auto response = co_await WithDeadline(responseDeadline,
             &IamClientRequest, client, std::move(request));
         CheckIamCallDeadline(deadline, operationId.empty() ? EIamCallStage::MutationDispatched : EIamCallStage::Polling);

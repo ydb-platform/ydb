@@ -7,6 +7,7 @@
 #include <util/stream/output.h>
 #include <ydb/core/config/init/init.h>
 #include <ydb/core/config/validation/validators.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/public/lib/ydb_cli/common/common.h>
 
 using namespace NKikimr;

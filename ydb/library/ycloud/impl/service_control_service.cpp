@@ -27,7 +27,8 @@ class TServiceControlService : public NActors::TActor<TServiceControlService>, p
     };
 
     void Handle(TEvServiceControlService::TEvSetupDelegationRequest::TPtr& ev) {
-        MakeCall<TSetupDelegationRequest>(std::move(ev));
+        const auto deadline = ev->Get()->Deadline;
+        MakeCall<TSetupDelegationRequest>(std::move(ev), deadline);
     }
 
     struct TRevokeDelegationRequest : TGrpcRequest {
@@ -37,7 +38,8 @@ class TServiceControlService : public NActors::TActor<TServiceControlService>, p
     };
 
     void Handle(TEvServiceControlService::TEvRevokeDelegationRequest::TPtr& ev) {
-        MakeCall<TRevokeDelegationRequest>(std::move(ev));
+        const auto deadline = ev->Get()->Deadline;
+        MakeCall<TRevokeDelegationRequest>(std::move(ev), deadline);
     }
 
 public:

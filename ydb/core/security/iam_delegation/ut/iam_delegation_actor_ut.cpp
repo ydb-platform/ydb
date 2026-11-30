@@ -254,6 +254,7 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         f.Update();
         auto setup = f.Take(f.Setups);
         const auto& request = *setup->Get<TControl::TEvSetupDelegationRequest>();
+        UNIT_ASSERT_VALUES_EQUAL(request.Deadline, f.Now() + TIamDelegationSettings::RequestTimeout + TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(request.Token, "first-token");
         UNIT_ASSERT_VALUES_EQUAL(request.Request.target_service_account_id(), "target-account");
         UNIT_ASSERT_VALUES_EQUAL(request.Request.on_behalf_of_subject_id(), "user-subject");
@@ -262,6 +263,8 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         f.Revoke();
         auto revoke = f.Take(f.Revokes);
         UNIT_ASSERT_VALUES_EQUAL(revoke->Get<TControl::TEvRevokeDelegationRequest>()->Token, "first-token");
+        UNIT_ASSERT_VALUES_EQUAL(revoke->Get<TControl::TEvRevokeDelegationRequest>()->Deadline,
+            f.Now() + TIamDelegationSettings::RequestTimeout + TDuration::Seconds(1));
         f.Reply<TControl::TEvRevokeDelegationResponse>(*revoke);
         f.Result(Ydb::StatusIds::SUCCESS, 43);
         UNIT_ASSERT_VALUES_EQUAL(f.Subscriptions, 1u);
@@ -696,6 +699,19 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         }
     }
 
+    Y_UNIT_TEST(PollPermissionFailureNamesTheServiceInItsContainer) {
+        TFixture f;
+        f.BeginPolling();
+        auto request = f.Take(f.Polls);
+        f.Reply<TOperation::TEvGetOperationResponse>(*request, false, grpc::StatusCode::PERMISSION_DENIED);
+        const auto result = f.Result(Ydb::StatusIds::UNAUTHORIZED);
+        const auto issue = result.Result.Issues.ToOneLineString();
+        UNIT_ASSERT_STRING_CONTAINS(issue, "service-control.services.get");
+        UNIT_ASSERT_STRING_CONTAINS(issue, "service-control.service");
+        UNIT_ASSERT_STRING_CONTAINS(issue, "ServiceId");
+        UNIT_ASSERT_STRING_CONTAINS(issue, "container");
+    }
+
     Y_UNIT_TEST(CredentialAndPermissionRefusalsStayDistinctWithoutReplay) {
         for (auto code : {grpc::StatusCode::UNAUTHENTICATED, grpc::StatusCode::PERMISSION_DENIED}) {
             TFixture f;
@@ -720,6 +736,42 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
             f.Runtime.SimulateSleep(TDuration::Seconds(2));
             UNIT_ASSERT(f.Setups.empty());
         }
+    }
+
+    Y_UNIT_TEST(DisabledServiceIsExplainedInDirectAndPolledFailures) {
+        TFixture f;
+        google::rpc::Status error;
+        error.set_code(grpc::StatusCode::FAILED_PRECONDITION);
+        error.set_message("private-provider-message");
+        auto* detail = error.add_details();
+        detail->set_type_url("type.googleapis.com/yandex.cloud.priv.iam.v1.ServiceRequiredFailure");
+        // Provider wire: services[0].service_id = "hidden", is_admin = true, reason = SERVICE_NOT_ENABLED (4:1).
+        detail->set_value("\x12\x08\x0a\x06" "hidden" "\x18\x01\x20\x01");
+        const auto expectDisabled = [&] {
+            const auto issue = f.Result(Ydb::StatusIds::BAD_REQUEST).Result.Issues.ToOneLineString();
+            UNIT_ASSERT_STRING_CONTAINS(issue, "SERVICE_NOT_ENABLED");
+            UNIT_ASSERT_STRING_CONTAINS(issue, "YDB service is not enabled in the cloud of the delegation");
+            UNIT_ASSERT(!issue.Contains("private-provider-message"));
+            UNIT_ASSERT(!issue.Contains("hidden"));
+        };
+
+        f.Update();
+        f.Setup();
+        auto setup = f.Take(f.Setups);
+        auto direct = MakeHolder<TControl::TEvSetupDelegationResponse>();
+        direct->Status.GRpcStatusCode = error.code();
+        direct->Status.Details = error.SerializeAsString();
+        f.Runtime.Send(new IEventHandle(setup->Sender, setup->Recipient, direct.Release(), 0, setup->Cookie));
+        expectDisabled();
+
+        f.BeginPolling();
+        auto poll = f.Take(f.Polls);
+        auto terminal = MakeHolder<TOperation::TEvGetOperationResponse>();
+        terminal->Response.set_id("operation");
+        terminal->Response.set_done(true);
+        *terminal->Response.mutable_error() = error;
+        f.Runtime.Send(new IEventHandle(poll->Sender, poll->Recipient, terminal.Release(), 0, poll->Cookie));
+        expectDisabled();
     }
 
     Y_UNIT_TEST(CompletedOperationWithoutAResultDoesNotAcknowledgeTheMutation) {
@@ -892,6 +944,52 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
                 && (!item.Cookie->Get() || item.Cookie->Detach())) {
             f.Runtime.Send(item.Event, 0, true);
         }
+    }
+
+    Y_UNIT_TEST(ExpiredRecoveryPollAdmitsAnotherKnownOperation) {
+        TFixture f;
+        f.Update();
+        f.Setup();
+        auto setup = f.Take(f.Setups);
+        auto pending = MakeHolder<TControl::TEvSetupDelegationResponse>();
+        pending->Response.set_id("first-operation");
+        f.Runtime.Send(new IEventHandle(setup->Sender, setup->Recipient, pending.Release(), 0, setup->Cookie));
+        const auto firstDeadline = f.Now() + TIamDelegationSettings::OperationPollTimeout;
+        auto firstTimers = f.Runtime.CaptureScheduledEvents();
+
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(2));
+        const auto secondDeadline = f.BeginPolling(TFixture::ECall::Revoke);
+        auto secondTimers = f.Runtime.CaptureScheduledEvents();
+
+        // Let the first operation take the recovery slot with less than one second left.
+        f.Runtime.AdvanceCurrentTime(firstDeadline - f.Now() - TDuration::Seconds(2));
+        for (const auto& item : firstTimers) {
+            Publish(f, item);
+        }
+        auto first = f.Take(f.Polls);
+        f.Reply<TOperation::TEvGetOperationResponse>(*first, false, grpc::StatusCode::UNAVAILABLE);
+        auto probe = f.Take(f.Polls);
+        UNIT_ASSERT_VALUES_EQUAL(probe->Get<TOperation::TEvGetOperationRequest>()->Request.operation_id(), "first-operation");
+        UNIT_ASSERT_VALUES_EQUAL(probe->Get<TOperation::TEvGetOperationRequest>()->Deadline, firstDeadline);
+
+        for (const auto& item : secondTimers) {
+            Publish(f, item);
+        }
+        f.BeforeDeadline(firstDeadline);
+        UNIT_ASSERT(f.Polls.empty());
+        const auto expired = f.Result(Ydb::StatusIds::TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(expired.Time, firstDeadline);
+        f.Until([&] { return !f.Polls.empty() || !f.Results.empty(); });
+        UNIT_ASSERT_C(f.Results.empty(), "Second operation timed out waiting for the expired probe");
+        auto next = f.Take(f.Polls);
+        UNIT_ASSERT_VALUES_EQUAL(f.Now(), firstDeadline);
+        UNIT_ASSERT_VALUES_EQUAL(next->Get<TOperation::TEvGetOperationRequest>()->Request.operation_id(), "operation");
+        UNIT_ASSERT_VALUES_EQUAL(next->Get<TOperation::TEvGetOperationRequest>()->Deadline, secondDeadline);
+        f.Reply<TOperation::TEvGetOperationResponse>(*probe); // late reply for the first operation
+        f.Reply<TOperation::TEvGetOperationResponse>(*next);
+        f.Result(Ydb::StatusIds::SUCCESS, 43);
+        UNIT_ASSERT(f.Setups.empty());
+        UNIT_ASSERT(f.Revokes.empty());
     }
 
     Y_UNIT_TEST(DelayedPollWakePreservesQueuedMutationReply) {

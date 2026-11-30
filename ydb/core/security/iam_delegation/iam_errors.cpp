@@ -1,7 +1,7 @@
 #include "iam_errors.h"
 #include "policy/diagnostics.h"
 
-
+#include <ydb/public/api/client/yc_private/iam/service_control_service.pb.h>
 #include <google/rpc/error_details.pb.h>
 
 #include <algorithm>
@@ -27,6 +27,12 @@ bool IsRetryableGrpcStatus(const NYdbGrpc::TGrpcStatus& status) {
 }
 
 TStringBuf HintForIamFailureType(TStringBuf type) {
+    if (type == "SERVICE_NOT_FOUND") {
+        return "check the configured ServiceId and MicroserviceId";
+    }
+    if (type == "BAD_RESOURCE_TYPE") {
+        return "check the configured delegation ResourceType";
+    }
     if (type == "BAD_SERVICE_ACCOUNT_CLOUD") {
         return "the service account does not belong to the cloud of the delegation, set RESOURCE to the cloud of the service account";
     }
@@ -54,6 +60,8 @@ struct TIamFailureType {
     EDelegationFailureReason Reason;
 };
 constexpr TIamFailureType SafeFailureTypes[] = {
+    {"SERVICE_NOT_FOUND", EDelegationFailureReason::ServiceNotFound},
+    {"BAD_RESOURCE_TYPE", EDelegationFailureReason::BadResourceType},
     {"BAD_SERVICE_ACCOUNT_CLOUD", EDelegationFailureReason::WrongCloud},
     {"SERVICE_NOT_ENABLED", EDelegationFailureReason::ServiceNotEnabled},
     {"SYSTEM_FOLDER_NOT_FOUND", EDelegationFailureReason::SystemFolderNotFound},
@@ -107,7 +115,20 @@ TVector<EDelegationFailureReason> ExtractIamFailureReasons(const google::rpc::St
     if (status.ByteSizeLong() > MaxIamFailureDetailsBytes) {
         return reasons;
     }
+    const auto addReason = [&](EDelegationFailureReason reason) {
+        if (std::find(reasons.begin(), reasons.end(), reason) == reasons.end()) {
+            reasons.push_back(reason);
+        }
+    };
     for (const auto& detail : status.details()) {
+        using TServiceRequiredFailure = yandex::cloud::priv::iam::v1::ServiceRequiredFailure;
+        if (status.code() == grpc::StatusCode::FAILED_PRECONDITION && detail.Is<TServiceRequiredFailure>()) {
+            TServiceRequiredFailure required;
+            if (detail.UnpackTo(&required) && required.reason() == TServiceRequiredFailure::SERVICE_NOT_ENABLED) {
+                addReason(EDelegationFailureReason::ServiceNotEnabled);
+            }
+            continue;
+        }
         google::rpc::PreconditionFailure failure;
         if (!detail.Is<google::rpc::PreconditionFailure>() || !detail.UnpackTo(&failure)) {
             continue;
@@ -115,9 +136,7 @@ TVector<EDelegationFailureReason> ExtractIamFailureReasons(const google::rpc::St
         for (const auto& violation : failure.violations()) {
             for (const auto& known : SafeFailureTypes) {
                 if (TStringBuf(violation.type()) == known.Type) {
-                    if (std::find(reasons.begin(), reasons.end(), known.Reason) == reasons.end()) {
-                        reasons.push_back(known.Reason);
-                    }
+                    addReason(known.Reason);
                     break;
                 }
             }

@@ -20,7 +20,8 @@ inline constexpr TStringBuf SetupRequiredRights =
     "when references are requested, it also requires role service-control.services.referenceUpdater on the referrer resource type";
 inline constexpr TStringBuf PollRequiredRights =
     "read the operation as its original initiating system service account; another identity requires "
-    "<service>.<resource>.get on the associated resource";
+    "service-control.services.get on the service-control.service identified by ServiceId "
+    "in the container identified by the delegation resource type and ID";
 
 inline TStringBuf RequiredRights(TStringBuf method) {
     if (method == "ServiceControl.SetupDelegation") {

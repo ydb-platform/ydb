@@ -96,6 +96,23 @@ Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
         UNIT_ASSERT(!ExplainIamFailure(status).Contains("subject"));
     }
 
+    Y_UNIT_TEST(OnlyTheDisabledServiceReasonIsAllowlisted) {
+        google::rpc::Status error;
+        error.set_code(grpc::StatusCode::FAILED_PRECONDITION);
+        auto* detail = error.add_details();
+        detail->set_type_url("type.googleapis.com/yandex.cloud.priv.iam.v1.ServiceRequiredFailure");
+        for (const char* value : {"", "\x20\x02", "\x20\x7f", "\x20"}) {
+            detail->set_value(value);
+            UNIT_ASSERT(ExtractIamFailureReasons(error).empty());
+        }
+        detail->set_value("\x20\x01");
+        error.set_code(grpc::StatusCode::NOT_FOUND);
+        UNIT_ASSERT(ExtractIamFailureReasons(error).empty());
+        error.set_code(grpc::StatusCode::FAILED_PRECONDITION);
+        detail->set_type_url("type.googleapis.com/other.ServiceRequiredFailure");
+        UNIT_ASSERT(ExtractIamFailureReasons(error).empty());
+    }
+
     Y_UNIT_TEST(SharedHintsPreserveTheReportedFailureType) {
         for (const auto& [reported, other] : {
                 std::pair{"SYSTEM_FOLDER_NOT_FOUND", "SERVICE_NOT_ENABLED"},

@@ -215,6 +215,7 @@ class KikimrConfigGenerator(object):
             lb_user_database_root=None,
             shutdown_config=None,
             replication_config=None,
+            positional_config_path=None,
     ):
         if extra_feature_flags is None:
             extra_feature_flags = []
@@ -228,6 +229,7 @@ class KikimrConfigGenerator(object):
         self.explicit_statestorage_config = explicit_statestorage_config
         self.cms_config = cms_config
         self.use_log_files = use_log_files
+        self.positional_config_path = positional_config_path
         self.use_self_management = use_self_management
         self.simple_config = simple_config
         self.bridge_config = bridge_config

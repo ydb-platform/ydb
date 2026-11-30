@@ -17,8 +17,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 
-
 #include <grpcpp/server_builder.h>
+#include <utility>
 
 namespace NKikimr::NIamDelegation {
 
@@ -206,6 +206,23 @@ Y_UNIT_TEST_SUITE(IamDelegationService) {
             ExpectError(f.Revoke(), Ydb::StatusIds::NOT_FOUND, "gRPC status");
         }
         UNIT_ASSERT_VALUES_EQUAL(f.ServiceControlMock.RevokeCalls(), 2u);
+    }
+
+    Y_UNIT_TEST(InvalidServiceOrResourceTypeNamesTheConfigurationField) {
+        TFixture f;
+        for (const auto& [reason, field] : {std::pair{"SERVICE_NOT_FOUND", "MicroserviceId"},
+                                           std::pair{"BAD_RESOURCE_TYPE", "ResourceType"}}) {
+            f.ServiceControlMock.FailCount = 1;
+            f.ServiceControlMock.FailStatus = grpc::StatusCode::NOT_FOUND;
+            f.ServiceControlMock.FailureType = reason;
+            const auto result = f.Revoke();
+            ExpectError(result, Ydb::StatusIds::NOT_FOUND, reason);
+            UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToOneLineString(), field);
+        }
+        f.ServiceControlMock.FailCount = 1;
+        f.ServiceControlMock.FailStatus = grpc::StatusCode::FAILED_PRECONDITION;
+        f.ServiceControlMock.FailureType = "BAD_RESOURCE_TYPE";
+        ExpectError(f.Setup(), Ydb::StatusIds::BAD_REQUEST, "BAD_RESOURCE_TYPE");
     }
 
     // An operation that is not done at once is polled until it is, for Setup and Revoke alike.

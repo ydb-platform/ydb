@@ -89,6 +89,21 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
         builder.AddListeningPort("[::]:" + ToString(servicePort), grpc::InsecureServerCredentials()).RegisterService(&mock);
         std::unique_ptr<grpc::Server> server(builder.BuildAndStart());
 
+        using TEvents = NCloud::TEvServiceControlService;
+        const auto expired = f.Runtime->GetActorSystem(0)->Monotonic();
+        auto checkExpired = [&]<class TRequest, class TResponse>() {
+            auto request = MakeHolder<TRequest>();
+            request->Deadline = expired;
+            f.Runtime->Send(new IEventHandle(serviceControlId, f.Sender, request.Release()));
+            auto result = f.Runtime->GrabEdgeEvent<TResponse>(handle);
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
+        };
+        checkExpired.operator()<TEvents::TEvSetupDelegationRequest, TEvents::TEvSetupDelegationResponse>();
+        checkExpired.operator()<TEvents::TEvRevokeDelegationRequest, TEvents::TEvRevokeDelegationResponse>();
+        UNIT_ASSERT_VALUES_EQUAL(mock.SetupCalls(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(mock.RevokeCalls(), 0u);
+
         {
             auto request = MakeHolder<NCloud::TEvServiceControlService::TEvSetupDelegationRequest>();
             request->Token = "ssa-token";

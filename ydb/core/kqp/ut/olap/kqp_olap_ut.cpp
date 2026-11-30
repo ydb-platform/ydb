@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/opt/physical/predicate_collector.h>
 #include <ydb/core/kqp/ut/olap/combinatory/variator.h>
 #include <ydb/core/kqp/ut/common/columnshard.h>
+#include <ydb/core/kqp/ut/rbo/effects/kqp_effects_helpers.h>
 #include <ydb/core/testlib/common_helper.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
@@ -2765,9 +2766,12 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
 
     // LIMIT must reach the OLAP read through the rename FlatMap that projection push leaves behind,
     // so JSON_VALUE stays a subcolumn in the shard and is not parsed as JsonDocument in compute.
-    Y_UNIT_TEST(LimitThroughOlapProjection) {
+    Y_UNIT_TEST_TWIN(LimitThroughOlapProjection, NewRbo) {
         auto settings = TKikimrSettings()
             .SetWithSampleTables(false);
+        // Populate the fixture with the old optimizer in both twins.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
 
         auto tableClient = kikimr.GetTableClient();
@@ -2802,6 +2806,13 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(insertRes.IsSuccess(), insertRes.GetIssues().ToString());
 
+        if (NewRbo) {
+            EnableNewRbo(kikimr);
+            auto newSession = queryClient.GetSession().GetValueSync();
+            NStatusHelpers::ThrowOnError(newSession);
+            session2 = newSession.GetSession();
+        }
+
         auto assertItemsLimit = [](const TString& ast, ui64 limit) {
             constexpr TStringBuf itemsLimitKey = "\"ItemsLimit\"";
             const size_t keyPos = TStringBuf(ast).find(itemsLimitKey);
@@ -2828,6 +2839,30 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             UNIT_ASSERT_C(ast.find(letBinding) != TString::npos, ast);
         };
 
+        auto checkRboRead = [](const TString& planJson, const TString& ast, TMaybe<ui64> limit,
+            bool expectProjection, bool expectFilter) {
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(planJson, &plan, true);
+            const auto read = GetRboOlapRead(plan, "/Root/LimitProj");
+            const TOlapPhysicalPlan physical(ast);
+            if (limit) {
+                UNIT_ASSERT_VALUES_EQUAL(read["Limit"].GetStringSafe(), ToString(*limit));
+                // New RBO folds literal OFFSET + LIMIT into the number of rows to read.
+                physical.CheckItemsLimit(*limit);
+                UNIT_ASSERT(physical.HasSetting("Sequential"));
+            } else {
+                UNIT_ASSERT_C(!read.Has("Limit"), plan);
+                UNIT_ASSERT(!physical.HasSetting("ItemsLimit"));
+            }
+            if (expectProjection) {
+                UNIT_ASSERT_C(physical.FindInProcess("KqpOlapProjection"), ast);
+                UNIT_ASSERT_C(ast.find("Json2.JsonDocumentSqlValueConvertToUtf8") == TString::npos, ast);
+            }
+            if (expectFilter) {
+                UNIT_ASSERT_C(physical.FindInProcess("KqpOlapFilter"), ast);
+            }
+        };
+
         // ItemsLimit makes the shard stop early, so row order is not the primary-key order.
         auto check = [&](const TString& query, const TString& expectedRows, TMaybe<ui64> limit, bool expectProjection,
             bool offsetEitherMatch) {
@@ -2837,7 +2872,9 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             UNIT_ASSERT_VALUES_EQUAL_C(explained.GetStatus(), EStatus::SUCCESS, explained.GetIssues().ToString());
             const TString ast(*explained.GetStats()->GetAst());
 
-            if (limit) {
+            if (NewRbo) {
+                checkRboRead(TString(*explained.GetStats()->GetPlan()), ast, limit, expectProjection, expectProjection);
+            } else if (limit) {
                 // OFFSET + LIMIT is precomputed (AggrAdd, with an overflow guard), not a folded Uint64.
                 if (offsetEitherMatch) {
                     UNIT_ASSERT_C(ast.find("ItemsLimit") != TString::npos, ast);
@@ -2850,7 +2887,7 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             } else {
                 UNIT_ASSERT_C(ast.find("ItemsLimit") == TString::npos, ast);
             }
-            if (expectProjection) {
+            if (!NewRbo && expectProjection) {
                 UNIT_ASSERT_C(ast.find("KqpOlapFilter") != TString::npos, ast);
                 UNIT_ASSERT_C(ast.find("KqpOlapProjection") != TString::npos, ast);
                 UNIT_ASSERT_C(ast.find("Json2.JsonDocumentSqlValueConvertToUtf8") == TString::npos, ast);
@@ -2909,7 +2946,8 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             R"([[1;["foo"]];[2;["foo"]];[3;["foo"]];[4;["bar"]]])",
             10, false, false);
 
-        // CAST is not an OLAP projection, so it stays in the FlatMap and the limit must not move under it.
+        // The old optimizer keeps the limit above the CAST FlatMap. New RBO can push it through
+        // the row-preserving Map even though CAST is still computed outside the shard.
         check(
             pragma + R"(
                 SELECT a, CAST(a AS Utf8) AS s
@@ -2918,7 +2956,7 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                 LIMIT 10;
             )",
             R"([[1;"1"];[2;"2"];[3;"3"]])",
-            {}, false, false);
+            NewRbo ? TMaybe<ui64>(10) : TMaybe<ui64>(), false, false);
 
         // JSON_VALUE is pushed. Unwrap blocks the predicate from KqpOlapApply, so it stays in the FlatMap.
         // The limit must stay above that predicate: rows 1-3 fail it, and LIMIT 1 has to return row 4.
@@ -2934,8 +2972,12 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                 NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(explained.GetStatus(), EStatus::SUCCESS, explained.GetIssues().ToString());
             const TString ast(*explained.GetStats()->GetAst());
-            UNIT_ASSERT_C(ast.find("ItemsLimit") == TString::npos, ast);
-            UNIT_ASSERT_C(ast.find("KqpOlapProjection") != TString::npos, ast);
+            if (NewRbo) {
+                checkRboRead(TString(*explained.GetStats()->GetPlan()), ast, {}, true, false);
+            } else {
+                UNIT_ASSERT_C(ast.find("ItemsLimit") == TString::npos, ast);
+                UNIT_ASSERT_C(ast.find("KqpOlapProjection") != TString::npos, ast);
+            }
             UNIT_ASSERT_C(ast.find("Unwrap") != TString::npos, ast);
 
             auto executed = session2.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();

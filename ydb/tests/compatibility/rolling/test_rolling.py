@@ -15,7 +15,6 @@ from ydb.tests.library.compatibility.fixtures import RollingUpgradeAndDowngradeF
 from ydb.tests.library.compatibility import fixtures as compatibility
 from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.common.wait_for import wait_for
-from ydb.tests.library.harness.param_constants import kikimr_driver_path
 from ydb.tests.library.harness.util import LogLevels
 from ydb.tests.oss.ydb_sdk_import import ydb
 
@@ -117,7 +116,13 @@ class TestIamDelegationRolling(RollingUpgradeAndDowngradeFixture):
     def base_setup(self, request, tmp_path):
         if not compatibility.inter_stable_name.startswith("stable-"):
             pytest.skip("IAM delegation rollout requires a stable starting release")
-        self.all_binary_paths = [request.param, kikimr_driver_path()]
+        source_binary = "ydb/apps/ydbd/ydbd"
+        if os.getenv("YDB_DRIVER_BINARY") != source_binary:
+            if compatibility.current_name != "current":
+                pytest.skip("Set YDB_COMPAT_TARGET_REF=current for the IAM rollout with a custom driver")
+            # The compatibility target bundles ydbd from this checkout even with a prebuilt driver.
+            source_binary = "ydb/tests/library/compatibility/binaries/ydbd-target"
+        self.all_binary_paths = [request.param, yatest.common.binary_path(source_binary)]
         self.positional_config = tmp_path / "startup.pb.txt"
         self.positional_config.write_text("ChannelProfileConfig {}\n")
         yield from self.setup_cluster(

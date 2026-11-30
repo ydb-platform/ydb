@@ -1,5 +1,7 @@
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
+#include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -16,6 +18,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 
 #include <yql/essentials/public/udf/udf_data_type.h>
+
+#include <library/cpp/json/json_reader.h>
 
 using namespace NSchemeShardUT_Private;
 
@@ -666,6 +670,27 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         });
     }
 
+    Y_UNIT_TEST(ForceDoneRequiresCdcHandoffBeforeStoppingReplication) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        ui64 txId = 100;
+        TestCreateReplication(runtime, ++txId, "/MyRoot", DefaultScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterReplicationRequest(
+            ++txId, "/MyRoot", R"(Name: "Replication" ManagesChangefeeds: true)")));
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+
+        const TString forceDone = R"(Name: "Replication" State { Done { FailoverMode: FAILOVER_MODE_FORCE } })";
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, AlterReplicationRequest(++txId, "/MyRoot", forceDone));
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed, "EnableCdcHandoff"}});
+
+        runtime.GetAppData().FeatureFlags.SetEnableCdcHandoff(true);
+        TestAlterReplication(runtime, ++txId, "/MyRoot", forceDone);
+        env.TestWaitNotification(runtime, txId);
+    }
+
     Y_UNIT_TEST(DoneBeforeChangefeedRegistration) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
@@ -727,7 +752,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     struct TCdcAttachmentFixture {
         TTestBasicRuntime Runtime;
-        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true)};
+        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true).EnableCdcKeyRangeHeartbeats(true)};
         const ui64 SchemeShard = TTestTxConfig::SchemeShard;
         ui64 TxId = 100;
         NKikimr::TPathId Owner;
@@ -762,10 +787,10 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             TestModificationResult(Runtime, TxId);
             Env.TestWaitNotification(Runtime, TxId);
 
-            Topic = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl").GetPathDescription();
+            Topic = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl", true).GetPathDescription();
         }
 
-        void AlterTopic(const auto& edit, const NKikimr::TPathId* owner, NKikimrScheme::EStatus expected, ui64 trimId = 0) {
+        void AlterTopic(const auto& edit, const NKikimr::TPathId* owner, NKikimrScheme::EStatus expected) {
             const auto desc = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl").GetPathDescription();
             auto* request = AlterPQGroupRequest(++TxId, "/MyRoot/Table/Feed", R"(Name: "streamImpl")");
             auto& tx = *request->Record.MutableTransaction(0);
@@ -779,9 +804,6 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             config = desc.GetPersQueueGroup().GetPQTabletConfig();
             config.ClearPartitionKeySchema();
             edit(config);
-            if (trimId) {
-                tx.MutableAlterPersQueueGroup()->SetTrimCdcReplicationTxId(trimId);
-            }
 
             AsyncSend(Runtime, SchemeShard, request);
             TestModificationResult(Runtime, TxId, expected);
@@ -832,6 +854,37 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
                 tx.MutableAlterTable()->MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
             }
             return request;
+        }
+
+        void CheckFirstNativeWrite() {
+            const ui64 key = 42;
+            WriteOp(Runtime, SchemeShard, ++TxId, "/MyRoot/Table", 0,
+                NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+                {1}, TSerializedCellMatrix({TCell::Make(key)}, 1, 1), true);
+
+            const auto& topic = Topic.GetPersQueueGroup();
+            UNIT_ASSERT_VALUES_EQUAL(topic.PartitionsSize(), 1);
+            const auto& partition = topic.GetPartitions(0);
+            auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+            auto& part = *request->Record.MutablePartitionRequest();
+            part.SetPartition(partition.GetPartitionId());
+            auto& read = *part.MutableCmdRead();
+            read.SetClientId(NPQ::CLIENTID_WITHOUT_CONSUMER);
+            read.SetOffset(0);
+            read.SetCount(1);
+            read.SetTimeoutMs(10000);
+            read.SetExternalOperation(true);
+
+            const auto edge = Runtime.AllocateEdgeActor();
+            ForwardToTablet(Runtime, partition.GetTabletId(), edge, request.Release());
+            const auto reply = Runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvResponse>(edge);
+            const auto& result = reply->Get()->Record.GetPartitionResponse().GetCmdReadResult();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.ResultSize(), 1, reply->Get()->Record.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResult(0).GetOffset(), 0);
+            NJson::TJsonValue record;
+            UNIT_ASSERT(NJson::ReadJsonTree(GetDeserializedData(result.GetResult(0).GetData()).GetData(), &record));
+            UNIT_ASSERT(record["update"].IsMap());
+            UNIT_ASSERT_VALUES_EQUAL(record["key"].GetArraySafe().at(0).GetUIntegerSafe(), key);
         }
 
         void Split(ui64 boundary, NKikimrScheme::EStatus expected) {
@@ -917,12 +970,20 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         test.Runtime.WaitFor("prepared detach", [&] { return !prepared.empty(); });
 
         test.Runtime.GetAppData().FeatureFlags.SetEnableCdcHandoff(false);
+        const auto shardId = prepared.front()->Get()->Record.GetOrigin();
+        RebootTablet(test.Runtime, shardId, test.Runtime.AllocateEdgeActor());
+        if (ActivateFeed) {
+            RebootTablet(test.Runtime, test.SchemeShard, test.Runtime.AllocateEdgeActor());
+        }
         prepared.Stop().Unblock();
         test.Env.TestWaitNotification(test.Runtime, test.TxId);
         TestDescribeResult(DescribePath(test.Runtime, "/MyRoot/Table"), {NLs::ReplicationMode(TConfig::REPLICATION_MODE_NONE)});
         TestDescribeResult(DescribePrivatePath(test.Runtime, "/MyRoot/Table/Feed"), {
             NLs::StreamState(ActivateFeed ? NKikimrSchemeOp::ECdcStreamStateReady : NKikimrSchemeOp::ECdcStreamStateDisabled),
         });
+        if (ActivateFeed) {
+            test.CheckFirstNativeWrite();
+        }
     }
 
     Y_UNIT_TEST(CdcTopicAttachmentSerializesWithTableSplits) {
@@ -952,16 +1013,18 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         test.Attach(NKikimrScheme::StatusPreconditionFailed);
     }
 
-    Y_UNIT_TEST_TWIN(CdcTrimRejectsKeyCompaction, AlreadyEnabled) {
-        TCdcAttachmentFixture test;
-        test.AlterTopic([&](auto& config) {
-            config.SetReplicationSourceConsumer(test.Consumer);
-            config.SetEnableCompactification(AlreadyEnabled);
-        }, &test.Owner, NKikimrScheme::StatusAccepted);
-        test.Env.TestWaitNotification(test.Runtime, test.TxId);
-
-        test.AlterTopic([](auto& config) { config.SetEnableCompactification(!AlreadyEnabled); },
-            &test.Owner, NKikimrScheme::StatusPreconditionFailed, test.TxId + 1);
+    Y_UNIT_TEST(CdcTopicAttachmentRejectsKeyRangeHeartbeats) {
+        TCdcAttachmentFixture test(R"(
+            ResolvedTimestampsIntervalMs: 1000
+            UserAttributes {
+                Key: "__async_replication"
+                Value: '{"id":"1","path":"/MyRoot/Owner","supports_key_range_autopartitioning":true}'
+            }
+        )");
+        TestDescribeResult(DescribePrivatePath(test.Runtime, "/MyRoot/Table/Feed"), {
+            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
+        });
+        test.Attach(NKikimrScheme::StatusPreconditionFailed);
     }
 
     Y_UNIT_TEST(ConsumerAlterOnRunningCdcMirror) {
@@ -1433,6 +1496,42 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         dropPropose.Stop().Unblock();
         env.TestWaitNotification(runtime, dropTxId);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(PerItemIssueReachesTheDescribeResult) {
+        NKikimrReplication::TEvDescribeReplicationResult record;
+        record.SetStatus(NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
+        record.MutableConnectionParams()->SetDatabase("/MyRoot");
+
+        auto& broken = *record.AddTargets();
+        broken.SetId(1);
+        broken.SetSrcPath("/MyRoot/src1");
+        broken.SetDstPath("/MyRoot/dst1");
+        auto& brokenIssue = *broken.AddIssues();
+        brokenIssue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
+        brokenIssue.set_message("Cannot attach destination table '/MyRoot/dst1'");
+
+        auto& healthy = *record.AddTargets();
+        healthy.SetId(2);
+        healthy.SetSrcPath("/MyRoot/src2");
+        healthy.SetDstPath("/MyRoot/dst2");
+
+        Ydb::Replication::DescribeReplicationResult proto;
+        FillReplicationDescription(proto, record);
+        UNIT_ASSERT_VALUES_EQUAL(proto.items_size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(proto.items(0).issues_size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(proto.items(0).issues(0).message(), "Cannot attach destination table");
+        // Not the protobuf default of 0, which renders as Fatal: one broken item is not fatal.
+        UNIT_ASSERT_VALUES_EQUAL(proto.items(0).issues(0).severity(),
+            static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
+        UNIT_ASSERT_VALUES_EQUAL(proto.items(1).issues_size(), 0);
+
+        const NYdb::NReplication::TReplicationDescription description(proto);
+        const auto& items = description.GetItems();
+        UNIT_ASSERT_VALUES_EQUAL(items.size(), 2);
+        UNIT_ASSERT(!items[0].Issues.Empty());
+        UNIT_ASSERT_STRING_CONTAINS(items[0].Issues.ToOneLineString(), "Cannot attach destination table");
+        UNIT_ASSERT(items[1].Issues.Empty());
     }
 
 } // TReplicationTests

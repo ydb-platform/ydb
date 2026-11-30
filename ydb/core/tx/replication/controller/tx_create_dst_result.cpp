@@ -65,7 +65,7 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        auto* cdc = GetCdcTarget(target);
+        auto* cdc = TTargetCdc::Cast(target);
         if (Ev->Get()->IsSuccess() && cdc) {
             if (dstState != TReplication::EDstState::Creating) {
                 Replication.Reset();
@@ -79,14 +79,15 @@ public:
                 target->SetDstPathId(Ev->Get()->DstPathId);
                 target->SetDstState(TReplication::EDstState::Alter);
                 *state.MutableStreamPathId() = created.GetStreamPathId();
-                state.SetTrimRequestId(created.GetTrimRequestId());
                 state.ClearInitialCreateTxId();
                 state.ClearSourceStream();
                 state.ClearDefinition();
                 state.ClearTopicSetup();
 
                 if (Replication->GetState() == TReplication::EState::Removing) {
-                    state.SetPhase(NKikimrReplicationController::TCdcTarget::TRIMMING);
+                    // Initial setup leaves the disabled stream without a mirrorer.
+                    state.SetPhase(NKikimrReplicationController::TCdcTarget::FINISHED);
+                    target->SetDstState(TReplication::EDstState::Done);
                 } else if (Replication->GetDesiredState() == TReplication::EState::Done
                     && state.GetPhase() == NKikimrReplicationController::TCdcTarget::STOPPING)
                 {
@@ -138,7 +139,11 @@ public:
                 {"rid", rid},
                 {"tid", tid},
                 {"pathId", Ev->Get()->DstPathId});
-        } else if (cdc && Ev->Get()->CdcStreamAbsent && Replication->GetState() == TReplication::EState::Removing) {
+        } else if (cdc && Ev->Get()->CdcStreamAbsent
+            && (Replication->GetState() == TReplication::EState::Removing
+                || (Replication->GetDesiredState() == TReplication::EState::Done
+                    && cdc->GetCdc().GetPhase() == NKikimrReplicationController::TCdcTarget::STOPPING)))
+        {
             auto& state = cdc->GetCdc();
             state.ClearInitialCreateTxId();
             state.SetPhase(NKikimrReplicationController::TCdcTarget::FINISHED);
@@ -159,6 +164,14 @@ public:
                 {"tid", tid},
                 {"status", NKikimrScheme::EStatus_Name(Ev->Get()->Status)},
                 {"error", Ev->Get()->Error});
+        }
+
+        // A reserved CDC CREATE is still pending. A source failure has its own live issue.
+        if (target->GetDstState() != TReplication::EDstState::Creating
+            && target->GetDstState() != TReplication::EDstState::Error
+            && target->GetStreamState() != TReplication::EStreamState::Error)
+        {
+            target->SetIssue({});
         }
 
         db.Table<Schema::Replications>().Key(rid).Update(

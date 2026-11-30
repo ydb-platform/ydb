@@ -188,7 +188,7 @@ void TPartition::DumpKeysForBlobsCompaction() const
 
 void TPartition::TryRunCompaction(bool force)
 {
-    if (StopCompaction || CdcReplicationTrimPending) {
+    if (StopCompaction) {
         LOG_D("Blobs compaction is stopped");
         return;
     }
@@ -531,9 +531,6 @@ void TPartition::AbortBlobsCompaction(const TString& reason, const TActorContext
     // Resume deferred GetWriteInfo only — that path sets StopCompaction and does
     // not restart blobs compaction.
     TryProcessGetWriteInfoRequest(ctx);
-    if (CdcReplicationTrimPending) {
-        ProcessTxsAndUserActs(ctx);
-    }
 }
 
 void TPartition::BlobsForCompactionWereRead(const TVector<NPQ::TRequestedBlob>& blobs)
@@ -635,7 +632,10 @@ void TPartition::BlobsForCompactionWereRead(const TVector<NPQ::TRequestedBlob>& 
                     "Can't append blob for key",
                     {"key", k.Key}
                 );
-                PQ_ENSURE(false)("reason", "Something went wrong")("topic", TopicName())("key", k.Key.ToString());
+                PQ_ENSURE(false,
+                    {"reason", "Something went wrong"},
+                    {"topic", TopicName()},
+                    {"key", k.Key});
                 return;
             }
 
@@ -925,15 +925,15 @@ void TPartition::CheckTimestampsOrderInZones(TStringBuf validateReason) const {
         for (const TDataKey& k : seq) {
             const auto curr = k.Timestamp;
             const bool disorder = (curr < prev);
-            PQ_ENSURE(!disorder)
-                ("prev_tmestamp", prev.MicroSeconds())
-                ("curr_timestamp", curr.MicroSeconds())
-                ("zone", zoneName)
-                ("offset", k.Key.GetOffset())
-                ("part_no", k.Key.GetPartNo())
-                ("pos", pos)
-                ("in_zone_pos", in_zone_pos)
-                ("validate_reason", validateReason);
+            PQ_ENSURE(!disorder,
+                {"prevTmestamp", prev.MicroSeconds()},
+                {"currTimestamp", curr.MicroSeconds()},
+                {"zone", zoneName},
+                {"offset", k.Key.GetOffset()},
+                {"partNo", k.Key.GetPartNo()},
+                {"pos", pos},
+                {"inZonePos", in_zone_pos},
+                {"validateReason", validateReason});
            prev = curr;
             ++pos;
             ++in_zone_pos;

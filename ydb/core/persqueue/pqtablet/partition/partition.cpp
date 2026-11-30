@@ -135,6 +135,7 @@ static const ui32 MAX_WRITE_CYCLE_SIZE = 16_MB;
 
 TEvPQ::TMessageGroupsPtr CreateExplicitMessageGroups(const NKikimrPQ::TBootstrapConfig& bootstrapCfg,
                                                      const NKikimrPQ::TPartitions& partitionsData,
+                                                     const NKikimrPQ::TPQTabletConfig& tabletConfig,
                                                      const TPartitionGraph& graph,
                                                      ui32 partitionId);
 
@@ -177,6 +178,18 @@ bool SeqnoViolation(TMaybe<i16> lastEpoch, ui64 lastSeqNo, TMaybe<i16> messageEp
     }
 
     return messageSeqNo <= lastSeqNo;
+}
+
+TDuration TPartition::GetOffsetsSnapshotSendInterval(const TActorContext& ctx) const {
+    const auto& featureFlags = AppData(ctx)->FeatureFlags;
+    bool isTopicMutateDisabled = featureFlags.GetEnableSourceTopicMutateRestricted() ||
+        !featureFlags.GetEnableClientModifications() ||
+        Config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED ||
+        Config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE;
+
+    return isTopicMutateDisabled ?
+        TDuration::Seconds(1) :
+        TDuration::Seconds(30);
 }
 
 bool TPartition::LastOffsetHasBeenCommited(const TUserInfoBase& userInfo) const {
@@ -588,7 +601,8 @@ bool TPartition::CleanUpBlobsInEncoder(TPartitionBlobEncoder& encoder, bool isCo
                 return false;
             }
         } else {
-            PQ_ENSURE(nextKey)("topic", TopicName());
+            PQ_ENSURE(nextKey,
+                {"topic", TopicName()});
             if (ImportantConsumersNeedToKeepCurrentKey(firstKey, *nextKey, now)) {
                 return false;
             }
@@ -740,70 +754,15 @@ void TPartition::HandleWakeup(const TActorContext& ctx) {
     }
 }
 
-bool TPartition::ShouldTrimCdcReplication(const NKikimrPQ::TPQTabletConfig& config) const {
-    return !IsSupportive() && !CdcReplicationTrimTxId && config.GetCdcReplication().GetTrimTxId()
-        && Config.HasCdcReplication() && !Config.GetReplicationSourceConsumer().empty()
-        && config.GetReplicationSourceConsumer() == Config.GetReplicationSourceConsumer()
-        && !MirroringEnabled(Config) && !MirroringEnabled(config)
-        && !Config.GetEnableCompactification() && !config.GetEnableCompactification();
-}
-
-void TPartition::PrepareCdcReplicationTrim(TEvKeyValue::TEvRequest& request) {
-    if (!CdcReplicationTrimPending || !ChangeConfig) {
-        return;
-    }
-
-    // Config changes are first in their write cycle. The separate compaction
-    // cycle must have finished too, so neither can restore these data keys.
-    PQ_ENSURE(ChangeConfig && ShouldTrimCdcReplication(ChangeConfig->Config));
-    PQ_ENSURE(!CompactionInProgress);
-    PendingCdcReplicationTrimOffset = GetEndOffset();
-
-    NPQ::AddCmdDeleteRange(request, TKeyPrefix::TypeData, Partition);
-    NPQ::AddCmdDeleteRange(request, TKeyPrefix::TypeTmpData, Partition);
-
-    NKikimrPQ::TCdcReplicationTrim trim;
-    trim.SetTxId(ChangeConfig->Config.GetCdcReplication().GetTrimTxId());
-    trim.SetOffset(*PendingCdcReplicationTrimOffset);
-
-    auto* write = request.Record.AddCmdWrite();
-    write->SetKey(GetCdcReplicationTrimKey());
-    write->SetValue(trim.SerializeAsString());
-    write->SetStorageChannel(NKikimrClient::TKeyValueRequest::INLINE);
-}
-
-void TPartition::CompleteCdcReplicationTrim() {
-    if (!PendingCdcReplicationTrimOffset) {
-        return;
-    }
-
-    CdcReplicationTrimOffset = *PendingCdcReplicationTrimOffset;
-    CdcReplicationTrimTxId = ChangeConfig->Config.GetCdcReplication().GetTrimTxId();
-    PendingCdcReplicationTrimOffset.reset();
-    CdcReplicationTrimPending = false;
-
-    FinalizeEmptyBlobEncoder(BlobEncoder, CdcReplicationTrimOffset, true);
-    FinalizeEmptyBlobEncoder(CompactionBlobEncoder, CdcReplicationTrimOffset, true);
-    BlobEncoder.MirroredOffset = Min(BlobEncoder.MirroredOffset, CdcReplicationTrimOffset);
-    BlobEncoder.FirstUncompactedOffset = CdcReplicationTrimOffset;
-    BlobEncoder.ClearPartitionedBlob(Partition, MaxBlobSize);
-    CompactionBlobEncoder.ClearPartitionedBlob(Partition, MaxBlobSize);
-    FirstCompactionPart.Clear();
-    GapOffsets.clear();
-    GapSize = 0;
-}
-
 void TPartition::AddMetaKey(TEvKeyValue::TEvRequest* request) {
     //Set Start Offset
     auto write = request->Record.AddCmdWrite();
     TKeyPrefix ikey(TKeyPrefix::TypeMeta, Partition);
 
     NKikimrPQ::TPartitionMeta meta;
-    meta.SetStartOffset(PendingCdcReplicationTrimOffset.value_or(GetStartOffset()));
+    meta.SetStartOffset(GetStartOffset());
     meta.SetEndOffset(GetEndOffset());
-    meta.SetMirroredOffset(PendingCdcReplicationTrimOffset
-        ? Min(BlobEncoder.MirroredOffset, *PendingCdcReplicationTrimOffset)
-        : BlobEncoder.MirroredOffset);
+    meta.SetMirroredOffset(BlobEncoder.MirroredOffset);
     meta.SetSubDomainOutOfSpace(SubDomainOutOfSpace);
     meta.SetEndWriteTimestamp(PendingWriteTimestamp.MilliSeconds());
     meta.SetNextMessageIdDeduplicatorWAL(MessageIdDeduplicator.NextMessageIdDeduplicatorWAL);
@@ -1070,14 +1029,14 @@ bool CheckDiskStatus(const TStorageStatusFlags status) {
 }
 
 void TPartition::InitComplete(const TActorContext& ctx) {
-    if (!CdcReplicationTrimTxId && GetStartOffset() == GetEndOffset() && GetMirroredOffset() > GetEndOffset()
+    if (GetStartOffset() == GetEndOffset() && GetMirroredOffset() > GetEndOffset()
         && BlobEncoder.IsEmpty() && CompactionBlobEncoder.IsEmpty()) {
         // Restore the position of an empty mirror before starting consumers and the mirrorer.
         BlobEncoder.StartOffset = BlobEncoder.EndOffset = BlobEncoder.MirroredOffset;
         BlobEncoder.Head.Offset = BlobEncoder.NewHead.Offset = BlobEncoder.MirroredOffset;
     }
 
-    if (!CdcReplicationTrimTxId && BlobEncoder.StartOffset == BlobEncoder.EndOffset && BlobEncoder.EndOffset == 0) {
+    if (BlobEncoder.StartOffset == BlobEncoder.EndOffset && BlobEncoder.EndOffset == 0) {
         for (auto&& [user, info] : UsersInfoStorage->ViewAll()) {
             if (info.Offset > 0 && BlobEncoder.StartOffset < (ui64)info.Offset) {
                  BlobEncoder.Head.Offset = BlobEncoder.EndOffset = BlobEncoder.StartOffset = info.Offset;
@@ -1126,12 +1085,6 @@ void TPartition::InitComplete(const TActorContext& ctx) {
     InitUserInfoForImportantClients(ctx);
 
     FillReadFromTimestamps(ctx);
-    // An older binary can persist the stopped config without applying its trim.
-    // Retrying config processing here makes that intent recoverable on upgrade.
-    if (ShouldTrimCdcReplication(Config)) {
-        auto trim = MakeHolder<TEvPQ::TEvChangePartitionConfig>(TopicConverter, Config);
-        PushFrontDistrTx(trim.Release());
-    }
     ProcessPendingEvents(ctx);
     ProcessTxsAndUserActs(ctx);
 
@@ -1431,9 +1384,6 @@ void TPartition::Handle(TEvPQ::TEvPartitionStatus::TPtr& ev, const TActorContext
 
     result.SetStartOffset(GetStartOffset());
     result.SetEndOffset(GetEndOffset());
-    if (CdcReplicationTrimTxId) {
-        result.SetCdcReplicationTrimTxId(CdcReplicationTrimTxId);
-    }
 
     if (filterConsumers) {
         for (TString consumer : requiredConsumers) {
@@ -1890,10 +1840,14 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvTxCommit> ev, con
         }
     }
 
-    PQ_ENSURE(!TransactionsInflight.empty())("Step", ev->Step)("TxId",  ev->TxId);
+    PQ_ENSURE(!TransactionsInflight.empty(),
+        {"step", ev->Step},
+        {"txId", ev->TxId});
 
     auto txIter = TransactionsInflight.find(ev->TxId);
-    PQ_ENSURE(!txIter.IsEnd())("Step", ev->Step)("TxId",  ev->TxId);
+    PQ_ENSURE(!txIter.IsEnd(),
+        {"step", ev->Step},
+        {"txId", ev->TxId});
     auto& tx = txIter->second;
 
     PQ_ENSURE(tx->State == ECommitState::Pending);
@@ -2299,6 +2253,9 @@ void TPartition::ReplyToProposeOrPredicate(TSimpleSharedPtr<TTransaction>& tx, b
                 auto* m = result->Data.AddMessageGroup();
                 m->SetId(id);
                 m->SetSeqNo(v.SeqNo);
+                if (Config.GetSplitByPartitionKey() && v.KeyRange) {
+                    v.KeyRange->Serialize(*m->MutableKeyRange());
+                }
             }
         }
         Send(TabletActorId, result.Release());
@@ -2320,8 +2277,12 @@ void TPartition::Handle(TEvPQ::TEvGetMaxSeqNoRequest::TPtr& ev, const TActorCont
 
         auto info = SourceManager.Get(sourceId);
 
-        PQ_ENSURE(info.Offset <= (ui64)Max<i64>())("description", "Offset is too big")("offset", info.Offset);
-        PQ_ENSURE(info.SeqNo <= (ui64)Max<i64>())("description", "SeqNo is too big")("seqNo", info.SeqNo);
+        PQ_ENSURE(info.Offset <= (ui64)Max<i64>(),
+            {"description", "Offset is too big"},
+            {"offset", info.Offset});
+        PQ_ENSURE(info.SeqNo <= (ui64)Max<i64>(),
+            {"description", "SeqNo is too big"},
+            {"seqNo", info.SeqNo});
 
         protoInfo.SetSeqNo(info.SeqNo);
         protoInfo.SetOffset(info.Offset);
@@ -2338,25 +2299,6 @@ void TPartition::OnReadComplete(TReadInfo& info,
                                 const TEvPQ::TEvBlobResponse* blobResponse,
                                 const TActorContext& ctx)
 {
-    // The blob read may have started before the trim. Finish at the new cursor
-    // without returning a cached head or body gathered for the old range.
-    if (info.Offset < CdcReplicationTrimOffset) {
-        if (info.PartNo > 0) {
-            if (userInfo && info.Destination != 0) {
-                userInfo->ReadDone(ctx, ctx.Now(), 0, 0, info.ClientDC, TabletActorId,
-                                   info.IsExternalRead, GetEndOffset());
-            }
-            FinishLostMultipartRead(info, ctx);
-            return;
-        }
-        info.Offset = CdcReplicationTrimOffset;
-        info.Cached.clear();
-        info.CachedOffset = 0;
-        info.Blobs.clear();
-        info.CompactedBlobsCount = 0;
-        blobResponse = nullptr;
-    }
-
     TReadAnswer answer = info.FormAnswer(
         ctx, blobResponse, GetStartOffset(), GetEndOffset(), Partition, userInfo,
         info.Destination, GetSizeLag(info.Offset), TabletActorId, Config.GetMeteringMode(), IsActive(),
@@ -2829,7 +2771,8 @@ bool TPartition::UpdateCounters(const TActorContext& ctx, bool force) {
     }
 
     if (PartitionKeyCompactionCounters) {
-        PQ_ENSURE(Compacter)("topic", TopicName());
+        PQ_ENSURE(Compacter,
+            {"topic", TopicName()});
         auto counters = Compacter->GetCounters();
         SET_METRIC(PartitionKeyCompactionCounters, METRIC_UNCOMPACTED_SIZE_MAX, counters.UncompactedSize);
         SET_METRIC(PartitionKeyCompactionCounters, METRIC_UNCOMPACTED_SIZE_SUM, counters.UncompactedSize);
@@ -3408,7 +3351,7 @@ void TPartition::RunPersist() {
                 && encoder.NewHead.GetBatches().empty()
                 && !encoder.PartitionedBlob.IsInited();
         };
-        if (!CdcReplicationTrimTxId && GetStartOffset() == GetEndOffset() && GetMirroredOffset() > GetEndOffset()
+        if (GetStartOffset() == GetEndOffset() && GetMirroredOffset() > GetEndOffset()
             && PendingRequests.empty() && QuotaWaitingRequests.empty()
             && UserActionAndTransactionEvents.empty() && UserActionAndTxPendingWrite.empty()
             && WriteInflightSize == 0 && WriteInfosApplied.empty()
@@ -3417,7 +3360,6 @@ void TPartition::RunPersist() {
             BlobEncoder.Head.Offset = BlobEncoder.NewHead.Offset = GetMirroredOffset();
         }
 
-        PrepareCdcReplicationTrim(*PersistRequest);
         AddMessageDeduplicatorKeys(PersistRequest.Get());
         AddMetaKey(PersistRequest.Get());
 
@@ -3670,13 +3612,8 @@ TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TSimple
         }
         return result;
     } else if (t->ProposeConfig) {
-        const bool trim = ShouldTrimCdcReplication(t->ProposeConfig->Config);
         if (HasPendingCommitsOrPendingWrites()) {
             LOG_D("Wait until the operation with the config becomes the first in the queue");
-            return EProcessResult::Blocked;
-        }
-        CdcReplicationTrimPending = trim;
-        if (trim && CompactionInProgress) {
             return EProcessResult::Blocked;
         }
         t->Predicate = BeginTransactionConfig();
@@ -3689,13 +3626,8 @@ TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TSimple
         PQ_ENSURE(t->ChangeConfig);
 
         PQ_ENSURE(!ChangeConfig && !ChangingConfig);
-        const bool trim = ShouldTrimCdcReplication(t->ChangeConfig->Config);
         if (HasPendingCommitsOrPendingWrites()) {
             LOG_D("Wait until the operation with the config becomes the first in the queue");
-            return EProcessResult::Blocked;
-        }
-        CdcReplicationTrimPending = trim;
-        if (trim && CompactionInProgress) {
             return EProcessResult::Blocked;
         }
         ChangingConfig = true;
@@ -3761,7 +3693,8 @@ void TPartition::TryAppendStaleTxMetaWrites()
         return;
     }
 
-    PQ_ENSURE(StaleTxMetaInFlight.empty())("StaleTxMetaInFlight", StaleTxMetaInFlight.size());
+    PQ_ENSURE(StaleTxMetaInFlight.empty(),
+        {"staleTxMetaInFlight", StaleTxMetaInFlight.size()});
 
     while (!StaleTxMetaPending.empty()) {
         auto it = StaleTxMetaPending.begin();
@@ -3769,14 +3702,6 @@ void TPartition::TryAppendStaleTxMetaWrites()
         TStaleTxMetaEntry entry = std::move(it->second);
         StaleTxMetaPending.erase(it);
 
-        // The first managed ALTER already registered these producers. A delayed
-        // commit still needs its transaction record, while the config and producer
-        // sequence numbers belong to the installed version.
-        if (Config.HasCdcReplication() && entry.TabletConfig.Defined() && entry.TabletConfig->HasCdcReplication()
-                && entry.BootstrapConfig.Defined() && entry.BootstrapConfig->ExplicitMessageGroupsSize()
-                && Config.GetVersion() >= entry.TabletConfig->GetVersion()) {
-            entry.TabletConfig = Nothing();
-        }
         AddCmdWritePersistStaleTxMeta(entry);
         StaleTxMetaInFlight.emplace(txId, std::move(entry));
     }
@@ -3827,7 +3752,7 @@ void TPartition::AddCmdWritePersistStaleTxMeta(const TStaleTxMetaEntry& entry)
 
     const auto graph = MakePartitionGraph(*entry.TabletConfig);
     for (const auto& partition : entry.TabletConfig->GetPartitions()) {
-        const auto explicitMessageGroups = CreateExplicitMessageGroups(*entry.BootstrapConfig, *entry.PartitionsData, graph, partition.GetPartitionId());
+        const auto explicitMessageGroups = CreateExplicitMessageGroups(*entry.BootstrapConfig, *entry.PartitionsData, *entry.TabletConfig, graph, partition.GetPartitionId());
 
         TSourceIdWriter sourceIdWriter(ESourceIdFormat::Proto);
         for (const auto& [id, mg] : *explicitMessageGroups) {
@@ -4213,13 +4138,11 @@ void TPartition::RollbackTransaction(TSimpleSharedPtr<TTransaction>& t)
     } else if (t->ProposeConfig) {
         PQ_ENSURE(t->Predicate.Defined());
         ChangingConfig = false;
-        CdcReplicationTrimPending = false;
         ChangePlanStepAndTxId(t->ProposeConfig->Step, t->ProposeConfig->TxId);
     } else {
         PQ_ENSURE(t->ChangeConfig);
         ChangeConfig = nullptr;
         ChangingConfig = false;
-        CdcReplicationTrimPending = false;
     }
 
     ScheduleReplyTxDone(t->Tx->Step, t->Tx->TxId, std::move(t->CommitSpan));
@@ -4280,7 +4203,6 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
     WriteCycleSizeEstimate = 0;
 
     if (ChangeConfig) {
-        CompleteCdcReplicationTrim();
         EndChangePartitionConfig(std::move(ChangeConfig->Config),
                                  PendingExplicitMessageGroups,
                                  ChangeConfig->TopicConverter,
@@ -4322,7 +4244,7 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
                 }
                 UsersInfoStorage->SetImportant(userInfo, actual->Important, actual->AvailabilityPeriod);
             }
-            if (ImporantOrExtendedAvailabilityPeriod(userInfo) && ShouldClampConsumerOffset(userInfo.Offset)) {
+            if (ImporantOrExtendedAvailabilityPeriod(userInfo) && userInfo.Offset < (i64)GetStartOffset()) {
                 userInfo.Offset = GetStartOffset();
             }
 
@@ -4370,11 +4292,14 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
         }
     }
 
-    if (replicationSessionEstablished) {
+    if (replicationSessionEstablished || ctx.Now() - LastOffsetsSnapshotSentTime > GetOffsetsSnapshotSendInterval(ctx)) {
         SendOffsetsToReplicationConsumer(ctx);
+        LastOffsetsSnapshotSentTime = ctx.Now();
     } else if (!changedUsers.empty()) {
         SendOffsetsToReplicationConsumer(ctx, changedUsers);
+        LastOffsetsSnapshotSentTime = ctx.Now();
     }
+
     ChangeConfigActs.clear();
     AnswerCurrentReplies(ctx);
 
@@ -4395,7 +4320,8 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
                                           NPersQueue::TTopicConverterPtr topicConverter,
                                           const TActorContext& ctx)
 {
-    bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config);
+    bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config)
+        || Config.GetSplitByPartitionKey() != config.GetSplitByPartitionKey();
 
     TVector<TString> consumersToResendOffsets;
     for (const auto& consumer : config.GetConsumers()) {
@@ -4488,12 +4414,6 @@ TString TPartition::GetKeyConfig() const
     return Sprintf("_config_%u", Partition.InternalPartitionId);
 }
 
-TString TPartition::GetCdcReplicationTrimKey() const {
-    // Separate from ordinary metadata writes, including writes by older tablets.
-    const TKeyPrefix prefix{TKeyPrefix::TypeMeta, Partition};
-    return TString(prefix.Data(), prefix.Size()) + "/cdc-trim";
-}
-
 void TPartition::ChangePlanStepAndTxId(ui64 step, ui64 txId)
 {
     PlanStep = step;
@@ -4521,8 +4441,10 @@ TPartition::EProcessResult TPartition::PreProcessImmediateTx(TTransaction& t,
             continue; //Write operation - handled separately via WriteInfo
         }
 
-        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>())("Unexpected begin offset", GetReadCommitOffsetsBegin(operation));
-        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>())("Unexpected end offset", GetReadCommitOffsetsEnd(operation));
+        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>(),
+            {"unexpectedBeginOffset", GetReadCommitOffsetsBegin(operation)});
+        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>(),
+            {"unexpectedEndOffset", GetReadCommitOffsetsEnd(operation)});
 
         const TString& user = GetReadConsumer(operation);
         if (TxAffectedConsumers.contains(user)) {
@@ -4582,8 +4504,10 @@ void TPartition::ExecImmediateTx(TTransaction& t)
             continue; //Write operation - handled separately via WriteInfo
         }
 
-        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>())("Unexpected begin offset", GetReadCommitOffsetsBegin(operation));
-        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>())("Unexpected end offset", GetReadCommitOffsetsEnd(operation));
+        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>(),
+            {"unexpectedBeginOffset", GetReadCommitOffsetsBegin(operation)});
+        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>(),
+            {"unexpectedEndOffset", GetReadCommitOffsetsEnd(operation)});
 
         const TString& user = GetReadConsumer(operation);
         if (!PendingUsersInfo.contains(user) && AffectedUsers.contains(user)) {
@@ -4831,10 +4755,6 @@ void TPartition::CommitUserAct(TEvPQ::TEvSetClientInfo& act) {
 
     //request in correct session - make it
 
-    if (act.ResetOffsetReply) {
-        act.Offset = Max(act.Offset, CdcReplicationTrimOffset);
-    }
-
     ui64 offset = (act.Type == TEvPQ::TEvSetClientInfo::ESCI_OFFSET ? act.Offset : userInfo.Offset);
 
     if (strictCommitOffset && act.Offset < GetStartOffset()) {
@@ -4853,7 +4773,8 @@ void TPartition::CommitUserAct(TEvPQ::TEvSetClientInfo& act) {
         );
     }
 
-    PQ_ENSURE(offset <= (ui64)Max<i64>())("Offset is too big", offset);
+    PQ_ENSURE(offset <= (ui64)Max<i64>(),
+        {"tooBigOffset", offset});
 
     const ui64 maxOffset = act.ResetOffsetReply ? GetAcceptedEndOffset() : GetEndOffset();
     if (offset > maxOffset) {
@@ -4976,7 +4897,8 @@ void TPartition::EmulatePostProcessUserAct(const TEvPQ::TEvSetClientInfo& act,
             FailStaleSessionReadRequests(user, ctx);
         }
 
-        PQ_ENSURE(offset <= (ui64)Max<i64>())("Unexpected Offset", offset);
+        PQ_ENSURE(offset <= (ui64)Max<i64>(),
+            {"unexpectedOffset", offset});
         LOG_D(
             "Topic partition user is set to (startOffset session",
             {"topicName", TopicName()},
@@ -5437,14 +5359,11 @@ void TPartition::Handle(NQuoterEvents::TEvQuotaCountersUpdated::TPtr& ev, const 
     }
 }
 
-bool TPartition::IsCdcReplicationTopic() const {
-    return Config.HasCdcReplication() || CdcReplicationTrimTxId
-        || (ChangeConfig && ChangeConfig->Config.HasCdcReplication());
-}
-
-bool TPartition::IsCurrentMirrorer(const TActorId& sender) const {
-    return Mirrorer && sender == Mirrorer->Actor
-        && (!ChangeConfig || MirroringEnabled(ChangeConfig->Config));
+TActorId TPartition::GetActiveMirrorer() const {
+    if (Mirrorer && (!ChangeConfig || MirroringEnabled(ChangeConfig->Config))) {
+        return Mirrorer->Actor;
+    }
+    return {};
 }
 
 void TPartition::CreateMirrorerActor() {
@@ -5455,10 +5374,8 @@ void TPartition::CreateMirrorerActor() {
 
 void TPartition::DestroyMirrorer() {
     if (Mirrorer) {
-        if (IsCdcReplicationTopic()) {
-            PendingReplicationData.reset();
-            ReplicationDataNeedsApply = false;
-        }
+        PendingReplicationData.reset();
+        ReplicationDataNeedsApply = false;
         Send(Mirrorer->Actor, new TEvents::TEvPoisonPill());
         Mirrorer.Reset();
     }
@@ -5596,17 +5513,23 @@ void TPartition::AddCmdDeleteRangeForAllKeys(TEvKeyValue::TEvRequest& request)
 
 void TPartition::ScheduleNegativeReply(const TEvPQ::TEvSetClientInfo&)
 {
-    PQ_ENSURE(false)("reason", "The supportive partition does not accept read operations")("topic", TopicName());
+    PQ_ENSURE(false,
+        {"reason", "The supportive partition does not accept read operations"},
+        {"topic", TopicName()});
 }
 
 void TPartition::ScheduleNegativeReply(const TEvPersQueue::TEvProposeTransaction&)
 {
-    PQ_ENSURE(false)("reason", "The supportive partition does not accept immediate transactions")("topic", TopicName());
+    PQ_ENSURE(false,
+        {"reason", "The supportive partition does not accept immediate transactions"},
+        {"topic", TopicName()});
 }
 
 void TPartition::ScheduleNegativeReply(const TTransaction&)
 {
-    PQ_ENSURE(false)("reason", "The supportive partition does not accept distribute transactions")("topic", TopicName());
+    PQ_ENSURE(false,
+        {"reason", "The supportive partition does not accept distribute transactions"},
+        {"topic", TopicName()});
 }
 
 void TPartition::ScheduleNegativeReply(const TMessage& msg)

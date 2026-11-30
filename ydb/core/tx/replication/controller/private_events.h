@@ -50,22 +50,11 @@ struct TEvPrivate {
         EvCancelCreateStream,
         EvCancelDropStream,
         EvExpireWorkerLag,
-        EvCdcTrimVerified,
 
         EvEnd,
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE)");
-
-    struct TEvCdcTrimVerified: public TEventLocal<TEvCdcTrimVerified, EvCdcTrimVerified> {
-        const bool Success;
-        const TString Error;
-
-        explicit TEvCdcTrimVerified(TString error = {})
-            : Success(error.empty())
-            , Error(std::move(error))
-        {}
-    };
 
     struct TEvDiscoveryTargetsResult: public TEventLocal<TEvDiscoveryTargetsResult, EvDiscoveryTargetsResult> {
         struct TAddEntry {
@@ -175,7 +164,7 @@ struct TEvPrivate {
         const TPathId DstPathId;
         const bool WaitingImport = false;
         bool PreparingCdc = false;
-        // A direct DROP may finish this child when the reserved CREATE cannot own a stream.
+        // The reserved CREATE cannot own a stream, so DROP or FORCE DONE can finish this child.
         bool CdcStreamAbsent = false;
         // An invalid DstPathId carries prepared CDC creation; persist it before local CREATE.
         // A completed creation carries the identities and reset definition to persist before START.

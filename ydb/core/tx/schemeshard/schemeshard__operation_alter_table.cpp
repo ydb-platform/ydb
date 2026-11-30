@@ -79,10 +79,10 @@ TString CheckCdcActivation(const TTxTransaction& tx, const TPath& tablePath, TOp
     if (!expectedOwner.OwnerId || !expectedOwner.LocalPathId
         || !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) != expectedOwner
         || config.GetMode() != TConfig::REPLICATION_MODE_READ_ONLY
-        || config.GetConsistencyLevel() != TConfig::CONSISTENCY_LEVEL_ROW
+        || !EqualToOneOf(config.GetConsistencyLevel(), TConfig::CONSISTENCY_LEVEL_ROW, TConfig::CONSISTENCY_LEVEL_GLOBAL)
         || EqualToOneOf(config.GetImportState(), TConfig::WAITING_IMPORT, TConfig::IMPORTING))
     {
-        return "CDC activation requires the exact owner of a read-only ROW replica";
+        return "CDC activation requires the exact owner of a read-only replica";
     }
 
     THashSet<TPathId> selected;
@@ -115,7 +115,7 @@ TString CheckCdcActivation(const TTxTransaction& tx, const TPath& tablePath, TOp
         }
         const auto topic = context.SS->Topics.at(topicPath.Base()->PathId);
         const auto topicConfig = topic->GetTabletConfig();
-        if (topic->AlterData || !topicConfig.HasCdcReplication() || topicConfig.GetReplicationSourceConsumer().empty()
+        if (topic->AlterData || !topicConfig.GetCdcReplication() || topicConfig.GetReplicationSourceConsumer().empty()
             || topicConfig.GetPartitionConfig().HasMirrorFrom())
         {
             return "CDC activation requires a managed stream topic with mirroring stopped";
@@ -557,8 +557,6 @@ public:
 
         txState->ClearShardsInProgress();
 
-        const auto& description = context.SS->Tables.at(txState->TargetPathId)->AlterData->TableDescriptionFull;
-        const bool activateCdcStreams = description.Defined() && description->ActivateCdcStreamsSize();
         for (ui32 i = 0; i < txState->Shards.size(); ++i) {
             auto idx = txState->Shards[i].Idx;
             auto datashardId = context.SS->ShardInfos[idx].TabletID;
@@ -570,9 +568,6 @@ public:
             const auto seqNo = context.SS->StartRound(*txState);
             const auto txBody = context.SS->FillAlterTableTxBody(txState->TargetPathId, idx, seqNo);
             auto event = context.SS->MakeDataShardProposal(txState->TargetPathId, OperationId, txBody, context.Ctx);
-            if (activateCdcStreams) {
-                event->Record.SetTxKind(NKikimrTxDataShard::TX_KIND_CDC_HANDOFF);
-            }
             context.OnComplete.BindMsgToPipe(OperationId, datashardId, idx, event.Release());
         }
 
@@ -947,6 +942,7 @@ public:
         bool hasLegacyReplicationStream = false;
         bool hasSchemaReplicationStream = false;
         bool hasSchemaCdcStream = false;
+        bool hasKeyRangeCdcStream = false;
         if (path.Base()->GetAliveChildren()) {
             for (const auto& [_, childPathId] : path.Base()->GetChildren()) {
                 Y_ABORT_UNLESS(context.SS->PathsById.contains(childPathId));
@@ -959,6 +955,7 @@ public:
                 Y_ABORT_UNLESS(context.SS->CdcStreams.contains(childPathId));
                 const auto& stream = context.SS->CdcStreams.at(childPathId);
                 hasSchemaCdcStream |= stream->SchemaChanges;
+                hasKeyRangeCdcStream |= stream->HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange;
 
                 if (!childPath->AsyncReplication.IsDefined()) {
                     continue;
@@ -982,6 +979,12 @@ public:
         }
 
         Y_ABORT_UNLESS(alterData->AlterVersion == table->AlterVersion + 1);
+
+        if (hasKeyRangeCdcStream && alterData->KeyColumnIds.size() > table->KeyColumnIds.size()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "Key columns cannot be added to a table with a key range CDC stream");
+            return result;
+        }
 
         if (hasSchemaCdcStream) {
             for (const auto& family : alterData->PartitionConfigFull().GetColumnFamilies()) {

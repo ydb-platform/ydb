@@ -67,7 +67,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         if (Ev->Get()->IsSuccess()) {
             const bool removing = Replication->GetState() == TReplication::EState::Removing;
-            if (auto* cdc = GetCdcTarget(target); cdc
+            if (auto* cdc = TTargetCdc::Cast(target); cdc
                 && (removing || Replication->GetDesiredState() == TReplication::EState::Done))
             {
                 if (!cdc->OnDstAltered(db, ctx)) {
@@ -81,12 +81,18 @@ public:
             }
             target->UpdateConfig(Replication->GetConfig());
 
+            // A destination success says nothing about the source: while the stream is failed,
+            // its issue is still the live one and PAUSE never resets it.
+            if (target->GetStreamState() != TReplication::EStreamState::Error) {
+                target->SetIssue({});
+            }
+
             YDB_LOG_NOTICE_CTX(ctx, "Target dst altered",
                 {"rid", rid},
                 {"tid", tid});
 
             if (target->GetDstState() == TReplication::EDstState::Done) {
-                FinishCdcChildren(*Replication, tid, db);
+                Replication->FinishCdcChildren(tid, db);
             }
 
             if (!removing && Replication->CheckAlterDone()) {
@@ -120,7 +126,7 @@ public:
         );
 
         const auto desiredState = Replication->GetDesiredState();
-        const bool progressCdcParent = GetCdcTarget(target) && Ev->Get()->IsSuccess()
+        const bool progressCdcParent = TTargetCdc::Cast(target) && Ev->Get()->IsSuccess()
             && (desiredState == TReplication::EState::Ready || desiredState == TReplication::EState::Done);
         if (!progressCdcParent && Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Removing)

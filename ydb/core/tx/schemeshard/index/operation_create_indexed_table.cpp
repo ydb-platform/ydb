@@ -253,10 +253,6 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
                     return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed,
                         "HNSW index support is disabled (EnableHnswIndex)")};
                 }
-                if (indexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
-                    return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed,
-                        "HNSW index implementation is not available yet (SQL support)")};
-                }
                 TString msg;
                 auto& treeSettings = indexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw
                     ? *indexDescription.MutableHnswIndexDescription()->MutableSettings()
@@ -449,7 +445,13 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
                         == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
                     && GetIndexType(indexDescription) != NKikimrSchemeOp::EIndexTypeGlobalAsync)
             {
-                implTableDesc.MutableReplicationConfig()->CopyFrom(baseTableDescription.GetReplicationConfig());
+                auto& replicationConfig = *implTableDesc.MutableReplicationConfig();
+                replicationConfig.CopyFrom(baseTableDescription.GetReplicationConfig());
+                if (tx.GetInternal() && indexedTable.GetPrepareCdc()
+                    && replicationConfig.GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTING)
+                {
+                    replicationConfig.ClearImportState();
+                }
             }
 
             auto scheme = TransactionTemplate(

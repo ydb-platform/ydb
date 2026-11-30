@@ -116,6 +116,7 @@ message TReplicationConfig {
             optional uint64 Id = 4;
             optional uint32 LagMilliSeconds = 5;
             optional float InitialScanProgress = 6; // pencentage
+            repeated Ydb.Issue.IssueMessage Issues = 7;
         }
 
         repeated TTarget Targets = 1;
@@ -180,6 +181,8 @@ message TReplicationConfig {
     optional EBootstrapMode Bootstrap = 13;
     // The controller records this at CREATE so target discovery can resume after a restart.
     optional bool ReplicateChangefeeds = 14 [default = false];
+    // Mirror topic data and consumer offsets independently of global table commits.
+    optional bool AllowRowForTopicsInGlobal = 15 [default = false];
 
     reserved 6; // InitialSync
 }

@@ -147,7 +147,10 @@ struct TTransaction {
 };
 class TPartitionCompaction;
 
-#define PQ_ENSURE(condition) AFL_ENSURE(condition)("tablet_id", TabletId)("partition_id", Partition)
+#define PQ_ENSURE(condition, ...) YDB_LOG_ENSURE(condition, \
+    {"tabletId", TabletId},                                 \
+    {"partitionId", Partition},                             \
+    __VA_ARGS__)
 
 class TPartition : public TBaseTabletActor<TPartition> {
     friend TInitializer;
@@ -235,8 +238,7 @@ private:
                                NPersQueue::NErrorCode::EErrorCode errorCode);
     void CreateMirrorerActor();
     void DestroyMirrorer();
-    bool IsCdcReplicationTopic() const;
-    bool IsCurrentMirrorer(const TActorId& sender) const;
+    TActorId GetActiveMirrorer() const;
     void NotifyMirrorerPersistDone();
     void DoRead(TEvPQ::TEvRead::TPtr&& ev, TDuration waitQuotaTime, const TActorContext& ctx);
     void FillReadFromTimestamps(const TActorContext& ctx);
@@ -322,7 +324,6 @@ private:
     bool ProcessHasDataRequest(const THasDataReq& request, const TActorContext& ctx);
     void FailStaleSessionReadRequests(const TString& user, const TActorContext& ctx);
     void ProcessRead(const TActorContext& ctx, TReadInfo&& info, const ui64 cookie, bool subscription);
-    void FinishLostMultipartRead(const TReadInfo& info, const TActorContext& ctx);
     void ProcessReserveRequests(const TActorContext& ctx);
     void ProcessTimestampRead(const TActorContext& ctx);
     void ProcessTimestampsForNewData(const ui64 prevEndOffset, const TActorContext& ctx);
@@ -342,9 +343,6 @@ private:
     void UpdateAvailableSize(const TActorContext& ctx);
 
     void AddMetaKey(TEvKeyValue::TEvRequest* request);
-    bool ShouldTrimCdcReplication(const NKikimrPQ::TPQTabletConfig& config) const;
-    void PrepareCdcReplicationTrim(TEvKeyValue::TEvRequest& request);
-    void CompleteCdcReplicationTrim();
     void CheckHeadConsistency() const;
     void CheckTimestampsOrderInZones(TStringBuf validateReason = {}) const;
     void HandlePendingRequests(const TActorContext& ctx);
@@ -530,7 +528,6 @@ private:
                                   NPersQueue::TTopicConverterPtr topicConverter,
                                   const TActorContext& ctx);
     TString GetKeyConfig() const;
-    TString GetCdcReplicationTrimKey() const;
 
     void Initialize(const TActorContext& ctx);
     template <typename T>
@@ -1043,11 +1040,6 @@ private:
     TVector<THolder<TEvPQ::TEvSetClientInfo>> ChangeConfigActs;
     bool ChangingConfig = false;
     bool SendChangeConfigReply = true;
-
-    ui64 CdcReplicationTrimTxId = 0;
-    ui64 CdcReplicationTrimOffset = 0;
-    std::optional<ui64> PendingCdcReplicationTrimOffset;
-    bool CdcReplicationTrimPending = false;
     TMessageQueue Responses;
     ui64 CurrentBatchSize = 0;
 
@@ -1066,6 +1058,7 @@ private:
     ui64 PQRBCookie = 0;
     std::optional<TEvPQ::TEvReplicationData::TPtr> PendingReplicationData;
     bool ReplicationDataNeedsApply = false;
+    TInstant LastOffsetsSnapshotSentTime;
 
     THashMap<TString, NKikimr::NPQ::TOwnerInfo> Owners;
     THashSet<TActorId> OwnerPipes;
@@ -1244,6 +1237,7 @@ private:
     void ScheduleNegativeReply(const TMessage& msg);
 
     void SendOffsetsToReplicationConsumer(const TActorContext& ctx, TConstArrayRef<const TUserInfo*> userInfos = {});
+    TDuration GetOffsetsSnapshotSendInterval(const TActorContext& ctx) const;
     void RestoreReadSessionActor(TUserInfo& userInfo, const TString& sessionId,
                                 const TActorId& readSessionActor, const TActorContext& ctx);
 
@@ -1318,7 +1312,6 @@ private:
     void TryCorrectStartOffset(TMaybe<ui64> offset);
 
     ui64 GetStartOffset() const;
-    bool ShouldClampConsumerOffset(i64 offset) const;
     ui64 GetEndOffset() const;
     ui64 GetMirroredOffset() const;
     // EndOffset is the last persisted offset. Accepted writes can sit in NewHead
@@ -1471,11 +1464,6 @@ inline ui64 TPartition::GetStartOffset() const {
         return BlobEncoder.StartOffset;
     }
     return CompactionBlobEncoder.StartOffset;
-}
-
-inline bool TPartition::ShouldClampConsumerOffset(i64 offset) const {
-    return offset < static_cast<i64>(GetStartOffset())
-        && (!CdcReplicationTrimTxId || offset >= static_cast<i64>(CdcReplicationTrimOffset));
 }
 
 inline ui64 TPartition::GetEndOffset() const {

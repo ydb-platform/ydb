@@ -1,6 +1,7 @@
 #include "logging.h"
 #include "private_events.h"
 #include "target_discoverer.h"
+#include "target_cdc.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
@@ -161,9 +162,11 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             if (CdcOwner) {
                 target.CdcStreams = result.GetTableDescription().GetChangefeedDescriptions();
                 EraseIf(target.CdcStreams, [](const auto& stream) {
-                    return stream.GetFormat() == NYdb::NTable::EChangefeedFormat::Unknown
-                        || stream.GetAttributes().contains("__async_replication");
+                    return !TTargetCdc::IsUserStream(stream);
                 });
+                if (!target.CdcStreams.empty() && !AllowsTopicMirroring()) {
+                    return RejectTarget(ev->Cookie, "Mirroring changefeeds in GLOBAL replication requires AllowRowForTopicsInGlobal");
+                }
             }
 
             YDB_LOG_INFO("Add target",
@@ -296,9 +299,14 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         MaybeReply();
     }
 
+    bool AllowsTopicMirroring() const {
+        const auto& consistency = Config.GetConsistencySettings();
+        return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowForTopicsInGlobal());
+    }
+
     bool CheckTopic(const NYdb::NTopic::TTopicDescription& description, TString& error) const {
-        if (Config.GetConsistencySettings().GetLevelCase() != NKikimrReplication::TConsistencySettings::kRow) {
-            error = "Topic replication supports row consistency only";
+        if (!AllowsTopicMirroring()) {
+            error = "Mirroring topics in GLOBAL replication requires AllowRowForTopicsInGlobal";
             return false;
         }
         if (description.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()

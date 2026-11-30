@@ -202,7 +202,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
     void HandleCdcTable(const NKikimrScheme::TEvDescribeSchemeResult& record) {
         TString error;
-        if (!Cdc->CheckTable(record, PathId, SchemeShardId, Owner, error)) {
+        if (!Cdc->CheckTable(record, PathId, SchemeShardId, Consistency, Owner, error)) {
             return Error(NKikimrScheme::StatusPreconditionFailed, error);
         }
 
@@ -471,6 +471,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             NeedToCheck = true;
             TxBody.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
             TxBody.SetInternal(true);
+            TxBody.MutableCreateIndexedTable()->SetPrepareCdc(PrepareCdcTable);
             desc = TxBody.MutableCreateIndexedTable()->MutableTableDescription();
             if (!FillIndexDescription(*TxBody.MutableCreateIndexedTable(), scheme, AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), status, error)) {
                 return Error(NKikimrScheme::StatusSchemeError, error);
@@ -484,6 +485,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         desc->SetName(pathPair.second);
 
         FillReplicationConfig(*desc->MutableReplicationConfig());
+        if (PrepareCdcTable) {
+            desc->MutableReplicationConfig()->SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTING);
+        }
+
         if (scheme.indexes_size()) {
             for (auto& index : *TxBody.MutableCreateIndexedTable()->MutableIndexDescription()) {
                 // Local indexes live inside the table and have no impl tables to replicate.
@@ -549,9 +554,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
     void FillReplicationConfig(NKikimrSchemeOp::TTableReplicationConfig& replicationConfig) const {
         NController::FillReplicationConfig(replicationConfig, Mode, Consistency);
-        if (PrepareCdcTable) {
-            replicationConfig.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTING);
-        } else if (CreatePlaceholder) {
+        if (CreatePlaceholder) {
             replicationConfig.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::WAITING_IMPORT);
         }
         if (AssignOwner) {
@@ -660,6 +663,12 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
         if (Cdc) {
             const auto status = record.GetStatus();
+            // SchemeShard also uses ResourceExhausted for the per-table changefeed limit.
+            if (status == NKikimrScheme::StatusResourceExhausted
+                && record.GetReason().StartsWith("the limit of operations with tx type "))
+            {
+                return Retry();
+            }
             if (status == NKikimrScheme::StatusAlreadyExists) {
                 return AllocateTxId();
             }
@@ -1161,9 +1170,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
                 *state.MutableTopicSetup() = Cdc->Topic;
                 state.SetInitialCreateTxId(TxId);
             } else {
-                // Final validation follows a fresh allocation, with no proposal using this id.
                 Cdc->Settings.StreamPathId.ToProto(state.MutableStreamPathId());
-                state.SetTrimRequestId(TxId);
             }
         } else {
             result->PreparingCdc = PrepareCdcTable;
@@ -1232,6 +1239,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
     }
 
     void PassAway() override {
+        if (PipeCache) {
+            Send(PipeCache, new TEvPipeCache::TEvUnlink(SchemeShardId));
+        }
+
         if (const auto& actorId = std::exchange(Subscriber, {})) {
             Send(actorId, new TEvents::TEvPoison());
         }
@@ -1285,10 +1296,10 @@ public:
     }
 
     TDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy, const TString& database,
-            const TPathId& replicationPathId, ui64 rid, ui64 tid, const TString& srcPath, TDstCdcSettings&& settings)
+            const TPathId& replicationPathId, ui64 rid, ui64 tid, const TString& srcPath, EConsistencyLevel consistency, TDstCdcSettings&& settings)
         : TDstCreator(parent, schemeShardId, proxy, replicationPathId, rid, tid,
             TReplication::ETargetKind::Topic, srcPath, {}, EReplicationMode::ReadOnly,
-            EConsistencyLevel::Row, database, true, TReplication::EState::Ready, false, {})
+            consistency, database, true, TReplication::EState::Ready, false, {})
     {
         Cdc = std::make_unique<TCdcCreation>(TCdcCreation{.Settings = std::move(settings)});
         NeedToCheck = true;
@@ -1296,8 +1307,8 @@ public:
 
     TDstCreator(const TActorId& parent, ui64 schemeShardId, const TString& database,
             const TPathId& replicationPathId, ui64 rid, ui64 tid,
-            const NKikimrReplicationController::TCdcTarget& birth)
-        : TDstCreator(parent, schemeShardId, {}, database, replicationPathId, rid, tid, {}, TDstCdcSettings{
+            EConsistencyLevel consistency, const NKikimrReplicationController::TCdcTarget& birth)
+        : TDstCreator(parent, schemeShardId, {}, database, replicationPathId, rid, tid, {}, consistency, TDstCdcSettings{
             .TablePathId = TPathId::FromProto(birth.GetTablePathId()),
             .Consumer = birth.GetTopicSetup().GetReplicationSourceConsumer(),
         })
@@ -1462,10 +1473,11 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
 
-    if (const auto* cdc = GetCdcTarget(target)) {
+    if (const auto* cdc = TTargetCdc::Cast(target)) {
+        const auto consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings());
         if (cdc->GetCdc().HasInitialCreateTxId()) {
             return new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
-                replication->GetPathId(), replication->GetId(), targetId, cdc->GetCdc());
+                replication->GetPathId(), replication->GetId(), targetId, consistency, cdc->GetCdc());
         }
         const auto* table = replication->FindTarget(cdc->GetCdc().GetParentTargetId());
         Y_ABORT_UNLESS(table && table->GetDstPathId());
@@ -1476,7 +1488,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         };
         return new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
             replication->GetDatabase(), replication->GetPathId(), replication->GetId(), targetId,
-            target->GetSrcPath(), std::move(settings));
+            target->GetSrcPath(), consistency, std::move(settings));
     }
 
     if (target->GetKind() == TReplication::ETargetKind::Topic) {

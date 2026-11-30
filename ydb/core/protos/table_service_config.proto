@@ -91,6 +91,13 @@ message TTableServiceConfig {
         // RM/ArenaBurstGrows. The free part counts against the kqp queue limit like the usage.
         optional uint64 MemoryArenaMinFreeSize = 37 [default = 33554432];   // 32 MiB
         optional uint64 MemoryArenaMaxFreeSize = 38 [default = 134217728];  // 128 MiB
+        // Pure compute tasks (no sources, sinks, scans, HDRF accounting) put each TaskRunner->Run() into a node queue
+        // that the anonymous compute actors of the user pool execute, one actor runs many tasks in a row.
+        optional bool EnableAnonymousComputeActors = 39 [default = false];
+        // 0 means the number of the user pool threads
+        optional uint32 AnonymousComputeActorsCount = 40 [default = 0];
+        // an anonymous compute actor keeps taking runs till the budget is spent, then lets the pool run others
+        optional uint64 AnonymousComputeActorActivationBudgetUs = 41 [default = 2000];
     }
 
     message TSpillingServiceConfig {

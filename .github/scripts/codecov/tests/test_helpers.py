@@ -774,7 +774,8 @@ class WorkflowContractTest(unittest.TestCase):
             ".github/codecov.yml",
         ]
         triggers = config["true"]
-        self.assertEqual(triggers["pull_request_target"]["paths"], expected_paths)
+        pr_paths = [p for p in expected_paths if p != "!ydb/apps/ydb/experimental/**"]
+        self.assertEqual(triggers["pull_request_target"]["paths"], pr_paths)
         self.assertEqual(triggers["push"]["paths"], expected_paths)
         self.assertEqual(triggers["pull_request_target"]["branches"], ["main"])
         self.assertEqual(triggers["push"]["branches"], ["main"])

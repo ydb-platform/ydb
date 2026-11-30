@@ -107,7 +107,10 @@ class WorkflowScopeTest(unittest.TestCase):
         for event, trigger in events.items():
             with self.subTest(event=event):
                 self.assertEqual(trigger["branches"], ["main"])
-                self.assertEqual(trigger["paths"], PRODUCT_PATHS)
+                expected_paths = PRODUCT_PATHS if event == "push" else [
+                    pattern for pattern in PRODUCT_PATHS if pattern != "!ydb/apps/ydb/experimental/**"
+                ]
+                self.assertEqual(trigger["paths"], expected_paths)
                 self.assertNotIn("paths-ignore", trigger)
                 self.assertNotIn("branches-ignore", trigger)
         self.assertEqual(
@@ -130,7 +133,6 @@ class WorkflowScopeTest(unittest.TestCase):
             ".github/workflows/build.yml", ".github/scripts/unrelated_helper.py",
             ".github/config/muted_ya.txt", ".github/codecov.yml.bak",
             "ydb/apps/ydbx/main.cpp", "ydb/public/sdk/cppx/client.cpp",
-            "ydb/apps/ydb/experimental/ydb/main.cpp",
             "ydb/public/lib/ydb_clix/main.cpp", "ydb/library/workloads/main.cpp",
         ]
         for path in paths:
@@ -138,6 +140,19 @@ class WorkflowScopeTest(unittest.TestCase):
                 with self.subTest(path=path, patterns=patterns):
                     self.assertFalse(path_is_selected(path, patterns))
         result = self.run_decide_step(paths)
+        self.assertEqual(json.loads(result["matrix"]), [])
+        self.assertEqual(result["should_run"], "false")
+
+    def test_reverting_stable_cli_changes_admits_pr_update_and_skips_coverage(self) -> None:
+        experimental = "ydb/apps/ydb/experimental/ydb/main.cpp"
+        self.assertEqual(
+            json.loads(self.run_decide_step(["ydb/apps/ydb/main.cpp", experimental])["matrix"]),
+            ["cli"],
+        )
+        events = self.product["on"]
+        self.assertTrue(path_is_selected(experimental, events["pull_request_target"]["paths"]))
+        self.assertFalse(path_is_selected(experimental, events["push"]["paths"]))
+        result = self.run_decide_step([experimental])
         self.assertEqual(json.loads(result["matrix"]), [])
         self.assertEqual(result["should_run"], "false")
 

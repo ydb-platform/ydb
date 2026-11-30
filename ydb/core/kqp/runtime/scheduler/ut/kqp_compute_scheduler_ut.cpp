@@ -528,8 +528,8 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         /*
             Scenario:
             - 1 database with 1 pool that has 3 queries with demand 2
-            - CPU limit is greater than sum of demands so each database and pool should have CpuFairShare equal to demand,
-              and each query gets the whole CpuFairShare of the pool
+            - Demand fits, so the only database and pool receive the whole CPU limit.
+              Each active query inherits the pool's fair-share.
             - MaxDemand for pools and databases is a sum of children's max demands
         */
 
@@ -562,18 +562,18 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         for (const auto& query : queries) {
             auto querySnapshot = query->GetSnapshot();
             UNIT_ASSERT(querySnapshot);
-            UNIT_ASSERT_VALUES_EQUAL(querySnapshot->CpuFairShare, kNQueries * kQueryDemand);
+            UNIT_ASSERT_VALUES_EQUAL(querySnapshot->CpuFairShare, kCpuLimit);
         }
 
         auto* poolSnapshot = queries[0]->GetSnapshot()->GetParent();
         UNIT_ASSERT(poolSnapshot);
         UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->CpuMaxDemand.load(), kNQueries * kQueryDemand);
-        UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->CpuFairShare, kNQueries * kQueryDemand);
+        UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->CpuFairShare, kCpuLimit);
 
         auto* databaseSnapshot = poolSnapshot->GetParent();
         UNIT_ASSERT(databaseSnapshot);
         UNIT_ASSERT_VALUES_EQUAL(databaseSnapshot->CpuMaxDemand.load(), kNQueries * kQueryDemand);
-        UNIT_ASSERT_VALUES_EQUAL(databaseSnapshot->CpuFairShare, kNQueries * kQueryDemand);
+        UNIT_ASSERT_VALUES_EQUAL(databaseSnapshot->CpuFairShare, kCpuLimit);
     }
 
     /* Scenario:
@@ -797,7 +797,7 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         UNIT_ASSERT_VALUES_EQUAL(databaseSnapshot->CpuFairShare, kCpuLimit);
     }
 
-    Y_UNIT_TEST(FairShareIsCappedByDemand) {
+    Y_UNIT_TEST(ContestedFairShareIsCappedByDemand) {
         /*
             Scenario:
             - 1 database with 2 pools, the demand exceeds the CPU limit
@@ -939,9 +939,9 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
 
     /* Scenario:
         - 2 databases with 3 and 2 pools respectively, each having 1 or 2 queries
-        - The total demand is under the CPU limit, so every database and pool gets exactly its demand
-          (the weights don't matter without contention), and every query - the whole CpuFairShare of its pool
-        - The root distributes only the total demand, not the whole CPU limit
+        - Demand totals 14 of 20 CPUs. The databases get 3 idle CPUs each on top of demand.
+        - db1 splits its headroom equally among three pools; db2 splits its three slots as 2 and 1.
+          Each active query inherits its pool's share.
     */
     Y_UNIT_TEST(MultipleDatabasesPoolsQueries) {
         constexpr ui64 kCpuLimit = 20;
@@ -992,10 +992,10 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
 
         // this is queries indices corresponding to each pool
         std::vector<ui64> queriesForPoolsIndices = {0, 2, 3, 4, 6};
-        std::vector<ui64> poolFairShares = {4, 2, 2, 5, 1};
-        std::vector<ui64> databaseFairShares = {8, 6};
+        std::vector<ui64> poolFairShares = {5, 3, 3, 7, 2};
+        std::vector<ui64> databaseFairShares = {11, 9};
 
-        const std::vector<ui64> fairShares = {4, 4, 2, 2, 5, 5, 1};
+        const std::vector<ui64> fairShares = {5, 5, 3, 3, 7, 7, 2};
         for (size_t i = 0; i < queries.size(); ++i) {
             const auto& query = queries[i];
             auto querySnapshot = query->GetSnapshot();
@@ -1032,7 +1032,7 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         /*
             Scenario:
             - UpdateFairShare with no queries shouldn't throw exception
-            - With zero demand all nodes even the root should have CpuFairShare 0
+            - With zero demand the pool receives the idle CPU, but a query without tasks gets no share
         */
         constexpr ui64 kCpuLimit = 12;
 
@@ -1060,15 +1060,16 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
 
         auto* poolSnapshot = querySnapshot->GetParent();
         UNIT_ASSERT(poolSnapshot);
-        UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->CpuFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->CpuMaxDemand.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->CpuFairShare, kCpuLimit);
 
         auto* databaseSnapshot = poolSnapshot->GetParent();
         UNIT_ASSERT(databaseSnapshot);
-        UNIT_ASSERT_VALUES_EQUAL(databaseSnapshot->CpuFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(databaseSnapshot->CpuFairShare, kCpuLimit);
 
         auto* root = databaseSnapshot->GetParent();
         UNIT_ASSERT(root);
-        UNIT_ASSERT_VALUES_EQUAL(root->CpuFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(root->CpuFairShare, kCpuLimit);
     }
 
     Y_UNIT_TEST(ZeroLimits) {
@@ -1682,13 +1683,12 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         /*
             Scenario:
             - 1 database with 3 pool, each having 1 query with demand 3
-            - With 3 pool total demand is under CPU limit so CpuFairShare equals demand
+            - With 3 pools the first one gets the single idle slot on top of its demand
             - Adding one more pool with query with demand 3 should redistribute FairShares with everyone getting 10/4 = 2.5:
-              rounded down it's 2 for each, and the 2 CPUs lost on rounding are given to the first two pools
+              the rounding balances favor the second and third pools, which did not get the idle slot
             - Updating the first pool's weight to 2 once again redistribute FairShares: its proportion
               2/5 * 10 = 4 exceeds its demand, so it takes exactly 3 and the remaining 7 is split
-              between the other three pools, giving 7/3 = 2 (rounded down) to each and the lost 1 CPU to the third pool,
-              which rounded down in the previous snapshot
+              between the other three pools, with the extra slot going to the fourth pool this time
         */
         constexpr ui64 kCpuLimit = 10;
         constexpr size_t kNQueries = 3;
@@ -1718,20 +1718,20 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
 
         scheduler->UpdateFairShare();
 
-        for (const auto& query : queries) {
-            auto querySnapshot = query->GetSnapshot();
-
+        for (size_t i = 0; i < queries.size(); ++i) {
+            auto querySnapshot = queries[i]->GetSnapshot();
             UNIT_ASSERT(querySnapshot);
-            UNIT_ASSERT_VALUES_EQUAL(querySnapshot->CpuFairShare, kQueryDemand);
+            const ui64 expected = i == 0 ? kQueryDemand + 1 : kQueryDemand;
+            UNIT_ASSERT_VALUES_EQUAL(querySnapshot->CpuFairShare, expected);
 
             auto* poolSnapshot = querySnapshot->GetParent();
             UNIT_ASSERT(poolSnapshot);
-            UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->CpuFairShare, kQueryDemand);
+            UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->CpuFairShare, expected);
         }
 
         auto* databaseSnapshot = queries[0]->GetSnapshot()->GetParent()->GetParent();
         UNIT_ASSERT(databaseSnapshot);
-        UNIT_ASSERT_VALUES_EQUAL(databaseSnapshot->CpuFairShare, kNQueries * kQueryDemand);
+        UNIT_ASSERT_VALUES_EQUAL(databaseSnapshot->CpuFairShare, kCpuLimit);
 
         scheduler->AddOrUpdatePool(databaseId, "pool4", {});
         pools.emplace_back("pool4");
@@ -1753,7 +1753,7 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
             }
         };
 
-        checkFairShares({3, 3, 2, 2});
+        checkFairShares({2, 3, 3, 2});
 
         databaseSnapshot = queries[0]->GetSnapshot()->GetParent()->GetParent();
         UNIT_ASSERT(databaseSnapshot);
@@ -1761,7 +1761,7 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
 
         scheduler->AddOrUpdatePool(databaseId, "pool1", {.Weight = 2});
 
-        checkFairShares({3, 2, 3, 2});
+        checkFairShares({3, 2, 2, 3});
 
         databaseSnapshot = queries[0]->GetSnapshot()->GetParent()->GetParent();
         UNIT_ASSERT(databaseSnapshot);
@@ -1875,7 +1875,7 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         auto* pool = query->GetSnapshot()->GetParent();
         UNIT_ASSERT_VALUES_EQUAL(pool->CpuActualDemand, 2);
         UNIT_ASSERT_VALUES_EQUAL_C(pool->GetParent()->CpuActualDemand, 2, "The database sums up the actual demands of its pools");
-        UNIT_ASSERT_VALUES_EQUAL_C(pool->CpuFairShare, pool->CpuMaxDemand.load(), "The spare fair-share is given as a headroom up to the max demand");
+        UNIT_ASSERT_VALUES_EQUAL_C(pool->CpuFairShare, kCpuLimit, "The only pool gets all the idle CPU");
     }
 
     Y_UNIT_TEST(ParkedTasksWantNothing) {
@@ -2049,8 +2049,7 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         /*
             Scenario:
             - 1 database with 2 pools, both have max demand 4 while really wanting only 1 and 2
-            - The actual demands are satisfied first, and the spare CPU is given away as a headroom up to the max demand,
-              so the pools get as much as before - and can grow without waiting for the next snapshot
+            - Both pools receive their max demand, then split the remaining 4 idle CPUs equally
         */
         constexpr ui64 kCpuLimit = 12;
 
@@ -2078,8 +2077,41 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
 
         UNIT_ASSERT_VALUES_EQUAL(pool1->CpuActualDemand, 1);
         UNIT_ASSERT_VALUES_EQUAL(pool2->CpuActualDemand, 2);
-        UNIT_ASSERT_VALUES_EQUAL(pool1->CpuFairShare, 4);
-        UNIT_ASSERT_VALUES_EQUAL(pool2->CpuFairShare, 4);
+        UNIT_ASSERT_VALUES_EQUAL(pool1->CpuFairShare, 6);
+        UNIT_ASSERT_VALUES_EQUAL(pool2->CpuFairShare, 6);
+    }
+
+    Y_UNIT_TEST(IdleCpuIsSplitByWeightUpToPoolLimits) {
+        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        TComputeScheduler scheduler(counters, {.DelayParams = kDefaultDelayParams});
+        NHdrf::NStatic::TRoot config;
+        config.TotalCpuLimit = 24;
+        config.CpuLimit = 16;
+        auto& db = config.GetOrCreateDatabase("db");
+        db.GetOrCreatePool("a").Weight = 3;
+        db.GetOrCreatePool("b").Weight = 1;
+        scheduler.UpdateConfiguration(config.Clone());
+        const auto a = scheduler.AddOrUpdateQuery("db", "a", 1);
+        const auto b = scheduler.AddOrUpdateQuery("db", "b", 2);
+        const auto tasksA = CreateDemandTasks(a, 2, 1);
+        const auto tasksB = CreateDemandTasks(b, 6, 1);
+
+        auto check = [&](ui64 shareA, ui64 shareB) {
+            scheduler.UpdateFairShare();
+            const auto* poolA = a->GetSnapshot()->GetParent();
+            const auto* poolB = b->GetSnapshot()->GetParent();
+            UNIT_ASSERT_VALUES_EQUAL(poolA->CpuMaxDemand.load(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(poolB->CpuMaxDemand.load(), 6);
+            UNIT_ASSERT_VALUES_EQUAL(poolA->CpuFairShare, shareA);
+            UNIT_ASSERT_VALUES_EQUAL(poolB->CpuFairShare, shareB);
+        };
+        check(8, 8); // Demand (2, 6) plus 8 idle slots split 3:1.
+        db.GetOrCreatePool("a").CpuLimit = 5;
+        scheduler.UpdateConfiguration(config.Clone());
+        check(5, 11); // B takes the headroom A cannot use.
+        db.GetOrCreatePool("b").CpuLimit = 9;
+        scheduler.UpdateConfiguration(config.Clone());
+        check(5, 9); // Two slots cannot be allocated.
     }
 
     Y_UNIT_TEST(ActualDemandIsDividedUnderContention) {
@@ -2151,8 +2183,7 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         /*
             Scenario:
             - 1 pool with 1 query, which has 6 tasks, and only 2 of them want CPU
-            - The max demand is just the number of tasks - it's not averaged with the wanting ones anymore,
-              so the pool gets the whole headroom up to 6 without contention
+            - Max demand remains the number of tasks, even though the pool gets all 10 CPUs
         */
         constexpr ui64 kCpuLimit = 10;
 
@@ -2175,7 +2206,7 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         auto querySnapshot = query->GetSnapshot();
         UNIT_ASSERT_VALUES_EQUAL(querySnapshot->CpuMaxDemand.load(), 6);
         UNIT_ASSERT_VALUES_EQUAL(querySnapshot->CpuActualDemand, 2);
-        UNIT_ASSERT_VALUES_EQUAL(querySnapshot->GetParent()->CpuFairShare, 6);
+        UNIT_ASSERT_VALUES_EQUAL(querySnapshot->GetParent()->CpuFairShare, kCpuLimit);
     }
 
     Y_UNIT_TEST_TWIN(InitialCpuDemandRespectsAllAncestorLimits, MemoryEnabled) {
@@ -2454,12 +2485,15 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         auto query = scheduler.AddOrUpdateQuery("db", "pool", 1);
         UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->CpuMaxDemand.load(), 1);
         UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->CpuFairShare, 1);
+        const auto tasks = CreateDemandTasks(query, 4, 1);
+        scheduler.UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->CpuFairShare, 4);
     }
 
     Y_UNIT_TEST(NewQueryGetsFairShareOfItsPool) {
         /*
             Scenario:
-            - 2 pools: the first one has 1 query with 4 tasks, the second one has nothing
+            - Only the first pool is live, so it gets the whole CPU limit for its 4 tasks
             - A new query gets the fair-share of its pool from the latest snapshot right away - before its own one
             - The first query of a new pool triggers a snapshot before registration returns
         */
@@ -2483,12 +2517,12 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         auto tasks = CreateDemandTasks(query1, 4);
 
         scheduler.UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->CpuFairShare, 4);
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->CpuFairShare, kCpuLimit);
 
         auto query2 = scheduler.AddOrUpdateQuery(databaseId, "pool1", 2);
         auto query2Snapshot = query2->GetSnapshot();
         UNIT_ASSERT(query2Snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(query2Snapshot->CpuFairShare, 4);
+        UNIT_ASSERT_VALUES_EQUAL(query2Snapshot->CpuFairShare, kCpuLimit);
         UNIT_ASSERT(!query2Snapshot->GetParent());
 
         auto query3 = scheduler.AddOrUpdateQuery(databaseId, "pool2", 3);
@@ -2505,13 +2539,11 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         UNIT_ASSERT(query4->GetSnapshot());
     }
 
-    Y_UNIT_TEST(NewQueriesOfIdlePoolWaitForSnapshot) {
+    Y_UNIT_TEST(NewQueriesOfIdlePoolUseHeadroomBeforeNextSnapshot) {
         /*
             Scenario:
-            - The pool was idle in the latest snapshot, so the new queries get the minimal fair-share of the pool, and
-              it's compared with the usage of the whole pool: only one task of them all starts
+            - New queries of the previously idle pool use its headroom before another snapshot
             - The first query of a new pool triggers a snapshot with headroom up to its CPU limit
-            - The next snapshot gives the fair-share by the demand, so the rest of the tasks start
         */
         constexpr ui64 kCpuLimit = 10;
         constexpr ui64 kQueries = 3;
@@ -2534,23 +2566,16 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         std::vector<std::vector<TSchedulableTaskPtr>> newTasks;
         for (ui64 i = 0; i < kQueries; ++i) {
             auto idleQuery = scheduler.AddOrUpdateQuery(databaseId, "idle", i);
-            UNIT_ASSERT_VALUES_EQUAL(idleQuery->GetSnapshot()->CpuFairShare, 1);
+            UNIT_ASSERT_VALUES_EQUAL(idleQuery->GetSnapshot()->CpuFairShare, kCpuLimit);
             idleTasks.emplace_back(CreateDemandTasks(idleQuery, 1));
-
-            auto newQuery = scheduler.AddOrUpdateQuery(databaseId, "new", kQueries + i);
-            UNIT_ASSERT(newQuery->GetSnapshot());
-            newTasks.emplace_back(CreateDemandTasks(newQuery, 1));
+            UNIT_ASSERT(idleTasks[i][0]->TryIncreaseUsage());
         }
 
         for (ui64 i = 0; i < kQueries; ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(idleTasks[i][0]->TryIncreaseUsage(), i == 0);
+            auto newQuery = scheduler.AddOrUpdateQuery(databaseId, "new", kQueries + i);
+            UNIT_ASSERT(newQuery->GetSnapshot());
+            newTasks.emplace_back(CreateDemandTasks(newQuery, 1));
             UNIT_ASSERT(newTasks[i][0]->TryIncreaseUsage());
-        }
-
-        scheduler.UpdateFairShare();
-
-        for (ui64 i = 1; i < kQueries; ++i) {
-            UNIT_ASSERT(idleTasks[i][0]->TryIncreaseUsage());
         }
 
         for (ui64 i = 0; i < kQueries; ++i) {

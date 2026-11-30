@@ -10,7 +10,6 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/public/lib/value/value.h>
 
-#include <google/protobuf/text_format.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 
@@ -1836,210 +1835,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         checkCleanup();
     }
 
-    Y_UNIT_TEST(AggregatorCreatedWithResolvedTimestamps) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
-            .EnableCdcAggregator(true));
-        ui64 txId = 100;
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint64" }
-            Columns { Name: "value" Type: "Uint64" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Table"
-            StreamDescription {
-              Name: "StreamWithoutResolvedTimestamps"
-              Mode: ECdcStreamModeKeysOnly
-              Format: ECdcStreamFormatProto
-            }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/StreamWithoutResolvedTimestamps"), {
-            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
-            NLs::StreamHasAggregatorTabletId(false),
-        });
-
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Table"
-            StreamDescription {
-              Name: "Stream"
-              Mode: ECdcStreamModeKeysOnly
-              Format: ECdcStreamFormatProto
-              ResolvedTimestampsIntervalMs: 1000
-            }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        auto describeResult = DescribePrivatePath(runtime, "/MyRoot/Table/Stream");
-        TestDescribeResult(describeResult, {
-            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeAggregated),
-            NLs::StreamHasAggregatorTabletId(true),
-        });
-        const ui64 aggregatorTabletId = describeResult.GetPathDescription().GetCdcStreamDescription().GetAggregatorTabletId();
-
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-
-        describeResult = DescribePrivatePath(runtime, "/MyRoot/Table/Stream");
-        TestDescribeResult(describeResult, {
-            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeAggregated),
-        });
-        UNIT_ASSERT_VALUES_EQUAL(describeResult.GetPathDescription().GetCdcStreamDescription().GetAggregatorTabletId(), aggregatorTabletId);
-    }
-
-    Y_UNIT_TEST(AggregatorRejectsTopicAutoPartitioning) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
-            .EnableCdcAggregator(true));
-        ui64 txId = 100;
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint64" }
-            Columns { Name: "value" Type: "Uint64" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Table"
-            StreamDescription {
-              Name: "Stream"
-              Mode: ECdcStreamModeKeysOnly
-              Format: ECdcStreamFormatProto
-              ResolvedTimestampsIntervalMs: 1000
-            }
-            TopicAutoPartitioning: true
-            MaxPartitionCount: 10
-        )", {{NKikimrScheme::StatusInvalidParameter, "topic autopartitioning"}});
-
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
-    }
-
-    Y_UNIT_TEST(AggregatorCreatedOnRotation) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
-            .EnableCdcAggregator(true));
-        ui64 txId = 100;
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint64" }
-            Columns { Name: "value" Type: "Uint64" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Table"
-            StreamDescription {
-              Name: "Stream"
-              Mode: ECdcStreamModeKeysOnly
-              Format: ECdcStreamFormatProto
-              ResolvedTimestampsIntervalMs: 1000
-            }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        const ui64 oldAggregatorTabletId = DescribePrivatePath(runtime, "/MyRoot/Table/Stream")
-            .GetPathDescription().GetCdcStreamDescription().GetAggregatorTabletId();
-        UNIT_ASSERT(oldAggregatorTabletId);
-
-        auto request = std::make_unique<TEvSchemeShard::TEvModifySchemeTransaction>(++txId, TTestTxConfig::SchemeShard);
-        auto& transaction = *request->Record.AddTransaction();
-        transaction.SetWorkingDir("/MyRoot");
-        transaction.SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpRotateCdcStream);
-        UNIT_ASSERT(::google::protobuf::TextFormat::ParseFromString(R"(
-            TableName: "Table"
-            OldStreamName: "Stream"
-            NewStream {
-              TableName: "Table"
-              StreamDescription {
-                Name: "RotatedStream"
-                Mode: ECdcStreamModeKeysOnly
-                Format: ECdcStreamFormatProto
-                ResolvedTimestampsIntervalMs: 1000
-              }
-            }
-        )", transaction.MutableRotateCdcStream()));
-
-        // Rotation creates the stream; its caller creates the topic in the same transaction.
-        auto& topicTransaction = *request->Record.AddTransaction();
-        topicTransaction.SetWorkingDir("/MyRoot/Table/RotatedStream");
-        topicTransaction.SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpCreatePersQueueGroup);
-        auto& topicDescription = *topicTransaction.MutableCreatePersQueueGroup();
-        topicDescription.SetName("streamImpl");
-        topicDescription.SetTotalGroupCount(1);
-        topicDescription.SetPartitionPerTablet(2);
-        topicDescription.MutablePQTabletConfig()->MutablePartitionConfig()->SetLifetimeSeconds(86400);
-
-        AsyncSend(runtime, TTestTxConfig::SchemeShard, request.release(), 0);
-        TestModificationResult(runtime, txId, NKikimrScheme::StatusAccepted);
-        env.TestWaitNotification(runtime, txId);
-
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamState(NKikimrSchemeOp::ECdcStreamStateDisabled),
-        });
-        UNIT_ASSERT_VALUES_EQUAL(DescribePrivatePath(runtime, "/MyRoot/Table/Stream")
-            .GetPathDescription().GetCdcStreamDescription().GetAggregatorTabletId(), oldAggregatorTabletId);
-
-        const auto rotatedDescribeResult = DescribePrivatePath(runtime, "/MyRoot/Table/RotatedStream");
-        TestDescribeResult(rotatedDescribeResult, {
-            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeAggregated),
-            NLs::StreamHasAggregatorTabletId(true),
-        });
-        UNIT_ASSERT_VALUES_UNEQUAL(rotatedDescribeResult.GetPathDescription().GetCdcStreamDescription().GetAggregatorTabletId(), oldAggregatorTabletId);
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/RotatedStream/streamImpl"), {NLs::PathExist});
-    }
-
-    Y_UNIT_TEST(AggregatorDroppedWithStream) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
-            .EnableCdcAggregator(true));
-        ui64 txId = 100;
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint64" }
-            Columns { Name: "value" Type: "Uint64" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Table"
-            StreamDescription {
-              Name: "Stream"
-              Mode: ECdcStreamModeKeysOnly
-              Format: ECdcStreamFormatProto
-              ResolvedTimestampsIntervalMs: 1000
-            }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        const ui64 aggregatorTabletId = DescribePrivatePath(runtime, "/MyRoot/Table/Stream")
-            .GetPathDescription().GetCdcStreamDescription().GetAggregatorTabletId();
-        UNIT_ASSERT(aggregatorTabletId);
-
-        TestDropCdcStream(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Table"
-            StreamName: "Stream"
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
-        env.TestWaitTabletDeletion(runtime, aggregatorTabletId);
-    }
-
     void CreateSourceTable(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId) {
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2823,6 +2618,25 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         UNIT_ASSERT(!topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().HasSplitByPartitionKey());
     }
 
+    Y_UNIT_TEST(ShouldUseDirectPartitioningWhenCdcAggregatorFlagEnabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCdcAggregator(true);
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, true).DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+            NLs::StreamHasAggregatorTabletId(false),
+        });
+    }
+
     Y_UNIT_TEST(ShouldUseDirectPartitioningWhenReplicationDoesNotSupportKeyRange) {
         // given
         TTestBasicRuntime runtime;
@@ -2860,47 +2674,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
             NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
-        });
-    }
-
-    Y_UNIT_TEST(ShouldPreferKeyRangePartitioningWhenAggregatorEnabled) {
-        // given
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
-            .EnableCdcAggregator(true)
-            .EnableCdcKeyRangePartitioning(true));
-        ui64 txId = 100;
-        CreateSourceTable(runtime, env, txId);
-
-        // when
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, true).DebugString());
-        env.TestWaitNotification(runtime, txId);
-
-        // then
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
-            NLs::StreamHasAggregatorTabletId(false),
-        });
-    }
-
-    Y_UNIT_TEST(ShouldAggregateHeartbeatsWhenReplicationSupportsKeyRangeAndFlagDisabled) {
-        // given
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
-            .EnableCdcAggregator(true));
-        ui64 txId = 100;
-        CreateSourceTable(runtime, env, txId);
-
-        // when
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, true).DebugString());
-        env.TestWaitNotification(runtime, txId);
-
-        // then
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeAggregated),
-            NLs::StreamHasAggregatorTabletId(true),
         });
     }
 

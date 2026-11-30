@@ -731,6 +731,33 @@ public:
         Destination.SendAsync(controllerId, new TEvents::TEvPoisonPill());
     }
 
+    void WaitDestinationPayload(const TString& payload, ui64 fromOffset = 0) {
+        using namespace NYdb::NTopic;
+        TTopicClient client(Destination.GetDriver());
+        auto reader = client.CreateReadSession(TReadSessionSettings().WithoutConsumer()
+            .AppendTopics(TTopicReadSettings(DestinationTopic).AppendPartitionIds(0)));
+        bool found = false;
+        Wait([&] {
+            auto event = reader->GetEvent();
+            if (!event) {
+                return false;
+            }
+            if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                start->Confirm(fromOffset);
+            } else if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                for (const auto& message : data->GetMessages()) {
+                    if (message.GetData() == payload) {
+                        found = true;
+                    }
+                }
+            } else if (auto* closed = std::get_if<NYdb::NTopic::TSessionClosedEvent>(&*event)) {
+                UNIT_FAIL(closed->DebugString());
+            }
+            return found;
+        }, TStringBuilder() << "destination payload '" << payload << "'");
+        UNIT_ASSERT(Destination.RunCall([&] { return reader->Close(TDuration::Seconds(10)); }));
+    }
+
     struct TMirroredMessage {
         TString Data;
         TString ProducerId;

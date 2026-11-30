@@ -58,10 +58,8 @@ Y_UNIT_TEST_SUITE(TopicMirroringFunctional) {
         // replication: neither cluster may crash, the topic pipeline must keep
         // delivering, and the table target must stay attached. Delivery of the
         // transactional payload itself is not asserted.
-        const auto endBefore = test.GetDestinationEndOffset();
         test.Write({"liveness"});
-        test.Wait([&] { return test.GetDestinationEndOffset() > endBefore; },
-            "mirror delivery after mixed transaction");
+        test.WaitDestinationPayload("liveness");
         UNIT_ASSERT_VALUES_EQUAL(test.GetSourceTableRows(), 1);
         test.CheckTableTargetAttached();
     }
@@ -92,6 +90,26 @@ Y_UNIT_TEST_SUITE(TopicMirroringFunctional) {
         test.WriteAndReadBack("before-split", 0);
 
         test.AlterSourcePartitioning(2, 4, NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp);
+        test.WaitActivePartitionCount(test.Source, test.SourceTopic, 2);
+        test.WaitActivePartitionCount(test.Destination, test.DestinationTopic, 2);
+
+        test.Write({"child-1"}, 1);
+        test.Write({"child-2"}, 2);
+        test.WaitForOffsets(1, 0, 1);
+        test.WaitForOffsets(1, 0, 2);
+        test.ReadBack({"child-1"}, 0, 1);
+        test.ReadBack({"child-2"}, 0, 2);
+    }
+
+    Y_UNIT_TEST(MirroringFollowsSourcePartitionLimitRaise) {
+        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        test.AlterSourcePartitioning(1, 1, NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp);
+        test.Start("localhost");
+        test.WriteAndReadBack("before-split", 0);
+
+        // The destination was created with max=1; raising the source limit must
+        // still let the destination follow the split.
+        test.AlterSourcePartitioning(2, 2, NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp);
         test.WaitActivePartitionCount(test.Source, test.SourceTopic, 2);
         test.WaitActivePartitionCount(test.Destination, test.DestinationTopic, 2);
 

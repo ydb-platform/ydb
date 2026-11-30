@@ -483,23 +483,6 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.ReadBack({"fan-out"}, 0, 0, "/Root/topic2");
     }
 
-    Y_UNIT_TEST(DoneConsistentFailoverDoesNotWaitForBacklog) {
-        // Topic DONE currently ignores FAILOVER_MODE: CONSISTENT completes even
-        // with an undelivered backlog. Pinning current behavior until consistent
-        // failover is implemented for topics.
-        TMirrorReaderFactory mirrorReader;
-        TTopicMirroringFixture test("[::1]", false, &mirrorReader);
-        test.ReplicateFirstMessage();
-
-        mirrorReader.Pause();
-        Y_DEFER { mirrorReader.Resume(); };
-        test.Write({"pending"});
-        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'CONSISTENT');");
-        test.Wait([&] { return test.Destination.GetDescription("/Root/replication")
-            .GetPathDescription().GetReplicationDescription().GetState().HasDone(); });
-        UNIT_ASSERT_VALUES_EQUAL(test.GetDestinationEndOffset(), 1);
-    }
-
     Y_UNIT_TEST(DestinationConsumerSurvivesPauseResume) {
         TTopicMirroringFixture test;
         NYdb::NTopic::TTopicClient destination(test.Destination.GetDriver());

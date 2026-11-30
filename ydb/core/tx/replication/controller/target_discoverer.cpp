@@ -292,6 +292,12 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             error = "Topic replication does not support partition merges yet";
             return false;
         }
+        if (strategy == NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp
+            && !AppData()->FeatureFlags.GetEnableMirroredTopicSplitMerge())
+        {
+            error = "Mirrored topic splits are disabled on the destination";
+            return false;
+        }
 
         const auto& partitions = description.GetPartitions();
         if (partitions.empty()) {

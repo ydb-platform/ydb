@@ -557,6 +557,27 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
             "does not support partition merges");
     }
 
+    Y_UNIT_TEST(TopicAdmissionRequiresMirroredSplitSupport) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableTopicReplication(true);
+        flags.FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
+        TEnv env(flags);
+
+        auto topic = MakeTopicDescription({.Name = "ScaleUp"});
+        auto& strategy = *topic->MutablePQTabletConfig()->MutablePartitionStrategy();
+        strategy.SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+        strategy.SetMaxPartitionCount(4);
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
+
+        auto config = CreateConfig({{"/Root/ScaleUp", "/Root/Replica"}});
+        config.MutableConsistencySettings()->MutableRow();
+        env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+        UNIT_ASSERT(!result->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(),
+            "Mirrored topic splits are disabled");
+    }
+
     Y_UNIT_TEST(RetryableError) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);

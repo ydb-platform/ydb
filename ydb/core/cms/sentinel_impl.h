@@ -36,6 +36,7 @@ public:
     bool IsInitialDeploymentGracePeriod() const;
 
     void SetMaintenanceStatus(EMaintenanceStatus::E status);
+    void ResetMaintenanceStatus(bool managed);
 
 private:
     const ui32& DefaultStateLimit;

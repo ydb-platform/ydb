@@ -88,9 +88,7 @@ void TColumnShard::OnAllPortionsLoaded(const TActorContext& ctx) {
         portionsCount += granule->GetPortions().size();
     }
     StartupTimeline.OnAllPortionsLoaded(portionsCount, DeferredPortionLoader.GetBatchesLoaded());
-    if (MediatorTime.Ready()) {
-        EnqueueBackgroundActivities();
-    }
+    EnqueueBackgroundActivities();
 }
 
 }   // namespace NKikimr::NColumnShard

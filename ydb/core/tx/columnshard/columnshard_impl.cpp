@@ -490,6 +490,9 @@ void TColumnShard::EnqueueBackgroundActivities() {
 
     // only for tests: the loading chains batch after batch by itself, this resumes it after the test brake
     ContinueDeferredPortionLoading(ActorContext());
+    if (!MediatorTime.Ready()) {
+        return;
+    }
     SetupCompaction({});
     SetupCleanupSchemas();
     auto snapshotHolders = GetSnapshotHolders();
@@ -525,6 +528,9 @@ void TColumnShard::SetupCompaction(const std::set<TInternalPathId>& pathIds) {
 }
 
 void TColumnShard::TryScheduleCompaction(const std::set<TInternalPathId>& pathIds) {
+    if (!MediatorTime.Ready()) {
+        return;
+    }
     if (!AppDataVerified().ColumnShardConfig.GetCompactionEnabled() ||
         !NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::Compaction)) {
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
@@ -1150,6 +1156,11 @@ void TColumnShard::Handle(TEvPrivate::TEvStartCompaction::TPtr& ev, const TActor
     StartCompaction(ev->Get()->GetGuard());
 }
 
+static bool CanReportForcedCompactionComplete(const NOlap::TGranuleMeta& granule, const bool actualizeSchema) {
+    return granule.GetLoadedKeyRanges().CoversAll() && !granule.GetOptimizerPlanner().NeedCompaction() &&
+           (!actualizeSchema || granule.IsSchemeActualizationFinished());
+}
+
 void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorContext& ctx) {
     const auto& record = ev->Get()->Record;
     const auto pathId = TPathId::FromProto(record.GetPathId());
@@ -1210,7 +1221,7 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
     // the latest request supersedes the held one: a cancelled operation's waiter must not answer for the next
     ForcedCompactionWaiter.reset();
 
-    if (!granule->GetOptimizerPlanner().NeedCompaction() && (!ForcedCompactionActualizeSchema || granule->IsSchemeActualizationFinished())) {
+    if (CanReportForcedCompactionComplete(*granule, ForcedCompactionActualizeSchema)) {
         // nothing to do: NOT_NEEDED at once; OK is for a request that waited for some work
         YDB_LOG_DEBUG("Forced compaction not needed",
             {"tablet", TabletID()},
@@ -1244,8 +1255,7 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
     if (!granule) {
         // The table has gone away (e.g. dropped): fail the pending request.
         status = NKikimrTxDataShard::TEvCompactTableResult::FAILED;
-    } else if (!granule->GetOptimizerPlanner().NeedCompaction() &&
-               (!ForcedCompactionActualizeSchema || granule->IsSchemeActualizationFinished())) {
+    } else if (CanReportForcedCompactionComplete(*granule, ForcedCompactionActualizeSchema)) {
         status = NKikimrTxDataShard::TEvCompactTableResult::OK;
     }
     if (!status) {

@@ -1,6 +1,7 @@
 #include "pqrb_ut_common.h"
 
 #include <ydb/core/persqueue/pqrb/partition_scale_manager.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/control_plane.h>

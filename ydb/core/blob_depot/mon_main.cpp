@@ -456,6 +456,10 @@ namespace NKikimr::NBlobDepot {
                                     mode = "Unknown";
                                 }
                                 BD_MON_TABLE_ROW("Mode", mode);
+                                if (Self->Config.HasBridgeGroupGeneration()) {
+                                    BD_MON_TABLE_ROW("Bridge group generation", Self->Config.GetBridgeGroupGeneration());
+                                    BD_MON_TABLE_ROW("Backup configuration revision", Self->Config.GetBackupConfigRevision());
+                                }
 
                                 auto id_formatter = [] (auto x) { return x; };
 
@@ -473,7 +477,17 @@ namespace NKikimr::NBlobDepot {
                                     BD_MON_TABLE_ROW("Cooling enabled", Self->IsDataCoolingEnabled() ? "yes" : "no");
                                     BD_MON_TABLE_ROW("HotTargetBytes", FormatByteSize(asyncMode.GetHotTargetBytes()));
                                     BD_MON_TABLE_ROW("TargetObjectBytes", FormatByteSize(asyncMode.GetTargetObjectBytes()));
+                                    BD_MON_TABLE_ROW("RepackBelowLivePercent", asyncMode.GetRepackBelowLivePercent());
                                     BD_MON_TABLE_ROW("UploadPutsInFlight", asyncMode.GetUploadPutsInFlight());
+                                    if (Self->Data->IsLoaded()) {
+                                        const ui64 hot = Self->Data->GetTotalStoredDataSize();
+                                        BD_MON_TABLE_ROW("Hot data", FormatByteSize(hot));
+                                        BD_MON_TABLE_ROW("Hot data above target", FormatByteSize(hot - Min(hot, asyncMode.GetHotTargetBytes())));
+                                        if (Self->IsHotWriteAdmissionEnabled()) {
+                                            BD_MON_TABLE_ROW("Write headroom", FormatByteSize(Self->GetHotWriteHeadroom()));
+                                            BD_MON_TABLE_ROW("Available write credit", FormatByteSize(Self->GetAvailableHotWriteBytes()));
+                                        }
+                                    }
                                 }
 
                                 BD_MON_TABLE_ROW("Endpoint", s3Settings.GetEndpoint());
@@ -653,6 +667,10 @@ document.addEventListener("DOMContentLoaded", ready);
                         KEYVALUE_UP("Data, bytes", "data", FormatByteSize(Data->GetTotalStoredDataSize()));
                         KEYVALUE_UP("Data in S3, bytes", "data_s3", FormatByteSize(Data->GetTotalS3DataSize()));
                         KEYVALUE_UP("Live S3 ranges, bytes", "s3_live_range_bytes", FormatByteSize(Data->GetTotalS3LiveBytes()));
+                        KEYVALUE_UP("Hot write credits, bytes", "hot_write_credit_bytes", FormatByteSize(
+                            TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_HOT_WRITE_CREDIT_BYTES].Get()));
+                        KEYVALUE_UP("Hot write waiters", "hot_write_waiters",
+                            TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_HOT_WRITE_WAITERS].Get());
                         KEYVALUE_UP("Cooling uploads in flight", "cooling_uploads_in_flight",
                             TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_COOLING_UPLOADS_IN_FLIGHT].Get());
                         KEYVALUE_UP("Cooling upload failures", "cooling_upload_failures",
@@ -942,6 +960,8 @@ document.addEventListener("DOMContentLoaded", ready);
             {"data", formatSize(Data->GetTotalStoredDataSize())},
             {"data_s3", formatSize(Data->GetTotalS3DataSize())},
             {"s3_live_range_bytes", formatSize(Data->GetTotalS3LiveBytes())},
+            {"hot_write_credit_bytes", formatSize(TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_HOT_WRITE_CREDIT_BYTES].Get())},
+            {"hot_write_waiters", TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_HOT_WRITE_WAITERS].Get()},
             {"cooling_uploads_in_flight", TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_COOLING_UPLOADS_IN_FLIGHT].Get()},
             {"cooling_upload_failures", TabletCounters->Cumulative()[NKikimrBlobDepot::COUNTER_COOLING_UPLOAD_FAILURES].Get()},
             {"trash_in_flight", formatSize(Data->GetInFlightTrashSize())},

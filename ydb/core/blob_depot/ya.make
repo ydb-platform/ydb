@@ -34,6 +34,7 @@ LIBRARY()
         schema.h
 
         agent.cpp
+        bridge_scan.cpp
         assimilator.cpp
         assimilator.h
         blob_depot_tablet.h
@@ -58,6 +59,7 @@ LIBRARY()
         garbage_collection.h
         given_id_range.cpp
         group_metrics_exchange.cpp
+        hot_write_admission.cpp
         mon_main.cpp
         mon_main.h
         move_data.cpp

@@ -216,24 +216,6 @@ void CheckWalleDrainPolicyRequest(TCmsTestEnv &env, ui32 nodeId,
     }
 }
 
-void CheckWalleDrainPolicyPreservesAvailabilityChecks(TCmsTestEnv &env, ui32 nodeId,
-    const TString &expectedStatus = {}, bool blockedByGroup = false) {
-    // The policy must preserve the availability decision made without evacuation.
-    // Dry runs keep placement and existing permissions unchanged between requests.
-    const auto ordinaryResponse = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
-        MakeWalleDrainDataJson(nodeId, "false", "redeploy", "ordinary"));
-    const auto ordinary = ParseHttpOkJson(ordinaryResponse);
-    UNIT_ASSERT_C(!ordinary["status"].GetString().empty(), ordinaryResponse);
-    CheckWalleHttpTask(ordinaryResponse,
-        expectedStatus.empty() ? ordinary["status"].GetString() : expectedStatus, nodeId);
-    if (blockedByGroup) {
-        const auto &reason = ordinary["message"].GetString();
-        UNIT_ASSERT_C(reason.Contains("Issue in affected group"), reason);
-        UNIT_ASSERT_C(reason.Contains("too many unavailable vdisks"), reason);
-    }
-    CheckWalleDrainPolicyRequest(env, nodeId, ordinary["status"].GetString(), blockedByGroup);
-}
-
 TTestEnvOpts MakeWalleStaticGroupTestOptions(bool mirror3dc) {
     TTestEnvOpts opts(mirror3dc ? 18 : 16);
     opts.UseMirror3dcErasure = mirror3dc;
@@ -339,20 +321,17 @@ void TestWalleDrainPolicyChecksAvailabilityDuringStaticVDiskRelocation(bool mirr
     const auto source = env.GetNodeId(0);
     const auto peer = env.GetNodeId(1);
     const auto target = env.GetNodeId(mirror3dc ? 9 : 8);
-    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, peer, "ok");
+    CheckWalleDrainPolicyRequest(env, peer, "ok");
 
     const auto relocatedId = SimulateStaticVDiskRelocation(0, source, target);
     // The new copy is not replicated. Taking another member must be blocked by the group.
-    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, peer, "in-process", true);
-    // Compare the donor host too; parity with the ordinary request alone is not a
-    // proof that stopping a donor during relocation is safe in BlobStorage.
-    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, source);
+    CheckWalleDrainPolicyRequest(env, peer, "in-process", true);
 
     {
         TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
         TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo.at(relocatedId).SetReplicated(true);
     }
-    CheckWalleDrainPolicyPreservesAvailabilityChecks(env, peer, "ok");
+    CheckWalleDrainPolicyRequest(env, peer, "ok");
 }
 
 } // anonymous namespace

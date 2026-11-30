@@ -1832,16 +1832,18 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         bool hold = true;
         bool startRequested = false;
         bool releaseRequested = false;
+        bool simulateLegacy = LegacyShard;
+        TActorId postingActor;
         TActorId replyTo;
         TAutoPtr<IEventHandle> heldReply;
         const auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvDataShard::TEvGetTableStats::EventType) {
                 auto& req = ev->Get<TEvDataShard::TEvGetTableStats>()->Record;
-                if (req.HasHnswIndexBuildId()) {
+                if (req.HasHnswProbeRound()) {
                     replyTo = ev->Sender;
                     startRequested |= req.GetHnswStartBuild();
                     releaseRequested |= req.GetHnswReleaseBuild();
-                    if (LegacyShard) {
+                    if (simulateLegacy) {
                         // Pass only the fields that a pre-upgrade DataShard understands.
                         req.ClearHnswIndexBuildId();
                         req.ClearHnswProbeRound();
@@ -1849,9 +1851,15 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                         req.ClearHnswReleaseBuild();
                     }
                 }
+            } else if (ev->GetTypeRewrite() == NSchemeShard::TEvIndexBuilder::TEvCheckHnswBuildGate::EventType) {
+                if (simulateLegacy) {
+                    return TTestActorRuntime::EEventAction::DROP;
+                }
+                postingActor = ev->Sender;
             } else if (ev->GetTypeRewrite() == TEvDataShard::TEvGetTableStatsResult::EventType && ev->Recipient == replyTo) {
                 auto& rec = ev->Get<TEvDataShard::TEvGetTableStatsResult>()->Record;
                 if (LegacyShard) {
+                    postingActor = ev->Sender;
                     UNIT_ASSERT(!rec.HasHnswIndexBuildId() && !rec.HasHnswProbeRound());
                     rec.ClearShardState();
                     rec.SetFullStatsReady(false);
@@ -1900,7 +1908,33 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         const auto result = build.ExtractValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT(startRequested && releaseRequested);
-        if (!LegacyShard) {
+        if (LegacyShard) {
+            auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(postingActor));
+            UNIT_ASSERT(shard);
+            const ui64 tableId = shard->GetUserTables().begin()->first;
+            const ui64 tabletId = shard->TabletID();
+            const auto& table = *shard->GetUserTables().at(tableId);
+            UNIT_ASSERT(table.HnswInitialBuildId);
+            const auto deadline = table.HnswInitialBuildDeadline;
+            simulateLegacy = false;
+            postingActor = {};
+            RebootTablet(runtime, tabletId, sender);
+            runtime.WaitFor("orphaned HNSW build gate cleared", [&] {
+                if (!postingActor) {
+                    return false;
+                }
+                const auto* restarted = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(postingActor));
+                return restarted && !restarted->GetUserTables().at(tableId)->HnswInitialBuildId;
+            }, TDuration::Seconds(60));
+            UNIT_ASSERT(runtime.GetCurrentTime() < deadline);
+
+            RebootTablet(runtime, tabletId, sender);
+            runtime.SendToPipe(tabletId, sender, new TEvDataShard::TEvGetTableStats(tableId));
+            const auto stats = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetTableStatsResult>(sender);
+            const auto* restarted = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(stats->Sender));
+            UNIT_ASSERT(restarted);
+            UNIT_ASSERT_VALUES_EQUAL(restarted->GetUserTables().at(tableId)->HnswInitialBuildId, 0);
+        } else {
             UNIT_ASSERT_STRING_CONTAINS(log.Snapshot(), "too many src parts");
             UNIT_ASSERT_VALUES_EQUAL(GetTableShards(&kikimr.GetTestServer(), sender,
                 "/Root/HnswProbe/idx/indexImplPostingTable").size(), 1u);

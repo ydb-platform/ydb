@@ -2004,6 +2004,8 @@ public:
     void ScheduleHnswRebuild(ui32 localTid, TPathId indexId = {});
     bool IsHnswInitialBuildDeferred(const TUserTable& table, TPathId indexId) const;
     void ScheduleHnswInitialBuilds();
+    void CheckHnswBuildGates(const TActorContext& ctx);
+    TInstant NextHnswBuildGateCheck;
     void TrackHnswOpenTransactions(ui32 localTid, const NTable::TDatabase& db, TPathId indexId = {});
     TRowVersion GetHnswBuildVersion() const;
     void StartHnswSnapshotScan(ui32 localTid, TUserTable::TCPtr table, TRowVersion base,

@@ -2,7 +2,9 @@
 #include "hnsw_index_build_actor.h"
 #include <ydb/core/tx/datashard/build_index/kmeans_helper.h>
 
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/tablet_flat/flat_scan_iface.h>
+#include <ydb/core/tx/schemeshard/index/build_index.h>
 
 namespace NKikimr::NDataShard {
 
@@ -1051,6 +1053,21 @@ namespace NKikimr::NDataShard {
         }
         const auto* entry = FindHnswIndexEntry(table.LocalTid, indexId);
         return !entry || entry->CoordinatedBuildId != table.HnswInitialBuildId;
+    }
+
+    void TDataShard::CheckHnswBuildGates(const TActorContext& ctx) {
+        if (IsFollower() || State != TShardState::Ready || !PathOwnerId ||
+                !AppData(ctx)->FeatureFlags.GetEnableHnswIndex() || ctx.Now() < NextHnswBuildGateCheck) {
+            return;
+        }
+        NextHnswBuildGateCheck = ctx.Now() + TDuration::Seconds(30);
+        for (const auto& [tableId, table] : TableInfos) {
+            if (table->HnswInitialBuildId && ctx.Now() < table->HnswInitialBuildDeadline) {
+                auto request = MakeHolder<NSchemeShard::TEvIndexBuilder::TEvCheckHnswBuildGate>(
+                    table->HnswInitialBuildId, tableId);
+                ctx.Send(PersistentPipeCache, new TEvPipeCache::TEvForward(request.Release(), PathOwnerId, false));
+            }
+        }
     }
 
     void TDataShard::ScheduleHnswInitialBuilds() {

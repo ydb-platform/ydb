@@ -15,6 +15,25 @@ void TSchemeShard::Handle(TEvIndexBuilder::TEvGetRequest::TPtr& ev, const TActor
     Execute(CreateTxGet(ev), ctx);
 }
 
+void TSchemeShard::Handle(TEvIndexBuilder::TEvCheckHnswBuildGate::TPtr& ev, const TActorContext& ctx) {
+    const auto& request = ev->Get()->Record;
+    const auto buildId = TIndexBuildId(request.GetIndexBuildId());
+    if (buildId == InvalidIndexBuildId || !request.GetTableLocalId()) {
+        return;
+    }
+    if (const auto* build = IndexBuilds.FindPtr(buildId); build &&
+            (*build)->IndexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw &&
+            (*build)->State == TIndexBuildInfo::EState::Applying) {
+        return;
+    }
+    // A legacy shard may have persisted the gate but been unable to clear it
+    // during release. The DataShard applies this command only to a matching gate.
+    auto release = MakeHolder<TEvDataShard::TEvGetTableStats>(request.GetTableLocalId());
+    release->Record.SetHnswIndexBuildId(ui64(buildId));
+    release->Record.SetHnswReleaseBuild(true);
+    ctx.Send(ev->Sender, release.Release());
+}
+
 void TSchemeShard::Handle(TEvIndexBuilder::TEvCancelRequest::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxCancel(ev), ctx);
 }

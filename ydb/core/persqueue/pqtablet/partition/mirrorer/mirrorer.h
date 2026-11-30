@@ -104,7 +104,6 @@ private:
     void DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup=false);
 
     bool TryRewindCommittedOffset(const TActorContext& ctx);
-    void UpdateSplitVersion(const NKikimrPQ::TPQTabletConfig& config);
 
     TStructuredMessage BuildLogPrefix() const override;
 
@@ -157,7 +156,6 @@ private:
     ui64 OffsetToRead;
     TMaybe<ui64> LastReadOffset;
     NKikimrPQ::TMirrorPartitionConfig Config;
-    bool ReplicationEnabled;
 
     TDeque<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage> Queue;
     TDeque<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage> WriteInFlight;
@@ -201,7 +199,6 @@ private:
     TInstant LastReplicationDataTimestamp;
     TMaybe<ui64> MirroredOffsetToSend;
     TMaybe<NKikimrPQ::TPQTabletConfig> NewTabletConfig;
-    TMaybe<ui64> SplitVersion;
 };
 
 bool AppendToWriteRequest(

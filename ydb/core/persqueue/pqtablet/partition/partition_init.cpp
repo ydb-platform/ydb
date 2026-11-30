@@ -1363,69 +1363,75 @@ void TPartition::Initialize(const TActorContext& ctx) {
 }
 
 void TPartition::SetupTopicCounters(const TActorContext& ctx) {
+    const bool exportCounters = !Config.HasMetricsLevel() || Config.GetMetricsLevel() != METRICS_LEVEL_DISABLED;
     auto counters = AppData(ctx)->Counters;
+    const auto getSubGroup = [&](const TString& service) {
+        return exportCounters ? GetServiceCounters(counters, service) : nullptr;
+    };
     auto labels = NPersQueue::GetLabels(TopicConverter);
     const TString suffix = IsLocalDC ? "Original" : "Mirrored";
 
-    WriteBufferIsFullCounter.SetCounter(
-        NPersQueue::GetCounters(counters, "writingTime", TopicConverter),
-            {{"host", DCId},
-            {"Partition", ToString<ui32>(Partition.InternalPartitionId)}},
-            {"sensor", "BufferFullTime" + suffix, true});
+    if (exportCounters) {
+        WriteBufferIsFullCounter.SetCounter(
+            NPersQueue::GetCounters(counters, "writingTime", TopicConverter),
+                {{"host", DCId},
+                {"Partition", ToString<ui32>(Partition.InternalPartitionId)}},
+                {"sensor", "BufferFullTime" + suffix, true});
+    }
 
-    auto subGroup = GetServiceCounters(counters, "pqproxy|writeTimeLag");
+    auto subGroup = getSubGroup("pqproxy|writeTimeLag");
     InputTimeLag = THolder<NKikimr::NPQ::TPercentileCounter>(new NKikimr::NPQ::TPercentileCounter(
         subGroup, labels, {{"sensor", "TimeLags" + suffix}}, "Interval",
-        SLOW_LATENCY_MS_INTERVALS, true));
+        SLOW_LATENCY_MS_INTERVALS, true, true, exportCounters));
 
 
-    subGroup = GetServiceCounters(counters, "pqproxy|writeInfo");
+    subGroup = getSubGroup("pqproxy|writeInfo");
     {
         std::unique_ptr<TPercentileCounter> percentileCounter(new TPercentileCounter(
             subGroup, labels, {{"sensor", "MessageSize" + suffix}}, "Size",
-            SIZE_KB_INTERVALS, true));
+            SIZE_KB_INTERVALS, true, true, exportCounters));
 
         MessageSize.Setup(IsSupportive(), std::move(percentileCounter));
     }
 
-    subGroup = GetServiceCounters(counters, "pqproxy|writeSession");
+    subGroup = getSubGroup("pqproxy|writeSession");
     auto txSuffix = IsSupportive() ? "Uncommitted" : suffix;
     BytesWrittenTotal.Setup(
         IsSupportive(), true,
-        NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"BytesWritten" + txSuffix}, true));
+        NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"BytesWritten" + txSuffix}, true, "sensor", true, exportCounters));
     BytesWrittenUncompressed.Setup(
         IsSupportive(), false,
-        NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"UncompressedBytesWritten" + suffix}, true));
-    BytesWrittenComp = NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"CompactedBytesWritten" + suffix}, true);
+        NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"UncompressedBytesWritten" + suffix}, true, "sensor", true, exportCounters));
+    BytesWrittenComp = NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"CompactedBytesWritten" + suffix}, true, "sensor", true, exportCounters);
     MsgsWrittenTotal.Setup(
         IsSupportive(), true,
-        NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"MessagesWritten" + txSuffix}, true));
+        NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"MessagesWritten" + txSuffix}, true, "sensor", true, exportCounters));
     if (IsLocalDC) {
-        MsgsDiscarded = NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"DiscardedMessages"}, true);
-        BytesDiscarded = NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"DiscardedBytes"}, true);
+        MsgsDiscarded = NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"DiscardedMessages"}, true, "sensor", true, exportCounters);
+        BytesDiscarded = NKikimr::NPQ::TMultiCounter(subGroup, labels, {}, {"DiscardedBytes"}, true, "sensor", true, exportCounters);
     }
 
     TVector<NPersQueue::TPQLabelsInfo> aggr = {{{{"Account", TopicConverter->GetAccount()}}, {"total"}}};
     ui32 border = AppData(ctx)->PQConfig.GetWriteLatencyBigMs();
-    subGroup = GetServiceCounters(counters, "pqproxy|SLI");
+    subGroup = getSubGroup("pqproxy|SLI");
     WriteLatency = NKikimr::NPQ::CreateSLIDurationCounter(subGroup, aggr, "Write", border,
                                                           {100, 200, 500, 1000, 1500, 2000,
-                                                           5000, 10'000, 30'000, 99'999'999});
-    SLIBigLatency = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WriteBigLatency"}, true, "sensor", false);
-    WritesTotal = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WritesTotal"}, true, "sensor", false);
+                                                           5000, 10'000, 30'000, 99'999'999}, exportCounters);
+    SLIBigLatency = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WriteBigLatency"}, true, "sensor", false, exportCounters);
+    WritesTotal = NKikimr::NPQ::TMultiCounter(subGroup, aggr, {}, {"WritesTotal"}, true, "sensor", false, exportCounters);
     if (IsQuotingEnabled()) {
         TopicWriteQuotaWaitCounter = THolder<NKikimr::NPQ::TPercentileCounter>(
             new NKikimr::NPQ::TPercentileCounter(
-                GetServiceCounters(counters, "pqproxy|topicWriteQuotaWait"), labels,
+                getSubGroup("pqproxy|topicWriteQuotaWait"), labels,
                     {{"sensor", "TopicWriteQuotaWait" + suffix}}, "Interval",
-                        FAST_LATENCY_MS_INTERVALS, true)
+                        FAST_LATENCY_MS_INTERVALS, true, true, exportCounters)
         );
     }
 
     PartitionWriteQuotaWaitCounter = THolder<NKikimr::NPQ::TPercentileCounter>(
-        new NKikimr::NPQ::TPercentileCounter(GetServiceCounters(counters, "pqproxy|partitionWriteQuotaWait"),
+        new NKikimr::NPQ::TPercentileCounter(getSubGroup("pqproxy|partitionWriteQuotaWait"),
             labels, {{"sensor", "PartitionWriteQuotaWait" + suffix}}, "Interval",
-                FAST_LATENCY_MS_INTERVALS, true)
+                FAST_LATENCY_MS_INTERVALS, true, true, exportCounters)
     );
 }
 

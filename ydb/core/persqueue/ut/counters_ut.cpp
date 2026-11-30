@@ -85,6 +85,93 @@ struct THttpRequest : NMonitoring::IHttpRequest {
 } // anonymous namespace
 Y_UNIT_TEST_SUITE(PQCountersSimple) {
 
+Y_UNIT_TEST(DisabledExportDoesNotChangeSharedCounters) {
+    auto root = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    TMultiCounter enabled(root, {}, {}, {"Shared"}, true);
+    enabled.Inc(5);
+    TStringStream before;
+    root->OutputHtml(before);
+
+    TMultiCounter disabled(root, {}, {}, {"Shared", "Hidden"}, true, "sensor", true, false);
+    disabled.Inc(10);
+    disabled.Dec(2);
+    disabled.Set(20);
+    auto latency = CreateSLIDurationCounter(root, {}, "Write", 100, {100, 200}, false);
+    latency.IncFor(150);
+
+    TStringStream after;
+    root->OutputHtml(after);
+    UNIT_ASSERT_VALUES_EQUAL(after.Str(), before.Str());
+}
+
+Y_UNIT_TEST(DisabledExportPreservesSupportiveCountersAndHistogramRanges) {
+    TPartitionCounterWrapper bytes;
+    bytes.Setup(true, true, TMultiCounter(nullptr, {}, {}, {"Bytes"}, true, "sensor", true, false));
+    bytes.SetSavedValue(7);
+    bytes.Inc(5);
+    UNIT_ASSERT_VALUES_EQUAL(bytes.Value(), 12);
+
+    const TVector<std::pair<ui64, TString>> intervals = {{10, "10"}, {20, "20"}};
+    auto makeHistogram = [&] {
+        return std::make_unique<TPercentileCounter>(nullptr,
+            TVector<NPersQueue::TPQLabelsInfo>{}, TVector<std::pair<TString, TString>>{},
+            "Interval", intervals, true, true, false);
+    };
+    TPartitionHistogramWrapper supportive;
+    supportive.Setup(true, makeHistogram());
+    supportive.IncFor(5, 2);
+    supportive.IncFor(100, 3);
+    auto values = supportive.GetValues();
+    UNIT_ASSERT_VALUES_EQUAL(values.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(values[0], 2);
+    UNIT_ASSERT_VALUES_EQUAL(values[1], 3);
+
+    TPartitionHistogramWrapper regular;
+    regular.Setup(false, makeHistogram());
+    const auto& ranges = regular.GetRanges();
+    UNIT_ASSERT_VALUES_EQUAL(ranges.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(ranges[0], 10);
+    UNIT_ASSERT_VALUES_EQUAL(ranges[1], Max<ui64>());
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        regular.IncFor(ranges[i], values[i]);
+    }
+}
+
+Y_UNIT_TEST(PartitionDisabledExport) {
+    for (const auto metricsLevel : {METRICS_LEVEL_DISABLED, METRICS_LEVEL_OBJECT}) {
+        TTestContext tc;
+        TFinalizer finalizer(tc);
+        bool activeZone{false};
+        tc.Prepare("", [](TTestActorRuntime&) {}, activeZone, false, true);
+        tc.Runtime->SetScheduledLimit(100);
+
+        PQTabletPrepare({.partitions = 1, .metricsLevel = metricsLevel}, {}, tc);
+        PQGetPartInfo(0, 0, tc);
+        const auto checkCounters = [&] {
+            TStringStream output;
+            GetServiceCounters(tc.Runtime->GetAppData(0).Counters, "pqproxy")->OutputHtml(output);
+            for (const TString sensor : {
+                "BytesWrittenOriginal", "UncompressedBytesWrittenOriginal", "CompactedBytesWrittenOriginal",
+                "MessagesWrittenOriginal", "DiscardedMessages", "DiscardedBytes",
+                "MessageSizeOriginal", "TimeLagsOriginal", "BufferFullTimeOriginal",
+                "Write", "WriteBigLatency", "WritesTotal", "PartitionWriteQuotaWaitOriginal"
+            }) {
+                UNIT_ASSERT_VALUES_EQUAL_C(
+                    output.Str().Contains("sensor=" + sensor + ":"),
+                    metricsLevel != METRICS_LEVEL_DISABLED,
+                    TStringBuilder() << "MetricsLevel=" << metricsLevel << ", sensor=" << sensor
+                                     << ", counters=" << output.Str());
+            }
+        };
+
+        checkCounters();
+        CmdWrite(0, "sourceid0", TestData(), tc, false, {}, true);
+        CmdWrite(0, "sourceid1", TestData(), tc, false);
+        PQGetPartInfo(0, 20, tc);
+        checkCounters();
+    }
+}
+
 Y_UNIT_TEST(Partition) {
     TTestContext tc;
     TFinalizer finalizer(tc);

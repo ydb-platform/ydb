@@ -8,6 +8,15 @@
 
 #include <util/generic/vector.h>
 
+<<<<<<< HEAD
+=======
+#include <variant>
+
+namespace NKikimrTxDataShard {
+    class TSplitMergeDescription;
+}
+
+>>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
 namespace NKikimr::NDataShard {
 
 class TDataShard;
@@ -51,6 +60,19 @@ struct TEvChangeExchange {
         CdcStream,
     };
 
+<<<<<<< HEAD
+=======
+    struct TAsyncIndexSender {
+    };
+
+    struct TCdcStreamSender {
+        TUserTable::TCdcStream Stream;
+        TSerializedTableRange ShardKeyRange;
+    };
+
+    using TSenderParams = std::variant<TAsyncIndexSender, TCdcStreamSender>;
+
+>>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
     struct TEvAddSender: public TEventLocal<TEvAddSender, EvAddSender> {
         TTableId UserTableId;
         ESenderType Type;
@@ -73,6 +95,7 @@ struct TEvChangeExchange {
 }; // TEvChangeExchange
 
 IActor* CreateChangeSender(const TDataShard* self);
-IActor* CreateChangeExchangeSplit(const TDataShard* self, const TVector<ui64>& dstDataShards);
+IActor* CreateChangeExchangeSplit(const TDataShard* self, const TVector<ui64>& dstDataShards,
+    const NKikimrTxDataShard::TSplitMergeDescription& splitDescription);
 
 }

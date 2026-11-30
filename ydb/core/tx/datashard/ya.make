@@ -39,6 +39,7 @@ SRCS(
     build_index/reshuffle_kmeans.cpp
     build_index/secondary_index.cpp
     cdc_stream_heartbeat.cpp
+    cdc_stream_key_range.cpp
     cdc_stream_scan.cpp
     change_collector_cdc_stream.cpp
     change_record_cdc_serializer.cpp
@@ -466,6 +467,13 @@ PEERDIR(
     ydb/core/engine/minikql
     ydb/core/formats
     ydb/core/io_formats/ydb_dump
+<<<<<<< HEAD
+=======
+    ydb/core/kqp/common/events
+    ydb/core/kqp/common/simple
+    ydb/core/kqp/runtime/scheduler
+    ydb/core/persqueue/public/partition_key_range
+>>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
     ydb/core/persqueue/writer
     ydb/core/protos
     ydb/core/scheme

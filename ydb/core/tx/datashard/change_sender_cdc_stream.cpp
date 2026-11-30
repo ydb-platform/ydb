@@ -1,3 +1,8 @@
+<<<<<<< HEAD
+=======
+#include "cdc_aggregated_heartbeats.h"
+#include "cdc_stream_key_range.h"
+>>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
 #include "change_exchange.h"
 #include "change_exchange_impl.h"
 #include "change_record.h"
@@ -7,6 +12,7 @@
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/change_sender_monitoring.h>
 #include <ydb/core/change_exchange/util.h>
+#include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/config.pb.h>
@@ -27,6 +33,47 @@ namespace NKikimr::NDataShard {
 using namespace NPQ;
 using ESenderType = TEvChangeExchange::ESenderType;
 
+<<<<<<< HEAD
+=======
+static THolder<IChangeRecordSerializer> CreateCdcStreamSerializer(const TUserTable::TCdcStream& stream, ui64 shardId) {
+    return THolder<IChangeRecordSerializer>(CreateChangeRecordSerializer({
+        .StreamFormat = stream.Format,
+        .StreamMode = stream.Mode,
+        .AwsRegion = stream.AwsRegion.GetOrElse(AppData()->AwsCompatibilityConfig.GetAwsRegion()),
+        .VirtualTimestamps = stream.VirtualTimestamps,
+        .ShardId = shardId,
+        .UserSIDs = stream.UserSIDs,
+        .TraceIds = stream.TraceIds,
+        .Compression = stream.Compression,
+        .CompressionLevel = stream.CompressionLevel,
+        .WriteRowKeys = stream.HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange,
+    }));
+}
+
+namespace {
+
+TVector<ui64> MakeIntersectingPartitionIds(const TVector<TKeyDesc::TPartitionInfo>& partitions,
+        const TSerializedTableRange& shardKeyRange, TConstArrayRef<NScheme::TTypeInfo> keyTypes)
+{
+    const auto shardRange = MakeKeyRange(shardKeyRange.From, shardKeyRange.To);
+    TVector<ui64> partitionIds;
+    TPartitionKeyRange partitionRange;
+    for (const auto& partition : partitions) {
+        partitionRange.ToBound.Clear();
+        if (partition.Range && !partition.Range->EndKeyPrefix.GetCells().empty()) {
+            partitionRange.ToBound = partition.Range->EndKeyPrefix;
+        }
+        if (KeyRangesIntersect(partitionRange, shardRange, keyTypes)) {
+            partitionIds.push_back(partition.ShardId);
+        }
+        partitionRange.FromBound = partitionRange.ToBound;
+    }
+    return partitionIds;
+}
+
+} // anonymous
+
+>>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
 class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderPartition> {
 
     NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const {
@@ -585,6 +632,10 @@ class TCdcChangeSenderMain
             return;
         }
 
+        if (Stream.HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange && !entry.PQGroupInfo->Schema) {
+            return LogCritAndRetry("Empty schema for key range heartbeats");
+        }
+
         const auto topicVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
         if (TopicVersion && TopicVersion == topicVersion) {
             CreateSenders();
@@ -612,7 +663,10 @@ class TCdcChangeSenderMain
         Y_ENSURE(entry.PQGroupInfo->Partitioning);
         KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
 
-        if (topicAutoPartitioning) {
+        const bool shouldUseKeyRangeHeartbeats = ShouldUseKeyRangeHeartbeats(Stream.HeartbeatMode, entry.PQGroupInfo->Schema);
+        if (shouldUseKeyRangeHeartbeats) {
+            SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
+        } else if (topicAutoPartitioning) {
             Y_ENSURE(entry.PQGroupInfo->PartitionChooser);
             SetPartitionResolver(new TBoundaryPartitionResolver(entry.PQGroupInfo->PartitionChooser));
         } else if (NKikimrSchemeOp::ECdcStreamFormatProto == Stream.Format) {
@@ -621,7 +675,9 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
-        CreateSenders(NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
+        CreateSenders(shouldUseKeyRangeHeartbeats
+            ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
+            : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
         Become(&TThis::StateMain);
     }
 
@@ -708,11 +764,20 @@ public:
         return NKikimrServices::TActivity::CHANGE_SENDER_CDC_ACTOR_MAIN;
     }
 
+<<<<<<< HEAD
     explicit TCdcChangeSenderMain(const TDataShardId& dataShard, const TPathId& streamPathId)
+=======
+    explicit TCdcChangeSenderMain(
+            const TDataShardId& dataShard,
+            const TPathId& streamPathId,
+            const TUserTable::TCdcStream& stream,
+            const TSerializedTableRange& shardKeyRange)
+>>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
         : TActorBootstrapped()
         , TChangeSender(this, this, this, this, dataShard.ActorId)
         , StreamPathId(streamPathId)
         , DataShard(dataShard)
+        , ShardKeyRange(shardKeyRange)
         , TopicVersion(0)
     {
     }
@@ -754,6 +819,7 @@ public:
 private:
     const TPathId StreamPathId;
     const TDataShardId DataShard;
+    const TSerializedTableRange ShardKeyRange;
 
     TUserTable::TCdcStream Stream;
     TPathId TopicPathId;
@@ -763,8 +829,18 @@ private:
 
 }; // TCdcChangeSenderMain
 
+<<<<<<< HEAD
 IActor* CreateCdcStreamChangeSender(const TDataShardId& dataShard, const TPathId& streamPathId) {
     return new TCdcChangeSenderMain(dataShard, streamPathId);
+=======
+IActor* CreateCdcStreamChangeSender(
+    const TDataShardId& dataShard,
+    const TPathId& streamPathId,
+    const TUserTable::TCdcStream& stream,
+    const TSerializedTableRange& shardKeyRange)
+{
+    return new TCdcChangeSenderMain(dataShard, streamPathId, stream, shardKeyRange);
+>>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
 }
 
 }

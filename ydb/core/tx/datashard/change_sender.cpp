@@ -64,7 +64,18 @@ class TChangeSender: public TActor<TChangeSender> {
 
     void RegisterChangeSender(const TPathId& pathId, TSender& sender) const {
         Y_DEBUG_ABORT_UNLESS(!sender.ActorId);
+<<<<<<< HEAD
         sender.ActorId = RegisterChangeSender(pathId, sender.UserTableId, sender.Type);
+=======
+        sender.ActorId = std::visit(TOverloaded{
+            [&](const TAsyncIndexSender&) {
+                return Register(CreateAsyncIndexChangeSender(DataShard, sender.UserTableId, pathId));
+            },
+            [&](const TCdcStreamSender& cdcStream) {
+                return Register(CreateCdcStreamChangeSender(DataShard, pathId, cdcStream.Stream, cdcStream.ShardKeyRange));
+            },
+        }, sender.Params);
+>>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
     }
 
     void Handle(NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TPtr& ev) {
@@ -283,8 +294,13 @@ public:
                 AddChangeSender(indexPathId, fullTableId, ESenderType::AsyncIndex);
             });
 
+<<<<<<< HEAD
             for (const auto& [streamPathId, _] : tableInfo->CdcStreams) {
                 AddChangeSender(streamPathId, fullTableId, ESenderType::CdcStream);
+=======
+            for (const auto& [streamPathId, stream] : tableInfo->CdcStreams) {
+                AddChangeSender(streamPathId, fullTableId, TCdcStreamSender{stream, tableInfo->Range});
+>>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
             }
         }
     }

@@ -72,23 +72,13 @@ public:
     };
 
     template <typename TCallType>
-    void MakeCall(typename TCallType::TRequestEventType::TPtr ev) {
+    void MakeCall(typename TCallType::TRequestEventType::TPtr ev, TMonotonic deadline = TMonotonic::Max()) {
         using TRequestType = decltype(typename TCallType::TRequestEventType().Request);
         using TResponseType = decltype(typename TCallType::TResponseEventType().Response);
         const auto& requestId = ev->Get()->RequestId;
         const auto& peerName = ev->Get()->PeerName;
-        if (!Connection) {
-            TString schema;
-            if (!Config.UseXds) {
-                schema = ((Config.EnableSsl || !Config.SslCredentials.pem_root_certs.empty()) ? "grpcs://" : "grpc://");
-            }
-            BLOG_GRPC_D(Prefix(requestId) << "Connect to " << schema << Config.Locator);
-            Connection = Client.CreateGRpcServiceConnection<TGrpcService>(Config);
-        }
-
         const TRequestType& request = ev->Get()->Request;
         NYdbGrpc::TCallMeta meta;
-        meta.Timeout = Config.Timeout ? NYdb::TDeadline::SafeDurationCast(Config.Timeout) : NYdb::TDeadline::Duration::max();
         if (auto token = ev->Get()->Token) {
             if (!AsciiHasPrefixIgnoreCase(token, "Bearer "sv)) {
                 token = "Bearer " + token;
@@ -124,6 +114,26 @@ public:
                 actorSystem->Send(sender, respEv.Release(), 0, cookie);
             };
 
+        const auto timeout = Config.Timeout ? NYdb::TDeadline::SafeDurationCast(Config.Timeout) : NYdb::TDeadline::Duration::max();
+        if (deadline != TMonotonic::Max()) {
+            const auto grpcNow = NYdb::TDeadline::Now();
+            const auto now = NActors::TActivationContext::Monotonic();
+            if (deadline <= now) {
+                callback({grpc::StatusCode::DEADLINE_EXCEEDED, "Request deadline exceeded before gRPC dispatch"}, {});
+                return;
+            }
+            meta.Timeout = grpcNow + Min(timeout, NYdb::TDeadline::SafeDurationCast(deadline - now));
+        } else {
+            meta.Timeout = timeout;
+        }
+        if (!Connection) {
+            TString schema;
+            if (!Config.UseXds) {
+                schema = ((Config.EnableSsl || !Config.SslCredentials.pem_root_certs.empty()) ? "grpcs://" : "grpc://");
+            }
+            BLOG_GRPC_D(Prefix(requestId) << "Connect to " << schema << Config.Locator);
+            Connection = Client.CreateGRpcServiceConnection<TGrpcService>(Config);
+        }
         BLOG_GRPC_D(Prefix(requestId) << "Request " << Trim(TCallType::Obfuscate(request)));
         Connection->DoRequest(request, std::move(callback), TCallType::Request, meta);
     }
@@ -133,6 +143,9 @@ public:
         NYdbGrpc::TGRpcClientConfig config(settings.Endpoint, requestTimeout, NYdb::NGrpc::DEFAULT_GRPC_MESSAGE_SIZE_LIMIT, 0, settings.CertificateRootCA);
         config.EnableSsl = settings.EnableSsl;
         config.UserAgentPrefix = settings.UserAgentPrefix;
+        if (settings.Retries == EGrpcRetries::Disabled) {
+            config.IntChannelParams[GRPC_ARG_ENABLE_RETRIES] = 0;
+        }
         config.IntChannelParams[GRPC_ARG_KEEPALIVE_TIME_MS] = settings.GrpcKeepAliveTimeMs;
         config.IntChannelParams[GRPC_ARG_KEEPALIVE_TIMEOUT_MS] = settings.GrpcKeepAliveTimeoutMs;
         config.IntChannelParams[GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS] = 1;

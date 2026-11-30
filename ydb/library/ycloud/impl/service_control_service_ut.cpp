@@ -2,10 +2,13 @@
 #include <ydb/library/actors/core/event_local.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/library/testlib/service_mocks/service_control_service_mock.h>
+#include <ydb/library/testlib/service_mocks/operation_service_mock.h>
+#include <ydb/library/grpc/actor_client/grpc_service_client.h>
 #include <ydb/library/grpc/server/grpc_server.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <util/string/builder.h>
+#include "operation_service.h"
 #include "service_control_service.h"
 
 Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
@@ -29,6 +32,49 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
         }
     };
 
+    Y_UNIT_TEST(RetryPolicyDoesNotReplaySetupOrRevoke) {
+        using namespace yandex::cloud::priv::iam::v1;
+        using TOperation = ydb::yc::priv::operation::Operation;
+        class TUnavailableOperationService : public TOperationServiceMock {
+            grpc::Status Get(grpc::ServerContext*, const GetOperationRequest*, TOperation*) override {
+                ++GetCalls;
+                return {grpc::StatusCode::UNAVAILABLE, "temporary read failure"};
+            }
+        } reads;
+        TServiceControlServiceMock mutations;
+        mutations.FailCount = 10;
+        grpc::ServerBuilder builder;
+        int port = 0;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(&reads);
+        builder.RegisterService(&mutations);
+        auto server = builder.BuildAndStart();
+        UNIT_ASSERT(server);
+        const TString endpoint = "127.0.0.1:" + ToString(port);
+        // Install the same effective method policy that a resolver can supply.
+        auto channel = []<class TService>(const NGrpcActorClient::TGrpcClientSettings& settings) {
+            auto config = NGrpcActorClient::TGrpcServiceClient<TService>::InitGrpcConfig(settings);
+            config.StringChannelParams[GRPC_ARG_SERVICE_CONFIG] = R"({"methodConfig":[{
+                "name":[{}], "timeout":"10s", "retryPolicy":{"maxAttempts":2,
+                "initialBackoff":"0.01s","maxBackoff":"0.01s","backoffMultiplier":1,
+                "retryableStatusCodes":["UNAVAILABLE"]}}]})";
+            return TService::NewStub(NYdbGrpc::CreateChannelInterface(config));
+        };
+        auto read = channel.operator()<OperationService>(NCloud::TOperationServiceSettings(endpoint, "ydb-test"));
+        TOperation response;
+        grpc::ClientContext readContext;
+        UNIT_ASSERT_VALUES_EQUAL(read->Get(&readContext, {}, &response).error_code(), grpc::StatusCode::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(reads.GetCalls.load(), 2u);
+
+        auto mutation = channel.operator()<ServiceControlService>(NCloud::TServiceControlServiceSettings(endpoint, "ydb-test"));
+        grpc::ClientContext setupContext;
+        UNIT_ASSERT_VALUES_EQUAL(mutation->SetupDelegation(&setupContext, {}, &response).error_code(), grpc::StatusCode::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(mutations.SetupCalls(), 1u);
+        grpc::ClientContext revokeContext;
+        UNIT_ASSERT_VALUES_EQUAL(mutation->RevokeDelegation(&revokeContext, {}, &response).error_code(), grpc::StatusCode::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(mutations.RevokeCalls(), 1u);
+    }
+
     Y_UNIT_TEST(SetupAndRevokeDelegation) {
         TFixture f;
         TAutoPtr<IEventHandle> handle;
@@ -42,6 +88,21 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
         grpc::ServerBuilder builder;
         builder.AddListeningPort("[::]:" + ToString(servicePort), grpc::InsecureServerCredentials()).RegisterService(&mock);
         std::unique_ptr<grpc::Server> server(builder.BuildAndStart());
+
+        using TEvents = NCloud::TEvServiceControlService;
+        const auto expired = f.Runtime->GetActorSystem(0)->Monotonic();
+        auto checkExpired = [&]<class TRequest, class TResponse>() {
+            auto request = MakeHolder<TRequest>();
+            request->Deadline = expired;
+            f.Runtime->Send(new IEventHandle(serviceControlId, f.Sender, request.Release()));
+            auto result = f.Runtime->GrabEdgeEvent<TResponse>(handle);
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
+        };
+        checkExpired.operator()<TEvents::TEvSetupDelegationRequest, TEvents::TEvSetupDelegationResponse>();
+        checkExpired.operator()<TEvents::TEvRevokeDelegationRequest, TEvents::TEvRevokeDelegationResponse>();
+        UNIT_ASSERT_VALUES_EQUAL(mock.SetupCalls(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(mock.RevokeCalls(), 0u);
 
         {
             auto request = MakeHolder<NCloud::TEvServiceControlService::TEvSetupDelegationRequest>();

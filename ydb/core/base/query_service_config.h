@@ -3,14 +3,14 @@
 #include <memory>
 
 namespace NKikimrConfig {
-class TQueryServiceConfig;
-}
+    class TQueryServiceConfig;
+} // namespace NKikimrConfig
 
 namespace NKikimr {
 
-struct TAppData;
+    struct TAppData;
 
-std::shared_ptr<const NKikimrConfig::TQueryServiceConfig> LoadQueryServiceConfig(const TAppData& appData);
-void PublishQueryServiceConfig(TAppData& appData, std::shared_ptr<const NKikimrConfig::TQueryServiceConfig> config);
+    std::shared_ptr<const NKikimrConfig::TQueryServiceConfig> LoadQueryServiceConfig(const TAppData& appData);
+    void PublishQueryServiceConfig(TAppData& appData, std::shared_ptr<const NKikimrConfig::TQueryServiceConfig> config);
 
 } // namespace NKikimr

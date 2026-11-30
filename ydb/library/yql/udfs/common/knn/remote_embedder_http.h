@@ -7,15 +7,15 @@
 
 namespace NKnn {
 
-struct TRemoteEmbedderHttpResponse {
-    ui32 Status;
-    TString Body;
-    bool InvalidResponse = false;
-};
+    struct TRemoteEmbedderHttpResponse {
+        ui32 Status;
+        TString Body;
+        bool InvalidResponse = false;
+    };
 
-NThreading::TFuture<TRemoteEmbedderHttpResponse> PostRemoteEmbedderRequest(
-    TStringBuf authority, bool useTls, TStringBuf path, TStringBuf authorization, TStringBuf body,
-    TDuration timeout = TDuration::Seconds(60));
-NThreading::TFuture<void> WaitBeforeRemoteEmbedderRequest(TDuration delay);
+    NThreading::TFuture<TRemoteEmbedderHttpResponse> PostRemoteEmbedderRequest(
+        TStringBuf authority, bool useTls, TStringBuf path, TStringBuf authorization, TStringBuf body,
+        TDuration timeout = TDuration::Seconds(60));
+    NThreading::TFuture<void> WaitBeforeRemoteEmbedderRequest(TDuration delay);
 
 } // namespace NKnn

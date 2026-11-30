@@ -22,250 +22,251 @@
 
 namespace {
 
-namespace NUdf = NYql::NUdf;
-using namespace NKikimr::NMiniKQL;
+    namespace NUdf = NYql::NUdf;
+    using namespace NKikimr::NMiniKQL;
 
-class TServer {
-public:
-    struct TRequest {
-        TString FirstLine;
-        TString Authorization;
-        TString ContentType;
-        TString Host;
-        NJson::TJsonValue Body;
-    };
-
-    struct TReply {
-        HttpCodes Status;
-        TString Body;
-        bool OmitContentLength = false;
-        TString RawResponse = {};
-    };
-
-    explicit TServer(TVector<TReply> replies = {}, bool ipv6 = false)
-        : Port_(Ports_.GetPort())
-        , Ipv6_(ipv6)
-        , Replies_(std::move(replies))
-        , Server_(Address(), [this] { return new TReplier(*this); })
-    {
-    }
-
-    TString Url() const {
-        return TStringBuilder() << "http://" << Authority() << "/v1/";
-    }
-
-    TString Authority() const {
-        return TStringBuilder() << (Ipv6_ ? "[::1]" : "localhost") << ':' << Port_;
-    }
-
-    TVector<TRequest> Requests() const {
-        std::lock_guard lock(Mutex_);
-        return Requests_;
-    }
-
-private:
-    THttpServerOptions Address() const {
-        THttpServerOptions options;
-        options.AddBindAddress(Ipv6_ ? "::1" : "localhost", Port_);
-        options.SetThreads(1);
-        options.SetMaxConnections(300);
-        options.SetMaxQueueSize(30);
-        return options;
-    }
-
-    class TReplier: public TRequestReplier {
+    class TServer {
     public:
-        explicit TReplier(TServer& owner)
-            : Owner_(owner)
+        struct TRequest {
+            TString FirstLine;
+            TString Authorization;
+            TString ContentType;
+            TString Host;
+            NJson::TJsonValue Body;
+        };
+
+        struct TReply {
+            HttpCodes Status;
+            TString Body;
+            bool OmitContentLength = false;
+            TString RawResponse = {};
+        };
+
+        explicit TServer(TVector<TReply> replies = {}, bool ipv6 = false)
+            : Port_(Ports_.GetPort())
+            , Ipv6_(ipv6)
+            , Replies_(std::move(replies))
+            , Server_(Address(), [this] { return new TReplier(*this); })
         {
         }
 
-        bool DoReply(const TReplyParams& params) override {
-            TRequest request;
-            request.FirstLine = params.Input.FirstLine();
-            if (const auto* header = params.Input.Headers().FindHeader("Authorization")) {
-                request.Authorization = header->Value();
-            }
-            if (const auto* header = params.Input.Headers().FindHeader("Content-Type")) {
-                request.ContentType = header->Value();
-            }
-            if (const auto* header = params.Input.Headers().FindHeader("Host")) {
-                request.Host = header->Value();
-            }
-            NJson::ReadJsonTree(params.Input.ReadAll(), &request.Body);
-            const auto& input = request.Body["input"];
-            const size_t count = input.IsString() ? 1 : input.GetArray().size();
-            NJson::TJsonValue body(NJson::JSON_MAP);
-            body["data"].SetType(NJson::JSON_ARRAY);
-            // Deliberately return the vectors in reverse order.
-            for (size_t i = count; i > 0; --i) {
-                NJson::TJsonValue item(NJson::JSON_MAP);
-                item["index"] = i - 1;
-                item["embedding"].SetType(NJson::JSON_ARRAY);
-                item["embedding"].AppendValue((input.IsString() ? input : input[i - 1]).GetString().size());
-                item["embedding"].AppendValue(-0.25);
-                body["data"].AppendValue(std::move(item));
-            }
-            body["usage"]["prompt_tokens"] = ui64(1);
-            TReply reply{HTTP_OK, NJson::WriteJson(body)};
-            {
-                std::lock_guard lock(Owner_.Mutex_);
-                const auto index = Owner_.Requests_.size();
-                Owner_.Requests_.push_back(std::move(request));
-                if (index < Owner_.Replies_.size()) {
-                    reply = Owner_.Replies_[index];
-                }
-            }
-            if (reply.RawResponse) {
-                params.Output.EnableBodyEncoding(false);
-                params.Output.Write(reply.RawResponse);
-                return true;
-            }
-            if (reply.OmitContentLength) {
-                params.Output << "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" << reply.Body;
-                return true;
-            }
-            THttpResponse response(reply.Status);
-            response.SetContent(reply.Body);
-            response.OutTo(params.Output);
-            return true;
+        TString Url() const {
+            return TStringBuilder() << "http://" << Authority() << "/v1/";
+        }
+
+        TString Authority() const {
+            return TStringBuilder() << (Ipv6_ ? "[::1]" : "localhost") << ':' << Port_;
+        }
+
+        TVector<TRequest> Requests() const {
+            std::lock_guard lock(Mutex_);
+            return Requests_;
         }
 
     private:
-        TServer& Owner_;
+        THttpServerOptions Address() const {
+            THttpServerOptions options;
+            options.AddBindAddress(Ipv6_ ? "::1" : "localhost", Port_);
+            options.SetThreads(1);
+            options.SetMaxConnections(300);
+            options.SetMaxQueueSize(30);
+            return options;
+        }
+
+        class TReplier: public TRequestReplier {
+        public:
+            explicit TReplier(TServer& owner)
+                : Owner_(owner)
+            {
+            }
+
+            bool DoReply(const TReplyParams& params) override {
+                TRequest request;
+                request.FirstLine = params.Input.FirstLine();
+                if (const auto* header = params.Input.Headers().FindHeader("Authorization")) {
+                    request.Authorization = header->Value();
+                }
+                if (const auto* header = params.Input.Headers().FindHeader("Content-Type")) {
+                    request.ContentType = header->Value();
+                }
+                if (const auto* header = params.Input.Headers().FindHeader("Host")) {
+                    request.Host = header->Value();
+                }
+                NJson::ReadJsonTree(params.Input.ReadAll(), &request.Body);
+                const auto& input = request.Body["input"];
+                const size_t count = input.IsString() ? 1 : input.GetArray().size();
+                NJson::TJsonValue body(NJson::JSON_MAP);
+                body["data"].SetType(NJson::JSON_ARRAY);
+                // Deliberately return the vectors in reverse order.
+                for (size_t i = count; i > 0; --i) {
+                    NJson::TJsonValue item(NJson::JSON_MAP);
+                    item["index"] = i - 1;
+                    item["embedding"].SetType(NJson::JSON_ARRAY);
+                    item["embedding"].AppendValue((input.IsString() ? input : input[i - 1]).GetString().size());
+                    item["embedding"].AppendValue(-0.25);
+                    body["data"].AppendValue(std::move(item));
+                }
+                body["usage"]["prompt_tokens"] = ui64(1);
+                TReply reply{HTTP_OK, NJson::WriteJson(body)};
+                {
+                    std::lock_guard lock(Owner_.Mutex_);
+                    const auto index = Owner_.Requests_.size();
+                    Owner_.Requests_.push_back(std::move(request));
+                    if (index < Owner_.Replies_.size()) {
+                        reply = Owner_.Replies_[index];
+                    }
+                }
+                if (reply.RawResponse) {
+                    params.Output.EnableBodyEncoding(false);
+                    params.Output.Write(reply.RawResponse);
+                    return true;
+                }
+                if (reply.OmitContentLength) {
+                    params.Output << "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+                                  << reply.Body;
+                    return true;
+                }
+                THttpResponse response(reply.Status);
+                response.SetContent(reply.Body);
+                response.OutTo(params.Output);
+                return true;
+            }
+
+        private:
+            TServer& Owner_;
+        };
+
+        TPortManager Ports_;
+        ui16 Port_;
+        bool Ipv6_;
+        mutable std::mutex Mutex_;
+        TVector<TRequest> Requests_;
+        TVector<TReply> Replies_;
+        NMock::TMockServer Server_;
     };
 
-    TPortManager Ports_;
-    ui16 Port_;
-    bool Ipv6_;
-    mutable std::mutex Mutex_;
-    TVector<TRequest> Requests_;
-    TVector<TReply> Replies_;
-    NMock::TMockServer Server_;
-};
+    struct TSetup {
+        TScopedAlloc Alloc{__LOCATION__};
+        TTypeEnvironment Env{Alloc};
+        TMemoryUsageInfo Memory{"RemoteEmbedderTest"};
+        THolderFactory Holders{Alloc.Ref(), Memory};
+        TDefaultValueBuilder Builder{Holders, NUdf::EValidatePolicy::Exception};
+        TIntrusivePtr<IMutableFunctionRegistry> Registry = CreateFunctionRegistry({})->Clone();
+        NYql::TRuntimeSettings::TConstPtr RuntimeSettings = NYql::MakeRuntimeSettings();
+        std::unique_ptr<NUdf::ISecureParamsProvider> Secrets = MakeSimpleSecureParamsProvider({{"secret", "test-token"}});
+        TOnlyThrowingBindTerminator Terminator;
+        const NUdf::TSourcePosition* CalleePosition = nullptr;
 
-struct TSetup {
-    TScopedAlloc Alloc{__LOCATION__};
-    TTypeEnvironment Env{Alloc};
-    TMemoryUsageInfo Memory{"RemoteEmbedderTest"};
-    THolderFactory Holders{Alloc.Ref(), Memory};
-    TDefaultValueBuilder Builder{Holders, NUdf::EValidatePolicy::Exception};
-    TIntrusivePtr<IMutableFunctionRegistry> Registry = CreateFunctionRegistry({})->Clone();
-    NYql::TRuntimeSettings::TConstPtr RuntimeSettings = NYql::MakeRuntimeSettings();
-    std::unique_ptr<NUdf::ISecureParamsProvider> Secrets = MakeSimpleSecureParamsProvider({{"secret", "test-token"}});
-    TOnlyThrowingBindTerminator Terminator;
-    const NUdf::TSourcePosition* CalleePosition = nullptr;
-
-    TSetup() {
-        FillStaticModules(*Registry);
-        Builder.SetSecureParamsProvider(Secrets.get());
-        Builder.SetCalleePositionHolder(CalleePosition);
-    }
-
-    TFunctionTypeInfo Resolve(TType* userType, bool typesOnly = false) {
-        TFunctionTypeInfo info;
-        auto status = Registry->FindFunctionTypeInfo(NYql::UnknownLangVersion, *RuntimeSettings, Env, new TTypeInfoHelper(), nullptr,
-            "Knn.ApplyRemoteEmbedder", userType, {},
-            typesOnly ? NUdf::IUdfModule::TFlags::TypesOnly : 0, NUdf::TSourcePosition(), Secrets.get(), nullptr, &info);
-        UNIT_ASSERT_C(status.IsOk(), status.GetError());
-        return info;
-    }
-
-    TType* UserType(bool stream, bool valid = true, bool listHint = false) {
-        TFunctionTypeInfoBuilder types(NYql::UnknownLangVersion, *RuntimeSettings, Env, new TTypeInfoHelper(), "", nullptr, NUdf::TSourcePosition());
-        const NUdf::TType* first = types.SimpleType<char*>();
-        if (stream) {
-            auto row = types.Struct(2)->AddField<ui64>("PassThrough", nullptr).AddField<char*>(valid ? NUdf::TStringRef::Of("Text") : NUdf::TStringRef::Of("Other"), nullptr).Build();
-            first = listHint ? types.List()->Item(row).Build() : types.Stream()->Item(row).Build();
+        TSetup() {
+            FillStaticModules(*Registry);
+            Builder.SetSecureParamsProvider(Secrets.get());
+            Builder.SetCalleePositionHolder(CalleePosition);
         }
-        auto args = types.Tuple(4)->Add(first).Add<char*>().Add<char*>().Add<char*>().Build();
-        return static_cast<TType*>(types.Tuple(3)->Add(args).Add(types.Struct(0)->Build()).Add(types.Tuple(0)->Build()).Build());
-    }
 
-    NUdf::TUnboxedValue Function(bool stream) {
-        auto info = Resolve(UserType(stream));
-        return NUdf::TUnboxedValuePod(info.Implementation.Release());
-    }
-
-    NUdf::TUnboxedValue String(TStringBuf text) {
-        return Builder.NewString(text);
-    }
-
-    NUdf::TUnboxedValue Scalar(const TServer& server, ui32 retries = 0, TStringBuf text = "Дом") {
-        const NUdf::TUnboxedValue args[] = {String(text), String("model"), String(server.Url()), String("secret"), NUdf::TUnboxedValuePod(retries)};
-        return Function(false).Run(&Builder, args);
-    }
-};
-
-class TInputStream: public NUdf::TBoxedValue {
-public:
-    TInputStream(TSetup& setup, ui32 rows, bool yield = false, TString text = "text")
-        : Setup_(setup)
-        , Rows_(rows)
-        , Yield_(yield)
-        , Text_(std::move(text))
-    {
-    }
-
-private:
-    NUdf::EFetchStatus Fetch(NUdf::TUnboxedValue& result) override {
-        if (Yield_ && !Yielded_) {
-            Yielded_ = true;
-            result = NUdf::TUnboxedValuePod(ui64(42));
-            return NUdf::EFetchStatus::Yield;
+        TFunctionTypeInfo Resolve(TType* userType, bool typesOnly = false) {
+            TFunctionTypeInfo info;
+            auto status = Registry->FindFunctionTypeInfo(NYql::UnknownLangVersion, *RuntimeSettings, Env, new TTypeInfoHelper(), nullptr,
+                                                         "Knn.ApplyRemoteEmbedder", userType, {},
+                                                         typesOnly ? NUdf::IUdfModule::TFlags::TypesOnly : 0, NUdf::TSourcePosition(), Secrets.get(), nullptr, &info);
+            UNIT_ASSERT_C(status.IsOk(), status.GetError());
+            return info;
         }
-        if (Index_ == Rows_) {
-            return NUdf::EFetchStatus::Finish;
-        }
-        Yielded_ = false;
-        NUdf::TUnboxedValue* fields;
-        result = Setup_.Builder.NewArray(2, fields);
-        fields[0] = NUdf::TUnboxedValuePod(ui64(++Index_));
-        fields[1] = Setup_.String(Text_ + TString(Index_, '!'));
-        return NUdf::EFetchStatus::Ok;
-    }
 
-    TSetup& Setup_;
-    ui32 Rows_;
-    bool Yield_;
-    TString Text_;
-    ui32 Index_ = 0;
-    bool Yielded_ = false;
-};
-
-TVector<NUdf::TUnboxedValue> RunStream(TSetup& setup, const TServer& server, ui32 rows, ui32 batchSize, bool yield = false, ui32 rate = 0, ui32 retries = 0, TString text = "text") {
-    const NUdf::TUnboxedValue args[] = {
-        NUdf::TUnboxedValuePod(new TInputStream(setup, rows, yield, std::move(text))),
-        setup.String("model"), setup.String(server.Url()), setup.String("secret"),
-        NUdf::TUnboxedValuePod(batchSize), NUdf::TUnboxedValuePod(rate), NUdf::TUnboxedValuePod(retries)};
-    auto stream = setup.Function(true).Run(&setup.Builder, args);
-    TVector<NUdf::TUnboxedValue> result;
-    for (NUdf::TUnboxedValue row; ; ) {
-        const auto status = stream.Fetch(row);
-        if (status == NUdf::EFetchStatus::Finish) {
-            UNIT_ASSERT_EQUAL(stream.Fetch(row), NUdf::EFetchStatus::Finish);
-            return result;
+        TType* UserType(bool stream, bool valid = true, bool listHint = false) {
+            TFunctionTypeInfoBuilder types(NYql::UnknownLangVersion, *RuntimeSettings, Env, new TTypeInfoHelper(), "", nullptr, NUdf::TSourcePosition());
+            const NUdf::TType* first = types.SimpleType<char*>();
+            if (stream) {
+                auto row = types.Struct(2)->AddField<ui64>("PassThrough", nullptr).AddField<char*>(valid ? NUdf::TStringRef::Of("Text") : NUdf::TStringRef::Of("Other"), nullptr).Build();
+                first = listHint ? types.List()->Item(row).Build() : types.Stream()->Item(row).Build();
+            }
+            auto args = types.Tuple(4)->Add(first).Add<char*>().Add<char*>().Add<char*>().Build();
+            return static_cast<TType*>(types.Tuple(3)->Add(args).Add(types.Struct(0)->Build()).Add(types.Tuple(0)->Build()).Build());
         }
-        if (status == NUdf::EFetchStatus::Ok) {
-            result.push_back(std::move(row));
+
+        NUdf::TUnboxedValue Function(bool stream) {
+            auto info = Resolve(UserType(stream));
+            return NUdf::TUnboxedValuePod(info.Implementation.Release());
+        }
+
+        NUdf::TUnboxedValue String(TStringBuf text) {
+            return Builder.NewString(text);
+        }
+
+        NUdf::TUnboxedValue Scalar(const TServer& server, ui32 retries = 0, TStringBuf text = "Дом") {
+            const NUdf::TUnboxedValue args[] = {String(text), String("model"), String(server.Url()), String("secret"), NUdf::TUnboxedValuePod(retries)};
+            return Function(false).Run(&Builder, args);
+        }
+    };
+
+    class TInputStream: public NUdf::TBoxedValue {
+    public:
+        TInputStream(TSetup& setup, ui32 rows, bool yield = false, TString text = "text")
+            : Setup_(setup)
+            , Rows_(rows)
+            , Yield_(yield)
+            , Text_(std::move(text))
+        {
+        }
+
+    private:
+        NUdf::EFetchStatus Fetch(NUdf::TUnboxedValue& result) override {
+            if (Yield_ && !Yielded_) {
+                Yielded_ = true;
+                result = NUdf::TUnboxedValuePod(ui64(42));
+                return NUdf::EFetchStatus::Yield;
+            }
+            if (Index_ == Rows_) {
+                return NUdf::EFetchStatus::Finish;
+            }
+            Yielded_ = false;
+            NUdf::TUnboxedValue* fields;
+            result = Setup_.Builder.NewArray(2, fields);
+            fields[0] = NUdf::TUnboxedValuePod(ui64(++Index_));
+            fields[1] = Setup_.String(Text_ + TString(Index_, '!'));
+            return NUdf::EFetchStatus::Ok;
+        }
+
+        TSetup& Setup_;
+        ui32 Rows_;
+        bool Yield_;
+        TString Text_;
+        ui32 Index_ = 0;
+        bool Yielded_ = false;
+    };
+
+    TVector<NUdf::TUnboxedValue> RunStream(TSetup& setup, const TServer& server, ui32 rows, ui32 batchSize, bool yield = false, ui32 rate = 0, ui32 retries = 0, TString text = "text") {
+        const NUdf::TUnboxedValue args[] = {
+            NUdf::TUnboxedValuePod(new TInputStream(setup, rows, yield, std::move(text))),
+            setup.String("model"), setup.String(server.Url()), setup.String("secret"),
+            NUdf::TUnboxedValuePod(batchSize), NUdf::TUnboxedValuePod(rate), NUdf::TUnboxedValuePod(retries)};
+        auto stream = setup.Function(true).Run(&setup.Builder, args);
+        TVector<NUdf::TUnboxedValue> result;
+        for (NUdf::TUnboxedValue row;;) {
+            const auto status = stream.Fetch(row);
+            if (status == NUdf::EFetchStatus::Finish) {
+                UNIT_ASSERT_EQUAL(stream.Fetch(row), NUdf::EFetchStatus::Finish);
+                return result;
+            }
+            if (status == NUdf::EFetchStatus::Ok) {
+                result.push_back(std::move(row));
+            }
         }
     }
-}
 
-void CheckEmbedding(const NUdf::TUnboxedValue& row, float expected) {
-    const auto embedding = row.GetElement(0);
-    NKnnVectorSerialization::TDeserializer<float> decoder(embedding.AsStringRef());
-    UNIT_ASSERT_VALUES_EQUAL(decoder.GetElementCount(), 2);
-    TVector<float> values;
-    decoder.DoDeserialize([&](float value) { values.push_back(value); });
-    UNIT_ASSERT_VALUES_EQUAL(values[0], expected);
-    UNIT_ASSERT_VALUES_EQUAL(values[1], -0.25f);
-}
+    void CheckEmbedding(const NUdf::TUnboxedValue& row, float expected) {
+        const auto embedding = row.GetElement(0);
+        NKnnVectorSerialization::TDeserializer<float> decoder(embedding.AsStringRef());
+        UNIT_ASSERT_VALUES_EQUAL(decoder.GetElementCount(), 2);
+        TVector<float> values;
+        decoder.DoDeserialize([&](float value) { values.push_back(value); });
+        UNIT_ASSERT_VALUES_EQUAL(values[0], expected);
+        UNIT_ASSERT_VALUES_EQUAL(values[1], -0.25f);
+    }
 
-ui32 EmbeddingSize(const NUdf::TUnboxedValue& row) {
-    const auto embedding = row.GetElement(0);
-    return embedding.AsStringRef().Size();
-}
+    ui32 EmbeddingSize(const NUdf::TUnboxedValue& row) {
+        const auto embedding = row.GetElement(0);
+        return embedding.AsStringRef().Size();
+    }
 
 } // namespace
 
@@ -277,7 +278,10 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
 
         TSetup setup;
         const NUdf::TUnboxedValue args[] = {
-            setup.String("text"), setup.String("model"), setup.String(url), setup.String("secret"),
+            setup.String("text"),
+            setup.String("model"),
+            setup.String(url),
+            setup.String("secret"),
             NUdf::TUnboxedValuePod(ui32(0)),
         };
         const auto result = setup.Function(false).Run(&setup.Builder, args);
@@ -289,12 +293,13 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
     }
 
     Y_UNIT_TEST(HttpAndTimersRunIndependentlyOfTheCaller) {
-        class TSlowReply : public TRequestReplier {
+        class TSlowReply: public TRequestReplier {
         public:
             TSlowReply(TManualEvent& entered, TManualEvent& release)
                 : Entered_(entered)
                 , Release_(release)
-            {}
+            {
+            }
 
             bool DoReply(const TReplyParams& params) override {
                 Entered_.Signal();
@@ -413,7 +418,12 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
         TSetup setup;
         const NUdf::TUnboxedValue args[] = {
             NUdf::TUnboxedValuePod(new TInputStream(setup, 33)),
-            setup.String("model"), setup.String(server.Url()), setup.String("secret"), {}, {}, {}};
+            setup.String("model"),
+            setup.String(server.Url()),
+            setup.String("secret"),
+            {},
+            {},
+            {}};
         auto stream = setup.Function(true).Run(&setup.Builder, args);
         size_t count = 0;
         for (NUdf::TUnboxedValue row; stream.Fetch(row) == NUdf::EFetchStatus::Ok; ++count) {
@@ -442,7 +452,7 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
         const auto port = ports.GetPort();
         TSetup setup;
         const NUdf::TUnboxedValue args[] = {setup.String("text"), setup.String("model"),
-            setup.String(TStringBuilder() << "http://localhost:" << port << "/v1"), setup.String("secret"), NUdf::TUnboxedValuePod(ui32(0))};
+                                            setup.String(TStringBuilder() << "http://localhost:" << port << "/v1"), setup.String("secret"), NUdf::TUnboxedValuePod(ui32(0))};
         const auto result = setup.Function(false).Run(&setup.Builder, args);
         UNIT_ASSERT_VALUES_EQUAL(result.GetElement(1).Get<ui32>(), 0);
         UNIT_ASSERT_VALUES_EQUAL(EmbeddingSize(result), 0);
@@ -509,8 +519,7 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
     }
 
     Y_UNIT_TEST(RejectUnsupportedContentEncodingWithoutRetry) {
-        TServer server({{.Status = HTTP_OK, .Body = {}, .RawResponse =
-            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"}});
+        TServer server({{.Status = HTTP_OK, .Body = {}, .RawResponse = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"}});
         TSetup setup;
         const auto result = setup.Scalar(server, 1);
         UNIT_ASSERT_VALUES_EQUAL(result.GetElement(1).Get<ui32>(), 502);
@@ -526,11 +535,10 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
     }
 
     Y_UNIT_TEST(AcceptsChunkedResponse) {
-        TServer server({{.Status = HTTP_OK, .Body = {}, .RawResponse =
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-            "2c\r\n"
-            R"({"data":[{"index":0,"embedding":[5,-0.25]}]})"
-            "\r\n0\r\n\r\n"}});
+        TServer server({{.Status = HTTP_OK, .Body = {}, .RawResponse = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                                                                       "2c\r\n"
+                                                                       R"({"data":[{"index":0,"embedding":[5,-0.25]}]})"
+                                                                       "\r\n0\r\n\r\n"}});
         TSetup setup;
         const auto result = setup.Scalar(server);
         UNIT_ASSERT_VALUES_EQUAL(result.GetElement(1).Get<ui32>(), 200);
@@ -540,9 +548,7 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
 
     Y_UNIT_TEST(DoesNotFollowRedirects) {
         TServer redirected;
-        TServer server({{.Status = HTTP_OK, .Body = {}, .RawResponse = TStringBuilder()
-            << "HTTP/1.1 307 Temporary Redirect\r\nLocation: " << redirected.Url()
-            << "/embeddings\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"}});
+        TServer server({{.Status = HTTP_OK, .Body = {}, .RawResponse = TStringBuilder() << "HTTP/1.1 307 Temporary Redirect\r\nLocation: " << redirected.Url() << "/embeddings\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"}});
         TSetup setup;
         const auto result = setup.Scalar(server, 1);
         UNIT_ASSERT_VALUES_EQUAL(result.GetElement(1).Get<ui32>(), 307);
@@ -588,8 +594,8 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
 
     Y_UNIT_TEST(RejectDeeplyNestedResponse) {
         const TString body = TStringBuilder()
-            << R"({"data":[{"index":0,"embedding":[1]}],"extra":)"
-            << TString(4096, '[') << '0' << TString(4096, ']') << '}';
+                             << R"({"data":[{"index":0,"embedding":[1]}],"extra":)"
+                             << TString(4096, '[') << '0' << TString(4096, ']') << '}';
         TServer server({{HTTP_OK, body}});
         TSetup setup;
         const auto result = setup.Scalar(server);
@@ -631,7 +637,7 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
         UNIT_ASSERT_VALUES_EQUAL(out, "Stream<Struct<'Embedding':String,'PassThrough':Uint64,'Status':Uint32>>");
         TFunctionTypeInfo invalid;
         const auto status = setup.Registry->FindFunctionTypeInfo(NYql::UnknownLangVersion, *setup.RuntimeSettings, setup.Env, new TTypeInfoHelper(), nullptr,
-            "Knn.ApplyRemoteEmbedder", setup.UserType(true, false), {}, NUdf::IUdfModule::TFlags::TypesOnly, NUdf::TSourcePosition(), nullptr, nullptr, &invalid);
+                                                                 "Knn.ApplyRemoteEmbedder", setup.UserType(true, false), {}, NUdf::IUdfModule::TFlags::TypesOnly, NUdf::TSourcePosition(), nullptr, nullptr, &invalid);
         UNIT_ASSERT(!status.IsOk());
         UNIT_ASSERT_STRING_CONTAINS(status.GetError(), "Text:String");
     }
@@ -642,4 +648,4 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
         UNIT_ASSERT_EQUAL(info.FunctionType->GetArgumentType(0)->GetKind(), TType::EKind::Stream);
         UNIT_ASSERT_EQUAL(info.FunctionType->GetReturnType()->GetKind(), TType::EKind::Stream);
     }
-}
+} // Y_UNIT_TEST_SUITE(TRemoteEmbedder)

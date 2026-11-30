@@ -836,6 +836,28 @@ Y_UNIT_TEST_SUITE(KqpHybridSearch) {
         AssertKeySet(RunKeys(db, subquery, term(2)), {2u});
     }
 
+    Y_UNIT_TEST_TWIN(FulltextQueryCanUseKnnDistance, Compact) {
+        auto kikimr = MakeRunnerWithCompact(Compact);
+        auto db = kikimr.GetQueryClient();
+        SetupDocs(db);
+
+        const TString query = TargetDeclWith("DECLARE $near AS Bool;")
+            + "$probe = IF($near, " + Emb(2) + ", " + Emb(3) + ");" + R"sql(
+            $distance = COALESCE(Knn::CosineDistance($probe, $target), 1.0f);
+            $search = IF($distance < 0.5f, "cats"u, "dogs"u);
+            SELECT Key FROM `/Root/Docs`
+            ORDER BY HybridRank(
+                FullTextScore(Text, $search), Knn::CosineDistance(Embedding, $target),
+                (4, 1) AS Limits)
+            LIMIT 4;
+        )sql";
+        const auto params = [](bool near) {
+            return TParamsBuilder().AddParam("$near").Bool(near).Build().Build();
+        };
+        AssertKeySet(RunKeys(db, query, params(true)), {1u, 2u, 3u});
+        AssertKeySet(RunKeys(db, query, params(false)), {2u});
+    }
+
     Y_UNIT_TEST_TWIN(VolatileFulltextQueryIsShared, Compact) {
         auto kikimr = MakeRunnerWithCompact(Compact);
         auto db = kikimr.GetQueryClient();
@@ -1177,7 +1199,7 @@ Y_UNIT_TEST_SUITE(KqpHybridSearch) {
         UpsertDocs(db);
         ExecOk(db, R"sql(
             UPSERT INTO `/Root/Docs` (Key, Category) VALUES
-                (1u, "cats"u), (2u, "dogs"u), (3u, "cats"u), (4u, "birds"u);
+                (1u, "cats"u), (2u, "dogs"u), (3u, "cats"u), (4u, "cats"u);
         )sql");
         AddPrefixedFulltextIndex(db);
         AddPrefixedVectorIndex(db);
@@ -1512,6 +1534,26 @@ Y_UNIT_TEST_SUITE(KqpHybridSearch) {
         expectFailure(99, true, "hybrid term is missing");
         expectFailure(4, true, "hybrid term is missing");
         AssertKeySet(RunKeys(db, query, params(1, true), true), {1u, 2u, 3u});
+    }
+
+    Y_UNIT_TEST_TWIN(RejectsFulltextColumnFromStructParameter, Compact) {
+        auto kikimr = MakeRunnerWithCompact(Compact);
+        auto db = kikimr.GetQueryClient();
+        SetupDocs(db);
+
+        const auto params = TParamsBuilder()
+            .AddParam("$s").BeginStruct()
+                .AddMember("Text").Utf8("cats")
+            .EndStruct().Build()
+            .Build();
+        const TString query = TargetDeclWith("DECLARE $s AS Struct<Text: Utf8>;") + R"sql(
+            SELECT Key FROM `/Root/Docs`
+            ORDER BY HybridRank(
+                FullTextScore($s.Text, "cats"), Knn::CosineDistance(Embedding, $target))
+            LIMIT 4;
+        )sql";
+        UNIT_ASSERT_STRING_CONTAINS(RunBadRequestIssues(db, query, params),
+            "the first argument of FullTextScore (argument 1) must reference a table column");
     }
 
     Y_UNIT_TEST_TWIN(RejectsInvalidFulltextQueryExpression, Compact) {

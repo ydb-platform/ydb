@@ -2611,7 +2611,8 @@ private:
             const auto& expr = queries.GetQuery();
             const auto& queryArguments = queries.GetQueryArguments();
             const bool hasKeywordQuery = !expr.empty() || !queryArguments.empty();
-            if (queries.GetHasEmptyQuery() || (!hasKeywordQuery && queries.GetPatternQueries().empty())) {
+            const bool hasEmptyArgument = AnyOf(queryArguments, [](const auto& argument) { return argument.empty(); });
+            if (hasEmptyArgument || (!hasKeywordQuery && queries.GetPatternQueries().empty())) {
                 RuntimeError("Expected non-empty query", NYql::NDqProto::StatusIds::BAD_REQUEST);
                 return false;
             }

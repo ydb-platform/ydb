@@ -2236,9 +2236,9 @@ const TDataExprType* ParameterDataType(const TExprBase& exprBase) {
     return type->Cast<TDataExprType>();
 }
 
-bool StringOrAtomOrParameter(const TExprBase& exprBase) {
+bool StringOrParameter(const TExprBase& exprBase) {
     auto expr = exprBase.Maybe<TCoJust>() ? exprBase.Maybe<TCoJust>().Cast().Input() : exprBase;
-    if (expr.Maybe<TCoString>() || expr.Maybe<TCoUtf8>() || expr.Maybe<TCoAtom>()) {
+    if (expr.Maybe<TCoString>() || expr.Maybe<TCoUtf8>()) {
         return true;
     }
 
@@ -2435,14 +2435,14 @@ struct TFulltextQuery {
             }
 
             if (name == TKqpReadTableFullTextIndexSettings::DefaultOperatorSettingName) {
-                if (!StringOrAtomOrParameter(value)) {
+                if (!StringOrParameter(value)) {
                     return invalid("Fulltext DefaultOperator must be a String or Utf8 literal or parameter.");
                 }
                 continue;
             }
 
             if (name == TKqpReadTableFullTextIndexSettings::MinimumShouldMatchSettingName) {
-                if (!StringOrAtomOrParameter(value)) {
+                if (!StringOrParameter(value)) {
                     return invalid("Fulltext MinimumShouldMatch must be a String or Utf8 literal or parameter.");
                 }
                 continue;
@@ -2881,9 +2881,14 @@ void CollectEagerFulltextQueryNodes(const TExprNode& node, TNodeSet& eagerNodes)
         return;
     }
 
+    // Scalar equality evaluates both operands. Comparisons on containers can
+    // skip elements after finding a mismatch.
+    const bool scalarEquality = node.IsCallable({"==", "!="})
+        && IsDataOrOptionalOfData(node.Head().GetTypeAnn())
+        && IsDataOrOptionalOfData(node.Tail().GetTypeAnn());
     // Only follow inputs known to be evaluated. Even a callable such as Replicate
     // can skip its value when the count is zero.
-    if (node.IsCallable("Concat")) {
+    if (node.IsCallable("Concat") || scalarEquality) {
         for (const auto& child : node.Children()) {
             CollectEagerFulltextQueryNodes(*child, eagerNodes);
         }
@@ -2909,7 +2914,7 @@ bool CanPrecomputeImplicitFulltextPattern(const TExprNode& pattern)
         if (!safe || TCoDataCtor::Match(&node) || TCoParameter::Match(&node) || node.IsCallable({"Null", "Nothing"})) {
             return false;
         }
-        safe = node.IsCallable({"Concat", "If", "Coalesce", "Just"});
+        safe = node.IsCallable({"Concat", "If", "Coalesce", "Just", "Substring"});
         return safe;
     });
     return safe;
@@ -3226,15 +3231,15 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
     };
     const bool isNgram = analyzers.use_filter_ngram() || analyzers.use_filter_edge_ngram();
     const auto canDriveImplicitRead = [&](const TFulltextQuery& query) {
+        if (isNgram) {
+            return isSafePattern(query);
+        }
         const auto pattern = TExprBase(&SkipCallables(*query.Query, {"Just"}));
         const auto literal = pattern.Maybe<TCoDataCtor>();
-        if (isNgram) {
-            return literal.IsValid() || pattern.Maybe<TCoParameter>().IsValid();
-        }
         return literal && !NFulltext::BuildStringMatchTerms(
             literal.Cast().Literal().Value(), query.PatternMode, query.Escape, analyzers).empty();
     };
-    // N-gram reads have a scan fallback for termless literals and parameters.
+    // N-gram reads have a scan fallback when the precomputed patterns yield no terms.
     // Other reads need a literal with usable search terms.
     const bool restrictImplicitPatterns = priority == 1 || (priority == 0 && result.Queries.size() > 1
         && AnyOf(result.Queries, canDriveImplicitRead));
@@ -3787,20 +3792,6 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
         return addError("must be the entire ORDER BY key; it cannot be negated or combined with other expressions");
     }
 
-    auto findFulltextScore = [](const TExprNode::TPtr& root) -> TExprNode::TPtr {
-        TExprNode::TPtr found;
-        VisitExpr(root, [&](const TExprNode::TPtr& n) {
-            if (found) {
-                return false;
-            }
-            if (n->IsCallable("FulltextScore")) {
-                found = n;
-                return false;
-            }
-            return true;
-        });
-        return found;
-    };
     // Match the Knn distance/similarity functions, not helpers like Knn::ToBinaryString* which may also
     // appear in the vector argument (e.g. when the search target is packed inline). Distances rank
     // smaller-is-better, similarities larger-is-better; each branch is sorted in the matching direction and
@@ -3979,13 +3970,13 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
         TString ScoreCol;              // relevance column (fulltext) or per-branch distance column (vector)
     };
 
+    // Rebind the scoring expressions from the sort row to each branch row.
+    const auto rowArg = top.KeySelectorLambda().Args().Arg(0).Ptr();
     TVector<TBranch> branches;
     branches.reserve(scoringArgs.size());
     TNodeOnNodeOwnedMap fulltextQueryReplacements;
     for (size_t i = 0; i < scoringArgs.size(); ++i) {
         const auto& arg = scoringArgs[i];
-        const auto ftScore = findFulltextScore(arg);
-        const auto knnApply = findKnnApply(arg);
 
         TBranch b;
         b.Index = i;
@@ -3996,17 +3987,12 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
         const TStringBuilder branchId = TStringBuilder() << "argument " << (i + 1);
         const auto indexOverride = settings.IndexOverride(i);
 
-        if (ftScore && !knnApply.IsValid()) {
+        if (arg->IsCallable("FulltextScore")) {
             // ---- Fulltext relevance branch ----
-            if (arg != ftScore) {
-                return addError(TStringBuilder() << branchId << " must be a bare FullTextScore expression; "
-                    "wrapping it would change scoring semantics that HybridRank cannot preserve; "
-                    "use Weights or ScoreLambda instead");
-            }
             b.Kind = EBranchKind::Fulltext;
             b.IsSimilarity = true;
 
-            auto parsedFulltext = TFulltextQuery::Match(ftScore, ctx);
+            auto parsedFulltext = TFulltextQuery::Match(arg, ctx);
             TString fulltextError;
             if (!parsedFulltext.IsValid(nullptr, &fulltextError)) {
                 if (!fulltextError.empty()) {
@@ -4015,12 +4001,12 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
                 return addError(TStringBuilder() << "the first argument of FullTextScore (" << branchId << ") must reference a table column");
             }
 
-            auto ftColumnMember = TExprBase(parsedFulltext.Column).Maybe<TCoMember>();
-            if (!ftColumnMember) {
+            const auto ftColumnMember = TExprBase(parsedFulltext.Column).Cast<TCoMember>();
+            if (ftColumnMember.Struct().Raw() != rowArg.Get()) {
                 return addError(TStringBuilder() << "the first argument of FullTextScore (" << branchId << ") must reference a table column");
             }
 
-            b.ScoredColumn = ftColumnMember.Cast().Name().StringValue();
+            b.ScoredColumn = ftColumnMember.Name().StringValue();
             b.FulltextQuery = parsedFulltext.Query;
             b.FulltextNamedOptions = parsedFulltext.NamedOptions;
 
@@ -4091,7 +4077,11 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
                         << "'; name it explicitly via an Indexes override");
                 }
             }
-        } else if (knnApply.IsValid() && !ftScore) {
+        } else if (FindNode(arg, [](const TExprNode::TPtr& node) { return node->IsCallable("FulltextScore"); })) {
+            return addError(TStringBuilder() << branchId << " must be a bare FullTextScore expression; "
+                "wrapping it would change scoring semantics that HybridRank cannot preserve; "
+                "use Weights or ScoreLambda instead");
+        } else if (const auto knnApply = findKnnApply(arg)) {
             // ---- Vector (kmeans-tree) branch ----
             const auto knnUdf = knnApply.Cast().Callable().Cast<TCoUdf>();
             const auto knnMethodName = knnUdf.MethodName().Value();
@@ -4230,11 +4220,6 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
     // Build the N index branches and fuse their per-document contributions.
     // ---------------------------------------------------------------------------------------------
     const auto pos = top.Pos();
-
-    // The HybridRank sub-expressions reference the TopSort key-selector row argument; we rebind it to
-    // each branch's own row when reusing those sub-expressions (which preserves the exact Knn shape,
-    // automap wrapper and all, that the vector rewrite expects).
-    const auto rowArg = top.KeySelectorLambda().Args().Arg(0).Ptr();
 
     const TString relevanceCol{NTableIndex::NFulltext::FullTextRelevanceColumn};
     const TString rrfCol = "__ydb_hybrid_rrf";

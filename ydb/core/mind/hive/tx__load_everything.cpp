@@ -1,12 +1,16 @@
 #include "hive_impl.h"
 #include "hive_log.h"
 
+#include <util/generic/scope.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
 
 namespace NKikimr {
 namespace NHive {
 
 class TTxLoadEverything : public TTransactionBase<THive> {
+    THive::TLoadSideEffects SideEffects;
+
 public:
     TTxLoadEverything(THive *hive)
         : TBase(hive)
@@ -17,6 +21,13 @@ public:
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
         YDB_LOG_NOTICE("THive::TTxLoadEverything::Execute",
             {"logPrefix", GetLogPrefix()});
+
+        SideEffects.Reset(Self->SelfId());
+        SideEffects.WaitQueueRequested = false;
+        SideEffects.ResourceReactionRequested = false;
+        Y_ABORT_UNLESS(!Self->LoadSideEffects);
+        Self->LoadSideEffects = &SideEffects;
+        Y_DEFER { Self->LoadSideEffects = nullptr; };
 
         TAppData* appData = AppData();
         TDomainsInfo* domainsInfo = appData->DomainsInfo.Get();
@@ -1007,6 +1018,15 @@ public:
             }
         }
 
+        if (SideEffects.WaitQueueRequested) {
+            SideEffects.Callback([hive = Self] { hive->ProcessWaitQueue(); });
+        }
+        if (SideEffects.ResourceReactionRequested) {
+            SideEffects.Callback([hive = Self] { hive->ReactToResourceChange(); });
+        }
+        if (SideEffects.LocalSettingsChanged) {
+            SideEffects.Callback([hive = Self] { hive->UpdateLocalSettings(); });
+        }
         return true;
     }
 
@@ -1039,6 +1059,7 @@ public:
         Self->TabletCounters->Simple()[NHive::COUNTER_NODES_TOTAL].Set(Self->ExpectedNodes);
         Self->UpdateCounterTabletChannelHistorySize();
         Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_READY;
+        SideEffects.Complete(ctx, Self->Requests);
         ctx.Send(Self->SelfId(), new TEvPrivate::TEvBootTablets());
 
         if (!Self->PendingFollowerUpdates.Empty()) {

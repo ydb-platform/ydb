@@ -515,6 +515,10 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
                 Sleep(TDuration::MilliSeconds(100));
             } while (TInstant::Now() < deadline);
             UNIT_ASSERT_C(actual.HasReplicatedConfigVersion(), "Source config has not been applied");
+            // Topology belongs to SchemeShard's partition records, not the persisted config blob.
+            UNIT_ASSERT_VALUES_EQUAL(actual.PartitionIdsSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(actual.PartitionsSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(actual.AllPartitionsSize(), 0);
             UNIT_ASSERT_VALUES_EQUAL_C(actual.GetReplicatedConfigVersion(), expectedVersion,
                 "Destination config: " << actual.ShortDebugString()
                 << "; source config: " << expected.GetPQTabletConfig().ShortDebugString()

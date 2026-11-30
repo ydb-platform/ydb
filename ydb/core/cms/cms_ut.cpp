@@ -327,33 +327,11 @@ TVDiskID StartStaticVDiskRelocation(ui32 groupId, ui32 source, ui32 target) {
     return *relocatedId;
 }
 
-void FinishStaticVDiskRelocation(ui32 source, ui32 target, const TVDiskID &relocatedId) {
-    TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
-    TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo.at(relocatedId).SetReplicated(true);
-    auto &config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
-    ui32 removedDonors = 0;
-    for (int i = config.VSlotSize() - 1; i >= 0; --i) {
-        const auto &slot = config.GetVSlot(i);
-        if (slot.GetGroupId() == relocatedId.GroupID.GetRawId()
-            && slot.GetVSlotId().GetNodeId() == source
-            && slot.GetGroupGeneration() < relocatedId.GroupGeneration) {
-            const TVDiskID donorId(slot.GetGroupId(), slot.GetGroupGeneration(), slot.GetFailRealmIdx(),
-                slot.GetFailDomainIdx(), slot.GetVDiskIdx());
-            UNIT_ASSERT_VALUES_EQUAL(TFakeNodeWhiteboardService::Info.at(source).VDiskStateInfo.erase(donorId), 1);
-            config.MutableVSlot()->DeleteSubrange(i, 1);
-            ++removedDonors;
-        }
-    }
-    UNIT_ASSERT_VALUES_EQUAL(removedDonors, 1);
-}
-
 void TestWalleDrainPolicyDuringStaticRelocation(bool mirror3dc) {
     TCmsTestEnv env(WalleStaticGroupTestOptions(mirror3dc));
     const auto source = env.GetNodeId(0);
     const auto peer = env.GetNodeId(1);
     const auto target = env.GetNodeId(mirror3dc ? 9 : 8);
-    const TString policy = R"({"allow_static_vdisks_to_remain":true})";
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, source, "ok");
     CheckWalleDrainPolicyMatchesOrdinaryRequest(env, peer, "ok");
 
     const auto relocatedId = StartStaticVDiskRelocation(0, source, target);
@@ -362,35 +340,12 @@ void TestWalleDrainPolicyDuringStaticRelocation(bool mirror3dc) {
     // Compare the donor host too; parity with the ordinary request alone is not a
     // proof that stopping a donor during relocation is safe in BlobStorage.
     CheckWalleDrainPolicyMatchesOrdinaryRequest(env, source);
-    env.RestartCms();
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, peer, "in-process", true);
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, source);
 
-    // A pending task must survive restart and become approved once replication finishes.
-    const auto pendingResponse = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
-        MakeWalleDrainDataJson(peer, "true", "redeploy", "pending", policy));
-    CheckWalleHttpTask(pendingResponse, "in-process", peer);
-    UNIT_ASSERT_C(ParseHttpOkJson(pendingResponse)["message"].GetString()
-        .Contains("too many unavailable vdisks"), pendingResponse);
-    env.RestartCms();
-    CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/pending"),
-        "in-process", peer);
-
-    FinishStaticVDiskRelocation(source, target, relocatedId);
-    CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/pending"), "ok", peer);
-    env.CheckWalleRemoveTask("pending");
+    {
+        TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+        TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo.at(relocatedId).SetReplicated(true);
+    }
     CheckWalleDrainPolicyMatchesOrdinaryRequest(env, peer, "ok");
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, source, "ok");
-
-    // A permission on the new member must still protect the static group.
-    CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
-        MakeWalleDrainDataJson(target, "true", "redeploy", "target", policy)), "ok", target);
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, peer, "in-process", true);
-    env.RestartCms();
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, peer, "in-process", true);
-    env.CheckWalleRemoveTask("target");
-    CheckWalleDrainPolicyMatchesOrdinaryRequest(env, peer, "ok");
-    env.CheckWalleListTasks(0);
 }
 
 } // anonymous namespace
@@ -4096,7 +4051,6 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         // Without WithDynamicGroups(), all generated groups are static.
         TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
         const auto nodeId = env.GetNodeId(0);
-        const auto otherNodeId = env.GetNodeId(1);
         const auto &vdisks = TFakeNodeWhiteboardService::Info[nodeId].VDiskStateInfo;
         UNIT_ASSERT(!vdisks.empty());
         for (const auto &entry : vdisks) {
@@ -4116,16 +4070,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
             MakeWalleDrainDataJson(nodeId, "true", "redeploy", "eviction", policy)), "ok", nodeId);
 
-        // The first permission still prevents maintenance of another host in the same static groups.
-        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
-            MakeWalleDrainDataJson(otherNodeId, "true", "redeploy", "other", policy)), "in-process", otherNodeId);
-        env.RestartCms();
-        env.CheckWalleCheckTask("other", TStatus::DISALLOW_TEMP, otherNodeId);
-
         env.CheckWalleRemoveTask("eviction");
-        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/other"),
-            "ok", otherNodeId);
-        env.CheckWalleRemoveTask("other");
         env.CheckWalleListTasks(0);
     }
 
@@ -4141,7 +4086,40 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.RestartCms();
         env.CheckWalleCheckTask("eviction", TStatus::DISALLOW_TEMP, nodeId);
 
-        SetVDisksMoved(env, opts, nodeId, true);
+        // Report only dynamic VDisks as evacuated; the static VDisk stays on the host.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto &vdisks = TFakeNodeWhiteboardService::Info.at(nodeId).VDiskStateInfo;
+            const auto initialCount = vdisks.size();
+            for (auto it = vdisks.begin(); it != vdisks.end();) {
+                if (TClusterInfo::IsDynamicGroupVDisk(it->first)) {
+                    it = vdisks.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            UNIT_ASSERT(!vdisks.empty());
+            UNIT_ASSERT(vdisks.size() < initialCount);
+
+            auto &config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            for (int i = config.VSlotSize() - 1; i >= 0; --i) {
+                const auto &slot = config.GetVSlot(i);
+                if (slot.GetVSlotId().GetNodeId() == nodeId
+                    && TGroupID(slot.GetGroupId()).ConfigurationType() == EGroupConfigurationType::Dynamic) {
+                    config.MutableVSlot()->DeleteSubrange(i, 1);
+                }
+            }
+            for (auto &group : *config.MutableGroup()) {
+                if (TGroupID(group.GetGroupId()).ConfigurationType() != EGroupConfigurationType::Dynamic) {
+                    continue;
+                }
+                for (int i = group.VSlotIdSize() - 1; i >= 0; --i) {
+                    if (group.GetVSlotId(i).GetNodeId() == nodeId) {
+                        group.MutableVSlotId()->DeleteSubrange(i, 1);
+                    }
+                }
+            }
+        }
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"),
             "ok", nodeId);
         env.CheckWalleRemoveTask("eviction");

@@ -174,9 +174,10 @@ struct TScrape {
 }
 TIntrusivePtr<TDynamicCountersPage> MakeDetailedCountersPage(const TString& path, const TString& title, TDynamicCounterPtr root, ui64 limit) {
     auto page = MakeIntrusive<TDynamicCountersPage>(path, title, root);
-    auto oversized = root->GetSubgroup("counters", "utils")->GetSubgroup("subsystem", "detailed_metrics")->GetCounter("DetailedMetricsRollupBudgetExceeded", true);
-    page->PublicExport = {"counters", "ydb_detailed", [limit, oversized](TDynamicCounters& group, ICountableConsumer& out) {
-        if (TScrape{.Out = out, .Limit = limit}.Write(group)) ++*oversized;
+    page->PublicExport = {"counters", "ydb_detailed", [limit, root](TDynamicCounters& group, ICountableConsumer& out) {
+        if (TScrape{.Out = out, .Limit = limit}.Write(group)) {
+            root->GetSubgroup("counters", "utils")->GetSubgroup("subsystem", "detailed_metrics")->GetCounter("DetailedMetricsRollupBudgetExceeded", true)->Inc();
+        }
     }};
     return page;
 }

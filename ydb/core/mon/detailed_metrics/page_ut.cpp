@@ -102,6 +102,7 @@ Y_UNIT_TEST_SUITE(TDetailedMetricsScrape) {
             UNIT_ASSERT(body.Contains("rows") && !body.Contains("tablet_id"));
             UNIT_ASSERT(Response(10000, path).Contains("tablet_id"));
         }
+        UNIT_ASSERT(!Response(10000, "/json").Contains("DetailedMetricsRollupBudgetExceeded"));
         UNIT_ASSERT_VALUES_EQUAL(Pull(1).size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(Root->GetSubgroup("counters", "utils")->GetSubgroup("subsystem", "detailed_metrics")
             ->GetCounter("DetailedMetricsRollupBudgetExceeded", true)->Val(), 1);

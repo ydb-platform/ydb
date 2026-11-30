@@ -265,7 +265,8 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 && !HasCommonSourcePathPrefix(fullPath) && fullPath != CommonSourcePath) {
                 fullPath = CommonSourcePath + fullPath;
             }
-            if (IsExcludedFromExport(fullPath)) {
+            // The common source may be a directory that still needs to be expanded.
+            if (fullPath != CommonSourcePath && IsExcludedFromExport(fullPath)) {
                 continue;
             }
             paths.emplace_back(fullPath);
@@ -427,6 +428,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 }
                 if (IsLikeDirectory(kind)) {
                     DirectoryItems[path] = it->second;
+                } else if (path == CommonSourcePath && IsExcludedFromExport(path)) {
+                    ExportItems.erase(it);
+                    continue;
                 }
                 if (!IsItemSupportedInExport(entry)) {
                     if (IsLikeDirectory(kind)) { // If directories/databases are not supported => it is OK, they are expanded and then thrown
@@ -576,7 +580,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
     bool IsExcludedFromExport(const TString& exportPath) const {
         const char* path = exportPath.c_str();
-        if (HasCommonSourcePathPrefix(exportPath)) {
+        if (exportPath == CommonSourcePath) {
+            path += CommonSourcePath.size(); // The source root has an empty relative path.
+        } else if (HasCommonSourcePathPrefix(exportPath)) {
             path += CommonSourcePath.size() + 1; // prefix + /
         }
         for (const auto& regexp : ExcludeRegexps) {

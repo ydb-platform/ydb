@@ -1,6 +1,8 @@
 #include "query_utils.h"
 #include "view_utils.h"
 
+#include <ydb/public/lib/ydb_cli/dump/path_rewrite/path_rewrite.h>
+
 #include <yql/essentials/parser/proto_ast/gen/v1_antlr4/SQLv1Antlr4Lexer.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/public/issue/yql_issue.h>

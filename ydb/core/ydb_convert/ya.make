@@ -31,7 +31,7 @@ PEERDIR(
     ydb/library/conclusion
     ydb/library/mkql_proto/protos
     ydb/public/api/protos
-    ydb/public/lib/ydb_cli/dump/util
+    ydb/public/lib/ydb_cli/dump/path_rewrite
     yql/essentials/core
     yql/essentials/minikql/dom
     yql/essentials/providers/result/expr_nodes

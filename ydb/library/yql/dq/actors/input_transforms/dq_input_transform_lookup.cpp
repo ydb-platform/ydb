@@ -228,7 +228,7 @@ private:   //IDqComputeActorAsyncInput
                 [[fallthrough]];
             case TCollectStatsLevel::Profile:
                 TaskCountersRoot = TaskCounters->GetExpiringSubgroup("tx_id", ToString(txId));
-                TaskCounters = TaskCountersRoot->GetExpiringSubgroup("task_id", ToString(args.TaskId))->GetSubgroup("input", ToString(args.InputIndex));
+                TaskCounters = TaskCountersRoot->GetSubgroup("task_id", ToString(args.TaskId))->GetSubgroup("input", ToString(args.InputIndex));
                 break;
         }
         auto component = TaskCounters->GetSubgroup("component", "Lookup");

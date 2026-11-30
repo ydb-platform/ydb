@@ -266,6 +266,10 @@ Y_UNIT_TEST(ConfigUpdateWithoutScaling) {
     auto config = MakeScaleConfig(1, 1);
     config.MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
     auto host = StartHost(tc, config);
+    // The manager receives an alter config already prepared by PQRB.
+    config.ClearPartitionIds();
+    config.ClearPartitions();
+    config.ClearAllPartitions();
     config.SetReplicatedConfigVersion(17);
     config.MutablePartitionConfig()->SetLifetimeSeconds(3600);
     SendConfig(tc, host, config);

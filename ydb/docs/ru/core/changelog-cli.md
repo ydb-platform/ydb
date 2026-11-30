@@ -6,7 +6,6 @@
 
 ### Функциональность
 
-* В [команду `{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) добавлен экспорт данных таблиц в формате Apache Parquet с опцией `--file-format parquet`. Для экспорта в Parquet на сервере должен быть включён [флаг `enable_export_in_parquet`](./reference/configuration/feature_flags.md#configuration). Формат несовместим с шифрованием резервных копий средствами {{ ydb-short-name }}.
 * [Команды `{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) и [`{{ ydb-cli }} export nfs`](./reference/ydb-cli/export-import/export-nfs.md) теперь пропускают объекты с атрибутом `__omit_backup = "true"`. [Команда `{{ ydb-cli }} tools dump`](./reference/ydb-cli/export-import/tools-dump.md) учитывает этот атрибут для таблиц и потоков изменений.
 * Расширена функциональность [команд `{{ ydb-cli }} admin cluster bridge`](./reference/ydb-cli/commands/bridge/index.md).
   * Новая команда [`rollback`](./reference/ydb-cli/commands/bridge/rollback.md) запускает откат преобразования обычного кластера в кластер в режиме bridge. Ход отката показывает `list piles`.
@@ -14,6 +13,7 @@
   * Новая команда [`set-database-mode`](./reference/ydb-cli/commands/bridge/set-database-mode.md) переключает хранилище базы данных между режимом bridge и обычным режимом.
   * Новая команда [`provision-pile`](./reference/ydb-cli/commands/bridge/provision-pile.md) подготавливает хранилище для нового pile в работающем кластере.
   * Новая команда [`destroy-pile`](./reference/ydb-cli/commands/bridge/destroy-pile.md) удаляет хранилище и данные отключённого pile.
+* **_(Требуется сервер v26.3+)_** **_(Экспериментально)_** В [команду `{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) добавлен экспорт данных таблиц в формате Apache Parquet с опцией `--file-format parquet`. Для экспорта в Parquet на сервере должен быть включён [флаг `enable_export_in_parquet`](./reference/configuration/feature_flags.md#configuration), который по умолчанию выключен. Формат несовместим с шифрованием резервных копий средствами {{ ydb-short-name }}.
 
 ### Улучшения
 

@@ -6,7 +6,6 @@ Released on November 26, 2026. To update to version **2.36.0**, select the [Down
 
 ### Features
 
-* Added Apache Parquet table exports with `--file-format parquet` to the [`{{ ydb-cli }} export s3` command](./reference/ydb-cli/export-import/export-s3.md). Parquet export requires the [`enable_export_in_parquet` feature flag](./reference/configuration/feature_flags.md#configuration) to be enabled on the server. This format is incompatible with {{ ydb-short-name }} backup encryption.
 * The [`{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) and [`{{ ydb-cli }} export nfs`](./reference/ydb-cli/export-import/export-nfs.md) commands now skip objects marked with `__omit_backup = "true"`. The [`{{ ydb-cli }} tools dump` command](./reference/ydb-cli/export-import/tools-dump.md) honors the attribute for tables and changefeeds.
 * Extended the [`{{ ydb-cli }} admin cluster bridge` commands](./reference/ydb-cli/commands/bridge/index.md).
   * The new [`rollback` command](./reference/ydb-cli/commands/bridge/rollback.md) starts rolling back the conversion of an ordinary cluster to bridge mode. Track progress in the `list piles` view.
@@ -14,6 +13,7 @@ Released on November 26, 2026. To update to version **2.36.0**, select the [Down
   * The new [`set-database-mode` command](./reference/ydb-cli/commands/bridge/set-database-mode.md) switches a database between bridged and ordinary storage.
   * The new [`provision-pile` command](./reference/ydb-cli/commands/bridge/provision-pile.md) prepares storage for a new pile in a running cluster.
   * The new [`destroy-pile` command](./reference/ydb-cli/commands/bridge/destroy-pile.md) deletes a disconnected pile's storage and data.
+* **_(Requires server v26.3+)_** **_(Experimental)_** Added Apache Parquet table exports with `--file-format parquet` to the [`{{ ydb-cli }} export s3` command](./reference/ydb-cli/export-import/export-s3.md). Parquet export requires the [`enable_export_in_parquet` feature flag](./reference/configuration/feature_flags.md#configuration) to be enabled on the server. The flag is disabled by default. This format is incompatible with {{ ydb-short-name }} backup encryption.
 
 ### Improvements
 

@@ -15,6 +15,8 @@ Status = ydb_status_codes_pb2.StatusIds
 
 CLUSTER_CONFIG = dict(
     default_clusteradmin=ADMIN,
+    enforce_user_token_requirement=False,
+    default_user_sid=None,
     extra_feature_flags=["enable_schema_secrets", "enable_read_secret_rpc_handler"],
     extra_grpc_services=["secret"],
 )
@@ -27,9 +29,12 @@ def stub(ydb_endpoint):
 
 
 def describe_secret(stub, database, path, user):
+    metadata = [("x-ydb-database", database)]
+    if user is not None:
+        metadata.append(("x-ydb-auth-ticket", user))
     return stub.DescribeSecret(
         ydb_secret_pb2.DescribeSecretRequest(path=path),
-        metadata=(("x-ydb-database", database), ("x-ydb-auth-ticket", user)),
+        metadata=metadata,
         timeout=10,
     ).operation
 
@@ -47,6 +52,20 @@ def create_secret(driver, path, owner):
     acl = ydb.ModifyPermissionsSettings().change_owner(owner).clear_permissions()
     acl.to_pb().interrupt_inheritance = True
     driver.scheme_client.modify_permissions(path, acl)
+
+
+def test_describe_allows_anonymous_access_when_configured(stub, driver, ydb_database):
+    path = f"{ydb_database}/secret"
+    create_secret(driver, path, ADMIN)
+
+    operation = describe_secret(stub, ydb_database, path, user=None)
+    assert operation.ready and operation.status == Status.SUCCESS, operation.issues
+    result = ydb_secret_pb2.DescribeSecretResult()
+    assert operation.result.Unpack(result)
+    assert result.self.name == "secret"
+    assert result.self.owner == ADMIN
+    assert result.self.type == ydb_scheme_pb2.Entry.SECRET
+    assert result.version == 0
 
 
 @pytest.mark.parametrize("revoked", [CREATE, DROP])

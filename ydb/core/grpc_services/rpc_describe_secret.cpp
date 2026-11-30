@@ -24,17 +24,13 @@ public:
     void Bootstrap(const TActorContext& ctx) {
         const auto secretPath = Request_->NormalizePath(GetProtoRequest()->path());
 
-        if (!AppData()->FeatureFlags.GetEnableReadSecretRpcHandler()) {
+        if (!AppData()->FeatureFlags.GetEnableReadSecretRpcHandler() || !Request_->GetInternalToken()) {
             return DescribeSecret(secretPath, false);
         }
 
         auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
         request->DatabaseName = CanonizePath(Request_->GetDatabaseName().GetOrElse(""));
         request->UserToken = Request_->GetInternalToken();
-        if (!request->UserToken) {
-            Request_->RaiseIssue(NYql::TIssue("DescribeSecret requires an authenticated user"));
-            return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
-        }
 
         auto& root = request->ResultSet.emplace_back();
         root.Path = NKikimr::SplitPath(request->DatabaseName);

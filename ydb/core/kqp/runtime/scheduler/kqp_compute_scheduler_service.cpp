@@ -223,9 +223,8 @@ public:
             Scheduler->SetTotalCpuLimit(cpu);
             for (const auto& [id, params] : PoolSubscribtions) {
                 if (params.CpuLimitPercent >= 0) {
-                    NHdrf::TStaticAttributes attrs;
-                    SetPoolCpuLimit(attrs, params.CpuLimitPercent, cpu);
-                    Scheduler->AddOrUpdatePool(id.DatabaseId, id.PoolId, attrs);
+                    Scheduler->AddOrUpdatePool(id.DatabaseId, id.PoolId, {
+                        .CpuLimit = ToCpuLimit(params.CpuLimitPercent, cpu)});
                 }
             }
             UpdatePoolsGuarantee();
@@ -241,9 +240,13 @@ private:
         return static_cast<ui64>(std::max(1.f, std::ceil(state.PossibleMaxLimit)));
     }
 
+    static ui64 ToCpuLimit(double percent, ui64 totalCpu) {
+        return percent == 0 ? 0 : std::max<ui64>(1, percent * totalCpu / 100);
+    }
+
     static void SetPoolCpuLimit(NHdrf::TStaticAttributes& attrs, double percent, ui64 totalCpu) {
         if (percent >= 0) {
-            attrs.CpuLimit = percent == 0 ? 0 : std::max<ui64>(1, percent * totalCpu / 100);
+            attrs.CpuLimit = ToCpuLimit(percent, totalCpu);
             attrs.ReadLimit = TDuration::MilliSeconds(percent * 10);
         }
     }

@@ -11,24 +11,6 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
-bool LoadCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, TPartitionSplitMergeTransitions& transitions) {
-    using Schema = TControllerSchema;
-    auto rowset = db.Table<Schema::CompletedSplitMergeWorkers>().Select();
-    if (!rowset.IsReady()) {
-        return false;
-    }
-    while (!rowset.EndOfSet()) {
-        transitions.CompleteTransition(TWorkerId(
-            rowset.GetValue<Schema::CompletedSplitMergeWorkers::ReplicationId>(),
-            rowset.GetValue<Schema::CompletedSplitMergeWorkers::TargetId>(),
-            rowset.GetValue<Schema::CompletedSplitMergeWorkers::WorkerId>()));
-        if (!rowset.Next()) {
-            return false;
-        }
-    }
-    return true;
-}
-
 void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorkerId>& parents) {
     using Schema = TControllerSchema;
     for (const auto& parent : parents) {
@@ -310,6 +292,25 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
+    bool LoadCompletedSplitMergeWorkers(NIceDb::TNiceDb& db) {
+        auto rowset = db.Table<Schema::CompletedSplitMergeWorkers>().Select();
+        if (!rowset.IsReady()) {
+            return false;
+        }
+
+        while (!rowset.EndOfSet()) {
+            Self->SplitMergeTransitions.CompleteTransition(TWorkerId(
+                rowset.GetValue<Schema::CompletedSplitMergeWorkers::ReplicationId>(),
+                rowset.GetValue<Schema::CompletedSplitMergeWorkers::TargetId>(),
+                rowset.GetValue<Schema::CompletedSplitMergeWorkers::WorkerId>()));
+            if (!rowset.Next()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     bool LoadSchemaBarrierWorkers(NIceDb::TNiceDb& db) {
         auto workers = db.Table<Schema::SchemaBarrierWorkers>().Select();
         if (!workers.IsReady()) {
@@ -386,7 +387,7 @@ class TController::TTxInit: public TTxBase {
             && LoadSrcStreams(db)
             && LoadTxIds(db)
             && LoadWorkers(db)
-            && LoadCompletedSplitMergeWorkers(db, Self->SplitMergeTransitions)
+            && LoadCompletedSplitMergeWorkers(db)
             && LoadSchemaBarrierWorkers(db)
             && LoadIndexBuildWorkers(db)
             && LoadProcessedSourceOffsets(db)

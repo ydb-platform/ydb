@@ -15,6 +15,8 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 
+#include <variant>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -23,10 +25,16 @@ namespace {
 
 using TDescribeResult = TEvPrivate::TEvDescribeTargetsResult;
 
-struct TTargetToDescribe {
+struct TTableToDescribe {
     TString SrcPath;
-    std::optional<TString> Consumer;
 };
+
+struct TTopicToDescribe {
+    TString SrcPath;
+    TString Consumer;
+};
+
+using TTargetToDescribe = std::variant<TTableToDescribe, TTopicToDescribe>;
 
 bool CanDescribeMirror(const TReplication& replication, const TReplication::ITarget& target) {
     return IsTopicTarget(target.GetKind())
@@ -46,15 +54,15 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
 
-        const auto target = Targets.find(ev->Cookie);
-        if (target == Targets.end() || target->second.Consumer) {
+        const auto* table = std::get_if<TTableToDescribe>(Targets.FindPtr(ev->Cookie));
+        if (!table) {
             YDB_LOG_WARN("Unknown describe response",
                 {"cookie", ev->Cookie});
             return;
         }
 
         const auto id = ev->Cookie;
-        const auto& path = target->second.SrcPath;
+        const auto& path = table->SrcPath;
 
         if (Result.contains(id)) {
             YDB_LOG_WARN("Duplicate describe response",
@@ -83,8 +91,8 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
 
     void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
         const auto id = ev->Cookie;
-        const auto it = Targets.find(id);
-        if (it == Targets.end() || !it->second.Consumer || Result.contains(id)) {
+        const auto* target = std::get_if<TTopicToDescribe>(Targets.FindPtr(id));
+        if (!target || Result.contains(id)) {
             return;
         }
 
@@ -93,7 +101,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
         if (result.IsSuccess()) {
             const auto& topic = NYdb::TProtoAccessor::GetProto(result.GetTopicDescription());
             const auto* consumer = FindIfPtr(topic.consumers(), [&](const auto& consumer) {
-                return consumer.name() == *it->second.Consumer;
+                return consumer.name() == target->Consumer;
             });
             if (consumer && consumer->consumer_stats().has_max_committed_time_lag()) {
                 lagMs = google::protobuf::util::TimeUtil::DurationToMilliseconds(
@@ -143,11 +151,11 @@ public:
         const auto deadline = NYdb::TDeadline::AfterDuration(timeout);
         Schedule(timeout, new TEvents::TEvWakeup());
         for (const auto& [id, target] : Targets) {
-            if (target.Consumer) {
-                Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(target.SrcPath,
+            if (const auto* topic = std::get_if<TTopicToDescribe>(&target)) {
+                Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(topic->SrcPath,
                     NYdb::NTopic::TDescribeTopicSettings().IncludeStats(true).Deadline(deadline)), 0, id);
             } else {
-                Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(target.SrcPath, {}), 0, id);
+                Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(std::get<TTableToDescribe>(target).SrcPath, {}), 0, id);
             }
         }
         Become(&TThis::StateWork);
@@ -186,7 +194,7 @@ class TController::TTxDescribeReplication: public TTxBase {
     THolder<TEvController::TEvDescribeReplicationResult> Result;
     THashMap<ui64, TTargetToDescribe> TargetsToDescribe;
 
-    static bool HasInitialScan(TReplication::ETargetKind kind) {
+    static bool NeedsTableDescribe(TReplication::ETargetKind kind) {
         return EqualToOneOf(kind, TReplication::ETargetKind::Table, TReplication::ETargetKind::IndexTable);
     }
 
@@ -246,10 +254,10 @@ public:
                     continue;
                 }
 
-                if (HasInitialScan(target->GetKind())) {
-                    TargetsToDescribe.emplace(tid, TTargetToDescribe{target->GetSrcPath(), std::nullopt});
-                } else if (CanDescribeMirror(*Replication, *target)) {
-                    TargetsToDescribe.emplace(tid, TTargetToDescribe{target->GetSrcPath(), target->GetStreamConsumerName()});
+                if (CanDescribeMirror(*Replication, *target)) {
+                    TargetsToDescribe.emplace(tid, TTopicToDescribe{target->GetSrcPath(), target->GetStreamConsumerName()});
+                } else if (NeedsTableDescribe(target->GetKind())) {
+                    TargetsToDescribe.emplace(tid, TTableToDescribe{target->GetSrcPath()});
                 }
             }
 
@@ -371,7 +379,7 @@ public:
                 }
             }
 
-            if (PrivEv && HasInitialScan(target->GetKind())) {
+            if (PrivEv && NeedsTableDescribe(target->GetKind())) {
                 const auto* table = std::get_if<TDescribeResult::TTableResult>(stats);
                 if (!table || !*table) {
                     totalScanProgress.reset();

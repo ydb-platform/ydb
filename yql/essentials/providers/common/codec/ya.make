@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     yql_codec.cpp
@@ -21,9 +21,13 @@ PEERDIR(
     library/cpp/enumbitset
 )
 
-YQL_LAST_ABI_VERSION()
-
 GENERATE_ENUM_SERIALIZATION(yql_codec_type_flags.h)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    quality/user_sessions/createlib/qb3/parser
+    transfer_manager/go/cmd/yql/yql_serverd
+)
 
 END()
 

@@ -5,12 +5,14 @@
 namespace NKikimr::NConveyorComposite {
 
 TEvInternal::TEvTaskProcessedResult::TEvTaskProcessedResult(
-    std::vector<TWorkerTaskResult>&& results, const TDuration forwardSendDuration, const ui64 workerIdx, const ui64 workersPoolId)
+    std::vector<TWorkerTaskResult>&& results, const TDuration forwardSendDuration, const ui64 workerIdx, const ui64 workersPoolId,
+    const TSchedulerQueryIdentity& identity)
     : ForwardSendDuration(forwardSendDuration)
     , Results(std::move(results))
     , WorkerIdx(workerIdx)
-    , WorkersPoolId(workersPoolId) {
-    AFL_VERIFY(Results.size());
+    , WorkersPoolId(workersPoolId)
+    , QueryIdentity(identity) {
+    YDB_LOG_VERIFY(Results.size());
 }
 
 TWorkerTaskResult::TWorkerTaskResult(
@@ -19,7 +21,7 @@ TWorkerTaskResult::TWorkerTaskResult(
     , Start(start)
     , Finish(finish)
     , Accounted(std::move(accounted)) {
-    AFL_VERIFY(Start <= Finish);
+    YDB_LOG_VERIFY(Start <= Finish);
 }
 
 }   // namespace NKikimr::NConveyorComposite

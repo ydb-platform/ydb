@@ -26,6 +26,7 @@ namespace NKikimr {
         const TVDiskID VDiskId{GroupId, 1, 0, 0, 0};
         const TActorId VDiskServiceId = MakeBlobStorageVDiskID(NodeId, PDiskId, VSlotId);
         const ui32 MaxResponseSize;
+        const bool EnableHeapAllocator;
         TIntrusivePtr<TAllVDiskKinds> AllVDiskKinds;
         TIntrusivePtr<TPDiskMockState> PDiskMockState;
         std::unordered_map<NKikimrBlobStorage::EVDiskQueueId, TActorId> QueueIds;
@@ -81,6 +82,7 @@ namespace NKikimr {
                 1, NLog::PRI_ERROR, nullptr, MakeFeatureFlags(enableHeapAllocator)))
             , Counters(new ::NMonitoring::TDynamicCounters)
             , MaxResponseSize(maxResponseSize)
+            , EnableHeapAllocator(enableHeapAllocator)
             , AllVDiskKinds(new TAllVDiskKinds)
             , PDiskMockState(state ? state : new TPDiskMockState(NodeId, PDiskId, PDiskGuid, (ui64)10 << 40))
         {
@@ -166,7 +168,7 @@ namespace NKikimr {
         NKikimrBlobStorage::TEvVGetResult GetIndex(const TLogoBlobID& id,
                 NKikimrBlobStorage::EGetHandleClass prio = NKikimrBlobStorage::EGetHandleClass::FastRead) {
             auto query = TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(VDiskId, TInstant::Max(), prio,
-                TEvBlobStorage::TEvVGet::EFlags::None, Nothing(), {id.FullID()});
+                TEvBlobStorage::TEvVGet::EFlags::ShowInternals, Nothing(), {id.FullID()});
             return ExecuteQuery<TEvBlobStorage::TEvVGetResult>(std::unique_ptr<IEventBase>(query.release()),
                 GetQueueId(prio));
         }
@@ -232,6 +234,9 @@ namespace NKikimr {
                 NPDisk::DEVICE_TYPE_SSD, VSlotId, NKikimrBlobStorage::TVDiskKind::Default, 1,
                 "static");
             VDiskConfig = AllVDiskKinds->MakeVDiskConfig(baseInfo);
+            // This env starts the VDisk directly, bypassing NodeWarden. enableHeapAllocator is the
+            // latched result for this one-disk group (flag set and order 0 < N).
+            VDiskConfig->UseHeapAllocator = EnableHeapAllocator;
             VDiskConfig->UseCostTracker = false;
             if (MaxResponseSize) {
                 VDiskConfig->MaxResponseSize = MaxResponseSize;

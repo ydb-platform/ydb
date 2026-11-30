@@ -404,7 +404,7 @@ Specifics:
 * The container elements are passed in arguments. Hence, the number of elements in the resulting container is equal to the number of arguments passed, except when the dictionary keys repeat.
 * `AsTuple` and `AsStruct` can be called without arguments, and also the arguments can have different types.
 * The field names in `AsStruct` are set using `AsStruct(field_value AS field_name)`.
-* Creating a list requires at least one argument if you need to output the element types. To create an empty list with the given type of elements, use the function [ListCreate](list.md#listcreate). You can create an empty list as an `AsList()` call without arguments. In this case, this expression will have the `EmptyList` type.
+* Creating a list requires at least one argument if you need to output the element types. To create an empty list with the given type of elements, use the function [ListCreate](list.md#list-create). You can create an empty list as an `AsList()` call without arguments. In this case, this expression will have the `EmptyList` type.
 * Creating a dictionary requires at least one argument if you need to output the element types. To create an empty dictionary with the given type of elements, use the function [DictCreate](dict.md#dictcreate). You can create an empty dictionary as an `AsDict()` call without arguments, in this case, this expression will have the `EmptyDict` type.
 * Creating a set requires at least one argument if you need to output element types. To create an empty set with the given type of elements, use the function [SetCreate](dict.md#setcreate). You can create an empty set as an `AsSet()` call without arguments, in this case, this expression will have the `EmptySet` type.
 * `AsList` outputs the common type of elements in the list. A type error is raised in the case of incompatible types.
@@ -492,6 +492,71 @@ SELECT
    Variant(6, "foo", $var_type) as Variant1Value,
    Variant(false, "bar", $var_type) as Variant2Value;
 ```
+
+### Variant over a tuple
+
+#### Tuple: several values together
+
+A tuple (`Tuple`) combines several values into one. For example, you can pass a user ID and a name together as a single record:
+
+```yql
+$user = (42, "Alice");
+
+SELECT
+    $user.0 AS user_id,    -- 42
+    $user.1 AS user_name;  -- "Alice"
+```
+
+`$user` holds both the number `42` and the string `"Alice"` at the same time. The parentheses create a tuple, and the order of the values determines their indexes: `.0` accesses the first element and `.1` accesses the second. Indexes start at zero.
+
+`AS user_id` and `AS user_name` name the result columns. These names were chosen for the example: the tuple elements themselves have indexes, not these names.
+
+Tuple elements can have different types. For example, `Tuple<Int32, String>` describes a tuple with two elements: an `Int32` number followed by a `String` value. This is a type description, while `(42, "Alice")` creates a concrete value.
+
+#### Variant: one of the allowed values
+
+Use a tuple when you need all the values at once. To store either a number or a string, use `Variant`.
+
+`Variant` lets a variable hold a value of one of several predefined types. For example, a worker thread count setting could contain the number `8` or the string `"auto"`. The number specifies how many threads to use, while `"auto"` tells the application to choose automatically. This is an example of an application setting, not a built-in YDB setting.
+
+The type `Variant<Int32, String>` can represent this value. It holds either a number or a string, along with an index identifying the selected type. The allowed choices are called alternatives and are numbered from zero: `0` corresponds to `Int32`, and `1` corresponds to `String`.
+
+#### Creating a value
+
+First, declare the allowed types, then create a value:
+
+```yql
+$setting_type = Variant<Int32, String>;
+$setting = Variant("auto", "1", $setting_type);
+```
+
+The first line defines only the type; it does not store a setting yet. The second line creates a value. The arguments to `Variant()` are ordered as follows:
+
+1. `"auto"`: the value to store.
+1. `"1"`: the index of the selected alternative, which is `String` in this case.
+1. `$setting_type`: the declared variant type.
+
+Now `$setting` holds the string `"auto"` with index `1`. It contains no number. To store the number `8` using the same `$setting_type`, use `Variant(8, "0", $setting_type)`.
+
+#### Reading a value
+
+Access an alternative by placing its index after a dot. If a different alternative is selected, the result is `NULL`:
+
+```yql
+$setting_type = Variant<Int32, String>;
+$setting = Variant("auto", "1", $setting_type);
+
+SELECT
+    $setting.1 AS mode,                   -- "auto"
+    $setting.0 AS thread_count,           -- NULL
+    Way($setting) AS alternative_index;   -- 1 (Uint32)
+```
+
+Here, `$setting.1` returns the string `"auto"`, and `$setting.0` returns `NULL` because no number was specified. `AS mode`, `AS thread_count`, and `AS alternative_index` assign arbitrary names to the result columns. They are not part of the `Variant` type.
+
+[Way](#way) returns the index of the selected alternative. The application can use it to decide how to handle the setting: use the specified thread count or choose the count automatically. To handle each alternative directly in YQL, use [Visit](#visit).
+
+Access through dot notation returns `Optional<T>`, where `T` is the type of the requested alternative. The index after the dot must be known at compile time. `Way()` returns the index as `Uint32`. `Variant()` takes the index as a string because the same argument is used for the field name in a variant over a structure.
 
 ## AsVariant {#asvariant}
 
@@ -889,7 +954,7 @@ Evaluate an expression before the start of the main calculation and input its re
 
 EvaluateExpr can be used where the grammar already expects an expression. For example, you can use it to:
 
-* Round the current time to days, weeks, or months and insert it into the query to ensure correct [query caching](../syntax/pragma.md#yt.querycachemode), although usually when [functions are used to get the current time](#current-utc), query caching is completely disabled.
+* Round the current time to days, weeks, or months and insert it into the query to ensure correct query caching, although usually when [functions are used to get the current time](#current-utc), query caching is completely disabled.
 * Run a heavy calculation with a small result once per query instead of once per job.
 
 {% if backend_name == "YT" %}
@@ -1245,11 +1310,11 @@ Create a factory for [aggregation functions](aggregation.md) to separately descr
 
 Arguments:
 
-1. A string in double quotes with the name of an aggregate function, for example ["MIN"](aggregation.md#min).
-2. Optional parameters of the aggregate function that are data-independent. For example, the percentile value in [PERCENTILE](aggregation.md#percentile).
+1. A string in double quotes with the name of an aggregate function, for example ["MIN"](aggregation.md#min-max).
+2. Optional parameters of the aggregate function that are data-independent. For example, the percentile value in [PERCENTILE](aggregation.md#percentile-median).
 
 The resulting factory can be used as the second parameter of the function [AGGREGATE_BY](aggregation.md#aggregate-by).
-If the aggregate function is applied to two columns instead of one, as, for example, [MIN_BY](aggregation.md#minby), then in [AGGREGATE_BY](aggregation.md#aggregate-by), the first argument passes a `Tuple` of two values. See more details in the description of the applicable aggregate function.
+If the aggregate function is applied to two columns instead of one, as, for example, [MIN_BY](aggregation.md#max-min-by), then in [AGGREGATE_BY](aggregation.md#aggregate-by), the first argument passes a `Tuple` of two values. See more details in the description of the applicable aggregate function.
 
 ### Examples
 

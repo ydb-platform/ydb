@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 ENABLE(SKIP_YQL_STYLE_CPP)
 
@@ -7,8 +7,6 @@ PROVIDES(
 )
 
 CXXFLAGS(-DMKQL_DISABLE_CODEGEN)
-
-YQL_LAST_ABI_VERSION()
 
 INCLUDE(pg_include_dirs.inc)
 
@@ -158,6 +156,13 @@ SUPPRESSIONS(
     ubsan.supp
 )
 
+PEERDIR_FROM_POLICY(
+    ALLOW
+    statbox/qb4/py_libs/testing/update_sample/schema_helper_impl
+    classifieds/vsdwh/tools/ci/jobs/yql_udf/parser
+    toloka/analytics/programs/yql_parser
+)
+
 END()
 
 RECURSE(
@@ -165,6 +170,7 @@ RECURSE(
 )
 
 RECURSE_FOR_TESTS(
+    benchmark
     ut
     test
 )

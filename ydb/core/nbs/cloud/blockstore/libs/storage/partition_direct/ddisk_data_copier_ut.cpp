@@ -319,12 +319,14 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
              THostIndex hostIndex,
              TBlockRange16 range,
              const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
              const NWilson::TTraceId& traceId)
         {
             Y_UNUSED(vChunkIndex);
             Y_UNUSED(hostIndex);
             Y_UNUSED(range);
             Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
             Y_UNUSED(traceId);
 
             return MakeFuture<TDBGWriteBlocksResponse>(
@@ -362,6 +364,147 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
             DirtyMap->DebugPrintDDiskState());
     }
 
+    Y_UNIT_TEST_F(
+        ShouldBeStoppedAndRestartableAfterNonRetriableWriteError,
+        TFixture)
+    {
+        Init();
+
+        bool failWrites = true;
+        DirectBlockGroup->WriteBlocksToDDiskHandler = [&]   //
+            (ui32 vChunkIndex,
+             THostIndex hostIndex,
+             TBlockRange16 range,
+             const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
+             const NWilson::TTraceId& traceId)
+        {
+            Y_UNUSED(vChunkIndex);
+            Y_UNUSED(hostIndex);
+            Y_UNUSED(range);
+            Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
+            Y_UNUSED(traceId);
+
+            return MakeFuture<TDBGWriteBlocksResponse>(
+                {.Error = MakeError(failWrites ? E_IO_SILENT : S_OK)});
+        };
+
+        // Mark DDisk#1 completely fresh.
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
+
+        // Start data copy and fail it with a non-retriable write error.
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
+        auto complete = Copier->Start();
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+        UNIT_ASSERT_VALUES_EQUAL(true, complete.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Error,
+            complete.GetValue());
+
+        // The copier is not running anymore, so Stop() must complete
+        // immediately instead of waiting for an operation that never comes.
+        auto stopped = Copier->Stop();
+        UNIT_ASSERT_VALUES_EQUAL(true, stopped.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Ok,
+            stopped.GetValue());
+
+        // Start() must begin a new copy run and not return the old completed
+        // future.
+        failWrites = false;
+        complete = Copier->Start();
+        UNIT_ASSERT_VALUES_EQUAL(false, complete.IsReady());
+
+        // The new run must be a working one: it can be stopped normally.
+        stopped = Copier->Stop();
+        UNIT_ASSERT_VALUES_EQUAL(false, stopped.IsReady());
+
+        // Read and write range #0 - OK.
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+
+        UNIT_ASSERT_VALUES_EQUAL(true, stopped.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Interrupted,
+            stopped.GetValue());
+        UNIT_ASSERT_VALUES_EQUAL(true, complete.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Interrupted,
+            complete.GetValue());
+        UNIT_ASSERT_VALUES_EQUAL(
+            BlockSize * BlocksPerCopy,
+            Copier->GetBytesCopied());
+    }
+
+    Y_UNIT_TEST_F(
+        ShouldBeRestartableFromCompletionCallbackOnNonRetriableWriteError,
+        TFixture)
+    {
+        Init();
+
+        DirectBlockGroup->WriteBlocksToDDiskHandler = [&]   //
+            (ui32 vChunkIndex,
+             THostIndex hostIndex,
+             TBlockRange16 range,
+             const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
+             const NWilson::TTraceId& traceId)
+        {
+            Y_UNUSED(vChunkIndex);
+            Y_UNUSED(hostIndex);
+            Y_UNUSED(range);
+            Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
+            Y_UNUSED(traceId);
+
+            return MakeFuture<TDBGWriteBlocksResponse>(
+                {.Error = MakeError(E_IO_SILENT)});
+        };
+
+        // Mark DDisk#1 completely fresh.
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
+
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
+        auto complete = Copier->Start();
+
+        // Promise subscribers run inline, so the copier must already be
+        // stopped when they observe the failed run.
+        std::optional<TFuture<TDDiskDataCopier::EResult>> stoppedInCallback;
+        std::optional<TFuture<TDDiskDataCopier::EResult>> restartedInCallback;
+        complete.Subscribe(
+            [&](const TFuture<TDDiskDataCopier::EResult>&)
+            {
+                stoppedInCallback = Copier->Stop();
+                restartedInCallback = Copier->Start();
+            });
+
+        // Read range - OK. The following write fails with a non-retriable
+        // error and completes the run.
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+
+        UNIT_ASSERT_VALUES_EQUAL(true, complete.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Error,
+            complete.GetValue());
+
+        UNIT_ASSERT(stoppedInCallback.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(true, stoppedInCallback->IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Ok,
+            stoppedInCallback->GetValue());
+
+        // Start() from the callback must have begun a new run.
+        UNIT_ASSERT(restartedInCallback.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(false, restartedInCallback->IsReady());
+
+        // Finish the new run: it reads range #0 and fails to write it again.
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+        UNIT_ASSERT_VALUES_EQUAL(true, restartedInCallback->IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Error,
+            restartedInCallback->GetValue());
+    }
+
     Y_UNIT_TEST_F(ShouldClearInflightSyncOnNonRetriableWriteError, TFixture)
     {
         Init();
@@ -372,12 +515,14 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
              THostIndex hostIndex,
              TBlockRange16 range,
              const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
              const NWilson::TTraceId& traceId)
         {
             Y_UNUSED(vChunkIndex);
             Y_UNUSED(hostIndex);
             Y_UNUSED(range);
             Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
             Y_UNUSED(traceId);
 
             return MakeFuture<TDBGWriteBlocksResponse>(
@@ -492,12 +637,14 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
              THostIndex hostIndex,
              TBlockRange16 range,
              const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
              const NWilson::TTraceId& traceId)
         {
             Y_UNUSED(vChunkIndex);
             Y_UNUSED(hostIndex);
             Y_UNUSED(range);
             Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
             Y_UNUSED(traceId);
 
             return MakeFuture<TDBGWriteBlocksResponse>(
@@ -627,12 +774,14 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
              THostIndex hostIndex,
              TBlockRange16 range,
              const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
              const NWilson::TTraceId& traceId)
         {
             Y_UNUSED(vChunkIndex);
             Y_UNUSED(hostIndex);
             Y_UNUSED(range);
             Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
             Y_UNUSED(traceId);
 
             ++writesCount;

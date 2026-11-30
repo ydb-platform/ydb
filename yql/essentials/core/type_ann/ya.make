@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 ENABLE(SKIP_YQL_STYLE_CPP)
 
@@ -17,7 +17,10 @@ SRCS(
     type_ann_types.cpp
     type_ann_wide.cpp
     type_ann_yql.cpp
+    type_ann_yql_aggregation.cpp
+    type_ann_yql_flatten.cpp
     type_ann_match_recognize.cpp
+    type_ann_impl.cpp
 )
 
 PEERDIR(
@@ -41,6 +44,6 @@ PEERDIR(
     library/cpp/yson/node
 )
 
-YQL_LAST_ABI_VERSION()
+PEERDIR_FROM_POLICY(ALLOW classifieds/vsdwh/tools/ci/jobs/yql_udf/parser)
 
 END()

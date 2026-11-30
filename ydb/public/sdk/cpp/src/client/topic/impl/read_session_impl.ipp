@@ -9,6 +9,7 @@
 // #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/control_plane.h>
 
 #include <ydb/public/sdk/cpp/src/client/topic/common/log_lazy.h>
+#include <ydb/public/sdk/cpp/src/client/topic/common/replication.h>
 
 #define INCLUDE_YDB_INTERNAL_H
 #include <ydb/public/sdk/cpp/src/client/impl/internal/logger/log.h>
@@ -28,6 +29,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -37,19 +39,6 @@ namespace NYdb::inline Dev::NTopic {
 namespace {
 
 using NKafka::ReadKafkaBatchHeader;
-
-template <bool UseMigrationProtocol>
-std::shared_ptr<TSingleClusterReadSessionImpl<UseMigrationProtocol>> GetReadSessionOwner(
-    const TCallbackContextPtr<UseMigrationProtocol>& context)
-{
-    // Keep the object alive without holding a cancellation barrier across inline
-    // callbacks. Cancellation may proceed after this borrow ends: callers must
-    // still check their operation's Aborting/Closing guards under the session lock.
-    if (auto borrowed = context->LockShared()) {
-        return context->TryGet();
-    }
-    return {};
-}
 
 size_t GetReadMessageCount(const Ydb::Topic::StreamReadMessage_ReadResponse_MessageData& messageData, int32_t codec) {
     const auto& dataBytes = messageData.data();
@@ -71,6 +60,7 @@ static const bool RangesMode = !std::string{std::getenv("PQ_OFFSET_RANGES_MODE")
 static const bool ExperimentalDirectRead = !std::string{std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") ? std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") : ""}.empty();
 static const bool DecompressEverything = !std::string{std::getenv("PQ_DECOMPRESS_EVERYTHING") ? std::getenv("PQ_DECOMPRESS_EVERYTHING") : ""}.empty();
 
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TPartitionStreamImpl
 
@@ -88,9 +78,6 @@ TLog TPartitionStreamImpl<UseMigrationProtocol>::GetLog() const {
 template<bool UseMigrationProtocol>
 void TPartitionStreamImpl<UseMigrationProtocol>::Commit(uint64_t startOffset, uint64_t endOffset) {
     std::vector<std::pair<ui64, ui64>> toCommit;
-    std::shared_ptr<TReaderMetrics> commitQueuedMetrics;
-    TReaderMetrics::TTopicMetricsPtr commitQueuedTopic;
-    ui64 commitQueuedCount = 0;
     auto callbackContext = CopyCallbackContext();
     if (!callbackContext) {
         return;
@@ -102,23 +89,6 @@ void TPartitionStreamImpl<UseMigrationProtocol>::Commit(uint64_t startOffset, ui
             if (!AddToCommitRanges(startOffset, endOffset, true)) // Add range for real commit always.
                 return;
 
-            if constexpr (!UseMigrationProtocol) {
-                if (!sessionShared->Closing
-                    && !sessionShared->Aborting
-                    && sessionShared->IsActualPartitionStreamImpl(this)
-                    && PartitionSessionMetricsTopic) {
-                    // AddToCommitRanges accepted this user range. Track/count
-                    // its original offsets before the wire ranges include auto-gaps.
-                    if (PartitionSessionMetricsTopic->CommitAcknowledged) {
-                        TrackUserCommitForAcknowledgement(startOffset, endOffset);
-                    }
-                    if (PartitionSessionMetricsTopic->CommitQueued && sessionShared->ReaderMetrics) {
-                        commitQueuedMetrics = sessionShared->ReaderMetrics;
-                        commitQueuedTopic = PartitionSessionMetricsTopic;
-                        commitQueuedCount = endOffset - startOffset;
-                    }
-                }
-            }
             Y_ABORT_UNLESS(!Commits.Empty());
             for (auto c : Commits) {
                 if (c.first >= endOffset) break; // Commit only gaps before client range.
@@ -129,9 +99,6 @@ void TPartitionStreamImpl<UseMigrationProtocol>::Commit(uint64_t startOffset, ui
         for (auto range: toCommit) {
             sessionShared->Commit(this, range.first, Min(range.second, static_cast<ui64>(endOffset)));
         }
-    }
-    if (commitQueuedMetrics) {
-        commitQueuedMetrics->RecordCommitQueued(commitQueuedTopic, commitQueuedCount);
     }
 }
 
@@ -152,10 +119,7 @@ void TPartitionStreamImpl<UseMigrationProtocol>::ConfirmCreate(std::optional<uin
     if (!callbackContext) {
         return;
     }
-    if (auto sessionShared = GetReadSessionOwner(callbackContext)) {
-        if (commitOffset.has_value()) {
-            SetFirstNotReadOffset(commitOffset.value());
-        }
+    if (auto sessionShared = callbackContext->LockShared()) {
         sessionShared->ConfirmPartitionStreamCreate(this, readOffset, commitOffset, maxOffset);
     }
 }
@@ -166,7 +130,7 @@ void TPartitionStreamImpl<UseMigrationProtocol>::ConfirmDestroy() {
     if (!callbackContext) {
         return;
     }
-    if (auto sessionShared = GetReadSessionOwner(callbackContext)) {
+    if (auto sessionShared = callbackContext->LockShared()) {
         sessionShared->ConfirmPartitionStreamDestroy(this);
     }
 }
@@ -177,7 +141,7 @@ void TPartitionStreamImpl<UseMigrationProtocol>::ConfirmEnd(std::span<const uint
     if (!callbackContext) {
         return;
     }
-    if (auto sessionShared = GetReadSessionOwner(callbackContext)) {
+    if (auto sessionShared = callbackContext->LockShared()) {
         sessionShared->ConfirmPartitionStreamEnd(this, childIds);
     }
 }
@@ -434,17 +398,15 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlain
     TDeferredActions<UseMigrationProtocol> deferred;
     {
         std::lock_guard guard(Lock);
+        if (Aborting) {
+            return false;
+        }
         connectContext = ClientContext->CreateContext();
         connectTimeoutContext = ClientContext->CreateContext();
         if (!connectContext || !connectTimeoutContext) {
             return false;
         }
 
-        if (Aborting) {
-            Cancel(connectContext);
-            Cancel(connectTimeoutContext);
-            return false;
-        }
         if (Processor) {
             Processor->Cancel();
         }
@@ -507,16 +469,16 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlain
 
         connectCallback = [cbContext = this->SelfContext,
                            connectContext = connectContext](TPlainStatus&& st, typename IProcessor::TPtr&& processor) {
-            if (auto self = GetReadSessionOwner(cbContext)) {
-                self->OnConnect(std::move(st), std::move(processor), connectContext); // OnConnect could be called inplace!
+            if (auto borrowedSelf = cbContext->LockShared()) {
+                borrowedSelf->OnConnect(std::move(st), std::move(processor), connectContext); // OnConnect could be called inplace!
             }
         };
 
         connectTimeoutCallback = [cbContext = this->SelfContext,
                                   connectTimeoutContext = connectTimeoutContext](bool ok) {
             if (ok) {
-                if (auto self = GetReadSessionOwner(cbContext)) {
-                    self->OnConnectTimeout(connectTimeoutContext);
+                if (auto borrowedSelf = cbContext->LockShared()) {
+                    borrowedSelf->OnConnectTimeout(connectTimeoutContext);
                 }
             }
         };
@@ -772,7 +734,7 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::IsActualPartitionStrea
 }
 
 template<bool UseMigrationProtocol>
-void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ConfirmPartitionStreamCreate(const TPartitionStreamImpl<UseMigrationProtocol>* partitionStream,
+void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ConfirmPartitionStreamCreate(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream,
     std::optional<ui64> readOffset, std::optional<ui64> commitOffset, std::optional<ui64> maxOffset) {
     TStringBuilder offsetLogStr;
     if (commitOffset) {
@@ -797,6 +759,10 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ConfirmPartitionStream
                 << GetPartitionStreamId(partitionStream)
         );
         return;
+    }
+
+    if (commitOffset) {
+        partitionStream->SetFirstNotReadOffset(*commitOffset);
     }
 
     TClientMessage<UseMigrationProtocol> req;
@@ -1055,13 +1021,8 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ReadFromProcessorImpl(
                          // Capture message & processor not to read in freed memory.
                          serverMessage = ServerMessage,
                          processor = Processor](NYdbGrpc::TGrpcStatus&& grpcStatus) {
-            // Deferred waiters refer to the session's queue. Keep it alive through
-            // their execution, but release the cancellation borrow before callbacks.
-            typename TSingleClusterReadSessionImpl<UseMigrationProtocol>::TPtr owner;
-            TDeferredActions<UseMigrationProtocol> deferred;
             if (auto borrowedSelf = cbContext->LockShared()) {
-                owner = cbContext->TryGet();
-                borrowedSelf->OnReadDone(std::move(grpcStatus), connectionGeneration, deferred);
+                borrowedSelf->OnReadDone(std::move(grpcStatus), connectionGeneration);
             }
         };
 
@@ -1071,14 +1032,13 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ReadFromProcessorImpl(
 }
 
 template<bool UseMigrationProtocol>
-void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnReadDone(
-    NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration,
-    TDeferredActions<UseMigrationProtocol>& deferred) {
+void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration) {
     TPlainStatus errorStatus;
     if (!grpcStatus.Ok()) {
         errorStatus = TPlainStatus(std::move(grpcStatus));
     }
 
+    TDeferredActions<UseMigrationProtocol> deferred;
     {
         std::lock_guard guard(Lock);
         if (Aborting) {
@@ -1165,10 +1125,10 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnReadDone(
     }
     if (!errorStatus.Ok()) {
         ++*Settings.Counters_->Errors;
-        // Reconnect may deliver an already-ready data prefix inline while it
-        // closes the old streams. Run it after the read callback releases its
-        // context borrow, so a handler or metric backend can cancel the reader.
-        deferred.DeferReconnection(this->SelfContext, std::move(errorStatus));
+
+        if (!Reconnect(errorStatus)) {
+            AbortSession(std::move(errorStatus));
+        }
     }
 }
 
@@ -1471,14 +1431,30 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         const TIntrusivePtr<TPartitionStreamImpl<false>>& partitionStream = partitionStreamIt->second;
         Y_ABORT_UNLESS(partitionStream);
 
-        const auto& metricsTopic = partitionStream->GetPartitionSessionMetricsTopic();
-        std::uint64_t receivedMessages = 0;
         i64 firstOffset = std::numeric_limits<i64>::max();
         i64 currentOffset = std::numeric_limits<i64>::max();
         i64 desiredOffset = partitionStream->GetFirstNotReadOffset();
         for (const auto& batch : partitionData.batches()) {
             // Validate messages.
             for (const auto& messageData : batch.message_data()) {
+                if (firstOffset == std::numeric_limits<i64>::max()) {
+                    firstOffset = messageData.offset();
+                }
+                const ui64 logicalMessageCount = GetReadMessageCount(messageData, batch.codec());
+                const i64 messageSize = static_cast<i64>(messageData.data().size());
+                CompressedDataSize += messageSize;
+                *Settings.Counters_->BytesInflightTotal += messageSize;
+                *Settings.Counters_->BytesInflightCompressed += messageSize;
+                *Settings.Counters_->MessagesInflight += logicalMessageCount;
+
+                // Deliver control payloads to the client without making their dummy
+                // offset part of the read position or the ranges awaiting a commit.
+                if (IsReplicationServiceMessage(messageData.offset(), messageData.metadata_items(), [](const auto& item) {
+                        return std::pair<std::string_view, std::string_view>{item.key(), item.value()};
+                    })) {
+                    continue;
+                }
+
                 // Check offsets continuity.
                 // A message may start below the desired offset when a multi-message batch
                 // is redelivered as a whole blob after restarting from an offset inside it.
@@ -1487,24 +1463,10 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
                     Y_ABORT_UNLESS(res);
                 }
 
-                if (firstOffset == std::numeric_limits<i64>::max()) {
-                    firstOffset = messageData.offset();
-                }
                 currentOffset = messageData.offset();
-                const ui64 logicalMessageCount = GetReadMessageCount(messageData, batch.codec());
-                const auto maxCount = std::numeric_limits<std::uint64_t>::max();
-                receivedMessages += Min(logicalMessageCount, maxCount - receivedMessages);
                 desiredOffset = Max(desiredOffset, currentOffset + static_cast<i64>(logicalMessageCount));
                 partitionStream->UpdateMaxReadOffset(currentOffset + static_cast<i64>(logicalMessageCount) - 1);
-                const i64 messageSize = static_cast<i64>(messageData.data().size());
-                CompressedDataSize += messageSize;
-                *Settings.Counters_->BytesInflightTotal += messageSize;
-                *Settings.Counters_->BytesInflightCompressed += messageSize;
-                *Settings.Counters_->MessagesInflight += logicalMessageCount;
             }
-        }
-        if (ReaderMetrics && metricsTopic && metricsTopic->ReceivedMessages) {
-            deferred.DeferReceivedSnapshot({ReaderMetrics, metricsTopic, receivedMessages});
         }
         if (firstOffset == std::numeric_limits<i64>::max()) {
             BreakConnectionAndReconnectImpl(EStatus::INTERNAL_ERROR,
@@ -1581,14 +1543,14 @@ inline void TSingleClusterReadSessionImpl<false>::StopPartitionSessionImpl(
 
 template <>
 inline void TSingleClusterReadSessionImpl<false>::OnDirectReadDone(
-    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses,
-    TDeferredActions<false>& deferred
+    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses
     // Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
     // TDeferredActions<false>& deferred
 ) {
+    TDeferredActions<false> deferred;
     with_lock (Lock) {
         Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
-        if (!responses->Dequeue(&response)) {
+        if (Aborting || !responses->Dequeue(&response)) {
             return;
         }
 
@@ -1727,17 +1689,19 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         SelfContext);
 
     NextPartitionStreamId += PartitionStreamIdStep;
-    if (ReaderMetrics) {
-        partitionStream->SetPartitionSessionMetricsTopic(
-            ReaderMetrics->ResolveTopic(msg.partition_session().path()));
-    }
     PartitionStreams.insert_or_assign(partitionSessionId, partitionStream);
+
+    std::optional<uint64_t> retainedStartOffset;
+    if (msg.has_retained_start_offset()) {
+        retainedStartOffset = msg.retained_start_offset();
+    }
 
     // Send event to user.
     bool pushRes = EventsQueue->PushEvent(
         partitionStream,
         TReadSessionEvent::TStartPartitionSessionEvent(
-            partitionStream, msg.committed_offset(), msg.partition_offsets().end()),
+            partitionStream, msg.committed_offset(), msg.partition_offsets().start(),
+            msg.partition_offsets().end(), retainedStartOffset),
         deferred);
 
     if (!pushRes) {
@@ -1872,18 +1836,7 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         auto partitionStreamIt = PartitionStreams.find(rangeProto.partition_session_id());
         if (partitionStreamIt != PartitionStreams.end()) {
             auto partitionStream = partitionStreamIt->second;
-            const i64 committedOffset = rangeProto.committed_offset();
-            if (ReaderMetrics && committedOffset >= 0) {
-                auto topic = partitionStream->GetPartitionSessionMetricsTopic();
-                if (topic && topic->CommitAcknowledged) {
-                    const ui64 acknowledged = partitionStream->ConsumeUserCommitAcknowledgementRanges(
-                        static_cast<ui64>(committedOffset));
-                    deferred.DeferCommitAcknowledged(ReaderMetrics, std::move(topic), acknowledged);
-                }
-            }
-            if (committedOffset >= 0) {
-                partitionStream->UpdateMaxCommittedOffset(static_cast<ui64>(committedOffset));
-            }
+            partitionStream->UpdateMaxCommittedOffset(rangeProto.committed_offset());
             bool pushRes = EventsQueue->PushEvent(partitionStream,
                                     TReadSessionEvent::TCommitOffsetAcknowledgementEvent(
                                         partitionStream, rangeProto.committed_offset()),
@@ -2158,6 +2111,11 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortSession(TASession
     TDeferredActions<UseMigrationProtocol> deferred;
     LOG_LAZY(Log, TLOG_INFO, GetLogPrefix() << "Closing session to cluster: " << closeEvent.DebugString());
 
+    {
+        std::lock_guard guard(Lock);
+        AbortImpl(&deferred);
+    }
+
     EventsQueue->Close(closeEvent, deferred);
 }
 
@@ -2170,7 +2128,6 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
         Aborting = true;
         CallCloseCallbackImpl(deferred);
 
-        // Cancel(ClientContext); // Don't cancel, because this is used only as factory for other contexts.
         Cancel(ConnectContext);
         Cancel(ConnectTimeoutContext);
         Cancel(ConnectDelayContext);
@@ -2178,6 +2135,9 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
         if (Processor) {
             Processor->Cancel();
         }
+        ConnectContext.reset();
+        ConnectTimeoutContext.reset();
+        ConnectDelayContext.reset();
 
         if constexpr (!UseMigrationProtocol) {
             if (DirectReadSessionManager) {
@@ -2185,6 +2145,8 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
                 DirectReadSessionManager.reset();
             }
         }
+        Cancel(ClientContext);
+        ClientContext.reset();
     }
 
     if (deferred) {
@@ -2585,7 +2547,7 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::TrySubscribeOnTransact
         txInfo->IsActive = true;
         txInfo->Subscribed = true;
 
-        auto callback = [cbContext = this->SelfContext, txId, txInfo, consumer = Settings.ConsumerName_, client, readerMetrics = ReaderMetrics]() {
+        auto callback = [cbContext = this->SelfContext, txId, txInfo, consumer = Settings.ConsumerName_, client]() {
             std::vector<TTopicOffsets> offsets;
 
             with_lock (txInfo->Lock) {
@@ -2600,16 +2562,10 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::TrySubscribeOnTransact
                 self->DeleteTx(txId);
             }
 
-            auto result = client->UpdateOffsetsInTransaction(txId,
+            return client->UpdateOffsetsInTransaction(txId,
                                                       offsets,
                                                       consumer,
                                                       {});
-            if constexpr (!UseMigrationProtocol) {
-                if (readerMetrics) {
-                    readerMetrics->RecordCommitQueued(offsets);
-                }
-            }
-            return result;
         };
 
         tx.AddPrecommitCallback(std::move(callback));
@@ -2679,21 +2635,8 @@ bool TReadSessionEventInfo<UseMigrationProtocol>::IsDataEvent() const {
 
 template <bool UseMigrationProtocol>
 TReadSessionEventsQueue<UseMigrationProtocol>::TReadSessionEventsQueue(
-    const TAReadSessionSettings<UseMigrationProtocol>& settings,
-    std::shared_ptr<TReaderMetrics> readerMetrics)
-    : TReadSessionEventsQueue(
-        std::make_unique<const TAReadSessionSettings<UseMigrationProtocol>>(settings),
-        std::move(readerMetrics))
-{
-}
-
-template <bool UseMigrationProtocol>
-TReadSessionEventsQueue<UseMigrationProtocol>::TReadSessionEventsQueue(
-    std::unique_ptr<const TAReadSessionSettings<UseMigrationProtocol>> settings,
-    std::shared_ptr<TReaderMetrics> readerMetrics)
-    : TParent(*settings)
-    , SettingsOwner(std::move(settings))
-    , ReaderMetrics(std::move(readerMetrics)) {
+    const TAReadSessionSettings<UseMigrationProtocol>& settings)
+    : TParent(settings) {
     const auto& h = TParent::Settings.EventHandlers_;
 
     if constexpr (UseMigrationProtocol) {
@@ -3023,10 +2966,10 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::SignalReadyEvents(
     TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream) {
     Y_ASSERT(partitionStream);
 
+    std::lock_guard<std::mutex> guard1(partitionStream->GetLock());
     TDeferredActions<UseMigrationProtocol> deferred;
     {
-        std::lock_guard<std::mutex> guard1(partitionStream->GetLock());
-        std::lock_guard<std::mutex> guard2(TParent::Mutex);
+        std::lock_guard<std::mutex> g(TParent::Mutex);
         SignalReadyEventsImpl(partitionStream, deferred);
     }
 }
@@ -3074,13 +3017,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
     if (TParent::Settings.EventHandlers_.DataReceivedHandler_) {
         auto action = [func = TParent::Settings.EventHandlers_.DataReceivedHandler_,
                        data = std::move(data),
-                       eventsInfo = std::move(eventsInfo),
-                       readerMetrics = ReaderMetrics]() mutable {
-            if constexpr (!UseMigrationProtocol) {
-                if (readerMetrics) {
-                    readerMetrics->RecordDelivered(data);
-                }
-            }
+                       eventsInfo = std::move(eventsInfo)]() mutable {
             func(data);
             eventsInfo.OnUserRetrievedEvent();
         };
@@ -3089,13 +3026,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
     } else if (TParent::Settings.EventHandlers_.CommonHandler_) {
         auto action = [func = TParent::Settings.EventHandlers_.CommonHandler_,
                        data = std::move(data),
-                       eventsInfo = std::move(eventsInfo),
-                       readerMetrics = ReaderMetrics]() mutable {
-            if constexpr (!UseMigrationProtocol) {
-                if (readerMetrics) {
-                    readerMetrics->RecordDelivered(data);
-                }
-            }
+                       eventsInfo = std::move(eventsInfo)]() mutable {
             typename TParent::TEvent event(std::move(data));
 
             func(event);
@@ -3177,40 +3108,31 @@ TDataDecompressionInfo<UseMigrationProtocol>::TDataDecompressionInfo(
 }
 
 template<bool UseMigrationProtocol>
-std::shared_ptr<TSingleClusterReadSessionImpl<UseMigrationProtocol>>
-TDataDecompressionInfo<UseMigrationProtocol>::GetSessionOwner() const noexcept
-{
-    return GetReadSessionOwner(CbContext);
-}
-
-template<bool UseMigrationProtocol>
 TDataDecompressionInfo<UseMigrationProtocol>::~TDataDecompressionInfo()
 {
-    if (auto session = GetSessionOwner()) {
+    if (auto session = CbContext->LockShared()) {
         session->OnDecompressionInfoDestroy(CompressedDataSize, DecompressedDataSize, MessagesInflight, ServerBytesSize);
     }
 }
 
 template<bool UseMigrationProtocol>
 void TDataDecompressionInfo<UseMigrationProtocol>::Cleanup() {
-    auto session = GetSessionOwner();
-    std::deque<TDecompressionTask> tasks;
-    {
-        std::lock_guard guard(TasksLock);
-        tasks.swap(Tasks);
-    }
+    auto session = CbContext->LockShared();
+    Y_ASSERT(session);
+
     ui64 sourceSize = 0;
     ui64 messagesCount = 0;
-    for (const auto& task : tasks) {
-        sourceSize += task.AddedDataSize();
-        messagesCount += task.AddedMessagesCount();
+    {
+        std::lock_guard lock(session->Lock);
+        while (!Tasks.empty()) {
+            const auto& task = Tasks.front();
+            sourceSize += task.AddedDataSize();
+            messagesCount += task.AddedMessagesCount();
+            Tasks.pop_front();
+        }
     }
 
-    // No application callback runs while TasksLock is held. A cancelled
-    // context skips reader accounting while pending tasks are safely discarded.
-    if (session) {
-        OnTaskCanceled(sourceSize, messagesCount);
-    }
+    OnTaskCanceled(sourceSize, messagesCount);
 }
 
 template<bool UseMigrationProtocol>
@@ -3286,23 +3208,16 @@ i64 TDataDecompressionInfo<UseMigrationProtocol>::StartDecompressionTasks(
 
     i64 used = 0;
 
-    while (availableMemory > 0) {
-        std::optional<TDecompressionTask> task;
-        {
-            std::lock_guard guard(TasksLock);
-            if (Tasks.empty()) {
-                break;
-            }
-            task.emplace(std::move(Tasks.front()));
-            Tasks.pop_front();
-        }
+    while (availableMemory > 0 && !Tasks.empty()) {
+        auto& task = Tasks.front();
 
-        used += task->GetEstimatedDecompressedSize();
-        availableMemory -= task->GetEstimatedDecompressedSize();
+        used += task.GetEstimatedDecompressedSize();
+        availableMemory -= task.GetEstimatedDecompressedSize();
 
         session->OnCreateNewDecompressionTask();
 
-        deferred.DeferStartExecutorTask(executor, std::move(*task));
+        deferred.DeferStartExecutorTask(executor, std::move(task));
+        Tasks.pop_front();
     }
 
     return used;
@@ -3315,7 +3230,7 @@ bool TDataDecompressionInfo<UseMigrationProtocol>::PlanDecompressionTasks(double
     constexpr size_t TASK_LIMIT = 512_KB;
     Y_ABORT_UNLESS(partitionStream);
 
-    auto session = GetSessionOwner();
+    auto session = CbContext->LockShared();
     Y_ASSERT(session);
 
     ReadyThresholds.emplace_back();
@@ -3355,10 +3270,7 @@ bool TDataDecompressionInfo<UseMigrationProtocol>::PlanDecompressionTasks(double
         }
 
         if (task.AddedDataSize() >= TASK_LIMIT) {
-            {
-                std::lock_guard guard(TasksLock);
-                Tasks.push_back(std::move(task));
-            }
+            Tasks.push_back(std::move(task));
 
             ReadyThresholds.emplace_back();
             task = TDecompressionTask(TDataDecompressionInfo::shared_from_this(), partitionStream, &ReadyThresholds.back());
@@ -3366,7 +3278,6 @@ bool TDataDecompressionInfo<UseMigrationProtocol>::PlanDecompressionTasks(double
     }
 
     if (task.AddedMessagesCount() > 0) {
-        std::lock_guard guard(TasksLock);
         Tasks.push_back(std::move(task));
     } else {
         ReadyThresholds.pop_back(); // Revert.
@@ -3378,12 +3289,7 @@ bool TDataDecompressionInfo<UseMigrationProtocol>::PlanDecompressionTasks(double
 template <bool UseMigrationProtocol>
 void TDataDecompressionInfo<UseMigrationProtocol>::OnDestroyReadSession()
 {
-    std::deque<TDecompressionTask> tasks;
-    {
-        std::lock_guard guard(TasksLock);
-        tasks.swap(Tasks);
-    }
-    for (auto& task : tasks) {
+    for (auto& task : Tasks) {
         task.ClearParent();
     }
 }
@@ -3640,7 +3546,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::OnDataDecompressed(i64 source
     CompressedDataSize -= sourceSize;
     DecompressedDataSize += decompressedSize;
 
-    if (auto session = GetSessionOwner()) {
+    if (auto session = CbContext->LockShared()) {
         // TODO (ildar-khisam@): distribute total ServerBytesSize in proportion of source size
         // Use CompressedDataSize, sourceSize, ServerBytesSize
         session->OnDataDecompressed(sourceSize, estimatedDecompressedSize, decompressedSize, messagesCount, ServerBytesSize.exchange(0));
@@ -3653,7 +3559,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::OnUserRetrievedEvent(i64 deco
     MessagesInflight -= messagesCount;
     DecompressedDataSize -= decompressedSize;
 
-    if (auto session = GetSessionOwner()) {
+    if (auto session = CbContext->LockShared()) {
         session->OnUserRetrievedEvent(decompressedSize, messagesCount);
     }
 }
@@ -3665,7 +3571,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::OnTaskCanceled(i64 sourceSize
     CompressedDataSize -= sourceSize;
     MessagesInflight -= messagesCount;
 
-    if (auto session = GetSessionOwner()) {
+    if (auto session = CbContext->LockShared()) {
         session->OnDecompressionTaskCanceled(sourceSize, messagesCount, ServerBytesSize.exchange(0));
     }
 }
@@ -3747,7 +3653,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
             } catch (...) {
                 parent->PutDecompressionError(std::current_exception(), messages.Batch, i);
 
-                if (auto session = parent->GetSessionOwner()) {
+                if (auto session = parent->CbContext->LockShared()) {
                     session->GetLog() << TLOG_INFO << "Error decompressing data: " << CurrentExceptionMessage();
                 }
 
@@ -3766,7 +3672,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
         }
     }
 
-    if (auto session = parent->GetSessionOwner()) {
+    if (auto session = parent->CbContext->LockShared()) {
         const auto& log = session->GetLog();
         const i64 partition_id = [parent](){
             if constexpr (UseMigrationProtocol) {
@@ -3787,7 +3693,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
     parent->SourceDataNotProcessed -= dataProcessed;
     auto expected = EDecompressionTaskState::InProcess;
     if (Ready->State.compare_exchange_strong(expected, EDecompressionTaskState::Ready)) {
-        if (auto session = parent->GetSessionOwner()) {
+        if (auto session = parent->CbContext->LockShared()) {
             session->GetEventsQueue()->SignalReadyEvents(PartitionStream);
         }
     } else {
@@ -3797,7 +3703,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
         Ready->State.store(EDecompressionTaskState::Abandoned);
     }
 
-    if (auto session = parent->GetSessionOwner()) {
+    if (auto session = parent->CbContext->LockShared()) {
         session->OnDecompressionTaskFinished();
     }
 }
@@ -3939,58 +3845,7 @@ void TDeferredActions<UseMigrationProtocol>::DeferDestroyDecompressionInfos(std:
 }
 
 template<bool UseMigrationProtocol>
-void TDeferredActions<UseMigrationProtocol>::DeferReceivedSnapshot(
-    TReaderMetrics::TReceivedSnapshot&& snapshot) noexcept
-{
-    try {
-        ReceivedSnapshots.push_back(std::move(snapshot));
-    } catch (...) {
-        // Metrics are fail-open.  Dropping a metrics-only snapshot must not
-        // alter protocol, decompression, or delivery behavior.
-        return;
-    }
-}
-
-template<bool UseMigrationProtocol>
-void TDeferredActions<UseMigrationProtocol>::DeferCommitAcknowledged(
-    std::shared_ptr<TReaderMetrics> metrics,
-    TReaderMetrics::TTopicMetricsPtr topic,
-    std::uint64_t count) noexcept
-{
-    if (!metrics || !topic || !topic->CommitAcknowledged || !count) {
-        return;
-    }
-    try {
-        CommitAcknowledgedSnapshots.push_back({std::move(metrics), std::move(topic), count});
-    } catch (...) {
-        return;
-    }
-}
-
-template<bool UseMigrationProtocol>
-void TDeferredActions<UseMigrationProtocol>::RecordReceivedSnapshots() {
-    for (const auto& snapshot : ReceivedSnapshots) {
-        if (snapshot.Metrics) {
-            // The facade calls external counters only after this deferred
-            // action has run outside the reader/partition/queue locks.
-            snapshot.Metrics->RecordReceived(snapshot);
-        }
-    }
-}
-
-template<bool UseMigrationProtocol>
-void TDeferredActions<UseMigrationProtocol>::RecordCommitAcknowledgedSnapshots() {
-    for (const auto& snapshot : CommitAcknowledgedSnapshots) {
-        if (snapshot.Metrics) {
-            snapshot.Metrics->RecordCommitAcknowledged(snapshot.Topic, snapshot.Count);
-        }
-    }
-}
-
-template<bool UseMigrationProtocol>
 void TDeferredActions<UseMigrationProtocol>::DoActions() {
-    RecordReceivedSnapshots();
-    RecordCommitAcknowledgedSnapshots();
     Read();
     DirectRead();
     DirectReadScheduleCallback();
@@ -4007,7 +3862,7 @@ void TDeferredActions<UseMigrationProtocol>::DoActions() {
 template<bool UseMigrationProtocol>
 void TDeferredActions<UseMigrationProtocol>::StartSessions() {
     for (auto& ctx : CbContexts) {
-        if (auto session = GetReadSessionOwner(ctx)) {
+        if (auto session = ctx->LockShared()) {
             session->Start();
         }
     }
@@ -4038,7 +3893,7 @@ void TDeferredActions<UseMigrationProtocol>::DirectReadScheduleCallback() {
     if (scheduled) {
         Y_ASSERT(scheduled->Callback);
         Y_ASSERT(scheduled->ContextPtr);
-        if (auto s = GetReadSessionOwner(scheduled->ContextPtr)) {
+        if (auto s = scheduled->ContextPtr->LockShared()) {
             s->ScheduleCallback(scheduled->Delay, scheduled->Callback);
         }
     }
@@ -4065,7 +3920,7 @@ template<bool UseMigrationProtocol>
 void TDeferredActions<UseMigrationProtocol>::AbortSession() {
     if (SessionClosedEvent) {
         Y_ABORT_UNLESS(CbContext);
-        if (auto session = GetReadSessionOwner(CbContext)) {
+        if (auto session = CbContext->LockShared()) {
             session->AbortSession(std::move(*SessionClosedEvent));
         }
     }
@@ -4074,7 +3929,7 @@ void TDeferredActions<UseMigrationProtocol>::AbortSession() {
 template<bool UseMigrationProtocol>
 void TDeferredActions<UseMigrationProtocol>::Reconnect() {
     if (CbContext) {
-        if (auto session = GetReadSessionOwner(CbContext)) {
+        if (auto session = CbContext->LockShared()) {
             if (!session->Reconnect(ReconnectionStatus)) {
                 session->AbortSession(std::move(ReconnectionStatus));
             }

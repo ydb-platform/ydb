@@ -10,8 +10,8 @@
 #include <ydb/library/ydb_issue/issue_helpers.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
-#include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
-#include <ydb/core/sys_view/scan.h>
+#include <ydb/core/kqp/common/events/scan.h>
+#include <ydb/core/sys_view/scan_factory/scan_factory.h>
 #include <ydb/core/formats/factory.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/public/api/protos/ydb_clickhouse_internal.pb.h>
@@ -264,7 +264,7 @@ private:
 
         // This list of columns will be requested from sys view scan actor
         // It starts with all key columns followed by all the columns requested by user possibly including key columns again
-        TSmallVec<NMiniKQL::TKqpComputeContextBase::TColumn> columns;
+        TSmallVec<NMiniKQL::TKqpComputeColumn> columns;
 
         {
             auto& entry = ResolveNamesResult->ResultSet.front();
@@ -467,10 +467,18 @@ private:
         ReplyWithError(status, issues, ctx);
     }
 
+    void Handle(NKqp::TEvKqpCompute::TEvScanWarning::TPtr& ev, const TActorContext& ctx) {
+        YDB_LOG_WARN_CTX(ctx, "ReadColumns got system view scan warning",
+            {"actorId", SelfId()},
+            {"issues", ev->Get()->Issues.ToOneLineString()});
+        Request->RaiseIssues(ev->Get()->Issues);
+    }
+
     STFUNC(StateSysViewScan) {
         switch (ev->GetTypeRewrite()) {
             HFunc(NKqp::TEvKqpCompute::TEvScanData, Handle);
             HFunc(NKqp::TEvKqpCompute::TEvScanError, Handle);
+            HFunc(NKqp::TEvKqpCompute::TEvScanWarning, Handle);
             CFunc(TEvents::TSystem::Wakeup, HandleTimeout);
 
             default:

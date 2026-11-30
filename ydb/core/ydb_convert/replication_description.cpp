@@ -3,6 +3,7 @@
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/issue/yql_issue.h>
 
 #include <google/protobuf/util/time_util.h>
 
@@ -48,6 +49,18 @@ void ConvertConnectionParams(
         return ConvertOAuth(from.GetOAuthToken(), *to.mutable_oauth());
     default:
         break;
+    }
+}
+
+void ConvertAvailabilityPeriod(
+    const NKikimrReplication::TAvailabilityPeriod& from,
+    Ydb::Replication::AvailabilityPeriod& to)
+{
+    to.Clear();
+    if (from.HasDuration()) {
+        to.mutable_duration()->CopyFrom(from.GetDuration());
+    } else if (from.HasUnlimited()) {
+        to.mutable_unlimited();
     }
 }
 
@@ -97,6 +110,7 @@ void ConvertItem(
     if (from.HasInitialScanProgress()) {
         to.mutable_stats()->set_initial_scan_progress(from.GetInitialScanProgress());
     }
+    to.mutable_issues()->CopyFrom(from.GetIssues());
 }
 
 void ConvertStats(
@@ -168,8 +182,8 @@ bool CheckConfig(
             return true;
         default:
             error = TStringBuilder() << "wrong config: "
-                << CorrectTargetCase << " expected, "
-                << config.GetTargetCase() << " provided";
+                << static_cast<int>(CorrectTargetCase) << " expected, "
+                << static_cast<int>(config.GetTargetCase()) << " provided";
             break;
     }
 
@@ -187,7 +201,15 @@ void FillReplicationDescription(
 {
     ConvertConnectionParams(inDesc.GetConnectionParams(), *out.mutable_connection_params());
     ConvertConsistencySettings(inDesc.GetConsistencySettings(), out);
+    if (inDesc.HasAvailabilityPeriod()) {
+        ConvertAvailabilityPeriod(inDesc.GetAvailabilityPeriod(), *out.mutable_availability_period());
+    } else {
+        out.clear_availability_period();
+    }
     ConvertState(inDesc.GetState(), out);
+    if (inDesc.HasTransactions()) {
+        out.mutable_transactions()->CopyFrom(inDesc.GetTransactions());
+    }
 
     for (const auto& target : inDesc.GetTargets()) {
         ConvertItem(target, *out.add_items());
@@ -209,6 +231,11 @@ bool FillReplicationDescription(
     ConvertDirectoryEntry(inDirEntry, out.mutable_self(), true);
     ConvertConnectionParams(config.GetSrcConnectionParams(), *out.mutable_connection_params());
     ConvertConsistencySettings(config.GetConsistencySettings(), out);
+    if (config.HasAvailabilityPeriod()) {
+        ConvertAvailabilityPeriod(config.GetAvailabilityPeriod(), *out.mutable_availability_period());
+    } else {
+        out.clear_availability_period();
+    }
     ConvertState(inDesc.GetState(), out);
 
     for (const auto& target : config.GetSpecific().GetTargets()) {

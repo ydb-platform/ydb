@@ -1,7 +1,7 @@
 #include <library/cpp/retry/retry.h>
 #include <ydb/core/tx/conveyor/usage/abstract.h>
 #include <ydb/core/tx/conveyor_composite/service/service.h>
-#include <ydb/core/tx/conveyor_composite/usage/config.h>
+#include <ydb/core/tx/conveyor_composite/common/config/config.h>
 #include <ydb/core/tx/conveyor_composite/usage/events.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
 
@@ -13,6 +13,7 @@
 #include <ydb/library/signals/object_counter.h>
 
 #include <contrib/libs/protobuf/src/google/protobuf/text_format.h>
+#include <library/cpp/monlib/dynamic_counters/encode.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/xrange.h>
 #include <util/generic/ylimits.h>
@@ -90,7 +91,8 @@ private:
         while (TMonotonic::Now() - start < ExecutionTime) {
         }
         if (PerWorker) {
-            AFL_VERIFY(AssignedWorker < PerWorker->size())("worker", AssignedWorker);
+            YDB_LOG_VERIFY(AssignedWorker < PerWorker->size(),
+                {"worker", AssignedWorker});
             (*PerWorker)[AssignedWorker].Inc();
         }
         Counter->Inc();
@@ -134,7 +136,7 @@ void WaitWarmupAccounted(NActors::TActorSystem& actorSystem, const NActors::TAct
 
 NConfig::TConfig ParseConveyorProto(const TString& textProto) {
     NKikimrConfig::TCompositeConveyorConfig protoConfig;
-    AFL_VERIFY(google::protobuf::TextFormat::ParseFromString(textProto, &protoConfig));
+    YDB_LOG_VERIFY(google::protobuf::TextFormat::ParseFromString(textProto, &protoConfig));
     return NConfig::TConfig::BuildFromProto(protoConfig).DetachResult();
 }
 
@@ -227,7 +229,7 @@ public:
         auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
         const std::string textProto = GetConveyorConfig();
         NKikimrConfig::TCompositeConveyorConfig protoConfig;
-        AFL_VERIFY(google::protobuf::TextFormat::ParseFromString(textProto, &protoConfig));
+        YDB_LOG_VERIFY(google::protobuf::TextFormat::ParseFromString(textProto, &protoConfig));
 
         NConfig::TConfig config = NConfig::TConfig::BuildFromProto(protoConfig).DetachResult();
         const auto actorId = actorSystem.Register(CreateService(config, counters));
@@ -291,7 +293,8 @@ public:
         };
 
         bool result = DoWithRetryOnRetCode(checkCount, TRetryOptions{retries, sleep});
-        AFL_VERIFY(result)("count", getCount());
+        YDB_LOG_VERIFY(result,
+            {"count", getCount()});
 
         actorSystem.Stop();
         actorSystem.Cleanup();
@@ -300,6 +303,10 @@ public:
 
 Y_UNIT_TEST_SUITE(CompositeConveyorTests) {
     Y_UNIT_TEST(ProcessGuardMovePreservesProcessState) {
+        THashMap<ui64, ui32> registrations;
+        THashMap<ui64, ui32> tasks;
+        THashMap<ui64, ui32> unregistrations;
+        const NKikimr::NKqp::NScheduler::NHdrf::TFullPoolId pool{"database", "pool"};
         NActors::TTestActorRuntime runtime;
         runtime.Initialize(NKikimr::TAppPrepare().Unwrap());
 
@@ -307,33 +314,37 @@ Y_UNIT_TEST_SUITE(CompositeConveyorTests) {
         const auto serviceEdge = runtime.AllocateEdgeActor();
         runtime.RegisterService(serviceId, serviceEdge);
 
-        THashSet<ui64> registrations;
-        THashSet<ui64> tasks;
-        THashSet<ui64> unregistrations;
-        auto registrationObserver = runtime.AddObserver<TEvExecution::TEvRegisterProcess>([&](auto& ev) {
-            if (ev->Recipient == serviceId) {
-                registrations.emplace(ev->Get()->GetInternalProcessId());
+        // Count sends: edge-mailbox observers can see the same queued event repeatedly.
+        runtime.SetEventFilter([&, serviceId](NActors::TTestActorRuntimeBase&, TAutoPtr<NActors::IEventHandle>& ev) {
+            if (ev->Recipient != serviceId) {
+                return false;
             }
-        });
-        auto taskObserver = runtime.AddObserver<TEvExecution::TEvNewTask>([&](auto& ev) {
-            if (ev->Recipient == serviceId) {
-                tasks.emplace(ev->Get()->GetInternalProcessId());
+            if (ev->GetTypeRewrite() == TEvExecution::TEvRegisterProcess::EventType) {
+                const auto& request = *ev->Get<TEvExecution::TEvRegisterProcess>();
+                ++registrations[request.GetInternalProcessId()];
+                if (request.GetScopeId() == "active") {
+                    UNIT_ASSERT_VALUES_EQUAL(request.GetTxId(), 42);
+                    UNIT_ASSERT(request.GetSchedulerPool() == pool);
+                } else {
+                    UNIT_ASSERT(!request.GetSchedulerPool());
+                }
+            } else if (ev->GetTypeRewrite() == TEvExecution::TEvNewTask::EventType) {
+                ++tasks[ev->Get<TEvExecution::TEvNewTask>()->GetInternalProcessId()];
+            } else if (ev->GetTypeRewrite() == TEvExecution::TEvUnregisterProcess::EventType) {
+                ++unregistrations[ev->Get<TEvExecution::TEvUnregisterProcess>()->GetInternalProcessId()];
             }
-        });
-        auto unregistrationObserver = runtime.AddObserver<TEvExecution::TEvUnregisterProcess>([&](auto& ev) {
-            if (ev->Recipient == serviceId) {
-                unregistrations.emplace(ev->Get()->GetInternalProcessId());
-            }
+            return false;
         });
 
         TAtomicCounter taskCounter;
         ui64 activeProcessId = 0;
         ui64 finishedProcessId = 0;
+        ui64 sharedProcessId = 0;
+        std::shared_ptr<TProcessGuard> callbackGuard;
         UNIT_ASSERT(runtime.RunCall([&] {
             {
-                TProcessGuard guard(ESpecialTaskCategory::Scan, "active", 1, TCPULimitsConfig(), serviceId);
+                TProcessGuard guard(ESpecialTaskCategory::Scan, "active", 1, TCPULimitsConfig(), serviceId, 42, pool);
                 activeProcessId = guard.GetInternalProcessId();
-
                 TProcessGuard movedGuard(std::move(guard));
                 UNIT_ASSERT_VALUES_EQUAL(movedGuard.GetInternalProcessId(), activeProcessId);
                 movedGuard.SendTaskToExecute(std::make_shared<TSleepTask>(TDuration::Zero(), taskCounter));
@@ -343,24 +354,39 @@ Y_UNIT_TEST_SUITE(CompositeConveyorTests) {
                 TProcessGuard guard(ESpecialTaskCategory::Scan, "finished", 2, TCPULimitsConfig(), serviceId);
                 finishedProcessId = guard.GetInternalProcessId();
                 guard.Finish();
-
                 TProcessGuard movedGuard(std::move(guard));
                 UNIT_ASSERT_VALUES_EQUAL(movedGuard.GetInternalProcessId(), finishedProcessId);
+            }
+            auto owner = std::make_shared<TProcessGuard>(
+                ESpecialTaskCategory::Scan, "shared", 3, TCPULimitsConfig(), serviceId);
+            sharedProcessId = owner->GetInternalProcessId();
+            callbackGuard = owner;
+            owner.reset();
+            NActors::TActorContext::AsActorContext().Send(serviceEdge, new NActors::TEvents::TEvWakeup());
+            return true;
+        }));
+        runtime.GrabEdgeEvent<NActors::TEvents::TEvWakeup>(serviceEdge);
+        UNIT_ASSERT_VALUES_EQUAL(registrations.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(tasks.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tasks.at(activeProcessId), 1);
+        UNIT_ASSERT_VALUES_EQUAL(unregistrations.size(), 2);
+        UNIT_ASSERT(!unregistrations.contains(sharedProcessId));
+
+        UNIT_ASSERT(runtime.RunCall([&] {
+            {
+                TProcessGuard movedGuard(std::move(*callbackGuard));
+                UNIT_ASSERT_VALUES_EQUAL(movedGuard.GetInternalProcessId(), sharedProcessId);
+                callbackGuard.reset();
             }
             NActors::TActorContext::AsActorContext().Send(serviceEdge, new NActors::TEvents::TEvWakeup());
             return true;
         }));
-
         runtime.GrabEdgeEvent<NActors::TEvents::TEvWakeup>(serviceEdge);
-
-        UNIT_ASSERT_VALUES_EQUAL(registrations.size(), 2);
-        UNIT_ASSERT(registrations.contains(activeProcessId));
-        UNIT_ASSERT(registrations.contains(finishedProcessId));
-        UNIT_ASSERT_VALUES_EQUAL(tasks.size(), 1);
-        UNIT_ASSERT(tasks.contains(activeProcessId));
-        UNIT_ASSERT_VALUES_EQUAL(unregistrations.size(), 2);
-        UNIT_ASSERT(unregistrations.contains(activeProcessId));
-        UNIT_ASSERT(unregistrations.contains(finishedProcessId));
+        UNIT_ASSERT_VALUES_EQUAL(unregistrations.size(), 3);
+        for (ui64 id : {activeProcessId, finishedProcessId, sharedProcessId}) {
+            UNIT_ASSERT_VALUES_EQUAL(registrations.at(id), 1);
+            UNIT_ASSERT_VALUES_EQUAL(unregistrations.at(id), 1);
+        }
     }
 
     class TTestingExecutor10xDistribution: public TTestingExecutor {
@@ -581,7 +607,7 @@ Y_UNIT_TEST_SUITE(CompositeConveyorTests) {
     Y_UNIT_TEST(HeavyLimitsParseErrors) {
         auto expectFail = [](const TString& textProto) {
             NKikimrConfig::TCompositeConveyorConfig protoConfig;
-            AFL_VERIFY(google::protobuf::TextFormat::ParseFromString(textProto, &protoConfig));
+            YDB_LOG_VERIFY(google::protobuf::TextFormat::ParseFromString(textProto, &protoConfig));
             UNIT_ASSERT(NConfig::TConfig::BuildFromProto(protoConfig).IsFail());
         };
         expectFail(R"(
@@ -1121,5 +1147,18 @@ Y_UNIT_TEST_SUITE(CompositeConveyorTests) {
 
         actorSystem.Stop();
         actorSystem.Cleanup();
+    }
+
+    Y_UNIT_TEST(HistogramsAppearOnFirstCollect) {
+        auto root = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        TCounters counters("TEST", root);
+        auto pool = counters.GetWorkersPoolSignals("WP");
+        pool->GetCategorySignals(ESpecialTaskCategory::Scan);
+        UNIT_ASSERT(!NMonitoring::ToJson(*root).Contains("Histogram/"));
+
+        pool->PackExecuteHistogram.Collect(1);
+        const auto json = NMonitoring::ToJson(*root);
+        UNIT_ASSERT(json.Contains("Histogram/PackExecute/Duration/Us"));
+        UNIT_ASSERT(!json.Contains("Histogram/SendBack/Duration/Us"));
     }
 }

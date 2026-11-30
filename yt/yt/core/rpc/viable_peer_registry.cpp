@@ -281,16 +281,17 @@ public:
         const auto& channelOne = peers.front();
         const auto& channelTwo = peers.back();
 
-        auto getLoad = [] (const auto& channel) {
-            return channel.second->GetInflightRequestCount();
-        };
+        auto channelOneLoad = channelOne.second->GetInflightRequestCount();
+        auto channelTwoLoad = channelTwo.second->GetInflightRequestCount();
 
-        const auto& theWinner = getLoad(channelOne) < getLoad(channelTwo) ? channelOne : channelTwo;
+        const auto& theWinner = channelOneLoad < channelTwoLoad ? channelOne : channelTwo;
 
         YT_TLOG_DEBUG("Selected a peer via the power of two choices strategy")
             .With("RequestId", request ? request->GetRequestId() : TRequestId())
-            .With("Peer1", channelOne.first)
-            .With("Peer2", channelTwo.first)
+            .With("FirstPeer", channelOne.first)
+            .With("FirstPeerLoad", channelOneLoad)
+            .With("SecondPeer", channelTwo.first)
+            .With("SecondPeerLoad", channelTwoLoad)
             .With("Winner", theWinner.first);
 
         return theWinner.second;
@@ -366,7 +367,7 @@ private:
 
     const size_t ClientStickinessRandomNumber_ = RandomNumber<size_t>();
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, SpinLock_);
 
     // Information for active peers with created channels.
     std::map<EPeerPriority, TIndexedHashMap<std::string, IChannelPtr>> PriorityToActivePeers_;

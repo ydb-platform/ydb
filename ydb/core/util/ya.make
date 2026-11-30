@@ -53,8 +53,6 @@ SRCS(
     simple_cache.h
     source_location.cpp
     spsc_circular_queue.h
-    stlog.cpp
-    stlog.h
     text.cpp
     text.h
     token_bucket.h
@@ -71,7 +69,6 @@ SRCS(
 
 PEERDIR(
     ydb/library/actors/core
-    ydb/library/actors/interconnect/mock
     ydb/library/actors/util
     ydb/library/actors/wilson
     library/cpp/containers/stack_vector

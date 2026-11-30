@@ -47,6 +47,7 @@ namespace NKikimr::NBlobDepot {
                     [&](TAssimilatedBlobInfo::TUpdate& update) {
                         Y_ABORT_UNLESS(!Self->Data->CanBeCollected(update.BlobSeqId));
                         Self->Data->BindToBlob(blob.Key, update.BlobSeqId, update.Keep, update.DoNotKeep, txc, this);
+                        Self->ReleaseInternalHotWrite(update.BlobSeqId);
                     },
                 }, blob.Action);
             }
@@ -56,15 +57,7 @@ namespace NKikimr::NBlobDepot {
         void Complete(const TActorContext&) override {
             for (const auto& blob : Blobs) {
                 if (auto *update = std::get_if<TAssimilatedBlobInfo::TUpdate>(&blob.Action)) {
-                    const auto& blobSeqId = update->BlobSeqId;
-                    TChannelInfo& channel = Self->Channels[blobSeqId.Channel];
-                    const ui32 generation = Self->Executor()->Generation();
-                    const TBlobSeqId leastExpectedBlobIdBefore = channel.GetLeastExpectedBlobId(generation);
-                    const size_t numErased = channel.AssimilatedBlobsInFlight.erase(blobSeqId.ToSequentialNumber());
-                    Y_ABORT_UNLESS(numErased == 1);
-                    if (leastExpectedBlobIdBefore != channel.GetLeastExpectedBlobId(generation)) {
-                        Self->Data->OnLeastExpectedBlobIdChange(channel.Index); // allow garbage collection
-                    }
+                    Self->ReleaseInternalBlobSeqId(update->BlobSeqId);
                 }
             }
             Self->Data->CommitTrash(this);
@@ -134,6 +127,14 @@ namespace NKikimr::NBlobDepot {
             UpdateAssimilatorPosition();
         }
 
+        // the blobs assimilated before the restart are in the index already, so reads don't have to look for them in the
+        // group being decommitted; the state is stored with the last data it covers, so it is never ahead of the index
+        if (Self->DecommitState >= EDecommitState::BlobsFinished) {
+            Self->Data->LastAssimilatedBlobId = Max<TLogoBlobID>();
+        } else if (SkipBlobsUpTo) {
+            Self->Data->LastAssimilatedBlobId = *SkipBlobsUpTo;
+        }
+
         Become(&TThis::StateFunc);
         Action();
         UpdateBytesCopiedQ();
@@ -141,6 +142,9 @@ namespace NKikimr::NBlobDepot {
 
     void TAssimilator::PassAway() {
         if (!Token.expired()) {
+            if (HotWriteBlockedBlob) {
+                Self->CancelInternalHotWriteWait(HotWriteBlockedBlob->Id.BlobSize(), SelfId());
+            }
             YDB_LOG_DEBUG("TAssimilator::PassAway",
                 {"marker", "BDT52"},
                 {"id", Self->GetLogId()});
@@ -163,8 +167,11 @@ namespace NKikimr::NBlobDepot {
             hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
             hFunc(TEvBlobStorage::TEvControllerGroupDecommittedResponse, Handle);
             cFunc(TEvPrivate::EvResume, Action);
+            cFunc(TEvPrivate::EvRetryAssimilate, HandleRetryAssimilate);
             cFunc(TEvPrivate::EvResumeScanDataForPlanning, HandleResumeScanDataForPlanning);
             cFunc(TEvPrivate::EvResumeScanDataForCopying, HandleResumeScanDataForCopying);
+            cFunc(TEvPrivate::EvRestartScanDataForCopying, RestartScanDataForCopying);
+            cFunc(TEvPrivate::EvRetryHotWrite, RetryHotWrite);
             fFunc(TEvPrivate::EvTxComplete, HandleTxComplete);
             cFunc(TEvPrivate::EvUpdateBytesCopiedQ, UpdateBytesCopiedQ);
             cFunc(TEvents::TSystem::Poison, PassAway);
@@ -348,6 +355,7 @@ namespace NKikimr::NBlobDepot {
         };
 
         if (ev->Get()->Status == NKikimrProto::OK) {
+            AssimilateRetryBackoff.Reset();
             Self->Execute(std::make_unique<TTxPutAssimilatedData>(this, ev));
         } else {
             YDB_LOG_INFO("TEvAssimilate failed",
@@ -356,9 +364,17 @@ namespace NKikimr::NBlobDepot {
                 {"status", ev->Get()->Status},
                 {"errorReason", ev->Get()->ErrorReason});
 
-            ActionInProgress = false;
-            Action();
+            // the failure is likely to repeat right away (e.g. the group doesn't know yet that its decommission has
+            // started), so retry with a delay; action remains in progress until then
+            TActivationContext::Schedule(AssimilateRetryBackoff.Next(), new IEventHandle(TEvPrivate::EvRetryAssimilate,
+                0, SelfId(), {}, nullptr, 0));
         }
+    }
+
+    void TAssimilator::HandleRetryAssimilate() {
+        Y_DEBUG_ABORT_UNLESS(ActionInProgress);
+        ActionInProgress = false;
+        Action();
     }
 
     void TAssimilator::ScanDataForPlanning() {
@@ -431,6 +447,13 @@ namespace NKikimr::NBlobDepot {
 
     void TAssimilator::ScanDataForCopying() {
         if (ResumeScanDataForCopyingInFlight) {
+            return;
+        }
+        if (HotWriteBlockedBlob) {
+            // Drain earlier GET batches and commit their successful copies before waiting for capacity.
+            if (Gets.empty()) {
+                Self->WaitForInternalHotWrite(HotWriteBlockedBlob->Id.BlobSize(), SelfId(), TEvPrivate::EvRetryHotWrite);
+            }
             return;
         }
 
@@ -506,20 +529,73 @@ namespace NKikimr::NBlobDepot {
                 // there are some unprocessed get queries, still have to wait
             } else if (!EntriesToProcess) { // we have finished scanning the whole table without any entries, copying is done
                 OnCopyDone();
+            } else if (std::exchange(CopyRetryNeeded, false)) { // some blobs couldn't be copied, try them again later
+                TActivationContext::Schedule(CopyRetryBackoff.Next(), new IEventHandle(
+                    TEvPrivate::EvRestartScanDataForCopying, 0, SelfId(), {}, nullptr, 0));
             } else { // we have finished scanning, but we have replicated some data, restart scanning to ensure that nothing left
-                LastScannedKey.reset();
-                LastPlanScannedKey.reset();
-                EntriesToProcess = PlanningComplete = ActionInProgress = false;
-                LeastBlobQueue.clear();
-                Action();
+                CopyRetryBackoff.Reset();
+                RestartScanDataForCopying();
             }
             break;
         }
     }
 
+    void TAssimilator::RestartScanDataForCopying() {
+        LastScannedKey.reset();
+        LastPlanScannedKey.reset();
+        HotWriteBlockedBlob.reset();
+        ScanQ.clear();
+        TotalSize = 0;
+        EntriesToProcess = PlanningComplete = ActionInProgress = false;
+        LeastBlobQueue.clear();
+        Action();
+    }
+
     void TAssimilator::HandleResumeScanDataForCopying() {
         Y_ABORT_UNLESS(ResumeScanDataForCopyingInFlight);
         ResumeScanDataForCopyingInFlight = false;
+        ScanDataForCopying();
+    }
+
+    bool TAssimilator::TryCopyBlob(const TLogoBlobID& source, TRope& buffer, ui64 batchId) {
+        std::vector<ui8> channels(1);
+        if (!Self->PickChannels(NKikimrBlobDepot::TChannelKind::Data, channels)) {
+            CopyRetryNeeded = true;
+            return false;
+        }
+        auto& channel = Self->Channels[channels.front()];
+        const auto blobSeqId = Self->TryAllocateInternalBlobSeqId(channel, source.BlobSize(), SelfId());
+        if (!blobSeqId) {
+            if (!HotWriteBlockedBlob) {
+                // Keep one source so its reservation can be used as soon as admission wakes us.
+                HotWriteBlockedBlob.emplace(TBlockedCopy{source, std::move(buffer)});
+            }
+            return false;
+        }
+        const auto id = blobSeqId->MakeBlobId(Self->TabletID(), EBlobType::VG_DATA_BLOB, 0, source.BlobSize());
+        const ui64 putId = NextPutId++;
+        // Assimilation copies user payload and is subject to the destination's USER write admission.
+        SendToBSProxy(SelfId(), channel.GroupId, new TEvBlobStorage::TEvPut(TEvBlobStorage::TEvPut::TParameters{
+            .BlobId = id,
+            .Buffer = std::move(buffer),
+            .Deadline = TInstant::Max(),
+            .WriteSource = TWriteSource::BlobDepotPut,
+        }), putId);
+        Y_ABORT_UNLESS(Puts.try_emplace(putId, TData::TKey(source), batchId).second);
+        // A deferred copy starts a new commit batch after its original GET batch has drained.
+        ++Gets[batchId].PutsPending;
+        return true;
+    }
+
+    void TAssimilator::RetryHotWrite() {
+        Y_ABORT_UNLESS(HotWriteBlockedBlob && Gets.empty());
+        auto copy = std::move(*HotWriteBlockedBlob);
+        HotWriteBlockedBlob.reset();
+        const auto* value = Self->Data->FindKey(TData::TKey(copy.Id));
+        if (value && value->GoingToAssimilate && TryCopyBlob(copy.Id, copy.Buffer, NextGetId++)) {
+            return;
+        }
+        Self->ReleaseInternalHotWriteGrant(SelfId());
         ScanDataForCopying();
     }
 
@@ -546,27 +622,7 @@ namespace NKikimr::NBlobDepot {
                     Self->TabletCounters->Cumulative()[NKikimrBlobDepot::COUNTER_DECOMMIT_GET_BYTES] += resp.Buffer.GetSize();
                     ++Self->AsStats.BlobsReadOk;
 
-                    if (std::vector<ui8> channels(1); Self->PickChannels(NKikimrBlobDepot::TChannelKind::Data, channels)) {
-                        TChannelInfo& channel = Self->Channels[channels.front()];
-                        const ui64 value = channel.NextBlobSeqId++;
-                        const auto blobSeqId = TBlobSeqId::FromSequentalNumber(channel.Index, Self->Executor()->Generation(), value);
-                        const TLogoBlobID id = blobSeqId.MakeBlobId(Self->TabletID(), EBlobType::VG_DATA_BLOB, 0, resp.Id.BlobSize());
-                        const ui64 putId = NextPutId++;
-                        // DataKind is deliberately left at USER: this copies user payload out of the
-                        // group being decommitted, and stalling that while the destination is short
-                        // of space is the wanted behaviour.
-                        SendToBSProxy(SelfId(), channel.GroupId, new TEvBlobStorage::TEvPut(TEvBlobStorage::TEvPut::TParameters{
-                            .BlobId = id,
-                            .Buffer = TRope(TRcBuf(resp.Buffer)),
-                            .Deadline = TInstant::Max(),
-                            .WriteSource = TWriteSource::BlobDepotPut,
-                        }), putId);
-                        const bool inserted = channel.AssimilatedBlobsInFlight.insert(value).second; // prevent from barrier advancing
-                        Y_ABORT_UNLESS(inserted);
-                        const bool inserted1 = Puts.try_emplace(putId, TData::TKey(resp.Id), it->first).second;
-                        Y_ABORT_UNLESS(inserted1);
-                        ++get.PutsPending;
-                    }
+                    TryCopyBlob(resp.Id, resp.Buffer, it->first);
                     break;
 
                 case NKikimrProto::NODATA:
@@ -579,6 +635,7 @@ namespace NKikimr::NBlobDepot {
 
                 default:
                     ++Self->AsStats.BlobsReadError;
+                    CopyRetryNeeded = true;
                     continue;
             }
 
@@ -675,6 +732,10 @@ namespace NKikimr::NBlobDepot {
             get.BlobIds.push_back(key.GetBlobId());
             get.AssimilatedBlobs.push_back({std::move(key), TData::TAssimilatedBlobInfo::TUpdate{
                 TBlobSeqId::FromLogoBlobId(msg.Id)}});
+        } else {
+            // this copy won't ever get its blob bound to the key, the retry writes another one, so it doesn't hold
+            // garbage collection back anymore
+            Self->ReleaseInternalBlobSeqId(TBlobSeqId::FromLogoBlobId(msg.Id));
         }
         if (!--get.PutsPending) {
             Self->Data->ExecuteTxCommitAssimilatedBlob(std::move(get.AssimilatedBlobs), TEvPrivate::EvTxComplete,
@@ -772,16 +833,19 @@ namespace NKikimr::NBlobDepot {
             {"marker", "BDT39"},
             {"id", Self->GetLogId()},
             {"status", msg.Status});
-        if (msg.Status != NKikimrProto::OK) {
+        // pipe closed after erroneous response is recreated on resume, so its events are ignored
+        if (msg.ClientId == PipeId && msg.Status != NKikimrProto::OK) {
             CreatePipe();
         }
     }
 
-    void TAssimilator::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr /*ev*/) {
+    void TAssimilator::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev) {
         YDB_LOG_DEBUG("Received TEvClientDestroyed",
             {"marker", "BDT40"},
             {"id", Self->GetLogId()});
-        CreatePipe();
+        if (ev->Get()->ClientId == PipeId) {
+            CreatePipe();
+        }
     }
 
     void TAssimilator::Handle(TEvBlobStorage::TEvControllerGroupDecommittedResponse::TPtr ev) {
@@ -820,7 +884,9 @@ namespace NKikimr::NBlobDepot {
             Self->Execute(std::make_unique<TTxFinishDecommission>(this));
             PassAway();
         } else {
+            // retry notification later; action is over, it is restarted on resume
             NTabletPipe::CloseAndForgetClient(SelfId(), PipeId);
+            ActionInProgress = false;
             TActivationContext::Schedule(TDuration::Seconds(5), new IEventHandle(TEvPrivate::EvResume, 0, SelfId(), {}, nullptr, 0));
         }
     }
@@ -830,7 +896,7 @@ namespace NKikimr::NBlobDepot {
 
         const ui8 stateBits = (SkipBlocksUpTo ? TStateBits::Blocks : 0)
             | (SkipBarriersUpTo ? TStateBits::Barriers : 0)
-            | (SkipBlocksUpTo ? TStateBits::Blocks : 0);
+            | (SkipBlobsUpTo ? TStateBits::Blobs : 0);
 
         Save(&stream, stateBits);
 
@@ -855,6 +921,13 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TAssimilator::UpdateBytesCopiedQ() {
+        if (HotWriteBlockedBlob) {
+            const auto* value = Self->Data->FindKey(TData::TKey(HotWriteBlockedBlob->Id));
+            if ((!value || !value->GoingToAssimilate) &&
+                    Self->CancelInternalHotWriteWait(HotWriteBlockedBlob->Id.BlobSize(), SelfId())) {
+                RestartScanDataForCopying();
+            }
+        }
         while (BytesCopiedQ.size() >= 3) {
             BytesCopiedQ.pop_front();
         }

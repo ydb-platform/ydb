@@ -2,6 +2,7 @@
 
 #include "page_pool_constants.h"
 #include "system_mmap.h"
+#include "tracked_mmap.h"
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
@@ -23,11 +24,13 @@
 namespace NKikimr {
 
 #if defined(ALLOW_DEFAULT_ALLOCATOR)
-// By default the default allocator is not used unless PROFILE_MEMORY_ALLOCATIONS is defined.
-// Call this method once at the start of the process - to enable usage of default allocator.
 void UseDefaultAllocator();
+bool IsDefaultAllocatorUsed();
+#else
+consteval bool IsDefaultAllocatorUsed() {
+    return false;
+}
 #endif
-void UseDefaultArrowAllocator();
 
 struct TAlignedPagePoolCounters {
     explicit TAlignedPagePoolCounters(::NMonitoring::TDynamicCounterPtr countersRoot = nullptr, const TString& name = TString());
@@ -53,7 +56,7 @@ public:
     virtual ~TMemoryLimitExceededException() = default;
 };
 
-template <typename TMmap = TSystemMmap>
+template <typename TMmap = TTrackedMmap<TSystemMmap>>
 class TAlignedPagePoolImpl {
 public:
     static constexpr ui64 POOL_PAGE_SIZE = PoolPageSize;
@@ -223,15 +226,6 @@ public:
         IsMemoryYellowZoneForcefullyChanged_ = true;
     }
 
-#if defined(ALLOW_DEFAULT_ALLOCATOR)
-    static bool IsDefaultAllocatorUsed();
-#else
-    static consteval bool IsDefaultAllocatorUsed() {
-        return false;
-    }
-#endif
-    static bool IsDefaultArrowAllocatorUsed();
-
 protected:
     void* Alloc(size_t size);
     void Free(void* ptr, size_t size);
@@ -298,21 +292,21 @@ protected:
 
 using TAlignedPagePool = TAlignedPagePoolImpl<>;
 
-template <typename TMmap = TSystemMmap>
+template <typename TMmap = TTrackedMmap<TSystemMmap>>
 void* GetAlignedPage(ui64 size);
 
-template <typename TMmap = TSystemMmap>
+template <typename TMmap = TTrackedMmap<TSystemMmap>>
 void* GetAlignedPage();
 
-template <typename TMmap = TSystemMmap>
+template <typename TMmap = TTrackedMmap<TSystemMmap>>
 void ReleaseAlignedPage(void* mem, ui64 size);
 
-template <typename TMmap = TSystemMmap>
+template <typename TMmap = TTrackedMmap<TSystemMmap>>
 void ReleaseAlignedPage(void* mem);
 
-template <typename TMmap = TSystemMmap>
+template <typename TMmap = TTrackedMmap<TSystemMmap>>
 i64 GetTotalMmapedBytes();
-template <typename TMmap = TSystemMmap>
+template <typename TMmap = TTrackedMmap<TSystemMmap>>
 i64 GetTotalFreeListBytes();
 
 } // namespace NKikimr

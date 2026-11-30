@@ -1,20 +1,19 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PEERDIR(
-    ydb/library/conclusion
-    ydb/library/actors/core
-    ydb/library/services
     ydb/core/formats/arrow/accessor/composite
     ydb/core/formats/arrow/accessor/plain
     ydb/core/formats/arrow/accessor/sub_columns
     ydb/core/formats/arrow/filter
-
+    ydb/core/formats/arrow/program/index_check
+    ydb/library/actors/core
+    ydb/library/conclusion
+    ydb/library/services
     yql/essentials/core/arrow_kernels/registry
     yql/essentials/core/arrow_kernels/request
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/minikql/computation
     yql/essentials/minikql/invoke_builtins/llvm16
-
 )
 
 IF (OS_WINDOWS)
@@ -50,6 +49,7 @@ SRCS(
     projection.cpp
     assign_const.cpp
     assign_internal.cpp
+    pattern_hints.cpp
     custom_registry.cpp
     GLOBAL kernel_logic.cpp
     reserve.cpp
@@ -58,8 +58,6 @@ SRCS(
 GENERATE_ENUM_SERIALIZATION(abstract.h)
 GENERATE_ENUM_SERIALIZATION(aggr_common.h)
 GENERATE_ENUM_SERIALIZATION(execution.h)
-
-YQL_LAST_ABI_VERSION()
 
 CFLAGS(
     -Wno-unused-parameter
@@ -75,5 +73,6 @@ RECURSE_FOR_TESTS(
 
 RECURSE(
     ascii_contains
+    index_check
     olap_kernels
 )

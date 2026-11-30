@@ -33,6 +33,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <tuple>
 
 namespace NKikimr {
 namespace {
@@ -1084,6 +1085,98 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         AssertNoDiskWrite(ctx, {disk.PDiskEdge});
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "ChecksumMismatch")->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "WritesWithoutChecksums")->Val(), 0);
+    }
+
+    // A write instruction whose PayloadId points past the attached payloads is a malformed request:
+    // it must be rejected with INCORRECT_REQUEST instead of throwing from TEventPB::GetPayload().
+    Y_UNIT_TEST(PBWriteOutOfRangePayloadId) {
+        TTestContext ctx;
+        const TDiskHandle disk = ctx.CreateDDisk(74, 1);
+        NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 142, 1);
+        const TString payload = MakeData('P', BlockSize);
+        const NDDisk::TBlockSelector selector{3, 0, BlockSize};
+
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+            creds, selector, 1, NDDisk::TWriteInstruction(0));
+        write->AddPayloadThenChecksum(MakeAlignedRope(payload));
+        write->Record.MutableInstruction()->SetPayloadId(1); // only payload 0 is attached
+        auto result = SendToDDiskAndWait<NDDisk::TEvWritePersistentBufferResult>(
+            ctx, disk.PBServiceId, write.release());
+
+        AssertStatus(result, TReplyStatus::INCORRECT_REQUEST);
+        AssertNoDiskWrite(ctx, {disk.PDiskEdge});
+    }
+
+    Y_UNIT_TEST(PBWriteOutOfRangePayloadIdWithoutPayloads) {
+        TTestContext ctx;
+        const TDiskHandle disk = ctx.CreateDDisk(75, 1);
+        NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 143, 1);
+        const NDDisk::TBlockSelector selector{3, 0, BlockSize};
+
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+            creds, selector, 1, NDDisk::TWriteInstruction(0)); // no payload attached at all
+        auto result = SendToDDiskAndWait<NDDisk::TEvWritePersistentBufferResult>(
+            ctx, disk.PBServiceId, write.release());
+
+        AssertStatus(result, TReplyStatus::INCORRECT_REQUEST);
+        AssertNoDiskWrite(ctx, {disk.PDiskEdge});
+    }
+
+    Y_UNIT_TEST(PlainWriteOutOfRangePayloadId) {
+        TTestContext ctx;
+        const TDiskHandle disk = ctx.CreateDDisk(76, 1);
+        NDDisk::TQueryCredentials creds = Connect(ctx, disk.ServiceId, 144, 1);
+        const TString payload = MakeData('W', BlockSize);
+        const NDDisk::TBlockSelector selector{3, 0, BlockSize};
+
+        auto write = std::make_unique<NDDisk::TEvWrite>(creds, selector, NDDisk::TWriteInstruction(0));
+        write->AddPayloadThenChecksum(MakeAlignedRope(payload));
+        write->Record.MutableInstruction()->SetPayloadId(1); // only payload 0 is attached
+        auto result = SendToDDiskAndWait<NDDisk::TEvWriteResult>(
+            ctx, disk.ServiceId, write.release());
+
+        AssertStatus(result, TReplyStatus::INCORRECT_REQUEST);
+        AssertNoDiskWrite(ctx, {disk.PDiskEdge});
+    }
+
+    // The TEvWritePersistentBuffers coordinator reads the payload before fanning out, so an
+    // out-of-range PayloadId must be rejected for every target PB before reaching the fan-out actor.
+    Y_UNIT_TEST(MultiPBWriteOutOfRangePayloadId) {
+        TTestContext ctx;
+        const TDiskHandle disk1 = ctx.CreateDDisk(77, 1);
+        const TDiskHandle disk2 = ctx.CreateDDisk(78, 1);
+        const TDiskHandle disk3 = ctx.CreateDDisk(79, 1);
+        NDDisk::TQueryCredentials creds = Connect(ctx, disk1.PBServiceId, 145, 1);
+        Connect(ctx, disk2.PBServiceId, 145, 1);
+        Connect(ctx, disk3.PBServiceId, 145, 1);
+        const TString payload = MakeData('M', BlockSize);
+        const NDDisk::TBlockSelector selector{3, 0, BlockSize};
+        const std::vector<std::tuple<ui32, ui32, ui32>> pbs{
+            {NodeId, disk1.PDiskId, disk1.SlotId},
+            {NodeId, disk2.PDiskId, disk2.SlotId},
+            {NodeId, disk3.PDiskId, disk3.SlotId},
+        };
+
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(
+            creds, selector, 1, NDDisk::TWriteInstruction(0), pbs, 1000);
+        write->AddPayloadThenChecksum(MakeAlignedRope(payload));
+        write->Record.MutableInstruction()->SetPayloadId(1); // only payload 0 is attached
+        auto result = SendToDDiskAndWait<NDDisk::TEvWritePersistentBuffersResult>(
+            ctx, disk1.PBServiceId, write.release());
+
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), 3);
+        std::set<std::tuple<ui32, ui32, ui32>> rejected;
+        for (const auto& item : result->Get()->Record.GetResult()) {
+            const auto status = static_cast<TReplyStatus::E>(item.GetResult().GetStatus());
+            UNIT_ASSERT_C(status == TReplyStatus::INCORRECT_REQUEST, TStringBuilder()
+                << "expected INCORRECT_REQUEST, got " << TReplyStatus::E_Name(status));
+            const auto& pbId = item.GetPersistentBufferId();
+            rejected.emplace(pbId.GetNodeId(), pbId.GetPDiskId(), pbId.GetDDiskSlotId());
+        }
+        // every requested target must be answered exactly once (the client tracks replies by PB id)
+        UNIT_ASSERT_C(rejected == (std::set<std::tuple<ui32, ui32, ui32>>(pbs.begin(), pbs.end())),
+            "rejected PB ids do not match the requested targets");
+        AssertNoDiskWrite(ctx, {disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
     }
 
     // 6. Plain TEvWrite with a mismatched checksum: rejected with CORRUPTED and never reaches PDisk,
@@ -2669,17 +2762,18 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             }
             UNIT_ASSERT_VALUES_EQUAL(metadataReads, 1);
 
+            ui32 physicalCompletions = 0;
+            ui32 batchResumes = 0;
+            ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() == NPDisk::TEvChunkReadRawResult::EventType) {
+                    ++physicalCompletions;
+                } else if (ev->GetTypeRewrite() == TEvents::TEvResumeRunnable::EventType) {
+                    ++batchResumes;
+                }
+                return true;
+            };
             auto complete = [&](bool metadata) {
-                ui32 completions = 0;
-                ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
-                    using TPrivate = NDDisk::TDDiskActor::TEvPrivate;
-                    if (ev->GetTypeRewrite() == (metadata
-                            ? TPrivate::TEvIntegrityIoResult::EventType
-                            : TPrivate::TEvDDiskIoResult::EventType)) {
-                        ++completions;
-                    }
-                    return true;
-                };
+                const ui32 expected = physicalCompletions + (metadata ? 1 : 2);
                 for (const auto& read : reads) {
                     const auto& request = *read->Get<NPDisk::TEvChunkReadRaw>();
                     if ((request.ChunkIdx == integrityChunk) == metadata) {
@@ -2688,9 +2782,10 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
                     }
                 }
                 events = 0;
-                ctx.Runtime.Sim([&] { return completions < (metadata ? 1u : 2u) && ++events < 200; });
-                ctx.Runtime.FilterFunction = {};
-                UNIT_ASSERT_VALUES_EQUAL(completions, metadata ? 1 : 2);
+                ctx.Runtime.Sim([&] {
+                    return physicalCompletions < expected && ++events < 200;
+                });
+                UNIT_ASSERT_VALUES_EQUAL(physicalCompletions, expected);
             };
 
             complete(metadataFirst);
@@ -2698,6 +2793,9 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             // outstanding metadata or data still prevents deleting the physical chunks.
             AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteTabletChunksResult>(
                 ctx, disk.ServiceId, new NDDisk::TEvDeleteTabletChunks(creds)), TReplyStatus::BUSY);
+            // PDisk completion runs on the actor, so the library bridge schedules the
+            // resume in that activation instead of posting a mailbox event.
+            UNIT_ASSERT_VALUES_EQUAL(batchResumes, 0u);
             complete(!metadataFirst);
             std::set<ui64> cookies;
             for (ui32 i = 0; i < 2; ++i) {
@@ -2707,6 +2805,8 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
                 const TString expected = result->Cookie == 1 ? payload : payload + TString(BlockSize, '\0');
                 AssertDirectRead(result, expected, CalculateChecksums(expected));
             }
+            ctx.Runtime.FilterFunction = {};
+            UNIT_ASSERT_VALUES_EQUAL(batchResumes, 0u);
             UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "IntegrityPairReads")->Val(), 1);
         }
     }
@@ -2731,21 +2831,25 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
                 std::swap(first, second);
             }
 
-            // Retire one side before shutdown, then keep the other side's callback
-            // queued until after the request has been canceled.
-            bool completed = false;
+            // One raw reply cannot resume a batch of two. Shutdown cancels the other
+            // operation, which resumes the read once; its raw reply arrives later.
+            bool physicalCompleted = false;
+            ui32 batchResumes = 0;
             ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
-                using TPrivate = NDDisk::TDDiskActor::TEvPrivate;
-                if (ev->GetTypeRewrite() == (metadataFirst
-                        ? TPrivate::TEvIntegrityIoResult::EventType
-                        : TPrivate::TEvDDiskIoResult::EventType)) {
-                    completed = true;
+                if (ev->GetTypeRewrite() == NPDisk::TEvChunkReadRawResult::EventType) {
+                    physicalCompleted = true;
+                } else if (ev->GetTypeRewrite() == TEvents::TEvResumeRunnable::EventType) {
+                    ++batchResumes;
                 }
                 return true;
             };
             ctx.SendPDiskResponse(disk, *first, new NPDisk::TEvChunkReadRawResult(storage.Read(*first->Get())));
-            ctx.Runtime.Sim([&] { return !completed; });
-            ctx.Runtime.FilterFunction = {};
+            ctx.Runtime.Sim([&] {
+                return !physicalCompleted;
+            });
+            AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteTabletChunksResult>(
+                ctx, disk.ServiceId, new NDDisk::TEvDeleteTabletChunks(creds)), TReplyStatus::BUSY);
+            UNIT_ASSERT_VALUES_EQUAL(batchResumes, 0u);
             NDDisk::NTesting::IgnoreShutdownChunkForget(ctx.Runtime);
             SendToDDisk(ctx, disk.ServiceId, new TEvents::TEvPoison());
             auto result = WaitFromDDisk<NDDisk::TEvReadResult>(ctx);
@@ -2755,6 +2859,8 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             // Gone is delivered only after canceled fallback completions have retired.
             // A duplicate read reply would be observed instead and fail this wait.
             WaitFromDDisk<TEvents::TEvGone>(ctx);
+            ctx.Runtime.FilterFunction = {};
+            UNIT_ASSERT_VALUES_EQUAL(batchResumes, 0u);
         }
     }
 

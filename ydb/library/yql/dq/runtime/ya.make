@@ -1,13 +1,13 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PEERDIR(
     contrib/libs/apache/arrow
     ydb/library/actors/core
     ydb/library/actors/util
     ydb/library/formats/arrow/hash
-    ydb/library/mkql_proto
     ydb/library/yql/dq/actors/compute/events
     ydb/library/yql/dq/actors/protos
+    ydb/library/yql/dq/actors/spilling/counters
     ydb/library/yql/dq/common
     ydb/library/yql/dq/comp_nodes
     ydb/library/yql/dq/expr_nodes
@@ -43,8 +43,6 @@ SRCS(
 )
 
 GENERATE_ENUM_SERIALIZATION(dq_tasks_runner.h)
-
-YQL_LAST_ABI_VERSION()
 
 END()
 

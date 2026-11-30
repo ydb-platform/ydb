@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PROVIDES(
     yql_pg_sql_translator
@@ -15,6 +15,15 @@ SRCS(
     pg_sql_dummy.cpp
 )
 
-YQL_LAST_ABI_VERSION()
+PEERDIR_FROM_POLICY(
+    ALLOW
+    yql/udfs/kikimr
+    cloud/filestore/libs/storage/core
+    cloud/filestore/libs/storage/perf
+    cloud/storage/core/libs/kikimr
+    cloud/blockstore/libs/storage/core
+    logbroker/pipe-parser/ytsender-ng
+    logos/projects/ads/mldwh/querygen
+)
 
 END()

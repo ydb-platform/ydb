@@ -51,6 +51,13 @@ void FromProto(TUnfoldedColumns* original, const NProto::TUnfoldedColumns& seria
     FromProto(&original->IndexColumn, serialized.index_column());
 }
 
+void FormatValue(TStringBuilderBase* builder, const TUnfoldedColumns& unfoldedColumns, TStringBuf /*spec*/)
+{
+    builder->AppendFormat("{TableColumn: %v, IndexColumn: %v}",
+        unfoldedColumns.TableColumn,
+        unfoldedColumns.IndexColumn);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void TIndexInfo::Register(TRegistrar registrar)
@@ -63,7 +70,7 @@ void TIndexInfo::Register(TRegistrar registrar)
         .Default(ETableToIndexCorrespondence::Invalid);
     registrar.Parameter("predicate", &TThis::Predicate)
         .Optional();
-    registrar.Parameter("unfolded_column", &TThis::UnfoldedColumns)
+    registrar.Parameter("unfolded_columns", &TThis::UnfoldedColumns)
         .Optional();
     registrar.Parameter("evaluated_columns_schema", &TThis::EvaluatedColumnsSchema)
         .Optional();

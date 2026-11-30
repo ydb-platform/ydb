@@ -13,6 +13,8 @@
 
 #include <util/string/cast.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::S3_WRAPPER
+
 #ifndef KIKIMR_DISABLE_S3_OPS
 namespace NKikimr::NWrappers::NExternalStorage {
 
@@ -23,25 +25,31 @@ using namespace Aws::S3;
 using namespace Aws::S3::Model;
 using namespace Aws::Utils::Stream;
 
-TEvListObjectsResponse::TResult TFakeExternalStorage::BuildListObjectsResult(const TEvListObjectsRequest::TRequest& request) const {
-    auto& bucket = GetBucket(AwsToString(request.GetBucket()));
-    auto& awsPrefix = request.GetPrefix();
-    const TString prefix(awsPrefix.data(), awsPrefix.size());
-    THolder<TEvListObjectsResponse> result;
+TEvListObjectsResponse::TAwsResult TFakeBucketStorage::ListObjects(TStringBuf prefix, TStringBuf marker, int maxKeys) const {
     TGuard<TMutex> g(Mutex);
-    TEvListObjectsResponse::TAwsResult awsResult;
-    for (auto&& i : bucket) {
-        if (!!prefix && !i.first.StartsWith(prefix)) {
-            continue;
-        }
-        Aws::S3::Model::Object objectMeta;
-        objectMeta.SetKey(i.first);
-        objectMeta.SetSize(i.second.size());
-        awsResult.AddContents(std::move(objectMeta));
-        break;
+    TEvListObjectsResponse::TAwsResult result;
+    if (maxKeys <= 0) {
+        return result;
     }
-    awsResult.SetIsTruncated(bucket.GetSize() > 1);
-    return awsResult;
+
+    auto it = marker.empty() || marker < prefix ? Data.lower_bound(TString(prefix)) : Data.upper_bound(TString(marker));
+    for (; it != Data.end() && it->first.StartsWith(prefix) && maxKeys; ++it, --maxKeys) {
+        result.AddContents(Aws::S3::Model::Object().WithKey(it->first).WithSize(it->second.size()));
+    }
+    if (it != Data.end() && it->first.StartsWith(prefix)) {
+        result.SetIsTruncated(true);
+        result.SetNextMarker(result.GetContents().back().GetKey());
+    }
+    return result;
+}
+
+TEvListObjectsResponse::TResult TFakeExternalStorage::BuildListObjectsResult(const TEvListObjectsRequest::TRequest& request) const {
+    TGuard<TMutex> g(Mutex);
+    const auto& bucket = GetBucket(AwsToString(request.GetBucket()));
+    const auto& prefix = request.GetPrefix();
+    const auto& marker = request.GetMarker();
+    return bucket.ListObjects(TStringBuf(prefix.data(), prefix.size()), TStringBuf(marker.data(), marker.size()),
+        request.MaxKeysHasBeenSet() ? request.GetMaxKeys() : 1000);
 }
 
 void TFakeExternalStorage::Execute(TEvListObjectsRequest::TPtr& ev, const TReplyAdapterContainer& adapter) const {
@@ -61,10 +69,15 @@ void TFakeExternalStorage::Execute(TEvGetObjectRequest::TPtr& ev, const TReplyAd
     auto awsRange = ev->Get()->GetRequest().GetRange();
     Y_ABORT_UNLESS(awsRange.size());
     const TString strRange(awsRange.data(), awsRange.size());
-    AFL_VERIFY(TEvGetObjectResponse::TryParseRange(strRange, range))("original", strRange);
+    YDB_LOG_VERIFY(TEvGetObjectResponse::TryParseRange(strRange, range),
+        {"original", strRange});
 
     if (!!object) {
-        AFL_DEBUG(NKikimrServices::S3_WRAPPER)("method", "GetObject")("id", key)("range", strRange)("object_exists", true);
+        YDB_LOG_DEBUG("",
+            {"method", "GetObject"},
+            {"id", key},
+            {"range", strRange},
+            {"objectExists", true});
         Aws::S3::Model::GetObjectResult awsResult;
         awsResult.WithAcceptRanges(awsRange).SetETag(MD5::Calc(*object));
         data = *object;
@@ -74,9 +87,17 @@ void TFakeExternalStorage::Execute(TEvGetObjectRequest::TPtr& ev, const TReplyAd
         std::unique_ptr<TEvGetObjectResponse> result(new TEvGetObjectResponse(key, range, std::move(awsOutcome), std::move(data)));
         adapter.Reply(ev->Sender, std::move(result));
     } else {
-        AFL_DEBUG(NKikimrServices::S3_WRAPPER)("method", "GetObject")("id", key)("range", strRange)("object_exists", false);
-        Aws::Utils::Outcome<Aws::S3::Model::GetObjectResult, Aws::S3::S3Error> awsOutcome;
-        std::unique_ptr<TEvGetObjectResponse> result(new TEvGetObjectResponse(key, range, std::move(awsOutcome), std::move(data)));
+        YDB_LOG_DEBUG("",
+            {"method", "GetObject"},
+            {"id", key},
+            {"range", strRange},
+            {"objectExists", false});
+        Aws::Client::AWSError<Aws::S3::S3Errors> error(
+            Aws::S3::S3Errors::NO_SUCH_KEY, "NoSuchKey", "Object not found", false);
+        error.SetResponseCode(Aws::Http::HttpResponseCode::NOT_FOUND);
+        Aws::Utils::Outcome<Aws::S3::Model::GetObjectResult, Aws::S3::S3Error> awsOutcome(
+            Aws::S3::S3Error(std::move(error)));
+        auto result = std::make_unique<TEvGetObjectResponse>(key, range, awsOutcome);
         adapter.Reply(ev->Sender, std::move(result));
     }
 }
@@ -94,7 +115,11 @@ void TFakeExternalStorage::Execute(TEvHeadObjectRequest::TPtr& ev, const TReplyA
         std::unique_ptr<TEvHeadObjectResponse> result(new TEvHeadObjectResponse(key, std::move(awsOutcome)));
         adapter.Reply(ev->Sender, std::move(result));
     } else {
-        Aws::Utils::Outcome<Aws::S3::Model::HeadObjectResult, Aws::S3::S3Error> awsOutcome;
+        // HEAD has no XML error body from which the SDK could decode NoSuchKey.
+        Aws::Client::AWSError<Aws::S3::S3Errors> error(Aws::S3::S3Errors::RESOURCE_NOT_FOUND, "", "Not Found", false);
+        error.SetResponseCode(Aws::Http::HttpResponseCode::NOT_FOUND);
+        Aws::Utils::Outcome<Aws::S3::Model::HeadObjectResult, Aws::S3::S3Error> awsOutcome(
+            Aws::S3::S3Error(std::move(error)));
         std::unique_ptr<TEvHeadObjectResponse> result(new TEvHeadObjectResponse(key, std::move(awsOutcome)));
         adapter.Reply(ev->Sender, std::move(result));
     }
@@ -103,7 +128,9 @@ void TFakeExternalStorage::Execute(TEvHeadObjectRequest::TPtr& ev, const TReplyA
 void TFakeExternalStorage::Execute(TEvPutObjectRequest::TPtr& ev, const TReplyAdapterContainer& adapter) const {
     TGuard<TMutex> g(Mutex);
     const TString key = AwsToString(ev->Get()->GetRequest().GetKey());
-    AFL_DEBUG(NKikimrServices::S3_WRAPPER)("method", "PutObject")("id", key);
+    YDB_LOG_DEBUG("",
+        {"method", "PutObject"},
+        {"id", key});
     auto& bucket = MutableBucket(AwsToString(ev->Get()->GetRequest().GetBucket()));
     bucket.PutObject(key, ev->Get()->Body);
     Aws::S3::Model::PutObjectResult awsResult;
@@ -117,7 +144,9 @@ void TFakeExternalStorage::Execute(TEvDeleteObjectRequest::TPtr& ev, const TRepl
     Aws::S3::Model::DeleteObjectResult awsResult;
     auto& bucket = MutableBucket(AwsToString(ev->Get()->GetRequest().GetBucket()));
     const TString key = AwsToString(ev->Get()->GetRequest().GetKey());
-    AFL_DEBUG(NKikimrServices::S3_WRAPPER)("method", "DeleteObject")("id", key);
+    YDB_LOG_DEBUG("",
+        {"method", "DeleteObject"},
+        {"id", key});
     bucket.Remove(key);
 
     std::unique_ptr<TEvDeleteObjectResponse> result(new TEvDeleteObjectResponse(key, awsResult));

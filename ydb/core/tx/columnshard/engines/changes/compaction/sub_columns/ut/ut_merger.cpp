@@ -267,4 +267,203 @@ Y_UNIT_TEST_SUITE(SubColumnsCompaction) {
         UNIT_ASSERT_VALUES_EQUAL(
             RenderDocs(merged), RenderDocs(BuildChunk({ flatDocs[0], flatDocs[1], nestedDocs[0], nestedDocs[1] }, settings)));
     }
+
+    bool StatsContain(const TDictStats& stats, const std::string_view name) {
+        for (ui32 i = 0; i < stats.GetColumnsCount(); ++i) {
+            if (stats.GetColumnName(i) == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // "big" is large enough to fill a 5% others budget by itself. Each "tinyN" is present on every row but its
+    // total is smaller than "rare", which occurs on a single row.
+    std::vector<TString> BuildQuotaDocs() {
+        const ui32 rows = 20;
+        const ui32 tinyKeys = 30;
+        const TString big(20000, 'x');
+        const TString rare(2000, 'r');
+        std::vector<TString> docs;
+        docs.reserve(rows);
+        for (ui32 row = 0; row < rows; ++row) {
+            TStringBuilder json;
+            json << "{\"big\":\"" << big << "\"";
+            for (ui32 key = 0; key < tinyKeys; ++key) {
+                json << ",\"tiny" << key << "\":\"t\"";
+            }
+            if (row == 0) {
+                json << ",\"rare\":\"" << rare << "\"";
+            }
+            json << "}";
+            docs.emplace_back(json);
+        }
+        return docs;
+    }
+
+    ui32 StatsSize(const TDictStats& stats, const std::string_view name) {
+        for (ui32 i = 0; i < stats.GetColumnsCount(); ++i) {
+            if (stats.GetColumnName(i) == name) {
+                return stats.GetColumnSize(i);
+            }
+        }
+        return Max<ui32>();
+    }
+
+    void AssertKeyPlace(const std::shared_ptr<TSubColumnsArray>& arr, const std::string_view name, const bool expectColumn) {
+        const bool inColumns = StatsContain(arr->GetColumnsData().GetStats(), name);
+        const bool inOthers = StatsContain(arr->GetOthersData().GetStats(), name);
+        if (expectColumn) {
+            UNIT_ASSERT_C(inColumns && !inOthers, TStringBuilder() << name << " columns=" << inColumns << " others=" << inOthers);
+        } else {
+            UNIT_ASSERT_C(!inColumns && inOthers, TStringBuilder() << name << " columns=" << inColumns << " others=" << inOthers);
+        }
+    }
+
+    // Fraction 0 takes every positive-sized key until COLUMNS_LIMIT, so the longer rare key stays a column
+    // even though each tiny key is present on every row.
+    Y_UNIT_TEST(FractionZeroKeepsRareKeyDespiteSmallerFrequentKeys) {
+        auto settings = MakeSettings();
+        settings.SetOthersAllowedFraction(0.0);
+        settings.SetSparsedDetectorKff(0);
+        settings.SetColumnsLimit(8192);
+        const auto docs = BuildQuotaDocs();
+
+        auto built = BuildChunk(docs, settings);
+        AssertKeyPlace(built, R"("big")", true);
+        AssertKeyPlace(built, R"("tiny0")", true);
+        AssertKeyPlace(built, R"("rare")", true);
+        UNIT_ASSERT_VALUES_EQUAL(built->GetOthersData().GetStats().GetColumnsCount(), 0);
+
+        auto merged = MergeChunks({ built }, settings);
+        AssertKeyPlace(merged, R"("big")", true);
+        AssertKeyPlace(merged, R"("tiny0")", true);
+        AssertKeyPlace(merged, R"("rare")", true);
+        UNIT_ASSERT_VALUES_EQUAL(merged->GetOthersData().GetStats().GetColumnsCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(RenderDocs(merged), RenderDocs(built));
+    }
+
+    // Once the byte quota is full, kff 0 rescues nobody: a key on every row still goes to others.
+    // kff 20 rescues that frequent key and leaves the rarer, larger key in others.
+    Y_UNIT_TEST(ByteQuotaSendsLargerRareKeyToOthersWhenFrequentKeysFit) {
+        const auto docs = BuildQuotaDocs();
+
+        auto dropped = MakeSettings();
+        dropped.SetOthersAllowedFraction(0.05);
+        dropped.SetSparsedDetectorKff(0);
+        dropped.SetColumnsLimit(8192);
+        auto droppedChunk = BuildChunk(docs, dropped);
+        AssertKeyPlace(droppedChunk, R"("big")", true);
+        AssertKeyPlace(droppedChunk, R"("tiny0")", false);
+        AssertKeyPlace(droppedChunk, R"("rare")", false);
+        auto droppedMerged = MergeChunks({ droppedChunk }, dropped);
+        AssertKeyPlace(droppedMerged, R"("big")", true);
+        AssertKeyPlace(droppedMerged, R"("tiny0")", false);
+        AssertKeyPlace(droppedMerged, R"("rare")", false);
+
+        auto rescued = MakeSettings();
+        rescued.SetOthersAllowedFraction(0.05);
+        rescued.SetSparsedDetectorKff(20);
+        rescued.SetColumnsLimit(8192);
+        auto rescuedChunk = BuildChunk(docs, rescued);
+        AssertKeyPlace(rescuedChunk, R"("big")", true);
+        AssertKeyPlace(rescuedChunk, R"("tiny0")", true);
+        AssertKeyPlace(rescuedChunk, R"("rare")", false);
+        UNIT_ASSERT_C(StatsSize(rescuedChunk->GetOthersData().GetStats(), R"("rare")") >
+                          StatsSize(rescuedChunk->GetColumnsData().GetStats(), R"("tiny0")"),
+            TStringBuilder() << "rare=" << StatsSize(rescuedChunk->GetOthersData().GetStats(), R"("rare")")
+                             << " tiny0=" << StatsSize(rescuedChunk->GetColumnsData().GetStats(), R"("tiny0")"));
+        auto rescuedMerged = MergeChunks({ rescuedChunk }, rescued);
+        AssertKeyPlace(rescuedMerged, R"("big")", true);
+        AssertKeyPlace(rescuedMerged, R"("tiny0")", true);
+        AssertKeyPlace(rescuedMerged, R"("rare")", false);
+
+        auto promoted = MakeSettings();
+        promoted.SetOthersAllowedFraction(0.0);
+        promoted.SetSparsedDetectorKff(0);
+        promoted.SetColumnsLimit(8192);
+        auto promotedMerged = MergeChunks({ rescuedChunk }, promoted);
+        AssertKeyPlace(promotedMerged, R"("big")", true);
+        AssertKeyPlace(promotedMerged, R"("tiny0")", true);
+        AssertKeyPlace(promotedMerged, R"("rare")", true);
+        UNIT_ASSERT_VALUES_EQUAL(promotedMerged->GetOthersData().GetStats().GetColumnsCount(), 0);
+    }
+
+    // Each input is built with fraction 0, so it has no others. Compaction classifies the union of keys once.
+    // Keys past ColumnsLimit become others even though every source stored them as columns.
+    Y_UNIT_TEST(CompactionIntroducesOthersPastColumnsLimit) {
+        auto inputSettings = MakeSettings();
+        inputSettings.SetOthersAllowedFraction(0.0);
+        inputSettings.SetSparsedDetectorKff(0);
+        inputSettings.SetColumnsLimit(8192);
+
+        const std::vector<TString> docs = {
+            TStringBuilder() << R"({"a":")" << TString(100, 'a') << R"(","b":")" << TString(40, 'b') << R"(","c":")" << TString(10, 'c')
+                             << R"(","d":"d","e":"e"})",
+            R"({"a":"a","b":"b","c":"c","e":"e"})",
+            R"({"a":"a","b":"b","c":"c","e":"e"})",
+            R"({"a":"a","b":"b","c":"c","e":"e"})",
+        };
+        auto first = BuildChunk(docs, inputSettings);
+        auto second = BuildChunk(docs, inputSettings);
+        UNIT_ASSERT_VALUES_EQUAL(first->GetOthersData().GetStats().GetColumnsCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(second->GetOthersData().GetStats().GetColumnsCount(), 0);
+
+        auto kept = inputSettings;
+        auto keptMerged = MergeChunks({ first, second }, kept);
+        for (const char* name : { R"("a")", R"("b")", R"("c")", R"("d")", R"("e")" }) {
+            AssertKeyPlace(keptMerged, name, true);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(keptMerged->GetOthersData().GetStats().GetColumnsCount(), 0);
+
+        auto limited = inputSettings;
+        limited.SetColumnsLimit(3);
+        auto limitedMerged = MergeChunks({ first, second }, limited);
+        AssertKeyPlace(limitedMerged, R"("a")", true);
+        AssertKeyPlace(limitedMerged, R"("b")", true);
+        AssertKeyPlace(limitedMerged, R"("c")", true);
+        AssertKeyPlace(limitedMerged, R"("d")", false);
+        AssertKeyPlace(limitedMerged, R"("e")", false);
+        UNIT_ASSERT_VALUES_EQUAL(limitedMerged->GetColumnsData().GetStats().GetColumnsCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(limitedMerged->GetOthersData().GetStats().GetColumnsCount(), 2);
+    }
+
+    // Several portions each fit into ColumnsLimit and therefore have no others. Their key union does not.
+    // Compaction classifies that union once, so the smallest keys of the pile become others.
+    Y_UNIT_TEST(ManyPortionsExceedColumnsLimit) {
+        auto inputSettings = MakeSettings();
+        inputSettings.SetOthersAllowedFraction(0.0);
+        inputSettings.SetSparsedDetectorKff(0);
+        inputSettings.SetColumnsLimit(8192);
+
+        const ui32 portionCount = 4;
+        const ui32 keysPerPortion = 3;
+        std::vector<std::shared_ptr<TSubColumnsArray>> portions;
+        for (ui32 portion = 0; portion < portionCount; ++portion) {
+            const ui32 valueSize = (portionCount - portion) * 10;
+            TStringBuilder json;
+            json << "{";
+            for (ui32 key = 0; key < keysPerPortion; ++key) {
+                if (key) {
+                    json << ",";
+                }
+                json << "\"p" << portion << "k" << key << "\":\"" << TString(valueSize, 'a' + portion) << "\"";
+            }
+            json << "}";
+            auto chunk = BuildChunk({ TString(json), TString(json) }, inputSettings);
+            UNIT_ASSERT_VALUES_EQUAL(chunk->GetColumnsData().GetStats().GetColumnsCount(), keysPerPortion);
+            UNIT_ASSERT_VALUES_EQUAL(chunk->GetOthersData().GetStats().GetColumnsCount(), 0);
+            portions.push_back(std::move(chunk));
+        }
+
+        auto mergedSettings = inputSettings;
+        mergedSettings.SetColumnsLimit(keysPerPortion * 2);
+        auto merged = MergeChunks(portions, mergedSettings);
+        UNIT_ASSERT_VALUES_EQUAL(merged->GetColumnsData().GetStats().GetColumnsCount(), keysPerPortion * 2);
+        UNIT_ASSERT_VALUES_EQUAL(merged->GetOthersData().GetStats().GetColumnsCount(), keysPerPortion * 2);
+        AssertKeyPlace(merged, R"("p0k0")", true);
+        AssertKeyPlace(merged, R"("p1k0")", true);
+        AssertKeyPlace(merged, R"("p2k0")", false);
+        AssertKeyPlace(merged, R"("p3k0")", false);
+    }
 }

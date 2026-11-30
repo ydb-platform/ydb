@@ -69,7 +69,14 @@ void TColumnsData::TIterator::InitArrays() {
             }
             break;
         }
-        ChunkAddress = GlobalChunkedArray->GetChunk(ChunkAddress, CurrentIndex);
+        {
+            // GlobalChunkedArray->GetChunk() would deserialize a lazy key a second time.
+            const auto localData =
+                FullArrayAddress->GetArray()->GetLocalData(std::nullopt, FullArrayAddress->GetAddress().GetLocalIndex(CurrentIndex));
+            auto chain = FullArrayAddress->GetAddress();
+            chain.Add(localData.GetAddress());
+            ChunkAddress = IChunkedArray::TFullDataAddress(localData.GetArray(), std::move(chain));
+        }
         const ui32 localIndex = ChunkAddress->GetAddress().GetLocalIndex(CurrentIndex);
         CurrentData = ChunkAddress->GetArray().get();
         if (FullArrayAddress->GetArray()->GetType() == IChunkedArray::EType::Array) {

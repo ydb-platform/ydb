@@ -601,6 +601,9 @@ void TTablet::HandleByFollower(TEvTablet::TEvPromoteToLeader::TPtr &ev) {
         RebuildGraphRequest = TActorId();
     }
 
+    // Whiteboard tracks the follower and leader under separate IDs.
+    ReportTabletStateChange(TTabletStateInfo::Dead, Max(ActualGeneration, StateStorageInfo.KnownGeneration));
+
     // setup start info
     SuggestedGeneration = msg->SuggestedGeneration;
     Leader = true;

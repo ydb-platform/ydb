@@ -1,5 +1,6 @@
 #include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/base/tablet_resolver.h>
+#include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/tablet/bootstrapper.h>
 #include <ydb/core/tablet/tablet_setup.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
@@ -102,6 +103,13 @@ Y_UNIT_TEST_SUITE(TabletState) {
             auto ev = Runtime.GrabEdgeEventRethrow<TResult>(Sender, timeout);
             UNIT_ASSERT(ev);
             return ev;
+        }
+
+        TResult::TPtr ExpectResolveError(const TActorId& recipient, TDuration timeout) {
+            auto result = Runtime.GrabEdgeEventRethrow<TResult>(recipient, timeout);
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_UNEQUAL(result->Get()->Status, NKikimrProto::OK);
+            return result;
         }
 
         TActorId StartFollower(ui32 id) {
@@ -233,10 +241,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         UNIT_ASSERT(!Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::MilliSeconds(1)));
 
         lookup.Stop().Unblock();
-        const auto missing = Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::Seconds(1));
-        UNIT_ASSERT(missing);
-        UNIT_ASSERT_VALUES_EQUAL(missing->Cookie, 2u);
-        UNIT_ASSERT_UNEQUAL(missing->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(ExpectResolveError(Sender, TDuration::Seconds(1))->Cookie, 2u);
     }
 
     Y_UNIT_TEST_F(ReadyFollowerSurvivesLookupTimeout, TFollowerDiscovery) {
@@ -302,9 +307,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         Runtime.Send(new IEventHandle(follower, Sender, new TEvents::TEvPoisonPill()), 0, true);
         dead.Wait(TDuration::Seconds(5));
         lookup.Stop().Unblock();
-        const auto missing = Runtime.GrabEdgeEventRethrow<TResult>(waiting, TDuration::Seconds(5));
-        UNIT_ASSERT(missing);
-        UNIT_ASSERT_UNEQUAL(missing->Get()->Status, NKikimrProto::OK);
+        ExpectResolveError(waiting, TDuration::Seconds(5));
         UNIT_ASSERT_UNEQUAL(Resolve(Follower(1))->Get()->Status, NKikimrProto::OK);
     }
 
@@ -337,6 +340,30 @@ Y_UNIT_TEST_SUITE(TabletState) {
         UNIT_ASSERT_VALUES_EQUAL(Resolve(flags)->Get()->Tablet, follower);
         UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(nodeId))->Get()->Tablet, follower);
         UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(0))->Get()->Tablet, Leader);
+    }
+
+    Y_UNIT_TEST_F(PromotionRetiresFollowerInWhiteboard, TFollowerDiscovery) {
+        using namespace NNodeWhiteboard;
+        using TState = NKikimrWhiteboard::TTabletStateInfo;
+        const ui32 nodeId = Runtime.GetNodeId(0);
+        const auto board = MakeNodeWhiteboardServiceId(nodeId);
+        auto checkFollowerState = [&](TState::ETabletState expected) {
+            auto request = MakeHolder<TEvWhiteboard::TEvTabletStateRequest>();
+            request->Record.AddFilterTabletId(TabletId);
+            Runtime.Send(new IEventHandle(board, Sender, request.Release()), 0, true);
+            const auto response = Runtime.GrabEdgeEventRethrow<TEvWhiteboard::TEvTabletStateResponse>(
+                Sender, TDuration::Seconds(5));
+            UNIT_ASSERT(response);
+            const auto& tablets = response->Get()->Record.GetTabletStateInfo();
+            const auto* follower = FindIfPtr(tablets, [&](const auto& row) { return row.GetFollowerId() == nodeId; });
+            UNIT_ASSERT(follower);
+            UNIT_ASSERT_VALUES_EQUAL(follower->GetState(), expected);
+        };
+
+        const auto follower = StartFollower(nodeId);
+        checkFollowerState(TState::Active);
+        PromoteFollower(follower);
+        checkFollowerState(TState::Dead);
     }
 
     Y_UNIT_TEST_F(DisconnectedFollowerIsAbsentFromLeaderSnapshot, TFollowerDiscovery) {
@@ -415,9 +442,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         UNIT_ASSERT_VALUES_EQUAL(Resolve(flags)->Get()->Tablet, healthy);
 
         lookup.Stop().Unblock();
-        const auto missing = Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::Seconds(1));
-        UNIT_ASSERT(missing);
-        UNIT_ASSERT_UNEQUAL(missing->Get()->Status, NKikimrProto::OK);
+        ExpectResolveError(Sender, TDuration::Seconds(1));
     }
 
     Y_UNIT_TEST_F(LateFollowerSubscriptionSeesPromotion, TFollowerDiscovery) {
@@ -439,9 +464,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
             new TEvTabletResolver::TEvForward(TabletId, nullptr, Follower(1))), 0, true);
         UNIT_ASSERT(!Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::MilliSeconds(1)));
         lookup.Stop().Unblock();
-        const auto missing = Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::Seconds(5));
-        UNIT_ASSERT(missing);
-        UNIT_ASSERT_UNEQUAL(missing->Get()->Status, NKikimrProto::OK);
+        ExpectResolveError(Sender, TDuration::Seconds(5));
     }
 
     Y_UNIT_TEST_F(PromotedPipeRejectsDelayedFollowerRegistration, TFollowerDiscovery) {
@@ -462,9 +485,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         invalidated.Wait(TDuration::Seconds(1));
 
         lookup.Stop().Unblock();
-        const auto missing = Runtime.GrabEdgeEventRethrow<TResult>(waiting, TDuration::Seconds(5));
-        UNIT_ASSERT(missing);
-        UNIT_ASSERT_UNEQUAL(missing->Get()->Status, NKikimrProto::OK);
+        ExpectResolveError(waiting, TDuration::Seconds(5));
         UNIT_ASSERT_UNEQUAL(Resolve(Follower(1))->Get()->Status, NKikimrProto::OK);
     }
 

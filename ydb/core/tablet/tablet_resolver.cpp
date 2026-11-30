@@ -564,21 +564,14 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             Send(actorId, request.Release(), flags, seqNo);
 
             bool subscribed = true;
-            auto unsubscribe = [&]() {
-                if (subscribed) {
+            Y_DEFER {
+                // Skip the unsubscribe after disconnect, failed delivery or actor system shutdown.
+                if (subscribed && TlsActivationContext) {
                     YDB_LOG_TRACE("Sending TEvTabletStateUnsubscribe",
                         {"tabletId", tabletId},
                         {"actor", actorId},
                         {"seqNo", seqNo});
                     Send(actorId, new TEvTablet::TEvTabletStateUnsubscribe(tabletId, seqNo));
-                    subscribed = false;
-                }
-            };
-
-            Y_DEFER {
-                // Note: don't unsubscribe during actor system shutdown
-                if (TlsActivationContext) {
-                    unsubscribe();
                 }
             };
 
@@ -618,7 +611,6 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                         // A late subscription can miss StateBooting entirely.
                         if (role == ETabletRole::Follower && msg->Record.GetLeader()) {
                             InvalidateFollower(Tablets.at(tabletId), actorId, /*permanent=*/true);
-                            unsubscribe();
                             co_return;
                         }
                         switch (msg->Record.GetState()) {
@@ -632,7 +624,6 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                             case NKikimrTabletBase::TEvTabletStateUpdate::StateTerminating:
                             case NKikimrTabletBase::TEvTabletStateUpdate::StateDead:
                                 OnTabletProblem(tabletId, actorId, /* permanent */ true);
-                                unsubscribe();
                                 co_return;
 
                             case NKikimrTabletBase::TEvTabletStateUpdate::StateActive:

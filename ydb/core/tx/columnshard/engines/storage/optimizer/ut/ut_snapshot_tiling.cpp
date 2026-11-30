@@ -1,6 +1,6 @@
 #include <ydb/core/tx/columnshard/common/portion.h>
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/tiling/counters.h>
-#include <ydb/core/tx/columnshard/engines/storage/optimizer/tiling/snapshot_pp/planner.h>
+#include <ydb/core/tx/columnshard/engines/storage/optimizer/tiling/tiling-s/planner.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 

@@ -286,7 +286,6 @@ void TIndexInfo::DeserializeOptionsFromProto(const NKikimrSchemeOp::TColumnTable
             AppDataVerified().ColumnShardConfig.GetDefaultCompactionConstructor());
         CompactionPlannerConstructor = container.DetachResult().GetObjectPtrVerified();
     } else {
-        // EXPERIMENT, DO NOT COMMIT: tiling-s as the default planner when the config names none
         const auto& csConfig = AppDataVerified().ColumnShardConfig;
         CompactionPlannerConstructor = NStorageOptimizer::IOptimizerPlannerConstructor::BuildDefault(
             csConfig.HasDefaultCompactionPreset() ? csConfig.GetDefaultCompactionPreset() : TString("tiling-s"));

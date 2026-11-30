@@ -429,7 +429,11 @@ void TPersQueue::ApplyNewConfig(const NKikimrPQ::TPQTabletConfig& newConfig,
     if (Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED) {
 =======
     if (!metricsWereDisabled && metricsAreDisabled) {
+<<<<<<< HEAD
 >>>>>>> 8ab105b7215 (fix after review)
+=======
+        BytesWrittenFromDC.clear();
+>>>>>>> 1de95440f63 (fix after review)
         ctx.Send(MakeTabletCountersAggregatorID(ctx.SelfID.NodeId()),
             new TEvTabletCounters::TEvTabletLabeledCountersForgetTablet(TabletID(), TTabletTypes::PersQueue));
     }
@@ -2091,7 +2095,8 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
     for (ui32 i = 0; i < req.CmdWriteSize(); ++i) {
         const auto& cmd = req.GetCmdWrite(i);
 
-        if (AppData(ctx)->Counters && !AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
+        if (AppData(ctx)->Counters && !AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+            && (!Config.HasMetricsLevel() || Config.GetMetricsLevel() != METRICS_LEVEL_DISABLED)) {
             auto counters = AppData(ctx)->Counters;
             TString clientDC = to_lower(cmd.HasClientDC() ? cmd.GetClientDC() : "unknown");
             clientDC.to_title();

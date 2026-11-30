@@ -178,17 +178,11 @@ NJson::TJsonValue ParseHttpOkJson(const TString& response) {
     return json;
 }
 
-NJson::TJsonValue ReadWalleHttpTask(const TString &response, ui32 nodeId) {
+void CheckWalleHttpTask(const TString &response, const TString &status, ui32 nodeId) {
     const auto json = ParseHttpOkJson(response);
-    UNIT_ASSERT_C(!json["status"].GetString().empty(), response);
+    UNIT_ASSERT_VALUES_EQUAL_C(json["status"].GetString(), status, response);
     UNIT_ASSERT_VALUES_EQUAL(json["hosts"].GetArray().size(), 1);
     UNIT_ASSERT_VALUES_EQUAL(json["hosts"][0].GetString(), ToString(nodeId));
-    return json;
-}
-
-void CheckWalleHttpTask(const TString &response, const TString &status, ui32 nodeId) {
-    const auto json = ReadWalleHttpTask(response, nodeId);
-    UNIT_ASSERT_VALUES_EQUAL_C(json["status"].GetString(), status, response);
 }
 
 TString MakeWalleDrainDataJson(ui32 nodeId, const TString &drainData = "true",
@@ -213,17 +207,16 @@ void CheckWalleDrainPolicyMatchesOrdinaryRequest(TCmsTestEnv &env, ui32 nodeId,
     const TString uri = "/api/walle/v11/tasks?dry_run=true";
     const auto ordinaryResponse = SendWalleHttpRequest(env, HTTP_METHOD_POST, uri,
         MakeWalleDrainDataJson(nodeId, "false", "redeploy", "ordinary"));
-    const auto ordinary = ReadWalleHttpTask(ordinaryResponse, nodeId);
-    if (!expectedStatus.empty()) {
-        UNIT_ASSERT_VALUES_EQUAL_C(ordinary["status"].GetString(), expectedStatus, ordinaryResponse);
-    }
+    const auto ordinary = ParseHttpOkJson(ordinaryResponse);
+    UNIT_ASSERT_C(!ordinary["status"].GetString().empty(), ordinaryResponse);
+    CheckWalleHttpTask(ordinaryResponse,
+        expectedStatus.empty() ? ordinary["status"].GetString() : expectedStatus, nodeId);
 
     const auto policyResponse = SendWalleHttpRequest(env, HTTP_METHOD_POST, uri,
         MakeWalleDrainDataJson(nodeId, "true", "redeploy", "policy",
             R"({"allow_static_vdisks_to_remain":true})"));
-    const auto policy = ReadWalleHttpTask(policyResponse, nodeId);
-    UNIT_ASSERT_VALUES_EQUAL_C(policy["status"].GetString(), ordinary["status"].GetString(),
-        ordinaryResponse + "\n" + policyResponse);
+    const auto policy = ParseHttpOkJson(policyResponse);
+    CheckWalleHttpTask(policyResponse, ordinary["status"].GetString(), nodeId);
     if (blockedByGroup) {
         // An unrelated node limit or StateStorage check must not make this test pass.
         for (const auto &reply : {ordinary, policy}) {
@@ -377,7 +370,7 @@ void TestWalleDrainPolicyDuringStaticRelocation(bool mirror3dc) {
     const auto pendingResponse = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
         MakeWalleDrainDataJson(peer, "true", "redeploy", "pending", policy));
     CheckWalleHttpTask(pendingResponse, "in-process", peer);
-    UNIT_ASSERT_C(ReadWalleHttpTask(pendingResponse, peer)["message"].GetString()
+    UNIT_ASSERT_C(ParseHttpOkJson(pendingResponse)["message"].GetString()
         .Contains("too many unavailable vdisks"), pendingResponse);
     env.RestartCms();
     CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/pending"),

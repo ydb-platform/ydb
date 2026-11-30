@@ -218,6 +218,10 @@ Y_UNIT_TEST_TWIN(PartitionCountersConfigChange, firstClass) {
         : TVector<TString>{"BytesWrittenOriginal", "MessagesWrittenOriginal", "MessageSizeOriginal",
                           "PartitionWriteQuotaWaitOriginal", "BufferFullTimeOriginal", "BytesRead", "MessagesRead",
                           "WriteTimeLagMsByLastWrite", "BytesWrittenPerPartition"};
+    const auto readSli = [&] {
+        return NMonitoring::ToJson(*GetServiceCounters(tc.Runtime->GetAppData(0).Counters, "pqproxy|SLI"));
+    };
+    TString sliBeforeDisable;
     const auto checkCounters = [&](bool enabled) {
         NJson::TJsonValue json;
         const auto output = NMonitoring::ToJson(*tc.Runtime->GetAppData(0).Counters);
@@ -240,11 +244,15 @@ Y_UNIT_TEST_TWIN(PartitionCountersConfigChange, firstClass) {
             UNIT_ASSERT_VALUES_EQUAL_C(exported.contains(name), enabled, name);
         }
         for (const auto& name : {"Write", "WriteBigLatency", "WritesTotal"}) {
-            UNIT_ASSERT_VALUES_EQUAL_C(exported.contains(name), enabled, name);
+            UNIT_ASSERT_C(exported.contains(name), name);
+        }
+        if (!enabled) {
+            UNIT_ASSERT_VALUES_EQUAL(readSli(), sliBeforeDisable);
         }
         UNIT_ASSERT_VALUES_EQUAL(hasWrittenBytes, enabled);
     };
     checkCounters(true);
+    sliBeforeDisable = readSli();
 
     parameters.metricsLevel = METRICS_LEVEL_DISABLED;
     PQTabletPrepare(parameters, {}, tc);
@@ -260,6 +268,7 @@ Y_UNIT_TEST_TWIN(PartitionCountersConfigChange, firstClass) {
     CmdWrite(0, "sourceid2", TestData(), tc, false);
     PQGetPartInfo(0, 30, tc);
     checkCounters(true);
+    UNIT_ASSERT(readSli() != sliBeforeDisable);
 }
 
 Y_UNIT_TEST(Partition) {

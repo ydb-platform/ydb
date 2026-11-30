@@ -18,24 +18,36 @@ using TEvDescribeSecretRequest = TGrpcRequestOperationCall<::Ydb::Secret::Descri
 class TDescribeSecretRPC : public TRpcSchemeRequestActor<TDescribeSecretRPC, TEvDescribeSecretRequest> {
     using TBase = TRpcSchemeRequestActor<TDescribeSecretRPC, TEvDescribeSecretRequest>;
 
-    TString SecretPath;
-    TMaybe<TPathId> AuthorizedDatabase;
-
 public:
     using TBase::TBase;
 
-    void Bootstrap() {
-        SecretPath = Request_->NormalizePath(GetProtoRequest()->path());
+    void Bootstrap(const TActorContext& ctx) {
+        const auto secretPath = Request_->NormalizePath(GetProtoRequest()->path());
 
         if (!AppData()->FeatureFlags.GetEnableReadSecretRpcHandler()) {
-            return DescribeSecret();
+            return DescribeSecret(secretPath, false);
         }
 
         auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
         request->DatabaseName = CanonizePath(Request_->GetDatabaseName().GetOrElse(""));
-        for (const auto& path : {request->DatabaseName, SecretPath}) {
-            auto& entry = request->ResultSet.emplace_back();
-            entry.Path = NKikimr::SplitPath(path);
+        request->UserToken = Request_->GetInternalToken();
+        if (!request->UserToken) {
+            Request_->RaiseIssue(NYql::TIssue("DescribeSecret requires an authenticated user"));
+            return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
+        }
+
+        auto& root = request->ResultSet.emplace_back();
+        root.Path = NKikimr::SplitPath(request->DatabaseName);
+        root.Access = NACLib::GenericManage;
+
+        auto& secret = request->ResultSet.emplace_back();
+        secret.Path = NKikimr::SplitPath(secretPath);
+        secret.Access = NACLib::DescribeSchema;
+        if (secret.Path.empty()) {
+            return DescribeSecret(secretPath, false);
+        }
+
+        for (auto& entry : request->ResultSet) {
             entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
             entry.SyncVersion = true;
         }
@@ -45,13 +57,13 @@ public:
     }
 
 private:
-    void DescribeSecret() {
+    void DescribeSecret(const TString& secretPath, bool authorizedByDatabase) {
         auto navigateRequest = std::make_unique<TEvTxUserProxy::TEvNavigate>();
-        if (!AuthorizedDatabase.Defined()) {
+        if (!authorizedByDatabase) {
             SetAuthToken(navigateRequest, *Request_);
         }
         SetDatabase(navigateRequest.get(), *Request_);
-        navigateRequest->Record.MutableDescribePath()->SetPath(SecretPath);
+        navigateRequest->Record.MutableDescribePath()->SetPath(secretPath);
         Send(MakeTxProxyID(), navigateRequest.release());
 
         Become(&TDescribeSecretRPC::StateDescribeScheme);
@@ -73,8 +85,12 @@ private:
         }
 
         const auto& secret = entries[1];
+        const auto secretPath = CanonizePath(secret.Path);
         switch (secret.Status) {
             case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
+                return DescribeSecret(secretPath, false);
+            case NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown:
+            case NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied:
                 break;
             case NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::RedirectLookupError:
@@ -82,17 +98,7 @@ private:
                 Request_->RaiseIssue(NYql::TIssue("Secret lookup is temporarily unavailable"));
                 return Reply(Ydb::StatusIds::UNAVAILABLE, ctx);
             default:
-                return DescribeSecret();
-        }
-
-        const auto& token = Request_->GetInternalToken();
-        if (token == nullptr) {
-            Request_->RaiseIssue(NYql::TIssue("DescribeSecret requires an authenticated user"));
-            return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
-        }
-        if (secret.Kind != NSchemeCache::TSchemeCacheNavigate::KindSecret
-            || (secret.SecurityObject != nullptr && secret.SecurityObject->CheckAccess(NACLib::DescribeSchema, *token))) {
-            return DescribeSecret();
+                return DescribeSecret(secretPath, false);
         }
 
         const auto& root = entries[0];
@@ -100,8 +106,8 @@ private:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
                 break;
             case NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied:
-                Request_->RaiseIssue(NYql::TIssue("Access denied while resolving the database root"));
-                return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
+            case NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown:
+                return DescribeSecret(secretPath, false);
             case NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::RedirectLookupError:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::TableCreationNotComplete:
@@ -116,18 +122,12 @@ private:
             return Reply(Ydb::StatusIds::BAD_REQUEST, ctx);
         }
 
-        if (!secret.DomainInfo || secret.DomainInfo->DomainKey != root.DomainInfo->DomainKey) {
-            Request_->RaiseIssue(NYql::TIssue("Secret path does not belong to the requested database"));
-            return Reply(Ydb::StatusIds::SCHEME_ERROR, ctx);
-        }
-        if (root.SecurityObject == nullptr || !root.SecurityObject->CheckAccess(NACLib::GenericManage, *token)) {
-            Request_->RaiseIssue(NYql::TIssue("DescribeSecret requires DescribeSchema on the secret or both "
-                "ydb.database.create and ydb.database.drop on the database root"));
-            return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
+        if (root.SecurityObject == nullptr) {
+            Request_->RaiseIssue(NYql::TIssue("Database access information is unavailable"));
+            return Reply(Ydb::StatusIds::UNAVAILABLE, ctx);
         }
 
-        AuthorizedDatabase = root.DomainInfo->DomainKey;
-        DescribeSecret();
+        DescribeSecret(secretPath, true);
     }
 
     STATEFN(StateDescribeScheme) {
@@ -148,13 +148,6 @@ private:
 
         switch (record.GetStatus()) {
             case NKikimrScheme::StatusSuccess: {
-                if (AuthorizedDatabase.Defined()) {
-                    const auto& domain = pathDescription.GetDomainDescription();
-                    if (!domain.HasDomainKey() || (TPathId::FromDomainKey(domain.GetDomainKey()) != *AuthorizedDatabase)) {
-                        Request_->RaiseIssue(NYql::TIssue("Secret path does not belong to the requested database"));
-                        return Reply(Ydb::StatusIds::SCHEME_ERROR, ctx);
-                    }
-                }
                 if (pathDescription.GetSelf().GetPathType() != NKikimrSchemeOp::EPathTypeSecret) {
                     Request_->RaiseIssue(NYql::TIssue(
                         TStringBuilder() << "Unexpected path type: " << pathDescription.GetSelf().GetPathType()));

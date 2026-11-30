@@ -26,7 +26,7 @@ def stub(ydb_endpoint):
         yield ydb_secret_v1_pb2_grpc.SecretServiceStub(channel)
 
 
-def describe_secret(stub, database, path, user=USER):
+def describe_secret(stub, database, path, user):
     return stub.DescribeSecret(
         ydb_secret_pb2.DescribeSecretRequest(path=path),
         metadata=(("x-ydb-database", database), ("x-ydb-auth-ticket", user)),
@@ -57,7 +57,7 @@ def test_describe_without_describe_schema_requires_both_database_permissions(stu
         ydb_database, ydb.ModifyPermissionsSettings().grant_permissions(USER, [CONNECT, CREATE, DROP])
     )
 
-    allowed = describe_secret(stub, ydb_database, path)
+    allowed = describe_secret(stub, ydb_database, path, user=USER)
     assert allowed.ready and allowed.status == Status.SUCCESS, allowed.issues
     assert not allowed.issues
     result = ydb_secret_pb2.DescribeSecretResult()
@@ -74,7 +74,7 @@ def test_describe_without_describe_schema_requires_both_database_permissions(stu
         path, ydb.ModifyPermissionsSettings().grant_permissions(USER, [CREATE, DROP])
     )
     for target, expected_status in ((path, Status.UNAUTHORIZED), (f"{ydb_database}/missing", Status.SCHEME_ERROR)):
-        operation = describe_secret(stub, ydb_database, target)
+        operation = describe_secret(stub, ydb_database, target, user=USER)
         assert operation.ready and operation.status == expected_status, operation.issues
         assert not operation.HasField("result")
 
@@ -85,7 +85,7 @@ def test_describe_with_ownership_or_describe_schema(stub, driver, ydb_client, yd
     driver.scheme_client.modify_permissions(
         ydb_database, ydb.ModifyPermissionsSettings().grant_permissions(USER, [CONNECT])
     )
-    allowed = describe_secret(stub, ydb_database, path)
+    allowed = describe_secret(stub, ydb_database, path, user=USER)
     assert allowed.ready and allowed.status == Status.SUCCESS, allowed.issues
     result = ydb_secret_pb2.DescribeSecretResult()
     assert allowed.result.Unpack(result)
@@ -94,12 +94,12 @@ def test_describe_with_ownership_or_describe_schema(stub, driver, ydb_client, yd
     owner = ydb_client(ydb_database, credentials=ydb.AuthTokenCredentials(USER))
     owner.wait(timeout=10)
     owner.scheme_client.modify_permissions(path, ydb.ModifyPermissionsSettings().change_owner(ADMIN))
-    denied = describe_secret(stub, ydb_database, path)
+    denied = describe_secret(stub, ydb_database, path, user=USER)
     assert denied.ready and denied.status == Status.UNAUTHORIZED, denied.issues
     assert not denied.HasField("result")
 
     driver.scheme_client.modify_permissions(path, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DESCRIBE]))
-    allowed = describe_secret(stub, ydb_database, path)
+    allowed = describe_secret(stub, ydb_database, path, user=USER)
     assert allowed.ready and allowed.status == Status.SUCCESS, allowed.issues
     assert allowed.result.Unpack(result)
     assert result.self.owner == ADMIN
@@ -116,9 +116,31 @@ def test_describe_scopes_database_permissions_and_ownership(
         ydb_database, ydb.ModifyPermissionsSettings().grant_permissions(USER, [CONNECT, CREATE, DROP])
     )
 
-    denied = describe_secret(stub, ydb_database, path)
+    denied = describe_secret(stub, ydb_database, path, user=USER)
     assert denied.ready and denied.status == Status.SCHEME_ERROR, denied.issues
     assert not denied.HasField("result")
+
+
+def test_database_permissions_require_a_database_root_and_a_secret(stub, driver, ydb_database):
+    directory = f"{ydb_database}/directory"
+    driver.scheme_client.make_directory(directory)
+    acl = ydb.ModifyPermissionsSettings().clear_permissions().grant_permissions(USER, [CONNECT, CREATE, DROP])
+    acl.to_pb().interrupt_inheritance = True
+    driver.scheme_client.modify_permissions(directory, acl)
+
+    path = f"{directory}/secret"
+    create_secret(driver, path, ADMIN)
+    invalid_database = describe_secret(stub, directory, path, user=USER)
+    assert invalid_database.ready and invalid_database.status == Status.BAD_REQUEST, invalid_database.issues
+    assert not invalid_database.HasField("result")
+
+    driver.scheme_client.modify_permissions(
+        ydb_database, ydb.ModifyPermissionsSettings().grant_permissions(USER, [CONNECT, CREATE, DROP])
+    )
+    for target, user in ((directory, USER), (directory, ADMIN), (f"{directory}/missing", USER)):
+        operation = describe_secret(stub, ydb_database, target, user=user)
+        assert operation.ready and operation.status == Status.SCHEME_ERROR, operation.issues
+        assert not operation.HasField("result")
 
 
 @pytest.mark.parametrize(
@@ -139,7 +161,7 @@ def test_describe_uses_describe_schema_when_flag_is_off(stub, driver, ydb_databa
     driver.scheme_client.modify_permissions(
         ydb_database, ydb.ModifyPermissionsSettings().grant_permissions(USER, [CONNECT, CREATE, DROP])
     )
-    denied = describe_secret(stub, ydb_database, path)
+    denied = describe_secret(stub, ydb_database, path, user=USER)
     assert denied.ready and denied.status == Status.UNAUTHORIZED, denied.issues
     assert not denied.HasField("result")
 
@@ -147,7 +169,7 @@ def test_describe_uses_describe_schema_when_flag_is_off(stub, driver, ydb_databa
         ydb_database, ydb.ModifyPermissionsSettings().revoke_permissions(USER, [CREATE, DROP])
     )
     driver.scheme_client.modify_permissions(path, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DESCRIBE]))
-    allowed = describe_secret(stub, ydb_database, path)
+    allowed = describe_secret(stub, ydb_database, path, user=USER)
     assert allowed.ready and allowed.status == Status.SUCCESS, allowed.issues
     result = ydb_secret_pb2.DescribeSecretResult()
     assert allowed.result.Unpack(result)

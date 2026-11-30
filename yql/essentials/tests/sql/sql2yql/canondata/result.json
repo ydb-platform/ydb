@@ -4136,6 +4136,13 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_expr-evaluate_expr_cache_hit_/sql.yql"
         }
     ],
+    "test_sql2yql.test[expr-evaluate_expr_cache_struct_members]": [
+        {
+            "checksum": "2e20354aa95b657c78fd2041f849d38e",
+            "size": 1576,
+            "uri": "https://{canondata_backend}/1784117/afb54123e3fd46ed4dc32e53a3ef5a11afaf5f1b/resource.tar.gz#test_sql2yql.test_expr-evaluate_expr_cache_struct_members_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[expr-evaluate_nested_expr_cache_hit]": [
         {
             "checksum": "2fa427d6c7508218bf74d27e5775c8ee",
@@ -16735,6 +16742,11 @@
     "test_sql_format.test[expr-evaluate_expr_cache_hit]": [
         {
             "uri": "file://test_sql_format.test_expr-evaluate_expr_cache_hit_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[expr-evaluate_expr_cache_struct_members]": [
+        {
+            "uri": "file://test_sql_format.test_expr-evaluate_expr_cache_struct_members_/formatted.sql"
         }
     ],
     "test_sql_format.test[expr-evaluate_nested_expr_cache_hit]": [

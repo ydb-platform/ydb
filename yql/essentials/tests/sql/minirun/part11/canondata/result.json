@@ -604,6 +604,20 @@
             "uri": "https://{canondata_backend}/1773845/c64331fbabc4115113182d66ef39ca53f27417a2/resource.tar.gz#test.test_expr-dynamic_variant-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[expr-evaluate_expr_cache_struct_members-default.txt-Debug]": [
+        {
+            "checksum": "e65d7b51e400456060984bc0aed37190",
+            "size": 422,
+            "uri": "https://{canondata_backend}/1903885/030a72482eff1b7261ef9295de3c9dba46cf08a8/resource.tar.gz#test.test_expr-evaluate_expr_cache_struct_members-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[expr-evaluate_expr_cache_struct_members-default.txt-Results]": [
+        {
+            "checksum": "86a8e2251916d8a4ff01c2850f089751",
+            "size": 3149,
+            "uri": "https://{canondata_backend}/1903885/030a72482eff1b7261ef9295de3c9dba46cf08a8/resource.tar.gz#test.test_expr-evaluate_expr_cache_struct_members-default.txt-Results_/results.txt"
+        }
+    ],
     "test.test[expr-fallback_filternullmembers-default.txt-Debug]": [
         {
             "checksum": "6aa8fdec00206b4ba3019fd3a8b90456",

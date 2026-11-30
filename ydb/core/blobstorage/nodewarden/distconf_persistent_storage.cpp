@@ -170,6 +170,8 @@ namespace NKikimr::NStorage {
         }
         const auto& details = parent.GetClusterStateDetails();
         if (!config.GetClusterStateDetails().GetBscConversionPending() && details.GetBscConversionPending()) {
+            // Roots that validate the embedded parent on replay require exactly one pile while conversion is pending.
+            prev.MutableClusterState()->CopyFrom(parent.GetClusterState());
             auto *previous = prev.MutableClusterStateDetails();
             previous->SetBscConversionPending(true);
             previous->SetBscConversionId(details.GetBscConversionId());

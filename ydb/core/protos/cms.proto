@@ -175,11 +175,6 @@ enum EAvailabilityMode {
     MODE_SMART_AVAILABILITY = 3;
 }
 
-message TDrainPolicy {
-  // Only controls waiting for evacuation, not relocation itself or availability checks.
-  optional bool AllowStaticVDisksToRemain = 1 [default = false];
-}
-
 message TEvictVDisksPolicy {
   // Only skips waiting for static VDisk eviction, not relocation itself or availability checks.
   optional bool SkipWaitingForStaticVDiskEviction = 1 [default = false];
@@ -383,7 +378,7 @@ message TWalleCreateTaskRequest {
   optional bool   DryRun = 6;
   reserved 7; // Devices
   optional bool   DrainData = 8; // Passed as EvictVDisks in the CMS permission request.
-  optional TDrainPolicy DrainPolicy = 9;
+  optional TEvictVDisksPolicy DrainPolicy = 9;
 }
 
 message TWalleCreateTaskResponse {

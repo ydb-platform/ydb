@@ -106,7 +106,7 @@ private:
                     ReplyWithError("HTTP/1.1 400 Bad Request\r\n\r\ndrain_policy.allow_static_vdisks_to_remain must be a boolean", ctx);
                     return;
                 }
-                policy->SetAllowStaticVDisksToRemain(value.GetBoolean());
+                policy->SetSkipWaitingForStaticVDiskEviction(value.GetBoolean());
             }
         }
 

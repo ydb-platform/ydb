@@ -519,6 +519,14 @@ class TLocalTableWriter
             case IChangeRecordParser::ESchemaChangeResult::Error:
                 return LogCritAndLeave(TStringBuilder() << "Malformed CDC record: " << error);
             case IChangeRecordParser::ESchemaChangeResult::SchemaChange:
+                if (IndexBuild) {
+                    if (!schema.HasChecksumCheckpoint() && !schema.HasChecksumResult()) {
+                        return LogCritAndLeave("Schema changes during replicated index build are not supported");
+                    }
+                    // Index builds consume checksum controls through their normal progress checkpoint.
+                    BuildProgress.SetOffset(offset + r.GetLogicalMessageCount());
+                    continue;
+                }
                 // The worker must replay the schema record after the barrier
                 // is released.  Keep its raw topic payload in InFlightData;
                 PendingSchemaChange = MakeHolder<TEvWorker::TEvSchemaChange>(schema, offset);
@@ -527,10 +535,6 @@ class TLocalTableWriter
                 break;
             }
             if (PendingSchemaChange) {
-                if (IndexBuild && !schema.HasChecksumCheckpoint() && !schema.HasChecksumResult()) {
-                    return LogCritAndLeave("Schema changes during replicated index build are not supported");
-                }
-
                 break;
             }
 

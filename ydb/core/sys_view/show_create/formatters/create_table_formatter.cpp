@@ -15,6 +15,7 @@
 
 #include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
 
+#include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/minikql/mkql_type_ops.h>
 
 #include <library/cpp/json/json_writer.h>
@@ -257,6 +258,12 @@ void TCreateTableFormatter::FormatPrimitive(NYdb::TValueParser& parser) {
         case NYdb::EPrimitiveType::Json:
             EscapeString(TString(parser.GetJson()), Stream);
             break;
+        case NYdb::EPrimitiveType::JsonDocument: {
+            Stream << "JsonDocument(";
+            NYql::EscapeArbitraryAtom(parser.GetJsonDocument(), '"', &Stream);
+            Stream << ")";
+            break;
+        }
         case NYdb::EPrimitiveType::DyNumber: {
             Stream << "DyNumber(";
             EscapeString(TString(parser.GetDyNumber()), Stream);

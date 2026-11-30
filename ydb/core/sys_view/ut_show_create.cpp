@@ -785,6 +785,16 @@ Y_UNIT_TEST(TableDefaultLiteral) {
         R"(
             CREATE TABLE test_show_create (
                 Key Uint32,
+                Value JsonDocument DEFAULT JsonDocument(@@{"message":"it's \"quoted\""}@@),
+                PRIMARY KEY (Key)
+            );
+        )", "test_show_create"
+    );
+
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE test_show_create (
+                Key Uint32,
                 Value Yson DEFAULT "[13]",
                 PRIMARY KEY (Key)
             );

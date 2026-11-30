@@ -362,10 +362,17 @@ namespace NTabletPipe {
             }
 
             const bool followerOnly = Config.FollowerId ? *Config.FollowerId != 0 : Config.ForceFollower;
-            if (Generation < MinGeneration || (Leader && followerOnly)) {
+            const bool promoted = Leader && followerOnly;
+            if (Generation < MinGeneration || promoted) {
                 // The resolved follower may have been promoted before we connected.
                 ctx.Send(ServerId, new TEvTabletPipe::TEvPeerClosed(TabletId, SelfId(), ServerId));
                 ServerId = {};
+                if (promoted) {
+                    const auto actor = LastKnownLeader ? LastKnownLeader : GetTabletLeader();
+                    ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvTabletProblem(TabletId, actor,
+                        TEvTabletResolver::TEvTabletProblem::EReason::FollowerPromoted));
+                    return Retry(ctx);
+                }
                 return TryToReconnect(ctx);
             }
 
@@ -703,6 +710,10 @@ namespace NTabletPipe {
                 ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvTabletProblem(TabletId, LastKnownLeader));
             }
 
+            Retry(ctx);
+        }
+
+        void Retry(const TActorContext& ctx) {
             LastKnownLeaderTablet = TActorId();
             LastKnownLeader = TActorId();
 

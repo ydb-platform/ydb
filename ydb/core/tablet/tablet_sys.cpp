@@ -2313,9 +2313,10 @@ void TTablet::Handle(TEvTablet::TEvTabletStateUnsubscribe::TPtr& ev) {
 void TTablet::SendTabletStateUpdate(const TTabletStateSubscriber& subscriber,
         NKikimrTabletBase::TEvTabletStateUpdate::EState state, const TLeaderInfo* readyFollower) {
     auto replyMsg = MakeHolder<TEvTablet::TEvTabletStateUpdate>(TabletID(), subscriber.SeqNo, state, UserTablet);
+    replyMsg->Record.SetLeader(Leader);
     if (state == NKikimrTabletBase::TEvTabletStateUpdate::StateActive && subscriber.WatchFollowers && Leader) {
         auto addFollower = [&replyMsg](const TLeaderInfo& follower) {
-            if (follower.FollowerTablet && follower.SyncState != EFollowerSyncState::Ignore) {
+            if (follower.FollowerTablet) {
                 auto* ready = replyMsg->Record.AddReadyFollowers();
                 ActorIdToProto(follower.FollowerId, ready->MutableActorId());
                 TEvTablet::SetReadyFollower(ready, follower.TabletFollowerId, follower.FollowerTablet);

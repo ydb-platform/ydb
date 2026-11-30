@@ -319,6 +319,7 @@ message TEvTabletStateUpdate {
     optional NActorsProto.TActorId UserActorId = 4;
     // Ready follower announcements are additive.
     repeated TReadyFollower ReadyFollowers = 5;
+    optional bool Leader = 6;
 }
 
 message TEvMoveData {

@@ -251,6 +251,17 @@ Y_UNIT_TEST(NotNullTypeDump) {
             RunYdb({"yql", "-s", Sprintf("SELECT k, v, ov FROM \\`%s/%sRestored/%s\\`;",
                 GetYdbDatabase().c_str(), name.c_str(), tableName)}, {}),
             expected);
+        const auto singleTableDump = tableDumpPath / tableName;
+        const TString singleDestination = name + "SingleRestored/.";
+        auto singleRestore = client.Restore(singleTableDump.GetPath(), singleDestination);
+        UNIT_ASSERT_C(singleRestore.IsSuccess(), singleRestore.GetIssues().ToString());
+        auto singleReplace = client.Restore(singleTableDump.GetPath(), singleDestination,
+            NYdb::NDump::TRestoreSettings().Replace(true).VerifyExistence(true));
+        UNIT_ASSERT_C(singleReplace.IsSuccess(), singleReplace.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(
+            RunYdb({"yql", "-s", Sprintf("SELECT k, v, ov FROM \\`%s/%sSingleRestored/%s\\`;",
+                GetYdbDatabase().c_str(), name.c_str(), tableName)}, {}),
+            expected);
     }
     for (const TString destination : {"", "/"}) {
         UNIT_ASSERT_VALUES_EQUAL(client.Restore(dumpPath.GetPath(), destination).GetStatus(), NYdb::EStatus::BAD_REQUEST);

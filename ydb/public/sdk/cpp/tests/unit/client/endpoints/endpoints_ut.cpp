@@ -139,10 +139,13 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         TEndpointElectorSafe elector;
         elector.SetNewState(std::vector<TEndpointRecord>{{"Two", 2}, {"One", 1}});
         UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 0);
+        UNIT_ASSERT(!elector.HasPessimizedEndpoints());
         elector.PessimizeEndpoint("One");
+        UNIT_ASSERT(elector.HasPessimizedEndpoints());
         UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 50);
         elector.SetNewState(std::vector<TEndpointRecord>{{"Two", 2}});
         UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 0);
+        UNIT_ASSERT(!elector.HasPessimizedEndpoints());
     }
 
     Y_UNIT_TEST(PessimizeNode) {

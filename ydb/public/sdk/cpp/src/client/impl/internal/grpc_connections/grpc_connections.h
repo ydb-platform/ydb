@@ -259,7 +259,7 @@ public:
     }
 
     template<typename TService, typename TCallback>
-    void RunServiceConnectionCallback(
+    static void RunServiceConnectionCallback(
         TCallback& callback,
         TPlainStatus status,
         std::unique_ptr<TServiceConnection<TService>> serviceConnection,
@@ -362,7 +362,7 @@ public:
             return;
         }
 
-        if (dbState->StatCollector.IsCollecting()) {
+        if (dbState->StatCollector.IsCollecting() && !requestSettings.DiscoveryLongPoll) {
             std::weak_ptr<TDbDriverState> weakState = dbState;
             const auto startTime = TInstant::Now();
             userResponseCb = std::move([cb = std::move(userResponseCb), weakState, startTime](TResponse* response, TPlainStatus status) {
@@ -407,7 +407,7 @@ public:
                     dbState->StatCollector.IncGRpcInFlightByHost(endpoint.GetEndpoint());
 
                     NYdbGrpc::TAdvancedResponseCallback<TResponse> responseCbLow =
-                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState]
+                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState, longPoll = requestSettings.DiscoveryLongPoll]
                         (const grpc::ClientContext& ctx, TGrpcStatus&& grpcStatus, TResponse&& response) mutable -> void {
                             dbState->StatCollector.DecGRpcInFlight();
                             dbState->StatCollector.DecGRpcInFlightByHost(endpoint.GetEndpoint());
@@ -437,8 +437,14 @@ public:
 
                                 EnqueueResponse(resp);
                             } else {
-                                dbState->StatCollector.IncReqFailDueTransportError();
-                                dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
+                                const bool pollEnded = longPoll && !grpcStatus.InternalError &&
+                                    (grpcStatus.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED ||
+                                     (grpcStatus.GRpcStatusCode == grpc::StatusCode::CANCELLED && context->IsCancelled()));
+                                if (!pollEnded) {
+                                    dbState->StatCollector.IncReqFailDueTransportError();
+                                    dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
+                                    dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                }
 
                                 auto resp = new TGRpcErrorResponse<TResponse>(
                                     std::move(grpcStatus),
@@ -446,8 +452,6 @@ public:
                                     this,
                                     std::move(context),
                                     endpoint.GetEndpoint());
-
-                                dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
 
                                 EnqueueResponse(resp);
                             }
@@ -893,7 +897,15 @@ private:
                 } while (!QueuedRequests_.compare_exchange_weak(val, newVal));
 
                 // UpdateAsync guarantees one update in progress for state.
-                auto asyncResult = dbState->EndpointPool.UpdateAsync();
+                auto asyncResult = dbState->EndpointPool.UpdateAsync(/*forUserRequest=*/true);
+                if (!asyncResult.first.Initialized()) {
+                    --QueuedRequests_;
+                    dbState->StatCollector.IncReqFailNoEndpoint();
+                    ResponseQueue_->Post([callback = std::move(callback), stopState = StopState_]() mutable {
+                        RunServiceConnectionCallback<TService>(callback, TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty"), {}, {}, stopState);
+                    });
+                    return;
+                }
                 const bool needUpdateChannels = asyncResult.second;
                 auto stopState = StopState_;
                 asyncResult.first.Subscribe([this, callback = std::move(callback), needUpdateChannels, dbState, preferredEndpoint, endpointPolicy, stopState = std::move(stopState)]
@@ -949,6 +961,7 @@ private:
     const TSslCredentials SslCredentials_;
     const std::string DefaultDatabase_;
     std::shared_ptr<ICredentialsProviderFactory> DefaultCredentialsProviderFactory_;
+    const TDuration DiscoveryLongPollTimeout_;
     TDbDriverStateTracker StateTracker_;
     const EDiscoveryMode DefaultDiscoveryMode_;
     const std::int64_t MaxQueuedRequests_;

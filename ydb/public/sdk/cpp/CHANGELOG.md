@@ -1,3 +1,5 @@
+* Added opt-in long polling for endpoint discovery via `SetDiscoveryLongPolling(true)`.
+
 * Fixed node-startup config fetches omitting their seed-node marker when no requestor hosts are supplied.
   
 * Fixed PersQueue topic settings losing replication-consumer and consumer-offset-mirroring attributes when copied from DescribeTopic into CreateTopic or AlterTopic settings.

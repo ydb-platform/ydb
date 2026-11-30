@@ -489,6 +489,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                         access = NACLib::GenericRead | NACLib::GenericWrite;
                     } else if (i == 1) { // common source path => don't check, it is only a prefix
                         access = 0;
+                    } else if (!IsLikeDirectory(entry.Kind) && !ExportItems.contains(CanonizePath(entry.Path))) {
+                        // Objects omitted during resolution are not exported. Directories still need access checks.
+                        access = 0;
                     }
                 }
                 if (access && !this->CheckAccess(CanonizePath(entry.Path), entry.SecurityObject, access)) {

@@ -126,11 +126,17 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
         return false;
     }
 
-    ui64 outOfSpace = 0;
-    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::SubDomainOutOfSpace, outOfSpace)) {
+    ui64 diskQuotaExceeded = 0;
+    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::SubDomainOutOfSpace, diskQuotaExceeded)) {
         return false;
     }
-    Self->SpaceWatcher->SubDomainOutOfSpace = outOfSpace;
+    Self->SpaceWatcher->SubDomainDiskQuotaExceeded = diskQuotaExceeded;
+
+    ui64 storageSpaceExhausted = 0;
+    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::SubDomainStorageSpaceExhausted, storageSpaceExhausted)) {
+        return false;
+    }
+    Self->SpaceWatcher->SubDomainStorageSpaceExhausted = storageSpaceExhausted;
 
     ui64 smallBlobsQuotaExceeded = 0;
     if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::SubDomainSmallBlobsQuotaExceeded, smallBlobsQuotaExceeded)) {

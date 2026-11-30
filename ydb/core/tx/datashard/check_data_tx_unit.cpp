@@ -210,12 +210,22 @@ EExecutionStatus TCheckDataTxUnit::Execute(TOperation::TPtr op,
                             break;
 
                         default: {
-                            // Updates are not allowed when database is out of space
-                            TString err = "Cannot perform writes: database is out of disk space";
+                            namespace NError = NKikimr::NEvWrite::NErrorCodes;
+                            const bool quota = DataShard.IsSubDomainDiskQuotaExceeded();
+                            const bool storage = DataShard.IsSubDomainStorageSpaceExhausted();
+                            const TString err = NError::DatabaseSpaceErrorMessage(quota, storage);
 
-                            DataShard.IncCounter(COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
+                            DataShard.CountSubDomainSpaceRejection();
 
-                            BuildResult(op)->AddError(NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED, err);
+                            auto& result = BuildResult(op);
+                            if (quota) {
+                                result->AddError(NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
+                                    NError::DatabaseDiskQuotaExceededMessage);
+                            }
+                            if (storage) {
+                                result->AddError(NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED,
+                                    NError::DatabaseStorageSpaceExhaustedMessage);
+                            }
                             op->Abort(EExecutionUnitKind::FinishPropose);
 
                             if (DataShard.GetLogThrottler(TDataShard::ELogThrottlerType::CheckDataTxUnit_Execute).Kick()) {

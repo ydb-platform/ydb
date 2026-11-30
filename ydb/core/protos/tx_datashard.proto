@@ -824,6 +824,7 @@ message TError {
         // This enum value is not supported in versions 23-2 and below and would be interpreted as OK due to how proto2 enums work.
         // Version 23-3 can handle the value, so it is safe to use only in the next major release after 23-3.
         DATABASE_DISK_SPACE_QUOTA_EXCEEDED = 20;
+        DATABASE_STORAGE_SPACE_EXHAUSTED = 21;
     }
 
     optional EKind Kind = 1;
@@ -1177,6 +1178,7 @@ message TEvUploadRowsResponse {
     optional uint32 Status = 2;
     optional string ErrorDescription = 3;
     optional uint64 OverloadSubscribed = 4;
+    repeated Ydb.Issue.IssueMessage Issues = 5;
 }
 
 message TEvReadColumnsRequest {

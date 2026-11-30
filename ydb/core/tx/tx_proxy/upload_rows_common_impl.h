@@ -14,6 +14,7 @@
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/upload_rows_counters.h>
@@ -31,6 +32,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 
 #include <boost/container_hash/hash_fwd.hpp>
 #include <util/generic/size_literals.h>
@@ -192,6 +194,7 @@ protected:
     bool AllowWriteToIndexImplTable = false;
     bool DisableChangeCollection = false;
     bool DiskQuotaExceeded = false;
+    bool StorageSpaceExhausted = false;
     bool UpsertIfExists = false;
 
     TBackoff Backoff = TBackoff(5, TDuration::Seconds(1), TDuration::Seconds(15));
@@ -217,6 +220,7 @@ public:
                              TIntrusivePtr<NACLib::TUserContext> userCtx,
                              TDuration timeout = TDuration::Max(),
                              bool diskQuotaExceeded = false,
+                             bool storageSpaceExhausted = false,
                              NWilson::TSpan span = {})
         : TBase()
         , UserCtx(userCtx)
@@ -226,6 +230,7 @@ public:
         , Status(Ydb::StatusIds::SUCCESS)
         , UploadCountersGuard(UploadCounters.BuildGuard(TMonotonic::Now()))
         , DiskQuotaExceeded(diskQuotaExceeded)
+        , StorageSpaceExhausted(storageSpaceExhausted)
         , Rows(std::move(rows))
         , Span(std::move(span))
     {}
@@ -783,10 +788,13 @@ private:
                                       "cannot perform writes: disabled by config"),
                 ctx);
         }
-        if (isColumnTable && DiskQuotaExceeded) {
-            return ReplyWithError(TUploadStatus(Ydb::StatusIds::UNAVAILABLE, TUploadStatus::ECustomSubcode::DISK_QUOTA_EXCEEDED,
-                                      "cannot perform writes: database is out of disk space"),
-                ctx);
+        if (isColumnTable && (DiskQuotaExceeded || StorageSpaceExhausted)) {
+            namespace NError = NEvWrite::NErrorCodes;
+            const auto subcode = DiskQuotaExceeded ? TUploadStatus::ECustomSubcode::DISK_QUOTA_EXCEEDED
+                                                  : TUploadStatus::ECustomSubcode::STORAGE_SPACE_EXHAUSTED;
+            return ReplyWithError(TUploadStatus(Ydb::StatusIds::UNAVAILABLE, subcode,
+                NError::DatabaseSpaceErrorMessage(DiskQuotaExceeded, StorageSpaceExhausted)), ctx,
+                NError::DatabaseSpaceIssues(DiskQuotaExceeded, StorageSpaceExhausted));
         }
 
         ResolveNamesResult.reset(ev->Get()->Request.Release());
@@ -1401,9 +1409,13 @@ private:
             }
 
             if (!ev->Get()->IsRetriableError() || !Backoff.HasMore()) {
-                return ReplyWithError(
-                    TUploadStatus(static_cast<NKikimrTxDataShard::TError::EKind>(shardResponse.GetStatus()),
-                    shardResponse.GetErrorDescription()), ctx);
+                const auto status = static_cast<NKikimrTxDataShard::TError::EKind>(shardResponse.GetStatus());
+                NYql::TIssues issues;
+                NYql::IssuesFromMessage(shardResponse.GetIssues(), issues);
+                if (issues.Empty() && status == NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED) {
+                    issues = NEvWrite::NErrorCodes::DatabaseSpaceIssues(true, false);
+                }
+                return ReplyWithError(TUploadStatus(status, shardResponse.GetErrorDescription()), ctx, issues);
             }
 
             ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(GetKeyRange()->TableId, TActorId()), 0, 0, Span.GetTraceId());
@@ -1507,12 +1519,18 @@ private:
         return ReplyWithError(TUploadStatus(code, errorMessage), ctx);
     }
 
-    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx) {
+    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx, const NYql::TIssues& issues = {}) {
         YDB_LOG_VERIFY(status.GetCode() != Ydb::StatusIds::SUCCESS);
         YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Error",
             {"logPrefix", LogPrefix()},
             {"error", status.GetErrorMessage()});
-        RaiseIssue(NYql::TIssue(LogPrefix() << status.GetErrorMessage()));
+        if (issues.Empty()) {
+            RaiseIssue(NYql::TIssue(LogPrefix() << status.GetErrorMessage()));
+        } else {
+            for (const auto& issue : issues) {
+                RaiseIssue(issue);
+            }
+        }
         ReplyWithResult(status, ctx);
     }
 

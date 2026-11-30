@@ -4245,10 +4245,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            {LsCheckDiskQuotaExceeded(false, "Topic was created"),
                             LsCheckDiskSpaceQuotaUsage(runtime, "Topic was created")});
 
-        ui64 balancerId = DescribePath(runtime, "/MyRoot/USER_1/Topic1").GetPathDescription().GetPersQueueGroup().GetBalancerTabletID();
+        const auto topic = DescribePath(runtime, "/MyRoot/USER_1/Topic1").GetPathDescription().GetPersQueueGroup();
+        const ui64 balancerId = topic.GetBalancerTabletID();
 
         auto stats = NPQ::GetReadBalancerPeriodicTopicStats(runtime, balancerId);
-        UNIT_ASSERT_EQUAL_C(false, stats->Record.GetSubDomainOutOfSpace(), "SubDomainOutOfSpace from ReadBalancer");
+        UNIT_ASSERT_EQUAL_C(false, stats->Record.GetSubDomainDiskQuotaExceeded(), "SubDomainDiskQuotaExceeded from ReadBalancer");
 
         auto msg = TString(24_MB, '_');
 
@@ -4261,7 +4262,28 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                             LsCheckDiskSpaceQuotaUsage(runtime, "Message 0 was written")});
 
         stats = NPQ::GetReadBalancerPeriodicTopicStats(runtime, balancerId);
-        UNIT_ASSERT_EQUAL_C(true, stats->Record.GetSubDomainOutOfSpace(), "SubDomainOutOfSpace from ReadBalancer after write");
+        UNIT_ASSERT_EQUAL_C(true, stats->Record.GetSubDomainDiskQuotaExceeded(), "SubDomainDiskQuotaExceeded from ReadBalancer after write");
+        UNIT_ASSERT(!stats->Record.GetSubDomainStorageSpaceExhausted());
+
+        const auto sender = runtime.AllocateEdgeActor();
+        const ui64 tabletId = topic.GetPartitions(0).GetTabletId();
+        const auto scope = TPathId(TTestTxConfig::SchemeShard, DescribePath(runtime, "/MyRoot/USER_1").GetPathId());
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender,
+            new TEvBlobStorage::TEvControllerDatabaseSpaceState(scope, true));
+        env.SimulateSleep(runtime, TDuration::Seconds(1));
+        stats = NPQ::GetReadBalancerPeriodicTopicStats(runtime, balancerId);
+        UNIT_ASSERT(stats->Record.GetSubDomainDiskQuotaExceeded());
+        UNIT_ASSERT(stats->Record.GetSubDomainStorageSpaceExhausted());
+
+        bool receivedBoth = false;
+        const auto observer = runtime.AddObserver<TEvPQ::TEvSubDomainStatus>([&](auto& ev) {
+            const auto& status = ev->Get()->Record;
+            if (status.GetSubDomainDiskQuotaExceeded() && status.GetSubDomainStorageSpaceExhausted()) {
+                receivedBoth = true;
+            }
+        });
+        RebootTablet(runtime, tabletId, sender);
+        runtime.WaitFor("read balancer resends both causes on reconnect", [&] { return receivedBoth; }, TDuration::Seconds(10));
 
         TestDropPQGroup(runtime, ++txId, "/MyRoot/USER_1", "Topic1");
         env.TestWaitNotification(runtime, txId);
@@ -4365,7 +4387,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
             return [=](const NKikimrScheme::TEvDescribeSchemeResult& record) {
                 const auto& state = record.GetPathDescription().GetDomainDescription().GetDomainState();
                 UNIT_ASSERT_VALUES_EQUAL(state.GetStorageSpaceExhausted(), exhausted);
-                UNIT_ASSERT_VALUES_EQUAL(state.GetDiskQuotaExceeded(), exhausted);
+                UNIT_ASSERT_VALUES_EQUAL(state.HasStorageSpaceExhausted(), exhausted);
+                UNIT_ASSERT(!state.HasDiskQuotaExceeded());
             };
         };
         const TString counter = "SchemeShard/StorageSpaceExhausted";

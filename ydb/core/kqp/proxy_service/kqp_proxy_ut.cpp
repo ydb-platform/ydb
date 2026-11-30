@@ -414,6 +414,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
 
     Y_UNIT_TEST(WmAdmissionDiskQuotaNotification) {
         CheckWmAdmissionResult(NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED, false);
+        CheckWmAdmissionResult(NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED, false);
         CheckWmAdmissionResult(NYql::TIssuesIds::KIKIMR_DISK_GROUP_OUT_OF_SPACE, false);
     }
 
@@ -443,6 +444,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
             check(status, {}, EResult::Reject);
         }
         for (auto code : {NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
+                          NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED,
                           NYql::TIssuesIds::KIKIMR_DISK_GROUP_OUT_OF_SPACE}) {
             NYql::TIssue issue("Disk space quota exceeded");
             issue.SetCode(code, NYql::TSeverityIds::S_ERROR);

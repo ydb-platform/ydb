@@ -321,6 +321,10 @@ ids {
   severity: S_ERROR
 }
 ids {
+  code: KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED
+  severity: S_ERROR
+}
+ids {
   code: YQL_PRAGMA_WARNING_MSG
   severity: S_WARNING
 }

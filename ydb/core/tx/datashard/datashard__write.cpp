@@ -301,6 +301,8 @@ NKikimrDataEvents::TEvWriteResult::EStatus NEvWrite::TConvertor::ConvertErrCode(
             return NKikimrDataEvents::TEvWriteResult::STATUS_DISK_GROUP_OUT_OF_SPACE;
         case NKikimrTxDataShard::TError_EKind_DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
             return NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED;
+        case NKikimrTxDataShard::TError_EKind_DATABASE_STORAGE_SPACE_EXHAUSTED:
+            return NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED;
         default:
             return NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR;
     }

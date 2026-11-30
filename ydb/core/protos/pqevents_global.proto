@@ -244,7 +244,8 @@ message TEvPeriodicTopicStats {
     required uint64 DataSize = 4;
     required uint64 UsedReserveSize = 5;
 
-    optional bool SubDomainOutOfSpace = 6;
+    optional bool SubDomainDiskQuotaExceeded = 6;
+    optional bool SubDomainStorageSpaceExhausted = 7;
 };
 
 // The consumer's reading of the partition is finished (from ReadSession)

@@ -590,7 +590,8 @@ public:
 
     TPartition(ui64 tabletId, const TPartitionId& partition, const TActorId& tablet, ui32 tabletGeneration, const TActorId& blobCache,
                const NPersQueue::TTopicConverterPtr& topicConverter, TString dcId, bool isServerless,
-               const NKikimrPQ::TPQTabletConfig& config, const std::shared_ptr<TTabletCountersBase>& counters, bool SubDomainOutOfSpace, ui32 numChannels,
+               const NKikimrPQ::TPQTabletConfig& config, const std::shared_ptr<TTabletCountersBase>& counters,
+               const NKikimrPQ::TEvSubDomainStatus& subDomainStatus, ui32 numChannels,
                const TActorId& writeQuoterActorId,
                const TActorId& batchProcessorActorId,
                TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl,
@@ -1099,7 +1100,10 @@ private:
     TInstant CurrentTimestamp;
 
     bool DiskIsFull;
-    bool SubDomainOutOfSpace;
+    bool SubDomainDiskQuotaExceeded;
+    bool SubDomainStorageSpaceExhausted;
+    bool SubDomainSpaceStatusKnown;
+    bool SubDomainSpaceStatusDirty = false;
 
     TSet<THasDataReq> HasDataRequests;
     TSet<THasDataDeadline> HasDataDeadlines;

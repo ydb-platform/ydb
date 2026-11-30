@@ -142,11 +142,24 @@ void TDataShard::StartWatchingSubDomainPathId() {
     }
 }
 
+void TDataShard::CountSubDomainSpaceRejection(bool dataEvent) {
+    if (SubDomainDiskQuotaExceeded) {
+        IncCounter(dataEvent ? COUNTER_WRITE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED : COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
+    }
+    if (SubDomainStorageSpaceExhausted) {
+        IncCounter(dataEvent ? COUNTER_WRITE_DATABASE_STORAGE_SPACE_EXHAUSTED : COUNTER_PREPARE_DATABASE_STORAGE_SPACE_EXHAUSTED);
+    }
+    if (SubDomainDiskQuotaExceeded && SubDomainStorageSpaceExhausted) {
+        IncCounter(COUNTER_REJECTED_BY_BOTH_SPACE_FLAGS);
+    }
+}
+
 class TDataShard::TTxPersistSubDomainOutOfSpace : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
 public:
-    TTxPersistSubDomainOutOfSpace(TDataShard* self, bool outOfSpace)
+    TTxPersistSubDomainOutOfSpace(TDataShard* self, bool diskQuotaExceeded, bool storageSpaceExhausted)
         : TTransactionBase(self)
-        , OutOfSpace(outOfSpace)
+        , DiskQuotaExceeded(diskQuotaExceeded)
+        , StorageSpaceExhausted(storageSpaceExhausted)
     { }
 
     TTxType GetTxType() const override { return TXTYPE_PERSIST_SUBDOMAIN_OUT_OF_SPACE; }
@@ -154,9 +167,13 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
 
-        if (Self->SubDomainOutOfSpace != OutOfSpace) {
-            Self->PersistSys(db, Schema::Sys_SubDomainOutOfSpace, ui64(OutOfSpace ? 1 : 0));
-            Self->SubDomainOutOfSpace = OutOfSpace;
+        if (Self->SubDomainDiskQuotaExceeded != DiskQuotaExceeded) {
+            Self->PersistSys(db, Schema::Sys_SubDomainOutOfSpace, ui64(DiskQuotaExceeded));
+            Self->SubDomainDiskQuotaExceeded = DiskQuotaExceeded;
+        }
+        if (Self->SubDomainStorageSpaceExhausted != StorageSpaceExhausted) {
+            Self->PersistSys(db, Schema::Sys_SubDomainStorageSpaceExhausted, ui64(StorageSpaceExhausted));
+            Self->SubDomainStorageSpaceExhausted = StorageSpaceExhausted;
         }
 
         return true;
@@ -167,7 +184,8 @@ public:
     }
 
 private:
-    const bool OutOfSpace;
+    const bool DiskQuotaExceeded;
+    const bool StorageSpaceExhausted;
 };
 
 class TDataShard::TTxPersistSubDomainTablesMetricsLevel : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
@@ -203,14 +221,17 @@ void TDataShard::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& ev, 
     if (SubDomainPathId && msg->PathId == *SubDomainPathId) {
         const auto& domainDescription = msg->Result->GetPathDescription().GetDomainDescription();
 
-        const bool outOfSpace = domainDescription.GetDomainState().GetDiskQuotaExceeded();
+        const auto& domainState = domainDescription.GetDomainState();
+        const bool diskQuotaExceeded = domainState.GetDiskQuotaExceeded();
+        const bool storageSpaceExhausted = domainState.GetStorageSpaceExhausted();
 
         YDB_LOG_DEBUG_CTX(ctx, "Discovered subdomain state",
             {"pathId", msg->PathId},
-            {"outOfSpace", outOfSpace},
+            {"diskQuotaExceeded", diskQuotaExceeded},
+            {"storageSpaceExhausted", storageSpaceExhausted},
             {"tabletId", TabletID()});
 
-        Execute(new TTxPersistSubDomainOutOfSpace(this, outOfSpace), ctx);
+        Execute(new TTxPersistSubDomainOutOfSpace(this, diskQuotaExceeded, storageSpaceExhausted), ctx);
 
         // Persisted so that a restart keeps emitting detailed metrics without
         // waiting for the next subdomain publish.

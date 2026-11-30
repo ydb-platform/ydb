@@ -548,6 +548,9 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
             ToString(rejection->Answer), "overload data error " + ToString(overloadStatus.Status));
         auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), 0, rejection->Answer,
             TStringBuilder{} << "Column shard " << TabletID() << " is overloaded. Reason: " << overloadStatus.Reason);
+        if (!rejection->Issues.Empty()) {
+            NYql::IssuesToMessage(rejection->Issues, result->Record.MutableIssues());
+        }
 
         if ((overloadStatus.Status == EOverloadStatus::ShardWritesSizeInFly || overloadStatus.Status == EOverloadStatus::ShardWritesInFly) &&
             record.HasOverloadSubscribe()) {

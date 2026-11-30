@@ -160,6 +160,9 @@ enum ECumulativeCounters {
     COUNTER_LOCK_ROWS_FINISHED_DEPRECATED = 115           [deprecated = true];
     COUNTER_CHANGE_QUEUE_OVERFLOW_REJECTS = 116           [(CounterOpts) = {Name: "ChangeQueueOverflowRejects"}];
     COUNTER_UNSAFE_TRUNCATE = 117                         [(CounterOpts) = {Name: "UnsafeTruncate"}];
+    COUNTER_PREPARE_DATABASE_STORAGE_SPACE_EXHAUSTED = 118 [(CounterOpts) = {Name: "PrepareDatabaseStorageSpaceExhausted"}];
+    COUNTER_WRITE_DATABASE_STORAGE_SPACE_EXHAUSTED = 119  [(CounterOpts) = {Name: "WriteDatabaseStorageSpaceExhausted"}];
+    COUNTER_REJECTED_BY_BOTH_SPACE_FLAGS = 120             [(CounterOpts) = {Name: "RejectedByBothSpaceFlags"}];
 }
 
 enum EPercentileCounters {

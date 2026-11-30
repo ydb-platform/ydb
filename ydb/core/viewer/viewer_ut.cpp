@@ -3178,9 +3178,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
     }
 
-    Y_UNIT_TEST(TenantInfoDomainStateAndDiskSpaceQuotaUsage)
+    Y_UNIT_TEST_QUAD(TenantInfoDomainStateAndDiskSpaceQuotaUsage, quota, storage)
     {
-        const auto tenant = GetTenantInfoWithDomainDescription([](NKikimrSubDomains::TDomainDescription& domain) {
+        const auto tenant = GetTenantInfoWithDomainDescription([=](NKikimrSubDomains::TDomainDescription& domain) {
             AddStoragePools(domain, {"ssd", "hdd"});
             AddPoolUsage(domain, "ssd", 100);
             AddPoolUsage(domain, "hdd", 50);
@@ -3194,15 +3194,24 @@ Y_UNIT_TEST_SUITE(Viewer) {
             entry->SetUsage(180);
             entry->SetSoftQuota(1000);
             entry->SetHardQuota(1000);
-            domain.MutableDomainState()->SetDiskQuotaExceeded(true);
-            domain.MutableDomainState()->SetStorageSpaceExhausted(true);
+            if (quota) {
+                domain.MutableDomainState()->SetDiskQuotaExceeded(true);
+            }
+            if (storage) {
+                domain.MutableDomainState()->SetStorageSpaceExhausted(true);
+            }
         });
 
-        // both are copied from the SchemeShard description as is
+        UNIT_ASSERT_VALUES_EQUAL(tenant.Has("DomainState"), quota || storage);
         const auto& domainState = tenant["DomainState"];
-        UNIT_ASSERT_C(domainState.IsMap(), tenant.GetStringRobust());
-        UNIT_ASSERT_VALUES_EQUAL(domainState["DiskQuotaExceeded"].GetBoolean(), true);
-        UNIT_ASSERT_VALUES_EQUAL(domainState["StorageSpaceExhausted"].GetBoolean(), true);
+        UNIT_ASSERT_VALUES_EQUAL(domainState.Has("DiskQuotaExceeded"), quota);
+        UNIT_ASSERT_VALUES_EQUAL(domainState.Has("StorageSpaceExhausted"), storage);
+        if (quota) {
+            UNIT_ASSERT(domainState["DiskQuotaExceeded"].GetBoolean());
+        }
+        if (storage) {
+            UNIT_ASSERT(domainState["StorageSpaceExhausted"].GetBoolean());
+        }
         UNIT_ASSERT_C(!domainState.Has("SmallBlobsQuotaExceeded"), domainState.GetStringRobust());
         const auto& quotaUsage = tenant["DiskSpaceQuotaUsage"];
         UNIT_ASSERT_C(quotaUsage.IsMap(), tenant.GetStringRobust());

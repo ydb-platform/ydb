@@ -1305,7 +1305,7 @@ class TDataShard
 
             Sys_SubDomainOwnerId, // 33 OwnerId of the subdomain path id
             Sys_SubDomainLocalPathId, // 34 LocalPathId of the subdomain path id
-            Sys_SubDomainOutOfSpace, // 35 Boolean flag indicating database is out of space
+            Sys_SubDomainOutOfSpace, // 35 Boolean flag indicating disk quota is exceeded
 
             Sys_NextChangeRecordOrder, // 36 Next order of change record
             Sys_LastChangeRecordGroup, // 37 Last group number of change records
@@ -1332,6 +1332,7 @@ class TDataShard
 
             Sys_SubDomainTablesMetricsLevel = 48,
             Sys_DatabaseFreeze = 49,
+            Sys_SubDomainStorageSpaceExhausted = 50,
 
             // reserved
             SysPipeline_Flags = 1000,
@@ -2335,8 +2336,12 @@ public:
 
     bool IsSubDomainOutOfSpace() const
     {
-        return SubDomainOutOfSpace;
+        return SubDomainDiskQuotaExceeded || SubDomainStorageSpaceExhausted;
     }
+
+    bool IsSubDomainDiskQuotaExceeded() const { return SubDomainDiskQuotaExceeded; }
+    bool IsSubDomainStorageSpaceExhausted() const { return SubDomainStorageSpaceExhausted; }
+    void CountSubDomainSpaceRejection(bool dataEvent = false);
 
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetSubDomainTablesMetricsLevel() const
     {
@@ -3181,7 +3186,8 @@ private:
 
     std::optional<TPathId> SubDomainPathId;
     std::optional<TPathId> WatchingSubDomainPathId;
-    bool SubDomainOutOfSpace = false;
+    bool SubDomainDiskQuotaExceeded = false;
+    bool SubDomainStorageSpaceExhausted = false;
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel SubDomainTablesMetricsLevel =
         NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
 
@@ -4189,6 +4195,9 @@ protected:
               + TabletCounters->Cumulative()[COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED].Get()
               + TabletCounters->Cumulative()[COUNTER_WRITE_DISK_GROUP_OUT_OF_SPACE].Get()
               + TabletCounters->Cumulative()[COUNTER_WRITE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED].Get()
+              + TabletCounters->Cumulative()[COUNTER_PREPARE_DATABASE_STORAGE_SPACE_EXHAUSTED].Get()
+              + TabletCounters->Cumulative()[COUNTER_WRITE_DATABASE_STORAGE_SPACE_EXHAUSTED].Get()
+              - TabletCounters->Cumulative()[COUNTER_REJECTED_BY_BOTH_SPACE_FLAGS].Get()
             );
 
             ev->Record.MutableTableStats()->SetTxCompleteLagMsec(TabletCounters->Simple()[COUNTER_TX_COMPLETE_LAG].Get());

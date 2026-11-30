@@ -22,6 +22,7 @@ public:
     enum class ECustomSubcode {
         DISK_QUOTA_EXCEEDED,
         DELIVERY_PROBLEM,
+        STORAGE_SPACE_EXHAUSTED,
     };
 
 public:

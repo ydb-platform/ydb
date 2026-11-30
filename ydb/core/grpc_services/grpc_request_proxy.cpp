@@ -277,6 +277,9 @@ private:
                 if (domain.GetDomainState().GetDiskQuotaExceeded()) {
                     requestBaseCtx->SetDiskQuotaExceeded(true);
                 }
+                if (domain.GetDomainState().GetStorageSpaceExhausted()) {
+                    requestBaseCtx->SetStorageSpaceExhausted(true);
+                }
             } else {
                 Counters->IncDatabaseUnavailableCounter();
                 auto issue = MakeIssue(NKikimrIssues::TIssuesIds::YDB_DB_NOT_READY, "database unavailable");

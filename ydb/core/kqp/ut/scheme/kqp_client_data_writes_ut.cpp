@@ -1,4 +1,6 @@
+#include <ydb/core/blobstorage/base/blobstorage_database_space_events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 #include <ydb/core/grpc_services/service_table.h>
@@ -325,6 +327,72 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         auto batch = arrow::RecordBatch::Make(schema, 1, NArrow::Finish(std::move(builders)));
         CheckWrite(client.BulkUpsert("/Root/Test", NYdb::NTable::EDataFormat::ApacheArrow,
             NArrow::SerializeBatchNoCompression(batch), NArrow::SerializeSchema(*schema)).GetValueSync(), enableClientModifications);
+    }
+
+    Y_UNIT_TEST_TWIN(BulkUpsertStorageExhausted, column) {
+        TKikimrRunner kikimr(Settings(true).SetAuthToken("root@builtin"));
+        auto client = kikimr.GetTableClient();
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        CreateTable(session, column);
+
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto schemeShard = Tests::ChangeStateStorage(Tests::SchemeRoot, server.GetSettings().Domain);
+        ForwardToTablet(runtime, schemeShard, sender,
+            new TEvBlobStorage::TEvControllerDatabaseSpaceState(TPathId(schemeShard, 1), true));
+
+        auto rows = [] {
+            return NYdb::TValueBuilder().BeginList().AddListItem().BeginStruct()
+                .AddMember("Key").Uint64(1).AddMember("Value").Utf8("one")
+                .EndStruct().EndList().Build();
+        };
+
+        const auto hasStorageIssue = [](const NYdb::TStatus& status) {
+            const auto& issues = status.GetIssues();
+            return issues.Size() == 1
+                && issues.begin()->GetCode() == NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED
+                && issues.begin()->GetMessage() == "Database storage space exhausted";
+        };
+        const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+        auto result = client.BulkUpsert("/Root/Test", rows()).GetValueSync();
+        while ((result.IsSuccess() || (column && result.GetStatus() == NYdb::EStatus::UNAVAILABLE && !hasStorageIssue(result)))
+                && TInstant::Now() < deadline) {
+            Sleep(TDuration::MilliSeconds(10));
+            result = client.BulkUpsert("/Root/Test", rows()).GetValueSync();
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::UNAVAILABLE, result.GetIssues().ToString());
+        UNIT_ASSERT_C(hasStorageIssue(result), result.GetIssues().ToString());
+
+        if (column) {
+            // Local RPC reaches the column shard write gate without the gRPC admission check.
+            auto localBulkUpsert = [&] {
+                Ydb::Table::BulkUpsertRequest request;
+                request.set_table("/Root/Test");
+                request.mutable_csv_settings()->set_header(true);
+                request.set_data("Key,Value\n1,one\n");
+                using TEvBulkUpsert = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::BulkUpsertRequest, Ydb::Table::BulkUpsertResponse>;
+                return NRpcService::DoLocalRpc<TEvBulkUpsert>(
+                    std::move(request), "/Root", Nothing(), runtime.GetActorSystem(0)).GetValueSync();
+            };
+            auto response = localBulkUpsert();
+            while (response.operation().status() == Ydb::StatusIds::SUCCESS && TInstant::Now() < deadline) {
+                Sleep(TDuration::MilliSeconds(10));
+                response = localBulkUpsert();
+            }
+            UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), Ydb::StatusIds::UNAVAILABLE);
+            const auto& issues = response.operation().issues();
+            UNIT_ASSERT_VALUES_EQUAL(issues.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(issues[0].issue_code(), static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED));
+            UNIT_ASSERT_VALUES_EQUAL(issues[0].issues_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(issues[0].issues(0).issue_code(), static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED));
+        }
+
+        auto queryClient = kikimr.GetQueryClient();
+        for (const TString query : {"SELECT COUNT(*) FROM `/Root/Test`", "DELETE FROM `/Root/Test` WHERE Key = 1ul"}) {
+            const auto queryResult = queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(queryResult.IsSuccess(), queryResult.GetIssues().ToString());
+        }
     }
 
     Y_UNIT_TEST_TWIN(LocalBulkUpsert, enableClientModifications) {

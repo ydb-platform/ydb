@@ -176,6 +176,7 @@ public:
                       std::shared_ptr<TCSUploadCounters> counters);
     void OnSuccess(const ui64 shardId, const ui64 writeId, const ui32 writePartId);
     void OnFail(const Ydb::StatusIds::StatusCode code, const TString& message);
+    void OnFail(const Ydb::StatusIds::StatusCode code, NYql::TIssue issue);
 };
 
 class TShardWriter: public NActors::TActorBootstrapped<TShardWriter> {

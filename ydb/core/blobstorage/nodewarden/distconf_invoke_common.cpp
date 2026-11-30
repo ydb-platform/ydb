@@ -560,8 +560,10 @@ namespace NKikimr::NStorage {
                     AUDIT_PART("status", "SUCCESS")
                     AUDIT_PART("reason", TString(), false)
                     AUDIT_PART("operation", "REPLACE CONFIG")
-                    AUDIT_PART("old_config", NYaml::ConfigTextForDiagnostics(oldConfig))
-                    AUDIT_PART("new_config", NYaml::ConfigTextForDiagnostics(newConfig))
+                    const auto oldConfigForAudit = NYaml::ConfigTextForDiagnostics(oldConfig);
+                    const auto newConfigForAudit = NYaml::ConfigTextForDiagnostics(newConfig);
+                    AUDIT_PART("old_config", oldConfigForAudit)
+                    AUDIT_PART("new_config", newConfigForAudit)
                 );
             }
         }

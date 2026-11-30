@@ -12,7 +12,15 @@ bool IsHiddenHeader(const TString& headerName) {
         || stricmp(headerName.data(), "Session_id") == 0;
 }
 
+bool IsConsoleConfigRequest(TStringBuf path) {
+    return path.StartsWith("/api/console/") || path == CONFIG_ITEMS_API_PATH || path == CONSOLE_LOG_API_PATH;
+}
+
 TString DumpRequest(const NMonitoring::IMonHttpRequest& request) {
+    if (IsConsoleConfigRequest(request.GetPathInfo())) {
+        return TStringBuilder() << "{ Method: " << request.GetMethod() << " Path: " << request.GetPathInfo() << " }";
+    }
+
     TStringBuilder result;
     result << "{";
 

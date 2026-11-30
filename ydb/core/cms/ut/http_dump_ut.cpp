@@ -4,6 +4,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/stream/null.h>
+#include <util/string/builder.h>
 
 namespace NKikimr::NCmsTest {
 
@@ -32,7 +33,7 @@ public:
     }
 
     TStringBuf GetPathInfo() const override {
-        return {};
+        return Uri.Before('?');
     }
 
     TStringBuf GetUri() const override {
@@ -113,6 +114,18 @@ Y_UNIT_TEST_SUITE(THttpDumpTest) {
         UNIT_ASSERT_C(!dump.Contains("ticket-value"), dump);
         UNIT_ASSERT_C(!dump.Contains("Session_id"), dump);
         UNIT_ASSERT_C(!dump.Contains("session-value"), dump);
+    }
+
+    Y_UNIT_TEST(DumpConsoleConfigRequests) {
+        for (TStringBuf path : {"/api/console/yamlconfig", "/api/console/configureyamlconfig",
+                               "/api/console/configure", "/api/json/configitems", "/api/json/console/log"}) {
+            TString uri = TStringBuilder() << path << "?query=private-query-value";
+            TFakeMonHttpRequest request(HTTP_METHOD_POST, uri, {}, R"({"request":{"config":"secret_key: private-yaml-value)");
+            const TString dump = NCms::DumpRequest(request);
+            UNIT_ASSERT_STRING_CONTAINS(dump, path);
+            UNIT_ASSERT(!dump.Contains("private-yaml-value"));
+            UNIT_ASSERT(!dump.Contains("private-query-value"));
+        }
     }
 }
 

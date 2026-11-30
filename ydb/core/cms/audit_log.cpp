@@ -1,4 +1,5 @@
 #include "audit_log.h"
+#include "http_dump.h"
 
 #include <ydb/library/services/services.pb.h>
 
@@ -26,6 +27,21 @@ void AuditLog(const TString& component, const IEventBase* request, const IEventB
 
 void AuditLog(const TString& component, NMon::TEvHttpInfo::TPtr& request, const TString& response, const TActorContext& ctx) {
     const auto& r = request->Get()->Request;
+
+    if (IsConsoleConfigRequest(r.GetPathInfo())) {
+        constexpr TStringBuf statusPrefix = "HTTP/1.1 ";
+        const TStringBuf status = response.StartsWith(statusPrefix)
+            ? TStringBuf(response).SubStr(statusPrefix.size(), 3)
+            : TStringBuf();
+        YDB_LOG_NOTICE_CTX(ctx, "Reply",
+            {"marker", "AuditLog"},
+            {"component", component},
+            {"method", r.GetMethod()},
+            {"path", r.GetPathInfo()},
+            {"addr", r.GetRemoteAddr()},
+            {"status", status});
+        return;
+    }
 
     const TString requestStr = TStringBuilder() << "{"
         << " method: " << r.GetMethod()

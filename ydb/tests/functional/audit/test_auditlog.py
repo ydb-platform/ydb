@@ -7,6 +7,7 @@ import sys
 import time
 
 import pytest
+import yaml
 
 from ydb.tests.oss.ydb_sdk_import import ydb
 
@@ -424,6 +425,28 @@ def test_dynconfig(ydb_cluster, prepared_test_env, _client_session_pool_with_aut
     assert cfg in capture_audit.captured
 
 
+def test_dynconfig_s3_credentials_round_trip(ydb_cluster, ydb_root, _good_dynconfig):
+    settings = {'access_key': 'audit-test-access-key', 'secret_key': AUDIT_TEST_SECRET}
+    with Driver(DriverConfig(cluster_endpoint(ydb_cluster), ydb_root, auth_token='root@builtin')) as driver:
+        driver.wait(timeout=30)
+        client = DynamicConfigClient(driver)
+        current = client.get_config()
+        config = yaml.safe_load(_good_dynconfig)
+        config['metadata'].update(cluster=current.cluster, version=current.version)
+        config['config']['column_shard_config'] = {'s3_client': settings}
+
+        with CaptureFileOutput(ydb_cluster.config.audit_file_path) as audit:
+            client.replace_config(yaml.safe_dump(config), dry_run=False, allow_unknown_fields=False)
+            fetched = yaml.safe_load(client.get_config().config)
+
+    assert fetched['config']['column_shard_config']['s3_client'] == settings
+    for credential in settings.values():
+        assert credential not in audit.captured
+    assert {(r['status'], r['new_config']) for r in audit.records_for('REPLACE DYNCONFIG')} == {
+        ('SUCCESS', '"[REDACTED]"'),
+    }
+
+
 @pytest.mark.parametrize('config_fixture', ["_bad_dynconfig", "_good_dynconfig"])
 @pytest.mark.parametrize('pool_fixture', ["_client_session_pool_with_auth_root", "_client_session_pool_no_auth", "_client_session_pool_bad_auth", "_client_session_pool_with_auth_other"])
 def test_broken_dynconfig(ydb_cluster, prepared_test_env, pool_fixture, config_fixture, request):
@@ -437,10 +460,9 @@ def test_broken_dynconfig(ydb_cluster, prepared_test_env, pool_fixture, config_f
             pass
 
     print(capture_audit.captured, file=sys.stderr)
-    records = [json.loads(line.split(': ', 1)[1]) for line in capture_audit.captured.splitlines()]
-    expected_config = '"[REDACTED]"' if config_fixture == '_bad_dynconfig' else config
-    assert {r['new_config'] for r in records if r.get('operation') == 'REPLACE DYNCONFIG'} == {expected_config}
     assert AUDIT_TEST_SECRET not in capture_audit.captured
+    expected_config = '"[REDACTED]"' if config_fixture == '_bad_dynconfig' else config
+    assert {r['new_config'] for r in capture_audit.records_for('REPLACE DYNCONFIG')} == {expected_config}
 
 
 def test_create_and_remove_tenant(ydb_cluster):

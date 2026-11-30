@@ -26,16 +26,9 @@ void TConfigGRpcService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
     using namespace Ydb::Config;
     auto getCounterBlock = CreateCounterCb(Counters_, ActorSystem_);
 
-#ifdef SETUP_BS_METHOD
-#error SETUP_BS_METHOD macro already defined
-#endif
-
 #ifdef SETUP_BOOTSTRAP_CLUSTER_METHOD
 #error SETUP_BOOTSTRAP_CLUSTER_METHOD macro already defined
 #endif
-
-#define SETUP_BS_METHOD(methodName, methodCallback, rlMode, requestType, auditMode) \
-    SETUP_METHOD(methodName, methodCallback, rlMode, requestType, config, auditMode, EEmptyDatabaseMode::EmptyDatabaseAllowed)
 
 #define SETUP_BOOTSTRAP_CLUSTER_METHOD(methodName, methodCallback, rlMode, requestType, auditMode) \
     SETUP_RUNTIME_EVENT_METHOD(methodName,                 \
@@ -54,11 +47,13 @@ void TConfigGRpcService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
         nullptr,                                           \
         nullptr)
 
-    SETUP_BS_METHOD(ReplaceConfig, DoReplaceConfig, RLMODE(Rps), CONFIG_REPLACECONFIG, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
-    SETUP_BS_METHOD(FetchConfig, DoFetchConfig, RLMODE(Rps), CONFIG_FETCHCONFIG, TAuditMode::NonModifying());
+    SETUP_METHOD(ReplaceConfig, DoReplaceConfig, RLMODE(Rps), CONFIG_REPLACECONFIG, config,
+        TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin), EEmptyDatabaseMode::EmptyDatabaseAllowed);
+    SETUP_METHOD(FetchConfig, DoFetchConfig, RLMODE(Rps), CONFIG_FETCHCONFIG, config,
+        TAuditMode::NonModifying(), EEmptyDatabaseMode::EmptyDatabaseAllowed,
+        TSecurityTextFormatPrinter<FetchConfigRequest>, TConfigOperationResponsePrinter<FetchConfigResponse>);
     SETUP_BOOTSTRAP_CLUSTER_METHOD(BootstrapCluster, DoBootstrapCluster, RLMODE(Rps), CONFIG_BOOTSTRAP, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
 
-#undef SETUP_BS_METHOD
 #undef SETUP_BOOTSTRAP_CLUSTER_METHOD
 }
 

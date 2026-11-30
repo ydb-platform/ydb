@@ -15,7 +15,7 @@ Y_UNIT_TEST_SUITE(ConfigTextForDiagnosticsTest) {
                 "---\npiles: []\n---\nsettings: {\"AccessKey\": private}",
                 R"({"bridgeConfig": {"piles": [{"backup":{"s3":{"settings":{"secret\u005fkey":"private"}}}}]}})",
                 "settings: {secret_key: private"}) {
-            UNIT_ASSERT(!ConfigTextForDiagnostics(config).Contains("private"));
+            UNIT_ASSERT_VALUES_EQUAL(ConfigTextForDiagnostics(config), R"("[REDACTED]")");
         }
     }
 }

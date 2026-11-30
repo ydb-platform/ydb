@@ -3,6 +3,7 @@
 #include <ydb/library/yaml_config/public/yaml_config.h>
 
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/core/grpc_services/grpc_helper.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -223,6 +224,27 @@ TString NormalizeYaml(const TString& yaml) {
 }
 
 Y_UNIT_TEST_SUITE(ConfigGRPCService) {
+
+    Y_UNIT_TEST(FetchConfigDiagnosticResponse) {
+        Ydb::Config::FetchConfigResult result;
+        result.add_config()->set_config("secret_key: fetch-config-secret");
+        Ydb::Config::FetchConfigResponse response;
+        auto* operation = response.mutable_operation();
+        operation->set_status(Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(operation->mutable_result()->PackFrom(result));
+        const auto original = response.SerializeAsString();
+
+        TConfigOperationResponsePrinter<Ydb::Config::FetchConfigResponse> printer;
+        printer.SetSingleLineMode(true);
+        TString printed;
+        UNIT_ASSERT(printer.PrintToString(response, &printed));
+        UNIT_ASSERT_STRING_CONTAINS(printed, "status: SUCCESS");
+        UNIT_ASSERT(!printed.Contains("fetch-config-secret"));
+        UNIT_ASSERT_VALUES_EQUAL(response.SerializeAsString(), original);
+        Ydb::Config::FetchConfigResult actual;
+        UNIT_ASSERT(response.operation().result().UnpackTo(&actual));
+        UNIT_ASSERT_VALUES_EQUAL(actual.config(0).config(), "secret_key: fetch-config-secret");
+    }
 
     template <typename TCtx>
     void AdjustCtxForDB(TCtx &ctx) {

@@ -29,7 +29,7 @@ public:
                        TTransactionContext &txc);
 
     void DbLogData(const TString &userSID,
-                   const NKikimrConsole::TLogRecordData &data,
+                   NKikimrConsole::TLogRecordData data,
                    TTransactionContext &txc,
                    const TActorContext &ctx);
 

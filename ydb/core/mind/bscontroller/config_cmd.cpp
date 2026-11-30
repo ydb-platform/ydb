@@ -1,4 +1,5 @@
 #include "impl.h"
+#include "bsc_audit.h"
 #include "config.h"
 #include "select_groups.h"
 
@@ -384,21 +385,18 @@ namespace NKikimr::NBsController {
                 ui64 operationLogIndex = Self->NextOperationLogIndex;
                 // update operation log for write transaction
                 NIceDb::TNiceDb db(txc.DB);
-                TString requestBuffer, responseBuffer;
-                Y_PROTOBUF_SUPPRESS_NODISCARD Cmd.SerializeToString(&requestBuffer);
-                Y_PROTOBUF_SUPPRESS_NODISCARD Response->SerializeToString(&responseBuffer);
                 db.Table<Schema::OperationLog>().Key(operationLogIndex).Update(
                     NIceDb::TUpdate<Schema::OperationLog::Timestamp>(TActivationContext::Now()),
-                    NIceDb::TUpdate<Schema::OperationLog::Request>(requestBuffer),
-                    NIceDb::TUpdate<Schema::OperationLog::Response>(responseBuffer),
+                    NIceDb::TUpdate<Schema::OperationLog::Request>(SerializeForOperationLog(Cmd)),
+                    NIceDb::TUpdate<Schema::OperationLog::Response>(SerializeForOperationLog(*Response)),
                     NIceDb::TUpdate<Schema::OperationLog::ExecutionTime>(executionTime));
                 db.Table<Schema::State>().Key(true).Update(
                     NIceDb::TUpdate<Schema::State::NextOperationLogIndex>(++Self->NextOperationLogIndex));
 
                 YDB_LOG_INFO_COMP(BS_CONTROLLER_AUDIT, "Finished processing command",
                     {"marker", "BSCA10"},
-                    {"request", Cmd.DebugString()},
-                    {"response", Response->DebugString()},
+                    {"request", Cmd},
+                    {"response", *Response},
                     {"executionTime", executionTime},
                     {"operationLogIndex", operationLogIndex});
             }

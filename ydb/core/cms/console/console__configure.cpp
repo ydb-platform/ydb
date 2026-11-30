@@ -2,6 +2,7 @@
 #include "modifications_validator.h"
 
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/protobuf_printer/security_printer.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS_CONFIGS
 
@@ -104,7 +105,7 @@ public:
             newItems.push_back(newItem);
 
             YDB_LOG_DEBUG_CTX(ctx, "Split config item",
-                {"config", copy.ShortDebugString()});
+                {"config", SecureDebugString(copy)});
         }
     }
 
@@ -147,7 +148,7 @@ public:
                 } else {
                     Error(Ydb::StatusIds::BAD_REQUEST,
                           TStringBuilder() << "cannot detect kind for config item"
-                          << " (auto split is disabled): " << item.ShortDebugString(),
+                          << " (auto split is disabled): " << SecureDebugString(item),
                           ctx);
                     return false;
                 }
@@ -460,7 +461,7 @@ public:
         TString error;
         auto &rec = Request->Get()->Record;
         YDB_LOG_DEBUG_CTX(ctx, "TTxConfigure",
-            {"ev", rec.ShortDebugString()});
+            {"ev", Request->Get()->ToString()});
 
         Y_ABORT_UNLESS(Self->PendingConfigModifications.IsEmpty());
 
@@ -585,7 +586,7 @@ public:
 
         // Log command and changes
         LogData.MutableAction()->Swap(&Request->Get()->Record);
-        Self->Logger.DbLogData(userSID, LogData, txc, ctx);
+        Self->Logger.DbLogData(userSID, std::move(LogData), txc, ctx);
 
         return true;
     }
@@ -605,7 +606,7 @@ public:
             Self->ApplyPendingConfigModifications(ctx, ev);
         } else {
             YDB_LOG_TRACE_CTX(ctx, "Send",
-                {"ev", Response->Record.ShortDebugString()});
+                {"ev", Response->ToString()});
             ctx.Send(Request->Sender, Response.Release(), 0, Request->Cookie);
         }
 

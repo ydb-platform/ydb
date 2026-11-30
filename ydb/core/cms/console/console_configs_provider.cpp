@@ -82,7 +82,7 @@ public:
 
         YDB_LOG_TRACE_CTX(ctx, "TTabletConfigSender Send",
             {"subscriptionId", Subscription->Id},
-            {"ev", request->Record.ShortDebugString()});
+            {"ev", request->ToString()});
 
         NTabletPipe::SendData(ctx, Pipe, request.Release(), Subscription->Cookie);
     }
@@ -200,7 +200,7 @@ public:
 
         YDB_LOG_TRACE_CTX(ctx, "TServiceConfigSender Send",
             {"subscriptionId", Subscription->Id},
-            {"ev", request->Record.ShortDebugString()});
+            {"ev", request->ToString()});
 
         ctx.Send(Subscription->Subscriber.ServiceId, request.Release(),
                  IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession,
@@ -376,7 +376,7 @@ public:
 
         YDB_LOG_TRACE_CTX(ctx, "TSubscriptionClientSender send",
             {"subscriber", Subscription->Subscriber},
-            {"ev", notification.Get()->Record});
+            {"ev", notification->ToString()});
 
         const float mbytes = notification.Get()->GetCachedByteSize() / 1'000'000.f;
         Schedule(TDuration::MilliSeconds(100) * mbytes, new TEvents::TEvWakeup());
@@ -1069,7 +1069,7 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetConfigItemsRequest::TPtr &ev, co
         item->Serialize(*response->Record.AddConfigItems());
 
     YDB_LOG_TRACE_CTX(ctx, "Send",
-        {"ev", response->Record});
+        {"ev", response->ToString()});
 
     ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
@@ -1138,7 +1138,7 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetNodeConfigItemsRequest::TPtr &ev
         item->Serialize(*response->Record.AddConfigItems());
 
     YDB_LOG_TRACE_CTX(ctx, "Send",
-        {"ev", response->Record});
+        {"ev", response->ToString()});
 
     ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
@@ -1210,7 +1210,7 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetNodeConfigRequest::TPtr &ev, con
     }
 
     YDB_LOG_TRACE_CTX(ctx, "Send",
-        {"ev", response->Record});
+        {"ev", response->ToString()});
 
     if (serveYaml) {
         response->Record.SetMainYamlConfig(MainYamlConfig);
@@ -1344,7 +1344,7 @@ void TConfigsProvider::Handle(TEvPrivate::TEvUpdateConfigs::TPtr &ev, const TAct
     auto &event = ev->Get()->Event;
     if (event) {
         YDB_LOG_TRACE_CTX(ctx, "Send",
-            {"ev", ev->ToString()});
+            {"ev", event->ToString()});
         ctx.Send(event.Release());
     }
 

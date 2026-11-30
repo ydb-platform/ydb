@@ -1,6 +1,9 @@
 #include "logger.h"
 #include "console_impl.h"
 
+#include <ydb/library/protobuf_printer/security_printer.h>
+#include <ydb/library/yaml_config/yaml_config_helpers.h>
+
 #include <util/generic/utility.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS_CONFIGS
@@ -8,6 +11,44 @@
 namespace NKikimr::NConsole {
 
 using namespace NKikimrConsole;
+
+namespace {
+
+void RedactLogData(TLogRecordData& data) {
+    if (data.HasAction()) {
+        ClearSensitiveFields(*data.MutableAction());
+    }
+    for (auto& config : *data.MutableAffectedConfigs()) {
+        ClearSensitiveFields(config);
+    }
+
+    const auto redactChange = [](auto& change) {
+        if (change.HasOldYamlConfig()) {
+            change.SetOldYamlConfig(NYaml::ConfigTextForDiagnostics(change.GetOldYamlConfig()));
+        }
+        if (change.HasNewYamlConfig()) {
+            change.SetNewYamlConfig(NYaml::ConfigTextForDiagnostics(change.GetNewYamlConfig()));
+        }
+    };
+    if (data.HasMainYamlConfigChange()) {
+        auto& change = *data.MutableMainYamlConfigChange();
+        redactChange(change);
+        const auto redactVolatile = [](auto& configs) {
+            for (auto& config : configs) {
+                if (config.HasConfig()) {
+                    config.SetConfig(NYaml::ConfigTextForDiagnostics(config.GetConfig()));
+                }
+            }
+        };
+        redactVolatile(*change.MutableOldVolatileYamlConfigs());
+        redactVolatile(*change.MutableNewVolatileYamlConfigs());
+    }
+    if (data.HasDatabaseYamlConfigChange()) {
+        redactChange(*data.MutableDatabaseYamlConfigChange());
+    }
+}
+
+} // anonymous namespace
 
 TLogger::TLogger() {}
 
@@ -124,6 +165,7 @@ bool TLogger::DbLoadLogTail(const NKikimrConsole::TLogFilter &filter,
             Y_PROTOBUF_SUPPRESS_NODISCARD data.ParseFromString(rowset.template GetValue<Schema::LogRecords::Data>());
 
             if (checkTimestamp(ts) && checkUser(user) && checkAffected(data)) {
+                RedactLogData(data);
                 result.push_back(NKikimrConsole::TLogRecord());
                 result.back().SetId(id);
                 result.back().SetTimestamp(ts);
@@ -162,12 +204,13 @@ bool TLogger::DbLoadLogTail(const NKikimrConsole::TLogFilter &filter,
  }
 
 void TLogger::DbLogData(const TString &userSID,
-                        const TLogRecordData &data,
+                        TLogRecordData data,
                         TTransactionContext &txc,
                         const TActorContext &ctx)
 {
     ui64 timestamp = ctx.Now().GetValue();
 
+    RedactLogData(data);
     TString serializedData = data.SerializeAsString();
 
     YDB_LOG_TRACE_CTX(ctx, "Add log record to local DB",

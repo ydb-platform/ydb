@@ -1,5 +1,7 @@
 #include "config_index.h"
 
+#include <ydb/library/protobuf_printer/security_printer.h>
+
 #include <util/string/builder.h>
 #include <util/string/join.h>
 
@@ -189,7 +191,7 @@ TString TConfigItem::ToString() const
     str << "item #" << Id << " kind=" << KindName()
         << " scope='" << UsageScope.ToString() << "'"
         << " merge=" << MergeStrategyName()
-        << " config=" << Config.ShortDebugString()
+        << " config=" << SecureDebugString(Config)
         << " cookie=" << Cookie;
 
     return str;

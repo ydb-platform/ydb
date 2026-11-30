@@ -28,8 +28,10 @@ void AuditLogReplaceConfigTransaction(
         AUDIT_PART("status", success ? "SUCCESS" : "ERROR")
         AUDIT_PART("reason", reason, !reason.empty())
         AUDIT_PART("operation", "REPLACE DYNCONFIG")
-        AUDIT_PART("old_config", NYaml::ConfigTextForDiagnostics(oldConfig))
-        AUDIT_PART("new_config", NYaml::ConfigTextForDiagnostics(newConfig))
+        const auto oldConfigForAudit = NYaml::ConfigTextForDiagnostics(oldConfig);
+        const auto newConfigForAudit = NYaml::ConfigTextForDiagnostics(newConfig);
+        AUDIT_PART("old_config", oldConfigForAudit)
+        AUDIT_PART("new_config", newConfigForAudit)
     );
 }
 
@@ -54,8 +56,10 @@ void AuditLogReplaceDatabaseConfigTransaction(
         AUDIT_PART("status", success ? "SUCCESS" : "ERROR")
         AUDIT_PART("reason", reason, !reason.empty())
         AUDIT_PART("operation", "REPLACE DATABASE CONFIG")
-        AUDIT_PART("old_config", NYaml::ConfigTextForDiagnostics(oldConfig))
-        AUDIT_PART("new_config", NYaml::ConfigTextForDiagnostics(newConfig))
+        const auto oldConfigForAudit = NYaml::ConfigTextForDiagnostics(oldConfig);
+        const auto newConfigForAudit = NYaml::ConfigTextForDiagnostics(newConfig);
+        AUDIT_PART("old_config", oldConfigForAudit)
+        AUDIT_PART("new_config", newConfigForAudit)
     );
 }
 

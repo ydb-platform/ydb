@@ -19,20 +19,25 @@ void TGRpcDynamicConfigService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logge
 #define SETUP_CFG_METHOD(methodName, methodCallback, rlMode, requestType, auditMode) \
     SETUP_METHOD(methodName, methodCallback, rlMode, requestType, console, auditMode, EEmptyDatabaseMode::EmptyDatabaseAllowed)
 
+#define SETUP_YAML_CFG_METHOD(methodName, methodCallback, rlMode, requestType, auditMode) \
+    SETUP_METHOD(methodName, methodCallback, rlMode, requestType, console, auditMode, EEmptyDatabaseMode::EmptyDatabaseAllowed, \
+        TSecurityTextFormatPrinter<methodName##Request>, TConfigOperationResponsePrinter<methodName##Response>)
+
     SETUP_CFG_METHOD(SetConfig, DoSetConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
     SETUP_CFG_METHOD(ReplaceConfig, DoReplaceConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
     SETUP_CFG_METHOD(DropConfig, DoDropConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
     SETUP_CFG_METHOD(AddVolatileConfig, DoAddVolatileConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
     SETUP_CFG_METHOD(RemoveVolatileConfig, DoRemoveVolatileConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
-    SETUP_CFG_METHOD(GetConfig, DoGetConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying());
+    SETUP_YAML_CFG_METHOD(GetConfig, DoGetConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying());
     SETUP_CFG_METHOD(GetMetadata, DoGetMetadataRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying());
     SETUP_CFG_METHOD(GetNodeLabels, DoGetNodeLabelsRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying());
-    SETUP_CFG_METHOD(ResolveConfig, DoResolveConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying());
-    SETUP_CFG_METHOD(ResolveAllConfig, DoResolveAllConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying());
-    SETUP_CFG_METHOD(FetchStartupConfig, DoFetchStartupConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying());
+    SETUP_YAML_CFG_METHOD(ResolveConfig, DoResolveConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying());
+    SETUP_YAML_CFG_METHOD(ResolveAllConfig, DoResolveAllConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying());
+    SETUP_YAML_CFG_METHOD(FetchStartupConfig, DoFetchStartupConfigRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying());
     SETUP_CFG_METHOD(GetConfigurationVersion, DoGetConfigurationVersionRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying());
 
 #undef SETUP_CFG_METHOD
+#undef SETUP_YAML_CFG_METHOD
 }
 
 } // namespace NGRpcService

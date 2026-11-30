@@ -466,7 +466,7 @@ void TConfigsDispatcher::SendUpdateToSubscriber(TSubscription::TPtr subscription
 
     YDB_LOG_TRACE("Send TEvConsole::TEvConfigNotificationRequest",
         {"subscriber", subscriber},
-        {"ev", notification->Record});
+        {"ev", notification->ToString()});
 
     Send(subscriber, notification.Release(), 0, subscription->UpdateInProcessCookie);
 }
@@ -820,6 +820,11 @@ void TConfigsDispatcher::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev)
                                 str << Endl;
 
                                 str << "Subscriptions: " << Endl;
+                                TSecurityTextFormatPrinter<NKikimrConfig::TAppConfig> configPrinter;
+                                configPrinter.SetSingleLineMode(true);
+                                TSecurityTextFormatPrinter<NKikimrConsole::TConfigNotificationRequest> notificationPrinter;
+                                notificationPrinter.SetSingleLineMode(true);
+                                TString configText;
                                 for (auto &[kinds, subscription] : SubscriptionsByKinds) {
                                     str << "- Kinds: " << KindsToString(kinds) << Endl
                                         << "  Subscription: " << Endl
@@ -840,9 +845,11 @@ void TConfigsDispatcher::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev)
                                     } else {
                                         str << "    CurrentConfigId: " << subscription->CurrentConfig.Version.ShortDebugString() << Endl;
                                     }
-                                    str << "    CurrentConfig: " << SecureDebugString(subscription->CurrentConfig.Config) << Endl;
+                                    configPrinter.PrintToString(subscription->CurrentConfig.Config, &configText);
+                                    str << "    CurrentConfig: " << configText << Endl;
                                     if (subscription->UpdateInProcess) {
-                                        str << "    UpdateInProcess: " << SecureDebugString(subscription->UpdateInProcess->Record) << Endl
+                                        notificationPrinter.PrintToString(subscription->UpdateInProcess->Record, &configText);
+                                        str << "    UpdateInProcess: " << configText << Endl
                                             << "    SubscribersToUpdate:";
                                         for (auto &id : subscription->SubscribersToUpdate) {
                                             str << " " << id;

@@ -82,6 +82,14 @@ def execute_dstool_http(cluster, token, cmd, check_exit_code=True):
     return proc_result.std_out
 
 
+def parse_audit_line(line):
+    # Audit records start with an ISO 8601 timestamp followed by a JSON object.
+    record_start = line.find('{')
+    if record_start == -1:
+        return None
+    return json.loads(line[record_start:])
+
+
 class CaptureFileOutput:
     def __init__(self, filename):
         self.filename = filename
@@ -96,6 +104,13 @@ class CaptureFileOutput:
         with open(self.filename, 'rb', buffering=0) as f:
             f.seek(self.saved_pos)
             self.captured = f.read().decode('utf-8')
+
+    def records_for(self, operation):
+        for line in self.captured.splitlines():
+            record = parse_audit_line(line)
+            assert record is not None, line
+            if record.get('operation') == operation:
+                yield record
 
 
 class CanonicalCaptureAuditFileOutput:
@@ -132,14 +147,9 @@ class CanonicalCaptureAuditFileOutput:
                 json_record[k] = replace_result
 
     def __canonize_audit_line(self, output):
-        # Audit log has the following format: "<time>: {"k1": "v1", "k2": "v2", ...}"
-        # where <time> is ISO 8601 format time string, k1, k2, ..., kn - fields of audit log message
-        # and v1, v2, ..., vn are their values
-        record_start = output.find('{')
-        if record_start == -1:  # error, wrong format
+        json_record = parse_audit_line(output)
+        if json_record is None:
             return output
-
-        json_record = json.loads(output[record_start:])
         if len(self.components) > 0:
             component = json_record.get('component')
             if component not in self.components:
@@ -199,11 +209,14 @@ class CanonicalCaptureAuditFileOutput:
                         self.read_lines += 1
                     last_read_time = time.time()
 
-    def canonize(self):
+    def canonize(self, component=None):
+        content = self.captured
+        if component is not None:
+            content = ''.join(line for line in content.splitlines(keepends=True) if json.loads(line)['component'] == component)
         return yatest.common.canonical_file(
             local=True,
             universal_lines=True,
-            path=make_test_file_with_content('audit_log.json', self.captured)
+            path=make_test_file_with_content('audit_log.json', content)
         )
 
 

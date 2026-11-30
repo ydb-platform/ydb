@@ -2,6 +2,11 @@ UNITTEST_FOR(ydb/core/cms/console)
 
 FORK_SUBTESTS()
 
+# This test executable exceeds DWARF32 relocation limits.
+IF (OS_LINUX)
+    LDFLAGS(-Wl,--strip-debug)
+ENDIF()
+
 SIZE(MEDIUM)
 IF (SANITIZER_TYPE)
     REQUIREMENTS(cpu:2)

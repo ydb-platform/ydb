@@ -44,7 +44,7 @@ TString ConfigTextForDiagnostics(const TString& config) {
     static const TString redacted = R"("[REDACTED]")";
     try {
         size_t budget = config.size() + 1;
-        for (const auto& document : YAML::LoadAll(std::string(config.data(), config.size()))) {
+        for (const auto& document : YAML::LoadAll(config)) {
             if (!CanDisplayYamlNode(document, budget, 200)) {
                 return redacted;
             }

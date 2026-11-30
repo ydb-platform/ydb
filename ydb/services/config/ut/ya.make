@@ -2,6 +2,11 @@ UNITTEST_FOR(ydb/services/config)
 
 SIZE(MEDIUM)
 
+# This test executable exceeds DWARF32 relocation limits.
+IF (OS_LINUX)
+    LDFLAGS(-Wl,--strip-debug)
+ENDIF()
+
 SRCS(
     bsconfig_ut.cpp
 )
@@ -12,6 +17,7 @@ PEERDIR(
     ydb/core/base
     ydb/core/blobstorage/base
     ydb/core/blobstorage/nodewarden
+    ydb/core/grpc_services
     ydb/core/protos
     ydb/core/testlib/basics
     ydb/core/testlib/default

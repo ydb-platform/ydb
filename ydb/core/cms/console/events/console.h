@@ -1,6 +1,7 @@
 #pragma once
 #include <ydb/core/base/defs.h>
 #include <ydb/core/base/events.h>
+#include <ydb/library/protobuf_printer/security_printer.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
 // Event Record types live in the console_* generated headers. Protobuf 22
@@ -60,6 +61,23 @@ constexpr TStringBuf TENANT_ATTR_ALLOW_DATABASE_CONFIG_SELECTORS = "allow_databa
 constexpr TStringBuf TENANT_ATTR_ALLOW_ALL_TYPES_IN_DATABASE_CONFIG = "allow_all_types_in_database_config";
 
 namespace TEvConsole {
+    template <typename TEvent, typename TRecord, ui32 EventType>
+    class TConfigEventPB : public TEventShortDebugPB<TEvent, TRecord, EventType> {
+        using TBase = TEventShortDebugPB<TEvent, TRecord, EventType>;
+
+    public:
+        using TBase::TBase;
+
+        TString ToString() const override {
+            TSecurityTextFormatPrinter<TRecord> printer;
+            printer.SetSingleLineMode(true);
+            printer.SetHideUnknownFields(true);
+            TString record;
+            printer.PrintToString(this->Record, &record);
+            return TypeName<TEvent>() + " { " + record + " }";
+        }
+    };
+
     enum EEv {
         // requests
         EvCreateTenantRequest = EventSpaceBegin(TKikimrEvents::ES_CONSOLE),
@@ -197,27 +215,27 @@ namespace TEvConsole {
     //////////////////////////////////////////////////
     // CONFIGS MANAGEMENT
     //////////////////////////////////////////////////
-    struct TEvConfigureRequest : public TEventShortDebugPB<TEvConfigureRequest, NKikimrConsole::TConfigureRequest, EvConfigureRequest> {};
+    struct TEvConfigureRequest : public TConfigEventPB<TEvConfigureRequest, NKikimrConsole::TConfigureRequest, EvConfigureRequest> {};
 
-    struct TEvConfigureResponse : public TEventShortDebugPB<TEvConfigureResponse, NKikimrConsole::TConfigureResponse, EvConfigureResponse> {};
+    struct TEvConfigureResponse : public TConfigEventPB<TEvConfigureResponse, NKikimrConsole::TConfigureResponse, EvConfigureResponse> {};
 
     struct TEvGetConfigItemsRequest : public TEventShortDebugPB<TEvGetConfigItemsRequest, NKikimrConsole::TGetConfigItemsRequest, EvGetConfigItemsRequest> {};
 
-    struct TEvGetConfigItemsResponse : public TEventShortDebugPB<TEvGetConfigItemsResponse, NKikimrConsole::TGetConfigItemsResponse, EvGetConfigItemsResponse> {};
+    struct TEvGetConfigItemsResponse : public TConfigEventPB<TEvGetConfigItemsResponse, NKikimrConsole::TGetConfigItemsResponse, EvGetConfigItemsResponse> {};
 
     struct TEvGetNodeConfigItemsRequest : public TEventShortDebugPB<TEvGetNodeConfigItemsRequest, NKikimrConsole::TGetNodeConfigItemsRequest, EvGetNodeConfigItemsRequest> {};
 
-    struct TEvGetNodeConfigItemsResponse : public TEventShortDebugPB<TEvGetNodeConfigItemsResponse, NKikimrConsole::TGetNodeConfigItemsResponse, EvGetNodeConfigItemsResponse> {};
+    struct TEvGetNodeConfigItemsResponse : public TConfigEventPB<TEvGetNodeConfigItemsResponse, NKikimrConsole::TGetNodeConfigItemsResponse, EvGetNodeConfigItemsResponse> {};
 
     struct TEvGetNodeConfigRequest : public TEventShortDebugPB<TEvGetNodeConfigRequest, NKikimrConsole::TGetNodeConfigRequest, EvGetNodeConfigRequest> {};
 
-    struct TEvGetNodeConfigResponse : public TEventShortDebugPB<TEvGetNodeConfigResponse, NKikimrConsole::TGetNodeConfigResponse, EvGetNodeConfigResponse> {};
+    struct TEvGetNodeConfigResponse : public TConfigEventPB<TEvGetNodeConfigResponse, NKikimrConsole::TGetNodeConfigResponse, EvGetNodeConfigResponse> {};
     //////////////////////////////////////////////////
     // NEW CONFIGS MANAGEMENT
     //////////////////////////////////////////////////
     struct TEvSetYamlConfigResponse : public TEventShortDebugPB<TEvSetYamlConfigResponse, NKikimrConsole::TSetYamlConfigResponse, EvSetYamlConfigResponse> {};
 
-    struct TEvSetYamlConfigRequest : public TEventShortDebugPB<TEvSetYamlConfigRequest, NKikimrConsole::TSetYamlConfigRequest, EvSetYamlConfigRequest> {
+    struct TEvSetYamlConfigRequest : public TConfigEventPB<TEvSetYamlConfigRequest, NKikimrConsole::TSetYamlConfigRequest, EvSetYamlConfigRequest> {
         using TResponse = TEvSetYamlConfigResponse;
 
         struct TConsoleCommitContext {
@@ -231,37 +249,37 @@ namespace TEvConsole {
 
     struct TEvReplaceYamlConfigResponse : public TEventShortDebugPB<TEvReplaceYamlConfigResponse, NKikimrConsole::TReplaceYamlConfigResponse, EvReplaceYamlConfigResponse> {};
 
-    struct TEvReplaceYamlConfigRequest : public TEventShortDebugPB<TEvReplaceYamlConfigRequest, NKikimrConsole::TReplaceYamlConfigRequest, EvReplaceYamlConfigRequest> {
+    struct TEvReplaceYamlConfigRequest : public TConfigEventPB<TEvReplaceYamlConfigRequest, NKikimrConsole::TReplaceYamlConfigRequest, EvReplaceYamlConfigRequest> {
         using TResponse = TEvReplaceYamlConfigResponse;
     };
 
     struct TEvDropConfigResponse : public TEventShortDebugPB<TEvDropConfigResponse, NKikimrConsole::TDropConfigResponse, EvDropConfigResponse> {};
 
-    struct TEvDropConfigRequest : public TEventShortDebugPB<TEvDropConfigRequest, NKikimrConsole::TDropConfigRequest, EvDropConfigRequest> {
+    struct TEvDropConfigRequest : public TConfigEventPB<TEvDropConfigRequest, NKikimrConsole::TDropConfigRequest, EvDropConfigRequest> {
         using TResponse = TEvDropConfigResponse;
     };
 
     struct TEvAddVolatileConfigResponse : public TEventShortDebugPB<TEvAddVolatileConfigResponse, NKikimrConsole::TAddVolatileConfigResponse, EvAddVolatileConfigResponse> {};
 
-    struct TEvAddVolatileConfigRequest : public TEventShortDebugPB<TEvAddVolatileConfigRequest, NKikimrConsole::TAddVolatileConfigRequest, EvAddVolatileConfigRequest> {
+    struct TEvAddVolatileConfigRequest : public TConfigEventPB<TEvAddVolatileConfigRequest, NKikimrConsole::TAddVolatileConfigRequest, EvAddVolatileConfigRequest> {
         using TResponse = TEvAddVolatileConfigResponse;
     };
 
     struct TEvRemoveVolatileConfigResponse : public TEventShortDebugPB<TEvRemoveVolatileConfigResponse, NKikimrConsole::TRemoveVolatileConfigResponse, EvRemoveVolatileConfigResponse> {};
 
-    struct TEvRemoveVolatileConfigRequest : public TEventShortDebugPB<TEvRemoveVolatileConfigRequest, NKikimrConsole::TRemoveVolatileConfigRequest, EvRemoveVolatileConfigRequest> {
+    struct TEvRemoveVolatileConfigRequest : public TConfigEventPB<TEvRemoveVolatileConfigRequest, NKikimrConsole::TRemoveVolatileConfigRequest, EvRemoveVolatileConfigRequest> {
         using TResponse = TEvRemoveVolatileConfigResponse;
     };
 
-    struct TEvGetAllConfigsResponse : public TEventShortDebugPB<TEvGetAllConfigsResponse, NKikimrConsole::TGetAllConfigsResponse, EvGetAllConfigsResponse> {};
+    struct TEvGetAllConfigsResponse : public TConfigEventPB<TEvGetAllConfigsResponse, NKikimrConsole::TGetAllConfigsResponse, EvGetAllConfigsResponse> {};
 
-    struct TEvGetAllConfigsRequest : public TEventShortDebugPB<TEvGetAllConfigsRequest, NKikimrConsole::TGetAllConfigsRequest, EvGetAllConfigsRequest> {
+    struct TEvGetAllConfigsRequest : public TConfigEventPB<TEvGetAllConfigsRequest, NKikimrConsole::TGetAllConfigsRequest, EvGetAllConfigsRequest> {
         using TResponse = TEvGetAllConfigsResponse;
     };
 
     struct TEvIsYamlReadOnlyResponse : public TEventShortDebugPB<TEvIsYamlReadOnlyResponse, NKikimrConsole::TIsYamlReadOnlyResponse, EvIsYamlReadOnlyResponse> {};
 
-    struct TEvIsYamlReadOnlyRequest : public TEventShortDebugPB<TEvIsYamlReadOnlyRequest, NKikimrConsole::TIsYamlReadOnlyRequest, EvIsYamlReadOnlyRequest> {
+    struct TEvIsYamlReadOnlyRequest : public TConfigEventPB<TEvIsYamlReadOnlyRequest, NKikimrConsole::TIsYamlReadOnlyRequest, EvIsYamlReadOnlyRequest> {
         using TResponse = TEvIsYamlReadOnlyResponse;
     };
 
@@ -277,17 +295,17 @@ namespace TEvConsole {
         using TResponse = TEvGetNodeLabelsResponse;
     };
 
-    struct TEvResolveConfigRequest : public TEventShortDebugPB<TEvResolveConfigRequest, NKikimrConsole::TResolveConfigRequest, EvResolveConfigRequest> {};
+    struct TEvResolveConfigRequest : public TConfigEventPB<TEvResolveConfigRequest, NKikimrConsole::TResolveConfigRequest, EvResolveConfigRequest> {};
 
-    struct TEvResolveConfigResponse : public TEventShortDebugPB<TEvResolveConfigResponse, NKikimrConsole::TResolveConfigResponse, EvResolveConfigResponse> {};
+    struct TEvResolveConfigResponse : public TConfigEventPB<TEvResolveConfigResponse, NKikimrConsole::TResolveConfigResponse, EvResolveConfigResponse> {};
 
-    struct TEvResolveAllConfigRequest : public TEventShortDebugPB<TEvResolveAllConfigRequest, NKikimrConsole::TResolveAllConfigRequest, EvResolveAllConfigRequest> {};
+    struct TEvResolveAllConfigRequest : public TConfigEventPB<TEvResolveAllConfigRequest, NKikimrConsole::TResolveAllConfigRequest, EvResolveAllConfigRequest> {};
 
-    struct TEvResolveAllConfigResponse : public TEventShortDebugPB<TEvResolveAllConfigResponse, NKikimrConsole::TResolveAllConfigResponse, EvResolveAllConfigResponse> {};
+    struct TEvResolveAllConfigResponse : public TConfigEventPB<TEvResolveAllConfigResponse, NKikimrConsole::TResolveAllConfigResponse, EvResolveAllConfigResponse> {};
 
-    struct TEvFetchStartupConfigRequest : public TEventShortDebugPB<TEvFetchStartupConfigRequest, NKikimrConsole::TFetchStartupConfigRequest, EvFetchStartupConfigRequest> {};
+    struct TEvFetchStartupConfigRequest : public TConfigEventPB<TEvFetchStartupConfigRequest, NKikimrConsole::TFetchStartupConfigRequest, EvFetchStartupConfigRequest> {};
 
-    struct TEvFetchStartupConfigResponse : public TEventShortDebugPB<TEvFetchStartupConfigResponse, NKikimrConsole::TFetchStartupConfigResponse, EvFetchStartupConfigResponse> {};
+    struct TEvFetchStartupConfigResponse : public TConfigEventPB<TEvFetchStartupConfigResponse, NKikimrConsole::TFetchStartupConfigResponse, EvFetchStartupConfigResponse> {};
 
     struct TEvGetConfigurationVersionRequest : public TEventShortDebugPB<TEvGetConfigurationVersionRequest, NKikimrConsole::TGetConfigurationVersionRequest, EvGetConfigurationVersionRequest> {};
 
@@ -353,7 +371,7 @@ namespace TEvConsole {
 
     struct TEvReplaceConfigSubscriptionsResponse : public TEventShortDebugPB<TEvReplaceConfigSubscriptionsResponse, NKikimrConsole::TReplaceConfigSubscriptionsResponse, EvReplaceConfigSubscriptionsResponse> {};
 
-    struct TEvConfigNotificationRequest : public TEventShortDebugPB<TEvConfigNotificationRequest, NKikimrConsole::TConfigNotificationRequest, EvConfigNotificationRequest> {
+    struct TEvConfigNotificationRequest : public TConfigEventPB<TEvConfigNotificationRequest, NKikimrConsole::TConfigNotificationRequest, EvConfigNotificationRequest> {
         const NKikimrConfig::TAppConfig& GetConfig() const;
 
         // Node-local only: parsed forms of opaque config sections (kind -> message),
@@ -406,7 +424,7 @@ namespace TEvConsole {
         }
     };
 
-    struct TEvConfigSubscriptionNotification : public TEventShortDebugPB<TEvConfigSubscriptionNotification, NKikimrConsole::TConfigSubscriptionNotification, EvConfigSubscriptionNotification> {
+    struct TEvConfigSubscriptionNotification : public TConfigEventPB<TEvConfigSubscriptionNotification, NKikimrConsole::TConfigSubscriptionNotification, EvConfigSubscriptionNotification> {
         TEvConfigSubscriptionNotification() = default;
 
         TEvConfigSubscriptionNotification(

@@ -12,6 +12,7 @@
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/public/api/protos/draft/ydb_dynamic_config.pb.h>
 
+#include <ydb/library/protobuf_printer/security_printer.h>
 #include <ydb/library/yaml_config/yaml_config.h>
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 
@@ -480,6 +481,8 @@ bool TConfigsManager::IsSupportedMergeStrategy(ui32 value) const
 
 void TConfigsManager::DumpStateHTML(IOutputStream &os) const
 {
+    TSecurityTextFormatPrinter<NKikimrConfig::TAppConfig> configPrinter;
+    TString configText;
     HTML(os) {
         PRE() {
             os << "Used config:" << Endl
@@ -500,12 +503,13 @@ void TConfigsManager::DumpStateHTML(IOutputStream &os) const
                         DIV_CLASS("tab-left") {
                             for (auto item : items) {
                                 PRE() {
+                                    configPrinter.PrintToString(item->Config, &configText);
                                     os << "#" << item->Id << Endl
                                        << "Scope: " << item->UsageScope.ToString() << Endl
                                        << "Merge: " << item->MergeStrategyName() << Endl
                                        << "Cookie: " << item->Cookie << Endl
                                        << "Config: " << Endl
-                                       << item->Config.DebugString();
+                                       << configText;
                                 }
                             }
                         }
@@ -537,6 +541,7 @@ void TConfigsManager::DumpStateHTML(IOutputStream &os) const
                         DIV_CLASS("tab-left") {
                             for (auto subscription : pr.second) {
                                 PRE() {
+                                    configPrinter.PrintToString(subscription->CurrentConfig, &configText);
                                     os << "#" << subscription->Id << Endl
                                        << "Subscriber: ";
                                     if (subscription->Subscriber.TabletId)
@@ -552,7 +557,7 @@ void TConfigsManager::DumpStateHTML(IOutputStream &os) const
                                        << "Worker: " << subscription->Worker << Endl
                                        << "Cookie: " << subscription->Cookie << Endl
                                        << "Current config:" << Endl
-                                       << subscription->CurrentConfig.DebugString();
+                                       << configText;
                                 }
                             }
                         }

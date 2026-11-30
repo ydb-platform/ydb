@@ -21,12 +21,13 @@
 #define YDB_API_DEFAULT_STREAM_COUNTER_BLOCK(counterName, methodName) getCounterBlock(Y_STRINGIZE(counterName), Y_STRINGIZE(methodName), true)
 #define STREAMING_REQUEST_CLASS(inputType, outputType) ::NKikimr::NGRpcServer::TGRpcStreamingRequest<inputType, outputType, std::remove_reference_t<decltype(*this)>, ::NKikimrServices::GRPC_SERVER>
 
-// Implies usage from inside grpc service class, derived from TGrpcServiceBase
-#define SETUP_RUNTIME_EVENT_METHOD(methodName, inputType, outputType, methodCallback, rlMode, requestType, counterBlock, auditMode, emptyDatabaseMode, runtimeEventType, operationCallClass, grpcProxyId, cq, limiter, customAttributeProcessorCallback) \
+// Implies usage from inside grpc service class, derived from TGrpcServiceBase.
+// Optional trailing arguments select the request and response protobuf printers.
+#define SETUP_RUNTIME_EVENT_METHOD(methodName, inputType, outputType, methodCallback, rlMode, requestType, counterBlock, auditMode, emptyDatabaseMode, runtimeEventType, operationCallClass, grpcProxyId, cq, limiter, customAttributeProcessorCallback, ...) \
     MakeIntrusive<::NKikimr::NGRpcService::TGRpcRequest<                                                  \
         inputType,                                                                                        \
         outputType,                                                                                       \
-        std::remove_reference_t<decltype(*this)>>>                                                        \
+        std::remove_reference_t<decltype(*this)> __VA_OPT__(,) __VA_ARGS__>>                               \
     (                                                                                                     \
         this,                                                                                             \
         &Service_,                                                                                        \
@@ -85,7 +86,7 @@
 
 // Common macro for gRPC methods setup
 // Use RLSWITCH or RLMODE macro for rlMode
-#define SETUP_METHOD(methodName, methodCallback, rlMode, requestType, counterName, auditMode, emptyDatabaseMode)    \
+#define SETUP_METHOD(methodName, methodCallback, rlMode, requestType, counterName, auditMode, emptyDatabaseMode, ...) \
     SETUP_RUNTIME_EVENT_METHOD(methodName,                                                                          \
         YDB_API_DEFAULT_REQUEST_TYPE(methodName),                                                                   \
         YDB_API_DEFAULT_RESPONSE_TYPE(methodName),                                                                  \
@@ -100,7 +101,7 @@
         GRpcRequestProxyId_,                                                                                        \
         CQ_,                                                                                                        \
         nullptr,                                                                                                    \
-        nullptr                                                                                                     \
+        nullptr __VA_OPT__(,) __VA_ARGS__                                                                            \
     )
 
 #endif // GRPC_METHOD_SETUP_H

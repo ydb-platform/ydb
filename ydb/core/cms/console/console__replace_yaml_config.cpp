@@ -2,7 +2,6 @@
 #include "console_configs_provider.h"
 #include "console_audit.h"
 
-#include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/config/validation/validators.h>
 #include <ydb/library/aclib/aclib.h>
@@ -250,15 +249,15 @@ public:
         logData.AddAffectedKinds(NKikimrConsole::TConfigItem::MainYamlConfigChangeItem);
 
         auto& yamlConfigChange = *logData.MutableMainYamlConfigChange();
-        yamlConfigChange.SetOldYamlConfig(NYaml::ConfigTextForDiagnostics(Self->MainYamlConfig));
-        yamlConfigChange.SetNewYamlConfig(NYaml::ConfigTextForDiagnostics(UpdatedMainConfig));
+        yamlConfigChange.SetOldYamlConfig(Self->MainYamlConfig);
+        yamlConfigChange.SetNewYamlConfig(UpdatedMainConfig);
         for (auto& [id, config] : Self->VolatileYamlConfigs) {
             auto& oldVolatileConfig = *yamlConfigChange.AddOldVolatileYamlConfigs();
             oldVolatileConfig.SetId(id);
-            oldVolatileConfig.SetConfig(NYaml::ConfigTextForDiagnostics(config));
+            oldVolatileConfig.SetConfig(config);
         }
 
-        Self->Logger.DbLogData(UserToken.GetUserSID(), logData, txc, ctx);
+        Self->Logger.DbLogData(UserToken.GetUserSID(), std::move(logData), txc, ctx);
     }
 
 private:
@@ -379,10 +378,10 @@ public:
 
         auto& databaseConfigChange = *logData.MutableDatabaseYamlConfigChange();
         databaseConfigChange.SetDatabase(TargetDatabase);
-        databaseConfigChange.SetOldYamlConfig(NYaml::ConfigTextForDiagnostics(oldConfig));
-        databaseConfigChange.SetNewYamlConfig(NYaml::ConfigTextForDiagnostics(UpdatedDatabaseConfig));
+        databaseConfigChange.SetOldYamlConfig(oldConfig);
+        databaseConfigChange.SetNewYamlConfig(UpdatedDatabaseConfig);
 
-        Self->Logger.DbLogData(UserToken.GetUserSID(), logData, txc, ctx);
+        Self->Logger.DbLogData(UserToken.GetUserSID(), std::move(logData), txc, ctx);
     }
 
     void Complete(const TActorContext &ctx) override

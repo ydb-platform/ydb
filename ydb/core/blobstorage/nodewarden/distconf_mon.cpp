@@ -1,8 +1,9 @@
 #include "distconf.h"
 #include "node_warden_impl.h"
 
-#include <library/cpp/json/json_writer.h>
+#include <ydb/library/yaml_config/yaml_config_helpers.h>
 
+#include <library/cpp/json/json_writer.h>
 #include <google/protobuf/util/json_util.h>
 
 
@@ -243,12 +244,12 @@ namespace NKikimr::NStorage {
                                     if (error) {
                                         out << "<strong>error: " << error << "</strong>";
                                     } else {
-                                        out << "<pre>" << yaml << "</pre>";
+                                        out << "<pre>" << NYaml::ConfigTextForDiagnostics(yaml) << "</pre>";
                                     }
                                 }
                                 if (auto yaml = GetStorageYaml(*config)) {
                                     out << "<strong>storage.yaml (size " << yaml->size() << ")</strong><br/><pre>"
-                                        << *yaml << "</pre>";
+                                        << NYaml::ConfigTextForDiagnostics(*yaml) << "</pre>";
                                 }
                             } else {
                                 out << "not defined";

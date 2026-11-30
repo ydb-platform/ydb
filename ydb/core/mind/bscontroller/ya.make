@@ -90,6 +90,7 @@ SRCS(
 
 PEERDIR(
     ydb/library/actors/core
+    ydb/library/protobuf_printer
     ydb/library/yaml_config
     ydb/core/base
     ydb/core/base/services

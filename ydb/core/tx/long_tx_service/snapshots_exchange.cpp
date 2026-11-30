@@ -110,6 +110,15 @@ namespace {
             for (const auto& [childActorId, subtree] : ChildToSubtree) {
                 SendChildEvent(childActorId, subtree);
             }
+            // A live child that is still in StatePrepare/StatePrefill does not handle the
+            // collect/propagate event and silently drops it: the message is delivered (so no
+            // TEvUndelivered) and the node stays connected (so no TEvNodeDisconnected). Without
+            // a timeout this tree — and the leader's UpdateInflight — would wait forever. Bound
+            // the round; on timeout complete with the results received so far and let the next
+            // exchange tick retry.
+            TBase::Schedule(
+                TDuration::Seconds(AppData()->LongTxServiceConfig.GetSnapshotsExchangeTimeoutSeconds()),
+                new TEvents::TEvWakeup());
             TBase::Become(&TThis::StateWork);
         }
 
@@ -122,7 +131,15 @@ namespace {
                 hFunc(TParentEvent, Handle);
                 hFunc(TEvInterconnect::TEvNodeDisconnected, Handle);
                 hFunc(TEvents::TEvUndelivered, Handle);
+                hFunc(TEvents::TEvWakeup, Handle);
             }
+        }
+
+        void Handle(TEvents::TEvWakeup::TPtr&) {
+            YDB_LOG_WARN("Tree exchange round timed out, completing with partial results",
+                {"logPrefix", LogPrefix},
+                {"pendingChildren", ChildToSubtree.size()});
+            PassAway();
         }
 
         void Handle(TParentEvent::TPtr& ev) {

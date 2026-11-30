@@ -19,4 +19,9 @@ message TLongTxServiceConfig {
     optional uint64 PrefillTimeoutSeconds = 9 [default = 5];
     // Wall-clock skew margin subtracted from OldestCollectionTime when used as a cleanup floor.
     optional uint64 MaxClockSkewMs = 10 [default = 5000];
+    // Liveness bound for one collect/propagate tree round. A live peer that has not reached
+    // StateWork yet silently drops the tree message (no TEvUndelivered for a live recipient),
+    // which would otherwise wedge the round and the leader's UpdateInflight forever. On timeout
+    // the round completes with the results received so far and the next exchange tick retries.
+    optional uint64 SnapshotsExchangeTimeoutSeconds = 11 [default = 30];
 }

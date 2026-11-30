@@ -8983,6 +8983,18 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
             UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "level's value is not [1; 22]");
         }
+
+        Ydb::Table::Changefeed invalidCodecProto;
+        invalidCodecProto.set_name("invalid_codec");
+        invalidCodecProto.set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+        invalidCodecProto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        invalidCodecProto.mutable_compression();
+        const auto invalidCodec = TProtoAccessor::FromProto(invalidCodecProto);
+        result = session.AlterTable("/Root/table", TAlterTableSettings()
+            .AppendAddChangefeeds(invalidCodec)
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Invalid changefeed compression codec");
     }
 
     Y_UNIT_TEST(ChangefeedCompressionEndToEndApi) {

@@ -33,12 +33,20 @@
 
 #include <library/cpp/protobuf/json/util.h>
 
+#include <contrib/libs/zstd/include/zstd.h>
+
 #include <util/generic/hash_set.h>
 #include <util/generic/hash.h>
 
 #include <optional>
 
 namespace NKikimr {
+
+namespace {
+
+constexpr i32 MinZstdCompressionLevel = 1;
+
+} // anonymous namespace
 
 static NProtoBuf::Timestamp MillisecToProtoTimeStamp(ui64 ms) {
     NProtoBuf::Timestamp timestamp;
@@ -2869,7 +2877,6 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
         break;
     }
     case NKikimrSchemeOp::ECdcStreamCompressionNone:
-        out.mutable_compression()->mutable_none();
         break;
     default:
         break;
@@ -2953,9 +2960,11 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
             out.SetCompression(NKikimrSchemeOp::ECdcStreamCompressionZstd);
             const auto& zstd = compression.zstd();
             if (zstd.has_level()) {
-                if (zstd.level() < 1 || zstd.level() > 22) {
+                if (zstd.level() < MinZstdCompressionLevel || zstd.level() > ZSTD_maxCLevel()) {
                     status = Ydb::StatusIds::BAD_REQUEST;
-                    error = "Changefeed ZSTD compression level must be in range [1, 22]";
+                    error = TStringBuilder()
+                        << "Changefeed ZSTD compression level must be in range ["
+                        << MinZstdCompressionLevel << ", " << ZSTD_maxCLevel() << "]";
                     return false;
                 }
                 out.SetCompressionLevel(zstd.level());

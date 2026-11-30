@@ -321,19 +321,26 @@ TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {
     TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
         .WithCompression(TChangefeedCompressionNone{})
         .SerializeTo(proto);
-    ASSERT_TRUE(proto.compression().has_none());
-    EXPECT_FALSE(proto.compression().has_zstd());
+    EXPECT_FALSE(proto.has_compression());
+
+    proto.mutable_compression()->mutable_none();
     roundTrip = TProtoAccessor::FromProto(proto);
     EXPECT_TRUE(std::holds_alternative<TChangefeedCompressionNone>(roundTrip.GetCompression()));
+    Ydb::Table::Changefeed uncompressedProto;
+    roundTrip.SerializeTo(uncompressedProto);
+    EXPECT_FALSE(uncompressedProto.has_compression());
 
     proto.mutable_compression()->clear_codec();
     roundTrip = TProtoAccessor::FromProto(proto);
-    EXPECT_TRUE(std::holds_alternative<TChangefeedCompressionNone>(roundTrip.GetCompression()));
+    Ydb::Table::Changefeed invalidProto;
+    roundTrip.SerializeTo(invalidProto);
+    ASSERT_TRUE(invalidProto.has_compression());
+    EXPECT_EQ(invalidProto.compression().codec_case(), Ydb::Table::ChangefeedCompression::CODEC_NOT_SET);
 
     proto.clear_compression();
-    roundTrip = TProtoAccessor::FromProto(proto);
     const auto uncompressed = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json);
-    EXPECT_EQ(roundTrip, uncompressed);
+    EXPECT_NE(roundTrip, uncompressed);
+    EXPECT_EQ(TProtoAccessor::FromProto(proto), uncompressed);
 }
 
 TEST(TableTest, ZstdColumnFamilyRequests) {

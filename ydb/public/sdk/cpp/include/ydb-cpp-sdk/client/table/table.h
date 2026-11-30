@@ -736,6 +736,7 @@ using TChangefeedCompression = std::variant<
 //! Represents changefeed description
 class TChangefeedDescription {
     friend class NYdb::TProtoAccessor;
+    friend bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription& rhs);
 
 public:
     class TInitialScanProgress {
@@ -826,6 +827,7 @@ private:
     std::unordered_map<std::string, std::string> Attributes_;
     std::string AwsRegion_;
     TChangefeedCompression Compression_ = TChangefeedCompressionNone{};
+    bool CompressionCodecValid_ = true;
     std::optional<TInitialScanProgress> InitialScanProgress_;
 };
 

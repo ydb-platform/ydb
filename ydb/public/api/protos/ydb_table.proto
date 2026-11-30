@@ -584,7 +584,7 @@ message ChangefeedFormat {
 message ChangefeedCompression {
     message Zstd {
         // ZSTD compression level. If unspecified, level 3 is used.
-        optional int32 level = 2 [(Ydb.value) = "[1; 22]"];
+        optional int32 level = 1 [(Ydb.value) = "[1; 22]"];
     }
 
     oneof codec {

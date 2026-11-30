@@ -3848,6 +3848,7 @@ TChangefeedDescription& TChangefeedDescription::WithAwsRegion(const std::string&
 
 TChangefeedDescription& TChangefeedDescription::WithCompression(TChangefeedCompression compression) {
     Compression_ = std::move(compression);
+    CompressionCodecValid_ = true;
     return *this;
 }
 
@@ -3981,6 +3982,7 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
             });
             break;
         case Ydb::Table::ChangefeedCompression::CODEC_NOT_SET:
+            ret.CompressionCodecValid_ = false;
             break;
         }
     }
@@ -4026,17 +4028,19 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
     proto.set_trace_ids(TraceIds_);
 
     proto.clear_compression();
-    std::visit(TOverloaded{
-        [&](const TChangefeedCompressionNone&) {
-            proto.mutable_compression()->mutable_none();
-        },
-        [&](const TChangefeedCompressionZstd& zstdSettings) {
-            auto& zstd = *proto.mutable_compression()->mutable_zstd();
-            if (zstdSettings.Level) {
-                zstd.set_level(*zstdSettings.Level);
+    if (!CompressionCodecValid_) {
+        proto.mutable_compression();
+    } else {
+        std::visit(TOverloaded{
+            [](const TChangefeedCompressionNone&) {},
+            [&](const TChangefeedCompressionZstd& zstdSettings) {
+                auto& zstd = *proto.mutable_compression()->mutable_zstd();
+                if (zstdSettings.Level) {
+                    zstd.set_level(*zstdSettings.Level);
+                }
             }
-        }
-    }, Compression_);
+        }, Compression_);
+    }
 
     switch (Mode_) {
     case EChangefeedMode::KeysOnly:
@@ -4156,7 +4160,8 @@ bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription&
         && lhs.GetSchemaChanges() == rhs.GetSchemaChanges()
         && lhs.GetResolvedTimestamps() == rhs.GetResolvedTimestamps()
         && lhs.GetAwsRegion() == rhs.GetAwsRegion()
-        && lhs.GetCompression() == rhs.GetCompression();
+        && lhs.GetCompression() == rhs.GetCompression()
+        && lhs.CompressionCodecValid_ == rhs.CompressionCodecValid_;
 }
 
 bool operator!=(const TChangefeedDescription& lhs, const TChangefeedDescription& rhs) {

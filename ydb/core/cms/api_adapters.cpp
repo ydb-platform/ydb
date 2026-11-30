@@ -1098,7 +1098,7 @@ class TDropMaintenanceTask
         }
     }
 
-    void MaybeDropPermissionsInCms() {
+    void MaybeContinueDrop() {
         if (Requests > 0) {
             return;
         }
@@ -1106,7 +1106,19 @@ class TDropMaintenanceTask
         // Re-read: the scheduled request could have been granted more permissions before it was rejected
         auto cmsState = GetCmsState();
         auto it = cmsState->MaintenanceTasks.find(GetTaskUid());
-        if (it == cmsState->MaintenanceTasks.end() || it->second.Permissions.empty()) {
+        if (it == cmsState->MaintenanceTasks.end()) {
+            return Reply(Ydb::StatusIds::SUCCESS);
+        }
+
+        if (DropScheduledRequest) {
+            DropScheduledRequest = false;
+            if (cmsState->ScheduledRequests.contains(it->second.RequestId)) {
+                DropRequest(it->second);
+                return;
+            }
+        }
+
+        if (it->second.Permissions.empty()) {
             return Reply(Ydb::StatusIds::SUCCESS);
         }
 
@@ -1146,11 +1158,11 @@ public:
             for (const auto& action : rit->second.Request.GetActions()) {
                 UndoHiveAction(action);
             }
-            DropRequest(task);
+            DropScheduledRequest = true;
         }
 
         Become(&TThis::StateWork);
-        MaybeDropPermissionsInCms();
+        MaybeContinueDrop();
     }
 
     const TString& GetTaskUid() const {
@@ -1183,8 +1195,18 @@ public:
 
     void Handle(TEvCms::TEvManageRequestResponse::TPtr& ev) {
         --Requests;
-        if (CheckCmsStatus(ev->Get()->Record.GetStatus())) {
-            MaybeDropPermissionsInCms();
+        const auto& status = ev->Get()->Record.GetStatus();
+        if (status.GetCode() == NKikimrCms::TStatus::WRONG_REQUEST) {
+            auto cmsState = GetCmsState();
+            auto it = cmsState->MaintenanceTasks.find(GetTaskUid());
+            if (it == cmsState->MaintenanceTasks.end() || !cmsState->ScheduledRequests.contains(it->second.RequestId)) {
+                MaybeContinueDrop();
+                return;
+            }
+        }
+
+        if (CheckCmsStatus(status)) {
+            MaybeContinueDrop();
         }
     }
 
@@ -1210,7 +1232,7 @@ public:
     void Handle(TEvHive::TEvSetDownReply::TPtr &ev) {
         --Requests;
         if (ev->Get()->Record.GetStatus() == NKikimrProto::OK) {
-            MaybeDropPermissionsInCms();
+            MaybeContinueDrop();
         } else {
             return Reply(Ydb::StatusIds::GENERIC_ERROR, "Node not found");
         }
@@ -1223,6 +1245,7 @@ public:
 
 private:
     i64 Requests = 0;
+    bool DropScheduledRequest = false;
     TString User;
 
 }; // TDropMaintenanceTask

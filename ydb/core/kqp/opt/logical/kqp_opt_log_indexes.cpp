@@ -2910,13 +2910,26 @@ bool CanPrecomputeImplicitFulltextPattern(const TExprNode& pattern)
 {
     // Recognize scalar operations that can run before the index has found any rows.
     bool safe = true;
-    VisitExpr(pattern, [&](const TExprNode& node) {
+    TNodeSet visited;
+    const TExprVisitRefFunc visit = [&](const TExprNode& node) {
         if (!safe || TCoDataCtor::Match(&node) || TCoParameter::Match(&node) || node.IsCallable({"Null", "Nothing"})) {
             return false;
         }
+
+        if (TCoApply::Match(&node) && node.ChildrenSize() == 2) {
+            const auto udf = TExprBase(&SkipCallables(node.Head(), {"AssumeStrict"})).Maybe<TCoUdf>();
+            if (udf && IsIn({"String.AsciiToLower", "String.AsciiToUpper", "String.AsciiToTitle"},
+                    udf.Cast().MethodName().Value()))
+            {
+                VisitExpr(node.Tail(), visit, visited);
+                return false;
+            }
+        }
+
         safe = node.IsCallable({"Concat", "If", "Coalesce", "Just", "Substring"});
         return safe;
-    });
+    };
+    VisitExpr(pattern, visit, visited);
     return safe;
 }
 
@@ -3236,11 +3249,11 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
         }
         const auto pattern = TExprBase(&SkipCallables(*query.Query, {"Just"}));
         const auto literal = pattern.Maybe<TCoDataCtor>();
-        return literal && !NFulltext::BuildStringMatchTerms(
-            literal.Cast().Literal().Value(), query.PatternMode, query.Escape, analyzers).empty();
+        return pattern.Maybe<TCoParameter>() || (literal && !NFulltext::BuildStringMatchTerms(
+            literal.Cast().Literal().Value(), query.PatternMode, query.Escape, analyzers).empty());
     };
     // N-gram reads have a scan fallback when the precomputed patterns yield no terms.
-    // Other reads need a literal with usable search terms.
+    // Standard indexes can use parameters or literals with usable search terms.
     const bool restrictImplicitPatterns = priority == 1 || (priority == 0 && result.Queries.size() > 1
         && AnyOf(result.Queries, canDriveImplicitRead));
     TVector<TFulltextQuery> residualQueries;

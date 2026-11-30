@@ -1231,11 +1231,16 @@ Y_UNIT_TEST_TWIN(WildcardUsesComputedPrefixForIndexRead, Compact) {
         UPSERT INTO `/Root/Docs` (Id, Text) VALUES
             (1ul, "alpha"), (2ul, "bravo"), (3ul, "charlie"), (4ul, "delta");
     )sql");
-    const TString query = fixture.Query("\"%\"", "", false, ", \"Wildcard\" AS Mode",
-        "StartsWith(Text, $q || \"pha\")");
-    const auto result = fixture.ExpectResult(query, {1}, fixture.Parameters("al"),
-        std::nullopt, NYdb::NQuery::EStatsMode::Full);
-    AssertTableStats(result, "/Root/Docs", {.ExpectedReads = 1});
+    for (const auto& [pattern, value] : TVector<std::pair<TString, TString>>{
+            {"$q || \"pha\"", "al"},
+            {"String::AsciiToLower($q)", "ALPHA"},
+        }) {
+        const TString query = fixture.Query("$other", "", false, ", \"Wildcard\" AS Mode",
+            "StartsWith(Text, " + pattern + ")");
+        const auto result = fixture.ExpectResult(query, {1}, fixture.Parameters(value, "%"),
+            std::nullopt, NYdb::NQuery::EStatsMode::Full);
+        AssertTableStats(result, "/Root/Docs", {.ExpectedReads = 1});
+    }
 }
 
 Y_UNIT_TEST_TWIN(ComputedOnlyPatternsPreserveIndexReads, Compact) {
@@ -1263,6 +1268,9 @@ Y_UNIT_TEST_TWIN(ComputedOnlyPatternsPreserveIndexReads, Compact) {
 
 Y_UNIT_TEST_QUAD(ImplicitPatternDoesNotEvaluateFailingResidualWithoutCandidates, Compact, Ngram) {
     TExpressionFixture fixture({.Compact = Compact, .Ngram = Ngram});
+    fixture.Execute(R"sql(
+        UPSERT INTO `/Root/Docs` (Id, Text) VALUES (10ul, "alpha gamma");
+    )sql");
     const TString setup = R"sql(
         DECLARE $prefix AS Utf8;
         DECLARE $suffixA AS Utf8?;
@@ -1289,12 +1297,15 @@ Y_UNIT_TEST_QUAD(ImplicitPatternDoesNotEvaluateFailingResidualWithoutCandidates,
         fixture.ExpectError(query(present), "Failed to unwrap empty optional", parameters("alpha"),
             NYdb::EStatus::PRECONDITION_FAILED);
         fixture.ExpectIds(query(present), {5}, parameters("alpha", "beta"));
+
+        const TString parameterized = query("$prefix");
+        const TString hitPrefix = Ngram ? "alpha" : "alpha ";
+        fixture.ExpectIds(parameterized, {}, parameters(Ngram ? "zzzzzz" : "nevermatches "));
+        fixture.ExpectError(parameterized, "Failed to unwrap empty optional", parameters(hitPrefix),
+            NYdb::EStatus::PRECONDITION_FAILED);
+        fixture.ExpectIds(parameterized, {5}, parameters(hitPrefix, "beta"));
         if (Ngram) {
-            fixture.ExpectIds(query("$prefix"), {}, parameters("zzzzzz"));
-            fixture.ExpectError(query("$prefix"), "Failed to unwrap empty optional", parameters("alpha"),
-                NYdb::EStatus::PRECONDITION_FAILED);
-            fixture.ExpectIds(query("$prefix"), {5}, parameters("alpha", "beta"));
-            fixture.ExpectIds(query("$prefix"), {5}, parameters("a", "beta"));
+            fixture.ExpectIds(parameterized, {5}, parameters("a", "beta"));
 
             const TString computed = query(R"sql($prefix || "pha"u)sql");
             fixture.ExpectIds(computed, {}, parameters("zzzzzz"));

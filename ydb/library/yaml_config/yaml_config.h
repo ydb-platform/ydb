@@ -172,6 +172,6 @@ struct TBootstrapPlacementValidation {
 };
 
 TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml, const TString* storageYaml = nullptr,
-    bool bypassChecks = false);
+    bool bypassChecks = false, const TSet<TString>& inactivePiles = {});
 
 } // namespace NKikimr::NYamlConfig

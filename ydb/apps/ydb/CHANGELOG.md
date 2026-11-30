@@ -1,4 +1,4 @@
-* `ydb admin cluster config replace` rejects bridge configurations that leave a system tablet without an eligible bootstrap node in a pile. Use `--force` to proceed with a warning.
+* `ydb admin cluster config replace` rejects bridge configurations that leave a system tablet without an eligible bootstrap node in a pile. An `INACTIVE` pile can stay empty during reprovisioning. With `--force`, placement errors are reported as warnings.
 
 ## 2.36.0 ##
 

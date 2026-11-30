@@ -284,7 +284,9 @@ void ValidateConfig(
     }
 }
 
-TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml, const TString* storageYaml, bool bypassChecks) {
+TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml, const TString* storageYaml, bool bypassChecks,
+    const TSet<TString>& inactivePiles)
+{
     if (!mainYaml) {
         return {};
     }
@@ -325,12 +327,18 @@ TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml
         const auto& nodes = base.GetNameserviceConfig().GetNode();
         Y_ENSURE(!nodes.empty(), "no static nodes are configured");
 
+        auto getPileName = [](const auto& node) -> const TString& {
+            const auto& location = node.HasLocation() ? node.GetLocation() : node.GetWalleLocation();
+            return location.GetBridgePileName();
+        };
+        TSet<TString> emptyInactivePiles = inactivePiles;
         THashMap<ui32, size_t> nodeIndexes;
         TVector<TMap<TString, TString>> labels;
         for (const auto& node : nodes) {
             Y_ENSURE(node.GetNodeId() && nodeIndexes.emplace(node.GetNodeId(), labels.size()).second,
                 "static nodes need unique node IDs");
             labels.push_back({{"node_id", ToString(node.GetNodeId())}, {"node_kind", "static"}, {"dynamic", "false"}});
+            emptyInactivePiles.erase(getPileName(node));
         }
 
         using TBootstrap = NKikimrConfig::TBootstrap;
@@ -390,9 +398,7 @@ TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml
             TSet<TString> uncertainPiles;
             size_t eligible = 0;
             for (const auto& [index, matches] : tablet.Eligible) {
-                const auto& node = nodes.Get(index);
-                const auto& location = node.HasLocation() ? node.GetLocation() : node.GetWalleLocation();
-                const auto& pile = location.GetBridgePileName();
+                const auto& pile = getPileName(nodes.Get(index));
                 if (matches.Count == compatible[index].Count) {
                     eligiblePiles.insert(pile);
                     ++eligible;
@@ -402,7 +408,7 @@ TBootstrapPlacementValidation ValidateBootstrapPlacement(const TString& mainYaml
             }
             for (const auto& pile : piles) {
                 const auto& name = pile.GetName();
-                if (eligiblePiles.contains(name)) {
+                if (emptyInactivePiles.contains(name) || eligiblePiles.contains(name)) {
                     continue;
                 }
                 TStringBuilder message;

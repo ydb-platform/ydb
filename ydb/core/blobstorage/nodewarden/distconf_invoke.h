@@ -160,7 +160,8 @@ namespace NKikimr::NStorage {
         std::optional<ui64> StorageYamlVersion;
         bool IsDryRun = false;
         std::vector<TString> ReplaceConfigWarnings;
-        void CheckReplaceBootstrapPlacement(const TString& mainYaml, const TString* storageYaml, bool bypassChecks);
+        void CheckReplaceBootstrapPlacement(const TString& mainYaml, const TString* storageYaml, bool bypassChecks,
+            const NKikimrBlobStorage::TStorageConfig& config);
 
         static constexpr TDuration CommitConfirmationTimeout = TDuration::Seconds(30);
         TDuration NextDisableRetryOffset = TDuration::Seconds(1);

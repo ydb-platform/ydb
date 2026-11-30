@@ -421,7 +421,7 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Switching dedicated storage section mode without providing any new config";
             }
             CheckReplaceBootstrapPlacement(Self->MainConfigYaml, Self->StorageConfigYaml ? &*Self->StorageConfigYaml : nullptr,
-                request.GetBypassChecks());
+                request.GetBypassChecks(), *Self->StorageConfig);
             if (!IsDryRun && Self->StorageConfig->GetGeneration()
                     && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {
                 return StartCommitConfirmation();
@@ -585,8 +585,18 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::CheckReplaceBootstrapPlacement(const TString& mainYaml, const TString* storageYaml,
-            bool bypassChecks) {
-        auto placement = NYamlConfig::ValidateBootstrapPlacement(mainYaml, storageYaml, bypassChecks);
+            bool bypassChecks, const NKikimrBlobStorage::TStorageConfig& config) {
+        TSet<TString> inactivePiles;
+        if (const auto registry = config.HasClusterState() ? Self->GetConfigPileRegistry(config) : std::nullopt) {
+            const auto& state = config.GetClusterState();
+            for (size_t i = 0; i < state.PerPileStateSize() && i < registry->PilesSize(); ++i) {
+                const auto& pile = registry->GetPiles(i);
+                if (pile.HasName() && state.GetPerPileState(i) == NKikimrBridge::TClusterState::INACTIVE) {
+                    inactivePiles.insert(pile.GetName());
+                }
+            }
+        }
+        auto placement = NYamlConfig::ValidateBootstrapPlacement(mainYaml, storageYaml, bypassChecks, inactivePiles);
         ReplaceConfigWarnings = std::move(placement.Warnings);
         if (placement.Error) {
             throw TExError() << placement.Error;
@@ -644,7 +654,8 @@ namespace NKikimr::NStorage {
 
         const auto& candidateStorageYaml = NewStorageYaml ? NewStorageYaml : storageConfigYaml;
         CheckReplaceBootstrapPlacement(NewYaml ? *NewYaml : Self->MainConfigYaml,
-            targetDedicatedStorageSection && candidateStorageYaml ? &*candidateStorageYaml : nullptr, request.GetBypassChecks());
+            targetDedicatedStorageSection && candidateStorageYaml ? &*candidateStorageYaml : nullptr,
+            request.GetBypassChecks(), ProposedStorageConfig);
     }
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfigResume(const std::optional<TString>& storageConfigYaml,

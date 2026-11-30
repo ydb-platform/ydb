@@ -241,7 +241,7 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
                         }
                     }
                     config["hosts"] = hosts;
-                }, /*nodeId=*/ 1, /*bypassChecks=*/ true);
+                });
                 UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.GetErrorReason());
                 Env.Sim(TDuration::Seconds(10));
                 CheckOldPDisks(Env.FetchBaseConfig(), false);

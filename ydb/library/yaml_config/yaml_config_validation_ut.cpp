@@ -822,6 +822,25 @@ config:
     location: {bridge_pile_name: pile2}
 )";
 
+    Y_UNIT_TEST(EmptyInactivePile) {
+        const TString emptyPile = MainConfig + R"(
+  bridge_config:
+    piles: [{name: pile1}, {name: pile2}]
+  hosts: [{host: host1, location: {bridge_pile_name: pile1}}]
+)";
+        const TString diagnostic = "no eligible bootstrap node in pile 'pile2'";
+        UNIT_ASSERT_STRING_CONTAINS(ValidateBootstrapPlacement(emptyPile).Error, diagnostic);
+
+        const TSet<TString> inactivePiles{"pile2"};
+        const auto empty = ValidateBootstrapPlacement(emptyPile, nullptr, /*bypassChecks=*/ false, inactivePiles);
+        UNIT_ASSERT(empty.Error.empty());
+        UNIT_ASSERT(empty.Warnings.empty());
+
+        const TString storage = "config:\n" + StorageSections;
+        const auto populated = ValidateBootstrapPlacement(MainConfig, &storage, /*bypassChecks=*/ false, inactivePiles);
+        UNIT_ASSERT_STRING_CONTAINS(populated.Error, diagnostic);
+    }
+
     Y_UNIT_TEST(GeneratedHiveIdAndImplicitHostIds) {
         const auto singlePile = ValidateBootstrapPlacement(MainConfig + R"(
   bridge_config:

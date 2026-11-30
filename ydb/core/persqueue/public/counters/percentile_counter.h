@@ -59,7 +59,7 @@ private:
 
 NKikimr::NPQ::TPercentileCounter CreateSLIDurationCounter(
         TIntrusivePtr<::NMonitoring::TDynamicCounters> counters, TVector<NPersQueue::TPQLabelsInfo> aggr,
-        const TString name, ui32 border, TVector<ui32> durations, bool exportCounters = true);
+        const TString name, ui32 border, TVector<ui32> durations, bool exportCounters = true, bool expiring = false);
 
 
 class TPartitionCounterWrapper {

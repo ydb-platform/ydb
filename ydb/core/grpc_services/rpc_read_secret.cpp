@@ -12,53 +12,44 @@ using TEvReadSecretRequest = TGrpcRequestOperationCall<::Ydb::Secret::ReadSecret
 class TReadSecretRPC : public TRpcSchemeRequestActor<TReadSecretRPC, TEvReadSecretRequest> {
     using TBase = TRpcSchemeRequestActor<TReadSecretRPC, TEvReadSecretRequest>;
 
-    TPathId AuthorizedDomainKey;
-    bool CanManageDatabase = false;
-
-    TString DatabaseName;
-    TString SecretPath;
-
 public:
     using TBase::TBase;
 
     void Bootstrap(const TActorContext& ctx) {
         TBase::Bootstrap(ctx);
 
-        SecretPath = Request_->NormalizePath(GetProtoRequest()->path());
-        DatabaseName = CanonizePath(Request_->GetDatabaseName().GetOrElse(""));
+        if (!AppData(ctx)->FeatureFlags.GetEnableReadSecretRpcHandler()) {
+            Request_->ReplyWithRpcStatus(grpc::StatusCode::FAILED_PRECONDITION, "ReadSecret is disabled");
+            return PassAway();
+        }
 
-        // TODO(vlad-serikov): After rebasing onto the EnableReadSecrets change, return gRPC
-        // FAILED_PRECONDITION here when the flag is disabled, before checking the token.
+        if (!Request_->GetInternalToken()) {
+            Request_->RaiseIssue(NYql::TIssue("ReadSecret requires an authenticated user"));
+            return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
+        }
 
         auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
-        request->DatabaseName = DatabaseName;
+        request->DatabaseName = CanonizePath(Request_->GetDatabaseName().GetOrElse(""));
+        request->UserToken = Request_->GetInternalToken();
 
         auto& root = request->ResultSet.emplace_back();
-        root.Path = NKikimr::SplitPath(DatabaseName);
-        root.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-        root.SyncVersion = true;
+        root.Path = NKikimr::SplitPath(request->DatabaseName);
+        root.Access = NACLib::GenericManage;
 
         auto& secret = request->ResultSet.emplace_back();
-        secret.Path = NKikimr::SplitPath(SecretPath);
-        secret.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-        secret.SyncVersion = true;
+        secret.Path = NKikimr::SplitPath(Request_->NormalizePath(GetProtoRequest()->path()));
+        secret.Access = NACLib::DescribeSchema;
 
+        for (auto& entry : request->ResultSet) {
+            entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
+            entry.SyncVersion = true;
+        }
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
 
         Become(&TReadSecretRPC::StateResolveDatabase);
     }
 
 private:
-    void DenyRead(const TActorContext& ctx) {
-        Request_->RaiseIssue(NYql::TIssue(
-            "ReadSecret requires both ydb.database.create and ydb.database.drop on the database root or ownership of the secret"));
-        Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
-    }
-
-    bool IsSecretOwner(const TString& owner) const {
-        return !owner.empty() && Request_->GetInternalToken()->IsExist(owner);
-    }
-
     STATEFN(StateResolveDatabase) {
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleDatabase);
@@ -74,64 +65,60 @@ private:
             return Reply(Ydb::StatusIds::INTERNAL_ERROR, ctx);
         }
 
-        const auto& root = entries[0];
-        switch (root.Status) {
+        bool isOwner = false;
+
+        const auto& secret = entries[1];
+        switch (secret.Status) {
             case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
+                if (secret.Kind != NSchemeCache::TSchemeCacheNavigate::KindSecret) {
+                    Request_->RaiseIssue(NYql::TIssue("Expected a secret in the requested database"));
+                    return Reply(Ydb::StatusIds::SCHEME_ERROR, ctx);
+                }
+                isOwner = secret.SecurityObject && Request_->GetInternalToken()->IsExist(secret.SecurityObject->GetOwnerSID());
                 break;
-            case NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied:
-                Request_->RaiseIssue(NYql::TIssue("Access denied on resolving database"));
-                return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
             case NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::RedirectLookupError:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::TableCreationNotComplete:
-                Request_->RaiseIssue(NYql::TIssue("Database lookup is temporarily unavailable"));
+                Request_->RaiseIssue(NYql::TIssue("Secret lookup is temporarily unavailable"));
                 return Reply(Ydb::StatusIds::UNAVAILABLE, ctx);
             default:
-                Request_->RaiseIssue(NYql::TIssue("Cannot resolve database"));
-                return Reply(Ydb::StatusIds::SCHEME_ERROR, ctx);
+                break;
         }
 
-        if (!root.DomainInfo || !root.DomainDescription) {
-            Request_->RaiseIssue(NYql::TIssue("Database name must refer to a database root"));
-            return Reply(Ydb::StatusIds::BAD_REQUEST, ctx);
-        }
-
-        const auto& token = Request_->GetInternalToken();
-        if (!token) {
-            Request_->RaiseIssue(NYql::TIssue("Cannot get user token from auth token"));
-            return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
-        }
-        AuthorizedDomainKey = root.DomainInfo->DomainKey;
-        CanManageDatabase = root.SecurityObject && root.SecurityObject->CheckAccess(NACLib::GenericManage, *token);
-        if (!CanManageDatabase) {
-            const auto& secret = entries[1];
-            switch (secret.Status) {
+        if (!isOwner) {
+            const auto& root = entries[0];
+            switch (root.Status) {
+                case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
+                    if (!root.DomainInfo || !root.DomainDescription) {
+                        Request_->RaiseIssue(NYql::TIssue("Database name must refer to a database root"));
+                        return Reply(Ydb::StatusIds::BAD_REQUEST, ctx);
+                    }
+                    if (!root.SecurityObject) {
+                        Request_->RaiseIssue(NYql::TIssue("Database access information is unavailable"));
+                        return Reply(Ydb::StatusIds::UNAVAILABLE, ctx);
+                    }
+                    break;
+                case NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied:
+                case NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown:
+                    Request_->RaiseIssue(NYql::TIssue("ReadSecret requires both ydb.database.create and "
+                        "ydb.database.drop on the database root or ownership of the secret"));
+                    return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
                 case NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError:
                 case NSchemeCache::TSchemeCacheNavigate::EStatus::RedirectLookupError:
                 case NSchemeCache::TSchemeCacheNavigate::EStatus::TableCreationNotComplete:
-                    Request_->RaiseIssue(NYql::TIssue("Secret lookup is temporarily unavailable"));
+                    Request_->RaiseIssue(NYql::TIssue("Database lookup is temporarily unavailable"));
                     return Reply(Ydb::StatusIds::UNAVAILABLE, ctx);
-                case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
-                    break;
                 default:
-                    Request_->RaiseIssue(NYql::TIssue("Cannot resolve secret"));
-                    return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
-            }
-            if (secret.Kind != NSchemeCache::TSchemeCacheNavigate::KindSecret
-                || !secret.DomainInfo || secret.DomainInfo->DomainKey != AuthorizedDomainKey
-                || !secret.SecurityObject || !IsSecretOwner(secret.SecurityObject->GetOwnerSID()))
-            {
-                Request_->RaiseIssue(NYql::TIssue(
-                    "ReadSecret requires both ydb.database.create and ydb.database.drop on the database root or ownership of the secret"));
-                return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
+                    Request_->RaiseIssue(NYql::TIssue("Cannot resolve database"));
+                    return Reply(Ydb::StatusIds::SCHEME_ERROR, ctx);
             }
         }
 
         auto navigateRequest = std::make_unique<TEvTxUserProxy::TEvNavigate>();
         SetDatabase(navigateRequest.get(), *Request_);
         auto* describePath = navigateRequest->Record.MutableDescribePath();
-        describePath->SetPath(SecretPath);
         describePath->MutableOptions()->SetReturnSecretValue(true);
+        describePath->SetPath(Request_->NormalizePath(GetProtoRequest()->path()));
         Send(MakeTxProxyID(), navigateRequest.release());
 
         Become(&TReadSecretRPC::StateDescribeScheme);
@@ -159,14 +146,6 @@ private:
                     Request_->RaiseIssue(NYql::TIssue(
                         TStringBuilder() << "Unexpected path type: " << pathDescription.GetSelf().GetPathType()));
                     return Reply(Ydb::StatusIds::SCHEME_ERROR, ctx);
-                }
-                const auto& domain = pathDescription.GetDomainDescription();
-                if (!domain.HasDomainKey() || TPathId::FromDomainKey(domain.GetDomainKey()) != AuthorizedDomainKey) {
-                    Request_->RaiseIssue(NYql::TIssue("Secret path does not belong to the authorized database"));
-                    return Reply(Ydb::StatusIds::SCHEME_ERROR, ctx);
-                }
-                if (!CanManageDatabase && !IsSecretOwner(pathDescription.GetSelf().GetOwner())) {
-                    return DenyRead(ctx);
                 }
                 if (!pathDescription.HasSecretDescription()) {
                     Request_->RaiseIssue(NYql::TIssue("Secret description is missing"));

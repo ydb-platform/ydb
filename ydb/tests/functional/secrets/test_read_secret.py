@@ -13,12 +13,9 @@ DATABASE_CONNECT = "ydb.database.connect"
 DATABASE_CREATE = "ydb.database.create"
 DATABASE_DROP = "ydb.database.drop"
 
-# TODO(vlad-serikov): After rebasing onto the EnableReadSecrets change, enable the flag for these tests
-# and add a case with it disabled: even ADMIN must get grpc.StatusCode.FAILED_PRECONDITION.
-
 CLUSTER_CONFIG = dict(
     default_clusteradmin=ADMIN,
-    extra_feature_flags=["enable_schema_secrets"],
+    extra_feature_flags=["enable_schema_secrets", "enable_read_secret_rpc_handler"],
     extra_grpc_services=["secret"],
 )
 
@@ -49,6 +46,31 @@ def create_secret_with_private_acl(driver, path, value, owner):
     permissions = ydb.ModifyPermissionsSettings().change_owner(owner).clear_permissions()
     permissions.to_pb().interrupt_inheritance = True
     driver.scheme_client.modify_permissions(path, permissions)
+
+
+@pytest.mark.parametrize(
+    "ydb_cluster_configuration",
+    [
+        dict(
+            CLUSTER_CONFIG,
+            extra_feature_flags=["enable_schema_secrets"],
+            disabled_feature_flags=["enable_read_secret_rpc_handler"],
+        )
+    ],
+    scope="module",
+    ids=["flag-off"],
+)
+def test_read_rejects_all_callers_when_flag_is_off(stub, ydb_database, driver):
+    path = f"{ydb_database}/secret"
+    create_secret_with_private_acl(driver, path, "test-value", ADMIN)
+    driver.scheme_client.modify_permissions(
+        ydb_database, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CONNECT])
+    )
+
+    for token in (ADMIN, USER, None):
+        with pytest.raises(grpc.RpcError) as error:
+            read_secret(stub, ydb_database, path, token)
+        assert error.value.code() == grpc.StatusCode.FAILED_PRECONDITION
 
 
 def test_read_denied_with_database_use_only_or_without_token(stub, ydb_database, driver):
@@ -110,16 +132,25 @@ def test_cluster_administrator_cannot_read_unowned_secret_with_drop_only(stub, y
 def test_admin_read_rejects_missing_secret_and_directory(stub, ydb_database, driver):
     directory = f"{ydb_database}/directory"
     driver.scheme_client.make_directory(directory)
-    for path in (f"{ydb_database}/missing", directory):
+    for path in (f"{ydb_database}/missing", directory, "/"):
         operation = read_secret(stub, ydb_database, path, ADMIN)
         assert operation.status == ydb_status_codes_pb2.StatusIds.SCHEME_ERROR, operation.issues
         assert not operation.HasField("result")
 
     path = f"{directory}/secret"
-    create_secret_with_private_acl(driver, path, "test-value", ADMIN)
+    create_secret_with_private_acl(driver, path, "test-value", USER)
     operation = read_secret(stub, directory, path, ADMIN)
     assert operation.status == ydb_status_codes_pb2.StatusIds.BAD_REQUEST, operation.issues
     assert not operation.HasField("result")
+
+    driver.scheme_client.modify_permissions(
+        directory, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CONNECT])
+    )
+    owned = read_secret(stub, directory, path, USER)
+    assert owned.ready and owned.status == ydb_status_codes_pb2.StatusIds.SUCCESS, owned.issues
+    result = ydb_secret_pb2.ReadSecretResult()
+    assert owned.result.Unpack(result)
+    assert result.value == b"test-value"
 
 
 @pytest.mark.parametrize("value", ["test-value", ""])
@@ -153,6 +184,13 @@ def test_database_create_and_drop_are_scoped_to_one_database(
     path = f"{other_database}/secret"
     create_secret_with_private_acl(other_driver, path, "other-database-value", USER)
     driver.scheme_client.modify_permissions(
+        ydb_database, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CONNECT])
+    )
+    denied = read_secret(stub, ydb_database, path, USER)
+    assert denied.ready and denied.status == ydb_status_codes_pb2.StatusIds.UNAUTHORIZED, denied.issues
+    assert not denied.HasField("result")
+
+    driver.scheme_client.modify_permissions(
         ydb_database,
         ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CONNECT, DATABASE_CREATE, DATABASE_DROP]),
     )
@@ -171,7 +209,7 @@ def test_read_requires_both_database_permissions_after_revoke(stub, ydb_database
         ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CONNECT, DATABASE_CREATE, DATABASE_DROP]),
     )
     driver.scheme_client.modify_permissions(
-        path, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DESCRIBE_SCHEMA])
+        path, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DESCRIBE_SCHEMA, DATABASE_CREATE, DATABASE_DROP])
     )
 
     allowed = read_secret(stub, ydb_database, path, USER)

@@ -606,6 +606,45 @@ not-base64
         }
     }
 
+    Y_UNIT_TEST(EmptyPoolRecoversAfterFailedLongPoll) {
+        TPortManager ports;
+        TMockTableService table;
+        const auto tablePort = ports.GetPort();
+        auto tableServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << tablePort, table);
+        TManualEvent pending, fail, recovered;
+        TMockDiscoveryService discovery;
+        auto& snapshot = discovery.MockResults["/Root"];
+        snapshot.set_snapshot_hash("empty");
+        discovery.OnListEndpoints = [&](const auto& request) {
+            if (request.snapshot_hash() == "empty") {
+                pending.Signal();
+                fail.WaitT(TDuration::Seconds(10));
+                return grpc::Status(grpc::StatusCode::UNAVAILABLE, "discovery unavailable");
+            }
+            if (request.snapshot_hash().empty() && fail.WaitT(TDuration::Zero())) {
+                snapshot.set_snapshot_hash("restored");
+                auto* endpoint = snapshot.add_endpoints();
+                endpoint->set_address("127.0.0.1");
+                endpoint->set_port(tablePort);
+            } else if (request.snapshot_hash() == "restored") {
+                recovered.Signal();
+            }
+            return grpc::Status::OK;
+        };
+        const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
+        auto server = StartGrpcServer(address, discovery);
+        TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
+            .SetDiscoveryMode(EDiscoveryMode::Async).SetDiscoveryLongPolling(true).SetMaxQueuedRequests(1));
+        TTableClient client(driver);
+        UNIT_ASSERT(pending.WaitT(TDuration::Seconds(10)));
+        for (int i = 0; i < 2; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
+        }
+        fail.Signal();
+        UNIT_ASSERT(recovered.WaitT(TDuration::Seconds(10)));
+        UNIT_ASSERT(client.CreateSession().GetValue(TDuration::Seconds(3)).IsSuccess());
+    }
+
     Y_UNIT_TEST(UsingIpAddresses) {
         TPortManager pm;
 

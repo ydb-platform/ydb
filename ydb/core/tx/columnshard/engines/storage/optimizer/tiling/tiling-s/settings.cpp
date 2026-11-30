@@ -35,6 +35,9 @@ TConclusionStatus TSnapshotTilingSettings::Validate() const {
     if (AccumulatorPortionSizeLimit > PortionExpectedSize) {
         return TConclusionStatus::Fail("tiling-s: accumulator_portion_size_limit must not exceed portion_expected_size");
     }
+    if (MinTaskPortionsFactor > 0 && PortionExpectedSize > Max<ui64>() / MinTaskPortionsFactor) {
+        return TConclusionStatus::Fail("tiling-s: portion_expected_size times min_task_portions_factor is out of range");
+    }
     for (const auto& [name, bytes] : std::initializer_list<std::pair<const char*, ui64>>{ { "accumulator_task_bytes", AccumulatorTaskBytes },
              { "level_task_bytes", LevelTaskBytes }, { "snapshot_task_bytes", SnapshotTaskBytes } }) {
         if (bytes < static_cast<ui64>(MinTaskPortionsFactor) * PortionExpectedSize) {

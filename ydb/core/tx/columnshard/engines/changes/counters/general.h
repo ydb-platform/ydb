@@ -92,6 +92,11 @@ public:
 };
 
 class TGeneralCompactionCounters: public NColumnShard::TCommonCountersOwner {
+public:
+    /// The compaction levels that the per-level counters exist for; a level beyond them is a verify. tiling-s persists
+    /// levels up to 11 on its portions.
+    static constexpr ui32 CompactionLevelsLimit = 12;
+
 private:
     using TBase = NColumnShard::TCommonCountersOwner;
     TPortionGroupCounters RepackPortions;
@@ -120,7 +125,7 @@ public:
         , RepackInsertedPortions("INSERTED", CreateSubGroup("action", "repack"))
         , RepackCompactedPortions("COMPACTED", CreateSubGroup("action", "repack"))
     {
-        for (ui32 i = 0; i < 10; ++i) {
+        for (ui32 i = 0; i < CompactionLevelsLimit; ++i) {
             RepackPortionsFromLevel.emplace(
                 i, TPortionGroupCounters("level=" + ::ToString(i), CreateSubGroup("action", "repack").CreateSubGroup("direction", "from")));
             RepackPortionsToLevel.emplace(

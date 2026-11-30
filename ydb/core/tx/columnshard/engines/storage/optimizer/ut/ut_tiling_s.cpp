@@ -214,7 +214,7 @@ struct TFixture {
 
 }   // namespace
 
-Y_UNIT_TEST_SUITE(SnapshotTilingSettings) {
+Y_UNIT_TEST_SUITE(TilingSSettings) {
     Y_UNIT_TEST(Validate) {
         TSnapshotTilingSettings settings;
         UNIT_ASSERT_C(settings.Validate().IsSuccess(), settings.Validate().GetErrorMessage());
@@ -230,6 +230,10 @@ Y_UNIT_TEST_SUITE(SnapshotTilingSettings) {
         // The overload height must be above the trigger.
         settings.OverloadHeight = settings.TriggerHeight;
         UNIT_ASSERT(!settings.Validate().IsSuccess());
+        // A product that does not fit 64 bits is rejected, not wrapped.
+        TSnapshotTilingSettings huge;
+        huge.PortionExpectedSize = 1ULL << 60;
+        UNIT_ASSERT(!huge.Validate().IsSuccess());
     }
 
     Y_UNIT_TEST(Json) {
@@ -264,7 +268,7 @@ Y_UNIT_TEST_SUITE(SnapshotTilingSettings) {
     }
 }
 
-Y_UNIT_TEST_SUITE(SnapshotTilingPlacement) {
+Y_UNIT_TEST_SUITE(TilingSPlacement) {
     Y_UNIT_TEST(ArrivalRule) {
         struct TCase {
             TString Name;
@@ -340,7 +344,7 @@ Y_UNIT_TEST_SUITE(SnapshotTilingPlacement) {
     }
 }
 
-Y_UNIT_TEST_SUITE(SnapshotTilingBootstrap) {
+Y_UNIT_TEST_SUITE(TilingSBootstrap) {
     Y_UNIT_TEST(PlacesTheLoadedPortions) {
         struct TCase {
             TString Name;
@@ -405,7 +409,7 @@ Y_UNIT_TEST_SUITE(SnapshotTilingBootstrap) {
     }
 }
 
-Y_UNIT_TEST_SUITE(SnapshotTilingWidth) {
+Y_UNIT_TEST_SUITE(TilingSWidth) {
     Y_UNIT_TEST(CountsMaximumDisjointSubset) {
         TFixture f;
         f.Load({ Portion(1, 1'000, 1'009, 10) });
@@ -478,7 +482,7 @@ Y_UNIT_TEST_SUITE(SnapshotTilingWidth) {
     }
 }
 
-Y_UNIT_TEST_SUITE(SnapshotTilingTasks) {
+Y_UNIT_TEST_SUITE(TilingSTasks) {
     Y_UNIT_TEST(LevelTaskTakesTheStackAndHandsItOut) {
         TFixture f;
         f.Load({ Portion(1, 1'000, 1'009, 10) });
@@ -788,7 +792,7 @@ Y_UNIT_TEST_SUITE(SnapshotTilingTasks) {
     }
 }
 
-Y_UNIT_TEST_SUITE(SnapshotTilingDelay) {
+Y_UNIT_TEST_SUITE(TilingSDelay) {
     TSnapshotTilingSettings DelaySettings() {
         auto settings = TestSettings();
         settings.DelayTrigger = TDuration::Seconds(100);
@@ -920,7 +924,7 @@ Y_UNIT_TEST_SUITE(SnapshotTilingDelay) {
 }
 
 /// ALTER TABLE ... COMPACT. In these tests the delay trigger is far away: only a forced compaction makes the advance a source.
-Y_UNIT_TEST_SUITE(SnapshotTilingForcedCompaction) {
+Y_UNIT_TEST_SUITE(TilingSForcedCompaction) {
     Y_UNIT_TEST(AdvancesUpToTheMarkerAndReturnsToTheSettings) {
         TFixture f;
         f.Load({ Portion(1, 0, 9, 10) });
@@ -1077,7 +1081,7 @@ Y_UNIT_TEST_SUITE(SnapshotTilingForcedCompaction) {
     }
 }
 
-Y_UNIT_TEST_SUITE(SnapshotTilingCounters) {
+Y_UNIT_TEST_SUITE(TilingSCounters) {
     Y_UNIT_TEST(CompactedSnapshotGauges) {
         NTiling::TCounters counters;
         auto& snapshots = counters.GetCompactedSnapshotCounters();
@@ -1110,7 +1114,7 @@ Y_UNIT_TEST_SUITE(SnapshotTilingCounters) {
     }
 }
 
-Y_UNIT_TEST_SUITE(SnapshotTilingAdvance) {
+Y_UNIT_TEST_SUITE(TilingSAdvance) {
     Y_UNIT_TEST(FreeTargetIsMovedByMetadata) {
         TFixture f;
         f.Load({ Portion(1, 0, 9, 10) });
@@ -1670,7 +1674,7 @@ double Micros(const THPTimer& timer, const ui64 ops) {
 
 }   // namespace
 
-Y_UNIT_TEST_SUITE(SnapshotTilingBench) {
+Y_UNIT_TEST_SUITE(TilingSBench) {
     /// Per-call costs of the core on a shard-sized structure with the engine's key type; prints, asserts nothing tight.
     Y_UNIT_TEST(PortionChangeCostWithSimpleRowKeys) {
         NTiling::TCounters counters;

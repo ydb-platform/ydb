@@ -16,8 +16,8 @@ YQL_LAST_ABI_VERSION()
 
 SRCS(
     ut_lcbuckets_skip_level.cpp
-    ut_snapshot_tiling.cpp
     ut_tiling.cpp
+    ut_tiling_s.cpp
 )
 
 END()

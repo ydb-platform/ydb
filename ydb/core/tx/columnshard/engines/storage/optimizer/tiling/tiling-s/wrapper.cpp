@@ -5,6 +5,7 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/columnshard/blobs_action/abstract/storages_manager.h>
 #include <ydb/core/tx/columnshard/data_locks/manager/manager.h>
+#include <ydb/core/tx/columnshard/engines/changes/counters/general.h>
 #include <ydb/core/tx/columnshard/engines/changes/general_compaction.h>
 #include <ydb/core/tx/columnshard/engines/portions/portion_info.h>
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/abstract/optimizer.h>
@@ -23,6 +24,9 @@ namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling {
 namespace {
 
 using TCore = TSnapshotTiling<NArrow::TSimpleRow, TPortionInfo, TSnapshot>;
+
+// The top tree level, which a level task persists on its outputs, must have its compaction counters.
+static_assert(FIRST_TREE_LEVEL + NTiling::TILING_LAYERS_COUNT - 1 < NChanges::TGeneralCompactionCounters::CompactionLevelsLimit);
 
 TInstant CurrentInstant() {
     return HasAppData() ? AppDataVerified().TimeProvider->Now() : TInstant::Now();

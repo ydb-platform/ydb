@@ -534,6 +534,38 @@ Y_UNIT_TEST_SUITE(TRemoteEmbedder) {
         CheckEmbedding(result, 5);
     }
 
+    Y_UNIT_TEST(ReadsWrappedEmbeddingResponse) {
+        const TString body = R"({
+            "usage": {"input_tokens": 2, "prompt_tokens": 1000000},
+            "response": {
+                "data": [{"index": 0, "embedding": [5, -0.25]}],
+                "usage": {"prompt_tokens": 2}
+            }
+        })";
+        TServer server({{HTTP_OK, body}, {HTTP_OK, body}});
+        TSetup setup;
+        const auto result = setup.Scalar(server);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetElement(1).Get<ui32>(), 200);
+        CheckEmbedding(result, 5);
+        const auto rows = RunStream(setup, server, 1, 1, false, 40);
+        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].GetElement(2).Get<ui32>(), 200);
+        CheckEmbedding(rows[0], 5);
+        UNIT_ASSERT_VALUES_EQUAL(server.Requests().size(), 2);
+    }
+
+    Y_UNIT_TEST(RejectsAmbiguousEmbeddingResponse) {
+        TServer server({{HTTP_OK, R"({
+            "data": [{"index": 0, "embedding": [5, -0.25]}],
+            "response": {"data": [{"index": 0, "embedding": [6, -0.25]}]}
+        })"}});
+        TSetup setup;
+        const auto result = setup.Scalar(server, 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetElement(1).Get<ui32>(), 502);
+        UNIT_ASSERT_VALUES_EQUAL(EmbeddingSize(result), 0);
+        UNIT_ASSERT_VALUES_EQUAL(server.Requests().size(), 1);
+    }
+
     Y_UNIT_TEST(AcceptsChunkedResponse) {
         TServer server({{.Status = HTTP_OK, .Body = {}, .RawResponse = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
                                                                        "2c\r\n"

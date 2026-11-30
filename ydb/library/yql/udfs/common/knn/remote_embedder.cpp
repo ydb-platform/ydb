@@ -70,12 +70,16 @@ namespace {
             return SeenData_ && RowCount_ == Embeddings.size();
         }
 
+        ui64 GetPromptTokens() const {
+            return DataFromResponse_ ? ResponsePromptTokens_ : PromptTokens_;
+        }
+
         TVector<TString> Embeddings;
-        ui64 PromptTokens = 0;
 
     private:
         enum class EField { Ignore,
                             Root,
+                            Response,
                             Data,
                             Item,
                             Index,
@@ -102,6 +106,12 @@ namespace {
             Key_ = EField::Ignore;
             switch (Stack_[Depth_ - 1]) {
                 case EField::Root:
+                    if (key == "response") {
+                        Key_ = EField::Response;
+                        break;
+                    }
+                    [[fallthrough]];
+                case EField::Response:
                     if (key == "data") {
                         Key_ = EField::Data;
                     } else if (key == "usage") {
@@ -145,6 +155,7 @@ namespace {
                     CurrentEmbedding_.clear();
                     [[fallthrough]];
                 case EField::Root:
+                case EField::Response:
                 case EField::Usage:
                     return Push(field);
                 case EField::Ignore:
@@ -159,7 +170,11 @@ namespace {
             const auto field = NextField();
             switch (field) {
                 case EField::Data:
-                    return !std::exchange(SeenData_, true) && Push(field);
+                    if (std::exchange(SeenData_, true)) {
+                        return false;
+                    }
+                    DataFromResponse_ = Stack_[Depth_ - 1] == EField::Response;
+                    return Push(field);
                 case EField::Embedding:
                     if (!CurrentEmbedding_.empty() || RemainingBytes_ < HeaderLen || !Push(field)) {
                         return false;
@@ -168,6 +183,7 @@ namespace {
                     Serializer_.emplace(&EmbeddingOutput_);
                     return true;
                 case EField::Ignore:
+                case EField::Response:
                 case EField::Usage:
                 case EField::PromptTokens:
                     return Push(EField::Ignore);
@@ -223,7 +239,11 @@ namespace {
                 case EField::Coordinate:
                     return AddCoordinate(numeric);
                 case EField::PromptTokens:
-                    PromptTokens = unsignedValue.value_or(0);
+                    if (Stack_[Depth_ - 2] == EField::Response) {
+                        ResponsePromptTokens_ = unsignedValue.value_or(0);
+                    } else {
+                        PromptTokens_ = unsignedValue.value_or(0);
+                    }
                     return true;
                 default:
                     return CanIgnore(field);
@@ -231,7 +251,7 @@ namespace {
         }
 
         static bool CanIgnore(EField field) {
-            return field == EField::Ignore || field == EField::Usage || field == EField::PromptTokens;
+            return field == EField::Ignore || field == EField::Response || field == EField::Usage || field == EField::PromptTokens;
         }
 
         bool OnInteger(long long value) override {
@@ -261,6 +281,9 @@ namespace {
         size_t Depth_ = 0;
         EField Key_ = EField::Ignore;
         bool SeenData_ = false;
+        bool DataFromResponse_ = false;
+        ui64 PromptTokens_ = 0;
+        ui64 ResponsePromptTokens_ = 0;
         size_t RowCount_ = 0;
         size_t RemainingBytes_ = MaxEmbeddingBytes;
         size_t VectorBytes_ = 0;
@@ -388,8 +411,8 @@ namespace {
             if (!NJson::ReadJson(&input, &config, &parser) || !parser.Complete()) {
                 return {InvalidResponse, {}};
             }
-            if (TokensPerSecond_ && parser.PromptTokens > estimatedTokens) {
-                const auto extraTokens = parser.PromptTokens - estimatedTokens;
+            if (TokensPerSecond_ && parser.GetPromptTokens() > estimatedTokens) {
+                const auto extraTokens = parser.GetPromptTokens() - estimatedTokens;
                 if (extraTokens >= TokensPerSecond_ * BatchTimeout.Seconds()) {
                     return {InvalidResponse, {}};
                 }

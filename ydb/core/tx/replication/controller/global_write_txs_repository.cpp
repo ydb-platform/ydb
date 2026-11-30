@@ -7,7 +7,11 @@ namespace NKikimr::NReplication::NController {
 
 using Schema = TControllerSchema;
 
-std::optional<TMap<TRowVersion, ui64>> TGlobalWriteTxsRepository::Load(NIceDb::TNiceDb& db) {
+std::optional<TGlobalWriteTxs> TGlobalWriteTxsRepository::Load(
+    NIceDb::TNiceDb& db,
+    const TGlobalWriteTxsConfig& config,
+    TWriteTxIdPool::TPtr writeTxIdPool)
+{
     auto rowset = db.Table<Schema::TxIds>().Select();
     if (!rowset.IsReady()) {
         return std::nullopt;
@@ -29,11 +33,11 @@ std::optional<TMap<TRowVersion, ui64>> TGlobalWriteTxsRepository::Load(NIceDb::T
         }
     }
 
-    return versionToWriteTxId;
+    return TGlobalWriteTxs(config, std::move(writeTxIdPool), std::move(versionToWriteTxId));
 }
 
 void TGlobalWriteTxsRepository::SaveChanges(NIceDb::TNiceDb& db, TGlobalWriteTxs& writeTxs) {
-    const auto changes = writeTxs.TakeChanges();
+    const auto changes = writeTxs.ExtractChanges();
     for (const auto& version : changes.Deleted) {
         db.Table<Schema::TxIds>().Key(version.Step, version.TxId).Delete();
     }

@@ -223,7 +223,7 @@ void TController::Reset() {
     ReplicationsByPathId.clear();
     UpdateLagCounters();
     UnresolvedDatabaseReplications.clear();
-    GlobalWriteTxs.ClearOpenWriteTxs();
+    GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, WriteTxIdPool);
     CommittedVersions.clear();
     Workers.clear();
     LagExpiryQueue.Clear();

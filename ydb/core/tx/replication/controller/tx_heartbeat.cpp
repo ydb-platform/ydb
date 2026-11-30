@@ -45,7 +45,9 @@ bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
 }
 
 bool TController::HasPendingTargetFlushTxId(const TSchemaBarrier& barrier) const {
-    return GlobalWriteTxs.HasUncommittedWriteTxs(barrier.TargetFlushTxIds);
+    return AnyOf(GlobalWriteTxs.GetOpenWriteTxs(), [&barrier](const auto& assigned) {
+        return ::Find(barrier.TargetFlushTxIds, assigned.second) != barrier.TargetFlushTxIds.end();
+    });
 }
 
 bool TController::BlocksGlobalCommit(const TSchemaBarrier& barrier) const {
@@ -178,7 +180,7 @@ public:
             return true; // global consistency is temporarily degraded
         }
 
-        const auto nextWriteTx = Self->GlobalWriteTxs.FindNextWriteTxToCommit();
+        const auto nextWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
         if (!nextWriteTx) {
             return true; // nothing to commit
         }
@@ -268,7 +270,7 @@ public:
             return true;
         }
 
-        const auto committingWriteTx = Self->GlobalWriteTxs.FindNextWriteTxToCommit();
+        const auto committingWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
         Y_ABORT_UNLESS(committingWriteTx);
         Y_ABORT_UNLESS(committingWriteTx->WriteTxId == Self->CommittingTxId);
         const auto writeTxEnd = committingWriteTx->Version;
@@ -304,9 +306,9 @@ public:
             NIceDb::TUpdate<Schema::Replications::CommittedStep>(frontier.Step),
             NIceDb::TUpdate<Schema::Replications::CommittedTxId>(frontier.TxId)
         );
-        Self->GlobalWriteTxs.RemoveCommittedWriteTx(Self->CommittingTxId);
+        Self->GlobalWriteTxs.ConfirmWriteTxCommit(Self->CommittingTxId);
         TGlobalWriteTxsRepository::SaveChanges(db, Self->GlobalWriteTxs);
-        const auto nextWriteTx = Self->GlobalWriteTxs.FindNextWriteTxToCommit();
+        const auto nextWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
         Self->CommittingTxId = 0;
         if (Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
             return true;
@@ -344,7 +346,7 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
-        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.CountOpenWriteTxs();
+        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetOpenWriteTxs().size();
 
         if (CommitProposal && !Self->ReplicationsWithSourceOffsetMismatch.empty()) {
             Self->CommittingTxId = 0;

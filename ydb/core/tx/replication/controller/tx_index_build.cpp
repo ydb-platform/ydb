@@ -190,7 +190,7 @@ class TController::TTxIndexBuild: public TTxBase {
                 const bool global = build.GetPhase() != TBuild::FILLING && version >= join;
                 ui64 txId = 0;
                 if (global) {
-                    const auto writeTx = Self->GlobalWriteTxs.AssignIndexBuildWriteTx(end, join, Self->CommittingTxId);
+                    const auto writeTx = Self->GlobalWriteTxs.AssignIndexWriteTx(end, join, Self->CommittingTxId);
                     TGlobalWriteTxsRepository::SaveChanges(db, Self->GlobalWriteTxs);
                     if (writeTx) {
                         end = writeTx->Version;
@@ -222,8 +222,8 @@ class TController::TTxIndexBuild: public TTxBase {
                         }
                     }
 
-                    if (!txId && Self->GlobalWriteTxs.CountFreeWriteTxIds() > 0 && build.AssignmentsSize() < MaxOpenTxIds) {
-                        txId = *Self->GlobalWriteTxs.TakeFreeWriteTxId();
+                    if (!txId && Self->WriteTxIdPool->Count() > 0 && build.AssignmentsSize() < MaxOpenTxIds) {
+                        txId = *Self->WriteTxIdPool->Extract();
                         auto& assigned = *build.AddAssignments();
                         end.ToProto(assigned.MutableVersion());
                         assigned.SetWriteTxId(txId);
@@ -329,25 +329,26 @@ class TController::TTxIndexBuild: public TTxBase {
                 continue;
             }
 
-            if (build.GetPhase() == TBuild::FILLING && heartbeat > maxVersion && Self->GlobalWriteTxs.CountFreeWriteTxIds() > 0) {
+            if (build.GetPhase() == TBuild::FILLING && heartbeat > maxVersion && Self->WriteTxIdPool->Count() > 0) {
                 const auto interval = GetCommitInterval(*replication);
                 // Every already issued interval ends before or at C. Taking
                 // the next boundary after the last global interval also
                 // excludes an already proposed commit, including after reboot.
                 auto join = Max(IntervalEnd(heartbeat, interval),
                     IntervalEnd(Self->CommittedVersions[key.first], interval));
-                if (const auto openWriteTxs = Self->GlobalWriteTxs.GetOpenWriteTxs(); !openWriteTxs.empty()) {
-                    join = Max(join, IntervalEnd(openWriteTxs.back().Version, interval));
+                if (const auto& openWriteTxs = Self->GlobalWriteTxs.GetOpenWriteTxs(); !openWriteTxs.empty()) {
+                    join = Max(join, IntervalEnd(openWriteTxs.rbegin()->first, interval));
                 }
 
                 for (const auto& assigned : build.GetAssignments()) {
                     join = Max(join, TRowVersion::FromProto(assigned.GetVersion()));
                 }
-                join.ToProto(build.MutableJoinVersion());
-                build.SetPhase(TBuild::JOINING);
-                Self->GlobalWriteTxs.OpenWriteTx(join); // Force the first joint commit even with no further data.
-                TGlobalWriteTxsRepository::SaveChanges(db, Self->GlobalWriteTxs);
-                Self->SaveIndexBuild(db, key, build);
+                if (Self->GlobalWriteTxs.StartIndexJoin(join)) { // Force the first joint commit even with no further data.
+                    join.ToProto(build.MutableJoinVersion());
+                    build.SetPhase(TBuild::JOINING);
+                    TGlobalWriteTxsRepository::SaveChanges(db, Self->GlobalWriteTxs);
+                    Self->SaveIndexBuild(db, key, build);
+                }
             }
 
             if (build.AssignmentsSize()) {

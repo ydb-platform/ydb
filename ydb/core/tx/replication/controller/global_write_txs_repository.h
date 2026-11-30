@@ -10,7 +10,10 @@ namespace NKikimr::NReplication::NController {
 
 class TGlobalWriteTxsRepository {
 public:
-    static std::optional<TMap<TRowVersion, ui64>> Load(NIceDb::TNiceDb& db);
+    static std::optional<TGlobalWriteTxs> Load(
+        NIceDb::TNiceDb& db,
+        const TGlobalWriteTxsConfig& config,
+        TWriteTxIdPool::TPtr writeTxIdPool);
     static void SaveChanges(NIceDb::TNiceDb& db, TGlobalWriteTxs& writeTxs);
 };
 

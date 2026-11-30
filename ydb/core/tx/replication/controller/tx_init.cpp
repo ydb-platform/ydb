@@ -207,12 +207,12 @@ class TController::TTxInit: public TTxBase {
     }
 
     bool LoadTxIds(NIceDb::TNiceDb& db) {
-        auto versionToWriteTxId = TGlobalWriteTxsRepository::Load(db);
-        if (!versionToWriteTxId) {
+        auto writeTxs = TGlobalWriteTxsRepository::Load(db, GlobalWriteTxsConfig, Self->WriteTxIdPool);
+        if (!writeTxs) {
             return false;
         }
 
-        Self->GlobalWriteTxs.RestoreWriteTxs(std::move(*versionToWriteTxId));
+        Self->GlobalWriteTxs = std::move(*writeTxs);
         return true;
     }
 

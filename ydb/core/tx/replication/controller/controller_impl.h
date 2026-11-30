@@ -59,6 +59,8 @@ private:
     // TODO(ilnaz): configurable
     static constexpr ui64 MaxOpenTxIds = 5;
     static constexpr ui64 MinAllocatedTxIds = 3;
+    static constexpr TGlobalWriteTxsConfig GlobalWriteTxsConfig{.MaxOpenWriteTxs = MaxOpenTxIds};
+    static constexpr TWriteTxIdPoolConfig WriteTxIdPoolConfig{.MinFreeWriteTxIds = MinAllocatedTxIds};
 
     enum class ESchemaBarrierPhase: ui8 {
         Collecting = 1,
@@ -369,6 +371,7 @@ private:
 
     TActorId TxAllocatorClient;
     bool AllocateTxIdInFlight = false;
+    TWriteTxIdPool::TPtr WriteTxIdPool = MakeIntrusive<TWriteTxIdPool>(WriteTxIdPoolConfig); // got from tx allocator
     TMap<std::pair<ui64, ui64>, NKikimrReplication::TIndexBuildState> IndexBuilds;
     THashMap<TWorkerId, NKikimrReplication::TIndexBuildProgress> IndexBuildProgress;
     TDeque<TEvService::TEvIndexBuildProgress::TPtr> PendingIndexBuildProgress;
@@ -378,7 +381,7 @@ private:
     THashMap<std::pair<ui64, ui64>, TActorId> IndexReadyActors;
     bool IndexBuildTxInFlight = false;
     TMap<ui64, TRowVersion> CommittedVersions; // Completed global frontier per replication.
-    TGlobalWriteTxs GlobalWriteTxs{TGlobalWriteTxsConfig{.MaxOpenWriteTxs = MaxOpenTxIds}};
+    TGlobalWriteTxs GlobalWriteTxs{GlobalWriteTxsConfig, WriteTxIdPool}; // tx ids assigned to version
     TMap<TRowVersion, THashSet<ui32>> PendingTxId;
     bool AssignTxIdInFlight = false;
 

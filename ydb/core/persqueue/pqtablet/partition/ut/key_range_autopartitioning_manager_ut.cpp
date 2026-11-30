@@ -118,8 +118,8 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldIgnoreKeysOutsidePartitionRan
     // given
     SetPartition(MakeRange(100, 300), 1);
     auto manager = CreateManager();
-    WriteKeys(*manager, 50, 51, 1024);
     WriteKeys(*manager, 150, 151, 16);
+    WriteKeys(*manager, 200, 201, 16);
     WriteKeys(*manager, 250, 251, 16);
     WriteKeys(*manager, 300, 301, 1024);
 
@@ -128,7 +128,21 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldIgnoreKeysOutsidePartitionRan
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(150).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(200).GetBuffer());
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenMedianIsPartitionLowerBound) {
+    // given
+    SetPartition(MakeRange(100, 300), 1);
+    auto manager = CreateManager();
+    WriteKeys(*manager, 100, 101, 1024);
+    WriteKeys(*manager, 200, 201, 16);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldOrderKeysByTypeWhenBytesOrderDiffers) {

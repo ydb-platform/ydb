@@ -3197,10 +3197,17 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         const auto rowsBefore = ReadAllAsBatch(runtime, tableId, readSnapshot, schema)->num_rows();
         UNIT_ASSERT_VALUES_EQUAL(rowsBefore, 75 * 1000);
 
+        // The schemeshard's request carries the forced compaction's id; without one the shard answers NOT_NEEDED at once.
+        const auto compactRequest = [&](const ui64 forcedCompactionTxId) {
+            auto request = std::make_unique<TEvDataShard::TEvCompactTable>(/*ownerId=*/1, tableId);
+            request->Record.SetTxId(forcedCompactionTxId);
+            return request.release();
+        };
+
         // Compaction enabled: the level task and the metadata moves run, and the held forced request is answered OK once
         // nothing is left outside the line.
         csControllerGuard->EnableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCompactTable(/*ownerId=*/1, tableId));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, compactRequest(1));
         TEvDataShard::TEvCompactTableResult::TPtr ev;
         for (int i = 0; i < 120 && !ev; ++i) {
             ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new NColumnShard::TEvPrivate::TEvPeriodicWakeup(true));
@@ -3213,14 +3220,14 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         UNIT_ASSERT_GE(csControllerGuard->GetCompactionStartedCounter().Val(), 2);
         UNIT_ASSERT_VALUES_EQUAL(ReadAllAsBatch(runtime, tableId, readSnapshot, schema)->num_rows(), rowsBefore);
 
-        // After a restart the planner is rebuilt from the portions: everything is in the line, the forced request is
-        // answered at once, and the data is intact.
+        // After a restart the planner is rebuilt from the portions: everything is in the line, a new forced request has
+        // nothing to wait for and is answered NOT_NEEDED at once, and the data is intact.
         RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         UNIT_ASSERT_VALUES_EQUAL(ReadAllAsBatch(runtime, tableId, readSnapshot, schema)->num_rows(), rowsBefore);
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCompactTable(/*ownerId=*/1, tableId));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, compactRequest(2));
         auto afterRestart = runtime.GrabEdgeEvent<TEvDataShard::TEvCompactTableResult>(sender);
         UNIT_ASSERT(afterRestart);
-        UNIT_ASSERT_VALUES_EQUAL(afterRestart->Get()->Record.GetStatus(), NKikimrTxDataShard::TEvCompactTableResult::OK);
+        UNIT_ASSERT_VALUES_EQUAL(afterRestart->Get()->Record.GetStatus(), NKikimrTxDataShard::TEvCompactTableResult::NOT_NEEDED);
 
         // A fresh portion with a key range of its own is not old enough for the line (decision 7) and waits on level 2;
         // once settled, the advance moves it into the line by metadata, the one task of decision 26 that reads no blobs,
@@ -3235,7 +3242,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             lastPlanStep = planStep;
         }
         const auto startedBeforeMove = csControllerGuard->GetCompactionStartedCounter().Val();
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCompactTable(/*ownerId=*/1, tableId));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, compactRequest(3));
         TEvDataShard::TEvCompactTableResult::TPtr afterMove;
         for (int i = 0; i < 120 && !afterMove; ++i) {
             ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new NColumnShard::TEvPrivate::TEvPeriodicWakeup(true));

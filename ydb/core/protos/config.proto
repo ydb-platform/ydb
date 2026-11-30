@@ -2694,7 +2694,6 @@ message TImmediateControlsConfig {
             DefaultValue: 1 }];
     }
     optional TViewerControls ViewerControls = 24;
-
 };
 
 message TMeteringConfig {

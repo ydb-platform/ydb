@@ -230,7 +230,7 @@ namespace NKikimr::NDetailedMetrics {
         : TDynamicCountersPage(path, title, root)
         , Root(std::move(root))
         , Limit(limit)
-        , OversizedRollups(Root->GetSubgroup("counters", "utils")->GetSubgroup("subsystem", "mon")
+        , OversizedRollups(Root->GetSubgroup("counters", "utils")->GetSubgroup("subsystem", "detailed_metrics")
             ->GetCounter("DetailedMetricsRollupBudgetExceeded", true))
     {}
 

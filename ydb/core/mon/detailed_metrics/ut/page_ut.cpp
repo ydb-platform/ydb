@@ -41,15 +41,19 @@ namespace NKikimr::NDetailedMetrics {
                 group->GetNamedCounter("name", "leaf", true)->Set(17);
             }
 
-            TVector<TMetricData> Pull(ui64 limit, const TString& path = "/counters=ydb_detailed/spack",
-                    const TString& uri = "/counters/counters=ydb_detailed/spack") {
+            TString Response(ui64 limit, const TString& path, const TString& uri) {
                 TDetailedCountersPage page("counters", "Counters", Root, limit);
                 TStringStream out;
                 TRequest request(&out, path, uri);
                 page.Output(request);
                 const auto endHeaders = out.Str().find("\r\n\r\n");
                 UNIT_ASSERT_UNEQUAL(endHeaders, TString::npos);
-                const TString body = out.Str().substr(endHeaders + 4);
+                return out.Str().substr(endHeaders + 4);
+            }
+
+            TVector<TMetricData> Pull(ui64 limit, const TString& path = "/counters=ydb_detailed/spack",
+                    const TString& uri = "/counters/counters=ydb_detailed/spack") {
+                const TString body = Response(limit, path, uri);
                 TStringInput wire(body);
                 TCollectingConsumer decoded;
                 DecodeSpackV1(&wire, &decoded);
@@ -111,10 +115,25 @@ namespace NKikimr::NDetailedMetrics {
             UNIT_ASSERT_VALUES_EQUAL(scrape.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(Leaves(scrape), 0);
             UNIT_ASSERT_VALUES_EQUAL(f.Pull(1).size(), 1);
-            auto floor = f.Root->FindSubgroup("counters", "utils")->FindSubgroup("subsystem", "mon")
+            auto floor = f.Root->FindSubgroup("counters", "utils")->FindSubgroup("subsystem", "detailed_metrics")
                 ->FindCounter("DetailedMetricsRollupBudgetExceeded");
             UNIT_ASSERT(floor && floor->Val() == 1);
-            UNIT_ASSERT_VALUES_EQUAL(f.Pull(0, "/counters=ydb_detailed/spack", "/counters/counters=ydb_detailed/spack").size(), 1);
+        }
+
+        Y_UNIT_TEST(PublicFormatsFoldWhileDirectInspectionShowsLeaves) {
+            TFixture f;
+            const auto project = f.Root->FindSubgroup("counters", "ydb_detailed")->GetSubgroup("monitoring_project_id", "p");
+            auto table = f.AddTable(project->GetSubgroup("database", "A"));
+            f.AddLeaf(table, 1);
+            const auto detail = f.Pull(0, "/counters=ydb_detailed/monitoring_project_id=p/spack");
+            UNIT_ASSERT_VALUES_EQUAL(Leaves(detail), 1);
+            for (const TString format : {"json", "prometheus"}) {
+                const TString path = "/counters=ydb_detailed/name_label=name/" + format;
+                const auto folded = f.Response(0, path, "/counters" + path);
+                UNIT_ASSERT_C(folded.Contains("rows") && !folded.Contains("tablet_id"), folded);
+                const auto published = f.Response(10000, path, "/counters" + path);
+                UNIT_ASSERT_C(published.Contains("tablet_id"), published);
+            }
         }
 
         Y_UNIT_TEST(WholeReportVisibilityAndCumulativeValues) {

@@ -77,12 +77,37 @@ bool IsChecksumRecord(const NChangeExchange::IChangeRecord& record) {
     return record.GetKind() == EKind::CdcChecksumCheckpoint || record.GetKind() == EKind::CdcChecksumResult;
 }
 
+// The stream sender and its partition writers share a mailbox. Writers see the
+// most recent membership even for records queued before the refresh.
+struct TTopicLayout {
+    TPathId TopicId;
+    THashMap<ui32, ui64> PartitionToShard;
+    ui64 MembershipVersion = 0;
+
+    void Update(const TPathId& topicId, const NKikimrSchemeOp::TPersQueueGroupDescription& description) {
+        THashMap<ui32, ui64> active;
+        for (const auto& partition : description.GetPartitions()) {
+            if (partition.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active) {
+                active.emplace(partition.GetPartitionId(), partition.GetTabletId());
+            }
+        }
+        if (TopicId != topicId || PartitionToShard.size() != active.size() || AnyOf(active, [&](const auto& partition) {
+                return !PartitionToShard.contains(partition.first);
+            })) {
+            ++MembershipVersion;
+        }
+        TopicId = topicId;
+        PartitionToShard.swap(active);
+    }
+};
+
 // All partitions of a broadcast share this record. A redelivery gets a new validation.
 class TValidatedChecksum final: public TChangeRecord {
 public:
-    TValidatedChecksum(
-        const TChangeRecord& record, const TPathId& topicId, const THashMap<ui32, ui64>& active, IChangeRecordSerializer& serializer)
+    TValidatedChecksum(const TChangeRecord& record, std::shared_ptr<const TTopicLayout> layout, IChangeRecordSerializer& serializer)
         : TChangeRecord(record)
+        , Layout(std::move(layout))
+        , MembershipVersion(Layout->MembershipVersion)
     {
         NKikimrChangeExchange::TChangeRecord proto;
         record.Serialize(proto);
@@ -92,28 +117,23 @@ public:
         if (checkpoint && stream) {
             Members.insert(stream->GetPartitionIds().begin(), stream->GetPartitionIds().end());
         }
-        if (stream && TPathId::FromProto(stream->GetTopicId()) == topicId &&
-            (!checkpoint || (Members.size() == active.size() && AllOf(Members, [&](ui32 id) {
-                return active.contains(id);
+        if (stream && TPathId::FromProto(stream->GetTopicId()) == Layout->TopicId &&
+            (!checkpoint || (Members.size() == Layout->PartitionToShard.size() && AllOf(Members, [&](ui32 id) {
+                return Layout->PartitionToShard.contains(id);
             })))) {
             serializer.Serialize(Command, record);
             return;
         }
 
-        NKikimrChangeExchange::TCdcChecksumResult failure;
-        *failure.MutableMeta() = metadata;
-        failure.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
-        failure.AddIssues()->set_message("Changefeed partition layout changed during delivery");
-        const auto result = TChangeRecordBuilder(EKind::CdcChecksumResult)
-                                .WithOrder(record.GetOrder())
-                                .WithStep(record.GetStep())
-                                .WithTxId(record.GetTxId())
-                                .WithBody(failure.SerializeAsString())
-                                .Build();
-        serializer.Serialize(Command, *result);
+        SetLayoutFailure(metadata, serializer);
     }
 
-    bool PrepareWrite(ui32 partitionId, NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd) const {
+    bool PrepareWrite(ui32 partitionId, NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd, IChangeRecordSerializer& serializer) {
+        if (Command.HasSchemaChange() && MembershipVersion != Layout->MembershipVersion) {
+            NKikimrChangeExchange::TChangeRecord proto;
+            Serialize(proto);
+            SetLayoutFailure(proto.GetCdcChecksumCheckpoint().GetMeta(), serializer);
+        }
         cmd = Command;
         if (GetKind() == EKind::CdcChecksumCheckpoint) {
             if (cmd.HasSchemaChange()) {
@@ -133,6 +153,23 @@ public:
     }
 
 private:
+    void SetLayoutFailure(const NKikimrChangeExchange::TCdcChecksumMetadata& metadata, IChangeRecordSerializer& serializer) {
+        NKikimrChangeExchange::TCdcChecksumResult failure;
+        *failure.MutableMeta() = metadata;
+        failure.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
+        failure.AddIssues()->set_message("Changefeed partition layout changed during delivery");
+        const auto result = TChangeRecordBuilder(EKind::CdcChecksumResult)
+                                .WithOrder(GetOrder())
+                                .WithStep(GetStep())
+                                .WithTxId(GetTxId())
+                                .WithBody(failure.SerializeAsString())
+                                .Build();
+        Command.Clear();
+        serializer.Serialize(Command, *result);
+    }
+
+    const std::shared_ptr<const TTopicLayout> Layout;
+    const ui64 MembershipVersion;
     THashSet<ui32> Members;
     NKikimrClient::TPersQueuePartitionRequest::TCmdWrite Command;
 };
@@ -216,7 +253,7 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
         const auto& records = ev->Get()->Records;
         NKikimrClient::TPersQueueRequest request;
         for (const auto& recordPtr : records) {
-            const auto& record = *recordPtr;
+            auto& record = *recordPtr;
             const auto seqNo = static_cast<i64>(record.GetOrder());
 
             if (seqNo <= MaxSeqNo) {
@@ -225,7 +262,7 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
 
             auto& cmd = *request.MutablePartitionRequest()->AddCmdWrite();
             if (IsChecksumRecord(record)) {
-                if (!static_cast<const TValidatedChecksum&>(record).PrepareWrite(PartitionId, cmd)) {
+                if (!static_cast<TValidatedChecksum&>(record).PrepareWrite(PartitionId, cmd, *Serializer)) {
                     return Leave();
                 }
             } else {
@@ -706,7 +743,7 @@ class TCdcChangeSenderMain
         }
 
         const auto topicVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
-        if (TopicVersion && TopicVersion == topicVersion) {
+        if (TopicVersion && TopicVersion == topicVersion && Layout->TopicId == TopicPathId) {
             // PQ may have retired a partition before SchemeCache received the new layout.
             // Recreate the writer now and space out lookups if it fails again.
             EarliestLayoutRefresh = TActivationContext::Monotonic() + ResolveRetryInterval;
@@ -716,13 +753,6 @@ class TCdcChangeSenderMain
 
         const auto& pqDesc = entry.PQGroupInfo->Description;
         const auto& pqConfig = pqDesc.GetPQTabletConfig();
-
-        PartitionToShard.clear();
-        for (const auto& partition : pqDesc.GetPartitions()) {
-            if (NKikimrPQ::ETopicPartitionStatus::Active == partition.GetStatus()) {
-                PartitionToShard.emplace(partition.GetPartitionId(), partition.GetTabletId());
-            }
-        }
 
         const bool topicAutoPartitioning = IsTopicAutoPartitioningEnabled(pqConfig.GetPartitionStrategy().GetPartitionStrategyType());
         if (!topicAutoPartitioning && !entry.PQGroupInfo->Schema) {
@@ -748,6 +778,7 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
+        Layout->Update(TopicPathId, pqDesc);
         TopicVersion = topicVersion;
         EarliestLayoutRefresh = TMonotonic::Zero();
         CreateSenders(partitionIds);
@@ -760,8 +791,7 @@ class TCdcChangeSenderMain
             const auto serializer = CreateCdcStreamSerializer(Stream, DataShard.TabletId);
             auto records = std::exchange(ValidatingChecksums, {});
             for (auto& record : records) {
-                record =
-                    MakeIntrusive<TValidatedChecksum>(static_cast<const TChangeRecord&>(*record), TopicPathId, PartitionToShard, *serializer);
+                record = MakeIntrusive<TValidatedChecksum>(static_cast<const TChangeRecord&>(*record), Layout, *serializer);
             }
             ProcessRecords(std::move(records));
         }
@@ -794,8 +824,8 @@ class TCdcChangeSenderMain
     }
 
     IActor* CreateSender(ui64 partitionId) const override {
-        Y_ENSURE(PartitionToShard.contains(partitionId));
-        const auto shardId = PartitionToShard.at(partitionId);
+        Y_ENSURE(Layout->PartitionToShard.contains(partitionId));
+        const auto shardId = Layout->PartitionToShard.at(partitionId);
         return new TCdcChangeSenderPartition(SelfId(), DataShard, partitionId, shardId, Stream);
     }
 
@@ -925,7 +955,7 @@ private:
     ui64 TopicVersion;
     TMonotonic EarliestLayoutRefresh;
     THolder<NKikimr::TKeyDesc> KeyDesc;
-    THashMap<ui32, ui64> PartitionToShard;
+    const std::shared_ptr<TTopicLayout> Layout = std::make_shared<TTopicLayout>();
     TVector<NChangeExchange::IChangeRecord::TPtr> PendingChecksums;
     TVector<NChangeExchange::IChangeRecord::TPtr> ValidatingChecksums;
 

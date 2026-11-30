@@ -442,14 +442,25 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
                         << ", state# " << static_cast<ui32>(index.GetState()));
                 }
 
-                // Keep in sync with TSchemeShard::TTxRunConditionalErase::FillVectorIndexes:
-                // a vector index is only erased once its level table is complete
-                // (Ready or WriteOnly), not while it is still being built.
-                if (index.GetType() == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
-                    && index.GetState() != NKikimrSchemeOp::EIndexStateReady
-                    && index.GetState() != NKikimrSchemeOp::EIndexStateWriteOnly)
-                {
-                    continue;
+                // Keep in sync with TSchemeShard::TTxRunConditionalErase::FillVectorIndexes
+                if (index.GetType() == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
+                    if (index.GetState() == NKikimrSchemeOp::EIndexStateWriteOnly) {
+                        // WriteOnly indexes are unsafe until consistent build is enabled
+                        if (!AppData()->FeatureFlags.GetEnableConsistentVectorIndexBuild()) {
+                            return SchemeError(TStringBuilder() << "Rejecting unfinished vector index"
+                                << ": tableId# " << tableId
+                                << ", name# " << index.GetName()
+                                << ", state# " << static_cast<ui32>(index.GetState()));
+                        }
+                        // ...but otherwise they're fine
+                    } else if (index.GetState() != NKikimrSchemeOp::EIndexStateReady) {
+                        continue;
+                    }
+                    const auto& vectorDescription = index.GetVectorIndexKmeansTreeDescription().GetSettings();
+                    if (vectorDescription.has_autoupdate() &&
+                        !vectorDescription.autoupdate()) {
+                        continue;
+                    }
                 }
 
                 // Indexes that do not support TTL are not erased here.
@@ -626,7 +637,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
 
         Request = ev;
 
-        const auto& record = ev->Get()->Record;
+        const auto& record = Request->Get()->Record;
 
         switch (record.GetConditionCase()) {
         case NKikimrTxDataShard::TEvEraseRowsRequest::kExpiration:

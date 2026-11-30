@@ -470,6 +470,21 @@ private:
 
 }; // TIndexedCondEraseScan
 
+static TLimits IndexedLimits(const TLimits& orig, const TVectorIndexes& vectorIndexes) {
+    ui32 maxOverlap = 1;
+    for (auto& index: vectorIndexes) {
+        if (index.OverlapClusters > maxOverlap) {
+            maxOverlap = index.OverlapClusters;
+        }
+    }
+    if (maxOverlap > 1) {
+        TLimits limits = orig;
+        limits.SetBatchMaxBytes(orig.GetBatchMaxBytes() / maxOverlap);
+        return limits;
+    }
+    return orig;
+}
+
 IScan* CreateCondEraseScan(
         TDataShard* ds, const TActorId& replyTo, const TString& databaseName, const TTableId& tableId, ui64 txId,
         THolder<IEraseRowsCondition> condition, const TLimits& limits, TIndexes indexes, TVectorIndexes vectorIndexes)
@@ -477,14 +492,12 @@ IScan* CreateCondEraseScan(
     Y_ENSURE(ds);
     Y_ENSURE(condition.Get());
 
-    if (!AppData()->FeatureFlags.GetEnableVectorIndexTtl()) {
-        vectorIndexes.clear();
-    }
     if (!indexes && vectorIndexes.empty()) {
         return new TCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition), limits);
     } else {
-        return new TIndexedCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition), limits,
-            std::move(indexes), std::move(vectorIndexes));
+        auto indexedLimits = IndexedLimits(limits, vectorIndexes);
+        return new TIndexedCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition),
+            indexedLimits, std::move(indexes), std::move(vectorIndexes));
     }
 }
 
@@ -655,14 +668,16 @@ void TDataShard::Handle(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev, 
 
                 if (column != userTable->Columns.end()) {
                     TString error;
-                    if (CheckUnit(column->second.Type, record.GetExpiration().GetColumnUnit(), error)) {
+                    if (!CheckUnit(column->second.Type, record.GetExpiration().GetColumnUnit(), error)) {
+                        badRequest(error);
+                    } else if (record.VectorIndexesSize() && !AppData()->FeatureFlags.GetEnableVectorIndexTtl()) {
+                        badRequest("EnableVectorIndexTtl is disabled");
+                    } else {
                         localTxId = NextTieBreakerIndex++;
                         const auto tableId = TTableId(PathOwnerId, localPathId, record.GetSchemaVersion());
                         scan.Reset(CreateCondEraseScan(this, ev->Sender, record.GetDatabaseName(), tableId, localTxId,
                             THolder(CreateEraseRowsCondition(record)), record.GetLimits(), GetIndexes(record),
                             GetVectorIndexes(record)));
-                    } else {
-                        badRequest(error);
                     }
                 } else {
                     badRequest(TStringBuilder() << "Unknown column id: " << columnId);

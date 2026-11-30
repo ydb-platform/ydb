@@ -138,6 +138,14 @@ struct TSchemeShard::TTxRunConditionalErase: public TSchemeShard::TRwTxBase {
             : Self->MaxTTLShardsInFlight
         );
 
+        if (HasUnsafeVectorIndexes(tablePathId)) {
+            YDB_LOG_ERROR_CTX(ctx, "Skip TTL for table with an unfinished vector index",
+                {"pathId", tablePathId},
+                {"schemeshard", Self->TabletID()},
+            );
+            return;
+        }
+
         while (true) {
             if (maxInFlight && tableInfo->GetInFlightCondErase().size() >= maxInFlight) {
                 break;
@@ -312,6 +320,37 @@ private:
         return result;
     }
 
+    bool HasUnsafeVectorIndexes(const TPathId& mainPathId) {
+        Y_ABORT_UNLESS(Self->PathsById.contains(mainPathId));
+        auto mainPath = Self->PathsById.at(mainPathId);
+
+        for (const auto& [_, childPathId] : mainPath->GetChildren()) {
+            Y_ABORT_UNLESS(Self->PathsById.contains(childPathId));
+            auto childPath = Self->PathsById.at(childPathId);
+
+            if (!childPath->IsTableIndex() || childPath->Dropped() || !childPath->IsCreateFinished()) {
+                continue;
+            }
+
+            auto index = GetIndex(childPath);
+            if (index->Type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
+                if (!Self->EnableVectorIndexTtl) {
+                    return true;
+                }
+                // WriteOnly vector indexes are TTL-unsafe without EnableConsistentVectorIndexBuild
+                // With it, they're safe - clusters are already finished
+                if (index->State == NKikimrSchemeOp::EIndexStateWriteOnly) {
+                    if (!Self->EnableConsistentVectorIndexBuild) {
+                        return true;
+                    }
+                } else if (index->State != NKikimrSchemeOp::EIndexStateReady) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     void FillVectorIndexes(
         const TPathId& mainPathId,
         NKikimrTxDataShard::TEvConditionalEraseRowsRequest& request
@@ -326,7 +365,7 @@ private:
         Y_ABORT_UNLESS(Self->Tables.contains(mainPathId));
         auto mainTable = Self->Tables.at(mainPathId);
 
-        const auto mainColumns = MakeColumnNameToId(mainTable->Columns);
+        THashMap<TString, ui32> mainColumns;
 
         for (const auto& [_, childPathId] : mainPath->GetChildren()) {
             Y_ABORT_UNLESS(Self->PathsById.contains(childPathId));
@@ -343,17 +382,18 @@ private:
 
             // TTL erases posting rows by recomputing cluster ids from the level
             // table, so it may only touch an index whose level table is complete.
-            // A NotReady vector index is still being filled level by level and is
-            // maintained by the index build itself (snapshot + delta scan).
-            if (index->State != NKikimrSchemeOp::EIndexStateReady
-                && index->State != NKikimrSchemeOp::EIndexStateWriteOnly)
-            {
-                continue;
+            if (index->State == NKikimrSchemeOp::EIndexStateWriteOnly) {
+                // Filtered above by HasUnsafeVectorIndexes()
+                Y_ENSURE(Self->EnableConsistentVectorIndexBuild);
+            } else {
+                Y_ENSURE(index->State == NKikimrSchemeOp::EIndexStateReady);
             }
 
             const auto* vectorDescription = std::get_if<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(
                 &index->SpecializedIndexDescription);
-            if (!vectorDescription) {
+            if (!vectorDescription ||
+                vectorDescription->GetSettings().has_autoupdate() &&
+                !vectorDescription->GetSettings().autoupdate()) {
                 continue;
             }
 
@@ -413,6 +453,9 @@ private:
             }
 
             const TString& embedding = indexKeys.back();
+            if (!mainColumns.size()) {
+                mainColumns = MakeColumnNameToId(mainTable->Columns);
+            }
             Y_ABORT_UNLESS(mainColumns.contains(embedding));
             result.SetEmbeddingColumnId(mainColumns.at(embedding));
 

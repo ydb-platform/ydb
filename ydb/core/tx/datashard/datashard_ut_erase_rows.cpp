@@ -1886,6 +1886,7 @@ tkey = 100, key = 4
 
         *tx.MutableEraseRowsRequest() = MakeEraseRowsRequest(tableId, {1}, SerializeKeys({1, 2}));
         // underlying request is valid now
+        tx.MutableEraseRowsRequest()->MutableExpiration()->SetColumnId(1);
 
         tx.MutableDependents()->Add();
         auto& dependency = *tx.MutableDependencies()->Add();

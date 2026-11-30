@@ -1,5 +1,6 @@
 #pragma once
 
+#include "global_write_txs.h"
 #include "logging.h"
 #include "nodes_manager.h"
 #include "partition_split_merge_transitions.h"
@@ -59,6 +60,8 @@ private:
     // TODO(ilnaz): configurable
     static constexpr ui64 MaxOpenTxIds = 5;
     static constexpr ui64 MinAllocatedTxIds = 3;
+    static constexpr TGlobalWriteTxsConfig GlobalWriteTxsConfig{.MaxOpenWriteTxs = MaxOpenTxIds};
+    static constexpr TAllocatedTxIdsConfig AllocatedTxIdsConfig{.MinTxIds = MinAllocatedTxIds};
 
     enum class ESchemaBarrierPhase: ui8 {
         Collecting = 1,
@@ -204,6 +207,7 @@ private:
     bool IsHeartbeatParticipant(const TWorkerId& id) const;
     size_t CountHeartbeatParticipants() const;
     void AllocateTxIds(const TActorContext& ctx);
+    void SaveGlobalWriteTxs(NIceDb::TNiceDb& db);
     TVector<TString> GetCommitTablePaths(const TRowVersion& version) const;
     bool CanCommitIndexBuilds(const TRowVersion& version) const;
     void UpdateLag(const TWorkerId& id, TDuration lag);
@@ -370,9 +374,9 @@ private:
     THashSet<TActorId> InflightDropStream;
 
     TActorId TxAllocatorClient;
-    TDeque<ui64> AllocatedTxIds; // got from tx allocator
     bool AllocateTxIdInFlight = false;
-    TMap<std::pair<ui64, ui64>, NKikimrReplication::TIndexBuildState> IndexBuilds;
+    TAllocatedTxIds::TPtr AllocatedTxIds = MakeIntrusive<TAllocatedTxIds>(AllocatedTxIdsConfig); // got from tx allocator
+    TIndexBuilds IndexBuilds;
     THashMap<TWorkerId, NKikimrReplication::TIndexBuildProgress> IndexBuildProgress;
     TDeque<TEvService::TEvIndexBuildProgress::TPtr> PendingIndexBuildProgress;
     TDeque<TEvService::TEvGetTxId::TPtr> PendingIndexTxIds;
@@ -381,7 +385,7 @@ private:
     THashMap<std::pair<ui64, ui64>, TActorId> IndexReadyActors;
     bool IndexBuildTxInFlight = false;
     TMap<ui64, TRowVersion> CommittedVersions; // Completed global frontier per replication.
-    TMap<TRowVersion, ui64> AssignedTxIds; // tx ids assigned to version
+    TGlobalWriteTxs GlobalWriteTxs{GlobalWriteTxsConfig, AllocatedTxIds}; // tx ids assigned to version
     TMap<TRowVersion, THashSet<ui32>> PendingTxId;
     bool AssignTxIdInFlight = false;
 

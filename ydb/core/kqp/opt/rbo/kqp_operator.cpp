@@ -4,6 +4,8 @@
 #include <ydb/core/kqp/opt/rbo/kqp_olap_expr_inspection.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 
+#include <util/generic/algorithm.h>
+
 #include <algorithm>
 #include <limits>
 
@@ -255,6 +257,9 @@ TIntrusivePtr<TOpRead> TOpRead::FromExpr(TExprNode::TPtr node, TInfoUnitRegistry
     if (const auto settings = opSource.Settings()) {
         read->ForcePrimary = TKqpReadTableSettings::Parse(settings.Cast()).ForcePrimary;
     }
+    if (const auto index = opSource.Index()) {
+        read->ForceIndex = index.Cast().StringValue();
+    }
     return read;
 }
 
@@ -300,6 +305,22 @@ TUnorderedIUs TOpRead::GetRequiredColumns(TExprContext& ctx) const {
         }
     }
     return required;
+}
+
+TUnorderedIUs TOpRead::GetComputedColumns() const {
+    TUnorderedIUs computed;
+    if (!OlapFilterLambda) {
+        return computed;
+    }
+    // A projection which overwrites a stored column reads it too.
+    const auto inspection = NOpt::InspectOlapProcessLambda(OlapFilterLambda);
+    for (const auto id : Columns_) {
+        const auto name = ::ToString(id);
+        if (!inspection.Columns.contains(name) && IsIn(inspection.ProjectionColumns, name)) {
+            computed.Add(id);
+        }
+    }
+    return computed;
 }
 
 TInfoUnitId TMapElement::GetColumnAccess() const {

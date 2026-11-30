@@ -203,7 +203,7 @@ void TController::SwitchToWork(const TActorContext& ctx) {
         }
     }
     RunTxIndexBuild(ctx);
-    if (!AssignedTxIds.empty()) {
+    if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
         RunTxHeartbeat(ctx);
     }
     for (const auto replicationId : DeferredAlters) {
@@ -226,7 +226,7 @@ void TController::Reset() {
     ReplicationsByPathId.clear();
     UpdateLagCounters();
     UnresolvedDatabaseReplications.clear();
-    AssignedTxIds.clear();
+    GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
     Workers.clear();
     SplitMergeTransitions.Clear();

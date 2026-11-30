@@ -31,11 +31,13 @@ PEERDIR(
 )
 
 SRCS(
+    allocated_tx_ids.cpp
     controller.cpp
     dst_alterer.cpp
     dst_creator.cpp
     dst_remover.cpp
     event_util.cpp
+    global_write_txs.cpp
     lag_provider.cpp
     logging.cpp
     monitoring.cpp

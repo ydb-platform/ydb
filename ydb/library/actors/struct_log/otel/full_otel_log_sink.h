@@ -1,6 +1,6 @@
 #pragma once
 
-#include "basic_otel_log_sink.h"
+#include "base_otel_log_sinks.h"
 
 namespace NActors::NStructuredLog {
 

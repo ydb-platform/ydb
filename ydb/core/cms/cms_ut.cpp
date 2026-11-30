@@ -4264,8 +4264,12 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             }
         }
         env.CheckRequest("user", request.GetRequestId(), false, TStatus::DISALLOW_TEMP);
+        // BSC may release donors before replacement replication finishes; CMS waits only for donor release.
         {
             TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            for (auto& [id, state] : TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo) {
+                state.SetReplicated(false);
+            }
             auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
             for (auto& slot : *config.MutableVSlot()) {
                 slot.ClearDonors();

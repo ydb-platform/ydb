@@ -44,13 +44,9 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 
 {% if oss == true and backend_name == "YDB" %}
 
-<<<<<<< HEAD
-## Query parameters {#request-parameters}
-=======
 The order of table definition elements inside the parentheses is not fixed. For example, a column group can be declared before or after the columns that belong to it.
 
-## Query parameters
->>>>>>> da0297e33c8 (docs: update CREATE TABLE syntax and examples (#61184))
+## Query parameters {#request-parameters}
 
 ### table_name
 

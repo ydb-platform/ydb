@@ -42,13 +42,9 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 
 {% if oss == true and backend_name == "YDB" %}
 
-<<<<<<< HEAD
-## Параметры запроса {#request-parameters}
-=======
 Порядок элементов определения таблицы внутри скобок не фиксирован. Например, группу колонок можно объявить до или после колонок, которые к ней относятся.
 
-## Параметры запроса
->>>>>>> da0297e33c8 (docs: update CREATE TABLE syntax and examples (#61184))
+## Параметры запроса {#request-parameters}
 
 ### table_name
 

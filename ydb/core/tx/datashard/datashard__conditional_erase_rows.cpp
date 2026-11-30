@@ -477,6 +477,9 @@ IScan* CreateCondEraseScan(
     Y_ENSURE(ds);
     Y_ENSURE(condition.Get());
 
+    if (!AppData()->FeatureFlags.GetEnableVectorIndexTtl()) {
+        vectorIndexes.clear();
+    }
     if (!indexes && vectorIndexes.empty()) {
         return new TCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition), limits);
     } else {

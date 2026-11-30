@@ -316,6 +316,10 @@ private:
         const TPathId& mainPathId,
         NKikimrTxDataShard::TEvConditionalEraseRowsRequest& request
     ) const {
+        if (!Self->EnableVectorIndexTtl) {
+            return;
+        }
+
         Y_ABORT_UNLESS(Self->PathsById.contains(mainPathId));
         auto mainPath = Self->PathsById.at(mainPathId);
 

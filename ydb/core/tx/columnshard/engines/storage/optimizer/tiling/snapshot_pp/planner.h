@@ -51,8 +51,8 @@ struct TByEndKey {
     }
 };
 
-/// Order by (start key, end key, id): the sweep order of an advance window among the portions starting inside it
-/// (2026-11-12); heterogeneous lookup by a key finds the first portion starting at or after it.
+/// Order by (start key, end key, id): the sweep order of an advance window among the portions starting inside it;
+/// heterogeneous lookup by a key finds the first portion starting at or after it.
 template <std::totally_ordered TKey, typename TPortion>
 struct TByStartKey {
     using is_transparent = void;
@@ -86,8 +86,8 @@ struct TByStartKey {
     }
 };
 
-/// Order of the set behind S (decision 3): (RecordSnapshotMin, end key, id). The snapshots decide nearly every comparison,
-/// so the end keys, which the engine's accessors build as rows on every call, are read only when they tie (2026-11-12).
+/// Order by (RecordSnapshotMin, end key, id). The end keys, which the engine builds as rows on every call, are read only
+/// when the snapshots tie.
 template <typename TPortion>
 struct TBySnapshot {
     template <typename TLeft, typename TRight>
@@ -112,8 +112,7 @@ struct TBySnapshot {
     }
 };
 
-/// The clock as the adapter supplies it, the node's time as a plan step (decision 6, revised 2026-10-16): SettledBefore
-/// is Now minus the settle time L; the adapter computes it, because only the adapter knows the snapshot arithmetic.
+/// The node's time as a snapshot, supplied by the adapter; SettledBefore is Now minus the settle time.
 template <std::totally_ordered TSnapshot>
 struct TClock {
     /// The engine's snapshot has no default constructor but a Zero(); the tests use plain integers. A zero clock settles
@@ -131,9 +130,8 @@ struct TClock {
 };
 
 enum class ETaskKind: ui8 {
-    /// Read the inputs, merge them, write new portions.
     Merge,
-    /// Change the inputs' level to the line without rewriting them (decision 26).
+    /// Change the inputs' level to the line without rewriting them.
     MetadataMove,
 };
 
@@ -145,8 +143,7 @@ enum class ETaskReason: ui8 {
     AdvanceMove,
 };
 
-/// Why the composition of a task stopped taking portions (2026-11-07): nothing more to take, the portion cap, the byte
-/// cap, or, for an advance, a line portion another task holds. Counted per task kind under TilingCompactionOptimizer.
+/// Why the composition of a task stopped taking portions. Held: an advance met a line portion that another task holds.
 enum class EStopCause: ui8 {
     Exhausted,
     PortionsLimit,
@@ -154,7 +151,6 @@ enum class EStopCause: ui8 {
     Held,
 };
 
-/// What the core hands back; the adapter turns it into engine changes.
 template <std::totally_ordered TKey, typename TPortion>
 struct TTask {
     /// A cut of the merged output at Key; the key itself goes to the slice on its left or on its right.
@@ -176,22 +172,34 @@ struct TTask {
     std::vector<TCheckPoint> CheckPoints;
     ETaskKind Kind = ETaskKind::Merge;
     ETaskReason Reason = ETaskReason::Level;
-    /// The unit the task was built from: 0 the accumulator, 2 and up a tree level, 1 the line for advance moves.
+    /// The level of the unit, or of the advance's target, that the task was built from.
     ui8 SourceLevel = 0;
     /// Persisted as the outputs' CompactionLevel; only 1 has a meaning for placement.
     ui8 TargetLevel = 0;
     TOptimizationPriority Priority = TOptimizationPriority::Zero();
-    /// Raw bytes of the inputs (2026-11-07; blob bytes before): the size the task holds in memory.
+    /// Raw bytes of the inputs: the size the task holds in memory.
     ui64 Bytes = 0;
-    /// For an advance merge, the raw bytes the task would have had without the budget: the window swept on past the cut
-    /// (2026-10-26); equal to Bytes when the window was complete, zero for other kinds and reasons.
+    /// For an advance merge, the raw bytes the task would have had without the budget; equal to Bytes when the window
+    /// was not cut, zero for other tasks.
     ui64 IdealBytes = 0;
-    /// The dry sweep behind IdealBytes stopped at its cap with candidates left (2026-11-08): IdealBytes is a lower bound.
+    /// The dry sweep behind IdealBytes stopped at its cap with candidates left: IdealBytes is a lower bound.
     bool IdealCapped = false;
     EStopCause StopCause = EStopCause::Exhausted;
 };
 
-/// The leveled interval planner of design.md: one class owning the accumulator, the tree levels and the line.
+/// The tiling-s planner: one class owning three kinds of units.
+///  - The accumulator (level 0) holds small portions until there are enough of them to merge.
+///  - The tree levels (2 and up) hold normal-size portions that may overlap; a level is compacted when too many of its
+///    portions cover one key, which is its height.
+///  - The line (level 1) holds pairwise disjoint portions: the compacted state.
+/// S, the compacted snapshot, is the oldest RecordSnapshotMin outside the line: everything older is in the line. The
+/// advance moves S forward by merging the oldest portion outside the line, its target, into the line. Y, the placement
+/// threshold, is the newest snapshot the bootstrap or an advance has sent to the line: an arriving portion at most that
+/// old that intersects nothing in the line enters the line at once.
+/// The inputs of a task are handed out when it is taken: they leave the structures that tasks are composed from until
+/// the engine removes them, or until a task request finds them unlocked, which means that the task was aborted.
+/// A forced compaction (ALTER TABLE ... COMPACT) puts a marker at the clock: until S passes it the advance works
+/// whatever the delay settings say, and then the planner is back to its settings.
 /// TPortion must provide GetPortionId, IndexKeyStart, IndexKeyEnd, GetTotalBlobBytes, GetTotalRawBytes, GetCompactionLevel,
 /// GetProduced and RecordSnapshotMin; the unit tests use a plain struct, the engine uses TPortionInfo.
 template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
@@ -210,22 +218,23 @@ public:
     struct TEntry {
         TPtr Portion;
         ui8 Level = ACCUMULATOR_LEVEL;
-        /// Input of a running task (decision 14): out of its level's structures, still in the registry;
-        /// the line keeps it visible so that nothing is placed over it.
+        /// Input of a running task: out of its level's structures, still in the registry; the line keeps it visible so
+        /// that nothing is placed over it.
         bool HandedOut = false;
+        /// Handed out as the input of a metadata move.
+        bool Moving = false;
     };
 
     struct TTreeLevel {
-        /// Unlocked portions by (end key, id): the width walk (decision 10).
+        /// Unlocked portions by (end key, id), for the width walk.
         TEndSorted Portions;
-        /// The same by (start key, end key, id): the advance window reads the portions starting inside it in sweep order
-        /// (2026-11-12).
+        /// The same by (start key, end key, id), for the advance window.
         TStartSorted Starts;
-        /// Unlocked portions: height, overload and stack queries (decision 14).
+        /// The same as intervals: height, overload and stack queries.
         TIntersectionTree<TKey, ui64> Tree;
     };
 
-    /// The units a batch of changes touched; their counters are refreshed once, at the end of the batch (2026-11-12).
+    /// The units a batch of changes touched; their counters are refreshed once, at the end of the batch.
     using TTouchedLevels = std::bitset<256>;
 
     TSnapshotTiling(TSettings settings, const NTiling::TCounters& counters)
@@ -234,14 +243,14 @@ public:
         , TreeLevels(static_cast<size_t>(Settings.TopLevel()) + 1)
     {
         const auto status = Settings.Validate();
-        AFL_VERIFY(status.IsSuccess())("error", status.GetErrorMessage());
+        YDB_LOG_VERIFY(status.IsSuccess(), {"error", status.GetErrorMessage()});
     }
 
     const TSettings& GetSettings() const {
         return Settings;
     }
 
-    /// Engine entry point: one batch of removals and additions. The first batch is the bootstrap load (decisions 11 to 13).
+    /// Engine entry point: one batch of removals and additions. The first batch is the bootstrap load.
     void ModifyPortions(const std::vector<TPtr>& add, const std::vector<TConstPtr>& remove) {
         UnstallAdvance();
         TTouchedLevels touched;
@@ -259,16 +268,19 @@ public:
         RefreshCounters(touched);
     }
 
-    /// The clock moves the delay source (decision 18), so the node's buckets are refreshed here as well as on portion changes.
+    /// The advance as a source moves with the clock, so the node's overload level is published again. A stalled advance
+    /// is asked again after the retry period: a lock released without a portion change leaves no other trace.
     void UpdateClock(const TClock& clock) {
         Clock = clock;
+        if (AdvanceStalled && StalledAt < Clock.Now && SnapshotDistanceSeconds(StalledAt, Clock.Now) >= Settings.StallRetry.Seconds()) {
+            AdvanceStalled = false;
+            ResetAdvanceScan();
+        }
         PublishHighestLevel();
     }
 
-    /// Inputs of a task that is no longer running and that the engine has not removed were aborted: restore them. Runs at
-    /// the start of every task request, where the engine passes its locks manager; the scheduling pass reads priorities
-    /// without lock information, so the remembered priority of the handed-out tasks keeps such a table in that pass
-    /// until the next request (decision 14).
+    /// Handed-out inputs that are no longer locked and that the engine has not removed belong to an aborted task: restore
+    /// them. Runs at the start of every task request, the only call where the engine passes its locks.
     void Resync(TIsLocked isLocked) {
         std::vector<ui64> restore;
         for (const auto& [id, p] : HandedOut) {
@@ -288,20 +300,18 @@ public:
         ResetAdvanceScan();
     }
 
-    /// The next task from the accumulator, a tree level or, once S lags the clock by the delay trigger, the advance as a
-    /// prioritized source (decision 18, revised 2026-10-21); handed out at once: its inputs leave the unlocked structures
-    /// and come back only through Resync, which runs first (decision 14). Nothing at or above a trigger means no task;
-    /// the idle advance is a separate entry point.
+    /// The next task of the most urgent source at its trigger: a tree level, the accumulator, or the advance once S lags
+    /// the clock by the delay trigger or a forced compaction asks for it. The task is handed out at once.
     std::optional<TTask> TakeNextTask(TIsLocked isLocked) {
         const TLockMemo memo(isLocked);
         const TIsLocked cached(memo);
         Resync(cached);
+        CheckForcedCompaction();
 
-        // The sources at their triggers in priority order, composed one at a time until one succeeds (2026-11-12): before,
-        // every source was composed and the best picked, so a full accumulator task was built on every request only to lose
-        // to a level or to the gap rule. Equal priorities keep the old order: the tree levels from the bottom, then the
-        // accumulator, then the advance. A level or the accumulator below the node's gap is not composed; the advance below
-        // the gap still is, so that a blocked one stalls as before (decision 18), and is discarded afterwards.
+        // The sources in priority order, composed one at a time until one succeeds; at equal priorities the tree levels
+        // from the bottom, then the accumulator, then the advance. A level or the accumulator below the node's gap is
+        // not composed. The advance below the gap still is, so that a blocked one stalls, and is discarded afterwards,
+        // unless a forced compaction waits for it.
         struct TSource {
             TOptimizationPriority Priority;
             /// A tree level, ACCUMULATOR_LEVEL, or LINE_LEVEL for the advance.
@@ -317,7 +327,7 @@ public:
         if (const auto priority = AccumulatorPriority()) {
             sources.push_back(TSource{ .Priority = *priority, .Level = ACCUMULATOR_LEVEL });
         }
-        if (const auto priority = DelayPriority()) {
+        if (const auto priority = AdvancePriority()) {
             sources.push_back(TSource{ .Priority = *priority, .Level = LINE_LEVEL });
         }
         std::stable_sort(sources.begin(), sources.end(), [](const TSource& left, const TSource& right) {
@@ -332,7 +342,9 @@ public:
             std::optional<TTask> task;
             TConstPtr advanceTarget;
             if (source.Level == LINE_LEVEL) {
-                if (auto advance = BuildAdvanceTask(cached)) {
+                // Below the delay trigger only the forced compaction asks for the advance, up to its marker.
+                const bool forcedOnly = GetDelaySeconds() < Settings.DelayTrigger.Seconds();
+                if (auto advance = BuildAdvanceTask(cached, forcedOnly)) {
                     task = std::move(advance->first);
                     task->Priority = source.Priority;
                     advanceTarget = advance->second;
@@ -350,7 +362,8 @@ public:
             if (!task) {
                 continue;
             }
-            if (belowGap(task->Priority)) {
+            const bool forced = advanceTarget && IsForcedTarget(advanceTarget);
+            if (!forced && belowGap(task->Priority)) {
                 heldBack = true;
                 continue;
             }
@@ -369,15 +382,13 @@ public:
         return std::nullopt;
     }
 
-    /// The advance regardless of the delay trigger (decisions 19 to 21, 26): the first portion of the set that is at least
-    /// L old, not held by a task and unlocked, composed into one task and handed out at once. The adapter takes the advance
-    /// through TakeNextTask once S lags the clock by the trigger (decision 18); this entry point serves the tests and, in
-    /// PR 2, a forced request. A target whose mandatory input is held by another task is skipped and retried later.
+    /// The advance whatever the lag of S: the oldest settled, unlocked portion outside the line, composed into one task
+    /// and handed out at once. For the tests; the engine takes the advance through TakeNextTask.
     std::optional<TTask> TakeAdvanceTask(TIsLocked isLocked) {
         const TLockMemo memo(isLocked);
         const TIsLocked cached(memo);
         Resync(cached);
-        auto advance = BuildAdvanceTask(cached);
+        auto advance = BuildAdvanceTask(cached, /*forcedOnly=*/false);
         if (!advance) {
             StallAdvance();
             return std::nullopt;
@@ -389,8 +400,6 @@ public:
         return std::move(advance->first);
     }
 
-    /// The memory shortage of the advance (2026-10-26): what an uncut window would have cost, as a histogram over every
-    /// advance merge, with the shortfall against the budget and the number of cut windows as counters.
     void RecordAdvance(const TTask& task) const {
         if (task.Kind != ETaskKind::Merge) {
             return;
@@ -407,7 +416,6 @@ public:
         }
     }
 
-    /// Why the handed-out task stopped taking portions, counted per task kind (2026-11-07).
     void RecordStop(const TTask& task) const {
         const NTiling::TTaskStopCounters& counters = StopCountersFor(task);
         switch (task.StopCause) {
@@ -440,23 +448,19 @@ public:
         return *Counters.SnapshotStops;
     }
 
-    /// Whether the advance has a settled target at all, whatever the lag of S.
+    /// Whether the oldest unlocked portion outside the line is settled: the advance has a target to ask about.
     bool HasAdvanceTarget() const {
-        return HasAdvanceTarget(Clock.SettledBefore);
+        return !IsLoneSmallTable() && !OutsideUnlocked.empty() && !(Clock.SettledBefore < (*OutsideUnlocked.begin())->RecordSnapshotMin());
     }
 
-    /// The same against a clock the caller supplies: the priority read is const and must not touch the core's clock.
-    bool HasAdvanceTarget(const TSnapshot& settledBefore) const {
-        return !IsLoneSmallTable() && !OutsideUnlocked.empty() && !(settledBefore < (*OutsideUnlocked.begin())->RecordSnapshotMin());
-    }
-
-    /// Decision 18, completed 2026-10-28: a delay source that was asked for a task and could compose none, every settled
-    /// target blocked by held inputs, stops counting as a source and as overload until the set or the locks change;
-    /// otherwise the lag it cannot act on would keep the node's critical bucket raised and the gap rule would hold back
-    /// every other shard on the node. The gauges keep showing the real lag.
+    /// An advance that was asked for a task and could compose none, every settled target being blocked by held inputs,
+    /// stops counting as a source and as overload until a portion changes, an input is restored or the retry period
+    /// passes. Otherwise a lag it cannot act on would keep the node's critical bucket raised, and the gap rule would hold
+    /// back every other shard of the node.
     void StallAdvance() {
         if (!AdvanceStalled) {
             AdvanceStalled = true;
+            StalledAt = Clock.Now;
             PublishHighestLevel();
         }
     }
@@ -472,8 +476,7 @@ public:
         return AdvanceStalled;
     }
 
-    /// The highest priority among the sources at or above their triggers, the lag of S included; nothing when none is
-    /// (decisions 16 and 18).
+    /// The highest priority among the sources at or above their triggers, the lag of S included; nothing when none is.
     std::optional<TOptimizationPriority> GetTaskPriority() const {
         std::optional<TOptimizationPriority> best;
         const auto consider = [&best](const std::optional<TOptimizationPriority>& candidate) {
@@ -485,14 +488,12 @@ public:
             consider(LevelPriority(level));
         }
         consider(AccumulatorPriority());
-        consider(DelayPriority());
+        consider(AdvancePriority());
         return best;
     }
 
-    /// The priority the shard schedules by (decision 14): the highest unit priority, or, while the planner holds
-    /// handed-out portions, at least the priority remembered from the task that took them, so that the pass after an
-    /// abort still asks the queue and the next task request can restore the inputs. The lag of S is one of the sources
-    /// (decision 18).
+    /// The priority the shard schedules by: the highest source priority, or at least the one remembered from the running
+    /// tasks, so that the scheduling pass after an abort still leads to a task request, which restores the inputs.
     std::optional<TOptimizationPriority> GetSchedulingPriority() const {
         auto best = GetTaskPriority();
         if (PendingPriority && (!best || *best < *PendingPriority)) {
@@ -501,13 +502,13 @@ public:
         return best;
     }
 
-    /// Overload on the unlocked view (decisions 14 and 25): a level at its edge with no task running for its portions, the
-    /// accumulator at its edge, or S lagging the clock by the delay overload (decision 18).
+    /// Inputs of running tasks do not count: a level or the accumulator at its overload edge, or S lagging the clock by
+    /// the delay overload.
     bool IsOverloaded() const {
         if (Accumulator.size() >= Settings.AccumulatorOverloadPortions) {
             return true;
         }
-        if (!AdvanceStalled && GetDelaySeconds() >= Settings.DelayOverload.Seconds()) {
+        if (const auto advance = AdvancePriority(); advance && advance->IsCritical()) {
             return true;
         }
         for (ui8 level = FIRST_TREE_LEVEL; level <= Settings.TopLevel(); ++level) {
@@ -522,10 +523,6 @@ public:
         return HandedOut.size();
     }
 
-    const TClock& GetClock() const {
-        return Clock;
-    }
-
     void AddPortion(const TPtr& p) {
         TTouchedLevels touched;
         AddPortion(p, touched);
@@ -538,8 +535,42 @@ public:
         RefreshCounters(touched);
     }
 
-    /// S for forced requests (decision 1): the oldest portion outside the line, in-flight inputs included; nothing when
-    /// there is nothing to count, and the reader supplies the fallback, the shard its outdated step minus L (decision 6).
+    /// A forced compaction (ALTER TABLE ... COMPACT) puts the marker at the clock: until S passes it the advance is a
+    /// source whatever the delay trigger, and the gap rule does not hold it back. The same operation again is a retry and
+    /// changes nothing; another operation moves the marker to the clock.
+    void StartForcedCompaction(const ui64 operationId) {
+        if (ForcedOperationId == operationId) {
+            return;
+        }
+        ForcedOperationId = operationId;
+        ForcedMarker = Clock.Now;
+        // A new request asks the blocked targets again.
+        AdvanceStalled = false;
+        ResetAdvanceScan();
+        PublishHighestLevel();
+    }
+
+    /// Whether the forced compaction has work left: a portion outside the line at or below the marker, inputs of running
+    /// tasks included. Drops the marker when there is none, which ends the forced mode. Not to be asked in the middle
+    /// of a batch of changes, where a task's inputs may be gone while its outputs are still to come.
+    bool CheckForcedCompaction() {
+        if (!ForcedMarker) {
+            return false;
+        }
+        if (!IsSettledForForcedRequest() && !(*ForcedMarker < (*Outside.begin())->RecordSnapshotMin())) {
+            return true;
+        }
+        ForcedMarker.reset();
+        PublishHighestLevel();
+        return false;
+    }
+
+    const std::optional<TSnapshot>& GetForcedMarker() const {
+        return ForcedMarker;
+    }
+
+    /// S for forced requests: the oldest portion outside the line, inputs of running tasks included; nothing when the
+    /// table is settled.
     std::optional<TSnapshot> GetForcedCompactedSnapshot() const {
         if (IsSettledForForcedRequest()) {
             return std::nullopt;
@@ -547,21 +578,18 @@ public:
         return (*Outside.begin())->RecordSnapshotMin();
     }
 
-    /// Decision 21, completed 2026-10-28: a table whose only portion is small has nothing to merge it with. It is settled
-    /// for both readings of S: a forced request gets NOT_NEEDED and no delay accrues. Otherwise its lag grows without
-    /// bound, marks the shard overloaded and, through the node's buckets and the gap rule, holds back every other shard
-    /// on the node, which is what the tiny TPC-H tables did for five hours on 2026-10-27.
+    /// A table whose only portion is small has nothing to merge it with, so it counts as settled. Otherwise its lag would
+    /// grow without bound, mark the shard overloaded and, through the gap rule, hold back every other shard of the node.
     bool IsLoneSmallTable() const {
         return Line.empty() && Registry.size() == 1 && IsSmall(*Registry.begin()->second.Portion);
     }
 
-    /// The completion rule of PR 1 for a forced request: nothing outside the line, or a lone small table.
+    /// Nothing is outside the line, or the table is a lone small portion.
     bool IsSettledForForcedRequest() const {
         return Outside.empty() || IsLoneSmallTable();
     }
 
-    /// S for the queue key and the age buckets (decision 6): the oldest portion outside the line that no task holds;
-    /// nothing when there is none, and the adapter supplies the node's clock minus L as the fallback.
+    /// S for scheduling: the oldest portion outside the line that no task holds; nothing when there is none.
     std::optional<TSnapshot> GetSchedulingCompactedSnapshot() const {
         if (OutsideUnlocked.empty() || IsLoneSmallTable()) {
             return std::nullopt;
@@ -569,8 +597,7 @@ public:
         return (*OutsideUnlocked.begin())->RecordSnapshotMin();
     }
 
-    /// The lag of the scheduling reading of S behind the clock, in seconds (decision 18): zero when nothing unlocked is
-    /// outside the line, so a running task's inputs count for nothing, as for the levels.
+    /// The lag of the scheduling S behind the clock, in seconds; zero when nothing unlocked is outside the line.
     ui64 GetDelaySeconds() const {
         const auto s = GetSchedulingCompactedSnapshot();
         if (!s || !(*s < Clock.Now)) {
@@ -579,12 +606,11 @@ public:
         return SnapshotDistanceSeconds(*s, Clock.Now);
     }
 
-    /// Y (decision 1): empty means zero, the sentinel of an empty bootstrap.
+    /// Y; empty until the bootstrap or an advance sets it, and until then nothing is old enough for the line.
     const std::optional<TSnapshot>& GetPlacementThreshold() const {
         return Y;
     }
 
-    /// Called with the RecordSnapshotMin of every advance target (decision 19).
     void RaisePlacementThreshold(const TSnapshot& snapshot) {
         if (!Y || *Y < snapshot) {
             Y = snapshot;
@@ -624,12 +650,12 @@ public:
         return static_cast<ui64>(std::max<i32>(0, TreeLevelAt(level).Tree.GetMaxCount()));
     }
 
-    /// Width of a portion against a tree level (decision 10), with the number of examined portions for tests.
+    /// Width of a portion against a tree level, with the number of examined portions; for the tests.
     ui64 MeasureWidth(const TPortion& p, const ui8 level, ui64* examined = nullptr) const {
         return Width(p, TreeLevelAt(level), examined);
     }
 
-    /// Structural invariants, checked by the tests after every step and available to debug builds.
+    /// Structural invariants; the tests check them after every step.
     TConclusionStatus CheckInvariants() const {
         ui64 inStructures = Line.size() + Accumulator.size();
         for (ui8 level = FIRST_TREE_LEVEL; level <= Settings.TopLevel(); ++level) {
@@ -746,6 +772,8 @@ public:
         result.InsertValue("s_forced", forced ? TString(TStringBuilder() << *forced) : TString("none"));
         result.InsertValue("s_scheduling", scheduling ? TString(TStringBuilder() << *scheduling) : TString("none"));
         result.InsertValue("y", Y ? TString(TStringBuilder() << *Y) : TString("none"));
+        result.InsertValue("forced_marker", ForcedMarker ? TString(TStringBuilder() << *ForcedMarker) : TString("none"));
+        result.InsertValue("advance_stalled", AdvanceStalled);
         return result;
     }
 
@@ -757,29 +785,35 @@ private:
     TEndSorted Line;
     TEndSorted Accumulator;
     std::vector<TTreeLevel> TreeLevels;
-    /// Every portion outside the line, ordered by (RecordSnapshotMin, end key, id): the forced reading of S (decision 1).
+    /// Every portion outside the line, oldest first: its head is S for forced requests.
     TSnapshotSorted Outside;
-    /// The same without the inputs of running tasks: the scheduling reading of S, the delay and the advance targets
-    /// (decision 14). Kept apart so that no reader walks past a handed-out prefix (2026-10-27).
+    /// The same without the inputs of running tasks: S for scheduling, the delay and the advance targets. A set of its
+    /// own, so that no reader walks past a handed-out prefix.
     TSnapshotSorted OutsideUnlocked;
-    /// Inputs of running tasks, by id (decision 14).
+    /// Inputs of running tasks, by id.
     THashMap<ui64, TConstPtr> HandedOut;
-    /// The highest priority among the tasks whose inputs are still handed out, at least level 0 with weight 1, the floor
-    /// an advance task needs since its core priority is zero; empty exactly when nothing is handed out (decision 14).
+    /// The highest priority of the tasks handed out since the set was last empty, at least level 0 with weight 1, since
+    /// a task of TakeAdvanceTask has none of its own; empty exactly when nothing is handed out.
     std::optional<TOptimizationPriority> PendingPriority;
+    /// The placement threshold, see the class comment.
     std::optional<TSnapshot> Y;
     TClock Clock;
     bool FirstLoad = true;
-    /// Decision 18 (2026-10-28): set when the advance was asked and composed nothing, cleared by any portion change or
-    /// restored input.
+    /// Set when the advance was asked and composed nothing; cleared by any portion change or restored input, and by the
+    /// clock after the retry period.
     bool AdvanceStalled = false;
-    /// Where the advance's scan of the settled targets resumes (2026-11-12): every target before it, in the order of the
-    /// set behind S, was found blocked by the last scan, by a held line portion covering its window's left border, by a
-    /// missing neighbour or by a lock, and stays blocked until something that could free it happens: a removal, a restored
-    /// input, an addition to the line, or an addition that sorts before the position; each of those drops the position.
-    /// The fresh writes that arrive several times a second sort after it and keep it, where before every request scanned
-    /// every blocked target again. A lock released by none of those, an aborted eviction, say, is noticed at the next one.
-    /// Read and set by the const composition path.
+    TSnapshot StalledAt = TClock::Origin();
+    /// The marker of the forced compaction and the operation that put it, see StartForcedCompaction.
+    std::optional<TSnapshot> ForcedMarker;
+    std::optional<ui64> ForcedOperationId;
+    /// The input of a metadata move that the engine has just removed: the same portion arriving next is the move
+    /// landing.
+    std::optional<ui64> CommittingMove;
+    /// Where the advance's scan of the settled targets resumes. Every target before it was found blocked by the last scan
+    /// and stays blocked until a removal, a restored input, an addition to the line or an addition that sorts before the
+    /// position; each of those resets it. Fresh writes sort after it, so they do not bring the blocked targets back into
+    /// the scan. A lock released without any of those events is noticed at the next one, or when the stall retry
+    /// period passes. Mutable: the const composition path sets it.
     mutable std::optional<TConstPtr> AdvanceScanFrom;
 
     static bool IsTracked(const TPortion& p) {
@@ -790,7 +824,7 @@ private:
             case NPortion::INACTIVE:
             case NPortion::UNSPECIFIED:
             case NPortion::COMPACTED:
-                AFL_VERIFY(false)("reason", "tiling-s_unexpected_portion_type")("type", (ui32)p.GetProduced());
+                YDB_LOG_VERIFY(false, {"reason", "tiling-s_unexpected_portion_type"}, {"type", (ui32)p.GetProduced()});
                 return false;
             default:
                 return true;
@@ -798,12 +832,12 @@ private:
     }
 
     TTreeLevel& TreeLevelAt(const ui8 level) {
-        AFL_VERIFY(level >= FIRST_TREE_LEVEL && level <= Settings.TopLevel())("level", (ui32)level);
+        YDB_LOG_VERIFY(level >= FIRST_TREE_LEVEL && level <= Settings.TopLevel(), {"level", (ui32)level});
         return TreeLevels[level];
     }
 
     const TTreeLevel& TreeLevelAt(const ui8 level) const {
-        AFL_VERIFY(level >= FIRST_TREE_LEVEL && level <= Settings.TopLevel())("level", (ui32)level);
+        YDB_LOG_VERIFY(level >= FIRST_TREE_LEVEL && level <= Settings.TopLevel(), {"level", (ui32)level});
         return TreeLevels[level];
     }
 
@@ -826,7 +860,7 @@ private:
             return;
         }
         const ui64 id = p->GetPortionId();
-        AFL_VERIFY(!Registry.contains(id))("portion_id", id)("reason", "tiling-s_portion_already_exists");
+        YDB_LOG_VERIFY(!Registry.contains(id), {"portion_id", id}, {"reason", "tiling-s_portion_already_exists"});
         Place(p, touched);
     }
 
@@ -836,7 +870,7 @@ private:
         }
         const ui64 id = p->GetPortionId();
         const auto it = Registry.find(id);
-        AFL_VERIFY(it != Registry.end())("portion_id", id)("reason", "tiling-s_remove_unknown_portion");
+        YDB_LOG_VERIFY(it != Registry.end(), {"portion_id", id}, {"reason", "tiling-s_remove_unknown_portion"});
         Erase(it, touched);
         // The removed portion may be the held line portion, or the locked target, that blocked the advance's scan.
         ResetAdvanceScan();
@@ -846,9 +880,8 @@ private:
         AdvanceScanFrom.reset();
     }
 
-    /// The lock state is fixed for one synchronous request, and the same portion is asked about by the re-sync, the level
-    /// stacks, the top-ups and the sweeps: each answer of the engine's locks manager, a walk over its process locks, is
-    /// kept for the request (2026-11-12).
+    /// The answers of the engine's locks manager, kept for one request: the lock state is fixed within it, the same
+    /// portion is asked about many times, and every answer is a walk over the process locks.
     class TLockMemo {
         const TIsLocked IsLocked;
         mutable THashMap<ui64, bool> Answers;
@@ -868,8 +901,8 @@ private:
         }
     };
 
-    /// Levels 1 to 10 from the trigger to the overload edge, both inclusive (decision 16); at and above the edge the
-    /// unit is critical, level 10, and the raw count stays as the weight so that the heavier backlog ranks first.
+    /// Levels 1 to 10 from the trigger to the overload edge, both inclusive; at and above the edge the unit is critical,
+    /// level 10, with the raw count as the weight, so that the heavier backlog ranks first.
     static TOptimizationPriority NormalizePriority(const ui64 trigger, const ui64 overload, const ui64 value) {
         const auto priority = TOptimizationPriority::Normalize(trigger, overload, value);
         return priority.IsCritical() ? TOptimizationPriority::Critical(static_cast<i64>(value)) : priority;
@@ -899,17 +932,26 @@ private:
         }
     }
 
-    /// Decision 18, revised 2026-10-21: from the delay trigger the advance is a prioritized source, level 1 at the trigger
-    /// rising linearly to critical at the delay overload edge, like a level between its trigger and overload heights.
-    std::optional<TOptimizationPriority> DelayPriority() const {
-        if (AdvanceStalled) {
+    bool IsForcedTarget(const TConstPtr& p) const {
+        return ForcedMarker && !(*ForcedMarker < p->RecordSnapshotMin());
+    }
+
+    /// The advance as a source, while it is not stalled and has a settled target: level 1 at the delay trigger, rising
+    /// linearly to critical at the delay overload. Under a forced compaction it is a source below the trigger too, at
+    /// level 1, while its target is at or below the marker.
+    std::optional<TOptimizationPriority> AdvancePriority() const {
+        if (AdvanceStalled || !HasAdvanceTarget()) {
             return std::nullopt;
         }
+        const ui64 trigger = Settings.DelayTrigger.Seconds();
         const ui64 delay = GetDelaySeconds();
-        if (delay < Settings.DelayTrigger.Seconds()) {
-            return std::nullopt;
+        if (delay >= trigger) {
+            return NormalizePriority(trigger, Settings.DelayOverload.Seconds(), delay);
         }
-        return NormalizePriority(Settings.DelayTrigger.Seconds(), Settings.DelayOverload.Seconds(), delay);
+        if (IsForcedTarget(*OutsideUnlocked.begin())) {
+            return TOptimizationPriority::LevelOptimization(static_cast<i64>(delay));
+        }
+        return std::nullopt;
     }
 
     struct TBudget {
@@ -917,7 +959,6 @@ private:
         ui64 Portions = 0;
     };
 
-    /// The budget of the task's kind (2026-11-07): the accumulator, the levels and the snapshot advance each have their own.
     TBudget BudgetFor(const TTask& task) const {
         switch (task.Reason) {
             case ETaskReason::Accumulator:
@@ -929,12 +970,11 @@ private:
             case ETaskReason::AdvanceMove:
                 return TBudget{ .Bytes = Settings.SnapshotTaskBytes, .Portions = Settings.SnapshotTaskPortions };
         }
-        AFL_VERIFY(false)("reason", (ui32)task.Reason);
+        YDB_LOG_VERIFY(false, {"reason", (ui32)task.Reason});
         return TBudget{};
     }
 
-    /// Whether the candidate fits the budget of the task's kind, in raw bytes (2026-11-07); when it does not, the task
-    /// remembers which cap stopped it.
+    /// Whether the candidate fits the task's budget; when it does not, the task remembers which cap stopped it.
     bool FitsBudget(TTask& task, const TPortion& candidate) const {
         const TBudget budget = BudgetFor(task);
         if (task.Portions.size() >= budget.Portions) {
@@ -948,8 +988,8 @@ private:
         return true;
     }
 
-    /// Whether the task can take nothing more under the budget of its kind, whatever the candidate (2026-11-12): checked
-    /// before a scan, so that a full task does not walk the portions it would reject for other reasons one by one.
+    /// Whether the task can take nothing more, whatever the candidate. Checked before a scan, so that a full task does
+    /// not walk the portions it would reject one by one.
     bool IsFull(TTask& task) const {
         const TBudget budget = BudgetFor(task);
         if (task.Portions.size() >= budget.Portions) {
@@ -968,8 +1008,8 @@ private:
         task.Portions.push_back(p);
     }
 
-    /// Decision 15: the unlocked stack at the level's maximum, oldest first, capped by the budget, at least two
-    /// portions; then the top-up of decision 17.
+    /// The unlocked stack at the level's highest point, oldest first, within the budget but at least two portions; then
+    /// the top-up.
     std::optional<TTask> BuildLevelTask(const ui8 level, TIsLocked isLocked) const {
         const auto priority = LevelPriority(level);
         if (!priority) {
@@ -1007,8 +1047,8 @@ private:
         return task;
     }
 
-    /// Decision 17: portions of other tree levels whose whole key range lies inside the task's union range join
-    /// while the budget lasts, lower levels first; the line and the accumulator never join.
+    /// Portions of other tree levels whose whole key range lies inside the task's union range join while the budget
+    /// lasts, lower levels first; the line and the accumulator never join.
     void TopUp(TTask& task, const ui8 ownLevel, TIsLocked isLocked) const {
         if (IsFull(task)) {
             return;
@@ -1071,16 +1111,18 @@ private:
         return task;
     }
 
-    /// The advance task and its target, not yet handed out: the first settled, unlocked portion of the set that no task
-    /// holds and whose composition succeeds (decisions 19 to 21). The scan resumes where the last one found its target or
-    /// gave up (2026-11-12): everything before is blocked until the set changes in a way that could free it, see
+    /// The advance task and its target, not yet handed out: the oldest settled, unlocked portion outside the line whose
+    /// composition succeeds; with forcedOnly, at or below the marker of the forced compaction. The scan resumes from
     /// AdvanceScanFrom.
-    std::optional<std::pair<TTask, TConstPtr>> BuildAdvanceTask(TIsLocked isLocked) const {
+    std::optional<std::pair<TTask, TConstPtr>> BuildAdvanceTask(TIsLocked isLocked, const bool forcedOnly) const {
         auto it = AdvanceScanFrom ? OutsideUnlocked.lower_bound(*AdvanceScanFrom) : OutsideUnlocked.begin();
         for (; it != OutsideUnlocked.end(); ++it) {
             const TConstPtr& candidate = *it;
             if (Clock.SettledBefore < candidate->RecordSnapshotMin()) {
-                break;   // ordered by snapshot: everything from here on is younger than L
+                break;   // ordered by snapshot: nothing from here on is settled
+            }
+            if (forcedOnly && !IsForcedTarget(candidate)) {
+                break;   // nor at or below the marker
             }
             if (isLocked(candidate)) {
                 continue;
@@ -1090,8 +1132,8 @@ private:
                 return std::make_pair(std::move(*task), candidate);
             }
         }
-        // Blocked up to the first unsettled target, or to the end: the last one is looked at again, cheaply, so that
-        // the position stays inside the set.
+        // Blocked up to the first target that is not settled or is beyond the marker, or to the end: the last one is
+        // looked at again, cheaply, so that the position stays inside the set.
         if (it != OutsideUnlocked.end()) {
             AdvanceScanFrom = *it;
         } else if (!OutsideUnlocked.empty()) {
@@ -1109,7 +1151,7 @@ private:
         return ComposeLargeAdvance(entry.Portion, entry.Level, isLocked);
     }
 
-    /// The first neighbour always fits (decision 20, as the two-portion minimum); later ones only within the budget.
+    /// The first neighbour always fits, so that a task has at least two inputs; later ones only within the budget.
     bool TryAppend(TTask& task, const TConstPtr& p, bool& neighbourTaken) const {
         if (neighbourTaken && !FitsBudget(task, *p)) {
             return false;
@@ -1124,17 +1166,15 @@ private:
         return !Registry.at(p->GetPortionId()).HandedOut && !isLocked(p);
     }
 
-    /// The key window of an advance (decision 20, revised 2026-10-26): [Left, Right] inclusive when the sweep ran out of
-    /// intersecting portions, [Left, Cut) when the budget or a portion held by another task stopped it.
+    /// The key window of an advance: [Left, Right] inclusive when the sweep ran out of intersecting portions, [Left, Cut)
+    /// when the budget or a portion held by another task stopped it.
     struct TWindow {
         TKey Left;
         TKey Right;
         std::optional<TKey> Cut;
         bool Complete = true;
         bool LineTaken = false;
-        /// The bytes of the window swept on without the budget: the task's bytes when nothing was cut.
         ui64 IdealBytes = 0;
-        /// The dry sweep reached its cap with candidates left (2026-11-08): IdealBytes is a lower bound.
         bool IdealCapped = false;
     };
 
@@ -1142,15 +1182,16 @@ private:
         TConstPtr Portion;
         /// The start clamped to the window's left border: the order of the sweep.
         TKey EffectiveStart;
-        /// The end key and the id, read once when the candidate is made (2026-11-08): the engine's key accessors build a
-        /// row on every call, and the comparison below runs on every step.
+        /// Read once: the engine's key accessors build a row on every call.
         TKey End;
         ui64 Id = 0;
         bool Line = false;
+        /// A locked tree portion or the target: it keeps its place in the order and is passed over there.
+        bool Skip = false;
     };
 
     /// The order of the sweep: the clamped start, line portions first at equal starts, then the end key and the id, which
-    /// makes the order total and the walk deterministic. Written out rather than as tuples so that it copies no key.
+    /// make the order total. Written out rather than as tuples so that it copies no key.
     static bool SweepsBefore(const TCandidate& a, const TCandidate& b) {
         if (a.EffectiveStart < b.EffectiveStart) {
             return true;
@@ -1170,15 +1211,11 @@ private:
         return a.Id < b.Id;
     }
 
-    /// The candidates of a sweep in sweep order, read lazily (2026-11-12) from three kinds of source: the stack covering the
-    /// left border, read once from every level's tree and sorted; the line from the left border on; and every level's
+    /// The candidates of a sweep in sweep order, read lazily from three kinds of source: the stack covering the left
+    /// border, read once from every level's tree and sorted; the line from the left border on; and every level's
     /// start-ordered set from just beyond the left border. Each source yields its portions in sweep order, so the next
-    /// candidate is the least of the sources' heads that starts inside the window. A head beyond the window waits and comes
-    /// out in order once the window has grown to it: everything taken before started no further right than the old border.
-    /// A step costs the sources, a dozen at most, not the candidates. Before (2026-11-08), every portion intersecting the
-    /// window was pushed into a heap before the first was taken, so a wide target over thousands of small portions paid for
-    /// all of them to take sixteen, and every growth of the window read the whole stack at its new border again, which
-    /// made a sweep over nested spans quadratic.
+    /// candidate is the least of the sources' heads that starts inside the window; a head beyond the window waits until
+    /// the window has grown to it. A step costs the number of sources, not of candidates.
     class TSweepCursors {
         const TSnapshotTiling& Owner;
         const TKey Left;
@@ -1208,17 +1245,17 @@ private:
             }
         }
 
-        /// Tree portions come out unlocked only, and never the target.
+        /// A locked tree portion and the target become heads like any other and are passed over when their turn comes.
+        /// Skipping them here would walk every locked portion of the level, however far beyond the window it starts.
         void FillStart(const size_t index) {
             auto& head = StartHeads[index];
             auto& next = StartNext[index];
             const TStartSorted& starts = Owner.TreeLevelAt(static_cast<ui8>(FIRST_TREE_LEVEL + index)).Starts;
-            while (!head && next != starts.end()) {
+            if (!head && next != starts.end()) {
                 const TConstPtr& p = *next;
                 ++next;
-                if (p->GetPortionId() != TargetId && !IsLocked(p)) {
-                    head = Make(p, false);
-                }
+                head = Make(p, false);
+                head->Skip = p->GetPortionId() == TargetId || IsLocked(p);
             }
         }
 
@@ -1255,40 +1292,46 @@ private:
         /// The next candidate starting at or before the border, in sweep order; nothing when every remaining one starts
         /// beyond it.
         std::optional<TCandidate> Next(const TKey& right) {
-            TCandidate* best = nullptr;
-            // The source of the least eligible head: -2 the stack, -1 the line, otherwise the index of a tree level.
-            i64 source = 0;
-            const auto offer = [&](TCandidate& candidate, const i64 from) {
-                if (!(right < candidate.EffectiveStart) && (!best || SweepsBefore(candidate, *best))) {
-                    best = &candidate;
-                    source = from;
+            while (true) {
+                TCandidate* best = nullptr;
+                // The source of the least eligible head: -2 the stack, -1 the line, otherwise the index of a tree level.
+                i64 source = 0;
+                const auto offer = [&](TCandidate& candidate, const i64 from) {
+                    if (!(right < candidate.EffectiveStart) && (!best || SweepsBefore(candidate, *best))) {
+                        best = &candidate;
+                        source = from;
+                    }
+                };
+                if (StackNext < Stack.size()) {
+                    offer(Stack[StackNext], -2);
                 }
-            };
-            if (StackNext < Stack.size()) {
-                offer(Stack[StackNext], -2);
-            }
-            FillLine();
-            if (LineHead) {
-                offer(*LineHead, -1);
-            }
-            for (size_t index = 0; index < StartHeads.size(); ++index) {
-                FillStart(index);
-                if (StartHeads[index]) {
-                    offer(*StartHeads[index], static_cast<i64>(index));
+                FillLine();
+                if (LineHead) {
+                    offer(*LineHead, -1);
                 }
+                for (size_t index = 0; index < StartHeads.size(); ++index) {
+                    FillStart(index);
+                    if (StartHeads[index]) {
+                        offer(*StartHeads[index], static_cast<i64>(index));
+                    }
+                }
+                if (!best) {
+                    return std::nullopt;
+                }
+                if (best->Skip) {
+                    StartHeads[source].reset();
+                    continue;
+                }
+                TCandidate taken = std::move(*best);
+                if (source == -2) {
+                    ++StackNext;
+                } else if (source == -1) {
+                    LineHead.reset();
+                } else {
+                    StartHeads[source].reset();
+                }
+                return taken;
             }
-            if (!best) {
-                return std::nullopt;
-            }
-            TCandidate taken = std::move(*best);
-            if (source == -2) {
-                ++StackNext;
-            } else if (source == -1) {
-                LineHead.reset();
-            } else {
-                StartHeads[source].reset();
-            }
-            return taken;
         }
     };
 
@@ -1299,25 +1342,22 @@ private:
         return budget > Max<ui64>() / factor ? Max<ui64>() : budget * factor;
     }
 
-    /// How many candidates the dry sweep considers at most: ideal_sweep_budgets snapshot portion budgets, saturating
-    /// (2026-11-12). The byte cap alone, eight budgets of 256 MB, let it walk tens of thousands of small portions.
+    /// The same cap in candidates: the byte cap alone lets the dry sweep walk tens of thousands of small portions.
     ui64 IdealSweepSteps() const {
         const ui64 budget = Settings.SnapshotTaskPortions;
         const ui64 factor = Settings.IdealSweepBudgets;
         return budget > Max<ui64>() / factor ? Max<ui64>() : budget * factor;
     }
 
-    /// Decision 20, revised 2026-10-26: the window starts at the target, or at the first line portion the target
-    /// intersects, and takes every unlocked portion of the line and of every tree level that intersects it, in order of
-    /// start key, line portions first at equal starts. A taken portion that reaches further right grows the window, so
-    /// overlapping neighbours chain until a gap or the budget. The sweep stops at the first portion that does not fit or
-    /// that another task holds, and the window is cut at its start: everything inside is absorbed whole and free of line
-    /// portions, so the slice inside enters the line, and the parts beyond are remainders placed by the arrival rule. A
-    /// held line portion covering the left border blocks the target. When the portion that does not fit covers the left
-    /// border itself no cut leaves a non-empty window, so the window closes at the end of the first line portion, the only
-    /// one inside, before the first line portion when none was taken yet, or at the target's end without the line.
-    /// The candidates come from cursors in sweep order (TSweepCursors, 2026-11-12): a step costs the sources, not the
-    /// portions intersecting the window.
+    /// The window starts at the target, or at the first line portion the target intersects, and takes every unlocked
+    /// portion of the line and of the tree levels that intersects it, in sweep order. A taken portion that reaches further
+    /// right grows the window, so overlapping neighbours chain until a gap or the budget. The sweep stops at the first
+    /// portion that does not fit or that another task holds, and the window is cut at its start: everything inside is
+    /// absorbed whole, so the slice inside can enter the line, and the parts beyond are remainders placed as arrivals.
+    /// A held line portion blocks the target when it covers the left border or is met before anything was taken, since
+    /// the cut window would then hold nothing but a prefix of the target. When the portion that does not fit covers the left
+    /// border itself, no cut leaves a non-empty window, so the window closes at the end of the first line portion, before
+    /// it when none was taken, or at the target's end without the line.
     std::optional<TWindow> SweepWindow(TTask& task, const TConstPtr& target, TIsLocked isLocked) const {
         const TKey start = target->IndexKeyStart();
         const TKey end = target->IndexKeyEnd();
@@ -1328,9 +1368,8 @@ private:
             if (*firstLineStart < window.Left) {
                 window.Left = *firstLineStart;
             }
-            // A held line portion covering the left border blocks the target. It is the first candidate the sweep would
-            // take, so it is judged before any candidate is gathered (2026-11-12): behind one held line portion there may
-            // be thousands of blocked targets, and each was scanned on every request.
+            // A held line portion covering the left border blocks the target. Judged before the cursors are built:
+            // behind one held line portion there may be thousands of blocked targets.
             if (!(window.Left < *firstLineStart) && !IsAvailable(*first, isLocked)) {
                 return std::nullopt;
             }
@@ -1342,7 +1381,7 @@ private:
         while (auto candidate = cursors.Next(window.Right)) {
             const TConstPtr& p = candidate->Portion;
             if (candidate->Line && !IsAvailable(p, isLocked)) {
-                if (!(window.Left < p->IndexKeyStart())) {
+                if (!neighbourTaken || !(window.Left < p->IndexKeyStart())) {
                     return std::nullopt;
                 }
                 window.Cut = p->IndexKeyStart();
@@ -1366,9 +1405,8 @@ private:
                 window.Right = candidate->End;
             }
         }
-        // The memory shortage (2026-10-26): sweep on without taking anything, to learn what the uncut window would cost,
-        // up to ideal_sweep_budgets budgets of bytes (2026-11-08) and of portions (2026-11-12): the walk is diagnostic and
-        // must not cost the write path a table.
+        // Sweep on without taking anything, to learn what the uncut window would cost. The walk is diagnostic, hence
+        // the caps.
         window.IdealBytes = task.Bytes;
         if (overBudget) {
             const ui64 bytesLimit = IdealSweepLimit();
@@ -1450,10 +1488,10 @@ private:
         task.CheckPoints = std::move(kept);
     }
 
-    /// A normal-size target (decisions 20 and 26, revised 2026-10-26): the window swept from the target; a target that
-    /// intersects nothing anywhere is a metadata move. The output carries the line's level when line portions were taken,
-    /// so the slice inside the window enters the line whatever its snapshot; otherwise it keeps the target's level and
-    /// the arrival rule admits the slice that carries the target's rows, old enough and free of the line.
+    /// A normal-size target: the window swept from the target; a target that intersects nothing is a metadata move. The
+    /// output carries the line's level when line portions were taken, so the slice inside the window enters the line
+    /// whatever its snapshot; otherwise it keeps the target's level and the arrival rule admits the slice with the
+    /// target's rows, old enough and free of the line.
     std::optional<TTask> ComposeLargeAdvance(const TConstPtr& target, const ui8 level, TIsLocked isLocked) const {
         TTask task;
         task.Kind = ETaskKind::Merge;
@@ -1528,11 +1566,11 @@ private:
         return successor ? successor : predecessor;
     }
 
-    /// A table without any normal-size portion (decision 21): the target with its nearest small portions in end-key
-    /// order, successor and predecessor in turn, within the budget.
+    /// A table without any normal-size portion: the target with its nearest small portions in end-key order, successor
+    /// and predecessor in turn, within the budget.
     void TakeNearestSmall(TTask& task, const TConstPtr& target, bool& neighbourTaken, TIsLocked isLocked) const {
         const auto self = Accumulator.find(target);
-        AFL_VERIFY(self != Accumulator.end())("portion_id", target->GetPortionId());
+        YDB_LOG_VERIFY(self != Accumulator.end(), {"portion_id", target->GetPortionId()});
         auto successor = std::next(self);
         auto predecessor = self;
         bool more = true;
@@ -1561,10 +1599,9 @@ private:
         }
     }
 
-    /// A small target (decision 21, revised 2026-10-26): the window swept from the target, line and tree portions alike;
-    /// when nothing intersects, the nearest line portion without a separating cut, else the nearest normal-size portion
-    /// on any level, else the nearest small portions; then the accumulator portions inside the task's span and before the
-    /// cut, as many as fit.
+    /// A small target: the window swept from the target, line and tree portions alike; when nothing intersects, the
+    /// nearest line portion without a separating cut, else the nearest normal-size portion on any level, else the nearest
+    /// small portions; then the accumulator portions inside the task's span and before the cut, as many as fit.
     std::optional<TTask> ComposeSmallAdvance(const TConstPtr& target, TIsLocked isLocked) const {
         const TKey start = target->IndexKeyStart();
         const TKey end = target->IndexKeyEnd();
@@ -1605,6 +1642,8 @@ private:
             }
         }
 
+        // The top-up below must not replace the reason the window was cut for.
+        const EStopCause windowStop = task.StopCause;
         TKey spanStart = start;
         TKey spanEnd = end;
         for (const auto& p : task.Portions) {
@@ -1628,18 +1667,19 @@ private:
             }
             Append(task, p);
         }
+        if (windowStop != EStopCause::Exhausted) {
+            task.StopCause = windowStop;
+        }
         FinalizeCheckPoints(task);
         task.IdealBytes = std::max(window->IdealBytes, task.Bytes);
         task.IdealCapped = window->IdealCapped;
         return task;
     }
 
-    /// Decision 14: the inputs leave their levels' unlocked structures, and the task's priority is remembered until they
-    /// are removed or restored, so that the scheduling pass after an abort still reaches a task request.
     void HandOut(const TTask& task) {
         TTouchedLevels touched;
         for (const auto& p : task.Portions) {
-            HandOut(p->GetPortionId(), touched);
+            HandOut(p->GetPortionId(), task.Kind == ETaskKind::MetadataMove, touched);
         }
         RefreshCounters(touched);
         const TOptimizationPriority floor = TOptimizationPriority::Optimization(1);
@@ -1649,15 +1689,15 @@ private:
         }
     }
 
-    /// Decision 14: an input leaves its level's unlocked structures; the line keeps it visible; the set behind S
-    /// keeps it for the forced-request reading.
-    void HandOut(const ui64 id, TTouchedLevels& touched) {
+    /// The line and Outside keep a handed-out input; every other structure drops it.
+    void HandOut(const ui64 id, const bool moving, TTouchedLevels& touched) {
         auto& entry = Registry.at(id);
-        AFL_VERIFY(!entry.HandedOut)("portion_id", id)("reason", "tiling-s_handed_out_twice");
+        YDB_LOG_VERIFY(!entry.HandedOut, {"portion_id", id}, {"reason", "tiling-s_handed_out_twice"});
         entry.HandedOut = true;
-        AFL_VERIFY(HandedOut.emplace(id, entry.Portion).second)("portion_id", id);
+        entry.Moving = moving;
+        YDB_LOG_VERIFY(HandedOut.emplace(id, entry.Portion).second, {"portion_id", id});
         if (entry.Level != LINE_LEVEL) {
-            AFL_VERIFY(OutsideUnlocked.erase(entry.Portion))("portion_id", id);
+            YDB_LOG_VERIFY(OutsideUnlocked.erase(entry.Portion), {"portion_id", id});
             Detach(entry.Portion, entry.Level);
             touched.set(entry.Level);
         }
@@ -1665,12 +1705,13 @@ private:
 
     void Restore(const ui64 id, TTouchedLevels& touched) {
         auto& entry = Registry.at(id);
-        AFL_VERIFY(entry.HandedOut)("portion_id", id)("reason", "tiling-s_restore_not_handed_out");
+        YDB_LOG_VERIFY(entry.HandedOut, {"portion_id", id}, {"reason", "tiling-s_restore_not_handed_out"});
         entry.HandedOut = false;
-        AFL_VERIFY(HandedOut.erase(id))("portion_id", id);
+        entry.Moving = false;
+        YDB_LOG_VERIFY(HandedOut.erase(id), {"portion_id", id});
         ForgetPendingPriorityWhenIdle();
         if (entry.Level != LINE_LEVEL) {
-            AFL_VERIFY(OutsideUnlocked.insert(entry.Portion).second)("portion_id", id);
+            YDB_LOG_VERIFY(OutsideUnlocked.insert(entry.Portion).second, {"portion_id", id});
             Attach(entry.Portion, entry.Level);
             touched.set(entry.Level);
         }
@@ -1686,15 +1727,15 @@ private:
         const ui64 id = p->GetPortionId();
         switch (level) {
             case ACCUMULATOR_LEVEL:
-                AFL_VERIFY(Accumulator.insert(p).second)("portion_id", id);
+                YDB_LOG_VERIFY(Accumulator.insert(p).second, {"portion_id", id});
                 break;
             case LINE_LEVEL:
-                AFL_VERIFY(Line.insert(p).second)("portion_id", id);
+                YDB_LOG_VERIFY(Line.insert(p).second, {"portion_id", id});
                 break;
             default: {
                 auto& treeLevel = TreeLevelAt(level);
-                AFL_VERIFY(treeLevel.Portions.insert(p).second)("portion_id", id);
-                AFL_VERIFY(treeLevel.Starts.insert(p).second)("portion_id", id);
+                YDB_LOG_VERIFY(treeLevel.Portions.insert(p).second, {"portion_id", id});
+                YDB_LOG_VERIFY(treeLevel.Starts.insert(p).second, {"portion_id", id});
                 treeLevel.Tree.Add(id, p->IndexKeyStart(), p->IndexKeyEnd());
                 break;
             }
@@ -1705,26 +1746,23 @@ private:
         const ui64 id = p->GetPortionId();
         switch (level) {
             case ACCUMULATOR_LEVEL:
-                AFL_VERIFY(Accumulator.erase(p))("portion_id", id);
+                YDB_LOG_VERIFY(Accumulator.erase(p), {"portion_id", id});
                 break;
             case LINE_LEVEL:
-                AFL_VERIFY(Line.erase(p))("portion_id", id);
+                YDB_LOG_VERIFY(Line.erase(p), {"portion_id", id});
                 break;
             default: {
                 auto& treeLevel = TreeLevelAt(level);
-                AFL_VERIFY(treeLevel.Portions.erase(p))("portion_id", id);
-                AFL_VERIFY(treeLevel.Starts.erase(p))("portion_id", id);
+                YDB_LOG_VERIFY(treeLevel.Portions.erase(p), {"portion_id", id});
+                YDB_LOG_VERIFY(treeLevel.Starts.erase(p), {"portion_id", id});
                 treeLevel.Tree.Remove(id);
                 break;
             }
         }
     }
 
-    /// Height and overload per unit, and the planner's highest unit level in the shared tiling category, which the gap
-    /// rule and the node back-off read: its bucket 10 is non-empty exactly while some planner on the node is at its
-    /// overload edge on the unlocked view (decision 25). Once per batch of changes (2026-11-12): a task's thousand inputs
-    /// leave their unit in one step, and the counters are read from other threads at their own pace, so nobody misses the
-    /// intermediate readings.
+    /// Height and overload of the touched units, then the planner's highest level in the shared tiling category, which
+    /// the gap rule and the node back-off read. Once per batch: a task's inputs leave their unit in one step.
     void RefreshCounters(const TTouchedLevels& touched) const {
         if (touched.none()) {
             return;
@@ -1753,14 +1791,13 @@ private:
         }
     }
 
-    /// The planner's highest source level in the shared tiling category (decision 25); the delay source moves with the
-    /// clock, so this runs on clock updates as well as on portion changes.
+    /// The planner's highest source level in the shared tiling category; the delay source moves with the clock, so this
+    /// runs on clock updates as well as on portion changes.
     void PublishHighestLevel() const {
         const auto highest = GetTaskPriority();
         Counters.GetTilingCounters().Portions->SetOverload(highest ? highest->GetLevel() : 0);
     }
 
-    /// Decision 7: old enough means RecordSnapshotMin at or below Y.
     bool IsOldEnough(const TPortion& p) const {
         return Y && !(*Y < p.RecordSnapshotMin());
     }
@@ -1779,12 +1816,14 @@ private:
         return it != portions.end() && !(end < (*it)->IndexKeyStart());
     }
 
-    /// The arrival rule (Placing an arriving portion; decision 26 for a committed metadata move).
+    /// The arrival rule: a portion sent to the line that is free of it enters it; a small portion goes to the
+    /// accumulator; a portion old enough and free of the line enters it; the rest go to a tree level by width.
     void Place(const TPtr& p, TTouchedLevels& touched) {
-        // A portion that arrives with the line's level is a committed metadata move (or a line portion at bootstrap).
-        const bool committedMove = p->GetCompactionLevel() == LINE_LEVEL;
+        // A portion arrives with the line's level as a committed metadata move or as the output of an advance that took
+        // line portions.
+        const bool sentToLine = p->GetCompactionLevel() == LINE_LEVEL;
         ui8 level = ACCUMULATOR_LEVEL;
-        if (committedMove && !IntersectsLine(*p)) {
+        if (sentToLine && !IntersectsLine(*p)) {
             level = LINE_LEVEL;
         } else if (IsSmall(*p)) {
             level = ACCUMULATOR_LEVEL;
@@ -1793,9 +1832,11 @@ private:
         } else {
             level = ChooseTreeLevel(*p);
         }
-        if (committedMove) {
+        // The engine commits a move as a removal and then an addition of the same portion.
+        if (CommittingMove == p->GetPortionId()) {
             (level == LINE_LEVEL ? Counters.AdvanceMoveLanded : Counters.AdvanceMoveReturned)->Inc();
         }
+        CommittingMove.reset();
         // The advance's scan resumes past this arrival only when it cannot free a blocked target: one that sorts before
         // the position is a target the scan has not judged, one in the line may be the neighbour a small target lacked.
         if (AdvanceScanFrom && (level == LINE_LEVEL || TBySnapshot<TPortion>()(p, *AdvanceScanFrom))) {
@@ -1804,8 +1845,8 @@ private:
         Insert(p, level, touched);
     }
 
-    /// Rule 3, the descent by width (decision 10): start at the top, stay on level k when the portion is wider than T
-    /// against level k - 1, otherwise descend; an empty level has width zero; level 2 is where the descent stops.
+    /// The descent by width: start at the top, stay on level k when the portion is wider than the threshold against level
+    /// k - 1, otherwise descend; an empty level has width zero; level 2 is where the descent stops.
     ui8 ChooseTreeLevel(const TPortion& p) const {
         for (ui8 level = Settings.TopLevel(); level > FIRST_TREE_LEVEL; --level) {
             if (Width(p, TreeLevelAt(level - 1)) > Settings.WidthThreshold) {
@@ -1816,8 +1857,9 @@ private:
     }
 
     /// The greedy maximum non-intersecting subset of the level's portions that intersect p, in end-key order: the portions
-    /// ending inside p's range, then the stack covering p's end key read from the tree, with an early exit at T + 1.
-    /// Every skipped portion covers the last kept end key, so at most (T + 1) * (H + 1) + H portions are examined.
+    /// ending inside p's range, then the stack covering p's end key, with an early exit above the threshold T. Every
+    /// skipped portion covers the last kept end key, so at most (T + 1) * (H + 1) + H portions are examined, H being the
+    /// level's height.
     ui64 Width(const TPortion& p, const TTreeLevel& level, ui64* examined = nullptr) const {
         const TKey start = p.IndexKeyStart();
         const TKey end = p.IndexKeyEnd();
@@ -1862,8 +1904,8 @@ private:
         return kept;
     }
 
-    /// Bootstrap (decisions 11 and 12): small portions to the accumulator, the rest in snapshot order into the line
-    /// until the first one that does not fit, then the tree levels.
+    /// Bootstrap: small portions to the accumulator, the rest in snapshot order into the line until the first one that
+    /// does not fit, then the tree levels.
     void InitialAddPortions(const std::vector<TPtr>& add, TTouchedLevels& touched) {
         std::vector<TPtr> large;
         for (const auto& p : add) {
@@ -1891,9 +1933,9 @@ private:
         FillTreeLevelsAtBootstrap(std::move(rest), touched);
     }
 
-    /// Steps 4 and 5 of the bootstrap, seed-and-fill (decision 10): for each level from 2 up, seed a non-intersecting
-    /// layer in snapshot order, then admit every remaining portion at most T wide against that level; the rest go up.
-    /// Portions left after the top level stay on the top level and show as its height.
+    /// Bootstrap of the tree levels: for each level from 2 up, seed a non-intersecting layer in snapshot order, then admit
+    /// every remaining portion at most the threshold wide against that level; the rest go up. Portions left after the
+    /// top level stay on it and show as its height.
     void FillTreeLevelsAtBootstrap(std::vector<TPtr> rest, TTouchedLevels& touched) {
         for (ui8 level = FIRST_TREE_LEVEL; level <= Settings.TopLevel() && !rest.empty(); ++level) {
             const auto& treeLevel = TreeLevelAt(level);
@@ -1925,12 +1967,12 @@ private:
 
     void Insert(const TPtr& p, const ui8 level, TTouchedLevels& touched) {
         const ui64 id = p->GetPortionId();
-        AFL_VERIFY(Registry.emplace(id, TEntry{ .Portion = p, .Level = level }).second)("portion_id", id);
+        YDB_LOG_VERIFY(Registry.emplace(id, TEntry{ .Portion = p, .Level = level }).second, {"portion_id", id});
         Attach(p, level);
         touched.set(level);
         if (level != LINE_LEVEL) {
-            AFL_VERIFY(Outside.insert(p).second)("portion_id", id);
-            AFL_VERIFY(OutsideUnlocked.insert(p).second)("portion_id", id);
+            YDB_LOG_VERIFY(Outside.insert(p).second, {"portion_id", id});
+            YDB_LOG_VERIFY(OutsideUnlocked.insert(p).second, {"portion_id", id});
         }
         if constexpr (std::is_same_v<TPortion, NOlap::TPortionInfo>) {
             LevelCounters(level).Portions->AddPortion(p);
@@ -1942,14 +1984,15 @@ private:
         Registry.erase(it);
         const TConstPtr p = entry.Portion;
         const ui64 id = p->GetPortionId();
+        CommittingMove = entry.Moving ? std::optional<ui64>(id) : std::nullopt;
         if (entry.Level != LINE_LEVEL) {
-            AFL_VERIFY(Outside.erase(p))("portion_id", id);
+            YDB_LOG_VERIFY(Outside.erase(p), {"portion_id", id});
             if (!entry.HandedOut) {
-                AFL_VERIFY(OutsideUnlocked.erase(p))("portion_id", id);
+                YDB_LOG_VERIFY(OutsideUnlocked.erase(p), {"portion_id", id});
             }
         }
         if (entry.HandedOut) {
-            AFL_VERIFY(HandedOut.erase(id))("portion_id", id);
+            YDB_LOG_VERIFY(HandedOut.erase(id), {"portion_id", id});
             ForgetPendingPriorityWhenIdle();
         }
         if (!entry.HandedOut || entry.Level == LINE_LEVEL) {

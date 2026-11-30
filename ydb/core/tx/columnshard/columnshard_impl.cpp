@@ -749,7 +749,6 @@ void TColumnShard::StartCompactionDataFetching(const std::shared_ptr<NOlap::NCom
     static std::shared_ptr<NOlap::NGroupedMemoryManager::TStageFeatures> stageFeatures =
         NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::BuildStageFeatures("COMPACTION", compactionStageMemoryLimit);
     auto processGuard = NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::BuildProcessGuard({ stageFeatures });
-    // The portions to access are the switched ones, and for a metadata move the moved ones, which need accessors only.
     NOlap::NDataFetcher::TRequestInput rInput(indexChanges->GetPortionsToAccess(), actualIndexInfo,
         NOlap::NBlobOperations::EConsumer::GENERAL_COMPACTION, indexChanges->GetTaskIdentifier(), processGuard, TabletID());
     auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
@@ -1262,7 +1261,10 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
             engine.SetSchemeNeedActualization(false);
         }
         ForcedCompactionActualizeSchema = cascade;
+        ++ForcedCompactionOperation;
     }
+    // a planner with a forced mode (tiling-s) starts it for a new operation and ignores a retry
+    granule->StartForcedCompaction(ForcedCompactionOperation);
 
     // the latest request supersedes the held one: a cancelled operation's waiter must not answer for the next
     ForcedCompactionWaiter.reset();

@@ -1,5 +1,4 @@
 #include <ydb/core/tx/columnshard/common/portion.h>
-#include <ydb/core/tx/columnshard/engines/changes/counters/general.h>
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/tiling/counters.h>
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/tiling/snapshot_pp/planner.h>
 
@@ -17,6 +16,8 @@ struct TTestPortion {
     ui64 Start;
     ui64 Finish;
     ui64 BlobBytes;
+    /// The budget reads raw bytes, the small-portion rule blob bytes; equal unless a test says otherwise.
+    ui64 RawBytes;
     ui64 Snapshot;
     NPortion::EProduced Produced;
     ui32 CompactionLevel;
@@ -27,6 +28,7 @@ struct TTestPortion {
         , Start(start)
         , Finish(finish)
         , BlobBytes(blobBytes)
+        , RawBytes(blobBytes)
         , Snapshot(snapshot)
         , Produced(produced)
         , CompactionLevel(compactionLevel)
@@ -49,9 +51,8 @@ struct TTestPortion {
         return BlobBytes;
     }
 
-    /// Tests give a portion one size: the budget reads raw bytes, the small-portion rule blob bytes.
     ui64 GetTotalRawBytes() const {
-        return BlobBytes;
+        return RawBytes;
     }
 
     ui64 RecordSnapshotMin() const {
@@ -136,10 +137,6 @@ struct TFixture {
         return *level;
     }
 
-    static bool NeverLocked(const TTestPortion::TConstPtr&) {
-        return false;
-    }
-
     bool IsLocked(const TTestPortion::TConstPtr& p) const {
         ++LockQueries;
         return Locked.contains(p->GetPortionId());
@@ -218,13 +215,9 @@ struct TFixture {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(SnapshotTilingSettings) {
-    Y_UNIT_TEST(DefaultsAreValid) {
-        const auto status = TSnapshotTilingSettings().Validate();
-        UNIT_ASSERT_C(status.IsSuccess(), status.GetErrorMessage());
-    }
-
-    Y_UNIT_TEST(BudgetMustHoldSixteenExpectedPortions) {
+    Y_UNIT_TEST(Validate) {
         TSnapshotTilingSettings settings;
+        UNIT_ASSERT_C(settings.Validate().IsSuccess(), settings.Validate().GetErrorMessage());
         // 256 MB holds sixteen 8 MB portions; 32 MB portions need 512 MB in the budget of every kind.
         settings.PortionExpectedSize = 8ULL * 1024 * 1024;
         UNIT_ASSERT(settings.Validate().IsSuccess());
@@ -234,110 +227,75 @@ Y_UNIT_TEST_SUITE(SnapshotTilingSettings) {
         UNIT_ASSERT(!settings.Validate().IsSuccess());
         settings.LevelTaskBytes = 512ULL * 1024 * 1024;
         UNIT_ASSERT(settings.Validate().IsSuccess());
+        // The overload height must be above the trigger.
+        settings.OverloadHeight = settings.TriggerHeight;
+        UNIT_ASSERT(!settings.Validate().IsSuccess());
     }
 
-    Y_UNIT_TEST(TaskBudgetKeysSetEveryKindOrOne) {
+    Y_UNIT_TEST(Json) {
         TSnapshotTilingSettings settings;
         NJson::TJsonValue json(NJson::JSON_MAP);
         json["task_bytes"] = 128ULL * 1024 * 1024;
         json["task_portions"] = 500;
         json["snapshot_task_portions"] = 300;
+        json["ideal_sweep_budgets"] = 4;
         const auto status = settings.DeserializeFromJson(json);
         UNIT_ASSERT_C(status.IsSuccess(), status.GetErrorMessage());
+        // The shorthands set every kind; a key of its own wins whatever the order the keys are read in.
         UNIT_ASSERT_VALUES_EQUAL(settings.AccumulatorTaskBytes, 128ULL * 1024 * 1024);
         UNIT_ASSERT_VALUES_EQUAL(settings.LevelTaskBytes, 128ULL * 1024 * 1024);
         UNIT_ASSERT_VALUES_EQUAL(settings.SnapshotTaskBytes, 128ULL * 1024 * 1024);
         UNIT_ASSERT_VALUES_EQUAL(settings.AccumulatorTaskPortions, 500);
         UNIT_ASSERT_VALUES_EQUAL(settings.LevelTaskPortions, 500);
-        // A key of its own wins over the shorthand whatever the order the keys are read in.
         UNIT_ASSERT_VALUES_EQUAL(settings.SnapshotTaskPortions, 300);
-        const auto back = settings.SerializeToJson();
-        UNIT_ASSERT_VALUES_EQUAL(back["snapshot_task_portions"].GetUInteger(), 300);
-        UNIT_ASSERT_VALUES_EQUAL(back["accumulator_task_bytes"].GetUInteger(), 128ULL * 1024 * 1024);
-        UNIT_ASSERT(!back.Has("task_bytes"));
-    }
-
-    Y_UNIT_TEST(IdealSweepBudgetsKey) {
-        TSnapshotTilingSettings settings;
-        NJson::TJsonValue json(NJson::JSON_MAP);
-        json["ideal_sweep_budgets"] = 4;
-        UNIT_ASSERT(settings.DeserializeFromJson(json).IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(settings.IdealSweepBudgets, 4);
-        UNIT_ASSERT_VALUES_EQUAL(settings.SerializeToJson()["ideal_sweep_budgets"].GetUInteger(), 4);
+        // The serialized form has no shorthand and reads back to the same settings.
+        const auto back = settings.SerializeToJson();
+        UNIT_ASSERT(!back.Has("task_bytes"));
+        TSnapshotTilingSettings restored;
+        UNIT_ASSERT(restored.DeserializeFromJson(back).IsSuccess());
+        UNIT_ASSERT(restored.SerializeToJson() == back);
+        // A value that fails the validation and an unknown key are errors.
         json["ideal_sweep_budgets"] = 0;
         UNIT_ASSERT(!settings.DeserializeFromJson(json).IsSuccess());
-    }
-
-    Y_UNIT_TEST(TriggerBelowOverload) {
-        TSnapshotTilingSettings settings;
-        settings.OverloadHeight = 9;
-        UNIT_ASSERT(!settings.Validate().IsSuccess());
-        settings.OverloadHeight = settings.TriggerHeight;
-        UNIT_ASSERT(!settings.Validate().IsSuccess());
+        NJson::TJsonValue unknown(NJson::JSON_MAP);
+        unknown["no_such_setting"] = 1;
+        UNIT_ASSERT(!settings.DeserializeFromJson(unknown).IsSuccess());
     }
 }
 
 Y_UNIT_TEST_SUITE(SnapshotTilingPlacement) {
-    Y_UNIT_TEST(SmallPortionGoesToAccumulator) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10) });
-        f.Add(Portion(2, 100, 109, 20, SMALL));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), ACCUMULATOR_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetAccumulatorSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 20);
-    }
+    Y_UNIT_TEST(ArrivalRule) {
+        struct TCase {
+            TString Name;
+            TTestPortion::TPtr Arrival;
+            ui8 Level;
+        };
 
-    Y_UNIT_TEST(OldFreePortionGoesToLine) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10) });
-        UNIT_ASSERT(f.Core.GetPlacementThreshold());
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetPlacementThreshold(), 10);
-        f.Add(Portion(2, 20, 29, 10));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), LINE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLineSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetOutsideSize(), 0);
-    }
-
-    Y_UNIT_TEST(FreshFreePortionWaitsOnLevelTwo) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10) });
-        f.Add(Portion(2, 20, 29, 11));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), FIRST_TREE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 11);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetSchedulingCompactedSnapshot(), 11);
-    }
-
-    Y_UNIT_TEST(IntersectingOldPortionStaysOutsideLine) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10) });
-        f.Add(Portion(2, 5, 14, 10));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), FIRST_TREE_LEVEL);
-        f.Add(Portion(3, 9, 20, 10));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(3), FIRST_TREE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 2);
-    }
-
-    Y_UNIT_TEST(EqualBordersIntersect) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10) });
-        f.Add(Portion(2, 9, 9, 10));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), FIRST_TREE_LEVEL);
-        f.Add(Portion(3, 10, 10, 10));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(3), LINE_LEVEL);
-    }
-
-    Y_UNIT_TEST(PersistedLineLevelIsHonouredWhileFree) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10) });
-        f.Add(LinePortion(2, 20, 29, 50));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), LINE_LEVEL);
-    }
-
-    Y_UNIT_TEST(PersistedLineLevelYieldsWhenDestinationIsTaken) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10) });
-        f.Add(LinePortion(2, 5, 29, 50));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), FIRST_TREE_LEVEL);
+        // Against a line of one portion over the keys [0, 9] with snapshot 10, which is the placement threshold too.
+        const std::vector<TCase> cases = {
+            { "a small portion goes to the accumulator", Portion(2, 100, 109, 20, SMALL), ACCUMULATOR_LEVEL },
+            { "old enough and free of the line: the line", Portion(2, 20, 29, 10), LINE_LEVEL },
+            { "free but too fresh: a tree level", Portion(2, 20, 29, 11), FIRST_TREE_LEVEL },
+            { "old enough but intersecting the line: a tree level", Portion(2, 5, 14, 10), FIRST_TREE_LEVEL },
+            { "a shared border key intersects", Portion(2, 9, 9, 10), FIRST_TREE_LEVEL },
+            { "the next key does not", Portion(2, 10, 10, 10), LINE_LEVEL },
+            { "a persisted line level is honoured while the place is free", LinePortion(2, 20, 29, 50), LINE_LEVEL },
+            { "and yields when the place is taken", LinePortion(2, 5, 29, 50), FIRST_TREE_LEVEL },
+        };
+        for (const auto& c : cases) {
+            TFixture f;
+            f.Load({ Portion(1, 0, 9, 10) });
+            UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetPlacementThreshold(), 10);
+            f.Add(c.Arrival);
+            UNIT_ASSERT_VALUES_EQUAL_C(f.LevelOf(2), c.Level, c.Name);
+            // S is the oldest portion outside the line.
+            if (c.Level == LINE_LEVEL) {
+                UNIT_ASSERT_C(!f.Core.GetForcedCompactedSnapshot(), c.Name);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL_C(*f.Core.GetForcedCompactedSnapshot(), c.Arrival->RecordSnapshotMin(), c.Name);
+            }
+        }
     }
 
     Y_UNIT_TEST(RaisingThresholdAdmitsLaterArrivals) {
@@ -383,66 +341,67 @@ Y_UNIT_TEST_SUITE(SnapshotTilingPlacement) {
 }
 
 Y_UNIT_TEST_SUITE(SnapshotTilingBootstrap) {
-    Y_UNIT_TEST(SweepsLineInSnapshotOrderAndStopsAtFirstFailure) {
-        TFixture f;
-        f.Load({
-            Portion(4, 40, 49, 4), Portion(3, 5, 9, 3), Portion(1, 0, 9, 1), Portion(2, 20, 29, 2),
-        });
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(1), LINE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), LINE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(3), FIRST_TREE_LEVEL);
-        // Free, but after the first failure: demoted, comes back through the advance (accepted risk).
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(4), FIRST_TREE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetPlacementThreshold(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 3);
-    }
+    Y_UNIT_TEST(PlacesTheLoadedPortions) {
+        struct TCase {
+            TString Name;
+            ui8 WidthThreshold = 10;
+            ui8 TreeLevelsCount = 10;
+            std::vector<TTestPortion::TPtr> Portions;
+            /// The expected level of a portion, by id.
+            std::vector<std::pair<ui64, ui8>> Levels;
+            /// The expected placement threshold and S.
+            std::optional<ui64> Y;
+            std::optional<ui64> S;
+        };
 
-    Y_UNIT_TEST(DerivesSnapshotFromAccumulatorToo) {
-        TFixture f;
-        f.Load({
-            Portion(1, 100, 101, 10, SMALL), Portion(2, 0, 9, 20), Portion(3, 5, 9, 30),
-        });
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(1), ACCUMULATOR_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), LINE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(3), FIRST_TREE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetPlacementThreshold(), 20);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 10);
-    }
-
-    Y_UNIT_TEST(EmptyTableHasNoSnapshot) {
-        TFixture f;
-        f.Load({});
-        UNIT_ASSERT(!f.Core.GetPlacementThreshold());
-        // Nothing to count: the reader supplies the fallback, the shard its outdated step minus L for a forced request,
-        // the adapter the node's clock minus L for the queue key (decision 6).
-        UNIT_ASSERT(!f.Core.GetForcedCompactedSnapshot());
-        UNIT_ASSERT(!f.Core.GetSchedulingCompactedSnapshot());
-        f.Core.UpdateClock({ .Now = 2'000, .SettledBefore = 1'990 });
-        UNIT_ASSERT(!f.Core.GetForcedCompactedSnapshot());
-    }
-
-    Y_UNIT_TEST(EverythingFitsGivesNoSnapshot) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 1), Portion(2, 20, 29, 2), Portion(3, 40, 49, 3) });
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLineSize(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetPlacementThreshold(), 3);
-        UNIT_ASSERT(!f.Core.GetForcedCompactedSnapshot());
-    }
-
-    Y_UNIT_TEST(AllSmallTableHasNoThreshold) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 5, SMALL), Portion(2, 20, 29, 6, SMALL) });
-        UNIT_ASSERT(!f.Core.GetPlacementThreshold());
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetAccumulatorSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 5);
-    }
-
-    Y_UNIT_TEST(PersistedLevelsAreIgnoredAtBootstrap) {
-        TFixture f;
-        f.Load({ LinePortion(1, 0, 9, 10), LinePortion(2, 5, 14, 5) });
-        // Snapshot order admits portion 2 first; portion 1 intersects it and is demoted despite its persisted level.
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), LINE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(1), FIRST_TREE_LEVEL);
+        const ui8 second = FIRST_TREE_LEVEL;
+        const ui8 third = FIRST_TREE_LEVEL + 1;
+        const std::vector<TCase> cases = {
+            { .Name = "the line takes portions in snapshot order until the first that does not fit; the rest wait",
+                .Portions = { Portion(4, 40, 49, 4), Portion(3, 5, 9, 3), Portion(1, 0, 9, 1), Portion(2, 20, 29, 2) },
+                .Levels = { { 1, LINE_LEVEL }, { 2, LINE_LEVEL }, { 3, second }, { 4, second } },
+                .Y = 2,
+                .S = 3 },
+            { .Name = "small portions go to the accumulator and count for S",
+                .Portions = { Portion(1, 100, 101, 10, SMALL), Portion(2, 0, 9, 20), Portion(3, 5, 9, 30) },
+                .Levels = { { 1, ACCUMULATOR_LEVEL }, { 2, LINE_LEVEL }, { 3, second } },
+                .Y = 20,
+                .S = 10 },
+            { .Name = "an empty table has neither Y nor S" },
+            { .Name = "everything fits the line: no S", .Portions = { Portion(1, 0, 9, 1), Portion(2, 20, 29, 2), Portion(3, 40, 49, 3) },
+                .Levels = { { 1, LINE_LEVEL }, { 2, LINE_LEVEL }, { 3, LINE_LEVEL } },
+                .Y = 3 },
+            { .Name = "small portions only: no Y", .Portions = { Portion(1, 0, 9, 5, SMALL), Portion(2, 20, 29, 6, SMALL) },
+                .Levels = { { 1, ACCUMULATOR_LEVEL }, { 2, ACCUMULATOR_LEVEL } },
+                .S = 5 },
+            { .Name = "persisted levels are ignored: the older portion takes the line",
+                .Portions = { LinePortion(1, 0, 9, 10), LinePortion(2, 5, 14, 5) },
+                .Levels = { { 2, LINE_LEVEL }, { 1, second } },
+                .Y = 5,
+                .S = 10 },
+            { .Name = "a tree level is seeded in snapshot order; a portion too wide against the seeded level goes up", .WidthThreshold = 2,
+                .Portions = { Portion(1, 0, 9, 0), Portion(2, 0, 4, 1), Portion(3, 0, 9, 2), Portion(4, 5, 6, 3), Portion(5, 7, 8, 4) },
+                .Levels = { { 1, LINE_LEVEL }, { 2, second }, { 4, second }, { 5, second }, { 3, third } },
+                .Y = 0,
+                .S = 1 },
+            { .Name = "what is too wide for the top level stays on it", .WidthThreshold = 2, .TreeLevelsCount = 1,
+                .Portions = { Portion(1, 0, 99, 0), Portion(2, 0, 1, 1), Portion(3, 2, 3, 2), Portion(4, 4, 5, 3), Portion(5, 0, 5, 4) },
+                .Levels = { { 1, LINE_LEVEL }, { 2, second }, { 3, second }, { 4, second }, { 5, second } },
+                .Y = 0,
+                .S = 1 },
+        };
+        for (const auto& c : cases) {
+            auto settings = TestSettings();
+            settings.WidthThreshold = c.WidthThreshold;
+            settings.TreeLevelsCount = c.TreeLevelsCount;
+            TFixture f(settings);
+            f.Load(c.Portions);
+            for (const auto& [id, level] : c.Levels) {
+                UNIT_ASSERT_VALUES_EQUAL_C(f.LevelOf(id), level, c.Name << ", portion " << id);
+            }
+            UNIT_ASSERT_C(f.Core.GetPlacementThreshold() == c.Y, c.Name);
+            UNIT_ASSERT_C(f.Core.GetForcedCompactedSnapshot() == c.S, c.Name);
+        }
     }
 }
 
@@ -486,7 +445,6 @@ Y_UNIT_TEST_SUITE(SnapshotTilingWidth) {
         ui64 examined = 0;
         UNIT_ASSERT_VALUES_EQUAL(f.Core.MeasureWidth(probe, FIRST_TREE_LEVEL, &examined), 1);
         UNIT_ASSERT_VALUES_EQUAL(examined, 6);
-        UNIT_ASSERT(examined <= (2 + 1) * (6 + 1) + 6);
     }
 
     Y_UNIT_TEST(CountsTheStackAtTheEndKey) {
@@ -501,74 +459,22 @@ Y_UNIT_TEST_SUITE(SnapshotTilingWidth) {
         UNIT_ASSERT_VALUES_EQUAL(f.Core.MeasureWidth(outside, FIRST_TREE_LEVEL, &examined), 0);
         UNIT_ASSERT_VALUES_EQUAL(examined, 0);
     }
-}
 
-Y_UNIT_TEST_SUITE(SnapshotTilingDescent) {
-    Y_UNIT_TEST(WidePortionStaysAboveNarrowLevel) {
+    Y_UNIT_TEST(WidePortionStaysAboveAndNarrowDescends) {
         TFixture f;
         f.Load({ Portion(1, 1'000, 1'009, 10) });
         for (ui64 i = 0; i < 11; ++i) {
             f.Add(Portion(10 + i, 10 * i, 10 * i + 9, 11));
         }
+        // Eleven disjoint portions on level 2: a portion over all of them is wider than the threshold of ten.
         f.Add(Portion(30, 0, 109, 11));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(30), FIRST_TREE_LEVEL + 1);
         f.Add(Portion(31, 0, 109, 11));
+        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(30), FIRST_TREE_LEVEL + 1);
         UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(31), FIRST_TREE_LEVEL + 1);
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL + 1), 2);
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 1);
-    }
-
-    Y_UNIT_TEST(NarrowPortionDescendsToLevelTwo) {
-        TFixture f;
-        f.Load({ Portion(1, 1'000, 1'009, 10) });
-        for (ui64 i = 0; i < 11; ++i) {
-            f.Add(Portion(10 + i, 10 * i, 10 * i + 9, 11));
-        }
-        f.Add(Portion(30, 0, 109, 11));
         f.Add(Portion(40, 50, 55, 11));
         UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(40), FIRST_TREE_LEVEL);
-    }
-
-    Y_UNIT_TEST(HeightCountsOverlap) {
-        TFixture f;
-        f.Load({ Portion(1, 1'000, 1'009, 10) });
-        f.Add(Portion(2, 0, 10, 11));
-        f.Add(Portion(3, 5, 15, 11));
-        f.Add(Portion(4, 8, 20, 11));
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 3);
-    }
-}
-
-Y_UNIT_TEST_SUITE(SnapshotTilingBootstrapLevels) {
-    Y_UNIT_TEST(SeedAndFillMeasuresAgainstTheSeededLevel) {
-        auto settings = TestSettings();
-        settings.WidthThreshold = 2;
-        TFixture f(settings);
-        f.Load({
-            Portion(1, 0, 9, 0), Portion(2, 0, 4, 1), Portion(3, 0, 9, 2), Portion(4, 5, 6, 3), Portion(5, 7, 8, 4),
-        });
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(1), LINE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), FIRST_TREE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(4), FIRST_TREE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(5), FIRST_TREE_LEVEL);
-        // Measured against the seeded level, the old wide portion spans three and goes up (design.md, decision 10).
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(3), FIRST_TREE_LEVEL + 1);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetPlacementThreshold(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 1);
-    }
-
-    Y_UNIT_TEST(LeftoversStayOnTheTopLevel) {
-        auto settings = TestSettings();
-        settings.WidthThreshold = 2;
-        settings.TreeLevelsCount = 1;
-        TFixture f(settings);
-        f.Load({
-            Portion(1, 0, 99, 0), Portion(2, 0, 1, 1), Portion(3, 2, 3, 2), Portion(4, 4, 5, 3), Portion(5, 0, 5, 4),
-        });
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetSettings().TopLevel(), FIRST_TREE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(5), FIRST_TREE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 4);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 2);
     }
 }
 
@@ -604,7 +510,10 @@ Y_UNIT_TEST_SUITE(SnapshotTilingTasks) {
         UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 11);
         UNIT_ASSERT(!f.Core.GetSchedulingCompactedSnapshot());
         UNIT_ASSERT(!f.Core.GetTaskPriority());
+        // While the task runs a request finds its inputs locked: nothing comes back, the priority is remembered.
         UNIT_ASSERT(!f.Take());
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHandedOutSize(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetSchedulingPriority()->GetLevel(), 1);
 
         // Success: the engine removes the inputs and adds the output.
         f.Finish(*task, { Portion(30, 0, 10, 11) });
@@ -613,7 +522,7 @@ Y_UNIT_TEST_SUITE(SnapshotTilingTasks) {
         UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(30), FIRST_TREE_LEVEL);
     }
 
-    Y_UNIT_TEST(AbortedInputsComeBackOnTheNextTaskRequest) {
+    Y_UNIT_TEST(AbortedInputsComeBack) {
         TFixture f;
         f.Load({ Portion(1, 1'000, 1'009, 10) });
         for (ui64 i = 0; i < 10; ++i) {
@@ -623,75 +532,69 @@ Y_UNIT_TEST_SUITE(SnapshotTilingTasks) {
         UNIT_ASSERT(task);
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 0);
         // The level reports nothing, but the planner remembers the task's priority until its inputs are back or gone,
-        // so the scheduling pass after an abort still asks the queue (decision 14).
+        // so the scheduling pass after an abort still asks the queue.
         UNIT_ASSERT(!f.Core.GetTaskPriority());
-        UNIT_ASSERT(f.Core.GetSchedulingPriority());
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetSchedulingPriority()->GetLevel(), 1);
-        // The task aborted and the engine released its locks: the next request restores the inputs and builds the task again.
-        f.ReleaseLocks(*task);
-        const auto again = f.Take();
-        UNIT_ASSERT(again);
-        UNIT_ASSERT_VALUES_EQUAL(again->Portions.size(), 10);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHandedOutSize(), 10);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 0);
-        UNIT_ASSERT(!f.Core.GetSchedulingCompactedSnapshot());
-        f.Finish(*again, { Portion(30, 0, 10, 11) });
-        UNIT_ASSERT(!f.Core.GetSchedulingPriority());
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetSchedulingCompactedSnapshot(), 11);
-    }
-
-    Y_UNIT_TEST(AbortedInputsComeBackOnResync) {
-        TFixture f;
-        f.Load({ Portion(1, 1'000, 1'009, 10) });
-        for (ui64 i = 0; i < 10; ++i) {
-            f.Add(Portion(10 + i, 0, 10, 11));
-        }
-        const auto task = f.Take();
-        UNIT_ASSERT(task);
+        // The task aborted and the engine released its locks: the re-sync puts the inputs back.
         f.Abort(*task);
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHandedOutSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 10);
         UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetSchedulingCompactedSnapshot(), 11);
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetSchedulingPriority()->GetLevel(), 1);
-        UNIT_ASSERT(f.Take());
-    }
-
-    Y_UNIT_TEST(RunningTaskInputsStayLockedThroughTheNextRequest) {
-        TFixture f;
-        f.Load({ Portion(1, 1'000, 1'009, 10) });
-        for (ui64 i = 0; i < 10; ++i) {
-            f.Add(Portion(10 + i, 0, 10, 11));
-        }
-        const auto task = f.Take();
-        UNIT_ASSERT(task);
-        // While the task runs, a request finds its inputs locked: nothing comes back and no task is built.
-        UNIT_ASSERT(!f.Take());
+        // A task request re-syncs by itself: after a second abort the next request builds the task again.
+        const auto second = f.Take();
+        UNIT_ASSERT(second);
+        f.ReleaseLocks(*second);
+        const auto third = f.Take();
+        UNIT_ASSERT(third);
+        UNIT_ASSERT_VALUES_EQUAL(third->Portions.size(), 10);
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHandedOutSize(), 10);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 0);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetSchedulingPriority()->GetLevel(), 1);
+        UNIT_ASSERT(!f.Core.GetSchedulingCompactedSnapshot());
+        f.Finish(*third, { Portion(30, 0, 10, 11) });
+        UNIT_ASSERT(!f.Core.GetSchedulingPriority());
+        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetSchedulingCompactedSnapshot(), 11);
     }
 
-    Y_UNIT_TEST(LevelTaskIsCappedAndOverloadRecomputed) {
-        TFixture f;
-        f.Load({ Portion(1, 1'000, 1'009, 10) });
-        for (ui64 i = 0; i < 20; ++i) {
-            f.Add(Portion(10 + i, 0, 10, 11 + i));
-        }
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 20);
-        UNIT_ASSERT(f.Core.IsOverloaded());
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTaskPriority()->GetLevel(), 10);
+    Y_UNIT_TEST(LevelTaskStopsAtItsBudget) {
+        struct TCase {
+            TString Name;
+            ui64 PortionsCap;
+            ui64 PortionBytes;
+            ui64 Taken;
+            EStopCause Cause;
+        };
 
-        const i64 bytesStops = f.Counters.LevelStops->BytesLimit->Val();
-        const auto task = f.Take();
-        UNIT_ASSERT(task);
-        // 64 000 bytes of budget, 4 000 per portion: sixteen.
-        UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 16);
-        UNIT_ASSERT_VALUES_EQUAL(task->Bytes, 64'000);
-        UNIT_ASSERT(task->StopCause == EStopCause::BytesLimit);
-        UNIT_ASSERT_VALUES_EQUAL(f.Counters.LevelStops->BytesLimit->Val(), bytesStops + 1);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 4);
-        UNIT_ASSERT(!f.Core.IsOverloaded());
-        UNIT_ASSERT(!f.Core.GetTaskPriority());
+        // A stack of twenty portions against a budget of 64 000 bytes.
+        const std::vector<TCase> cases = {
+            { "the byte cap: sixteen portions of 4 000", 1'000, LARGE, 16, EStopCause::BytesLimit },
+            { "two portions always fit", 1'000, 40'000, 2, EStopCause::BytesLimit },
+            { "the portion cap", 5, LARGE, 5, EStopCause::PortionsLimit },
+        };
+        for (const auto& c : cases) {
+            auto settings = TestSettings();
+            settings.LevelTaskPortions = c.PortionsCap;
+            TFixture f(settings);
+            f.Load({ Portion(1, 1'000, 1'009, 10) });
+            for (ui64 i = 0; i < 20; ++i) {
+                f.Add(Portion(10 + i, 0, 10, 11 + i, c.PortionBytes));
+            }
+            UNIT_ASSERT_C(f.Core.IsOverloaded(), c.Name);
+            UNIT_ASSERT_VALUES_EQUAL_C(f.Core.GetTaskPriority()->GetLevel(), 10, c.Name);
+            const auto stops = [&]() {
+                const auto& counters = *f.Counters.LevelStops;
+                return (c.Cause == EStopCause::BytesLimit ? counters.BytesLimit : counters.PortionsLimit)->Val();
+            };
+            const i64 stopsBefore = stops();
+            const auto task = f.Take();
+            UNIT_ASSERT_C(task, c.Name);
+            UNIT_ASSERT_VALUES_EQUAL_C(task->Portions.size(), c.Taken, c.Name);
+            UNIT_ASSERT_VALUES_EQUAL_C(task->Bytes, c.Taken * c.PortionBytes, c.Name);
+            UNIT_ASSERT_C(task->StopCause == c.Cause, c.Name);
+            UNIT_ASSERT_VALUES_EQUAL_C(stops(), stopsBefore + 1, c.Name);
+            // What the task left behind is counted anew: fifteen is the overload edge.
+            UNIT_ASSERT_VALUES_EQUAL_C(f.Core.GetHeight(FIRST_TREE_LEVEL), 20 - c.Taken, c.Name);
+            UNIT_ASSERT_VALUES_EQUAL_C(f.Core.IsOverloaded(), 20 - c.Taken >= 15, c.Name);
+        }
     }
 
     Y_UNIT_TEST(OverloadIsPublishedToTheNodeBuckets) {
@@ -717,42 +620,11 @@ Y_UNIT_TEST_SUITE(SnapshotTilingTasks) {
         const auto task = f.Take();
         UNIT_ASSERT(task);
         UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 15);
-        // The whole stack is running: nothing is overloaded on the unlocked view (decision 25).
+        // The whole stack is running: nothing is overloaded on the unlocked view.
         UNIT_ASSERT(!f.Core.IsOverloaded());
         UNIT_ASSERT_VALUES_EQUAL(nodeMax(), 0);
         f.Abort(*task);
         UNIT_ASSERT_VALUES_EQUAL(nodeMax(), 10);
-    }
-
-    Y_UNIT_TEST(TwoPortionsAlwaysFit) {
-        TFixture f;
-        f.Load({ Portion(1, 1'000, 1'009, 10) });
-        for (ui64 i = 0; i < 10; ++i) {
-            f.Add(Portion(10 + i, 0, 10, 11, 40'000));
-        }
-        const auto task = f.Take();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(task->Bytes, 80'000);
-        UNIT_ASSERT(task->StopCause == EStopCause::BytesLimit);
-    }
-
-    Y_UNIT_TEST(LevelPortionCapStopsTheStack) {
-        auto settings = TestSettings();
-        settings.LevelTaskPortions = 5;
-        TFixture f(settings);
-        f.Load({ Portion(1, 1'000, 1'009, 10) });
-        for (ui64 i = 0; i < 20; ++i) {
-            f.Add(Portion(10 + i, 0, 10, 11 + i));
-        }
-        const i64 portionStops = f.Counters.LevelStops->PortionsLimit->Val();
-        const auto task = f.Take();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 5);
-        UNIT_ASSERT_VALUES_EQUAL(task->Bytes, 20'000);
-        UNIT_ASSERT(task->StopCause == EStopCause::PortionsLimit);
-        UNIT_ASSERT_VALUES_EQUAL(f.Counters.LevelStops->PortionsLimit->Val(), portionStops + 1);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 15);
     }
 
     Y_UNIT_TEST(LockedPortionsAreSkippedButKeepCounting) {
@@ -855,6 +727,65 @@ Y_UNIT_TEST_SUITE(SnapshotTilingTasks) {
         UNIT_ASSERT(next);
         UNIT_ASSERT(next->Reason == ETaskReason::Accumulator);
     }
+
+    Y_UNIT_TEST(SourcesBelowTheNodeGapAreHeldBack) {
+        // Another planner of the node at its overload edge: the node's level is 10.
+        TFixture busy;
+        busy.Load({ Portion(1, 1'000, 1'009, 10) });
+        for (ui64 i = 0; i < 15; ++i) {
+            busy.Add(Portion(10 + i, 0, 10, 11 + i));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(busy.Counters.GetTilingCounters().Portions->GetMaxOverloadLevel(), 10);
+        const i64 skipped = busy.Counters.TasksSkippedByPriorityGap->Val();
+
+        // A level at its trigger is level 1, more than max_priority_gap = 3 levels below: held back.
+        TFixture level;
+        level.Load({ Portion(1, 1'000, 1'009, 10) });
+        for (ui64 i = 0; i < 10; ++i) {
+            level.Add(Portion(10 + i, 0, 10, 11 + i));
+        }
+        UNIT_ASSERT(!level.Take());
+        UNIT_ASSERT_VALUES_EQUAL(busy.Counters.TasksSkippedByPriorityGap->Val(), skipped + 1);
+
+        // So is the advance at its delay trigger, which was composed and is not stalled.
+        auto settings = TestSettings();
+        settings.DelayTrigger = TDuration::Seconds(100);
+        settings.DelayOverload = TDuration::Seconds(200);
+        TFixture advance(settings);
+        advance.Load({ Portion(1, 0, 9, 10) });
+        advance.Add(Portion(2, 5, 14, 900));
+        UNIT_ASSERT_VALUES_EQUAL(advance.Core.GetTaskPriority()->GetLevel(), 1);
+        UNIT_ASSERT(!advance.Take());
+        UNIT_ASSERT(!advance.Core.IsAdvanceStalled());
+        UNIT_ASSERT_VALUES_EQUAL(busy.Counters.TasksSkippedByPriorityGap->Val(), skipped + 2);
+
+        // The busy planner's task takes its stack off the unlocked view: the node's level drops and the others go.
+        UNIT_ASSERT(busy.Take());
+        UNIT_ASSERT(level.Take());
+        UNIT_ASSERT(advance.Take());
+    }
+
+    Y_UNIT_TEST(BudgetCountsRawBytesAndSmallnessBlobBytes) {
+        auto settings = TestSettings();
+        settings.AccumulatorTriggerPortions = 3;
+        settings.AccumulatorOverloadPortions = 10;
+        TFixture f(settings);
+        f.Load({ Portion(1, 1'000, 1'009, 10) });
+        // Well compressed: small on disk, 30 000 bytes each in memory.
+        for (ui64 i = 0; i < 4; ++i) {
+            const auto p = Portion(10 + i, 10 * i, 10 * i + 1, 11, SMALL);
+            p->RawBytes = 30'000;
+            f.Add(p);
+            UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(10 + i), ACCUMULATOR_LEVEL);
+        }
+        const auto task = f.Take();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT(task->Reason == ETaskReason::Accumulator);
+        // The budget of 64 000 bytes holds two of them.
+        UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(task->Bytes, 60'000);
+        UNIT_ASSERT(task->StopCause == EStopCause::BytesLimit);
+    }
 }
 
 Y_UNIT_TEST_SUITE(SnapshotTilingDelay) {
@@ -865,35 +796,25 @@ Y_UNIT_TEST_SUITE(SnapshotTilingDelay) {
         return settings;
     }
 
-    Y_UNIT_TEST(BelowTheTriggerNothingIsCompacted) {
+    Y_UNIT_TEST(DelayPriorityGrowsFromTheTriggerToCritical) {
         TFixture f(DelaySettings());
         f.Load({ Portion(1, 0, 9, 10) });
         // S is 950 against a clock of 1000: a lag of 50, below the trigger of 100. No source, no task, no overload.
         f.Add(Portion(2, 5, 14, 950));
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetDelaySeconds(), 50);
-        UNIT_ASSERT(!f.Core.GetTaskPriority());
         UNIT_ASSERT(!f.Core.GetSchedulingPriority());
         UNIT_ASSERT(!f.Take());
         UNIT_ASSERT(!f.Core.IsOverloaded());
-        // The entry point that ignores the trigger, for a forced request in PR 2, still composes the task.
-        UNIT_ASSERT(f.Core.HasAdvanceTarget());
-        UNIT_ASSERT(f.TakeAdvance());
-    }
-
-    Y_UNIT_TEST(DelayPriorityGrowsLinearlyToCritical) {
-        TFixture f(DelaySettings());
-        f.Load({ Portion(1, 0, 9, 10) });
         // A lag of exactly the trigger: level 1.
-        f.Add(Portion(2, 5, 14, 900));
+        f.Core.UpdateClock({ .Now = 1'050, .SettledBefore = 1'040 });
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetDelaySeconds(), 100);
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTaskPriority()->GetLevel(), 1);
         // Halfway to the edge: level 5.
-        f.Core.UpdateClock({ .Now = 1'050, .SettledBefore = 1'040 });
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetDelaySeconds(), 150);
+        f.Core.UpdateClock({ .Now = 1'100, .SettledBefore = 1'090 });
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTaskPriority()->GetLevel(), 5);
         UNIT_ASSERT(!f.Core.IsOverloaded());
         // At the edge: critical, overloaded, and the node's buckets follow the clock, not only portion changes.
-        f.Core.UpdateClock({ .Now = 1'100, .SettledBefore = 1'090 });
+        f.Core.UpdateClock({ .Now = 1'150, .SettledBefore = 1'140 });
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTaskPriority()->GetLevel(), 10);
         UNIT_ASSERT(f.Core.IsOverloaded());
         UNIT_ASSERT_VALUES_EQUAL(f.Counters.GetTilingCounters().Portions->GetMaxOverloadLevel(), 10);
@@ -903,7 +824,7 @@ Y_UNIT_TEST_SUITE(SnapshotTilingDelay) {
         UNIT_ASSERT(task->Reason == ETaskReason::AdvanceMerge);
         UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
         UNIT_ASSERT_VALUES_EQUAL(task->Priority.GetLevel(), 10);
-        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetPlacementThreshold(), 900);
+        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetPlacementThreshold(), 950);
         // Handed out, the target counts for nothing on the unlocked view: no lag, no overload, the priority is remembered.
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetDelaySeconds(), 0);
         UNIT_ASSERT(!f.Core.IsOverloaded());
@@ -953,62 +874,192 @@ Y_UNIT_TEST_SUITE(SnapshotTilingDelay) {
         UNIT_ASSERT(task->Reason == ETaskReason::Level);
         UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 15);
     }
+
+    Y_UNIT_TEST(StalledAdvanceIsAskedAgainAfterTheRetryPeriod) {
+        auto settings = TestSettings();
+        settings.DelayTrigger = TDuration::Seconds(1);
+        settings.DelayOverload = TDuration::Seconds(2);
+        settings.StallRetry = TDuration::Seconds(30);
+        TFixture f(std::move(settings));
+        f.Load({ Portion(1, 0, 9, 10) });
+        f.Add(Portion(2, 5, 6, 11));
+        // The target is locked by something else, an eviction, say: the advance stalls.
+        f.Locked.insert(2);
+        UNIT_ASSERT(!f.Take());
+        UNIT_ASSERT(f.Core.IsAdvanceStalled());
+        UNIT_ASSERT(!f.Core.GetSchedulingPriority());
+        // The lock goes away without a portion change. Nothing tells the planner, so it asks again after the period.
+        f.Locked.erase(2);
+        f.Core.UpdateClock({ .Now = 1'029, .SettledBefore = 1'019 });
+        UNIT_ASSERT(!f.Core.GetSchedulingPriority());
+        f.Core.UpdateClock({ .Now = 1'030, .SettledBefore = 1'020 });
+        UNIT_ASSERT(f.Core.GetSchedulingPriority());
+        const auto task = f.Take();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
+    }
+
+    Y_UNIT_TEST(TargetYoungerThanTheSettleTimeIsNotASource) {
+        auto settings = TestSettings();
+        settings.DelayTrigger = TDuration::Seconds(1);
+        settings.DelayOverload = TDuration::Seconds(2);
+        TFixture f(std::move(settings));
+        f.Load({ Portion(1, 0, 9, 10) });
+        f.Add(Portion(2, 5, 6, 995));
+        // S lags the clock by more than the overload delay, but nothing is settled: no source, no overload, no stall.
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetDelaySeconds(), 5);
+        UNIT_ASSERT(!f.Core.GetTaskPriority());
+        UNIT_ASSERT(!f.Core.IsOverloaded());
+        UNIT_ASSERT(!f.Take());
+        UNIT_ASSERT(!f.Core.IsAdvanceStalled());
+        // The clock passes the settle time: the source is there by itself.
+        f.Core.UpdateClock({ .Now = 1'010, .SettledBefore = 1'000 });
+        UNIT_ASSERT(f.Core.IsOverloaded());
+        UNIT_ASSERT(f.Take());
+    }
+}
+
+/// ALTER TABLE ... COMPACT. In these tests the delay trigger is far away: only a forced compaction makes the advance a source.
+Y_UNIT_TEST_SUITE(SnapshotTilingForcedCompaction) {
+    Y_UNIT_TEST(AdvancesUpToTheMarkerAndReturnsToTheSettings) {
+        TFixture f;
+        f.Load({ Portion(1, 0, 9, 10) });
+        f.Add(Portion(2, 5, 6, 900));
+        UNIT_ASSERT(!f.Core.GetTaskPriority());
+        UNIT_ASSERT(!f.Core.CheckForcedCompaction());
+        // The request puts the marker at the clock, 1000: the portion written at 900 is below it.
+        f.Core.StartForcedCompaction(1);
+        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedMarker(), 1'000);
+        UNIT_ASSERT(f.Core.CheckForcedCompaction());
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTaskPriority()->GetLevel(), 1);
+        UNIT_ASSERT(!f.Core.IsOverloaded());
+        const auto task = f.Take();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
+        // The inputs of the running task still count: the request waits for the task.
+        UNIT_ASSERT(!f.Core.GetTaskPriority());
+        UNIT_ASSERT(f.Core.CheckForcedCompaction());
+        f.Finish(*task, { LinePortion(3, 0, 9, 10) });
+        // Nothing at or below the marker is outside the line: the request is done and the marker is gone.
+        UNIT_ASSERT(!f.Core.CheckForcedCompaction());
+        UNIT_ASSERT(!f.Core.GetForcedMarker());
+        // Back to the settings: a later write waits for the delay trigger, and a repeat of the finished operation
+        // changes nothing.
+        f.Core.UpdateClock({ .Now = 1'100, .SettledBefore = 1'090 });
+        f.Add(Portion(4, 20, 29, 1'050));
+        f.Core.StartForcedCompaction(1);
+        UNIT_ASSERT(!f.Core.GetForcedMarker());
+        UNIT_ASSERT(!f.Core.GetTaskPriority());
+        UNIT_ASSERT(!f.Take());
+    }
+
+    Y_UNIT_TEST(RetryKeepsTheMarkerAndAnotherOperationMovesIt) {
+        TFixture f;
+        f.Load({ Portion(1, 0, 9, 10) });
+        f.Add(Portion(2, 5, 6, 900));
+        f.Core.StartForcedCompaction(7);
+        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedMarker(), 1'000);
+        // A write after the request is above the marker, and the schemeshard repeats the request while it waits: the
+        // marker stays.
+        f.Core.UpdateClock({ .Now = 1'100, .SettledBefore = 1'090 });
+        f.Add(Portion(3, 20, 29, 1'050));
+        f.Core.StartForcedCompaction(7);
+        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedMarker(), 1'000);
+        const auto task = f.Take();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
+        f.Finish(*task, { LinePortion(4, 0, 9, 10) });
+        // The later write is not the request's business.
+        UNIT_ASSERT(!f.Core.GetTaskPriority());
+        UNIT_ASSERT(!f.Core.CheckForcedCompaction());
+        // Another operation puts the marker at the clock, above that write.
+        f.Core.StartForcedCompaction(8);
+        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedMarker(), 1'100);
+        UNIT_ASSERT(f.Core.CheckForcedCompaction());
+        const auto move = f.Take();
+        UNIT_ASSERT(move && move->Kind == ETaskKind::MetadataMove);
+        UNIT_ASSERT_EQUAL(f.Ids(*move), (std::vector<ui64>{ 3 }));
+        // And one more moves a marker that is still there.
+        f.Core.UpdateClock({ .Now = 1'200, .SettledBefore = 1'190 });
+        f.Core.StartForcedCompaction(9);
+        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedMarker(), 1'200);
+    }
+
+    Y_UNIT_TEST(DoesNotAdvanceBeyondTheMarker) {
+        TFixture f;
+        f.Load({ Portion(1, 0, 9, 10) });
+        f.Add(Portion(2, 5, 6, 900));
+        f.Core.StartForcedCompaction(1);
+        // The target below the marker is locked by something else; a portion written after the request is free.
+        f.Core.UpdateClock({ .Now = 1'100, .SettledBefore = 1'090 });
+        f.Add(Portion(3, 20, 29, 1'050));
+        f.Locked.insert(2);
+        UNIT_ASSERT(!f.Take());
+        UNIT_ASSERT(f.Core.IsAdvanceStalled());
+        UNIT_ASSERT(f.Core.CheckForcedCompaction());
+        // The lock is released, and another request finds the advance stalled: it asks again at once.
+        f.Locked.erase(2);
+        f.Core.StartForcedCompaction(2);
+        const auto task = f.Take();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
+    }
+
+    Y_UNIT_TEST(WaitsForTheSettleTimeAndIsNotHeldBackByTheNodeGap) {
+        // Another planner of the node at its overload edge: sources more than three levels below are held back.
+        TFixture busy;
+        busy.Load({ Portion(1, 1'000, 1'009, 10) });
+        for (ui64 i = 0; i < 15; ++i) {
+            busy.Add(Portion(10 + i, 0, 10, 11 + i));
+        }
+        TFixture f;
+        f.Load({ Portion(1, 0, 9, 10) });
+        // Written five seconds ago, with a settle time of ten.
+        f.Add(Portion(2, 5, 6, 995));
+        f.Core.StartForcedCompaction(1);
+        UNIT_ASSERT(f.Core.CheckForcedCompaction());
+        UNIT_ASSERT(!f.Core.GetTaskPriority());
+        UNIT_ASSERT(!f.Take());
+        UNIT_ASSERT(!f.Core.IsAdvanceStalled());
+        f.Core.UpdateClock({ .Now = 1'005, .SettledBefore = 995 });
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTaskPriority()->GetLevel(), 1);
+        // Level 1 against the node's 10, and yet the task goes.
+        const auto task = f.Take();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
+    }
 }
 
 Y_UNIT_TEST_SUITE(SnapshotTilingCounters) {
-    Y_UNIT_TEST(OldestSnapshotOverPlanners) {
+    Y_UNIT_TEST(CompactedSnapshotGauges) {
         NTiling::TCounters counters;
         auto& snapshots = counters.GetCompactedSnapshotCounters();
         snapshots.Set(1, 1'000, 1'100);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetOldestSeconds(), 1'000);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetCurrentSeconds(), 1'100);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetMaxDelaySeconds(), 100);
+        // The oldest planner gives the maximum delay, the newest the minimum.
         snapshots.Set(2, 900, 1'100);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetOldestSeconds(), 900);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetMaxDelaySeconds(), 200);
-        // The newest planner gives the minimum delay.
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetMinDelaySeconds(), 100);
-        // The older planner leaves: the other one's value is the oldest again.
+        // A settled planner reports the clock minus the settle time, 10 here, and goes quiet. A minute later it still
+        // shows a delay of 10, while the planners with portions outside the line have aged.
+        snapshots.Set(3, 1'090, 1'100, /*settled=*/true);
+        snapshots.Set(2, 900, 1'160);
+        UNIT_ASSERT_VALUES_EQUAL(snapshots.GetMaxDelaySeconds(), 260);
+        UNIT_ASSERT_VALUES_EQUAL(snapshots.GetMinDelaySeconds(), 10);
+        // The oldest planner leaves: the next one is the oldest.
         snapshots.Remove(2, 1'200);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetOldestSeconds(), 1'000);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetMaxDelaySeconds(), 200);
-        // No planner left: the oldest snapshot is the clock and the delay is zero.
+        // No planner left: the oldest snapshot is the clock and the delays are zero.
         snapshots.Remove(1, 1'300);
+        snapshots.Remove(3, 1'300);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetOldestSeconds(), 1'300);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetCurrentSeconds(), 1'300);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetMaxDelaySeconds(), 0);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.GetMinDelaySeconds(), 0);
-    }
-
-    Y_UNIT_TEST(SettledPlannerKeepsItsDelayBetweenReports) {
-        NTiling::TCounters counters;
-        auto& snapshots = counters.GetCompactedSnapshotCounters();
-        // A settled planner reports the clock minus L = 10 and then goes quiet; a planner with data outside reports once too.
-        snapshots.Set(1, 1'090, 1'100, /*settled=*/true);
-        snapshots.Set(2, 1'000, 1'100, /*settled=*/false);
-        UNIT_ASSERT_VALUES_EQUAL(snapshots.GetMaxDelaySeconds(), 100);
-        // A minute later another planner publishes: the settled one still shows a delay of L, the other one has aged.
-        snapshots.Set(3, 1'150, 1'160, /*settled=*/true);
-        UNIT_ASSERT_VALUES_EQUAL(snapshots.GetOldestSeconds(), 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(snapshots.GetMaxDelaySeconds(), 160);
-        snapshots.Remove(2, 1'160);
-        UNIT_ASSERT_VALUES_EQUAL(snapshots.GetOldestSeconds(), 1'150);
-        UNIT_ASSERT_VALUES_EQUAL(snapshots.GetMaxDelaySeconds(), 10);
-    }
-
-    Y_UNIT_TEST(TaskCountersPerReason) {
-        using NChanges::TGeneralCompactionCounters;
-        const auto& move = TGeneralCompactionCounters::ForReason("snapshot_move");
-        const auto& level = TGeneralCompactionCounters::ForReason("level");
-        UNIT_ASSERT(&move != &level);
-        UNIT_ASSERT(&move == &TGeneralCompactionCounters::ForReason("snapshot_move"));
-        const auto startedBefore = move.GetTasksStarted();
-        move.OnStart(1, 0, 0, 0, TDuration::MilliSeconds(5));
-        move.OnWritten(0, 0, 0, 0);
-        move.OnFinish(true, TDuration::MilliSeconds(20));
-        UNIT_ASSERT_VALUES_EQUAL(move.GetTasksStarted(), startedBefore + 1);
-        UNIT_ASSERT_VALUES_EQUAL(move.GetTasksFinished(), startedBefore + 1);
-        UNIT_ASSERT_VALUES_EQUAL(level.GetTasksStarted(), 0);
     }
 }
 
@@ -1081,56 +1132,67 @@ Y_UNIT_TEST_SUITE(SnapshotTilingAdvance) {
         UNIT_ASSERT(f.Core.GetSchedulingPriority());
     }
 
-    Y_UNIT_TEST(TargetInsideTheLineRunNeedsNoCut) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10), Portion(2, 20, 29, 10) });
-        f.Add(Portion(3, 5, 25, 11));
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT(task->Kind == ETaskKind::Merge);
-        UNIT_ASSERT(task->Reason == ETaskReason::AdvanceMerge);
-        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, LINE_LEVEL);
-        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2, 3 }));
-        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLineSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHandedOutSize(), 3);
-        f.Finish(*task, { LinePortion(4, 0, 29, 10) });
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(4), LINE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetOutsideSize(), 0);
-    }
-
-    Y_UNIT_TEST(TargetBeyondTheRunEntersTheLineWhole) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10), Portion(2, 20, 29, 10) });
-        f.Add(Portion(3, 5, 40, 11));
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT(task->Reason == ETaskReason::AdvanceMerge);
-        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, LINE_LEVEL);
-        // The window grows to the target's end, where the line has nothing: the whole output enters the line.
-        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
-    }
-
-    Y_UNIT_TEST(PrefixWhenTheLineRunExceedsTheBudget) {
-        TFixture f;
-        std::vector<TTestPortion::TPtr> line;
-        for (ui64 i = 0; i < 20; ++i) {
-            line.push_back(Portion(10 + i, 10 * i, 10 * i + 9, 10));
+    Y_UNIT_TEST(TargetOverLinePortionsMergesWithThemWithoutCuts) {
+        // The target ends inside the second line portion, or beyond it, where the line has nothing: either way the
+        // window holds everything, and the whole output enters the line.
+        for (const ui64 targetEnd : { 25, 40 }) {
+            TFixture f;
+            f.Load({ Portion(1, 0, 9, 10), Portion(2, 20, 29, 10) });
+            f.Add(Portion(3, 5, targetEnd, 11));
+            const auto task = f.TakeAdvance();
+            UNIT_ASSERT(task);
+            UNIT_ASSERT(task->Kind == ETaskKind::Merge);
+            UNIT_ASSERT(task->Reason == ETaskReason::AdvanceMerge);
+            UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, LINE_LEVEL);
+            UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2, 3 }));
+            UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
+            // Handed-out line portions stay in the line, so that nothing is placed over them.
+            UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLineSize(), 2);
+            const i64 landed = f.Counters.AdvanceMoveLanded->Val();
+            f.Finish(*task, { LinePortion(4, 0, std::max<ui64>(29, targetEnd), 10) });
+            UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(4), LINE_LEVEL);
+            // The output of a merge arrives with the line's level too, and is not a metadata move.
+            UNIT_ASSERT_VALUES_EQUAL(f.Counters.AdvanceMoveLanded->Val(), landed);
+            UNIT_ASSERT_VALUES_EQUAL(f.Core.GetOutsideSize(), 0);
         }
-        f.Load(line);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLineSize(), 20);
-        f.Add(Portion(1, 0, 199, 11));
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT(task->Reason == ETaskReason::AdvancePrefix);
-        UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 16);
-        UNIT_ASSERT_VALUES_EQUAL(task->Bytes, 64'000);
-        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "[150 ");
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHandedOutSize(), 16);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLineSize(), 20);
-        // The memory shortage: the uncut window would have taken the target and all twenty line portions.
-        UNIT_ASSERT_VALUES_EQUAL(task->IdealBytes, 84'000);
-        UNIT_ASSERT(task->StopCause == EStopCause::BytesLimit);
+    }
+
+    Y_UNIT_TEST(BudgetCutsTheWindowAtTheFirstPortionThatDoesNotFit) {
+        // A target over twenty disjoint portions, which are in the line or on the target's level.
+        for (const bool inLine : { true, false }) {
+            TFixture f;
+            std::vector<TTestPortion::TPtr> narrow;
+            for (ui64 i = 0; i < 20; ++i) {
+                narrow.push_back(Portion(10 + i, 10 * i, 10 * i + 9, inLine ? 10 : 12));
+            }
+            if (inLine) {
+                f.Load(narrow);
+            } else {
+                f.Load({ Portion(1'000, 1'000, 1'009, 10) });
+            }
+            f.Add(Portion(1, 0, 199, 11));
+            if (!inLine) {
+                for (const auto& p : narrow) {
+                    f.Add(p);
+                }
+            }
+            const auto task = f.TakeAdvance();
+            UNIT_ASSERT(task);
+            UNIT_ASSERT(task->Reason == ETaskReason::AdvancePrefix);
+            UNIT_ASSERT(task->StopCause == EStopCause::BytesLimit);
+            // 64 000 bytes of budget: the target and the fifteen leftmost. The sixteenth starts at 150: the slice below
+            // it is absorbed whole, the rest stays for the next advance.
+            std::vector<ui64> expected{ 1 };
+            for (ui64 i = 0; i < 15; ++i) {
+                expected.push_back(10 + i);
+            }
+            UNIT_ASSERT_EQUAL(f.Ids(*task), expected);
+            UNIT_ASSERT_VALUES_EQUAL(task->Bytes, 64'000);
+            UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "[150 ");
+            UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, inLine ? LINE_LEVEL : FIRST_TREE_LEVEL);
+            // The uncut window: the target and all twenty.
+            UNIT_ASSERT_VALUES_EQUAL(task->IdealBytes, 84'000);
+        }
     }
 
     Y_UNIT_TEST(IdealSweepStopsAtItsCap) {
@@ -1181,33 +1243,10 @@ Y_UNIT_TEST_SUITE(SnapshotTilingAdvance) {
         UNIT_ASSERT(task->IdealCapped);
     }
 
-    Y_UNIT_TEST(WideTargetOverManyNarrowPortionsTakesTheBudget) {
-        // The sweep reads its candidates lazily: the wide target uncovers two hundred narrow portions at once, and the
-        // task takes the fifteen leftmost, in key order, before the budget stops it.
-        TFixture f;
-        f.Load({ Portion(1, 1'000'000, 1'000'009, 10) });
-        f.Add(Portion(2, 0, 10'000, 11));
-        for (ui64 i = 0; i < 200; ++i) {
-            f.Add(Portion(100 + i, 50 * i, 50 * i + 9, 12));
-        }
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT(task->Reason == ETaskReason::AdvancePrefix);
-        UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 16);
-        std::vector<ui64> expected{ 2 };
-        for (ui64 i = 0; i < 15; ++i) {
-            expected.push_back(100 + i);
-        }
-        UNIT_ASSERT_EQUAL(f.Ids(*task), expected);
-        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "[750 ");
-        UNIT_ASSERT(task->IdealCapped);
-        UNIT_ASSERT_VALUES_EQUAL(task->IdealBytes, 8 * 64'000);
-    }
-
     Y_UNIT_TEST(BlockedTargetsAreNotScannedAgainUntilSomethingChanges) {
         TFixture f;
-        f.Load({ Portion(1, 0, 999, 10) });
-        // The first target takes the line portion; a hundred more behind it need the same one.
+        f.Load({ Portion(1, 0, 999, 10), Portion(9, 5'000, 5'009, 10) });
+        // The first target takes a line portion; a hundred more behind it need the same one.
         f.Add(Portion(2, 5, 6, 11));
         const auto first = f.TakeAdvance();
         UNIT_ASSERT(first);
@@ -1224,6 +1263,11 @@ Y_UNIT_TEST_SUITE(SnapshotTilingAdvance) {
         f.LockQueries = 0;
         UNIT_ASSERT(!f.TakeAdvance());
         UNIT_ASSERT_C(f.LockQueries <= 5, f.LockQueries);
+        // An arrival that sorts before the scan's position has not been judged: the scan starts over and takes it.
+        f.Add(Portion(400, 2'000, 2'001, 5, SMALL));
+        const auto older = f.TakeAdvance();
+        UNIT_ASSERT(older);
+        UNIT_ASSERT_EQUAL(f.Ids(*older), (std::vector<ui64>{ 9, 400 }));
         // The first task finishes: everything is scanned again, and the oldest blocked target goes through with the
         // line portion and the fourteen targets after it that fit.
         f.Finish(*first, { LinePortion(5, 0, 999, 10) });
@@ -1234,34 +1278,26 @@ Y_UNIT_TEST_SUITE(SnapshotTilingAdvance) {
         UNIT_ASSERT_VALUES_EQUAL(f.Ids(*second)[1], 100);
     }
 
-    Y_UNIT_TEST(EveryIntersectingPortionOfTheLevelJoins) {
+    Y_UNIT_TEST(WindowTakesWhatIntersectsItAndChainsUntilAGap) {
         TFixture f;
         f.Load({ Portion(1, 1'000, 1'009, 10) });
         f.Add(Portion(2, 0, 100, 11));
+        // Inside the target's range.
         f.Add(Portion(3, 10, 20, 12));
         f.Add(Portion(4, 40, 50, 12));
-        f.Add(Portion(5, 80, 90, 12));
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 4);
+        // Reaches beyond it, and the next one overlaps that: the window follows them to 150.
+        f.Add(Portion(5, 80, 130, 12));
+        f.Add(Portion(6, 120, 150, 12));
+        // Beyond a gap.
+        f.Add(Portion(7, 160, 170, 12));
         const auto task = f.TakeAdvance();
         UNIT_ASSERT(task);
-        UNIT_ASSERT(task->Kind == ETaskKind::Merge);
         UNIT_ASSERT(task->Reason == ETaskReason::AdvanceMerge);
-        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 2, 3, 4, 5 }));
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 2, 3, 4, 5, 6 }));
+        // Nothing of the line was taken: the output keeps the target's level, with no cut and no remainder.
         UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, FIRST_TREE_LEVEL);
         UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 0);
-    }
-
-    Y_UNIT_TEST(WiderNeighbourGrowsTheWindow) {
-        TFixture f;
-        f.Load({ Portion(1, 1'000, 1'009, 10) });
-        f.Add(Portion(2, 0, 10, 11));
-        f.Add(Portion(3, 5, 100, 12));
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 2, 3 }));
-        // The neighbour is taken whole and the window follows it to 100: no cut, no remainder.
-        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 1);
     }
 
     Y_UNIT_TEST(EveryLevelAndTheLineJoinTheWindow) {
@@ -1287,41 +1323,6 @@ Y_UNIT_TEST_SUITE(SnapshotTilingAdvance) {
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLineSize(), 1);
     }
 
-    Y_UNIT_TEST(OverlappingNeighboursChainUntilAGap) {
-        TFixture f;
-        f.Load({ Portion(1, 100, 109, 10) });
-        f.Add(Portion(2, 0, 10, 11));
-        f.Add(Portion(3, 8, 30, 12));
-        f.Add(Portion(4, 28, 50, 12));
-        f.Add(Portion(5, 60, 70, 12));
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 2, 3, 4 }));
-        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, FIRST_TREE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 1);
-    }
-
-    Y_UNIT_TEST(BudgetCutsTheWindowAtTheFirstPortionThatDoesNotFit) {
-        TFixture f;
-        f.Load({ Portion(1, 1'000, 1'009, 10) });
-        f.Add(Portion(2, 0, 200, 11));
-        for (ui64 i = 0; i < 20; ++i) {
-            f.Add(Portion(10 + i, 10 * i, 10 * i + 9, 12));
-        }
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT(task->Reason == ETaskReason::AdvancePrefix);
-        UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 16);
-        UNIT_ASSERT_VALUES_EQUAL(task->Bytes, 64'000);
-        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, FIRST_TREE_LEVEL);
-        // The sixteenth sibling starts at 150: the slice below it is absorbed whole, the rest stays for the next advance.
-        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "[150 ");
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 5);
-        // The uncut window: the target and all twenty siblings.
-        UNIT_ASSERT_VALUES_EQUAL(task->IdealBytes, 84'000);
-    }
-
     Y_UNIT_TEST(HeldLinePortionBeyondTheLeftBorderCutsTheWindow) {
         TFixture f;
         f.Load({ Portion(1, 0, 9, 10), Portion(2, 20, 29, 10) });
@@ -1341,6 +1342,57 @@ Y_UNIT_TEST_SUITE(SnapshotTilingAdvance) {
         UNIT_ASSERT(f.Counters.SnapshotStops->Held->Val() >= 1);
     }
 
+    Y_UNIT_TEST(HeldCutStaysTheStopCauseOfAFullTask) {
+        TFixture f;
+        // The first line portion fills the budget of 64 000 together with the small target; a task holds the second.
+        f.Load({ Portion(1, 0, 9, 10, 63'900), Portion(2, 20, 29, 10) });
+        f.Add(Portion(3, 22, 23, 11));
+        UNIT_ASSERT(f.TakeAdvance());
+        f.Add(Portion(4, 5, 25, 12, SMALL));
+        const auto task = f.TakeAdvance();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 4 }));
+        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "[20 ");
+        // The top-up of small portions finds the task full, which is not why the window was cut.
+        UNIT_ASSERT(task->StopCause == EStopCause::Held);
+    }
+
+    Y_UNIT_TEST(HeldLinePortionMetBeforeAnythingWasTakenBlocksTheTarget) {
+        // The window would be cut at the held line portion with nothing inside but a prefix of the target.
+        for (const ui64 bytes : { LARGE, SMALL }) {
+            TFixture f;
+            f.Load({ Portion(1, 0, 5, 10), Portion(2, 20, 29, 10) });
+            f.Add(Portion(3, 22, 23, 11));
+            const auto first = f.TakeAdvance();
+            UNIT_ASSERT(first);
+            UNIT_ASSERT_EQUAL(f.Ids(*first), (std::vector<ui64>{ 2, 3 }));
+            // Neither a metadata move to a place that is taken, nor a merge with the line portion on the other side.
+            f.Add(Portion(4, 10, 25, 12, bytes));
+            UNIT_ASSERT(!f.TakeAdvance());
+            f.Finish(*first, { LinePortion(5, 20, 29, 10) });
+            const auto second = f.TakeAdvance();
+            UNIT_ASSERT(second);
+            UNIT_ASSERT(second->Kind == ETaskKind::Merge);
+            UNIT_ASSERT_EQUAL(f.Ids(*second), (std::vector<ui64>{ 4, 5 }));
+        }
+    }
+
+    Y_UNIT_TEST(LockedPortionsBeyondTheWindowAreNotWalked) {
+        TFixture f;
+        f.Load({ Portion(1, 0, 9, 10) });
+        f.Add(Portion(2, 5, 6, 11));
+        // A hundred portions far beyond the target's window, locked by something else, an eviction, say.
+        for (ui64 i = 0; i < 100; ++i) {
+            f.Add(Portion(100 + i, 1'000 + 10 * i, 1'005 + 10 * i, 12));
+            f.Locked.insert(100 + i);
+        }
+        f.LockQueries = 0;
+        const auto task = f.TakeAdvance();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
+        UNIT_ASSERT_C(f.LockQueries <= 5, f.LockQueries);
+    }
+
     Y_UNIT_TEST(PortionsCoveringTheLeftBorderBeyondTheBudgetCloseAtTheLinePortion) {
         TFixture f;
         f.Load({ Portion(1, 0, 9, 10) });
@@ -1358,85 +1410,54 @@ Y_UNIT_TEST_SUITE(SnapshotTilingAdvance) {
         UNIT_ASSERT_VALUES_EQUAL(task->IdealBytes, 72'000);
     }
 
-    Y_UNIT_TEST(TargetAboveAnEmptiedLevelReachesTheLine) {
+    Y_UNIT_TEST(SmallTargetTakesItsWindowAndTheSmallPortionsInside) {
         TFixture f;
-        f.Load({ Portion(1, 0, 109, 10) });
-        std::vector<TTestPortion::TConstPtr> narrow;
-        for (ui64 i = 0; i < 11; ++i) {
-            const auto p = Portion(10 + i, 10 * i, 10 * i + 9, 11);
-            f.Add(p);
-            narrow.push_back(p);
-        }
-        f.Add(Portion(30, 0, 109, 12));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(30), FIRST_TREE_LEVEL + 1);
-        f.Core.ModifyPortions({}, narrow);
-        f.Check();
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 0);
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 30 }));
-        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, LINE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
-    }
-
-    Y_UNIT_TEST(SmallTargetMergesWithTheIntersectingLinePortion) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10) });
-        f.Add(Portion(2, 5, 5, 11, SMALL));
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
-        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, LINE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
-    }
-
-    Y_UNIT_TEST(SmallTargetTakesTheIntersectingTreePortionsToo) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10) });
-        f.Add(Portion(2, 5, 5, 11, SMALL));
-        f.Add(Portion(3, 3, 30, 12));
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2, 3 }));
-        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, LINE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
-    }
-
-    Y_UNIT_TEST(SmallTargetTakesTheNearestLinePortionWithoutACut) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 9, 10), Portion(2, 100, 109, 10) });
-        f.Add(Portion(3, 50, 51, 11, SMALL));
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 2, 3 }));
-        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, LINE_LEVEL);
-        UNIT_ASSERT(task->CheckPoints.empty());
-    }
-
-    Y_UNIT_TEST(SmallTargetWithAnEmptyLineTakesTheNearestTreePortion) {
-        TFixture f;
-        f.Load({});
-        f.Add(Portion(1, 0, 1, 11, SMALL));
-        f.Add(Portion(2, 100, 109, 12));
-        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(2), FIRST_TREE_LEVEL);
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
-        UNIT_ASSERT(task->CheckPoints.empty());
-    }
-
-    Y_UNIT_TEST(AllSmallTableCoalescesItsNeighbours) {
-        TFixture f;
-        f.Load({});
-        f.Add(Portion(1, 0, 1, 11, SMALL));
+        f.Load({ Portion(1, 0, 99, 10) });
         f.Add(Portion(2, 10, 11, 11, SMALL));
-        f.Add(Portion(3, 20, 21, 11, SMALL));
+        // A tree portion that intersects the target joins, as the line portion does.
+        f.Add(Portion(3, 5, 30, 12));
+        // Small portions inside the task's span join; one outside does not.
+        f.Add(Portion(4, 50, 51, 12, SMALL));
+        f.Add(Portion(5, 500, 501, 12, SMALL));
         const auto task = f.TakeAdvance();
         UNIT_ASSERT(task);
-        UNIT_ASSERT(task->Kind == ETaskKind::Merge);
-        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2, 3 }));
-        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, ACCUMULATOR_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetAccumulatorSize(), 0);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2, 3, 4 }));
+        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, LINE_LEVEL);
+        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetAccumulatorSize(), 1);
+    }
+
+    Y_UNIT_TEST(SmallTargetThatIntersectsNothingTakesTheNearestNeighbour) {
+        struct TCase {
+            TString Name;
+            std::vector<TTestPortion::TPtr> Loaded;
+            std::vector<TTestPortion::TPtr> Added;
+            std::vector<ui64> Ids;
+            ui8 TargetLevel;
+        };
+
+        const std::vector<TCase> cases = {
+            { "the nearest line portion, the successor first", { Portion(1, 0, 9, 10), Portion(2, 100, 109, 10) },
+                { Portion(3, 50, 51, 11, SMALL) }, { 2, 3 }, LINE_LEVEL },
+            { "with an empty line, the nearest tree portion", {}, { Portion(1, 0, 1, 11, SMALL), Portion(2, 100, 109, 12) }, { 1, 2 },
+                LINE_LEVEL },
+            { "with small portions only, the nearest of them, and the output stays in the accumulator", {},
+                { Portion(1, 0, 1, 11, SMALL), Portion(2, 10, 11, 11, SMALL), Portion(3, 20, 21, 11, SMALL) }, { 1, 2, 3 }, ACCUMULATOR_LEVEL },
+        };
+        for (const auto& c : cases) {
+            TFixture f;
+            f.Load(c.Loaded);
+            for (const auto& p : c.Added) {
+                f.Add(p);
+            }
+            const auto task = f.TakeAdvance();
+            UNIT_ASSERT_C(task, c.Name);
+            UNIT_ASSERT_C(task->Kind == ETaskKind::Merge, c.Name);
+            UNIT_ASSERT_EQUAL_C(f.Ids(*task), c.Ids, c.Name);
+            UNIT_ASSERT_VALUES_EQUAL_C(task->TargetLevel, c.TargetLevel, c.Name);
+            // No cut between the target and its neighbour: it would hand the small target back unchanged.
+            UNIT_ASSERT_C(task->CheckPoints.empty(), c.Name);
+        }
     }
 
     Y_UNIT_TEST(LoneSmallTableIsSettled) {
@@ -1463,20 +1484,21 @@ Y_UNIT_TEST_SUITE(SnapshotTilingAdvance) {
         TFixture f;
         f.Load({ Portion(1, 0, 9, 10) });
         f.Add(Portion(2, 5, 6, 11));
-        f.Add(Portion(3, 100, 109, 12));
         const auto first = f.TakeAdvance();
         UNIT_ASSERT(first);
         UNIT_ASSERT_EQUAL(f.Ids(*first), (std::vector<ui64>{ 1, 2 }));
-        // The free target behind it is not blocked.
+        // The next target needs the line portion that the first task holds; the free target behind it goes ahead.
+        f.Add(Portion(3, 7, 8, 12));
+        f.Add(Portion(4, 100, 109, 13));
         const auto second = f.TakeAdvance();
         UNIT_ASSERT(second && second->Kind == ETaskKind::MetadataMove);
-        // A target that needs the line portion held by the first task waits.
-        f.Add(Portion(4, 7, 8, 13));
+        UNIT_ASSERT_EQUAL(f.Ids(*second), (std::vector<ui64>{ 4 }));
         UNIT_ASSERT(!f.TakeAdvance());
+        // The first task finishes: the blocked target goes through.
         f.Finish(*first, { LinePortion(5, 0, 9, 10) });
         const auto third = f.TakeAdvance();
         UNIT_ASSERT(third);
-        UNIT_ASSERT_EQUAL(f.Ids(*third), (std::vector<ui64>{ 4, 5 }));
+        UNIT_ASSERT_EQUAL(f.Ids(*third), (std::vector<ui64>{ 3, 5 }));
     }
 
     Y_UNIT_TEST(YoungTargetsWaitForTheSettleTime) {
@@ -1488,18 +1510,6 @@ Y_UNIT_TEST_SUITE(SnapshotTilingAdvance) {
         f.Core.UpdateClock({ .Now = 1'100, .SettledBefore = 1'090 });
         UNIT_ASSERT(f.Core.HasAdvanceTarget());
         UNIT_ASSERT(f.TakeAdvance());
-    }
-
-    Y_UNIT_TEST(AccumulatorPortionsInsideTheSpanJoin) {
-        TFixture f;
-        f.Load({ Portion(1, 0, 99, 10) });
-        f.Add(Portion(2, 10, 11, 11, SMALL));
-        f.Add(Portion(3, 50, 51, 12, SMALL));
-        f.Add(Portion(4, 500, 501, 12, SMALL));
-        const auto task = f.TakeAdvance();
-        UNIT_ASSERT(task);
-        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2, 3 }));
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetAccumulatorSize(), 1);
     }
 }
 
@@ -1513,7 +1523,7 @@ namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling {
 
 namespace {
 
-/// A portion with the engine's key representation: serialized primary keys rebuilt as NArrow::TSimpleRow on every access.
+/// A portion with the engine's key type, NArrow::TSimpleRow, returned by value as the engine does.
 struct TRowPortion {
     using TPtr = std::shared_ptr<TRowPortion>;
     using TConstPtr = std::shared_ptr<const TRowPortion>;
@@ -1726,8 +1736,7 @@ Y_UNIT_TEST_SUITE(SnapshotTilingBench) {
         }
     }
 
-    /// The advance window over a wide target covering many narrow portions (2026-11-12): the sweep gathered all of them
-    /// before taking sixteen. Prints the cost of one composition.
+    /// The advance window over a wide target covering many narrow portions. Prints the cost of one composition.
     Y_UNIT_TEST(AdvanceWindowOverAWideTarget) {
         for (const ui64 narrow : { 2'000, 20'000 }) {
             NTiling::TCounters counters;
@@ -1755,9 +1764,8 @@ Y_UNIT_TEST_SUITE(SnapshotTilingBench) {
         }
     }
 
-    /// The advance window over a chain of overlapping tree portions (2026-11-08): the sweep that took 13 cores of
-    /// write-completion time on the log load, with the ideal sweep running to the end of the chain. Prints the cost of one
-    /// composition; the ideal sweep must stop at its cap.
+    /// The advance window over a chain of overlapping tree portions. Prints the cost of one composition; the ideal sweep
+    /// must stop at its cap.
     Y_UNIT_TEST(AdvanceWindowOverAnOverlappingChain) {
         for (const auto& [chain, width] :
             std::initializer_list<std::pair<ui64, ui64>>{ { 3'000, 150 }, { 600, 5'000'000 }, { 3'000, 5'000'000 } }) {

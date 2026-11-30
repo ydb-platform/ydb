@@ -189,12 +189,16 @@ void TGeneralCompactColumnEngineChanges::DoStart(NColumnShard::TColumnShard& sel
     }
     // A metadata move reads nothing: its moved portions count as inputs with zero bytes.
     NChanges::TGeneralCompactionCounters::ForReason(GetTaskReason()).OnStart(SwitchedPortions.size() + GetPortionsToMove().GetSize(), bytesIn,
-        rawBytesIn, rowsIn, StartMonotonic - CreationMonotonic);
+        rawBytesIn, rowsIn, *StartMonotonic - CreationMonotonic);
 }
 
 void TGeneralCompactColumnEngineChanges::DoOnFinish(NColumnShard::TColumnShard& self, TChangesFinishContext& context) {
     TBase::DoOnFinish(self, context);
-    NChanges::TGeneralCompactionCounters::ForReason(GetTaskReason()).OnFinish(context.FinishedSuccessfully, TMonotonic::Now() - StartMonotonic);
+    // A change aborted before its start is not a task of the per-reason counters.
+    if (StartMonotonic) {
+        NChanges::TGeneralCompactionCounters::ForReason(GetTaskReason()).OnFinish(context.FinishedSuccessfully,
+            TMonotonic::Now() - *StartMonotonic);
+    }
 }
 
 NColumnShard::ECumulativeCounters TGeneralCompactColumnEngineChanges::GetCounterIndex(const bool isSuccess) const {

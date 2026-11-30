@@ -15,12 +15,12 @@ class TGeneralCompactColumnEngineChanges: public TCompactColumnEngineChanges,
                                           public NColumnShard::TMonitoringObjectsCounter<TGeneralCompactColumnEngineChanges> {
 private:
     YDB_ACCESSOR(ui64, PortionExpectedSize, 1.5 * (1 << 20));
-    /// Why the planner built the task; the compaction counters are kept per reason. Planners that give none count as generic.
+    /// Why the planner built the task: the label of the per-reason compaction counters.
     YDB_ACCESSOR(TString, TaskReason, "generic");
     using TBase = TCompactColumnEngineChanges;
     std::shared_ptr<NPrioritiesQueue::TAllocationGuard> PrioritiesAllocationGuard;
     const TMonotonic CreationMonotonic = TMonotonic::Now();
-    TMonotonic StartMonotonic;
+    std::optional<TMonotonic> StartMonotonic;
     virtual void DoWriteIndexOnComplete(NColumnShard::TColumnShard* self, TWriteIndexCompleteContext& context) override;
     virtual void DoOnFinish(NColumnShard::TColumnShard& self, TChangesFinishContext& context) override;
     NArrow::NMerger::TIntervalPositions CheckPoints;

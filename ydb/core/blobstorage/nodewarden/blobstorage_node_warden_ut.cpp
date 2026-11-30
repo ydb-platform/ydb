@@ -3693,7 +3693,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const TActorId DDiskServiceId;
         TActorId NodeWardenId;
 
-        TDDiskLifecycleTestSetup(bool native = false, bool useUring = true)
+        TDDiskLifecycleTestSetup(bool native = false, bool useUring = true,
+                std::optional<NYdb::NBS::NProto::TPBufferConfig> pbufferConfig = std::nullopt)
             : Runtime(1, NLog::PRI_ERROR, MakeIntrusive<TDomainsInfo>())
             , GroupId(TGroupID(EGroupConfigurationType::Dynamic, 1, 1).GetRaw())
             , VDiskId(GroupId, 1, 0, 0, 0)
@@ -3727,9 +3728,14 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 new TNodeWardenConfig());
             nodeWardenConfig->DDiskConfig.emplace();
             nodeWardenConfig->DDiskConfig->SetForcePDiskFallback(!native || !useUring);
+            if (pbufferConfig) {
+                nodeWardenConfig->PBufferConfig = std::move(pbufferConfig);
+            }
             if (native) {
                 nodeWardenConfig->DDiskConfig->SetEnableChecksums(false);
-                nodeWardenConfig->PBufferConfig.emplace();
+                if (!nodeWardenConfig->PBufferConfig) {
+                    nodeWardenConfig->PBufferConfig.emplace();
+                }
                 nodeWardenConfig->PBufferConfig->SetEnableWritesBatching(false);
                 nodeWardenConfig->PBufferConfig->SetMaxInMemoryCache(0);
                 nodeWardenConfig->FeatureFlags->SetEnableSmallDiskOptimization(true);
@@ -4113,6 +4119,31 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         }
     }
 #endif
+
+    // https://github.com/ydb-platform/ydb/issues/60347
+    // Zero MaxChunkRestoreInflight never starts a restore read and zero UpdateFreeSpaceInfoMilliseconds
+    // makes the buffer poll PDisk without a delay, so node warden must keep the defaults for them.
+    Y_UNIT_TEST(TestPersistentBufferZeroConfigValuesAreRejected) {
+        const NDDisk::TPersistentBufferFormat defaults;
+        UNIT_ASSERT_GT(defaults.MaxChunkRestoreInflight, 0u);
+        UNIT_ASSERT_GT(defaults.UpdateFreeSpaceInfoMilliseconds, 0u);
+
+        NYdb::NBS::NProto::TPBufferConfig pbufferConfig;
+        pbufferConfig.SetMaxChunkRestoreInflight(0);
+        pbufferConfig.SetUpdateFreeSpaceInfoMilliseconds(0);
+        TDDiskLifecycleTestSetup setup(false, true, pbufferConfig);
+
+        const TActorId actorId = setup.LookupDDiskActor();
+        ui32 maxChunkRestoreInflight = 0;
+        ui32 updateFreeSpaceInfoMilliseconds = 0;
+        UNIT_ASSERT(setup.Runtime.WrapInActorContext(actorId, [&](IActor* actor) {
+            const auto& format = static_cast<NDDisk::TDDiskActor*>(actor)->PersistentBufferFormat;
+            maxChunkRestoreInflight = format.MaxChunkRestoreInflight;
+            updateFreeSpaceInfoMilliseconds = format.UpdateFreeSpaceInfoMilliseconds;
+        }));
+        UNIT_ASSERT_VALUES_EQUAL(maxChunkRestoreInflight, defaults.MaxChunkRestoreInflight);
+        UNIT_ASSERT_VALUES_EQUAL(updateFreeSpaceInfoMilliseconds, defaults.UpdateFreeSpaceInfoMilliseconds);
+    }
 
     Y_UNIT_TEST(TestDDiskDeleteStopsRunningActor) {
         TDDiskLifecycleTestSetup setup;

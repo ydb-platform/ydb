@@ -118,7 +118,11 @@ public:
         , QueryAst(std::move(queryAst))
         // Drawn once per actor: fallback retries rebuild the config from this value.
         , EnableNewRBO(ShouldUseNewRBO(tableServiceConfig, queryId))
-        , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer())
+        // Detailed fallback policies require a retry with the legacy optimizer.
+        , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer()
+            || tableServiceConfig.GetEnableFallbackOnDML()
+            || tableServiceConfig.GetEnableFallbackOnMultipleStatements()
+            || tableServiceConfig.GetEnableFallbackOnRowTables())
         , UsePessimisticLocks(usePessimisticLocks)
     {
         Config = BuildConfiguration(tableServiceConfig);

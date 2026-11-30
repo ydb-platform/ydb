@@ -297,6 +297,75 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(selected.GetResultSet(0)), "[[2];[3]]");
     }
 
+    Y_UNIT_TEST_TWIN(RowTableFallbackEnablesYqlRetry, FallbackOnRowTables) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(FallbackOnRowTables);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        CreateSimpleTable(kikimr);
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto before = GetNewRBOCompileCounters(kikimr);
+        auto selected = session.ExecuteQuery("SELECT a FROM `/Root/t1`;", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(selected.IsSuccess(), selected.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(selected.GetIssues()), FallbackOnRowTables, selected.GetIssues().ToString());
+        if (FallbackOnRowTables) {
+            UNIT_ASSERT_STRING_CONTAINS(selected.GetIssues().ToString(), "Fallback due to row table flag");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(selected.GetResultSets().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(selected.GetResultSet(0).RowsCount(), 0);
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + (FallbackOnRowTables ? 0 : 1));
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second + (FallbackOnRowTables ? 1 : 0));
+    }
+
+    Y_UNIT_TEST_QUAD(DetailedFallbackFlagsEnableYqlRetry, FallbackOnDML, FallbackOnMultipleStatements) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnDML(FallbackOnDML);
+        config->SetEnableFallbackOnMultipleStatements(FallbackOnMultipleStatements);
+        config->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        CreateSimpleTable(kikimr);
+
+        // Stable NewRBO supports writes from subqueries, but not values-only writes.
+        NYdb::TValueBuilder rows;
+        rows.BeginList().AddListItem().BeginStruct()
+            .AddMember("a").Int64(0)
+            .AddMember("b").OptionalInt64(2)
+            .AddMember("c").OptionalInt64(3)
+        .EndStruct().EndList();
+        auto seeded = kikimr.GetTableClient().BulkUpsert("/Root/t1", rows.Build()).GetValueSync();
+        UNIT_ASSERT_C(seeded.IsSuccess(), seeded.GetIssues().ToString());
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto execute = [&](const TString& query, bool expectFallback, const TString& reason) {
+            const auto before = GetNewRBOCompileCounters(kikimr);
+            auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(result.GetIssues()), expectFallback,
+                query << ": " << result.GetIssues().ToString());
+            if (expectFallback) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), reason);
+            }
+            const auto after = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.first, before.first + (expectFallback ? 0 : 1), query);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second + (expectFallback ? 1 : 0), query);
+            return result;
+        };
+
+        execute("INSERT INTO `/Root/t1` SELECT a + 1 AS a, b, c FROM `/Root/t1`;",
+            FallbackOnDML, "Fallback due to DML fallback flag");
+        auto selected = execute("SELECT a FROM `/Root/t1` WHERE a = 1; SELECT b FROM `/Root/t1` WHERE a = 1;",
+            FallbackOnMultipleStatements, "Fallback due to multiple statements flag");
+        UNIT_ASSERT_VALUES_EQUAL(selected.GetResultSets().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(selected.GetResultSet(0)), "[[1]]");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(selected.GetResultSet(1)), "[[[2]]]");
+    }
+
     Y_UNIT_TEST(RowTableFallbackLeavesColumnTablesOnNewRBO) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

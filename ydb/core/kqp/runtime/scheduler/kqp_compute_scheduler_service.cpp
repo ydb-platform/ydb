@@ -128,7 +128,7 @@ public:
         if (PoolSubscribtions.insert({NHdrf::TFullPoolId{databaseId, poolId}, {
                 .ExternalWeight = resourceWeight, .CpuLimitPercent = cpuLimitPercent}}).second) {
             PoolExternalWeightSum += resourceWeight;
-            Scheduler->AddOrUpdatePool(databaseId, poolId, attrs);
+            Scheduler->ApplyPoolConfig(databaseId, poolId, attrs);
             Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
             if (resourceWeight > Epsilon) {
                 UpdatePoolsGuarantee();
@@ -154,14 +154,12 @@ public:
             poolIt->second.ExternalWeight = ev->Get()->Config->ResourceWeight;
             PoolExternalWeightSum += poolIt->second.ExternalWeight;
             const double cpuLimitPercent = ev->Get()->Config->TotalCpuLimitPercentPerNode;
-            if (cpuLimitPercent >= 0) {
-                poolIt->second.CpuLimitPercent = cpuLimitPercent;
-            }
+            poolIt->second.CpuLimitPercent = cpuLimitPercent;
 
             UpdatePoolsGuarantee();
             NHdrf::TStaticAttributes attrs;
             SetPoolCpuLimit(attrs, cpuLimitPercent, Scheduler->GetTotalCpuLimit());
-            Scheduler->AddOrUpdatePool(databaseId, poolId, attrs);
+            Scheduler->ApplyPoolConfig(databaseId, poolId, attrs);
 
             YDB_LOG_DEBUG("Update",
                 {"pool", databaseId},
@@ -314,10 +312,21 @@ void TComputeScheduler::AddOrUpdateDatabase(const TString& databaseId, const NHd
     }
 }
 
-void TComputeScheduler::AddOrUpdatePool(const TString& databaseId, const TString& poolId, const NHdrf::TStaticAttributes& attrs) {
-    Y_ENSURE(!poolId.empty());
-
+void TComputeScheduler::ApplyPoolConfig(const TString& databaseId, const TString& poolId, const NHdrf::TStaticAttributes& attrs) {
     TWriteGuard lock(Mutex);
+    auto& pool = AddOrUpdatePoolLocked(databaseId, poolId, attrs);
+    // A full pool configuration replaces both limits, including unset values.
+    pool.CpuLimit = attrs.CpuLimit;
+    pool.ReadLimit = attrs.ReadLimit;
+}
+
+void TComputeScheduler::AddOrUpdatePool(const TString& databaseId, const TString& poolId, const NHdrf::TStaticAttributes& attrs) {
+    TWriteGuard lock(Mutex);
+    AddOrUpdatePoolLocked(databaseId, poolId, attrs);
+}
+
+NHdrf::TStaticAttributes& TComputeScheduler::AddOrUpdatePoolLocked(const TString& databaseId, const TString& poolId, const NHdrf::TStaticAttributes& attrs) {
+    Y_ENSURE(!poolId.empty());
     auto database = Root->GetDatabase(databaseId);
     Y_ENSURE(database, "Database not found: " << databaseId);
 
@@ -325,6 +334,7 @@ void TComputeScheduler::AddOrUpdatePool(const TString& databaseId, const TString
 
     if (auto pool = database->GetPool(poolId)) {
         pool->Update(attrs);
+        return *pool;
     } else {
         pool = std::make_shared<TPool>(poolId, KqpCounters, attrs);
         database->AddPool(pool);
@@ -338,6 +348,7 @@ void TComputeScheduler::AddOrUpdatePool(const TString& databaseId, const TString
 
         // Add read query
         ReadQueries.emplace(NHdrf::TFullPoolId{databaseId, poolId}, query);
+        return *pool;
     }
 }
 

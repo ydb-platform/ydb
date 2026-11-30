@@ -5,6 +5,7 @@
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/library/actors/core/mon_stats.h>
+#include <ydb/services/workload_manager/events.h>
 #include <ydb/services/workload_manager/service/service.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
 
@@ -60,6 +61,20 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         tick(0, 1);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 1);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuGuarantee(), 1);
+
+        settings.TotalCpuLimitPercentPerNode = 100;
+        runtime.Send(service, workload, new TEvUpdatePoolInfo("db", "pool", settings, std::nullopt));
+        const auto [limitedQuery, readLimit] = scheduler->GetReadQuery("db", "pool");
+        UNIT_ASSERT(limitedQuery == query);
+        UNIT_ASSERT(readLimit);
+        UNIT_ASSERT_VALUES_EQUAL(*readLimit, TDuration::Seconds(1));
+        settings.TotalCpuLimitPercentPerNode = -1;
+        runtime.Send(service, workload, new TEvUpdatePoolInfo("db", "pool", settings, std::nullopt));
+        tick(3, 3);
+        UNIT_ASSERT(!pool->CpuLimit);
+        const auto [unlimitedQuery, clearedLimit] = scheduler->GetReadQuery("db", "pool");
+        UNIT_ASSERT(unlimitedQuery == query);
+        UNIT_ASSERT(!clearedLimit);
     }
 
     /* Scenario:

@@ -34,6 +34,7 @@ PEERDIR(
 YQL_LAST_ABI_VERSION()
 
 SRCS(
+    database_read_only_ut.cpp
     counters_ut.cpp
     explicit_message_groups_ut.cpp
     pqtablet_mock.cpp

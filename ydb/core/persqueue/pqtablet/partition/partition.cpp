@@ -183,7 +183,7 @@ bool SeqnoViolation(TMaybe<i16> lastEpoch, ui64 lastSeqNo, TMaybe<i16> messageEp
 TDuration TPartition::GetOffsetsSnapshotSendInterval(const TActorContext& ctx) const {
     const auto& featureFlags = AppData(ctx)->FeatureFlags;
     bool isTopicMutateDisabled = featureFlags.GetEnableSourceTopicMutateRestricted() ||
-        !featureFlags.GetEnableClientModifications() ||
+        !featureFlags.GetEnableClientModifications() || DatabaseReadOnly ||
         Config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED ||
         Config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE;
 
@@ -5398,10 +5398,51 @@ bool TPartition::IsQuotingEnabled() const
                                  IsLocalDC);
 }
 
+void TPartition::Handle(TEvPQ::TEvDatabaseReadOnlyDrain::TPtr& ev, const TActorContext& ctx) {
+    const auto boundary = ev->Get()->CookieBoundary;
+    auto beforeFence = [boundary](ui64 cookie) { return cookie && cookie <= boundary; };
+    auto messagesPending = [&](const auto& queue) {
+        return AnyOf(queue, [&](const TMessage& message) { return beforeFence(message.GetCookie()); });
+    };
+    auto actionsPending = [&](const auto& queue) {
+        return AnyOf(queue, [&](const TUserActionAndTransactionEvent& event) {
+            if (const auto* message = std::get_if<TMessage>(&event.Event)) {
+                return beforeFence(message->GetCookie());
+            }
+            if (const auto* action = std::get_if<TSimpleSharedPtr<TEvPQ::TEvSetClientInfo>>(&event.Event)) {
+                return beforeFence((*action)->Cookie);
+            }
+            if (const auto* transaction = std::get_if<TSimpleSharedPtr<TTransaction>>(&event.Event)) {
+                // Immediate proposals bypass the tablet's durable Txs map.
+                // A new client proposal cannot enter after the fence; exempt
+                // native service commits may continue indefinitely.
+                const auto& tx = **transaction;
+                if (tx.ProposeTransaction) {
+                    return AnyOf(tx.ProposeTransaction->GetRecord().GetData().GetOperations(), [&](const auto& operation) {
+                        return IsDataReadOnlyClientOperation(operation, Config, ev->Get()->AsyncReplication);
+                    });
+                }
+            }
+            // Durable distributed transactions are drained at the tablet.
+            return false;
+        });
+    };
+    // These queues retain the operation through its KV commit, even if an
+    // earlier part has already sent an error and removed the response proxy.
+    const bool pending = messagesPending(PendingRequests) || messagesPending(QuotaWaitingRequests)
+        || messagesPending(Responses) || messagesPending(PendingSchemaChangeResponses)
+        || actionsPending(UserActionAndTransactionEvents) || actionsPending(UserActionAndTxPendingCommit)
+        || actionsPending(UserActionAndTxPendingWrite);
+    ctx.Send(ev->Sender, new TEvPQ::TEvDatabaseReadOnlyDrainResult(ev->Get()->Epoch, InitDone && !pending));
+}
+
 void TPartition::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext& ctx)
 {
     const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
 
+    if (event.Record.HasDatabaseReadOnly()) {
+        DatabaseReadOnly = event.Record.GetDatabaseReadOnly();
+    }
     bool statusChanged = SubDomainOutOfSpace != event.SubDomainOutOfSpace();
     SubDomainOutOfSpace = event.SubDomainOutOfSpace();
 

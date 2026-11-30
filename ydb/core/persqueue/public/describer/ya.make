@@ -2,10 +2,12 @@ YQL_LIBRARY()
 
 SRCS(
     describer.cpp
+    database_read_only.cpp
 )
 
 PEERDIR(
     library/cpp/containers/absl
+    ydb/core/base
     ydb/core/persqueue/common
     ydb/core/persqueue/events
     ydb/core/persqueue/public/nameresolver

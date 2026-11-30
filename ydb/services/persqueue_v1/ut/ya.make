@@ -62,6 +62,7 @@ PEERDIR(
     ydb/core/testlib/basics
     ydb/core/testlib/default
     ydb/core/tx/scheme_cache
+    ydb/core/tx/schemeshard
     ydb/library/aclib
     ydb/library/persqueue
     ydb/library/persqueue/tests

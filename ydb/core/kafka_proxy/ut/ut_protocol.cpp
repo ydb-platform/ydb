@@ -16,6 +16,8 @@
 
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/persqueue.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/public/api/grpc/draft/ydb_datastreams_v1.grpc.pb.h>
 
 #include <library/cpp/json/json_reader.h>
@@ -2195,6 +2197,78 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
                     UNIT_ASSERT_VALUES_EQUAL(partition.ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::TOPIC_AUTHORIZATION_FAILED));
                 }
             }
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(DataReadOnlyKafkaProduceOffsetCommitAndThaw, largeMessage, batch) {
+        TInsecureTestServer server(TTestServerSettings{.KafkaApiMode = "2", .EnableQuoting = false, .MaxMessageSize = 2 * 1024 * 1024});
+        NYdb::NTopic::TTopicClient topics(*server.Driver);
+        TString topic = "/Root/ReadOnlyTopic";
+        CreateTopic(topics, topic, 2, {"reader"});
+        TKafkaTestClient client(server.Port);
+        client.PlainAuthenticateToKafka();
+        const TString payload(largeMessage ? 600 * 1024 : 16, 'x');
+        std::vector<std::pair<TString, TString>> messages{{"key", payload}};
+        if (batch) {
+            messages.emplace_back("another", payload);
+        }
+        for (ui32 partition : {0u, 1u}) {
+            const auto before = client.Produce({topic, partition}, messages);
+            UNIT_ASSERT_VALUES_EQUAL(before->Responses[0].PartitionResponses[0].ErrorCode, EKafkaErrors::NONE_ERROR);
+        }
+        const TString transaction = "read-only-transaction";
+        const auto initialized = client.InitProducerId(transaction, 30000);
+        UNIT_ASSERT_VALUES_EQUAL(initialized->ErrorCode, EKafkaErrors::NONE_ERROR);
+        const TProducerInstanceId producer(initialized->ProducerId, initialized->ProducerEpoch);
+        ui64 epoch = 0;
+        auto alter = [&](bool readOnly) {
+            auto& runtime = *server.KikimrServer->GetRuntime();
+            const auto edge = runtime.AllocateEdgeActor();
+            ++epoch;
+            for (size_t attempt = 0; attempt < 300; ++attempt) {
+                auto request = MakeHolder<NKikimr::NSchemeShard::TEvSchemeShard::TEvDatabaseFreeze>();
+                request->Record.SetPathId(1);
+                request->Record.SetEpoch(epoch);
+                request->Record.SetFreeze(readOnly);
+                runtime.SendToPipe(NKikimr::TTestTxConfig::SchemeShard, edge, request.Release(), 0, NKikimr::GetPipeConfigWithRetries());
+                const auto response = runtime.GrabEdgeEventRethrow<NKikimr::NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult>(edge);
+                const auto& result = response->Get()->Record;
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), result.ShortDebugString());
+                if (result.GetReady()) {
+                    return;
+                }
+                runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            }
+            UNIT_FAIL("PQ database read-only did not complete");
+        };
+        alter(true);
+        for (ui32 partition : {0u, 1u}) {
+            const auto rejected = client.Produce({topic, partition}, messages);
+            UNIT_ASSERT_VALUES_EQUAL(rejected->Responses[0].PartitionResponses[0].ErrorCode, EKafkaErrors::POLICY_VIOLATION);
+        }
+        const std::unordered_map<TString, std::vector<NKafka::TEvKafka::PartitionConsumerOffset>> offsets{
+            {topic, {{0, 1, "metadata"}, {1, 1, "metadata"}}}};
+        const auto commit = client.OffsetCommit("reader", offsets);
+        for (const auto& partition : commit->Topics[0].Partitions) {
+            UNIT_ASSERT_VALUES_EQUAL(partition.ErrorCode, EKafkaErrors::POLICY_VIOLATION);
+        }
+        const auto transactionCommit = client.TxnOffsetCommit(transaction, producer, "reader", 0,
+            {{topic, {{0, 1}, {1, 1}}}});
+        for (const auto& partition : transactionCommit->Topics[0].Partitions) {
+            UNIT_ASSERT_VALUES_EQUAL(partition.ErrorCode, EKafkaErrors::POLICY_VIOLATION);
+        }
+        const auto fetch = client.Fetch({{topic, {0, 1}}});
+        UNIT_ASSERT_VALUES_EQUAL(fetch->ErrorCode, EKafkaErrors::NONE_ERROR);
+        for (const auto& partition : fetch->Responses[0].Partitions) {
+            UNIT_ASSERT_VALUES_EQUAL(partition.ErrorCode, EKafkaErrors::NONE_ERROR);
+            UNIT_ASSERT(partition.Records.has_value());
+        }
+        alter(false);
+        const auto after = client.Produce({topic, 0}, messages);
+        UNIT_ASSERT_VALUES_EQUAL(after->Responses[0].PartitionResponses[0].ErrorCode, EKafkaErrors::NONE_ERROR);
+        const auto committed = client.OffsetCommit("reader", offsets);
+        for (const auto& partition : committed->Topics[0].Partitions) {
+            UNIT_ASSERT_VALUES_EQUAL(partition.ErrorCode, EKafkaErrors::NONE_ERROR);
         }
     }
 

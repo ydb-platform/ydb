@@ -6,6 +6,7 @@ package NKikimrPQ;
 option java_package = "ru.yandex.kikimr.proto";
 
 message TEvSubDomainStatus {
+    optional bool DatabaseReadOnly = 2;
     required bool SubDomainOutOfSpace = 1;
 };
 

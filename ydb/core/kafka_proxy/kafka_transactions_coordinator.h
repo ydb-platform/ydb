@@ -6,6 +6,7 @@
 #include "ydb/core/base/feature_flags.h"
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/core/persqueue/public/describer/describer.h>
 
 #include <ydb/core/kafka_proxy/kafka_consumer_groups_metadata_initializers.h>
 #include <ydb/core/kafka_proxy/kafka_consumer_members_metadata_initializers.h>
@@ -26,6 +27,10 @@ namespace NKafka {
     class TTransactionsCoordinator : public NActors::TActorBootstrapped<TTransactionsCoordinator> {
 
         using TBase = NActors::TActorBootstrapped<TTransactionsCoordinator>;
+
+        ui64 NextReadOnlyCheck = 0;
+        THashMap<ui64, TEvKafka::TEvTxnOffsetCommitRequest::TPtr> ReadOnlyChecks;
+        void Handle(NKikimr::NPQ::NDescriber::TEvDatabaseReadOnlyCheckResult::TPtr& ev, const TActorContext& ctx);
 
         struct TProducerInstance {
             TProducerInstanceId Id;
@@ -66,6 +71,7 @@ namespace NKafka {
                     HFunc(TEvKafka::TEvAddPartitionsToTxnRequest, Handle);
                     HFunc(TEvKafka::TEvAddOffsetsToTxnRequest, Handle);
                     HFunc(TEvKafka::TEvTxnOffsetCommitRequest, Handle);
+                    HFunc(NKikimr::NPQ::NDescriber::TEvDatabaseReadOnlyCheckResult, Handle);
                     HFunc(TEvKafka::TEvEndTxnRequest, Handle);
                     HFunc(NMetadata::NProvider::TEvManagerPrepared, Handle);
                     HFunc(TEvKafka::TEvTransactionActorDied, Handle);

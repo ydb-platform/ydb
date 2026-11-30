@@ -212,7 +212,10 @@ struct TAlterDatabaseSettings : public TOperationRequestSettings<TAlterDatabaseS
     // Empty value drops the attribute.
     FLUENT_SETTING(TAttributes, AlterAttributes);
 
-    // Enable data-read-only mode and wait for outstanding row-table updates and CDC delivery, or resume writes.
+    // Block client writes to row tables and topics; wait for accepted work and row-table CDC delivery, or resume writes.
+    // Topic reads and CDC/mirrorer writes remain available, as do native commits
+    // for replication consumers or streams created by asynchronous replication.
+    // Kafka commits and user transactional offset updates are blocked.
     // Cannot be combined with AlterAttributes or other database changes.
     // Confirm cluster support before changing DataReadOnly; the SDK version is insufficient.
     // Do not probe support with this call: an old Console may increment generation

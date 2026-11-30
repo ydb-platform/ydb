@@ -64,6 +64,9 @@ namespace NKikimr::TEvPersQueue {
         EvCheckMessageDeduplicationRequest,
         EvCheckMessageDeduplicationResponse,
         EvReplicationData,
+        EvDatabaseReadOnly,
+        EvDatabaseReadOnlyResult,
+        EvGetDatabaseReadOnly,
         EvResponse = EvRequest + 256,
         EvInternalEvents = EvResponse + 256,
         EvEnd
@@ -74,6 +77,15 @@ namespace NKikimr::TEvPersQueue {
         "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_PQ)");
     static_assert(EvInternalEvents == InternalEventSpaceBegin(NPQ::NEvents::EServices::INTERNAL));
     static_assert(EvPartitionUpdateReadMetrics < EvResponse, "EvPartitionUpdateReadMetrics must be in the first PQ global event block");
+
+    struct TEvDatabaseReadOnly : public TEventPB<TEvDatabaseReadOnly,
+        NKikimrPQ::TDatabaseReadOnly, EvDatabaseReadOnly> {};
+
+    struct TEvGetDatabaseReadOnly : public TEventPB<TEvGetDatabaseReadOnly,
+        NKikimrPQ::TDatabaseReadOnly, EvGetDatabaseReadOnly> {};
+
+    struct TEvDatabaseReadOnlyResult : public TEventPB<TEvDatabaseReadOnlyResult,
+        NKikimrPQ::TDatabaseReadOnlyResult, EvDatabaseReadOnlyResult> {};
 
     struct TEvRequest : public TEventPB<TEvRequest,
             NKikimrClient::TPersQueueRequest, EvRequest> {

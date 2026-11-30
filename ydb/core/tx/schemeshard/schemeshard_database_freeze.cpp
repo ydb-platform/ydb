@@ -2,6 +2,7 @@
 #include "index/index_build_info.h"
 
 #include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 
 #include <util/charset/utf8.h>
@@ -26,6 +27,19 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
     const TPathId PathId;
     const ui64 Epoch;
     const TVector<ui64> Shards;
+    const TVector<NKikimrScheme::TDatabaseFreezeState::TPqParticipant> PqParticipants;
+    const TString DatabasePath;
+    THashMap<ui64, size_t> PqByTablet;
+
+    const NKikimrScheme::TDatabaseFreezeState::TPqParticipant* FindPq(ui64 tablet) const {
+        const auto it = PqByTablet.find(tablet);
+        return it == PqByTablet.end() ? nullptr : &PqParticipants[it->second];
+    }
+
+    size_t ParticipantCount() const {
+        return Shards.size() + ((Stage == TStage::OPEN || Stage == TStage::FENCE_WRITES)
+            ? PqParticipants.size() : 0);
+    }
     TStage::EStage Stage;
     THashSet<ui64> Pending;
     THashMap<ui64, TActorId> Pipes;
@@ -50,15 +64,17 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
             break;
         }
         TStringBuilder issue;
-        issue << stageName << ": acknowledged " << Shards.size() - Pending.size()
-            << " of " << Shards.size() << " DataShards; pending " << Pending.size();
+        issue << stageName << ": acknowledged " << ParticipantCount() - Pending.size()
+            << " of " << ParticipantCount()
+            << (ParticipantCount() == Shards.size() ? " DataShards; pending " : " tablets (DataShard/PQ); pending ")
+            << Pending.size();
         size_t shown = 0;
         // Show participants with diagnostics first, within the same size limit.
         for (const auto& [shard, reason] : PendingIssues) {
             if (shown == MaxProgressParticipants) {
                 break;
             }
-            issue << "; DataShard " << shard << ": " << reason;
+            issue << (FindPq(shard) ? "; PQ " : "; DataShard ") << shard << ": " << reason;
             ++shown;
         }
         for (const auto shard : Pending) {
@@ -66,7 +82,7 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
                 break;
             }
             if (!PendingIssues.contains(shard)) {
-                issue << "; DataShard " << shard << ": awaiting acknowledgement";
+                issue << (FindPq(shard) ? "; PQ " : "; DataShard ") << shard << ": awaiting acknowledgement";
                 ++shown;
             }
         }
@@ -89,6 +105,20 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
                 NTabletPipe::TClientConfig config;
                 config.RetryPolicy = {.RetryLimitCount = 3};
                 pipe = Register(NTabletPipe::CreateClient(SelfId(), shard, config));
+            }
+            if (const auto* pq = FindPq(shard)) {
+                auto request = MakeHolder<TEvPersQueue::TEvDatabaseReadOnly>();
+                auto& record = request->Record;
+                record.SetEpoch(Epoch);
+                record.SetReadOnly(Stage != TStage::OPEN);
+                record.SetSchemeShardId(SchemeShardId);
+                record.SetDomainPathId(PathId.LocalPathId);
+                record.SetDatabasePath(DatabasePath);
+                record.SetTopicPathId(pq->GetTopicPathId());
+                record.SetCdcTopic(pq->GetCdcTopic());
+                record.SetAsyncReplication(pq->GetAsyncReplication());
+                NTabletPipe::SendData(SelfId(), pipe, request.Release());
+                continue;
             }
             auto request = MakeHolder<TEvDataShard::TEvDatabaseFreeze>();
             request->Record.SetEpoch(Epoch);
@@ -115,6 +145,11 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
         Pending.clear();
         PendingIssues.clear();
         Pending.insert(Shards.begin(), Shards.end());
+        if (Stage == TStage::OPEN || Stage == TStage::FENCE_WRITES) {
+            for (const auto& pq : PqParticipants) {
+                Pending.insert(pq.GetTabletId());
+            }
+        }
         if (Pending.empty()) {
             return Finish(Ydb::StatusIds::SUCCESS);
         }
@@ -122,26 +157,43 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
         ReportProgress();
     }
 
+    void Handle(TEvPersQueue::TEvDatabaseReadOnlyResult::TPtr& ev) {
+        const auto& result = ev->Get()->Record;
+        if ((Stage == TStage::OPEN || Stage == TStage::FENCE_WRITES)
+            && result.HasReadOnly() && result.GetReadOnly() == (Stage != TStage::OPEN) && FindPq(result.GetTabletId()))
+        {
+            HandleResult(result.GetTabletId(), result.GetEpoch(), Stage,
+                result.GetReady(), result.GetStatus(), result.GetIssue());
+        }
+    }
+
     void Handle(TEvDataShard::TEvDatabaseFreezeResult::TPtr& ev) {
         const auto& result = ev->Get()->Record;
-        if (result.GetEpoch() != Epoch || result.GetStage() != Stage
-            || !Pending.contains(result.GetTabletId()))
+        if (!FindPq(result.GetTabletId())) {
+            HandleResult(result.GetTabletId(), result.GetEpoch(), result.GetStage(),
+                result.GetReady(), result.GetStatus(), result.GetIssue());
+        }
+    }
+
+    void HandleResult(ui64 tablet, ui64 epoch, TStage::EStage stage, bool ready,
+            ui32 status, const TString& issue) {
+        if (epoch != Epoch || stage != Stage || !Pending.contains(tablet))
         {
             return;
         }
-        if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
-            return Finish(result.GetStatus(), result.GetIssue());
+        if (status != Ydb::StatusIds::SUCCESS) {
+            return Finish(status, issue);
         }
-        if (!result.GetReady()) {
-            if (result.GetIssue().empty()) {
-                PendingIssues.erase(result.GetTabletId());
+        if (!ready) {
+            if (issue.empty()) {
+                PendingIssues.erase(tablet);
             } else {
-                PendingIssues[result.GetTabletId()] = TString(Utf8TruncateRobust(result.GetIssue(), MaxParticipantIssueBytes));
+                PendingIssues[tablet] = TString(Utf8TruncateRobust(issue, MaxParticipantIssueBytes));
             }
             return;
         }
-        PendingIssues.erase(result.GetTabletId());
-        Pending.erase(result.GetTabletId());
+        PendingIssues.erase(tablet);
+        Pending.erase(tablet);
         if (Pending.empty()) {
             if (Stage == TStage::OPEN || Stage == TStage::DRAIN_CDC) {
                 return Finish(Ydb::StatusIds::SUCCESS);
@@ -195,18 +247,25 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
 
 public:
     TDatabaseFreezeWorker(TActorId owner, ui64 schemeShardId, TPathId pathId,
-            ui64 epoch, bool freeze, TVector<ui64> shards)
+            ui64 epoch, bool freeze, TVector<ui64> shards,
+            TVector<NKikimrScheme::TDatabaseFreezeState::TPqParticipant> pqParticipants, TString databasePath)
         : Owner(owner)
         , SchemeShardId(schemeShardId)
         , PathId(pathId)
         , Epoch(epoch)
         , Shards(std::move(shards))
+        , PqParticipants(std::move(pqParticipants))
+        , DatabasePath(std::move(databasePath))
         , Stage(freeze ? TStage::FENCE_WRITES : TStage::OPEN)
-    {}
+    {
+        for (size_t i = 0; i < PqParticipants.size(); ++i) {
+            PqByTablet.emplace(PqParticipants[i].GetTabletId(), i);
+        }
+    }
 
     void Bootstrap() {
         Become(&TThis::StateWork);
-        if (Shards.empty()) {
+        if (Shards.empty() && PqParticipants.empty()) {
             return Finish(Ydb::StatusIds::SUCCESS);
         }
         StartStage();
@@ -216,6 +275,7 @@ public:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvDataShard::TEvDatabaseFreezeResult, Handle);
+            hFunc(TEvPersQueue::TEvDatabaseReadOnlyResult, Handle);
             hFunc(TEvTabletPipe::TEvClientConnected, Handle);
             hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
             cFunc(TEvents::TEvWakeup::EventType, Wakeup);
@@ -526,7 +586,7 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
             if (request.GetFreeze() && path != Self->PathsById.end() && !path->second->Dropped()
                 && Self->ResolvePathIdForDomain(tablePathId) == PathId)
             {
-                return fail(Ydb::StatusIds::UNSUPPORTED, "Database freeze supports row tables only");
+                return fail(Ydb::StatusIds::UNSUPPORTED, "Database freeze does not support column tables");
             }
         }
         for (const auto& [_, shard] : Self->ShardInfos) {
@@ -534,10 +594,27 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
                 && Self->PathsById.contains(shard.PathId)
                 && Self->ResolvePathIdForDomain(shard.PathId) == PathId)
             {
-                return fail(Ydb::StatusIds::UNSUPPORTED, "Database freeze supports row tables only");
+                return fail(Ydb::StatusIds::UNSUPPORTED, "Database freeze does not support column tables");
             }
         }
 
+        const bool schemaWork = Self->HasDatabaseFreezeSchemaWork(PathId);
+        if (!schemaWork) {
+            for (const auto& [topicId, topic] : Self->Topics) {
+                const auto path = Self->PathsById.find(topicId);
+                if (path == Self->PathsById.end() || path->second->Dropped()
+                    || Self->ResolvePathIdForDomain(topicId) != PathId)
+                {
+                    continue;
+                }
+                for (const auto& [shardIdx, _] : topic->Shards) {
+                    const auto shard = Self->ShardInfos.find(shardIdx);
+                    if (shard == Self->ShardInfos.end() || !ui64(shard->second.TabletID)) {
+                        return fail(Ydb::StatusIds::UNAVAILABLE, "Topic tablet is not available");
+                    }
+                }
+            }
+        }
         NIceDb::TNiceDb db(txc.DB);
         auto& state = Self->DatabaseFreezeStates[PathId];
         bool changed = false;
@@ -549,7 +626,7 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
             RestartWorker = true;
             changed = true;
         }
-        if (!state.GetParticipantsFixed() && !Self->HasDatabaseFreezeSchemaWork(PathId)) {
+        if (!state.GetParticipantsFixed() && !schemaWork) {
             THashSet<ui64> participants;
             // Retired split sources may still be present in ShardInfos. The
             // completed split protocol has drained their CDC and activated the
@@ -565,6 +642,28 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
             }
             for (const auto tablet : participants) {
                 state.AddShards(tablet);
+            }
+            // Topic tablets can contain several logical partitions. Include
+            // each tablet once, using this logical domain, not its resource domain.
+            for (const auto& [topicId, topic] : Self->Topics) {
+                const auto path = Self->PathsById.find(topicId);
+                if (path == Self->PathsById.end() || path->second->Dropped()
+                    || Self->ResolvePathIdForDomain(topicId) != PathId)
+                {
+                    continue;
+                }
+                const auto topicPath = TPath::Init(topicId, Self);
+                const auto parent = topicPath.Parent();
+                const bool cdc = parent.IsCdcStream();
+                const bool asyncReplication = cdc && parent.Base()->UserAttrs->Attrs.contains("__async_replication");
+                for (const auto& [shardIdx, _] : topic->Shards) {
+                    const auto shard = Self->ShardInfos.find(shardIdx);
+                    auto* participant = state.AddPqParticipants();
+                    participant->SetTabletId(ui64(shard->second.TabletID));
+                    participant->SetTopicPathId(topicId.LocalPathId);
+                    participant->SetCdcTopic(cdc);
+                    participant->SetAsyncReplication(asyncReplication);
+                }
             }
             state.SetParticipantsFixed(true);
             changed = true;
@@ -613,7 +712,10 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
                 TVector<ui64> shards(state->second.GetShards().begin(), state->second.GetShards().end());
                 Self->DatabaseFreezeWorkers[PathId] = ctx.RegisterWithSameMailbox(new TDatabaseFreezeWorker(
                     Self->SelfId(), Self->TabletID(), PathId, state->second.GetEpoch(),
-                    state->second.GetFreeze(), std::move(shards)));
+                    state->second.GetFreeze(), std::move(shards),
+                    TVector<NKikimrScheme::TDatabaseFreezeState::TPqParticipant>(
+                        state->second.GetPqParticipants().begin(), state->second.GetPqParticipants().end()),
+                    Self->PathToString(Self->PathsById.at(PathId))));
             }
         }
         ctx.Send(Request->Sender, Response.Release(), 0, Request->Cookie);
@@ -682,6 +784,25 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, con
         return;
     }
     Execute(new TTxDatabaseFreezeDone(this, ev), ctx);
+}
+
+void TSchemeShard::Handle(TEvPersQueue::TEvGetDatabaseReadOnly::TPtr& ev, const TActorContext& ctx) {
+    auto response = MakeHolder<TEvPersQueue::TEvDatabaseReadOnlyResult>();
+    auto& result = response->Record;
+    const TPathId pathId(TabletID(), ev->Get()->Record.GetDomainPathId());
+    result.SetTabletId(TabletID());
+    result.SetReady(true);
+    if (!SubDomains.contains(pathId) || !PathsById.contains(pathId) || PathsById.at(pathId)->Dropped()) {
+        result.SetStatus(Ydb::StatusIds::NOT_FOUND);
+        result.SetIssue("Database does not exist at this SchemeShard");
+    } else {
+        result.SetStatus(Ydb::StatusIds::SUCCESS);
+        const auto it = DatabaseFreezeStates.find(pathId);
+        // A pending/failed thaw has not established OPEN on all participants.
+        result.SetReadOnly(it != DatabaseFreezeStates.end() && (it->second.GetFreeze()
+            || !it->second.GetReady() || it->second.GetStatus() != Ydb::StatusIds::SUCCESS));
+    }
+    ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
 
 } // namespace NKikimr::NSchemeShard

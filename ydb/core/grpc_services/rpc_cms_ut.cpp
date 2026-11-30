@@ -12,10 +12,12 @@
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
+#include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/public/api/grpc/ydb_operation_v1.grpc.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
 #include <library/cpp/json/json_reader.h>
+#include <ydb/library/testlib/helpers.h>
 #include <util/string/builder.h>
 
 #include <grpcpp/create_channel.h>
@@ -83,20 +85,28 @@ namespace NKikimr::NGRpcService {
                 CreateDatabase(Database, "hdd1", externalSubdomain);
             }
 
-            void CreateDatabase(const TString& path, const TString& storageKind = "hdd1", bool externalSubdomain = true) {
+            void CreateDatabase(const TString& path, const TString& storageKind = "hdd1", bool externalSubdomain = true,
+                bool shared = false, const TString& sharedPath = {}) {
                 using TCreate = TGrpcRequestOperationCall<Ydb::Cms::CreateDatabaseRequest, Ydb::Cms::CreateDatabaseResponse>;
                 Ydb::Cms::CreateDatabaseRequest request;
                 request.set_path(path);
                 if (!externalSubdomain) {
                     request.mutable_options()->set_disable_external_subdomain(true);
                 }
-                auto* storage = request.mutable_resources()->add_storage_units();
-                storage->set_unit_kind(storageKind);
-                storage->set_count(1);
+                if (!sharedPath.empty()) {
+                    request.mutable_serverless_resources()->set_shared_database_path(sharedPath);
+                } else {
+                    auto* resources = shared ? request.mutable_shared_resources() : request.mutable_resources();
+                    auto* storage = resources->add_storage_units();
+                    storage->set_unit_kind(storageKind);
+                    storage->set_count(1);
+                }
                 auto response = Runtime.WaitFuture(NRpcService::DoLocalRpc<TCreate>(
                     std::move(request), "", "", Runtime.GetActorSystem(0)));
                 UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.DebugString());
-                Tenants.Run(path, 1);
+                if (sharedPath.empty()) {
+                    Tenants.Run(path, 1);
+                }
                 Ydb::Cms::GetDatabaseStatusResult state;
                 for (ui32 attempt = 0; attempt < 300; ++attempt) {
                     auto request = MakeHolder<NConsole::TEvConsole::TEvGetTenantStatusRequest>();
@@ -306,6 +316,95 @@ namespace NKikimr::NGRpcService {
     } // anonymous namespace
 
     Y_UNIT_TEST_SUITE(CmsDatabaseFreeze) {
+        Y_UNIT_TEST_TWIN(TopicOnlyFreezeOperationWaitsForPqAcknowledgement, sharedSchemeShard) {
+            TEnv env(1, !sharedSchemeShard);
+            NYdb::NTopic::TTopicClient topics(env.Kikimr.GetDriver(),
+                NYdb::NTopic::TTopicClientSettings().Database(Database).DiscoveryMode(NYdb::EDiscoveryMode::Off));
+            const auto created = env.Kikimr.RunCall([&] {
+                return topics.CreateTopic("Topic", NYdb::NTopic::TCreateTopicSettings()
+                    .BeginConfigurePartitioningSettings().MinActivePartitions(2).EndConfigurePartitioningSettings())
+                    .GetValueSync();
+            });
+            UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+            TBlockEvents<TEvPersQueue::TEvDatabaseReadOnlyResult> ack(env.Runtime, [](const auto& ev) {
+                const auto& result = ev->Get()->Record;
+                return result.GetReady() && result.GetReadOnly();
+            });
+            const auto pending = env.Freeze(true);
+            UNIT_ASSERT(!pending.id().empty());
+            UNIT_ASSERT(!pending.ready());
+            env.Runtime.WaitFor("PQ fence acknowledgement", [&] { return !ack.empty(); });
+            UNIT_ASSERT(!env.Get(pending.id()).ready());
+            ack.Stop().Unblock();
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(pending.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto open = env.Freeze(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(open.id()).status(), Ydb::StatusIds::SUCCESS);
+        }
+
+        Y_UNIT_TEST(ServerlessTopicFreezeIsIsolatedOnSharedResources) {
+            TEnv env(2);
+            env.CreateDatabase("/Root/Shared", "hdd2", true, true);
+            env.CreateDatabase("/Root/First", "hdd2", true, false, "/Root/Shared");
+            env.CreateDatabase("/Root/Second", "hdd2", true, false, "/Root/Shared");
+            NYdb::NTopic::TTopicClient first(env.Kikimr.GetDriver(),
+                NYdb::NTopic::TTopicClientSettings().Database("/Root/First").DiscoveryMode(NYdb::EDiscoveryMode::Off));
+            NYdb::NTopic::TTopicClient second(env.Kikimr.GetDriver(),
+                NYdb::NTopic::TTopicClientSettings().Database("/Root/Second").DiscoveryMode(NYdb::EDiscoveryMode::Off));
+            auto write = [&](NYdb::NTopic::TTopicClient& client, ui64 seqNo) {
+                return env.Kikimr.RunCall([&] {
+                    auto writer = client.CreateSimpleBlockingWriteSession(NYdb::NTopic::TWriteSessionSettings()
+                        .Path("Topic").ProducerId("producer").MessageGroupId("producer").Codec(NYdb::NTopic::ECodec::RAW)
+                        .RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy()));
+                    const bool written = writer->Write("payload", seqNo, {}, TDuration::Seconds(10));
+                    const bool closed = writer->Close(TDuration::Seconds(10));
+                    return written && closed;
+                });
+            };
+            for (auto* topics : {&first, &second}) {
+                const auto created = env.Kikimr.RunCall([&] {
+                    return topics->CreateTopic("Topic", NYdb::NTopic::TCreateTopicSettings()
+                        .BeginAddConsumer("reader").EndAddConsumer()).GetValueSync();
+                });
+                UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+                UNIT_ASSERT(write(*topics, 1));
+            }
+            auto alter = [&](bool readOnly) {
+                Ydb::Cms::AlterDatabaseRequest request;
+                request.set_path("/Root/First");
+                request.set_data_read_only(readOnly);
+                request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::ASYNC);
+                const auto operation = env.Alter(std::move(request));
+                UNIT_ASSERT_VALUES_EQUAL_C(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS, operation.DebugString());
+            };
+            alter(true);
+            // The connection's database must not substitute for the target
+            // topic's domain when checking a staging-only operation.
+            using TUpdate = TGrpcRequestOperationCall<Ydb::Topic::UpdateOffsetsInTransactionRequest,
+                Ydb::Topic::UpdateOffsetsInTransactionResponse>;
+            Ydb::Topic::UpdateOffsetsInTransactionRequest staging;
+            staging.mutable_tx()->set_session("unused-session");
+            staging.mutable_tx()->set_id("unused-transaction");
+            staging.set_consumer("reader");
+            auto* topic = staging.add_topics();
+            topic->set_path("/Root/First/Topic");
+            auto* partition = topic->add_partitions();
+            partition->set_partition_id(0);
+            auto* offsets = partition->add_partition_offsets();
+            offsets->set_start(0);
+            offsets->set_end(1);
+            const auto refused = env.Runtime.WaitFuture(NRpcService::DoLocalRpc<TUpdate>(
+                std::move(staging), "/Root/Second", "", env.Runtime.GetActorSystem(0)));
+            UNIT_ASSERT_VALUES_EQUAL_C(refused.operation().status(), Ydb::StatusIds::PRECONDITION_FAILED, refused.DebugString());
+            UNIT_ASSERT(!write(first, 2));
+            UNIT_ASSERT(write(second, 2));
+            const auto firstCommit = env.Kikimr.RunCall([&] { return first.CommitOffset("Topic", 0, "reader", 1).GetValueSync(); });
+            UNIT_ASSERT_VALUES_EQUAL(firstCommit.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED);
+            const auto secondCommit = env.Kikimr.RunCall([&] { return second.CommitOffset("Topic", 0, "reader", 1).GetValueSync(); });
+            UNIT_ASSERT_C(secondCommit.IsSuccess(), secondCommit.GetIssues().ToString());
+            alter(false);
+            UNIT_ASSERT(write(first, 2));
+        }
+
         Y_UNIT_TEST(SdkPreservesFreezePresence) {
             Ydb::Cms::AlterDatabaseRequest request;
             NYdb::NCms::TAlterDatabaseSettings().SerializeTo(request);

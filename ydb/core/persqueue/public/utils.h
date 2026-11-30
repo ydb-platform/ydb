@@ -19,6 +19,7 @@
 namespace NKikimrPQ {
 
 class TUpdateBalancerConfig;
+class TPartitionOperation;
 
 } // namespace NKikimrPQ
 
@@ -30,6 +31,11 @@ ui64 TopicPartitionReserveThroughput(const NKikimrPQ::TPQTabletConfig& config);
 bool MirroringEnabled(const NKikimrPQ::TPQTabletConfig& config);
 bool ReplicationEnabled(const NKikimrPQ::TPQTabletConfig& config);
 bool SplitMergeEnabled(const NKikimrPQ::TPQTabletConfig& config);
+
+// The same classification is used for admission at the tablet and for draining
+// already accepted immediate/distributed work inside a partition.
+bool IsDataReadOnlyClientOperation(const NKikimrPQ::TPartitionOperation& operation,
+    const NKikimrPQ::TPQTabletConfig& config, bool asyncReplication);
 
 // Empty when writes are allowed. WRITE_UNAVAILABLE is retryable, WRITE_PROHIBITED is not.
 struct TWriteModeError {

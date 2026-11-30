@@ -253,7 +253,10 @@ message AlterDatabaseRequest {
     // Storage units to deallocate
     repeated StorageUnits storage_units_to_remove = 14;
 
-    // Enable data-read-only mode and wait for outstanding row-table updates and CDC delivery to topics.
+    // Block client writes to row tables and topics; wait for accepted work and row-table CDC delivery to topics.
+    // Topic reads and CDC/mirrorer writes remain available, as do native commits
+    // for replication consumers or streams created by asynchronous replication.
+    // Kafka commits and user transactional offset updates are blocked.
     // false resumes writes. Omission leaves the mode unchanged.
     // Must not be combined with other database changes.
     // ASYNC returns an operation id; SUCCESS means all participating shards applied it.

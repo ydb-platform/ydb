@@ -1,5 +1,6 @@
 #include "constants.h"
 #include "utils.h"
+#include "pqdata_transaction_compat.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
@@ -11,6 +12,25 @@
 #include <deque>
 
 namespace NKikimr::NPQ {
+
+bool IsDataReadOnlyClientOperation(const NKikimrPQ::TPartitionOperation& operation,
+    const NKikimrPQ::TPQTabletConfig& config, bool asyncReplication)
+{
+    // Proposals may still use the legacy wire representation.
+    auto canonical = operation;
+    EnsureCanonical(canonical);
+    if (HasTopicReadCommit(canonical)) {
+        if (GetReadOnlyCheckCommitedToFinish(canonical)) {
+            return false;
+        }
+        const auto* consumer = GetConsumer(config, GetReadConsumer(canonical));
+        // Native CommitOffset/read-session commits use a distributed helper
+        // after a split. ForceCommit distinguishes these from user transactions.
+        return !GetReadForceCommit(canonical) || (!asyncReplication
+            && (!consumer || consumer->GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION));
+    }
+    return IsWriteTxOperation(canonical) || HasKafkaReadCommit(canonical);
+}
 
 ui64 TopicPartitionReserveSize(const NKikimrPQ::TPQTabletConfig& config) {
     if (!config.HasMeteringMode()) {

@@ -360,6 +360,7 @@ public:
     bool IsDatabaseFreezeBlocking(const TPathId& pathId) const;
     bool HasDatabaseFreezeSchemaWork(const TPathId& domainId) const;
     void Handle(TEvSchemeShard::TEvDatabaseFreeze::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPersQueue::TEvGetDatabaseReadOnly::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
     struct TTxDatabaseFreeze;
     struct TTxDatabaseFreezeDone;

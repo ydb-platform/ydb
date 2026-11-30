@@ -1,4 +1,6 @@
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
@@ -239,6 +241,40 @@ Y_UNIT_TEST_F(ClientModificationsTransactionalOffsets, TUpdateOffsetsInTransacti
     server->CleverServer->GetRuntime()->GetAppData().FeatureFlags.SetEnableClientModifications(true);
     response = Call_UpdateOffsetsInTransaction(topics);
     UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), Ydb::StatusIds::SUCCESS);
+}
+
+Y_UNIT_TEST_F(DatabaseReadOnlyTransactionalOffsetsAndThaw, TUpdateOffsetsInTransactionFixture) {
+    auto& runtime = *server->CleverServer->GetRuntime();
+    const auto edge = runtime.AllocateEdgeActor();
+    ui64 epoch = 0;
+    auto setReadOnly = [&](bool readOnly) {
+        ++epoch;
+        for (size_t attempt = 0; attempt < 300; ++attempt) {
+            auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDatabaseFreeze>();
+            request->Record.SetPathId(1);
+            request->Record.SetEpoch(epoch);
+            request->Record.SetFreeze(readOnly);
+            runtime.SendToPipe(TTestTxConfig::SchemeShard, edge, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult>(edge);
+            const auto& result = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), result.ShortDebugString());
+            if (result.GetReady()) {
+                return;
+            }
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_FAIL("Database read-only transition did not complete");
+    };
+    const TVector<TTopic> topics = {
+        TTopic{.Path=VALID_TOPIC_PATH, .Partitions={TPartition{.Id=1, .Offsets={TOffsetRange{.Begin=0, .End=1}}}}}
+    };
+    setReadOnly(true);
+    const auto rejected = Call_UpdateOffsetsInTransaction(topics);
+    UNIT_ASSERT_VALUES_EQUAL(rejected.operation().status(), Ydb::StatusIds::PRECONDITION_FAILED);
+    UNIT_ASSERT_STRING_CONTAINS(rejected.ShortDebugString(), "DATA_READ_ONLY");
+    setReadOnly(false);
+    const auto accepted = Call_UpdateOffsetsInTransaction(topics);
+    UNIT_ASSERT_VALUES_EQUAL_C(accepted.operation().status(), Ydb::StatusIds::SUCCESS, accepted.ShortDebugString());
 }
 
 Y_UNIT_TEST_F(OneConsumer_TheRangesDoNotOverlap, TUpdateOffsetsInTransactionFixture) {

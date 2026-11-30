@@ -3,11 +3,9 @@
 #include "defs.h"
 #include "dsproxy_mon.h"
 
-#include <ydb/library/actors/core/event_bundle.h>
-
 namespace NKikimr {
 
-struct TEvThroughputAddRequest final : TEventLocalBundled<TEvThroughputAddRequest, TEvBlobStorage::EvThroughputAddRequest> {
+struct TEvThroughputAddRequest : public TEventLocal<TEvThroughputAddRequest, TEvBlobStorage::EvThroughputAddRequest> {
     NKikimrBlobStorage::EPutHandleClass PutHandleClass;
     ui64 Bytes;
 

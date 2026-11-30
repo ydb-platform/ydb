@@ -4,6 +4,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/system/event.h>
 
+#include <array>
 #include <thread>
 
 #if defined(_unix_) && !defined(NDEBUG)
@@ -16,7 +17,7 @@
 using namespace NActors;
 
 namespace {
-    struct alignas(64) TEvTracked final : TEventLocalBundled<TEvTracked, 1> {
+    struct alignas(64) TEvTracked : TEventLocal<TEvTracked, 1> {
         std::atomic<unsigned>& Destroyed;
 
         explicit TEvTracked(std::atomic<unsigned>& destroyed)
@@ -28,7 +29,7 @@ namespace {
         }
     };
 
-    struct TEvThrowing final : TEventLocalBundled<TEvThrowing, 2> {
+    struct TEvThrowing : TEventLocal<TEvThrowing, 2> {
         unsigned& Destroyed;
 
         TEvThrowing(unsigned& destroyed, bool throwOnConstruction)
@@ -63,6 +64,41 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
     }
 
+    Y_UNIT_TEST(OrdinaryLocalEventSupportsStructuredBinding) {
+        struct TEvPair final : TEventLocal<TEvPair, 3> {
+            int First = 1;
+            int Second = 2;
+        };
+        auto handle = MakeBundled<TEvPair>({.Recipient = {}});
+        const auto& [first, second] = *handle->Get<TEvPair>();
+        UNIT_ASSERT_VALUES_EQUAL(first, 1);
+        UNIT_ASSERT_VALUES_EQUAL(second, 2);
+    }
+
+    Y_UNIT_TEST(DerivedOveralignedPayloadKeepsItsDynamicType) {
+        struct TOtherBase {
+            virtual ~TOtherBase() = default;
+            ui64 Padding = 0;
+        };
+        struct alignas(128) TDerived final : TOtherBase, TEvTracked {
+            using TEvTracked::TEvTracked;
+            ~TDerived() override { ++Destroyed; }
+        };
+        std::atomic<unsigned> destroyed = 0;
+        {
+            THolder<IEventBase> standalone(new TDerived(destroyed));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
+        auto handle = MakeBundled<TDerived>({.Recipient = {}}, destroyed);
+        auto payload = handle->ReleaseBase();
+        handle.reset();
+        auto* derived = dynamic_cast<TDerived*>(payload.Get());
+        UNIT_ASSERT(derived);
+        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(derived) % alignof(TDerived), 0);
+        payload.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 4);
+    }
+
     Y_UNIT_TEST(ReleasedPayloadOutlivesHandleOrDiesFirst) {
         std::atomic<unsigned> destroyed = 0;
         auto event = MakeBundled<TEvTracked>({.Recipient = {}}, destroyed);
@@ -79,6 +115,35 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
         event.reset();
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
+    }
+
+    Y_UNIT_TEST(PayloadsAndHandlesOutliveTheProducerThread) {
+        struct TEvSmall : TEventLocal<TEvSmall, 5> {
+            unsigned& Destroyed;
+            explicit TEvSmall(unsigned& destroyed) : Destroyed(destroyed) {}
+            ~TEvSmall() override { ++Destroyed; }
+        };
+        unsigned destroyed = 0;
+        std::array<std::unique_ptr<IEventHandle>, 128> handles;
+        std::array<THolder<IEventBase>, 128> payloads;
+        std::thread producer([&] {
+            for (size_t i = 0; i < handles.size(); ++i) {
+                handles[i] = MakeBundled<TEvSmall>({.Recipient = {}}, destroyed);
+                if (i % 2) {
+                    payloads[i].Reset(handles[i]->ReleaseBase().Release());
+                }
+            }
+        });
+        producer.join();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed, 0);
+        for (auto& handle : handles) {
+            handle.reset();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(destroyed, handles.size() / 2);
+        for (auto& payload : payloads) {
+            payload.Reset();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(destroyed, handles.size());
     }
 
     Y_UNIT_TEST(ForwardMovesPayloadAndCopiesEnvelope) {

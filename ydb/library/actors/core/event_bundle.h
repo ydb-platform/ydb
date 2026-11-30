@@ -4,6 +4,7 @@
 #include "scheduler_cookie.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <memory>
 #include <type_traits>
@@ -30,18 +31,25 @@ namespace NActors {
 
             static TAllocation* Allocate(size_t size, size_t alignment);
             static TAllocation* FromHandle(IEventHandle* handle) noexcept;
+            void* Payload() noexcept;
+            void RegisterDetachedPayload() noexcept;
             void AddBeforePublish(ESlot slot) noexcept;
-            void Release(ESlot slot) noexcept;
+            void Release(unsigned slots) noexcept;
             IEventHandle* ConstructHandle(TBundledEventOptions&& options, THolder<IEventBase> event);
 
         private:
-            explicit TAllocation(size_t alignment) noexcept
-                : Alignment(alignment)
+            friend bool ReleasePayload(void*) noexcept;
+            TAllocation* Next = nullptr;
+            TAllocation(size_t alignment, ui16 pageBlockSize) noexcept
+                : AlignmentShift(std::countr_zero(alignment))
+                , PageBlockSize(pageBlockSize)
             {}
 
             // The handle bit also pins storage while the factory constructs the objects.
             std::atomic<unsigned> Live{Handle};
-            const size_t Alignment;
+            const ui8 AlignmentShift;
+            const ui16 PageBlockSize; // Zero for standalone allocations.
+            size_t Alignment() const noexcept { return size_t(1) << AlignmentShift; }
         };
 
         class TCookie final : public NSchedulerCookie::TTwoWayCookie {
@@ -64,37 +72,6 @@ namespace NActors {
         struct TFactory;
     }
 
-    // An opt-in concrete event can also be allocated and deleted on its own.
-    template <class TEv, ui32 EventType>
-    class TEventLocalBundled : public TEventLocal<TEv, EventType> {
-        NEventBundle::TAllocation* Allocation = nullptr;
-
-        friend struct NEventBundle::TFactory;
-
-    public:
-        static void operator delete(TEventLocalBundled* event, std::destroying_delete_t) noexcept {
-            static_assert(std::is_final_v<TEv>, "Bundled events must be final");
-            auto* allocation = event->Allocation;
-            auto* concrete = static_cast<TEv*>(event);
-            concrete->~TEv();
-            if (allocation) {
-                allocation->Release(NEventBundle::TAllocation::Event);
-            } else if constexpr (alignof(TEv) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
-                ::operator delete(concrete, std::align_val_t(alignof(TEv)));
-            } else {
-                ::operator delete(concrete);
-            }
-        }
-
-        static void operator delete(void* event) noexcept {
-            ::operator delete(event);
-        }
-
-        static void operator delete(void* event, std::align_val_t alignment) noexcept {
-            ::operator delete(event, alignment);
-        }
-    };
-
     struct TBundledScheduledEvent {
         std::unique_ptr<IEventHandle> Event;
         TSchedulerCookieHolder OwnerCookie;
@@ -105,24 +82,36 @@ namespace NActors {
         struct TFactory {
             template <class TEv, bool WithCookie, class... TArgs>
             static auto Make(TBundledEventOptions&& options, TArgs&&... args) {
-                using TBase = TEventLocalBundled<TEv, TEv::EventType>;
-                static_assert(std::is_base_of_v<TBase, TEv> && std::is_final_v<TEv>,
-                    "MakeBundled requires a final TEventLocalBundled event");
+                using TBase = typename TEv::TLocalEventBase;
+                static_assert(std::is_base_of_v<TBase, TEv>,
+                    "MakeBundled requires a TEventLocal event");
 
-                constexpr size_t eventOffset = AlignOffset(HandleOffset + sizeof(IEventHandle), alignof(TEv));
-                constexpr size_t eventEnd = eventOffset + sizeof(TEv);
-                constexpr size_t cookieOffset = AlignOffset(eventEnd, alignof(TCookie));
-                constexpr size_t size = WithCookie ? cookieOffset + sizeof(TCookie) : eventEnd;
+                using TDelete = void (*)(void*) noexcept;
+                using TAlignedDelete = void (*)(void*, std::align_val_t) noexcept;
+                static_assert(static_cast<TDelete>(&TEv::operator delete) == static_cast<TDelete>(&TBase::operator delete)
+                    && static_cast<TAlignedDelete>(&TEv::operator delete) == static_cast<TAlignedDelete>(&TBase::operator delete)
+                    && !requires(TEv* p, std::destroying_delete_t t) { TEv::operator delete(p, t); }
+                    && !requires(TEv* p, std::destroying_delete_t t) { TEv::operator delete(p, t, size_t{}); }
+                    && !requires(TEv* p, std::destroying_delete_t t) { TEv::operator delete(p, t, std::align_val_t{}); }
+                    && !requires(TEv* p, std::destroying_delete_t t) { TEv::operator delete(p, t, size_t{}, std::align_val_t{}); },
+                    "A bundled payload must use its TEventLocal deallocator");
+
                 constexpr size_t alignment = std::max({
                     alignof(TAllocation), alignof(IEventHandle), alignof(TEv),
                     WithCookie ? alignof(TCookie) : size_t(1)});
+                constexpr size_t eventOffset = AlignOffset(HandleOffset + sizeof(IEventHandle), alignment);
+                constexpr size_t eventEnd = eventOffset + sizeof(TEv);
+                constexpr size_t cookieOffset = AlignOffset(eventEnd, alignof(TCookie));
+                constexpr size_t size = WithCookie ? cookieOffset + sizeof(TCookie) : eventEnd;
 
                 auto release = [](TAllocation* allocation) { allocation->Release(TAllocation::Handle); };
                 std::unique_ptr<TAllocation, decltype(release)> storage(TAllocation::Allocate(size, alignment));
                 auto* bytes = reinterpret_cast<std::byte*>(storage.get());
                 auto* event = ::new (bytes + eventOffset) TEv(std::forward<TArgs>(args)...);
                 storage->AddBeforePublish(TAllocation::Event);
-                static_cast<TBase*>(event)->Allocation = storage.get();
+                if (!TBase::HasBundledInstances.load(std::memory_order_relaxed)) {
+                    TBase::HasBundledInstances.store(true, std::memory_order_relaxed);
+                }
                 auto* handle = storage->ConstructHandle(std::move(options), THolder<IEventBase>(event));
                 auto* allocation = storage.release();
 

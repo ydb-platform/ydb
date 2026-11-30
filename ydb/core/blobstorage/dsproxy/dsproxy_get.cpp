@@ -18,7 +18,7 @@ namespace NKikimr {
 
 LWTRACE_USING(BLOBSTORAGE_PROVIDER);
 
-struct TEvAccelerateGet final : TEventLocalBundled<TEvAccelerateGet, TEvBlobStorage::EvAccelerateGet> {
+struct TEvAccelerateGet : TEventLocal<TEvAccelerateGet, TEvBlobStorage::EvAccelerateGet> {
     ui64 CauseIdx;
     TEvAccelerateGet(ui64 causeIdx)
         : CauseIdx(causeIdx)

@@ -110,7 +110,7 @@ Y_UNIT_TEST_SUITE(SchedulerActorLinux) {
         TAtomic PendingDestroyed = 0;
     };
 
-    struct TEvTimer final : TEventLocalBundled<TEvTimer, EventSpaceBegin(TEvents::ES_PRIVATE)> {
+    struct TEvTimer : TEventLocal<TEvTimer, EventSpaceBegin(TEvents::ES_PRIVATE)> {
         const ui64 Id;
         TAtomic& Destroyed;
 

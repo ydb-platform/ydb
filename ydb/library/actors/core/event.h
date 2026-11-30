@@ -134,7 +134,7 @@ namespace NActors {
         template <typename T>
         TAutoPtr<T> Release() {
             TAutoPtr<T> x = Get<T>();
-            Y_UNUSED(Event.Release());
+            Y_UNUSED(ReleaseEvent());
             Buffer.Reset();
             return x;
         }
@@ -206,6 +206,19 @@ namespace NActors {
         friend struct NEventBundle::TAllocation;
 
         static void DestroyBundled(IEventHandle* event) noexcept;
+        void RegisterDetachedPayload() noexcept;
+
+        IEventBase* ReleaseEvent() noexcept {
+            if (Y_UNLIKELY(Bundled) && Event) {
+                RegisterDetachedPayload();
+            }
+            return Event.Release();
+        }
+
+        void ResetEvent() noexcept {
+            THolder<IEventBase> discarded(ReleaseEvent());
+        }
+
 
     public:
         void Rewrite(ui32 typeRewrite, TActorId recipientRewrite) {
@@ -277,7 +290,7 @@ namespace NActors {
         }
 
     private:
-        IEventHandle(const TActorId& recipient, const TActorId& sender, THolder<IEventBase> ev, TEventFlags flags,
+        IEventHandle(const TActorId& recipient, const TActorId& sender, THolder<IEventBase>&& ev, TEventFlags flags,
                      ui64 cookie, const TActorId* forwardOnNondelivery, NWilson::TTraceId&& traceId, bool bundled)
             : Type(ev->Type())
             , Flags(ApplyGlobals(flags))
@@ -288,13 +301,13 @@ namespace NActors {
 #ifdef ACTORSLIB_COLLECT_EXEC_STATS
             , SendTime(0)
 #endif
-            , Event(std::move(ev))
             , RewriteRecipient(Recipient)
             , RewriteType(Type)
             , Bundled(bundled)
         {
             if (forwardOnNondelivery)
                 OnNondeliveryHolder.Reset(new TOnNondelivery(*forwardOnNondelivery));
+            Event = std::move(ev);
         }
 
     public:
@@ -396,14 +409,14 @@ namespace NActors {
 
         TAutoPtr<IEventBase> ReleaseBase() {
             TAutoPtr<IEventBase> x = GetBase();
-            Y_UNUSED(Event.Release());
+            Y_UNUSED(ReleaseEvent());
             Buffer.Reset();
             return x;
         }
 
         TAutoPtr<IEventHandle> Forward(const TActorId& dest) {
             if (Event)
-                return new IEventHandle(dest, Sender, Event.Release(), Flags, Cookie, nullptr, std::move(TraceId));
+                return new IEventHandle(dest, Sender, ReleaseEvent(), Flags, Cookie, nullptr, std::move(TraceId));
             else
                 return new IEventHandle(Type, Flags, dest, Sender, Buffer, Cookie, nullptr, std::move(TraceId));
         }

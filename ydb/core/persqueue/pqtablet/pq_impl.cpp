@@ -5486,6 +5486,7 @@ NTabletPipe::TClientConfig TPersQueue::GetPipeClientConfig()
 
 void TPersQueue::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext& ctx)
 {
+    const bool readBalancerChanged = ReadBalancerActorId != ev->Sender;
     ReadBalancerActorId = ev->Sender;
 
     const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
@@ -5493,6 +5494,9 @@ void TPersQueue::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
 
     for (auto& p : Partitions) {
         ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(event.SubDomainOutOfSpace()));
+        if (readBalancerChanged) {
+            ctx.Send(p.second.Actor, new TEvPQ::TEvReadBalancerChanged());
+        }
     }
 }
 

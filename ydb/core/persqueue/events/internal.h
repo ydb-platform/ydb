@@ -257,7 +257,11 @@ struct TEvPQ {
 =======
         EvEmitHeartbeat,
         EvApplyReplicationConfig,
+<<<<<<< HEAD
 >>>>>>> f0433c34a79 (LOGBROKER-10854 Better pqrb)
+=======
+        EvReadBalancerChanged,
+>>>>>>> 62690be9615 (LOGBROKER-10854 Better)
         EvEnd,
     };
 
@@ -1388,6 +1392,9 @@ struct TEvPQ {
     };
 
     struct TEvApplyReplicationConfig : public TEventPB<TEvApplyReplicationConfig, NKikimrPQ::TEvApplyReplicationConfig, EvApplyReplicationConfig> {
+    };
+
+    struct TEvReadBalancerChanged : public TEventLocal<TEvReadBalancerChanged, EvReadBalancerChanged> {
     };
 
     struct TEvPersistDone : public TEventLocal<TEvPersistDone, EvPersistDone> {

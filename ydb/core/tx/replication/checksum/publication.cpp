@@ -22,13 +22,14 @@ class TPublication: public TActorBootstrapped<TPublication> {
         Result
     };
 
-    const TActorId Parent;
+    TActorId Parent;
     TSettings Settings;
+    // A timed-out scan still needs the snapshot and its publication marker to enqueue its failure.
+    const TInstant ResultDeadline;
     THashSet<TString> RequestedFeeds;
     NKikimrChangeExchange::TCdcChecksumResult Result;
     EPhase Phase = EPhase::Table;
     TActorId Child;
-    bool Cancelled = false;
     NMonitoring::TDynamicCounters::TCounterPtr ActivePublications;
     NMonitoring::TDynamicCounters::TCounterPtr Failures;
 
@@ -67,7 +68,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
         auto* snapshot = proposal.MutableCreateVolatileSnapshot();
         snapshot->AddTables()->SetTablePath(Settings.Path);
         auto* checkpoint = snapshot->MutableChecksumCheckpoint();
-        checkpoint->SetDeadlineUs(Settings.Deadline.MicroSeconds());
+        checkpoint->SetDeadlineUs(ResultDeadline.MicroSeconds());
         auto& meta = *checkpoint->MutableMeta();
         meta = Result.GetMeta();
         for (size_t i = 0; i < topics.size(); ++i) {
@@ -79,7 +80,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
             }
         }
         Phase = EPhase::Checkpoint;
-        Child = Register(ProposeChecksum(SelfId(), Settings, std::move(proposal)));
+        Child = Register(ProposeChecksum(SelfId(), Settings, Settings.Deadline, std::move(proposal)));
     }
 
     void ProposeResult() {
@@ -88,25 +89,38 @@ class TPublication: public TActorBootstrapped<TPublication> {
         publish->SetTablePath(Settings.Path);
         *publish->MutableResult() = Result;
         Phase = EPhase::Result;
-        Child = Register(ProposeChecksum(SelfId(), Settings, std::move(proposal)));
+        Child = Register(ProposeChecksum(SelfId(), Settings, ResultDeadline, std::move(proposal)));
     }
 
     void Fail(Ydb::StatusIds::StatusCode status, const TString& reason) {
         Result.ClearChecksum();
         Result.SetStatus(status);
         Result.AddIssues()->set_message(reason);
+        if (Phase == EPhase::Checkpoint && Child) {
+            // The proposal can already have committed. Wait for its snapshot version.
+            return;
+        }
         if (Settings.Snapshot && Phase != EPhase::Result) {
             return ProposeResult();
         }
         Finish();
     }
 
-    void Finish() {
+    void Reply(Ydb::StatusIds::StatusCode status, NYql::TIssues issues, const Ydb::Replication::TableChecksum& checksum = {}) {
+        if (!Parent) {
+            return;
+        }
         auto result = MakeHolder<TEvResult>();
-        result->Status = Result.GetStatus();
-        NYql::IssuesFromMessage(Result.GetIssues(), result->Issues);
-        result->Checksum = Result.GetChecksum();
-        Send(Parent, result.Release());
+        result->Status = status;
+        result->Issues = std::move(issues);
+        result->Checksum = checksum;
+        Send(std::exchange(Parent, {}), result.Release());
+    }
+
+    void Finish() {
+        NYql::TIssues issues;
+        NYql::IssuesFromMessage(Result.GetIssues(), issues);
+        Reply(Result.GetStatus(), std::move(issues), Result.GetChecksum());
         PassAway();
     }
 
@@ -210,8 +224,8 @@ class TPublication: public TActorBootstrapped<TPublication> {
         Settings.Snapshot = ev->Get()->Snapshot;
         Result.MutableMeta()->SetSnapshotStep(Settings.Snapshot.Step);
         Result.MutableMeta()->SetSnapshotTxId(Settings.Snapshot.TxId);
-        if (Cancelled) {
-            return Fail(Ydb::StatusIds::CANCELLED, "Checksum publication cancelled");
+        if (Result.HasStatus()) {
+            return ProposeResult();
         }
         Phase = EPhase::Scan;
         Child = Register(CreateChecksum(SelfId(), Settings));
@@ -236,30 +250,32 @@ class TPublication: public TActorBootstrapped<TPublication> {
         if (Result.GetStatus() != Ydb::StatusIds::SUCCESS) {
             Failures->Inc();
         }
-        if (Child && Phase == EPhase::Scan) {
-            Send(Child, new TEvents::TEvPoison());
-        }
         if (Settings.Snapshot) {
             DiscardSnapshot(TActivationContext::AsActorContext(), Settings.Database, Settings.Path, Settings.Snapshot);
         }
         TActorBootstrapped::PassAway();
     }
 
-    void Cancel() {
-        Cancelled = true;
-        if (Phase == EPhase::Result || Phase == EPhase::Checkpoint) {
+    void Stop(Ydb::StatusIds::StatusCode status, const TString& reason) {
+        if (!Parent) {
+            return;
+        }
+        Reply(status, { NYql::TIssue(reason) });
+        if (Phase == EPhase::Result) {
+            // An enqueue in flight may have committed. Keep its payload and wait for the acknowledgement.
             return;
         }
         if (Phase == EPhase::Scan && Child) {
             Send(Child, new TEvents::TEvPoison());
         }
-        Fail(Ydb::StatusIds::CANCELLED, "Checksum publication cancelled");
+        Fail(status, reason);
     }
 
 public:
     TPublication(TActorId parent, TSettings settings, THashSet<TString> changefeeds)
         : Parent(parent)
         , Settings(std::move(settings))
+        , ResultDeadline(Settings.Deadline + TDuration::Seconds(30))
         , RequestedFeeds(std::move(changefeeds))
     {
     }
@@ -287,9 +303,13 @@ public:
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(TEvSnapshot, Handle);
             hFunc(TEvResult, Handle);
-            cFunc(TEvents::TEvPoison::EventType, Cancel);
+            case TEvents::TEvPoison::EventType:
+                if (TActivationContext::Now() < Settings.Deadline) {
+                    return Stop(Ydb::StatusIds::CANCELLED, "Checksum publication cancelled");
+                }
+                [[fallthrough]];
             case TEvents::TEvWakeup::EventType:
-                return Fail(Ydb::StatusIds::TIMEOUT, "Checksum publication deadline expired");
+                return Stop(Ydb::StatusIds::TIMEOUT, "Checksum publication deadline expired");
         }
     }
 };

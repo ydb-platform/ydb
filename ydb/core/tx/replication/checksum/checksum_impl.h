@@ -8,5 +8,5 @@
 namespace NKikimr::NReplication::NChecksum {
 
 TMaybe<TChecksumSchema> GetChecksumSchema(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry);
-IActor* ProposeChecksum(const TActorId& parent, const TSettings& settings, NKikimrTxUserProxy::TTransaction proposal);
+IActor* ProposeChecksum(const TActorId& parent, const TSettings& settings, TInstant deadline, NKikimrTxUserProxy::TTransaction proposal);
 }

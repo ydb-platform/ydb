@@ -29,6 +29,7 @@ GENERATE_ENUM_SERIALIZATION(read_table_impl.h)
 GENERATE_ENUM_SERIALIZATION(upload_rows_counters.h)
 
 PEERDIR(
+    library/cpp/retry
     util/draft
     ydb/core/actorlib_impl
     ydb/core/base

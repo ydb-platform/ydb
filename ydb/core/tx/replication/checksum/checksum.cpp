@@ -328,8 +328,8 @@ IActor* CreateChecksum(const TActorId& parent, TSettings settings) {
     return new TVerifiedChecksum(parent, std::move(settings));
 }
 
-IActor* ProposeChecksum(const TActorId& parent, const TSettings& settings, NKikimrTxUserProxy::TTransaction proposal) {
-    return new TProposalActor(parent, settings.Database, settings.Deadline, settings.UserToken, std::move(proposal));
+IActor* ProposeChecksum(const TActorId& parent, const TSettings& settings, TInstant deadline, NKikimrTxUserProxy::TTransaction proposal) {
+    return new TProposalActor(parent, settings.Database, deadline, settings.UserToken, std::move(proposal));
 }
 
 IActor* CreateSnapshot(const TActorId& parent, TString database, TString path, TInstant deadline) {

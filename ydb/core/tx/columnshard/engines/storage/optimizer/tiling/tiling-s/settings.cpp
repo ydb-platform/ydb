@@ -88,7 +88,7 @@ NJson::TJsonValue TSnapshotTilingSettings::SerializeToJson() const {
     return json;
 }
 
-TConclusionStatus TSnapshotTilingSettings::DeserializeFromJson(const NJson::TJsonValue& json) {
+TConclusionStatus TSnapshotTilingSettings::DeserializeFromJson(const NJson::TJsonValue& json, std::vector<TString>* unknownKeys) {
     if (!json.IsMap()) {
         return TConclusionStatus::Fail("tiling-s: FEATURES must be a JSON object");
     }
@@ -182,6 +182,8 @@ TConclusionStatus TSnapshotTilingSettings::DeserializeFromJson(const NJson::TJso
             status = readUnsigned(name, value, Max<ui32>(), MaxPriorityGap);
         } else if (name == "node_portions_count_limit" || name == "weight_kff") {
             // The planner container's own keys (IOptimizerPlannerConstructor::DeserializeFromJson).
+        } else if (unknownKeys) {
+            unknownKeys->push_back(name);
         } else {
             return TConclusionStatus::Fail(TStringBuilder() << "tiling-s: unknown setting " << name);
         }

@@ -6,6 +6,8 @@
 #include <util/datetime/base.h>
 #include <util/system/types.h>
 
+#include <vector>
+
 namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling {
 
 /// Settings of the tiling-s planner.
@@ -63,8 +65,9 @@ struct TSnapshotTilingSettings {
     NJson::TJsonValue SerializeToJson() const;
 
     /// Strict: an unknown key is an error, except the two keys of the planner container itself, node_portions_count_limit
-    /// and weight_kff, which the container reads before it hands the same object down. Ends with Validate.
-    TConclusionStatus DeserializeFromJson(const NJson::TJsonValue& json);
+    /// and weight_kff, which the container reads before it hands the same object down. Ends with Validate. With
+    /// unknownKeys the unknown keys are collected there instead: settings stored by another version are read that way.
+    TConclusionStatus DeserializeFromJson(const NJson::TJsonValue& json, std::vector<TString>* unknownKeys = nullptr);
 };
 
 }   // namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling

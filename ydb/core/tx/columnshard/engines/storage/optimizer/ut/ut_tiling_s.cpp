@@ -1,8 +1,10 @@
+#include <ydb/core/formats/arrow/rows/view.h>
 #include <ydb/core/tx/columnshard/common/portion.h>
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/tiling/counters.h>
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/tiling/tiling-s/planner.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/system/hp_timer.h>
 
 namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling {
 
@@ -265,6 +267,10 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         NJson::TJsonValue unknown(NJson::JSON_MAP);
         unknown["no_such_setting"] = 1;
         UNIT_ASSERT(!settings.DeserializeFromJson(unknown).IsSuccess());
+        // Settings stored by another version are read with the unknown keys set aside.
+        std::vector<TString> unknownKeys;
+        UNIT_ASSERT(settings.DeserializeFromJson(unknown, &unknownKeys).IsSuccess());
+        UNIT_ASSERT_EQUAL(unknownKeys, (std::vector<TString>{ "no_such_setting" }));
     }
 }
 
@@ -1586,14 +1592,6 @@ Y_UNIT_TEST_SUITE(TilingSAdvance) {
         UNIT_ASSERT(f.TakeAdvance());
     }
 }
-
-}   // namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling
-
-#include <ydb/core/formats/arrow/rows/view.h>
-
-#include <util/system/hp_timer.h>
-
-namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling {
 
 namespace {
 

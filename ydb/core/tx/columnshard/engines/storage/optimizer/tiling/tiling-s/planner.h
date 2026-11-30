@@ -310,9 +310,8 @@ public:
         Resync(cached);
 
         // The sources in priority order, composed one at a time until one succeeds; at equal priorities the tree levels
-        // from the bottom, then the accumulator, then the advance. A level or the accumulator below the node's gap is
-        // not composed. The advance below the gap still is, so that a blocked one stalls, and is discarded afterwards,
-        // unless a forced compaction waits for it.
+        // from the bottom, then the accumulator, then the advance. A source below the node's gap is not composed; the
+        // advance is when a forced compaction may be waiting for it, and the gap is asked again once its target is known.
         struct TSource {
             TOptimizationPriority Priority;
             /// A tree level, ACCUMULATOR_LEVEL, or LINE_LEVEL for the advance.
@@ -343,6 +342,10 @@ public:
             std::optional<TTask> task;
             TConstPtr advanceTarget;
             if (source.Level == LINE_LEVEL) {
+                if (!IsForcedTarget(*OutsideUnlocked.begin()) && belowGap(source.Priority)) {
+                    heldBack = true;
+                    continue;
+                }
                 // Below the delay trigger only the forced compaction asks for the advance, up to its marker.
                 const bool forcedOnly = GetDelaySeconds() < Settings.DelayTrigger.Seconds();
                 if (auto advance = BuildAdvanceTask(cached, forcedOnly)) {

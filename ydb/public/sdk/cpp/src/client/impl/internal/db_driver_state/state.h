@@ -100,14 +100,13 @@ class TDbDriverStateTracker {
         }
     };
 public:
-    TDbDriverStateTracker(IInternalClient* client);
+    TDbDriverStateTracker(IInternalClient* client, bool discoveryLongPolling = false);
     using TNotificationCbRunner = std::function<NThreading::TFuture<void>(TDbDriverState::TCb& cb)>;
 
     TDbDriverState::TPtr GetDriverState(
         const std::string& database,
         const std::string& discoveryEndpoint,
         EDiscoveryMode discoveryMode,
-        bool discoveryLongPolling,
         const TSslCredentials& sslCredentials,
         std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory
     );
@@ -117,6 +116,7 @@ public:
     void SetMetricRegistry(::NMonitoring::TMetricRegistry *sensorsRegistry);
 private:
     IInternalClient* DiscoveryClient_;
+    const bool DiscoveryLongPolling_;
     std::unordered_map<TStateKey, std::weak_ptr<TDbDriverState>, TStateKeyHash> States_;
     std::shared_mutex Lock_;
     std::condition_variable_any Notify_;

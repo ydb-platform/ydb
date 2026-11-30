@@ -45,28 +45,25 @@ public:
     {}
 
     void Bootstrap() {
-        const auto& request = *Request->GetProtoRequest();
-        std::unique_ptr<NDiscovery::TListEndpointsOptions> options;
-        if (IsDiscoveryLongPollingEnabled() && !request.snapshot_hash().empty()) {
-            options = std::make_unique<NDiscovery::TListEndpointsOptions>();
-            options->EndpointId = Request->GetEndpointId();
-            options->Services.insert(request.service().begin(), request.service().end());
-            options->Ssl = Request->SslServer();
-            options->SnapshotHash = request.snapshot_hash();
-            options->AllowWait = Request->AllowWait;
-            Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
-                system->Send(self, new TEvents::TEvPoisonPill);
-            });
-        }
         // request endpoints
         const TString& database = Request->GetProtoRequest()->database();
         const TString resolvedDatabase = AppData()->FeatureFlags.GetEnableRelativePaths()
             ? PrependDomainIfNeeded(TString("/") + AppData()->DomainsInfo->GetDomain()->Name, database)
             : database;
-        const bool returnSerializedMessage = options || (Request->GetEndpointId().empty() && request.service().empty());
+        const auto& request = *Request->GetProtoRequest();
+        const bool longPolling = IsDiscoveryLongPollingEnabled();
+        const bool useCachedResponse = Request->GetEndpointId().empty() && request.service().empty()
+            && (Request->AllowLongPolling || !longPolling);
+        NDiscovery::TDiscoveryPoll poll;
+        if (useCachedResponse && longPolling && !request.snapshot_hash().empty()) {
+            poll = {request.snapshot_hash(), Request->SslServer()};
+            Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
+                system->Send(self, new TEvents::TEvPoisonPill);
+            });
+        }
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
             Request->NormalizePath(resolvedDatabase),
-            returnSerializedMessage, SelfId(), CacheId, std::move(options)));
+            useCachedResponse, SelfId(), CacheId, std::move(poll)));
 
         // request self node info
         Send(GetNameserviceActorId(), new TEvInterconnect::TEvGetNode(SelfId().NodeId()));
@@ -133,7 +130,6 @@ public:
             case TEvDiscovery::TEvError::RESOLVE_ERROR: return Ydb::StatusIds::UNAVAILABLE;
             case TEvDiscovery::TEvError::DATABASE_NOT_EXIST: return Ydb::StatusIds::NOT_FOUND;
             case TEvDiscovery::TEvError::ACCESS_DENIED: return Ydb::StatusIds::NOT_FOUND;
-            case TEvDiscovery::TEvError::OVERLOADED: return Ydb::StatusIds::OVERLOADED;
             default: return Ydb::StatusIds::BAD_REQUEST;
         }
     }
@@ -169,7 +165,7 @@ public:
             NDiscovery::TCachedMessageData cachedMessageData(
                 LookupResponse->InfoEntries,
                 NameserviceResponse, LookupResponse->BridgeInfo,
-                endpointId, services, LookupResponse->Status, IsDiscoveryLongPollingEnabled());
+                endpointId, services);
 
             cachedMessage = std::move(cachedMessageData.CachedMessage);
             cachedMessageSsl = std::move(cachedMessageData.CachedMessageSsl);
@@ -195,7 +191,7 @@ public:
 
 void TGRpcRequestProxy::Handle(TEvListEndpointsRequest::TPtr& ev, const TActorContext& ctx) {
     if (!DiscoveryCacheActorID) {
-        DiscoveryCacheActorID = ctx.Register(CreateDiscoveryCache({}, {}, true));
+        DiscoveryCacheActorID = ctx.Register(CreateDiscoveryCache());
     }
 
     ctx.Register(new TListEndpointsRPC(ev, DiscoveryCacheActorID));

@@ -217,7 +217,7 @@ public:
     }
 
     template<typename TService, typename TCallback>
-    void RunServiceConnectionCallback(
+    static void RunServiceConnectionCallback(
         TCallback& callback,
         TPlainStatus status,
         std::unique_ptr<TServiceConnection<TService>> serviceConnection,
@@ -322,7 +322,7 @@ public:
             return;
         }
 
-        if (dbState->StatCollector.IsCollecting() && requestSettings.Discovery != TRpcRequestSettings::EDiscovery::LongPoll) {
+        if (dbState->StatCollector.IsCollecting() && !requestSettings.DiscoveryLongPoll) {
             std::weak_ptr<TDbDriverState> weakState = dbState;
             const auto startTime = TInstant::Now();
             userResponseCb = std::move([cb = std::move(userResponseCb), weakState, startTime](TResponse* response, TPlainStatus status) {
@@ -367,7 +367,7 @@ public:
                     dbState->StatCollector.IncGRpcInFlightByHost(endpoint.GetEndpoint());
 
                     NYdbGrpc::TAdvancedResponseCallback<TResponse> responseCbLow =
-                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState, discovery = requestSettings.Discovery]
+                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState, longPoll = requestSettings.DiscoveryLongPoll]
                         (const grpc::ClientContext& ctx, TGrpcStatus&& grpcStatus, TResponse&& response) mutable -> void {
                             dbState->StatCollector.DecGRpcInFlight();
                             dbState->StatCollector.DecGRpcInFlightByHost(endpoint.GetEndpoint());
@@ -397,10 +397,9 @@ public:
 
                                 EnqueueResponse(resp);
                             } else {
-                                using EDiscovery = TRpcRequestSettings::EDiscovery;
-                                const bool pollEnded = !grpcStatus.InternalError && discovery != EDiscovery::None &&
-                                    ((discovery == EDiscovery::LongPoll && grpcStatus.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED)
-                                     || (grpcStatus.GRpcStatusCode == grpc::StatusCode::CANCELLED && context->IsCancelled()));
+                                const bool pollEnded = longPoll && !grpcStatus.InternalError &&
+                                    (grpcStatus.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED ||
+                                     (grpcStatus.GRpcStatusCode == grpc::StatusCode::CANCELLED && context->IsCancelled()));
                                 if (!pollEnded) {
                                     dbState->StatCollector.IncReqFailDueTransportError();
                                     dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
@@ -844,20 +843,6 @@ private:
                     TEndpointKey{},
                     DriverScope_);
             } else {
-                auto retryCachedEndpoint = [&] {
-                    if (auto [connection, endpoint] = GetServiceConnection<TService>(dbState, preferredEndpoint, endpointPolicy); connection) {
-                        return RunServiceConnectionCallback<TService>(callback, {}, std::move(connection), std::move(endpoint), DriverScope_);
-                    }
-                    dbState->StatCollector.IncReqFailNoEndpoint();
-                    ResponseQueue_->Post([callback = std::move(callback), scope = DriverScope_]() mutable {
-                        scope->RunGuarded(
-                            [&] { callback(TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty"), TConnection{}, TEndpointKey{}); },
-                            [&] { callback(MakeClientStoppedStatus(), TConnection{}, TEndpointKey{}); });
-                    });
-                };
-                if (!dbState->EndpointPool.GetSnapshotHash().empty()) {
-                    return retryCachedEndpoint();
-                }
                 int64_t newVal;
                 int64_t val;
                 do {
@@ -879,14 +864,25 @@ private:
                 auto asyncResult = dbState->EndpointPool.UpdateAsync(/*forUserRequest=*/true);
                 if (!asyncResult.first.Initialized()) {
                     --QueuedRequests_;
-                    return retryCachedEndpoint();
+                    dbState->StatCollector.IncReqFailNoEndpoint();
+                    ResponseQueue_->Post([callback = std::move(callback), scope = DriverScope_]() mutable {
+                        RunServiceConnectionCallback<TService>(callback, TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty"), {}, {}, scope);
+                    });
+                    return;
                 }
+                const bool needUpdateChannels = asyncResult.second;
                 auto driverScope = DriverScope_;
-                auto resume = [this, callback = std::move(callback), dbState, preferredEndpoint, endpointPolicy, driverScope = std::move(driverScope)]
+                asyncResult.first.Subscribe([this, callback = std::move(callback), needUpdateChannels, dbState, preferredEndpoint, endpointPolicy, driverScope = std::move(driverScope)]
                     (const NThreading::TFuture<TEndpointUpdateResult>& future) mutable {
+                    --QueuedRequests_;
                     driverScope->RunGuarded(
                         [&] {
                             const auto& updateResult = future.GetValue();
+                            if (needUpdateChannels) {
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+                                DeleteChannels(updateResult.Removed);
+#endif
+                            }
                             auto discoveryStatus = updateResult.DiscoveryStatus;
                             if (discoveryStatus.Status == EStatus::SUCCESS) {
                                 WithServiceConnection<TService>(std::move(callback), dbState, preferredEndpoint, endpointPolicy);
@@ -898,14 +894,6 @@ private:
                             }
                         },
                         [&] { callback(MakeClientStoppedStatus(), TConnection{nullptr}, TEndpointKey{}); });
-                };
-                asyncResult.first.Subscribe([this, executor = ResponseQueue_, resume = std::move(resume)](const auto& future) mutable {
-                    --QueuedRequests_;
-                    if (NYdbGrpc::IsGRpcCompletionThread()) {
-                        executor->Post([resume = std::move(resume), future]() mutable { resume(future); });
-                    } else {
-                        resume(future);
-                    }
                 });
             }
             return;
@@ -937,10 +925,9 @@ private:
     const TSslCredentials SslCredentials_;
     const std::string DefaultDatabase_;
     std::shared_ptr<ICredentialsProviderFactory> DefaultCredentialsProviderFactory_;
+    const TDuration DiscoveryLongPollTimeout_;
     TDbDriverStateTracker StateTracker_;
     const EDiscoveryMode DefaultDiscoveryMode_;
-    const bool DiscoveryLongPolling_;
-    const TDuration DiscoveryLongPollTimeout_;
     const std::int64_t MaxQueuedRequests_;
     const std::int64_t MaxQueuedResponses_;
     const bool DrainOnDtors_;

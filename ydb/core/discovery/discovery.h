@@ -1,7 +1,5 @@
 #pragma once
 
-#include <tuple>
-
 #include <ydb/core/base/events.h>
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/bridge.h>
@@ -12,24 +10,12 @@
 
 namespace NKikimr {
 
-namespace NDiscovery {
-    struct TListEndpointsOptions;
-}
-
 struct TEvDiscovery {
 
     enum EEv {
         EvError = EventSpaceBegin(TKikimrEvents::ES_DISCOVERY),
         EvDiscoveryData,
-        EvCancelPoll,
         EvEnd
-    };
-
-    struct TEvCancelPoll : TEventLocal<TEvCancelPoll, EvCancelPoll> {
-        TString Path;
-        std::shared_ptr<const NDiscovery::TListEndpointsOptions> Options;
-        TEvCancelPoll(const TString& path, std::shared_ptr<const NDiscovery::TListEndpointsOptions> options)
-            : Path(path), Options(std::move(options)) {}
     };
 
     struct TEvError: public TEventLocal<TEvError, EvError> {
@@ -38,7 +24,6 @@ struct TEvDiscovery {
             RESOLVE_ERROR,
             DATABASE_NOT_EXIST,
             ACCESS_DENIED,
-            OVERLOADED,
         };
 
         EStatus Status;
@@ -63,25 +48,22 @@ struct TEvDiscovery {
 
 namespace NDiscovery {
 
-struct TListEndpointsOptions {
+struct TDiscoveryPoll {
     TString SnapshotHash;
-    TString EndpointId;
-    TSet<TString> Services;
     bool Ssl = false;
-    bool AllowWait = true;
-    mutable size_t WaiterSlot = 0; // Accessed only by the discovery cache actor.
 };
 
 class TCachedMessageData {
 public:
+    bool LongPollingEnabled = false;
+    TString SnapshotHash;
+    TString SnapshotHashSsl;
     TString CachedMessage;
     TString CachedMessageSsl;
 
     TMap<TActorId, TEvStateStorage::TBoardInfoEntry> InfoEntries; // OwnerId -> Payload
     TBridgeInfo::TPtr BridgeInfo;
     TEvStateStorage::TEvBoardInfo::EStatus Status;
-    TString SnapshotHash;
-    TString SnapshotHashSsl;
 
 public:
     TCachedMessageData(const TString& cachedMessage, const TString& cachedMessageSsl,
@@ -131,11 +113,11 @@ IActor* CreateDiscoverer(
     const TString& database,
     bool returnSerializedMessage,
     const TActorId& replyTo,
-    const TActorId& cacheId, std::unique_ptr<NDiscovery::TListEndpointsOptions> options = {});
+    const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll = {});
 
 bool IsDiscoveryLongPollingEnabled();
 
 // Used to reduce number of requests to Board
-IActor* CreateDiscoveryCache(const TString& endpointId = {}, const TMaybe<TActorId>& nameserviceActorId = {}, bool longPolling = false);
+IActor* CreateDiscoveryCache(const TString& endpointId = {}, const TMaybe<TActorId>& nameserviceActorId = {});
 
 }

@@ -14,6 +14,9 @@
 
 namespace NYdb::inline Dev {
 
+constexpr int PESSIMIZATION_DISCOVERY_THRESHOLD = 50; // percent of endpoints pessimized by transport error to start recheck
+constexpr TDuration ENDPOINT_UPDATE_PERIOD = TDuration::Minutes(1); // period to perform endpoints update in "normal" case
+
 struct TListEndpointsResult {
     Ydb::Discovery::ListEndpointsResult Result;
     TPlainStatus DiscoveryStatus;
@@ -24,23 +27,24 @@ using TAsyncListEndpointsResult = NThreading::TFuture<TListEndpointsResult>;
 using TListEndpointsResultProvider = std::function<TAsyncListEndpointsResult()>;
 
 struct TEndpointUpdateResult {
+    std::vector<std::string> Removed;
     TPlainStatus DiscoveryStatus;
     bool Unchanged = false;
 };
 
 class TEndpointPool {
 public:
-    TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client);
+    TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
     ~TEndpointPool();
     std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(bool forUserRequest = false);
-    std::string GetSnapshotHash(const std::shared_ptr<NYdbGrpc::IQueueClientContext>& poll = {});
+    std::string GetSnapshotHash();
+    void SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context);
     void CancelLongPoll();
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
     TDuration TimeSinceLastUpdate() const;
     void BanEndpoint(const std::string& endpoint);
     void BanNodeId(std::uint64_t nodeId);
     int GetPessimizationRatio();
-    bool HasPessimizedEndpoints() const { return Elector_.HasPessimizedEndpoints(); }
     bool LinkObjToEndpoint(const TEndpointKey& endpoint, TEndpointObj* obj, const void* tag);
     void ForEachEndpoint(const TEndpointElectorSafe::THandleCb& cb, const void* tag) const;
     void ForEachLocalEndpoint(const TEndpointElectorSafe::THandleCb& cb, const void* tag) const;
@@ -58,10 +62,9 @@ private:
 
 private:
     TListEndpointsResultProvider Provider_;
-    IInternalClient* Client_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
-    std::shared_ptr<NYdbGrpc::IQueueClientContext> PollContext_;
+    std::weak_ptr<NYdbGrpc::IQueueClientContext> LongPollContext_;
     TEndpointElectorSafe Elector_;
     NThreading::TPromise<TEndpointUpdateResult> DiscoveryPromise_;
     std::atomic_uint64_t LastUpdateTime_;

@@ -24,8 +24,6 @@ namespace NYdb::inline Dev {
 
 using namespace std::chrono_literals;
 
-constexpr int PESSIMIZATION_DISCOVERY_THRESHOLD = 50; // percent of endpoints pessimized by transport error to start recheck
-constexpr TDuration ENDPOINT_UPDATE_PERIOD = TDuration::Minutes(1); // period to perform endpoints update in "normal" case
 constexpr TDeadline::Duration DISCOVERY_RECHECK_PERIOD = 5s; // period to run periodic discovery task
 
 TDbDriverState::TDbDriverState(
@@ -120,7 +118,7 @@ void TDbDriverState::SignalDiscoveryCompleted() {
 
 TPeriodicCb CreatePeriodicDiscoveryTask(TDbDriverState::TPtr driverState) {
     auto weak = std::weak_ptr<TDbDriverState>(driverState);
-    return [weak, nextCheck = std::chrono::steady_clock::time_point{}](NYdb::NIssue::TIssues&&, EStatus status) mutable {
+    return [weak, nextCheck = TDeadline{}](NYdb::NIssue::TIssues&&, EStatus status) mutable {
         if (status != EStatus::SUCCESS) {
             return false;
         }
@@ -132,27 +130,25 @@ TPeriodicCb CreatePeriodicDiscoveryTask(TDbDriverState::TPtr driverState) {
 
             const bool longPoll = !strong->EndpointPool.GetSnapshotHash().empty();
             if (!longPoll) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now < nextCheck) {
+                if (TDeadline::Now() < nextCheck) {
                     return true;
                 }
-                nextCheck = now + DISCOVERY_RECHECK_PERIOD;
+                nextCheck = TDeadline::AfterDuration(DISCOVERY_RECHECK_PERIOD);
             }
+            bool pessThreshold = !longPoll && strong->EndpointPool.GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD;
+            bool expiration = !longPoll && strong->EndpointPool.TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD;
 
-            bool pessThreshold = strong->EndpointPool.GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD;
-            bool expiration = strong->EndpointPool.TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD;
-
-            if (longPoll && (pessThreshold || (expiration && strong->EndpointPool.HasPessimizedEndpoints()))) {
-                strong->EndpointPool.CancelLongPoll(); // Refresh locally penalized endpoints with ordinary discovery.
-            }
-            if (!longPoll && pessThreshold) {
+            if (pessThreshold) {
                 strong->StatCollector.IncDiscoveryDuePessimization();
             }
-            if (!longPoll && expiration) {
+            if (expiration) {
                 strong->StatCollector.IncDiscoveryDueExpiration();
             }
 
             if (longPoll || pessThreshold || expiration) {
+                if (!longPoll) {
+                    strong->EndpointPool.CancelLongPoll();
+                }
                 auto asyncResult = strong->EndpointPool.UpdateAsync();
                 // true - we were first who run UpdateAsync
                 if (asyncResult.second) {
@@ -161,6 +157,9 @@ TPeriodicCb CreatePeriodicDiscoveryTask(TDbDriverState::TPtr driverState) {
                         if (updateResult.Unchanged) {
                             return;
                         }
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+                        strong->Client->DeleteChannels(updateResult.Removed);
+#endif
                         if (strong->DiscoveryMode == EDiscoveryMode::Sync) {
                             std::unique_lock guard(strong->LastDiscoveryStatusRWLock);
                             strong->LastDiscoveryStatus = updateResult.DiscoveryStatus;
@@ -174,15 +173,15 @@ TPeriodicCb CreatePeriodicDiscoveryTask(TDbDriverState::TPtr driverState) {
     };
 }
 
-TDbDriverStateTracker::TDbDriverStateTracker(IInternalClient* client)
+TDbDriverStateTracker::TDbDriverStateTracker(IInternalClient* client, bool discoveryLongPolling)
     : DiscoveryClient_(client)
+    , DiscoveryLongPolling_(discoveryLongPolling)
 {}
 
 TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
     const std::string& database,
     const std::string& discoveryEndpoint,
     EDiscoveryMode discoveryMode,
-    bool discoveryLongPolling,
     const TSslCredentials& sslCredentials,
     std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory
 ) {
@@ -235,8 +234,8 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
             try {
                 Y_ABORT_UNLESS(inserted);
                 auto state = std::make_unique<TDbDriverState>(quotedDatabase, discoveryEndpoint, discoveryMode, sslCredentials, DiscoveryClient_);
-                if (discoveryLongPolling && discoveryMode != EDiscoveryMode::Off) {
-                    // An in-flight poll owns its RPC state, but only client handles keep discovery running.
+                if (DiscoveryLongPolling_ && discoveryMode != EDiscoveryMode::Off) {
+                    // Poll RPCs use shared_from_this(). Only client handles keep the periodic task alive.
                     auto rpc = TDbDriverStatePtr(std::move(state));
                     strongState = TDbDriverStatePtr(rpc.get(), [rpc, forget](TDbDriverState*) mutable {
                         forget();
@@ -267,16 +266,18 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
     }
 
     if (strongState->DiscoveryMode != EDiscoveryMode::Off) {
-        auto updateResult = strongState->EndpointPool.UpdateAsync(/*forUserRequest=*/true);
-        if (updateResult.first.Initialized()) {
-            updateResult.first.Subscribe([state = strongState->shared_from_this()](const auto&) { state->SignalDiscoveryCompleted(); });
-        } else {
-            strongState->SignalDiscoveryCompleted(); // Another client has already populated the pool.
+        auto updateResult = strongState->EndpointPool.UpdateAsync();
+        if (updateResult.second) {
+            auto cb = [state = strongState->shared_from_this()](const NThreading::TFuture<TEndpointUpdateResult>&) {
+                state->SignalDiscoveryCompleted();
+            };
+            updateResult.first.Subscribe(cb);
         }
-        DiscoveryClient_->AddPeriodicTask(CreatePeriodicDiscoveryTask(strongState),
-            discoveryLongPolling ? 250ms : DISCOVERY_RECHECK_PERIOD);
 
-        if (strongState->DiscoveryMode == EDiscoveryMode::Sync && updateResult.first.Initialized()) {
+        DiscoveryClient_->AddPeriodicTask(CreatePeriodicDiscoveryTask(strongState),
+            DiscoveryLongPolling_ ? 250ms : DISCOVERY_RECHECK_PERIOD);
+
+        if (strongState->DiscoveryMode == EDiscoveryMode::Sync) {
             const auto& discoveryStatus = updateResult.first.GetValueSync().DiscoveryStatus;
             // Almost always true, except the situation when the current thread was
             // preempted just before UpdateAsync call and other one get

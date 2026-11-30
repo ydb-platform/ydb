@@ -19,7 +19,7 @@ struct TRpcRequestSettings {
     } EndpointPolicy = TEndpointPolicy::UsePreferredEndpointOptionally;
     bool UseAuth = true;
     bool IncludeObservabilityInBuildInfo = false;
-    enum class EDiscovery { None, Snapshot, LongPoll } Discovery = EDiscovery::None;
+    bool DiscoveryLongPoll = false;
     NYdb::TDeadline Deadline = NYdb::TDeadline::Max();
     std::string TraceParent;
 

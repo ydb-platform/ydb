@@ -81,11 +81,8 @@ public:
     //! default: EDiscoveryMode::Sync
     TDriverConfig& SetDiscoveryMode(EDiscoveryMode discoveryMode);
 
-    //! Use long polling when the discovery server supports it. Disabled by default.
-    TDriverConfig& SetDiscoveryLongPolling(bool enabled);
-
-    //! gRPC deadline for each long-poll discovery request. Default: 45 seconds.
-    TDriverConfig& SetDiscoveryLongPollTimeout(TDuration timeout);
+    //! Long poll supporting discovery servers with this RPC deadline. Disabled by default.
+    TDriverConfig& SetDiscoveryLongPolling(bool enabled, TDuration timeout = TDuration::Seconds(45));
 
     //! Max number of requests in queue waiting for discovery if "Async" mode chosen
     //! default: 100

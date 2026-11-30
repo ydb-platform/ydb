@@ -307,10 +307,9 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , SslCredentials_(params->GetSslCredentials())
     , DefaultDatabase_(params->GetDatabase())
     , DefaultCredentialsProviderFactory_(params->GetCredentialsProviderFactory())
-    , StateTracker_(this)
-    , DefaultDiscoveryMode_(params->GetDiscoveryMode())
-    , DiscoveryLongPolling_(params->GetDiscoveryLongPolling())
     , DiscoveryLongPollTimeout_(params->GetDiscoveryLongPollTimeout())
+    , StateTracker_(this, DiscoveryLongPollTimeout_ != TDuration::Zero())
+    , DefaultDiscoveryMode_(params->GetDiscoveryMode())
     , MaxQueuedRequests_(params->GetMaxQueuedRequests())
     , MaxQueuedResponses_(params->GetMaxQueuedResponses())
     , DrainOnDtors_(params->GetDrinOnDtors())
@@ -368,7 +367,6 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
             DefaultDatabase_,
             DefaultDiscoveryEndpoint_,
             DefaultDiscoveryMode_,
-            DiscoveryLongPolling_,
             SslCredentials_,
             DefaultCredentialsProviderFactory_
         );
@@ -492,7 +490,6 @@ TDbDriverStatePtr TGRpcConnectionsImpl::GetDriverState(
         database.value_or(DefaultDatabase_),
         discoveryEndpoint.value_or(DefaultDiscoveryEndpoint_),
         discoveryMode.value_or(DefaultDiscoveryMode_),
-        DiscoveryLongPolling_,
         sslCredentials.value_or(SslCredentials_),
         credentialsProviderFactory.value_or(DefaultCredentialsProviderFactory_));
 }
@@ -558,12 +555,13 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
 TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
-    IQueueClientContextPtr context;
-    if (DiscoveryLongPolling_ && !TryCreateContext(context)) {
-        return NThreading::MakeFuture(TListEndpointsResult{{}, MakeClientStoppedStatus()});
-    }
-    const auto hash = dbState->EndpointPool.GetSnapshotHash(context);
+    const auto hash = dbState->EndpointPool.GetSnapshotHash();
     request.set_snapshot_hash(hash.data(), hash.size());
+    IQueueClientContextPtr poll;
+    if (!hash.empty()) {
+        poll = CreateContext();
+        dbState->EndpointPool.SetLongPollContext(poll);
+    }
 
     auto promise = NThreading::NewPromise<TListEndpointsResult>();
 
@@ -578,9 +576,7 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         };
 
     TRpcRequestSettings rpcSettings;
-    if (DiscoveryLongPolling_) {
-        rpcSettings.Discovery = hash.empty() ? TRpcRequestSettings::EDiscovery::Snapshot : TRpcRequestSettings::EDiscovery::LongPoll;
-    }
+    rpcSettings.DiscoveryLongPoll = !hash.empty();
     rpcSettings.Deadline = TDeadline::AfterDuration(hash.empty() ? GET_ENDPOINTS_TIMEOUT : TDeadline::SafeDurationCast(DiscoveryLongPollTimeout_));
     rpcSettings.IncludeObservabilityInBuildInfo = true;
 
@@ -590,20 +586,21 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         &Ydb::Discovery::V1::DiscoveryService::Stub::AsyncListEndpoints,
         dbState->shared_from_this(),
         INITIAL_DEFERRED_CALL_DELAY,
-        rpcSettings, context);
+        rpcSettings, poll);
 
     std::weak_ptr<TDbDriverState> weakState = dbState;
 
     auto driverScope = DriverScope_;
-    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), longPoll = !hash.empty(), context = std::move(context)](NThreading::TFuture<TListEndpointsResult> future) mutable {
-        const bool cancelled = context && context->IsCancelled();
-        context.reset();
+    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), hash, poll = std::move(poll)](NThreading::TFuture<TListEndpointsResult> future) mutable {
+        const bool cancelled = poll && poll->IsCancelled();
+        poll.reset();
         auto strong = weakState.lock();
         auto result = future.ExtractValue();
         return driverScope->RunGuarded(
             [&] {
-                if ((longPoll && !result.DiscoveryStatus.Endpoint.empty() && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED)
-                    || (cancelled && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED)) {
+                if (!hash.empty() && ((!result.DiscoveryStatus.Endpoint.empty() && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED)
+                    || (cancelled && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED)
+                    || (result.DiscoveryStatus.Ok() && result.Result.snapshot_hash() == hash))) {
                     result.Unchanged = true;
                     return NThreading::MakeFuture<TListEndpointsResult>(std::move(result));
                 }
@@ -611,7 +608,7 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
                     strong->StatCollector.IncDiscoveryFailDueTransportError();
                 }
                 result = MutateDiscovery(std::move(result), strong.get());
-                if (!DiscoveryLongPolling_) {
+                if (DiscoveryLongPollTimeout_ == TDuration::Zero()) {
                     result.Result.clear_snapshot_hash();
                 }
                 return NThreading::MakeFuture<TListEndpointsResult>(std::move(result));

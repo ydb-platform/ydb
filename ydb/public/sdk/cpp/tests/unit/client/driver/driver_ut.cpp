@@ -1,4 +1,3 @@
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/extensions/solomon_stats/pull_connector.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/credentials.h>
@@ -24,12 +23,10 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <util/generic/mapfindptr.h>
-#include <util/generic/scope.h>
 #include <util/system/event.h>
 
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <functional>
 #include <future>
 #include <memory>
@@ -83,19 +80,12 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
             auto* op = response->mutable_operation();
             op->set_ready(true);
             op->set_status(Ydb::StatusIds::SUCCESS);
-            auto snapshot = *result;
-            if (OnListEndpoints) {
-                auto status = OnListEndpoints(*context, *request, snapshot);
-                if (!status.ok()) {
-                    return status;
-                }
-            }
-            op->mutable_result()->PackFrom(snapshot);
-            return grpc::Status::OK;
+            auto status = OnListEndpoints ? OnListEndpoints(*request) : grpc::Status::OK;
+            op->mutable_result()->PackFrom(*result);
+            return status;
         }
 
-        std::function<grpc::Status(grpc::ServerContext&, const Ydb::Discovery::ListEndpointsRequest&,
-            Ydb::Discovery::ListEndpointsResult&)> OnListEndpoints;
+        std::function<grpc::Status(const Ydb::Discovery::ListEndpointsRequest&)> OnListEndpoints;
         // From database name to result
         std::unordered_map<std::string, Ydb::Discovery::ListEndpointsResult> MockResults;
         std::string BuildInfo;
@@ -126,11 +116,11 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
         std::string BuildInfo;
     };
 
-    template<class... TServices>
-    std::unique_ptr<grpc::Server> StartGrpcServer(const std::string& address, TServices&... services) {
+    template<class TService>
+    std::unique_ptr<grpc::Server> StartGrpcServer(const std::string& address, TService& service) {
         grpc::ServerBuilder builder;
         builder.AddListeningPort(TStringType{address}, grpc::InsecureServerCredentials());
-        (builder.RegisterService(&services), ...);
+        builder.RegisterService(&service);
         return builder.BuildAndStart();
     }
 
@@ -578,76 +568,41 @@ not-base64
     Y_UNIT_TEST(DiscoveryLongPolling) {
         for (bool enabled : {false, true}) {
             TPortManager ports;
+            TMockDiscoveryService service;
             const auto port = ports.GetPort();
-            TMockTableService table;
-            TMockDiscoveryService discovery;
-            auto* endpoint = discovery.MockResults["/Root"].add_endpoints();
+            const auto address = TStringBuilder() << "127.0.0.1:" << port;
+            auto& snapshot = service.MockResults["/Root"];
+            auto* endpoint = snapshot.add_endpoints();
             endpoint->set_address("127.0.0.1");
             endpoint->set_port(port);
-            TManualEvent releaseInitial, firstPoll, expire, renewed, change, empty, cancelled, finish;
-            std::atomic_size_t initialRequests = 0;
-            std::chrono::system_clock::duration pollDeadline;
-            discovery.OnListEndpoints = [&](auto& context, const auto& request, auto& snapshot) {
+            snapshot.set_snapshot_hash("initial");
+
+            std::atomic_uint initial = 0, polls = 0;
+            TManualEvent renewed;
+            service.OnListEndpoints = [&](const auto& request) {
                 const auto& hash = request.snapshot_hash();
                 if (hash.empty()) {
-                    ++initialRequests;
-                    releaseInitial.WaitT(TDuration::Seconds(10));
-                    snapshot.set_snapshot_hash("initial");
-                } else if (hash == "initial" && !firstPoll.WaitT(TDuration::Zero())) {
-                    pollDeadline = context.deadline() - std::chrono::system_clock::now();
-                    firstPoll.Signal();
-                    expire.WaitT(TDuration::Seconds(10));
-                    return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "unchanged");
+                    ++initial;
                 } else if (hash == "initial") {
-                    renewed.Signal();
-                    change.WaitT(TDuration::Seconds(10));
-                    snapshot.clear_endpoints();
-                    snapshot.set_snapshot_hash("empty");
-                } else if (hash == "empty") {
-                    empty.Signal();
-                    while (!context.IsCancelled() && !finish.WaitT(TDuration::MilliSeconds(10))) {}
-                    if (context.IsCancelled()) {
-                        cancelled.Signal();
+                    if (++polls == 1) {
+                        return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "unchanged");
                     }
+                    snapshot.set_snapshot_hash("changed");
+                } else if (hash == "changed") {
+                    renewed.Signal();
                 }
                 return grpc::Status::OK;
             };
-            const std::string address = TStringBuilder() << "127.0.0.1:" << port;
-            auto server = StartGrpcServer(address, discovery, table);
+            auto server = StartGrpcServer(address, service);
             TDriverConfig config;
-            config.SetEndpoint(address).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Async)
-                .SetDiscoveryLongPollTimeout(TDuration::Minutes(4)).SetMaxQueuedRequests(1);
+            config.SetEndpoint(address).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Sync);
             if (enabled) {
                 config.SetDiscoveryLongPolling(true);
             }
             TDriver driver(config);
-            auto metrics = std::make_shared<NMonitoring::TMetricRegistry>();
-            NSolomonStatExtension::AddMetricRegistry(driver, metrics);
-            TTableClient client(driver);
-            Y_DEFER { releaseInitial.Signal(); expire.Signal(); change.Signal(); finish.Signal(); };
-            auto firstSession = client.CreateSession();
-            UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(5)).GetStatus(), EStatus::CLIENT_LIMITS_REACHED);
-            releaseInitial.Signal();
-            UNIT_ASSERT(firstSession.GetValue(TDuration::Seconds(5)).IsSuccess());
-            if (enabled) {
-                UNIT_ASSERT(firstPoll.WaitT(TDuration::Seconds(5)));
-                UNIT_ASSERT(pollDeadline > std::chrono::minutes(3) && pollDeadline <= std::chrono::minutes(4) + std::chrono::seconds(1));
-                expire.Signal();
-                UNIT_ASSERT(renewed.WaitT(TDuration::Seconds(5)));
-                auto nextSession = client.CreateSession().GetValue(TDuration::Seconds(5));
-                UNIT_ASSERT(nextSession.IsSuccess());
-                UNIT_ASSERT_VALUES_EQUAL(metrics->IntGauge({{"database", "/Root"}, {"sensor", "Endpoints/BadRatio"}})->Get(), 0);
-                UNIT_ASSERT_VALUES_EQUAL(metrics->Rate({{"database", "/Root"}, {"sensor", "Discovery/FailedTransportError"}})->Get(), 0);
-                UNIT_ASSERT_VALUES_EQUAL(metrics->Rate({{"database", "/Root"}, {"sensor", "Request/FailedTransportError"}})->Get(), 0);
-                change.Signal();
-                UNIT_ASSERT(empty.WaitT(TDuration::Seconds(5)));
-                UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(5)).GetStatus(), EStatus::UNAVAILABLE);
-                driver.Stop(true);
-                UNIT_ASSERT(cancelled.WaitT(TDuration::Seconds(3)));
-            } else {
-                UNIT_ASSERT(!firstPoll.WaitT(TDuration::Seconds(1)));
-            }
-            UNIT_ASSERT_VALUES_EQUAL(initialRequests.load(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(renewed.WaitT(TDuration::Seconds(enabled ? 10 : 1)), enabled);
+            UNIT_ASSERT_VALUES_EQUAL(initial.load(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(polls.load(), enabled ? 2u : 0u);
         }
     }
 

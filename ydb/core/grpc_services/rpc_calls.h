@@ -49,15 +49,9 @@ void FillYdbStatus(Ydb::Coordination::SessionResponse& resp, const NYql::TIssues
 struct TEvListEndpointsRequest
     : TGRpcRequestWrapper<TRpcServices::EvListEndpoints, Ydb::Discovery::ListEndpointsRequest, Ydb::Discovery::ListEndpointsResponse, true>
 {
-    using THandle = TEventHandle<TEvListEndpointsRequest>;
-    using TPtr = THandle::TPtr;
-
-    explicit TEvListEndpointsRequest(NYdbGrpc::IRequestContextBase* ctx, bool allowWait = true)
-        : TGRpcRequestWrapper(ctx)
-        , AllowWait(allowWait)
-    {}
-
-    const bool AllowWait;
+    using TGRpcRequestWrapper::TGRpcRequestWrapper;
+    using TPtr = TEventHandle<TEvListEndpointsRequest>::TPtr;
+    bool AllowLongPolling = true;
 };
 
 using TEvBiStreamPingRequest = TGRpcRequestBiStreamWrapper<TRpcServices::EvBiStreamPing, Draft::Dummy::PingRequest, Draft::Dummy::PingResponse>;

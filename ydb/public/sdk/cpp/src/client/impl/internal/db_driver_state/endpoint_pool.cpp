@@ -1,12 +1,10 @@
 #define INCLUDE_YDB_INTERNAL_H
 #include "endpoint_pool.h"
-#include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
 namespace NYdb::inline Dev {
 
-TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client)
+TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client)
     : Provider_(provider)
-    , Client_(client)
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
     , BalancingPolicy_(client->GetBalancingSettings())
 {}
@@ -33,7 +31,7 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
     {
         std::lock_guard guard(Mutex_);
         if (forUserRequest && !SnapshotHash_.empty()) {
-            return {};
+            return {}; // A user request must not wait for a topology change.
         }
         if (DiscoveryPromise_.Initialized()) {
             return {DiscoveryPromise_.GetFuture(), false};
@@ -44,7 +42,8 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
     }
     auto handler = [this](const TAsyncListEndpointsResult& future) {
         TListEndpointsResult result = future.GetValue();
-        if (result.DiscoveryStatus.Status == EStatus::SUCCESS) {
+        std::vector<std::string> removed;
+        if (result.DiscoveryStatus.Ok() && !result.Unchanged) {
             std::vector<TEndpointRecord> records;
             // Is used to convert float to integer load factor
             // same integer values will be selected randomly.
@@ -117,57 +116,54 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
                 }
             }
             LastUpdateTime_ = TInstant::Now().MicroSeconds();
-            [[maybe_unused]] auto removed = Elector_.SetNewState(std::move(records));
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-            if (!removed.empty()) {
-                Client_->DeleteChannels(removed);
-            }
-#endif
+            removed = Elector_.SetNewState(std::move(records));
         }
         NThreading::TPromise<TEndpointUpdateResult> promise;
         {
             std::lock_guard guard(Mutex_);
-            if (!SnapshotHash_.empty() && !result.DiscoveryStatus.Ok() && !result.Unchanged) {
+            if (result.DiscoveryStatus.Ok()) {
+                SnapshotHash_ = result.Result.snapshot_hash();
+            } else if (!result.Unchanged && !SnapshotHash_.empty()) {
+                SnapshotHash_.clear();
                 LastUpdateTime_ = 0; // Retry a failed poll with ordinary discovery.
-            }
-            const bool cancelled = PollContext_ && PollContext_->IsCancelled();
-            PollContext_.reset();
-            if (cancelled || !result.Unchanged) {
-                SnapshotHash_ = result.DiscoveryStatus.Ok() ? std::string(result.Result.snapshot_hash()) : std::string{};
             }
             DiscoveryPromise_.Swap(promise);
         }
-        promise.SetValue({std::move(result.DiscoveryStatus), result.Unchanged});
+        promise.SetValue({std::move(removed), result.DiscoveryStatus, result.Unchanged});
     };
 
     Provider_().Subscribe(handler);
     return {future, true};
 }
 
-TEndpointRecord TEndpointPool::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {
-    return Elector_.GetEndpoint(preferredEndpoint, onlyPreferred);
-}
-
-std::string TEndpointPool::GetSnapshotHash(const std::shared_ptr<NYdbGrpc::IQueueClientContext>& poll) {
+std::string TEndpointPool::GetSnapshotHash() {
     std::lock_guard guard(Mutex_);
-    if (poll) {
-        PollContext_ = poll;
+    // An ordinary snapshot restores local priorities after transport failures.
+    if (!SnapshotHash_.empty() && (GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD ||
+        (TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD && Elector_.HasPessimizedEndpoints()))) {
+        return {};
     }
     return SnapshotHash_;
 }
 
+void TEndpointPool::SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context) {
+    std::lock_guard guard(Mutex_);
+    LongPollContext_ = context;
+}
+
 void TEndpointPool::CancelLongPoll() {
-    std::shared_ptr<NYdbGrpc::IQueueClientContext> poll;
+    NYdbGrpc::IQueueClientContextPtr context;
     {
         std::lock_guard guard(Mutex_);
-        poll = PollContext_;
-        if (!poll) {
-            SnapshotHash_.clear();
-        }
+        context = LongPollContext_.lock();
     }
-    if (poll) {
-        poll->Cancel();
+    if (context) {
+        context->Cancel();
     }
+}
+
+TEndpointRecord TEndpointPool::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {
+    return Elector_.GetEndpoint(preferredEndpoint, onlyPreferred);
 }
 
 TDuration TEndpointPool::TimeSinceLastUpdate() const {

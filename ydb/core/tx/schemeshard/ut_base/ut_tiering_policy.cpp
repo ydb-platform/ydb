@@ -2,6 +2,8 @@
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 
+#include <google/protobuf/util/message_differencer.h>
+
 #include <util/generic/algorithm.h>
 
 using namespace NKikimr;
@@ -45,11 +47,24 @@ void CheckLocalPolicy(TTestActorRuntime& runtime, ui64 shard,
     size_t policies = 0;
     for (const auto& delta : scheme.GetDelta()) {
         if (delta.HasTieringPolicy()) {
-            UNIT_ASSERT_VALUES_EQUAL(delta.GetTieringPolicy().DebugString(), expected.DebugString());
+            UNIT_ASSERT_C(NTable::TieringPolicyFromProto(delta.GetTieringPolicy()) == NTable::TieringPolicyFromProto(expected),
+                TStringBuilder() << "Actual policy\n" << delta.GetTieringPolicy().DebugString()
+                    << "Expected policy\n" << expected.DebugString());
             ++policies;
         }
     }
     UNIT_ASSERT_VALUES_EQUAL(policies, 1);
+}
+
+void CheckFamily(NKikimrSchemeOp::TFamilyDescription actual, NKikimrSchemeOp::TFamilyDescription expected) {
+    if (actual.GetName().empty()) {
+        actual.SetName("default");
+    }
+    if (expected.GetName().empty()) {
+        expected.SetName("default");
+    }
+    UNIT_ASSERT_C(google::protobuf::util::MessageDifferencer::Equivalent(actual, expected),
+        TStringBuilder() << "Actual family\n" << actual.DebugString() << "Expected family\n" << expected.DebugString());
 }
 
 const TString CoolingTable = R"(
@@ -304,6 +319,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
         TTestEnv env(runtime, TTestEnvOptions().NStoragePools(2));
         auto& flags = runtime.GetAppData().FeatureFlags;
         flags.SetEnableDataTiering(true);
+        TSchemeLimits limits;
+        limits.MaxTiers = 2;
+        SetSchemeshardSchemaLimits(runtime, limits);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -378,7 +396,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
                 const auto* savedFamily = FindIfPtr(savedLocal.at(shard).GetColumnFamilies(),
                     [](const auto& item) { return item.GetId() == 42; });
                 UNIT_ASSERT(family && savedFamily);
-                UNIT_ASSERT_VALUES_EQUAL(family->DebugString(), savedFamily->DebugString());
+                CheckFamily(*family, *savedFamily);
                 UNIT_ASSERT_UNEQUAL(family->GetRoom(), 0);
                 const auto& rooms = savedLocal.at(shard).GetStorageRooms();
                 UNIT_ASSERT_VALUES_EQUAL(localConfig.StorageRoomsSize(), rooms.size());
@@ -426,6 +444,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
         } })");
         reject(R"(PartitionConfig { Tiers { Name: "warm" } })");
         reject(R"(PartitionConfig { Tiers { Name: "replacement" Id: 42 } })");
+        reject(R"(PartitionConfig { Tiers { Name: "extra_tier" Id: 43 } })");
         reject(R"(PartitionConfig { AlterTiers { Name: "warm" Codec: ColumnCodecPlain } })");
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
@@ -443,6 +462,130 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
         const auto sender = runtime.AllocateEdgeActor();
         RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
         for (const ui64 shard : shards) {
+            RebootTablet(runtime, shard, sender);
+        }
+        const auto root = DescribePath(runtime, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(root.GetPathDescription().GetDomainDescription().GetSchemeLimits().GetMaxTiers(), 2);
+        check();
+        flags.SetEnableDataTiering(true);
+        reject(R"(PartitionConfig { Tiers { Name: "extra_tier" Id: 43 } })");
+    }
+
+    Y_UNIT_TEST(CopyPreservesTierPlacementAndPolicyColumnTags) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().NStoragePools(2));
+        runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "created" Type: "Timestamp" }
+            Columns { Name: "obsolete" Type: "Utf8" }
+            Columns { Name: "updated" Type: "Timestamp" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 2
+            PartitionConfig {
+                ColumnFamilies { Id: 0 StorageConfig {
+                    SysLog { PreferredPoolKind: "pool-kind-1" }
+                    Log { PreferredPoolKind: "pool-kind-1" }
+                    Data { PreferredPoolKind: "pool-kind-1" }
+                } }
+                Tiers {
+                    Name: "warm" Id: 42 Codec: ColumnCodecLZ4
+                    KeyIndexInDescriptor: false GroupIndexesInDescriptor: false
+                    StorageConfig { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false }
+                }
+                Tiers { Name: "archive" Id: 7 }
+            }
+            TTLSettings { Enabled {
+                ColumnName: "created"
+                Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "warm" } }
+                Tiers { ApplyAfterSeconds: 7200 MoveToTier { TierName: "archive" } }
+            } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // Keep a gap in column ids so COPY must preserve the policy's original tag.
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            DropColumns { Name: "created" }
+            DropColumns { Name: "obsolete" }
+            PartitionConfig {
+                DropTiers: "warm"
+                TieringPolicy {
+                    ColumnName: "updated"
+                    Rules { TierName: "archive"
+                        Ranges { To { RelativeOffsetUs: 7200000000 } ToInclusive: true }
+                    }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto source = DescribePath(runtime, "/MyRoot/Table", true);
+        const auto& sourceTable = source.GetPathDescription().GetTable();
+        const auto& sourceConfig = sourceTable.GetPartitionConfig();
+        const auto expectedPolicy = sourceConfig.GetTieringPolicy();
+        const auto* updated = FindIfPtr(sourceTable.GetColumns(),
+            [](const auto& column) { return column.GetName() == "updated"; });
+        UNIT_ASSERT(updated);
+        const ui32 updatedTag = updated->GetId();
+        UNIT_ASSERT_VALUES_EQUAL(sourceTable.ColumnsSize(), 2);
+        UNIT_ASSERT(updatedTag > static_cast<ui32>(sourceTable.ColumnsSize()));
+        UNIT_ASSERT_VALUES_EQUAL(expectedPolicy.GetColumnTag(), updatedTag);
+        UNIT_ASSERT(sourceConfig.GetTiers(0).GetDraining());
+        UNIT_ASSERT(sourceTable.GetTTLSettings().HasDisabled());
+        const auto sourceShards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(sourceShards.size(), 2);
+        const auto sourceLocal = GetDatashardSchema(runtime, sourceShards.front(), source.GetPathId());
+
+        TestCopyTable(runtime, ++txId, "/MyRoot", "Copy", "/MyRoot/Table");
+        env.TestWaitNotification(runtime, txId);
+        const auto copyShards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Copy");
+        UNIT_ASSERT_VALUES_EQUAL(copyShards.size(), sourceShards.size());
+        const auto check = [&] {
+            const auto copied = DescribePath(runtime, "/MyRoot/Copy", true);
+            const auto& table = copied.GetPathDescription().GetTable();
+            const auto& config = table.GetPartitionConfig();
+            UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), sourceTable.ColumnsSize());
+            const auto* copiedUpdated = FindIfPtr(table.GetColumns(),
+                [](const auto& column) { return column.GetName() == "updated"; });
+            UNIT_ASSERT(copiedUpdated);
+            UNIT_ASSERT_VALUES_EQUAL(copiedUpdated->GetId(), updatedTag);
+            UNIT_ASSERT(table.GetTTLSettings().HasDisabled());
+            CheckPolicy(config, expectedPolicy);
+            UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), sourceConfig.TiersSize());
+            for (size_t i = 0; i < config.TiersSize(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(i).DebugString(), sourceConfig.GetTiers(i).DebugString());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(config.GetCompactionPolicy().DebugString(),
+                sourceConfig.GetCompactionPolicy().DebugString());
+            for (const ui64 shard : copyShards) {
+                const auto local = GetDatashardSchema(runtime, shard, copied.GetPathId());
+                const auto& localConfig = local.GetPartitionConfig();
+                const auto& sourceLocalConfig = sourceLocal.GetPartitionConfig();
+                CheckPolicy(localConfig, expectedPolicy);
+                CheckLocalPolicy(runtime, shard, expectedPolicy);
+                UNIT_ASSERT_VALUES_EQUAL(localConfig.TiersSize(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(localConfig.ColumnFamiliesSize(), sourceLocalConfig.ColumnFamiliesSize());
+                for (const auto& expectedFamily : sourceLocalConfig.GetColumnFamilies()) {
+                    const auto* family = FindIfPtr(localConfig.GetColumnFamilies(),
+                        [&](const auto& item) { return item.GetId() == expectedFamily.GetId(); });
+                    UNIT_ASSERT(family);
+                    CheckFamily(*family, expectedFamily);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(localConfig.StorageRoomsSize(), sourceLocalConfig.StorageRoomsSize());
+                for (const auto& expectedRoom : sourceLocalConfig.GetStorageRooms()) {
+                    const auto* room = FindIfPtr(localConfig.GetStorageRooms(),
+                        [&](const auto& item) { return item.GetRoomId() == expectedRoom.GetRoomId(); });
+                    UNIT_ASSERT(room);
+                    UNIT_ASSERT_VALUES_EQUAL(room->DebugString(), expectedRoom.DebugString());
+                }
+            }
+        };
+        check();
+        const auto sender = runtime.AllocateEdgeActor();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        for (const ui64 shard : copyShards) {
             RebootTablet(runtime, shard, sender);
         }
         check();

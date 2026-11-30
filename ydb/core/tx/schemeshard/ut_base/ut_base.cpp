@@ -5644,9 +5644,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                 } }
                 Tiers { Name: "warm" Id: 42 StorageConfig { PreferredPoolKind: "pool-kind-2" } }
                 CompactionPolicy {
-                    Generation { GenerationId: 0 }
-                    Generation { GenerationId: 1 TierId: 42 CountToCompact: 9 }
-                    Generation { GenerationId: 2 TierId: 42 CountToCompact: 13 }
+                    Generation {
+                        GenerationId: 0
+                        SizeToCompact: 16777216 ForceSizeToCompact: 268435456
+                    }
+                    Generation {
+                        GenerationId: 1 TierId: 42 CountToCompact: 9
+                        SizeToCompact: 16777216 ForceSizeToCompact: 268435456
+                    }
+                    Generation {
+                        GenerationId: 2 TierId: 42 CountToCompact: 13
+                        SizeToCompact: 16777216 ForceSizeToCompact: 268435456
+                    }
                 }
             }
         )");

@@ -2671,7 +2671,8 @@ void PersistSchemeLimitsImpl(NIceDb::TNiceDb& db, const TPathId& pathId, const T
         NIceDb::TUpdate<typename PersistentTable::TableCdcStreamsLimit>(limits.MaxTableCdcStreams),
         NIceDb::TUpdate<typename PersistentTable::ExportsLimit>(limits.MaxExports),
         NIceDb::TUpdate<typename PersistentTable::ImportsLimit>(limits.MaxImports),
-        NIceDb::TUpdate<typename PersistentTable::ColumnTableColumnsLimit>(limits.MaxColumnTableColumns)
+        NIceDb::TUpdate<typename PersistentTable::ColumnTableColumnsLimit>(limits.MaxColumnTableColumns),
+        NIceDb::TUpdate<typename PersistentTable::TiersLimit>(limits.MaxTiers)
     );
 }
 

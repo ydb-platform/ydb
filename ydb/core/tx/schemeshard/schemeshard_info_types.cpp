@@ -866,13 +866,9 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 errStr = Sprintf("Duplicate drop column: %s", colName.data());
                 return nullptr;
             }
-            const auto& ttl = op.HasTTLSettings() ? op.GetTTLSettings() : source->TTLSettings();
-            const auto& ttlSettings = ttl.GetEnabled();
-            const bool deletesRows = ttl.HasEnabled()
-                && (!ttlSettings.TiersSize() || AnyOf(ttlSettings.GetTiers(), [](const auto& tier) {
-                    return tier.HasDelete();
-                }));
-            if (deletesRows && ttlSettings.GetColumnName() == colName) {
+            // Explicit TTL settings are validated against the resulting columns below.
+            if (!op.HasTTLSettings() && source->IsTTLEnabled()
+                && source->TTLSettings().GetEnabled().GetColumnName() == colName) {
                 errStr = Sprintf("Can't drop TTL column: '%s', disable TTL first ", colName.data());
                 return nullptr;
             }
@@ -901,6 +897,14 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             alterData->Columns[colId] = colIt->second;
             alterData->Columns[colId].DeleteVersion = alterData->AlterVersion;
         }
+    }
+
+    const ui64 tierCount = alterData->PartitionConfigFull().TiersSize();
+    if (tierCount > limits.MaxTiers) {
+        errStr = TStringBuilder() << "Too many tiers"
+            << ": requested: " << tierCount
+            << ". Limit: " << limits.MaxTiers;
+        return nullptr;
     }
 
     if ((colName2Id.size() - op.DropColumnsSize()) > limits.MaxTableColumns) {
@@ -933,7 +937,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 [](const auto& tier) { return tier.HasMoveToTier(); });
             const bool hasMoveActions = AnyOf(ttl.GetEnabled().GetTiers(),
                 [](const auto& tier) { return tier.HasMoveToTier(); });
-            if (ttl.HasDisabled() || (hadMoveActions && !hasMoveActions)) {
+            if (hadMoveActions && !hasMoveActions && !tieringPolicySpecified && !changesTieringPolicy) {
                 errStr = "Cannot reset an active tiering policy";
                 return nullptr;
             }

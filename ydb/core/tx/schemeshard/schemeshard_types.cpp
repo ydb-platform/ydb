@@ -33,6 +33,9 @@ void TSchemeLimits::MergeFromProto(const NKikimrSubDomains::TSchemeLimits& proto
     if (proto.HasMaxTableCdcStreams()) {
         MaxTableCdcStreams = proto.GetMaxTableCdcStreams();
     }
+    if (proto.HasMaxTiers()) {
+        MaxTiers = proto.GetMaxTiers();
+    }
     if (proto.HasMaxShards()) {
         MaxShards = proto.GetMaxShards();
     }
@@ -79,6 +82,7 @@ NKikimrSubDomains::TSchemeLimits TSchemeLimits::AsProto() const {
     result.SetMaxTableKeyColumns(MaxTableKeyColumns);
     result.SetMaxTableIndices(MaxTableIndices);
     result.SetMaxTableCdcStreams(MaxTableCdcStreams);
+    result.SetMaxTiers(MaxTiers);
     result.SetMaxShards(MaxShards);
     result.SetMaxShardsInPath(MaxShardsInPath);
     result.SetMaxConsistentCopyTargets(MaxConsistentCopyTargets);

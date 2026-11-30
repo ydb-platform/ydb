@@ -47,6 +47,7 @@ struct TSchemeLimits {
     ui64 MaxTableKeyColumns = 30;
     ui64 MaxTableIndices = 20;
     ui64 MaxTableCdcStreams = 5;
+    ui64 MaxTiers = 36;
     ui64 MaxShards = 200*1000; // In each database
     ui64 MaxShardsInPath = 35*1000; // In each path in database
     ui64 MaxConsistentCopyTargets = MaxObjectsInBackup;

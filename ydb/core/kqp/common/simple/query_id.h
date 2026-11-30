@@ -94,6 +94,8 @@ public:
     void SetUserSid(TStringBuf userSid);
     void SetQueryParameterTypes(std::shared_ptr<const TParameterTypes> queryParameterTypes);
 
+    TKqpQueryId WithText(const TString& text) const;
+
     bool IsSql() const;
 
     bool operator==(const TKqpQueryId& other) const;

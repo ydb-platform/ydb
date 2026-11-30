@@ -1,4 +1,6 @@
 #pragma once
+
+#include <ydb/core/kqp/common/simple/pool_plan.h>
 #include <memory>
 #include <library/cpp/json/json_value.h>
 #include <util/datetime/base.h>
@@ -48,6 +50,7 @@ struct TKqpCompileResult {
     NYql::TIssues Issues;
 
     TMaybe<TKqpQueryId> Query;
+    std::shared_ptr<const TPoolPlanTemplate> PoolTemplate;
     TString Uid;
 
     ETableReadType MaxReadType;

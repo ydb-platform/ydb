@@ -244,6 +244,7 @@ void TKqpCountersBase::Init() {
     CreateYdbTxKindCounters(TKqpTransactionInfo::EKind::WriteOnly, "write_only");
     CreateYdbTxKindCounters(TKqpTransactionInfo::EKind::ReadWrite, "read_write");
 
+    PoolPlanHits = YdbGroup->GetNamedCounter("name", "table.query.compilation.pool_plan_hits", true);
     CompileQueryCacheHits = YdbGroup->GetNamedCounter("name", "table.query.compilation.cache_hits", true);
     CompileQueryCacheMisses = YdbGroup->GetNamedCounter("name", "table.query.compilation.cache_misses", true);
 
@@ -594,6 +595,10 @@ void TKqpCountersBase::ReportCompileDurations(TDuration duration, TDuration cpuT
 
 void TKqpCountersBase::ReportRecompileRequestGet() {
     CompileRequestsRecompile->Inc();
+}
+
+void TKqpCountersBase::ReportPoolPlanHit() {
+    PoolPlanHits->Inc();
 }
 
 void TKqpCountersBase::ReportCompileNewRBOSuccess() {
@@ -1359,6 +1364,13 @@ void TKqpCounters::ReportCompileRequestTimeout(TKqpDbCountersPtr dbCounters) {
     TKqpCountersBase::ReportCompileRequestTimeout();
     if (dbCounters) {
         dbCounters->ReportCompileRequestTimeout();
+    }
+}
+
+void TKqpCounters::ReportPoolPlanHit(TKqpDbCountersPtr dbCounters) {
+    TKqpCountersBase::ReportPoolPlanHit();
+    if (dbCounters) {
+        dbCounters->ReportPoolPlanHit();
     }
 }
 

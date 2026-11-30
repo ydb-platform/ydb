@@ -5,12 +5,14 @@ SRCS(
     kqp_gateway_proxy.cpp
     kqp_host.cpp
     kqp_runner.cpp
+    kqp_pool_plan.cpp
     kqp_transform.cpp
     kqp_translate.cpp
     kqp_statement_rewrite.cpp
 )
 
 PEERDIR(
+    yql/essentials/ast/serialize
     ydb/core/base
     ydb/core/kqp/common
     ydb/core/kqp/common/compile_cache

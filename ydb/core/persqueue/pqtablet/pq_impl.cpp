@@ -409,9 +409,11 @@ void TPersQueue::ReplyError(const TActorContext& ctx, const ui64 responseCookie,
 void TPersQueue::ApplyNewConfig(const NKikimrPQ::TPQTabletConfig& newConfig,
                                 const TActorContext& ctx)
 {
+    const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
+    const bool metricsAreDisabled = newConfig.HasMetricsLevel() && newConfig.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     Config = newConfig;
 
-    if (Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED) {
+    if (!metricsWereDisabled && metricsAreDisabled) {
         ctx.Send(MakeTabletCountersAggregatorID(ctx.SelfID.NodeId()),
             new TEvTabletCounters::TEvTabletLabeledCountersForgetTablet(TabletID(), TTabletTypes::PersQueue));
     }

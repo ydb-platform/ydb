@@ -466,13 +466,12 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
         dbRestorePath = Join('/', databasePath, dbRestorePath);
     }
 
-    dbRestorePath = NormalizePath(dbRestorePath);
+    if (const auto normalizedPath = NormalizePath(dbRestorePath); !normalizedPath.empty()) {
+        dbRestorePath = normalizedPath;
+    }
 
     // Find first existing path on the way from the dbRestorePath to the root of the cluster.
     TPathSplitUnix dbPathSplit(dbRestorePath);
-    if (dbPathSplit.empty()) {
-        return Result<TRestoreResult>(dbPath, EStatus::BAD_REQUEST, "Restore destination must name a database or directory");
-    }
 
     while (true) {
         auto result = DescribePath(SchemeClient, dbPathSplit.Reconstruct());
@@ -1339,10 +1338,6 @@ TRestoreResult TRestoreClient::DropAndRestore(const TFsPath& fsBackupRoot, const
     TVector<TFsBackupEntry> backupEntries;
     if (auto result = ListBackupEntries(fsBackupRoot, dbRestoreRoot, backupEntries); !result.IsSuccess()) {
         return result;
-    }
-    if (backupEntries.size() == 1) {
-        auto& [fsPath, dbPath, type] = backupEntries.front();
-        dbPath += (TStringBuilder() << '/' << fsPath.Basename());
     }
     LOG_D("List of entries in the backup: " << NJson::WriteJson(ConvertToJson(backupEntries), false));
 

@@ -25,7 +25,7 @@ TDumpResult TDumpClient::Dump(const TString& dbPath, const TString& fsPath, cons
         NBackup::BackupFolder(
             Driver,
             database,
-            dbPath == "/" ? RelPathFromAbsolute(database, dbPath) : dbPath,
+            dbPath == "/" || (database.empty() && dbPath.StartsWith('/')) ? RelPathFromAbsolute(database, dbPath) : dbPath,
             fsPath,
             settings.ExclusionPatterns_,
             settings.SchemaOnly_,

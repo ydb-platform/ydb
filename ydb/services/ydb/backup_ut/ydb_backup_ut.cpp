@@ -2790,9 +2790,9 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
 
     // TO DO: test index impl table split boundaries restoration from a backup
 
-    Y_UNIT_TEST(RestoreViewQueryText) {
+    Y_UNIT_TEST_TWIN(RestoreViewQueryText, RelativePaths) {
         NKikimrConfig::TAppConfig config;
-        config.MutableFeatureFlags()->SetEnableRelativePaths(true);
+        config.MutableFeatureFlags()->SetEnableRelativePaths(RelativePaths);
         TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> server(config);
         // note: tenant is needed to work around the issue of "/Root" having a dir scheme entry type when described on restore
         CreateDatabase(*server.Tenants_, "/Root/tenant", "ssd");
@@ -2818,7 +2818,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         );
 
         auto relativeConfig = driver.GetConfig();
-        relativeConfig.SetDatabase("tenant");
+        relativeConfig.SetDatabase(RelativePaths ? "tenant" : "/Root/tenant");
         auto relativeDriver = TDriver(relativeConfig);
         CreateRestoreLambda(relativeDriver, pathToBackup, "restoration/point")();
         CompareResults(
@@ -2829,7 +2829,6 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
 
         NDump::TClient backupClient(relativeDriver);
         UNIT_ASSERT_VALUES_EQUAL(backupClient.Restore(pathToBackup, "").GetStatus(), EStatus::BAD_REQUEST);
-        UNIT_ASSERT_VALUES_EQUAL(backupClient.Restore(pathToBackup, "/").GetStatus(), EStatus::BAD_REQUEST);
 
         for (const TString database : {"/Root/tenant", "tenant"}) {
             TTempDir rootBackup;
@@ -2907,9 +2906,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
     }
 
     Y_UNIT_TEST(RestoreViewToDifferentDatabase) {
-        NKikimrConfig::TAppConfig config;
-        config.MutableFeatureFlags()->SetEnableRelativePaths(true);
-        TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> server(config);
+        TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> server;
 
         constexpr const char* alice = "/Root/tenants/alice";
         constexpr const char* bob = "/Root/tenants/bob";

@@ -1,5 +1,6 @@
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/persqueue/pqtablet/partition/key_range_autopartitioning_manager.h>
+#include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 
 #include <library/cpp/testing/gtest/gtest.h>

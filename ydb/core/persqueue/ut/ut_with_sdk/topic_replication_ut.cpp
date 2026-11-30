@@ -130,6 +130,15 @@ public:
         UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), expectedStatus, response.operation().ShortDebugString());
     }
 
+    NKikimrSchemeOp::TPersQueueGroupDescription DescribeScheme(const TString& path) {
+        auto& runtime = Setup.GetRuntime();
+        NPQ::NTest::CreateDescriberActor(runtime, Setup.GetDatabase(), path);
+        const auto description = NPQ::NTest::GetDescriberResponse(runtime);
+        const auto& topic = description->Topics.at(path);
+        UNIT_ASSERT_VALUES_EQUAL(topic.Status, NPQ::NDescriber::EStatus::Success);
+        return topic.Info->Description;
+    }
+
     void Alter(const Ydb::Topic::AlterTopicRequest& request) {
         auto stub = Ydb::Topic::V1::TopicService::NewStub(grpc::CreateChannel(
             Setup.GetEndpoint(), grpc::InsecureChannelCredentials()));
@@ -413,8 +422,192 @@ private:
 } // namespace
 
 Y_UNIT_TEST_SUITE(TTopicReplication) {
+<<<<<<< HEAD
     Y_UNIT_TEST(ReplicaConsumerOffsetCommits) {
         TTopicReplicationEnv env;
+=======
+    Y_UNIT_TEST(ReplicateSchemaWhileWritingReadingAndCommitting) {
+        using namespace NYdb::NTopic;
+        auto settings = NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings();
+        settings.FeatureFlags.SetEnableTopicSchemaReplication(true);
+        settings.PQConfig.ClearValidWriteSpeedLimitsKbPerSec();
+        TTopicReplicationEnv env(true, settings);
+        const TString source = "/Root/schema_replication_source";
+        const TString destination = "/Root/schema_replication_destination";
+        env.Create(source, true);
+        // This local service consumer must survive every replicated alter.
+        env.Create(destination, true);
+        env.EnableMirroring(source, destination);
+        const auto localConfig = env.DescribeScheme(destination).GetPQTabletConfig();
+
+        auto writer = env.Client.CreateSimpleBlockingWriteSession(TWriteSessionSettings()
+            .Path(source).ProducerId("producer").MessageGroupId("producer").Codec(ECodec::RAW));
+        auto sourceReader = env.Client.CreateReadSession(TReadSessionSettings()
+            .ConsumerName("reader").AppendTopics(TTopicReadSettings(source)));
+        // Read every mirrored message, independently of the replicated consumer offset.
+        auto destinationReader = env.Client.CreateReadSession(TReadSessionSettings()
+            .WithoutConsumer().AppendTopics(TTopicReadSettings(destination)));
+
+        ui64 written = 0;
+        ui64 sourceRead = 0;
+        ui64 destinationRead = 0;
+        ui64 committed = 0;
+        const auto payload = [](ui64 offset) {
+            TString data = "message-" + ToString(offset);
+            if (offset % 8 == 0) {
+                data += TString(600 * 1024, 'x');
+            }
+            return data;
+        };
+        const auto drain = [&](const auto& reader, ui64& received, bool commit) {
+            while (auto event = reader->GetEvent(false)) {
+                if (auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                    start->Confirm(received);
+                } else if (auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                    for (auto& message : data->GetMessages()) {
+                        UNIT_ASSERT_C(received < written, "Received more messages than written");
+                        UNIT_ASSERT_VALUES_EQUAL(message.GetOffset(), received);
+                        UNIT_ASSERT_VALUES_EQUAL(message.GetData(), payload(received));
+                        ++received;
+                    }
+                    if (commit) {
+                        data->Commit();
+                    }
+                } else if (auto* ack = std::get_if<TReadSessionEvent::TCommitOffsetAcknowledgementEvent>(&*event)) {
+                    committed = Max(committed, ack->GetCommittedOffset());
+                } else if (auto* stop = std::get_if<TReadSessionEvent::TStopPartitionSessionEvent>(&*event)) {
+                    stop->Confirm();
+                } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
+                    UNIT_FAIL(closed->DebugString());
+                }
+            }
+        };
+        const auto pumpTraffic = [&] {
+            for (ui32 i = 0; i < 2; ++i) {
+                UNIT_ASSERT(writer->Write(payload(written), written + 1, std::nullopt, TDuration::Seconds(10)));
+                ++written;
+            }
+            drain(sourceReader, sourceRead, true);
+            drain(destinationReader, destinationRead, false);
+        };
+        const auto waitForSchema = [&](const NKikimrSchemeOp::TPersQueueGroupDescription& expected) {
+            NKikimrPQ::TPQTabletConfig actual;
+            const ui64 trafficCheckpoint = written + 2;
+            const auto deadline = TInstant::Now() + TDuration::Seconds(90);
+            do {
+                pumpTraffic();
+                actual = env.DescribeScheme(destination).GetPQTabletConfig();
+                if (actual.GetReplicatedConfigVersion() == expected.GetAlterVersion()
+                    && sourceRead >= trafficCheckpoint && destinationRead >= trafficCheckpoint
+                    && committed >= trafficCheckpoint) {
+                    break;
+                }
+                Sleep(TDuration::MilliSeconds(100));
+            } while (TInstant::Now() < deadline);
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetReplicatedConfigVersion(), expected.GetAlterVersion());
+            UNIT_ASSERT_GE(sourceRead, trafficCheckpoint);
+            UNIT_ASSERT_GE(destinationRead, trafficCheckpoint);
+            UNIT_ASSERT_GE(committed, trafficCheckpoint);
+            const auto& expectedConfig = expected.GetPQTabletConfig();
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetPartitionConfig().GetLifetimeSeconds(),
+                expectedConfig.GetPartitionConfig().GetLifetimeSeconds());
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetPartitionConfig().GetWriteSpeedInBytesPerSecond(),
+                expectedConfig.GetPartitionConfig().GetWriteSpeedInBytesPerSecond());
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetPartitionConfig().GetBurstSize(),
+                expectedConfig.GetPartitionConfig().GetBurstSize());
+            ui32 ordinaryConsumers = 0;
+            for (const auto& consumer : expectedConfig.GetConsumers()) {
+                if (consumer.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
+                    continue;
+                }
+                ++ordinaryConsumers;
+                const auto* mirrored = NPQ::GetConsumer(actual, consumer.GetName());
+                UNIT_ASSERT_C(mirrored, consumer.GetName());
+                UNIT_ASSERT_VALUES_EQUAL(mirrored->GetType(), consumer.GetType());
+                UNIT_ASSERT_VALUES_EQUAL(mirrored->GetImportant(), consumer.GetImportant());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(actual.ConsumersSize(), ordinaryConsumers + 1);
+            const auto* localConsumer = NPQ::GetConsumer(actual, "replicator");
+            UNIT_ASSERT(localConsumer);
+            UNIT_ASSERT_VALUES_EQUAL(localConsumer->GetType(), NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetId().SerializeAsString(), localConfig.GetId().SerializeAsString());
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetTopicPath(), localConfig.GetTopicPath());
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetPartitionConfig().GetMirrorFrom().SerializeAsString(),
+                localConfig.GetPartitionConfig().GetMirrorFrom().SerializeAsString());
+        };
+
+        waitForSchema(env.DescribeScheme(source));
+        for (ui32 stage = 0; stage < 3; ++stage) {
+            TAlterTopicSettings alter;
+            alter.SetRetentionPeriod(TDuration::Hours(12 + stage))
+                .SetPartitionWriteSpeedBytesPerSecond((16 + stage) * 1024 * 1024)
+                .SetPartitionWriteBurstBytes((16 + stage) * 1024 * 1024);
+            if (stage == 0) {
+                alter.BeginAddConsumer("temporary").SetSupportedCodecs({ECodec::RAW}).EndAddConsumer();
+            } else if (stage == 1) {
+                alter.BeginAlterConsumer("temporary").SetImportant(true).EndAlterConsumer();
+            } else {
+                alter.AppendDropConsumers("temporary");
+                alter.BeginAddConsumer("final").SetSupportedCodecs({ECodec::RAW}).EndAddConsumer();
+            }
+            auto altered = env.Client.AlterTopic(source, alter);
+            const auto deadline = TInstant::Now() + TDuration::Seconds(60);
+            do {
+                pumpTraffic();
+                Sleep(TDuration::MilliSeconds(100));
+            } while (!altered.HasValue() && TInstant::Now() < deadline);
+            UNIT_ASSERT_C(altered.HasValue(), "Source alter timed out");
+            const auto result = altered.GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            waitForSchema(env.DescribeScheme(source));
+        }
+
+        UNIT_ASSERT(writer->Close(TDuration::Seconds(30)));
+        const auto deadline = TInstant::Now() + TDuration::Seconds(90);
+        while ((sourceRead < written || destinationRead < written || committed < written) && TInstant::Now() < deadline) {
+            drain(sourceReader, sourceRead, true);
+            drain(destinationReader, destinationRead, false);
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(sourceRead, written);
+        UNIT_ASSERT_VALUES_EQUAL(destinationRead, written);
+        UNIT_ASSERT_VALUES_EQUAL(committed, written);
+        env.WaitForOffsets(source, written, written);
+        env.WaitForOffsets(destination, written, written);
+        UNIT_ASSERT(sourceReader->Close(TDuration::Seconds(10)));
+        UNIT_ASSERT(destinationReader->Close(TDuration::Seconds(10)));
+    }
+
+    Y_UNIT_TEST(DisabledSchemaReplicationStillMirrorsDataAndOffsets) {
+        auto settings = NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings();
+        settings.FeatureFlags.SetEnableTopicSchemaReplication(false);
+        TTopicReplicationEnv env(true, settings);
+        const TString source = "/Root/schema_replication_disabled_source";
+        const TString destination = "/Root/schema_replication_disabled_destination";
+        env.Create(source, true);
+        env.Create(destination, false);
+        env.EnableMirroring(source, destination);
+        for (ui64 stage = 0; stage < 3; ++stage) {
+            const auto altered = env.Client.AlterTopic(source, NYdb::NTopic::TAlterTopicSettings()
+                .SetRetentionPeriod(TDuration::Hours(12 + stage))
+                .BeginAddConsumer("extra-" + ToString(stage)).EndAddConsumer()).GetValueSync();
+            UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+            env.Write(source, stage * 10, 10);
+            env.Read(source, stage * 10, 10, (stage + 1) * 10);
+            env.WaitForOffsets(destination, (stage + 1) * 10, (stage + 1) * 10);
+            const auto config = env.DescribeScheme(destination).GetPQTabletConfig();
+            UNIT_ASSERT_VALUES_EQUAL(config.GetReplicatedConfigVersion(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().GetLifetimeSeconds(), TDuration::Days(1).Seconds());
+            UNIT_ASSERT(!NPQ::GetConsumer(config, "extra-" + ToString(stage)));
+        }
+    }
+
+    Y_UNIT_TEST(WriteAndCommitAfterDisablingActiveReplicationWithConsumerOffsets) {
+        auto settings = NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings();
+        settings.FeatureFlags.SetEnableDstTopicReplicationDisabled(false);
+        auto factory = std::make_shared<TObservedMirrorReaderFactory>();
+        TTopicReplicationEnv env(false, settings, factory);
+>>>>>>> f1de25047c9 (add tests)
         const TString source = "/Root/active_replication_source";
         const TString destination = "/Root/active_replication_destination";
         env.Create(source, true);

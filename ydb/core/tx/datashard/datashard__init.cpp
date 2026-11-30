@@ -44,6 +44,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_INIT_RESTORED; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext& ctx) override;
 

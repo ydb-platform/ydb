@@ -143,6 +143,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_START_SPLIT; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Self->State != TShardState::SplitSrcWaitForNoTxInFlight &&
@@ -388,6 +389,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_SNASHOT_COMPLETE; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         ui64 opId = Self->SrcSplitOpId;

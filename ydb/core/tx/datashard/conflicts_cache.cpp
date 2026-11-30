@@ -316,6 +316,7 @@ public:
     { }
 
     TTxType GetTxType() const override { return TXTYPE_FIND_WRITE_CONFLICTS; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         auto& cache = Self->GetConflictsCache();

@@ -97,9 +97,13 @@ bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig&
 
     THashMap<TString, ui32> tierIds;
     THashSet<ui32> namedTierIds;
+    THashSet<ui32> drainingTierIds;
     for (const auto& tier : config.GetTiers()) {
         tierIds.emplace(tier.GetName(), tier.GetId());
         namedTierIds.insert(tier.GetId());
+        if (tier.GetDraining()) {
+            drainingTierIds.insert(tier.GetId());
+        }
     }
     THashSet<ui32> boundTierIds;
     for (const auto& generation : config.GetCompactionPolicy().GetGeneration()) {
@@ -121,6 +125,10 @@ bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig&
         }
         if (!rule.HasTierId() || !namedTierIds.contains(rule.GetTierId())) {
             errDescr = TStringBuilder() << "Tiering policy must target a named cold tier: " << rule.GetTierId();
+            return false;
+        }
+        if (drainingTierIds.contains(rule.GetTierId())) {
+            errDescr = TStringBuilder() << "Tiering policy refers to draining tier " << rule.GetTierId();
             return false;
         }
         if (!boundTierIds.contains(rule.GetTierId())) {
@@ -230,10 +238,10 @@ bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
 
 bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const TPartitionConfig& changes,
         const TAppData* appData, bool isServerlessDomain, TString& errDescr) {
-    if (!changes.TiersSize() && !changes.AlterTiersSize()) {
+    if (!changes.TiersSize() && !changes.AlterTiersSize() && !changes.DropTiersSize()) {
         return true;
     }
-    if (!appData->FeatureFlags.GetEnableDataTiering()) {
+    if (!appData || !appData->FeatureFlags.GetEnableDataTiering()) {
         errDescr = "Data tiering is not enabled";
         return false;
     }
@@ -272,6 +280,10 @@ bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const
             }
             if (!changedNames.insert(name).second) {
                 errDescr = TStringBuilder() << "Multiple changes for tier " << name;
+                return false;
+            }
+            if (change.HasDraining()) {
+                errDescr = TStringBuilder() << "The draining state of tier '" << name << "' is managed by SchemeShard";
                 return false;
             }
             if ((change.GetCodec() == ColumnCodecZSTD || change.HasCodecLevel()) &&
@@ -319,6 +331,10 @@ bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const
                     return false;
                 }
                 tier = result.MutableTiers(*index);
+                if (tier->GetDraining()) {
+                    errDescr = TStringBuilder() << "Cannot alter draining tier '" << name << "'";
+                    return false;
+                }
                 if (change.HasId() && change.GetId() != tier->GetId()) {
                     errDescr = TStringBuilder() << "Cannot change id of tier " << name;
                     return false;
@@ -332,6 +348,26 @@ bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const
                 return false;
             }
         }
+    }
+    for (const auto& name : changes.GetDropTiers()) {
+        if (name.empty()) {
+            errDescr = "Missing tier name";
+            return false;
+        }
+        if (!changedNames.insert(name).second) {
+            errDescr = TStringBuilder() << "Multiple changes for tier " << name;
+            return false;
+        }
+        if (name == "default") {
+            errDescr = "Cannot drop the default tier";
+            return false;
+        }
+        const auto* index = byName.FindPtr(name);
+        if (!index) {
+            errDescr = TStringBuilder() << "Unknown tier: " << name;
+            return false;
+        }
+        result.MutableTiers(*index)->SetDraining(true);
     }
     return true;
 }

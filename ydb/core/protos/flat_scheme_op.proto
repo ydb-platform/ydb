@@ -176,6 +176,8 @@ message TTierDescription {
     optional TStorageSettings StorageConfig = 6;
     optional bool KeyIndexInDescriptor = 7 [default = true];
     optional bool GroupIndexesInDescriptor = 8 [default = true];
+    // Set by DROP TIER until all data has been evacuated. Managed by SchemeShard.
+    optional bool Draining = 9 [default = false];
 }
 
 message TFastSplitSettings {
@@ -253,6 +255,8 @@ message TPartitionConfig {
     reserved "ResetTieringPolicy";
     // Request-only patches to existing named tiers.
     repeated TTierDescription AlterTiers = 34;
+    // Request-only tier names. Their definitions remain while data is evacuated.
+    repeated string DropTiers = 35;
 }
 
 message TByKeyFilterPrefix {

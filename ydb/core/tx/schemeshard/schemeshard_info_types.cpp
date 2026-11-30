@@ -866,9 +866,13 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 errStr = Sprintf("Duplicate drop column: %s", colName.data());
                 return nullptr;
             }
-            const auto& ttl = op.HasTTLSettings() && source->PartitionConfig().HasTieringPolicy()
-                ? op.GetTTLSettings() : source->TTLSettings();
-            if (ttl.HasEnabled() && ttl.GetEnabled().GetColumnName() == colName) {
+            const auto& ttl = op.HasTTLSettings() ? op.GetTTLSettings() : source->TTLSettings();
+            const auto& ttlSettings = ttl.GetEnabled();
+            const bool deletesRows = ttl.HasEnabled()
+                && (!ttlSettings.TiersSize() || AnyOf(ttlSettings.GetTiers(), [](const auto& tier) {
+                    return tier.HasDelete();
+                }));
+            if (deletesRows && ttlSettings.GetColumnName() == colName) {
                 errStr = Sprintf("Can't drop TTL column: '%s', disable TTL first ", colName.data());
                 return nullptr;
             }
@@ -941,6 +945,24 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             tieringPolicySpecified || changesTieringPolicy, sourceColumns,
             alterData->Columns, colName2Id, errStr)) {
         return nullptr;
+    }
+
+    if (source && !op.HasTTLSettings() && (tieringPolicySpecified || changesTieringPolicy)
+        && AnyOf(source->TTLSettings().GetEnabled().GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); })) {
+        // A direct policy replacement supersedes inherited cooling actions.
+        // Preserve DELETE settings independently from the new tiering column.
+        auto* ttl = alterData->TableDescriptionFull->MutableTTLSettings();
+        ttl->CopyFrom(source->TTLSettings());
+        auto* settings = ttl->MutableEnabled();
+        settings->ClearTiers();
+        for (const auto& tier : source->TTLSettings().GetEnabled().GetTiers()) {
+            if (!tier.HasMoveToTier()) {
+                settings->AddTiers()->CopyFrom(tier);
+            }
+        }
+        if (!settings->TiersSize()) {
+            ttl->MutableDisabled();
+        }
     }
 
     // Multi-column statistics.
@@ -1375,6 +1397,8 @@ bool TPartitionConfigMerger::ApplyChanges(
     }
 
     result.CopyFrom(src); // inherit all data from src
+    result.ClearAlterTiers();
+    result.ClearDropTiers();
 
     if (changes.HasTieringPolicy()) {
         if (!appData || !appData->FeatureFlags.GetEnableDataTiering()) {

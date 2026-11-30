@@ -105,7 +105,7 @@ ALTER TABLE my_table
 Here, each vector will be added to 3 nearest clusters instead of 1.
 
 Using such an index dramatically increases vector search quality, even with small PRAGMA
-[KMeansTreeSearchTopSize](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize)
+[KMeansTreeSearchTopSize](../yql/reference/syntax/select/vector_index.md#KMeansTreeSearchTopSize)
 values (for example, 3).
 
 ## Creating Vector Indexes {#creation}
@@ -222,7 +222,7 @@ ALTER TABLE my_table
 
 In this example, each vector will be added to 3 nearest clusters instead of 1.
 
-The `overlap_clusters` parameter is recommended for nearly all use cases, especially for vector indexes with `levels > 1`, as it significantly improves search recall even with small [`PRAGMA KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize) values (for example, 3).
+The `overlap_clusters` parameter is recommended for nearly all use cases, especially for vector indexes with `levels > 1`, as it significantly improves search recall even with small [`PRAGMA KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#KMeansTreeSearchTopSize) values (for example, 3).
 
 This way, you can reduce the PRAGMA value and significantly speed up the search while maintaining the same recall.
 

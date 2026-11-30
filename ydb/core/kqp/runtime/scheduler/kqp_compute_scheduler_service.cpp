@@ -47,7 +47,7 @@ public:
             YDB_LOG_INFO("Disabled on start");
         }
 
-        Scheduler->SetTotalCpuLimit(CalculateTotalCpuLimit()); // TODO: take total cpu limit from outside
+        Scheduler->SetTotalCpuLimit(ReadUserPoolCpuLimit());
 
         Become(&TComputeSchedulerService::State);
         Schedule(UpdateFairSharePeriod, new NActors::TEvents::TEvWakeup());
@@ -115,15 +115,8 @@ public:
             .Weight = ev->Get()->Weight, // TODO: weight shouldn't be negative!
         };
 
-        if (const auto& cpuLimitPercent = ev->Get()->Params.TotalCpuLimitPercentPerNode; cpuLimitPercent >= 0) {
-            if (cpuLimitPercent == 0) {
-                attrs.CpuLimit = 0;
-                attrs.ReadLimit = TDuration::Zero();
-            } else {
-                attrs.CpuLimit = std::max<ui64>(1, cpuLimitPercent * Scheduler->GetTotalCpuLimit() / 100);
-                attrs.ReadLimit = TDuration::MilliSeconds(cpuLimitPercent * 10);
-            }
-        }
+        const double cpuLimitPercent = ev->Get()->Params.TotalCpuLimitPercentPerNode;
+        SetPoolCpuLimit(attrs, cpuLimitPercent, Scheduler->GetTotalCpuLimit());
 
         Y_ASSERT(!poolId.empty());
 
@@ -132,7 +125,8 @@ public:
             {"poolId", poolId},
             {"attrs", attrs});
 
-        if (PoolSubscribtions.insert({NHdrf::TFullPoolId{databaseId, poolId}, {.IsFirstRemoval=false, .ExternalWeight=resourceWeight}}).second) {
+        if (PoolSubscribtions.insert({NHdrf::TFullPoolId{databaseId, poolId}, {
+                .ExternalWeight = resourceWeight, .CpuLimitPercent = cpuLimitPercent}}).second) {
             PoolExternalWeightSum += resourceWeight;
             Scheduler->AddOrUpdatePool(databaseId, poolId, attrs);
             Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
@@ -155,25 +149,18 @@ public:
             Y_ENSURE(poolIt != PoolSubscribtions.end());
             poolIt->second.IsFirstRemoval = false;
 
-            NHdrf::TStaticAttributes attrs;
-
             // Update external weight
             PoolExternalWeightSum -= poolIt->second.ExternalWeight;
             poolIt->second.ExternalWeight = ev->Get()->Config->ResourceWeight;
             PoolExternalWeightSum += poolIt->second.ExternalWeight;
-            UpdatePoolsGuarantee();
-
-            // Update limit
-            if (const auto& cpuLimitPercent = ev->Get()->Config->TotalCpuLimitPercentPerNode; cpuLimitPercent >= 0) {
-                if (cpuLimitPercent == 0) {
-                    attrs.CpuLimit = 0;
-                    attrs.ReadLimit = TDuration::Zero();
-                } else {
-                    attrs.CpuLimit = std::max<ui64>(1, cpuLimitPercent * Scheduler->GetTotalCpuLimit() / 100);
-                    attrs.ReadLimit = TDuration::MilliSeconds(cpuLimitPercent * 10);
-                }
+            const double cpuLimitPercent = ev->Get()->Config->TotalCpuLimitPercentPerNode;
+            if (cpuLimitPercent >= 0) {
+                poolIt->second.CpuLimitPercent = cpuLimitPercent;
             }
 
+            UpdatePoolsGuarantee();
+            NHdrf::TStaticAttributes attrs;
+            SetPoolCpuLimit(attrs, cpuLimitPercent, Scheduler->GetTotalCpuLimit());
             Scheduler->AddOrUpdatePool(databaseId, poolId, attrs);
 
             YDB_LOG_DEBUG("Update",
@@ -231,17 +218,34 @@ public:
     }
 
     void Handle(NActors::TEvents::TEvWakeup::TPtr&) {
+        const ui64 cpu = ReadUserPoolCpuLimit();
+        if (cpu != Scheduler->GetTotalCpuLimit()) {
+            Scheduler->SetTotalCpuLimit(cpu);
+            for (const auto& [id, params] : PoolSubscribtions) {
+                if (params.CpuLimitPercent >= 0) {
+                    NHdrf::TStaticAttributes attrs;
+                    SetPoolCpuLimit(attrs, params.CpuLimitPercent, cpu);
+                    Scheduler->AddOrUpdatePool(id.DatabaseId, id.PoolId, attrs);
+                }
+            }
+            UpdatePoolsGuarantee();
+        }
         Scheduler->UpdateFairShare();
         Schedule(UpdateFairSharePeriod, new NActors::TEvents::TEvWakeup());
     }
 
 private:
-    ui64 CalculateTotalCpuLimit() {
-        auto poolId = SelfId().PoolID();
-        NActors::TExecutorPoolStats poolStats;
-        TVector<NActors::TExecutorThreadStats> threadsStats;
-        NActors::GetActorSystemStats().GetPoolStats(poolId, poolStats, threadsStats);
-        return Max<ui64>(poolStats.MaxThreadCount, 1);
+    ui64 ReadUserPoolCpuLimit() const {
+        NActors::TExecutorPoolState state;
+        NActors::GetActorSystemStats().GetExecutorPoolState(AppData()->UserPoolId, state);
+        return static_cast<ui64>(std::max(1.f, std::ceil(state.PossibleMaxLimit)));
+    }
+
+    static void SetPoolCpuLimit(NHdrf::TStaticAttributes& attrs, double percent, ui64 totalCpu) {
+        if (percent >= 0) {
+            attrs.CpuLimit = percent == 0 ? 0 : std::max<ui64>(1, percent * totalCpu / 100);
+            attrs.ReadLimit = TDuration::MilliSeconds(percent * 10);
+        }
     }
 
     void UpdatePoolsGuarantee() {
@@ -264,6 +268,7 @@ private:
     struct TPoolParams {
         bool IsFirstRemoval = false;
         double ExternalWeight = 0.0;
+        double CpuLimitPercent = -1;
     };
     THashMap<NHdrf::TFullPoolId, TPoolParams> PoolSubscribtions;
     double PoolExternalWeightSum = 0.0;
@@ -387,14 +392,11 @@ bool TComputeScheduler::RemoveQuery(const NHdrf::TQueryId& queryId) {
 
 THashMap<NHdrf::TFullPoolId, double> TComputeScheduler::GetLeafPoolFairShares() const {
     THashMap<NHdrf::TFullPoolId, double> result;
-    const auto totalCpu = GetTotalCpuLimit();
-    if (!totalCpu) {
-        return result;
-    }
     auto snapshot = Root->GetSnapshot();
-    if (!snapshot) {
+    if (!snapshot || !snapshot->TotalLimit) {
         return result;
     }
+    const auto totalCpu = snapshot->TotalLimit;
 
     auto visitPool = [&](auto self, const NHdrf::TDatabaseId& databaseId, const auto* pool) -> void {
         if (pool->IsLeaf()) {
@@ -425,7 +427,7 @@ void TComputeScheduler::UpdateFairShare() {
         snapshot = NHdrf::NSnapshot::TRootPtr(Root->TakeSnapshot());
     }
 
-    snapshot->UpdateBottomUp(Root->TotalLimit);
+    snapshot->UpdateBottomUp(snapshot->TotalLimit);
     snapshot->UpdateTopDown(FairShareMode);
 
     {

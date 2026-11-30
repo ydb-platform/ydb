@@ -1,3 +1,10 @@
+#include "kqp_compute_scheduler_service.h"
+#include "tree/dynamic.h"
+
+#include <ydb/core/cms/console/configs_dispatcher.h>
+#include <ydb/core/testlib/basics/appdata.h>
+#include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/services/workload_manager/service/service.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
 
 #include <ydb/library/testlib/helpers.h>
@@ -7,6 +14,39 @@ namespace NKikimr::NKqp {
 using namespace NWorkloadManager;
 
 Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
+
+    Y_UNIT_TEST(WakeupRescalesExistingPool) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        auto scheduler = std::make_shared<NScheduler::TComputeScheduler>(
+            MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()), NScheduler::TOptions{});
+        runtime.GetAppData().KqpComputeScheduler = scheduler;
+        const auto config = runtime.AllocateEdgeActor();
+        runtime.RegisterService(NConsole::MakeConfigsDispatcherID(runtime.GetNodeId()), config);
+        const auto workload = runtime.AllocateEdgeActor();
+        runtime.RegisterService(NWorkloadManager::MakeServiceId(runtime.GetNodeId()), workload);
+        const auto service = runtime.Register(CreateKqpComputeSchedulerService(TDuration::Hours(1)));
+        runtime.GrabEdgeEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(config);
+
+        // The test executor reports no potential CPU: bootstrap and wakeup must both use one.
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), 1);
+        scheduler->SetTotalCpuLimit(8);
+        scheduler->AddOrUpdateDatabase("db", {});
+        NResourcePool::TPoolSettings settings;
+        settings.TotalCpuLimitPercentPerNode = 50;
+        settings.ResourceWeight = 1;
+        runtime.Send(service, workload, new NScheduler::TEvAddPool("db", "pool", settings));
+        auto query = scheduler->GetReadQuery("db", "pool");
+        UNIT_ASSERT(query);
+        auto* pool = query->GetParent();
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuGuarantee(), 8);
+
+        runtime.Send(service, workload, new NActors::TEvents::TEvWakeup());
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuGuarantee(), 1);
+    }
 
     /* Scenario:
         - Create resource pool with zero CPU.

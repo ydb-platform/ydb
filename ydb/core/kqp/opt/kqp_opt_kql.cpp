@@ -72,9 +72,16 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithAbsentNullColumns(const TKi
 {
     TVector<TString> maybeMissingColumnsToReplace;
     const auto op = GetTableOp(write);
+    THashSet<TStringBuf> inputColumnsSet;
+    for (const auto& name : inputColumns) {
+        inputColumnsSet.insert(name.Value());
+    }
     if (op == TYdbOperation::Replace) {
         for (const auto& [name, column] : tableDesc.Metadata->Columns) {
             if (column.IsDefaultFromExpression() && !column.DefaultExpression->Stored) {
+                continue;
+            }
+            if (tableDesc.Metadata->Kind == EKikimrTableKind::Olap && column.IsDefaultFromLiteral() && !inputColumnsSet.contains(name)) {
                 continue;
             }
             maybeMissingColumnsToReplace.push_back(name);
@@ -92,11 +99,6 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithAbsentNullColumns(const TKi
 
     if (maybeMissingColumnsToReplace.size() == 0) {
         return {input, inputColumns};
-    }
-
-    THashSet<TStringBuf> inputColumnsSet;
-    for (const auto& name : inputColumns) {
-        inputColumnsSet.insert(name.Value());
     }
 
     auto rowArg = Build<TCoArgument>(ctx, pos)
@@ -443,10 +445,15 @@ TBuildWriteInputResult BuildWriteInput(const TKiWriteTable& write, const TKikimr
     TVector<TExprNode::TPtr> literalDefaultColNodes;
     TVector<TExprNode::TPtr> defaultExprColNodes;
 
+    const bool isOlap = table.Metadata->Kind == EKikimrTableKind::Olap;
     const bool compileTimeLiteralDefaults = kqpCtx.Config->GetEnableCompileTimeDefaults();
 
     for (const auto& colAtom : autoIncrement) {
-        const auto* colMeta = table.Metadata->Columns.FindPtr(TString(colAtom.Value()));
+        const TString name(colAtom.Value());
+        const auto* colMeta = table.Metadata->Columns.FindPtr(name);
+        if (isOlap && colMeta && colMeta->IsDefaultFromLiteral() && !table.GetKeyColumnIndex(name)) {
+            continue;
+        }
         if (colMeta && colMeta->IsDefaultFromExpression()) {
             defaultExprColNodes.push_back(colAtom.Ptr());
         } else if (compileTimeLiteralDefaults && colMeta && colMeta->IsDefaultFromLiteral()
@@ -550,7 +557,8 @@ TExprBase BuildUpsertTable(const TKiWriteTable& write, const TCoAtomList& inputC
     };
 
     // A plain DataShard UPSERT can apply omitted expression defaults at insert even with index stream writes disabled.
-    const bool needsLegacyDefaultLookup = !kqpCtx.Config->GetEnableIndexStreamWrite() && !generateColumnsIfInsert.Empty()
+    const bool needsLegacyDefaultLookup = !kqpCtx.Config->GetEnableIndexStreamWrite() && table.Metadata->Kind != EKikimrTableKind::Olap
+        && !generateColumnsIfInsert.Empty()
         && (table.Metadata->Kind != EKikimrTableKind::Datashard || !write.ReturningColumns().Empty()
             || std::ranges::any_of(table.Metadata->Indexes, &TIndexDescription::ItUsedForWrite)
             || std::none_of(generateColumnsIfInsert.begin(), generateColumnsIfInsert.end(), isExpressionDefault));

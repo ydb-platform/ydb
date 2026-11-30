@@ -362,7 +362,6 @@ void TestOlapProjectionPushdown(bool explain) {
             FROM `/Root/foo`
             ORDER BY a;
         )",
-        /* Multiple projection for same column is not supported in new RBO.
         R"(
             PRAGMA Kikimr.OptEnableOlapPushdownProjections = "true";
             PRAGMA YqlSelect = 'force';
@@ -381,14 +380,15 @@ void TestOlapProjectionPushdown(bool explain) {
             FROM `/Root/foo`
             ORDER BY col2;
         )",
-        */
     };
 
     const std::vector<TString> results = {
          R"([[2;["a2"]];[3;#]])",
          R"([[2;["a2"];#];[3;#;["3.1"]]])",
          R"([[1;["a1"]]])",
-         R"([[1;[%true];[1.1]];[2;[%false];[2.1]];[3;#;#]])"
+         R"([[1;[%true];[1.1]];[2;[%false];[2.1]];[3;#;#]])",
+         R"([[2;["a2"];["c2"]];[3;#;["c3"]]])",
+         R"([[#;#;#];[[%true];[1.1];[1.2]];[[%false];[2.1];[2.2]]])"
     };
 
     for (ui32 i = 0; i < queries.size(); ++i) {

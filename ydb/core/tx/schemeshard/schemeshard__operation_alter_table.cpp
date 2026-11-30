@@ -294,6 +294,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     const bool isServerless = context.SS->IsServerlessDomain(TPath::Init(context.SS->RootPathId(), context.SS));
 
     NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
+    const bool tieringPolicySpecified = copyAlter.GetPartitionConfig().HasTieringPolicy();
     if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, table->PartitionConfig(), copyAlter.GetPartitionConfig(), copyAlter.GetColumns(), appData, isServerless, errStr)
         || !TPartitionConfigMerger::VerifyAlterParams(table->PartitionConfig(), compilationPartitionConfig, appData, shadowDataAllowed, errStr)) {
         status = NKikimrScheme::StatusInvalidParameter;
@@ -343,12 +344,13 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         .EnableColumnStatistics = AppData()->FeatureFlags.GetEnableColumnStatistics(),
         .EnableGeneratedStored = AppData()->FeatureFlags.GetEnableGeneratedStored(),
         .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
+        .EnableDataTiering = AppData()->FeatureFlags.GetEnableDataTiering(),
     };
 
 
     TTableInfo::TAlterDataPtr alterData = TTableInfo::CreateAlterData(
         table, copyAlter, *appData->TypeRegistry, limits, subDomain,
-        featureFlags, errStr, localSequences, isInternal);
+        featureFlags, errStr, localSequences, isInternal, tieringPolicySpecified);
     if (!alterData) {
         status = NKikimrScheme::StatusInvalidParameter;
         return nullptr;
@@ -851,6 +853,7 @@ public:
         bool hasLegacyReplicationStream = false;
         bool hasSchemaReplicationStream = false;
         bool hasSchemaCdcStream = false;
+        bool hasKeyRangeCdcStream = false;
         if (path.Base()->GetAliveChildren()) {
             for (const auto& [_, childPathId] : path.Base()->GetChildren()) {
                 Y_ABORT_UNLESS(context.SS->PathsById.contains(childPathId));
@@ -863,6 +866,7 @@ public:
                 Y_ABORT_UNLESS(context.SS->CdcStreams.contains(childPathId));
                 const auto& stream = context.SS->CdcStreams.at(childPathId);
                 hasSchemaCdcStream |= stream->SchemaChanges;
+                hasKeyRangeCdcStream |= stream->HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange;
 
                 if (!childPath->AsyncReplication.IsDefined()) {
                     continue;
@@ -886,6 +890,12 @@ public:
         }
 
         Y_ABORT_UNLESS(alterData->AlterVersion == table->AlterVersion + 1);
+
+        if (hasKeyRangeCdcStream && alterData->KeyColumnIds.size() > table->KeyColumnIds.size()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "Key columns cannot be added to a table with a key range CDC stream");
+            return result;
+        }
 
         if (hasSchemaCdcStream) {
             for (const auto& family : alterData->PartitionConfigFull().GetColumnFamilies()) {

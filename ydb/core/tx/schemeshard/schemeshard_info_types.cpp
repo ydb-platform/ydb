@@ -7,7 +7,7 @@
 
 #include <ydb/core/backup/regexp/regexp.h>
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/tablet_flat/bloom_filter_defaults.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/base/channel_profiles.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tx_processing.h>
@@ -482,12 +482,23 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     const TCreateAlterDataFeatureFlags& featureFlags,
     TString& errStr,
     const THashSet<TString>& localSequences,
-    bool allowReplicationMode)
+    bool allowReplicationMode, bool tieringPolicySpecified)
 {
     TAlterDataPtr alterData = new TTableInfo::TAlterTableInfo();
     alterData->TableDescriptionFull = NKikimrSchemeOp::TTableDescription();
+    const TMap<ui32, TColumn> emptyColumns;
+    const auto& sourceColumns = source ? source->Columns : emptyColumns;
 
     alterData->PartitionConfigFull().CopyFrom(op.GetPartitionConfig());
+
+    const bool changesTieringPolicy = op.GetPartitionConfig().HasTieringPolicy()
+        && (!source || !source->PartitionConfig().HasTieringPolicy()
+            || !google::protobuf::util::MessageDifferencer::Equals(
+                op.GetPartitionConfig().GetTieringPolicy(), source->PartitionConfig().GetTieringPolicy()));
+    if ((tieringPolicySpecified || changesTieringPolicy) && !featureFlags.EnableDataTiering) {
+        errStr = "Data tiering is not enabled";
+        return nullptr;
+    }
 
     TColumnFamiliesMerger columnFamilyMerger(alterData->PartitionConfigFull());
 
@@ -855,7 +866,9 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 errStr = Sprintf("Duplicate drop column: %s", colName.data());
                 return nullptr;
             }
-            if (source->TTLSettings().HasEnabled() && source->TTLSettings().GetEnabled().GetColumnName() == colName) {
+            const auto& ttl = op.HasTTLSettings() && source->PartitionConfig().HasTieringPolicy()
+                ? op.GetTTLSettings() : source->TTLSettings();
+            if (ttl.HasEnabled() && ttl.GetEnabled().GetColumnName() == colName) {
                 errStr = Sprintf("Can't drop TTL column: '%s', disable TTL first ", colName.data());
                 return nullptr;
             }
@@ -906,11 +919,28 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
 
         const auto& ttl = op.GetTTLSettings();
 
-        if (!ValidateTtlSettings(ttl, source ? source->Columns : TMap<ui32, TColumn>(), alterData->Columns, colName2Id, subDomain, featureFlags.DisablePgCompatibility, errStr)) {
+        if (!ValidateTtlSettings(ttl, sourceColumns, alterData->Columns,
+                colName2Id, subDomain, featureFlags.DisablePgCompatibility, featureFlags.EnableDataTiering, errStr)) {
             return nullptr;
         }
 
+        if (source && source->PartitionConfig().HasTieringPolicy()) {
+            const bool hadMoveActions = AnyOf(source->TTLSettings().GetEnabled().GetTiers(),
+                [](const auto& tier) { return tier.HasMoveToTier(); });
+            const bool hasMoveActions = AnyOf(ttl.GetEnabled().GetTiers(),
+                [](const auto& tier) { return tier.HasMoveToTier(); });
+            if (ttl.HasDisabled() || (hadMoveActions && !hasMoveActions)) {
+                errStr = "Cannot reset an active tiering policy";
+                return nullptr;
+            }
+        }
         alterData->TableDescriptionFull->MutableTTLSettings()->CopyFrom(ttl);
+    }
+
+    if (!PrepareTieringPolicy(alterData->PartitionConfigFull(), op.HasTTLSettings() ? &op.GetTTLSettings() : nullptr,
+            tieringPolicySpecified || changesTieringPolicy, sourceColumns,
+            alterData->Columns, colName2Id, errStr)) {
+        return nullptr;
     }
 
     // Multi-column statistics.
@@ -1345,6 +1375,14 @@ bool TPartitionConfigMerger::ApplyChanges(
     }
 
     result.CopyFrom(src); // inherit all data from src
+
+    if (changes.HasTieringPolicy()) {
+        if (!appData || !appData->FeatureFlags.GetEnableDataTiering()) {
+            errDescr = "Data tiering is not enabled";
+            return false;
+        }
+        result.MutableTieringPolicy()->CopyFrom(changes.GetTieringPolicy());
+    }
 
     if (!ApplyChangesInColumnFamilies(result, src, changes, columns, isServerlessDomain, errDescr)) {
         return false;
@@ -1924,9 +1962,11 @@ bool TPartitionConfigMerger::VerifyCreateParams(
 
     bool hasStorageConfig = false;
     bool hasAuxilaryFamilies = false;
+    THashSet<ui32> familyIds{0}; // The default family may be implicit.
 
     for (const auto& family : config.GetColumnFamilies()) {
         ui32 fId = family.GetId();
+        familyIds.insert(fId);
         if (fId == 0) {
             hasStorageConfig = family.HasStorageConfig();
         } else {
@@ -1941,10 +1981,6 @@ bool TPartitionConfigMerger::VerifyCreateParams(
     }
 
     if (config.TiersSize()) {
-        THashSet<ui32> familyIds{0};
-        for (const auto& family : config.GetColumnFamilies()) {
-            familyIds.insert(family.GetId());
-        }
         for (const auto& tier : config.GetTiers()) {
             if (!familyIds.insert(tier.GetId()).second) {
                 errDescr = TStringBuilder() << "Tier '" << tier.GetName()
@@ -1999,6 +2035,17 @@ bool TPartitionConfigMerger::VerifyCreateParams(
 
     if (!VerifyCompactionPolicy(config.GetCompactionPolicy(), errDescr)) {
         return false;
+    }
+
+    const auto& policy = config.GetCompactionPolicy();
+    for (size_t index = 0; index < policy.GenerationSize(); ++index) {
+        const ui32 tierId = policy.GetGeneration(index).GetTierId();
+        if (!familyIds.contains(tierId)) {
+            errDescr = TStringBuilder()
+                << "Compaction generation " << index << " refers to tier " << tierId
+                << " that is not a column family of the table";
+            return false;
+        }
     }
 
     return true;

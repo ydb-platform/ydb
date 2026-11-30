@@ -1,7 +1,10 @@
 #include "schemeshard_info_types.h"
+#include "common/validation.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/localdb.h>
+#include <ydb/core/tablet_flat/flat_tier_policy.h>
+#include <ydb/core/tablet_flat/flat_tier_predicate.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
 
@@ -52,6 +55,90 @@ bool ValidateColumnCodecLevel(EColumnCodec codec, i32 level, TString& errDescr) 
 
 namespace {
 
+bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig& config,
+        const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
+        const TMap<ui32, TTableInfo::TColumn>& alterColumns,
+        const THashMap<TString, ui32>& colName2Id, TString& errDescr) {
+    if (proto.HasColumnName()) {
+        const auto* columnId = colName2Id.FindPtr(proto.GetColumnName());
+        if (!columnId) {
+            errDescr = TStringBuilder() << "Unknown tiering column '" << proto.GetColumnName() << "'";
+            return false;
+        }
+        if (proto.HasColumnTag() && proto.GetColumnTag() != *columnId) {
+            errDescr = "Tiering column name and id refer to different columns";
+            return false;
+        }
+        proto.SetColumnTag(*columnId);
+        proto.ClearColumnName();
+    }
+    if (!proto.HasColumnTag()) {
+        errDescr = "Missing tiering column";
+        return false;
+    }
+    const auto columnId = proto.GetColumnTag();
+    const TTableInfo::TColumn* column = nullptr;
+    if (const auto it = alterColumns.find(columnId); it != alterColumns.end()) {
+        column = &it->second;
+    } else if (const auto it = sourceColumns.find(columnId); it != sourceColumns.end()) {
+        column = &it->second;
+    }
+    if (!column || column->IsDropped()) {
+        errDescr = TStringBuilder() << "Tiering column " << columnId << " does not exist or is dropped";
+        return false;
+    }
+    if (column->DefaultKind == ETableColumnDefaultKind::FromExpression) {
+        errDescr = "Generated columns cannot be used by a tiering policy";
+        return false;
+    }
+    if (!NValidation::TTTLValidator::ValidateUnit(column->PType, proto.GetUnit(), errDescr)) {
+        return false;
+    }
+
+    THashMap<TString, ui32> tierIds;
+    THashSet<ui32> namedTierIds;
+    for (const auto& tier : config.GetTiers()) {
+        tierIds.emplace(tier.GetName(), tier.GetId());
+        namedTierIds.insert(tier.GetId());
+    }
+    THashSet<ui32> boundTierIds;
+    for (const auto& generation : config.GetCompactionPolicy().GetGeneration()) {
+        boundTierIds.insert(generation.GetTierId());
+    }
+    for (auto& rule : *proto.MutableRules()) {
+        if (rule.HasTierName()) {
+            const auto* tierId = tierIds.FindPtr(rule.GetTierName());
+            if (!tierId) {
+                errDescr = TStringBuilder() << "Unknown tier '" << rule.GetTierName() << "'";
+                return false;
+            }
+            if (rule.HasTierId() && rule.GetTierId() != *tierId) {
+                errDescr = "Tier name and id refer to different tiers";
+                return false;
+            }
+            rule.SetTierId(*tierId);
+            rule.ClearTierName();
+        }
+        if (!rule.HasTierId() || !namedTierIds.contains(rule.GetTierId())) {
+            errDescr = TStringBuilder() << "Tiering policy must target a named cold tier: " << rule.GetTierId();
+            return false;
+        }
+        if (!boundTierIds.contains(rule.GetTierId())) {
+            errDescr = TStringBuilder() << "Tier " << rule.GetTierId() << " has no compaction generation";
+            return false;
+        }
+    }
+    try {
+        const auto policy = NTable::TieringPolicyFromProto(proto);
+        NTable::TTierPredicate::Validate(policy);
+        NTable::TTierPredicate::ValidateColumn(policy, column->PType);
+    } catch (const yexception& ex) {
+        errDescr = ex.what();
+        return false;
+    }
+    return true;
+}
+
 bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
         const TTierDescription& tier, TString& errDescr) {
     if (tier.HasId() && tier.GetId() != 0) {
@@ -87,6 +174,59 @@ bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
 }
 
 } // namespace
+
+bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
+        bool tieringPolicySpecified,
+        const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
+        const TMap<ui32, TTableInfo::TColumn>& alterColumns,
+        const THashMap<TString, ui32>& colName2Id, TString& errDescr) {
+    TTieringPolicySettings policy;
+    if (config.HasTieringPolicy()) {
+        policy.CopyFrom(config.GetTieringPolicy());
+    }
+    bool resolved = false;
+    if (ttl && ttl->HasEnabled()) {
+        const auto& settings = ttl->GetEnabled();
+        TTieringPolicySettings fromTtl;
+        fromTtl.SetColumnName(settings.GetColumnName());
+        fromTtl.SetUnit(settings.GetColumnUnit());
+        // TTL actions are ordered by increasing age. The predicate selects the
+        // first matching rule, so its relative offsets must decrease.
+        for (auto it = settings.GetTiers().rbegin(); it != settings.GetTiers().rend(); ++it) {
+            if (!it->HasMoveToTier()) {
+                continue;
+            }
+            auto* rule = fromTtl.AddRules();
+            rule->SetTierName(it->GetMoveToTier().GetTierName());
+            auto* range = rule->AddRanges();
+            range->MutableTo()->SetRelativeOffsetUs(TDuration::Seconds(it->GetApplyAfterSeconds()).MicroSeconds());
+            range->SetToInclusive(true);
+        }
+        if (fromTtl.RulesSize()) {
+            if (!ResolveTieringPolicy(fromTtl, config, sourceColumns, alterColumns, colName2Id, errDescr)) {
+                return false;
+            }
+            if (config.HasTieringPolicy() && tieringPolicySpecified) {
+                if (!ResolveTieringPolicy(policy, config, sourceColumns, alterColumns, colName2Id, errDescr)) {
+                    return false;
+                }
+                if (NTable::TieringPolicyFromProto(policy) != NTable::TieringPolicyFromProto(fromTtl)) {
+                    errDescr = "TTL settings and partition config specify different tiering policies";
+                    return false;
+                }
+            }
+            policy.Swap(&fromTtl);
+            resolved = true;
+        }
+    }
+    if (config.HasTieringPolicy() || policy.RulesSize()) {
+        if (!resolved && !ResolveTieringPolicy(policy, config, sourceColumns, alterColumns, colName2Id, errDescr)) {
+            return false;
+        }
+        config.MutableTieringPolicy()->CopyFrom(policy);
+    }
+    return true;
+}
 
 bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const TPartitionConfig& changes,
         const TAppData* appData, bool isServerlessDomain, TString& errDescr) {

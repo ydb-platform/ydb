@@ -77,6 +77,12 @@ bool TTTLValidator::ValidateColumnTableTtl(const NKikimrSchemeOp::TColumnDataLif
         errors.AddError(errStr);
         return false;
     }
+    for (const auto& tier : ttl.GetTiers()) {
+        if (tier.HasMoveToTier()) {
+            errors.AddError("MoveToTier is supported only for row tables");
+            return false;
+        }
+    }
     if (!AppDataVerified().FeatureFlags.GetEnableTieringInColumnShard()) {
         for (const auto& tier : ttl.GetTiers()) {
             if (tier.HasEvictToExternalStorage()) {

@@ -58,6 +58,7 @@
 
 #include <google/protobuf/util/message_differencer.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/guid.h>
 #include <util/generic/ptr.h>
 #include <util/generic/queue.h>
@@ -1052,7 +1053,15 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
 
     bool HasTTLSettings() const { return TableDescription.HasTTLSettings(); }
     const NKikimrSchemeOp::TTTLSettings& TTLSettings() const { return TableDescription.GetTTLSettings(); }
-    bool IsTTLEnabled() const { return HasTTLSettings() && TTLSettings().HasEnabled(); }
+    bool IsTTLEnabled() const {
+        if (!HasTTLSettings() || !TTLSettings().HasEnabled()) {
+            return false;
+        }
+        const auto& settings = TTLSettings().GetEnabled();
+        return !settings.TiersSize() || AnyOf(settings.GetTiers(), [](const auto& tier) {
+            return tier.HasDelete();
+        });
+    }
 
     NKikimrSchemeOp::TTTLSettings& MutableTTLSettings() {
         TTLColumnId.Clear();
@@ -1203,6 +1212,7 @@ public:
         bool EnableColumnStatistics = false;
         bool EnableGeneratedStored = false;
         bool EnableGeneratedVirtual = false;
+        bool EnableDataTiering = false;
     };
 
     static TAlterDataPtr CreateAlterData(
@@ -1212,7 +1222,7 @@ public:
         const TSchemeLimits& limits, const TSubDomainInfo& subDomain,
         const TCreateAlterDataFeatureFlags& featureFlags,
         TString& errStr, const THashSet<TString>& localSequences = {},
-        bool allowReplicationMode = false);
+        bool allowReplicationMode = false, bool tieringPolicySpecified = false);
 
     static ui32 ShardsToCreate(const NKikimrSchemeOp::TTableDescription& descr) {
         if (descr.HasUniformPartitionsCount()) {
@@ -4866,11 +4876,21 @@ struct TTestShardSetInfo : public TSimpleRefCount<TTestShardSetInfo> {
     {}
 };
 
+// Resolve request names and validate the policy against the final table schema.
+// tieringPolicySpecified distinguishes an explicit replacement from inheritance.
+bool PrepareTieringPolicy(NKikimrSchemeOp::TPartitionConfig& config,
+    const NKikimrSchemeOp::TTTLSettings* ttl,
+    bool tieringPolicySpecified,
+    const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
+    const TMap<ui32, TTableInfo::TColumn>& alterColumns,
+    const THashMap<TString, ui32>& colName2Id,
+    TString& errStr);
+
 bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
     const THashMap<TString, ui32>& colName2Id,
-    const TSubDomainInfo& subDomain, bool disablePgCompatibility, TString& errStr);
+    const TSubDomainInfo& subDomain, bool disablePgCompatibility, bool enableDataTiering, TString& errStr);
 
 /**
  * Check if the given detailed metrics settings (for a table) are valid.

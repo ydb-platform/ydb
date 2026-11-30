@@ -3,6 +3,8 @@
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr {
 namespace NSchemeShard {
 
@@ -21,7 +23,7 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
     const THashMap<TString, ui32>& colName2Id,
-    const TSubDomainInfo& subDomain, bool disablePgCompatibility, TString& errStr)
+    const TSubDomainInfo& subDomain, bool disablePgCompatibility, bool enableDataTiering, TString& errStr)
 {
     using TTtlProto = NKikimrSchemeOp::TTTLSettings;
 
@@ -100,16 +102,32 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
             return false;
         }
 
-        const auto expireAfter = GetExpireAfter(enabled, false);
-        if (expireAfter.IsFail()) {
-            errStr = expireAfter.GetErrorMessage();
-            return false;
+        for (const auto& tier : enabled.GetTiers()) {
+            if (tier.HasMoveToTier() && !enableDataTiering) {
+                errStr = "Data tiering is not enabled";
+                return false;
+            }
+            if (tier.HasEvictToExternalStorage()) {
+                errStr = "Only DELETE via TTL is allowed for row-oriented tables";
+                return false;
+            }
         }
 
-        const TInstant now = TInstant::Now();
-        if (expireAfter->Seconds() > now.Seconds()) {
-            errStr = Sprintf("TTL should be less than %" PRIu64 " seconds (%" PRIu64 " days, %" PRIu64 " years). The ttl behaviour is undefined before 1970.", now.Seconds(), now.Days(), now.Days() / 365);
-            return false;
+        const bool hasDelete = !enabled.TiersSize() || AnyOf(enabled.GetTiers(), [](const auto& tier) {
+            return tier.HasDelete();
+        });
+        if (hasDelete) {
+            const auto expireAfter = GetExpireAfter(enabled, enableDataTiering);
+            if (expireAfter.IsFail()) {
+                errStr = expireAfter.GetErrorMessage();
+                return false;
+            }
+
+            const TInstant now = TInstant::Now();
+            if (expireAfter->Seconds() > now.Seconds()) {
+                errStr = Sprintf("TTL should be less than %" PRIu64 " seconds (%" PRIu64 " days, %" PRIu64 " years). The ttl behaviour is undefined before 1970.", now.Seconds(), now.Days(), now.Days() / 365);
+                return false;
+            }
         }
 
         if (enabled.HasSysSettings()) {

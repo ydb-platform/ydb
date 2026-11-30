@@ -5,7 +5,6 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/blobstorage/base/common_latency_hist_bounds.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
-#include <ydb/core/util/stlog.h>
 
 #if defined(__linux__)
 #include <unistd.h>
@@ -75,6 +74,24 @@ namespace NKikimr::NDDisk {
             }
             SendReply(*ev, std::move(result));
             return;
+        }
+        if constexpr (requires { record.GetInstruction(); }) {
+            // The fan-out actor reads the payload before forwarding; reject a PayloadId that does not
+            // refer to an attached payload instead of throwing from TEventPB::GetPayload().
+            const TWriteInstruction instr(record.GetInstruction());
+            if (instr.PayloadId && *instr.PayloadId >= ev->Get()->GetPayloadCount()) {
+                const TString errorReason = TStringBuilder() << "payload id is out of range: PayloadId="
+                    << *instr.PayloadId << ", payloadCount=" << ev->Get()->GetPayloadCount();
+                YDB_LOG_DEBUG("TDDiskActor::HandlePersistentBufferWriteRequest validation failed",
+                    {"reason", errorReason},
+                    {"DDiskId", DDiskId},
+                    {"evType", ev->GetTypeRewrite()},
+                    {"sender", ev->Sender},
+                    {"cookie", ev->Cookie},
+                    {"ICSession", ev->InterconnectSession});
+                RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST, errorReason);
+                return;
+            }
         }
         if constexpr (requires { record.ChecksumsSize(); record.GetSelector(); }) {
             if (!Config.EnableChecksums) {

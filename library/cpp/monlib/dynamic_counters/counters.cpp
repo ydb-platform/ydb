@@ -11,6 +11,10 @@ namespace {
         return dynamic_cast<TDynamicCounters*>(ptr.Get());
     }
 
+    TExpiringCounters* AsExpiringCounters(const TIntrusivePtr<TCountableBase>& ptr) {
+        return dynamic_cast<TExpiringCounters*>(ptr.Get());
+    }
+
     TCounterForPtr* AsCounter(const TIntrusivePtr<TCountableBase>& ptr) {
         return dynamic_cast<TCounterForPtr*>(ptr.Get());
     }
@@ -40,7 +44,7 @@ namespace {
     }
 
     bool IsExpiringCounter(const TIntrusivePtr<TCountableBase>& ptr) {
-        return AsExpiringCounter(ptr) != nullptr || AsExpiringHistogramCounter(ptr) != nullptr;
+        return AsExpiringCounter(ptr) != nullptr || AsExpiringHistogramCounter(ptr) != nullptr || AsExpiringCounters(ptr) != nullptr;
     }
 }
 
@@ -138,7 +142,8 @@ void TDynamicCounters::RemoveSubgroupChain(const std::vector<std::pair<TString, 
     for (size_t i = chain.size(); i-- && basePointers[i]->RemoveSubgroup(chain[i].first, chain[i].second); ) {}
 }
 
-TIntrusivePtr<TDynamicCounters> TDynamicCounters::GetSubgroup(const TString& name, const TString& value) {
+template<bool expiring>
+TIntrusivePtr<TDynamicCounters> TDynamicCounters::GetSubgroupImpl(const TString& name, const TString& value) {
     auto res = FindSubgroup(name, value);
     if (!res) {
         auto g = LockForUpdate("GetSubgroup", name, value);
@@ -146,11 +151,24 @@ TIntrusivePtr<TDynamicCounters> TDynamicCounters::GetSubgroup(const TString& nam
         if (const auto it = Counters.lower_bound(key); it != Counters.end() && it->first == key) {
             res = AsGroupRef(it->second);
         } else {
-            res = MakeIntrusive<TDynamicCounters>(this);
+            if constexpr (expiring) {
+                res = MakeIntrusive<TExpiringCounters>(this);
+                AtomicIncrement(ExpiringCount);
+            } else {
+                res = MakeIntrusive<TDynamicCounters>(this);
+            }
             Counters.emplace_hint(it, key, res);
         }
     }
     return res;
+}
+
+TIntrusivePtr<TDynamicCounters> TDynamicCounters::GetSubgroup(const TString& name, const TString& value) {
+    return GetSubgroupImpl<false>(name, value);
+}
+
+TIntrusivePtr<TDynamicCounters> TDynamicCounters::GetExpiringSubgroup(const TString& name, const TString& value) {
+    return GetSubgroupImpl<true>(name, value);
 }
 
 TIntrusivePtr<TDynamicCounters> TDynamicCounters::FindSubgroup(const TString& name) const {

@@ -10,8 +10,10 @@ namespace NKikimr::NDataShard {
 
 IDataShardChangeCollector::TChange TDataShard::PersistChecksumRecord(NIceDb::TNiceDb& db, TChangeRecord::EKind kind, TRowVersion version,
     const TPathId& tableId, ui64 schemaVersion, const TPathId& streamId, TString body) {
+    // Reserve the following PQ sequence number for a possible checkpoint invalidation.
+    const ui64 order = AllocateChangeRecordOrder(db, kind == TChangeRecord::EKind::CdcChecksumCheckpoint ? 2 : 1);
     auto record = TChangeRecordBuilder(kind)
-                      .WithOrder(AllocateChangeRecordOrder(db))
+                      .WithOrder(order)
                       .WithGroup(0)
                       .WithStep(version.Step)
                       .WithTxId(version.TxId)

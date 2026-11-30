@@ -23,6 +23,7 @@ void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& change
 class TController::TTxAssignTxId: public TTxBase {
     THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
+    ui64 CommitIntervalMs = 0;
 
     void Reply(const TVector<ui64>& pendingWriteTxIds) {
         auto it = Self->PendingTxId.begin();
@@ -37,6 +38,9 @@ class TController::TTxAssignTxId: public TTxBase {
 
                 auto& item = *ev->Record.AddVersionTxIds();
                 it->first.ToProto(item.MutableVersion());
+                if (CommitIntervalMs) {
+                    TRowVersion(it->first.Step - CommitIntervalMs, 0).ToProto(item.MutableBegin());
+                }
                 item.SetTxId(writeTxId);
             }
 
@@ -65,6 +69,9 @@ public:
         if (replication && Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
             Self->PendingTxId.clear();
             return true;
+        }
+        if (replication) {
+            CommitIntervalMs = replication->GetConfig().GetConsistencySettings().GetGlobal().GetCommitIntervalMilliSeconds();
         }
 
         NIceDb::TNiceDb db(txc.DB);
@@ -96,7 +103,7 @@ public:
 
         Self->TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = Self->PendingTxId.size();
         Self->TabletCounters->Simple()[COUNTER_ALLOCATED_TX_IDS] = Self->AllocatedTxIds->Count();
-        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetAssignedTxIds().size();
+        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetOpenWriteTxs().size();
 
         if (Self->ReplicationsWithSourceOffsetMismatch.empty()) {
             for (auto& [nodeId, ev] : Result) {

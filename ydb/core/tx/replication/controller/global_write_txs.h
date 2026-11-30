@@ -63,6 +63,7 @@ public:
     void ConfirmWriteTxCommit(ui64 writeTxId);
 
     const TMap<TRowVersion, ui64>& GetAssignedTxIds() const;
+    TVector<TAssignedWriteTx> GetOpenWriteTxs() const;
     TGlobalWriteTxsDiff ExtractChanges();
 
 private:
@@ -72,7 +73,9 @@ private:
     bool CoverOverflowVersions(
         const TRowVersion& lastOverflowVersion,
         const TIndexBuilds& indexBuilds);
+    size_t CountOpenWriteTxs() const;
     std::optional<TAssignedWriteTx> OpenWriteTx(const TRowVersion& version);
+    TAssignedWriteTx ExtendWriteTx(ui64 writeTxId, const TRowVersion& version);
     TAssignedWriteTx ExtendLastWriteTx(const TRowVersion& version);
     void InsertWriteTx(const TRowVersion& version, ui64 writeTxId);
     void EraseWriteTx(const TRowVersion& version);

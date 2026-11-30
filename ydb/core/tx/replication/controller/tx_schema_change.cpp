@@ -606,10 +606,11 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 // DDL. Keep the IDs globally assigned so the next ordinary
                 // commit remains an idempotent all-target operation.
                 barrier.Phase = ESchemaBarrierPhase::FlushingTarget;
-                barrier.TargetFlushTxIds.reserve(Self->GlobalWriteTxs.GetAssignedTxIds().size());
-                for (const auto& [_, writeTxId] : Self->GlobalWriteTxs.GetAssignedTxIds()) {
-                    barrier.TargetFlushTxIds.push_back(writeTxId);
-                    flushTxIds.AddWriteTxIds(writeTxId);
+                const auto openWriteTxs = Self->GlobalWriteTxs.GetOpenWriteTxs();
+                barrier.TargetFlushTxIds.reserve(openWriteTxs.size());
+                for (const auto& writeTx : openWriteTxs) {
+                    barrier.TargetFlushTxIds.push_back(writeTx.WriteTxId);
+                    flushTxIds.AddWriteTxIds(writeTx.WriteTxId);
                 }
                 StartTargetFlush = !Self->CommittingTxId;
             } else {
@@ -1029,9 +1030,9 @@ public:
             barrier.TargetFlushTxIds.clear();
             barrier.NextTargetFlushTxId = 0;
             NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-            for (const auto& [_, writeTxId] : Self->GlobalWriteTxs.GetAssignedTxIds()) {
-                barrier.TargetFlushTxIds.push_back(writeTxId);
-                flushTxIds.AddWriteTxIds(writeTxId);
+            for (const auto& writeTx : Self->GlobalWriteTxs.GetOpenWriteTxs()) {
+                barrier.TargetFlushTxIds.push_back(writeTx.WriteTxId);
+                flushTxIds.AddWriteTxIds(writeTx.WriteTxId);
             }
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),

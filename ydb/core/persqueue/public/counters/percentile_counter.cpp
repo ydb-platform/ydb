@@ -15,9 +15,14 @@ TMultiCounter::TMultiCounter(::NMonitoring::TDynamicCounterPtr counters,
                              const TVector<TString>& counter_names,
                              bool deriv,
                              const TString& name,
-                             bool expiring)
+                             bool expiring,
+                             bool exportCounters)
     : Value(0)
 {
+    if (!exportCounters) {
+        return;
+    }
+
     AFL_ENSURE(counters);
 
     for (const auto& counter : counter_names) {
@@ -67,14 +72,14 @@ TMultiCounter::operator bool() {
 TPercentileCounter::TPercentileCounter(
         TIntrusivePtr<::NMonitoring::TDynamicCounters> counters, const TVector<NPersQueue::TPQLabelsInfo>& labels,
         const TVector<std::pair<TString, TString>>& subgroups, const TString& sensor,
-        const TVector<std::pair<ui64, TString>>& intervals, const bool deriv, bool expiring
+        const TVector<std::pair<ui64, TString>>& intervals, const bool deriv, bool expiring, bool exportCounters
 ) {
     AFL_ENSURE(!intervals.empty());
     Counters.reserve(intervals.size());
     Ranges.reserve(intervals.size());
     for (auto& interval : intervals) {
         Ranges.push_back(interval.first);
-        Counters.push_back(TMultiCounter(counters, labels, subgroups, {interval.second}, deriv, sensor, expiring));
+        Counters.push_back(TMultiCounter(counters, labels, subgroups, {interval.second}, deriv, sensor, expiring, exportCounters));
     }
     Ranges.back() = Max<ui64>();
 }
@@ -109,7 +114,7 @@ TPercentileCounter::operator bool() {
 
 NKikimr::NPQ::TPercentileCounter CreateSLIDurationCounter(
         TIntrusivePtr<::NMonitoring::TDynamicCounters> counters, TVector<NPersQueue::TPQLabelsInfo> aggr, const TString name, ui32 border,
-        TVector<ui32> durations
+        TVector<ui32> durations, bool exportCounters
 ) {
     bool found = false;
     for (auto it = durations.begin(); it != durations.end(); ++it) {
@@ -129,7 +134,8 @@ NKikimr::NPQ::TPercentileCounter CreateSLIDurationCounter(
     for (auto& dur : durations) {
         buckets.emplace_back(dur, TStringBuilder() << dur << "ms");
     }
-    return NKikimr::NPQ::TPercentileCounter(counters->GetSubgroup("sensor", name), aggr, {}, "Duration", buckets, true, false);
+    auto subgroup = exportCounters ? counters->GetSubgroup("sensor", name) : nullptr;
+    return NKikimr::NPQ::TPercentileCounter(subgroup, aggr, {}, "Duration", buckets, true, false, exportCounters);
 }
 
 TPartitionCounterWrapper::TPartitionCounterWrapper(NKikimr::NPQ::TMultiCounter&& counter, bool isSupportivePartition, bool doReport) {

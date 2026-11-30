@@ -202,6 +202,56 @@ struct TPreCboFixture {
 
 } // namespace
 
+Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
+    Y_UNIT_TEST(ReusesFragmentsOnlyWithinOneCacheGeneration) {
+        TPreCboFixture f(true);
+        auto setEnabled = [&](bool enabled) {
+            auto event = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            event->Record.MutableConfig()->MutableFeatureFlags()->SetEnableKqpPeepholeCache(enabled);
+            f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, event.Release()));
+            UNIT_ASSERT(f.Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(f.Edge, TDuration::Seconds(30)));
+        };
+        setEnabled(true);
+
+        struct TFragment : TPeepholeResult {
+            ui64 ByteSize() const override { return 1; }
+        };
+        TVector<bool> hits;
+        std::weak_ptr<const TPeepholeResult> lastFragment;
+        f.RboHook = [&](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
+            Y_ENSURE(input.PeepholeLookup, "Peephole lookup did not reach new RBO");
+            const TString key = "shared-fragment";
+            auto fragment = input.PeepholeLookup->Find(key);
+            hits.push_back(bool(fragment));
+            if (!fragment) {
+                fragment = std::make_shared<TFragment>();
+                output.NewPeephole.emplace(key, fragment);
+            }
+            lastFragment = fragment;
+        };
+
+        // Hold an unpublished fragment across a cache restart.
+        f.Send();
+        f.Hold();
+        UNIT_ASSERT(!lastFragment.expired());
+        setEnabled(false);
+        setEnabled(true);
+        f.Release();
+        f.Receive(false);
+        UNIT_ASSERT(lastFragment.expired());
+
+        // Two different queries in the new generation share exactly the same fragment.
+        f.Send("root@builtin", nullptr, "SELECT id FROM `/Root/foo` WHERE id > 1;");
+        const auto uid = f.Receive(false)->Uid;
+        const auto fresh = lastFragment.lock();
+        UNIT_ASSERT(fresh);
+        f.Send("root@builtin", nullptr, "SELECT name FROM `/Root/foo` WHERE id > 1;");
+        UNIT_ASSERT_VALUES_UNEQUAL(f.Receive(false)->Uid, uid);
+        UNIT_ASSERT_EQUAL(hits, (TVector<bool>{false, false, true}));
+        UNIT_ASSERT_EQUAL(lastFragment.lock(), fresh);
+    }
+}
+
 Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
     Y_UNIT_TEST(NativeFrontendReusesPhysicalPlan) {

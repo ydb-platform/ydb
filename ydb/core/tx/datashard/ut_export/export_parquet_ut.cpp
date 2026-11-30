@@ -164,8 +164,6 @@ namespace {
         return fileData;
     }
 
-<<<<<<< HEAD
-=======
     THolder<NExportScan::IBuffer> CreateParquetBuffer(TS3ExportBufferSettings bufferSettings, ui64 rowGroupSize, ui64 rowGroupBytes) {
         TParquetExportSettings parquetSettings;
         parquetSettings
@@ -189,59 +187,6 @@ namespace {
 
         const auto buffer = CreateParquetBuffer(std::move(bufferSettings), rowGroupSize, rowGroupBytes);
         return CollectRows(*buffer, rows);
-    }
-
-    TString ExportIntervalUuidDyNumberToParquet(EParquetExportSettings settings) {
-        TTestActorRuntime runtime;
-        runtime.Initialize(TAppPrepare().Unwrap());
-
-        TString fileData;
-        const i64 intervalUs = 1000000;
-        const ui8 uuidBytes[16] = {
-            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4,
-            0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00,
-        };
-
-        const TString dyNumber = ".314e1";
-
-        auto produce = [&]() {
-            IExport::TTableColumns columns;
-            columns[0] = TUserTable::TUserColumn(NScheme::TTypeInfo(NScheme::NTypeIds::Uint32), "", "key", true);
-            columns[1] = TUserTable::TUserColumn(NScheme::TTypeInfo(NScheme::NTypeIds::Interval), "", "ival", false);
-            columns[2] = TUserTable::TUserColumn(NScheme::TTypeInfo(NScheme::NTypeIds::Uuid), "", "uid", false);
-            columns[3] = TUserTable::TUserColumn(NScheme::TTypeInfo(NScheme::NTypeIds::DyNumber), "", "dyn", false);
-
-            NKikimrSchemeOp::TBackupTask task;
-            ConfigureParquetBackupTask(task, settings, /*rowGroupSize=*/1);
-
-            TS3Export exportTask(task, columns);
-            THolder<NExportScan::IBuffer> buffer(exportTask.CreateBuffer());
-            Y_ENSURE(buffer, "CreateBuffer returned null");
-
-            buffer->ColumnsOrder({0, 1, 2, 3});
-
-            NTable::IScan::TRow row;
-            row.Init(4);
-            row.Set(0, NKikimr::NTable::ECellOp::Set, NKikimr::TCell::Make<ui32>(1));
-            row.Set(1, NKikimr::NTable::ECellOp::Set, NKikimr::TCell::Make(intervalUs));
-            row.Set(2, NKikimr::NTable::ECellOp::Set, NKikimr::TCell(reinterpret_cast<const char*>(uuidBytes), sizeof(uuidBytes)));
-            row.Set(3, NKikimr::NTable::ECellOp::Set, NKikimr::TCell(dyNumber.data(), dyNumber.size()));
-            Y_ENSURE(buffer->Collect(row), "Collect failed: " << buffer->GetError());
-
-            NExportScan::IBuffer::TStats stats;
-            THolder<NActors::IEventBase> event(buffer->PrepareEvent(true, stats));
-            Y_ENSURE(event, "PrepareEvent returned null: " << buffer->GetError());
-
-            auto* evBuffer = dynamic_cast<TEvExportScan::TEvBuffer<TBuffer>*>(event.Get());
-            Y_ENSURE(evBuffer, "Unexpected event type");
-            fileData.assign(evBuffer->Buffer.Data(), evBuffer->Buffer.Size());
-        };
-
-        const auto edge = runtime.AllocateEdgeActor();
-        runtime.Register(new TCbActor(produce, edge));
-        runtime.GrabEdgeEventRethrow<NActors::TEvents::TEvWakeup>(edge);
-
-        return fileData;
     }
 
     TString RowGroupRows(const TString& data) {
@@ -344,7 +289,6 @@ namespace {
         return result;
     }
 
->>>>>>> 77b0e637255 (32 Mb per row group export limit (#54568))
 } // namespace
 
 Y_UNIT_TEST_SUITE(ExportParquetTest) {

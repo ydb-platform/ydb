@@ -5777,6 +5777,12 @@ void TPersQueue::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const T
     }
 }
 
+void TPersQueue::Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, const TActorContext& ctx) {
+    if (ReadBalancerActorId) {
+        ctx.Send(ReadBalancerActorId, ev->Release().Release());
+    }
+}
+
 void TPersQueue::Handle(TEvPQ::TBroadcastPartitionError::TPtr& ev, const TActorContext& ctx) {
     const TEvPQ::TBroadcastPartitionError& event = *ev->Get();
     for (auto& [partitionId, partitionInfo] : Partitions) {
@@ -6108,6 +6114,7 @@ bool TPersQueue::HandleHook(STFUNC_SIG)
         HFuncTraced(TEvMediatorTimecast::TEvRegisterTabletResult, Handle);
         HFuncTraced(TEvPQ::TEvCheckPartitionStatusRequest, Handle);
         HFuncTraced(TEvPQ::TEvPartitionScaleStatusChanged, Handle);
+        HFuncTraced(TEvPQ::TEvApplyReplicationConfig, Handle);
         HFuncTraced(TEvPQ::TBroadcastPartitionError, Handle);
         hFuncTraced(NLongTxService::TEvLongTxService::TEvLockStatus, Handle);
         HFuncTraced(TEvPQ::TEvReadingPartitionStatusRequest, Handle);

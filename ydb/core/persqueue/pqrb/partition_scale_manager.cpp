@@ -57,7 +57,7 @@ void TPartitionScaleManager::HandleScaleStatusChange(const ui32 partitionId, NKi
 
 void TPartitionScaleManager::TrySendScaleRequest(const TActorContext& ctx) {
     TInstant delayDeadline = LastResponseTime + RequestTimeout;
-    if (DatabasePath.empty() || RequestInflight || delayDeadline > ctx.Now()) {
+    if (!BalancerConfig.ScalingEnabled || DatabasePath.empty() || RequestInflight || delayDeadline > ctx.Now()) {
         return;
     }
 
@@ -79,6 +79,25 @@ void TPartitionScaleManager::TrySendScaleRequest(const TActorContext& ctx) {
         splitMergeRequest.Merge,
         splitMergeRequest.SetBoundary,
         ctx.SelfID
+    ));
+}
+
+void TPartitionScaleManager::TrySendConfigUpdate(NKikimrPQ::TPQTabletConfig config, const TActorContext& ctx) {
+    if (DatabasePath.empty() || RequestInflight || LastResponseTime + RequestTimeout > ctx.Now()) {
+        return;
+    }
+
+    RequestInflight = true;
+    LOG_D("Send replicated config update", {"version", config.GetReplicatedConfigVersion()});
+    CurrentScaleRequest = ctx.Register(new TPartitionScaleRequest(
+        TopicName,
+        TopicPath,
+        DatabasePath,
+        BalancerConfig.PathId,
+        BalancerConfig.PathVersion,
+        {}, {}, {},
+        ctx.SelfID,
+        MakeMaybe(std::move(config))
     ));
 }
 
@@ -345,13 +364,18 @@ TPartitionScaleManager::TBuildSplitScaleRequestResult TPartitionScaleManager::Bu
     }
 }
 
+bool TPartitionScaleManager::IsRequestInflight() const {
+    return RequestInflight;
+}
+
 void TPartitionScaleManager::HandleScaleRequestResult(TPartitionScaleRequest::TEvPartitionScaleRequestDone::TPtr& ev, const TActorContext& ctx) {
     RequestInflight = false;
     CurrentScaleRequest = {};
     LastResponseTime = ctx.Now();
     auto result = ev->Get();
     LOG_D("HandleScaleRequestResult scale request", {"result", result->Status});
-    if (result->Status == TEvTxUserProxy::TResultStatus::ExecComplete) {
+    if (result->Status == TEvTxUserProxy::TResultStatus::ExecComplete
+        || result->Status == TEvTxUserProxy::TResultStatus::ExecAlready) {
         RequestTimeout = TDuration::Zero();
         Backoff.Reset();
         TrySendScaleRequest(ctx);

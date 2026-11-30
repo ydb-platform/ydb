@@ -1236,7 +1236,8 @@ private:
     void ScheduleNegativeReply(const TTransaction& tx);
     void ScheduleNegativeReply(const TMessage& msg);
 
-    void SendOffsetsToReplicationConsumer(const TActorContext& ctx, TConstArrayRef<const TUserInfo*> userInfos = {});
+    void SendDataToReplicationConsumers(const TActorContext& ctx, bool sendSchema = true,
+                                       TConstArrayRef<const TUserInfo*> userInfos = {});
     TDuration GetOffsetsSnapshotSendInterval(const TActorContext& ctx) const;
     void RestoreReadSessionActor(TUserInfo& userInfo, const TString& sessionId,
                                 const TActorId& readSessionActor, const TActorContext& ctx);

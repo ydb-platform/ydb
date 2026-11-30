@@ -36,6 +36,7 @@ private:
             , PathVersion(version)
             , MaxActivePartitions(config.GetPartitionStrategy().GetMaxPartitionCount())
             , MinActivePartitions(config.GetPartitionStrategy().GetMinPartitionCount())
+            , ScalingEnabled(SplitMergeEnabled(config))
             , CurPartitions(std::count_if(config.GetAllPartitions().begin(), config.GetAllPartitions().end(), [](auto& p) {
                 return p.GetStatus() != NKikimrPQ::ETopicPartitionStatus::Inactive;
             })) {
@@ -45,6 +46,7 @@ private:
         int PathVersion;
         ui64 MaxActivePartitions;
         ui64 MinActivePartitions;
+        bool ScalingEnabled;
         ui64 CurPartitions;
     };
 
@@ -70,6 +72,8 @@ public:
     std::expected<void, std::string> HandleMirrorTopicDescriptionResult(TEvPQ::TEvMirrorTopicDescription::TPtr& ev, const TActorContext& ctx);
 
     void TrySendScaleRequest(const TActorContext& ctx);
+    void TrySendConfigUpdate(NKikimrPQ::TPQTabletConfig config, const TActorContext& ctx);
+    bool IsRequestInflight() const;
     void UpdateBalancerConfig(ui64 pathId, int version, const NKikimrPQ::TPQTabletConfig& config);
     void UpdateDatabasePath(const TString& dbPath, const TActorContext& ctx);
     void Die(const TActorContext& ctx);

@@ -12,6 +12,8 @@
 #include <ydb/public/sdk/cpp/src/client/topic/common/replication.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT Service
 
 #define PQ_ENSURE(condition, ...) YDB_LOG_ENSURE(condition, \
@@ -107,6 +109,7 @@ TMirrorer::TMirrorer(
     , ConfirmedEndOffset(endOffset)
     , OffsetToRead(endOffset)
     , Config(config)
+    , ReplicationEnabled(config.GetMirrorConsumerOffsets())
 {
     Counters.Populate(counters);
     Counters.ResetCounters();
@@ -459,6 +462,7 @@ void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, co
     );
     if (!equalConfigs || !equalPathsContext) {
         Config = tabletConfig.GetPartitionConfig().GetMirrorFrom();
+        ReplicationEnabled = Config.GetMirrorConsumerOffsets();
         LOG_N("Changing config");
 
         StartInit(ctx);
@@ -532,9 +536,16 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
         LOG_W("Split-merge operation has no child partitions");
         return;
     }
+    if (ReplicationEnabled && !SplitVersion) {
+        LOG_D("Postpone split-merge event until split version is known");
+        return;
+    }
     THolder request = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>();
     request->Record.SetPartitionId(Partition);
     request->Record.SetScaleStatus(NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    if (SplitVersion) {
+        request->Record.SetSplitVersion(*SplitVersion);
+    }
     auto* relation = request->Record.MutableParticipatingPartitions();
     for (const auto& p : EndPartitionSessionEvent->GetChildPartitionIds()) {
         relation->AddChildPartitionIds(p);
@@ -544,7 +555,7 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
 }
 
 void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
-    if (OffsetsByConsumers.empty() && !MirroredOffsetToSend) {
+    if (OffsetsByConsumers.empty() && !MirroredOffsetToSend && !NewTabletConfig) {
         return;
     }
 
@@ -558,7 +569,7 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         offsetsByConsumersToSend[consumer] = offsetToSend;
     }
 
-    if (offsetsByConsumersToSend.empty() && !MirroredOffsetToSend.Defined()) {
+    if (offsetsByConsumersToSend.empty() && !MirroredOffsetToSend && !NewTabletConfig) {
         return;
     }
 
@@ -573,16 +584,22 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         }
     }
 
-    LOG_D("Sending replication data to consumers",
-        {"offsetsByConsumersToSend", FormatOffsetsByConsumers(offsetsByConsumersToSend)},
-        {"ReplicatedOffsetsByConsumers", FormatOffsetsByConsumers(ReplicatedOffsetsByConsumers)},
-        {"OffsetsByConsumers", FormatOffsetsByConsumers(OffsetsByConsumers)},
-        {"MirroredOffsetToSend", MirroredOffsetToSend ? ToString(*MirroredOffsetToSend) : "none"});
+    if (NewTabletConfig) {
+        event->TabletConfig = std::move(*NewTabletConfig);
+        NewTabletConfig = Nothing();
+    }
 
     if (MirroredOffsetToSend) {
         event->MirroredOffset = *MirroredOffsetToSend;
         MirroredOffsetToSend = Nothing();
     }
+
+    LOG_D("Sending replication data to consumers",
+        {"offsetsByConsumersToSend", FormatOffsetsByConsumers(offsetsByConsumersToSend)},
+        {"ReplicatedOffsetsByConsumers", FormatOffsetsByConsumers(ReplicatedOffsetsByConsumers)},
+        {"OffsetsByConsumers", FormatOffsetsByConsumers(OffsetsByConsumers)},
+        {"MirroredOffsetToSend", event->MirroredOffset ? ToString(*event->MirroredOffset) : "none"},
+        {"NewTabletConfig", event->TabletConfig ? event->TabletConfig->DebugString() : "none"});
 
     ctx.Send(PartitionActor, event.Release());
 }
@@ -790,6 +807,33 @@ void TMirrorer::TryUpdateWriteTimetsamp(const TActorContext &ctx) {
     ctx.Send(TabletActorId, request.Release());
 }
 
+void TMirrorer::UpdateSplitVersion(const NKikimrPQ::TPQTabletConfig& config) {
+    const auto& partitions = config.GetPartitions();
+    const auto partition = std::find_if(partitions.begin(), partitions.end(), [this](const auto& partition) {
+        return partition.GetPartitionId() == Partition;
+    });
+    if (partition == partitions.end() || partition->ChildPartitionIdsSize() == 0) {
+        return;
+    }
+
+    TMaybe<ui64> splitVersion;
+    const auto& allPartitions = config.GetAllPartitions();
+    for (const auto childId : partition->GetChildPartitionIds()) {
+        const auto child = std::find_if(allPartitions.begin(), allPartitions.end(), [childId](const auto& partition) {
+            return partition.GetPartitionId() == childId;
+        });
+        if (child == allPartitions.end() || !child->HasCreateVersion() || child->GetCreateVersion() == 0) {
+            return;
+        }
+        if (splitVersion && *splitVersion != child->GetCreateVersion()) {
+            return;
+        }
+        splitVersion = child->GetCreateVersion();
+    }
+
+    SplitVersion = splitVersion;
+}
+
 void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage>&& messages) {
     for (auto& msg : messages) {
         ui64 offset = msg.GetOffset();
@@ -801,6 +845,10 @@ void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceive
 
                 for (const auto& [consumer, offset] : replicationData.GetOffsetsByConsumers()) {
                     OffsetsByConsumers[consumer] = offset;
+                }
+                if (replicationData.HasConfig()) {
+                    UpdateSplitVersion(replicationData.GetConfig());
+                    NewTabletConfig = std::move(*replicationData.MutableConfig());
                 }
             } else {
                 LOG_E("Failed to parse replication service message", {"payloadSize", msg.GetData().size()});

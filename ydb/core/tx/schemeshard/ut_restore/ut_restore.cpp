@@ -7546,6 +7546,48 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestGetImport(runtime, txId, "/MyRoot");
     }
 
+    Y_UNIT_TEST_FLAG(ViewImportWithOptionalSqlBackup, EnableSqlBackup) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        UNIT_ASSERT(runtime.GetAppData().SqlBackupProvider);
+        if (!EnableSqlBackup) {
+            runtime.GetAppData().SqlBackupProvider = nullptr;
+        }
+
+        THashMap<TString, TTestDataWithScheme> bucketContent;
+        bucketContent.emplace("/view", GenerateTestData({
+            EPathTypeView,
+            R"(
+                -- backup root: "/MyRoot"
+                CREATE VIEW IF NOT EXISTS `view` WITH security_invoker = TRUE AS SELECT 1;
+            )"
+        }));
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(ConvertTestData(bucketContent), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        const ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_prefix: "view" destination_path: "/MyRoot/view" }
+            }
+        )", port));
+        env.TestWaitNotification(runtime, importId);
+
+        const auto result = TestGetImport(runtime, importId, "/MyRoot",
+            EnableSqlBackup ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::CANCELLED);
+        if (EnableSqlBackup) {
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/view"), {NLs::Finished, NLs::IsView});
+        } else {
+            UNIT_ASSERT_STRING_CONTAINS(result.GetResponse().GetEntry().DebugString(),
+                "SQL object import/export is not supported");
+        }
+    }
+
     Y_UNIT_TEST_FLAG(ShouldImportInvalidView, EnableDataShardDirectPartImport) {
         TTestBasicRuntime runtime;
         auto options = TTestEnvOptions()

@@ -339,6 +339,38 @@ namespace {
 
     class TExportFixture : public NUnitTest::TBaseFixture {
     public:
+        void ViewExportWithOptionalSqlBackup(bool enableSqlBackup) {
+            Env();
+            auto& runtime = Runtime();
+            runtime.GetAppData().FeatureFlags.SetEnableViewExport(true);
+            UNIT_ASSERT(runtime.GetAppData().SqlBackupProvider);
+            if (!enableSqlBackup) {
+                runtime.GetAppData().SqlBackupProvider = nullptr;
+            }
+
+            ui64 txId = 100;
+            TestCreateView(runtime, ++txId, "/MyRoot", R"(
+                Name: "View" QueryText: "SELECT 1"
+            )");
+            Env().TestWaitNotification(runtime, txId);
+
+            TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                ExportToS3Settings {
+                    endpoint: "localhost:%d"
+                    scheme: HTTP
+                    items { source_path: "/MyRoot/View" destination_prefix: "view" }
+                }
+            )", S3Port()));
+            Env().TestWaitNotification(runtime, txId);
+
+            const auto result = TestGetExport(runtime, txId, "/MyRoot",
+                enableSqlBackup ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::CANCELLED);
+            if (!enableSqlBackup) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetResponse().GetEntry().DebugString(),
+                    "SQL object import/export is not supported");
+            }
+        }
+
         void RunS3(const TVector<TString>& tables, const TString& requestTpl, Ydb::StatusIds::StatusCode expectedStatus = Ydb::StatusIds::SUCCESS, bool checkS3FilesExistence = true) {
             auto requestStr = Sprintf(requestTpl.c_str(), S3Port());
             NKikimrExport::TCreateExportRequest request;
@@ -2346,6 +2378,14 @@ namespace {
 } // anonymous
 
 Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
+    Y_UNIT_TEST(ViewExportWithSqlBackup) {
+        ViewExportWithOptionalSqlBackup(true);
+    }
+
+    Y_UNIT_TEST(ViewExportWithoutSqlBackup) {
+        ViewExportWithOptionalSqlBackup(false);
+    }
+
     Y_UNIT_TEST(CompletionMarkerDestination) {
         struct TCase {
             TString Destination;

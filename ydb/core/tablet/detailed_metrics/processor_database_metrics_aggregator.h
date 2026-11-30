@@ -20,9 +20,12 @@ namespace NKikimr {
             bool isFollowerRole,
             const NProtoBuf::RepeatedPtrField<NKikimrSysView::TDetailedTableCounters>& tables) = 0;
 
+        // Publish the shared estimate after applying every role in one node report.
+        virtual void FinishNodeReport() = 0;
         virtual void DropNode(ui32 nodeId) = 0;
 
         virtual void RecalculateAllCounters(ui64 outputLimit = Max<ui64>()) = 0;
+        // An empty path detaches the database from the shared budget.
         virtual void SetOutputPrefix(const NDetailedMetrics::TSubgroupPath& labels) = 0;
         // Unfolded bytes of public series, including prefix labels.
         virtual ui64 GetEstimatedOutputBytes() const = 0;

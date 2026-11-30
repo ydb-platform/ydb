@@ -301,13 +301,10 @@ namespace NKikimr {
                 , BudgetScope(std::move(budgetScope))
                 , LeafState(BudgetScope ? ELeafState::WarmingUp : ELeafState::Published)
             {
-                auto guard = Guard(Registry.Mutex);
-                Report = Registry.Reports.emplace(BudgetScope.Get(), TOutputRegistry::TReport{DatabasePrefix, ++Registry.LastId});
             }
 
             ~TProcessorDatabaseMetricsAggregatorImpl() override {
-                auto guard = Guard(Registry.Mutex);
-                Registry.Reports.erase(Report);
+                SetOutputPrefix({});
             }
 
             void ApplyFromNode(
@@ -336,14 +333,13 @@ namespace NKikimr {
                 // Register the new shape before retiring the old one, keeping the table
                 // and its rollup alive throughout a gradual metrics-level change.
                 ReconcileContributions({nodeId, isFollowerRole}, std::move(contributions));
-                UpdateBudget();
             }
 
             void DropNode(ui32 nodeId) override {
                 NProfiling::TMemoryTagScope memoryScope(ProcessorMemoryTag());
                 ReconcileContributions({nodeId, false}, {});
                 ReconcileContributions({nodeId, true}, {});
-                UpdateBudget();
+                FinishNodeReport();
             }
 
             void RecalculateAllCounters(ui64 limit) override {
@@ -360,7 +356,18 @@ namespace NKikimr {
 
             void SetOutputPrefix(const TSubgroupPath& prefixLabels) override {
                 PrefixLabelBytes = LabelBytes(prefixLabels);
-                UpdateBudget();
+                if (!BudgetScope) {
+                    return;
+                }
+                auto guard = Guard(Registry.Mutex);
+                if (Report) {
+                    Registry.Reports.erase(*Report);
+                    Report.Clear();
+                }
+                if (!prefixLabels.empty()) {
+                    Report = Registry.Reports.emplace(BudgetScope.Get(), TOutputRegistry::TReport{
+                        DatabasePrefix, ++Registry.LastId, Bytes(Rollups), Bytes(Leaves)});
+                }
             }
 
             ui64 GetEstimatedOutputBytes() const override {
@@ -372,10 +379,13 @@ namespace NKikimr {
                 return size.WithLabels(PrefixLabelBytes).Bytes;
             }
 
-            void UpdateBudget() {
+            void FinishNodeReport() override {
+                if (!Report) {
+                    return;
+                }
                 auto guard = Guard(Registry.Mutex);
-                Report->second.Rollups = Bytes(Rollups);
-                Report->second.Leaves = Bytes(Leaves);
+                (*Report)->second.Rollups = Bytes(Rollups);
+                (*Report)->second.Leaves = Bytes(Leaves);
             }
 
             ui64 RankedOutput() const {
@@ -383,7 +393,7 @@ namespace NKikimr {
                     return GetEstimatedOutputBytes();
                 }
                 auto guard = Guard(Registry.Mutex);
-                const auto& self = Report->second;
+                const auto& self = (*Report)->second;
                 ui64 bytes = 0;
                 const auto [first, last] = Registry.Reports.equal_range(BudgetScope.Get());
                 for (auto it = first; it != last; ++it) {
@@ -396,14 +406,13 @@ namespace NKikimr {
                 return bytes;
             }
 
-            // A leafless tick neither counts nor resets the fitting ticks
+            // A positive limit needs leaves and, for a shared budget, an attached output.
             void Fit(ui64 limit) {
-                if (!Bytes(Leaves)) {
+                if (limit && (!Leaves.Series || (BudgetScope && !Report))) {
                     return;
                 }
                 // Startup fits against the full limit using reports received so far.
-                const ui64 ranked = RankedOutput();
-                if (ranked > (LeafState == ELeafState::OverBudget ? limit - limit / 5 : limit)) {
+                if (!limit || RankedOutput() > (LeafState == ELeafState::OverBudget ? limit - limit / 5 : limit)) {
                     FitTicks = 0;
                     if (LeafState == ELeafState::Published) {
                         SetFolded(true);
@@ -537,7 +546,7 @@ namespace NKikimr {
             THashMap<TNodeRoleKey, TContributions> ContributionsByNodeRole;
             TOutputRegistry& Registry = TOutputRegistry::Instance();
             const NMonitoring::TDynamicCounterPtr BudgetScope;
-            TOutputRegistry::TReports::iterator Report;
+            TMaybe<TOutputRegistry::TReports::iterator> Report;
             TOutputSize Rollups;
             TOutputSize Leaves;
             ui64 PrefixLabelBytes = 0;

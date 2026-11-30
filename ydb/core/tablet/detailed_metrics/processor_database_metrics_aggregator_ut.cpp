@@ -197,7 +197,8 @@ namespace {
 
     // The PARTITION leaves of the tables <database>/T<t>, tablets 1000 * (t + 1) + p
     TPublicReport MakeGrid(ui32 tables, ui32 partitions, ui32 followerId = 0,
-                           const TPublicValues& values = TPublicValues(), const TString& database = DATABASE_PATH) {
+                           const TString& database = DATABASE_PATH) {
+        const TPublicValues values;
         TPublicReport report;
         for (ui32 t = 0; t < tables; ++t) {
             for (ui32 p = 0; p < partitions; ++p) {
@@ -246,6 +247,9 @@ namespace {
                                    TDetailedMetricsDescriptorGetter getDescriptor = &GetDetailedMetricsDescriptor)
             : Processor(CreateProcessorDatabaseMetricsAggregator(PublicRoot, database, getDescriptor, budgetScope))
         {
+            if (budgetScope) {
+                Processor->SetOutputPrefix({{"database", database}});
+            }
         }
 
         NMonitoring::TDynamicCounterPtr PublicRoot = MakeIntrusive<NMonitoring::TDynamicCounters>();
@@ -258,11 +262,13 @@ namespace {
             tables.Clear();
             node.Followers->Pack(tables);
             Processor->ApplyFromNode(nodeId, true, tables);
+            Processor->FinishNodeReport();
         }
 
         void ApplyPublicNode(ui32 nodeId, const TPublicReport& leaders, const TPublicReport& followers = TPublicReport()) {
             Processor->ApplyFromNode(nodeId, false, leaders.Get());
             Processor->ApplyFromNode(nodeId, true, followers.Get());
+            Processor->FinishNodeReport();
         }
 
         ui64 Limit = Max<ui64>();
@@ -1862,11 +1868,9 @@ Y_UNIT_TEST_SUITE(TProcessorDatabaseMetricsAggregatorTest) {
     }
 
     Y_UNIT_TEST(FoldsOverLimitAndRestoresAfterStableTicks) {
-        TProcessorFixture fixture;
+        TProcessorFixture fixture(MakeIntrusive<NMonitoring::TDynamicCounters>());
         const auto leaves = MakeGrid(1, 3);
-        fixture.Limit = 0;
         fixture.ApplyPublicNode(1, leaves);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.CountTabletGroups(), 3); // Reports only update the budget.
         const ui64 estimate = fixture.Processor->GetEstimatedOutputBytes();
         const ui64 restore = RestoreLimitFor(estimate);
         auto check = [&](ui64 limit, ui32 ticks, size_t groups) {
@@ -1875,7 +1879,7 @@ Y_UNIT_TEST_SUITE(TProcessorDatabaseMetricsAggregatorTest) {
             UNIT_ASSERT_VALUES_EQUAL(fixture.CountTabletGroups(), groups);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Processor->GetEstimatedOutputBytes(), estimate);
         };
-        check(0, 1, 0);
+        check(estimate - 1, 1, 0); // Startup above the limit enters recovery.
         check(estimate, DETAILED_OUTPUT_RESTORE_TICKS, 0); // Inside the dead band.
         check(restore, DETAILED_OUTPUT_RESTORE_TICKS - 2, 0);
         fixture.Processor->DropNode(1);
@@ -1889,6 +1893,11 @@ Y_UNIT_TEST_SUITE(TProcessorDatabaseMetricsAggregatorTest) {
         check(estimate - 1, 1, 0); // An over-limit tick resets the streak.
         fixture.Limit = restore;
         fixture.AssertRestores(3);
+        fixture.Processor->DropNode(1);
+        fixture.Limit = 0;
+        fixture.Tick();
+        fixture.ApplyPublicNode(1, leaves);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.CountTabletGroups(), 0);
     }
 
     Y_UNIT_TEST(FoldKeepsRollupAndLeafStateContinuous) {
@@ -1929,21 +1938,20 @@ Y_UNIT_TEST_SUITE(TProcessorDatabaseMetricsAggregatorTest) {
                                                        "table.datashard.partition.consumed_cpu_us"), 700);
     }
 
-    Y_UNIT_TEST(ShapeChangesFoldAndRestoreThroughEstimateOnly) {
-        TProcessorFixture fixture;
-        fixture.Processor->SetOutputPrefix({{"host", ""}});
+    Y_UNIT_TEST(ScopedAggregatorFoldsAndRestoresAcrossShapeChanges) {
+        TProcessorFixture fixture(MakeIntrusive<NMonitoring::TDynamicCounters>());
+        fixture.Tick(DETAILED_OUTPUT_RESTORE_TICKS); // Empty ticks do not count.
         fixture.ApplyPublicNode(1, MakeGrid(1, 3));
-        // 3 partitions restore within it
-        fixture.Limit = RestoreLimitFor(fixture.Processor->GetEstimatedOutputBytes());
-        fixture.Tick();
-        UNIT_ASSERT_VALUES_EQUAL(fixture.CountTabletGroups(), 3);
+        const ui64 estimate = fixture.Processor->GetEstimatedOutputBytes();
+        fixture.Limit = estimate;
+        fixture.AssertRestores(3); // Startup can publish at the limit itself.
 
-        // A split folds and stays folded, a merge restores
-        fixture.ApplyPublicNode(1, MakeGrid(1, 6));
-        UNIT_ASSERT_GT(fixture.Processor->GetEstimatedOutputBytes(), fixture.Limit);
-        fixture.Tick(DETAILED_OUTPUT_RESTORE_TICKS);
+        // A late node adds partitions. Removing it brings the database back inside the restore band.
+        fixture.ApplyPublicNode(2, MakeGrid(1, 6));
+        fixture.Tick();
         UNIT_ASSERT_VALUES_EQUAL(fixture.CountTabletGroups(), 0);
-        fixture.ApplyPublicNode(1, MakeGrid(1, 3));
+        fixture.Processor->DropNode(2);
+        fixture.Limit = RestoreLimitFor(estimate);
         fixture.AssertRestores(3);
 
         // PARTITION -> TABLE -> PARTITION and a rename while folded
@@ -1965,34 +1973,12 @@ Y_UNIT_TEST_SUITE(TProcessorDatabaseMetricsAggregatorTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Processor->GetEstimatedOutputBytes(), 0);
     }
 
-    Y_UNIT_TEST(ScopedAggregatorStartsFolded) {
-        TProcessorFixture fixture(MakeIntrusive<NMonitoring::TDynamicCounters>());
-        fixture.Tick(DETAILED_OUTPUT_RESTORE_TICKS); // Empty ticks do not count.
-        fixture.ApplyPublicNode(1, MakeGrid(1, 3));
-        const ui64 estimate = fixture.Processor->GetEstimatedOutputBytes();
-        fixture.Limit = estimate;
-        fixture.AssertRestores(3); // Startup can publish at the limit itself.
-        fixture.ApplyPublicNode(2, TPublicReport().Leaf(2000, 0, TPublicValues(), DATABASE_PATH + "/Late"));
-        fixture.Tick();
-        UNIT_ASSERT_VALUES_EQUAL(fixture.CountTabletGroups(), 0);
-
-        TProcessorFixture over(MakeIntrusive<NMonitoring::TDynamicCounters>());
-        over.ApplyPublicNode(1, MakeGrid(1, 3));
-        over.Limit = estimate - 1;
-        over.Tick();
-        over.Limit = estimate;
-        over.Tick(DETAILED_OUTPUT_RESTORE_TICKS);
-        UNIT_ASSERT_VALUES_EQUAL(over.CountTabletGroups(), 0);
-        over.Limit = RestoreLimitFor(estimate);
-        over.AssertRestores(3);
-    }
-
     Y_UNIT_TEST(SharedBudgetFoldsLargestDatabaseFirst) {
         const auto scope = MakeIntrusive<NMonitoring::TDynamicCounters>();
         TProcessorFixture a(scope, "/Root/a");
         TProcessorFixture b(scope, "/Root/b");
         const auto partitions = [](TProcessorFixture& fixture, const TString& db, ui32 count) {
-            fixture.ApplyPublicNode(1, MakeGrid(1, count, 0, TPublicValues(), db));
+            fixture.ApplyPublicNode(1, MakeGrid(1, count, 0, db));
             return fixture.Processor->GetEstimatedOutputBytes();
         };
         const auto check = [&](ui64 limit, ui32 ticks, size_t leavesA, size_t leavesB) {
@@ -2009,32 +1995,32 @@ Y_UNIT_TEST_SUITE(TProcessorDatabaseMetricsAggregatorTest) {
 
         // The smaller database grows. Its report updates the budget before either processor ticks.
         a.Limit = b.Limit = a4 + b2;
-        partitions(b, "/Root/b", 3);
+        b.Processor->ApplyFromNode(1, false, MakeGrid(1, 3, 0, "/Root/b").Get());
+        a.Tick(); // A peer still sees the previous complete report.
         UNIT_ASSERT_VALUES_EQUAL(a.CountTabletGroups(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(b.CountTabletGroups(), 3);
-        a.Tick();
-        UNIT_ASSERT_VALUES_EQUAL(a.CountTabletGroups(), 0);
-        b.Tick();
-        UNIT_ASSERT_VALUES_EQUAL(b.CountTabletGroups(), 3);
+        b.Processor->FinishNodeReport();
+        check(a4 + b2, 1, 0, 3);
 
         partitions(a, "/Root/a", 2);
         partitions(b, "/Root/b", 2);
         check(Max<ui64>(), DETAILED_OUTPUT_RESTORE_TICKS, 2, 2);
-        check(2 * b2 - 1, 1, 0, 2); // A tie folds the lesser path.
 
         // c publishes rollups only, which count for every member; its leave frees them
-        auto c = MakeHolder<TProcessorFixture>(scope, "/Root/c");
+        TProcessorFixture c(scope, "/Root/c");
         TPublicReport rollupsOnly;
         for (ui32 t = 0; t < 20; ++t) {
             rollupsOnly.Table(TPublicValues(), "/Root/c/T" + ToString(t));
         }
-        c->ApplyPublicNode(1, rollupsOnly);
-        const ui64 rollups = c->Processor->GetEstimatedOutputBytes();
-        check(Max<ui64>(), DETAILED_OUTPUT_RESTORE_TICKS, 2, 2);
+        c.Processor->SetOutputPrefix({});
+        c.ApplyPublicNode(1, rollupsOnly);
+        check(2 * b2, DETAILED_OUTPUT_RESTORE_TICKS, 2, 2);
+        c.Processor->SetOutputPrefix({{"database", "/Root/c"}});
+        const ui64 rollups = c.Processor->GetEstimatedOutputBytes();
         const ui64 limit = 2 * b2 + rollups - 1;
         check(limit, 1, 0, 2);
         UNIT_ASSERT_LE(2 * b2, limit - limit / 5);
-        c.Reset();
+        c.Processor->SetOutputPrefix({});
         check(limit, DETAILED_OUTPUT_RESTORE_TICKS, 2, 2);
+        check(2 * b2 - 1, 1, 0, 2); // A tie folds the lesser path.
     }
 } // Y_UNIT_TEST_SUITE(TProcessorDatabaseMetricsAggregatorTest)

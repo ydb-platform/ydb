@@ -326,8 +326,8 @@ void TSysViewProcessor::AttachDetailedCounters() {
         group = group->GetSubgroup(chain[i].first, chain[i].second);
     }
     group->RegisterSubgroup(chain.back().first, chain.back().second, DetailedGroup);
-    if (DetailedAggregator) {
-        DetailedAggregator->SetOutputPrefix(chain);
+    if (auto* aggregator = GetDetailedAggregator()) {
+        aggregator->SetOutputPrefix(chain);
     }
 }
 
@@ -339,6 +339,9 @@ void TSysViewProcessor::DetachDetailedCounters() {
     NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());
     GetServiceCounters(AppData()->Counters, "ydb_detailed", false)
         ->RemoveSubgroupChain(MakeDetailedCountersChain());
+    if (DetailedAggregator) {
+        DetailedAggregator->SetOutputPrefix({});
+    }
 }
 
 NDetailedMetrics::TSubgroupPath TSysViewProcessor::MakeDetailedCountersChain() const {
@@ -360,7 +363,6 @@ TProcessorDatabaseMetricsAggregator* TSysViewProcessor::GetDetailedAggregator() 
         NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());
         DetailedAggregator = CreateProcessorDatabaseMetricsAggregator(DetailedGroup, Database, &GetDetailedMetricsDescriptor,
             GetServiceCounters(AppData()->Counters, "ydb_detailed", false));
-        DetailedAggregator->SetOutputPrefix(MakeDetailedCountersChain());
     }
     return DetailedAggregator.Get();
 }
@@ -450,6 +452,7 @@ void TSysViewProcessor::Handle(TEvSysView::TEvSendDbCountersRequest::TPtr& ev) {
         if (!hasFollowerRole) {
             aggregator->ApplyFromNode(nodeId, /* isFollowerRole = */ true, {});
         }
+        aggregator->FinishNodeReport();
     }
 
     YDB_LOG_DEBUG("Handle TEvSysView::TEvSendDbCountersRequest: applying counters from node",

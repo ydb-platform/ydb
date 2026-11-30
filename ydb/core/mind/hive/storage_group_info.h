@@ -59,6 +59,7 @@ struct TStorageGroupInfo {
     bool AcquireAllocationUnit(const TLeaderTabletInfo::TChannel& channel);
     bool ReleaseAllocationUnit(const TLeaderTabletInfo::TChannel& channel);
     void UpdateStorageGroup(const TGroupMetrics::TGroupParameters& groupParameters);
+    static bool MatchesPlacement(const TGroupMetrics::TGroupParameters& group, const TGroupFilter& filter);
     bool IsMatchesParameters(const TGroupFilter& filter) const;
     double GetUsage(const TStorageResources& resources) const;
     double GetUsage() const;

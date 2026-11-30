@@ -740,7 +740,7 @@ bool TCms::CheckEvictVDisks(const TAction &action, TErrorInfo &error) const {
     }
 
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
-        if (!node->VDisks.empty()) {
+        if (!node->VDisks.empty() || !node->DonorVDisks.empty()) {
             error.Code = TStatus::DISALLOW_TEMP;
             error.Reason = TStringBuilder() << "VDisks eviction from host " << action.GetHost() << " has not yet been completed";
             return false;

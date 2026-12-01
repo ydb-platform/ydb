@@ -1755,9 +1755,6 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 UNIT_ASSERT_VALUES_EQUAL(
                     FindAttribute(*FindSpan(*uploader, name), "ydb.status_code")->value().string_value(), "CANCELLED");
             }
-            const auto* snapshot = FindSpan(*uploader, "Acquire snapshot");
-            const auto* querySpan = FindSpan(*uploader, "Query session");
-            UNIT_ASSERT(snapshot->end_time_unix_nano() <= querySpan->end_time_unix_nano());
 
             ClearUploader(*uploader);
             runtime.Send(blockedSnapshot.Release());

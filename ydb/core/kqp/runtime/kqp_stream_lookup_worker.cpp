@@ -137,6 +137,39 @@ public:
                 ? std::move(vectorIndexLevelsCache)
                 : nullptr)
     {
+        if (!VectorIndexLevelsCache) {
+            return;
+        }
+        if (!FillLevelCacheFormat()) {
+            VectorIndexLevelsCache = nullptr;
+        }
+    }
+
+    bool FillLevelCacheFormat() {
+        // Vector index levels cache contains rows in [id, centroid] format,
+        // but the stream lookup expects and reads them in a different order,
+        // so we have to convert the order.
+        const size_t lookupKeySize = std::min(Settings.KeyColumns.size(), Settings.InputColumns.size());
+        if (lookupKeySize != 1 ||
+            Settings.InputColumns[0].KeyOrder != 0 ||
+            Settings.InputColumns[0].Name != NTableIndex::NKMeans::ParentColumn) {
+            // Only __ydb_parent lookups can be cached
+            return false;
+        }
+        for (ui32 i = 0; i < Settings.Columns.size(); ++i) {
+            const auto& name = Settings.Columns[i].Name;
+            if (name == NTableIndex::NKMeans::IdColumn) {
+                VectorCacheIdColumn = i;
+            } else if (name == NTableIndex::NKMeans::CentroidColumn) {
+                VectorCacheCentroidColumn = i;
+            } else if (name == NTableIndex::NKMeans::ParentColumn) {
+                VectorCacheParentColumn = i;
+            } else {
+                // Unknown column requested, can't use cache
+                return false;
+            }
+        }
+        return (VectorCacheIdColumn >= 0 && VectorCacheCentroidColumn >= 0);
     }
 
     virtual ~TKqpLookupRows() = default;
@@ -193,7 +226,7 @@ public:
             cacheKey = TSerializedCellVec::Serialize(keyCells);
             auto result = VectorIndexLevelsCache->Get(Settings.TableId.PathId, cacheKey.value());
             if (result && !result->BatchRows.empty()) {
-                PendingBatches.push_back(result);
+                PendingBatches.push_back(RestoreCachedBatch(*result, keyCells));
                 return;
             }
         }
@@ -217,6 +250,28 @@ public:
         if (cacheKey.has_value()) {
             CacheKeys.emplace_back(std::move(cacheKey.value()));
         }
+    }
+
+    // Convert the canonical cached rows ([id, centroid]) into the column order
+    // this worker produces, restoring the extra key columns from the lookup key.
+    TEvKqp::TCachedLevelTableDataPtr RestoreCachedBatch(
+        const TEvKqp::TCachedLevelTableData& data, TConstArrayRef<TCell> keyCells)
+    {
+        auto batch = MakeIntrusive<TEvKqp::TCachedLevelTableData>();
+        TVector<TCell> cells(Settings.Columns.size());
+        for (TConstArrayRef<TCell> row : data.BatchRows) {
+            for (i32 i = 0; i < static_cast<i32>(cells.size()); ++i) {
+                if (i == VectorCacheIdColumn) {
+                    cells[i] = row[0];
+                } else if (i == VectorCacheCentroidColumn) {
+                    cells[i] = row[1];
+                } else if (i == VectorCacheParentColumn) {
+                    cells[i] = keyCells[0]; // __ydb_parent
+                }
+            }
+            batch->BatchRows.Append(cells);
+        }
+        return batch;
     }
 
     void RebuildRequest(const ui64 shardId, const ui64& prevReadId, ui64& newReadId) final {
@@ -455,9 +510,10 @@ public:
                         auto& entry = entryIt->second;
                         entry.PendingReads--;
                         for(ui32 idx = 0; idx < result.ReadResult->Get()->GetRowsCount(); idx++) {
-                            entry.Batch.Append(result.ReadResult->Get()->GetCells(idx));
+                            const auto row = result.ReadResult->Get()->GetCells(idx);
+                            const TCell cacheRow[2] = {row[VectorCacheIdColumn], row[VectorCacheCentroidColumn]};
+                            entry.Batch.Append(TConstArrayRef<TCell>(cacheRow, 2));
                         }
-
                         if (entry.PendingReads == 0) {
                             auto ptr = MakeIntrusive<TEvKqp::TCachedLevelTableData>();
                             ptr->BatchRows = std::move(entry.Batch);
@@ -607,6 +663,9 @@ private:
     std::unordered_set<TString> UniqueKeys;
     TIntrusivePtr<TVectorIndexLevelsCache> VectorIndexLevelsCache;
     std::deque<TEvKqp::TCachedLevelTableDataPtr> PendingBatches;
+    i32 VectorCacheIdColumn = -1;
+    i32 VectorCacheCentroidColumn = -1;
+    i32 VectorCacheParentColumn = -1;
 };
 
 class TKqpJoinRows : public TKqpStreamLookupWorker {

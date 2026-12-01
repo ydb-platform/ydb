@@ -70,7 +70,7 @@ The first command must describe the expected source table; the second must list 
 
 ### Obtain a Token {#token}
 
-Prepare a token for a source user with the [required permissions](#replication-permissions), using the [authentication method](../../security/authentication.md) configured for your installation. Keep it in a protected file and out of command histories and logs.
+Prepare a token for a source user with the [required permissions](#replication-permissions), using the [authentication method](../../security/authentication.md) configured for your installation.
 
 ### Create a Secret {#secret}
 
@@ -220,7 +220,16 @@ Before completing replication, get an up-to-date lag value using `scheme describ
 
 Get the replication state and statistics for its streams.
 
-Take `source_path` and `source_changefeed_name` from each `items` entry in the replication description. For a table, the topic path is `source_path/source_changefeed_name`; for a synchronous secondary index, it is `source_path/indexImplTable/source_changefeed_name`.
+For an item corresponding to a synchronous or unique index, `source_path` points to the index. Its implementation table is located at `source_path/indexImplTable`. Check the `changefeeds` array in the description of that table.
+
+The changefeed path depends on the object:
+
+| Object | Path |
+| --- | --- |
+| Table | `source_path/source_changefeed_name` |
+| Index implementation table | `source_path/indexImplTable/source_changefeed_name` |
+
+Use the field values from the replication description in these paths.
 
 ```bash
 {{ ydb-cli }} -p target scheme describe my_replication --stats --format proto-json-base64

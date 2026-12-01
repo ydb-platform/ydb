@@ -107,7 +107,7 @@ Both methods require reading the source data and writing it to the target. Their
 | Network transfer | Initial data is transferred from the source changefeeds to the target | Data is transferred from the source to S3 and then from S3 to the target; export compression can reduce the transfer volume |
 | Setup and operation | Synchronization starts automatically when replication is created | Requires S3 storage, separate backup and restore operations, checking their completion, and starting replication |
 
-For selection criteria, see the [migration planning guide](../devops/migration/index.md#initial-sync).
+[Choosing an initial synchronization method](../devops/migration/index.md#initial-sync).
 
 ### Change Data Replication {#replication-of-changes}
 
@@ -168,7 +168,9 @@ Possible errors during asynchronous replication can be grouped into the followin
 
 {% note warning %}
 
-After fixing the cause of a critical error, you can resume asynchronous replication without dropping the instance. For the procedure, see the [guide](../recipes/async-replication/migration.md#replication-overload).
+After fixing the cause of a critical error, you can resume asynchronous replication without dropping the instance.
+
+[Error handling](../recipes/async-replication/migration.md#replication-overload).
 
 {% endnote %}
 
@@ -202,7 +204,7 @@ The change commit interval directly affects the barrier emission interval in the
 
 After the replication process is completed, replicas become available both for reading and writing.
 
-Stopping writes, verifying applied changes, and switching the application are described in the [migration recipe](../recipes/async-replication/migration.md#readiness).
+[Verifying readiness for cutover](../recipes/async-replication/migration.md#readiness).
 
 {% note info %}
 

@@ -71,7 +71,7 @@
 
 ### 1.2. Получение токена {#token}
 
-Подготовьте токен пользователя источника с [необходимыми правами](#replication-permissions), используя способ [аутентификации](../../security/authentication.md), настроенный в вашей инсталляции. Храните токен в защищённом файле и не включайте его в историю команд и журналы.
+Подготовьте токен пользователя источника с [необходимыми правами](#replication-permissions), используя способ [аутентификации](../../security/authentication.md), настроенный в вашей инсталляции.
 
 ### 1.3. Создание секрета {#secret}
 
@@ -225,7 +225,16 @@ ALTER ASYNC REPLICATION my_replication SET (STATE = 'STANDBY');
 
 Получите состояние репликации и статистику её потоков:
 
-Значения `source_path` и `source_changefeed_name` возьмите из каждого элемента `items` в описании репликации. Для таблицы путь топика — `source_path/source_changefeed_name`, для синхронного вторичного индекса — `source_path/indexImplTable/source_changefeed_name`.
+Для элемента, соответствующего синхронному или уникальному индексу, `source_path` указывает на индекс. Его таблица реализации находится по пути `source_path/indexImplTable`. Проверяйте массив `changefeeds` в описании этой таблицы.
+
+Путь к потоку зависит от объекта:
+
+| Объект | Путь |
+| --- | --- |
+| Таблица | `source_path/source_changefeed_name` |
+| Таблица реализации индекса | `source_path/indexImplTable/source_changefeed_name` |
+
+В этих путях используйте значения полей из описания репликации.
 
 ```bash
 {{ ydb-cli }} -p target scheme describe my_replication --stats --format proto-json-base64

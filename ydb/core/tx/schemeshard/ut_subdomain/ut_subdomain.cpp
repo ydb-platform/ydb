@@ -2351,7 +2351,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                             , NLs::DatabaseQuotas(0)});
     }
 
-    Y_UNIT_TEST_TWIN(AlterCannotChangeMaxTiers, Root) {
+    Y_UNIT_TEST_FLAG(AlterCannotChangeMaxTiers, Root) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;

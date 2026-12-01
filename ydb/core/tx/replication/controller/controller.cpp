@@ -196,9 +196,7 @@ void TController::SwitchToWork(const TActorContext& ctx) {
     Schedule(BootPersistedWorkersDelay, new TEvPrivate::TEvBootPersistedWorkers());
 
     for (const auto& [key, barrier] : SchemaBarriers) {
-        if (barrier.Phase == ESchemaBarrierPhase::FlushingTarget) {
-            StartSchemaChangeTargetFlush(key, ctx);
-        } else if (barrier.Phase == ESchemaBarrierPhase::Altering) {
+        if (barrier.Phase == ESchemaBarrierPhase::Altering) {
             StartSchemaChangeDstAlter(key, ctx);
         }
     }
@@ -238,8 +236,6 @@ void TController::Reset() {
     CompleteWorkerSets.clear();
     SchemaBarriers.clear();
     DeferredAlters.clear();
-    SchemaTargetFlushes.clear();
-    ActiveSchemaTargetFlush.reset();
     IndexBuilds.clear();
     IndexBuildProgress.clear();
     IndexCommits.clear();

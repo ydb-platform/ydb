@@ -1005,7 +1005,7 @@ struct TSchemaAltererTestEnv {
     NKikimrReplication::TSchemaChange Schema;
 
     TSchemaAltererTestEnv(const NKikimrReplication::TSchemaChange& schema, ui64 dstAlterTxId,
-            bool requireTargetFlush = false, bool globalConsistency = false)
+            bool globalConsistency = false)
         : Schema(schema)
     {
         Runtime.Initialize(TAppPrepare().Unwrap());
@@ -1016,7 +1016,6 @@ struct TSchemaAltererTestEnv {
 
         const TSchemaChangeDstAlterSettings settings{
             .TxId = dstAlterTxId,
-            .RequireTargetFlush = requireTargetFlush,
             .GlobalConsistency = globalConsistency,
         };
         Alterer = Runtime.Register(CreateSchemaChangeDstAlterer(Parent, DstPathId.OwnerId,
@@ -3539,7 +3538,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
     Y_UNIT_TEST(AddSyncIndexCreatesWriteOnlyReplicaAndReconcilesAfterCompletion) {
         const auto schema = MakeSyncIndexSchemaChange();
-        TSchemaAltererTestEnv env(schema, 100, true, true);
+        TSchemaAltererTestEnv env(schema, 100, true);
 
         env.ReplyMatchingDescription();
         const auto transaction = env.GrabAlter();
@@ -3554,14 +3553,13 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription(false, true);
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT(result->Get()->IsSuccess());
-        UNIT_ASSERT(!result->Get()->RequiresTargetFlush);
         env.ExpectUnlink();
     }
 
     Y_UNIT_TEST(DropIndexUsesInternalDdlAndReconcilesAfterCompletion) {
         auto schema = MakeSchemaChange(100, 10, 2, false);
         schema.MutableIndexes();
-        TSchemaAltererTestEnv env(schema, 100, true);
+        TSchemaAltererTestEnv env(schema, 100);
 
         env.ReplyMatchingDescription(false, true);
         const auto transaction = env.GrabAlter();
@@ -3576,7 +3574,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription();
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT(result->Get()->IsSuccess());
-        UNIT_ASSERT(!result->Get()->RequiresTargetFlush);
         env.ExpectUnlink();
     }
 
@@ -3592,15 +3589,16 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ExpectUnlink();
     }
 
-    Y_UNIT_TEST(IndexMetadataPreservesColumnFlushRequirement) {
+    Y_UNIT_TEST(IndexMetadataColumnChangeProposesGlobalAlter) {
         auto schema = MakeFamilySchemaChange("ssd");
         schema.MutableIndexes();
         TSchemaAltererTestEnv env(schema, 100, true);
 
         env.ReplyMatchingDescription();
-        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
-        UNIT_ASSERT(result->Get()->IsSuccess());
-        UNIT_ASSERT(result->Get()->RequiresTargetFlush);
+        const auto transaction = env.GrabAlter();
+        UNIT_ASSERT(transaction.GetAlterTable().GetPartitionConfig().ColumnFamiliesSize());
+
+        env.Runtime.Send(env.Alterer, env.Parent, new TEvents::TEvPoison());
         env.ExpectUnlink();
     }
 
@@ -5000,7 +4998,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         runtime.RegisterService(MakeTxProxyID(), txProxy);
     }
 
-    Y_UNIT_TEST(LastGlobalCommitCompletesBeforeTargetFlushAndRestart) {
+    Y_UNIT_TEST(LastGlobalCommitCompletesDuringColumnAlterAndRestart) {
         TEnv env;
         const auto info = StartReplication(env, 1, "root@builtin", true);
         auto& runtime = env.GetRuntime();
@@ -5029,17 +5027,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema));
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
             TSchemaDescribeGate::Blocked);
-
-        auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
-        success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
-
-        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, writeTxId));
-        DescribeReplication(env, info);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
-        // The preflight requested a flush, but the last assignment is gone.
-        // Stop its replacement before DDL to inspect and recover that state.
-        UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
-            TSchemaDescribeGate::Blocked);
         NKikimrMiniKQL::TResult result;
         UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, info.ControllerId, Sprintf(R"((
             (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
@@ -5047,6 +5034,12 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         ))", worker.ReplicationId(), worker.TargetId()), result), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(result.GetValue().GetStruct(0).GetOptional().GetOptional()
             .GetStruct(0).GetOptional().GetUint32(), 2); // Altering
+
+        auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+
+        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, writeTxId));
+        DescribeReplication(env, info);
         RestartController(env, info.ControllerId);
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
             TSchemaDescribeGate::Blocked);
@@ -5061,7 +5054,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
     }
 
-    Y_UNIT_TEST(GlobalTargetFlushReplaysAfterControllerRestart) {
+    Y_UNIT_TEST(GlobalColumnAlterDoesNotCommitWritesOnBarrierTarget) {
         TEnv env;
         const auto info = StartReplication(env, 2, "root@builtin", true);
         const auto controllerId = info.ControllerId;
@@ -5106,29 +5099,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto schema = MakeSchemaChange();
 
         env.SendAsync(controllerId, MakeSchemaChangeReport(barrierWorker, schema));
-        auto blocked = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
-        UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Tag, TCommitWritesRequestGate::RequestBlockedTag());
-        UNIT_ASSERT_VALUES_EQUAL(blocked->Cookie, earlierTxId);
-        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1")
-            .GetPathDescription().GetTable().ColumnsSize(), 2);
-
-        RestartController(env, controllerId);
-        blocked = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
-        UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Tag, TCommitWritesRequestGate::RequestBlockedTag());
-        UNIT_ASSERT_VALUES_EQUAL(blocked->Cookie, earlierTxId);
-
-        AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
-
-        env.SendAsync(commitGate,
-            new TEvents::TEvWakeup(TCommitWritesRequestGate::ReleaseRequestsTag()));
-        blocked = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
-        UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Tag, TCommitWritesRequestGate::RequestBlockedTag());
-        UNIT_ASSERT_VALUES_EQUAL(blocked->Cookie, laterTxId);
-
-        runtime.RegisterService(MakeTxProxyID(), txProxy);
-        env.SendAsync(commitGate,
-            new TEvents::TEvWakeup(TCommitWritesRequestGate::ReleaseRequestsTag()));
-
         const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), barrierWorker);
 
@@ -5142,8 +5112,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender())
             ->Get()->Record.GetCompleted());
 
-        // The captured IDs must survive recovery in Verifying as well as
-        // recovery while the target-only flush is still in progress.
         RestartController(env, controllerId);
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
         DescribeReplication(env, info);

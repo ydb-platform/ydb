@@ -2853,10 +2853,18 @@ namespace NKikimr::NDDisk {
 
 
     double TDDiskActor::GetPersistentBufferFreeSpace() {
+        // The buffer may own more chunks than MaxChunks (MaxChunks was lowered across a restart or
+        // InitChunks > MaxChunks), so the capacity is never less than what is already owned and the
+        // unallocated part must not wrap around.
+        const ui64 ownedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
+        const ui64 capacityChunks = Max<ui64>(PersistentBufferFormat.MaxChunks, ownedChunks);
+        const double totalSectors = static_cast<double>(capacityChunks) * SectorInChunk;
+        if (totalSectors == 0) {
+            return 0.0;
+        }
         double freeSpace = PersistentBufferSpaceAllocator.GetFreeSpace();
-        ui32 ownedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
-        freeSpace += (PersistentBufferFormat.MaxChunks - ownedChunks) * SectorInChunk;
-        freeSpace /= (PersistentBufferFormat.MaxChunks * SectorInChunk);
+        freeSpace += static_cast<double>(capacityChunks - ownedChunks) * SectorInChunk;
+        freeSpace /= totalSectors;
         Y_ABORT_UNLESS(freeSpace >= 0 && freeSpace <= 1);
         return freeSpace;
     }

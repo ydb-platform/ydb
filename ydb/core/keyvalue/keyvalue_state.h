@@ -402,7 +402,7 @@ public:
     void PersistState(ISimpleDb& db);
     bool DiskQuotaExceeded = false;
 
-    void FillStorageUsageReport(NKikimrKeyValue::StorageUsageReport& report);
+    void FillStorageUsageReport(NKikimrKeyValue::StorageUsageReport& report, const THashMap<TString, TString>& poolKindsByName);
     void SetupTabletCounters(TAutoPtr<TTabletCountersBase> counters);
     void ClearTabletCounters();
     TAutoPtr<TTabletCountersBase> TakeTabletCounters();

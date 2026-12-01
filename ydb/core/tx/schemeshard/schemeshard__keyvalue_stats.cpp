@@ -41,21 +41,24 @@ struct TSchemeShard::TTxStoreKeyValueUsage : NTabletFlatExecutor::TTransactionBa
         NKikimrSubDomains::TKeyValuePartitionUsage next;
         next.set_generation(report.generation());
         next.set_round(report.round());
-        const auto& pools = domain->EffectiveStoragePools();
-        for (const auto& [channel, bytes] : report.bytes_by_channel()) {
-            const auto* kind = channel < shard->BindedChannels.size()
-                ? GetPoolKind(shard->BindedChannels[channel], pools) : nullptr;
-            if (kind && !kind->empty()) {
-                if (*kind == Self->KeyValueExternalStoragePoolKind) {
-                    continue;
-                }
-
-                (*next.mutable_bytes_by_pool_kind())[*kind] += bytes;
+        auto& bytesByPoolKind = *next.mutable_bytes_by_pool_kind();
+        bytesByPoolKind = report.bytes_by_pool_kind();
+        if (bytesByPoolKind.empty() && !report.bytes_by_channel().empty()) {
+            // Older KV tablets report a snapshot by channel.
+            const auto& pools = domain->EffectiveStoragePools();
+            for (const auto& [channel, bytes] : report.bytes_by_channel()) {
+                const auto* kind = channel < shard->BindedChannels.size()
+                    ? GetPoolKind(shard->BindedChannels[channel], pools) : nullptr;
+                bytesByPoolKind[kind ? *kind : TString()] += bytes;
             }
-
-            next.set_total_bytes(next.total_bytes() + bytes);
         }
 
+        ui64 totalBytes = 0;
+        for (const auto& usage : bytesByPoolKind) {
+            totalBytes += usage.second;
+        }
+
+        next.set_total_bytes(totalBytes);
         domain->UpdateKeyValueUsage(next, previous);
         previous.Swap(&next);
         NIceDb::TNiceDb db(txc.DB);

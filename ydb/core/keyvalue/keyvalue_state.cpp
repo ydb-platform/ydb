@@ -403,13 +403,15 @@ void TKeyValueState::CountRequestIncoming(TRequestType::EType requestType) {
     }
 }
 
-void TKeyValueState::FillStorageUsageReport(NKikimrKeyValue::StorageUsageReport& report) {
+void TKeyValueState::FillStorageUsageReport(NKikimrKeyValue::StorageUsageReport& report, const THashMap<TString, TString>& poolKindsByName) {
     report.set_tablet_id(TabletId);
     report.set_generation(ExecutorGeneration);
     report.set_round(++StorageUsageRound);
     for (ui32 channel = 0; channel < ChannelDataUsage.size(); ++channel) {
         if (const ui64 bytes = ChannelDataUsage[channel]) {
-            (*report.mutable_bytes_by_channel())[channel] = bytes;
+            const auto* kind = channel < TabletInfo->Channels.size()
+                ? poolKindsByName.FindPtr(TabletInfo->Channels[channel].StoragePool) : nullptr;
+            (*report.mutable_bytes_by_pool_kind())[kind ? *kind : TString()] += bytes;
         }
     }
 }

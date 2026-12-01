@@ -59,6 +59,18 @@ void TKeyValueFlat::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& e
         State.DiskQuotaExceeded = exceeded;
         Execute(new TTxPersistDiskQuota(this), ActorContext());
     }
+
+    THashMap<TString, TString> poolKinds;
+    for (const auto& pool : domain.GetStoragePools()) {
+        if (!pool.GetName().empty()) {
+            poolKinds.emplace(pool.GetName(), pool.GetKind());
+        }
+    }
+
+    if (!StoragePoolKindsByName || *StoragePoolKindsByName != poolKinds) {
+        StoragePoolKindsByName = std::move(poolKinds);
+        ReportStorageUsage();
+    }
 }
 
 void TKeyValueFlat::UpdateQuotaPath(TPathId pathId) {
@@ -72,17 +84,16 @@ void TKeyValueFlat::UpdateQuotaPath(TPathId pathId) {
     }
 
     QuotaPathId = pathId;
+    StoragePoolKindsByName.reset();
     if (QuotaPathId != tenant) {
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchPathId(QuotaPathId, QuotaPathId.OwnerId));
     }
-
-    ReportStorageUsage();
 }
 
 void TKeyValueFlat::ReportStorageUsage() {
-    if (QuotaPathId && AppData()->FeatureFlags.GetEnableKeyValueStorageUsageReports()) {
+    if (StoragePoolKindsByName && AppData()->FeatureFlags.GetEnableKeyValueStorageUsageReports()) {
         auto report = MakeHolder<TEvKeyValue::TEvStorageUsageReport>();
-        State.FillStorageUsageReport(report->Record);
+        State.FillStorageUsageReport(report->Record, *StoragePoolKindsByName);
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(report.Release(), QuotaPathId.OwnerId, false));
     }
 }

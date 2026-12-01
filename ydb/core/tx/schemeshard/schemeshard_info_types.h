@@ -2210,6 +2210,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         struct TStoragePoolUsage {
             ui64 DataSize = 0;
             ui64 IndexSize = 0;
+            ui64 KeyValueBytes = 0;
         };
         THashMap<TString, TStoragePoolUsage> StoragePoolsUsage;
     };
@@ -2682,18 +2683,14 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     */
     bool CheckQuotas(IQuotaCounters* counters);
 
-    ui64 TotalDiskSpaceUsage() const {
-        return DiskSpaceUsage.Tables.TotalSize + DiskSpaceUsage.KeyValueBytes + (AppData()->FeatureFlags.GetEnableTopicDiskSubDomainQuota() ? GetPQAccountStorage() : 0);
-    }
-
-    ui64 DiskSpaceQuotasAvailable() {
-        auto quotas = GetDiskSpaceQuotas();
-        if (!quotas) {
+    ui64 DiskSpaceQuotasAvailable() const {
+        const auto view = GetDiskSpaceQuotaView();
+        if (!view) {
             return Max<ui64>();
         }
 
-        auto usage = TotalDiskSpaceUsage();
-        return usage < quotas.HardQuota ? quotas.HardQuota - usage : 0;
+        const ui64 hardQuota = view.OverallQuotas.HardQuota;
+        return view.OverallUsage < hardQuota ? hardQuota - view.OverallUsage : 0;
     }
 
     const TStoragePools& GetStoragePools() const {

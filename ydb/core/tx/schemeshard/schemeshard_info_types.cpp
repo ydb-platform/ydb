@@ -173,11 +173,18 @@ TSubDomainInfo::TDiskSpaceQuotaView TSubDomainInfo::GetDiskSpaceQuotaView() cons
         ? TDiskSpaceQuotaView::EMode::StoragePoolKinds
         : TDiskSpaceQuotaView::EMode::Overall;
     view.OverallQuotas = {.HardQuota = quotas.HardQuota, .SoftQuota = quotas.SoftQuota};
-    view.OverallUsage = TotalDiskSpaceUsage();
+    view.OverallUsage = DiskSpaceUsage.Tables.TotalSize;
+    if (AppData()->FeatureFlags.GetEnableTopicDiskSubDomainQuota()) {
+        view.OverallUsage += GetPQAccountStorage();
+    }
+
     view.StoragePoolsQuotas = std::move(quotas.StoragePoolsQuotas);
     for (const auto& [poolKind, usage] : DiskSpaceUsage.StoragePoolsUsage) {
-        view.StoragePoolsUsage.emplace(poolKind, usage.DataSize + usage.IndexSize);
+        const ui64 keyValueBytes = GetUserFacingStorageType(poolKind) == EUserFacingStorageType::Ignored ? 0 : usage.KeyValueBytes;
+        view.OverallUsage += keyValueBytes;
+        view.StoragePoolsUsage.emplace(poolKind, usage.DataSize + usage.IndexSize + keyValueBytes);
     }
+
     return view;
 }
 
@@ -410,18 +417,18 @@ void TSubDomainInfo::AggrDiskSpaceUsage(IQuotaCounters* counters, const TPartiti
         const auto* oldStats = oldAggr.StoragePoolsStats.FindPtr(poolKind);
         const ui64 dataSizeIncrement = newStoragePoolStats.DataSize - (oldStats ? oldStats->DataSize : 0u);
         const ui64 indexSizeIncrement = newStoragePoolStats.IndexSize - (oldStats ? oldStats->IndexSize : 0u);
-        auto& [dataSize, indexSize] = DiskSpaceUsage.StoragePoolsUsage[poolKind];
-        dataSize += dataSizeIncrement;
-        indexSize += indexSizeIncrement;
+        auto& usage = DiskSpaceUsage.StoragePoolsUsage[poolKind];
+        usage.DataSize += dataSizeIncrement;
+        usage.IndexSize += indexSizeIncrement;
         counters->AddDiskSpaceTables(GetUserFacingStorageType(poolKind), dataSizeIncrement, indexSizeIncrement);
     }
     for (const auto& [poolKind, oldStoragePoolStats] : oldAggr.StoragePoolsStats) {
         if (const auto* newStats = newAggr.StoragePoolsStats.FindPtr(poolKind); !newStats) {
             const ui64 dataSizeDecrement = oldStoragePoolStats.DataSize;
             const ui64 indexSizeDecrement = oldStoragePoolStats.IndexSize;
-            auto& [dataSize, indexSize] = DiskSpaceUsage.StoragePoolsUsage[poolKind];
-            dataSize -= dataSizeDecrement;
-            indexSize -= indexSizeDecrement;
+            auto& usage = DiskSpaceUsage.StoragePoolsUsage[poolKind];
+            usage.DataSize -= dataSizeDecrement;
+            usage.IndexSize -= indexSizeDecrement;
             counters->AddDiskSpaceTables(GetUserFacingStorageType(poolKind), -dataSizeDecrement, -indexSizeDecrement);
         }
     }
@@ -463,11 +470,11 @@ void TSubDomainInfo::UpdateKeyValueUsage(const NKikimrSubDomains::TKeyValueParti
     DiskSpaceUsage.KeyValueBytes -= previous.total_bytes();
     DiskSpaceUsage.KeyValueBytes += next.total_bytes();
     for (const auto& [kind, bytes] : previous.bytes_by_pool_kind()) {
-        DiskSpaceUsage.StoragePoolsUsage.at(kind).DataSize -= bytes;
+        DiskSpaceUsage.StoragePoolsUsage.at(kind).KeyValueBytes -= bytes;
     }
 
     for (const auto& [kind, bytes] : next.bytes_by_pool_kind()) {
-        DiskSpaceUsage.StoragePoolsUsage[kind].DataSize += bytes;
+        DiskSpaceUsage.StoragePoolsUsage[kind].KeyValueBytes += bytes;
     }
 }
 

@@ -79,7 +79,7 @@ message TProcessingParams {
     optional uint64 IdlePlanResolution = 9;
 }
 
-// Persisted by SchemeShard with the pool bindings in effect when the report was received.
+// The last accepted storage usage snapshot for a KV partition.
 message TKeyValuePartitionUsage {
     optional uint32 generation = 1;
     optional uint64 round = 2;

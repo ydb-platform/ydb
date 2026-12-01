@@ -28,6 +28,7 @@
 #include <ydb/core/protos/counters_keyvalue.pb.h>
 #include <ydb/core/util/stlog.h>
 #include <util/string/escape.h>
+#include <optional>
 
 namespace NKikimr {
 namespace NKeyValue {
@@ -430,6 +431,7 @@ protected:
     void UpdateQuotaPath(TPathId pathId);
     void ReportStorageUsage();
     TPathId QuotaPathId;
+    std::optional<THashMap<TString, TString>> StoragePoolKindsByName;
 
     TKeyValueState State;
     TDeque<TAutoPtr<IEventHandle>> InitialEventsQueue;

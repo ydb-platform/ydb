@@ -489,7 +489,6 @@ public:
     ui32 MaxRestoreBuildIndexShardsInFlight = 0;
     ui32 MaxBuildIndexShardsInFlight = 0;
     ui32 MaxStoredIndexBuilds = 0;
-    TString KeyValueExternalStoragePoolKind;
 
     TDuration StatsMaxExecuteTime;
     TDuration StatsBatchTimeout;

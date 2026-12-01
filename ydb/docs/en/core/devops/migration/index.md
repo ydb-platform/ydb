@@ -1,65 +1,103 @@
 # Choosing a Cross-Cluster Migration Method
 
+This section provides an overview of methods for migrating a {{ ydb-short-name }} database between clusters.
+
 ## Introduction {#vvedenie}
 
-When migrating, you transfer data to a new database and switch the application to it. Choose a method based on acceptable write downtime, data volume, and available resources. Prepare a plan and validate it in a test migration.
+Migrating a database between clusters involves transferring data and switching the application to a new database. This article describes two migration methods that differ in write downtime:
+
+* **Backup and restore.** Writes to the source database stop before copying begins and resume on the target after restoring data and switching the application.
+* **Asynchronous replication.** Most data is transferred while the application is running, significantly reducing downtime compared with backup and restore. Writes stop only to apply the remaining changes, verify data, complete replication, and switch the application.
+
+For asynchronous replication, see the [DDL migration recipe](async-replication.md).
+
+Database migration consists of the following stages:
+
+* Develop a [migration plan](#plan):
+  * Choose who will prepare and carry out the migration.
+  * Decide which users and services must be informed.
+  * [Choose an approach](#approach-to-downtime).
+  * Choose a suitable migration window.
+* Prepare for migration:
+  * Prepare the source and target databases.
+  * Test the migration.
+  * Test rollback.
+* Perform the migration.
 
 ## Migration Plan {#plan}
 
-Before starting the migration:
+When planning a migration:
 
-1. Record the source and target databases, tables and other objects, users, and applications.
-1. Define acceptable read and write downtime. Assign owners for stopping writes, transferring and verifying data, switching the application, and deciding whether to return to the source. Record who confirms completion of each stage before the next one begins.
-1. Prepare the target database, application permissions, network access, and resources for both databases.
-1. Temporarily stop writes in a test application. Check that the client handles write unavailability within the agreed timeout, does not treat failed operations as successful, and does not create duplicates through retries. After restoring access and recreating the connection, verify a successful write and read its result.
-1. Choose verification queries, conditions for starting cutover, and actions on failure. Include the time for [full data comparison](async-replication.md#check-data) in the downtime window and reserve space for the exports. Run a test migration and test returning to the source before new writes appear on the target.
-1. Agree on a migration window and notify users.
+* Assess acceptable [write downtime](#approach-to-downtime).
+* Prepare the source database: increase quotas and add resources.
+* Prepare the target database: create it, ensure that it has sufficient resources, and verify that it works.
+* Perform one or more test migrations.
+* Test aborting or rolling back the migration.
+* Choose a migration window.
+* Agree on and document the plan.
 
-## Choosing a Migration Method {#approach-to-downtime}
+## Choosing an Approach {#approach-to-downtime}
 
-| Migration method | Write downtime | Preparation |
-| --- | --- | --- |
-| Backup and restore | From stopping writes before backup creation to enabling writes after application cutover | A [backup and restore procedure](../backup-and-recovery/index.md) and new application connection settings |
-| Asynchronous replication | Final synchronization, data verification, and cutover | A [replication and migration procedure](async-replication.md), space for accumulated changefeed messages, and new application connection settings |
+The main criteria for choosing a migration method are:
 
-Backup and restore is suitable when writes can stop before backup creation and resume only after restoring data and switching the application. Replication transfers most data while the source remains in use, but requires monitoring changes and a separate completion step before writes can start on the target. {#async-replication}
+* Which operations can stop: reads, writes, or both?
+* How long can each operation stop: seconds, minutes, or hours?
 
-## Standalone Migration Using Backup and Restore {#backup-restore}
+Depending on these requirements, migration can use different methods:
 
-Use this procedure without a replication instance or changefeeds when the write downtime described above is acceptable:
+* If writes can stop for the entire backup, restore, and application cutover, use [migration through backup and restore](#backup-restore). Estimate the duration in a test migration; it depends, among other things, on data volume.
+* If the application cannot tolerate long downtime, use [migration through asynchronous replication](#async-replication).
 
-1. Choose a [backup and restore method](../backup-and-recovery/index.md). Prepare backup storage, access permissions, and network connectivity for the chosen tools. Ensure that destination paths on the target database are unused. Record the full object set, application permissions, data checks, and downtime window. Save the source endpoint and database path from connection settings, the backup command, object list, and intended backup location.
-1. **Start of write downtime.** Stop all applications and jobs writing to the source, wait for active queries and transactions to finish, and prevent writes from restarting automatically.
-1. Create a new backup of the selected objects and wait for successful completion. In the saved command and launch log, compare the endpoint and database path with the planned source, and the object list and backup location with those recorded in the first step. If the tool uses a connection profile, check the endpoint and database path in that profile. For a background operation, also save its identifier and [check its status](../../reference/ydb-cli/operation-get.md). Do not use a backup whose source and contents cannot be confirmed.
-1. Restore the backup into the target database. Wait for successful completion and verify the objects and application permissions. Preserve object names unless you planned to change them.
-1. Run the agreed data checks and read using application credentials. On errors, do not switch the application or enable target writes.
-1. Update the endpoint, database path, TLS settings and certificate authority (CA) certificate, authentication, and object paths in all clients and background jobs. Recreate connections, verify reads, and perform an agreed test write. After successful checks, enable production writes **only on the target**. **End of write downtime.** Keep source writes disabled.
+## Stopping Database Traffic {#stopping-traffic}
 
-After new target writes, switching back to the source alone is insufficient: returning requires reconciling and transferring the new changes.
+There are several ways to stop read or write traffic to a database:
+
+1. Stop the application.
+2. [Change access permissions](../../security/authorization.md). For example, leave the application with read-only access.
+3. Modify the application so that it stops running particular types of queries on command or according to its configuration.
+
+## Migration Through Backup and Restore {#backup-restore}
+
+Migration stages:
+
+1. [Stop write traffic](#stopping-traffic). **Start of write downtime.** Wait for active write queries and transactions to finish.
+2. Create a [backup](../backup-and-recovery/index.md). For example, export source data to S3.
+3. Restore the backup. For example, import data from S3 into the target database.
+4. Switch the application to the new database.
+5. Enable write traffic on the target database. **End of write downtime.**
+
+## Migration Through Asynchronous Replication {#async-replication}
+
+[Asynchronous replication](../../concepts/async-replication.md) transfers data from the source database to the target and applies subsequent changes. During replication:
+
+* Target replica tables are read-only until replication completes.
+* Changing the source tables' column set is blocked.
+* Changefeeds are created automatically.
+* Changes to each row are applied in their source order.
+
+Migration stages:
+
+1. [Create asynchronous replication](async-replication.md#create) on the target database.
+2. Wait for [initial synchronization to finish](async-replication.md#initial-sync) and [replication lag to decrease](async-replication.md#replication-lag). From creation onward, [monitor source overload and replication progress](async-replication.md#replication-overload).
+3. [Stop write traffic](#stopping-traffic). **Start of write downtime.** Wait for active write queries and transactions to finish.
+4. Wait for [the remaining changes to be applied](async-replication.md#check-replication) and [verify data readiness](async-replication.md#check-data).
+5. [Complete replication](async-replication.md#cutover) and verify that tables are writable.
+6. Switch the application to the new database.
+7. Enable write traffic on the target database. **End of write downtime.**
+
+For step-by-step instructions, see [Migrating a Database Using Asynchronous Replication](async-replication.md).
 
 ## Choosing Initial Synchronization {#initial-sync}
 
-During migration, asynchronous replication first transfers existing data from the source to the target, then keeps it up to date by transferring changes. Initial synchronization creates the starting dataset to which these changes will be applied.
+For small tables, use an initial CDC scan (`INITIAL_SCAN = TRUE`). For tables **larger than 1 TB**, use initial synchronization through S3 backup and restore (`INITIAL_SCAN = FALSE`); S3 storage must be accessible to both databases. Choose a method **before creating replication**.
 
-Choose one initial synchronization method **before creating replication**:
+An initial scan is simpler to set up and suits small datasets. For large datasets, backup and restore can reduce the cost of processing the initial data through CDC, but require additional storage and S3 operations. Actual costs and duration depend on data volume, the rate of changes, cluster resources, compression, and the terms of S3 usage.
 
-- **[Initial scan](../../concepts/async-replication.md#initial-scan)** does not require separate S3 storage. Initial data and subsequent changes pass through changefeeds.
-- **[Backup and restore](../async-replication-initial-sync.md)** transfers initial data through S3; changefeeds carry changes accumulated during the copy. S3 must be accessible to the servers of both databases, and changefeeds must be ready before backup creation starts.
+## Choosing Tables for Replication {#replication-scope}
 
-For tables larger than 1 TB, first test backup and restore in a trial transfer. Compare its duration and load on both databases with an initial scan. Choose a method that transfers initial data and accumulated changes within the planned time without exceeding available resources. Initial scanning is also supported for tables larger than 1 TB; size alone does not determine the choice.
+Use two principles when choosing replication contents:
 
-When comparing methods, account for data volume, application write rate, disk and network throughput, CPU and memory headroom, backup creation time (export to S3), restoration time (import from S3), and the [availability of accumulated changes](../../concepts/async-replication.md#availability-period).
+* If a database stores tables for different applications, create a separate replication instance for each application. List one application's tables together in its `FOR` clause.
+* Replicate large tables belonging to one application in separate instances.
 
-## Grouping Tables into Replication Instances {#replication-scope}
-
-First determine the application's [data consistency requirements](../../concepts/async-replication.md#consistency-levels). If reads on the target require atomic visibility of transactions that change related tables, include those tables in one instance with `CONSISTENCY_LEVEL = 'GLOBAL'`. Separate instances can apply changes at different times and do not provide this guarantee across instances.
-
-When independent application of changes is acceptable, tables from different applications and large tables of one application can use separate instances. List the tables of one instance together in its `FOR` clause when [creating replication](async-replication.md#create). Record the selected set before starting.
-
-## Stopping Writes {#stopping-traffic}
-
-For standalone migration using a backup, first stop writes to the source and wait for active transactions to finish. Then create a backup using the [procedure above](#backup-restore).
-
-For replication-based migration, stop writes to the source before final synchronization and application cutover. **Start of write downtime.** Stop writes from all applications, background jobs, and loaders. Stop the processes, switch the application to a read-only mode, or change [permissions](../../security/authorization.md). Wait for active transactions to complete and prevent old application instances from automatically resuming writes.
-
-For checking changes and data, completing replication, and switching the application, see [Migration Using Asynchronous Replication](async-replication.md#readiness). Enable writes only on the target after completing those steps. **End of write downtime.** After new target writes, returning to the source requires accounting for those changes.
+Monitor changefeed data volume and the source database's free storage quota to detect the risk of running out of space in time.

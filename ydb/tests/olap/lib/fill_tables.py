@@ -28,6 +28,17 @@ LOGGER = logging.getLogger(__name__)
 SANDBOX_RESOURCE_API = 'https://sandbox.yandex-team.ru/api/v1.0/resource'
 
 
+# Native generators can write more than one destination table per selection.
+GENERATOR_TABLES = {
+    'tpch': {'order_line': ('orders', 'lineitem'), 'part_psupp': ('part', 'partsupp')},
+    'tpcds': {
+        'catalog_sales': ('catalog_sales', 'catalog_returns'),
+        'store_sales': ('store_sales', 'store_returns'),
+        'web_sales': ('web_sales', 'web_returns'),
+    },
+}
+
+
 @dataclass(frozen=True)
 class Dataset:
     workload: str
@@ -51,6 +62,15 @@ class Dataset:
     @property
     def uses_generator(self) -> bool:
         return self.workload in ('tpch', 'tpcds')
+
+    @property
+    def selected_tables(self) -> set[str]:
+        generators = GENERATOR_TABLES.get(self.workload, {})
+        return {
+            table
+            for name in re.split('[, ]+', self.tables) if name
+            for table in generators.get(name, (name,))
+        }
 
     @property
     def needs_resources(self) -> bool:
@@ -319,9 +339,14 @@ class TableFiller:
             'localhost', cli + ['scheme', 'ls', '--format', 'json', '-l', '-R', path],
             timeout=60,
         ).stdout)
-        tables = [(path, entries['type'])] if isinstance(entries, dict) else [
-            (f'{path}/{entry["path"]}', entry['type']) for entry in entries
-        ]
+        selected = dataset.selected_tables
+        if isinstance(entries, dict):
+            tables = [(path, entries['type'])] if not selected or PurePosixPath(path).name in selected else []
+        else:
+            tables = [
+                (f'{path}/{entry["path"]}', entry['type'])
+                for entry in entries if not selected or entry['path'] in selected
+            ]
         row_tables = [table for table, kind in tables if kind == 'table']
         column_tables = [table for table, kind in tables if kind == 'column-table']
         if row_tables:

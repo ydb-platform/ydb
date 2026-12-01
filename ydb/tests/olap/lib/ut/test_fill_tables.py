@@ -265,3 +265,34 @@ def test_monitoring_does_not_send_service_account_key(monkeypatch, tmp_path):
     monkeypatch.setattr(YdbCluster, 'ydb_iam_file', str(key))
 
     assert YdbCluster.monitoring_headers() == {}
+
+
+@pytest.mark.parametrize(('workload', 'selection', 'row_names', 'column_names'), [
+    ('tpch', 'nation, order_line', ['nation', 'orders'], ['lineitem']),
+    ('tpcds', 'store_sales', [], ['store_sales', 'store_returns']),
+    ('tpch', '', ['nation', 'orders', 'supplier', 'other/nation'], ['lineitem', 'store_sales', 'store_returns']),
+])
+def test_compaction_uses_import_table_selection(monkeypatch, workload, selection, row_names, column_names):
+    import json
+    from ydb.tests.olap.lib import fill_tables
+
+    monkeypatch.setattr(YdbCluster, 'ydb_database', 'Root/db')
+    monkeypatch.setattr(YdbCluster, 'ydb_mon_port', 8765)
+    entries = [
+        {'path': name, 'type': kind}
+        for kind, names in [
+            ('table', ['nation', 'orders', 'supplier', 'other/nation']),
+            ('column-table', ['lineitem', 'store_sales', 'store_returns']),
+        ]
+        for name in names
+    ]
+    monkeypatch.setattr(fill_tables, 'execute_command', lambda *args, **kwargs: ExecutionResult(json.dumps(entries), '', False, 0))
+    observed = {}
+    monkeypatch.setattr(fill_tables, 'force_datashard_compact_legacy', lambda tables, *a, **k: observed.update(row=tables))
+    monkeypatch.setattr(fill_tables, 'wait_column_compaction', lambda tables, *a, **k: observed.update(column=tables))
+
+    filler = TableFiller('ydb')
+    filler._wait_compaction(fill_tables.Dataset(workload, 'data', tables=selection), 60, 'legacy')
+
+    assert observed.get('row', []) == [f'/Root/db/data/{name}' for name in row_names]
+    assert observed.get('column', []) == [f'/Root/db/data/{name}' for name in column_names]

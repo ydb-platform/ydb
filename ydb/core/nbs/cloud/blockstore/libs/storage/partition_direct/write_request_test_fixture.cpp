@@ -17,10 +17,15 @@ void TWriteClientMock::OnWriteBlocksResponse(
 
 void TWriteClientMock::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    THostMask hosts)
+    THostMask hostsWithSuccessfulWrites,
+    THostMask hostsWithAllWritesAnswered)
 {
     Y_UNUSED(bundle);
-    AllCompletedWrites = AllCompletedWrites.Union(hosts);
+    AllCompletedWrites = AllCompletedWrites.Union(hostsWithSuccessfulWrites);
+    BelatedHostsWithSuccessfulWrites =
+        BelatedHostsWithSuccessfulWrites.Union(hostsWithSuccessfulWrites);
+    BelatedHostsWithAllWritesAnswered =
+        BelatedHostsWithAllWritesAnswered.Union(hostsWithAllWritesAnswered);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

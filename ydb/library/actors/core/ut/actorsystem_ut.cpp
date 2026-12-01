@@ -1,9 +1,14 @@
 #include "actorsystem.h"
 
+#include "events.h"
+#include "executor_pool_basic.h"
 #include "interconnect.h"
+#include "scheduler_basic.h"
 
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/system/event.h>
 
 using namespace NActors;
 
@@ -45,14 +50,36 @@ Y_UNIT_TEST_SUITE(TActorSystemTest) {
         UNIT_ASSERT_EQUAL(runtime->GetLocalServiceId(myServiceId), actorB);
     }
 
+    class TInterconnectProxyObserver: public TActor<TInterconnectProxyObserver> {
+    public:
+        TInterconnectProxyObserver(TVector<std::unique_ptr<IEventHandle>>& events, TManualEvent& done)
+            : TActor(&TThis::StateWork)
+            , Events(events)
+            , Done(done)
+        {}
+
+        STATEFN(StateWork) {
+            if (ev->GetTypeRewrite() == TEvents::TEvPing::EventType) {
+                Done.Signal();
+            } else {
+                Events.emplace_back(ev.Release());
+            }
+        }
+
+    private:
+        TVector<std::unique_ptr<IEventHandle>>& Events;
+        TManualEvent& Done;
+    };
+
     void CheckInterconnectProxyRouting(ui32 destinationNode) {
+        constexpr ui32 selfNodeId = 1;
         constexpr ui32 staticNodeId = 10001;
         TVector<std::unique_ptr<IEventHandle>> events;
         TVector<ui32> createdProxies;
         TManualEvent done;
 
         auto setup = MakeHolder<TActorSystemSetup>();
-        setup->NodeId = SelfNodeId;
+        setup->NodeId = selfNodeId;
         setup->ExecutorsCount = 1;
         setup->Executors.Reset(new TAutoPtr<IExecutorPool>[1]);
         setup->Executors[0] = new TBasicExecutorPool(0, 1, 10, "basic");
@@ -60,10 +87,10 @@ Y_UNIT_TEST_SUITE(TActorSystemTest) {
         // Model a sparse startup nameservice table with a high maximum node ID.
         setup->Interconnect.ProxyActors.resize(staticNodeId + 1);
         setup->Interconnect.ProxyActors[staticNodeId] = TActorSetupCmd(
-            new TNondeliveryObserver(events, done), TMailboxType::Simple, 0);
+            new TInterconnectProxyObserver(events, done), TMailboxType::Simple, 0);
         setup->Interconnect.ProxyWrapperFactory = [&](TActorSystem* system, ui32 nodeId) {
             createdProxies.push_back(nodeId);
-            return system->Register(new TNondeliveryObserver(events, done));
+            return system->Register(new TInterconnectProxyObserver(events, done));
         };
 
         TActorSystem actorSystem(setup);
@@ -101,7 +128,7 @@ Y_UNIT_TEST_SUITE(TActorSystemTest) {
             UNIT_ASSERT_VALUES_EQUAL(createdProxies.front(), destinationNode);
             UNIT_ASSERT(dynamicProxy);
         }
-        UNIT_ASSERT(!actorSystem.InterconnectProxy(SelfNodeId));
+        UNIT_ASSERT(!actorSystem.InterconnectProxy(selfNodeId));
         UNIT_ASSERT(!actorSystem.InterconnectProxy(0));
     }
 

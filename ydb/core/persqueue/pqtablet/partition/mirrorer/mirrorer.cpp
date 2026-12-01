@@ -167,7 +167,8 @@ bool AppendToWriteRequest(
     NKikimrClient::TPersQueuePartitionRequest& request,
     TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage& message,
     bool& incorrectRequest,
-    ui64& nextOffset
+    ui64& nextOffset,
+    bool mirrorProducerId
 ) {
     if (!request.HasCmdWriteOffset()) {
         if (request.CmdWriteSize() > 0) {
@@ -183,14 +184,16 @@ bool AppendToWriteRequest(
 
     auto write = request.AddCmdWrite();
     write->SetData(GetSerializedData(message));
-    TString producerId{message.GetProducerId()};
-    for (const auto& item : message.GetMeta()->Fields) {
-        if (item.first == "_encoded_producer_id") {
-            producerId = Base64Decode(item.second);
-            break;
+    if (mirrorProducerId) {
+        TString producerId{message.GetProducerId()};
+        for (const auto& item : message.GetMeta()->Fields) {
+            if (item.first == "_encoded_producer_id") {
+                producerId = Base64Decode(item.second);
+                break;
+            }
         }
+        write->SetSourceId(NSourceIdEncoding::EncodeSimple(producerId));
     }
-    write->SetSourceId(NSourceIdEncoding::EncodeSimple(producerId));
     write->SetSeqNo(message.GetSeqNo());
     write->SetCreateTimeMS(message.GetCreateTime().MilliSeconds());
     // SyncWriteTime removed; mirrored topics always preserve source write time
@@ -485,7 +488,7 @@ void TMirrorer::TryToWrite(const TActorContext& ctx) {
 
     bool incorrectRequest = false;
     ui64 nextOffset = 0;
-    while (!Queue.empty() && AppendToWriteRequest(*req, Queue.front(), incorrectRequest, nextOffset)) {
+    while (!Queue.empty() && AppendToWriteRequest(*req, Queue.front(), incorrectRequest, nextOffset, Config.GetMirrorProducerId())) {
         WriteInFlight.emplace_back(std::move(Queue.front()));
         Queue.pop_front();
     }

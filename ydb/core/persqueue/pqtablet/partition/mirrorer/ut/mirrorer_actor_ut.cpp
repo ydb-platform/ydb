@@ -708,7 +708,13 @@ Y_UNIT_TEST(DecodesProducerIdAndKafkaBatch) {
         ECodec::RAW, "abc", std::move(info), partition
     );
     UNIT_ASSERT(AppendToWriteRequest(request, msg, incorrect, nextOffset));
+    UNIT_ASSERT(request.GetCmdWrite(0).HasSourceId());
     UNIT_ASSERT_VALUES_EQUAL(request.GetCmdWrite(0).GetSeqNo(), 7u);
+
+    NKikimrClient::TPersQueuePartitionRequest anonymousRequest;
+    UNIT_ASSERT(AppendToWriteRequest(anonymousRequest, msg, incorrect, nextOffset, false));
+    UNIT_ASSERT(!anonymousRequest.GetCmdWrite(0).HasSourceId());
+    UNIT_ASSERT_VALUES_EQUAL(anonymousRequest.GetCmdWrite(0).GetSeqNo(), 7u);
 
     NKikimrClient::TPersQueuePartitionRequest kafkaRequest;
     nextOffset = 0;

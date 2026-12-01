@@ -23,6 +23,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
         ui64 MemoryFairShare = 0;
         ui64 MemoryDemand = 0;
+        ui64 LocalMemoryDemand = 0; // registered on the pool itself rather than a query
         ui64 MemoryUsage = 0;
 
         explicit TTreeElement(const std::shared_ptr<NDynamic::TTreeElement>& origin, const TStaticAttributes& attrs = {});
@@ -37,6 +38,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
     private:
         void UpdateMemoryTopDown();
+        void DistributeMemoryFairShare();
         void UpdateCpuTopDown(TQueriesToResume& queriesToResume);
         void DistributeFairShare();
     };
@@ -48,6 +50,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         void UpdateBottomUp(ui64 totalCpuLimit, TDuration period) override;
         NDynamic::TQueryPtr PublishSnapshot();
 
+        ui64 MemoryPoolFairShare = 0; // also valid in a detached query snapshot
         ui64 CpuUsage = 0;
         ui64 CpuThrottle = 0;
 

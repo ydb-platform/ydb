@@ -154,9 +154,9 @@ TQueryPtr TComputeScheduler::EnsureReadQuery(const TPoolPtr& pool, const NHdrf::
     if (const auto it = ReadQueries.find(poolId); it != ReadQueries.end()) {
         return it->second;
     }
-    auto query = std::make_shared<TQuery>(READ_QUERY_ID, &DelayParams, false);
+    auto query = std::make_shared<TQuery>(READ_QUERY_ID, &DelayParams, false, /* readOnly */ true);
     pool->AddQuery(query);
-    // Use the same initial pool shares as ordinary memory-enabled queries.
+    // Initialize CPU from the pool like an ordinary query, but reserve no memory for reads.
     if (const auto snapshot = MemoryEnabled ? Root->GetSnapshot() : nullptr) {
         if (const auto databaseSnapshot = snapshot->GetDatabase(poolId.DatabaseId)) {
             if (const auto poolSnapshot = databaseSnapshot->GetPool(poolId.PoolId)) {

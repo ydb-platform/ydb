@@ -844,6 +844,9 @@ namespace NKikimr::NStorage {
         Y_ABORT_UNLESS(proposition.ActorId);
 
         auto finishWithError = [&](TString error) {
+            if (ShouldYieldToFailover(proposition.ActorId)) {
+                MaxObservedConfigGeneration = Max(MaxObservedConfigGeneration, proposition.StorageConfig.GetGeneration());
+            }
             Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(error)));
         };
 

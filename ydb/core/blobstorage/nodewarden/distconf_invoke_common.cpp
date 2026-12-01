@@ -277,7 +277,14 @@ namespace NKikimr::NStorage {
         }, Query);
     }
 
+    void TInvokeRequestHandlerActor::YieldToQueuedFailover() const {
+        if (Self->ShouldYieldToFailover(SelfId())) {
+            throw TExRace() << "Interrupted by bridge failover (outcome unknown)";
+        }
+    }
+
     void TInvokeRequestHandlerActor::IssueScatterTask(TEvScatter&& task, TGatherCallback callback, TMonotonic gatherDeadline) {
+        YieldToQueuedFailover();
         const ui64 cookie = NextScatterCookie++;
         const auto [it, inserted] = ScatterTasks.try_emplace(cookie, std::move(callback));
         Y_ABORT_UNLESS(inserted);
@@ -414,13 +421,7 @@ namespace NKikimr::NStorage {
             throw TExRace() << "Configuration was recovered; retry the configuration update";
         }
         RecoveryProposition = false;
-        const auto& cmd = std::get<TInvokeExternalOperation>(Query).Command.GetSwitchBridgeClusterState();
-        auto target = cmd.GetNewClusterState();
-        UpdateClusterStateGuid(&target);
-        if (!cmd.HasExpectedGeneration() && NBridge::IsSameClusterState(target, Self->StorageConfig->GetClusterState())) {
-            return StartCommitConfirmation(Self->StorageConfig.get());
-        }
-        SwitchBridgeClusterState(cmd);
+        SwitchBridgeClusterState(std::get<TInvokeExternalOperation>(Query).Command.GetSwitchBridgeClusterState());
     }
 
     void TInvokeRequestHandlerActor::CollectBridgeConfig(const NKikimrBlobStorage::TStorageConfig& config,
@@ -534,6 +535,7 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
             const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap) {
+        YieldToQueuedFailover();
         if (!Self->HasConnectedNodeQuorum(*config)) {
             // we won't be able to have quorum for this configuration if we start proposing now
             throw TExNoQuorum() << "No quorum to start propose/commit configuration";
@@ -607,6 +609,7 @@ namespace NKikimr::NStorage {
             {"errorReason", msg.ErrorReason},
             {"rootState", Self->RootState});
 
+        YieldToQueuedFailover();
         if (msg.ErrorReason) {
             throw TExError() << "Config proposition failed: " << *msg.ErrorReason;
         } else if (RecoveryProposition && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
@@ -1049,6 +1052,26 @@ namespace NKikimr::NStorage {
             ev->Release().Release(), IEventHandle::FlagSubscribeOnSession));
     }
 
+    TDistributedConfigKeeper::TInvokeOperation::EKind TInvokeRequestHandlerActor::ClassifyForQueue() {
+        using EKind = TInvokeOperation::EKind;
+        if (const auto* op = std::get_if<TInvokeExternalOperation>(&Query)) {
+            if (op->Command.HasReplaceStorageConfig()) {
+                return EKind::ConfigUpdate;
+            }
+            if (op->Command.HasSwitchBridgeClusterState() && Self->IsBridged() && Self->StorageConfig->GetGeneration()) {
+                try {
+                    BridgeFailover = ValidateBridgeSwitch(op->Command.GetSwitchBridgeClusterState());
+                    return BridgeFailover ? EKind::Failover : EKind::Regular;
+                } catch (const TExError&) {
+                    return EKind::Regular;
+                }
+            }
+        } else if (std::holds_alternative<TProposeConfig>(Query) || std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
+            return EKind::ConfigUpdate;
+        }
+        return EKind::Regular;
+    }
+
     void TDistributedConfigKeeper::Invoke(TInvokeQuery&& query) {
         const bool deferExecution = RootState == ERootState::ERROR_TIMEOUT;
         auto& queue = deferExecution ? InvokePending : InvokeQ;
@@ -1087,13 +1110,26 @@ namespace NKikimr::NStorage {
                 PendingRefillQueryGroups[refillNodeId] = group;
             }
         }
-        const TActorId actorId = RegisterWithSameMailbox(new TInvokeRequestHandlerActor(this, std::move(query), group));
+        auto* handler = new TInvokeRequestHandlerActor(this, std::move(query), group);
+        const TActorId actorId = RegisterWithSameMailbox(handler);
         if (group) {
             group->ActorId = actorId;
         }
-        queue.push_back(TInvokeOperation{actorId});
-        if (!deferExecution && queue.size() == 1) {
+        using EKind = TInvokeOperation::EKind;
+        const EKind kind = handler->ClassifyForQueue();
+        const bool start = !deferExecution && queue.empty();
+        auto pos = queue.end();
+        if (kind == EKind::Failover && !queue.empty()) {
+            pos = std::find_if(deferExecution ? queue.begin() : std::next(queue.begin()), queue.end(),
+                [](const auto& item) { return item.Kind != EKind::Failover; });
+        }
+        queue.insert(pos, TInvokeOperation{actorId, kind});
+        if (start) {
             TActivationContext::Send(new IEventHandle(TEvPrivate::EvExecuteQuery, 0, actorId, {}, nullptr, 0));
+        } else if (!deferExecution && kind == EKind::Failover && CurrentProposition &&
+                ShouldYieldToFailover(CurrentProposition->ActorId) && queue[1].ActorId == actorId) {
+            const auto& command = std::get<TInvokeExternalOperation>(handler->Query).Command.GetSwitchBridgeClusterState();
+            ExpireScatterTask(CurrentProposition->ScatterCookie, false, &command.GetNewClusterState());
         }
     }
 

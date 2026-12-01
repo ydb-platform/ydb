@@ -8509,7 +8509,11 @@ selector_config: []
         }));
     }
 
-    void CheckFailoverAfterStalledProposal(bool rejoining) {
+    enum class EStalledProposal { Replace, Rejoin, ReplaceWithQuorum };
+
+    void CheckFailoverAfterStalledProposal(EStalledProposal scenario) {
+        const bool rejoining = scenario == EStalledProposal::Rejoin;
+        const bool hasQuorum = scenario == EStalledProposal::ReplaceWithQuorum;
         TCommitConfirmationFixture fixture(true, 8);
         fixture.Config = MakeBridgeStorageConfig();
         if (rejoining) {
@@ -8532,20 +8536,41 @@ selector_config: []
         auto& bridge = runtime.GetAppDataBridgeConfig();
         bridge.AddPiles()->SetName("pile0");
         bridge.AddPiles()->SetName("pile1");
-        TActorId replaceEdge, failoverEdge;
-        std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult> replaceResponse, failoverResponse;
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        TActorId replaceEdge, client;
+        std::optional<TResult> replaceResponse;
+        std::vector<std::pair<ui64, TResult>> replies;
+        std::vector<std::unique_ptr<IEventHandle>> survivorVotes;
+        bool holdSurvivorVote = hasQuorum;
+        bool holdWrites = true;
+        bool failoverSent = false;
+        bool collectingFailover = false;
         std::vector<std::unique_ptr<IEventHandle>> stalledWrites;
         runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
-            if (HandleReplaceEvent(runtime, nodeId, *ev, replaceEdge, replaceResponse) ||
-                    (failoverEdge && CaptureInvokeResult(*ev, failoverEdge, failoverResponse))) {
+            if (HandleReplaceEvent(runtime, nodeId, *ev, replaceEdge, replaceResponse)) {
                 return false;
             }
-            if ((replaceEdge || rejoining) && nodeId > 4 && ev->GetTypeRewrite() == NStorage::TEvNodeWardenWriteMetadata::EventType &&
+            const auto type = ev->GetTypeRewrite();
+            if (client && ev->GetRecipientRewrite() == client && type == NStorage::TEvNodeConfigInvokeOnRootResult::EventType) {
+                replies.emplace_back(ev->Cookie, ev->Get<NStorage::TEvNodeConfigInvokeOnRootResult>()->Record);
+                return false;
+            }
+            if (holdSurvivorVote && replaceEdge && type == NStorage::TEvNodeConfigGather::EventType &&
+                    ev->Sender.NodeId() == 4 && ev->Get<NStorage::TEvNodeConfigGather>()->Record.HasProposeStorageConfig()) {
+                survivorVotes.push_back(std::move(ev));
+                return false;
+            }
+            if (failoverSent && type == NStorage::TEvNodeConfigScatter::EventType &&
+                    ev->Get<NStorage::TEvNodeConfigScatter>()->Record.HasCollectConfigs()) {
+                collectingFailover = true;
+            }
+            if (holdWrites && (replaceEdge || rejoining) && nodeId > (hasQuorum ? 7u : 4u) &&
+                    type == NStorage::TEvNodeWardenWriteMetadata::EventType &&
                     ev->Get<NStorage::TEvNodeWardenWriteMetadata>()->Record.GetProposedStorageConfig().GetGeneration() == 2) {
                 stalledWrites.push_back(std::move(ev));
                 return false;
             }
-            return !(failoverEdge && nodeId > 4 && ev->GetTypeRewrite() == NStorage::TEvNodeWardenReadMetadata::EventType);
+            return !(failoverSent && nodeId > 4 && type == NStorage::TEvNodeWardenReadMetadata::EventType);
         };
         Y_DEFER { runtime.FilterFunction = {}; };
         runtime.Start();
@@ -8580,16 +8605,47 @@ selector_config: []
         *target = fixture.Config.GetClusterState();
         target->SetGeneration(target->GetGeneration() + 1);
         target->SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
-        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
-        failoverEdge = runtime.AllocateEdgeActor(1);
-        runtime.Send(new IEventHandle(root, failoverEdge, request.release()), 1);
-        UNIT_ASSERT_C(SimUntil(runtime, [&] { return failoverResponse.has_value(); }, TDuration::Minutes(1)),
-            "failover did not finish while the other pile's drives were stalled");
-        UNIT_ASSERT_C(failoverResponse->GetStatus() == TResult::OK, failoverResponse->DebugString());
+        const auto oldProposal = fixture.Metadata(1).GetProposedStorageConfig();
+        client = runtime.AllocateEdgeActor(1);
+        auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        query->Record.MutableQueryConfig();
+        runtime.Send(new IEventHandle(root, client, query.release(), 0, 1), 1);
+        auto invalid = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        invalid->Record = request->Record;
+        invalid->Record.MutableSwitchBridgeClusterState()->SetExpectedGeneration(0);
+        runtime.Send(new IEventHandle(root, client, invalid.release(), 0, 2), 1);
+        UNIT_ASSERT(!SimUntil(runtime, [&] { return replaceResponse || !replies.empty(); }, TDuration::MilliSeconds(250)));
+
+        failoverSent = true;
+        auto repeat = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        repeat->Record = request->Record;
+        runtime.Send(new IEventHandle(root, client, request.release(), 0, 3), 1);
+        runtime.Send(new IEventHandle(root, client, repeat.release(), 0, 4), 1);
+        if (hasQuorum) {
+            UNIT_ASSERT(!survivorVotes.empty());
+            UNIT_ASSERT(!SimUntil(runtime, [&] { return replaceResponse || collectingFailover; }, TDuration::MilliSeconds(100)));
+            holdWrites = false;
+            ReplayDelayedEvents(runtime, stalledWrites);
+            UNIT_ASSERT(!SimUntil(runtime, [&] { return replaceResponse || collectingFailover; }, TDuration::MilliSeconds(100)));
+            holdSurvivorVote = false;
+            ReplayDelayedEvents(runtime, survivorVotes);
+        }
+        UNIT_ASSERT_C(SimUntil(runtime, [&] { return collectingFailover; }, TDuration::Seconds(2)),
+            "failover waited for the old vote to time out");
+        UNIT_ASSERT(SimUntil(runtime, [&] { return replies.size() == 4; }, TDuration::Minutes(1)));
+        UNIT_ASSERT_VALUES_EQUAL(replies[0].first, 3u);
+        UNIT_ASSERT_C(replies[0].second.GetStatus() == TResult::OK, replies[0].second.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(replies[1].first, 4u);
+        UNIT_ASSERT_C(replies[1].second.GetStatus() == TResult::OK, replies[1].second.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(replies[2].first, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(replies[3].first, 2u);
+        UNIT_ASSERT(replies[3].second.GetStatus() == TResult::GENERATION_MISMATCH);
         if (replaceEdge) {
-            UNIT_ASSERT(replaceResponse && replaceResponse->GetStatus() != TResult::OK);
+            UNIT_ASSERT(replaceResponse && replaceResponse->GetStatus() == TResult::RACE);
         }
         const auto winner = fixture.Metadata(1).GetCommittedStorageConfig();
+        UNIT_ASSERT_VALUES_EQUAL(replies[2].second.GetQueryConfig().GetConfig().GetFingerprint(), winner.GetFingerprint());
+        UNIT_ASSERT_VALUES_EQUAL(winner.GetPrevConfig().GetFingerprint(), (hasQuorum ? oldProposal : fixture.Config).GetFingerprint());
         UNIT_ASSERT(winner.GetGeneration() > 2);
         UNIT_ASSERT(winner.GetClusterState().GetPerPileState(1) == NKikimrBridge::TClusterState::DISCONNECTED);
         runtime.FilterFunction = {};
@@ -8598,11 +8654,15 @@ selector_config: []
     }
 
     Y_UNIT_TEST(BridgeFailoverCompletesAfterStalledReplace) {
-        CheckFailoverAfterStalledProposal(false);
+        CheckFailoverAfterStalledProposal(EStalledProposal::Replace);
     }
 
     Y_UNIT_TEST(BridgeFailoverCompletesAfterStalledRejoin) {
-        CheckFailoverAfterStalledProposal(true);
+        CheckFailoverAfterStalledProposal(EStalledProposal::Rejoin);
+    }
+
+    Y_UNIT_TEST(BridgeFailoverPreservesInterruptedReplaceWithQuorum) {
+        CheckFailoverAfterStalledProposal(EStalledProposal::ReplaceWithQuorum);
     }
 
     Y_UNIT_TEST(BridgeFailoverRecoversPossiblyChosenProposalWithoutScepter) {

@@ -435,6 +435,7 @@ namespace NKikimr::NStorage {
             TActorId ActorId; // actor id waiting for this operation to complete
             bool MindPrev; // mind previous configuration quorum
             ui64 ConfigRecoveryGeneration;
+            ui64 ScatterCookie = 0;
             bool AdvancesConflictingGeneration = false;
             bool RecoveryProposition = false;
             std::vector<TNodeIdentifier> AddedOrChangedNodeIdentifiers; // identifiers of added nodes or changed endpoints
@@ -759,6 +760,7 @@ namespace NKikimr::NStorage {
         void CheckCompleteScatterTask(TScatterTasks::iterator it);
         void FinishAsyncOperation(ui64 cookie);
         void ExpireScatterTaskLocalContribution(TScatterTask& task);
+        void ExpireScatterTask(ui64 cookie, bool localOnly, const NKikimrBridge::TClusterState* failover = nullptr);
         void Handle(TEvPrivate::TEvScatterTaskTimeout::TPtr ev);
         void IssueScatterTaskForNode(ui32 nodeId, TBoundNode& info, ui64 cookie, TScatterTask& task);
         void CompleteScatterTask(TScatterTask& task);
@@ -812,12 +814,19 @@ namespace NKikimr::NStorage {
         >;
 
         struct TInvokeOperation {
+            enum class EKind { Regular, ConfigUpdate, Failover };
             TActorId ActorId; // originating actor id or empty if this was triggered by system
+            EKind Kind = EKind::Regular;
         };
         std::deque<TInvokeOperation> InvokeQ; // operations queue; first is always the being executed one
         std::deque<TInvokeOperation> InvokePending; // collected while in ERROR_TIMEOUT state
         std::deque<TEvNodeConfigInvokeOnRoot::TPtr> InvokeOnRootPending;
         bool DeadActorWaitingForProposition = false;
+
+        bool ShouldYieldToFailover(TActorId actor) const {
+            return InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor &&
+                InvokeQ.front().Kind == TInvokeOperation::EKind::ConfigUpdate && InvokeQ[1].Kind == TInvokeOperation::EKind::Failover;
+        }
 
         class TInvokeRequestHandlerActor;
         struct TLifetimeToken {};

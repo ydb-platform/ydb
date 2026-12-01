@@ -70,6 +70,8 @@ namespace NKikimr::NStorage {
                                   std::shared_ptr<TFreshConfigQueryGroup> freshConfigQueryGroup = {});
         TInvokeRequestHandlerActor(TDistributedConfigKeeper *self, TInvokeExternalOperation&& query, ui32 hopNodeId);
 
+        TInvokeOperation::EKind ClassifyForQueue();
+        void YieldToQueuedFailover() const;
         void HandleExecuteQuery();
         void Handle(TEvPrivate::TEvAbortQuery::TPtr ev);
 
@@ -225,6 +227,7 @@ namespace NKikimr::NStorage {
         void NeedBridgeMode();
         void CheckPileNotification(TBridgePileId bridgePileId, ui64 generation);
 
+        bool ValidateBridgeSwitch(const TQuery::TSwitchBridgeClusterState& cmd);
         void SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd);
 
         void NotifyBridgeSyncFinished(const TQuery::TNotifyBridgeSyncFinished& cmd);

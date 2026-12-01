@@ -4264,7 +4264,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         // A Whiteboard reply without the VDisk still listed by BSC does not confirm donor release.
         const auto waitingResponse = SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction");
         CheckWalleHttpTask(waitingResponse, "in-process", source);
-        UNIT_ASSERT_C(ParseHttpOkJson(waitingResponse)["message"].GetString().Contains("VDisk information for host"), waitingResponse);
+        UNIT_ASSERT_C(ParseHttpOkJson(waitingResponse)["message"].GetString().Contains("Waiting for VDisk status from host"), waitingResponse);
 
         // Complete information confirms the VDisk is no longer a donor; physical removal is not required.
         {
@@ -4305,7 +4305,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
             MakeWalleDrainDataJson(source));
         CheckWalleHttpTask(response, "in-process", source);
-        UNIT_ASSERT_C(ParseHttpOkJson(response)["message"].GetString().Contains("VDisk information for host"), response);
+        UNIT_ASSERT_C(ParseHttpOkJson(response)["message"].GetString().Contains("Waiting for VDisk status from host"), response);
 
         // Only the requested host needs complete VDisk information for this check.
         dropSourceResponse = false;

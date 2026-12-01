@@ -743,7 +743,7 @@ bool TCms::CheckEvictVDisks(const TAction &action, TErrorInfo &error) const {
         if (State->Config.HostDrainWaitForDonorRelease) {
             if (!node->HasCompleteVDiskState()) {
                 error.Code = TStatus::DISALLOW_TEMP;
-                error.Reason = TStringBuilder() << "VDisk information for host " << action.GetHost() << " is incomplete";
+                error.Reason = TStringBuilder() << "Waiting for VDisk status from host " << action.GetHost() << " to confirm donor release";
                 return false;
             }
             if (!node->DonorVDisks.empty()) {

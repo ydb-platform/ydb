@@ -23,6 +23,7 @@
 #include <ydb/library/actors/core/executor_pool_base.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/lib/yson_value/ydb_yson_value.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
@@ -1245,6 +1246,99 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
             UNIT_ASSERT_VALUES_EQUAL(desc.GetState().HasPaused(), !expectedInitialScan);
             UNIT_ASSERT_VALUES_EQUAL(desc.GetState().HasStandBy(), expectedInitialScan);
         }
+    }
+
+    Y_UNIT_TEST_TWIN(ReplicatesGeneratedColumns, GlobalConsistency) {
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableGeneratedStored(true);
+        flags.FeatureFlags.SetEnableGeneratedVirtual(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        TTestEnv env(flags);
+        auto& runtime = env.GetRuntime();
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)),
+            runtime.Register(CreateReplicationService()));
+
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        const auto executeScheme = [&](const TString& query) {
+            const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        const auto executeData = [&](const TString& query) {
+            return session.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        };
+        const auto write = [&](const TString& query) {
+            const auto result = executeData(query);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        executeScheme(R"(
+            CREATE TABLE `/Root/source` (
+                key Int32 NOT NULL,
+                payload Int32,
+                stored_value Int32 GENERATED ALWAYS AS (payload + 1) STORED,
+                virtual_value Int32 GENERATED ALWAYS AS (payload * 2) VIRTUAL,
+                PRIMARY KEY (key)
+            );
+        )");
+        write("UPSERT INTO `/Root/source` (key, payload) VALUES (1, 10), (2, 20);");
+
+        executeScheme(Sprintf(R"(
+            CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
+            WITH (
+                CONNECTION_STRING = "grpc://%s/?database=/Root",
+                TOKEN = "root@builtin",
+                INITIAL_SCAN = TRUE,
+                CONSISTENCY_LEVEL = "%s"%s
+            );
+        )", env.GetEndpoint().c_str(), GlobalConsistency ? "GLOBAL" : "ROW",
+            GlobalConsistency ? R"(, COMMIT_INTERVAL = Interval("PT1S"))" : ""));
+
+        const auto description = env.GetDescription("/Root/replication");
+        const TReplicationTestInfo info{
+            .ControllerId = description.GetPathDescription().GetReplicationDescription().GetControllerId(),
+            .PathId = env.GetPathId("/Root/replication"),
+        };
+        const auto waitForRows = [&](const TString& query, TStringBuf expected) {
+            TString actual;
+            UNIT_ASSERT_C(WaitFor([&] {
+                const auto replication = DescribeReplication(env, info);
+                const auto& record = replication->Get()->Record;
+                UNIT_ASSERT_C(record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS
+                    && !record.GetState().HasError(), record.DebugString());
+
+                const auto result = executeData(query);
+                if (!result.IsSuccess()) {
+                    actual = result.GetIssues().ToString();
+                    return false;
+                }
+
+                actual = NYdb::FormatResultSetYson(result.GetResultSet(0));
+                return actual == expected;
+            }, 600), query << " expected " << expected << ", last result " << actual);
+        };
+
+        waitForRows("SELECT key, payload, stored_value, virtual_value FROM `/Root/replica` ORDER BY key;",
+            "[[1;[10];[11];[20]];[2;[20];[21];[40]]]");
+
+        // The source changefeed holds a schema lock until its initial scan finishes.
+        UNIT_ASSERT_C(WaitFor([&] {
+            const auto source = env.GetDescription("/Root/source");
+            const auto& path = source.GetPathDescription();
+            const auto& table = path.GetTable();
+            return path.GetSelf().GetPathState() == NKikimrSchemeOp::EPathStateNoChanges
+                && table.CdcStreamsSize() == 1
+                && table.GetCdcStreams(0).GetState() == NKikimrSchemeOp::ECdcStreamStateReady;
+        }, 600), "Source changefeed did not finish its initial scan");
+
+        executeScheme("ALTER TABLE `/Root/source` ADD COLUMN extra Int32;");
+        write(R"(
+            UPDATE `/Root/source` SET payload = 15, extra = 100 WHERE key = 1;
+            DELETE FROM `/Root/source` WHERE key = 2;
+            UPSERT INTO `/Root/source` (key, payload, extra) VALUES (3, 30, 200);
+        )");
+        waitForRows("SELECT key, payload, stored_value, virtual_value, extra FROM `/Root/replica` ORDER BY key;",
+            "[[1;[15];[16];[30];[100]];[3;[30];[31];[60];[200]]]");
     }
 }
 

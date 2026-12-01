@@ -2773,13 +2773,13 @@ partitioning_settings {
         ui64 txId = 100;
         TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
             Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "key" Type: "Int32" }
             Columns {
               Name: "virtual_value"
               Type: "Int32"
               DefaultFromExpression {
-                ExprText: "a * 2"
-                DependencyColumnNames: "a"
+                ExprText: "a + key"
+                DependencyColumnNames: ["a", "key"]
               }
             }
             Columns { Name: "a" Type: "Int32" }
@@ -2797,11 +2797,13 @@ partitioning_settings {
         Env().TestWaitNotification(Runtime(), txId);
 
         const auto source = DescribePath(Runtime(), "/MyRoot/Table", true, false, true);
+        UNIT_ASSERT_VALUES_EQUAL(source.GetPathDescription().TablePartitionsSize(), 1);
         const auto sourceShard = source.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        // Use a distinct materialized value to detect recomputation during the round trip.
         LocalMiniKQL(Runtime(), sourceShard, R"(
             (
-                (let key '('('key (Uint32 '4))))
-                (let row '('('a (Int32 '7)) '('stored_value (Int32 '8))))
+                (let key '('('key (Int32 '4))))
+                (let row '('('a (Int32 '7)) '('stored_value (Int32 '42))))
                 (return (AsList (UpdateRow '__user__Table key row)))
             )
         )");
@@ -2819,6 +2821,7 @@ partitioning_settings {
         )", S3Port(), ExportDataFormatSettings(format)));
         Env().TestWaitNotification(Runtime(), txId);
         TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        VerifyS3ExportHasData("generated", format);
 
         Ydb::Table::CreateTableRequest scheme;
         const auto contents = GetS3FileContent("/generated/scheme.pb");
@@ -2830,7 +2833,7 @@ partitioning_settings {
             UNIT_ASSERT_C(column->has_from_expression(), column->DebugString());
             const bool stored = column->name() == "stored_value";
             const auto& expression = column->from_expression();
-            UNIT_ASSERT_VALUES_EQUAL(expression.expr_text(), stored ? "a + 1" : "a * 2");
+            UNIT_ASSERT_VALUES_EQUAL(expression.expr_text(), stored ? "a + 1" : "a + key");
             UNIT_ASSERT_VALUES_EQUAL(expression.stored(), stored);
             UNIT_ASSERT(!expression.writable());
         }
@@ -2852,23 +2855,76 @@ partitioning_settings {
         TestDescribeResult(restored, {NLs::PathExist, NLs::IsTable});
         const auto& description = restored.GetPathDescription();
         const auto& columns = description.GetTable().GetColumns();
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 4);
         for (const auto* name : {"virtual_value", "stored_value"}) {
             const auto column = FindIf(columns, [name](const auto& c) { return c.GetName() == name; });
             UNIT_ASSERT(column != columns.end());
             UNIT_ASSERT_C(column->HasDefaultFromExpression(), column->DebugString());
+            const bool stored = column->GetName() == "stored_value";
             const auto& expression = column->GetDefaultFromExpression();
-            UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), stored ? "a + 1" : "a + key");
+            UNIT_ASSERT_VALUES_EQUAL(expression.GetStored(), stored);
+            UNIT_ASSERT(!expression.GetWritable());
+            UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), stored ? 1 : 2);
             UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "a");
+            if (!stored) {
+                UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(1), "key");
+            }
             UNIT_ASSERT(!expression.GetNeedsValidation());
         }
 
+        UNIT_ASSERT_VALUES_EQUAL(description.TablePartitionsSize(), 1);
         const auto row = ReadTable(Runtime(), description.GetTablePartitions(0).GetDatashardId(),
             "Restored", {"key"}, {"key", "a", "stored_value"});
         const auto rows = NClient::TValue::Create(row)["Result"]["List"];
         UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[0]["key"]), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["key"]), 4);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["a"]), 7);
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["stored_value"]), 8);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["stored_value"]), 42);
+    }
+
+    Y_UNIT_TEST(ShouldRejectImportWithInvalidGeneratedExpression) {
+        EnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true);
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
+
+        auto& data = S3Mock().GetData();
+        data["/invalid/metadata.json"] = R"({"version": 0})";
+        data["/invalid/scheme.pb"] = R"(
+            columns {
+              name: "key"
+              type { optional_type { item { type_id: UINT32 } } }
+            }
+            columns {
+              name: "stored_value"
+              type { optional_type { item { type_id: INT32 } } }
+              from_expression {
+                expr_text: "missing_column + 1"
+                stored: true
+              }
+            }
+            primary_key: "key"
+        )";
+
+        const ui64 txId = 100;
+        TestImport(Runtime(), txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              no_acl: true
+              items {
+                source_prefix: "invalid"
+                destination_path: "/MyRoot/Restored"
+              }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        const auto result = TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        const auto& entry = result.GetResponse().GetEntry();
+        UNIT_ASSERT_C(AnyOf(entry.GetIssues(), [](const auto& issue) {
+            return TStringBuf(issue.message()).Contains("Generated column stored_value references an unknown column: missing_column");
+        }), entry.DebugString());
+        TestDescribeResult(DescribePath(Runtime(), "/MyRoot/Restored"), {NLs::PathNotExist});
     }
 
     Y_UNIT_TEST(ShouldPreserveIncrBackupFlag) {

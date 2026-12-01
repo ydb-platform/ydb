@@ -11,30 +11,16 @@ ui64 GetEffectiveReplicationOffset(ui64 offset, ui64 startOffset, const TUserInf
 } // namespace
 
 void TPartition::Handle(TEvPQ::TEvReplicationData::TPtr& ev, const TActorContext& ctx) {
-<<<<<<< HEAD
-=======
-    if (AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled()) {
-        LOG_W("Replication is disabled for topic");
-
-        DestroyMirrorer();
-
-        return;
-    }
-
     if (const auto& tabletConfig = ev->Get()->TabletConfig; tabletConfig.Defined()) {
         auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
         *request->Record.MutableTabletConfig() = *tabletConfig;
         ctx.Send(TabletActorId, request.Release());
     }
 
-<<<<<<< HEAD
->>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
-=======
     if (ev->Get()->OffsetsByConsumers.empty() && !ev->Get()->MirroredOffset.Defined()) {
         return;
     }
 
->>>>>>> 9d26ea66d52 (LOGBROKER-10854 Fix)
     if (PendingReplicationData) {
         auto& pending = *(*PendingReplicationData)->Get();
         for (const auto& [consumer, offset] : ev->Get()->OffsetsByConsumers) {

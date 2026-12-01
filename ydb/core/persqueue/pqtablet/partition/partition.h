@@ -1208,13 +1208,8 @@ private:
     void ScheduleNegativeReply(const TTransaction& tx);
     void ScheduleNegativeReply(const TMessage& msg);
 
-<<<<<<< HEAD
-    void SendOffsetsToReplicationConsumer(const TActorContext& ctx, TConstArrayRef<const TUserInfo*> userInfos = {});
-=======
     void SendDataToReplicationConsumers(const TActorContext& ctx, bool sendSchema = true,
                                        TConstArrayRef<const TUserInfo*> userInfos = {});
-    TDuration GetOffsetsSnapshotSendInterval(const TActorContext& ctx) const;
->>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
     void RestoreReadSessionActor(TUserInfo& userInfo, const TString& sessionId,
                                 const TActorId& readSessionActor, const TActorContext& ctx);
 

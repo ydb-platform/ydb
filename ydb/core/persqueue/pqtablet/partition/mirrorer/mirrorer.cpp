@@ -444,16 +444,8 @@ void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, co
         {"previous", equalConfigs && equalPathsContext});
     if (!equalConfigs || !equalPathsContext) {
         Config = tabletConfig.GetPartitionConfig().GetMirrorFrom();
-<<<<<<< HEAD
-<<<<<<< HEAD
         YDB_LOG_NOTICE("Changing config",
             {"logPrefix", NPQ_LOG_PREFIX});
-=======
-        ReplicationEnabled = Config.GetMirrorConsumerOffsets();
-=======
->>>>>>> 426ed42e169 (LOGBROKER-10854 Better)
-        LOG_N("Changing config");
->>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
 
         StartInit(ctx);
     }
@@ -527,29 +519,9 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
             {"logPrefix", NPQ_LOG_PREFIX});
         return;
     }
-<<<<<<< HEAD
-<<<<<<< HEAD
-    const ::NKikimrPQ::EScaleStatus value = isSplit ? NKikimrPQ::EScaleStatus::NEED_SPLIT : NKikimrPQ::EScaleStatus::NEED_MERGE;
-    THolder request = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>();
-    request->Record.SetPartitionId(Partition);
-    request->Record.SetScaleStatus(value);
-=======
-    if (ReplicationEnabled && !SplitVersion) {
-        LOG_D("Postpone split-merge event until split version is known");
-        return;
-    }
     THolder request = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>();
     request->Record.SetPartitionId(Partition);
     request->Record.SetScaleStatus(NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    if (SplitVersion) {
-        request->Record.SetSplitVersion(*SplitVersion);
-    }
->>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
-=======
-    THolder request = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>();
-    request->Record.SetPartitionId(Partition);
-    request->Record.SetScaleStatus(NKikimrPQ::EScaleStatus::NEED_SPLIT);
->>>>>>> 426ed42e169 (LOGBROKER-10854 Better)
     auto* relation = request->Record.MutableParticipatingPartitions();
     for (const auto& p : EndPartitionSessionEvent->GetChildPartitionIds()) {
         relation->AddChildPartitionIds(p);
@@ -591,25 +563,17 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         }
     }
 
-<<<<<<< HEAD
-    YDB_LOG_DEBUG("Sending replication data to consumers",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"offsetsByConsumersToSend", FormatOffsetsByConsumers(offsetsByConsumersToSend)},
-        {"ReplicatedOffsetsByConsumers", FormatOffsetsByConsumers(ReplicatedOffsetsByConsumers)},
-        {"OffsetsByConsumers", FormatOffsetsByConsumers(OffsetsByConsumers)},
-        {"MirroredOffsetToSend", MirroredOffsetToSend ? ToString(*MirroredOffsetToSend) : "none"});
-=======
     if (NewTabletConfig) {
         event->TabletConfig = *NewTabletConfig;
     }
->>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
 
     if (MirroredOffsetToSend) {
         event->MirroredOffset = *MirroredOffsetToSend;
         MirroredOffsetToSend = Nothing();
     }
 
-    LOG_D("Sending replication data to consumers",
+    YDB_LOG_DEBUG("Sending replication data to consumers",
+        {"logPrefix", NPQ_LOG_PREFIX},
         {"offsetsByConsumersToSend", FormatOffsetsByConsumers(offsetsByConsumersToSend)},
         {"ReplicatedOffsetsByConsumers", FormatOffsetsByConsumers(ReplicatedOffsetsByConsumers)},
         {"OffsetsByConsumers", FormatOffsetsByConsumers(OffsetsByConsumers)},

@@ -251,15 +251,10 @@ struct TEvPQ {
         EvReplicationData,
         EvReplicationDataAck,
         EvPersistDone,
-<<<<<<< HEAD
-=======
-        EvEmitHeartbeat,
-        EvApplyReplicationConfig,
-<<<<<<< HEAD
->>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
-=======
+        // Keep main-branch wire IDs without renumbering existing release events.
+        // Main also has two reset-offset events before EvPersistDone and EvEmitHeartbeat after it.
+        EvApplyReplicationConfig = EvPersistDone + 4,
         EvReadBalancerChanged,
->>>>>>> c7bc830aed3 (LOGBROKER-10854 Better)
         EvEnd,
     };
 

@@ -904,17 +904,11 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr&
 }
 
 void TPersQueueReadBalancer::Handle(TPartitionScaleRequest::TEvPartitionScaleRequestDone::TPtr& ev, const TActorContext& ctx) {
-    if (!SplitMergeEnabled(TabletConfig)) {
+    if (!PartitionsScaleManager) {
         return;
     }
-<<<<<<< HEAD
-    if (PartitionsScaleManager) {
-        PartitionsScaleManager->HandleScaleRequestResult(ev, ctx);
-    }
-=======
     PartitionsScaleManager->HandleScaleRequestResult(ev, ctx);
     TryApplyReplicationConfig(ctx);
->>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
 }
 
 void TPersQueueReadBalancer::Handle(TEvPQ::TEvMirrorTopicDescription::TPtr& ev, const TActorContext& ctx) {
@@ -1210,7 +1204,6 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
         TConfig::kIdFieldNumber,
         TConfig::kReplicationSourceConsumerFieldNumber,
         TConfig::kVersionFieldNumber,
-        TConfig::kWriteModeFieldNumber,
         TConfig::kTopicNameFieldNumber,
         TConfig::kTopicFieldNumber,
         TConfig::kTopicPathFieldNumber,
@@ -1243,14 +1236,14 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
         if (consumer.GetType() == TConfig::CONSUMER_TYPE_MLP && !dlq.empty()) {
             // Keep the DLQ's path within its database when moving the config to the replica.
             const auto sourceDatabase = CanonizePath(sourceConfig.GetYdbDatabasePath());
-            const auto sourcePath = NormalizeDlqTopicPath(dlq, sourceDatabase);
+            const auto sourcePath = NormalizePath(sourceDatabase, CanonizePath(dlq));
             TStringBuf relativePath(sourcePath);
             relativePath.SkipPrefix(sourceDatabase);
             relativePath.SkipPrefix("/");
             const auto destinationPath = CanonizePath(TStringBuilder()
                 << config.GetYdbDatabasePath() << "/" << relativePath);
             // Some relative paths look like database-qualified paths to the DLQ normalizer.
-            consumer.SetDeadLetterQueue(NormalizeDlqTopicPath(TString(relativePath), config.GetYdbDatabasePath()) == destinationPath
+            consumer.SetDeadLetterQueue(NormalizePath(CanonizePath(config.GetYdbDatabasePath()), CanonizePath(TString(relativePath))) == destinationPath
                 ? TString(relativePath)
                 : destinationPath);
         }

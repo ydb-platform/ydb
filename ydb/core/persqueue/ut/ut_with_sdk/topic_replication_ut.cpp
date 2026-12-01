@@ -135,7 +135,7 @@ public:
         NPQ::NTest::CreateDescriberActor(runtime, Setup.GetDatabase(), path);
         const auto description = NPQ::NTest::GetDescriberResponse(runtime);
         const auto& topic = description->Topics.at(path);
-        UNIT_ASSERT_VALUES_EQUAL(topic.Status, NPQ::NDescriber::EStatus::Success);
+        UNIT_ASSERT_VALUES_EQUAL(topic.Status, NPQ::NDescriber::EStatus::SUCCESS);
         return topic.Info->Description;
     }
 
@@ -422,10 +422,6 @@ private:
 } // namespace
 
 Y_UNIT_TEST_SUITE(TTopicReplication) {
-<<<<<<< HEAD
-    Y_UNIT_TEST(ReplicaConsumerOffsetCommits) {
-        TTopicReplicationEnv env;
-=======
     Y_UNIT_TEST(ReplicateSchemaWhileWritingReadingAndCommitting) {
         using NYdb::NTopic::ECodec;
         using NYdb::NTopic::TAlterTopicSettings;
@@ -624,12 +620,8 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
         }
     }
 
-    Y_UNIT_TEST(WriteAndCommitAfterDisablingActiveReplicationWithConsumerOffsets) {
-        auto settings = NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings();
-        settings.FeatureFlags.SetEnableDstTopicReplicationDisabled(false);
-        auto factory = std::make_shared<TObservedMirrorReaderFactory>();
-        TTopicReplicationEnv env(false, settings, factory);
->>>>>>> f1de25047c9 (add tests)
+    Y_UNIT_TEST(ReplicaConsumerOffsetCommits) {
+        TTopicReplicationEnv env;
         const TString source = "/Root/active_replication_source";
         const TString destination = "/Root/active_replication_destination";
         env.Create(source, true);

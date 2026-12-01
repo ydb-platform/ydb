@@ -92,7 +92,9 @@ void TPartitionScaleManager::TrySendConfigUpdate(NKikimrPQ::TPQTabletConfig conf
     }
 
     RequestInflight = true;
-    LOG_D("Send replicated config update", {"version", config.GetReplicatedConfigVersion()});
+    YDB_LOG_DEBUG("Send replicated config update",
+        {"logPrefix", LogPrefix()},
+        {"version", config.GetReplicatedConfigVersion()});
     CurrentScaleRequest = ctx.Register(new TPartitionScaleRequest(
         TopicName,
         TopicPath,
@@ -394,16 +396,11 @@ void TPartitionScaleManager::HandleScaleRequestResult(TPartitionScaleRequest::TE
     RequestInflight = false;
     LastResponseTime = ctx.Now();
     auto result = ev->Get();
-<<<<<<< HEAD
     YDB_LOG_DEBUG("HandleScaleRequestResult scale request",
         {"logPrefix", LogPrefix()},
         {"result", result->Status});
-    if (result->Status == TEvTxUserProxy::TResultStatus::ExecComplete) {
-=======
-    LOG_D("HandleScaleRequestResult scale request", {"result", result->Status});
     if (result->Status == TEvTxUserProxy::TResultStatus::ExecComplete
         || result->Status == TEvTxUserProxy::TResultStatus::ExecAlready) {
->>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
         RequestTimeout = TDuration::Zero();
         Backoff.Reset();
         TrySendScaleRequest(ctx);

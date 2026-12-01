@@ -8,6 +8,8 @@
 
 #include "aggregated_counters.h"
 
+#include <util/generic/hash_set.h>
+
 
 namespace NKikimr::NPrivate {
 
@@ -56,6 +58,14 @@ public:
 
     void ToProto(NKikimr::NSysView::TDbServiceCounters& counters) override;
     void FromProto(NKikimr::NSysView::TDbServiceCounters& counters) override;
+
+private:
+    struct TExportedTopic {
+        bool HasPartitionCounters = false;
+        THashSet<TString> Consumers;
+    };
+
+    THashMap<TString, TExportedTopic> ExportedTopics;
 };
 
 } // namespace NKikimr::NPrivate

@@ -211,6 +211,7 @@ class TController::TTxInit: public TTxBase {
             return false;
         }
 
+        TMap<TRowVersion, ui64> assignedTxIds;
         while (!rowset.EndOfSet()) {
             const auto txId = rowset.GetValue<Schema::TxIds::WriteTxId>();
             const auto version = TRowVersion(
@@ -218,7 +219,7 @@ class TController::TTxInit: public TTxBase {
                 rowset.GetValue<Schema::TxIds::VersionTxId>()
             );
 
-            auto res = Self->AssignedTxIds.emplace(version, txId);
+            auto res = assignedTxIds.emplace(version, txId);
             Y_VERIFY_S(res.second, "Duplicate version: " << version);
 
             if (!rowset.Next()) {
@@ -226,6 +227,7 @@ class TController::TTxInit: public TTxBase {
             }
         }
 
+        Self->GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, Self->AllocatedTxIds, std::move(assignedTxIds));
         return true;
     }
 

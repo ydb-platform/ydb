@@ -42,10 +42,7 @@ TSpecialReadContext::TSpecialReadContext(const std::shared_ptr<TReadContext>& co
         if (AppData()->ColumnShardConfig.HasScanMemoryLimit()) {
             scanMemoryLimit = AppData()->ColumnShardConfig.GetScanMemoryLimit();
         }
-        SubColumnsHeaderPrefetchBytes = AppData()->ColumnShardConfig.GetSubColumnsHeaderPrefetchBytes();
     }
-    YDB_LOG_VERIFY(SubColumnsHeaderPrefetchBytes >= sizeof(ui32),
-        {"subColumnsHeaderPrefetchBytes", SubColumnsHeaderPrefetchBytes});
 
     std::vector<std::shared_ptr<NGroupedMemoryManager::TStageFeatures>> stages = {
         BuildScanStageFeatures(GroupedMemoryLimiterOperator, stagePrefix + "::ACCESSORS", kffAccessors * scanMemoryLimit),

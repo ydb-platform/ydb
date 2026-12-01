@@ -371,8 +371,7 @@ TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> TPortionDataSource::DoSt
     if (GetPortionAccessor().GetColumnChunksPointers(columnId).size() &&
         GetSourceSchema()->GetColumnLoaderVerified(columnId)->GetAccessorConstructor()->GetType() ==
             NArrow::NAccessor::IChunkedArray::EType::SubColumnsArray) {
-        return std::make_shared<NCommon::TSubColumnsFetchLogic>(
-            columnId, source, std::vector<TString>(), source.GetContext()->GetSubColumnsHeaderPrefetchBytes());
+        return std::make_shared<NCommon::TSubColumnsFetchLogic>(columnId, source, std::vector<TString>());
     } else {
         return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
     }
@@ -454,8 +453,7 @@ TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> TPortionDataSource::DoSt
         for (auto&& name : requestedSubColumns) {
             subColumnNames.emplace_back(name.GetValue());
         }
-        return std::make_shared<NCommon::TSubColumnsFetchLogic>(addr.GetColumnId(), source, std::move(subColumnNames),
-            source.GetContext()->GetSubColumnsHeaderPrefetchBytes(), subColumnDictionaryOnly);
+        return std::make_shared<NCommon::TSubColumnsFetchLogic>(addr.GetColumnId(), source, std::move(subColumnNames), subColumnDictionaryOnly);
     } else {
         return std::make_shared<NCommon::TDefaultFetchLogic>(addr.GetColumnId(), GetContext()->GetCommonContext()->GetStoragesManager());
     }

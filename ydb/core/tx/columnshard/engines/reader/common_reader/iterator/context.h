@@ -35,7 +35,6 @@ private:
     YDB_READONLY_DEF(std::shared_ptr<NGroupedMemoryManager::TStageFeatures>, FetchingStageMemory);
 
     TReadMetadata::TConstPtr ReadMetadata;
-    YDB_READONLY(ui32, SubColumnsHeaderPrefetchBytes, 4096);
 
     virtual std::shared_ptr<TFetchingScript> DoGetColumnsFetchingPlan(const IDataSource& source, const bool isFinalSyncPoint) = 0;
 

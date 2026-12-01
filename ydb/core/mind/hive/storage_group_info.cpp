@@ -42,7 +42,7 @@ void TStorageGroupInfo::UpdateStorageGroup(const TGroupMetrics::TGroupParameters
 
 bool TStorageGroupInfo::MatchesPlacement(const TGroupMetrics::TGroupParameters& group, const TGroupFilter& filter) {
     const auto& groupParameters = filter.GroupParameters;
-    return groupParameters.GetStoragePoolSpecifier().GetName() == group.GetStoragePoolName()
+    return group.HasGroupID() && groupParameters.GetStoragePoolSpecifier().GetName() == group.GetStoragePoolName()
         && filter.BackupPileId == TBridgePileId::FromProto(&group, &TGroupMetrics::TGroupParameters::GetBackupPileId)
         && (!filter.PhysicalGroupsOnly || !group.HasPhysicalGroup() || group.GetPhysicalGroup())
         && !group.GetDecommitted();
@@ -127,7 +127,7 @@ bool TStorageGroupInfo::IsBalanceBySize() const {
 }
 
 bool TStorageGroupInfo::IsActive() const {
-    return Status == EGroupState::Active;
+    return !StoragePool.InactiveGroups.contains(Id);
 }
 
 }

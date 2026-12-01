@@ -3,6 +3,8 @@
 #include "hive.h"
 #include "storage_group_info.h"
 
+#include <unordered_set>
+
 namespace NKikimr {
 namespace NHive {
 
@@ -69,11 +71,11 @@ struct TStoragePoolInfo {
     TInstant LastUpdate;
     ui64 RefreshRevision = 0;
     ui64 BackupPileAddedGeneration = 0;
-    bool LastRefreshWasEmpty = false;
     TVector<TTabletId> TabletsWaiting;
     ui32 ConfigurationGeneration = 0; // used to discard cache across configuration changes
-    ui32 RefreshRequestInFlight = 0;
-    TVector<TStorageGroupId> InactiveGroups;
+    std::unordered_set<TStorageGroupId> InactiveGroups; // persisted shrink decisions
+    TVector<TStorageGroupId> GroupsToRemove; // inactive groups confirmed in this pool
+    bool ResumeShrinkOnRefresh = false;
     ui64 ConsoleVersion = 0;
     THashSet<THistoryEntry, THistoryHash> RemainingHistory;
     bool NeedShrinkFromTenant = false;
@@ -88,7 +90,7 @@ struct TStoragePoolInfo {
     bool ReleaseAllocationUnit(const TLeaderTabletInfo* tablet, ui32 channel, TStorageGroupId groupId);
     TStorageGroupInfo& GetStorageGroup(TStorageGroupId groupId);
     void UpdateStorageGroup(TStorageGroupId groupId, const TGroupMetrics::TGroupParameters& groupParameters);
-    void DeleteStorageGroup(TStorageGroupId groupId);
+    void RemoveUnreportedGroup(TStorageGroupId groupId);
     // Guarantees to first call filter on all groups, then call calculateUsage on ones that passed the filter
     const TGroupMetrics::TGroupParameters* FindFreeAllocationUnit(std::function<bool(const TStorageGroupInfo&)> filter,
                                                                                     std::function<double(const TStorageGroupInfo*)> calculateUsage = [](const TStorageGroupInfo* group) {

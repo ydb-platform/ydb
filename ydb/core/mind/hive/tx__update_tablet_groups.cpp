@@ -89,17 +89,16 @@ public:
             const ui32 groupId = request.GetForcedGroupIDs(filter.BackupPileId ? position : Groups.size());
             const auto group = snapshot.Groups.find(groupId);
             const auto placement = Self->BuildGroupParametersForChannel(*tablet, channel);
-            if (group == snapshot.Groups.end() || !group->second.HasGroupID()
-                    || !TStorageGroupInfo::MatchesPlacement(group->second, *placement)) {
+            if (group == snapshot.Groups.end() || !TStorageGroupInfo::MatchesPlacement(group->second, *placement)) {
                 return false;
             }
             if (const auto* pool = Self->FindStoragePool(group->second.GetStoragePoolName())) {
                 const auto cached = pool->Groups.find(groupId);
-                if (cached != pool->Groups.end() && !cached->second.IsActive()) {
+                if (pool->InactiveGroups.contains(groupId)) {
                     return false;
                 }
                 if (pool->RefreshRevision > snapshot.StoragePoolRefreshRevision
-                        && (pool->LastRefreshWasEmpty || cached == pool->Groups.end() || !cached->second.GroupParameters.HasGroupID()
+                        && (cached == pool->Groups.end()
                             || !TStorageGroupInfo::MatchesPlacement(cached->second.GroupParameters, *placement))) {
                     return false;
                 }

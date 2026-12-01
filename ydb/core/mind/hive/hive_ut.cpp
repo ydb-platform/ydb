@@ -12746,6 +12746,15 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return GrabMonitorResponse();
         }
 
+        void SetGroupDown(ui32 groupId, bool down) {
+            Runtime.Send(new IEventHandle(GetBscActor(Runtime, MakeBSControllerID()), Sender,
+                new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?page=SetDown&group=" << groupId << "&down=" << int(down),
+                    HTTP_METHOD_GET)));
+            const auto result = GrabMonitorResponse();
+            UNIT_ASSERT_VALUES_EQUAL(result["GroupId"].GetIntegerSafe(), groupId);
+            UNIT_ASSERT_VALUES_EQUAL(result["Down"].GetBoolean(), down);
+        }
+
         // the number of the tablets running in the pile, as Hive sees it
         ui32 InPile(ui32 pile) {
             Runtime.SendToPipe(HiveTablet, Sender, new TEvHive::TEvRequestHiveInfo(true), 0, GetPipeConfigWithRetries());
@@ -12760,47 +12769,53 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     };
 
-    Y_UNIT_TEST(TestBridgeStoragePoolAccountingAfterGroupDown) {
+    void CheckStoragePoolAccountingAfterGroupDown(ui32 numGroups, NKikimrBridge::EPileType secondPileType) {
         TTestBasicRuntime runtime(2, false);
-        TDummyBridge bridge(runtime, NKikimrBridge::BACKUP);
-        Setup(runtime, true, 1, nullptr, 1);
+        TDummyBridge bridge(runtime, secondPileType);
+        Setup(runtime, true, numGroups, [](TAppPrepare& app) {
+            app.SetHiveStoragePoolFreshPeriod(TDuration::Hours(1).MilliSeconds());
+        }, 1);
         auto channel = GetChannelBind("def1");
         channel.SetSize(1000);
         TBridgeHiveTablets cluster(runtime, bridge, 1, TChannelsBindings(3, channel));
         const auto tabletId = cluster.Tablets.front();
-        const auto groupId = cluster.GetInfo(tabletId).GetTabletChannels(0).GetHistory(0).GetGroup();
+        const auto info = cluster.GetInfo(tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(info.TabletChannelsSize(), 3);
+        const auto groupId = info.GetTabletChannels(0).GetHistory(0).GetGroup();
+        const ui32 originalUnits = std::ranges::count_if(info.GetTabletChannels(), [&](const auto& channel) {
+            return channel.GetHistory(0).GetGroup() == groupId;
+        });
         const auto hiveActor = GetHiveActor(runtime, cluster.HiveTablet);
-        const auto bscActor = GetBscActor(runtime, MakeBSControllerID());
 
-        auto checkAccounting = [&] {
+        auto checkAccounting = [&](ui32 expectedUnits) {
             runtime.Send(new IEventHandle(hiveActor, cluster.Sender, new TEvHive::TEvRequestHiveStorageStats()));
             const auto response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveStorageStats>(cluster.Sender);
             for (const auto& pool : response->Get()->Record.GetPools()) {
                 if (pool.GetName() == "def1") {
-                    UNIT_ASSERT_VALUES_EQUAL(pool.GroupsSize(), 1);
-                    const auto& group = pool.GetGroups(0);
-                    UNIT_ASSERT_VALUES_EQUAL(group.GetGroupID(), groupId);
-                    UNIT_ASSERT_VALUES_EQUAL(group.GetAcquiredUnits(), 3);
-                    UNIT_ASSERT_VALUES_EQUAL(group.GetAcquiredSize(), 3000);
-                    return;
+                    UNIT_ASSERT_VALUES_EQUAL(pool.GroupsSize(), numGroups);
+                    for (const auto& group : pool.GetGroups()) {
+                        if (group.GetGroupID() == groupId) {
+                            UNIT_ASSERT_VALUES_EQUAL(group.GetAcquiredUnits(), expectedUnits);
+                            UNIT_ASSERT_VALUES_EQUAL(group.GetAcquiredSize(), expectedUnits * channel.GetSize());
+                            return;
+                        }
+                    }
                 }
             }
             UNIT_FAIL("No accounting for def1");
         };
 
         auto setDownAndRefresh = [&](bool down) {
-            runtime.Send(new IEventHandle(bscActor, cluster.Sender,
-                new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?page=SetDown&group=" << groupId << "&down=" << int(down),
-                    HTTP_METHOD_GET)));
-            const auto result = cluster.GrabMonitorResponse();
-            UNIT_ASSERT_VALUES_EQUAL(result["GroupId"].GetIntegerSafe(), groupId);
-            UNIT_ASSERT_VALUES_EQUAL(result["Down"].GetBoolean(), down);
+            cluster.SetGroupDown(groupId, down);
 
             bool refreshed = false;
             auto observer = runtime.AddObserver<TEvBlobStorage::TEvControllerSelectGroupsResult>([&](const auto& ev) {
                 if (ev->Recipient == hiveActor && ev->Get()->Record.MatchingGroupsSize() == 1) {
-                    const auto& groups = ev->Get()->Record.GetMatchingGroups(0).GetGroups();
-                    refreshed |= down ? groups.empty() : groups.size() == 1 && groups[0].GetGroupID() == groupId;
+                    const auto& match = ev->Get()->Record.GetMatchingGroups(0);
+                    const bool reported = std::ranges::any_of(match.GetGroups(), [&](const auto& group) {
+                        return group.GetGroupID() == groupId;
+                    });
+                    refreshed |= match.GroupsSize() == (down ? numGroups - 1 : numGroups) && reported == !down;
                 }
             });
             runtime.Send(new IEventHandle(hiveActor, cluster.Sender, new NHive::TEvPrivate::TEvRefreshStorageInfo()));
@@ -12811,11 +12826,83 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             runtime.GrabEdgeEventRethrow<TEvHive::TEvChannelInfo>(cluster.Sender);
         };
 
-        checkAccounting();
+        checkAccounting(originalUnits);
         setDownAndRefresh(true);
-        checkAccounting();
+        checkAccounting(originalUnits);
+        const ui64 owner = MakeTabletID(false, 1);
+        const ui64 newTablet = SendCreateTestTablet(runtime, cluster.HiveTablet, owner, MakeHolder<TEvHive::TEvCreateTablet>(
+            owner, 100501, TTabletTypes::Dummy, TChannelsBindings(3, channel)), 0, numGroups > 1);
+        const auto beforeRecovery = cluster.GetInfo(newTablet);
+        if (numGroups == 1) {
+            UNIT_ASSERT_VALUES_EQUAL(beforeRecovery.GetState(), static_cast<ui32>(NHive::ETabletState::GroupAssignment));
+            for (const auto& channelInfo : beforeRecovery.GetTabletChannels()) {
+                UNIT_ASSERT_VALUES_EQUAL(channelInfo.HistorySize(), 0);
+            }
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(beforeRecovery.TabletChannelsSize(), 3);
+            for (const auto& channelInfo : beforeRecovery.GetTabletChannels()) {
+                UNIT_ASSERT_UNEQUAL(channelInfo.GetHistory(0).GetGroup(), groupId);
+            }
+        }
         setDownAndRefresh(false);
-        checkAccounting();
+        MakeSureTabletIsUp(runtime, newTablet, 0);
+        checkAccounting(originalUnits + (numGroups == 1 ? 3 : 0));
+    }
+
+    Y_UNIT_TEST(TestBridgeStoragePoolAccountingAfterGroupDown) {
+        CheckStoragePoolAccountingAfterGroupDown(1, NKikimrBridge::BACKUP);
+    }
+
+    Y_UNIT_TEST(TestStoragePoolAccountingAfterLastGroupDown) {
+        CheckStoragePoolAccountingAfterGroupDown(1, NKikimrBridge::REGULAR);
+    }
+
+    Y_UNIT_TEST(TestStoragePoolAccountingAfterOneOfTwoGroupsDown) {
+        CheckStoragePoolAccountingAfterGroupDown(2, NKikimrBridge::BACKUP);
+    }
+
+    Y_UNIT_TEST(TestShrinkGroupStaysInactiveAfterGoingDown) {
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime, NKikimrBridge::BACKUP);
+        Setup(runtime, true, 5, nullptr, 1);
+        auto channel = GetChannelBind("def1");
+        channel.SetSize(1000);
+        TBridgeHiveTablets cluster(runtime, bridge, 1, TChannelsBindings(3, channel));
+        const auto tabletId = cluster.Tablets.front();
+        auto shrink = [&](ui32 newSize, ui64 version) {
+            auto request = std::make_unique<TEvHive::TEvShrinkStoragePool>();
+            request->Record.MutableSubDomain()->SetSchemeShard(TTestTxConfig::SchemeShard);
+            request->Record.MutableSubDomain()->SetPathId(1);
+            request->Record.SetStoragePool("def1");
+            request->Record.SetNewSize(newSize);
+            request->Record.SetVersion(version);
+            runtime.SendToPipe(cluster.HiveTablet, cluster.Sender, request.release(), 0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<TEvHive::TEvShrinkStoragePoolReply>(cluster.Sender);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), NKikimrProto::OK);
+            return response->Get()->Record.GetGroupsToRemove();
+        };
+        const auto selected = shrink(4, 1);
+        UNIT_ASSERT_VALUES_EQUAL(selected.size(), 1);
+        const auto groupId = selected[0];
+        const auto tablet = cluster.GetInfo(tabletId);
+        for (const auto& channelInfo : tablet.GetTabletChannels()) {
+            UNIT_ASSERT_UNEQUAL(channelInfo.GetHistory(0).GetGroup(), groupId);
+        }
+        cluster.SetGroupDown(groupId, true);
+        UNIT_ASSERT(shrink(4, 1).empty());
+        cluster.SetGroupDown(groupId, false);
+        auto forceGroup = [&] {
+            return cluster.Monitor(TStringBuilder() << "page=ReassignTablet&tablet=" << tabletId
+                << "&channel=1&forcedGroup=" << groupId, HTTP_METHOD_POST)["total"].GetIntegerSafe();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(forceGroup(), 0);
+        cluster.SetGroupDown(groupId, true);
+        RebootTablet(runtime, cluster.HiveTablet, cluster.Sender);
+        UNIT_ASSERT(shrink(4, 1).empty());
+        cluster.SetGroupDown(groupId, false);
+        UNIT_ASSERT_VALUES_EQUAL(forceGroup(), 0);
+        UNIT_ASSERT(shrink(5, 2).empty());
+        UNIT_ASSERT_VALUES_EQUAL(forceGroup(), 1);
     }
 
     void CheckBridgeForcedReassignAfterPoolMove(bool moveAllGroups) {
@@ -16701,7 +16788,7 @@ Y_UNIT_TEST_SUITE(TStorageBalanceTest) {
                         const auto& record = ev->Get<TEvBlobStorage::TEvControllerSelectGroups>()->Record;
                         auto response = std::make_unique<TEvBlobStorage::TEvControllerSelectGroupsResult>();
                         response->Record.CopyFrom(SelectGroups(record));
-                        runtime.Send(new IEventHandle(ev->Sender, edgeActor, response.release()));
+                        runtime.Send(new IEventHandle(ev->Sender, edgeActor, response.release(), 0, ev->Cookie));
                         return TTestActorRuntime::EEventAction::DROP;
                     }
                     case TEvLocal::EvBootTablet: {

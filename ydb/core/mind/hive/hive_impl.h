@@ -1378,7 +1378,7 @@ protected:
             const TTabletInfo* tablet);
     static void DivideMetrics(TMetrics& metrics, ui64 divider);
     TVector<TTabletId> UpdateStoragePool(TStoragePoolInfo& pool,
-        const std::vector<const NKikimrBlobStorage::TGroupMetrics::TGroupParameters*>& groups,
+        const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups,
         ui64 replyRevision);
     void InitDefaultChannelBind(TChannelBind& bind);
     void RequestPoolsInformation(bool onlyWaiting = false);

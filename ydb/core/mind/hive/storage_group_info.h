@@ -48,8 +48,8 @@ struct TStorageGroupInfo {
     absl::flat_hash_set<TLeaderTabletInfo::TChannel, TChannelHash> Units;
     TStorageResources AcquiredResources;
     TStorageResources MaximumResources;
+    // Empty when a group has local channel reservations but is absent from BSC's selection.
     NKikimrBlobStorage::TGroupMetrics::TGroupParameters GroupParameters;
-    EGroupState Status = EGroupState::Active;
 
     TStorageGroupInfo(const TStoragePoolInfo& storagePool, TStorageGroupId id);
     TStorageGroupInfo(const TStorageGroupInfo&) = delete;
@@ -59,6 +59,7 @@ struct TStorageGroupInfo {
     bool AcquireAllocationUnit(const TLeaderTabletInfo::TChannel& channel);
     bool ReleaseAllocationUnit(const TLeaderTabletInfo::TChannel& channel);
     void UpdateStorageGroup(const TGroupMetrics::TGroupParameters& groupParameters);
+    bool IsReported() const { return GroupParameters.HasGroupID(); }
     static bool MatchesPlacement(const TGroupMetrics::TGroupParameters& group, const TGroupFilter& filter);
     bool IsMatchesParameters(const TGroupFilter& filter) const;
     double GetUsage(const TStorageResources& resources) const;

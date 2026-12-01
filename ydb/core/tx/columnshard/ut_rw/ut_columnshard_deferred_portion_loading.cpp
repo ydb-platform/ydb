@@ -1,3 +1,4 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
@@ -460,8 +461,36 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
             shard.WriteAndCommit(TableId, { 600, 610 });
         }
         shard.Runtime.GetAppData().FeatureFlags.SetEnableCompactionOverloadDetection(true);
+        const auto stages = GetServiceCounters(shard.Runtime.GetDynamicCounters(0), "tablets")->GetSubgroup("subsystem", "columnshard")
+            ->GetSubgroup("module_id", "CSWriteFlow")->GetSubgroup("states", "write_state");
+        const auto queued = stages->GetSubgroup("state_id", "Queued")->GetCounter("Value/Count");
+        const auto started = stages->GetSubgroup("state_id", "Started");
+        const auto starts = started->GetCounter("Deriviative/Add", true);
+        const auto created = stages->GetSubgroup("state_id", "Created")->GetCounter("Deriviative/Add", true);
+        const auto aborted = stages->GetSubgroup("state_id", "Aborted")->GetCounter("Deriviative/Add", true);
+        const auto startsBefore = starts->Val();
+
+        for (const bool stillOverloaded : { true, false }) {
+            const auto createdBefore = created->Val();
+            const auto abortedBefore = aborted->Val();
+            shard.StartWriteWithTimeout({ 700, 710 }, LockId);
+            UNIT_ASSERT(!shard.IsWriteAnswered());
+            UNIT_ASSERT_VALUES_EQUAL(queued->Val(), 1);
+            shard.Runtime.GetAppData().FeatureFlags.SetEnableCompactionOverloadDetection(stillOverloaded);
+            shard.ExpireWaitingWrites();
+            UNIT_ASSERT_VALUES_EQUAL(shard.WaitWriteStatus(), (ui32)NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+            UNIT_ASSERT_VALUES_EQUAL(queued->Val(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(starts->Val(), startsBefore);
+            UNIT_ASSERT_VALUES_EQUAL(created->Val(), createdBefore + 1);
+            UNIT_ASSERT_VALUES_EQUAL(aborted->Val(), abortedBefore + stillOverloaded);
+        }
+        shard.Runtime.GetAppData().FeatureFlags.SetEnableCompactionOverloadDetection(true);
+        const auto createdBefore = created->Val();
+
         shard.StartWrite({ 700, 710 });
         UNIT_ASSERT(!shard.IsWriteAnswered());
+        UNIT_ASSERT_VALUES_EQUAL(queued->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(starts->Val(), startsBefore);
 
         shard.Controller->EnableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
         shard.SendPeriodicWakeup();
@@ -471,6 +500,10 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         // the gate's own retry is a scheduled wakeup, which the test runtime drops
         ForwardToTablet(shard.Runtime, TTestTxConfig::TxTablet0, shard.Sender, new TEvents::TEvWakeup(1));
         UNIT_ASSERT_VALUES_EQUAL(shard.WaitWriteStatus(), (ui32)NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        UNIT_ASSERT_VALUES_EQUAL(queued->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(starts->Val(), startsBefore + 1);
+        UNIT_ASSERT_VALUES_EQUAL(created->Val(), createdBefore + 1);
+        UNIT_ASSERT_VALUES_EQUAL(started->GetCounter("Value/Count")->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(shard.Controller->GetPortionBatchesLoaded(), 1);
     }
 

@@ -3602,6 +3602,7 @@ void TKqpTasksGraph::BuildInternalSinks(const NKqpProto::TKqpSink& sink, const T
         }
 
         FillKqpTableSinkSettings(settings, internalSinksOrder, task);
+        output.Meta.SinkUsesBufferActor = static_cast<bool>(ActorIdFromProto(settings.GetBufferActorId()));
 
         if (stageInfo.Meta.IsCsWriteAffinitySink()) {
             YQL_ENSURE(task.Meta.Writes && task.Meta.Writes->size() == 1,

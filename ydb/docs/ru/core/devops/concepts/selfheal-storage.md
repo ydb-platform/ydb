@@ -32,7 +32,9 @@ Sentinel продолжает следить за фактическим сос�
 ydb-dstool -e <bs_endpoint> pdisk list
 ```
 
-Где `<bs_endpoint>` задаёт эндпоинт произвольного [узла хранения](../../concepts/glossary.md#storage-node) кластера. Во время вывода VDisk статусы исправного PDisk зависят от режима.
+Где `<bs_endpoint>` задаёт эндпоинт произвольного [узла хранения](../../concepts/glossary.md#storage-node) кластера.
+
+Проверьте статусы исправных PDisk на обслуживаемом хосте. Ожидаемые значения зависят от режима переноса.
 
 - В режиме `MAINTENANCE` ожидаются `Status = ACTIVE` и `MaintenanceStatus = LONG_TERM_MAINTENANCE_PLANNED`.
 - В режиме `FAULTY`, который используется по умолчанию, даже у исправного PDisk ожидается `Status = FAULTY`.

@@ -32,7 +32,9 @@ To check the statuses during relocation, run the following [{{ ydb-short-name }}
 ydb-dstool -e <bs_endpoint> pdisk list
 ```
 
-Here, `<bs_endpoint>` is the endpoint of any [storage node](../../concepts/glossary.md#storage-node) in the cluster. When VDisks are being moved off a healthy PDisk, the expected values depend on the mode.
+Here, `<bs_endpoint>` is the endpoint of any [storage node](../../concepts/glossary.md#storage-node) in the cluster.
+
+Check the status fields for healthy PDisks on the host being prepared for maintenance. The expected values depend on the relocation mode.
 
 - In `MAINTENANCE` mode, expect `Status = ACTIVE` and `MaintenanceStatus = LONG_TERM_MAINTENANCE_PLANNED`.
 - In the default `FAULTY` mode, expect `Status = FAULTY` even for a healthy PDisk.

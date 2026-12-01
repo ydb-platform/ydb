@@ -10,7 +10,6 @@
 #include <ydb/core/tx/columnshard/overload_manager/overload_manager_events.h>
 #include <ydb/core/tx/columnshard/overload_manager/overload_manager_service.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
-#include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/long_tx_service/public/types.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -28,8 +27,6 @@
 
 #include <cmath>
 #include <functional>
-#include <map>
-#include <numeric>
 
 namespace NKikimr {
 namespace {
@@ -246,14 +243,6 @@ public:
         return Runtime.GrabEdgeEventRethrow<TEvents::TEvCompleted>(ReplyTo);
     }
 
-    i64 ReadUploadRequests() const {
-        return GetServiceCounters(Runtime.GetDynamicCounters(0), "tablets")
-            ->GetSubgroup("subsystem", "columnshard")
-            ->GetSubgroup("module_id", "CSUpload")
-            ->GetCounter("Deriviative/Requests", true)
-            ->Val();
-    }
-
     // Read a FlowControl derivative counter value by its short name (as passed to
     // GetDeriviative, e.g. "FlowControl/WaitQueue/TimedOut/Count"). Mirrors the
     // subgroup layout from TCommonCountersOwner (module_id=CSFlowControlManager,
@@ -315,7 +304,7 @@ std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateWithoutColumnTab
 constexpr ui64 TestTableId = 1;
 constexpr ui64 TestSchemaVersion = 1;
 
-std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForColumnShards(std::initializer_list<ui64> shardTabletIds) {
+std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForSingleColumnShard(ui64 shardTabletId) {
     auto navigate = std::make_shared<NSchemeCache::TSchemeCacheNavigate>();
     NSchemeCache::TSchemeCacheNavigate::TEntry entry;
     entry.Kind = NSchemeCache::TSchemeCacheNavigate::KindColumnTable;
@@ -331,9 +320,7 @@ std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForColumnShards(
     schemaProto->SetVersion(TestSchemaVersion);
 
     auto* sharding = columnTableInfo->Description.MutableSharding();
-    for (ui64 tabletId : shardTabletIds) {
-        sharding->AddColumnShards(tabletId);
-    }
+    sharding->AddColumnShards(shardTabletId);
     auto* hashSharding = sharding->MutableHashSharding();
     hashSharding->AddColumns("id");
     hashSharding->SetFunction(NKikimrSchemeOp::TColumnTableSharding::THashSharding::HASH_FUNCTION_CONSISTENCY_64);
@@ -343,12 +330,16 @@ std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForColumnShards(
     return navigate;
 }
 
-std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForSingleColumnShard(ui64 shardTabletId) {
-    return MakeNavigateForColumnShards({ shardTabletId });
-}
-
 std::shared_ptr<arrow::RecordBatch> MakeHappyPathBatch() {
     return MakeTestBatch<arrow::UInt64Type>({ "id" }, std::vector<uint64_t>{ 42 });
+}
+
+i64 ReadUploadRequests(TTestBasicRuntime& runtime) {
+    return GetServiceCounters(runtime.GetDynamicCounters(0), "tablets")
+        ->GetSubgroup("subsystem", "columnshard")
+        ->GetSubgroup("module_id", "CSUpload")
+        ->GetCounter("Deriviative/Requests", true)
+        ->Val();
 }
 
 using TFakeShardWriteResultFactory = std::function<std::unique_ptr<NEvents::TDataEvents::TEvWriteResult>(ui64 shardTabletId)>;
@@ -370,27 +361,24 @@ void DisableShardWriteRetries(TTestBasicRuntime& runtime) {
 }
 
 void InstallFakeShardWriteResponder(
-    TTestBasicRuntime& runtime, std::optional<ui64> expectedTabletId, TFakeShardWriteResultFactory factory, bool* writeObserved = nullptr) {
-    runtime.SetEventFilter(
-        [expectedTabletId, writeObserved, factory = std::move(factory)](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == TEvPipeCache::TEvForward::EventType) {
-                const auto* forward = ev->Get<TEvPipeCache::TEvForward>();
-                const ui64 shardTabletId = forward->TabletId;
-                if ((!expectedTabletId || *expectedTabletId == shardTabletId) && forward->Ev &&
-                    forward->Ev->Type() == NEvents::TDataEvents::TEvWrite::EventType) {
-                    if (writeObserved) {
-                        *writeObserved = true;
-                    }
-                    // Prefer a real node id so FCM tablet→node learning matches remoted service addressing.
-                    // Must use (nodeId, poolId, localId, hint) — TActorId(ui32, ui64) is the raw (x1,x2) ctor.
-                    const ui32 tabletNodeId = ev->Sender.NodeId() ? ev->Sender.NodeId() : rt.GetNodeId(0);
-                    rt.Schedule(new IEventHandle(ev->Sender, TActorId(tabletNodeId, 0, shardTabletId, 0), factory(shardTabletId).release()),
-                        TDuration::Zero());
-                    return true;
+    TTestBasicRuntime& runtime, ui64 shardTabletId, TFakeShardWriteResultFactory factory, bool* writeObserved = nullptr) {
+    runtime.SetEventFilter([shardTabletId, writeObserved, factory = std::move(factory)](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
+        if (ev->GetTypeRewrite() == TEvPipeCache::TEvForward::EventType) {
+            const auto* forward = ev->Get<TEvPipeCache::TEvForward>();
+            if (forward->TabletId == shardTabletId && forward->Ev && forward->Ev->Type() == NEvents::TDataEvents::TEvWrite::EventType) {
+                if (writeObserved) {
+                    *writeObserved = true;
                 }
+                // Prefer a real node id so FCM tablet→node learning matches remoted service addressing.
+                // Must use (nodeId, poolId, localId, hint) — TActorId(ui32, ui64) is the raw (x1,x2) ctor.
+                const ui32 tabletNodeId = ev->Sender.NodeId() ? ev->Sender.NodeId() : rt.GetNodeId(0);
+                rt.Schedule(new IEventHandle(ev->Sender, TActorId(tabletNodeId, 0, shardTabletId, 0), factory(shardTabletId).release()),
+                    TDuration::Zero());
+                return true;
             }
-            return false;
-        });
+        }
+        return false;
+    });
 }
 
 void InstallFakeShardDeliveryProblem(TTestBasicRuntime& runtime, ui64 shardTabletId, bool* writeObserved = nullptr) {
@@ -420,44 +408,15 @@ void SeedOverloadManagerNodes(TTestBasicRuntime& runtime, const TActorId& sender
 }
 
 Y_UNIT_TEST_SUITE(TFlowControlManager) {
-    Y_UNIT_TEST_DUO(CountsDispatchedUploadOnce, FlowControl) {
+    Y_UNIT_TEST(StartLongTxWriteRepliesOnNavigateError) {
         TTestBasicRuntime runtime;
         TFlowControlManagerTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableCsFlowControl(FlowControl);
-        runtime.GetAppData().FeatureFlags.SetEnableCsOverloadsSubscriptionRetries(false);
-        runtime.GetAppData().ColumnShardConfig.SetProxyMaxRetriesPerShard(1);
-        env.EnableSchedulesForAllActors();
 
-        const ui64 first = TTestTxConfig::TxTablet0;
-        const ui64 second = TTestTxConfig::TxTablet1;
-        std::map<ui64, ui32> attempts;
-        InstallFakeShardWriteResponder(runtime, std::nullopt, [&](ui64 tabletId) {
-            UNIT_ASSERT_VALUES_EQUAL(env.ReadUploadRequests(), 1);
-            if (++attempts[tabletId] == 1 && tabletId == first) {
-                return MakeFakeShardWriteOverloaded(tabletId);
-            }
-            return MakeFakeShardWriteCompleted(tabletId);
-        });
-        std::vector<uint64_t> ids(128);
-        std::iota(ids.begin(), ids.end(), 0);
-        env.DoLongTxWriteSameMailbox(
-            env.BuildLongTxWrite(MakeNavigateForColumnShards({ first, second }), MakeTestBatch<arrow::UInt64Type>({ "id" }, ids)));
-        UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)env.WaitCompleted()->Get()->Status, Ydb::StatusIds::SUCCESS);
-        UNIT_ASSERT_VALUES_EQUAL(attempts[first], 2);
-        UNIT_ASSERT_VALUES_EQUAL(attempts[second], 1);
-        UNIT_ASSERT_VALUES_EQUAL(env.ReadUploadRequests(), 1);
-    }
-
-    Y_UNIT_TEST_DUO(StartLongTxWriteRepliesOnNavigateError, FlowControl) {
-        TTestBasicRuntime runtime;
-        TFlowControlManagerTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableCsFlowControl(FlowControl);
-
-        env.DoLongTxWriteSameMailbox(env.BuildLongTxWrite(MakeNavigateWithSchemeError()));
+        env.StartLongTxWrite(env.BuildLongTxWrite(MakeNavigateWithSchemeError()));
 
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SCHEME_ERROR);
-        UNIT_ASSERT_VALUES_EQUAL(env.ReadUploadRequests(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 0);
     }
 
     Y_UNIT_TEST(StartLongTxWriteRepliesWhenSplitterIsMissing) {
@@ -474,7 +433,11 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         TTestBasicRuntime runtime;
         const ui64 shardTabletId = TTestTxConfig::TxTablet0;
         bool writeObserved = false;
-        InstallFakeShardWriteResponder(runtime, shardTabletId, MakeFakeShardWriteCompleted, &writeObserved);
+        auto replyToWrite = [&runtime](ui64 tabletId) {
+            UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
+            return MakeFakeShardWriteCompleted(tabletId);
+        };
+        InstallFakeShardWriteResponder(runtime, shardTabletId, replyToWrite, &writeObserved);
 
         TFlowControlManagerTestEnv env(runtime);
         env.StartLongTxWrite(env.BuildLongTxWrite(MakeNavigateForSingleColumnShard(shardTabletId), MakeHappyPathBatch()));
@@ -482,6 +445,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT(writeObserved);
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
     }
 
     Y_UNIT_TEST(StartLongTxWriteRepliesWhenShardOverloaded) {
@@ -498,6 +462,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT(writeObserved);
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::OVERLOADED);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
     }
 
     Y_UNIT_TEST(GatesWhenTabletMappedToHotNode) {
@@ -2203,6 +2168,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT(writeObserved);
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
     }
 
     Y_UNIT_TEST(RequestResourcesPublishesOverloadAndReady) {

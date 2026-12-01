@@ -2767,6 +2767,96 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         });
     }
 
+    Y_UNIT_TEST_F(TpchQuery20ScanTaskOverride, TKqpTasksGraphTpchFixture) {
+        const TString overrideQuery = R"(
+            PRAGMA ydb.OverridePlanner = @@[{"tx":0,"stage":0,"tasks":251}]@@;
+            $z0_5_35 = cast("0.5" as decimal(35,2));
+            $border = Date("1994-01-01");
+            $threshold = (
+            select
+                $z0_5_35 * sum(l_quantity) as threshold,
+                l_partkey as l_partkey,
+                l_suppkey as l_suppkey
+            from
+                `/Root/lineitem`
+            where
+                l_shipdate >= $border
+                and l_shipdate < ($border + Interval("P365D"))
+            group by
+                l_partkey, l_suppkey
+            );
+            $parts = (
+            select
+                p_partkey
+            from
+                `/Root/part`
+            where
+                p_name like 'forest%'
+            );
+            $join1 = (
+            select
+                ps.ps_suppkey as ps_suppkey,
+                ps.ps_availqty as ps_availqty,
+                ps.ps_partkey as ps_partkey
+            from
+                `/Root/partsupp` as ps
+            join any
+                $parts as p
+            on
+                ps.ps_partkey = p.p_partkey
+            );
+            $join2 = (
+            select
+                distinct(j.ps_suppkey) as ps_suppkey
+            from
+                $join1 as j
+            join any
+                $threshold as t
+            on
+                j.ps_partkey = t.l_partkey and j.ps_suppkey = t.l_suppkey
+            where
+                j.ps_availqty > t.threshold
+            );
+            $join3 = (
+            select
+                j.ps_suppkey as ps_suppkey,
+                s.s_name as s_name,
+                s.s_address as s_address,
+                s.s_nationkey as s_nationkey
+            from
+                $join2 as j
+            join any
+                `/Root/supplier` as s
+            on
+                j.ps_suppkey = s.s_suppkey
+            );
+            select
+                j.s_name as s_name,
+                j.s_address as s_address
+            from
+                $join3 as j
+            join
+                `/Root/nation` as n
+            on
+                j.s_nationkey = n.n_nationkey
+            where
+                n.n_name = 'CANADA'
+            order by
+                s_name;
+        )";
+        const auto checkScan = [&](const TString& query, ui32 expected) {
+            const auto distribution = BuildTasks(query);
+            UNIT_ASSERT_VALUES_EQUAL(distribution.Count(0, 0), expected);
+            const auto histogram = distribution.NodeHistogram(0, 0);
+            const ui32 perNode = expected / NODE_COUNT;
+            const ui32 remainder = expected % NODE_COUNT;
+            UNIT_ASSERT_VALUES_EQUAL(histogram.at(perNode), NODE_COUNT - remainder);
+            UNIT_ASSERT_VALUES_EQUAL(histogram.at(perNode + 1), remainder);
+        };
+        checkScan(overrideQuery, 251);
+        checkScan(TStringBuilder() << "PRAGMA ydb.MaxTasksPerStage = \"230\";\n" << overrideQuery, 230);
+    }
+
     Y_UNIT_TEST_F(TpchQuery21, TKqpTasksGraphTpchFixture) {
         const TString& queryText = R"(
             $n = select n_nationkey from `/Root/nation`

@@ -18,18 +18,38 @@ NKikimrSchemeOp::TTableDescription BaseTable() {
     return table;
 }
 
-void AddCooling(NKikimrSchemeOp::TTableDescription& table) {
+void AddCooling(NKikimrSchemeOp::TTableDescription& table, bool rawPolicy) {
     auto* config = table.MutablePartitionConfig();
     auto* tier = config->AddTiers();
     tier->SetName("archive");
     tier->SetId(42);
-    auto* policy = config->MutableTieringPolicy();
-    policy->SetColumnName("created");
-    auto* rule = policy->AddRules();
-    rule->SetTierName("archive");
-    auto* range = rule->AddRanges();
-    range->MutableTo()->SetRelativeOffsetUs(3600000000);
-    range->SetToInclusive(true);
+    if (rawPolicy) {
+        auto* policy = config->MutableTieringPolicy();
+        policy->SetColumnName("created");
+        auto* rule = policy->AddRules();
+        rule->SetTierName("archive");
+        auto* range = rule->AddRanges();
+        range->MutableTo()->SetRelativeOffsetUs(3600000000);
+        range->SetToInclusive(true);
+    } else {
+        auto* enabled = table.MutableTTLSettings()->MutableEnabled();
+        enabled->SetColumnName("created");
+        auto* move = enabled->AddTiers();
+        move->SetApplyAfterSeconds(3600);
+        move->MutableMoveToTier()->SetTierName("archive");
+    }
+}
+
+void AddDeleteTtl(NKikimrSchemeOp::TTableDescription& table, bool legacy) {
+    auto* enabled = table.MutableTTLSettings()->MutableEnabled();
+    enabled->SetColumnName("created");
+    if (legacy) {
+        enabled->SetExpireAfterSeconds(7200);
+    } else {
+        auto* deletion = enabled->AddTiers();
+        deletion->SetApplyAfterSeconds(7200);
+        deletion->MutableDelete();
+    }
 }
 
 Ydb::Table::TableIndex HnswIndex() {
@@ -75,14 +95,14 @@ void EnableFeatures(TTestBasicRuntime& runtime) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardTieringIndexes) {
-    Y_UNIT_TEST_FLAG(CoolingAndOnlineHnswCanBeAddedInEitherOrder, IndexFirst) {
+    Y_UNIT_TEST_FLAGS(CoolingAndOnlineHnswCanBeAddedInEitherOrder, IndexFirst, RawPolicy) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableFeatures(runtime);
         ui64 txId = 100;
         auto table = BaseTable();
         if constexpr (!IndexFirst) {
-            AddCooling(table);
+            AddCooling(table, RawPolicy);
         }
         TestCreateTable(runtime, ++txId, "/MyRoot", table.DebugString());
         env.TestWaitNotification(runtime, txId);
@@ -90,7 +110,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringIndexes) {
         if constexpr (IndexFirst) {
             NKikimrSchemeOp::TTableDescription alter;
             alter.SetName("Table");
-            AddCooling(alter);
+            AddCooling(alter, RawPolicy);
             TestAlterTable(runtime, ++txId, "/MyRoot", alter.DebugString());
             env.TestWaitNotification(runtime, txId);
         }
@@ -103,17 +123,57 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringIndexes) {
             {NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});
     }
 
-    Y_UNIT_TEST(InlineHnswAcceptsCoolingOnly) {
+    Y_UNIT_TEST_FLAG(InlineHnswAcceptsCoolingOnly, RawPolicy) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableFeatures(runtime);
         auto table = BaseTable();
-        AddCooling(table);
+        AddCooling(table, RawPolicy);
         TestCreateIndexedTable(runtime, 101, "/MyRoot", IndexedTable(table).DebugString());
         env.TestWaitNotification(runtime, 101);
         const auto described = DescribePath(runtime, "/MyRoot/Table", true);
         UNIT_ASSERT_VALUES_EQUAL(described.GetPathDescription().GetTable().GetPartitionConfig()
             .GetTieringPolicy().GetRules(0).GetTierId(), 42);
         TestDescribeResult(described, {NLs::IndexesCount(1), NLs::Finished});
+    }
+
+    Y_UNIT_TEST_FLAGS(DeleteTtlAndHnswRemainIncompatible, IndexFirst, LegacyTtl) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableFeatures(runtime);
+        ui64 txId = 100;
+        auto table = BaseTable();
+        if constexpr (!IndexFirst) {
+            AddDeleteTtl(table, LegacyTtl);
+        }
+        TestCreateTable(runtime, ++txId, "/MyRoot", table.DebugString());
+        env.TestWaitNotification(runtime, txId);
+        if constexpr (IndexFirst) {
+            BuildHnsw(runtime, env, ++txId);
+            NKikimrSchemeOp::TTableDescription alter;
+            alter.SetName("Table");
+            AddDeleteTtl(alter, LegacyTtl);
+            TestAlterTable(runtime, ++txId, "/MyRoot", alter.DebugString(),
+                {{NKikimrScheme::StatusInvalidParameter, "doesn't support TTL"}});
+        } else {
+            TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table",
+                HnswIndex(), Ydb::StatusIds::PRECONDITION_FAILED);
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::IndexesCount(0)});
+        }
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table" Columns { Name: "extra" Type: "Uint64" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST_FLAG(InlineHnswRejectsDeleteTtl, LegacyTtl) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableFeatures(runtime);
+        auto table = BaseTable();
+        AddDeleteTtl(table, LegacyTtl);
+        TestCreateIndexedTable(runtime, 101, "/MyRoot", IndexedTable(table).DebugString(),
+            {{NKikimrScheme::StatusInvalidParameter, "doesn't support TTL"}});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
     }
 }

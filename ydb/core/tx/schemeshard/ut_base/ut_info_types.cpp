@@ -814,6 +814,38 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_STRING_CONTAINS(env.Error, "not enabled");
     }
 
+    Y_UNIT_TEST(TieringPolicyRejectsConflictingExplicitPolicyAndTtl) {
+        TTieringPolicyTestEnv env;
+        auto prepared = env.Prepare(MakeTieringPolicyTable());
+        UNIT_ASSERT_C(prepared, env.Error);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+        const auto originalPolicy = source->PartitionConfig().GetTieringPolicy();
+
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        alter.MutablePartitionConfig()->MutableTieringPolicy()->CopyFrom(originalPolicy);
+        auto* ttl = alter.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        for (const auto& [name, seconds] : {std::pair{"warm", 60u}, std::pair{"archive", 86400u}}) {
+            auto* tier = ttl->AddTiers();
+            tier->MutableMoveToTier()->SetTierName(name);
+            tier->SetApplyAfterSeconds(seconds);
+        }
+        // Explicitly resending the old numeric policy still conflicts with the new TTL policy.
+        UNIT_ASSERT(!env.Prepare(alter, source));
+        UNIT_ASSERT_STRING_CONTAINS(env.Error, "different tiering policies");
+        UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().GetTieringPolicy().DebugString(), originalPolicy.DebugString());
+
+        alter.MutablePartitionConfig()->ClearTieringPolicy();
+        const auto replacement = env.Prepare(alter, source);
+        UNIT_ASSERT_C(replacement, env.Error);
+        const auto& policy = replacement->PartitionConfigFull().GetTieringPolicy();
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(0).GetTierId(), 7u);
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(0).GetRanges(0).GetTo().GetRelativeOffsetUs(), TDuration::Days(1).MicroSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(1).GetTierId(), 42u);
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(1).GetRanges(0).GetTo().GetRelativeOffsetUs(), TDuration::Seconds(60).MicroSeconds());
+    }
+
     Y_UNIT_TEST(DropTierRejectsInvalidRequestsAndRequiresFeatureFlag) {
         TTieringPolicyTestEnv env;
         auto table = MakeTieringPolicyTable();
@@ -904,6 +936,41 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), saved);
     }
 
+    Y_UNIT_TEST(DropTierValidatesTheReplacementTtlPolicy) {
+        TTieringPolicyTestEnv env;
+        auto table = MakeTieringPolicyTable();
+        table.MutablePartitionConfig()->ClearTieringPolicy();
+        auto* settings = table.MutableTTLSettings()->MutableEnabled();
+        settings->SetColumnName("created");
+        for (const auto& [name, seconds] : {std::pair{"warm", 3600u}, std::pair{"archive", 7200u}}) {
+            auto* tier = settings->AddTiers();
+            tier->SetApplyAfterSeconds(seconds);
+            tier->MutableMoveToTier()->SetTierName(name);
+        }
+        auto prepared = env.Prepare(table);
+        UNIT_ASSERT_C(prepared, env.Error);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        alter.MutablePartitionConfig()->AddDropTiers("archive");
+        UNIT_ASSERT(!env.Prepare(alter, source));
+        UNIT_ASSERT(!env.Error.empty());
+
+        auto* replacement = alter.MutableTTLSettings()->MutableEnabled();
+        replacement->SetColumnName("created");
+        auto* tier = replacement->AddTiers();
+        tier->SetApplyAfterSeconds(3600);
+        tier->MutableMoveToTier()->SetTierName("warm");
+        const auto altered = env.Prepare(alter, source);
+        UNIT_ASSERT_C(altered, env.Error);
+        const auto& result = altered->PartitionConfigFull();
+        UNIT_ASSERT(result.GetTiers(1).GetDraining());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTieringPolicy().RulesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTieringPolicy().GetRules(0).GetTierId(), 42u);
+        UNIT_ASSERT_VALUES_EQUAL(altered->TableDescriptionFull->GetTTLSettings().GetEnabled().TiersSize(), 1);
+    }
+
     Y_UNIT_TEST(DrainingTierRetainsPlacementAndReservesItsIdentity) {
         TTieringPolicyTestEnv env;
         auto table = MakeTieringPolicyTable();
@@ -976,13 +1043,17 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         }
     }
 
-    Y_UNIT_TEST(DropTieringColumnUsesTheFinalPolicyAndPreservesIndependentTtl) {
+    Y_UNIT_TEST(DropTieringColumnUsesTheFinalPolicyAndPreservesTtlDeletion) {
         for (bool hasDelete : {false, true}) {
             TTieringPolicyTestEnv env;
             auto table = MakeTieringPolicyTable();
+            table.MutablePartitionConfig()->ClearTieringPolicy();
+            auto* ttl = table.MutableTTLSettings()->MutableEnabled();
+            ttl->SetColumnName("created");
+            auto* move = ttl->AddTiers();
+            move->SetApplyAfterSeconds(3600);
+            move->MutableMoveToTier()->SetTierName("warm");
             if (hasDelete) {
-                auto* ttl = table.MutableTTLSettings()->MutableEnabled();
-                ttl->SetColumnName("created");
                 auto* deletion = ttl->AddTiers();
                 deletion->SetApplyAfterSeconds(7200);
                 deletion->MutableDelete();
@@ -1008,11 +1079,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
                 UNIT_ASSERT_C(altered, env.Error);
                 const auto& policy = altered->PartitionConfigFull().GetTieringPolicy();
                 UNIT_ASSERT_VALUES_EQUAL(policy.GetColumnTag(), 3u);
-                UNIT_ASSERT_VALUES_EQUAL(policy.RulesSize(), 2);
-                UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(0).GetTierId(), 7u);
-                UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(1).GetTierId(), 42u);
+                UNIT_ASSERT_VALUES_EQUAL(policy.RulesSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(0).GetTierId(), 42u);
                 UNIT_ASSERT(altered->Columns.at(2).IsDropped());
-                UNIT_ASSERT(!altered->TableDescriptionFull->HasTTLSettings());
+                UNIT_ASSERT(altered->TableDescriptionFull->GetTTLSettings().HasDisabled());
             }
         }
     }

@@ -246,7 +246,7 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                 for (const auto& item : exportInfo->Items) {
                     const auto table = Self->Tables.find(item.SourcePathId);
                     if (table != Self->Tables.end()
-                            && HasDataTieringSettings(table->second->PartitionConfig())) {
+                            && HasDataTieringSettings(table->second->PartitionConfig(), table->second->TTLSettings())) {
                         return Reply(std::move(response), Ydb::StatusIds::UNSUPPORTED,
                             TStringBuilder() << "Cannot export table '" << item.SourcePathName
                                 << "': exporting tables with data tiering settings is not supported");

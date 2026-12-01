@@ -30,6 +30,14 @@ Y_UNIT_TEST_SUITE(ExportCommonTest) {
         directPolicy.MutableTable()->MutablePartitionConfig()->MutableTieringPolicy()->SetColumnTag(1);
         UNIT_ASSERT(!directPolicy.GetTable().HasTTLSettings());
         UNIT_ASSERT(!GenYdbScheme(columns, directPolicy));
+
+        // Even a legacy or malformed description without named tiers must not lose MoveToTier.
+        auto cooling = path;
+        auto* ttl = cooling.MutableTable()->MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("key");
+        ttl->SetColumnUnit(NKikimrSchemeOp::TTTLSettings::UNIT_SECONDS);
+        ttl->AddTiers()->MutableMoveToTier()->SetTierName("archive");
+        UNIT_ASSERT(!GenYdbScheme(columns, cooling));
     }
 }
 

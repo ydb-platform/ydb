@@ -9,6 +9,8 @@
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace {
@@ -18,6 +20,7 @@ using namespace NSchemeShard;
 
 void PrepareScheme(NKikimrSchemeOp::TTableDescription* schema, const TString& name, const TTableInfo::TPtr srcTableInfo, TOperationContext &context) {
     const NScheme::TTypeRegistry* typeRegistry = AppData(context.Ctx)->TypeRegistry;
+    const bool tieringPolicySpecified = schema->GetPartitionConfig().HasTieringPolicy();
 
     NKikimrSchemeOp::TTableDescription completedSchema;
     context.SS->DescribeTable(*srcTableInfo, typeRegistry, true, &completedSchema);
@@ -25,6 +28,24 @@ void PrepareScheme(NKikimrSchemeOp::TTableDescription* schema, const TString& na
 
     //inherit all from Src except PartitionConfig, PartitionConfig could be altered
     completedSchema.MutablePartitionConfig()->CopyFrom(schema->GetPartitionConfig());
+    const auto& sourceTtl = srcTableInfo->TTLSettings();
+    if (tieringPolicySpecified && AnyOf(sourceTtl.GetEnabled().GetTiers(),
+            [](const auto& tier) { return tier.HasMoveToTier(); })) {
+        // The destination policy replaces inherited cooling actions while DELETE
+        // retains its source column, unit and threshold.
+        auto* ttl = completedSchema.MutableTTLSettings();
+        ttl->CopyFrom(sourceTtl);
+        auto* settings = ttl->MutableEnabled();
+        settings->ClearTiers();
+        for (const auto& tier : sourceTtl.GetEnabled().GetTiers()) {
+            if (!tier.HasMoveToTier()) {
+                settings->AddTiers()->CopyFrom(tier);
+            }
+        }
+        if (!settings->TiersSize()) {
+            ttl->MutableDisabled();
+        }
+    }
     schema->Swap(&completedSchema);
     schema->SetSystemColumnNamesAllowed(true);
 }

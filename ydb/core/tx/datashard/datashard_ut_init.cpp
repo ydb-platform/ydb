@@ -201,28 +201,32 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
         const NDataShard::TUserTable implicitDefault(1, schema, 0);
         UNIT_ASSERT(!implicitDefault.Families.contains(0));
 
-        auto* leader = config->AddColumnFamilies();
-        leader->SetId(0);
+        config->AddColumnFamilies()->SetId(0);
         const NDataShard::TUserTable restored(1, schema, 0);
         NKikimrSchemeOp::TTableDescription stored;
         restored.GetSchema(stored);
         for (const auto& family : stored.GetPartitionConfig().GetColumnFamilies()) {
-            UNIT_ASSERT_VALUES_EQUAL(family.GetKeyIndexInDescriptor(), family.GetId() != 0);
-            UNIT_ASSERT_VALUES_EQUAL(family.GetGroupIndexesInDescriptor(), family.GetId() != 0);
+            UNIT_ASSERT(!family.GetKeyIndexInDescriptor());
+            UNIT_ASSERT(!family.GetGroupIndexesInDescriptor());
         }
 
-        // Older schemas could explicitly set either flag on family 0.
-        leader->SetKeyIndexInDescriptor(true);
-        leader->SetGroupIndexesInDescriptor(true);
+        // Older schemas could explicitly set the flags on any family of the default tier.
+        for (auto& family : *config->MutableColumnFamilies()) {
+            family.SetKeyIndexInDescriptor(true);
+            family.SetGroupIndexesInDescriptor(true);
+        }
         const NDataShard::TUserTable legacy(1, schema, 0);
         legacy.GetSchema(stored);
-        const auto& storedLeader = stored.GetPartitionConfig().GetColumnFamilies(1);
-        UNIT_ASSERT(!storedLeader.GetKeyIndexInDescriptor());
-        UNIT_ASSERT(!storedLeader.GetGroupIndexesInDescriptor());
+        for (const auto& family : stored.GetPartitionConfig().GetColumnFamilies()) {
+            UNIT_ASSERT(!family.GetKeyIndexInDescriptor());
+            UNIT_ASSERT(!family.GetGroupIndexesInDescriptor());
+        }
 
         const NDataShard::TUserTable altered(restored, schema);
         UNIT_ASSERT(!altered.Families.at(0).KeyIndexInDescriptor);
         UNIT_ASSERT(!altered.Families.at(0).GroupIndexesInDescriptor);
+        UNIT_ASSERT(!altered.Families.at(42).KeyIndexInDescriptor);
+        UNIT_ASSERT(!altered.Families.at(42).GroupIndexesInDescriptor);
     }
 
     Y_UNIT_TEST(AppliesTieringSchemaToMainAndShadow) {

@@ -163,9 +163,10 @@ message TFamilyDescription {
     optional TStorageConfig StorageConfig = 9;
     optional int32 ColumnCodecLevel = 10;
     optional EColumnCacheMode ColumnCacheMode = 11;
-    // Both flags are fixed to false for family 0 (the default tier).
-    optional bool KeyIndexInDescriptor = 12 [default = true]; // Main group index of tier parts
-    optional bool GroupIndexesInDescriptor = 13 [default = true]; // Other group indexes of tier parts
+    // All column families of the default tier keep indexes with the leader's data.
+    // SchemeShard sets these fields explicitly when projecting a named tier into a family.
+    optional bool KeyIndexInDescriptor = 12 [default = false];
+    optional bool GroupIndexesInDescriptor = 13 [default = false];
 }
 
 message TTierDescription {

@@ -4,18 +4,16 @@
 
 namespace NKikimr {
 
-// Family 0 always keeps its indexes with the leader data, including in schemas from older versions.
-inline void SetDefaultFamilyIndexPlacement(NKikimrSchemeOp::TFamilyDescription& family) {
-    if (family.GetId() != 0) {
-        return;
-    }
+inline void SetDefaultTierIndexPlacement(NKikimrSchemeOp::TFamilyDescription& family) {
     family.SetKeyIndexInDescriptor(false);
     family.SetGroupIndexesInDescriptor(false);
 }
 
-inline void SetDefaultFamilyIndexPlacement(NKikimrSchemeOp::TPartitionConfig& config) {
+// In stored SchemeShard schemas, ColumnFamilies contains only families of the default tier.
+inline void ClearLegacyFamilyIndexPlacement(NKikimrSchemeOp::TPartitionConfig& config) {
     for (auto& family : *config.MutableColumnFamilies()) {
-        SetDefaultFamilyIndexPlacement(family);
+        family.ClearKeyIndexInDescriptor();
+        family.ClearGroupIndexesInDescriptor();
     }
 }
 

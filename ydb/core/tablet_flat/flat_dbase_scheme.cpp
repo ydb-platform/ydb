@@ -35,7 +35,7 @@ TAutoPtr<TSchemeChanges> TScheme::GetSnapshot() const {
             delta.SetFamilyCacheMode(table, it.first, family.CacheMode);
             delta.SetFamilyCache(table, it.first, family.Cache);
             delta.SetFamilyBlobs(table, it.first, family.Small, family.Large);
-            if (it.first != TColumn::LeaderFamily && (!family.KeyIndexInDescriptor || !family.GroupIndexesInDescriptor)) {
+            if (family.KeyIndexInDescriptor || family.GroupIndexesInDescriptor) {
                 delta.SetFamilyIndexPlacement(table, it.first, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
             }
         }

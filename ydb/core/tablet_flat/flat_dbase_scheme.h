@@ -61,8 +61,8 @@ public:
         ECacheMode CacheMode = ECacheMode::Regular;
 
         /* Index placement when the family is used as a tier (see TPartLayout) */
-        bool KeyIndexInDescriptor = true;       /* Main group index is in the descriptor page collection */
-        bool GroupIndexesInDescriptor = true;   /* Other groups indexes are in the descriptor page collection */
+        bool KeyIndexInDescriptor = false;      /* Main group index is in the descriptor page collection */
+        bool GroupIndexesInDescriptor = false;  /* Other groups indexes are in the descriptor page collection */
     };
 
     using TColumn = NTable::TColumn;
@@ -82,9 +82,7 @@ public:
             , Name(std::move(name))
             , CompactionPolicy(NLocalDb::CreateDefaultTablePolicy())
         {
-            auto& leader = Families[TColumn::LeaderFamily];
-            leader.KeyIndexInDescriptor = false;
-            leader.GroupIndexesInDescriptor = false;
+            Families[TColumn::LeaderFamily];
             Rooms[DefaultRoom];
         }
 

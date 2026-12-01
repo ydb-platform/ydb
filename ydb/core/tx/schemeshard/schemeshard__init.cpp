@@ -1971,7 +1971,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         // Fix any incorrect legacy config at load time
                         TPartitionConfigMerger::DeduplicateColumnFamiliesById(config);
                     }
-                    SetDefaultFamilyIndexPlacement(config);
+                    ClearLegacyFamilyIndexPlacement(config);
 
                     if (config.HasCrossDataCenterFollowerCount()) {
                         config.ClearFollowerCount();
@@ -2003,7 +2003,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                             // Fix any incorrect legacy config at load time
                             TPartitionConfigMerger::DeduplicateColumnFamiliesById(config);
                         }
-                        SetDefaultFamilyIndexPlacement(config);
+                        ClearLegacyFamilyIndexPlacement(config);
                     }
                 } else if (alterTabletDiff) {
                     tableInfo->InitAlterData();

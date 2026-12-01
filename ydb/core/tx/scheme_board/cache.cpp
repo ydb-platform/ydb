@@ -1100,12 +1100,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                 return;
             }
 
-            schema.reserve(pqConfig.PartitionKeySchemaSize());
-            for (const auto& keySchema : pqConfig.GetPartitionKeySchema()) {
-                auto typeInfoMod = NScheme::TypeInfoModFromProtoColumnType(keySchema.GetTypeId(),
-                    keySchema.HasTypeInfo() ? &keySchema.GetTypeInfo() : nullptr);
-                schema.push_back(NScheme::TTypeInfo(typeInfoMod.TypeInfo));
-            }
+            schema = NPQ::MakePartitionKeyTypes(pqConfig);
 
             partitioning.reserve(pqDesc.PartitionsSize());
             for (const auto& partition : pqDesc.GetPartitions()) {

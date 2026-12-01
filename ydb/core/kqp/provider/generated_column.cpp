@@ -46,6 +46,11 @@ TString AssembleGeneratedQuery(const TString& exprBody) {
 }
 
 TString AssembleGeneratedQuery(TConstArrayRef<TString> exprBodies) {
+    YQL_ENSURE(!exprBodies.empty(), "Column expression batch must not be empty");
+    if (exprBodies.size() == 1) {
+        return AssembleGeneratedQuery(exprBodies.front());
+    }
+
     return AssembleBatchQuery(exprBodies, GeneratedSourceClause);
 }
 
@@ -54,6 +59,11 @@ TString AssembleDefaultQuery(const TString& exprBody) {
 }
 
 TString AssembleDefaultQuery(TConstArrayRef<TString> exprBodies) {
+    YQL_ENSURE(!exprBodies.empty(), "Column expression batch must not be empty");
+    if (exprBodies.size() == 1) {
+        return AssembleDefaultQuery(exprBodies.front());
+    }
+
     return AssembleBatchQuery(exprBodies, {});
 }
 
@@ -344,6 +354,14 @@ TDiagnostics BatchDiagnostics(EColumnExpressionKind kind) {
     };
 }
 
+TDiagnostics CompilationDiagnostics(EColumnExpressionKind kind, TConstArrayRef<TString> columnNames) {
+    if (columnNames.size() != 1) {
+        return BatchDiagnostics(kind);
+    }
+
+    return IsGenerated(kind) ? GeneratedDiagnostics(columnNames.front()) : DefaultDiagnostics(columnNames.front());
+}
+
 bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubquery,
     const TDiagnostics& diagnostics, TExprContext& ctx, TPositionHandle pos)
 {
@@ -458,9 +476,13 @@ TMaybe<TVector<TExprNode::TPtr>> CompileExpressionBatch(const TString& sqlText, 
         return Nothing();
     }
 
-    auto batchLambda = CompileScalarExpr(sqlText, BatchDiagnostics(kind), kind, ctx, settingsBuilder, moduleResolver);
+    auto batchLambda = CompileScalarExpr(sqlText, CompilationDiagnostics(kind, columnNames), kind, ctx, settingsBuilder, moduleResolver);
     if (!batchLambda) {
         return Nothing();
+    }
+
+    if (columnNames.size() == 1 && !batchLambda->Tail().IsList()) {
+        return TVector<TExprNode::TPtr>{std::move(batchLambda)};
     }
 
     return SplitBatchProjection(batchLambda, columnNames.size(), ctx);

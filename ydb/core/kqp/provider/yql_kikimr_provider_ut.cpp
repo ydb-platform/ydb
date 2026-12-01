@@ -138,6 +138,26 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         }
     }
 
+    Y_UNIT_TEST(SingleDefaultExpressionUsesScalarCompilation) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {"RandomNumber(1) * 0ul + 11ul"};
+        const TVector<TString> columnNames = {"default_number"};
+        const TString query = AssembleDefaultQuery(expressions);
+        UNIT_ASSERT_VALUES_EQUAL(query, "SELECT RandomNumber(1) * 0ul + 11ul;");
+
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
+            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        auto lambdas = CompileDefaultExprs(query, columnNames, ctx, settings, modules);
+        UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), 1);
+        UNIT_ASSERT(!lambdas->front()->Tail().IsList());
+    }
+
     Y_UNIT_TEST(GeneratedExpressionBatchCompilesInProjectionOrder) {
         auto config = MakeIntrusive<TKikimrConfiguration>();
         IModuleResolver::TPtr modules;
@@ -170,6 +190,31 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             UNIT_ASSERT_VALUES_EQUAL(refs.size(), 1);
             UNIT_ASSERT(refs.contains(i == 0 ? "left_value" : "right_value"));
         }
+    }
+
+    Y_UNIT_TEST(SingleGeneratedExpressionUsesScalarCompilation) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {"left_value + 1"};
+        const TVector<TString> columnNames = {"generated_value"};
+        const TString query = AssembleGeneratedQuery(expressions);
+        UNIT_ASSERT_VALUES_EQUAL(query, "SELECT left_value + 1 FROM `__yql_generated_column_source`;");
+
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
+            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        auto lambdas = CompileGeneratedExprs(query, columnNames, ctx, settings, modules);
+        UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), 1);
+        UNIT_ASSERT(!lambdas->front()->Tail().IsList());
+
+        THashSet<TString> refs;
+        CollectColumnRefs(lambdas->front()->Tail(), &lambdas->front()->Head().Head(), refs);
+        UNIT_ASSERT_VALUES_EQUAL(refs.size(), 1);
+        UNIT_ASSERT(refs.contains("left_value"));
     }
 
     Y_UNIT_TEST(ColumnExpressionBatchRejectsProjectionCountMismatch) {

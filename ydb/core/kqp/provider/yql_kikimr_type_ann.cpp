@@ -31,6 +31,7 @@
 
 #include <util/generic/is_in.h>
 
+#include <algorithm>
 #include <functional>
 
 namespace NYql {
@@ -249,12 +250,10 @@ TColumnExpressionBatch CollectGeneratedExpressions(const TKikimrTableDescription
 
 TColumnExpressionBatch CollectDefaultExpressions(const TKikimrTableDescription& table, const THashSet<TString>& columnsToCompile) {
     TColumnExpressionBatch batch;
+    TVector<const TKikimrColumnMetadata*> selectedColumns;
+    selectedColumns.reserve(columnsToCompile.size());
 
-    for (const auto& name : table.Metadata->ColumnOrder) {
-        if (!columnsToCompile.contains(name)) {
-            continue;
-        }
-
+    for (const auto& name : columnsToCompile) {
         const auto* column = table.Metadata->Columns.FindPtr(name);
         if (!column || !column->DefaultExpression || column->DefaultExpression->IsGenerated()
             || table.DefaultExpressionLambdas.contains(name))
@@ -262,7 +261,15 @@ TColumnExpressionBatch CollectDefaultExpressions(const TKikimrTableDescription& 
             continue;
         }
 
-        batch.Add(name, *column);
+        selectedColumns.push_back(column);
+    }
+
+    std::sort(selectedColumns.begin(), selectedColumns.end(), [](const auto* lhs, const auto* rhs) {
+        return lhs->Name < rhs->Name;
+    });
+
+    for (const auto* column : selectedColumns) {
+        batch.Add(column->Name, *column);
     }
 
     return batch;

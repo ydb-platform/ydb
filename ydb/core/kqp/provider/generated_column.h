@@ -14,13 +14,13 @@ namespace NYql {
 // Wraps a raw GENERATED expression body in the SELECT envelope.
 TString AssembleGeneratedQuery(const TString& exprBody);
 
-// Wraps raw GENERATED expression bodies in one tuple-valued SELECT envelope.
+// Wraps raw GENERATED expression bodies in one SELECT, using a tuple for batches.
 TString AssembleGeneratedQuery(TConstArrayRef<TString> exprBodies);
 
 // Wraps a raw DEFAULT expression body in a FROM-less SELECT envelope.
 TString AssembleDefaultQuery(const TString& exprBody);
 
-// Wraps raw DEFAULT expression bodies in one tuple-valued FROM-less SELECT envelope.
+// Wraps raw DEFAULT expression bodies in one FROM-less SELECT, using a tuple for batches.
 TString AssembleDefaultQuery(TConstArrayRef<TString> exprBodies);
 
 // Checks whether a closed DEFAULT expression can be evaluated as a schema literal.
@@ -37,7 +37,7 @@ void CollectColumnRefs(const TExprNode& body, const TExprNode* rowArg, THashSet<
 TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
 
-// Compiles a tuple-valued GENERATED query into one row lambda per column, in columnNames order.
+// Compiles an assembled GENERATED query into one row lambda per column, in columnNames order.
 TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, TConstArrayRef<TString> columnNames, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
 
@@ -49,7 +49,7 @@ bool CheckDefaultExpressionPragmas(TStringBuf prefix, const NSQLTranslation::TTr
 TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
 
-// Compiles a tuple-valued DEFAULT query into one empty-row lambda per column, in columnNames order.
+// Compiles an assembled DEFAULT query into one empty-row lambda per column, in columnNames order.
 TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> columnNames, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
 

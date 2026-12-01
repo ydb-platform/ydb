@@ -170,7 +170,8 @@ namespace NKikimr {
             ////////////////////////////////////////////////////////////////////////
             // Private functions
             ////////////////////////////////////////////////////////////////////////
-            void HandleStatusFlags(const NKikimrBlobStorage::TEvVSyncResult &record);
+            template <typename TRecord>
+            void HandleStatusFlags(const TRecord &record);
             bool CheckFragmentFormat(const TString &data);
             void PrepareToFullRecovery(const TSyncState &syncState);
             TSjOutcome ContinueInFullRecoveryMode();

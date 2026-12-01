@@ -46,7 +46,7 @@ Identify the replication and secret owners. Grant them and the application the r
 | Purpose | Access |
 | --- | --- |
 | Connect and inspect objects | `CONNECT` on each database; `DESCRIBE SCHEMA` on the directories and objects used |
-| Replication access to the source | `ALTER SCHEMA` on source tables and changefeed topics, and `SELECT ROW` on topics, for the user whose token replication uses. The user of the `source` CLI profile also needs these permissions when configuring changefeeds manually |
+| Replication access to the source | `ALTER SCHEMA` on source tables and changefeed topics, and `SELECT ROW` on topics, for the user account that is used to connect to the source database. The user of the `source` CLI profile also needs these permissions when configuring changefeeds manually |
 | Create target objects | `CREATE TABLE` on the target directory; `CREATE DIRECTORY` on the parent when subdirectories are needed |
 | Manage replication | `ALTER SCHEMA` on the replication instance; `REMOVE SCHEMA` to delete it; for restored tables, `ALTER SCHEMA` for the replication owner |
 | Read the secret | `SELECT ROW` on `source_token` for the replication owner |
@@ -68,9 +68,11 @@ Check access to the source table and the target database:
 
 The first command must describe the expected source table; the second must list target objects. Resolve connection or permission errors before proceeding.
 
-### Obtain a Token {#token}
+### Source Database Authentication {#token}
 
-Prepare a token for a source user with the [required permissions](#replication-permissions), using the [authentication method](../../security/authentication.md) configured for your installation.
+The settings for the supported source database authentication methods are described in [`CREATE ASYNC REPLICATION` parameters](../../yql/reference/syntax/create-async-replication.md#params).
+
+The example below uses the token stored in the `source_token` secret for authentication.
 
 ### Create a Secret {#secret}
 

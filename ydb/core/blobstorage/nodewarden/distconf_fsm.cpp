@@ -352,7 +352,8 @@ namespace NKikimr::NStorage {
 
     TDistributedConfigKeeper::TProcessCollectConfigsResult TDistributedConfigKeeper::ProcessCollectConfigs(
             TEvGather::TCollectConfigs *res, std::optional<TString> selfAssemblyUUID, bool dryRun,
-            bool allowConflictingGenerationAdvance, const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig) {
+            bool allowConflictingGenerationAdvance, const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig,
+            bool bridgeFailover) {
         if (res->GetMetadataOnly()) {
             return {.ErrorReason = "Configuration bodies are required for recovery"};
         }
@@ -626,6 +627,13 @@ namespace NKikimr::NStorage {
                         ? readDrives.contains(std::make_pair(id, path))
                         : readDrivesWithGuid.contains(std::make_tuple(id, path, it->second));
                     if (!wasRead) {
+                        if (bridgeFailover) {
+                            const auto* pile = BridgeInfo->ResolvePile(TNodeLocation(node.GetLocation()).GetBridgePileName());
+                            if (pile && pile->State != NKikimrBridge::TClusterState::DISCONNECTED &&
+                                    NBridge::GetPileState(quorumConfig.GetClusterState(), pile->BridgePileId) == NKikimrBridge::TClusterState::DISCONNECTED) {
+                                return;
+                            }
+                        }
                         possibleDisks.emplace_back(id, path, std::nullopt);
                     }
                 });

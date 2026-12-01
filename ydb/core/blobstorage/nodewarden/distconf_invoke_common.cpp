@@ -409,6 +409,20 @@ namespace NKikimr::NStorage {
         StartPropositionImpl(&*result.ConfigToPropose, false, &*result.PropositionBase, false);
     }
 
+    void TInvokeRequestHandlerActor::ResumeAfterBridgeRecovery() {
+        if (!BridgeFailover) {
+            throw TExRace() << "Configuration was recovered; retry the configuration update";
+        }
+        RecoveryProposition = false;
+        const auto& cmd = std::get<TInvokeExternalOperation>(Query).Command.GetSwitchBridgeClusterState();
+        auto target = cmd.GetNewClusterState();
+        UpdateClusterStateGuid(&target);
+        if (!cmd.HasExpectedGeneration() && NBridge::IsSameClusterState(target, Self->StorageConfig->GetClusterState())) {
+            return StartCommitConfirmation(Self->StorageConfig.get());
+        }
+        SwitchBridgeClusterState(cmd);
+    }
+
     void TInvokeRequestHandlerActor::CollectBridgeConfig(const NKikimrBlobStorage::TStorageConfig& config,
             std::function<void()> callback) {
         TEvScatter task;
@@ -464,7 +478,7 @@ namespace NKikimr::NStorage {
                         throw TExError() << "Invalid committed bridge configuration: " << *error;
                     }
                     InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, *committedConfig);
-                    throw TExRace() << "Configuration was recovered; retry the configuration update";
+                    return ResumeAfterBridgeRecovery();
                 }
             }
             TStringStream err;
@@ -472,7 +486,7 @@ namespace NKikimr::NStorage {
                 throw TExNoQuorum() << "No quorum for bridge configuration collection:" << err.Str();
             }
             auto result = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), std::nullopt, true, false,
-                                                     &quorumConfig);
+                                                     &quorumConfig, BridgeFailover);
             if (result.ErrorReason || !result.RecoveredConfig) {
                 throw TExNoQuorum() << result.ErrorReason.value_or("No recoverable bridge configuration");
             }
@@ -484,7 +498,7 @@ namespace NKikimr::NStorage {
                     throw TExNoQuorum() << "The current bridge configuration has not been recovered";
                 }
                 InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, *result.RecoveredConfig);
-                throw TExRace() << "Configuration was recovered; retry the configuration update";
+                return ResumeAfterBridgeRecovery();
             }
             callback();
         });
@@ -596,6 +610,9 @@ namespace NKikimr::NStorage {
         if (msg.ErrorReason) {
             throw TExError() << "Config proposition failed: " << *msg.ErrorReason;
         } else if (RecoveryProposition && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
+            if (BridgeFailover) {
+                return ResumeAfterBridgeRecovery();
+            }
             RetrySelfHealConfirmationOrFinish(TResult::RACE, "Configuration was recovered; retry the original operation");
         } else if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query)) {
             if (op->Command.HasApplyDataCenterStates()) {
@@ -701,7 +718,8 @@ namespace NKikimr::NStorage {
                 }
             },
             [&](TProposeConfig&) {
-                if (status != TResult::OK && InvokePipelineGeneration == Self->InvokePipelineGeneration) {
+                if (status != TResult::OK && InvokePipelineGeneration == Self->InvokePipelineGeneration &&
+                        !(Self->IsBridged() && Self->InvokeQ.size() > 1)) {
                     // we were asked to commit config, but error has occured
                     Y_ABORT_UNLESS(errorReason);
                     switchToError.emplace(*errorReason);

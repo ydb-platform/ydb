@@ -124,6 +124,7 @@ namespace NKikimr::NStorage {
                 throw TExError() << "New cluster state generation# " << newClusterState.GetGeneration()
                     << " expected# " << current.GetGeneration() + 1;
             }
+            BridgeFailover = numDifferent && onlyDisconnects;
         }
 
         NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;

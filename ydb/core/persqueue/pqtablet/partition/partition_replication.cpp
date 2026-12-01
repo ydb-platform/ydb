@@ -29,6 +29,10 @@ void TPartition::Handle(TEvPQ::TEvReplicationData::TPtr& ev, const TActorContext
         ctx.Send(TabletActorId, request.Release());
     }
 
+    if (ev->Get()->OffsetsByConsumers.empty() && !ev->Get()->MirroredOffset.Defined()) {
+        return;
+    }
+
     if (PendingReplicationData) {
         auto& pending = *(*PendingReplicationData)->Get();
         for (const auto& [consumer, offset] : ev->Get()->OffsetsByConsumers) {

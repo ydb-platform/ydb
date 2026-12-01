@@ -326,6 +326,7 @@ Y_UNIT_TEST_SUITE(ExportTest) {
             auto args = S3ExportArgs({"--root-path", "root/path", "--include", "orders"}, "tenant");
             if (expand) {
                 args.insert(args.end(), {"--exclude", "^never$"});
+                Service<TExportImpl>().ExpectExcludeRegexp("^never$");
             }
             RunCli(args);
         }
@@ -342,7 +343,8 @@ Y_UNIT_TEST_SUITE(ExportTest) {
                 auto& service = Service<TExportImpl>();
                 service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
                     .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
-                    .ExpectCommonSourcePrefix(root).ExpectCommonDstPrefix("dst");
+                    .ExpectCommonSourcePrefix(root).ExpectCommonDstPrefix("dst")
+                    .ExpectExcludeRegexp(excludeAll ? "^.*$" : "^skip$");
                 if (excludeAll) {
                     service.ExpectNoExportCall();
                     ExpectFail();
@@ -356,6 +358,27 @@ Y_UNIT_TEST_SUITE(ExportTest) {
                 RunCli(args);
             }
         }
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseDotIncludeExclusion, TExportFixture) {
+        Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+        Service<TSchemeImpl>().ExpectListDirectory("reports/./private", Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>().ExpectNoExportCall();
+        ExpectFail();
+        RunCli(S3ExportArgs({"--root-path", "reports", "--include", "./private", "--exclude", "^private$"}, "tenant"));
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseAbsoluteIncludeExclusion, TExportFixture) {
+        const TString source = GetDatabase() + "/tenant/reports/private";
+        Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+        Service<TSchemeImpl>().ExpectListDirectory(source, Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectCommonSourcePrefix("reports").ExpectCommonDstPrefix("dst")
+            .ExpectItem(source, "").ExpectExcludeRegexp("^private$")
+            .ReplyWithBadRequest("Nothing to export");
+        ExpectFail();
+        RunCli(S3ExportArgs({"--root-path", "reports", "--include", source, "--exclude", "^private$"}, "tenant"));
     }
 
     Y_UNIT_TEST_F(BadRequestDoesNotRetryWithTablesOnly, TExportFixture) {

@@ -478,8 +478,15 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
                     }
                     item.Src = source.empty() ? TString(".") : TString(source);
                 }
+                if (!TStringBuf(item.Src).StartsWith('/')) {
+                    const TString normalizedSource = NormalizePath("/" + TString(item.Src));
+                    item.Src = normalizedSource.empty() ? TString(".") : normalizedSource.substr(1);
+                }
             }
             ExcludeItems(settings, ExclusionPatterns);
+            for (const auto& pattern : ExclusionPatterns) {
+                settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());
+            }
         }
         if (settings.Item_.empty()) {
             if (!ExclusionPatterns.empty()) {

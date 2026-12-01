@@ -416,6 +416,7 @@ PEERDIR(
     ydb/core/tx/scheme_board
     ydb/core/tx/tx_allocator_client
     ydb/core/util
+    ydb/core/util/s3_uri
     ydb/core/wrappers
     ydb/core/ydb_convert
     ydb/library/aclib

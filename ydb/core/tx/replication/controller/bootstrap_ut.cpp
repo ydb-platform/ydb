@@ -1,3 +1,4 @@
+#include "bootstrapper.h"
 #include "public_events.h"
 #include "replication.h"
 
@@ -5,6 +6,7 @@
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
 #include <ydb/library/testlib/helpers.h>
@@ -18,9 +20,13 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
+#include <util/string/join.h>
 #include <util/string/printf.h>
+#include <util/system/guard.h>
+#include <util/system/mutex.h>
 
 namespace NKikimr::NReplication::NController {
 namespace {
@@ -246,7 +252,1050 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     }
 }
 
+
+// Holds or fails matching S3 requests, so a test can park the bootstrap in one phase.
+class TS3Gate {
+    struct TRule {
+        TString Method;
+        TString PathPart;
+        TString Reply; // empty: hold the request until the rule is removed
+    };
+
+public:
+    void Hold(const TString& method, const TString& pathPart) {
+        Set(method, pathPart, {});
+    }
+
+    void Fail(const TString& method, const TString& pathPart) {
+        Set(method, pathPart, Denied());
+    }
+
+    static TString Denied() {
+        const TString body = "<Error><Code>AccessDenied</Code><Message>denied by the test</Message></Error>";
+        return Sprintf("HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\n"
+            "Content-Length: %zu\r\n\r\n%s", body.size(), body.c_str());
+    }
+
+    void Clear() {
+        with_lock (Lock) {
+            Rules.clear();
+        }
+    }
+
+    // Refuses every request signed with this access key id, as a bucket would after a key rotation.
+    void RejectKey(const TString& keyId) {
+        with_lock (Lock) {
+            RejectedKey = keyId;
+        }
+    }
+
+    void Remove(const TString& method) {
+        with_lock (Lock) {
+            EraseIf(Rules, [&](const TRule& rule) { return rule.Method == method; });
+        }
+    }
+
+    TString operator()(TStringBuf method, TStringBuf path, const THttpHeaders& headers) {
+        with_lock (Lock) {
+            const auto* auth = headers.FindHeader("Authorization");
+            if (RejectedKey && auth && auth->Value().Contains(TStringBuilder() << "Credential=" << RejectedKey << "/")) {
+                return Denied();
+            }
+        }
+        for (;;) {
+            with_lock (Lock) {
+                const auto it = FindIf(Rules, [&](const TRule& rule) {
+                    return rule.Method == method && path.Contains(rule.PathPart);
+                });
+                if (it == Rules.end()) {
+                    return {};
+                }
+                if (it->Reply) {
+                    return it->Reply;
+                }
+            }
+            Sleep(TDuration::MilliSeconds(50));
+        }
+    }
+
+private:
+    void Set(const TString& method, const TString& pathPart, const TString& reply) {
+        with_lock (Lock) {
+            EraseIf(Rules, [&](const TRule& rule) { return rule.Method == method; });
+            Rules.push_back({method, pathPart, reply});
+        }
+    }
+
+    TMutex Lock;
+    TVector<TRule> Rules;
+    TString RejectedKey;
+};
+
+using EBootstrapPhase = NKikimrReplication::TBootstrapState;
+
+struct TAutoImportOptions {
+    bool WithIndex = false;
+    bool TwoTables = false;
+    TString Prefix = "seed";
+    bool VectorIndex = false;
+    bool FulltextIndex = false;
+    bool Topic = false;
+    bool Row = false;
+};
+
+class TAutoImportEnv {
+public:
+    using TOptions = TAutoImportOptions;
+
+    explicit TAutoImportEnv(const TOptions& options = {})
+        : Options(options)
+        , Port(Ports.GetPort())
+        , Gate(std::make_shared<TS3Gate>())
+        , S3({}, MakeS3Settings(Port, Gate))
+        , Env(MakeFlags())
+        , Session(MakeSession())
+        , OperationClient(Env.GetDriver())
+    {
+        UNIT_ASSERT_C(S3.Start(), S3.GetError());
+        auto& runtime = Env.GetRuntime();
+        runtime.GetAppData().DataShardExportFactory = &ExportFactory;
+        // A held S3 request must outlive the test's hold, not time out into a failed export.
+        runtime.GetAppData().AwsClientConfig.SetRequestTimeoutMs(600000);
+        runtime.GetAppData().AwsClientConfig.SetHttpRequestTimeoutMs(600000);
+        const auto service = runtime.Register(CreateReplicationService());
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
+        runtime.SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NActors::NLog::PRI_DEBUG);
+    }
+
+    ~TAutoImportEnv() {
+        Gate->Clear();
+    }
+
+    TS3Gate& GetGate() {
+        return *Gate;
+    }
+
+    NTestHelpers::TEnv<>& GetEnv() {
+        return Env;
+    }
+
+    void Scheme(const TString& query) {
+        const auto result = Session.ExecuteSchemeQuery(query).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), query << " -> " << result.GetIssues().ToString());
+    }
+
+    NYdb::TAsyncStatus SchemeAsync(const TString& query) {
+        return Session.ExecuteSchemeQuery(query);
+    }
+
+    // On a session of its own, so it can run while another statement is still in flight.
+    NYdb::TAsyncStatus SchemeInParallel(const TString& query) {
+        Sessions.push_back(MakeSession());
+        return Sessions.back().ExecuteSchemeQuery(query);
+    }
+
+    TVector<TString> StorageKeys(const TString& part) const {
+        TVector<TString> keys;
+        for (const auto& [key, _] : S3.GetData()) {
+            if (key.Contains(part)) {
+                keys.push_back(key);
+            }
+        }
+        Sort(keys);
+        return keys;
+    }
+
+    // Arming a changefeed invalidates queries compiled a moment earlier, so writes are retried.
+    NYdb::NTable::TDataQueryResult Execute(const TString& query) {
+        for (int attempt = 0;; ++attempt) {
+            auto result = Session.ExecuteDataQuery(query,
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            if (result.IsSuccess()) {
+                return result;
+            }
+            const auto issues = result.GetIssues().ToOneLineString();
+            const bool invalidated = issues.contains("schemaversion")
+                || issues.contains("Query invalidated");
+            UNIT_ASSERT_C(invalidated && attempt < 30, query << " -> " << issues);
+            Sleep(TDuration::MilliSeconds(100));
+        }
+    }
+
+    TString Read(const TString& table, TStringBuf columns = "key, value, payload") {
+        const auto result = Execute(TStringBuilder() << "SELECT " << columns << " FROM " << table << " ORDER BY key;");
+        return NYdb::FormatResultSetYson(result.GetResultSet(0));
+    }
+
+    void CreateSource() {
+        Scheme(Sprintf(R"(
+            CREATE TABLE `/Root/source` (
+                key Uint32, value Utf8, payload Utf8, PRIMARY KEY (key)%s
+            );
+        )", Options.WithIndex ? ", INDEX by_value GLOBAL SYNC ON (value)" : ""));
+        Execute(R"(UPSERT INTO `/Root/source` (key, value, payload) VALUES
+            (1u, "old"u, "keep"u), (2u, "deleted"u, "remove"u);)");
+        if (Options.TwoTables) {
+            Scheme(R"(CREATE TABLE `/Root/source2` (key Uint32, value Utf8, payload Utf8, PRIMARY KEY (key));)");
+            Execute(R"(UPSERT INTO `/Root/source2` (key, value, payload) VALUES (7u, "seven"u, "x"u);)");
+        }
+        if (Options.VectorIndex) {
+            Scheme(R"(
+                CREATE TABLE `/Root/vectors` (
+                    key Uint32, embedding String, PRIMARY KEY (key),
+                    INDEX by_embedding GLOBAL USING vector_kmeans_tree ON (embedding)
+                        WITH (distance=cosine, vector_type="uint8", vector_dimension=2, levels=1, clusters=2)
+                );
+            )");
+            Execute(R"(UPSERT INTO `/Root/vectors` (key, embedding) VALUES
+                (1u, "\x03\x30\x02"), (2u, "\x13\x31\x02"), (3u, "\x23\x32\x02"), (4u, "\x33\x33\x02");)");
+        }
+        if (Options.FulltextIndex) {
+            Scheme(R"(
+                CREATE TABLE `/Root/texts` (
+                    key Uint32, text String, PRIMARY KEY (key),
+                    INDEX by_text GLOBAL USING fulltext_plain ON (text)
+                        WITH (tokenizer=whitespace, use_filter_lowercase=true)
+                );
+            )");
+            Execute(R"(UPSERT INTO `/Root/texts` (key, text) VALUES
+                (1u, "red fox"), (2u, "Lazy dog"), (3u, "red dog"), (4u, "quick fox");)");
+        }
+        if (Options.Topic) {
+            Scheme(R"(CREATE TOPIC `/Root/topic`;)");
+        }
+    }
+
+    // Through a fresh client per call, which is all a test write needs.
+    void WriteTopic(const TString& topic, const TString& message) {
+        NYdb::NTopic::TTopicClient client(Env.GetDriver());
+        auto writer = client.CreateSimpleBlockingWriteSession(NYdb::NTopic::TWriteSessionSettings()
+            .Path(topic).MessageGroupId("producer").ProducerId("producer"));
+        UNIT_ASSERT_C(writer->Write(message), "write to " << topic);
+        UNIT_ASSERT(writer->Close(TDuration::Seconds(30)));
+    }
+
+    // Reads without a consumer from the first offset, so nothing is consumed or skipped.
+    TVector<TString> ReadTopic(const TString& topic, size_t count) {
+        using namespace NYdb::NTopic;
+        TTopicClient client(Env.GetDriver());
+        auto reader = client.CreateReadSession(TReadSessionSettings().WithoutConsumer()
+            .AppendTopics(TTopicReadSettings(topic).AppendPartitionIds(0)));
+        TVector<TString> messages;
+        WaitFor([&] {
+            while (auto event = reader->GetEvent(false)) {
+                if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                    start->Confirm(0);
+                } else if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                    for (const auto& message : data->GetMessages()) {
+                        messages.push_back(TString(message.GetData()));
+                    }
+                } else if (auto* closed = std::get_if<NYdb::NTopic::TSessionClosedEvent>(&*event)) {
+                    UNIT_FAIL(closed->DebugString());
+                }
+            }
+            return messages.size() >= count;
+        }, "topic messages");
+        reader->Close(TDuration::Seconds(10));
+        return messages;
+    }
+
+    void CreateSecrets() {
+        Scheme(R"(CREATE SECRET `/Root/s3_key_id` WITH (value = "key");)");
+        Scheme(R"(CREATE SECRET `/Root/s3_key_secret` WITH (value = "secret");)");
+    }
+
+    void CreateStorage() {
+        CreateSecrets();
+        WriteStorage("CREATE", "bucket", "/Root/s3_key_id", "/Root/s3_key_secret");
+    }
+
+    void WriteStorage(const TString& verb, const TString& bucket, const TString& keyIdSecret, const TString& keySecret) {
+        Scheme(Sprintf(R"(
+            %s EXTERNAL DATA SOURCE `/Root/bootstrap_storage` WITH (
+                SOURCE_TYPE = "ObjectStorage",
+                LOCATION = "http://localhost:%u/%s",
+                AUTH_METHOD = "AWS",
+                AWS_ACCESS_KEY_ID_SECRET_NAME = "%s",
+                AWS_SECRET_ACCESS_KEY_SECRET_NAME = "%s",
+                AWS_REGION = "ru-central1"
+            );
+        )", verb.c_str(), Port, bucket.c_str(), keyIdSecret.c_str(), keySecret.c_str()));
+    }
+
+    void CreateReplication() {
+        CreateReplicationFor(TStringBuilder() << "`/Root/source` AS `/Root/replica`"
+            << (Options.TwoTables ? ", `/Root/source2` AS `/Root/replica2`" : "")
+            << (Options.VectorIndex ? ", `/Root/vectors` AS `/Root/replica_vectors`" : "")
+            << (Options.FulltextIndex ? ", `/Root/texts` AS `/Root/replica_texts`" : "")
+            << (Options.Topic ? ", `/Root/topic` AS `/Root/replica_topic`" : ""));
+    }
+
+    void CreateReplicationFor(const TString& targets) {
+        // Topic replication requires ROW consistency.
+        const bool row = Options.Topic || Options.Row;
+        Scheme(Sprintf(R"(
+            CREATE ASYNC REPLICATION `/Root/replication` FOR %s
+            WITH (CONNECTION_STRING="grpc://%s/?database=/Root", TOKEN="root@builtin",
+                  %s
+                  BOOTSTRAP="AUTO_IMPORT", BOOTSTRAP_STORAGE="/Root/bootstrap_storage",
+                  BOOTSTRAP_PREFIX="%s");
+        )", targets.c_str(), Env.GetEndpoint().c_str(),
+            row ? "CONSISTENCY_LEVEL=\"ROW\"," : "CONSISTENCY_LEVEL=\"GLOBAL\", COMMIT_INTERVAL=Interval(\"PT1S\"),",
+            Options.Prefix.c_str()));
+        ReplicationId = Env.GetPathId("/Root/replication");
+        ControllerId = Env.GetDescription("/Root/replication").GetPathDescription()
+            .GetReplicationDescription().GetControllerId();
+    }
+
+    void Setup() {
+        CreateSource();
+        CreateStorage();
+        CreateReplication();
+    }
+
+    // Through a retrying pipe, so a describe also waits out a controller restart.
+    NKikimrReplication::TEvDescribeReplicationResult Describe() {
+        auto& runtime = Env.GetRuntime();
+        auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+        ReplicationId.ToProto(request->Record.MutablePathId());
+        runtime.SendToPipe(ControllerId, Env.GetSender(), request.Release(), 0,
+            NTabletPipe::TClientRetryPolicy::WithRetries());
+        auto result = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(Env.GetSender());
+        return result->Get()->Record;
+    }
+
+    static int Phase(const NKikimrReplication::TEvDescribeReplicationResult& record) {
+        return record.GetBootstrapState().GetPhase();
+    }
+
+    // Fails on a replication error unless one is expected.
+    NKikimrReplication::TEvDescribeReplicationResult WaitPhase(int phase,
+            TDuration timeout = TDuration::Seconds(90))
+    {
+        const auto deadline = TInstant::Now() + timeout;
+        for (;;) {
+            const auto record = Describe();
+            UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
+            if (Phase(record) == phase) {
+                return record;
+            }
+            UNIT_ASSERT_C(TInstant::Now() < deadline, "The bootstrap never reached phase "
+                << EBootstrapPhase::EPhase_Name(static_cast<EBootstrapPhase::EPhase>(phase))
+                << ": " << record.DebugString());
+            Sleep(TDuration::MilliSeconds(100));
+        }
+    }
+
+    NKikimrReplication::TEvDescribeReplicationResult WaitStandBy(TDuration timeout = TDuration::Seconds(90)) {
+        const auto deadline = TInstant::Now() + timeout;
+        for (;;) {
+            const auto record = Describe();
+            UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
+            if (record.GetState().HasStandBy()) {
+                return record;
+            }
+            UNIT_ASSERT_C(TInstant::Now() < deadline, "The bootstrap never handed over: " << record.DebugString());
+            Sleep(TDuration::MilliSeconds(200));
+        }
+    }
+
+    NKikimrReplication::TEvDescribeReplicationResult WaitError() {
+        const auto deadline = TInstant::Now() + TDuration::Seconds(90);
+        for (;;) {
+            const auto record = Describe();
+            if (record.GetState().HasError()) {
+                return record;
+            }
+            UNIT_ASSERT_C(TInstant::Now() < deadline, "The bootstrap never reported an error: "
+                << record.DebugString());
+            Sleep(TDuration::MilliSeconds(200));
+        }
+    }
+
+    static TString Issue(const NKikimrReplication::TEvDescribeReplicationResult& record) {
+        return record.GetState().GetError().ShortDebugString();
+    }
+
+    void RestartController() {
+        auto& runtime = Env.GetRuntime();
+        const auto previous = ResolveTablet(runtime, ControllerId);
+        Env.SendAsync(ControllerId, new TEvents::TEvPoisonPill());
+        WaitFor([&] {
+            InvalidateTabletResolverCache(runtime, ControllerId);
+            return ResolveTablet(runtime, ControllerId) != previous;
+        }, "controller restart");
+    }
+
+    void ConfigOnlyAlter() {
+        Scheme(R"(ALTER ASYNC REPLICATION `/Root/replication` SET (TOKEN = "root@builtin");)");
+    }
+
+    // Points the replication at a port nobody listens on, so every source call fails transiently.
+    void BreakSource() {
+        Scheme(R"(ALTER ASYNC REPLICATION `/Root/replication` SET (ENDPOINT = "localhost:1");)");
+    }
+
+    void RepairSource() {
+        Scheme(Sprintf(R"(ALTER ASYNC REPLICATION `/Root/replication` SET (ENDPOINT = "%s");)",
+            Env.GetEndpoint().c_str()));
+    }
+
+    void WaitDropping() {
+        // Straight to SchemeShard: the test client's describe waits out a path under operation.
+        WaitFor([&] {
+            auto& runtime = Env.GetRuntime();
+            runtime.SendToPipe(ReplicationId.OwnerId, Env.GetSender(),
+                new NSchemeShard::TEvSchemeShard::TEvDescribeScheme("/Root/replication"), 0,
+                NTabletPipe::TClientRetryPolicy::WithRetries());
+            const auto result = runtime.GrabEdgeEvent<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(Env.GetSender());
+            const auto& record = result->Get()->GetRecord();
+            return record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist
+                || record.GetPathDescription().GetSelf().GetPathState() == NKikimrSchemeOp::EPathStateDrop;
+        }, "the DROP to reach the replication");
+    }
+
+    size_t CountExports() {
+        const auto result = OperationClient.List<NYdb::NExport::TExportToS3Response>().ExtractValueSync();
+        UNIT_ASSERT_C(result.GetStatus() == NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+        return result.GetList().size();
+    }
+
+    size_t CountImports() {
+        const auto result = OperationClient.List<NYdb::NImport::TImportFromS3Response>().ExtractValueSync();
+        UNIT_ASSERT_C(result.GetStatus() == NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+        return result.GetList().size();
+    }
+
+    void WaitNoOperations() {
+        WaitFor([&] { return CountExports() == 0 && CountImports() == 0; },
+            "the bootstrap's export and import to be forgotten");
+    }
+
+    void WaitForData() {
+        const auto expected = Read("`/Root/source`");
+        WaitFor([&] { return Read("`/Root/replica`") == expected; }, "the replica to match the source");
+    }
+
+    NYdb::NOperation::TOperationClient& GetOperationClient() {
+        return OperationClient;
+    }
+
+private:
+    static NWrappers::NTestHelpers::TS3Mock::TSettings MakeS3Settings(ui16 port, std::shared_ptr<TS3Gate> gate) {
+        NWrappers::NTestHelpers::TS3Mock::TSettings settings(port);
+        settings.WithHttpOptions(THttpServer::TOptions(port).SetThreads(8));
+        settings.ErrorResponseWithHeaders = [gate](TStringBuf method, TStringBuf path, const THttpHeaders& headers) {
+            return (*gate)(method, path, headers);
+        };
+        return settings;
+    }
+
+    static NTestHelpers::TFeatureFlags MakeFlags() {
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableChangefeedsExport(true);
+        flags.FeatureFlags.SetEnableChangefeedsImport(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationBootstrap(true);
+        flags.FeatureFlags.SetEnableSchemaSecrets(true);
+        flags.FeatureFlags.SetEnableIndexMaterialization(true);
+        flags.FeatureFlags.SetEnableTopicReplication(true);
+        return flags;
+    }
+
+    NYdb::NTable::TSession MakeSession() {
+        NYdb::NTable::TTableClient client(Env.GetDriver());
+        auto result = client.CreateSession().ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result.GetSession();
+    }
+
+    struct TAwsGuard {
+        TAwsGuard() {
+            InitAwsAPI();
+        }
+        ~TAwsGuard() {
+            ShutdownAwsAPI();
+        }
+    };
+
+    const TOptions Options;
+    TAwsGuard AwsGuard;
+    TPortManager Ports;
+    const ui16 Port;
+    std::shared_ptr<TS3Gate> Gate;
+    NWrappers::NTestHelpers::TS3Mock S3;
+    TDataShardExportFactory ExportFactory;
+    NTestHelpers::TEnv<> Env;
+    NYdb::NTable::TSession Session;
+    TVector<NYdb::NTable::TSession> Sessions;
+    NYdb::NOperation::TOperationClient OperationClient;
+    TPathId ReplicationId;
+    ui64 ControllerId = 0;
+};
+
+// Restored, not rebuilt: every impl table is IMPORTED and holds exactly the source's rows.
+void CheckRestoredIndex(TAutoImportEnv& env, const TString& table, const TString& index, const TString& column,
+        const TString& change)
+{
+    const TString src = "/Root/" + table;
+    const TString dst = "/Root/replica_" + table;
+    const auto replica = env.GetEnv().GetDescription(dst + "/" + index);
+    UNIT_ASSERT_C(replica.GetPathDescription().ChildrenSize() > 0, replica.DebugString());
+    for (const auto& child : replica.GetPathDescription().GetChildren()) {
+        const auto path = TStringBuilder() << dst << "/" << index << "/" << child.GetName();
+        const auto& config = env.GetEnv().GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig();
+        UNIT_ASSERT_VALUES_EQUAL_C(config.GetImportState(), TReplicationConfig::IMPORTED, path);
+    }
+    const auto implTables = [&](const TString& root) {
+        TStringBuilder out;
+        for (const auto& child : replica.GetPathDescription().GetChildren()) {
+            const auto result = env.Execute(TStringBuilder() << "SELECT * FROM `" << root << "/" << index << "/"
+                << child.GetName() << "`;");
+            out << child.GetName() << ": " << NYdb::FormatResultSetYson(result.GetResultSet(0)) << "\n";
+        }
+        return TString(out);
+    };
+    const TString columns = "key, " + column;
+    WaitFor([&] { return implTables(dst) == implTables(src); }, "the impl tables to match the source");
+    env.Execute(change);
+    WaitFor([&] { return env.Read("`" + dst + "`", columns) == env.Read("`" + src + "`", columns); },
+        "table changes after the hand-over");
+    WaitFor([&] { return implTables(dst) == implTables(src); }, "index changes after the hand-over");
+}
+
+void TestAutoImport(const TAutoImportEnv::TOptions& options) {
+    TAutoImportEnv env(options);
+    env.CreateSource();
+    env.CreateStorage();
+    if (options.Topic) {
+        env.WriteTopic("/Root/topic", "before");
+    }
+    // Parked once the export is done, so the changes below are past the snapshot.
+    env.GetGate().Hold("HEAD", "export_complete.json");
+    env.CreateReplication();
+    if (options.Topic) {
+        env.WriteTopic("/Root/topic", "during");
+    }
+    env.WaitPhase(EBootstrapPhase::VERIFYING);
+
+    // Only the changefeeds can carry these: they precede the snapshot, the import does not have them.
+    env.Execute(R"(UPDATE `/Root/source` SET value="new"u WHERE key=1u;
+        DELETE FROM `/Root/source` WHERE key=2u;
+        UPSERT INTO `/Root/source` (key, value, payload) VALUES (3u, "inserted"u, "fresh"u);)");
+    if (options.TwoTables) {
+        env.Execute(R"(UPSERT INTO `/Root/source2` (key, value, payload) VALUES (7u, "changed"u, "y"u), (8u, "eight"u, "z"u);)");
+    }
+    if (options.VectorIndex) {
+        env.Execute(R"(UPSERT INTO `/Root/vectors` (key, embedding) VALUES (6u, "\x53\x35\x02");
+            DELETE FROM `/Root/vectors` WHERE key=2u;)");
+    }
+    if (options.FulltextIndex) {
+        env.Execute(R"(UPSERT INTO `/Root/texts` (key, text) VALUES (6u, "brown fox"); DELETE FROM `/Root/texts` WHERE key=2u;)");
+    }
+    env.GetGate().Clear();
+
+    env.WaitStandBy();
+    const auto record = env.Describe();
+    UNIT_ASSERT_VALUES_EQUAL(TAutoImportEnv::Phase(record), static_cast<int>(EBootstrapPhase::COMPLETED));
+    UNIT_ASSERT(record.GetBootstrapState().GetBootstrapId());
+    UNIT_ASSERT_VALUES_EQUAL(record.GetBootstrapState().GetAttempt(), 1);
+    UNIT_ASSERT(record.GetBootstrapState().GetExportId());
+    UNIT_ASSERT(record.GetBootstrapState().GetImportId());
+
+    env.WaitForData();
+    env.Execute(R"(UPDATE `/Root/source` SET value="after-standby"u WHERE key=1u;)");
+    env.WaitForData();
+
+    if (options.TwoTables) {
+        WaitFor([&] { return env.Read("`/Root/replica2`") == env.Read("`/Root/source2`"); }, "the second table");
+        env.Execute(R"(DELETE FROM `/Root/source2` WHERE key=8u;)");
+        WaitFor([&] { return env.Read("`/Root/replica2`") == env.Read("`/Root/source2`"); }, "the second table's feed");
+    }
+
+    if (options.WithIndex) {
+        const auto description = env.GetEnv().GetDescription("/Root/replica/by_value/indexImplTable");
+        const auto& config = description.GetPathDescription().GetTable().GetReplicationConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetImportState(), TReplicationConfig::IMPORTED);
+        UNIT_ASSERT_VALUES_EQUAL(env.Read("`/Root/replica` VIEW by_value", "key, value"),
+            env.Read("`/Root/replica`", "key, value"));
+    }
+
+    if (options.VectorIndex) {
+        CheckRestoredIndex(env, "vectors", "by_embedding", "embedding",
+            R"(UPSERT INTO `/Root/vectors` (key, embedding) VALUES (5u, "\x43\x34\x02");)");
+    }
+    if (options.FulltextIndex) {
+        CheckRestoredIndex(env, "texts", "by_text", "text",
+            R"(UPSERT INTO `/Root/texts` (key, text) VALUES (5u, "new words here");)");
+    }
+
+    if (options.Topic) {
+        env.WriteTopic("/Root/topic", "after");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", env.ReadTopic("/Root/replica_topic", 3)), "before,during,after");
+    }
+
+    // Neither cluster may keep the bucket keys once the bootstrap is over.
+    UNIT_ASSERT_VALUES_EQUAL(env.CountExports(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(env.CountImports(), 0);
+}
+
+void TestDropDuring(int phase) {
+    TAutoImportEnv env;
+    if (phase == EBootstrapPhase::EXPORTING) {
+        env.GetGate().Hold("PUT", "/bucket/");
+    } else {
+        env.GetGate().Hold("GET", "/data_");
+    }
+    env.Setup();
+    const auto record = env.WaitPhase(phase);
+    UNIT_ASSERT(record.GetBootstrapState().GetExportId());
+    if (phase == EBootstrapPhase::IMPORTING) {
+        WaitFor([&] { return env.Describe().GetBootstrapState().GetImportId() != 0; }, "the import id");
+    }
+
+    // A held S3 request would also hold the cancellation, so let it go once the DROP is in.
+    auto drop = env.SchemeAsync("DROP ASYNC REPLICATION `/Root/replication` CASCADE;");
+    env.WaitDropping();
+    env.GetGate().Clear();
+    const auto dropped = drop.ExtractValueSync();
+    UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
+    for (const auto* path : {"/Root/replication", "/Root/replica"}) {
+        const auto description = env.GetEnv().GetDescription(path);
+        UNIT_ASSERT_VALUES_EQUAL_C(description.GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist,
+            "DROP left a path behind: " << path << ": " << description.DebugString());
+    }
+    // Cancelled and forgotten on both sides, not left holding the bucket keys.
+    env.WaitNoOperations();
+}
+
 } // anonymous namespace
+
+Y_UNIT_TEST_SUITE(BootstrapExportListing) {
+    Y_UNIT_TEST(MatchesByTargetIdAndToleratesExtras) {
+        const TString prefix = "backups/abc-123";
+
+        // The ordinary case: one object per replicated table, named by its target id.
+        {
+            const auto listing = MatchExportListing(prefix, {"1", "2"}, {1, 2});
+            UNIT_ASSERT(listing.MissingTargets.empty());
+            UNIT_ASSERT_VALUES_EQUAL(listing.Objects, 2u);
+        }
+
+        // Holds more than this replication covers: extras must not refuse the snapshot.
+        {
+            const auto listing = MatchExportListing(prefix, {"1", "2", "7", "views/v1"}, {1, 2});
+            UNIT_ASSERT_C(listing.MissingTargets.empty(),
+                "extra objects at the prefix must not refuse the snapshot, got missing: "
+                    << JoinSeq(",", listing.MissingTargets));
+            UNIT_ASSERT_VALUES_EQUAL(listing.Objects, 4u);
+        }
+
+        // A replicated table absent from the export is the one thing that does refuse.
+        {
+            const auto listing = MatchExportListing(prefix, {"1", "7"}, {1, 2});
+            UNIT_ASSERT_VALUES_EQUAL(listing.MissingTargets.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(listing.MissingTargets[0], "2");
+        }
+
+        // Absolute prefixes and stray slashes: the same objects either way.
+        {
+            const auto listing = MatchExportListing("/backups/abc-123/",
+                {"/backups/abc-123/1/", "backups/abc-123/2"}, {1, 2});
+            UNIT_ASSERT_C(listing.MissingTargets.empty(),
+                "prefix normalization failed, got missing: " << JoinSeq(",", listing.MissingTargets));
+            UNIT_ASSERT_VALUES_EQUAL(listing.Objects, 2u);
+        }
+
+        // Nothing at all: every target missing.
+        {
+            const auto listing = MatchExportListing(prefix, {}, {1, 2});
+            UNIT_ASSERT_VALUES_EQUAL(listing.MissingTargets.size(), 2u);
+            UNIT_ASSERT_VALUES_EQUAL(listing.Objects, 0u);
+        }
+    }
+}
+
+Y_UNIT_TEST_SUITE(BootstrapAutoImport) {
+    Y_UNIT_TEST(OneStatementReachesStandBy) {
+        TestAutoImport({});
+    }
+
+    Y_UNIT_TEST(SourceWithIndex) {
+        TestAutoImport({.WithIndex = true});
+    }
+
+    // Vector and fulltext impl tables are replicated, so they are restored with their data.
+    Y_UNIT_TEST(SourceWithVectorIndex) {
+        TestAutoImport({.VectorIndex = true});
+    }
+
+    Y_UNIT_TEST(SourceWithFulltextIndex) {
+        TestAutoImport({.FulltextIndex = true});
+    }
+
+    // Topics need no snapshot; they are attached at the hand-over and copy every message.
+    Y_UNIT_TEST(TableAndTopic) {
+        TestAutoImport({.Topic = true});
+    }
+
+    // Two tables put the completion marker at the attempt prefix, not at the item's own prefix.
+    Y_UNIT_TEST(TwoTables) {
+        TestAutoImport({.TwoTables = true});
+    }
+
+    // The marker key must be built from the prefix exactly as the source export normalizes it.
+    Y_UNIT_TEST(UnnormalizedPrefix) {
+        TestAutoImport({.TwoTables = true, .Prefix = "/seed//nested/"});
+    }
+
+    Y_UNIT_TEST(DropDuringExporting) {
+        TestDropDuring(EBootstrapPhase::EXPORTING);
+    }
+
+    Y_UNIT_TEST(DropDuringImporting) {
+        TestDropDuring(EBootstrapPhase::IMPORTING);
+    }
+
+    // Resumes after a controller restart in every phase it can be parked in, reusing the operations.
+    Y_UNIT_TEST(RestartInEveryPhase) {
+        TAutoImportEnv env;
+        auto& gate = env.GetGate();
+        gate.Hold("PUT", "/bucket/");
+        env.Setup();
+
+        const auto exporting = env.WaitPhase(EBootstrapPhase::EXPORTING);
+        const auto exportId = exporting.GetBootstrapState().GetExportId();
+        UNIT_ASSERT(exportId);
+        env.RestartController();
+        UNIT_ASSERT_VALUES_EQUAL(TAutoImportEnv::Phase(env.Describe()), static_cast<int>(EBootstrapPhase::EXPORTING));
+
+        gate.Hold("HEAD", "export_complete.json");
+        gate.Remove("PUT");
+        env.WaitPhase(EBootstrapPhase::VERIFYING);
+        env.RestartController();
+
+        gate.Hold("GET", "/data_");
+        gate.Remove("HEAD");
+        env.WaitPhase(EBootstrapPhase::IMPORTING);
+        WaitFor([&] { return env.Describe().GetBootstrapState().GetImportId() != 0; }, "the import id");
+        const auto importId = env.Describe().GetBootstrapState().GetImportId();
+        env.RestartController();
+
+        gate.Clear();
+        const auto record = env.WaitStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(record.GetBootstrapState().GetAttempt(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetBootstrapState().GetExportId(), exportId);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetBootstrapState().GetImportId(), importId);
+        env.WaitForData();
+        UNIT_ASSERT_VALUES_EQUAL(env.CountExports(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.CountImports(), 0);
+    }
+
+    // A config-only ALTER recreates the source connection; the bootstrap must survive it.
+    Y_UNIT_TEST(AlterDuringBootstrapResumes) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("PUT", "/bucket/");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::EXPORTING);
+        env.ConfigOnlyAlter();
+        env.GetGate().Clear();
+        const auto record = env.WaitStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(record.GetBootstrapState().GetAttempt(), 1);
+        env.WaitForData();
+    }
+
+    // A missing secret is reported on the replication, and a config-only ALTER retries it.
+    Y_UNIT_TEST(MissingSecretIsReportedAndRetried) {
+        TAutoImportEnv env;
+        env.CreateSource();
+        env.CreateStorage();
+        env.Scheme("DROP SECRET `/Root/s3_key_secret`;");
+        env.CreateReplication();
+        auto record = env.WaitError();
+        UNIT_ASSERT_STRING_CONTAINS(TAutoImportEnv::Issue(record), "Cannot read the storage credentials");
+        UNIT_ASSERT_VALUES_EQUAL(TAutoImportEnv::Phase(record), static_cast<int>(EBootstrapPhase::PREPARING));
+
+        env.Scheme(R"(CREATE SECRET `/Root/s3_key_secret` WITH (value = "secret");)");
+        env.ConfigOnlyAlter();
+        record = env.WaitStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(record.GetBootstrapState().GetAttempt(), 2);
+        env.WaitForData();
+    }
+
+    // A failed export is terminal; the retry is a fresh attempt, not the failed export again.
+    Y_UNIT_TEST(RetryAfterExportFailure) {
+        TAutoImportEnv env;
+        env.GetGate().Fail("PUT", "/bucket/");
+        env.Setup();
+        auto record = env.WaitError();
+        UNIT_ASSERT_STRING_CONTAINS(TAutoImportEnv::Issue(record), "export");
+        UNIT_ASSERT_VALUES_EQUAL(record.GetBootstrapState().GetAttempt(), 1);
+        const auto failedExportId = record.GetBootstrapState().GetExportId();
+        UNIT_ASSERT(failedExportId);
+        // The failed attempt released its export before reporting.
+        UNIT_ASSERT_VALUES_EQUAL(env.CountExports(), 0);
+
+        env.GetGate().Clear();
+        env.ConfigOnlyAlter();
+        record = env.WaitStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(record.GetBootstrapState().GetAttempt(), 2);
+        UNIT_ASSERT_VALUES_UNEQUAL(record.GetBootstrapState().GetExportId(), failedExportId);
+        UNIT_ASSERT_STRING_CONTAINS(record.GetBootstrapState().GetPrefix(), "/attempt-2");
+        env.WaitForData();
+        UNIT_ASSERT_VALUES_EQUAL(env.CountExports(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.CountImports(), 0);
+    }
+
+    // An export cancelled on the source is reported, not polled forever.
+    Y_UNIT_TEST(CancelledExportIsReported) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("PUT", "/bucket/");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::EXPORTING);
+
+        const auto exports = env.GetOperationClient().List<NYdb::NExport::TExportToS3Response>().ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(exports.GetList().size(), 1);
+        const auto cancelled = env.GetOperationClient().Cancel(exports.GetList()[0].Id()).ExtractValueSync();
+        UNIT_ASSERT_C(cancelled.IsSuccess(), cancelled.GetIssues().ToString());
+        env.GetGate().Clear();
+
+        const auto record = env.WaitError();
+        UNIT_ASSERT_STRING_CONTAINS(TAutoImportEnv::Issue(record), "The export did not complete");
+    }
+
+    // A manual STANDBY ends the bootstrap: nothing it started may move the phase or fail the replication.
+    Y_UNIT_TEST(ManualStandByStopsBootstrap) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("PUT", "/bucket/");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::EXPORTING);
+        const auto placeholder = env.GetEnv().GetPathId("/Root/replica");
+
+        env.Scheme(R"(ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = "STANDBY");)");
+        // A bootstrap still driven would now finish the export and start an import over the placeholder.
+        env.GetGate().Clear();
+        const auto deadline = TInstant::Now() + TDuration::Seconds(20);
+        while (TInstant::Now() < deadline) {
+            const auto record = env.Describe();
+            UNIT_ASSERT_VALUES_EQUAL_C(TAutoImportEnv::Phase(record), static_cast<int>(EBootstrapPhase::COMPLETED), record.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(env.CountImports(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(env.GetEnv().GetPathId("/Root/replica"), placeholder);
+            Sleep(TDuration::MilliSeconds(500));
+        }
+        env.WaitNoOperations();
+    }
+
+    // A failure after some tables were imported is retried over those tables.
+    Y_UNIT_TEST(RetryAfterImportFailure) {
+        TAutoImportEnv env({.TwoTables = true});
+        env.GetGate().Fail("GET", "/attempt-1/2/data_");
+        env.Setup();
+        auto record = env.WaitError();
+        UNIT_ASSERT_VALUES_EQUAL_C(TAutoImportEnv::Phase(record), static_cast<int>(EBootstrapPhase::IMPORTING), record.DebugString());
+
+        env.GetGate().Clear();
+        env.ConfigOnlyAlter();
+        const auto deadline = TInstant::Now() + TDuration::Seconds(90);
+        for (;;) {
+            record = env.Describe();
+            UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString()
+                << " storage: " << JoinSeq(", ", env.StorageKeys("/attempt-2/")));
+            if (record.GetState().HasStandBy() || TInstant::Now() > deadline) {
+                break;
+            }
+            Sleep(TDuration::MilliSeconds(200));
+        }
+        UNIT_ASSERT_C(record.GetState().HasStandBy(), record.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(record.GetBootstrapState().GetAttempt(), 2);
+        env.WaitForData();
+        WaitFor([&] { return env.Read("`/Root/replica2`") == env.Read("`/Root/source2`"); }, "the second table");
+        env.WaitNoOperations();
+    }
+
+    // The hand-over needs neither the storage nor its secrets, which an operator may drop once the data is in.
+    Y_UNIT_TEST(SecretDroppedBeforeHandOver) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("GET", "/data_");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::IMPORTING);
+        env.Scheme("DROP SECRET `/Root/s3_key_secret`;");
+        env.GetGate().Clear();
+        env.WaitStandBy();
+        env.WaitForData();
+    }
+
+    // DONE mid-bootstrap must still cancel and forget what the bootstrap started.
+    Y_UNIT_TEST(DoneDuringImportReleases) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("GET", "/data_");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::IMPORTING);
+        WaitFor([&] { return env.Describe().GetBootstrapState().GetImportId() != 0; }, "the import id");
+        // DONE alters the destination, which waits for the held import; so it runs alongside.
+        auto done = env.SchemeInParallel(R"(ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = "DONE", FAILOVER_MODE = "FORCE");)");
+        WaitFor([&] { return TAutoImportEnv::Phase(env.Describe()) == static_cast<int>(EBootstrapPhase::COMPLETED); }, "DONE");
+        env.GetGate().Clear();
+        env.WaitNoOperations();
+        done.Wait(TDuration::Seconds(60));
+    }
+
+    // The release a STANDBY owes survives a controller restart.
+    Y_UNIT_TEST(StandByReleaseSurvivesRestart) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("GET", "/data_");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::IMPORTING);
+        WaitFor([&] { return env.Describe().GetBootstrapState().GetImportId() != 0; }, "the import id");
+        // The import's cancellation waits for the held download, so the release is still owed at the restart.
+        auto standBy = env.SchemeInParallel(R"(ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = "STANDBY");)");
+        WaitFor([&] { return TAutoImportEnv::Phase(env.Describe()) == static_cast<int>(EBootstrapPhase::COMPLETED); }, "STANDBY");
+        env.RestartController();
+        env.GetGate().Clear();
+        env.WaitNoOperations();
+        standBy.Wait(TDuration::Seconds(60));
+    }
+
+    // A failure that could not release its export keeps the ids; the retry releases them first, on a repaired source.
+    Y_UNIT_TEST(RetryReleasesWhatAFailureLeft) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("PUT", "/bucket/");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::EXPORTING);
+        // The running bootstrapper resolved the storage already; the one the ALTER restarts refuses the move.
+        env.WriteStorage("CREATE OR REPLACE", "other", "/Root/s3_key_id", "/Root/s3_key_secret");
+        env.BreakSource();
+        // The failed attempt cannot reach the source to forget its export, and says so.
+        auto record = env.WaitError();
+        UNIT_ASSERT_STRING_CONTAINS(TAutoImportEnv::Issue(record), "LOCATION");
+        UNIT_ASSERT(record.GetBootstrapState().GetExportId());
+
+        env.ConfigOnlyAlter();
+        Sleep(TDuration::Seconds(2));
+        // Replaces the source connection under the release that the retry started.
+        env.RepairSource();
+        env.GetGate().Clear();
+        env.WaitNoOperations();
+    }
+
+    // The replication references its storage, so the storage cannot be dropped from under it.
+    Y_UNIT_TEST(StorageCannotBeDroppedWhileUsed) {
+        TAutoImportEnv env;
+        env.Setup();
+        const auto refused = env.SchemeAsync("DROP EXTERNAL DATA SOURCE `/Root/bootstrap_storage`;").ExtractValueSync();
+        UNIT_ASSERT_C(!refused.IsSuccess(), "the storage was dropped while a replication uses it");
+        UNIT_ASSERT_STRING_CONTAINS(refused.GetIssues().ToString(), "/Root/replication");
+        env.Scheme("DROP ASYNC REPLICATION `/Root/replication` CASCADE;");
+        env.Scheme("DROP EXTERNAL DATA SOURCE `/Root/bootstrap_storage`;");
+    }
+
+    // The location is pinned at CREATE: a moved storage fails the bootstrap and receives nothing.
+    Y_UNIT_TEST(StorageLocationIsPinned) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("PUT", "/bucket/");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::EXPORTING);
+        env.WriteStorage("CREATE OR REPLACE", "other", "/Root/s3_key_id", "/Root/s3_key_secret");
+        env.GetGate().Clear();
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            // The first ALTER restarts the running phase; the second retries the failed attempt.
+            env.ConfigOnlyAlter();
+            const auto record = env.WaitError();
+            UNIT_ASSERT_STRING_CONTAINS(TAutoImportEnv::Issue(record), "pinned");
+        }
+        UNIT_ASSERT_C(env.StorageKeys("/other/").empty(), JoinSeq(", ", env.StorageKeys("/other/")));
+    }
+
+    // Credentials are not pinned: new secret names on the same location are used by the retry.
+    Y_UNIT_TEST(StorageSecretNamesCanChange) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("PUT", "/bucket/");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::EXPORTING);
+        env.Scheme(R"(CREATE SECRET `/Root/s3_key_id2` WITH (value = "key2");)");
+        env.Scheme(R"(CREATE SECRET `/Root/s3_key_secret2` WITH (value = "secret2");)");
+        env.WriteStorage("CREATE OR REPLACE", "bucket", "/Root/s3_key_id2", "/Root/s3_key_secret2");
+        env.GetGate().RejectKey("key");
+        env.GetGate().Clear();
+        env.WaitError();
+        env.ConfigOnlyAlter();
+        env.WaitStandBy();
+        env.WaitForData();
+    }
+
+    // A secret rotated in place is read again by the retry, not reused from the failed attempt.
+    Y_UNIT_TEST(SecretRotationIsPickedUpOnRetry) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("PUT", "/bucket/");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::EXPORTING);
+        env.Scheme(R"(ALTER SECRET `/Root/s3_key_id` WITH (value = "key2");)");
+        env.GetGate().RejectKey("key");
+        env.GetGate().Clear();
+        env.WaitError();
+        env.ConfigOnlyAlter();
+        env.WaitStandBy();
+        env.WaitForData();
+    }
+
+    // FORCE is the way out of a DROP stuck on an unreachable source, also for the bootstrap's export.
+    Y_UNIT_TEST(ForceAfterStuckDrop) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("PUT", "/bucket/");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::EXPORTING);
+        env.BreakSource();
+        auto drop = env.SchemeAsync("DROP ASYNC REPLICATION `/Root/replication` CASCADE;");
+        env.WaitDropping();
+        Sleep(TDuration::Seconds(3));
+        UNIT_ASSERT(!drop.HasValue());
+        auto force = env.SchemeInParallel("DROP ASYNC REPLICATION `/Root/replication` CASCADE FORCE;");
+        UNIT_ASSERT_C(drop.Wait(TDuration::Seconds(60)), "FORCE did not unblock the DROP");
+        UNIT_ASSERT_C(drop.GetValue().IsSuccess(), drop.GetValue().GetIssues().ToString());
+        force.Wait(TDuration::Seconds(60));
+        UNIT_ASSERT_VALUES_EQUAL(env.GetEnv().GetDescription("/Root/replication").GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
+    }
+
+    // Parked in HANDING_OVER by an unreachable source, restarted there, then finished.
+    Y_UNIT_TEST(RestartDuringHandingOver) {
+        TAutoImportEnv env;
+        env.GetGate().Hold("GET", "/data_");
+        env.Setup();
+        env.WaitPhase(EBootstrapPhase::IMPORTING);
+        env.BreakSource();
+        env.GetGate().Clear();
+        env.WaitPhase(EBootstrapPhase::HANDING_OVER);
+        env.RestartController();
+        UNIT_ASSERT_VALUES_EQUAL(TAutoImportEnv::Phase(env.Describe()), static_cast<int>(EBootstrapPhase::HANDING_OVER));
+        env.RepairSource();
+        env.WaitStandBy();
+        env.WaitForData();
+        env.WaitNoOperations();
+    }
+
+    Y_UNIT_TEST(RowConsistencyTablesOnly) {
+        TestAutoImport({.TwoTables = true, .Row = true});
+    }
+
+    // A directory source is expanded into its leaf tables, nested destinations included.
+    Y_UNIT_TEST(DirectorySource) {
+        TAutoImportEnv env;
+        env.Scheme(R"(CREATE TABLE `/Root/dir/a` (key Uint32, value Utf8, PRIMARY KEY (key));)");
+        env.Scheme(R"(CREATE TABLE `/Root/dir/sub/b` (key Uint32, value Utf8, PRIMARY KEY (key));)");
+        env.Execute(R"(UPSERT INTO `/Root/dir/a` (key, value) VALUES (1u, "a1"u);
+            UPSERT INTO `/Root/dir/sub/b` (key, value) VALUES (2u, "b2"u);)");
+        env.CreateStorage();
+        env.CreateReplicationFor("`/Root/dir` AS `/Root/dst`");
+        env.WaitStandBy();
+        env.Execute(R"(UPSERT INTO `/Root/dir/a` (key, value) VALUES (3u, "a3"u);
+            UPSERT INTO `/Root/dir/sub/b` (key, value) VALUES (4u, "b4"u);)");
+        for (const auto& [src, dst] : TVector<std::pair<TString, TString>>{
+                {"`/Root/dir/a`", "`/Root/dst/a`"}, {"`/Root/dir/sub/b`", "`/Root/dst/sub/b`"}}) {
+            WaitFor([&] { return env.Read(dst, "key, value") == env.Read(src, "key, value"); }, dst);
+        }
+        env.WaitNoOperations();
+    }
+}
 
 Y_UNIT_TEST_SUITE(BootstrapImport) {
     Y_UNIT_TEST_QUAD(SourceWithIndex, Materialized, DirectImport) {

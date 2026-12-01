@@ -8,6 +8,7 @@
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -522,6 +523,85 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
             "CDC topics cannot be replication sources");
         result = discover(enabled, false, false, "/Root/Table/Feed/streamImpl");
         UNIT_ASSERT(!result->Get()->IsSuccess());
+    }
+
+    // AUTO_IMPORT restores vector indexes with their data and attaches topics at hand-over.
+    Y_UNIT_TEST(AutoImportAcceptsIndexesAndTopics) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableTopicReplication(true);
+        TEnv env(flags);
+        env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
+        env.CreateTopic("/Root", *MakeTopicDescription(DummyTopic()));
+
+        NYdb::NTable::TTableClient client(env.GetDriver());
+        auto session = client.CreateSession().ExtractValueSync().GetSession();
+        const auto created = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/Vectors` (
+                Key Uint64, Embedding String, PRIMARY KEY (Key),
+                INDEX vector_idx GLOBAL USING vector_kmeans_tree ON (Embedding)
+                    WITH (distance=cosine, vector_type="uint8", vector_dimension=2, levels=1, clusters=2)
+            );
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        const auto discover = [&](const TString& src) {
+            auto config = CreateConfig({{src, "/Root/Replica"}});
+            config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_AUTO_IMPORT);
+            config.MutableConsistencySettings()->MutableRow();
+            env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
+            return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+        };
+
+        auto result = discover("/Root/Topic");
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.front().Kind, TReplication::ETargetKind::Topic);
+
+        result = discover("/Root/Vectors");
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->ToString());
+        const auto& toAdd = result->Get()->ToAdd;
+        UNIT_ASSERT(toAdd.size() > 1);
+        UNIT_ASSERT_VALUES_EQUAL(toAdd[0].Kind, TReplication::ETargetKind::Table);
+        UNIT_ASSERT_VALUES_EQUAL(toAdd[0].Config->GetSrcPath(), "/Root/Vectors");
+        for (size_t i = 1; i < toAdd.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(toAdd[i].Kind, TReplication::ETargetKind::IndexTable);
+            UNIT_ASSERT(toAdd[i].Config->GetSrcIsImpl());
+        }
+    }
+
+    // The export would refuse a replica and silently leave out an __omit_backup table.
+    Y_UNIT_TEST(AutoImportRefusesUnexportableSources) {
+        TEnv env;
+        env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
+        auto replica = DummyTable();
+        replica.Name = "Replica";
+        replica.ReplicationConfig = TTestTableDescription::TReplicationConfig::Default();
+        env.CreateTable("/Root", *MakeTableDescription(replica));
+
+        NYdb::NTable::TTableClient client(env.GetDriver());
+        auto session = client.CreateSession().ExtractValueSync().GetSession();
+        const auto created = session.CreateTable("/Root/Omitted", NYdb::NTable::TTableBuilder()
+            .AddNullableColumn("key", NYdb::EPrimitiveType::Uint32)
+            .SetPrimaryKeyColumn("key")
+            .AddAttribute("__omit_backup", "true")
+            .Build()).ExtractValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        const auto discover = [&](const TString& src) {
+            auto config = CreateConfig({{src, "/Root/Dst"}});
+            config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_AUTO_IMPORT);
+            env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
+            return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+        };
+        for (const auto& [src, message] : TVector<std::pair<TString, TString>>{
+                {"/Root/Replica", "is an async replica"}, {"/Root/Omitted", "__omit_backup"}}) {
+            const auto result = discover(src);
+            UNIT_ASSERT_C(!result->Get()->IsSuccess(), result->Get()->ToString());
+            UNIT_ASSERT(result->Get()->ToAdd.empty());
+            const auto& failed = result->Get()->Failed.front().Error;
+            UNIT_ASSERT_VALUES_EQUAL(failed.GetStatus(), NYdb::EStatus::UNSUPPORTED);
+            UNIT_ASSERT_STRING_CONTAINS(failed.GetIssues().ToOneLineString(), message);
+        }
     }
 
     Y_UNIT_TEST(RetryableError) {

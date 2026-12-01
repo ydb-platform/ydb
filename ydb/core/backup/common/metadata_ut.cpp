@@ -175,4 +175,39 @@ Y_UNIT_TEST_SUITE(SemaphoreMetadataTest) {
     }
 }
 
+Y_UNIT_TEST_SUITE(ObjectPrefixTest) {
+    Y_UNIT_TEST(Normalizes) {
+        const auto normalize = [](const TString& prefix) {
+            TString normalized, error;
+            UNIT_ASSERT_C(TryNormalizeObjectPrefix(prefix, normalized, error), prefix << ": " << error);
+            return normalized;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(normalize(""), "");
+        UNIT_ASSERT_VALUES_EQUAL(normalize("seed"), "seed");
+        UNIT_ASSERT_VALUES_EQUAL(normalize("/backups/"), "backups");
+        UNIT_ASSERT_VALUES_EQUAL(normalize("seed/"), "seed");
+        UNIT_ASSERT_VALUES_EQUAL(normalize("a//b"), "a/b");
+        UNIT_ASSERT_VALUES_EQUAL(normalize("//a///b//"), "a/b");
+        UNIT_ASSERT_VALUES_EQUAL(normalize("a.b/..c/d.."), "a.b/..c/d..");
+        UNIT_ASSERT_VALUES_EQUAL(normalize(TString(512, 'a')), TString(512, 'a'));
+    }
+
+    Y_UNIT_TEST(RejectsUnsafe) {
+        const auto rejects = [](const TString& prefix, const TString& expected) {
+            TString normalized, error;
+            UNIT_ASSERT_C(!TryNormalizeObjectPrefix(prefix, normalized, error), prefix);
+            UNIT_ASSERT_STRING_CONTAINS(error, expected);
+        };
+        rejects("a/../b", "'..'");
+        rejects("..", "'..'");
+        rejects("./a", "'.'");
+        rejects("a/./b", "'.'");
+        rejects(TString("a\nb"), "control character");
+        rejects(TString("a\0b", 3), "control character");
+        // The generated <guid>/attempt-<n>/<target>/<file> suffix must still fit S3's 1024-byte key.
+        rejects(TString(600, 'a'), "longer than");
+        rejects("///", "no path segments");
+    }
+}
+
 } // namespace NKikimr::NBackup

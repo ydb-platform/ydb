@@ -148,6 +148,19 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             YDB_LOG_DEBUG("Describe table succeeded",
                 {"path", path.first});
 
+            // Fail before anything is written, not after the export or the attach.
+            if (AutoImport) {
+                if (const auto reason = UnexportableReason(result.GetTableDescription())) {
+                    NYdb::NIssue::TIssues issues;
+                    issues.AddIssue(TStringBuilder() << "source table '" << path.first
+                        << "' " << *reason);
+                    Failed.emplace_back(path.first,
+                        NYdb::TStatus(NYdb::EStatus::UNSUPPORTED, std::move(issues)));
+                    Pending.erase(it);
+                    return MaybeReply();
+                }
+            }
+
             const auto& target = ToAdd.emplace_back(TReplication::ETargetKind::Table,
                 std::make_shared<TTargetTable::TTableConfig>(path.first, path.second));
             YDB_LOG_INFO("Add target",
@@ -440,12 +453,25 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DISCOVERER;
     }
 
+    static std::optional<TString> UnexportableReason(const NYdb::NTable::TTableDescription& desc) {
+        const auto& attrs = desc.GetAttributes();
+        if (const auto it = attrs.find("__async_replica"); it != attrs.end() && it->second == "true") {
+            return "is an async replica; a bootstrap cannot snapshot a replica";
+        }
+        if (const auto it = attrs.find("__omit_backup"); it != attrs.end() && it->second == "true") {
+            return "is marked __omit_backup and would be left out of the snapshot";
+        }
+        return std::nullopt;
+    }
+
     explicit TTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
         const NKikimrReplication::TReplicationConfig& config)
         : Parent(parent)
         , ReplicationId(rid)
         , YdbProxy(proxy)
         , Config(config)
+        , AutoImport(config.GetBootstrap()
+            == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_AUTO_IMPORT)
         , LogPrefix(CreateActorLogPrefix("TargetDiscoverer", ReplicationId))
         , Backoff(5)
     {
@@ -488,6 +514,7 @@ private:
     const ui64 ReplicationId;
     const TActorId YdbProxy;
     const NKikimrReplication::TReplicationConfig Config;
+    const bool AutoImport;
     TVector<std::pair<TString, TString>> Paths;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 

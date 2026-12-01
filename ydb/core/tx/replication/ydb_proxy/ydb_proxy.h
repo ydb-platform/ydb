@@ -5,6 +5,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/export/export.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
 
 #include <ydb/core/base/defs.h>
 #include <ydb/core/base/events.h>
@@ -59,6 +61,12 @@ struct TEvYdbProxy {
         EvEndTopicPartition,
         EvStartTopicReadingSession,
         EvTopicReaderStatus,
+
+        EvExport = EvBegin + 3 * 100,
+        EV_REQUEST_RESPONSE(ExportToS3),
+        EV_REQUEST_RESPONSE(GetExportOperation),
+        EV_REQUEST_RESPONSE(CancelOperation),
+        EV_REQUEST_RESPONSE(ForgetOperation),
 
         EvEnd,
     };
@@ -317,6 +325,12 @@ struct TEvYdbProxy {
     DEFINE_GENERIC_REQUEST_RESPONSE(CreateTopicReader, TActorId, TTopicReaderSettings);
     DEFINE_GENERIC_REQUEST_RESPONSE(ReadTopic, TReadTopicResult, TReadTopicSettings);
     DEFINE_GENERIC_REQUEST_RESPONSE(CommitOffset, NYdb::TStatus, std::string, ui64, std::string, ui64, NYdb::NTopic::TCommitOffsetSettings);
+
+    // Export and the operation calls an AUTO_IMPORT bootstrap drives it with.
+    DEFINE_GENERIC_REQUEST_RESPONSE(ExportToS3, NYdb::NExport::TExportToS3Response, NYdb::NExport::TExportToS3Settings);
+    DEFINE_GENERIC_REQUEST_RESPONSE(GetExportOperation, NYdb::NExport::TExportToS3Response, NYdb::TOperation::TOperationId);
+    DEFINE_GENERIC_REQUEST_RESPONSE(CancelOperation, NYdb::TStatus, NYdb::TOperation::TOperationId);
+    DEFINE_GENERIC_REQUEST_RESPONSE(ForgetOperation, NYdb::TStatus, NYdb::TOperation::TOperationId);
 
     #undef DEFINE_GENERIC_REQUEST_RESPONSE
     #undef DEFINE_GENERIC_RESPONSE

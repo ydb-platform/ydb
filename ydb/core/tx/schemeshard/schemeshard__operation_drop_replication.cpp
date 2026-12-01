@@ -193,6 +193,16 @@ public:
         Y_ABORT_UNLESS(!path->Dropped());
         path->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
+        if (const auto replication = context.SS->Replications.Value(pathId, nullptr)) {
+            const auto& storage = replication->Description.GetConfig().GetBootstrapStorage().GetExternalDataSource();
+            if (const auto storagePathId = storage.HasPathId() ? TPathId::FromProto(storage.GetPathId()) : TPathId();
+                storagePathId && context.SS->ExternalDataSources.contains(storagePathId))
+            {
+                context.SS->PersistRemoveExternalDataSourceReference(db, storagePathId, pathId);
+                context.SS->ClearDescribePathCaches(context.SS->PathsById.at(storagePathId));
+                context.OnComplete.PublishToSchemeBoard(OperationId, storagePathId);
+            }
+        }
         context.SS->PersistReplicationRemove(db, pathId);
 
         context.SS->TabletCounters->Simple()[COUNTER_USER_ATTRIBUTES_COUNT].Add(-path->UserAttrs->Size());

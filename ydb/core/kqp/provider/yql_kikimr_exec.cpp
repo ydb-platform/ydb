@@ -1221,8 +1221,7 @@ namespace {
             return false;
         }
 
-        // The mode says who fills the destination; the storage only says from where. Neither is
-        // usable without the other, and a setting that would be silently ignored is an error.
+        // Neither the mode nor the storage is usable alone.
         const bool autoImport = dstSettings.Bootstrap && *dstSettings.Bootstrap == "auto_import";
         if (autoImport && !dstSettings.BootstrapStorage) {
             ctx.AddError(TIssue(ctx.GetPosition(pos),

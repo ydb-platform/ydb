@@ -10994,8 +10994,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     }
 
     Y_UNIT_TEST(CreateAsyncReplicationBootstrapSettings) {
-        // A distinct name per statement: a refused CREATE still leaves its path behind, so
-        // reusing one would fail with "path exists but creating right now".
+        // A refused CREATE may leave its path behind, so every statement uses a fresh name.
         ui32 seq = 0;
         const auto create = [&seq](const TString& settings) {
             const ui32 n = seq++;
@@ -11032,8 +11031,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
                 "only supported with BOOTSTRAP = 'AUTO_IMPORT'");
             rejects(session, R"(BOOTSTRAP_PREFIX = "seed")",
                 "only supported with BOOTSTRAP = 'AUTO_IMPORT'");
-            // Unknown setting names are refused by the SQL translator's closed list, which is what
-            // makes an older server reject these settings rather than ignore them.
+            // The translator's closed list makes an older server reject these rather than ignore them.
             rejects(session, R"(AUTO_BOOTSTRAP_STORAGE = "/Root/storage")",
                 "Unknown replication setting: AUTO_BOOTSTRAP_STORAGE");
             // Mode settings stay create-only.
@@ -11058,16 +11056,36 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         {
             NKikimrConfig::TFeatureFlags featureFlags;
             featureFlags.SetEnableAsyncReplicationBootstrap(true);
+            featureFlags.SetEnableSchemaSecrets(true);
             TKikimrRunner kikimr(featureFlags);
             auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
 
-            // AUTO_IMPORT implies no initial scan, so an explicit one contradicts it. This check
-            // must keep working once the temporary gate below is removed.
+            {
+                const auto result = session.ExecuteSchemeQuery(R"(
+                    CREATE SECRET `/Root/s3_key_id` WITH (value = "key");
+                    CREATE SECRET `/Root/s3_key_secret` WITH (value = "secret");
+                    CREATE EXTERNAL DATA SOURCE `/Root/storage` WITH (
+                        SOURCE_TYPE = "ObjectStorage",
+                        LOCATION = "http://localhost:1/bucket",
+                        AUTH_METHOD = "AWS",
+                        AWS_ACCESS_KEY_ID_SECRET_NAME = "/Root/s3_key_id",
+                        AWS_SECRET_ACCESS_KEY_SECRET_NAME = "/Root/s3_key_secret",
+                        AWS_REGION = "ru-central1"
+                    );
+                )").GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+            }
+
             rejects(session,
                 R"(BOOTSTRAP = "AUTO_IMPORT", BOOTSTRAP_STORAGE = "/Root/storage", INITIAL_SCAN = TRUE)",
                 "BOOTSTRAP and INITIAL_SCAN contradict each other");
-            // With the flag on, a well-formed statement is accepted; whether the storage can
-            // actually be used is the controller's to discover and report.
+            rejects(session, R"(BOOTSTRAP = "AUTO_IMPORT", BOOTSTRAP_STORAGE = "/Root/missing")",
+                "/Root/missing");
+            rejects(session, R"(BOOTSTRAP = "AUTO_IMPORT", BOOTSTRAP_STORAGE = "/Root/KeyValue")",
+                "/Root/KeyValue");
+            rejects(session,
+                R"(BOOTSTRAP = "AUTO_IMPORT", BOOTSTRAP_STORAGE = "/Root/storage", BOOTSTRAP_PREFIX = "a/../b")",
+                "BOOTSTRAP_PREFIX contains a '.' or '..' segment");
             {
                 const auto result = session.ExecuteSchemeQuery(
                     create(R"(BOOTSTRAP = "AUTO_IMPORT", BOOTSTRAP_STORAGE = "/Root/storage")")
@@ -11075,6 +11093,78 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS,
                     result.GetIssues().ToString());
             }
+        }
+    }
+
+    // The controller reads the storage as the system, so a caller may name only one it can describe.
+    Y_UNIT_TEST(CreateAsyncReplicationBootstrapStorageAccess) {
+        NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableAsyncReplicationBootstrap(true);
+            featureFlags.SetEnableSchemaSecrets(true);
+        TKikimrRunner kikimr(featureFlags);
+        auto adminSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto admin = [&](const TString& query) {
+            const auto result = adminSession.ExecuteSchemeQuery(query).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, query << " -> " << result.GetIssues().ToString());
+        };
+        admin(R"(
+            CREATE SECRET `/Root/s3_key_id` WITH (value = "key");
+            CREATE SECRET `/Root/s3_key_secret` WITH (value = "secret");
+            CREATE EXTERNAL DATA SOURCE `/Root/storage` WITH (
+                SOURCE_TYPE = "ObjectStorage",
+                LOCATION = "http://localhost:1/bucket",
+                AUTH_METHOD = "AWS",
+                AWS_ACCESS_KEY_ID_SECRET_NAME = "/Root/s3_key_id",
+                AWS_SECRET_ACCESS_KEY_SECRET_NAME = "/Root/s3_key_secret",
+                AWS_REGION = "ru-central1"
+            );
+        )");
+        admin("CREATE TABLE `/Root/user_dir/table` (Key Uint64, PRIMARY KEY (Key));");
+        kikimr.GetTestClient().GrantConnect("user@builtin");
+        // CREATE TABLE is checked on the working directory, /Root; it does not let the user see the storage.
+        admin("GRANT CREATE TABLE ON `/Root` TO `user@builtin`;");
+        admin("GRANT DESCRIBE SCHEMA ON `/Root/user_dir` TO `user@builtin`;");
+
+        auto userSession = kikimr.GetTableClient(NYdb::NTable::TClientSettings().AuthToken("user@builtin"))
+            .CreateSession().GetValueSync().GetSession();
+        const auto create = [&](const TString& name) {
+            return userSession.ExecuteSchemeQuery(Sprintf(R"(
+                CREATE ASYNC REPLICATION `/Root/user_dir/%s` FOR `/Root/user_dir/table` AS `/Root/user_dir/%s_replica`
+                WITH (
+                    CONNECTION_STRING = "grpc://localhost:2135/?database=/Root",
+                    BOOTSTRAP = "AUTO_IMPORT", BOOTSTRAP_STORAGE = "/Root/storage"
+                );
+            )", name.c_str(), name.c_str())).GetValueSync();
+        };
+
+        // Wait until the working-directory grant is visible, so the denial below is the storage's.
+        const auto probeDeadline = TInstant::Now() + TDuration::Seconds(30);
+        for (ui32 attempt = 0;; ++attempt) {
+            const auto probe = userSession.ExecuteSchemeQuery(TStringBuilder()
+                << "CREATE TABLE `/Root/user_dir/probe" << attempt << "` (Key Uint64, PRIMARY KEY (Key));").GetValueSync();
+            if (probe.GetStatus() == EStatus::SUCCESS) {
+                break;
+            }
+            UNIT_ASSERT_C(TInstant::Now() < probeDeadline, probe.GetIssues().ToString());
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        const auto denied = create("denied");
+        UNIT_ASSERT_VALUES_EQUAL_C(denied.GetStatus(), EStatus::UNAUTHORIZED, denied.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(denied.GetIssues().ToString(), "Access denied");
+        // Nothing about the storage itself is revealed.
+        UNIT_ASSERT_C(!denied.GetIssues().ToString().contains("ObjectStorage"), denied.GetIssues().ToString());
+
+        admin("GRANT DESCRIBE SCHEMA ON `/Root/storage` TO `user@builtin`;");
+        // The grant reaches the scheme cache asynchronously; a fresh name per attempt avoids a leftover path.
+        const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+        for (ui32 attempt = 0;; ++attempt) {
+            const auto allowed = create(TStringBuilder() << "allowed" << attempt);
+            if (allowed.GetStatus() == EStatus::SUCCESS) {
+                break;
+            }
+            UNIT_ASSERT_C(allowed.GetStatus() == EStatus::UNAUTHORIZED && TInstant::Now() < deadline,
+                allowed.GetIssues().ToString());
+            Sleep(TDuration::MilliSeconds(100));
         }
     }
 

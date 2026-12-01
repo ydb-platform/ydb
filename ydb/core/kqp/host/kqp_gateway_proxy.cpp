@@ -32,8 +32,7 @@ using namespace NYql::NCommon;
 
 namespace {
 
-// Exhaustive, and without a default case, so a mode added to the parser cannot reach the proto as
-// a different one. The strings are the lower-cased values the provider produces.
+// No fallback: a mode added to the parser must not reach the proto as a different one.
 std::optional<NKikimrReplication::TReplicationConfig::EBootstrapMode> BootstrapModeFromString(
     const TString& value)
 {
@@ -3228,16 +3227,11 @@ public:
                 consistency->Serialize(*config.MutableConsistencySettings()->MutableGlobal());
             }
             if (const auto& bootstrap = settings.Settings.Bootstrap) {
-                // Mapped explicitly, with no fallback: an unrecognised mode must not silently
-                // become some other one. SWITCHOVER in particular demotes tables the replication
-                // did not create and is gated on a cluster administrator.
                 const auto mode = BootstrapModeFromString(*bootstrap);
                 if (!mode) {
                     return MakeFuture(ResultFromError<TGenericResult>(
                         TStringBuilder() << "Unknown bootstrap mode: " << *bootstrap));
                 }
-                // Nothing drives a seeded bootstrap yet, so accepting one would persist a
-                // replication that never starts.
                 if (*mode == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_AUTO_IMPORT
                     && !AppData()->FeatureFlags.GetEnableAsyncReplicationBootstrap())
                 {

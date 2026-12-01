@@ -18,6 +18,7 @@ PEERDIR(
 )
 
 SRCS(
+    bootstrap_actors_ut.cpp
     bootstrap_ut.cpp
     dst_delivery_retry_ut.cpp
     schema_change_ut.cpp

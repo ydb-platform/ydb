@@ -1,3 +1,4 @@
+#include "bootstrapper.h"
 #include "lag_provider.h"
 #include "private_events.h"
 #include "replication.h"
@@ -196,11 +197,13 @@ public:
     }
 
     void Progress(const TActorContext& ctx) {
-        if (State == EState::Done) {
+        if (State == EState::Done && !BootstrapReleaseOwed()) {
             return;
         }
 
-        if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused)) {
+        if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused)
+            && !BootstrapReleaseOwed())
+        {
             // Forced DONE only needs local destination cleanup. In particular,
             // unresolved source credentials must not prevent it after restart.
             if (!Database) {
@@ -209,7 +212,7 @@ public:
             return ProgressTargets(ctx);
         }
 
-        if (!YdbProxy && !(State == EState::Removing && !HasSourceStreams())) {
+        if (!YdbProxy && !(State == EState::Removing && !HasSourceStreams() && !BootstrapReleaseOwed())) {
             THolder<IActor> ydbProxy;
             const auto& params = Config.GetSrcConnectionParams();
             const auto& endpoint = params.GetEndpoint();
@@ -260,15 +263,31 @@ public:
             ResolveDatabase(ctx);
         }
 
+        if (State != EState::Removing) {
+            ReleaseBootstrap(ctx, false);
+        }
+
         switch (State) {
         case EState::Ready:
         case EState::Paused:
             if (!Targets) {
                 return DiscoverTargets(ctx);
             } else {
+                ProgressBootstrap(ctx);
                 return ProgressTargets(ctx);
             }
         case EState::Removing:
+            // The import would race target removal, and the export holds the forwarded bucket keys.
+            if (Bootstrapper) {
+                if (!BootstrapperStopping) {
+                    BootstrapperStopping = true;
+                    ctx.Send(Bootstrapper, new TEvPrivate::TEvStopBootstrap());
+                }
+                return;
+            }
+            if (BootstrapReleaseOwed()) {
+                return ReleaseBootstrap(ctx, DropSourceCleanupAbandon);
+            }
             if (!Targets) {
                 return (void)ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropReplication(ReplicationId));
             } else {
@@ -280,13 +299,140 @@ public:
         }
     }
 
+    // Runs while waiting to be started, once every placeholder and every source changefeed exists.
+    void ProgressBootstrap(const TActorContext& ctx) {
+        if (Bootstrap.Phase == EBootstrapPhase::None
+            || Bootstrap.Phase == EBootstrapPhase::Completed
+            || State != EState::Paused
+            || DesiredState != EState::Paused
+            || Bootstrapper
+            || BootstrapReleaser
+            || BootstrapReleaseOwed()
+            || TargetDiscoverer
+            || !YdbProxy
+            || !Database
+            || Targets.empty())
+        {
+            return;
+        }
+
+        bool includeIndexData = false;
+        for (const auto& [_, target] : Targets) {
+            if (target->GetKind() == ETargetKind::Topic) {
+                continue; // topics need no snapshot and are attached at hand-over
+            }
+            if (target->GetDstState() != EDstState::WaitingImport || !target->GetDstPathId()) {
+                return;
+            }
+            if (target->GetStreamState() != EStreamState::Ready) {
+                return;
+            }
+            if (target->GetKind() == ETargetKind::IndexTable && target->GetConfig()->GetSrcIsImpl()) {
+                includeIndexData = true; // vector, fulltext and json impl tables must be restored
+            }
+        }
+
+        TVector<TBootstrapItem> items;
+        for (const auto& [_, target] : Targets) {
+            if (target->GetKind() != ETargetKind::Table) {
+                continue; // index implementation tables ride along with their base table
+            }
+            items.push_back({target->GetId(), target->GetSrcPath(), target->GetDstPath()});
+        }
+
+        const auto& storage = Config.GetBootstrapStorage();
+        const auto& source = storage.GetExternalDataSource();
+        const TBootstrapStoragePin pin{
+            .PathId = source.HasPathId() ? TPathId::FromProto(source.GetPathId()) : TPathId(),
+            .Endpoint = source.GetEndpoint(),
+            .Bucket = source.GetBucket(),
+        };
+        Bootstrapper = ctx.Register(CreateBootstrapper(ctx.SelfID, YdbProxy, ReplicationId,
+            PathId, PathId.OwnerId, Database, Bootstrap,
+            source.GetPath(), pin, storage.GetPrefix(), std::move(items), includeIndexData));
+    }
+
+    // What a bootstrap still holds on either cluster once nothing drives it.
+    bool BootstrapReleaseOwed() const {
+        if (!(Bootstrap.ExportId || Bootstrap.ImportId) || Bootstrap.Released) {
+            return false;
+        }
+        switch (Bootstrap.Phase) {
+        case EBootstrapPhase::Preparing: // left by a retried attempt
+        case EBootstrapPhase::Completed: // ended by STANDBY or DONE
+            return true;
+        case EBootstrapPhase::Exporting:
+        case EBootstrapPhase::Verifying:
+        case EBootstrapPhase::Importing:
+        case EBootstrapPhase::HandingOver:
+            return State == EState::Removing;
+        case EBootstrapPhase::None:
+            return false;
+        }
+    }
+
+    void ReleaseBootstrap(const TActorContext& ctx, bool abandon) {
+        if (Bootstrapper || BootstrapReleaser || !BootstrapReleaseOwed() || !Database) {
+            return;
+        }
+        if (!YdbProxy && !abandon) {
+            return;
+        }
+        // A drop removes destinations by path id, and a cancelled import may have replaced the placeholders.
+        TVector<std::pair<ui64, TString>> destinations;
+        if (State == EState::Removing) {
+            for (const auto& [id, target] : Targets) {
+                if (target->GetKind() == ETargetKind::Table) {
+                    destinations.emplace_back(id, target->GetDstPath());
+                }
+            }
+        }
+        // Without FORCE the import is waited out and the export is retried, however long it takes.
+        BootstrapReleaser = ctx.Register(CreateBootstrapReleaser(ctx.SelfID, YdbProxy, ReplicationId,
+            PathId.OwnerId, Database, Bootstrap.ExportId, Bootstrap.ImportId,
+            {.Cancel = true, .Abandon = abandon, .Destinations = std::move(destinations)}));
+    }
+
+    void StopBootstrapper(const TActorContext& ctx) {
+        if (auto actorId = std::exchange(Bootstrapper, {})) {
+            ctx.Send(actorId, new TEvents::TEvPoison());
+        }
+        BootstrapperStopping = false;
+        RetireDrainProxy(ctx);
+    }
+
+    void DrainBootstrapper(const TActorContext& ctx) {
+        if (Bootstrapper && !BootstrapperStopping) {
+            BootstrapperStopping = true;
+            ctx.Send(Bootstrapper, new TEvPrivate::TEvStopBootstrap());
+        }
+    }
+
+    void RetireDrainProxy(const TActorContext& ctx) {
+        if (auto actorId = std::exchange(DrainProxy, {})) {
+            ctx.Send(actorId, new TEvents::TEvPoison());
+        }
+    }
+
+    void OnBootstrapperExited(const TActorContext& ctx) {
+        Bootstrapper = {};
+        BootstrapperStopping = false;
+        RetireDrainProxy(ctx);
+    }
+
+    void RestartBootstrapRelease(const TActorContext& ctx) {
+        if (auto actorId = std::exchange(BootstrapReleaser, {})) {
+            ctx.Send(actorId, new TEvents::TEvPoison());
+        }
+    }
+
     void Shutdown(const TActorContext& ctx) {
         StopTargetDescribers(ctx);
         for (auto& [_, target] : Targets) {
             target->Shutdown(ctx);
         }
 
-        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &TenantResolver, &YdbProxy}) {
+        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &TenantResolver, &YdbProxy, &Bootstrapper, &BootstrapReleaser, &DrainProxy}) {
             if (auto actorId = std::exchange(*x, {})) {
                 ctx.Send(actorId, new TEvents::TEvPoison());
             }
@@ -349,6 +495,12 @@ public:
         ++CredentialsRevision;
         TargetDiscoveryComplete = false;
         StopTargetDescribers(ctx);
+        if (Bootstrapper && BootstrapperStopping && !DrainProxy) {
+            DrainProxy = std::exchange(YdbProxy, {}); // a draining bootstrapper may still learn a created id
+        } else if (!BootstrapperStopping) {
+            StopBootstrapper(ctx); // the persisted phase resumes on the new proxy; uids dedup re-issued creates
+        }
+        RestartBootstrapRelease(ctx); // restarted on the new proxy from the persisted obligation
         for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &YdbProxy}) {
             if (auto actorId = std::exchange(*x, {})) {
                 ctx.Send(actorId, new TEvents::TEvPoison());
@@ -389,6 +541,12 @@ private:
 
     NKikimrReplication::TReplicationConfig Config;
     TString Database;
+    TBootstrap Bootstrap;
+    TActorId Bootstrapper;
+    bool BootstrapperStopping = false;
+    TActorId DrainProxy;
+    TActorId BootstrapReleaser;
+    bool DropSourceCleanupAbandon = false;
     EState State = EState::Ready;
     TString Issue;
     EState DesiredState = EState::Ready;
@@ -582,6 +740,52 @@ void TReplication::SetNextTargetId(ui64 value) {
 
 ui64 TReplication::GetNextTargetId() const {
     return Impl->NextTargetId;
+}
+
+const TReplication::TBootstrap& TReplication::GetBootstrap() const {
+    return Impl->Bootstrap;
+}
+
+const TActorId& TReplication::GetBootstrapper() const {
+    return Impl->Bootstrapper;
+}
+
+void TReplication::ResetBootstrapper(const TActorContext& ctx) {
+    Impl->OnBootstrapperExited(ctx);
+}
+
+const TActorId& TReplication::GetBootstrapReleaser() const {
+    return Impl->BootstrapReleaser;
+}
+
+void TReplication::ResetBootstrapReleaser() {
+    Impl->BootstrapReleaser = {};
+}
+
+void TReplication::EndBootstrap(const TActorContext& ctx) {
+    Impl->DrainBootstrapper(ctx);
+}
+
+void TReplication::AbandonBootstrap(const TActorContext& ctx) {
+    Impl->StopBootstrapper(ctx);
+    Impl->RestartBootstrapRelease(ctx);
+}
+
+TReplication::TBootstrap& TReplication::MutableBootstrap() {
+    return Impl->Bootstrap;
+}
+
+bool TReplication::IsAutoImport() const {
+    return Impl->Config.GetBootstrap()
+        == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_AUTO_IMPORT;
+}
+
+void TReplication::SetDropSourceCleanupAbandon(bool value) {
+    Impl->DropSourceCleanupAbandon = value;
+}
+
+bool TReplication::GetDropSourceCleanupAbandon() const {
+    return Impl->DropSourceCleanupAbandon;
 }
 
 bool TReplication::IsCredentialsReady() const {

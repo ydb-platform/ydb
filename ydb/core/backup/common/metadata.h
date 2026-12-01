@@ -143,6 +143,8 @@ private:
 TString NormalizeItemPath(const TString& path);
 TString NormalizeItemPrefix(TString prefix);
 TString NormalizeExportPrefix(TString prefix);
+// Normalizes a user-given object prefix as export item prefixes are; false with an error if unsafe.
+bool TryNormalizeObjectPrefix(const TString& prefix, TString& normalized, TString& error);
 
 class TSchemaMapping {
 public:

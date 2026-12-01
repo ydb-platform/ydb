@@ -61,8 +61,17 @@ public:
             return true;
         }
 
+        const bool abandon = record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON;
+        if (abandon || Replication->GetState() != TReplication::EState::Removing) {
+            Replication->SetDropSourceCleanupAbandon(abandon);
+            NIceDb::TNiceDb db(txc.DB);
+            db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
+                NIceDb::TUpdate<Schema::Replications::DropSourceCleanupAbandon>(abandon));
+        }
+
         if (Replication->GetState() == TReplication::EState::Removing) {
-            if (record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON) {
+            if (abandon) {
+                Replication->AbandonBootstrap(ctx);
                 NIceDb::TNiceDb db(txc.DB);
                 // An older controller may have admitted this FORCE as ordinary DROP.
                 for (auto* target : Replication->GetTargets()) {
@@ -105,6 +114,9 @@ public:
         }
 
         Replication->SetState(TReplication::EState::Removing);
+        if (abandon) {
+            Replication->AbandonBootstrap(ctx);
+        }
         db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false)

@@ -32,6 +32,7 @@ SANDBOX_RESOURCE_API = 'https://sandbox.yandex-team.ru/api/v1.0/resource'
 GENERATOR_TABLES = {
     'tpch': {'order_line': ('orders', 'lineitem'), 'part_psupp': ('part', 'partsupp')},
     'tpcds': {
+        'household_demo': ('household_demographics',),
         'catalog_sales': ('catalog_sales', 'catalog_returns'),
         'store_sales': ('store_sales', 'store_returns'),
         'web_sales': ('web_sales', 'web_returns'),
@@ -46,6 +47,12 @@ BENCHMARK_TABLES = {
         date_dim household_demographics income_band inventory item promotion reason ship_mode store store_returns
         store_sales time_dim warehouse web_page web_returns web_sales web_site
     '''.split()),
+}
+
+
+GENERATOR_SELECTORS = {
+    workload: (BENCHMARK_TABLES[workload] - {table for tables in aliases.values() for table in tables}) | aliases.keys()
+    for workload, aliases in GENERATOR_TABLES.items()
 }
 
 
@@ -74,11 +81,15 @@ class Dataset:
         return self.workload in ('tpch', 'tpcds')
 
     @property
+    def table_selectors(self) -> set[str]:
+        return set(filter(None, re.split('[, ]+', self.tables)))
+
+    @property
     def selected_tables(self) -> set[str]:
         generators = GENERATOR_TABLES.get(self.workload, {})
         return {
             table
-            for name in re.split('[, ]+', self.tables) if name
+            for name in self.table_selectors
             for table in generators.get(name, (name,))
         }
 
@@ -425,6 +436,10 @@ class TableFiller:
             raise ValueError('Specify datasets with distinct, non-overlapping table paths')
         datasets = [replace(dataset, path=str(path.relative_to(self.database))) for dataset, path in normalized]
         for dataset in datasets:
+            if dataset.uses_generator:
+                unknown = dataset.table_selectors - GENERATOR_SELECTORS[dataset.workload]
+                if unknown:
+                    raise ValueError(f'Unknown {dataset.workload} --tables selectors for {dataset.path}: {", ".join(sorted(unknown))}')
             if dataset.input_path:
                 source = Path(dataset.input_path)
                 if not source.is_dir() and (dataset.command[1] == 'query' or not source.is_file()):

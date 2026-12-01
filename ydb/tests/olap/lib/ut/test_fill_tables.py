@@ -191,6 +191,25 @@ def test_fill_validates_all_explicit_inputs_before_clear(monkeypatch, tmp_path, 
         ])
 
 
+@pytest.mark.parametrize(('workload', 'tables', 'invalid'), [
+    ('tpch', 'order_line, nation order_lnie', 'order_lnie'),
+    ('tpch', 'orders', 'orders'),
+    ('tpcds', 'household_demo, store_sales store_retruns', 'store_retruns'),
+    ('tpcds', 'catalog_returns', 'catalog_returns'),
+])
+def test_fill_validates_generator_selectors_before_any_init(monkeypatch, workload, tables, invalid):
+    from ydb.tests.olap.lib.fill_tables import Dataset
+
+    filler = TableFiller('ydb')
+    monkeypatch.setattr(filler, 'init', lambda dataset: pytest.fail(f'Unexpected init for {dataset.path}'))
+
+    with pytest.raises(ValueError, match=rf'Unknown {workload} --tables selectors for second: {invalid}$'):
+        filler.fill([
+            Dataset('tpch', 'first', tables='order_line, part_psupp', clear=True),
+            Dataset(workload, 'second', tables=tables, clear=True),
+        ])
+
+
 @pytest.mark.parametrize(('with_table_data', 'tables', 'error'), [
     (False, '', 'No table import data'),
     (True, '', None),

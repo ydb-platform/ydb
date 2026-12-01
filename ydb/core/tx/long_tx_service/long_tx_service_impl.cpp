@@ -431,8 +431,6 @@ void TLongTxServiceActor::Handle(TEvLongTxService::TEvAcquireReadSnapshot::TPtr&
     ScheduleAcquireSnapshot(databaseName, state);
 }
 
-<<<<<<< HEAD
-=======
 void TLongTxServiceActor::RegisterRequestedSnapshot(
     TEvLongTxService::TEvAcquireReadSnapshot::TPtr& ev, const TString& databaseName) {
     auto* msg = ev->Get();
@@ -483,7 +481,6 @@ ui64 TLongTxServiceActor::GetOldestAllowedSnapshotStep() const {
     return PromotionCutoffStep(AppData()->TimeProvider->Now(), promotionTime);
 }
 
->>>>>>> e58fb031bbb (YDB-59537 Fix race between snapshot registration and cleanup (#59825))
 void TLongTxServiceActor::ScheduleAcquireSnapshot(const TString& databaseName, TDatabaseSnapshotState& state) {
     Y_ABORT_UNLESS(state.PendingUserRequests || state.PendingBeginTxRequests);
 
@@ -532,24 +529,6 @@ void TLongTxServiceActor::Handle(TEvPrivate::TEvAcquireSnapshotFinished::TPtr& e
     auto* state = DatabaseSnapshots.FindPtr(databaseName);
     Y_ABORT_UNLESS(state && state->ActiveRequests.contains(ev->Cookie), "Unexpected database snapshot state");
 
-<<<<<<< HEAD
-    if (msg->Status == Ydb::StatusIds::SUCCESS) {
-        for (auto& userReq : req->UserRequests) {
-            auto snapshotHandle = [&]() {
-                if (AppData()->FeatureFlags.GetEnableSnapshotsLocking()) {
-                    TLocalSnapshotInfo snapshotInfo(msg->Snapshot, userReq.Sender, std::move(userReq.TableIds));
-                    NKqp::TSnapshotHandle snapshotHandle(snapshotInfo.AliveFlag);
-                    LocalSnapshotsStorage->Insert(std::move(snapshotInfo));
-
-                    return std::move(snapshotHandle);
-                } else {
-                    return NKqp::TSnapshotHandle{};
-                }
-            }();
-
-            LWTRACK(AcquireReadSnapshotSuccess, userReq.Orbit, msg->Snapshot.Step, msg->Snapshot.TxId);
-            Send(userReq.Sender, new TEvLongTxService::TEvAcquireReadSnapshotResult(databaseName, msg->Snapshot, std::move(snapshotHandle), std::move(userReq.Orbit)), 0, userReq.Cookie);
-=======
     auto status = msg->Status;
     NYql::TIssues issues = msg->Issues;
     const bool snapshotsLockingEnabled = AppData()->FeatureFlags.GetEnableSnapshotsLocking();
@@ -573,7 +552,6 @@ void TLongTxServiceActor::Handle(TEvPrivate::TEvAcquireSnapshotFinished::TPtr& e
                                             << " after " << req->FreshnessRetries << " freshness retries"
                                             << " (retry delay: " << AcquireSnapshotRetryDelay.MilliSeconds() << " ms)"
                                             << "; snapshot: " << msg->Snapshot << "; minimum step: " << oldestAllowedStep);
->>>>>>> e58fb031bbb (YDB-59537 Fix race between snapshot registration and cleanup (#59825))
         }
     }
 

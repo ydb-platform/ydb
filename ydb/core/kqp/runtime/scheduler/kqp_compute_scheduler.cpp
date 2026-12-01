@@ -136,6 +136,7 @@ NHdrf::NDynamic::TDatabasePtr TComputeScheduler::GetOrCreateDatabase(const NHdrf
 
     auto database = std::make_shared<TDatabase>(databaseId);
     Root->AddDatabase(database);
+    CreatePool(database, NResourcePool::DEFAULT_POOL_ID);
     return database;
 }
 
@@ -190,7 +191,10 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
         Y_ENSURE(pool || configuredPool, "Pool not configured: " << databaseId << "/" << poolId);
         Y_ENSURE(!configuredPool || configuredPool->IsLeaf(), "Queries require a leaf pool");
         if (!pool) {
-            pool = CreatePool(GetOrCreateDatabase(databaseId), poolId);
+            database = GetOrCreateDatabase(databaseId);
+            pool = poolId == NResourcePool::DEFAULT_POOL_ID
+                ? std::static_pointer_cast<TPool>(database->GetPool(poolId))
+                : CreatePool(database, poolId);
         }
         EnsureReadQuery(pool, {databaseId, poolId});
         query = std::make_shared<TQuery>(queryId, &DelayParams, true);

@@ -1029,6 +1029,26 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         UNIT_ASSERT_VALUES_EQUAL(root->CpuFairShare, sumOfFairShares);
     }
 
+    Y_UNIT_TEST(DefaultPoolExistsWithDatabaseButGetsNoIdleCpu) {
+        TComputeScheduler scheduler(MakeIntrusive<NMonitoring::TDynamicCounters>(), {.DelayParams = kDefaultDelayParams});
+        scheduler.SetTotalCpuLimit(8);
+        scheduler.AddOrUpdatePool("db", "named", {});
+        const auto named = scheduler.AddOrUpdateQuery("db", "named", 1);
+        const auto namedTasks = CreateDemandTasks(named, 1);
+        scheduler.UpdateFairShare();
+        const auto* db = named->GetSnapshot()->GetParent()->GetParent();
+        const auto defaultPool = std::dynamic_pointer_cast<NHdrf::NSnapshot::TDefaultPool>(db->GetPool(NResourcePool::DEFAULT_POOL_ID));
+        UNIT_ASSERT(defaultPool);
+        UNIT_ASSERT_VALUES_EQUAL(defaultPool->CpuFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(named->GetSnapshot()->CpuFairShare, 8);
+
+        const auto query = scheduler.AddOrUpdateQuery("db", NResourcePool::DEFAULT_POOL_ID, 2);
+        const auto tasks = CreateDemandTasks(query, 2);
+        scheduler.UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->CpuFairShare, 2);
+        UNIT_ASSERT_VALUES_EQUAL(named->GetSnapshot()->CpuFairShare, 6);
+    }
+
     Y_UNIT_TEST(ZeroQueries) {
         /*
             Scenario:

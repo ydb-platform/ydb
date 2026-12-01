@@ -305,7 +305,9 @@ public:
         YQL_ENSURE(!QueryClassifier);
         auto selfId = SelfId();
         auto as = TActivationContext::ActorSystem();
-        ev->Get()->SetClientLostAction(selfId, as, QueryId);
+        // Correlation is diagnostic-only and consumed by verbosity-10 spans.
+        const ui64 traceRequestId = ev->TraceId && ev->TraceId.GetVerbosity() >= 10 ? QueryId : 0;
+        ev->Get()->SetClientLostAction(selfId, as, traceRequestId);
 
         QueryState = std::make_shared<TKqpQueryState>(
             ev, QueryId, Settings.Database, Settings.ApplicationName, Settings.Cluster, Settings.DbCounters, Settings.LongSession,

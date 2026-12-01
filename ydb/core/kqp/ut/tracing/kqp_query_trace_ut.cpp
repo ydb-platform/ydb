@@ -164,6 +164,48 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         return sessionId;
     }
 
+    Y_UNIT_TEST(CancellationCorrelationIsAbsentWithoutDetailedTracing) {
+        auto [runtime, server, sender] = CreateServer(2);
+        auto* uploader = RegisterUploader(runtime);
+        Y_UNUSED(uploader);
+        const auto cancellationActor = runtime.AllocateEdgeActor(0);
+        const auto session = CreateSession(runtime, sender, NKikimrKqp::QUERY_TYPE_SQL_DML);
+        for (const ui32 requestNode : {0u, 1u}) {
+            for (const ui8 level : {0, 9, 10, 15}) {
+                ui32 subscriptions = 0;
+                const auto observer = runtime.AddObserver<NGRpcService::TEvSubscribeGrpcCancel>(
+                    [&](NGRpcService::TEvSubscribeGrpcCancel::TPtr& ev) {
+                        ++subscriptions;
+                        const auto& record = ev->Get()->Record;
+                        UNIT_ASSERT_VALUES_EQUAL(record.HasRequestId(), level >= 10);
+                        UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, record.GetRequestId());
+                        const auto subscriber = ActorIdFromProto(record.GetSubscriber());
+                        NGRpcService::TEvSubscribeGrpcCancel legacy(subscriber);
+                        if (level < 10) {
+                            UNIT_ASSERT_VALUES_EQUAL(record.ByteSizeLong(), legacy.Record.ByteSizeLong());
+                            NGRpcService::TEvClientLost finish(0);
+                            UNIT_ASSERT(!finish.Record.HasRequestId());
+                            UNIT_ASSERT_VALUES_EQUAL(finish.Record.ByteSizeLong(), 0u);
+                        } else {
+                            UNIT_ASSERT(record.GetRequestId());
+                            UNIT_ASSERT(record.ByteSizeLong() > legacy.Record.ByteSizeLong());
+                            NGRpcService::TEvClientLost finish(record.GetRequestId());
+                            UNIT_ASSERT_VALUES_EQUAL(finish.Record.GetRequestId(), record.GetRequestId());
+                        }
+                        // This edge actor models the RPC subscription endpoint.
+                        ev.Reset();
+                    });
+                auto request = MakeSQLRequest("SELECT 1;", true);
+                request->Record.MutableRequest()->SetSessionId(session);
+                request->Record.MutableRequest()->SetKeepSession(true);
+                ActorIdToProto(cancellationActor, request->Record.MutableCancelationActor());
+                ExecRequest(runtime, sender, std::move(request), level,
+                    Ydb::StatusIds::SUCCESS, requestNode);
+                UNIT_ASSERT_VALUES_EQUAL(subscriptions, 1u);
+            }
+        }
+    }
+
     Y_UNIT_TEST(CommonTreeIncludesKqpAndDatashard) {
         auto [runtime, server, sender] = CreateServer();
         CreateShardedTable(server, sender, "/Root", "table-1", 1, false);

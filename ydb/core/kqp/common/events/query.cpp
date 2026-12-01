@@ -16,9 +16,15 @@ TMaybe<TString> TEvQueryRequest::GetMvccVersion() const {
 
 void TEvQueryRequest::SetClientLostAction(TActorId actorId, NActors::TActorSystem* as, ui64 requestId) {
     if (RequestCtx) {
-        RequestCtx->SetFinishAction([actorId, as, requestId]() {
-            as->Send(actorId, new NGRpcService::TEvClientLost(requestId));
+        if (requestId) {
+            RequestCtx->SetFinishAction([actorId, as, requestId]() {
+                as->Send(actorId, new NGRpcService::TEvClientLost(requestId));
             });
+        } else {
+            RequestCtx->SetFinishAction([actorId, as]() {
+                as->Send(actorId, new NGRpcService::TEvClientLost);
+            });
+        }
     } else if (Record.HasCancelationActor()) {
         auto cancelationActor = ActorIdFromProto(Record.GetCancelationActor());
         NGRpcService::SubscribeRemoteCancel(cancelationActor, actorId, as, requestId);

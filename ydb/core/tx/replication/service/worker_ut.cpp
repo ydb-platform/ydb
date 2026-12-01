@@ -22,6 +22,8 @@
 
 #include <util/string/builder.h>
 
+#include <optional>
+
 namespace NKikimr::NReplication::NService {
 
 Y_UNIT_TEST_SUITE(ServiceCredentials) {
@@ -1744,11 +1746,13 @@ public:
         UNIT_ASSERT_C(reports.empty(), "Repeated or older heartbeat must not be forwarded");
     }
 
-    void AssignTxId(ui64 step) {
+    void AssignTxId(ui64 step, std::optional<ui64> beginStep = std::nullopt) {
         auto result = MakeHolder<TEvService::TEvTxIdResult>(42, 1);
         auto* assignment = result->Record.AddVersionTxIds();
         TRowVersion(step, 0).ToProto(assignment->MutableVersion());
-        TRowVersion(step - 10, 0).ToProto(assignment->MutableBegin());
+        if (beginStep) {
+            TRowVersion(*beginStep, 0).ToProto(assignment->MutableBegin());
+        }
         assignment->SetTxId(step + 1000);
         Runtime.Send(new IEventHandle(Service, Controller, result.Release()), 0, true);
     }
@@ -1937,10 +1941,10 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
         const auto behind = fixture.Add(2);
         fixture.CheckTxId(ahead, 75, 80, false, "The later interval must be requested from the controller");
         fixture.CheckTxId(behind, 25, 30, false, "The earlier interval must be requested from the controller");
-        fixture.AssignTxId(80);
+        fixture.AssignTxId(80, 70);
 
         // when
-        fixture.AssignTxId(30);
+        fixture.AssignTxId(30, 20);
 
         // then
         fixture.CheckTxIdResults({{ahead, 80}, {behind, 30}});
@@ -1951,7 +1955,7 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
         TServiceFixture fixture;
         const auto worker = fixture.Add(1);
         fixture.CheckTxId(worker, 75, 80, false, "The interval must be requested from the controller");
-        fixture.AssignTxId(80);
+        fixture.AssignTxId(80, 70);
         fixture.CheckTxIdResults({{worker, 80}});
 
         // when

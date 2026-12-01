@@ -67,19 +67,12 @@ TGlobalWriteTxs::TGlobalWriteTxs(
 TGlobalWriteTxs::TGlobalWriteTxs(
     const TGlobalWriteTxsConfig& config,
     TAllocatedTxIds::TPtr allocatedTxIds,
-    TMap<TRowVersion, ui64> assignedTxIds)
+    TAssignedTxIds assignedTxIds)
     : Config(config)
     , AllocatedTxIds(std::move(allocatedTxIds))
+    , AssignedTxIds(std::move(assignedTxIds))
 {
     Y_ABORT_UNLESS(Config.MaxOpenWriteTxs > 0);
-    for (const auto& [version, writeTxId] : assignedTxIds) {
-        auto from = version;
-        if (!AssignedTxIds.empty() && AssignedTxIds.rbegin()->second == writeTxId) {
-            from = AssignedTxIds.rbegin()->first.From;
-            AssignedTxIds.erase(std::prev(AssignedTxIds.end()));
-        }
-        AssignedTxIds.emplace(TWriteTxRange{.From = from, .To = version}, writeTxId);
-    }
 }
 
 TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
@@ -215,11 +208,12 @@ std::optional<TAssignedWriteTx> TGlobalWriteTxs::OpenWriteTx(const TRowVersion& 
 TAssignedWriteTx TGlobalWriteTxs::ExtendWriteTx(const TRowVersion& to, const TRowVersion& version) {
     const auto it = AssignedTxIds.find(to);
     const auto [range, writeTxId] = *it;
-    if (version < range.From || range.To < version) {
+    const TWriteTxRange extended{.From = Min(range.From, version), .To = Max(range.To, version)};
+    if (extended.From != range.From || extended.To != range.To) {
         EraseWriteTx(it);
-        InsertWriteTx(TWriteTxRange{.From = Min(range.From, version), .To = Max(range.To, version)}, writeTxId);
+        InsertWriteTx(extended, writeTxId);
     }
-    return TAssignedWriteTx{.WriteTxId = writeTxId, .Version = version};
+    return TAssignedWriteTx{.WriteTxId = writeTxId, .Version = extended.To};
 }
 
 TAssignedWriteTx TGlobalWriteTxs::ExtendLastWriteTx(const TRowVersion& version) {
@@ -228,18 +222,17 @@ TAssignedWriteTx TGlobalWriteTxs::ExtendLastWriteTx(const TRowVersion& version) 
 
 void TGlobalWriteTxs::InsertWriteTx(const TWriteTxRange& range, ui64 writeTxId) {
     AssignedTxIds.emplace(range, writeTxId);
-    for (const auto& end : {range.From, range.To}) {
-        Changes.Inserted[end] = writeTxId;
-        ::Erase(Changes.Deleted, end);
-    }
+    Changes.Inserted[range] = writeTxId;
+    ::Erase(Changes.Deleted, range.To);
 }
 
 void TGlobalWriteTxs::EraseWriteTx(TAssignedTxIds::iterator it) {
-    for (const auto& end : {it->first.From, it->first.To}) {
-        Changes.Inserted.erase(end);
-        if (::Find(Changes.Deleted, end) == Changes.Deleted.end()) {
-            Changes.Deleted.push_back(end);
-        }
+    const auto to = it->first.To;
+    if (const auto inserted = Changes.Inserted.find(to); inserted != Changes.Inserted.end()) {
+        Changes.Inserted.erase(inserted);
+    }
+    if (::Find(Changes.Deleted, to) == Changes.Deleted.end()) {
+        Changes.Deleted.push_back(to);
     }
     AssignedTxIds.erase(it);
 }

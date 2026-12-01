@@ -61,7 +61,7 @@ struct TWriteTxAssignment {
 };
 
 struct TGlobalWriteTxsDiff {
-    TMap<TRowVersion, ui64> Inserted;
+    TAssignedTxIds Inserted;
     TVector<TRowVersion> Deleted;
 };
 
@@ -71,7 +71,7 @@ public:
     TGlobalWriteTxs(
         const TGlobalWriteTxsConfig& config,
         TAllocatedTxIds::TPtr allocatedTxIds,
-        TMap<TRowVersion, ui64> assignedTxIds);
+        TAssignedTxIds assignedTxIds);
 
     TWriteTxAssignment AssignTableWriteTxs(
         const TPendingWriteVersions& pendingVersions,

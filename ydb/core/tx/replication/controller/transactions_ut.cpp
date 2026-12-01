@@ -324,6 +324,30 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_VALUES_EQUAL(repeated, last);
     }
 
+    Y_UNIT_TEST(ShouldReuseExtendedTxIdForItsFirstIntervalWhenControllerRestarts) {
+        // given
+        TTransactionsEnv env;
+        const auto first = env.Assign(1);
+        env.Assign(19999);
+        env.Assign(29999);
+        env.Assign(39999);
+        const auto last = env.Assign(49999);
+        UNIT_ASSERT_VALUES_EQUAL(env.Assign(59999), last);
+        env.HoldCommits();
+        env.Heartbeat();
+        env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        env.CommitStatus(first, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        UNIT_ASSERT_VALUES_EQUAL(env.Count(), 4);
+        env.SendAsync(env.TabletId, new TEvents::TEvPoisonPill());
+        env.Handshake();
+
+        // when
+        const auto repeated = env.Assign(49999);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(repeated, last);
+    }
+
     Y_UNIT_TEST(RestoresAssignedTransactionsAfterRestart) {
         TTransactionsEnv env;
         const auto first = env.Assign(1);

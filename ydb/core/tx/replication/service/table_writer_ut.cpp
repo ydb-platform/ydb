@@ -458,6 +458,9 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(requested, TVector<ui64>({1, 2}));
+        CommitWrites(env.GetRuntime(), {"/Root/Table"}, 101);
+        auto rows = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(rows), "key = 1, value = earlier");
     }
 
     Y_UNIT_TEST(ShouldMatchRecordsInOffsetOrderWhenReplyHasNoIntervalBegin) {

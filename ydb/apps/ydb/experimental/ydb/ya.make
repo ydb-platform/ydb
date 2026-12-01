@@ -32,6 +32,8 @@ END()
 
 IF (OS_LINUX AND USE_SSE4 != "no")
     RECURSE_FOR_TESTS(
+        commands/ut
+        tests
         ut
     )
 ENDIF()

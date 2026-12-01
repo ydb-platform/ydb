@@ -6,6 +6,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/coordination/coordination.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/rate_limiter/rate_limiter.h>
 
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
@@ -75,6 +77,33 @@ Y_UNIT_TEST(NotNullTypeDump) {
     UNIT_ASSERT_VALUES_EQUAL(column_flags[1].IsOptionalType, false);
     UNIT_ASSERT_VALUES_EQUAL(column_flags[2].HasNullFlag,    false);
     UNIT_ASSERT_VALUES_EQUAL(column_flags[2].IsOptionalType, true);
+}
+
+Y_UNIT_TEST(RestoreRateLimiterHierarchy) {
+    NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetYdbEndpoint()).SetDatabase(GetYdbDatabase()));
+    NYdb::NCoordination::TClient coordination(driver);
+    NYdb::NRateLimiter::TRateLimiterClient limiter(driver);
+    const TString source = GetYdbDatabase() + "/quota_source";
+    const TString target = GetYdbDatabase() + "/quota_restored";
+    RunYdb({"scheme", "mkdir", source}, {});
+    const auto node = coordination.CreateNode(source + "/limits").GetValueSync();
+    UNIT_ASSERT_C(node.IsSuccess(), node.GetIssues().ToString());
+
+    const std::pair<std::string, double> quotas[] = {{"checkout", 200}, {"checkout/refunds", 15}};
+    for (const auto& [resource, rate] : quotas) {
+        const auto status = limiter.CreateResource(source + "/limits", resource,
+            NYdb::NRateLimiter::TCreateResourceSettings().MaxUnitsPerSecond(rate)).GetValueSync();
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+    }
+
+    const auto backup = GetOutputPath() / "quotas";
+    RunYdb({"tools", "dump", "--path", source, "--output", backup.GetPath()}, {});
+    RunYdb({"tools", "restore", "--path", target, "--input", backup.GetPath()}, {});
+    for (const auto& [resource, rate] : quotas) {
+        const auto restored = limiter.DescribeResource(target + "/limits", resource).GetValueSync();
+        UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetHierarchicalDrrProps().GetMaxUnitsPerSecond().value(), rate);
+    }
 }
 
 }

@@ -175,7 +175,7 @@ namespace NTabletPipe {
                 YDB_LOG_DEBUG_CTX(ctx, "Forward result error, check reconnect",
                     {"tabletId", TabletId},
                     {"selfId", ctx.SelfID});
-                return TryToReconnect(ctx);
+                return ReportTabletProblemAndRetry(ctx);
             }
 
             LastKnownLeaderTablet = ev->Get()->TabletActor;
@@ -186,14 +186,14 @@ namespace NTabletPipe {
                 // Discard one lookup that was already in flight when the owner
                 // learned of another incarnation. Do not pin subsequent lookups:
                 // an even newer generation may already have replaced that actor.
-                return TryToReconnect(ctx);
+                return ReportTabletProblemAndRetry(ctx);
             }
 
             if (!GetTabletLeader()) {
                 YDB_LOG_DEBUG_CTX(ctx, "Tablet actor unavailable, check reconnect",
                     {"tabletId", TabletId},
                     {"selfId", ctx.SelfID});
-                return TryToReconnect(ctx);
+                return ReportTabletProblemAndRetry(ctx);
             }
 
             Resolved(ctx);
@@ -295,7 +295,7 @@ namespace NTabletPipe {
             if (LastCacheEpoch) {
                 Retry(ctx);
             } else {
-                TryToReconnect(ctx);
+                ReportTabletProblemAndRetry(ctx);
             }
         }
 
@@ -334,7 +334,7 @@ namespace NTabletPipe {
             YDB_LOG_DEBUG_CTX(ctx, "Peer closed while connecting, check reconnect",
                 {"tabletId", TabletId},
                 {"selfId", ctx.SelfID});
-            return TryToReconnect(ctx);
+            return ReportTabletProblemAndRetry(ctx);
         }
 
         void HandleConnect(TEvTabletPipe::TEvConnectResult::TPtr& ev, const TActorContext &ctx) {
@@ -364,7 +364,7 @@ namespace NTabletPipe {
                 {"selfId", ctx.SelfID});
 
             if (!ServerId) {
-                return TryToReconnect(ctx);
+                return ReportTabletProblemAndRetry(ctx);
             }
 
             const bool followerOnly = Config.FollowerId ? *Config.FollowerId != 0 : Config.ForceFollower;
@@ -379,7 +379,7 @@ namespace NTabletPipe {
                         TEvTabletResolver::TEvTabletProblem::EReason::FollowerPromoted));
                     return Retry(ctx);
                 }
-                return TryToReconnect(ctx);
+                return ReportTabletProblemAndRetry(ctx);
             }
 
             Become(&TThis::StateWork);
@@ -430,11 +430,16 @@ namespace NTabletPipe {
             YDB_LOG_DEBUG_CTX(ctx, "Connect request undelivered",
                 {"tabletId", TabletId},
                 {"selfId", ctx.SelfID});
+            if (!Config.ConnectToUserTablet && ev->Sender == LastKnownLeader && IsTabletActorGone(*ev, ctx.SelfID.NodeId())) {
+                ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvTabletProblem(TabletId, LastKnownLeader,
+                    TEvTabletResolver::TEvTabletProblem::EReason::ActorGone));
+                return Retry(ctx);
+            }
             if (NotifyUndeliveredNodeProblem(*ev, ctx)) {
                 UnsubscribeNetworkSession(ctx);
                 return Retry(ctx);
             }
-            TryToReconnect(ctx);
+            ReportTabletProblemAndRetry(ctx);
         }
 
         void Handle(TEvents::TEvUndelivered::TPtr& ev, const TActorContext& ctx) {
@@ -566,7 +571,7 @@ namespace NTabletPipe {
                 // Resolve the new incarnation without waiting for an old
                 // handshake or interconnect connection to fail.
                 UnsubscribeNetworkSession(ctx);
-                TryToReconnect(ctx);
+                ReportTabletProblemAndRetry(ctx);
             } else if (state == &TThis::StateWork && Generation < MinGeneration) {
                 ctx.Send(ServerId, new TEvTabletPipe::TEvPeerClosed(TabletId, SelfId(), ServerId));
                 NotifyTabletProblem(ctx);
@@ -722,7 +727,7 @@ namespace NTabletPipe {
             Become(&TThis::StateLookup);
         }
 
-        void TryToReconnect(const TActorContext& ctx) {
+        void ReportTabletProblemAndRetry(const TActorContext& ctx) {
             if (!NotifyTabletProblem(ctx) && LastKnownLeader) {
                 // Connecting to user tablet that is not running yet
                 // Invalidate current resolve cache so we can resolve again

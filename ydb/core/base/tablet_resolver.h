@@ -172,7 +172,7 @@ struct TEvTabletResolver {
     };
 
     struct TEvTabletProblem : public TEventLocal<TEvTabletProblem, EvTabletProblem> {
-        enum class EReason { Unavailable, FollowerPromoted };
+        enum class EReason { Unavailable, FollowerPromoted, ActorGone };
 
         const ui64 TabletID;
         const TActorId Actor;
@@ -190,6 +190,8 @@ struct TEvTabletResolver {
             str << " Actor: " << Actor;
             if (Reason == EReason::FollowerPromoted) {
                 str << " FollowerPromoted";
+            } else if (Reason == EReason::ActorGone) {
+                str << " ActorGone";
             }
             str << "}";
             return str.Str();

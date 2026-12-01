@@ -1029,7 +1029,7 @@ public:
         Self->TabletCounters->Simple()[NHive::COUNTER_NODES_TOTAL].Set(Self->ExpectedNodes);
         Self->UpdateCounterTabletChannelHistorySize();
         Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_READY;
-        SideEffects.Complete(ctx, Self->Requests);
+        SideEffects.Complete(ctx);
         ctx.Send(Self->SelfId(), new TEvPrivate::TEvBootTablets());
 
         if (!Self->PendingFollowerUpdates.Empty()) {

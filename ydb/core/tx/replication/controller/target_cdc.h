@@ -12,6 +12,8 @@ class TNiceDb;
 namespace NKikimr::NReplication::NController {
 
 class TTargetCdc: public TTargetTopic {
+    using TBase = TTargetTopic;
+
 public:
     struct TConfig: public TConfigBase {
         TConfig(const TString& srcPath, const TString& dstPath, const NKikimrReplicationController::TCdcTarget& cdc)

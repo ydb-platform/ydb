@@ -1117,7 +1117,6 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, 
 
 TMaybe<ui32> TPersQueueReadBalancer::GetReplicationTotalGroupCount(const NKikimrPQ::TPQTabletConfig& config) const {
     if (SplitMergeEnabled(TabletConfig) || SplitMergeEnabled(config)
-        || TabletConfig.GetSplitByPartitionKey() || config.GetSplitByPartitionKey()
         || TabletConfig.PartitionKeySchemaSize() || config.PartitionKeySchemaSize()) {
         return Nothing();
     }

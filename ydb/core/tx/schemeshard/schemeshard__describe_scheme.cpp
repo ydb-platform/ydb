@@ -13,14 +13,6 @@ namespace NSchemeShard {
 
 using namespace NTabletFlatExecutor;
 
-TString TEvSchemeShard::TEvDescribeSchemeResult::ToString() const {
-    TStringStream str;
-    str << ToStringHeader()
-        << " PreSerializedData size# " << PreSerializedData.size()
-        << " Record# " << SecureDebugString(Record);
-    return str.Str();
-}
-
 struct TSchemeShard::TTxDescribeScheme : public TSchemeShard::TRwTxBase {
     const TActorId Sender;
     const ui64 Cookie;

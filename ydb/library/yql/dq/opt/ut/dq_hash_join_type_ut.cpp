@@ -8,7 +8,7 @@
 namespace NYql::NDq {
 namespace {
 
-const TTypeAnnotationNode::TListType& AnnotateLeftJoin(TExprContext& ctx, TStringBuf callable,
+TExprNode::TPtr MakeLeftJoin(TExprContext& ctx, TStringBuf callable,
     const TTypeAnnotationNode* leftType, const TTypeAnnotationNode* rightType)
 {
     const auto pos = ctx.AppendPosition({});
@@ -16,7 +16,7 @@ const TTypeAnnotationNode::TListType& AnnotateLeftJoin(TExprContext& ctx, TStrin
     left->SetTypeAnn(leftType);
     auto right = ctx.NewArgument(pos, "right");
     right->SetTypeAnn(rightType);
-    const auto join = ctx.NewCallable(pos, callable, {
+    return ctx.NewCallable(pos, callable, {
         std::move(left),
         std::move(right),
         ctx.NewAtom(pos, "Left"),
@@ -26,7 +26,12 @@ const TTypeAnnotationNode::TListType& AnnotateLeftJoin(TExprContext& ctx, TStrin
         ctx.NewList(pos, {ctx.NewAtom(pos, "b.key")}),
         ctx.NewList(pos, {}),
     });
+}
 
+const TTypeAnnotationNode::TListType& AnnotateLeftJoin(TExprContext& ctx, TStringBuf callable,
+    const TTypeAnnotationNode* leftType, const TTypeAnnotationNode* rightType)
+{
+    const auto join = MakeLeftJoin(ctx, callable, leftType, rightType);
     TExprNode::TPtr output;
     const auto status = CreateDqTypeAnnotationTransformer()->Transform(join, output, ctx);
     UNIT_ASSERT_C(status == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
@@ -36,6 +41,36 @@ const TTypeAnnotationNode::TListType& AnnotateLeftJoin(TExprContext& ctx, TStrin
 } // namespace
 
 Y_UNIT_TEST_SUITE(DqHashJoinInterface) {
+    Y_UNIT_TEST(SettingsEntriesRequireValues) {
+        for (const bool block : {false, true}) {
+            for (const bool withValue : {false, true}) {
+                TExprContext ctx;
+                const auto pos = ctx.AppendPosition({});
+                const auto* key = ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Uint64);
+                const TTypeAnnotationNode* inputType;
+                if (block) {
+                    inputType = ctx.MakeType<TStreamExprType>(ctx.MakeType<TMultiExprType>(TTypeAnnotationNode::TListType{
+                        ctx.MakeType<TBlockExprType>(key), ctx.MakeType<TScalarExprType>(key)}));
+                } else {
+                    inputType = ctx.MakeType<TFlowExprType>(ctx.MakeType<TMultiExprType>(TTypeAnnotationNode::TListType{key}));
+                }
+                const auto join = MakeLeftJoin(ctx, block ? "BlockHashJoinCore" : "ScalarHashJoinCore", inputType, inputType);
+                TExprNode::TListType setting = {ctx.NewAtom(pos, "BuildSide")};
+                if (withValue) {
+                    setting.push_back(ctx.NewAtom(pos, "Left"));
+                }
+                join->ChildRef(7) = ctx.NewList(pos, {ctx.NewList(pos, std::move(setting))});
+                TExprNode::TPtr output;
+                const auto status = CreateDqTypeAnnotationTransformer()->Transform(join, output, ctx);
+                UNIT_ASSERT_C(status == (withValue ? IGraphTransformer::TStatus::Ok : IGraphTransformer::TStatus::Error),
+                    ctx.IssueManager.GetIssues().ToString());
+                if (!withValue) {
+                    UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "Expected tuple size: 2, but got: 1");
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(PhysicalScalarRequiresSettings) {
         TExprContext ctx;
         const auto pos = ctx.AppendPosition({});

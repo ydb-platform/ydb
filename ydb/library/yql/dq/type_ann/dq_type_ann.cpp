@@ -633,6 +633,18 @@ bool EnsureHashJoinCoreKindAndKeys(const TExprNode& joinTypeNode, TExprNode& lef
     return true;
 }
 
+bool EnsureHashJoinSettings(TExprNode& settings, TExprContext& ctx) {
+    if (!EnsureTuple(settings, ctx)) {
+        return false;
+    }
+    for (auto& setting : settings.Children()) {
+        if (!EnsureTupleSize(*setting, 2, ctx) || !EnsureAtom(setting->Head(), ctx)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 const TTypeAnnotationNode* MakeHashJoinNullableSideType(const TTypeAnnotationNode* itemType, TStringBuf joinType,
     TExprContext& ctx)
 {
@@ -714,7 +726,7 @@ TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& 
             *node->Child(TDqScalarHashJoinCore::idx_RightKeyColumns), ctx)) {
         return TStatus::Error;
     }
-    if (!EnsureTuple(*node->Child(TDqScalarHashJoinCore::idx_Settings), ctx)) {
+    if (!EnsureHashJoinSettings(*node->Child(TDqScalarHashJoinCore::idx_Settings), ctx)) {
         return TStatus::Error;
     }
     if (!EnsureWideFlowType(leftInputNode, ctx) || !EnsureWideFlowType(rightInputNode, ctx)) {
@@ -754,7 +766,7 @@ TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& c
             *node->Child(TDqBlockHashJoinCore::idx_RightKeyColumns), ctx)) {
         return TStatus::Error;
     }
-    if (!EnsureTuple(*node->Child(TDqBlockHashJoinCore::idx_Settings), ctx)) {
+    if (!EnsureHashJoinSettings(*node->Child(TDqBlockHashJoinCore::idx_Settings), ctx)) {
         return TStatus::Error;
     }
     const auto joinType = joinTypeNode.Content();
@@ -798,7 +810,7 @@ TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& c
 
 TStatus AnnotateDqPhyHashJoin(const TExprNode::TPtr& node, TExprContext& ctx) {
     if (!EnsureArgsCount(*node, TDqPhyHashJoin::idx_Settings + 1, ctx) ||
-        !EnsureTuple(*node->Child(TDqPhyHashJoin::idx_Settings), ctx))
+        !EnsureHashJoinSettings(*node->Child(TDqPhyHashJoin::idx_Settings), ctx))
     {
         return TStatus::Error;
     }

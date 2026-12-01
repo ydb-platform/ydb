@@ -27,7 +27,14 @@ void TPartition::Handle(TEvPQ::TEvReplicationData::TPtr& ev, const TActorContext
         ctx.Send(TabletActorId, request.Release());
     }
 
+<<<<<<< HEAD
 >>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
+=======
+    if (ev->Get()->OffsetsByConsumers.empty() && !ev->Get()->MirroredOffset.Defined()) {
+        return;
+    }
+
+>>>>>>> 9d26ea66d52 (LOGBROKER-10854 Fix)
     if (PendingReplicationData) {
         auto& pending = *(*PendingReplicationData)->Get();
         for (const auto& [consumer, offset] : ev->Get()->OffsetsByConsumers) {

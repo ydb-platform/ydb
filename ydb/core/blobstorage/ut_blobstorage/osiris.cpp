@@ -338,6 +338,233 @@ void DoTest(TBlobStorageGroupType::EErasureSpecies erasure) {
     UNIT_ASSERT_VALUES_EQUAL(badCases, 0);
 }
 
+<<<<<<< HEAD
+=======
+enum class EMirror3dcDisconnectionScenario {
+    Circular,
+    SwitchToRestoredRealm,
+};
+
+void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario) {
+    using TDataCenterState = NKikimrBlobStorage::TDataCenterState;
+    TMirror3dcGroupState states;
+    NKikimrBlobStorage::TGroupInfo originalGroup;
+    ui32 revision = 0;
+    std::map<ui32, ui32> nodeRealms;
+    std::array<ui32, 3> startupSyncDone{};
+    std::array<ui32, 3> fullSyncRequests{};
+    TEnvironmentSetup env(TEnvironmentSetup::TSettings{
+        .NodeCount = 9,
+        .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+    });
+    env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& event) {
+        const ui32 type = event->GetTypeRewrite();
+        if (type == TEvBlobStorage::EvControllerNodeServiceSetUpdate) {
+            NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate* record = &event->Get<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>()->Record;
+            for (NKikimrBlobStorage::TGroupInfo& group : *record->MutableServiceSet()->MutableGroups()) {
+                if (!revision) {
+                    originalGroup = group;
+                } else if (group.GetGroupID() == originalGroup.GetGroupID()) {
+                    group.SetGroupGeneration(originalGroup.GetGroupGeneration() + revision);
+                    for (ui32 realm = 0; realm < 3; ++realm) {
+                        group.MutableRings(realm)->SetState(states.FailRealmStates[realm]);
+                        group.SetMirror3dcState(states.State);
+                    }
+                }
+            }
+        }
+        if (type == TEvBlobStorage::EvStartupDataSyncDone && nodeRealms.contains(nodeId)) {
+            ++startupSyncDone[nodeRealms.at(nodeId)];
+        }
+        if (type == TEvBlobStorage::EvVSyncFull && nodeRealms.contains(event->Sender.NodeId())) {
+            ++fullSyncRequests[nodeRealms.at(event->Sender.NodeId())];
+        }
+        const bool peerRequest = type == TEvBlobStorage::EvVPut || type == TEvBlobStorage::EvVMultiPut
+            || type == TEvBlobStorage::EvVGet || type == TEvBlobStorage::EvVSync
+            || type == TEvBlobStorage::EvVSyncFull || type == TEvBlobStorage::EvVSyncGuid;
+        const std::function<bool(ui32)> excluded = [&](ui32 node) {
+            const auto it = nodeRealms.find(node);
+            return it != nodeRealms.end() && states.FailRealmStates[it->second] == TDataCenterState::EXCLUDED;
+        };
+        if (peerRequest && (excluded(nodeId) || excluded(event->Sender.NodeId()))) {
+            std::unique_ptr<IEventHandle> undelivered = IEventHandle::ForwardOnNondelivery(std::move(event),
+                TEvents::TEvUndelivered::Disconnected);
+            if (undelivered) {
+                env.Runtime->Send(undelivered.release(), nodeId);
+            }
+            return false;
+        }
+        return true;
+    };
+    env.CreateBoxAndPool(1, 1);
+    env.UpdateSettings(false, false);
+    env.Sim(TDuration::Seconds(30));
+    const ui32 groupId = env.GetGroups().front();
+    const TIntrusivePtr<TBlobStorageGroupInfo> originalInfo = env.GetGroupInfo(groupId);
+    UNIT_ASSERT_VALUES_EQUAL(originalGroup.RingsSize(), 3);
+    for (ui32 disk = 0; disk < originalInfo->GetTotalVDisksNum(); ++disk) {
+        nodeRealms.emplace(originalInfo->GetActorId(disk).NodeId(), originalInfo->GetVDiskId(disk).FailRealm);
+    }
+    std::function<void(TMirror3dcGroupState)> setStates = [&](TMirror3dcGroupState next) {
+        states = next;
+        revision += 100;
+        Cerr << "Applying realm states; revision# " << revision << Endl;
+        for (ui32 node = 1; node <= 9; ++node) {
+            std::unique_ptr<TEvBlobStorage::TEvControllerNodeServiceSetUpdate> update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, node);
+            *update->Record.MutableServiceSet()->AddGroups() = originalGroup;
+            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(node), {}, update.release()), node);
+        }
+        env.Sim(TDuration::Seconds(5));
+        Cerr << "Realm states applied; revision# " << revision << Endl;
+    };
+    const TString data(4096, 'O');
+    const TLogoBlobID blobId(1, 1, 1, 0, data.size(), 0);
+    std::function<void()> checkBlob = [&] {
+        ui32 clientNode = 0;
+        for (const auto& [node, realm] : nodeRealms) {
+            if (states.FailRealmStates[realm] == TDataCenterState::INCLUDED) {
+                clientNode = node;
+                break;
+            }
+        }
+        UNIT_ASSERT(clientNode);
+        const TActorId edge = env.Runtime->AllocateEdgeActor(clientNode);
+        env.Runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(blobId, 0, 0,
+                env.Runtime->GetClock() + TDuration::Seconds(10), NKikimrBlobStorage::FastRead));
+        });
+        const TAutoPtr<TEventHandle<TEvBlobStorage::TEvGetResult>> response = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->ResponseSz, 1);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Responses[0].Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Responses[0].Buffer.ConvertToString(), data);
+    };
+    const std::function<void(ui32)> waitForReplication = [&](ui32 realm) {
+        bool replicated = false;
+        for (ui32 attempt = 0; attempt < 120 && !replicated; ++attempt) {
+            replicated = true;
+            for (ui32 disk = 0; disk < originalInfo->GetTotalVDisksNum(); ++disk) {
+                TVDiskID vdiskId = originalInfo->GetVDiskId(disk);
+                if (vdiskId.FailRealm != realm) {
+                    continue;
+                }
+                vdiskId.GroupGeneration = originalGroup.GetGroupGeneration() + revision;
+                const TActorId service = originalInfo->GetActorId(disk);
+                const TActorId edge = env.Runtime->AllocateEdgeActor(service.NodeId());
+                env.Runtime->Send(new IEventHandle(service, edge,
+                    new TEvBlobStorage::TEvVStatus(vdiskId)), service.NodeId());
+                const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVStatusResult>> response = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
+                const NKikimrBlobStorage::TEvVStatusResult& record = response->Get()->Record;
+                replicated &= record.GetStatus() == NKikimrProto::OK && record.GetReplicated()
+                    && record.GetDurabilityReplicated();
+            }
+            if (!replicated) {
+                env.Sim(TDuration::Seconds(1));
+            }
+        }
+        UNIT_ASSERT_C(replicated, "Realm must complete replication; realm# " << realm);
+    };
+    if (scenario == EMirror3dcDisconnectionScenario::SwitchToRestoredRealm) {
+        // I/I/X: explicitly seed exactly two copies in each available realm.
+        setStates({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}});
+        TBlobStorageGroupInfo::TOrderNums subgroup;
+        originalInfo->GetTopology().PickSubgroup(blobId.Hash(), subgroup);
+        TString encryptedData = data;
+        char* buffer = encryptedData.Detach();
+        Encrypt(buffer, buffer, 0, encryptedData.size(), blobId, *originalInfo);
+        std::array<ui32, 3> seededCopies{};
+        for (ui32 idx = 0; idx < subgroup.size(); ++idx) {
+            TVDiskID disk = originalInfo->GetVDiskId(subgroup[idx]);
+            if (states.FailRealmStates[disk.FailRealm] == TDataCenterState::EXCLUDED || seededCopies[disk.FailRealm] == 2) {
+                continue;
+            }
+            disk.GroupGeneration = originalGroup.GetGroupGeneration() + revision;
+            const TActorId queue = env.CreateQueueActor(disk, NKikimrBlobStorage::PutTabletLog, 0);
+            const TActorId edge = env.Runtime->AllocateEdgeActor(queue.NodeId());
+            env.Runtime->Send(new IEventHandle(queue, edge, new TEvBlobStorage::TEvVPut(
+                TLogoBlobID(blobId, idx % 3 + 1), TRope(encryptedData), disk, false, nullptr,
+                TInstant::Max(), NKikimrBlobStorage::TabletLog, false)), edge.NodeId());
+            const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVPutResult>> result =
+                env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
+            ++seededCopies[disk.FailRealm];
+        }
+        UNIT_ASSERT_VALUES_EQUAL(seededCopies[0], 2);
+        UNIT_ASSERT_VALUES_EQUAL(seededCopies[1], 2);
+        UNIT_ASSERT_VALUES_EQUAL(seededCopies[2], 0);
+        env.Sim(TDuration::Seconds(10));
+
+        // I/I/R -> I/I/I: bring back the previously empty realm and collect metadata.
+        const ui32 startupDoneBefore = startupSyncDone[2];
+        std::array<ui32, 3> requestsBefore = fullSyncRequests;
+        setStates({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}});
+        for (ui32 attempt = 0; attempt < 1200 && startupSyncDone[2] < startupDoneBefore + 3; ++attempt) {
+            env.Sim(TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT_C(startupSyncDone[2] >= startupDoneBefore + 3, "Returning realm must finish full sync");
+        UNIT_ASSERT_C(fullSyncRequests[2] > requestsBefore[2], "X->R must start full sync in the returning realm");
+        // VDisks in INCLUDED realms may also send TEvVSyncFull if a returning peer replies RESTART to TEvVSync.
+        // UNIT_ASSERT_VALUES_EQUAL(fullSyncRequests[0], requestsBefore[0]);
+        // UNIT_ASSERT_VALUES_EQUAL(fullSyncRequests[1], requestsBefore[1]);
+        setStates({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
+
+        // Establish D=2+2 before publishing the completed invariant. Completed
+        // states do not schedule resurrection of missing copies.
+        setStates({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2_PENDING, {TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::INCLUDED}});
+        waitForReplication(0);
+        waitForReplication(2);
+        setStates({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2, {TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::INCLUDED}});
+        checkBlob();
+
+        // X/X/I: the only readable realm had no copy when the blob was written.
+        setStates({NKikimrBlobStorage::TGroupState::DC_SOLO_INV2, {TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::INCLUDED}});
+        checkBlob();
+        env.Runtime->FilterFunction = {};
+        return;
+    }
+    // Seed the blob while every realm is online; the rolling test preserves disk contents.
+    setStates({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
+    env.PutBlob(groupId, blobId, data);
+    env.Sim(TDuration::Seconds(5));
+    checkBlob();
+
+    ui32 survivor = 0;
+    // Two rotations with intact disks: each realm becomes the sole source twice.
+    for (ui32 round = 0; round < 6; ++round) {
+        const ui32 returning = (survivor + 1) % 3;
+        TMirror3dcGroupState next{NKikimrBlobStorage::TGroupState::DC_SOLO_INV1,
+            {TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}};
+        next.FailRealmStates[survivor] = TDataCenterState::INCLUDED;
+        setStates(next);
+        checkBlob();
+
+        const ui32 startupDoneBefore = startupSyncDone[returning];
+        const ui32 requestsBefore = fullSyncRequests[returning];
+        next.State = NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1;
+        next.FailRealmStates[returning] = TDataCenterState::RECOVERING;
+        setStates(next);
+        for (ui32 attempt = 0; attempt < 1200 && startupSyncDone[returning] < startupDoneBefore + 3; ++attempt) {
+            env.Sim(TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT_C(startupSyncDone[returning] >= startupDoneBefore + 3,
+            "Returning realm must finish startup full sync; round# " << round);
+        UNIT_ASSERT_C(fullSyncRequests[returning] > requestsBefore,
+            "F->R must trigger full sync without wiping disks; round# " << round);
+
+        waitForReplication(returning);
+        next.State = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1;
+        next.FailRealmStates[returning] = TDataCenterState::INCLUDED;
+        setStates(next);
+        next.State = NKikimrBlobStorage::TGroupState::DC_SOLO_INV1;
+        next.FailRealmStates[survivor] = TDataCenterState::EXCLUDED;
+        setStates(next);
+        checkBlob();
+        survivor = returning;
+    }
+    env.Runtime->FilterFunction = {};
+}
+
+>>>>>>> 00287b5e886 (Fix lost EvBlock after rolling VDisk wipe (#60864))
 }
 
 Y_UNIT_TEST_SUITE(Osiris) {

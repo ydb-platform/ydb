@@ -677,8 +677,16 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
         AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterReplicationRequest(
             ++txId, "/MyRoot", R"(Name: "Replication" ManagesChangefeeds: true)")));
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusInvalidParameter, "Invalid changefeed registration"}});
+
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterReplicationRequest(
+            ++txId, "/MyRoot", R"(Name: "Replication" ManagesChangefeeds: true ChangefeedDiscoveryRevision: 2)")));
         TestModificationResult(runtime, txId);
         env.TestWaitNotification(runtime, txId);
+
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterReplicationRequest(
+            ++txId, "/MyRoot", R"(Name: "Replication" ManagesChangefeeds: false ChangefeedDiscoveryRevision: 1)")));
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed, "Obsolete changefeed discovery"}});
 
         const TString forceDone = R"(Name: "Replication" State { Done { FailoverMode: FAILOVER_MODE_FORCE } })";
         AsyncSend(runtime, TTestTxConfig::SchemeShard, AlterReplicationRequest(++txId, "/MyRoot", forceDone));
@@ -702,7 +710,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         env.TestWaitNotification(runtime, txId);
 
         AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterReplicationRequest(
-            ++txId, "/MyRoot", R"(Name: "Replication" ManagesChangefeeds: true)")));
+            ++txId, "/MyRoot", R"(Name: "Replication" ManagesChangefeeds: true ChangefeedDiscoveryRevision: 1)")));
         TestModificationResult(runtime, txId, NKikimrScheme::StatusPreconditionFailed);
     }
 

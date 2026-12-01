@@ -120,7 +120,7 @@ class TReplication::TImpl: public TLagProvider {
             case NKikimrReplication::TReplicationConfig::kTransferSpecific: {
                 TargetDiscovererRevision = CredentialsRevision;
                 TargetDiscoverer = ctx.Register(CreateTargetDiscoverer(ctx.SelfID, ReplicationId, YdbProxy, Config,
-                    Config.GetReplicateChangefeeds() ? PathId : TPathId{}));
+                    Config.GetReplicateChangefeeds() ? PathId : TPathId{}, ++DiscoveryRevision));
                 break;
             }
 
@@ -420,6 +420,7 @@ private:
     THashSet<ui64> PendingAlterTargets;
     TActorId SecretResolver;
     ui64 SecretResolverCookie = 0;
+    ui64 DiscoveryRevision = 0;
     ui64 CredentialsRevision = 0;
     ui64 SecretResolverRevision = 0;
     TActorId ResourceIdResolver;
@@ -639,6 +640,10 @@ void TReplication::SetDesiredState(EState state) {
         ++Impl->CredentialsRevision;
     }
     Impl->DesiredState = state;
+}
+
+void TReplication::InitDiscoveryRevision(ui32 controllerGeneration) {
+    Impl->DiscoveryRevision = ui64(controllerGeneration) << 32;
 }
 
 void TReplication::SetNextTargetId(ui64 value) {

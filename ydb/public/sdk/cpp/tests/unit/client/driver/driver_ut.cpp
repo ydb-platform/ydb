@@ -27,6 +27,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <future>
 #include <memory>
@@ -80,12 +81,12 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
             auto* op = response->mutable_operation();
             op->set_ready(true);
             op->set_status(Ydb::StatusIds::SUCCESS);
-            auto status = OnListEndpoints ? OnListEndpoints(*request) : grpc::Status::OK;
+            auto status = OnListEndpoints ? OnListEndpoints(*request, *context) : grpc::Status::OK;
             op->mutable_result()->PackFrom(*result);
             return status;
         }
 
-        std::function<grpc::Status(const Ydb::Discovery::ListEndpointsRequest&)> OnListEndpoints;
+        std::function<grpc::Status(const Ydb::Discovery::ListEndpointsRequest&, const grpc::ServerContext&)> OnListEndpoints;
         // From database name to result
         std::unordered_map<std::string, Ydb::Discovery::ListEndpointsResult> MockResults;
         std::string BuildInfo;
@@ -568,7 +569,7 @@ not-base64
     }
 
     Y_UNIT_TEST(DiscoveryLongPolling) {
-        for (bool enabled : {false, true}) {
+        const auto check = [](TDriverConfig config, bool advertiseHash, TDuration expectedPollTimeout) {
             TPortManager ports;
             TMockDiscoveryService service;
             const auto port = ports.GetPort();
@@ -577,35 +578,48 @@ not-base64
             auto* endpoint = snapshot.add_endpoints();
             endpoint->set_address("127.0.0.1");
             endpoint->set_port(port);
-            snapshot.set_snapshot_hash("initial");
+            if (advertiseHash) {
+                snapshot.set_snapshot_hash("initial");
+            }
 
             std::atomic_uint initial = 0, polls = 0;
-            TManualEvent renewed;
-            service.OnListEndpoints = [&](const auto& request) {
+            std::atomic<double> pollTimeoutSeconds = 0;
+            TManualEvent renewed, afterWithdrawal;
+            service.OnListEndpoints = [&](const auto& request, const auto& context) {
+                if (renewed.WaitT(TDuration::Zero())) {
+                    afterWithdrawal.Signal();
+                }
                 const auto& hash = request.snapshot_hash();
                 if (hash.empty()) {
                     ++initial;
                 } else if (hash == "initial") {
                     if (++polls == 1) {
+                        pollTimeoutSeconds = std::chrono::duration<double>(context.deadline() - std::chrono::system_clock::now()).count();
                         return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "unchanged");
                     }
                     snapshot.set_snapshot_hash("changed");
                 } else if (hash == "changed") {
+                    snapshot.clear_snapshot_hash();
                     renewed.Signal();
                 }
                 return grpc::Status::OK;
             };
             auto server = StartGrpcServer(address, service);
-            TDriverConfig config;
-            config.SetEndpoint(address).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Sync);
-            if (enabled) {
-                config.SetDiscoveryLongPolling(true);
+            TDriver driver(config.SetEndpoint(address).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Sync));
+            const bool expectPoll = expectedPollTimeout != TDuration::Zero();
+            UNIT_ASSERT_VALUES_EQUAL(renewed.WaitT(TDuration::Seconds(expectPoll ? 10 : 1)), expectPoll);
+            if (expectPoll) {
+                UNIT_ASSERT_DOUBLES_EQUAL(pollTimeoutSeconds.load(), expectedPollTimeout.Seconds(), 5);
+                UNIT_ASSERT(!afterWithdrawal.WaitT(TDuration::Seconds(1)));
             }
-            TDriver driver(config);
-            UNIT_ASSERT_VALUES_EQUAL(renewed.WaitT(TDuration::Seconds(enabled ? 10 : 1)), enabled);
             UNIT_ASSERT_VALUES_EQUAL(initial.load(), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(polls.load(), enabled ? 2u : 0u);
-        }
+            UNIT_ASSERT_VALUES_EQUAL(polls.load(), expectPoll ? 2u : 0u);
+        };
+        check({}, true, TDuration::Minutes(1));
+        check({}, false, TDuration::Zero());
+        check(TDriverConfig().SetDiscoveryLongPolling(false), true, TDuration::Zero());
+        const auto timeout = TDuration::Seconds(20);
+        check(TDriverConfig().SetDiscoveryLongPolling(true, timeout), true, timeout);
     }
 
     Y_UNIT_TEST(EmptyPoolRecoversAfterFailedLongPoll) {
@@ -617,7 +631,7 @@ not-base64
         TMockDiscoveryService discovery;
         auto& snapshot = discovery.MockResults["/Root"];
         snapshot.set_snapshot_hash("empty");
-        discovery.OnListEndpoints = [&](const auto& request) {
+        discovery.OnListEndpoints = [&](const auto& request, const auto&) {
             if (request.snapshot_hash() == "empty") {
                 pending.Signal();
                 fail.WaitT(TDuration::Seconds(10));
@@ -636,7 +650,7 @@ not-base64
         const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
         auto server = StartGrpcServer(address, discovery);
         TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
-            .SetDiscoveryMode(EDiscoveryMode::Async).SetDiscoveryLongPolling(true).SetMaxQueuedRequests(1));
+            .SetDiscoveryMode(EDiscoveryMode::Async).SetMaxQueuedRequests(1));
         TTableClient client(driver);
         UNIT_ASSERT(pending.WaitT(TDuration::Seconds(10)));
         for (int i = 0; i < 2; ++i) {

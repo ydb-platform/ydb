@@ -224,7 +224,10 @@ class YdbCluster:
         return []
 
     @classmethod
-    def get_metrics(cls, metrics: dict[str, dict[str, str]], db_only: bool = False, role: Optional[YdbCluster.Node.Role] = None, counters: str = 'tablets', *, headers=None) -> dict[str, dict[str, float]]:
+    def get_metrics(
+        cls, metrics: dict[str, dict[str, str]], db_only: bool = False,
+        role: Optional[YdbCluster.Node.Role] = None, counters: str = 'tablets', *, headers=None,
+    ) -> dict[str, dict[str, float]]:
         def sensor_has_labels(sensor, labels: dict[str, str]) -> bool:
             for k, v in labels.items():
                 if sensor.get('labels', {}).get(k, '') != v:

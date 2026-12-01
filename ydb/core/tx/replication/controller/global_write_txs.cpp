@@ -20,17 +20,6 @@ std::optional<TAssignedWriteTx> FindWriteTxForVersion(
     return TAssignedWriteTx{.WriteTxId = it->second, .Version = it->first};
 }
 
-std::optional<TAssignedWriteTx> FindWriteTxEndingAt(
-    const TMap<TRowVersion, ui64>& assignedTxIds,
-    const TRowVersion& version)
-{
-    const auto it = assignedTxIds.find(version);
-    if (it == assignedTxIds.end()) {
-        return std::nullopt;
-    }
-    return TAssignedWriteTx{.WriteTxId = it->second, .Version = it->first};
-}
-
 bool CanExtendLastWriteTx(
     const TMap<TRowVersion, ui64>& assignedTxIds,
     const TRowVersion& joinVersion,
@@ -82,7 +71,7 @@ TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     TWriteTxAssignment result;
     auto it = pendingVersions.begin();
     for (; it != pendingVersions.end(); ++it) {
-        const auto writeTx = FindOrOpenTableWriteTx(it->first, !indexBuilds.empty());
+        const auto writeTx = FindOrOpenTableWriteTx(it->first);
         if (!writeTx) {
             break;
         }
@@ -162,13 +151,8 @@ TGlobalWriteTxsDiff TGlobalWriteTxs::ExtractChanges() {
     return std::exchange(Changes, TGlobalWriteTxsDiff());
 }
 
-std::optional<TAssignedWriteTx> TGlobalWriteTxs::FindOrOpenTableWriteTx(
-    const TRowVersion& version,
-    bool matchLaterWriteTx)
-{
-    const auto writeTx = matchLaterWriteTx
-        ? FindWriteTxForVersion(AssignedTxIds, version)
-        : FindWriteTxEndingAt(AssignedTxIds, version);
+std::optional<TAssignedWriteTx> TGlobalWriteTxs::FindOrOpenTableWriteTx(const TRowVersion& version) {
+    const auto writeTx = FindWriteTxForVersion(AssignedTxIds, version);
     if (writeTx || AssignedTxIds.size() >= Config.MaxOpenWriteTxs) {
         return writeTx;
     }

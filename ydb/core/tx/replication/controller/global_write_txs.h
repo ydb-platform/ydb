@@ -66,9 +66,7 @@ public:
     TGlobalWriteTxsDiff ExtractChanges();
 
 private:
-    std::optional<TAssignedWriteTx> FindOrOpenTableWriteTx(
-        const TRowVersion& version,
-        bool matchLaterWriteTx);
+    std::optional<TAssignedWriteTx> FindOrOpenTableWriteTx(const TRowVersion& version);
     bool CoverOverflowVersions(
         const TRowVersion& lastOverflowVersion,
         const TIndexBuilds& indexBuilds);

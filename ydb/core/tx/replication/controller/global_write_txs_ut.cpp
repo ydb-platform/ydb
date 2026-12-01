@@ -214,6 +214,34 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 1);
     }
 
+    Y_UNIT_TEST(ShouldAssignLaterWriteTxWhenNoIndexBuildExists) {
+        // given
+        auto writeTxs = MakeWriteTxs(5, {1, 2});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+
+        // when
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{1});
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 1);
+    }
+
+    Y_UNIT_TEST(ShouldAssignFoldedVersionToItsWriteTxWhenLimitIsNoLongerReached) {
+        // given
+        auto writeTxs = MakeWriteTxs(2, {1, 2, 3});
+        writeTxs.AssignTableWriteTxs(Pending({Version(10), Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        writeTxs.ConfirmWriteTxCommit(1);
+
+        // when
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{2});
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 1);
+    }
+
     Y_UNIT_TEST(ShouldWriteOnlyExtendedVersionWhenWriteTxIsOpenedAndExtendedInOneAssignment) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1, 2});

@@ -23,6 +23,7 @@ void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& change
 class TController::TTxAssignTxId: public TTxBase {
     THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
+    ui64 CommitIntervalMs = 0;
 
     void Reply(const TVector<ui64>& pendingWriteTxIds) {
         auto it = Self->PendingTxId.begin();
@@ -37,6 +38,9 @@ class TController::TTxAssignTxId: public TTxBase {
 
                 auto& item = *ev->Record.AddVersionTxIds();
                 it->first.ToProto(item.MutableVersion());
+                if (CommitIntervalMs) {
+                    TRowVersion(it->first.Step - CommitIntervalMs, 0).ToProto(item.MutableBegin());
+                }
                 item.SetTxId(writeTxId);
             }
 
@@ -65,6 +69,10 @@ public:
         if (replication && Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
             Self->PendingTxId.clear();
             return true;
+        }
+        if (replication) {
+            CommitIntervalMs = replication->GetConfig().GetConsistencySettings()
+                .GetGlobal().GetCommitIntervalMilliSeconds();
         }
 
         NIceDb::TNiceDb db(txc.DB);

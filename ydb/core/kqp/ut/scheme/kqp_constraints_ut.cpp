@@ -7774,6 +7774,47 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
         fixture.CheckNoDefault("/Root/TestTable", {"value"}, true);
         fixture.Reject("INSERT INTO TestTable (k) VALUES (100);", "not null");
     }
+
+    Y_UNIT_TEST_TWIN(SetNotNullRpc, containsNull) {
+        TKikimrSettings settings;
+        settings.SetWithSampleTables(false);
+        settings.SetAuthToken("root@builtin");
+        settings.FeatureFlags.SetEnableSetColumnConstraint(true);
+        TConstraintsFixture fixture(settings);
+        fixture.Exec(R"(
+            CREATE TABLE `/Root/SetNotNullRpc` (
+                Key Uint64 NOT NULL,
+                Value Uint64,
+                PRIMARY KEY (Key)
+            );
+        )");
+        fixture.Exec(containsNull
+            ? "UPSERT INTO `/Root/SetNotNullRpc` (Key) VALUES (1ul);"
+            : "UPSERT INTO `/Root/SetNotNullRpc` (Key, Value) VALUES (1ul, 42ul);");
+
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/SetNotNullRpc");
+        request.add_set_not_null()->set_column_name("Value");
+        using TEvAlter = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
+        const auto response = NRpcService::DoLocalRpc<TEvAlter>(std::move(request), "/Root",
+            NACLib::TUserToken("root@builtin", {}).SerializeAsString(),
+            fixture.Kikimr.GetTestServer().GetRuntime()->GetActorSystem(0)).GetValueSync();
+        UNIT_ASSERT_C(response.operation().ready(), response.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), containsNull
+            ? Ydb::StatusIds::PRECONDITION_FAILED : Ydb::StatusIds::SUCCESS, response.DebugString());
+
+        Ydb::Table::SetNotNullMetadata metadata;
+        UNIT_ASSERT_C(response.operation().metadata().UnpackTo(&metadata), response.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(metadata.state(), containsNull
+            ? Ydb::Table::SetNotNullState::STATE_REJECTED : Ydb::Table::SetNotNullState::STATE_DONE,
+            response.DebugString());
+        fixture.CheckNoDefault("/Root/SetNotNullRpc", {"Value"}, !containsNull);
+        if (containsNull) {
+            UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "NULL values");
+            // Rejection must release the temporary fence on NULL writes.
+            fixture.Exec("UPSERT INTO `/Root/SetNotNullRpc` (Key) VALUES (2ul);");
+        }
+    }
 }
 
 } // namespace NKikimr::NKqp

@@ -932,7 +932,6 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
             child.send("SELECT 42 FROM `" + (directory + "/" if nested else ""))
             child.send('\t')
             child.expect(table, timeout=self.COMPLETION_TIMEOUT)
-            self._wait_for_prompt(child)
         finally:
             self._discard_and_exit(child)
 

@@ -160,11 +160,11 @@ private:
         failure.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
         failure.AddIssues()->set_message("Changefeed partition layout changed during delivery");
         const auto result = TChangeRecordBuilder(EKind::CdcChecksumResult)
-                                .WithOrder(GetKind() == EKind::CdcChecksumCheckpoint ? GetOrder() + 1 : GetOrder())
-                                .WithStep(GetStep())
-                                .WithTxId(GetTxId())
-                                .WithBody(failure.SerializeAsString())
-                                .Build();
+            .WithOrder(GetKind() == EKind::CdcChecksumCheckpoint ? GetOrder() + 1 : GetOrder())
+            .WithStep(GetStep())
+            .WithTxId(GetTxId())
+            .WithBody(failure.SerializeAsString())
+            .Build();
         serializer.Serialize(LayoutFailure.emplace(), *result);
     }
 
@@ -252,48 +252,53 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
     void Handle(NChangeExchange::TEvChangeExchange::TEvRecords::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
-        WriteRecords(ev->Get()->Records);
-    }
-
-    void WriteRecords(const TVector<NChangeExchange::IChangeRecord::TPtr>& records) {
         NKikimrClient::TPersQueueRequest request;
-        for (const auto& recordPtr : records) {
-            auto& record = *recordPtr;
-            auto* checksum = IsChecksumRecord(record) ? static_cast<TValidatedChecksum*>(&record) : nullptr;
-            const auto* command = checksum ? checksum->NextWrite(PartitionId, MaxSeqNo, *Serializer) : nullptr;
-            if (checksum && !command) {
-                return Leave();
-            }
-            const i64 seqNo = command ? command->GetSeqNo() : static_cast<i64>(record.GetOrder());
-
-            if (seqNo <= MaxSeqNo) {
-                continue;
-            }
-
-            auto& cmd = *request.MutablePartitionRequest()->AddCmdWrite();
-            if (command) {
-                cmd = *command;
-                if (cmd.HasSchemaChange()) {
-                    InFlightCheckpoint = checksum;
+        auto& partition = *request.MutablePartitionRequest();
+        for (const auto& record : ev->Get()->Records) {
+            if (IsChecksumRecord(*record)) {
+                if (!AppendChecksumWrite(partition, static_cast<TValidatedChecksum&>(*record))) {
+                    return Leave();
                 }
-            } else {
-                Serializer->Serialize(cmd, record);
+            } else if (static_cast<i64>(record->GetOrder()) > MaxSeqNo) {
+                auto& cmd = *partition.AddCmdWrite();
+                Serializer->Serialize(cmd, *record);
+                TrackWrite(cmd);
             }
-            cmd.SetSourceId(NSourceIdEncoding::EncodeSimple(SourceId));
-            cmd.SetIgnoreQuotaDeadline(true);
-            Pending.push_back(seqNo);
-        }
-
-        if (!Pending) {
-            return Ready();
         }
 
         Write(std::move(request));
     }
 
+    bool AppendChecksumWrite(NKikimrClient::TPersQueuePartitionRequest& partition, TValidatedChecksum& checksum) {
+        const auto* command = checksum.NextWrite(PartitionId, MaxSeqNo, *Serializer);
+        if (!command) {
+            return false; // The writer's route is stale.
+        }
+
+        if (command->GetSeqNo() > MaxSeqNo) {
+            auto& cmd = *partition.AddCmdWrite();
+            cmd = *command;
+            TrackWrite(cmd);
+            if (cmd.HasSchemaChange()) {
+                InFlightCheckpoint = &checksum;
+            }
+        }
+        return true;
+    }
+
     /// Write
 
+    void TrackWrite(NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd) {
+        cmd.SetSourceId(NSourceIdEncoding::EncodeSimple(SourceId));
+        cmd.SetIgnoreQuotaDeadline(true);
+        Pending.push_back(cmd.GetSeqNo());
+    }
+
     void Write(NKikimrClient::TPersQueueRequest&& request) {
+        if (Pending.empty()) {
+            return Ready();
+        }
+
         auto ev = MakeHolder<TEvPartitionWriter::TEvWriteRequest>();
         ev->Record = std::move(request);
         ev->Record.MutablePartitionRequest()->SetCookie(++Cookie);
@@ -358,7 +363,11 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
         // Finish the reserved invalidation write before acknowledging the broadcast.
         if (auto checkpoint = std::exchange(InFlightCheckpoint, {})) {
             Pending.clear();
-            return WriteRecords({ std::move(checkpoint) });
+            NKikimrClient::TPersQueueRequest request;
+            if (!AppendChecksumWrite(*request.MutablePartitionRequest(), *checkpoint)) {
+                return Leave();
+            }
+            return Write(std::move(request));
         }
         Ready();
     }
@@ -431,7 +440,11 @@ public:
     }
 
     explicit TCdcChangeSenderPartition(
-        const TActorId& parent, const TDataShardId& dataShard, ui32 partitionId, ui64 shardId, const TUserTable::TCdcStream& stream)
+            const TActorId& parent,
+            const TDataShardId& dataShard,
+            ui32 partitionId,
+            ui64 shardId,
+            const TUserTable::TCdcStream& stream)
         : Parent(parent)
         , DataShard(dataShard)
         , PartitionId(partitionId)
@@ -783,8 +796,8 @@ class TCdcChangeSenderMain
 
         const bool shouldUseKeyRangePartitioning = ShouldUseKeyRangePartitioning(Stream.PartitioningMode, entry.PQGroupInfo->Schema);
         const auto partitionIds = shouldUseKeyRangePartitioning
-                                      ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
-                                      : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions());
+            ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
+            : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions());
         if (shouldUseKeyRangePartitioning) {
             SetPartitionResolver(new TKeyRangePartitionResolver(*KeyDesc.Get(), partitionIds.at(0)));
         } else if (topicAutoPartitioning) {

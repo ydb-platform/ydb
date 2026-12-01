@@ -229,6 +229,7 @@ void TController::ProgressChecksumsAndAlters(const TActorContext& ctx) {
             settings.Database = replication->GetDatabase();
             settings.Path = target->GetDstPath();
             settings.TableId = TTableId(target->GetDstPathId());
+            settings.ShowPrivatePath = target->GetKind() == TReplication::ETargetKind::IndexTable;
             settings.Snapshot = TRowVersion::FromProto(attempt.GetDestinationSnapshot());
             settings.Algorithm = attempt.GetCheckpoint().GetMeta().GetAlgorithm();
             settings.Deadline = TInstant::MicroSeconds(attempt.GetDeadlineUs());

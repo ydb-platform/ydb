@@ -313,7 +313,8 @@ void TChangeSender::SendPreparedRecords(ui64 partitionId) {
             continue;
         }
         if (record->GetKind() == IChangeRecord::EKind::CdcSchemaChange ||
-            record->GetKind() == IChangeRecord::EKind::CdcChecksumCheckpoint) {
+            record->GetKind() == IChangeRecord::EKind::CdcChecksumCheckpoint)
+        {
             seenSchemaChangeBarrier = true;
         }
         toSend.push_back(std::move(record));

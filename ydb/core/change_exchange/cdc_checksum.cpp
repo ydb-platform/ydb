@@ -1,5 +1,6 @@
 #include "cdc_checksum.h"
 
+#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/library/table_digest/aggregate.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
@@ -12,15 +13,6 @@ bool IsCdcChecksum(const NJson::TJsonValue& json) {
 }
 
 namespace {
-
-NJson::TJsonValue SerializeMetadata(const NKikimrChangeExchange::TCdcChecksumMetadata& metadata) {
-    NJson::TJsonValue value;
-    value["ts"].AppendValue(metadata.GetSnapshotStep());
-    value["ts"].AppendValue(metadata.GetSnapshotTxId());
-    value["algorithm"] = metadata.GetAlgorithm();
-    value["algorithm_version"] = metadata.GetAlgorithmVersion();
-    return value;
-}
 
 TMaybe<NYql::NDigest::EAlgorithm> ParseMetadata(const NJson::TJsonValue& value, NKikimrChangeExchange::TCdcChecksumMetadata& metadata) {
     const auto& timestamp = value["ts"];
@@ -41,29 +33,6 @@ TMaybe<NYql::NDigest::EAlgorithm> ParseMetadata(const NJson::TJsonValue& value, 
 }
 
 }   // namespace
-
-NJson::TJsonValue SerializeCdcChecksum(const NKikimrChangeExchange::TCdcChecksumCheckpoint& checkpoint) {
-    NJson::TJsonValue json;
-    auto& value = json["checksum_checkpoint"];
-    value = SerializeMetadata(checkpoint.GetMeta());
-    value["partition_count"] = checkpoint.GetPartitionCount();
-    return json;
-}
-
-NJson::TJsonValue SerializeCdcChecksum(const NKikimrChangeExchange::TCdcChecksumResult& result) {
-    NJson::TJsonValue json;
-    auto& value = json["checksum_result"];
-    value = SerializeMetadata(result.GetMeta());
-    value["status"] = Ydb::StatusIds::StatusCode_Name(result.GetStatus());
-    for (const auto& issue : result.GetIssues()) {
-        value["issues"].AppendValue(issue.message());
-    }
-    if (result.GetStatus() == Ydb::StatusIds::SUCCESS) {
-        value["row_count"] = result.GetChecksum().row_count();
-        value["hash"] = result.GetChecksum().hash();
-    }
-    return json;
-}
 
 bool ParseCdcChecksum(const NJson::TJsonValue& json, NKikimrChangeExchange::TCdcChecksumCheckpoint& checkpoint) {
     checkpoint.Clear();

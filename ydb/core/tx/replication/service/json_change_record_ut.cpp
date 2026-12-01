@@ -6,6 +6,7 @@
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
+#include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/datashard/change_record.h>
@@ -33,6 +34,22 @@ namespace NKikimr::NReplication::NService {
 using TFamily = NKikimrReplication::TSchemaChange::TFamily;
 
 namespace {
+
+NJson::TJsonValue SerializeChecksumRecord(TChangeRecord::EKind kind, const google::protobuf::Message& body) {
+    THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
+        .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatJson,
+        .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
+    }));
+    auto record = NDataShard::TChangeRecordBuilder(kind).WithOrder(1).WithBody(body.SerializeAsString()).Build();
+    NKikimrClient::TPersQueuePartitionRequest::TCmdWrite command;
+    serializer->Serialize(command, *record);
+    UNIT_ASSERT_VALUES_EQUAL(command.HasSchemaChange(), kind == TChangeRecord::EKind::CdcChecksumCheckpoint);
+    NKikimrPQClient::TDataChunk chunk;
+    UNIT_ASSERT(chunk.ParseFromString(command.HasSchemaChange() ? command.GetSchemaChange().GetData() : command.GetData()));
+    NJson::TJsonValue json;
+    UNIT_ASSERT(NJson::ReadJsonTree(chunk.GetData(), &json));
+    return json;
+}
 
 auto MakeIndexSchemaChangeRecord(TStringBuf indexes = {}) {
     TStringBuilder body;
@@ -581,7 +598,8 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         terminal.MutableChecksum()->set_row_count(7);
         terminal.MutableChecksum()->set_hash("0123456789ABCDEF");
         for (const bool result : {false, true}) {
-            const auto json = result ? NChangeExchange::SerializeCdcChecksum(terminal) : NChangeExchange::SerializeCdcChecksum(checkpoint);
+            const auto json = result ? SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, terminal)
+                                     : SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumCheckpoint, checkpoint);
             const auto& value = json[result ? "checksum_result" : "checksum_checkpoint"];
             for (const auto* removed : { "id", "table", "schema", "snapshot", "partitions", "version" }) {
                 UNIT_ASSERT(!value.Has(removed));
@@ -616,7 +634,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         control.MutableMeta()->SetSnapshotStep(100);
         control.MutableMeta()->SetSnapshotTxId(20);
         control.SetPartitionCount(1);
-        const auto checkpoint = NChangeExchange::SerializeCdcChecksum(control);
+        const auto checkpoint = SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumCheckpoint, control);
         NKikimrChangeExchange::TCdcChecksumCheckpoint parsed;
         for (const auto count : {-1ll, 0ll, 0x100000000ll}) {
             auto json = checkpoint;
@@ -634,7 +652,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         control.MutableMeta()->SetSnapshotTxId(20);
         control.SetStatus(Ydb::StatusIds::SUCCESS);
         control.MutableChecksum()->set_hash("0123456789ABCDEF");
-        const auto valid = NChangeExchange::SerializeCdcChecksum(control);
+        const auto valid = SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, control);
         for (ui32 mutation = 0; mutation < 13; ++mutation) {
             auto json = valid;
             auto& value = json["checksum_result"];
@@ -691,7 +709,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             control.MutableMeta()->SetSnapshotTxId(Max<ui64>());
             control.SetStatus(status);
             control.AddIssues()->set_message("Source checksum failed");
-            const auto json = NChangeExchange::SerializeCdcChecksum(control);
+            const auto json = SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, control);
             const auto& value = json["checksum_result"];
             UNIT_ASSERT_VALUES_EQUAL(value["status"].GetString(), Ydb::StatusIds::StatusCode_Name(status));
             UNIT_ASSERT(!value.Has("hash"));

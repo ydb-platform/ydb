@@ -24,7 +24,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
 
     TActorId Parent;
     TSettings Settings;
-    // A timed-out scan still needs the snapshot and its publication marker to enqueue its failure.
+    // Keep the checkpoint acknowledgement and terminal publication alive after the client deadline.
     const TInstant ResultDeadline;
     THashSet<TString> RequestedFeeds;
     NKikimrChangeExchange::TCdcChecksumResult Result;

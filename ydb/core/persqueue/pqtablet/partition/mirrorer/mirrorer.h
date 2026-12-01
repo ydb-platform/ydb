@@ -199,6 +199,7 @@ private:
     TInstant LastReplicationDataTimestamp;
     TMaybe<ui64> MirroredOffsetToSend;
     TMaybe<NKikimrPQ::TPQTabletConfig> NewTabletConfig;
+    TMaybe<ui64> LastSentConfigVersion;
 };
 
 bool AppendToWriteRequest(

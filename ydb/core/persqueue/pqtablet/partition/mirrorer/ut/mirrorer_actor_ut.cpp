@@ -908,6 +908,44 @@ Y_UNIT_TEST(StatusWrongSessionIgnored) {
     UNIT_ASSERT(env.Factory.CommitPromises.empty());
 }
 
+Y_UNIT_TEST(ReplicationConfigIsSentOncePerVersion) {
+    for (const ui64 version : {0, 10}) {
+        TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+        env.Advance(TDuration::Seconds(1));
+        env.StartSession(0, 10, 10);
+
+        NKikimrPQ::TPQTabletConfig config;
+        config.SetVersion(version);
+        env.PushReplicationData(5, &config);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+        UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+
+        env.SendPersistDone(10);
+        env.PushReplicationData(5, &config);
+        env.Advance(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+
+        env.PushReplicationData(6, &config);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+        UNIT_ASSERT(!env.CapturedReplicationData.back()->TabletConfig);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("consumer"), 6u);
+
+        auto mirrorFrom = MakeMirrorConfig();
+        mirrorFrom.SetMirrorConsumerOffsets(true);
+        env.SendChangeConfig(mirrorFrom, version);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u);
+        env.PushReplicationData(6, &config);
+        env.SendPersistDone(10);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u);
+
+        config.SetVersion(version + 1);
+        env.PushReplicationData(6, &config);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 4u);
+        UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), version + 1);
+    }
+}
+
 Y_UNIT_TEST(ReadBalancerChangedResendsLatestConfig) {
     TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
     env.Advance(TDuration::Seconds(1));
@@ -935,6 +973,8 @@ Y_UNIT_TEST(ReadBalancerChangedResendsLatestConfig) {
         UNIT_ASSERT(resent->TabletConfig);
         UNIT_ASSERT_VALUES_EQUAL(resent->TabletConfig->SerializeAsString(), config.SerializeAsString());
         UNIT_ASSERT(resent->OffsetsByConsumers.empty());
+        env.SendPersistDone(10);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u + i);
     }
 }
 
@@ -954,7 +994,7 @@ Y_UNIT_TEST(ConfigChangeClearsOnlyAppliedReplicationConfig) {
         env.SendChangeConfig(mirrorFrom, appliedVersion);
         UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("consumer"), 5u);
-        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig.Defined(), appliedVersion < 15);
+        UNIT_ASSERT(!env.CapturedReplicationData.back()->TabletConfig);
         env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
             new TEvPQ::TEvReadBalancerChanged()), 0, true);
         env.Dispatch();

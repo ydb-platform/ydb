@@ -157,7 +157,7 @@ namespace NKikimr {
                 Result = std::make_unique<TEvBlobStorage::TEvVSyncFullResult>(NKikimrProto::OK, SelfVDiskId,
                         SyncState, CurrentEvent->Get()->Record.GetCookie(), TActivationContext::Now(),
                         IFaceMonGroup->SyncFullResMsgsPtr(), nullptr, CurrentEvent->GetChannel(),
-                        GetProtocol());
+                        GetProtocol(), HullCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags());
                 LogoBlobFilter.BuildBarriersEssence(FullSnap.BarriersSnap);
             }
 

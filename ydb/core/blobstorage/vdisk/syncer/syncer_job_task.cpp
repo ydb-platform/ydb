@@ -143,8 +143,11 @@ namespace NKikimr {
             auto now = TAppData::TimeProvider->Now();
             Current.LastSyncStatus = status;
             Current.LastTry = now;
-            if (NSyncer::TPeerSyncState::Good(status))
+            if (NSyncer::TPeerSyncState::Good(status)) {
                 Current.LastGood = now;
+            } else if (IsFullRecoveryTask() && status != TSyncStatusVal::FullRecover) {
+                Current.SyncState = OldSyncState;
+            }
 
             // log
             Ctx->SyncerCtx->VCtx->Logger(NActors::NLog::PRI_DEBUG, BS_SYNCER,
@@ -256,7 +259,8 @@ namespace NKikimr {
             return NextRequest();
         }
 
-        void TSyncerJobTask::HandleStatusFlags(const NKikimrBlobStorage::TEvVSyncResult &record) {
+        template <typename TRecord>
+        void TSyncerJobTask::HandleStatusFlags(const TRecord &record) {
             Y_VERIFY_DEBUG_S(record.GetStatus() == NKikimrProto::OK ||
                 record.GetStatus() == NKikimrProto::ALREADY ||
                 record.GetStatus() == NKikimrProto::NODATA ||
@@ -436,12 +440,14 @@ namespace NKikimr {
             NKikimrProto::EReplyStatus status = record.GetStatus();
             switch (status) {
                 case NKikimrProto::OK:
+                    HandleStatusFlags(record);
                     return HandleOK(ev, syncState, parentId);
                 case NKikimrProto::RACE:
                     return ReplyAndDie(TSyncStatusVal::Race);
                 case NKikimrProto::ERROR:
                     return ReplyAndDie(TSyncStatusVal::Error);
                 case NKikimrProto::NODATA:
+                    HandleStatusFlags(record);
                     // Disk guid changed (again?) and we need to start from the beginning
                     PrepareToFullRecovery(syncState);
                     return ContinueInFullRecoveryMode();

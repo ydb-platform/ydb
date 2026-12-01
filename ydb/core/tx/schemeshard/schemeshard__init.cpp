@@ -5,7 +5,6 @@
 #include "schemeshard_pq_helpers.h"  // for PQGroupReserve
 
 #include <ydb/core/base/path.h>
-#include <ydb/core/base/table_index_placement.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
@@ -1971,7 +1970,6 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         // Fix any incorrect legacy config at load time
                         TPartitionConfigMerger::DeduplicateColumnFamiliesById(config);
                     }
-                    ClearLegacyFamilyIndexPlacement(config);
 
                     if (config.HasCrossDataCenterFollowerCount()) {
                         config.ClearFollowerCount();
@@ -1997,13 +1995,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         tableInfo->AlterData->CoordinatedSchemaVersion = tableDesc.GetCoordinatedSchemaVersion();
                     }
 
-                    if (tableDesc.HasPartitionConfig()) {
-                        auto& config = *tableDesc.MutablePartitionConfig();
-                        if (config.ColumnFamiliesSize() > 1) {
-                            // Fix any incorrect legacy config at load time
-                            TPartitionConfigMerger::DeduplicateColumnFamiliesById(config);
-                        }
-                        ClearLegacyFamilyIndexPlacement(config);
+                    if (tableDesc.GetPartitionConfig().ColumnFamiliesSize() > 1) {
+                        // Fix any incorrect legacy config at load time
+                        TPartitionConfigMerger::DeduplicateColumnFamiliesById(*tableDesc.MutablePartitionConfig());
                     }
                 } else if (alterTabletDiff) {
                     tableInfo->InitAlterData();

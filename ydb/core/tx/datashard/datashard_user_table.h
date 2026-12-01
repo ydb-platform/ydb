@@ -11,6 +11,7 @@
 
 #include <util/generic/ptr.h>
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 
 #include <optional>
 
@@ -33,7 +34,7 @@ struct TUserTable : public TThrRefBase {
         using ECache = NTable::NPage::ECache;
         using ECacheMode = NTable::NPage::ECacheMode;
 
-        TUserFamily(const NKikimrSchemeOp::TFamilyDescription& family)
+        TUserFamily(const NKikimrSchemeOp::TFamilyDescription& family, bool isTierFamily = false)
             : ColumnCodec(family.GetColumnCodec())
             , ColumnCodecLevel(family.HasColumnCodecLevel() ? TMaybe<i32>(family.GetColumnCodecLevel()) : TMaybe<i32>())
             , ColumnCache(family.GetColumnCache())
@@ -45,14 +46,14 @@ struct TUserTable : public TThrRefBase {
             , Codec(ExtractDbCodec(family))
             , Cache(ExtractDbCache(family))
             , CacheMode(ExtractDbCacheMode(family))
-            , KeyIndexInDescriptor(family.GetKeyIndexInDescriptor())
-            , GroupIndexesInDescriptor(family.GetGroupIndexesInDescriptor())
+            , KeyIndexInDescriptor(isTierFamily && (!family.HasKeyIndexInDescriptor() || family.GetKeyIndexInDescriptor()))
+            , GroupIndexesInDescriptor(isTierFamily && (!family.HasGroupIndexesInDescriptor() || family.GetGroupIndexesInDescriptor()))
             , Room(new TStorageRoom(family.GetRoom()))
             , Name(family.GetName())
         {
         }
 
-        void Update(const NKikimrSchemeOp::TFamilyDescription& family, bool hasFullRoomMap = false) {
+        void Update(const NKikimrSchemeOp::TFamilyDescription& family, bool hasFullRoomMap = false, bool isTierFamily = false) {
             if (family.HasColumnCodec()) {
                 ColumnCodec = family.GetColumnCodec();
                 Codec = ToDbCodec(ColumnCodec);
@@ -71,11 +72,11 @@ struct TUserTable : public TThrRefBase {
                 ColumnCacheMode = family.GetColumnCacheMode();
                 CacheMode = ToDbCacheMode(ColumnCacheMode);
             }
-            if (family.HasKeyIndexInDescriptor()) {
-                KeyIndexInDescriptor = family.GetKeyIndexInDescriptor();
+            if (!isTierFamily || family.HasKeyIndexInDescriptor()) {
+                KeyIndexInDescriptor = isTierFamily && family.GetKeyIndexInDescriptor();
             }
-            if (family.HasGroupIndexesInDescriptor()) {
-                GroupIndexesInDescriptor = family.GetGroupIndexesInDescriptor();
+            if (!isTierFamily || family.HasGroupIndexesInDescriptor()) {
+                GroupIndexesInDescriptor = isTierFamily && family.GetGroupIndexesInDescriptor();
             }
             if (family.GetStorageConfig().HasDataThreshold()) {
                 OuterThreshold = SaveGetThreshold(family.GetStorageConfig().GetDataThreshold());
@@ -126,6 +127,11 @@ struct TUserTable : public TThrRefBase {
             }
 
             Room = room;
+        }
+
+        void SerializeIndexPlacement(NKikimrSchemeOp::TFamilyDescription& family) const {
+            family.SetKeyIndexInDescriptor(KeyIndexInDescriptor);
+            family.SetGroupIndexesInDescriptor(GroupIndexesInDescriptor);
         }
 
         NKikimrSchemeOp::EColumnCodec ColumnCodec;
@@ -595,7 +601,7 @@ struct TUserTable : public TThrRefBase {
     TUserTable() { }
 
     TUserTable(ui32 localTid, NKikimrSchemeOp::TTableDescription descr, ui32 shadowTid); // for create
-    TUserTable(const TUserTable& table, NKikimrSchemeOp::TTableDescription descr); // for alter
+    TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr); // for alter
 
     void ApplyCreate(NTabletFlatExecutor::TTransactionContext& txc, const TString& tableName,
                      const NKikimrSchemeOp::TPartitionConfig& partConfig) const;
@@ -655,12 +661,14 @@ private:
     void Fix_KIKIMR_17222(NTable::TDatabase& db, ui32 tid) const;
 
 private:
+    // A partial family update may omit the compaction policy that identifies tier families.
+    THashSet<ui32> TierFamilyIds;
     TString Schema;
     ui64 TableSchemaVersion = 0;
 
     void CheckSpecialColumns();
     void AlterSchema();
-    void ParseProto(NKikimrSchemeOp::TTableDescription& descr);
+    void ParseProto(const NKikimrSchemeOp::TTableDescription& descr);
 };
 
 }}

@@ -68,7 +68,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringChannels) {
         shardProposals = 0;
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table" PartitionConfig {
-                AlterTiers { Name: "archive"
+                Tiers { Name: "archive"
                     StorageConfig { PreferredPoolKind: "pool-kind-4" AllowOtherKinds: false }
                 }
             }

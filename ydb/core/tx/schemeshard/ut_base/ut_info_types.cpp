@@ -534,24 +534,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), original);
     }
 
-    Y_UNIT_TEST(MaxTiersCountsDrainingAndExcludesDefaultAlias) {
+    Y_UNIT_TEST(MaxTiersAllowsUpdatesAndExcludesDefaultAlias) {
         TTieringPolicyTestEnv env;
         env.Limits.MaxTiers = 2;
         auto table = MakeTieringPolicyTable();
-        // Keep warm unreferenced so DROP changes only its lifecycle state.
-        table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules()->RemoveLast();
         auto prepared = env.Prepare(table);
         UNIT_ASSERT_C(prepared, env.Error);
         TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
-
-        NKikimrSchemeOp::TTableDescription drop;
-        drop.SetName("Table");
-        drop.MutablePartitionConfig()->AddDropTiers("warm");
-        const auto dropped = env.Prepare(drop, source);
-        UNIT_ASSERT_C(dropped, env.Error);
-        source->PrepareAlter(dropped);
-        source->FinishAlter();
-        UNIT_ASSERT(source->PartitionConfig().GetTiers(0).GetDraining());
         UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().TiersSize(), 2);
         const auto original = source->PartitionConfig().SerializeAsString();
 
@@ -565,16 +554,20 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), original);
 
         alter.MutablePartitionConfig()->ClearTiers();
-        auto* existing = alter.MutablePartitionConfig()->AddAlterTiers();
-        existing->SetName("archive");
+        auto* existing = alter.MutablePartitionConfig()->AddTiers();
+        existing->SetId(7);
         existing->SetCodec(NKikimrSchemeOp::ColumnCodecLZ4);
         const auto changed = env.Prepare(alter, source);
         UNIT_ASSERT_C(changed, env.Error);
         UNIT_ASSERT_VALUES_EQUAL(changed->PartitionConfigFull().TiersSize(), 2);
+        const auto& archive = changed->PartitionConfigFull().GetTiers(1);
+        UNIT_ASSERT_VALUES_EQUAL(archive.GetId(), 7u);
+        UNIT_ASSERT_VALUES_EQUAL(archive.GetName(), "archive");
+        UNIT_ASSERT_VALUES_EQUAL(archive.GetCodec(), NKikimrSchemeOp::ColumnCodecLZ4);
 
-        alter.MutablePartitionConfig()->ClearAlterTiers();
+        alter.MutablePartitionConfig()->ClearTiers();
         auto* defaultTier = alter.MutablePartitionConfig()->AddTiers();
-        defaultTier->SetName("default");
+        defaultTier->SetId(0);
         defaultTier->SetCodec(NKikimrSchemeOp::ColumnCodecLZ4);
         const auto defaultChanged = env.Prepare(alter, source);
         UNIT_ASSERT_C(defaultChanged, env.Error);
@@ -846,67 +839,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(1).GetRanges(0).GetTo().GetRelativeOffsetUs(), TDuration::Seconds(60).MicroSeconds());
     }
 
-    Y_UNIT_TEST(DropTierRejectsInvalidRequestsAndRequiresFeatureFlag) {
-        TTieringPolicyTestEnv env;
-        auto table = MakeTieringPolicyTable();
-        // Leave warm unreferenced so validation failures exercise the DROP request itself.
-        table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules()->RemoveLast();
-        auto prepared = env.Prepare(table);
-        UNIT_ASSERT_C(prepared, env.Error);
-        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
-        const auto original = source->PartitionConfig().SerializeAsString();
-
-        TVector<std::pair<TString, NKikimrSchemeOp::TTableDescription>> requests;
-        const auto addCase = [&](const TString& name, auto change) {
-            NKikimrSchemeOp::TTableDescription alter;
-            alter.SetName("Table");
-            change(*alter.MutablePartitionConfig());
-            requests.emplace_back(name, std::move(alter));
-        };
-        addCase("default", [](auto& config) { config.AddDropTiers("default"); });
-        addCase("unknown", [](auto& config) { config.AddDropTiers("missing"); });
-        addCase("empty", [](auto& config) { config.AddDropTiers(""); });
-        addCase("duplicate", [](auto& config) {
-            config.AddDropTiers("warm");
-            config.AddDropTiers("warm");
-        });
-        addCase("add and drop", [](auto& config) {
-            config.AddTiers()->SetName("new");
-            config.AddDropTiers("new");
-        });
-        addCase("alter and drop", [](auto& config) {
-            config.AddAlterTiers()->SetName("warm");
-            config.AddDropTiers("warm");
-        });
-        for (bool draining : {false, true}) {
-            addCase(draining ? "create as draining" : "create with explicit active state", [&](auto& config) {
-                auto* tier = config.AddTiers();
-                tier->SetName("new");
-                tier->SetDraining(draining);
-            });
-            addCase(draining ? "alter to draining" : "alter with explicit active state", [&](auto& config) {
-                auto* tier = config.AddAlterTiers();
-                tier->SetName("warm");
-                tier->SetDraining(draining);
-            });
-        }
-        for (const auto& [name, alter] : requests) {
-            UNIT_ASSERT_C(!env.Prepare(alter, source), name);
-            UNIT_ASSERT_C(!env.Error.empty(), name);
-            UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), original);
-        }
-
-        NKikimrSchemeOp::TTableDescription drop;
-        drop.SetName("Table");
-        drop.MutablePartitionConfig()->AddDropTiers("warm");
-        env.Enabled = false;
-        UNIT_ASSERT(!env.Prepare(drop, source));
-        UNIT_ASSERT_STRING_CONTAINS(env.Error, "not enabled");
-        env.Enabled = true;
-        UNIT_ASSERT_C(env.Prepare(drop, source), env.Error);
-    }
-
-    Y_UNIT_TEST(DropTierValidatesTheReplacementPolicy) {
+    Y_UNIT_TEST(ReplacingPolicyPreservesTierDefinitionsAndCompaction) {
         TTieringPolicyTestEnv env;
         auto prepared = env.Prepare(MakeTieringPolicyTable());
         UNIT_ASSERT_C(prepared, env.Error);
@@ -916,131 +849,21 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         NKikimrSchemeOp::TTableDescription alter;
         alter.SetName("Table");
         auto& changes = *alter.MutablePartitionConfig();
-        changes.AddDropTiers("archive");
-        UNIT_ASSERT(!env.Prepare(alter, source));
-        UNIT_ASSERT(!env.Error.empty());
-        UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), saved);
-
         auto* policy = changes.MutableTieringPolicy();
         policy->CopyFrom(source->PartitionConfig().GetTieringPolicy());
         policy->MutableRules()->DeleteSubrange(0, 1);
         const auto replacement = env.Prepare(alter, source);
         UNIT_ASSERT_C(replacement, env.Error);
         const auto& result = replacement->PartitionConfigFull();
-        UNIT_ASSERT(result.GetTiers(1).GetDraining());
-        UNIT_ASSERT_VALUES_EQUAL(result.GetTiers(1).GetId(), 7u);
+        UNIT_ASSERT_VALUES_EQUAL(result.TiersSize(), source->PartitionConfig().TiersSize());
+        for (size_t i = 0; i < result.TiersSize(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(result.GetTiers(i).DebugString(),
+                source->PartitionConfig().GetTiers(i).DebugString());
+        }
         UNIT_ASSERT_VALUES_EQUAL(result.GetTieringPolicy().DebugString(), policy->DebugString());
         UNIT_ASSERT_VALUES_EQUAL(result.GetCompactionPolicy().DebugString(),
             source->PartitionConfig().GetCompactionPolicy().DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(result.DropTiersSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), saved);
-    }
-
-    Y_UNIT_TEST(DropTierValidatesTheReplacementTtlPolicy) {
-        TTieringPolicyTestEnv env;
-        auto table = MakeTieringPolicyTable();
-        table.MutablePartitionConfig()->ClearTieringPolicy();
-        auto* settings = table.MutableTTLSettings()->MutableEnabled();
-        settings->SetColumnName("created");
-        for (const auto& [name, seconds] : {std::pair{"warm", 3600u}, std::pair{"archive", 7200u}}) {
-            auto* tier = settings->AddTiers();
-            tier->SetApplyAfterSeconds(seconds);
-            tier->MutableMoveToTier()->SetTierName(name);
-        }
-        auto prepared = env.Prepare(table);
-        UNIT_ASSERT_C(prepared, env.Error);
-        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
-
-        NKikimrSchemeOp::TTableDescription alter;
-        alter.SetName("Table");
-        alter.MutablePartitionConfig()->AddDropTiers("archive");
-        UNIT_ASSERT(!env.Prepare(alter, source));
-        UNIT_ASSERT(!env.Error.empty());
-
-        auto* replacement = alter.MutableTTLSettings()->MutableEnabled();
-        replacement->SetColumnName("created");
-        auto* tier = replacement->AddTiers();
-        tier->SetApplyAfterSeconds(3600);
-        tier->MutableMoveToTier()->SetTierName("warm");
-        const auto altered = env.Prepare(alter, source);
-        UNIT_ASSERT_C(altered, env.Error);
-        const auto& result = altered->PartitionConfigFull();
-        UNIT_ASSERT(result.GetTiers(1).GetDraining());
-        UNIT_ASSERT_VALUES_EQUAL(result.GetTieringPolicy().RulesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetTieringPolicy().GetRules(0).GetTierId(), 42u);
-        UNIT_ASSERT_VALUES_EQUAL(altered->TableDescriptionFull->GetTTLSettings().GetEnabled().TiersSize(), 1);
-    }
-
-    Y_UNIT_TEST(DrainingTierRetainsPlacementAndReservesItsIdentity) {
-        TTieringPolicyTestEnv env;
-        auto table = MakeTieringPolicyTable();
-        auto& config = *table.MutablePartitionConfig();
-        config.MutableTieringPolicy()->MutableRules()->RemoveLast();
-        auto* warm = config.MutableTiers(0);
-        warm->SetCodec(NKikimrSchemeOp::ColumnCodecLZ4);
-        warm->SetKeyIndexInDescriptor(false);
-        warm->SetGroupIndexesInDescriptor(false);
-        auto prepared = env.Prepare(table);
-        UNIT_ASSERT_C(prepared, env.Error);
-        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
-        const auto original = source->PartitionConfig();
-        auto expectedTier = original.GetTiers(0);
-        expectedTier.SetDraining(true);
-
-        NKikimrSchemeOp::TTableDescription drop;
-        drop.SetName("Table");
-        drop.MutablePartitionConfig()->AddDropTiers("warm");
-        const auto dropped = env.Prepare(drop, source);
-        UNIT_ASSERT_C(dropped, env.Error);
-        const auto& drained = dropped->PartitionConfigFull();
-        UNIT_ASSERT_VALUES_EQUAL(drained.TiersSize(), original.TiersSize());
-        UNIT_ASSERT_VALUES_EQUAL(drained.GetTiers(0).DebugString(), expectedTier.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(drained.GetTiers(1).DebugString(), original.GetTiers(1).DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(drained.GetCompactionPolicy().DebugString(), original.GetCompactionPolicy().DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(drained.ColumnFamiliesSize(), original.ColumnFamiliesSize());
-        for (size_t i = 0; i < original.ColumnFamiliesSize(); ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(drained.GetColumnFamilies(i).DebugString(), original.GetColumnFamilies(i).DebugString());
-        }
-        UNIT_ASSERT_VALUES_EQUAL(drained.DropTiersSize(), 0);
-        source->PrepareAlter(dropped);
-        source->FinishAlter();
-        const auto repeated = env.Prepare(drop, source);
-        UNIT_ASSERT_C(repeated, env.Error);
-        UNIT_ASSERT_VALUES_EQUAL(repeated->PartitionConfigFull().DebugString(), source->PartitionConfig().DebugString());
-
-        TVector<NKikimrSchemeOp::TTableDescription> invalidChanges;
-        const auto addChange = [&](auto change) {
-            NKikimrSchemeOp::TTableDescription alter;
-            alter.SetName("Table");
-            change(*alter.MutablePartitionConfig());
-            invalidChanges.emplace_back(std::move(alter));
-        };
-        addChange([](auto& changes) { changes.AddTiers()->SetName("warm"); });
-        addChange([](auto& changes) {
-            auto* tier = changes.AddTiers();
-            tier->SetName("new");
-            tier->SetId(42);
-        });
-        addChange([](auto& changes) {
-            auto* tier = changes.AddAlterTiers();
-            tier->SetName("warm");
-            tier->SetCodec(NKikimrSchemeOp::ColumnCodecPlain);
-        });
-        addChange([](auto& changes) {
-            auto* tier = changes.AddAlterTiers();
-            tier->SetName("warm");
-            tier->SetDraining(false);
-        });
-        addChange([&](auto& changes) {
-            auto* policy = changes.MutableTieringPolicy();
-            policy->CopyFrom(original.GetTieringPolicy());
-            policy->MutableRules(0)->SetTierId(42);
-        });
-        for (const auto& alter : invalidChanges) {
-            UNIT_ASSERT(!env.Prepare(alter, source));
-            UNIT_ASSERT(!env.Error.empty());
-            UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().GetTiers(0).DebugString(), expectedTier.DebugString());
-        }
     }
 
     Y_UNIT_TEST(DropTieringColumnUsesTheFinalPolicyAndPreservesTtlDeletion) {

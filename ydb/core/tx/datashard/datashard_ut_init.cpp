@@ -210,21 +210,34 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
             UNIT_ASSERT(!family.GetGroupIndexesInDescriptor());
         }
 
-        // Older schemas could explicitly set the flags on any family of the default tier.
-        for (auto& family : *config->MutableColumnFamilies()) {
-            family.SetKeyIndexInDescriptor(true);
-            family.SetGroupIndexesInDescriptor(true);
-        }
-        const NDataShard::TUserTable legacy(1, schema, 0);
-        legacy.GetSchema(stored);
-        for (const auto& family : stored.GetPartitionConfig().GetColumnFamilies()) {
-            UNIT_ASSERT(!family.GetKeyIndexInDescriptor());
-            UNIT_ASSERT(!family.GetGroupIndexesInDescriptor());
+        for (const auto& description : config->GetColumnFamilies()) {
+            const auto& family = restored.Families.at(description.GetId());
+            UNIT_ASSERT(!family.KeyIndexInDescriptor);
+            UNIT_ASSERT(!family.GroupIndexesInDescriptor);
         }
 
-        const NDataShard::TUserTable altered(restored, schema);
-        UNIT_ASSERT(!altered.Families.at(0).KeyIndexInDescriptor);
-        UNIT_ASSERT(!altered.Families.at(0).GroupIndexesInDescriptor);
+        config->MutableCompactionPolicy()->AddGeneration()->SetTierId(7);
+        config->AddColumnFamilies()->SetId(7);
+        const NDataShard::TUserTable tiered(1, schema, 0);
+        UNIT_ASSERT(tiered.Families.at(7).KeyIndexInDescriptor);
+        UNIT_ASSERT(tiered.Families.at(7).GroupIndexesInDescriptor);
+        tiered.GetSchema(stored);
+        const auto& storedTier = stored.GetPartitionConfig().GetColumnFamilies(2);
+        UNIT_ASSERT(storedTier.GetKeyIndexInDescriptor());
+        UNIT_ASSERT(storedTier.GetGroupIndexesInDescriptor());
+
+        NKikimrSchemeOp::TTableDescription delta;
+        delta.SetName("table");
+        auto* update = delta.MutablePartitionConfig()->AddColumnFamilies();
+        update->SetId(7);
+        update->SetKeyIndexInDescriptor(false);
+        auto* ordinary = delta.MutablePartitionConfig()->AddColumnFamilies();
+        ordinary->SetId(42);
+        ordinary->SetKeyIndexInDescriptor(true);
+        ordinary->SetGroupIndexesInDescriptor(true);
+        const NDataShard::TUserTable altered(tiered, delta);
+        UNIT_ASSERT(!altered.Families.at(7).KeyIndexInDescriptor);
+        UNIT_ASSERT(altered.Families.at(7).GroupIndexesInDescriptor);
         UNIT_ASSERT(!altered.Families.at(42).KeyIndexInDescriptor);
         UNIT_ASSERT(!altered.Families.at(42).GroupIndexesInDescriptor);
     }

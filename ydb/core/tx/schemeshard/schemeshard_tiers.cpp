@@ -91,13 +91,9 @@ bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig&
 
     THashMap<TString, ui32> tierIds;
     THashSet<ui32> namedTierIds;
-    THashSet<ui32> drainingTierIds;
     for (const auto& tier : config.GetTiers()) {
         tierIds.emplace(tier.GetName(), tier.GetId());
         namedTierIds.insert(tier.GetId());
-        if (tier.GetDraining()) {
-            drainingTierIds.insert(tier.GetId());
-        }
     }
     THashSet<ui32> boundTierIds;
     for (const auto& generation : config.GetCompactionPolicy().GetGeneration()) {
@@ -119,10 +115,6 @@ bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig&
         }
         if (!rule.HasTierId() || !namedTierIds.contains(rule.GetTierId())) {
             errDescr = TStringBuilder() << "Tiering policy must target a named cold tier: " << rule.GetTierId();
-            return false;
-        }
-        if (drainingTierIds.contains(rule.GetTierId())) {
-            errDescr = TStringBuilder() << "Tiering policy refers to draining tier " << rule.GetTierId();
             return false;
         }
         if (!boundTierIds.contains(rule.GetTierId())) {
@@ -235,7 +227,7 @@ bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
 
 bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const TPartitionConfig& changes,
         const TAppData* appData, bool isServerlessDomain, TString& errDescr) {
-    if (!changes.TiersSize() && !changes.AlterTiersSize() && !changes.DropTiersSize()) {
+    if (!changes.TiersSize()) {
         return true;
     }
     if (!appData || !appData->FeatureFlags.GetEnableDataTiering()) {
@@ -244,6 +236,7 @@ bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const
     }
 
     THashMap<TString, size_t> byName;
+    THashMap<ui32, size_t> byId;
     THashSet<ui32> usedIds;
     ui32 lastId = 0;
     for (const auto& family : result.GetColumnFamilies()) {
@@ -253,118 +246,101 @@ bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const
     for (size_t index = 0; index < result.TiersSize(); ++index) {
         const auto& tier = result.GetTiers(index);
         byName.emplace(tier.GetName(), index);
+        byId.emplace(tier.GetId(), index);
         usedIds.insert(tier.GetId());
         lastId = Max(lastId, tier.GetId());
     }
     // Reserve explicit IDs before allocating IDs for name-only definitions.
     for (const auto& tier : changes.GetTiers()) {
-        if (tier.HasId() && tier.GetName() != "default") {
+        if (tier.HasId() && tier.GetId() != 0 && tier.GetName() != "default") {
             const ui32 id = tier.GetId();
-            if (!id || id == Max<ui32>() || !usedIds.insert(id).second) {
+            if (id == Max<ui32>() || (!byId.contains(id) && !usedIds.insert(id).second)) {
                 errDescr = TStringBuilder() << "Invalid or already used tier id " << id << " for tier " << tier.GetName();
                 return false;
             }
         }
     }
 
-    THashSet<TString> changedNames;
-    for (bool add : {true, false}) {
-        for (const auto& change : add ? changes.GetTiers() : changes.GetAlterTiers()) {
-            const auto& name = change.GetName();
-            if (name.empty()) {
-                errDescr = "Missing tier name";
-                return false;
-            }
-            if (!changedNames.insert(name).second) {
-                errDescr = TStringBuilder() << "Multiple changes for tier " << name;
-                return false;
-            }
-            if (change.HasDraining()) {
-                errDescr = TStringBuilder() << "The draining state of tier '" << name << "' is managed by SchemeShard";
-                return false;
-            }
-            if ((change.GetCodec() == ColumnCodecZSTD || change.HasCodecLevel()) &&
-                    !appData->FeatureFlags.GetEnableRowTableZstdCompression()) {
-                errDescr = "ZSTD compression for row tables is disabled";
-                return false;
-            }
-            if (change.HasCacheMode() && !appData->FeatureFlags.GetEnableTableCacheModes()) {
-                errDescr = "Setting cache_mode is not allowed";
-                return false;
-            }
-            if (isServerlessDomain && change.GetCacheMode() == ColumnCacheModeTryKeepInMemory) {
-                errDescr = TStringBuilder() << "CacheMode InMemory is not supported in serverless databases. Tier name: " << name;
-                return false;
-            }
-            if (name == "default") {
-                if (!ApplyDefaultTier(result, changes, change, errDescr)) {
-                    return false;
-                }
-                continue;
-            }
-
-            const auto* index = byName.FindPtr(name);
-            TTierDescription* tier;
-            if (add) {
-                if (index) {
-                    errDescr = TStringBuilder() << "Tier already exists: " << name;
-                    return false;
-                }
-                ui32 id = change.GetId();
-                if (!change.HasId()) {
-                    do {
-                        if (lastId >= Max<ui32>() - 1) {
-                            errDescr = TStringBuilder() << "Tier id overflow at adding tier " << name;
-                            return false;
-                        }
-                        id = ++lastId;
-                    } while (!usedIds.insert(id).second);
-                }
-                tier = result.AddTiers();
-                tier->SetId(id);
-            } else {
-                if (!index) {
-                    errDescr = TStringBuilder() << "Unknown tier: " << name;
-                    return false;
-                }
-                tier = result.MutableTiers(*index);
-                if (tier->GetDraining()) {
-                    errDescr = TStringBuilder() << "Cannot alter draining tier '" << name << "'";
-                    return false;
-                }
-                if (change.HasId() && change.GetId() != tier->GetId()) {
-                    errDescr = TStringBuilder() << "Cannot change id of tier " << name;
-                    return false;
-                }
-            }
-            if (change.HasCodec() && change.GetCodec() != ColumnCodecZSTD) {
-                tier->ClearCodecLevel();
-            }
-            tier->MergeFrom(change);
-            if (tier->HasCodecLevel() && !ValidateColumnCodecLevel(tier->GetCodec(), tier->GetCodecLevel(), errDescr)) {
-                return false;
-            }
-        }
-    }
-    for (const auto& name : changes.GetDropTiers()) {
-        if (name.empty()) {
+    THashSet<ui32> changedIds;
+    for (const auto& change : changes.GetTiers()) {
+        const auto& name = change.GetName();
+        if (name.empty() && (change.HasName() || !change.HasId())) {
             errDescr = "Missing tier name";
             return false;
         }
-        if (!changedNames.insert(name).second) {
-            errDescr = TStringBuilder() << "Multiple changes for tier " << name;
+        if ((change.GetCodec() == ColumnCodecZSTD || change.HasCodecLevel()) &&
+                !appData->FeatureFlags.GetEnableRowTableZstdCompression()) {
+            errDescr = "ZSTD compression for row tables is disabled";
             return false;
         }
-        if (name == "default") {
-            errDescr = "Cannot drop the default tier";
+        if (change.HasCacheMode() && !appData->FeatureFlags.GetEnableTableCacheModes()) {
+            errDescr = "Setting cache_mode is not allowed";
             return false;
         }
-        const auto* index = byName.FindPtr(name);
-        if (!index) {
-            errDescr = TStringBuilder() << "Unknown tier: " << name;
+        if (isServerlessDomain && change.GetCacheMode() == ColumnCacheModeTryKeepInMemory) {
+            errDescr = "CacheMode InMemory is not supported in serverless databases";
             return false;
         }
-        result.MutableTiers(*index)->SetDraining(true);
+        if (name == "default" || (name.empty() && change.GetId() == 0)) {
+            if (!changedIds.insert(0).second) {
+                errDescr = "Multiple changes for tier default";
+                return false;
+            }
+            if (!ApplyDefaultTier(result, changes, change, errDescr)) {
+                return false;
+            }
+            continue;
+        }
+        if (change.HasId() && change.GetId() == 0) {
+            errDescr = "Tier id 0 is reserved for the default tier";
+            return false;
+        }
+
+        const auto* nameIndex = byName.FindPtr(name);
+        const auto* idIndex = change.HasId() ? byId.FindPtr(change.GetId()) : nullptr;
+        if (change.HasName() && change.HasId() && (nameIndex || idIndex) &&
+                (!nameIndex || !idIndex || *nameIndex != *idIndex)) {
+            errDescr = TStringBuilder() << "Tier name '" << name << "' and id " << change.GetId()
+                << " do not identify the same tier";
+            return false;
+        }
+
+        const auto* index = nameIndex ? nameIndex : idIndex;
+        TTierDescription* tier;
+        if (index) {
+            tier = result.MutableTiers(*index);
+        } else {
+            if (name.empty()) {
+                errDescr = TStringBuilder() << "Missing name for new tier with id " << change.GetId();
+                return false;
+            }
+            ui32 id = change.GetId();
+            if (!change.HasId()) {
+                do {
+                    if (lastId >= Max<ui32>() - 1) {
+                        errDescr = TStringBuilder() << "Tier id overflow at adding tier " << name;
+                        return false;
+                    }
+                    id = ++lastId;
+                } while (!usedIds.insert(id).second);
+            }
+            byName.emplace(name, result.TiersSize());
+            byId.emplace(id, result.TiersSize());
+            tier = result.AddTiers();
+            tier->SetId(id);
+            tier->SetName(name);
+        }
+        if (!changedIds.insert(tier->GetId()).second) {
+            errDescr = TStringBuilder() << "Multiple changes for tier " << tier->GetName();
+            return false;
+        }
+        if (change.HasCodec() && change.GetCodec() != ColumnCodecZSTD) {
+            tier->ClearCodecLevel();
+        }
+        tier->MergeFrom(change);
+        if (tier->HasCodecLevel() && !ValidateColumnCodecLevel(tier->GetCodec(), tier->GetCodecLevel(), errDescr)) {
+            return false;
+        }
     }
     return true;
 }

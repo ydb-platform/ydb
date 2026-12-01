@@ -23,8 +23,6 @@ Y_UNIT_TEST_SUITE(ExportCommonTest) {
         tier->SetName("archive");
         tier->SetId(42);
         UNIT_ASSERT(!GenYdbScheme(columns, tiered));
-        tier->SetDraining(true);
-        UNIT_ASSERT(!GenYdbScheme(columns, tiered));
 
         auto directPolicy = path;
         directPolicy.MutableTable()->MutablePartitionConfig()->MutableTieringPolicy()->SetColumnTag(1);

@@ -1,7 +1,6 @@
 #include "datashard_user_table.h"
 
 #include <ydb/core/base/path.h>
-#include <ydb/core/base/table_index_placement.h>
 
 #include <util/generic/algorithm.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
@@ -52,10 +51,15 @@ TUserTable::TUserTable(ui32 localTid, NKikimrSchemeOp::TTableDescription descr, 
     Name = ExtractBase(descr.GetPath());
     Path = descr.GetPath();
     ParseProto(descr);
+    if (descr.GetPartitionConfig().ColumnFamiliesSize()) {
+        for (auto& family : *descr.MutablePartitionConfig()->MutableColumnFamilies()) {
+            Families.at(family.GetId()).SerializeIndexPlacement(family);
+        }
+    }
     SetSchema(descr);
 }
 
-TUserTable::TUserTable(const TUserTable& table, NKikimrSchemeOp::TTableDescription descr)
+TUserTable::TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr)
     : TUserTable(table)
 {
     Y_ENSURE(Name == descr.GetName(), "Name: " << Name << " descr.Name: " << descr.GetName());
@@ -303,7 +307,7 @@ bool TUserTable::IsIncrementalRestore() const {
     return IncrementalBackupConfig.Mode == NKikimrSchemeOp::TTableIncrementalBackupConfig::RESTORE_MODE_INCREMENTAL_BACKUP;
 }
 
-void TUserTable::ParseProto(NKikimrSchemeOp::TTableDescription& descr)
+void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
 {
     const auto& config = descr.GetPartitionConfig();
     const bool hasFullRoomMap = config.StorageRoomsSize() != 0;
@@ -316,38 +320,19 @@ void TUserTable::ParseProto(NKikimrSchemeOp::TTableDescription& descr)
         Rooms[room->GetId()] = room;
     }
 
-    if (config.ColumnFamiliesSize()) {
-        // Older DataShards persisted true for ordinary families and older SchemeShards
-        // could omit a named tier's flags. After projection its generation identifies it.
-        NKikimrSchemeOp::TTableDescription previous;
-        if (!config.HasCompactionPolicy() && !Families.empty()) {
-            GetSchema(previous);
-        }
-        const auto& policy = config.HasCompactionPolicy()
-            ? config.GetCompactionPolicy() : previous.GetPartitionConfig().GetCompactionPolicy();
-        THashSet<ui32> tierFamilies;
-        for (const auto& generation : policy.GetGeneration()) {
-            if (const ui32 id = generation.GetTierId()) {
-                tierFamilies.insert(id);
+    if (config.HasCompactionPolicy()) {
+        TierFamilyIds.clear();
+        for (const auto& generation : config.GetCompactionPolicy().GetGeneration()) {
+            if (const ui32 tierId = generation.GetTierId()) {
+                TierFamilyIds.insert(tierId);
             }
         }
-        for (auto& family : *descr.MutablePartitionConfig()->MutableColumnFamilies()) {
-            auto it = Families.find(family.GetId());
-            if (!tierFamilies.contains(family.GetId())) {
-                SetDefaultTierIndexPlacement(family);
-            } else if (it == Families.end()) {
-                if (!family.HasKeyIndexInDescriptor()) {
-                    family.SetKeyIndexInDescriptor(true);
-                }
-                if (!family.HasGroupIndexesInDescriptor()) {
-                    family.SetGroupIndexesInDescriptor(true);
-                }
-            }
-            if (it == Families.end()) {
-                Families.emplace(family.GetId(), TUserFamily(family));
-            } else {
-                it->second.Update(family, hasFullRoomMap);
-            }
+    }
+    for (const auto& family : config.GetColumnFamilies()) {
+        const bool isTierFamily = TierFamilyIds.contains(family.GetId());
+        auto [it, inserted] = Families.try_emplace(family.GetId(), family, isTierFamily);
+        if (!inserted) {
+            it->second.Update(family, hasFullRoomMap, isTierFamily);
         }
     }
 
@@ -513,8 +498,7 @@ void TUserTable::AlterSchema() {
         }
         columnFamily->SetColumnCache(family.ColumnCache);
         columnFamily->SetColumnCacheMode(family.ColumnCacheMode);
-        columnFamily->SetKeyIndexInDescriptor(family.KeyIndexInDescriptor);
-        columnFamily->SetGroupIndexesInDescriptor(family.GroupIndexesInDescriptor);
+        family.SerializeIndexPlacement(*columnFamily);
         columnFamily->MutableStorageConfig()->CopyFrom(family.StorageConfig);
         columnFamily->SetRoom(family.GetRoomId());
     }
@@ -902,21 +886,6 @@ void TUserTable::ApplyDefaults(TTransactionContext& txc) const
     {
         // Protobuf defaults for erase cache changed, apply to local database
         txc.DB.Alter().SetEraseCache(LocalTid, config.GetEnableEraseCache(), config.GetEraseCacheMinRows(), config.GetEraseCacheMaxBytes());
-    }
-
-    // Older local schema snapshots used different defaults for omitted placement flags.
-    for (ui32 tid : {LocalTid, ShadowTid}) {
-        const auto* localTable = tid ? txc.DB.GetScheme().GetTableInfo(tid) : nullptr;
-        if (!localTable) {
-            continue;
-        }
-        for (const auto& [id, family] : Families) {
-            const auto* local = localTable->Families.FindPtr(id);
-            if (local && (local->KeyIndexInDescriptor != family.KeyIndexInDescriptor ||
-                          local->GroupIndexesInDescriptor != family.GroupIndexesInDescriptor)) {
-                txc.DB.Alter().SetFamilyIndexPlacement(tid, id, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
-            }
-        }
     }
 }
 

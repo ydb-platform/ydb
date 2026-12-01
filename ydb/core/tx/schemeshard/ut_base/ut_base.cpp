@@ -5558,7 +5558,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             const auto described = DescribePath(runtime, "/MyRoot/Table", true);
             const auto& current = described.GetPathDescription().GetTable().GetPartitionConfig();
             UNIT_ASSERT_VALUES_EQUAL(current.TiersSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(current.AlterTiersSize(), 0);
             UNIT_ASSERT_VALUES_EQUAL(current.ColumnFamiliesSize(), expectedFamilies);
             const auto& tier = current.GetTiers(0);
             UNIT_ASSERT_VALUES_EQUAL(tier.GetId(), archiveId);
@@ -5613,8 +5612,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
             PartitionConfig {
-                AlterTiers { Name: "archive" CodecLevel: 7 }
-                AlterTiers { Name: "default" KeyIndexInDescriptor: false GroupIndexesInDescriptor: false }
+                Tiers { Name: "archive" CodecLevel: 7 }
+                Tiers { Id: 0 KeyIndexInDescriptor: false GroupIndexesInDescriptor: false }
             }
         )");
         env.TestWaitNotification(runtime, txId);
@@ -5669,7 +5668,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             const TString payload = TStringBuilder() << R"(ColumnFamilies { Name: "payload" )" << setting << " }";
             reject(TStringBuilder() << "ColumnFamilies { Id: 0 StorageConfig {} } " << payload, payload);
             reject(TStringBuilder() << R"(Tiers { Name: "default" )" << setting << " }",
-                TStringBuilder() << R"(AlterTiers { Name: "default" )" << setting << " }");
+                TStringBuilder() << "Tiers { Id: 0 " << setting << " }");
         }
     }
 
@@ -5746,7 +5745,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         UNIT_ASSERT(!cold->GetKeyIndexInDescriptor() && !cold->GetGroupIndexesInDescriptor());
     }
 
-    Y_UNIT_TEST(NamedTiersValidateAddAndAlter) {
+    Y_UNIT_TEST(NamedTiersAddOrUpdateByNameAndId) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         auto& flags = runtime.GetAppData().FeatureFlags;
@@ -5762,7 +5761,17 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         env.TestWaitNotification(runtime, txId);
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table" PartitionConfig { Tiers { Name: "cold" Id: 7 } }
+            Name: "Table" PartitionConfig {
+                Tiers { Name: "archive" Codec: ColumnCodecLZ4 GroupIndexesInDescriptor: false }
+                Tiers { Name: "cold" Id: 7 }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table" PartitionConfig {
+                Tiers { Id: 42 Codec: ColumnCodecPlain }
+                Tiers { Name: "cold" Id: 7 Codec: ColumnCodecLZ4 }
+            }
         )");
         env.TestWaitNotification(runtime, txId);
 
@@ -5771,12 +5780,21 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             Name: "Table"
             PartitionConfig {
                 ColumnFamilies { Id: 0 ColumnCodecLevel: 4 }
-                AlterTiers { Name: "default" Codec: ColumnCodecZSTD }
+                Tiers { Id: 0 Codec: ColumnCodecZSTD }
             }
         )");
         env.TestWaitNotification(runtime, txId);
         const auto described = DescribePath(runtime, "/MyRoot/Table", true);
-        const auto& families = described.GetPathDescription().GetTable().GetPartitionConfig().GetColumnFamilies();
+        const auto& config = described.GetPathDescription().GetTable().GetPartitionConfig();
+        const auto& families = config.GetColumnFamilies();
+        UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetName(), "archive");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetId(), 42u);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetCodec(), NKikimrSchemeOp::ColumnCodecPlain);
+        UNIT_ASSERT(!config.GetTiers(0).GetGroupIndexesInDescriptor());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetName(), "cold");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetId(), 7u);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetCodec(), NKikimrSchemeOp::ColumnCodecLZ4);
         const auto* primary = FindIfPtr(families, [](const auto& family) { return family.GetId() == 0; });
         UNIT_ASSERT(primary);
         UNIT_ASSERT_EQUAL(primary->GetColumnCodec(), NKikimrSchemeOp::ColumnCodecZSTD);
@@ -5787,14 +5805,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                 TStringBuilder() << "Name: \"Table\" PartitionConfig { " << settings << " }",
                 {NKikimrScheme::StatusInvalidParameter});
         };
-        reject(R"(Tiers { Name: "archive" })");
-        reject(R"(AlterTiers { Name: "missing" })");
+        reject(R"(Tiers { Id: 43 })");
         reject(R"(Tiers { Name: "another" Id: 42 })");
         reject(R"(ColumnFamilies { Name: "ordinary" Id: 42 })");
-        reject(R"(AlterTiers { Name: "archive" Id: 43 })");
+        reject(R"(Tiers { Name: "archive" Id: 43 })");
+        reject(R"(Tiers { Name: "archive" Id: 7 })");
+        reject(R"(Tiers { Name: "archive" } Tiers { Id: 42 })");
+        reject(R"(Tiers { Name: "default" } Tiers { Id: 0 })");
         reject(R"(ColumnFamilies { Id: 0 ColumnCodec: ColumnCodecPlain }
-                  AlterTiers { Name: "default" Codec: ColumnCodecLZ4 })");
-        reject(R"(AlterTiers { Name: "archive" CodecLevel: 7 })");
+                  Tiers { Name: "default" Codec: ColumnCodecLZ4 })");
+        reject(R"(Tiers { Name: "archive" CodecLevel: 7 })");
         reject(R"(CompactionPolicy {
             Generation { GenerationId: 0 }
             Generation { GenerationId: 1 }
@@ -5804,10 +5824,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             Generation { GenerationId: 5 TierId: 999 }
         })");
         flags.SetEnableTableCacheModes(false);
-        reject(R"(AlterTiers { Name: "archive" CacheMode: ColumnCacheModeTryKeepInMemory })");
+        reject(R"(Tiers { Name: "archive" CacheMode: ColumnCacheModeTryKeepInMemory })");
         flags.SetEnableDataTiering(false);
         reject(R"(Tiers { Name: "new" })");
-        reject(R"(AlterTiers { Name: "archive" Codec: ColumnCodecLZ4 })");
+        reject(R"(Tiers { Name: "archive" Codec: ColumnCodecLZ4 })");
     }
 
     Y_UNIT_TEST(ConfigColumnFamily) {

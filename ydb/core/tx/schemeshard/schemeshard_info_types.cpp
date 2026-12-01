@@ -10,7 +10,6 @@
 #include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/base/channel_profiles.h>
 #include <ydb/core/base/table_index.h>
-#include <ydb/core/base/table_index_placement.h>
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/engine/mkql_proto.h>
@@ -1404,8 +1403,6 @@ bool TPartitionConfigMerger::ApplyChanges(
     }
 
     result.CopyFrom(src); // inherit all data from src
-    result.ClearAlterTiers();
-    result.ClearDropTiers();
 
     if (changes.HasTieringPolicy()) {
         if (!appData || !appData->FeatureFlags.GetEnableDataTiering()) {
@@ -1705,8 +1702,9 @@ bool TPartitionConfigMerger::ApplyChangesInColumnFamilies(
     }
     TColumnFamiliesMerger merger(result, lastReservedId);
 
-    const auto isDefaultTier = [](const auto& tier) { return tier.GetName() == "default"; };
-    const bool updatesDefaultTier = AnyOf(changes.GetTiers(), isDefaultTier) || AnyOf(changes.GetAlterTiers(), isDefaultTier);
+    const bool updatesDefaultTier = AnyOf(changes.GetTiers(), [](const auto& tier) {
+        return tier.GetName() == "default" || (!tier.HasName() && tier.HasId() && tier.GetId() == 0);
+    });
     THashSet<ui32> changedCFamilies;
 
     for (const auto& changesFamily : changes.GetColumnFamilies()) {
@@ -2354,9 +2352,7 @@ void TTableInfo::FinishAlter() {
         if (newConfig.ColumnFamiliesSize()) {
             // N.B. there is no deduplication, assumes legacy data
             partitionConfig.ClearColumnFamilies();
-            auto* family = partitionConfig.AddColumnFamilies();
-            family->CopyFrom(*newConfig.GetColumnFamilies().rbegin());
-            ClearLegacyFamilyIndexPlacement(partitionConfig);
+            partitionConfig.AddColumnFamilies()->CopyFrom(*newConfig.GetColumnFamilies().rbegin());
         }
         if (newConfig.HasKeepSnapshotTimeout()) {
             partitionConfig.SetKeepSnapshotTimeout(newConfig.GetKeepSnapshotTimeout());

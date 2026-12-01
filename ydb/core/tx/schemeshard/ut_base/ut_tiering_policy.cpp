@@ -433,7 +433,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
         }
     }
 
-    Y_UNIT_TEST(DropTierMarksDrainingAndRetainsPlacement) {
+    Y_UNIT_TEST(ReplacingCoolingPolicyPreservesTierPlacement) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().NStoragePools(2));
         auto& flags = runtime.GetAppData().FeatureFlags;
@@ -493,16 +493,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
                 proposals.emplace_back(tx.GetAlterTable().GetPartitionConfig());
             }
         });
-        bool draining = false;
         const auto check = [&] {
             const auto described = DescribePath(runtime, "/MyRoot/Table", true);
             const auto& config = described.GetPathDescription().GetTable().GetPartitionConfig();
             UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 2);
-            UNIT_ASSERT_VALUES_EQUAL(config.DropTiersSize(), 0);
-            auto warm = config.GetTiers(0);
-            UNIT_ASSERT_VALUES_EQUAL(warm.GetDraining(), draining);
-            warm.ClearDraining();
-            UNIT_ASSERT_VALUES_EQUAL(warm.DebugString(), savedWarm.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).DebugString(), savedWarm.DebugString());
             UNIT_ASSERT_VALUES_EQUAL(config.GetCompactionPolicy().DebugString(), savedGenerations.DebugString());
             CheckPolicy(config, expected);
             for (const ui64 shard : shards) {
@@ -533,44 +528,26 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
             check();
         };
         check();
-        reject(R"(PartitionConfig { DropTiers: "default" })");
-        reject(R"(PartitionConfig { DropTiers: "missing" })");
-        reject(R"(PartitionConfig { DropTiers: "warm" })");
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
-            PartitionConfig { DropTiers: "warm" }
             TTLSettings { Enabled {
                 ColumnName: "created"
                 Tiers { ApplyAfterSeconds: 7200 MoveToTier { TierName: "archive" } }
             } }
         )");
         env.TestWaitNotification(runtime, txId);
-        draining = true;
         expected.MutableRules()->RemoveLast();
         UNIT_ASSERT_VALUES_EQUAL(proposals.size(), shards.size());
         for (const auto& config : proposals) {
             UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(config.DropTiersSize(), 0);
             UNIT_ASSERT(AnyOf(config.GetColumnFamilies(),
                 [](const auto& family) { return family.GetId() == 42; }));
             CheckPolicy(config, expected);
         }
         check();
-        reject(R"(TTLSettings { Enabled {
-            ColumnName: "created"
-            Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "warm" } }
-        } })");
-        reject(R"(PartitionConfig { Tiers { Name: "warm" } })");
         reject(R"(PartitionConfig { Tiers { Name: "replacement" Id: 42 } })");
         reject(R"(PartitionConfig { Tiers { Name: "extra_tier" Id: 43 } })");
-        reject(R"(PartitionConfig { AlterTiers { Name: "warm" Codec: ColumnCodecPlain } })");
-
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table" PartitionConfig { DropTiers: "warm" }
-        )");
-        env.TestWaitNotification(runtime, txId);
-        check();
 
         flags.SetEnableDataTiering(false);
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
@@ -630,11 +607,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
             DropColumns { Name: "created" }
             DropColumns { Name: "obsolete" }
             PartitionConfig {
-                DropTiers: "warm"
                 TieringPolicy {
                     ColumnName: "updated"
                     Rules { TierName: "archive"
                         Ranges { To { RelativeOffsetUs: 7200000000 } ToInclusive: true }
+                    }
+                    Rules { TierName: "warm"
+                        Ranges { To { RelativeOffsetUs: 3600000000 } ToInclusive: true }
                     }
                 }
             }
@@ -651,7 +630,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
         UNIT_ASSERT_VALUES_EQUAL(sourceTable.ColumnsSize(), 2);
         UNIT_ASSERT(updatedTag > static_cast<ui32>(sourceTable.ColumnsSize()));
         UNIT_ASSERT_VALUES_EQUAL(expectedPolicy.GetColumnTag(), updatedTag);
-        UNIT_ASSERT(sourceConfig.GetTiers(0).GetDraining());
+        UNIT_ASSERT_VALUES_EQUAL(sourceConfig.TiersSize(), 2);
         UNIT_ASSERT(sourceTable.GetTTLSettings().HasDisabled());
         const auto sourceShards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(sourceShards.size(), 2);

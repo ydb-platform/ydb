@@ -179,8 +179,6 @@ message TTierDescription {
     // These defaults apply to named tiers. Both flags are fixed to false for "default".
     optional bool KeyIndexInDescriptor = 7 [default = true];
     optional bool GroupIndexesInDescriptor = 8 [default = true];
-    // Set by DROP TIER until all data has been evacuated. Managed by SchemeShard.
-    optional bool Draining = 9 [default = false];
 }
 
 message TFastSplitSettings {
@@ -248,18 +246,13 @@ message TPartitionConfig {
     // For fulltext indexes - to determine if the table is an impl table of an index
     optional ESpecialTableType SpecialTableType = 30;
 
-    // Named tier definitions. A schema change adds entries to this collection.
+    // Named tier definitions. A schema change adds or updates entries by name or id.
+    // A new tier requires a name.
     // Settings for the default tier are stored in column family 0.
     repeated TTierDescription Tiers = 31;
     // SchemeShard resolves column and family IDs before sending the policy to DataShard.
     // ALTER replaces the policy when present and preserves it when omitted.
     optional TTieringPolicySettings TieringPolicy = 32;
-    reserved 33;
-    reserved "ResetTieringPolicy";
-    // Request-only patches to existing named tiers.
-    repeated TTierDescription AlterTiers = 34;
-    // Request-only tier names. Their definitions remain while data is evacuated.
-    repeated string DropTiers = 35;
 }
 
 message TByKeyFilterPrefix {

@@ -104,7 +104,16 @@ ui64 TComputeScheduler::GetTotalMemoryUsage() const {
 }
 
 ui64 TComputeScheduler::GetTotalMemoryDemand() const {
-    return Root->MemoryDemand.load(std::memory_order_relaxed);
+    // Report live, unclamped demand, including transactions accounted directly on a pool.
+    TReadGuard lock(Mutex);
+    const auto sum = [](auto&& self, const TTreeElement* node) -> ui64 {
+        ui64 total = node->MemoryDemand.load();
+        node->ForEachChild<TTreeElement>([&](const TTreeElement* child, size_t) {
+            total += Min(self(self, child), NHdrf::Infinity() - total);
+        });
+        return total;
+    };
+    return sum(sum, Root.get());
 }
 
 TPoolPtr TComputeScheduler::GetOrCreateMemoryPool(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) {

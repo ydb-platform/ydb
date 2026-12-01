@@ -174,6 +174,7 @@ Y_UNIT_TEST_SUITE(TTabletResolver) {
         UNIT_ASSERT_UNEQUAL(probe->Cookie, initialWatch->Cookie);
         auto active = MakeHolder<TEvTablet::TEvTabletStateUpdate>(tabletId, probe->Get()->Record.GetSeqNo(),
             NKikimrTabletBase::TEvTabletStateUpdate::StateActive, userFollower);
+        active->Record.SetLeader(false);
         runtime.Send(new IEventHandle(probe->Sender, follower, active.Release(), 0, probe->Cookie), 1, true);
         UNIT_ASSERT_VALUES_EQUAL(DoResolveTablet(runtime, tabletId, flags)->Tablet, follower);
     }

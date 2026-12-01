@@ -4262,14 +4262,6 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
 {
     bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config);
 
-    TVector<TString> consumersToResendOffsets;
-    for (const auto& consumer : config.GetConsumers()) {
-        const auto* previous = GetConsumer(Config, consumer.GetName());
-        if (previous && !previous->GetReplicateOffsets() && consumer.GetReplicateOffsets()) {
-            consumersToResendOffsets.push_back(consumer.GetName());
-        }
-    }
-
     Config = std::move(config);
     PartitionConfig = GetPartitionConfig(Config);
     PartitionGraph = MakePartitionGraph(Config);
@@ -4314,7 +4306,6 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     if (MirroringEnabled(Config)) {
         if (Mirrorer) {
             auto event = MakeHolder<TEvPQ::TEvChangePartitionConfig>(TopicConverter, Config);
-            event->ConsumersToResendOffsets = std::move(consumersToResendOffsets);
             ctx.Send(Mirrorer->Actor, event.Release());
         } else {
             ScaleStatus = NKikimrPQ::EScaleStatus::NORMAL;

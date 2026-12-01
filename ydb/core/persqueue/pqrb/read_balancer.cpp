@@ -1175,10 +1175,21 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
 
     const auto& [version, config] = *ReplicationSchemaChangedQueue.begin();
     if (!IsReplicationConfigReady(config)) {
+        const auto maxPartitionCount = config.GetPartitionStrategy().GetMaxPartitionCount();
+        if (maxPartitionCount > TabletConfig.GetPartitionStrategy().GetMaxPartitionCount()) {
+            // Allow pending mirrored splits without applying the source minimum or advancing its version.
+            auto limitConfig = TabletConfig;
+            auto* strategy = limitConfig.MutablePartitionStrategy();
+            if (!strategy->HasPartitionStrategyType()) {
+                strategy->SetPartitionStrategyType(strategy->GetPartitionStrategyType());
+            }
+            strategy->SetMaxPartitionCount(maxPartitionCount);
+            ApplyReplicationConfig(std::move(limitConfig), ctx);
+        }
         return;
     }
 
-    ApplyReplicationConfig(config, ctx);
+    ApplyReplicationConfig(PrepareReplicationConfig(config), ctx);
 }
 
 NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(const NKikimrPQ::TPQTabletConfig& sourceConfig) const {
@@ -1240,21 +1251,21 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
         }
     }
 
+    config.SetReplicatedConfigVersion(sourceConfig.GetVersion());
+    return config;
+}
+
+void TPersQueueReadBalancer::ApplyReplicationConfig(NKikimrPQ::TPQTabletConfig config, const TActorContext& ctx) {
     // SchemeShard builds topology separately; it must not be persisted in the shared config blob.
     config.ClearPartitionIds();
     config.ClearPartitions();
     config.ClearAllPartitions();
     // SchemeShard rejects an explicit key schema in an alter and retains the current one itself.
     config.ClearPartitionKeySchema();
-    config.SetReplicatedConfigVersion(sourceConfig.GetVersion());
-    return config;
-}
-
-void TPersQueueReadBalancer::ApplyReplicationConfig(const NKikimrPQ::TPQTabletConfig& config, const TActorContext& ctx) {
     if (!PartitionsScaleManager) {
         PartitionsScaleManager = std::make_unique<TPartitionScaleManager>(Topic, Path, DatabaseInfo.DatabasePath, PathId, Version, TabletConfig, PartitionGraph);
     }
-    PartitionsScaleManager->TrySendConfigUpdate(PrepareReplicationConfig(config), ctx);
+    PartitionsScaleManager->TrySendConfigUpdate(std::move(config), ctx);
 }
 
 STFUNC(TPersQueueReadBalancer::StateInit) {

@@ -170,6 +170,8 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         "initial_scan",
         "allow_row_for_topics_in_global",
         "bootstrap",
+        "bootstrap_storage",
+        "bootstrap_prefix",
         "availability_period",
     };
 

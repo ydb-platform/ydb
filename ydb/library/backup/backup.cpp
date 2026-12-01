@@ -17,6 +17,7 @@
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
+#include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_remove.h>
 #include <ydb/public/lib/ydb_cli/common/retry_func.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
@@ -1743,18 +1744,29 @@ void CheckedCreateBackupFolder(const TFsPath& folderPath) {
     }
 }
 
-// relDbPath - relative path to directory/table to be backuped
+// relDbPath - database-relative or absolute path to directory/table to be backed up
 // folderPath - relative path to folder in local filesystem where backup will be stored
 void BackupFolder(const TDriver& driver, const TString& database, const TString& relDbPath, TFsPath folderPath,
         const TVector<TRegExMatch>& exclusionPatterns,
         bool schemaOnly, bool useConsistentCopyTable, bool avoidCopy, bool savePartialResult, bool preservePoolKinds, bool ordered) {
+    // Resolve an explicitly specified relative database against the actual
+    // cluster root for backup metadata and SQL references.
+    const TString canonicalDatabase = database.empty() || database.StartsWith('/')
+        ? database
+        : JoinDatabasePath(FindClusterRootPath(driver), database);
+    TString dbPrefix = JoinDatabasePath(canonicalDatabase,
+        !canonicalDatabase.empty() && relDbPath.StartsWith('/') && relDbPath != "/"
+            ? RelPathFromAbsolute(canonicalDatabase, relDbPath)
+            : relDbPath);
+    const TString normalizedPrefix = NConsoleClient::NormalizePath(dbPrefix);
+    dbPrefix = normalizedPrefix.empty() && dbPrefix.StartsWith('/') ? "/" : normalizedPrefix;
+
     TString temporalBackupPostfix = CreateTemporalBackupName();
     if (!folderPath) {
         folderPath = temporalBackupPostfix;
     }
     CheckedCreateBackupFolder(folderPath);
 
-    TString dbPrefix = JoinDatabasePath(database, relDbPath);
     LOG_I("Backup " << dbPrefix.Quote() << " to " << folderPath.GetPath().Quote());
 
     // full path to temporal directory in database
@@ -1762,12 +1774,12 @@ void BackupFolder(const TDriver& driver, const TString& database, const TString&
     try {
         if (!schemaOnly && !avoidCopy) {
             // Create temporal folder in database's root directory
-            tmpDbFolder = JoinDatabasePath(database, "~" + temporalBackupPostfix);
+            tmpDbFolder = JoinDatabasePath(canonicalDatabase, "~" + temporalBackupPostfix);
             CreateClusterDirectory(driver, tmpDbFolder, true);
         }
 
         NYql::TIssues issues;
-        BackupFolderImpl(driver, database, dbPrefix, tmpDbFolder, folderPath, exclusionPatterns,
+        BackupFolderImpl(driver, canonicalDatabase, dbPrefix, tmpDbFolder, folderPath, exclusionPatterns,
             schemaOnly, useConsistentCopyTable, avoidCopy, preservePoolKinds, ordered, issues
         );
 

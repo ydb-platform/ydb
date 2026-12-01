@@ -159,14 +159,11 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
             auto& target = ToAdd.emplace_back(TReplication::ETargetKind::Table,
                 std::make_shared<TTargetTable::TTableConfig>(path.first, path.second));
-            if (CdcOwner) {
+            if (CdcOwner && AllowsTopicMirroring()) {
                 target.CdcStreams = result.GetTableDescription().GetChangefeedDescriptions();
                 EraseIf(target.CdcStreams, [](const auto& stream) {
                     return !TTargetCdc::IsUserStream(stream);
                 });
-                if (!target.CdcStreams.empty() && !AllowsTopicMirroring()) {
-                    return RejectTarget(ev->Cookie, "Mirroring changefeeds in GLOBAL replication requires AllowRowForTopicsInGlobal");
-                }
             }
 
             YDB_LOG_INFO("Add target",

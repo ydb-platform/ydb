@@ -472,7 +472,9 @@ void TBlocksDirtyMap::OnBelatedWrite(
         hostsWithSuccessfulWrites.Exclude(hostsWithAllWritesAnswered).Empty());
 
     if (auto item = Inflight.GetValue(pBufferKey)) {
-        item->Value.MarkWritesAnswered(hostsWithAllWritesAnswered);
+        item->Value.OnBelatedWrite(
+            hostsWithSuccessfulWrites,
+            hostsWithAllWritesAnswered);
         return;
     }
 

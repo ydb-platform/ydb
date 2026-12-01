@@ -43,6 +43,52 @@ public:
     }
 };
 
+// Behaves like TDeserializeChunkedArray: every DoGetLocalChunkedArray call stands for one deserialization.
+class TCountingLazyArray: public NKikimr::NArrow::NAccessor::IChunkedArray {
+private:
+    using TBase = NKikimr::NArrow::NAccessor::IChunkedArray;
+    const std::shared_ptr<TBase> Data;
+    const std::shared_ptr<ui32> DeserializeCalls;
+
+    virtual TLocalChunkedArrayAddress DoGetLocalChunkedArray(
+        const std::optional<TCommonChunkAddress>& /*chunkCurrent*/, const ui64 /*position*/) const override {
+        ++*DeserializeCalls;
+        return TLocalChunkedArrayAddress(Data, 0, 0);
+    }
+    virtual TLocalDataAddress DoGetLocalData(
+        const std::optional<TCommonChunkAddress>& /*chunkCurrent*/, const ui64 /*position*/) const override {
+        Y_ABORT("Not implemented");
+    }
+    virtual std::shared_ptr<TBase> DoISlice(const ui32 /*offset*/, const ui32 /*count*/) const override {
+        Y_ABORT("Not implemented");
+    }
+    virtual void DoVisitValues(const TValuesSimpleVisitor& /*visitor*/) const override {
+        Y_ABORT("Not implemented");
+    }
+    virtual ui32 DoGetNullsCount() const override {
+        Y_ABORT("Not implemented");
+    }
+    virtual ui32 DoGetValueRawBytes() const override {
+        Y_ABORT("Not implemented");
+    }
+    virtual std::shared_ptr<arrow::Scalar> DoGetScalar(const ui32 /*index*/) const override {
+        Y_ABORT("Not implemented");
+    }
+    virtual std::optional<ui64> DoGetRawSize() const override {
+        return {};
+    }
+    virtual NKikimr::NArrow::NAccessor::TMinMax DoGetMinMaxScalars() const override {
+        Y_ABORT("Not implemented");
+    }
+
+public:
+    TCountingLazyArray(const std::shared_ptr<TBase>& data, const std::shared_ptr<ui32>& deserializeCalls)
+        : TBase(data->GetRecordsCount(), EType::SerializedChunkedArray, data->GetDataType())
+        , Data(data)
+        , DeserializeCalls(deserializeCalls) {
+    }
+};
+
 }   // namespace
 
 using NKikimr::NArrow::NAccessor::NSubColumns::NTesting::BuildArrayWithStoredPaths;
@@ -316,6 +362,33 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         auto plain = std::make_shared<TTrivialArray>(StringVecToArray({"plain-a", "plain-b"}));
         CheckCompositeValues(std::make_shared<TDictionaryArray>(dictionary, positions), plain,
                              {{0, "dict-a"}, {1, "dict-b"}, {2, "plain-a"}, {3, "plain-b"}});
+    }
+
+    Y_UNIT_TEST(LazyPlainKeyDeserializedOnce) {
+        using namespace NKikimr::NArrow::NAccessor::NSubColumns;
+
+        const auto deserializeCalls = std::make_shared<ui32>(0);
+        auto plain = std::make_shared<TTrivialArray>(StringVecToArray({"a0", std::nullopt, "a2", "a3"}));
+        auto lazy = std::make_shared<TCountingLazyArray>(plain, deserializeCalls);
+
+        auto statsBuilder = TDictStats::MakeBuilder();
+        statsBuilder.Add(TString(R"("a")"), 3, 0, IChunkedArray::EType::Array, EValueType::String);
+        auto stats = statsBuilder.Finish();
+        auto records = std::make_shared<TGeneralContainer>(lazy->GetRecordsCount());
+        records->AddField(stats.GetField(0), lazy).Validate();
+
+        auto iterator = TColumnsData(stats, records).BuildIterator(0);
+        const std::vector<std::pair<ui32, TStringBuf>> expected = {{0, "a0"}, {2, "a2"}, {3, "a3"}};
+        for (const auto& [recordIndex, value] : expected) {
+            UNIT_ASSERT(iterator.IsValid());
+            UNIT_ASSERT_VALUES_EQUAL(iterator.GetCurrentRecordIndex(), recordIndex);
+            const auto actual = iterator.GetValue().GetScalarOptional();
+            UNIT_ASSERT(actual);
+            UNIT_ASSERT_VALUES_EQUAL(*actual, value);
+            iterator.Next();
+        }
+        UNIT_ASSERT(!iterator.IsValid());
+        UNIT_ASSERT_VALUES_EQUAL(*deserializeCalls, 1);
     }
 
     Y_UNIT_TEST(AllNullDictionaryThenPlainCompositeIteratesAndSkips) {

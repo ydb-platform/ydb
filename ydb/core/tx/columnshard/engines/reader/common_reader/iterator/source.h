@@ -99,6 +99,18 @@ public:
     const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TExecutionVisitor>& GetExecutionVisitorVerified() const;
 };
 
+// Shrinks an already granted volume. Growing a granted ticket would skip the limiter queue, so a larger read is a new allocation.
+inline ui64 ShrinkReserveVolume(const ui64 current, const ui64 reservedPart, const ui64 actualPart) {
+    if (actualPart >= reservedPart) {
+        return current;
+    }
+    const ui64 delta = reservedPart - actualPart;
+    if (current < delta) {
+        return current;
+    }
+    return current - delta;
+}
+
 class IDataSource: public ICursorEntity, public NArrow::NSSA::IDataSource {
 public:
     enum class EType {
@@ -164,6 +176,8 @@ protected:
     virtual TConclusionStatus DoApplyPendingFetcher(const NArrow::NSSA::TProcessorContext& context, const ui32 entityId) override;
 
     std::vector<std::shared_ptr<NGroupedMemoryManager::TAllocationGuard>> ResourceGuards;
+    // The latest fetching-stage ticket. The data-slice allocation is registered separately and does not replace it.
+    std::weak_ptr<NGroupedMemoryManager::TAllocationGuard> FetchingAllocationGuard;
     NLWTrace::TOrbit DataSourceOrbit;
     TMonotonic LastProbeTimestamp;
     TMonotonic SourcesAheadQueueEnterTime;
@@ -377,6 +391,22 @@ public:
 
     void RegisterAllocationGuard(const std::shared_ptr<NGroupedMemoryManager::TAllocationGuard>& guard) {
         ResourceGuards.emplace_back(guard);
+    }
+
+    void RememberFetchingAllocation(const std::shared_ptr<NGroupedMemoryManager::TAllocationGuard>& guard) {
+        FetchingAllocationGuard = guard;
+    }
+
+    // Drops the unused part of the header prefetch. Does not increase the ticket.
+    void ShrinkFetchingAllocation(const ui64 reservedPart, const ui64 actualPart) {
+        const auto guard = FetchingAllocationGuard.lock();
+        if (!guard) {
+            return;
+        }
+        const ui64 next = ShrinkReserveVolume(guard->GetMemory(), reservedPart, actualPart);
+        if (next < guard->GetMemory()) {
+            guard->Update(next);
+        }
     }
 
     virtual ui64 GetColumnRawBytes(const std::set<ui32>& columnIds) const = 0;

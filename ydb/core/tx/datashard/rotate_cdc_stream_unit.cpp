@@ -65,7 +65,7 @@ public:
         }
 
         AddSender.Reset(new TEvChangeExchange::TEvAddSender(
-            pathId, newStreamPathId, TEvChangeExchange::TCdcStreamSender{TUserTable::TCdcStream(newStreamDesc), tableInfo->Range}
+            pathId, newStreamPathId, TEvChangeExchange::TCdcStreamSender{tableInfo->Range}
         ));
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);

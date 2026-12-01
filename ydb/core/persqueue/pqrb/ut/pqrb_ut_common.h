@@ -86,6 +86,7 @@ struct TBalancerUpdate {
     TString Database;
     TMaybe<NKikimrPQ::TMirrorPartitionConfig> MirrorFrom;
     absl::flat_hash_map<TString, bool> ReplicateOffsets;
+    absl::flat_hash_map<ui32, NKikimrPQ::ETopicPartitionStatus> PartitionStatuses;
 };
 
 inline ui32 NextBalancerVersion() {
@@ -117,6 +118,9 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
         part->SetGroup(p.second.second);
         part->SetTabletId(p.second.first);
         part->SetStatus(::NKikimrPQ::ETopicPartitionStatus::Active);
+        if (auto it = params.PartitionStatuses.find(p.first); it != params.PartitionStatuses.end()) {
+            part->SetStatus(it->second);
+        }
         if (auto it = params.ParentPartitionIds.find(p.first); it != params.ParentPartitionIds.end()) {
             for (auto parent : it->second) {
                 part->AddParentPartitionIds(parent);
@@ -130,7 +134,7 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
 
         tabletIds.insert(p.second.first);
         auto* pp = record.MutableTabletConfig()->AddPartitions();
-        pp->SetStatus(::NKikimrPQ::ETopicPartitionStatus::Active);
+        pp->SetStatus(part->GetStatus());
     }
     for (auto tabletId : params.ExtraTablets) {
         tabletIds.insert(tabletId);

@@ -183,7 +183,7 @@ class TPersQueueReadBalancer : public TActor<TPersQueueReadBalancer>,
     bool IsReplicationConfigReady(const NKikimrPQ::TPQTabletConfig& config) const;
     void TryApplyReplicationConfig(const TActorContext& ctx);
     NKikimrPQ::TPQTabletConfig PrepareReplicationConfig(const NKikimrPQ::TPQTabletConfig& sourceConfig) const;
-    void ApplyReplicationConfig(const NKikimrPQ::TPQTabletConfig& config, const TActorContext& ctx);
+    void ApplyReplicationConfig(NKikimrPQ::TPQTabletConfig config, const TActorContext& ctx);
     void Handle(TPartitionScaleRequest::TEvPartitionScaleRequestDone::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvMirrorTopicDescription::TPtr& ev, const TActorContext& ctx);
 

@@ -162,9 +162,11 @@ def _YA_TOOLS_CONF(unit: ymake.Unit, conf_dir: str, *tools: str):
             formula = DEFAULT_FORMULA_PATH_TMPL.format(tool_name)
         add_formula(formula, 'tool config "{}"'.format(tool_file))
 
-    tier_file = conf_abs_path + "/tools/internal/tiers.json"
-    if os.path.isfile(tier_file):
-        add_resource_file(tier_file)
+    special_files = ["tools/internal/tiers.json", "tools/internal/bst-registry.json"]
+    for file in special_files:
+        path = "/".join([conf_abs_path, file])
+        if os.path.isfile(path):
+            add_resource_file(path)
 
     tool_files = []
     if tools:

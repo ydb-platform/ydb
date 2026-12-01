@@ -518,6 +518,15 @@ protected:
     TResourceRawValues TotalRawResourceValues = {};
     TResourceNormalizedValues TotalNormalizedResourceValues = {};
     TInstant LastResourceChangeReaction;
+    void ReactToResourceChange();
+
+    struct TLoadSideEffects : TSideEffects {
+        bool WaitQueueRequested = false;
+        bool ResourceReactionRequested = false;
+        bool LocalSettingsChanged = false;
+    };
+    // Set only while executing a load attempt so shared helpers can defer notifications.
+    TLoadSideEffects* LoadSideEffects = nullptr;
     //TDuration ResourceChangeReactionPeriod = TDuration::Seconds(10);
     TVector<ISubActor*> SubActors;
     TResourceProfilesPtr ResourceProfiles;
@@ -697,6 +706,7 @@ protected:
     void HandleInit(TEvPrivate::TEvProcessBootQueue::TPtr&);
     void Handle(TEvPrivate::TEvProcessBootQueue::TPtr&);
     void Handle(TEvPrivate::TEvProcessPileDrains::TPtr&);
+    void HandleInit(TEvPrivate::TEvProcessPileDrains::TPtr&);
     void Handle(TEvPrivate::TEvPostponeProcessBootQueue::TPtr&);
     void Handle(TEvPrivate::TEvProcessDisconnectNode::TPtr&);
     void HandleInit(TEvPrivate::TEvProcessTabletBalancer::TPtr&);

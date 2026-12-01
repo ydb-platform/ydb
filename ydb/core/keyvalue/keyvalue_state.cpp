@@ -11,7 +11,7 @@
 #include <ydb/core/mind/local.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/core/tablet/tablet_metrics.h>
-#include <ydb/core/util/stlog.h>
+#include <ydb/library/actors/core/log.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <yql/essentials/core/issue/yql_issue.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>

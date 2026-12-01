@@ -3202,6 +3202,65 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
     }
 
+    Y_UNIT_TEST(PersistentBufferEraseDuringInflightReadRemovesReadEntryOnce) {
+        TTestContext ctx;
+        auto router = std::make_shared<TScriptedUringClient>(ctx);
+        NDDisk::TPersistentBufferFormat format;
+        format.MaxInMemoryCache = 0;
+        format.MinFreeSectorsReserve = 0;
+        format.EnableWritesBatching = false;
+        const TDiskHandle disk = ctx.RegisterDDisk(97, 1, format);
+        // Disable the cache so the read reaches the router and stays in flight.
+        ctx.BootstrapDDisk(disk, TTestContext::ChunkSize, MinChunksReserved, nullptr, 0, {}, nullptr, router);
+        const auto creds = ConnectPersistentBufferWithUring(ctx, disk, *router, 907, 1);
+        const NDDisk::TBlockSelector selector(0, 0, BlockSize);
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+            creds, selector, 1, NDDisk::TWriteInstruction(0));
+        write->AddPayloadThenChecksum(MakeAlignedRope(MakeData('P', selector.Size)));
+        SendToDDisk(ctx, disk.PBServiceId, write.release());
+        router->CompleteSuccessfully(WaitSubmittedUring(ctx, disk, *router));
+        AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+
+        SendToDDisk(ctx, disk.PBServiceId,
+            new NDDisk::TEvReadPersistentBuffer(creds, selector, 1, 1, {true}), 100);
+        auto* read = WaitSubmittedUring(ctx, disk, *router);
+        UNIT_ASSERT_VALUES_EQUAL(router->Outstanding.load(), 1);
+
+        // Erase the record while its disk read is still in flight.
+        SendToDDisk(ctx, disk.PBServiceId,
+            new NDDisk::TEvBatchErasePersistentBuffer(creds, {{1, 1}}), 101);
+        auto* erase = WaitSubmittedUring(ctx, disk, *router);
+        UNIT_ASSERT_VALUES_EQUAL(router->Outstanding.load(), 2);
+        router->CompleteSuccessfully(erase);
+
+        const auto readResult = WaitFromDDisk<NDDisk::TEvReadPersistentBufferResult>(ctx);
+        AssertStatus(readResult, TReplyStatus::MISSING_RECORD);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->Cookie, 100);
+        const auto eraseResult = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);
+        AssertStatus(eraseResult, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(eraseResult->Cookie, 101);
+
+        const auto actorId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
+        UNIT_ASSERT(ctx.Runtime.WrapInActorContext(actorId, [](IActor* actor) {
+            auto& pb = *static_cast<NDDisk::TDDiskActor*>(actor);
+            // Both the read and the erase entries are gone, each removed exactly once.
+            UNIT_ASSERT_VALUES_EQUAL(pb.PersistentBufferDiskOperationInflight.size(), 0);
+        }));
+
+        // The late completion of the abandoned read must be ignored.
+        memset(const_cast<void*>(read->GetIovBase()), 0, read->GetOperationBytes());
+        router->CompleteSuccessfully(read);
+        UNIT_ASSERT_VALUES_EQUAL(router->Outstanding.load(), 0);
+
+        // The abandoned read's completion is queued before this read, so it is handled first;
+        // if it were not ignored, it would produce a second reply for cookie 100 ahead of this one.
+        SendToDDisk(ctx, disk.PBServiceId,
+            new NDDisk::TEvReadPersistentBuffer(creds, selector, 1, 1, {true}), 102);
+        const auto nextResult = WaitFromDDisk<NDDisk::TEvReadPersistentBufferResult>(ctx);
+        AssertStatus(nextResult, TReplyStatus::MISSING_RECORD);
+        UNIT_ASSERT_VALUES_EQUAL(nextResult->Cookie, 102);
+    }
+
     Y_UNIT_TEST(StoppingUringDoesNotRetryCriticalError) {
         TTestContext ctx;
         NDDisk::NTesting::IgnoreShutdownChunkForget(ctx.Runtime);
@@ -3861,6 +3920,37 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto remove = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
         ctx.SendPDiskResponse(disk, *remove, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
+    }
+
+    // https://github.com/ydb-platform/ydb/issues/60344
+    // A persistent buffer may own more chunks than the configured MaxChunks (e.g. MaxChunks was lowered
+    // across a restart, or InitChunks > MaxChunks). The free space must stay in [0, 1] and the erase
+    // reply must not abort the process.
+    Y_UNIT_TEST(PersistentBufferFreeSpaceWhenOwnedChunksExceedMaxChunks) {
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat format;
+        format.MaxChunks = 2;
+        format.InitChunks = PersistentBufferInitChunks;
+        UNIT_ASSERT(format.MaxChunks < format.InitChunks);
+        const auto disk = ctx.CreateDDisk(96, 1, format);
+        const auto creds = Connect(ctx, disk.PBServiceId, 100, 1);
+        const auto actorId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
+
+        SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvErasePersistentBuffer(creds, 10));
+        auto erase = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        ctx.SendPDiskResponse(disk, *erase, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        auto reply = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);
+        AssertStatus(reply, TReplyStatus::OK);
+        UNIT_ASSERT(reply->Get()->Record.HasFreeSpace());
+        UNIT_ASSERT_GE(reply->Get()->Record.GetFreeSpace(), 0.0);
+        UNIT_ASSERT_LE(reply->Get()->Record.GetFreeSpace(), 1.0);
+
+        // Make sure the scenario really covers the bug: more chunks owned than MaxChunks allows.
+        UNIT_ASSERT(ctx.Runtime.WrapInActorContext(actorId, [](IActor* actor) {
+            auto* ddisk = static_cast<NDDisk::TDDiskActor*>(actor);
+            UNIT_ASSERT_GT(ddisk->PersistentBufferSpaceAllocator.OwnedChunks.size(),
+                ddisk->PersistentBufferFormat.MaxChunks);
+        }));
     }
 
     Y_UNIT_TEST(PoisonFailsReservationWaitersBeforeGone) {

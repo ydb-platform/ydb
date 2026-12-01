@@ -466,9 +466,8 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
         dbRestorePath = Join('/', databasePath, dbRestorePath);
     }
 
-    if (const auto normalizedPath = NormalizePath(dbRestorePath); !normalizedPath.empty()) {
-        dbRestorePath = normalizedPath;
-    }
+    const TString normalizedPath = NormalizePath(dbRestorePath);
+    dbRestorePath = normalizedPath.empty() && dbRestorePath.StartsWith('/') ? "/" : normalizedPath;
 
     // Find first existing path on the way from the dbRestorePath to the root of the cluster.
     TPathSplitUnix dbPathSplit(dbRestorePath);

@@ -4,6 +4,9 @@
 #include <ydb/library/backup/util.h>
 #include <ydb/public/lib/ydb_cli/dump/util/util.h>
 
+#include <util/generic/algorithm.h>
+#include <util/string/split.h>
+
 namespace NYdb::NDump {
 
 TDumpClient::TDumpClient(const TDriver& driver, const std::shared_ptr<TLog>& log)
@@ -13,8 +16,7 @@ TDumpClient::TDumpClient(const TDriver& driver, const std::shared_ptr<TLog>& log
 }
 
 TDumpResult TDumpClient::Dump(const TString& dbPath, const TString& fsPath, const TDumpSettings& settings) {
-    if (dbPath.empty() || dbPath == ".." || dbPath.StartsWith("../")
-        || dbPath.EndsWith("/..") || dbPath.Contains("/../")) {
+    if (dbPath.empty() || AnyOf(StringSplitter(dbPath).Split('/'), [](TStringBuf part) { return part == ".."; })) {
         return Result<TDumpResult>(EStatus::BAD_REQUEST, "Dump source must not be empty or contain '..' path components");
     }
     try {

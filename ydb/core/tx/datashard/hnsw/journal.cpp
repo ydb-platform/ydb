@@ -37,6 +37,9 @@ namespace NKikimr::NDataShard {
         TSnapshotHeader header;
         header.SetKind(TSnapshotHeader::JOURNAL);
         header.SetEntryCount(Changes.size());
+        if (!LowerReadVersion.IsMin()) {
+            LowerReadVersion.ToProto(header.MutableJournalLowerReadVersion());
+        }
         WriteHeader(output, std::move(header));
         for (const auto& change : Changes) {
             WriteBytes(output, change.Key);
@@ -53,12 +56,14 @@ namespace NKikimr::NDataShard {
     std::shared_ptr<THnswJournalSnapshot> THnswJournalSnapshot::Load(std::istream& source, ui64 budget) {
         NHnswSerialization::TSnapshotStreamBuf buffer(source.rdbuf());
         std::istream input(&buffer);
-        const auto count = ReadHeader(input, TSnapshotHeader::JOURNAL).GetEntryCount();
+        const auto header = ReadHeader(input, TSnapshotHeader::JOURNAL);
+        const auto count = header.GetEntryCount();
         if (count > budget / sizeof(TChange)) {
             ythrow yexception() << "HNSW journal exceeds memory budget";
         }
         budget -= count * sizeof(TChange);
         auto result = std::make_shared<THnswJournalSnapshot>();
+        result->LowerReadVersion = TRowVersion::FromProto(header.GetJournalLowerReadVersion());
         result->Changes.reserve(count);
         for (ui64 i = 0; i < count; ++i) {
             TChange change;

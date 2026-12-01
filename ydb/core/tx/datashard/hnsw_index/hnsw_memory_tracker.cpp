@@ -11,11 +11,14 @@ namespace NKikimr::NDataShard {
         : GrowthHeadroom(growthHeadroom)
     {}
 
-    void THnswCacheMemoryTracker::Request(ui64 bytes, ui64 owner) {
+    void THnswCacheMemoryTracker::Request(ui64 bytes, ui64 owner, bool failedAdmission) {
         std::lock_guard guard(Mutex);
         auto& account = Accounts[owner];
         ExcessDemand -= account.GetExcessDemand();
         account.Demand = Max(account.Demand, bytes);
+        if (failedAdmission) {
+            account.FailedDemand = bytes;
+        }
         ExcessDemand += account.GetExcessDemand();
         Report();
     }

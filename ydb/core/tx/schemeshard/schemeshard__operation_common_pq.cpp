@@ -29,18 +29,6 @@ void ParsePQTabletConfig(NKikimrPQ::TPQTabletConfig& config,
     }
 }
 
-bool SanitizeCdcReplication(NKikimrPQ::TPQTabletConfig& config, bool allowCdcReplication) {
-    if (!config.GetCdcReplication()) {
-        return false;
-    }
-    if (allowCdcReplication && !config.GetReplicationSourceConsumer().empty()) {
-        return false;
-    }
-
-    config.ClearCdcReplication();
-    return true;
-}
-
 void FillPartition(NKikimrPQ::TPQTabletConfig::TPartition& partition, const TTopicTabletInfo::TTopicPartitionInfo* pq, ui64 tabletId) {
     partition.SetPartitionId(pq->PqId);
     partition.SetCreateVersion(pq->CreateVersion);
@@ -512,21 +500,11 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
     TString databasePath = TPath::Init(context.SS->RootPathId(), context.SS).PathString();
     auto topicPath = TPath::Init(txState->TargetPathId, context.SS);
 
-    const bool create = txState->TxType == TTxState::TxCreatePQGroup;
-    const bool cdcTopic = topicPath.Parent().IsCdcStream();
-    {
-        NKikimrPQ::TPQTabletConfig config;
-        ParsePQTabletConfig(config, *pqGroup);
-        if (SanitizeCdcReplication(config, cdcTopic && !create)) {
-            Y_PROTOBUF_SUPPRESS_NODISCARD config.SerializeToString(&pqGroup->AlterData->TabletConfig);
-        }
-    }
-
     const auto& keyTypes = (pqGroup->AlterData ? pqGroup->AlterData : pqGroup)->KeySchema;
     NKikimrPQ::TBootstrapConfig bootstrapConfig;
     TVector<TSerializedCellVec> sourceBounds;
     bool keyRangeHeartbeats = false;
-    if (create && cdcTopic) {
+    if (txState->TxType == TTxState::TxCreatePQGroup && topicPath.Parent().IsCdcStream()) {
         auto tablePath = topicPath.Parent().Parent(); // table/cdc_stream/topic
         Y_ABORT_UNLESS(tablePath.IsResolved());
 
@@ -884,10 +862,8 @@ void TPropose::PersistState(const TTxState& txState,
 
     TTopicInfo::TPtr pqGroup = context.SS->Topics.at(PathId);
 
+    NKikimrPQ::TPQTabletConfig tabletConfig = pqGroup->GetTabletConfig();
     NKikimrPQ::TPQTabletConfig newTabletConfig = pqGroup->AlterData->GetTabletConfig();
-    const bool allowCdcReplication = txState.TxType == TTxState::TxAlterPQGroup
-        && context.SS->PathsById.at(Path->ParentPathId)->IsCdcStream();
-    bool configChanged = SanitizeCdcReplication(newTabletConfig, allowCdcReplication);
 
     // Only an alter can back-fill an Id on a pre-existing topic. A create always stamps the
     // sentinel TxStep = 0 in CreatePersQueueGroup, so never touch it here.
@@ -897,9 +873,6 @@ void TPropose::PersistState(const TTxState& txState,
         // The Id is filled by this alter transaction: remember the exact plan step so
         // writers keep the name-keyed fallback during the transition window.
         newTabletConfig.MutableId()->SetTxStep(ui64(txState.PlanStep));
-        configChanged = true;
-    }
-    if (configChanged) {
         Y_PROTOBUF_SUPPRESS_NODISCARD newTabletConfig.SerializeToString(&pqGroup->AlterData->TabletConfig);
     }
 

@@ -2728,6 +2728,7 @@ message TSecretSchemaOp {
     // However, this field is supposed to be resolved at KQP to the actual value and be cleared.
     // Schemeshard always uses secret's value from the Value field and asserts that the ValueParamName field is empty.
     optional string ValueParamName = 4;
+    // Internal setting for replication to switch a secret between NONE and READ_ONLY.
     optional TSecretDescription.EMode Mode = 5;
 }
 

@@ -1,4 +1,5 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <util/string/hex.h>
 
@@ -93,6 +94,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
             {{EStatus::StatusPreconditionFailed}});
         TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "replacement")",
             {{EStatus::StatusPreconditionFailed}});
+        TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", R"(Name: "secret")");
+        env.TestWaitNotification(runtime, txId);
         TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" InheritPermissions: false)");
         env.TestWaitNotification(runtime, txId);
 
@@ -104,9 +107,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         const auto path = DescribePathWithSecretValue(runtime, "/MyRoot/secret").GetPathDescription();
         const auto& secret = path.GetSecretDescription();
         UNIT_ASSERT(secret.HasMode());
-        UNIT_ASSERT_VALUES_EQUAL(secret.GetMode(), NKikimrSchemeOp::TSecretDescription::READ_ONLY);
+        UNIT_ASSERT(secret.GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
         UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), "initial");
-        UNIT_ASSERT_VALUES_EQUAL(secret.GetVersion(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetVersion(), 2);
         UNIT_ASSERT_VALUES_EQUAL(path.GetSelf().GetOwner(), "new-owner");
         UNIT_ASSERT(NACLib::TACL(path.GetSelf().GetACL()).GetInterruptInheritance());
         const TSecurityObject security(path.GetSelf().GetOwner(), path.GetSelf().GetEffectiveACL(), false);
@@ -115,6 +118,39 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         TestDropSecret(runtime, ++txId, "/MyRoot", "secret");
         env.TestWaitNotification(runtime, txId);
         TestLs(runtime, "/MyRoot/secret", false, NLs::PathNotExist);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadOnlySecretWithEmptyValue, ExplicitValue) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateSecret(runtime, ++txId, "/MyRoot", ExplicitValue
+            ? R"(Name: "secret" Mode: READ_ONLY Value: "")"
+            : R"(Name: "secret" Mode: READ_ONLY)");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto created = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        TestDescribeResult(created, {NLs::Finished, NLs::IsSecret});
+        const auto& secret = created.GetPathDescription().GetSecretDescription();
+        UNIT_ASSERT(secret.HasMode());
+        UNIT_ASSERT(secret.GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
+        UNIT_ASSERT(secret.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), "");
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetVersion(), 0);
+
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "new-value")",
+            {{EStatus::StatusPreconditionFailed}});
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Mode: NONE)");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto unlocked = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        const auto& updated = unlocked.GetPathDescription().GetSecretDescription();
+        UNIT_ASSERT(updated.HasMode());
+        UNIT_ASSERT(updated.GetMode() == NKikimrSchemeOp::TSecretDescription::NONE);
+        UNIT_ASSERT(updated.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetValue(), "");
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetVersion(), 1);
     }
 
     Y_UNIT_TEST(AlterSecretUsesCurrentMode) {
@@ -132,7 +168,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
             R"(Name: "secret" Mode: NONE Value: "" InheritPermissions: true)", {{EStatus::StatusPreconditionFailed}});
         const auto locked = DescribePathWithSecretValue(runtime, "/MyRoot/secret").GetPathDescription();
         UNIT_ASSERT(locked.GetSecretDescription().HasMode());
-        UNIT_ASSERT_VALUES_EQUAL(locked.GetSecretDescription().GetMode(), NKikimrSchemeOp::TSecretDescription::READ_ONLY);
+        UNIT_ASSERT(locked.GetSecretDescription().GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
         UNIT_ASSERT_VALUES_EQUAL(locked.GetSecretDescription().GetValue(), "replicated");
         UNIT_ASSERT_VALUES_EQUAL(locked.GetSecretDescription().GetVersion(), 1);
         UNIT_ASSERT(NACLib::TACL(locked.GetSelf().GetACL()).GetInterruptInheritance());
@@ -144,7 +180,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         const auto path = DescribePathWithSecretValue(runtime, "/MyRoot/secret").GetPathDescription();
         const auto& secret = path.GetSecretDescription();
         UNIT_ASSERT(secret.HasMode());
-        UNIT_ASSERT_VALUES_EQUAL(secret.GetMode(), NKikimrSchemeOp::TSecretDescription::NONE);
+        UNIT_ASSERT(secret.GetMode() == NKikimrSchemeOp::TSecretDescription::NONE);
         UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), "replicated");
         UNIT_ASSERT(path.GetSelf().GetACL().empty());
 
@@ -177,7 +213,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
             ExpectEqualSecretDescription(describeResult, "test-secret", "test-value", 0);
             const auto& path = describeResult.GetPathDescription();
             UNIT_ASSERT(path.GetSecretDescription().HasMode());
-            UNIT_ASSERT_VALUES_EQUAL(path.GetSecretDescription().GetMode(), NKikimrSchemeOp::TSecretDescription::NONE);
+            UNIT_ASSERT(path.GetSecretDescription().GetMode() == NKikimrSchemeOp::TSecretDescription::NONE);
 
             // Reboot with a description persisted before the Mode field existed.
             auto legacy = path.GetSecretDescription();
@@ -198,7 +234,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
             ExpectEqualSecretDescription(describeResult, "test-secret", "test-value", 0);
             const auto& secret = describeResult.GetPathDescription().GetSecretDescription();
             UNIT_ASSERT(secret.HasMode());
-            UNIT_ASSERT_VALUES_EQUAL(secret.GetMode(), NKikimrSchemeOp::TSecretDescription::NONE);
+            UNIT_ASSERT(secret.GetMode() == NKikimrSchemeOp::TSecretDescription::NONE);
         }
     }
 

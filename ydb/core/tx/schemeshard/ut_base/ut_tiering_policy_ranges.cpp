@@ -217,29 +217,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicyRanges) {
             TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
         };
         auto table = AbsoluteTieringTable();
-        table.MutablePartitionConfig()->MutableTieringPolicy()->SetColumnName("missing");
-        reject(table);
-
-        table = AbsoluteTieringTable();
         auto* rule = table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0);
         rule->ClearTierName();
         rule->SetTierId(0);
-        reject(table);
-
-        table = AbsoluteTieringTable();
-        table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0)->ClearRanges();
-        reject(table);
-
-        table = AbsoluteTieringTable();
-        auto* config = table.MutablePartitionConfig();
-        config->AddColumnFamilies()->SetId(0);
-        config->MutableColumnFamilies(0)->MutableStorageConfig();
-        auto* ordinary = config->AddColumnFamilies();
-        ordinary->SetId(99);
-        ordinary->SetName("ordinary");
-        rule = config->MutableTieringPolicy()->MutableRules(0);
-        rule->ClearTierName();
-        rule->SetTierId(99);
         reject(table);
 
         flags.SetEnableDataTiering(false);

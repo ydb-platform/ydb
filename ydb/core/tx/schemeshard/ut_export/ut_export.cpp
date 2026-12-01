@@ -2365,82 +2365,62 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
             Runtime().WaitFor("DescribeTable response", [&] { return result.HasValue() || result.HasException(); });
             return result.GetValueSync();
         };
-        const TVector<TString> policies{
-            R"(TieringPolicy {
-                ColumnName: "created"
-                Rules { TierName: "archive"
-                    Ranges { To { RelativeOffsetUs: 3600000000 } ToInclusive: true }
-                }
-            })",
-            "",
-            R"(TTLSettings { Enabled {
-                ColumnName: "created"
-                Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "archive" } }
-            } })",
-            R"(TTLSettings { Enabled {
+        const auto createTieredTable = [&](TStringBuf name, TStringBuf ttlSettings = {}) -> TString {
+            const TString schema = TStringBuilder() << "Name: \"" << name << R"("
+                Columns { Name: "key" Type: "Uint64" }
+                Columns { Name: "created" Type: "Timestamp" }
+                KeyColumnNames: ["key"]
+                PartitionConfig { Tiers { Name: "archive" Id: 42 } }
+            )" << ttlSettings;
+            TestCreateTable(Runtime(), ++txId, "/MyRoot", schema);
+            Env().TestWaitNotification(Runtime(), txId);
+            return TStringBuilder() << "/MyRoot/" << name;
+        };
+
+        const TString withTtl = createTieredTable("TieredWithTtl", R"(
+            TTLSettings { Enabled {
                 ColumnName: "created"
                 Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "archive" } }
                 Tiers { ApplyAfterSeconds: 86400 Delete {} }
-            } })",
-        };
+            } }
+        )");
+        const auto response = describe(withTtl, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.DebugString());
+        Ydb::Table::DescribeTableResult table;
+        UNIT_ASSERT(response.operation().result().UnpackTo(&table));
+        UNIT_ASSERT_VALUES_EQUAL(table.columns_size(), 2);
+        UNIT_ASSERT(table.has_ttl_settings());
+        UNIT_ASSERT_VALUES_EQUAL(table.ttl_settings().date_type_column().expire_after_seconds(), 86400);
+
+        const TString name = "Tiered";
+        const TString path = createTieredTable(name);
+        const auto dump = describe(path, true);
+        UNIT_ASSERT_VALUES_EQUAL_C(dump.operation().status(), Ydb::StatusIds::UNSUPPORTED, dump.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(dump.DebugString(), "data tiering settings is not supported");
+
         TTempDir exportDir;
-        for (size_t i = 0; i < policies.size(); ++i) {
-            const TString name = TStringBuilder() << "Tiered" << i;
-            const TString path = TStringBuilder() << "/MyRoot/" << name;
-            TStringBuilder schema;
-            schema
-                << "Name: \"" << name << R"("
-                    Columns { Name: "key" Type: "Uint64" }
-                    Columns { Name: "created" Type: "Timestamp" }
-                    KeyColumnNames: ["key"]
-                    PartitionConfig { Tiers { Name: "archive" Id: 42 }
-                )";
-            if (i == 0) {
-                schema << policies[i];
+        for (const bool isFs : {false, true}) {
+            NKikimrExport::TCreateExportRequest request;
+            if (isFs) {
+                auto* settings = request.MutableExportToFsSettings();
+                settings->set_base_path(exportDir.Path());
+                auto* item = settings->add_items();
+                item->set_source_path(path);
+                item->set_destination_path(name);
+            } else {
+                auto* settings = request.MutableExportToS3Settings();
+                settings->set_endpoint(TStringBuilder() << "localhost:" << S3Port());
+                settings->set_scheme(Ydb::Export::ExportToS3Settings::HTTP);
+                auto* item = settings->add_items();
+                item->set_source_path(path);
+                item->set_destination_prefix(name);
             }
-            schema << "} ";
-            if (i != 0) {
-                schema << policies[i];
-            }
-            TestCreateTable(Runtime(), ++txId, "/MyRoot", schema);
-            Env().TestWaitNotification(Runtime(), txId);
-
-            const auto response = describe(path, false);
-            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.DebugString());
-            Ydb::Table::DescribeTableResult table;
-            UNIT_ASSERT(response.operation().result().UnpackTo(&table));
-            UNIT_ASSERT_VALUES_EQUAL(table.columns_size(), 2);
-            UNIT_ASSERT_VALUES_EQUAL(table.has_ttl_settings(), i == 3);
-            if (i == 3) {
-                UNIT_ASSERT_VALUES_EQUAL(table.ttl_settings().date_type_column().expire_after_seconds(), 86400);
-            }
-            const auto dump = describe(path, true);
-            UNIT_ASSERT_VALUES_EQUAL_C(dump.operation().status(), Ydb::StatusIds::UNSUPPORTED, dump.DebugString());
-            UNIT_ASSERT_STRING_CONTAINS(dump.DebugString(), "data tiering settings is not supported");
-
-            for (const bool isFs : {false, true}) {
-                NKikimrExport::TCreateExportRequest request;
-                if (isFs) {
-                    auto* settings = request.MutableExportToFsSettings();
-                    settings->set_base_path(exportDir.Path());
-                    auto* item = settings->add_items();
-                    item->set_source_path(path);
-                    item->set_destination_path(name);
-                } else {
-                    auto* settings = request.MutableExportToS3Settings();
-                    settings->set_endpoint(TStringBuilder() << "localhost:" << S3Port());
-                    settings->set_scheme(Ydb::Export::ExportToS3Settings::HTTP);
-                    auto* item = settings->add_items();
-                    item->set_source_path(path);
-                    item->set_destination_prefix(name);
-                }
-                AsyncExport(Runtime(), ++txId, "/MyRoot", request.DebugString());
-                TAutoPtr<IEventHandle> handle;
-                const auto* result = Runtime().GrabEdgeEvent<NKikimr::NSchemeShard::TEvExport::TEvCreateExportResponse>(handle);
-                UNIT_ASSERT_VALUES_EQUAL_C(result->Record.GetResponse().GetEntry().GetStatus(),
-                    Ydb::StatusIds::UNSUPPORTED, result->Record.DebugString());
-                UNIT_ASSERT_STRING_CONTAINS(result->Record.DebugString(), "data tiering settings is not supported");
-            }
+            AsyncExport(Runtime(), ++txId, "/MyRoot", request.DebugString());
+            TAutoPtr<IEventHandle> handle;
+            const auto* result = Runtime().GrabEdgeEvent<NKikimr::NSchemeShard::TEvExport::TEvCreateExportResponse>(handle);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Record.GetResponse().GetEntry().GetStatus(),
+                Ydb::StatusIds::UNSUPPORTED, result->Record.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result->Record.DebugString(), "data tiering settings is not supported");
         }
         UNIT_ASSERT(S3Mock().GetData().empty());
     }

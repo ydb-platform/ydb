@@ -102,20 +102,32 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCreateParams(config, nullptr, false, error), error);
     }
 
-    Y_UNIT_TEST(IndexImplTableDropsTierIdsOfExcludedFamilies) {
+    Y_UNIT_TEST_FLAG(IndexImplTableDropsTierIdsOfExcludedFamilies, NamedTier) {
         auto base = MakeCompactionTierConfig();
-        AddCompactionTierFamily(base);
-        base.MutableCompactionPolicy()->MutableGeneration(0)->SetTierId(0);
+        if constexpr (NamedTier) {
+            base.ClearColumnFamilies();
+            auto* tier = base.AddTiers();
+            tier->SetName("archive");
+            tier->SetId(42);
+        } else {
+            AddCompactionTierFamily(base);
+            base.MutableCompactionPolicy()->MutableGeneration(0)->SetTierId(0);
+        }
         AppendCompactionTierGeneration(base, 42);
+        base.MutableCompactionPolicy()->MutableGeneration(1)->SetCountToCompact(17);
+        const auto original = base.SerializeAsString();
 
         const auto index = NTableIndex::CalcVectorKmeansTreeLevelImplTableDesc(base, {});
         const auto& indexConfig = index.GetPartitionConfig();
-        UNIT_ASSERT_VALUES_EQUAL(indexConfig.ColumnFamiliesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(indexConfig.GetColumnFamilies(0).GetId(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(indexConfig.TiersSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(indexConfig.ColumnFamiliesSize(), NamedTier ? 0 : 1);
+        if constexpr (!NamedTier) {
+            UNIT_ASSERT_VALUES_EQUAL(indexConfig.GetColumnFamilies(0).GetId(), 0u);
+        }
         auto expected = base.GetCompactionPolicy();
         expected.MutableGeneration(1)->ClearTierId();
         UNIT_ASSERT_VALUES_EQUAL(indexConfig.GetCompactionPolicy().DebugString(), expected.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(base.GetCompactionPolicy().GetGeneration(1).GetTierId(), 42u);
+        UNIT_ASSERT_VALUES_EQUAL(base.SerializeAsString(), original);
         TString error;
         UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCreateParams(indexConfig, nullptr, false, error), error);
     }
@@ -307,25 +319,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         return policy;
     }
 
-    Y_UNIT_TEST(IndexImplTableDoesNotInheritNamedTierBindings) {
-        NKikimrSchemeOp::TPartitionConfig table;
-        auto* tier = table.AddTiers();
-        tier->SetName("archive");
-        tier->SetId(42);
-        auto* policy = table.MutableCompactionPolicy();
-        *policy = CompactionPolicyWithGenerationIds({0, 1});
-        policy->MutableGeneration(1)->SetTierId(42);
-        policy->MutableGeneration(1)->SetCountToCompact(17);
-
-        const auto index = NTableIndex::CalcVectorKmeansTreeLevelImplTableDesc(table, {});
-        const auto& indexConfig = index.GetPartitionConfig();
-        UNIT_ASSERT_VALUES_EQUAL(indexConfig.TiersSize(), 0);
-        auto expectedPolicy = *policy;
-        expectedPolicy.MutableGeneration(1)->ClearTierId();
-        UNIT_ASSERT_VALUES_EQUAL(indexConfig.GetCompactionPolicy().DebugString(), expectedPolicy.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(policy->GetGeneration(1).GetTierId(), 42u);
-    }
-
     Y_UNIT_TEST(CompactionPolicyRejectsInvalidGenerationIds) {
         struct TCase {
             TVector<std::optional<ui32>> Ids;
@@ -506,16 +499,17 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
 
     Y_UNIT_TEST(MaxTiersLimitsCreateAndAlter) {
         TTieringPolicyTestEnv env;
-        UNIT_ASSERT_VALUES_EQUAL(env.Limits.MaxTiers, 36u);
+        const auto limit = env.Limits.MaxTiers;
+        UNIT_ASSERT_VALUES_EQUAL(limit, 36u);
         auto table = MakeTieringPolicyTable();
-        for (ui32 index = table.GetPartitionConfig().TiersSize(); index < env.Limits.MaxTiers; ++index) {
+        for (ui32 index = table.GetPartitionConfig().TiersSize(); index < limit; ++index) {
             auto* tier = table.MutablePartitionConfig()->AddTiers();
             tier->SetName(TStringBuilder() << "tier" << index);
             tier->SetId(100 + index);
         }
         auto prepared = env.Prepare(table);
         UNIT_ASSERT_C(prepared, env.Error);
-        UNIT_ASSERT_VALUES_EQUAL(prepared->PartitionConfigFull().TiersSize(), 36);
+        UNIT_ASSERT_VALUES_EQUAL(prepared->PartitionConfigFull().TiersSize(), limit);
         TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
         const auto original = source->PartitionConfig().SerializeAsString();
 
@@ -524,33 +518,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         extra->SetName("extra");
         extra->SetId(999);
         UNIT_ASSERT(!env.Prepare(tooMany));
-        UNIT_ASSERT(!env.Error.empty());
+        UNIT_ASSERT_STRING_CONTAINS(env.Error, "Too many tiers");
 
         NKikimrSchemeOp::TTableDescription alter;
         alter.SetName("Table");
         alter.MutablePartitionConfig()->AddTiers()->CopyFrom(*extra);
         UNIT_ASSERT(!env.Prepare(alter, source));
-        UNIT_ASSERT(!env.Error.empty());
-        UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), original);
-    }
-
-    Y_UNIT_TEST(MaxTiersAllowsUpdatesAndExcludesDefaultAlias) {
-        TTieringPolicyTestEnv env;
-        env.Limits.MaxTiers = 2;
-        auto table = MakeTieringPolicyTable();
-        auto prepared = env.Prepare(table);
-        UNIT_ASSERT_C(prepared, env.Error);
-        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
-        UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().TiersSize(), 2);
-        const auto original = source->PartitionConfig().SerializeAsString();
-
-        NKikimrSchemeOp::TTableDescription alter;
-        alter.SetName("Table");
-        auto* extra = alter.MutablePartitionConfig()->AddTiers();
-        extra->SetName("extra");
-        extra->SetId(99);
-        UNIT_ASSERT(!env.Prepare(alter, source));
-        UNIT_ASSERT(!env.Error.empty());
+        UNIT_ASSERT_STRING_CONTAINS(env.Error, "Too many tiers");
         UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), original);
 
         alter.MutablePartitionConfig()->ClearTiers();
@@ -559,7 +533,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         existing->SetCodec(NKikimrSchemeOp::ColumnCodecLZ4);
         const auto changed = env.Prepare(alter, source);
         UNIT_ASSERT_C(changed, env.Error);
-        UNIT_ASSERT_VALUES_EQUAL(changed->PartitionConfigFull().TiersSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(changed->PartitionConfigFull().TiersSize(), limit);
         const auto& archive = changed->PartitionConfigFull().GetTiers(1);
         UNIT_ASSERT_VALUES_EQUAL(archive.GetId(), 7u);
         UNIT_ASSERT_VALUES_EQUAL(archive.GetName(), "archive");
@@ -571,7 +545,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         defaultTier->SetCodec(NKikimrSchemeOp::ColumnCodecLZ4);
         const auto defaultChanged = env.Prepare(alter, source);
         UNIT_ASSERT_C(defaultChanged, env.Error);
-        UNIT_ASSERT_VALUES_EQUAL(defaultChanged->PartitionConfigFull().TiersSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(defaultChanged->PartitionConfigFull().TiersSize(), limit);
 
         env.Limits.MaxTiers = 0;
         table.MutablePartitionConfig()->ClearTiers();
@@ -582,7 +556,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_VALUES_EQUAL(onlyDefault->PartitionConfigFull().TiersSize(), 0);
         table.MutablePartitionConfig()->AddTiers()->SetName("new");
         UNIT_ASSERT(!env.Prepare(table));
-        UNIT_ASSERT(!env.Error.empty());
+        UNIT_ASSERT_STRING_CONTAINS(env.Error, "Too many tiers");
     }
 
     Y_UNIT_TEST(MaxTiersIsInheritedAndCannotBeOverwrittenByLimitUpdates) {

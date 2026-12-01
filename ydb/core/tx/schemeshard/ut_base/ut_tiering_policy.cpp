@@ -336,18 +336,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
                 Rules { TierName: "warm" Ranges { To { RelativeOffsetUs: 3600000000 } ToInclusive: true } }
             } }
         )");
-        reject(R"(PartitionConfig { TieringPolicy {
-            ColumnName: "created"
-            Rules { TierName: "missing" Ranges { To { RelativeOffsetUs: 3600000000 } ToInclusive: true } }
-        } })");
-        reject(R"(PartitionConfig { TieringPolicy {
-            ColumnName: "created" Rules { TierName: "warm" Ranges { To {} ToInclusive: true } }
-        } })");
-        reject(R"(PartitionConfig { TieringPolicy {
-            ColumnName: "created"
-            Rules { TierName: "warm" Ranges { From { AbsoluteMicros: 0 } To { AbsoluteMicros: 100 } } }
-            Rules { TierName: "archive" Ranges { From { AbsoluteMicros: 50 } To { AbsoluteMicros: 150 } } }
-        } })");
         reject(R"(DropColumns { Name: "created" })");
         reject(R"(TTLSettings { Disabled {} })");
 

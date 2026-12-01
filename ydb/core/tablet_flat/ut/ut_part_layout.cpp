@@ -536,23 +536,6 @@ namespace {
 
 Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
 
-    Y_UNIT_TEST(LegacySharedPartWithoutPlacementFields) {
-        const TPartLayout layout{ .KeyIndexInDescriptor = false, .GroupIndexesInDescriptor = false };
-        const auto bundlePart = WriteBundlePart(layout, EIndex::V2, [](NProto::TRoot& root) {
-            auto* metadata = root.MutableLayout();
-            metadata->ClearSeparateDescriptorCollection();
-            metadata->ClearKeyIndexInDescriptor();
-            metadata->ClearGroupIndexesInDescriptor();
-        });
-        TLoadStats stats;
-        const auto partView = LoadBundlePart(bundlePart, false, true, stats);
-        CheckLoadedPart(bundlePart, partView, layout, Describe(layout));
-        for (ui32 group : xrange(partView->GroupsCount)) {
-            UNIT_ASSERT_VALUES_EQUAL(partView->IndexSlot(NPage::TGroupId(group)), 0u);
-            UNIT_ASSERT_VALUES_EQUAL(partView->IndexSlot(NPage::TGroupId(group, true)), 0u);
-        }
-    }
-
     Y_UNIT_TEST(WithoutOuterCollection) {
         for (bool separate : { false, true }) {
             const TPartLayout layout{ .SeparateDescriptorCollection = separate };
@@ -588,6 +571,16 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
                         TLoadStats stats;
                         auto partView = LoadBundlePart(bundlePart, withSlices, preloadData, stats);
                         CheckLoadedPart(bundlePart, partView, layout, message);
+
+                        // The Abi test verifies that this layout omits all placement fields.
+                        if (index == EIndex::V2 && !withSlices && preloadData &&
+                                !layout.SeparateDescriptorCollection &&
+                                !layout.KeyIndexInDescriptor && !layout.GroupIndexesInDescriptor) {
+                            for (ui32 group : xrange(partView->GroupsCount)) {
+                                UNIT_ASSERT_VALUES_EQUAL_C(partView->IndexSlot(NPage::TGroupId(group)), 0u, message);
+                                UNIT_ASSERT_VALUES_EQUAL_C(partView->IndexSlot(NPage::TGroupId(group, true)), 0u, message);
+                            }
+                        }
 
                         // Only descriptor pages and roots of b-tree indexes are loaded, data and outer pages are not
                         TSet<ui32> expected{ slots.DescriptorSlot() };

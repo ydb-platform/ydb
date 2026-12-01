@@ -5020,10 +5020,17 @@ void TSchemeShard::PersistSequenceAlter(NIceDb::TNiceDb& db, TPathId pathId, con
     Y_ABORT_UNLESS(sequenceInfo.Description.SerializeToString(&serializedDescription));
     Y_ABORT_UNLESS(sequenceInfo.Sharding.SerializeToString(&serializedSharding));
 
-    db.Table<Schema::SequencesAlters>().Key(pathId.LocalPathId).Update(
+    auto row = db.Table<Schema::SequencesAlters>().Key(pathId.LocalPathId);
+    row.Update(
         NIceDb::TUpdate<Schema::SequencesAlters::AlterVersion>(sequenceInfo.AlterVersion),
         NIceDb::TUpdate<Schema::SequencesAlters::Description>(serializedDescription),
         NIceDb::TUpdate<Schema::SequencesAlters::Sharding>(serializedSharding));
+
+    if (sequenceInfo.ApplySetVal.has_value()) {
+        row.Update(NIceDb::TUpdate<Schema::SequencesAlters::ApplySetVal>(*sequenceInfo.ApplySetVal));
+    } else {
+        row.Update(NIceDb::TNull<Schema::SequencesAlters::ApplySetVal>());
+    }
 }
 
 void TSchemeShard::PersistSequenceAlter(NIceDb::TNiceDb& db, TPathId pathId)

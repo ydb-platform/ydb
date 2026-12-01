@@ -5943,6 +5943,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 Y_ABORT_UNLESS(sharding.ParseFromString(rowset.GetValue<Schema::SequencesAlters::Sharding>()));
 
                 TSequenceInfo::TPtr alterData = new TSequenceInfo(alterVersion, std::move(description), std::move(sharding));
+                if (rowset.HaveValue<Schema::SequencesAlters::ApplySetVal>()) {
+                    alterData->ApplySetVal = rowset.GetValue<Schema::SequencesAlters::ApplySetVal>();
+                }
                 Y_VERIFY_S(Self->Sequences.contains(pathId),
                     "Cannot load alter for sequence " << pathId);
                 Self->Sequences.at(pathId)->AlterData = alterData;

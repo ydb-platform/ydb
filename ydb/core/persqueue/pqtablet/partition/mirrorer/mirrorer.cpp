@@ -501,7 +501,7 @@ void TMirrorer::TryToWrite(const TActorContext& ctx) {
 
     bool incorrectRequest = false;
     ui64 nextOffset = 0;
-    while (!Queue.empty() && AppendToWriteRequest(*req, Queue.front(), incorrectRequest, nextOffset)) {
+    while (!Queue.empty() && AppendToWriteRequest(*req, Queue.front(), incorrectRequest, nextOffset, Config.GetMirrorProducerId())) {
         WriteInFlight.emplace_back(std::move(Queue.front()));
         Queue.pop_front();
     }

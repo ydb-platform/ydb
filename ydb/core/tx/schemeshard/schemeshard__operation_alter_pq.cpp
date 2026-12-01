@@ -335,6 +335,18 @@ public:
             }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+            if (managedCdcTopic) {
+                const auto& consumer = tabletConfig->GetReplicationSourceConsumer();
+                if (alterConfig.HasReplicationSourceConsumer() && alterConfig.GetReplicationSourceConsumer() != consumer) {
+                    errStr = "Cannot change the replication source consumer of a managed CDC topic";
+                    return nullptr;
+                }
+                alterConfig.SetReplicationSourceConsumer(consumer);
+            }
+
+>>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
             if (tabletConfig->HasId()) {
                 // Never change an existing topic Id; preserve it together with its fill step.
                 alterConfig.MutableId()->CopyFrom(tabletConfig->GetId());
@@ -757,7 +769,12 @@ public:
                 return result;
             }
 
+<<<<<<< HEAD
             const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero();
+=======
+            const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero()
+                && stream->HeartbeatMode != NKikimrSchemeOp::ECdcStreamHeartbeatModeAggregated;
+>>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
             if (attachCdcTopic && (partitionHeartbeats || stream->SchemaChanges)) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
                     "Managed CDC attachment does not support partition heartbeats or schema changes");

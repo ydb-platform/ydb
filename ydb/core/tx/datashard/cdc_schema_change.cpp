@@ -5,9 +5,10 @@
 
 namespace NKikimr::NDataShard {
 
-bool IsCdcSchemaColumnVisible(const TUserTable::TUserColumn& column) {
+bool IsCdcSchemaColumnVisible(const TUserTable::TUserColumn& column, bool exposeBuildingRowId) {
     return !column.IsBuildInProgress
-        || (column.Name == NTableIndex::NFulltext::RowIdColumn
+        || (exposeBuildingRowId
+            && column.Name == NTableIndex::NFulltext::RowIdColumn
             && column.Type.GetTypeId() == NScheme::NTypeIds::Uint64
             && column.DefaultFromSequence == NTableIndex::NFulltext::RowIdSequenceName);
 }

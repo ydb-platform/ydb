@@ -389,8 +389,7 @@ void TCdcStreamChangeCollector::Persist(const TTableId& tableId, const TPathId& 
     if (!updates.empty() && GetValueSchema(table).HasBuildInProgressColumns) {
         const bool schemaChanges = table->CdcStreams.at(pathId).SchemaChanges;
         SerializeUpdates(body, rop, key, keyTags, updates, [&](TTag tag) {
-            const auto& column = table->Columns.at(tag);
-            return schemaChanges ? IsCdcSchemaColumnVisible(column) : !column.IsBuildInProgress;
+            return IsCdcSchemaColumnVisible(table->Columns.at(tag), schemaChanges);
         });
     } else {
         SerializeUpdates(body, rop, key, keyTags, updates);

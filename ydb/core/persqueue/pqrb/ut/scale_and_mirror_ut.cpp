@@ -6,6 +6,7 @@
 #include <ydb/core/persqueue/pqrb/mirror_describer_factory.h>
 #include <ydb/core/persqueue/pqrb/mirror_describer.h>
 #include <ydb/core/persqueue/pqrb/partition_scale_request.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/services/scheme_secret/service.h>
@@ -37,6 +38,45 @@ void DropScaleRequestNoise(TTestContext& tc) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TPqrbScaleRequest) {
+
+Y_UNIT_TEST(ReplicationConfigPreservesLocalReplicateOffsets) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+    PQTabletPrepare({}, {}, tc);
+    const auto streaming = NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_STREAMING;
+    SendBalancerUpdate(tc, TBalancerUpdate{
+        .Partitions = {{0, {tc.TabletId, 1}}},
+        .Consumers = {{"local", streaming}, {"replicated", streaming}, {"default", streaming}},
+        .ReplicateOffsets = {{"local", false}, {"replicated", true}},
+    });
+    NotifyDatabasePath(tc);
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+    auto* config = request->Record.MutableTabletConfig();
+    config->SetVersion(1);
+    config->AddPartitions()->SetPartitionId(0);
+    config->MutablePartitionConfig()->SetLifetimeSeconds(3600);
+    for (const TString name : {"local", "replicated", "default", "new"}) {
+        auto* consumer = config->AddConsumers();
+        consumer->SetName(name);
+        consumer->SetReplicateOffsets(name == "local");
+    }
+    ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+    WaitProposes(tc, captured);
+
+    const auto& prepared = captured.Records.front().GetTransaction().GetModifyScheme()
+        .GetAlterPersQueueGroup().GetPQTabletConfig();
+    for (const TString name : {"local", "replicated", "default", "new"}) {
+        const auto* consumer = GetConsumer(prepared, name);
+        UNIT_ASSERT(consumer);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->GetReplicateOffsets(), name == "replicated" || name == "default");
+    }
+    UNIT_ASSERT(!GetConsumer(prepared, "default")->HasReplicateOffsets());
+    UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), 3600);
+}
 
 Y_UNIT_TEST(ReplicationConfigWaitsForMinimumPartitionCount) {
     TTestContext tc;

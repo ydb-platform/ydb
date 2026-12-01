@@ -85,6 +85,7 @@ struct TBalancerUpdate {
     TString Path;
     TString Database;
     TMaybe<NKikimrPQ::TMirrorPartitionConfig> MirrorFrom;
+    absl::flat_hash_map<TString, bool> ReplicateOffsets;
 };
 
 inline ui32 NextBalancerVersion() {
@@ -164,6 +165,12 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
             if (params.ReceiveAttemptIdPeriodMs) {
                 consumer->SetReadRequestAttemptIdPeriodMs(params.ReceiveAttemptIdPeriodMs);
             }
+        }
+    }
+
+    for (auto& consumer : *record.MutableTabletConfig()->MutableConsumers()) {
+        if (auto it = params.ReplicateOffsets.find(consumer.GetName()); it != params.ReplicateOffsets.end()) {
+            consumer.SetReplicateOffsets(it->second);
         }
     }
 

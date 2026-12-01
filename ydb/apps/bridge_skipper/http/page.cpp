@@ -4,6 +4,8 @@
 #include <util/stream/str.h>
 #include <util/string/cast.h>
 
+#include <algorithm>
+
 namespace NBridgeSkipper {
 namespace {
 
@@ -70,25 +72,56 @@ TString RetentionCount(const TJson& logs, TStringBuf field, TStringBuf label) {
     return TString(label) + " count unavailable";
 }
 
+const TJson& DatabaseLabels() {
+    static const TJson labels = [] {
+        TJson values(NJson::JSON_MAP);
+        values["BRIDGED"] = "Bridge";
+        values["ORDINARY"] = "Non-bridge";
+        values["MIXED"] = "Mixed";
+        values["SYNCED"] = "Synchronised";
+        values["SYNCING"] = "Syncing";
+        values["PENDING"] = "Pending";
+        values["UNKNOWN"] = "Unknown";
+        values["NOT_REQUIRED"] = "Not required";
+        return values;
+    }();
+    return labels;
+}
+
+void DatabaseLabel(TStringStream& html, const TJson& value) {
+    const auto& labels = DatabaseLabels();
+    const auto& code = value.GetString();
+    const auto status = labels.Has(code) ? code : TString("UNKNOWN");
+    html << "<span class=\"db-label\" data-status=\"" << status << "\">"
+        << labels[status].GetString() << "</span>";
+}
+
 void DatabaseRows(TStringStream& html, const TJson& report) {
     for (const auto& database : report["databases"].GetArray()) {
+        html << "<tbody>";
         const auto path = Escape(database["path"].GetString());
         const auto& copies = database["copies"].GetArray();
-        if (copies.empty()) {
-            html << "<tr><td>" << path << "</td><td>"
-                << (database["storage_owner"].IsString() ? Escape(database["storage_owner"].GetString()) : TString("Unknown"))
-                << "</td><td>Unknown</td><td>Unknown</td><td>Unknown</td></tr>";
-        }
-        for (const auto& copy : copies) {
+        const TJson missingCopy;
+        const size_t count = std::max<size_t>(1, copies.size());
+        for (size_t i = 0; i < count; ++i) {
+            const auto& copy = copies.empty() ? missingCopy : copies[i];
+            const auto& owner = copy["owner"].IsString() ? copy["owner"] : database["storage_owner"];
             const auto& pile = copy["pile"];
-            html << "<tr><td>" << path << "</td><td>" << Escape(copy["owner"].GetString())
-                << "</td><td>" << Escape(copy["mode"].GetString()) << "</td><td>"
-                << (!pile.IsString() ? TString("Unknown") : pile.GetString().empty() ? TString("(unnamed)") : Escape(pile.GetString()))
-                << "</td><td>" << Escape(copy["sync"].GetString()) << "</td></tr>";
+            html << "<tr>";
+            if (i == 0) {
+                html << "<th scope=\"rowgroup\" rowspan=\"" << count << "\">" << path << "</th>";
+            }
+            html << "<td>" << (owner.IsString() ? Escape(owner.GetString()) : TString("Unknown")) << "</td><td>";
+            DatabaseLabel(html, copy["mode"]);
+            html << "</td><td>" << (!pile.IsString() ? TString("Unknown") : pile.GetString().empty() ? TString("(unnamed)") : Escape(pile.GetString()))
+                << "</td><td>";
+            DatabaseLabel(html, copy["sync"]);
+            html << "</td></tr>";
         }
         if (database["incomplete"].GetBoolean()) {
             html << "<tr><td colspan=\"5\">" << path << " · Incomplete storage information</td></tr>";
         }
+        html << "</tbody>";
     }
 }
 
@@ -116,6 +149,35 @@ constexpr TStringBuf Css = R"css(
 :root[data-theme=light]{color-scheme:light}
 :root[data-theme=dark]{color-scheme:dark;--bg:#111827;--surface:#1b2435;--text:#e7edf8;--muted:#acb9cf;--border:#39465d;--action:#8db1ff;--red:#f17a86;--incident:#38222c;--incident-text:#ffabb4;--soft:#26334d;--shadow:0 8px 30px #0008}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}button,input,select,summary{font:inherit}button,select,input{color:var(--text)}button,select{border:1px solid var(--border);border-radius:6px;padding:6px 10px;background:var(--surface)}button,summary,select{cursor:pointer}button:hover:enabled,summary:hover{border-color:var(--action)}button:disabled{cursor:not-allowed;opacity:.55}button.primary{background:var(--action);color:var(--surface);border-color:var(--action)}a{color:var(--action)}:focus-visible{outline:3px solid var(--action);outline-offset:3px}.container{width:calc(100% - 40px);max-width:1520px;margin:auto;min-width:0}.page-header{background:var(--surface);border-bottom:1px solid var(--border)}.header-inner{padding:14px 0;display:flex;gap:16px;align-items:center;flex-wrap:wrap}.brand{flex:1;min-width:180px}.brand h1{font-size:20px;margin:0}.brand p{margin:2px 0 0;color:var(--muted);overflow-wrap:anywhere}.mode-controls{display:flex;gap:18px;align-items:center;flex-wrap:wrap}.mode-controls label{display:flex;gap:6px;align-items:center}.mode-controls input{accent-color:var(--action);width:18px;height:18px}.effective-mode{flex-basis:100%;font-size:12px;color:var(--muted);margin:0}.observation-row{display:flex;align-items:center;gap:8px 18px;flex-wrap:wrap;padding:12px 0;color:var(--muted);font-size:12px}.observation-row .spacer{flex:1}.incident-strip{padding:12px 16px;border:1px solid var(--border);border-radius:8px;background:var(--surface);margin-bottom:14px;overflow-wrap:anywhere}.incident-strip.incident{border-color:#d55b68;background:var(--incident)}.incident-strip h2{font-size:15px;margin:0 0 3px}.incident-strip.incident h2{color:var(--incident-text)}.incident-strip p{margin:3px 0}.strip-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.status-message{overflow-wrap:anywhere;margin:8px 0}.status-message:empty{display:none}.error{color:var(--incident-text);background:var(--incident);border:1px solid var(--red);border-radius:6px;padding:10px}.pile-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}.pile-card{background:var(--surface);border:1px solid var(--border);border-radius:10px;min-width:0;padding:14px 16px;position:relative}.pile-card.failed{border:2px solid var(--red);padding:13px 15px}.card-heading{display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap}.alert-icon{color:var(--red);border:1px solid currentColor;border-radius:50%;width:18px;height:18px;text-align:center;font-size:12px;font-weight:700;flex-shrink:0}.alert-icon[hidden]{display:none}.pile-name{white-space:pre-wrap;font-size:20px;line-height:1.2;margin:0;flex:1;overflow-wrap:anywhere;min-width:0}.state-badge{font-size:11px;letter-spacing:.03em;padding:3px 7px;background:var(--soft);border-radius:4px;overflow-wrap:anywhere;max-width:100%}.state-badge.syncing{color:#8d5a09;background:#fff0ce}.health{font-weight:600;margin:8px 0 3px}.failed .health{color:var(--red)}.metadata{font-size:12px;color:var(--muted);margin:2px 0;overflow-wrap:anywhere}.metadata:empty{display:none}.proposed{color:var(--action)}.card-actions{display:flex;align-items:flex-start;gap:8px;flex-wrap:wrap;margin-top:10px}.context-action:empty{display:none}.action-wrap[hidden]{display:none}.action-wrap{display:inline-flex;flex-direction:column;min-width:0}.action-reason{font-size:11px;color:var(--muted);max-width:240px;overflow-wrap:anywhere}.action-reason:empty{display:none}.context-action .action-reason{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}.more{position:relative}.more summary{border:1px solid var(--border);padding:6px 10px;border-radius:6px;list-style:none}.more summary::-webkit-details-marker{display:none}.more-menu{z-index:3;position:absolute;right:0;top:100%;margin-top:5px;min-width:230px;max-width:calc(100vw - 64px);padding:10px;display:grid;gap:10px;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow)}section.history,section.logs{margin-top:18px}section h2{font-size:16px;margin:0}section .section-heading{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:7px}.section-heading h2{flex:1}.history-table{width:100%;border-collapse:collapse;font-size:12px;table-layout:fixed}.history-table th{text-align:left;color:var(--muted);font-weight:500}.history-table th,.history-table td{padding:6px 8px;border-bottom:1px solid var(--border);overflow-wrap:anywhere;vertical-align:top}.history-table th:first-child{width:21%}.history-table th:nth-child(2){width:18%}.history-table th:nth-child(4){width:15%}.history-empty{font-size:12px;color:var(--muted)}.logs{padding-bottom:24px}.logs-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.logs-toolbar input[type=search]{background:var(--surface);border:1px solid var(--border);padding:6px 8px;border-radius:6px;min-width:80px;max-width:100%;flex:1}.logs-toolbar label{display:flex;align-items:center;gap:5px}.logs-tail{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px;height:180px;overflow:auto;overflow-wrap:anywhere;margin-top:8px;font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap}.logs-tail.expanded{height:60vh}.log-row{padding:2px 0}.log-row time{color:var(--muted)}.log-row summary{display:inline;white-space:pre-wrap}.log-row pre{white-space:pre-wrap;overflow-wrap:anywhere}.log-level{font-weight:600}.coverage{font-size:12px;color:var(--muted);margin:5px 0}.warning{color:var(--incident-text)}.new-logs{font-size:12px}.new-logs[hidden]{display:none}dialog{color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:0;max-width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 32px);width:760px;box-shadow:var(--shadow)}dialog::backdrop{background:#10182875}.dialog-content{padding:20px;overflow-wrap:anywhere}.dialog-content h2{margin:0 0 10px;font-size:20px}.dialog-content h3{font-size:15px}.dialog-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:18px}.scroll-region{overflow:auto;max-width:100%}pre{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}.exact-update{overflow:auto;max-width:100%;padding:10px;background:var(--bg);border:1px solid var(--border);border-radius:5px}.review-vector{border-collapse:collapse;width:100%;font-size:12px}.review-vector th{text-align:left}.review-vector td,.review-vector th{padding:6px;border-bottom:1px solid var(--border);overflow-wrap:anywhere}.review-vector td:first-child,.drawer h2{white-space:pre-wrap}.review-vector tr.changed{background:var(--soft)}.drawer{margin:0 0 0 auto;height:100dvh;max-height:100dvh;max-width:min(640px,100vw);border-radius:0;width:640px}.drawer pre{white-space:pre-wrap;overflow-wrap:anywhere}.drawer .close{float:right}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}footer{font-size:12px;color:var(--muted);padding-bottom:18px}@media(min-width:760px){.pile-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(min-width:1440px){.pile-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:759px){.container{width:calc(100% - 32px)}.header-inner{gap:10px}.mode-controls{gap:12px}.history-table th:first-child{width:26%}.history-table th:nth-child(2){width:20%}.dialog-content{padding:16px}.logs-toolbar{align-items:flex-start}.observation-row{gap:7px 12px}}
+.database-section{margin:18px 0;padding:16px;background:var(--surface);border:1px solid var(--border);border-radius:8px;min-width:0}
+.database-section h2{margin:0;font-size:18px}
+#database-summary{margin:4px 0 12px;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+#database-rows{width:100%;min-width:620px;border-collapse:collapse;table-layout:fixed;font-size:13px}
+#database-rows th,#database-rows td{text-align:left;vertical-align:top;padding:8px 12px;overflow-wrap:anywhere}
+#database-rows thead th{background:var(--bg);color:var(--muted);font-weight:600}
+#database-rows thead th:nth-child(-n+2){width:27%}
+#database-rows tbody{border-top:1px solid var(--border)}
+#database-rows tbody th{font-weight:600}
+.db-label{display:inline-flex;align-items:center;gap:4px;line-height:20px;max-width:100%}
+.db-label[data-status=BRIDGED],.db-label[data-status=SYNCED],.db-label[data-status=SYNCING],.db-label[data-status=PENDING],.db-label[data-status=MIXED],.db-label[data-status=UNKNOWN]{padding:0 6px;border-radius:4px;background:var(--soft)}
+.db-label[data-status=BRIDGED]::before{content:"⇄" / ""}
+.db-label[data-status=SYNCED]{color:var(--db-success);background:var(--db-success-bg)}
+.db-label[data-status=SYNCED]::before{content:"✓" / ""}
+.db-label[data-status=SYNCING]{color:var(--action)}
+.db-label[data-status=SYNCING]::before{content:"↻" / ""}
+.db-label[data-status=PENDING],.db-label[data-status=MIXED]{color:var(--db-warning);background:var(--db-warning-bg)}
+.db-label[data-status=PENDING]::before{content:"Ⅱ" / ""}
+.db-label[data-status=UNKNOWN],.db-label[data-status=NOT_REQUIRED]{color:var(--muted)}
+:root{--db-success:#21673b;--db-success-bg:#e2f4e8;--db-warning:#805000;--db-warning-bg:#fff3d4;--db-warning-line:#ba790e}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--db-success:#95dfab;--db-success-bg:#203d2c;--db-warning:#ffda8b;--db-warning-bg:#382e1d;--db-warning-line:#dbab53}}
+:root[data-theme=dark]{--db-success:#95dfab;--db-success-bg:#203d2c;--db-warning:#ffda8b;--db-warning-bg:#382e1d;--db-warning-line:#dbab53}
+.database-risk{padding:12px 16px;margin:12px 0;background:var(--db-warning-bg);border-inline-start:4px solid var(--db-warning-line);border-radius:6px;overflow-wrap:anywhere}
+.dialog-content .database-risk h3{margin:0;color:var(--db-warning);font-size:16px}
+.database-risk ul{margin:8px 0;padding-inline-start:20px}
+.database-risk li+li{margin-top:6px}
+.database-coverage{margin:8px 0}
+.database-consent{display:flex;align-items:baseline;gap:8px;padding-top:8px;font-weight:600}
+.database-consent input{flex:none;margin:0}
 )css";
 
 constexpr TStringBuf Javascript = R"js(
@@ -527,25 +589,37 @@ constexpr TStringBuf Javascript = R"js(
         $('#log-level option[value=debug]').disabled=!['debug','trace'].includes(capture);
         return !blocked;
     }
+    const databaseLabels=JSON.parse($('#database-labels').textContent);
+    function databaseLabel(value){
+        const code=Object.hasOwn(databaseLabels,value)?value:'UNKNOWN';
+        const label=node('span','db-label',databaseLabels[code]);
+        label.dataset.status=code;
+        return label;
+    }
     function renderDatabases(report){
-        const body=$('#database-rows');
-        body.replaceChildren();
-        const databases=report?.databases||[];
+        const table=$('#database-rows');
+        for(const group of Array.from(table.tBodies))group.remove();
         text($('#database-summary'),report.summary);
-        for(const db of databases){
-            for(const copy of db.copies.length?db.copies:[{}]){
-                const row=node('tr');
-                for(const value of [db.path,copy.owner||db.storage_owner||'Unknown',copy.mode||'Unknown',
-                    copy.pile==null?'Unknown':copy.pile||'(unnamed)',copy.sync||'Unknown']){
-                    row.append(node('td',null,value));
+        for(const db of report.databases){
+            const body=table.createTBody();
+            const copies=db.copies.length?db.copies:[{}];
+            for(const [index,copy] of copies.entries()){
+                const row=body.insertRow();
+                if(index===0){
+                    const path=node('th',null,db.path);
+                    path.scope='rowgroup';
+                    path.rowSpan=copies.length;
+                    row.append(path);
                 }
-                body.append(row);
+                row.insertCell().textContent=copy.owner||db.storage_owner||'Unknown';
+                row.insertCell().append(databaseLabel(copy.mode));
+                row.insertCell().textContent=copy.pile==null?'Unknown':copy.pile||'(unnamed)';
+                row.insertCell().append(databaseLabel(copy.sync));
             }
             if(db.incomplete){
-                const row=node('tr'), cell=node('td',null,db.path+' · Incomplete storage information');
+                const cell=body.insertRow().insertCell();
                 cell.colSpan=5;
-                row.append(cell);
-                body.append(row);
+                cell.textContent=db.path+' · Incomplete storage information';
             }
         }
     }
@@ -749,22 +823,32 @@ constexpr TStringBuf Javascript = R"js(
             const content=$('#review-body');
             content.replaceChildren();
             content.append(node('p',null,'Cluster '+(data.cluster_id||state.cluster_id)+' · expected generation '+data.plan.expected_generation));
-            content.append(node('p',null,data.reason||state.decision.reason));
             const impact=data.database_impact;
             if(impact?.requires_acknowledgement){
-                content.append(node('h3',null,'Database availability at risk'));
-                if(impact.coverage_issue)content.append(node('p',null,impact.coverage_issue));
-                const warnings=node('ul');
-                for(const db of impact.warnings){
-                    warnings.append(node('li',null,db.path+' — '+db.reasons.join('. ')));
+                const risk=node('section','database-risk');
+                const heading=node('h3',null,impact.warnings.length?'Databases may become unavailable':'Database availability could not be verified');
+                heading.id='database-risk-title';
+                risk.setAttribute('aria-labelledby',heading.id);
+                risk.append(heading);
+                if(impact.warnings.length){
+                    const warnings=node('ul');
+                    for(const db of impact.warnings){
+                        const item=node('li');
+                        item.append(node('strong',null,db.path));
+                        for(const reason of db.reasons)item.append(node('div',null,reason));
+                        warnings.append(item);
+                    }
+                    risk.append(warnings);
                 }
-                content.append(warnings);
-                const label=node('label'), acknowledgement=node('input');
+                if(impact.coverage_issue)risk.append(node('p','database-coverage',impact.coverage_issue));
+                const label=node('label','database-consent'), acknowledgement=node('input');
                 acknowledgement.type='checkbox';
                 acknowledgement.id='acknowledge-database-risk';
-                label.append(acknowledgement,document.createTextNode(' I accept the database availability risk for this plan'));
-                content.append(label);
+                label.append(acknowledgement,document.createTextNode('I accept the database availability risk for this plan'));
+                risk.append(label);
+                content.append(risk);
             }
+            content.append(node('p',null,data.reason||state.decision.reason));
             const tableWrap=node('div','scroll-region');
             tableWrap.append(reviewTable(data.before||{
             },data.after||{
@@ -1157,11 +1241,13 @@ TString RenderPage(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wa
     for (const auto& card : state["cards"].GetArray()) {
         Card(html, card, index++);
     }
-    html << "</div><section aria-labelledby=\"database-heading\"><h2 id=\"database-heading\">Databases</h2>"
-        << "<p id=\"database-summary\">" << Escape(state["database_status"]["summary"].GetString()) << "</p><table><thead><tr><th>Database</th><th>Storage owner</th><th>Storage mode</th>"
-        << "<th>Pile</th><th>Synchronization</th></tr></thead><tbody id=\"database-rows\">";
+    html << "</div><section class=\"database-section\" aria-labelledby=\"database-heading\"><h2 id=\"database-heading\">Databases</h2>"
+        << "<p id=\"database-summary\">" << Escape(state["database_status"]["summary"].GetString()) << "</p>"
+        << "<div class=\"scroll-region\"><table id=\"database-rows\" aria-labelledby=\"database-heading\"><thead><tr>"
+        << "<th scope=\"col\">Database</th><th scope=\"col\">Storage owner</th><th scope=\"col\">Mode</th>"
+        << "<th scope=\"col\">Pile</th><th scope=\"col\">Sync status</th></tr></thead>";
     DatabaseRows(html, state["database_status"]);
-    html << "</tbody></table></section>"
+    html << "</table></div></section>"
         << "<section class=\"history\" aria-label=\"Transition history\"><div class=\"section-heading\"><h2>Transition history</h2><button type=\"button\" id=\"history-expand\">Show more</button></div>"
         << "<p id=\"history-coverage\" class=\"coverage\">"
         << (state["history"]["coverage_gap"].GetBoolean() ? "History coverage gap: older or previous-boot events are unavailable." : "")
@@ -1203,6 +1289,7 @@ TString RenderPage(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wa
         << "<div id=\"review-body\"></div><p id=\"review-status\" role=\"status\" aria-live=\"polite\"></p><div class=\"dialog-actions\"><button type=\"button\" id=\"refresh-plan\" hidden>Refresh plan</button>"
         << "<button type=\"button\" id=\"review-off\">Switch dispatch off</button><button type=\"button\" id=\"review-cancel\" data-testid=\"review-cancel\">Cancel</button><button type=\"button\" class=\"primary\" id=\"review-execute\" data-testid=\"review-execute\">Execute</button></div></div></dialog>"
         << "<dialog class=\"drawer\" id=\"evidence-drawer\" data-testid=\"evidence-drawer\" aria-label=\"Pile evidence\"><div class=\"dialog-content\"><button type=\"button\" class=\"close\" id=\"close-evidence\">Close</button><div id=\"evidence-content\"></div></div></dialog>"
+        << "<script type=\"application/json\" id=\"database-labels\">" << ScriptJson(DatabaseLabels()) << "</script>"
         << "<script type=\"application/json\" id=\"initial-state\">" << ScriptJson(state) << "</script><script>" << Javascript << "</script></body></html>";
     return html.Str();
 }

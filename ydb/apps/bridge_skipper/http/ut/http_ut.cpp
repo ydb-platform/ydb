@@ -203,6 +203,7 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         storage->Generation = snapshot.Selection.View->Generation;
         storage->SentAt = now;
         storage->Owners["/Root/shared"][TString("a")] = {"ORDINARY", "NOT_REQUIRED"};
+        storage->Owners["/Root/shared"][TString("b")] = {"BRIDGED", "SYNCED"};
         snapshot.Databases.Storage = storage;
         TDatabaseCatalog catalog;
         catalog["/Root/tenant"] = {TString("/Root/shared"), now, now + TDuration::Minutes(1)};
@@ -217,7 +218,11 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         UNIT_ASSERT(expired.Has("database_status"));
         UNIT_ASSERT(!expired["database_status"]["coverage_issue"].GetString().empty());
         const auto page = RenderPage(snapshot, now, TInstant::Now());
-        UNIT_ASSERT_STRING_CONTAINS(page, "<td>/Root/tenant</td><td>/Root/shared</td><td>ORDINARY</td><td>a</td><td>NOT_REQUIRED</td>");
+        UNIT_ASSERT_STRING_CONTAINS(page, "<th scope=\"rowgroup\" rowspan=\"2\">/Root/tenant</th><td>/Root/shared</td>");
+        UNIT_ASSERT_STRING_CONTAINS(page, "data-status=\"ORDINARY\">Non-bridge</span></td><td>a</td>");
+        UNIT_ASSERT_STRING_CONTAINS(page, "data-status=\"BRIDGED\">Bridge</span></td><td>b</td>");
+        UNIT_ASSERT_STRING_CONTAINS(page, "data-status=\"SYNCED\">Synchronised</span>");
+        UNIT_ASSERT_STRING_CONTAINS(page, "data-status=\"NOT_REQUIRED\">Not required</span>");
         UNIT_ASSERT_STRING_CONTAINS(page, "<p id=\"database-summary\">2 databases · 2 without full bridge protection");
         UNIT_ASSERT_VALUES_EQUAL(status["without_full_bridge_protection"].GetUInteger(), 2);
         const auto& tenant = status["databases"].GetArray().back();

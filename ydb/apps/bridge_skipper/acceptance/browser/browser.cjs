@@ -76,6 +76,9 @@ async function manual(browser) {
   await review.click();
   const risk = page.locator('#acknowledge-database-risk');
   await risk.waitFor();
+  const riskPanel = dialog.getByRole('region', {name: /Databases may become unavailable|Database availability could not be verified/});
+  assert.equal(await riskPanel.locator('#acknowledge-database-risk').count(), 1);
+  assert.equal(await risk.isChecked(), false);
   await byId(page, 'review-execute').click();
   assert.match(await page.locator('#review-status').innerText(), /Confirm the database availability risk/);
   await risk.check();

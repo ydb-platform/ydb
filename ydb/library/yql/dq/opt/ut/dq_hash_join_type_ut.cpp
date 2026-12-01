@@ -193,13 +193,23 @@ Y_UNIT_TEST_SUITE(DqHashJoinCoreFilters) {
         UNIT_ASSERT(Annotate(join, ctx) == IGraphTransformer::TStatus::Error);
     }
 
-    Y_UNIT_TEST_HASH_JOIN_CORES(SettingsAreOptional) {
+    Y_UNIT_TEST_HASH_JOIN_CORES(RejectsMissingSettings) {
         TExprContext ctx;
         const auto* key = ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Uint64);
         const auto inputs = MakeHashJoinCoreInputs(ctx, Block, {key}, {key});
 
         auto join = MakeHashJoinCore(ctx, inputs, "Inner", {}, false);
         UNIT_ASSERT_VALUES_EQUAL(join->ChildrenSize(), 7U);
+        UNIT_ASSERT(Annotate(join, ctx) == IGraphTransformer::TStatus::Error);
+    }
+
+    Y_UNIT_TEST_HASH_JOIN_CORES(AcceptsEmptySettings) {
+        TExprContext ctx;
+        const auto* key = ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Uint64);
+        const auto inputs = MakeHashJoinCoreInputs(ctx, Block, {key}, {key});
+
+        auto join = MakeHashJoinCore(ctx, inputs, "Inner", {});
+        UNIT_ASSERT_VALUES_EQUAL(join->ChildrenSize(), 8U);
         UNIT_ASSERT_C(Annotate(join, ctx) == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(GetSeqItemType(*join->GetTypeAnn()).Cast<TMultiExprType>()->GetSize(), Block ? 3U : 2U);
     }

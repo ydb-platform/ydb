@@ -635,7 +635,7 @@ bool EnsureHashJoinCoreKindAndKeys(const TExprNode& joinTypeNode, TExprNode& lef
 
 template <typename TJoinCore>
 bool EnsureHashJoinCoreArgsCount(const TExprNode& node, TExprContext& ctx) {
-    return EnsureMinMaxArgsCount(node, TJoinCore::idx_Settings, TJoinCore::idx_CommonFilter + 1, ctx);
+    return EnsureMinMaxArgsCount(node, TJoinCore::idx_Settings + 1, TJoinCore::idx_CommonFilter + 1, ctx);
 }
 
 const TTypeAnnotationNode* MakeHashJoinNullableSideType(const TTypeAnnotationNode* itemType, TStringBuf joinType,
@@ -709,8 +709,7 @@ TStatus AnnotateHashJoinCoreFilters(const TExprNode::TPtr& node, const TTypeAnno
 
 template <typename TJoinCore>
 bool EnsureHashJoinCoreSettings(TExprNode& node, TExprContext& ctx) {
-    return node.ChildrenSize() <= TJoinCore::idx_Settings
-        || EnsureTuple(*node.Child(TJoinCore::idx_Settings), ctx);
+    return EnsureTuple(*node.Child(TJoinCore::idx_Settings), ctx);
 }
 
 TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& ctx) {

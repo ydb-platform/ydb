@@ -289,10 +289,7 @@ TRuntimeNode CompileHashJoinCore(const TExprNode& node, TMkqlBuildContext& build
         return AS_TYPE(TMultiType, itemType)->GetElementsCount() - (isBlock ? 1 : 0);
     };
     const auto renames = MakeHashJoinRenames(width(leftInput), width(rightInput), joinKind);
-    NMiniKQL::TBlockHashJoinSettings settings;
-    if (const auto maybeSettings = join.Settings()) {
-        settings = ParseHashJoinSettings(maybeSettings.Cast().Ref(), leftKeyColumns.size());
-    }
+    const auto settings = ParseHashJoinSettings(join.Settings().Ref(), leftKeyColumns.size());
 
     const auto filterAt = [&node](ui32 index) -> const TExprNode* {
         if (node.ChildrenSize() <= index || TCoLambda(node.Child(index)).Body().Maybe<TCoVoid>()) {

@@ -1090,18 +1090,16 @@ TExprBase DqPeepholeRewriteScalarHashJoin(const TExprBase& node, TExprContext& c
 
     auto inputs = PrepareHashJoinCoreInputs(join, ctx);
 
-    auto joinCoreBuilder = Build<TDqScalarHashJoinCore>(ctx, pos)
+    auto joinCore = Build<TDqScalarHashJoinCore>(ctx, pos)
         .LeftInput(inputs.LeftWideFlow)
         .RightInput(inputs.RightWideFlow)
         .JoinKind(join.JoinType())
         .LeftKeyColumns(ctx.NewList(pos, std::move(inputs.LeftKeyColumns)))
         .RightKeyColumns(ctx.NewList(pos, std::move(inputs.RightKeyColumns)))
         .LeftKeysColumnNames(join.LeftJoinKeyNames())
-        .RightKeysColumnNames(join.RightJoinKeyNames());
-    if (const auto settings = join.Settings()) {
-        joinCoreBuilder.Settings(settings.Cast());
-    }
-    auto joinCore = joinCoreBuilder.Done();
+        .RightKeysColumnNames(join.RightJoinKeyNames())
+        .Settings(join.Settings() ? join.Settings().Cast() : Build<TCoNameValueTupleList>(ctx, pos).Done())
+        .Done();
 
     return TExprBase(NarrowHashJoinCoreOutput(joinCore.Ptr(), inputs, pos, ctx));
 }

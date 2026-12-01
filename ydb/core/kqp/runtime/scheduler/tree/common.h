@@ -159,6 +159,10 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
         }
 
     protected:
+        const auto& GetChildren() const requires (TreeType == ETreeType::SNAPSHOT) {
+            return Children;
+        }
+
         const TId Id;
         TTreeElementBase* Parent = nullptr; // TODO: init parent in ctor and make it const.
 

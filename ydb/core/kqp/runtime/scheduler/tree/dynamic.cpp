@@ -144,6 +144,16 @@ TSchedulableTaskList::iterator TQuery::AddTask(const TSchedulableTaskPtr& task) 
 }
 
 ui32 TQuery::ResumeTasks(ui32 count) {
+    if (!count || !CpuThrottle) {
+        return 0;
+    }
+    const auto snapshot = GetSnapshot();
+    const auto usage = CpuUsage.load();
+    if (!snapshot || usage >= snapshot->CpuFairShare) {
+        return 0;
+    }
+    count = Min<ui64>(count, snapshot->CpuFairShare - usage);
+
     TTryGuard lock(TasksMutex);
     ui32 run = 0;
 
@@ -168,6 +178,23 @@ ui32 TQuery::ResumeTasks(ui32 count) {
     }
 
     return run;
+}
+
+void TQuery::ResumeAfterCpuRelease() {
+    auto* pool = GetParent();
+    if (!pool) {
+        return;
+    }
+    while (auto* parent = pool->GetParent()) {
+        pool = parent;
+    }
+    if (pool->CpuThrottle) {
+        if (const auto* root = dynamic_cast<const TRoot*>(pool)) {
+            if (const auto snapshot = root->GetSnapshot()) {
+                snapshot->ResumeOne(this);
+            }
+        }
+    }
 }
 
 

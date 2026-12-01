@@ -100,16 +100,7 @@ void TSchedulableTask::DecreaseUsage(TDuration burstUsage, EUsageType usageType)
                 break;
         }
     }
-}
-
-size_t TSchedulableTask::GetSpareUsage() const {
-    if (const auto snapshot = Query->GetSnapshot()) {
-        auto usage = Query->GetParent()->CpuUsage.load(std::memory_order_relaxed);
-        auto fairShare = snapshot->CpuFairShare;
-        return fairShare >= usage ? (fairShare - usage) : 0;
-    }
-
-    return 0;
+    Query->ResumeAfterCpuRelease();
 }
 
 void TSchedulableTask::IncreaseBurstThrottle(TDuration burstThrottle) {

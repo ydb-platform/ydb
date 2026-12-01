@@ -37,9 +37,6 @@ struct TSchedulableTask : public std::enable_shared_from_this<TSchedulableTask> 
     void IncreaseUsage();
     void DecreaseUsage(TDuration burstUsage, EUsageType usageType);
 
-    // Returns parent pool's 'fair-share' minus 'usage'
-    size_t GetSpareUsage() const;
-
     void IncreaseBurstThrottle(TDuration burstThrottle);
     void IncreaseThrottle();
     void DecreaseThrottle();

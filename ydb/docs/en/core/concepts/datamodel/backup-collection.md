@@ -1,8 +1,5 @@
 # Backup Collection
 
-<<<<<<< HEAD
-A backup collection organizes full and incremental backups of selected [row-oriented tables](table.md#row-oriented-tables) into managed chains. It allows **recovery to the state of the latest backup in the chain**, providing protection against accidental data loss such as erroneous deletions or modifications.
-=======
 {% if feature_flags.enable_backup_service == false %}
 {% note warning "Experimental feature" %}
 
@@ -11,8 +8,7 @@ This feature is under development and is disabled by default by the [`enable_bac
 {% endnote %}
 {% endif %}
 
-A backup collection organizes full and incremental backups of selected [row tables](table.md#row-oriented-tables) into manageable chains. It allows you to **restore data to the state of the latest backup in the chain**, providing protection against accidental data loss — erroneous deletions or modifications.
->>>>>>> 5713f05ef6e (add description about feature flag enable_backup_service (#59919))
+A backup collection organizes full and incremental backups of selected [row-oriented tables](table.md#row-oriented-tables) into managed chains. It allows **recovery to the state of the latest backup in the chain**, providing protection against accidental data loss such as erroneous deletions or modifications.
 
 {% note info %}
 

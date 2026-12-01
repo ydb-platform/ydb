@@ -1173,23 +1173,26 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
         return;
     }
 
-    const auto& [version, config] = *ReplicationSchemaChangedQueue.begin();
-    if (!IsReplicationConfigReady(config)) {
-        const auto maxPartitionCount = config.GetPartitionStrategy().GetMaxPartitionCount();
-        if (maxPartitionCount > TabletConfig.GetPartitionStrategy().GetMaxPartitionCount()) {
-            // Allow pending mirrored splits without applying the source minimum or advancing its version.
-            auto limitConfig = TabletConfig;
-            auto* strategy = limitConfig.MutablePartitionStrategy();
-            if (!strategy->HasPartitionStrategyType()) {
-                strategy->SetPartitionStrategyType(strategy->GetPartitionStrategyType());
-            }
-            strategy->SetMaxPartitionCount(maxPartitionCount);
-            ApplyReplicationConfig(std::move(limitConfig), ctx);
+    // Full snapshots supersede earlier changes, but must still wait for their topology.
+    for (auto it = ReplicationSchemaChangedQueue.rbegin(); it != ReplicationSchemaChangedQueue.rend(); ++it) {
+        if (IsReplicationConfigReady(it->second)) {
+            ApplyReplicationConfig(PrepareReplicationConfig(it->second), ctx);
+            return;
         }
-        return;
     }
 
-    ApplyReplicationConfig(PrepareReplicationConfig(config), ctx);
+    const auto& config = ReplicationSchemaChangedQueue.rbegin()->second;
+    const auto maxPartitionCount = config.GetPartitionStrategy().GetMaxPartitionCount();
+    if (maxPartitionCount > TabletConfig.GetPartitionStrategy().GetMaxPartitionCount()) {
+        // Allow pending mirrored splits without applying the source minimum or advancing its version.
+        auto limitConfig = TabletConfig;
+        auto* strategy = limitConfig.MutablePartitionStrategy();
+        if (!strategy->HasPartitionStrategyType()) {
+            strategy->SetPartitionStrategyType(strategy->GetPartitionStrategyType());
+        }
+        strategy->SetMaxPartitionCount(maxPartitionCount);
+        ApplyReplicationConfig(std::move(limitConfig), ctx);
+    }
 }
 
 NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(const NKikimrPQ::TPQTabletConfig& sourceConfig) const {

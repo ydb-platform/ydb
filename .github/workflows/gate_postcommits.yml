@@ -41,14 +41,20 @@ jobs:
         echo "Queue size: $queue_size"
         echo "Queue threshold: ${{ vars.POSTCOMMIT_QUEUE_THRESHOLD }}"
 
+        # Labels that share the postcommit gate pool.
+        gated_preset='.=="build-preset-relwithdebinfo" or
+          .=="build-preset-release-asan" or .=="build-preset-relwithdebinfo-asan" or
+          .=="build-preset-release-tsan" or .=="build-preset-relwithdebinfo-tsan" or
+          .=="build-preset-release-msan" or .=="build-preset-relwithdebinfo-msan"'
+
         if (( queue_size > ${{ vars.POSTCOMMIT_QUEUE_THRESHOLD }} ));then
           gate_action="closed"
           echo "Close gate for postcommits"
-          query='.runners[] | select(any(.labels[].name; .=="build-preset-relwithdebinfo" or test("^build-preset-(release|relwithdebinfo)-(asan|tsan|msan)$"))) | select(any(.labels[].name; .=="postcommit")) | select((any(.labels[].name; startswith("pool:") and endswith("-postcommit"))) | not) | .id'
+          query=".runners[] | select(any(.labels[].name; ${gated_preset})) | select(any(.labels[].name; .==\"postcommit\")) | select((any(.labels[].name; startswith(\"pool:\") and endswith(\"-postcommit\"))) | not) | .id"
         else
           gate_action="open"
           echo "Open gate for postcommits"
-          query='.runners[] | select(any(.labels[].name; .=="build-preset-relwithdebinfo" or test("^build-preset-(release|relwithdebinfo)-(asan|tsan|msan)$"))) | select(all(.labels[].name; .!="postcommit")) | .id'
+          query=".runners[] | select(any(.labels[].name; ${gated_preset})) | select(all(.labels[].name; .!=\"postcommit\")) | .id"
         fi
 
         echo "gate_action=${gate_action}" >> "$GITHUB_OUTPUT"

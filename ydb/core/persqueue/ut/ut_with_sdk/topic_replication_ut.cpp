@@ -600,6 +600,74 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
         UNIT_ASSERT(destinationReader->Close(TDuration::Seconds(10)));
     }
 
+    Y_UNIT_TEST(ReplicateSchemaWithFixedPartitionCountIncrease) {
+        using TReadEvent = NYdb::NTopic::TReadSessionEvent;
+        auto settings = NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings();
+        settings.FeatureFlags.SetEnableTopicSchemaReplication(true);
+        TTopicReplicationEnv env(true, settings);
+        const TString source = "/Root/fixed_replication_source";
+        const TString destination = "/Root/fixed_replication_destination";
+        env.Create(source, true);
+        env.Create(destination, false);
+        env.EnableMirroring(source, destination);
+        UNIT_ASSERT(!NPQ::SplitMergeEnabled(env.DescribeScheme(source).GetPQTabletConfig()));
+
+        Ydb::Topic::AlterTopicRequest request;
+        request.set_path(source);
+        request.mutable_alter_partitioning_settings()->set_set_min_active_partitions(3);
+        env.Alter(request);
+        const auto expectedVersion = env.DescribeScheme(source).GetAlterVersion();
+
+        NKikimrSchemeOp::TPersQueueGroupDescription actual;
+        const auto schemaDeadline = TInstant::Now() + TDuration::Seconds(60);
+        do {
+            actual = env.DescribeScheme(destination);
+            if (actual.GetPQTabletConfig().GetReplicatedConfigVersion() == expectedVersion) {
+                break;
+            }
+            Sleep(TDuration::MilliSeconds(100));
+        } while (TInstant::Now() < schemaDeadline);
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetPQTabletConfig().GetReplicatedConfigVersion(), expectedVersion);
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetTotalGroupCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(actual.PartitionsSize(), 3);
+        UNIT_ASSERT(!NPQ::SplitMergeEnabled(actual.GetPQTabletConfig()));
+
+        // The new destination root must start its own mirrorer and receive source writes.
+        auto writer = env.Client.CreateSimpleBlockingWriteSession(NYdb::NTopic::TWriteSessionSettings()
+            .Path(source).PartitionId(2).ProducerId("new-root").MessageGroupId("new-root")
+            .Codec(NYdb::NTopic::ECodec::RAW));
+        const TString payload = "message-in-new-root";
+        UNIT_ASSERT(writer->Write(payload, 1, std::nullopt, TDuration::Seconds(10)));
+        UNIT_ASSERT(writer->Close(TDuration::Seconds(30)));
+        auto reader = env.Client.CreateReadSession(NYdb::NTopic::TReadSessionSettings()
+            .WithoutConsumer().AppendTopics(NYdb::NTopic::TTopicReadSettings(destination).AppendPartitionIds(2)));
+        bool received = false;
+        const auto readDeadline = TInstant::Now() + TDuration::Seconds(60);
+        while (!received && TInstant::Now() < readDeadline) {
+            if (!reader->WaitEvent().Wait(TDuration::Seconds(1))) {
+                continue;
+            }
+            auto event = reader->GetEvent(false);
+            if (!event) {
+                continue;
+            }
+            if (auto* start = std::get_if<TReadEvent::TStartPartitionSessionEvent>(&*event)) {
+                start->Confirm(0);
+            } else if (auto* data = std::get_if<TReadEvent::TDataReceivedEvent>(&*event)) {
+                UNIT_ASSERT_VALUES_EQUAL(data->GetMessages().size(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(data->GetMessages().front().GetOffset(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(data->GetMessages().front().GetData(), payload);
+                received = true;
+            } else if (auto* stop = std::get_if<TReadEvent::TStopPartitionSessionEvent>(&*event)) {
+                stop->Confirm();
+            } else if (auto* closed = std::get_if<NYdb::NTopic::TSessionClosedEvent>(&*event)) {
+                UNIT_FAIL(closed->DebugString());
+            }
+        }
+        UNIT_ASSERT_C(received, "The new root partition did not mirror the message");
+        UNIT_ASSERT(reader->Close(TDuration::Seconds(10)));
+    }
+
     Y_UNIT_TEST(DisabledSchemaReplicationStillMirrorsDataAndOffsets) {
         auto settings = NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings();
         settings.FeatureFlags.SetEnableTopicSchemaReplication(false);

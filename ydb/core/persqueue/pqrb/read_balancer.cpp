@@ -1134,14 +1134,35 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, 
     TryApplyReplicationConfig(ctx);
 }
 
+TMaybe<ui32> TPersQueueReadBalancer::GetReplicationTotalGroupCount(const NKikimrPQ::TPQTabletConfig& config) const {
+    if (SplitMergeEnabled(TabletConfig) || SplitMergeEnabled(config)
+        || TabletConfig.GetSplitByPartitionKey() || config.GetSplitByPartitionKey()
+        || TabletConfig.PartitionKeySchemaSize() || config.PartitionKeySchemaSize()) {
+        return Nothing();
+    }
+    const auto count = config.GetPartitionConfig().GetTotalPartitions();
+    if (count > ActivePartitions.size()) {
+        return count;
+    }
+    return Nothing();
+}
+
 bool TPersQueueReadBalancer::IsReplicationConfigReady(const NKikimrPQ::TPQTabletConfig& config) const {
-    if (ActivePartitions.size() < config.GetPartitionStrategy().GetMinPartitionCount()) {
+    const auto totalGroupCount = GetReplicationTotalGroupCount(config);
+    const auto minPartitionCount = config.GetPartitionStrategy().GetMinPartitionCount();
+    if (ActivePartitions.size() < minPartitionCount
+        && (!totalGroupCount || *totalGroupCount < minPartitionCount)) {
         return false;
     }
     const auto partitionsReady = [&](const auto& partitions) {
         for (const auto& partition : partitions) {
             const auto* current = PartitionGraph.GetPartition(partition.GetPartitionId());
             if (!current) {
+                // Fixed-topic roots are created by this alter, without draining a split parent.
+                if (totalGroupCount && partition.GetPartitionId() < *totalGroupCount
+                    && partition.ParentPartitionIdsSize() == 0 && partition.ChildPartitionIdsSize() == 0) {
+                    continue;
+                }
                 return false;
             }
             for (const auto childId : partition.GetChildPartitionIds()) {
@@ -1161,7 +1182,9 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
     if (!Inited || !WaitingResponse.empty()) {
         return;
     }
-    if (!MirroringEnabled(TabletConfig)) {
+    if (!MirroringEnabled(TabletConfig)
+        || AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled()
+        || !AppData(ctx)->FeatureFlags.GetEnableTopicSchemaReplication()) {
         ReplicationSchemaChangedQueue.clear();
         return;
     }
@@ -1181,7 +1204,7 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
     // Full snapshots supersede earlier changes, but must still wait for their topology.
     for (auto it = ReplicationSchemaChangedQueue.rbegin(); it != ReplicationSchemaChangedQueue.rend(); ++it) {
         if (IsReplicationConfigReady(it->second)) {
-            ApplyReplicationConfig(PrepareReplicationConfig(it->second), ctx);
+            ApplyReplicationConfig(PrepareReplicationConfig(it->second), ctx, GetReplicationTotalGroupCount(it->second));
             return;
         }
     }
@@ -1278,7 +1301,8 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
     return config;
 }
 
-void TPersQueueReadBalancer::ApplyReplicationConfig(NKikimrPQ::TPQTabletConfig config, const TActorContext& ctx) {
+void TPersQueueReadBalancer::ApplyReplicationConfig(NKikimrPQ::TPQTabletConfig config, const TActorContext& ctx,
+                                                   TMaybe<ui32> totalGroupCount) {
     // SchemeShard builds topology separately; it must not be persisted in the shared config blob.
     config.ClearPartitionIds();
     config.ClearPartitions();
@@ -1288,7 +1312,7 @@ void TPersQueueReadBalancer::ApplyReplicationConfig(NKikimrPQ::TPQTabletConfig c
     if (!PartitionsScaleManager) {
         PartitionsScaleManager = std::make_unique<TPartitionScaleManager>(Topic, Path, DatabaseInfo.DatabasePath, PathId, Version, TabletConfig, PartitionGraph);
     }
-    PartitionsScaleManager->TrySendConfigUpdate(std::move(config), ctx);
+    PartitionsScaleManager->TrySendConfigUpdate(std::move(config), ctx, totalGroupCount);
 }
 
 STFUNC(TPersQueueReadBalancer::StateInit) {

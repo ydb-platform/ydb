@@ -72,7 +72,8 @@ public:
     std::expected<void, std::string> HandleMirrorTopicDescriptionResult(TEvPQ::TEvMirrorTopicDescription::TPtr& ev, const TActorContext& ctx);
 
     void TrySendScaleRequest(const TActorContext& ctx);
-    void TrySendConfigUpdate(NKikimrPQ::TPQTabletConfig config, const TActorContext& ctx);
+    void TrySendConfigUpdate(NKikimrPQ::TPQTabletConfig config, const TActorContext& ctx,
+                            TMaybe<ui32> totalGroupCount = Nothing());
     bool IsRequestInflight() const;
     void UpdateBalancerConfig(ui64 pathId, int version, const NKikimrPQ::TPQTabletConfig& config);
     void UpdateDatabasePath(const TString& dbPath, const TActorContext& ctx);

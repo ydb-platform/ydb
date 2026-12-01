@@ -82,7 +82,8 @@ void TPartitionScaleManager::TrySendScaleRequest(const TActorContext& ctx) {
     ));
 }
 
-void TPartitionScaleManager::TrySendConfigUpdate(NKikimrPQ::TPQTabletConfig config, const TActorContext& ctx) {
+void TPartitionScaleManager::TrySendConfigUpdate(NKikimrPQ::TPQTabletConfig config, const TActorContext& ctx,
+                                                TMaybe<ui32> totalGroupCount) {
     if (DatabasePath.empty() || RequestInflight || LastResponseTime + RequestTimeout > ctx.Now()) {
         return;
     }
@@ -97,7 +98,8 @@ void TPartitionScaleManager::TrySendConfigUpdate(NKikimrPQ::TPQTabletConfig conf
         BalancerConfig.PathVersion,
         {}, {}, {},
         ctx.SelfID,
-        MakeMaybe(std::move(config))
+        MakeMaybe(std::move(config)),
+        totalGroupCount
     ));
 }
 

@@ -145,16 +145,18 @@ void TSchedulableMemory::IncreaseUsage(ui64 bytes) {
     }
 }
 
-void TSchedulableMemory::IncreaseDemand(ui64 bytes) {
-    GetLeaf()->MemoryDemand += bytes;
-    Root->MemoryDemand += bytes;
+TSchedulableMemory::~TSchedulableMemory() {
+    SetDemand(0);
 }
 
-void TSchedulableMemory::DecreaseDemand(ui64 bytes) {
-    [[maybe_unused]] const auto prevLeafDemand = GetLeaf()->MemoryDemand.fetch_sub(bytes);
-    Y_DEBUG_ABORT_UNLESS(prevLeafDemand >= bytes);
-    [[maybe_unused]] const auto prevRootDemand = Root->MemoryDemand.fetch_sub(bytes);
-    Y_DEBUG_ABORT_UNLESS(prevRootDemand >= bytes);
+void TSchedulableMemory::SetDemand(ui64 bytes) {
+    TGuard lock(DemandLock);
+    if (bytes > Demand) {
+        GetLeaf()->MemoryDemand += bytes - Demand;
+    } else if (bytes < Demand) {
+        GetLeaf()->MemoryDemand -= Demand - bytes;
+    }
+    Demand = bytes;
 }
 
 void TSchedulableMemory::DecreaseUsage(ui64 bytes) {

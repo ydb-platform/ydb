@@ -70,14 +70,6 @@ bool IsAdministrator(const TAppData* appData, const NACLib::TUserToken* userToke
     return IsTokenAllowed(userToken, appData->AdministrationAllowedSIDs);
 }
 
-bool IsClientSchemaModificationAllowed(const TAppData* appData, const NACLib::TUserToken* userToken) {
-    return (appData->FeatureFlags.GetEnableClientModifications()
-            && !appData->FeatureFlags.GetEnableClientSchemaRestrictions())
-        || !userToken
-        || userToken->IsSystemUser()
-        || IsAdministrator(appData, userToken);
-}
-
 EAccessLevel GetHighestAccessLevel(const TAppData* appData, const NACLib::TUserToken* userToken) {
     const auto& securityConfig = appData->DomainsConfig.GetSecurityConfig();
     const bool isAdministrationAllowed = IsAdministrator(appData, userToken);
@@ -148,6 +140,14 @@ TString ChooseAppropriateOwner(const NKikimrScheme::TEvModifySchemeTransaction& 
             return BUILTIN_ACL_BASIC_OWNER;
         }
     }
+}
+
+bool IsClientSchemaModificationAllowed(const TAppData* appData, const NACLib::TUserToken* userToken) {
+    return (appData->FeatureFlags.GetEnableClientModifications()
+            && !appData->FeatureFlags.GetEnableClientSchemaRestrictions())
+        || !userToken
+        || userToken->IsSystemUser()
+        || IsAdministrator(appData, userToken);
 }
 
 } // namespace NKikimr

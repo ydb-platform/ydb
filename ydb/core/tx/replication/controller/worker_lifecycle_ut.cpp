@@ -414,71 +414,6 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         }
     };
 
-    Y_UNIT_TEST(TableReplicationWithClientSchemaRestrictions) {
-        TEnv source(TString("replication@builtin"));
-        TEnv destination;
-        auto& sourceAppData = source.GetRuntime().GetAppData();
-        sourceAppData.AdministrationAllowedSIDs = {"admin@builtin"};
-        NYdb::TDriver userDriver(NYdb::TDriverConfig().SetEndpoint(source.GetEndpoint())
-            .SetDatabase("/Root").SetAuthToken("replication@builtin"));
-        NYdb::NTable::TTableClient sourceTables(userDriver);
-        auto sourceSession = sourceTables.CreateSession().GetValueSync().GetSession();
-        auto result = sourceSession.ExecuteSchemeQuery(R"(
-            CREATE TABLE `/Root/source` (key Uint32, value Utf8, PRIMARY KEY(key));
-        )").GetValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        const auto write = [&](ui32 key) {
-            auto status = sourceSession.ExecuteDataQuery(TStringBuilder()
-                << "UPSERT INTO `/Root/source` (key, value) VALUES (" << key << "u, 'value'u)",
-                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
-            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
-        };
-        write(1);
-        sourceAppData.FeatureFlags.SetEnableClientSchemaRestrictions(true);
-
-        auto& destinationRuntime = destination.GetRuntime();
-        destinationRuntime.RegisterService(MakeReplicationServiceId(destinationRuntime.GetNodeId(0)),
-            destinationRuntime.Register(CreateReplicationService()));
-        NYdb::NTable::TTableClient destinationTables(destination.GetDriver());
-        auto destinationSession = destinationTables.CreateSession().GetValueSync().GetSession();
-        result = destinationSession.ExecuteSchemeQuery(Sprintf(R"(
-            CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
-            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "replication@builtin");
-        )", source.GetEndpoint().c_str())).GetValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        const auto waitReplicated = [&](ui64 expected) {
-            const auto deadline = TInstant::Now() + TDuration::Seconds(60);
-            while (true) {
-                const auto read = destinationSession.ExecuteDataQuery("SELECT COUNT(*) FROM `/Root/replica`",
-                    NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
-                if (read.IsSuccess()) {
-                    auto parser = read.GetResultSetParser(0);
-                    UNIT_ASSERT(parser.TryNextRow());
-                    if (parser.ColumnParser(0).GetUint64() == expected) {
-                        return;
-                    }
-                }
-                UNIT_ASSERT_C(TInstant::Now() < deadline, "Timed out waiting for " << expected << " replicated rows");
-                Sleep(TDuration::MilliSeconds(10));
-            }
-        };
-        waitReplicated(1);
-        write(2);
-        waitReplicated(2);
-
-        const auto denied = sourceSession.ExecuteSchemeQuery("ALTER TABLE `/Root/source` ADD COLUMN forbidden String").GetValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(denied.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED, denied.GetIssues().ToString());
-
-        result = destinationSession.ExecuteSchemeQuery("DROP ASYNC REPLICATION `/Root/replication`;").GetValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        const auto sourceDescription = source.GetDescription("/Root/source");
-        UNIT_ASSERT_VALUES_EQUAL(sourceDescription.GetSchemeStatus(), NKikimrScheme::StatusSuccess);
-        UNIT_ASSERT(sourceDescription.GetPathDescription().GetTable().GetCdcStreams().empty());
-        sourceAppData.FeatureFlags.SetEnableClientSchemaRestrictions(false);
-        const auto allowed = sourceSession.ExecuteSchemeQuery("ALTER TABLE `/Root/source` ADD COLUMN allowed String").GetValueSync();
-        UNIT_ASSERT_C(allowed.IsSuccess(), allowed.GetIssues().ToString());
-    }
-
     Y_UNIT_TEST(CommitOffsetOnReadOnlySource) {
         TSetup s(false);
         auto& runtime = s.Env.GetRuntime();
@@ -627,6 +562,72 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         UNIT_ASSERT_VALUES_EQUAL_C(s.WaitReplicated(200, TDuration::Seconds(60)), 200,
             "rows written after the split are lost: child partitions are never read");
     }
+
+    Y_UNIT_TEST(TableReplicationWithClientSchemaRestrictions) {
+        TEnv source(TString("replication@builtin"));
+        TEnv destination;
+        auto& sourceAppData = source.GetRuntime().GetAppData();
+        sourceAppData.AdministrationAllowedSIDs = {"admin@builtin"};
+        NYdb::TDriver userDriver(NYdb::TDriverConfig().SetEndpoint(source.GetEndpoint())
+            .SetDatabase("/Root").SetAuthToken("replication@builtin"));
+        NYdb::NTable::TTableClient sourceTables(userDriver);
+        auto sourceSession = sourceTables.CreateSession().GetValueSync().GetSession();
+        auto result = sourceSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/source` (key Uint32, value Utf8, PRIMARY KEY(key));
+        )").GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto write = [&](ui32 key) {
+            auto status = sourceSession.ExecuteDataQuery(TStringBuilder()
+                << "UPSERT INTO `/Root/source` (key, value) VALUES (" << key << "u, 'value'u)",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+        };
+        write(1);
+        sourceAppData.FeatureFlags.SetEnableClientSchemaRestrictions(true);
+
+        auto& destinationRuntime = destination.GetRuntime();
+        destinationRuntime.RegisterService(MakeReplicationServiceId(destinationRuntime.GetNodeId(0)),
+            destinationRuntime.Register(CreateReplicationService()));
+        NYdb::NTable::TTableClient destinationTables(destination.GetDriver());
+        auto destinationSession = destinationTables.CreateSession().GetValueSync().GetSession();
+        result = destinationSession.ExecuteSchemeQuery(Sprintf(R"(
+            CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "replication@builtin");
+        )", source.GetEndpoint().c_str())).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto waitReplicated = [&](ui64 expected) {
+            const auto deadline = TInstant::Now() + TDuration::Seconds(60);
+            while (true) {
+                const auto read = destinationSession.ExecuteDataQuery("SELECT COUNT(*) FROM `/Root/replica`",
+                    NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+                if (read.IsSuccess()) {
+                    auto parser = read.GetResultSetParser(0);
+                    UNIT_ASSERT(parser.TryNextRow());
+                    if (parser.ColumnParser(0).GetUint64() == expected) {
+                        return;
+                    }
+                }
+                UNIT_ASSERT_C(TInstant::Now() < deadline, "Timed out waiting for " << expected << " replicated rows");
+                Sleep(TDuration::MilliSeconds(10));
+            }
+        };
+        waitReplicated(1);
+        write(2);
+        waitReplicated(2);
+
+        const auto denied = sourceSession.ExecuteSchemeQuery("ALTER TABLE `/Root/source` ADD COLUMN forbidden String").GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(denied.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED, denied.GetIssues().ToString());
+
+        result = destinationSession.ExecuteSchemeQuery("DROP ASYNC REPLICATION `/Root/replication`;").GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto sourceDescription = source.GetDescription("/Root/source");
+        UNIT_ASSERT_VALUES_EQUAL(sourceDescription.GetSchemeStatus(), NKikimrScheme::StatusSuccess);
+        UNIT_ASSERT(sourceDescription.GetPathDescription().GetTable().GetCdcStreams().empty());
+        sourceAppData.FeatureFlags.SetEnableClientSchemaRestrictions(false);
+        const auto allowed = sourceSession.ExecuteSchemeQuery("ALTER TABLE `/Root/source` ADD COLUMN allowed String").GetValueSync();
+        UNIT_ASSERT_C(allowed.IsSuccess(), allowed.GetIssues().ToString());
+    }
+
 }
 
 }

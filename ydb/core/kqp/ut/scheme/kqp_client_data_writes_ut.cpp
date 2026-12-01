@@ -41,96 +41,7 @@ void CreateTable(NYdb::NTable::TSession& session, bool column = false) {
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 }
 
-void CheckSchemaModifications(bool enableClientModifications, bool admin, bool schemaRestrictions = false) {
-    auto settings = Settings(enableClientModifications);
-    settings.FeatureFlags.SetEnableClientSchemaRestrictions(schemaRestrictions);
-    settings.SetAuthToken("root@builtin");
-    TKikimrRunner kikimr(settings);
-
-    // Grant normal schema permissions so that rejection comes from the feature flag.
-    kikimr.GetTestClient().SetSecurityToken("root@builtin");
-    kikimr.GetTestClient().TestGrant("/", "Root", "user@builtin", NACLib::EAccessRights::GenericFull);
-
-    auto rootClient = kikimr.GetTableClient();
-    auto rootSession = rootClient.CreateSession().GetValueSync().GetSession();
-
-    for (const TString& name : {"SchemeSql", "QuerySql", "Rpc", "Data"}) {
-        auto result = rootSession.ExecuteSchemeQuery(TStringBuilder()
-            << "CREATE TABLE `/Root/" << name << "` (Key Uint64, PRIMARY KEY(Key))").GetValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-    }
-
-    NYdb::NTopic::TTopicClient rootTopics(kikimr.GetDriver());
-    auto topic = rootTopics.CreateTopic("/Root/ExistingTopic").GetValueSync();
-    UNIT_ASSERT_C(topic.IsSuccess(), topic.GetIssues().ToString());
-
-    NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
-        .SetDatabase("/Root").SetAuthToken(admin ? "root@builtin" : "user@builtin"));
-    NYdb::NTable::TTableClient tables(driver);
-    NYdb::NQuery::TQueryClient queries(driver);
-    NYdb::NScheme::TSchemeClient scheme(driver);
-    NYdb::NTopic::TTopicClient topics(driver);
-    auto session = tables.CreateSession().GetValueSync().GetSession();
-    const bool allowed = (enableClientModifications && !schemaRestrictions) || admin;
-
-    auto check = [&](const NYdb::TStatus& result) {
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), allowed
-            ? NYdb::EStatus::SUCCESS : NYdb::EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
-
-        if (!allowed) {
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
-                "Client schema modifications are disabled for non-administrators");
-        }
-    };
-
-    for (bool generic : {false, true}) {
-        const TString name = generic ? "QuerySql" : "SchemeSql";
-
-        for (const TString& query : TVector<TString>{
-            TStringBuilder() << "CREATE TABLE `/Root/" << name << "New` (Key Uint64, PRIMARY KEY(Key))",
-            TStringBuilder() << "ALTER TABLE `/Root/" << name << "` ADD COLUMN Value String",
-            TStringBuilder() << "TRUNCATE TABLE `/Root/" << name << "`",
-            TStringBuilder() << "DROP TABLE `/Root/" << name << "`"})
-        {
-            if (generic) {
-                check(queries.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync());
-            } else {
-                check(session.ExecuteSchemeQuery(query).GetValueSync());
-            }
-        }
-    }
-
-    check(session.CreateTable("/Root/RpcNew", NYdb::NTable::TTableBuilder()
-        .AddNullableColumn("Key", NYdb::EPrimitiveType::Uint64).SetPrimaryKeyColumn("Key").Build()).GetValueSync());
-
-    auto type = NYdb::TTypeBuilder().BeginOptional().Primitive(NYdb::EPrimitiveType::String).EndOptional().Build();
-    check(session.AlterTable("/Root/Rpc", NYdb::NTable::TAlterTableSettings()
-        .AppendAddColumns(NYdb::TColumn{"Value", type})).GetValueSync());
-    check(session.DropTable("/Root/Rpc").GetValueSync());
-    check(scheme.MakeDirectory("/Root/NewDirectory").GetValueSync());
-    check(scheme.ModifyPermissions("/Root/ExistingTopic", NYdb::NScheme::TModifyPermissionsSettings()
-        .AddGrantPermissions(NYdb::NScheme::TPermissions("reader@builtin", {"ydb.generic.read"}))).GetValueSync());
-    check(topics.CreateTopic("/Root/NewTopic").GetValueSync());
-    check(topics.AlterTopic("/Root/ExistingTopic", NYdb::NTopic::TAlterTopicSettings()
-        .BeginAddConsumer("consumer").EndAddConsumer()).GetValueSync());
-
-    // Describe operations remain available regardless of the flag or administrator status.
-    auto describe = topics.DescribeTopic("/Root/ExistingTopic").GetValueSync();
-    UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
-
-    check(topics.DropTopic("/Root/ExistingTopic").GetValueSync());
-    if (!allowed) {
-        auto table = session.DescribeTable("/Root/Rpc").GetValueSync();
-        UNIT_ASSERT_C(table.IsSuccess(), table.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(table.GetTableDescription().GetColumns().size(), 1);
-        auto missing = scheme.DescribePath("/Root/RpcNew").GetValueSync();
-        UNIT_ASSERT_VALUES_EQUAL(missing.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
-    }
-
-    // Administrator privileges only bypass the schema restriction.
-    CheckWrite(session.ExecuteDataQuery("UPSERT INTO `/Root/Data` (Key) VALUES (1u)",
-        NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync(), enableClientModifications);
-}
+void CheckSchemaModifications(bool enableClientModifications, bool admin, bool schemaRestrictions = false);
 
 } // namespace
 
@@ -138,180 +49,6 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
 
     Y_UNIT_TEST_QUAD(SchemaModifications, enableClientModifications, admin) {
         CheckSchemaModifications(enableClientModifications, admin);
-    }
-
-    Y_UNIT_TEST_QUAD(SchemaRestrictions, enabled, admin) {
-        CheckSchemaModifications(true, admin, enabled);
-    }
-
-    Y_UNIT_TEST_QUAD(SchemaRestrictionsLongRunningOperations, enabled, admin) {
-        auto settings = Settings(true);
-        settings.SetAuthToken("root@builtin");
-        settings.FeatureFlags.SetEnableClientSchemaRestrictions(enabled);
-        settings.FeatureFlags.SetEnableSetColumnConstraint(true);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableDataShardCreateTableAs(true);
-        TKikimrRunner kikimr(settings);
-        kikimr.GetTestClient().SetSecurityToken("root@builtin");
-        kikimr.GetTestClient().TestGrant("/", "Root", "user@builtin", NACLib::EAccessRights::GenericFull);
-        auto rootSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-        for (const TString& name : {"SchemeIndex", "QueryIndex", "RpcIndex", "SchemeConstraint", "QueryConstraint", "RpcConstraint"}) {
-            auto result = rootSession.ExecuteSchemeQuery(TStringBuilder()
-                << "CREATE TABLE `/Root/" << name << "` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY(Key))").GetValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        }
-        const TString token = admin ? "root@builtin" : "user@builtin";
-        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
-            .SetDatabase("/Root").SetAuthToken(token));
-        NYdb::NTable::TTableClient tables(driver);
-        NYdb::NQuery::TQueryClient queries(driver);
-        NYdb::NScheme::TSchemeClient scheme(driver);
-        auto session = tables.CreateSession().GetValueSync().GetSession();
-        const bool allowed = !enabled || admin;
-        const auto check = [&](const NYdb::TStatus& result) {
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), allowed
-                ? NYdb::EStatus::SUCCESS : NYdb::EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
-            if (!allowed) {
-                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
-                    "Client schema modifications are disabled for non-administrators");
-            }
-        };
-        for (bool generic : {false, true}) {
-            const TString prefix = generic ? "Query" : "Scheme";
-            const TString index = TStringBuilder() << "ALTER TABLE `/Root/" << prefix
-                << "Index` ADD INDEX by_value GLOBAL ON (Value)";
-            const TString constraint = TStringBuilder() << "ALTER TABLE `/Root/" << prefix
-                << "Constraint` ALTER COLUMN Value SET NOT NULL";
-            for (const auto& query : {index, constraint}) {
-                if (generic) {
-                    check(queries.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync());
-                } else {
-                    check(session.ExecuteSchemeQuery(query).GetValueSync());
-                }
-            }
-        }
-        check(session.AlterTable("/Root/RpcIndex", NYdb::NTable::TAlterTableSettings()
-            .AppendAddIndexes(NYdb::NTable::TIndexDescription("by_value", NYdb::NTable::EIndexType::GlobalSync, {"Value"}))).GetValueSync());
-
-        Ydb::Table::AlterTableRequest request;
-        request.set_path("/Root/RpcConstraint");
-        request.add_set_not_null()->set_column_name("Value");
-        using TEvAlter = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
-        const auto response = NRpcService::DoLocalRpc<TEvAlter>(std::move(request), "/Root",
-            NACLib::TUserToken(token, {}).SerializeAsString(), kikimr.GetTestServer().GetRuntime()->GetActorSystem(0)).GetValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), allowed
-            ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::PRECONDITION_FAILED, response.DebugString());
-
-        check(queries.ExecuteQuery(R"(
-            CREATE TABLE `/Root/Copy` (PRIMARY KEY(Key)) AS SELECT 1ul AS Key;
-        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync());
-        if (!allowed) {
-            UNIT_ASSERT_VALUES_EQUAL(scheme.DescribePath("/Root/Copy").GetValueSync().GetStatus(), NYdb::EStatus::SCHEME_ERROR);
-            for (const TString& name : {"SchemeIndex", "QueryIndex", "RpcIndex"}) {
-                const auto description = session.DescribeTable("/Root/" + name).GetValueSync();
-                UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
-                UNIT_ASSERT(description.GetTableDescription().GetIndexDescriptions().empty());
-            }
-        }
-    }
-
-    Y_UNIT_TEST_QUAD(SchemaRestrictionsImportExport, enabled, admin) {
-        auto settings = Settings(true);
-        settings.SetAuthToken("root@builtin");
-        settings.FeatureFlags.SetEnableClientSchemaRestrictions(enabled);
-        TKikimrRunner kikimr(settings);
-        kikimr.GetTestClient().SetSecurityToken("root@builtin");
-        kikimr.GetTestClient().TestGrant("/", "Root", "user@builtin", NACLib::EAccessRights::GenericFull);
-        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
-            .SetDatabase("/Root").SetAuthToken(admin ? "root@builtin" : "user@builtin"));
-        const auto check = [&](const auto& operation) {
-            // An empty request reaches ordinary validation when the caller is exempt.
-            // It must never start external storage work in this test.
-            UNIT_ASSERT(operation.Ready());
-            UNIT_ASSERT_VALUES_EQUAL_C(operation.Status().GetStatus(), enabled && !admin
-                ? NYdb::EStatus::PRECONDITION_FAILED : NYdb::EStatus::BAD_REQUEST,
-                operation.Status().GetIssues().ToString());
-            if (enabled && !admin) {
-                UNIT_ASSERT_STRING_CONTAINS(operation.Status().GetIssues().ToString(),
-                    "Client schema modifications are disabled for non-administrators");
-            }
-        };
-        NYdb::NImport::TImportClient import(driver);
-        check(import.ImportFromS3({}).GetValueSync());
-        NYdb::NExport::TExportClient exportClient(driver);
-        check(exportClient.ExportToS3({}).GetValueSync());
-    }
-
-    Y_UNIT_TEST(SchemaRestrictionsReplicationConsumers) {
-        auto settings = Settings(true);
-        settings.SetAuthToken("root@builtin");
-        settings.FeatureFlags.SetEnableClientSchemaRestrictions(true);
-        settings.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
-        TKikimrRunner kikimr(settings);
-        kikimr.GetTestClient().SetSecurityToken("root@builtin");
-        kikimr.GetTestClient().TestGrant("/", "Root", "user@builtin", NACLib::EAccessRights::GenericFull);
-        NYdb::NTopic::TTopicClient rootTopics(kikimr.GetDriver());
-        const auto created = rootTopics.CreateTopic("/Root/Topic", NYdb::NTopic::TCreateTopicSettings()
-            .BeginAddConsumer("application").EndAddConsumer()).GetValueSync();
-        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
-        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
-            .SetDatabase("/Root").SetAuthToken("user@builtin"));
-        NYdb::NTopic::TTopicClient topics(driver);
-        const auto check = [](const NYdb::TStatus& result, bool allowed) {
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), allowed
-                ? NYdb::EStatus::SUCCESS : NYdb::EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
-            if (!allowed) {
-                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
-                    "Client schema modifications are disabled for non-administrators");
-            }
-        };
-        NYdb::NTopic::TAlterTopicSettings add;
-        add.BeginAddConsumer("replication").Important(true);
-        add.BeginAlterAttributes().Add("_ydb_replication_consumer", "replication");
-        check(topics.AlterTopic("/Root/Topic", add).GetValueSync(), true);
-        const auto before = topics.DescribeTopic("/Root/Topic").GetValueSync();
-        UNIT_ASSERT_C(before.IsSuccess(), before.GetIssues().ToString());
-
-        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
-            .BeginAddConsumer("forbidden").EndAddConsumer()).GetValueSync(), false);
-        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
-            .BeginAlterConsumer("application").SetImportant(true).EndAlterConsumer()).GetValueSync(), false);
-        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
-            .SetRetentionPeriod(TDuration::Hours(2))).GetValueSync(), false);
-        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
-            .AlterPartitioningSettings(2, 2)).GetValueSync(), false);
-        NYdb::NTopic::TAlterTopicSettings promote;
-        promote.BeginAlterAttributes().Add("_ydb_replication_consumer", "application");
-        check(topics.AlterTopic("/Root/Topic", promote).GetValueSync(), false);
-
-        NYdb::NTopic::TAlterTopicSettings mixed;
-        mixed.BeginAlterConsumer("replication").SetImportant(false);
-        mixed.SetRetentionPeriod(TDuration::Hours(2));
-        check(topics.AlterTopic("/Root/Topic", mixed).GetValueSync(), false);
-        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
-            .AppendDropConsumers("replication").AppendDropConsumers("application")).GetValueSync(), false);
-        const auto description = topics.DescribeTopic("/Root/Topic").GetValueSync();
-        UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(description.GetTopicDescription().GetConsumers().size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(description.GetTopicDescription().GetPartitions().size(),
-            before.GetTopicDescription().GetPartitions().size());
-        UNIT_ASSERT_VALUES_EQUAL(description.GetTopicDescription().GetRetentionPeriod(),
-            before.GetTopicDescription().GetRetentionPeriod());
-        for (const auto& consumer : description.GetTopicDescription().GetConsumers()) {
-            UNIT_ASSERT_VALUES_EQUAL(consumer.GetImportant(), consumer.GetConsumerName() == "replication");
-        }
-
-        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
-            .BeginAlterConsumer("replication").SetImportant(false).EndAlterConsumer()).GetValueSync(), true);
-        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
-            .AppendDropConsumers("replication")).GetValueSync(), true);
-        const auto afterDrop = topics.DescribeTopic("/Root/Topic").GetValueSync();
-        UNIT_ASSERT_C(afterDrop.IsSuccess(), afterDrop.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(afterDrop.GetTopicDescription().GetConsumers().size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(afterDrop.GetTopicDescription().GetConsumers().front().GetConsumerName(), "application");
-
-        kikimr.GetTestServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableClientSchemaRestrictions(false);
-        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
-            .BeginAddConsumer("allowed_after_unlock").EndAddConsumer()).GetValueSync(), true);
     }
 
     Y_UNIT_TEST_TWIN(CreateTableAs, enableClientModifications) {
@@ -537,5 +274,301 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         CheckWrite(import.ImportData("/Root/Test", TString("1,\"one\"\n"),
             NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("Key").AppendColumns("Value")).GetValueSync(), enableClientModifications);
     }
+
+    Y_UNIT_TEST_QUAD(SchemaRestrictions, enabled, admin) {
+        CheckSchemaModifications(true, admin, enabled);
+    }
+
+    Y_UNIT_TEST_QUAD(SchemaRestrictionsLongRunningOperations, enabled, admin) {
+        auto settings = Settings(true);
+        settings.SetAuthToken("root@builtin");
+        settings.FeatureFlags.SetEnableClientSchemaRestrictions(enabled);
+        settings.FeatureFlags.SetEnableSetColumnConstraint(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableDataShardCreateTableAs(true);
+        TKikimrRunner kikimr(settings);
+        kikimr.GetTestClient().SetSecurityToken("root@builtin");
+        kikimr.GetTestClient().TestGrant("/", "Root", "user@builtin", NACLib::EAccessRights::GenericFull);
+        auto rootSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        for (const TString& name : {"SchemeIndex", "QueryIndex", "RpcIndex", "SchemeConstraint", "QueryConstraint", "RpcConstraint", "RpcConstraintWithNull"}) {
+            auto result = rootSession.ExecuteSchemeQuery(TStringBuilder()
+                << "CREATE TABLE `/Root/" << name << "` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY(Key))").GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        const auto nullWrite = rootSession.ExecuteDataQuery(
+            "UPSERT INTO `/Root/RpcConstraintWithNull` (Key) VALUES (1ul)",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(nullWrite.IsSuccess(), nullWrite.GetIssues().ToString());
+
+        const TString token = admin ? "root@builtin" : "user@builtin";
+        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
+            .SetDatabase("/Root").SetAuthToken(token));
+        NYdb::NTable::TTableClient tables(driver);
+        NYdb::NQuery::TQueryClient queries(driver);
+        NYdb::NScheme::TSchemeClient scheme(driver);
+        auto session = tables.CreateSession().GetValueSync().GetSession();
+        const bool allowed = !enabled || admin;
+        const auto check = [&](const NYdb::TStatus& result) {
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), allowed
+                ? NYdb::EStatus::SUCCESS : NYdb::EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
+            if (!allowed) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
+                    "Client schema modifications are disabled for non-administrators");
+            }
+        };
+        for (bool generic : {false, true}) {
+            const TString prefix = generic ? "Query" : "Scheme";
+            const TString index = TStringBuilder() << "ALTER TABLE `/Root/" << prefix
+                << "Index` ADD INDEX by_value GLOBAL ON (Value)";
+            const TString constraint = TStringBuilder() << "ALTER TABLE `/Root/" << prefix
+                << "Constraint` ALTER COLUMN Value SET NOT NULL";
+            for (const auto& query : {index, constraint}) {
+                if (generic) {
+                    check(queries.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync());
+                } else {
+                    check(session.ExecuteSchemeQuery(query).GetValueSync());
+                }
+            }
+        }
+        check(session.AlterTable("/Root/RpcIndex", NYdb::NTable::TAlterTableSettings()
+            .AppendAddIndexes(NYdb::NTable::TIndexDescription("by_value", NYdb::NTable::EIndexType::GlobalSync, {"Value"}))).GetValueSync());
+
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/RpcConstraint");
+        request.add_set_not_null()->set_column_name("Value");
+        using TEvAlter = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
+        const auto response = NRpcService::DoLocalRpc<TEvAlter>(std::move(request), "/Root",
+            NACLib::TUserToken(token, {}).SerializeAsString(), kikimr.GetTestServer().GetRuntime()->GetActorSystem(0)).GetValueSync();
+        UNIT_ASSERT_C(response.operation().ready(), response.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), allowed
+            ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::PRECONDITION_FAILED, response.DebugString());
+
+        Ydb::Table::AlterTableRequest rejectedRequest;
+        rejectedRequest.set_path("/Root/RpcConstraintWithNull");
+        rejectedRequest.add_set_not_null()->set_column_name("Value");
+        const auto rejected = NRpcService::DoLocalRpc<TEvAlter>(std::move(rejectedRequest), "/Root",
+            NACLib::TUserToken(token, {}).SerializeAsString(), kikimr.GetTestServer().GetRuntime()->GetActorSystem(0)).GetValueSync();
+        UNIT_ASSERT_C(rejected.operation().ready(), rejected.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.operation().status(), Ydb::StatusIds::PRECONDITION_FAILED, rejected.DebugString());
+        if (allowed) {
+            UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "NULL values");
+        }
+
+        check(queries.ExecuteQuery(R"(
+            CREATE TABLE `/Root/Copy` (PRIMARY KEY(Key)) AS SELECT 1ul AS Key;
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync());
+        if (!allowed) {
+            UNIT_ASSERT_VALUES_EQUAL(scheme.DescribePath("/Root/Copy").GetValueSync().GetStatus(), NYdb::EStatus::SCHEME_ERROR);
+            for (const TString& name : {"SchemeIndex", "QueryIndex", "RpcIndex"}) {
+                const auto description = session.DescribeTable("/Root/" + name).GetValueSync();
+                UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
+                UNIT_ASSERT(description.GetTableDescription().GetIndexDescriptions().empty());
+            }
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(SchemaRestrictionsImportExport, enabled, admin) {
+        auto settings = Settings(true);
+        settings.SetAuthToken("root@builtin");
+        settings.FeatureFlags.SetEnableClientSchemaRestrictions(enabled);
+        TKikimrRunner kikimr(settings);
+        kikimr.GetTestClient().SetSecurityToken("root@builtin");
+        kikimr.GetTestClient().TestGrant("/", "Root", "user@builtin", NACLib::EAccessRights::GenericFull);
+        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
+            .SetDatabase("/Root").SetAuthToken(admin ? "root@builtin" : "user@builtin"));
+        const auto check = [&](const auto& operation) {
+            // Required protobuf fields are set so validation reaches the RPC actor.
+            // The invalid regexp prevents external storage work when the caller is exempt.
+            UNIT_ASSERT(operation.Ready());
+            UNIT_ASSERT_VALUES_EQUAL_C(operation.Status().GetStatus(), enabled && !admin
+                ? NYdb::EStatus::PRECONDITION_FAILED : NYdb::EStatus::BAD_REQUEST,
+                operation.Status().GetIssues().ToString());
+            if (enabled && !admin) {
+                UNIT_ASSERT_STRING_CONTAINS(operation.Status().GetIssues().ToString(),
+                    "Client schema modifications are disabled for non-administrators");
+            } else {
+                UNIT_ASSERT_STRING_CONTAINS(operation.Status().GetIssues().ToString(), "Invalid regexp");
+            }
+        };
+        NYdb::NImport::TImportClient import(driver);
+        NYdb::NImport::TImportFromS3Settings importSettings;
+        importSettings.Endpoint("localhost:1").Bucket("bucket").AccessKey("key").SecretKey("secret")
+            .AppendExcludeRegexp("[");
+        check(import.ImportFromS3(importSettings).GetValueSync());
+        NYdb::NExport::TExportClient exportClient(driver);
+        NYdb::NExport::TExportToS3Settings exportSettings;
+        exportSettings.Endpoint("localhost:1").Bucket("bucket").AccessKey("key").SecretKey("secret")
+            .AppendExcludeRegexp("[");
+        check(exportClient.ExportToS3(exportSettings).GetValueSync());
+    }
+
+    Y_UNIT_TEST(SchemaRestrictionsReplicationConsumers) {
+        auto settings = Settings(true);
+        settings.SetAuthToken("root@builtin");
+        settings.FeatureFlags.SetEnableClientSchemaRestrictions(true);
+        settings.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
+        TKikimrRunner kikimr(settings);
+        kikimr.GetTestClient().SetSecurityToken("root@builtin");
+        kikimr.GetTestClient().TestGrant("/", "Root", "user@builtin", NACLib::EAccessRights::GenericFull);
+        NYdb::NTopic::TTopicClient rootTopics(kikimr.GetDriver());
+        const auto created = rootTopics.CreateTopic("/Root/Topic", NYdb::NTopic::TCreateTopicSettings()
+            .BeginAddConsumer("application").EndAddConsumer()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
+            .SetDatabase("/Root").SetAuthToken("user@builtin"));
+        NYdb::NTopic::TTopicClient topics(driver);
+        const auto check = [](const NYdb::TStatus& result, bool allowed) {
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), allowed
+                ? NYdb::EStatus::SUCCESS : NYdb::EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
+            if (!allowed) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
+                    "Client schema modifications are disabled for non-administrators");
+            }
+        };
+        NYdb::NTopic::TAlterTopicSettings add;
+        add.BeginAddConsumer("replication").Important(true);
+        add.BeginAlterAttributes().Add("_ydb_replication_consumer", "replication");
+        check(topics.AlterTopic("/Root/Topic", add).GetValueSync(), true);
+        const auto before = topics.DescribeTopic("/Root/Topic").GetValueSync();
+        UNIT_ASSERT_C(before.IsSuccess(), before.GetIssues().ToString());
+
+        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
+            .BeginAddConsumer("forbidden").EndAddConsumer()).GetValueSync(), false);
+        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
+            .BeginAlterConsumer("application").SetImportant(true).EndAlterConsumer()).GetValueSync(), false);
+        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
+            .SetRetentionPeriod(TDuration::Hours(2))).GetValueSync(), false);
+        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
+            .AlterPartitioningSettings(2, 2)).GetValueSync(), false);
+        NYdb::NTopic::TAlterTopicSettings promote;
+        promote.BeginAlterAttributes().Add("_ydb_replication_consumer", "application");
+        check(topics.AlterTopic("/Root/Topic", promote).GetValueSync(), false);
+
+        NYdb::NTopic::TAlterTopicSettings mixed;
+        mixed.BeginAlterConsumer("replication").SetImportant(false);
+        mixed.SetRetentionPeriod(TDuration::Hours(2));
+        check(topics.AlterTopic("/Root/Topic", mixed).GetValueSync(), false);
+        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
+            .AppendDropConsumers("replication").AppendDropConsumers("application")).GetValueSync(), false);
+        const auto description = topics.DescribeTopic("/Root/Topic").GetValueSync();
+        UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(description.GetTopicDescription().GetConsumers().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(description.GetTopicDescription().GetPartitions().size(),
+            before.GetTopicDescription().GetPartitions().size());
+        UNIT_ASSERT_VALUES_EQUAL(description.GetTopicDescription().GetRetentionPeriod(),
+            before.GetTopicDescription().GetRetentionPeriod());
+        for (const auto& consumer : description.GetTopicDescription().GetConsumers()) {
+            UNIT_ASSERT_VALUES_EQUAL(consumer.GetImportant(), consumer.GetConsumerName() == "replication");
+        }
+
+        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
+            .BeginAlterConsumer("replication").SetImportant(false).EndAlterConsumer()).GetValueSync(), true);
+        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
+            .AppendDropConsumers("replication")).GetValueSync(), true);
+        const auto afterDrop = topics.DescribeTopic("/Root/Topic").GetValueSync();
+        UNIT_ASSERT_C(afterDrop.IsSuccess(), afterDrop.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(afterDrop.GetTopicDescription().GetConsumers().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(afterDrop.GetTopicDescription().GetConsumers().front().GetConsumerName(), "application");
+
+        kikimr.GetTestServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableClientSchemaRestrictions(false);
+        check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
+            .BeginAddConsumer("allowed_after_unlock").EndAddConsumer()).GetValueSync(), true);
+    }
+
 }
+
+namespace {
+
+void CheckSchemaModifications(bool enableClientModifications, bool admin, bool schemaRestrictions) {
+    auto settings = Settings(enableClientModifications);
+    settings.FeatureFlags.SetEnableClientSchemaRestrictions(schemaRestrictions);
+    settings.SetAuthToken("root@builtin");
+    TKikimrRunner kikimr(settings);
+
+    // Grant normal schema permissions so that rejection comes from the feature flag.
+    kikimr.GetTestClient().SetSecurityToken("root@builtin");
+    kikimr.GetTestClient().TestGrant("/", "Root", "user@builtin", NACLib::EAccessRights::GenericFull);
+
+    auto rootClient = kikimr.GetTableClient();
+    auto rootSession = rootClient.CreateSession().GetValueSync().GetSession();
+
+    for (const TString& name : {"SchemeSql", "QuerySql", "Rpc", "Data"}) {
+        auto result = rootSession.ExecuteSchemeQuery(TStringBuilder()
+            << "CREATE TABLE `/Root/" << name << "` (Key Uint64, PRIMARY KEY(Key))").GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    NYdb::NTopic::TTopicClient rootTopics(kikimr.GetDriver());
+    auto topic = rootTopics.CreateTopic("/Root/ExistingTopic").GetValueSync();
+    UNIT_ASSERT_C(topic.IsSuccess(), topic.GetIssues().ToString());
+
+    NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
+        .SetDatabase("/Root").SetAuthToken(admin ? "root@builtin" : "user@builtin"));
+    NYdb::NTable::TTableClient tables(driver);
+    NYdb::NQuery::TQueryClient queries(driver);
+    NYdb::NScheme::TSchemeClient scheme(driver);
+    NYdb::NTopic::TTopicClient topics(driver);
+    auto session = tables.CreateSession().GetValueSync().GetSession();
+    const bool allowed = (enableClientModifications && !schemaRestrictions) || admin;
+
+    auto check = [&](const NYdb::TStatus& result) {
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), allowed
+            ? NYdb::EStatus::SUCCESS : NYdb::EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
+
+        if (!allowed) {
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
+                "Client schema modifications are disabled for non-administrators");
+        }
+    };
+
+    for (bool generic : {false, true}) {
+        const TString name = generic ? "QuerySql" : "SchemeSql";
+
+        for (const TString& query : TVector<TString>{
+            TStringBuilder() << "CREATE TABLE `/Root/" << name << "New` (Key Uint64, PRIMARY KEY(Key))",
+            TStringBuilder() << "ALTER TABLE `/Root/" << name << "` ADD COLUMN Value String",
+            TStringBuilder() << "TRUNCATE TABLE `/Root/" << name << "`",
+            TStringBuilder() << "DROP TABLE `/Root/" << name << "`"})
+        {
+            if (generic) {
+                check(queries.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync());
+            } else {
+                check(session.ExecuteSchemeQuery(query).GetValueSync());
+            }
+        }
+    }
+
+    check(session.CreateTable("/Root/RpcNew", NYdb::NTable::TTableBuilder()
+        .AddNullableColumn("Key", NYdb::EPrimitiveType::Uint64).SetPrimaryKeyColumn("Key").Build()).GetValueSync());
+
+    auto type = NYdb::TTypeBuilder().BeginOptional().Primitive(NYdb::EPrimitiveType::String).EndOptional().Build();
+    check(session.AlterTable("/Root/Rpc", NYdb::NTable::TAlterTableSettings()
+        .AppendAddColumns(NYdb::TColumn{"Value", type})).GetValueSync());
+    check(session.DropTable("/Root/Rpc").GetValueSync());
+    check(scheme.MakeDirectory("/Root/NewDirectory").GetValueSync());
+    check(scheme.ModifyPermissions("/Root/ExistingTopic", NYdb::NScheme::TModifyPermissionsSettings()
+        .AddGrantPermissions(NYdb::NScheme::TPermissions("reader@builtin", {"ydb.generic.read"}))).GetValueSync());
+    check(topics.CreateTopic("/Root/NewTopic").GetValueSync());
+    check(topics.AlterTopic("/Root/ExistingTopic", NYdb::NTopic::TAlterTopicSettings()
+        .BeginAddConsumer("consumer").EndAddConsumer()).GetValueSync());
+
+    // Describe operations remain available regardless of the flag or administrator status.
+    auto describe = topics.DescribeTopic("/Root/ExistingTopic").GetValueSync();
+    UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
+
+    check(topics.DropTopic("/Root/ExistingTopic").GetValueSync());
+    if (!allowed) {
+        auto table = session.DescribeTable("/Root/Rpc").GetValueSync();
+        UNIT_ASSERT_C(table.IsSuccess(), table.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableDescription().GetColumns().size(), 1);
+        auto missing = scheme.DescribePath("/Root/RpcNew").GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(missing.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
+    }
+
+    // Administrator privileges only bypass the schema restriction.
+    CheckWrite(session.ExecuteDataQuery("UPSERT INTO `/Root/Data` (Key) VALUES (1u)",
+        NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync(), enableClientModifications);
+}
+
+} // namespace
+
 } // namespace NKikimr::NKqp

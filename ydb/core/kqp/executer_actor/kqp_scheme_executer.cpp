@@ -938,7 +938,7 @@ public:
             && !IsClientSchemaModificationAllowed(AppData(), UserToken.Get()))
         {
             return ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
-                NYql::TIssue(ClientSchemaModificationsDisabled));
+                NYql::YqlIssue({}, NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED, ClientSchemaModificationsDisabled));
         }
         if (schemeOp.HasKillSession()) {
             StartKillSession();

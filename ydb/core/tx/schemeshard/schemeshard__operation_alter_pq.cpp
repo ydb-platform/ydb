@@ -30,61 +30,6 @@ namespace {
 using namespace NKikimr;
 using namespace NSchemeShard;
 
-// Compare effective configs after ParseParams has preserved SchemeShard-owned fields.
-// Dropping the replication consumers from both sides leaves every client-visible topic
-// setting and ordinary consumer protected, including mixed consumer/config alters.
-bool IsReplicationConsumerOnlyAlter(
-        NKikimrPQ::TPQTabletConfig oldConfig,
-        NKikimrPQ::TPQTabletConfig newConfig,
-        const TTopicInfo& topic,
-        const TTopicInfo& alterData,
-        const NKikimrSchemeOp::TPersQueueGroupDescription& alter)
-{
-    if ((alterData.TotalGroupCount && alterData.TotalGroupCount != topic.TotalGroupCount)
-        || (alterData.MaxPartsPerTablet && alterData.MaxPartsPerTablet != topic.MaxPartsPerTablet)
-        || !alterData.PartitionsToAdd.empty() || !alterData.PartitionsToDelete.empty()
-        || !alterData.KeyRangesToChange.empty()
-        || alter.SplitSize() || alter.MergeSize() || alter.RootPartitionBoundariesSize()
-        || alter.PartitionsToAddSize() || alter.PartitionsToDeleteSize())
-    {
-        return false;
-    }
-
-    bool hasReplicationConsumer = false;
-    auto normalize = [&](NKikimrPQ::TPQTabletConfig& config) {
-        NPQ::Migrate(config);
-        THashSet<TString> replicationConsumers;
-        auto* consumers = config.MutableConsumers();
-        for (int i = consumers->size() - 1; i >= 0; --i) {
-            if (consumers->Get(i).GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
-                replicationConsumers.insert(consumers->Get(i).GetName());
-                consumers->DeleteSubrange(i, 1);
-                hasReplicationConsumer = true;
-            }
-        }
-        // Older configs may omit the service type, which the public API fills on alter.
-        for (auto& consumer : *consumers) {
-            if (!consumer.HasServiceType()) {
-                consumer.SetServiceType(AppData()->PQConfig.GetDefaultClientServiceType().GetName());
-            }
-        }
-        auto* quotas = config.MutablePartitionConfig()->MutableReadQuota();
-        for (int i = quotas->size() - 1; i >= 0; --i) {
-            if (replicationConsumers.contains(quotas->Get(i).GetClientId())) {
-                quotas->DeleteSubrange(i, 1);
-            }
-        }
-        // These are populated by SchemeShard, not by the consumer alter.
-        config.ClearPartitionIds();
-        config.ClearPartitions();
-        config.ClearVersion();
-    };
-    normalize(oldConfig);
-    normalize(newConfig);
-    return hasReplicationConsumer
-        && google::protobuf::util::MessageDifferencer::Equivalent(oldConfig, newConfig);
-}
-
 bool IsTableKeyStrictlyInsidePartition(const TString& key, const TMaybe<TTopicTabletInfo::TKeyRange>& partition,
         const TTopicTabletInfo::TKeySchema& keyTypes)
 {
@@ -184,6 +129,13 @@ void ComputeAlterPartitionCounts(
     alterData->TotalPartitionCount = CountTopicTotalPartitions(topic) + alterData->PartitionsToAdd.size();
     alterData->ActivePartitionCount = ComputeAlterActivePartitionCount(topic, alterData);
 }
+
+bool IsReplicationConsumerOnlyAlter(
+        NKikimrPQ::TPQTabletConfig oldConfig,
+        NKikimrPQ::TPQTabletConfig newConfig,
+        const TTopicInfo& topic,
+        const TTopicInfo& alterData,
+        const NKikimrSchemeOp::TPersQueueGroupDescription& alter);
 
 class TAlterPQ: public TSubOperation {
     virtual const char* Name() const override final { return "TAlterPQ"; }
@@ -1426,6 +1378,61 @@ public:
         context.OnComplete.DoneOperation(OperationId);
     }
 };
+
+// Compare effective configs after ParseParams has preserved SchemeShard-owned fields.
+// Dropping the replication consumers from both sides leaves every client-visible topic
+// setting and ordinary consumer protected, including mixed consumer/config alters.
+bool IsReplicationConsumerOnlyAlter(
+        NKikimrPQ::TPQTabletConfig oldConfig,
+        NKikimrPQ::TPQTabletConfig newConfig,
+        const TTopicInfo& topic,
+        const TTopicInfo& alterData,
+        const NKikimrSchemeOp::TPersQueueGroupDescription& alter)
+{
+    if ((alterData.TotalGroupCount && alterData.TotalGroupCount != topic.TotalGroupCount)
+        || (alterData.MaxPartsPerTablet && alterData.MaxPartsPerTablet != topic.MaxPartsPerTablet)
+        || !alterData.PartitionsToAdd.empty() || !alterData.PartitionsToDelete.empty()
+        || !alterData.KeyRangesToChange.empty()
+        || alter.SplitSize() || alter.MergeSize() || alter.RootPartitionBoundariesSize()
+        || alter.PartitionsToAddSize() || alter.PartitionsToDeleteSize())
+    {
+        return false;
+    }
+
+    bool hasReplicationConsumer = false;
+    auto normalize = [&](NKikimrPQ::TPQTabletConfig& config) {
+        NPQ::Migrate(config);
+        THashSet<TString> replicationConsumers;
+        auto* consumers = config.MutableConsumers();
+        for (int i = consumers->size() - 1; i >= 0; --i) {
+            if (consumers->Get(i).GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
+                replicationConsumers.insert(consumers->Get(i).GetName());
+                consumers->DeleteSubrange(i, 1);
+                hasReplicationConsumer = true;
+            }
+        }
+        // Older configs may omit the service type, which the public API fills on alter.
+        for (auto& consumer : *consumers) {
+            if (!consumer.HasServiceType()) {
+                consumer.SetServiceType(AppData()->PQConfig.GetDefaultClientServiceType().GetName());
+            }
+        }
+        auto* quotas = config.MutablePartitionConfig()->MutableReadQuota();
+        for (int i = quotas->size() - 1; i >= 0; --i) {
+            if (replicationConsumers.contains(quotas->Get(i).GetClientId())) {
+                quotas->DeleteSubrange(i, 1);
+            }
+        }
+        // These are populated by SchemeShard, not by the consumer alter.
+        config.ClearPartitionIds();
+        config.ClearPartitions();
+        config.ClearVersion();
+    };
+    normalize(oldConfig);
+    normalize(newConfig);
+    return hasReplicationConsumer
+        && google::protobuf::util::MessageDifferencer::Equivalent(oldConfig, newConfig);
+}
 
 }
 

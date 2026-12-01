@@ -3598,55 +3598,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         )", {NKikimrScheme::StatusPreconditionFailed});
     }
 
-    Y_UNIT_TEST(ClientSchemaRestrictionsRejectTopicBatchesAndSplits) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableClientSchemaRestrictions(true);
-        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
-        const auto token = NACLib::TUserToken("replication@builtin", {}).SerializeAsString();
-        ui64 txId = 100;
-        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
-            Name: "Topic"
-            TotalGroupCount: 1
-            PartitionPerTablet: 1
-            PQTabletConfig {
-                PartitionConfig { LifetimeSeconds: 10 }
-                PartitionStrategy { PartitionStrategyType: CAN_SPLIT MinPartitionCount: 1 MaxPartitionCount: 10 }
-                Consumers { Name: "replication" Type: CONSUMER_TYPE_REPLICATION }
-            }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        auto alter = DescribePath(runtime, "/MyRoot/Topic").GetPathDescription().GetPersQueueGroup();
-        alter.MutablePQTabletConfig()->MutableConsumers(0)->SetReadFromTimestampsMs(1000);
-        auto* request = AlterPQGroupRequest(++txId, "/MyRoot", alter.ShortDebugString());
-        request->Record.SetUserToken(token);
-        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
-        TestModificationResult(runtime, txId);
-        env.TestWaitNotification(runtime, txId);
-        const auto before = DescribePath(runtime, "/MyRoot/Topic").GetPathDescription().GetPersQueueGroup();
-
-        alter.MutablePQTabletConfig()->MutableConsumers(0)->SetReadFromTimestampsMs(2000);
-        request = AlterPQGroupRequest(++txId, "/MyRoot", alter.ShortDebugString());
-        request->Record.SetUserToken(token);
-        const auto first = request->Record.GetTransaction(0);
-        *request->Record.AddTransaction() = first;
-        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
-        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed}});
-        const auto after = DescribePath(runtime, "/MyRoot/Topic").GetPathDescription().GetPersQueueGroup();
-        UNIT_ASSERT_VALUES_EQUAL(after.SerializeAsString(), before.SerializeAsString());
-
-        // A raw split carries no changed tablet config, but must not be mistaken for
-        // replication-consumer maintenance just because the topic has such a consumer.
-        request = AlterPQGroupRequest(++txId, "/MyRoot", R"(
-            Name: "Topic"
-            Split { Partition: 0 SplitBoundary: "boundary" }
-        )");
-        request->Record.SetUserToken(token);
-        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
-        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed}});
-    }
-
     Y_UNIT_TEST_FLAG(ClientModificationsAsyncReplicationFeed, schemaRestrictions) {
         // A fenced database still has to let the replication engine build and remove its own
         // changefeeds: the controller does that over the public API with the replication's own
@@ -3780,6 +3731,55 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TestModificationResult(runtime, txId);
         env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ClientSchemaRestrictionsRejectTopicBatchesAndSplits) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableClientSchemaRestrictions(true);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        const auto token = NACLib::TUserToken("replication@builtin", {}).SerializeAsString();
+        ui64 txId = 100;
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "Topic"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {
+                PartitionConfig { LifetimeSeconds: 10 }
+                PartitionStrategy { PartitionStrategyType: CAN_SPLIT MinPartitionCount: 1 MaxPartitionCount: 10 }
+                Consumers { Name: "replication" Type: CONSUMER_TYPE_REPLICATION }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        auto alter = DescribePath(runtime, "/MyRoot/Topic").GetPathDescription().GetPersQueueGroup();
+        alter.MutablePQTabletConfig()->MutableConsumers(0)->SetReadFromTimestampsMs(1000);
+        auto* request = AlterPQGroupRequest(++txId, "/MyRoot", alter.ShortDebugString());
+        request->Record.SetUserToken(token);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+        const auto before = DescribePath(runtime, "/MyRoot/Topic").GetPathDescription().GetPersQueueGroup();
+
+        alter.MutablePQTabletConfig()->MutableConsumers(0)->SetReadFromTimestampsMs(2000);
+        request = AlterPQGroupRequest(++txId, "/MyRoot", alter.ShortDebugString());
+        request->Record.SetUserToken(token);
+        const auto first = request->Record.GetTransaction(0);
+        *request->Record.AddTransaction() = first;
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed}});
+        const auto after = DescribePath(runtime, "/MyRoot/Topic").GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(after.SerializeAsString(), before.SerializeAsString());
+
+        // A raw split carries no changed tablet config, but must not be mistaken for
+        // replication-consumer maintenance just because the topic has such a consumer.
+        request = AlterPQGroupRequest(++txId, "/MyRoot", R"(
+            Name: "Topic"
+            Split { Partition: 0 SplitBoundary: "boundary" }
+        )");
+        request->Record.SetUserToken(token);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed}});
     }
 
 } // TCdcStreamTests

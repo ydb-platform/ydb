@@ -19,14 +19,6 @@ bool IsTokenAllowed(const TString& userTokenSerialized, const NProtoBuf::Repeate
 bool IsAdministrator(const TAppData* appData, const TString& userTokenSerialized);
 bool IsAdministrator(const TAppData* appData, const NACLib::TUserToken* userToken);
 
-// Whether the client modification flags allow this caller to change the schema.
-// System requests (including requests without a token) and administrators are exempt.
-// Replication maintenance must be classified separately by the schema operation handler.
-bool IsClientSchemaModificationAllowed(const TAppData* appData, const NACLib::TUserToken* userToken);
-
-inline constexpr char ClientSchemaModificationsDisabled[] =
-    "Client schema modifications are disabled for non-administrators";
-
 // Check token against database owner
 bool IsDatabaseAdministrator(const NACLib::TUserToken* userToken, const NACLib::TSID& databaseOwner);
 
@@ -54,5 +46,13 @@ EAccessLevel GetHighestAccessLevel(const TAppData* appData, const NACLib::TUserT
 EAccessLevel GetHighestAccessLevel(const TAppData* appData, const TString& userTokenSerialized);
 
 bool IsStrictDatabaseOnlyToken(const TAppData* appData, const TString& userTokenSerialized);
+
+// Whether the client modification flags allow this caller to change the schema.
+// System requests (including requests without a token) and administrators are exempt.
+// Replication maintenance must be classified separately by the schema operation handler.
+bool IsClientSchemaModificationAllowed(const TAppData* appData, const NACLib::TUserToken* userToken);
+
+inline constexpr char ClientSchemaModificationsDisabled[] =
+    "Client schema modifications are disabled for non-administrators";
 
 } // namespace NKikimr

@@ -2771,7 +2771,9 @@ partitioning_settings {
         const auto format = Arg<0>();
         EnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true);
         Env();
-        auto& features = Runtime().GetAppData().FeatureFlags;
+        auto& appData = Runtime().GetAppData();
+        appData.TenantName = "/MyRoot";
+        auto& features = appData.FeatureFlags;
         features.SetEnableGeneratedStored(true);
         features.SetEnableGeneratedVirtual(true);
         EnableParquetFormats(Runtime());

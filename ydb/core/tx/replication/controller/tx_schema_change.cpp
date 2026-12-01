@@ -407,7 +407,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         auto workerIt = Self->Workers.find(id);
         Y_ABORT_UNLESS(workerIt != Self->Workers.end());
         auto& worker = workerIt->second;
-        if (worker.HasHeartbeat() && worker.GetHeartbeat() >= version) {
+        if (Self->RemoveQueue.contains(id) || (worker.HasHeartbeat() && worker.GetHeartbeat() >= version)) {
             return;
         }
 
@@ -984,6 +984,9 @@ public:
             Self->WorkersByHeartbeat.clear();
             for (auto& [workerId, worker] : Self->Workers) {
                 worker.ClearHeartbeat();
+                if (Self->RemoveQueue.contains(workerId)) {
+                    continue;
+                }
                 db.Table<Schema::Workers>()
                     .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId())
                     .Update(

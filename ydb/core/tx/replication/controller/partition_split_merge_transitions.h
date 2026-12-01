@@ -24,7 +24,6 @@ public:
     bool IsTransitionCompleted(const TWorkerId& parent) const;
 
     TVector<TWorkerId> ClearTarget(ui64 replicationId, ui64 targetId);
-    void ForgetTransitions(const TVector<TWorkerId>& parents);
     void Clear();
 
 private:

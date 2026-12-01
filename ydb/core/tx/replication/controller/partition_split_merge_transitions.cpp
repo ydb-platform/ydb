@@ -50,13 +50,6 @@ TVector<TWorkerId> TPartitionSplitMergeTransitions::ClearTarget(ui64 replication
     return removedParents;
 }
 
-void TPartitionSplitMergeTransitions::ForgetTransitions(const TVector<TWorkerId>& parents) {
-    for (const auto& parent : parents) {
-        Statuses.erase(parent);
-        WaitingParents.erase(parent);
-    }
-}
-
 void TPartitionSplitMergeTransitions::Clear() {
     Statuses.clear();
     WaitingParents.clear();

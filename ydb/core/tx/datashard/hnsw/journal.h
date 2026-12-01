@@ -22,6 +22,7 @@ struct THnswJournalSnapshot {
 
     std::shared_ptr<void> Reservation;
     std::vector<TChange> Changes;
+    TRowVersion LowerReadVersion = TRowVersion::Min();
 
     void Save(std::ostream& output) const;
     static std::shared_ptr<THnswJournalSnapshot> Load(std::istream& input, ui64 maxBytes);

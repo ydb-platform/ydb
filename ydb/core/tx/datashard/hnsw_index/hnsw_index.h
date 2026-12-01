@@ -18,6 +18,7 @@
 namespace NKikimr::NDataShard {
 
     inline constexpr ui32 DefaultHnswM = 16;
+    class THnswCacheMemoryTracker;
 
     // Omitted proto3 parameters use the documented server-side default.
     ui64 GetHnswDeltaRows(const Ydb::Table::VectorIndexSettings& settings);
@@ -33,6 +34,63 @@ namespace NKikimr::NDataShard {
         bool Covered = true;
     };
 
+    // A bootstrap response may race with redo that has already passed its
+    // checkpoint. Remember those commits until the graph base becomes known;
+    // a late commit below that base must invalidate the downloaded generation.
+    class THnswBootstrapChanges {
+    public:
+        static constexpr size_t MaxSteps = 16384;
+        static constexpr ui64 RecordBytes = 128;
+
+        bool NeedsRecord(ui32 step) const {
+            return !SnapshotKnown && (Steps.empty() || Steps.back().Step != step);
+        }
+
+        bool Observe(ui32 step, TRowVersion version, std::shared_ptr<void> reservation = {}) {
+            if (SnapshotKnown)
+                return Covers(step) || version > Base;
+            if (!Steps.empty() && step < Steps.back().Step)
+                return false;
+            if (NeedsRecord(step)) {
+                if (Steps.size() == MaxSteps)
+                    return false;
+                Steps.push_back({step, version, std::move(reservation)});
+            } else {
+                Steps.back().Version = Min(Steps.back().Version, version);
+            }
+            return true;
+        }
+
+        bool HasChangesAfter(ui32 checkpoint) const {
+            return !Steps.empty() && Steps.back().Step > checkpoint;
+        }
+
+        bool SetSnapshot(TRowVersion base, ui32 checkpoint) {
+            for (const auto& change : Steps) {
+                if (change.Step > checkpoint && change.Version <= base)
+                    return false;
+            }
+            Base = base;
+            Checkpoint = checkpoint;
+            SnapshotKnown = true;
+            std::vector<TStep>().swap(Steps);
+            return true;
+        }
+
+        bool Covers(ui32 step) const { return SnapshotKnown && step <= Checkpoint; }
+
+    private:
+        struct TStep {
+            ui32 Step;
+            TRowVersion Version;
+            std::shared_ptr<void> Reservation;
+        };
+        std::vector<TStep> Steps;
+        TRowVersion Base;
+        ui32 Checkpoint = 0;
+        bool SnapshotKnown = false;
+    };
+
     // Owned by the tablet mailbox. Generations share committed history, never
     // transaction-local intents. Build workers only access the immutable graph.
     class THnswIndexChanges {
@@ -41,11 +99,12 @@ namespace NKikimr::NDataShard {
             TRowVersion Version;
             std::optional<TString> Vector;
             std::shared_ptr<void> MemoryReservation;
+            ui32 RedoStep = 0;
         };
         using THistory = std::vector<TVersion>;
 
         void Set(TString key, TRowVersion version, std::optional<TString> vector,
-                 std::shared_ptr<void> reservation = {});
+                 std::shared_ptr<void> reservation = {}, ui32 redoStep = 0);
         static const TVersion* Find(const THistory& history, TRowVersion version, TRowVersion base);
         const TVersion* Find(TStringBuf key, TRowVersion version, TRowVersion base) const;
         size_t CountAfter(TRowVersion base) const;
@@ -121,8 +180,12 @@ namespace NKikimr::NDataShard {
             TRowVersion upper = TRowVersion::Max()) const;
         bool SharesGraphWith(const THnswIndex& other) const;
         bool HasGraphReservation() const;
+        void SetGraphMemoryTracker(std::shared_ptr<THnswCacheMemoryTracker> tracker, ui64 owner);
         size_t GraphUseCount() const;
-        void SetGraphReservation(std::shared_ptr<void> reservation, bool deferDeletion = false);
+        bool RetireGraphIfOverLimit() const;
+        bool IsGraphRetiring() const;
+        void SetGraphReservation(std::shared_ptr<void> reservation,
+            std::shared_ptr<THnswCacheMemoryTracker> tracker = {}, bool deferDeletion = false);
 
         // Portable graph-only snapshot. Journals and transaction-local changes
         // are separate. Loading restores topology without running construction.
@@ -165,6 +228,9 @@ namespace NKikimr::NDataShard {
         // Estimated resident memory of this index, in bytes, using the same
         // formula as the build-time budget check.
         size_t EstimatedMemoryBytes() const;
+
+        // Estimates headroom for a search's queues, result merging and one visited list.
+        size_t EstimatedSearchMemoryBytes(size_t k = 1, ui32 efSearch = 15) const;
 
         // Estimates the memory required to hold an HNSW index over `rowCount`
         // vectors of `dimension` float elements, without building anything.

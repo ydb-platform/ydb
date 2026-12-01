@@ -1036,6 +1036,57 @@ namespace NKikimr::NDataShard {
         UNIT_ASSERT_EXCEPTION(THnswJournalSnapshot::Load(tooSmall, 1), yexception);
     }
 
+    Y_UNIT_TEST(SharedGraphViewsRespectSearchMemoryAdmission) {
+        auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
+            Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 2);
+        const auto target = SerializeFloatVector({0, 0});
+        TString error;
+        auto graph = THnswIndex::Build(settings, {{"a", SerializeFloatVector({1, 0})},
+            {"b", SerializeFloatVector({2, 0})}}, 1_MB, error);
+        UNIT_ASSERT_C(graph, error);
+        auto tracker = std::make_shared<THnswCacheMemoryTracker>();
+        tracker->SetLimit(1_MB);
+        const auto base = graph->EstimatedMemoryBytes();
+        graph->SetGraphReservation(TryReserveHnswMemory(tracker, base), tracker);
+        tracker->SetLimit(base);
+        UNIT_ASSERT(!graph->Search(target, 1).Covered);
+        const auto limit = base + 4 * graph->EstimatedSearchMemoryBytes();
+        tracker->SetLimit(limit);
+        UNIT_ASSERT(graph->Search(target, 1).Covered);
+        std::atomic<bool> correct{true};
+        std::atomic<ui32> successes{0};
+        std::barrier start(8);
+        std::vector<std::thread> readers;
+        for (ui32 i = 0; i < 8; ++i) {
+            auto view = graph->CreateView({10, 0}, std::make_shared<THnswIndexChanges>());
+            const auto key = KeyFor(i);
+            view->Upsert(key, target, {15, 0});
+            readers.emplace_back([&, view = std::move(view), key] {
+                start.arrive_and_wait();
+                for (ui32 iteration = 0; iteration < 100; ++iteration) {
+                    const auto result = view->Search(target, 1, {20, 0});
+                    if (result.Covered) {
+                        ++successes;
+                        if (result.Results.size() != 1 || result.Results.front().first != key) {
+                            correct = false;
+                        }
+                    }
+                    if (tracker->GetUsed() > limit) {
+                        correct = false;
+                    }
+                }
+            });
+        }
+        for (auto& reader : readers) {
+            reader.join();
+        }
+        UNIT_ASSERT(correct.load());
+        UNIT_ASSERT_GT(successes.load(), 0u);
+        // Retained library buffers stay charged until the last shared view dies.
+        graph.reset();
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetUsed(), 0u);
+    }
+
     Y_UNIT_TEST(SharedGraphViewsKeepIndependentSnapshotsAndOwnership) {
         auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
             Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 2);
@@ -1239,6 +1290,50 @@ namespace NKikimr::NDataShard {
         TLimitedOutput graphBuffer(snapshot.str().size() - 1);
         std::ostream graphOutput(&graphBuffer);
         UNIT_ASSERT_EXCEPTION(graph->SaveGraph(graphOutput), yexception);
+    }
+
+    Y_UNIT_TEST(BootstrapRejectsLateCommitsBeforeAndAfterManifestDelivery) {
+        THnswBootstrapChanges before;
+        UNIT_ASSERT(before.Observe(11, {50, 0}));
+        UNIT_ASSERT(!before.SetSnapshot({100, 0}, 10));
+        THnswBootstrapChanges after;
+        UNIT_ASSERT(after.Observe(9, {50, 0}));
+        UNIT_ASSERT(after.SetSnapshot({100, 0}, 10));
+        UNIT_ASSERT(after.Covers(9));
+        UNIT_ASSERT(after.Observe(9, {50, 0}));
+        UNIT_ASSERT(!after.Covers(11));
+        UNIT_ASSERT(after.Observe(11, {101, 0}));
+        UNIT_ASSERT(!after.Observe(12, {100, 0}));
+    }
+
+    Y_UNIT_TEST(BootstrapHistoryIsBoundedAndReleasesReservationsAtCheckpoint) {
+        THnswBootstrapChanges changes;
+        auto reservation = std::make_shared<int>(0);
+        std::weak_ptr<int> weak = reservation;
+        UNIT_ASSERT(changes.Observe(1, {100, 0}, std::move(reservation)));
+        UNIT_ASSERT(!weak.expired());
+        UNIT_ASSERT(changes.SetSnapshot({50, 0}, 1));
+        UNIT_ASSERT(weak.expired());
+        THnswBootstrapChanges delayed;
+        for (ui32 step = 0; step < THnswBootstrapChanges::MaxSteps; ++step)
+            UNIT_ASSERT(delayed.Observe(step, {100, 0}));
+        UNIT_ASSERT(!delayed.Observe(THnswBootstrapChanges::MaxSteps, {100, 0}));
+    }
+
+    Y_UNIT_TEST(BootstrapTracksMinimumVersionWithinStepAndRejectsReordering) {
+        THnswBootstrapChanges changes;
+        UNIT_ASSERT(changes.Observe(11, {101, 0}));
+        UNIT_ASSERT(changes.Observe(11, {99, 0}));
+        UNIT_ASSERT(!changes.SetSnapshot({100, 0}, 10));
+        UNIT_ASSERT(!changes.Observe(10, {102, 0}));
+        auto tracker = std::make_shared<THnswCacheMemoryTracker>();
+        tracker->SetLimit(1024);
+        {
+            THnswBootstrapChanges owned;
+            UNIT_ASSERT(owned.Observe(1, {1, 0}, TryReserveHnswMemory(tracker, 128)));
+            UNIT_ASSERT_VALUES_EQUAL(tracker->GetUsed(), 128u);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetUsed(), 0u);
     }
 
     } // Y_UNIT_TEST_SUITE(THnswIndexTest)

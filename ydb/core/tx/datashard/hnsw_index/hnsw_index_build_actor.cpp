@@ -77,7 +77,7 @@ namespace NKikimr::NDataShard {
                         if (reduce) { reduce(index->EstimatedMemoryBytes()); }
                         result.MemoryReservation = reservation;
                         if (reservation) {
-                            index->SetGraphReservation(reservation, /*deferDeletion=*/true);
+                            index->SetGraphReservation(reservation, {}, /*deferDeletion=*/true);
                         }
                         result.Index = std::move(index);
                     }
@@ -243,7 +243,7 @@ namespace NKikimr::NDataShard {
                 DeferHnswIndexBuild(result->LocalTid, TDuration::Zero(), result->IndexId);
                 ScheduleHnswRebuild(result->LocalTid, result->IndexId);
             } else {
-                DisableHnswIndexBuild(result->LocalTid, result->IndexId);
+                DisableHnswIndexBuild(result->LocalTid, result->IndexId, /* belowMinRows */ true);
             }
             return;
         }

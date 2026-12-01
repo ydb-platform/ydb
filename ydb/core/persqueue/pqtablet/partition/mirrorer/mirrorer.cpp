@@ -456,17 +456,14 @@ void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, co
 >>>>>>> c760da14316 (LOGBROKER-10854 Better pqrb)
 
         StartInit(ctx);
-    } else if (!ev->Get()->ConsumersToResendOffsets.empty()) {
-        for (const auto& consumer : ev->Get()->ConsumersToResendOffsets) {
-            auto it = ReplicatedOffsetsByConsumers.find(consumer);
-            if (it != ReplicatedOffsetsByConsumers.end()) {
-                // A queued upstream update is newer than the last value sent to the partition.
-                OffsetsByConsumers.try_emplace(consumer, it->second);
-                ReplicatedOffsetsByConsumers.erase(it);
-            }
-        }
-        TryToSendReplicationData(ctx);
     }
+
+    for (const auto& [consumer, offset] : ReplicatedOffsetsByConsumers) {
+        // Keep any newer upstream update, including offsets still waiting for mirrored data.
+        OffsetsByConsumers.try_emplace(consumer, offset);
+    }
+    ReplicatedOffsetsByConsumers.clear();
+    TryToSendReplicationData(ctx);
 }
 
 void TMirrorer::TryToRead(const TActorContext& ctx) {

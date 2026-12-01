@@ -940,11 +940,14 @@ Y_UNIT_TEST(ConfigChangeClearsOnlyAppliedReplicationConfig) {
         auto mirrorFrom = MakeMirrorConfig();
         mirrorFrom.SetMirrorConsumerOffsets(true);
         env.SendChangeConfig(mirrorFrom, appliedVersion);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("consumer"), 5u);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig.Defined(), appliedVersion < 15);
         env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
             new TEvPQ::TEvReadBalancerChanged()), 0, true);
         env.Dispatch();
 
-        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), appliedVersion < 15 ? 2u : 1u);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), appliedVersion < 15 ? 3u : 2u);
         if (appliedVersion < 15) {
             UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
             UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), 15);
@@ -965,10 +968,11 @@ Y_UNIT_TEST(InitialConfigIsRetainedUntilVersionZeroIsApplied) {
     auto mirrorFrom = MakeMirrorConfig();
     mirrorFrom.SetMirrorConsumerOffsets(true);
     env.SendChangeConfig(mirrorFrom);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
     env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
         new TEvPQ::TEvReadBalancerChanged()), 0, true);
     env.Dispatch();
-    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u);
     UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), 0);
 
@@ -976,7 +980,9 @@ Y_UNIT_TEST(InitialConfigIsRetainedUntilVersionZeroIsApplied) {
     env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
         new TEvPQ::TEvReadBalancerChanged()), 0, true);
     env.Dispatch();
-    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 4u);
+    UNIT_ASSERT(!env.CapturedReplicationData.back()->TabletConfig);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("consumer"), 5u);
 }
 
 Y_UNIT_TEST(ReplicationDataSendsConsumerOffsetsWithoutAck) {
@@ -1063,10 +1069,23 @@ Y_UNIT_TEST(ReplicationDataClampsConsumerOffsetsToEndOffset) {
     UNIT_ASSERT_VALUES_EQUAL(offsets.at("available-consumer"), 10u);
     UNIT_ASSERT_VALUES_EQUAL(offsets.at("future-consumer"), 10u);
 
+    // Installing a schema replays every cached consumer, even if MirrorFrom is unchanged.
+    auto mirrorFrom = MakeMirrorConfig();
+    mirrorFrom.SetMirrorConsumerOffsets(true);
+    env.SendChangeConfig(mirrorFrom);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    const auto& replayed = env.CapturedReplicationData.back()->OffsetsByConsumers;
+    UNIT_ASSERT_VALUES_EQUAL(replayed.size(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(replayed.at("available-consumer"), 10u);
+    UNIT_ASSERT_VALUES_EQUAL(replayed.at("future-consumer"), 10u);
+    env.SendPersistDone(10);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+
+    // Replaying the clamped offset must retain the newer upstream offset waiting for data.
     env.Factory.Session(0).PushEvent(MakeDataEvent(env.Factory.Session(0).Partition, 10));
     env.Dispatch();
     env.AckWrite(10);
-    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u);
     const auto& updatedOffsets = env.CapturedReplicationData.back()->OffsetsByConsumers;
     UNIT_ASSERT_VALUES_EQUAL(updatedOffsets.size(), 1u);
     UNIT_ASSERT_VALUES_EQUAL(updatedOffsets.at("future-consumer"), 11u);

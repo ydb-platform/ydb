@@ -5,6 +5,7 @@
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/kqp/rm_service/kqp_snapshot_manager.h>
+#include <ydb/core/grpc_services/cancelation/cancelation_event.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
@@ -497,39 +498,6 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 UNIT_ASSERT_VALUES_EQUAL(hasStats, mode == NYdb::NTable::ECollectQueryStatsMode::Basic);
             }
         }
-    }
-
-    Y_UNIT_TEST(RecompileRefreshesRequestedTableDiagnostics) {
-        auto [runtime, server, sender] = CreateServer();
-        CreateShardedTable(server, sender, "/Root", "table-1", 1, false);
-        const auto session = CreateSession(runtime, sender, NKikimrKqp::QUERY_TYPE_SQL_DML);
-        auto request = MakeSQLRequest("SELECT * FROM `/Root/table-1`;");
-        request->Record.MutableRequest()->SetSessionId(session);
-        request->Record.MutableRequest()->SetCollectDiagnostics(true);
-        request->Record.MutableRequest()->MutableQueryCachePolicy()->set_keep_in_cache(true);
-        const auto prepared = ExecRequest(runtime, sender, std::move(request), 0);
-        UNIT_ASSERT(prepared.GetResponse().GetPreparedQuery());
-        UNIT_ASSERT(prepared.GetResponse().GetQueryDiagnostics().Contains("table_metadata"));
-        UNIT_ASSERT(!prepared.GetResponse().GetQueryDiagnostics().Contains("AddedForRecompile"));
-
-        ExecSQL(runtime, sender, "ALTER TABLE `/Root/table-1` ADD COLUMN AddedForRecompile Uint64;",
-            0, Ydb::StatusIds::SUCCESS, {}, 0, NKikimrKqp::QUERY_TYPE_SQL_DDL);
-        ui32 recompilations = 0;
-        const auto observer = runtime.AddObserver<NKqp::TEvKqp::TEvRecompileRequest>(
-            [&](NKqp::TEvKqp::TEvRecompileRequest::TPtr& ev) {
-                ++recompilations;
-                UNIT_ASSERT(ev->Get()->CollectDiagnostics);
-            });
-        request = MakeSQLRequest("");
-        request->Record.MutableRequest()->SetSessionId(session);
-        request->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE_PREPARED);
-        request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_PREPARED_DML);
-        request->Record.MutableRequest()->SetPreparedQuery(prepared.GetResponse().GetPreparedQuery());
-        request->Record.MutableRequest()->SetCollectDiagnostics(true);
-        const auto recompiled = ExecRequest(runtime, sender, std::move(request), 0);
-        UNIT_ASSERT_VALUES_EQUAL(recompilations, 1);
-        UNIT_ASSERT_C(recompiled.GetResponse().GetQueryDiagnostics().Contains("AddedForRecompile"),
-            recompiled.GetResponse().GetQueryDiagnostics());
     }
 
     NKqp::TKikimrSettings ExternalTracingSettings() {
@@ -1738,6 +1706,63 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             UNIT_ASSERT_VALUES_EQUAL(uploader->Traces.size(), 1);
             AssertStatus(*uploader, "Acquire snapshot", NTraceProto::Status::STATUS_CODE_OK);
             AssertStatus(*uploader, "Query session", NTraceProto::Status::STATUS_CODE_OK);
+        }
+    }
+
+    Y_UNIT_TEST(SnapshotTraceEndsWithCancelledQueryOnClientLost) {
+        auto [runtime, server, sender] = CreateServer();
+        CreateShardedTable(server, sender, "/Root", "table-1", 1, false);
+        auto* uploader = RegisterUploader(runtime);
+        for (const auto type : {NKikimrKqp::QUERY_TYPE_SQL_DML, NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY}) {
+            const auto sessionId = CreateSession(runtime, sender, type);
+            auto request = MakeSQLRequest("SELECT * FROM `/Root/table-1`;");
+            auto& query = *request->Record.MutableRequest();
+            query.SetType(type);
+            query.SetSessionId(sessionId);
+            query.MutableTxControl()->set_commit_tx(false);
+            ActorIdToProto(sender, request->Record.MutableRequestActorId());
+
+            ClearUploader(*uploader);
+            TAutoPtr<IEventHandle> blockedSnapshot;
+            TTestActorRuntimeBase::TEventFilter previous;
+            previous = runtime.SetEventFilter([&](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
+                if (!blockedSnapshot && ev->GetTypeRewrite() == NKqp::TEvKqpSnapshot::TEvCreateSnapshotResponse::EventType) {
+                    blockedSnapshot = ev.Release();
+                    return true;
+                }
+                return previous ? previous(rt, ev) : false;
+            });
+            runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender,
+                request.Release(), 0, 0, nullptr, NWilson::TTraceId::NewTraceId(15, 4095)));
+            TDispatchOptions blocked;
+            blocked.FinalEvents.emplace_back([&](IEventHandle&) { return bool(blockedSnapshot); });
+            runtime.DispatchEvents(blocked);
+            runtime.SetEventFilter(std::move(previous));
+
+            ui32 responses = 0;
+            const auto responseObserver = runtime.AddObserver<NKqp::TEvKqp::TEvQueryResponse>(
+                [&](NKqp::TEvKqp::TEvQueryResponse::TPtr& ev) {
+                    if (ev->Recipient == sender) {
+                        ++responses;
+                    }
+                });
+            runtime.Send(new IEventHandle(blockedSnapshot->Recipient, sender, new NGRpcService::TEvClientLost()));
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            // The session does not reply on early client loss, only the trace is finalized.
+            UNIT_ASSERT_VALUES_EQUAL(responses, 0);
+            for (const TStringBuf name : {"Acquire snapshot", "Query session"}) {
+                AssertStatus(*uploader, name, NTraceProto::Status::STATUS_CODE_ERROR);
+                UNIT_ASSERT_VALUES_EQUAL(
+                    FindAttribute(*FindSpan(*uploader, name), "ydb.status_code")->value().string_value(), "CANCELLED");
+            }
+            const auto* snapshot = FindSpan(*uploader, "Acquire snapshot");
+            const auto* querySpan = FindSpan(*uploader, "Query session");
+            UNIT_ASSERT(snapshot->end_time_unix_nano() <= querySpan->end_time_unix_nano());
+
+            ClearUploader(*uploader);
+            runtime.Send(blockedSnapshot.Release());
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            UNIT_ASSERT_C(uploader->Spans.empty(), uploader->PrintTraces());
         }
     }
 

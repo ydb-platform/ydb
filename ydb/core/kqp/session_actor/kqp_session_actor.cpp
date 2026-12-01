@@ -3846,8 +3846,14 @@ public:
             {"isFinal", isFinal},
             {"traceId", TraceId()});
 
-        if (QueryResponse)
+        if (QueryResponse) {
             Reply();
+        } else if (QueryState) {
+            // No response is sent on this path (e.g. early client loss), finalize the query trace only.
+            EndQueryTraceSpan(QueryState->AdmissionSpan, Ydb::StatusIds::CANCELLED);
+            EndQueryTraceSpan(QueryState->AcquireSnapshotSpan, Ydb::StatusIds::CANCELLED);
+            EndQueryTraceSpan(QueryState->KqpSessionSpan, Ydb::StatusIds::CANCELLED);
+        }
 
         if (CleanupCtx)
             Counters->ReportSessionActorCleanupLatency(Settings.DbCounters, TInstant::Now() - CleanupCtx->Start);

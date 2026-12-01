@@ -1457,7 +1457,7 @@ NThreading::TFuture<TTableMetadataResult> TKqpTableMetadataLoader::LoadTableMeta
 
     TActorSystem* actorSystem = ActorSystem;
 
-    return future.Apply([actorSystem, database, table, purpose, loader = std::static_pointer_cast<TKqpTableMetadataLoader>(shared_from_this())](const TFuture<TTableMetadataResult>& f) {
+    return future.Apply([actorSystem, database, table, purpose, traceId = NWilson::TTraceId(TraceId)](const TFuture<TTableMetadataResult>& f) {
         auto result = f.GetValue();
         if (!result.Success()) {
             return MakeFuture(result);
@@ -1496,7 +1496,7 @@ NThreading::TFuture<TTableMetadataResult> TKqpTableMetadataLoader::LoadTableMeta
                 result.Metadata->DataSize = s.BytesSize;
                 result.Metadata->StatsLoaded = response.Success;
                 promise.SetValue(result);
-        }, loader->TraceId, EMetadataTraceOperation::LoadStatistics, table, purpose,
+        }, traceId, EMetadataTraceOperation::LoadStatistics, table, purpose,
         [](const TResult& result) {
             return result.Success() && result.Metadata && result.Metadata->DoesExist && result.Metadata->StatsLoaded
                 ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::UNAVAILABLE;

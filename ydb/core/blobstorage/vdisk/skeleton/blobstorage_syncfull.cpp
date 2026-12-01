@@ -7,6 +7,8 @@
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flag_storage_snapshot.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap.h>
 
+#include <optional>
+
 using namespace NKikimrServices;
 
 namespace NKikimr {
@@ -48,7 +50,7 @@ namespace NKikimr {
         TIntrusivePtr<TVDiskConfig> Config;
         TIntrusivePtr<THullCtx> HullCtx;
         const TActorId ParentId;
-        THullDsSnap FullSnap;
+        std::optional<THullDsSnap> FullSnap;
 
         const TSyncState SyncState;
         const TVDiskID SelfVDiskId;
@@ -153,12 +155,15 @@ namespace NKikimr {
         virtual NKikimrBlobStorage::EFullSyncProtocol GetProtocol() = 0;
 
         ERunStagesResult RunStages() {
+            Y_VERIFY_S(FullSnap || Stage == NKikimrBlobStorage::PhantomFlags, HullCtx->VCtx->VDiskLogPrefix);
             if (!Result) {
                 Result = std::make_unique<TEvBlobStorage::TEvVSyncFullResult>(NKikimrProto::OK, SelfVDiskId,
                         SyncState, CurrentEvent->Get()->Record.GetCookie(), TActivationContext::Now(),
                         IFaceMonGroup->SyncFullResMsgsPtr(), nullptr, CurrentEvent->GetChannel(),
                         GetProtocol(), HullCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags());
-                LogoBlobFilter.BuildBarriersEssence(FullSnap.BarriersSnap);
+                if (Stage == NKikimrBlobStorage::LogoBlobs) {
+                    LogoBlobFilter.BuildBarriersEssence(FullSnap->BarriersSnap);
+                }
             }
 
             TString* data = Result->Record.MutableData();
@@ -166,17 +171,18 @@ namespace NKikimr {
             switch (Stage) {
                 case NKikimrBlobStorage::LogoBlobs:
                     Stage = NKikimrBlobStorage::LogoBlobs;
-                    pres = Process(FullSnap.LogoBlobsSnap, KeyLogoBlob, LogoBlobFilter, data);
+                    pres = Process(FullSnap->LogoBlobsSnap, KeyLogoBlob, LogoBlobFilter, data);
                     if (pres & MsgFullFlag) {
                         break;
                     } else if (pres & YieldedFlag) {
                         return ERunStagesResult::Yield;
                     }
                     Y_VERIFY_S(pres & EmptyFlag, HullCtx->VCtx->VDiskLogPrefix);
+                    LogoBlobFilter.BarriersEssence.Drop();
                     [[fallthrough]];
                 case NKikimrBlobStorage::Blocks:
                     Stage = NKikimrBlobStorage::Blocks;
-                    pres = Process(FullSnap.BlocksSnap, KeyBlock, FakeFilter, data);
+                    pres = Process(FullSnap->BlocksSnap, KeyBlock, FakeFilter, data);
                     if (pres & MsgFullFlag) {
                         break;
                     } else if (pres & YieldedFlag) {
@@ -186,7 +192,7 @@ namespace NKikimr {
                     [[fallthrough]];
                 case NKikimrBlobStorage::Barriers:
                     Stage = NKikimrBlobStorage::Barriers;
-                    pres = Process(FullSnap.BarriersSnap, KeyBarrier, FakeFilter, data);
+                    pres = Process(FullSnap->BarriersSnap, KeyBarrier, FakeFilter, data);
                     if (pres & MsgFullFlag) {
                         break;
                     } else if (pres & YieldedFlag) {
@@ -419,18 +425,26 @@ namespace NKikimr {
             return NKikimrBlobStorage::EFullSyncProtocol::UnorderedData;
         }
 
-        void Handle(TEvBlobStorage::TEvVSyncFull::TPtr& ev) {
-            CurrentEvent = ev;
+        void Handle(TEvUnorderedFullSyncRequest::TPtr& ev) {
+            auto* msg = ev->Get();
+            CurrentEvent = msg->Request;
+            FullSnap.emplace(std::move(msg->Snapshot));
             Run();
         }
 
         void Run() {
-            switch (RunStages()) {
+            const auto outcome = RunStages();
+            if (outcome == ERunStagesResult::PortionComplete || Stage == NKikimrBlobStorage::PhantomFlags) {
+                LogoBlobFilter.BarriersEssence.Drop();
+                FullSnap.reset();
+            }
+            switch (outcome) {
             case ERunStagesResult::PortionComplete: {
                 bool finished = Result->Record.GetFinished();
                 // send reply
                 SendVDiskResponse(TActivationContext::AsActorContext(), CurrentEvent->Sender, Result.release(),
                         0, HullCtx->VCtx, {});
+                CurrentEvent.Reset();
                 // notify parent about death
                 if (finished) {
                     Send(ParentId, new TEvents::TEvGone);
@@ -460,7 +474,7 @@ namespace NKikimr {
 
         STRICT_STFUNC(StateFunc,
             hFunc(NSyncLog::TEvPhantomFlagStorageGetSnapshotResult, Handle)
-            hFunc(TEvBlobStorage::TEvVSyncFull, Handle)
+            hFunc(TEvUnorderedFullSyncRequest, Handle)
             cFunc(TEvents::TEvPoisonPill::EventType, PassAway)
             cFunc(TEvents::TEvWakeup::EventType, Run)
         )

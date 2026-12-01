@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package Ydb.DatabaseManagement.V1;
+option java_package = "com.yandex.ydb.database_management.v1";
+
+import "ydb/public/api/protos/draft/ydb_database_management.proto";
+
+service DatabaseManagementService {
+    // Enable database_management on the gRPC listener. The RPC returns UNSUPPORTED unless
+    // both EnableDiscoveryLongPolling and EnableSubscriptionsInDiscovery are enabled.
+    // The database owner or a configured cluster administrator can trigger rediscovery for x-ydb-database.
+    // Pending ListEndpoints long polls return ABORTED and clients retry discovery without a snapshot hash.
+    // UNDETERMINED means the marker may have been committed. Retrying can trigger rediscovery again.
+    rpc TriggerRediscovery(TriggerRediscoveryRequest) returns (TriggerRediscoveryResponse);
+}

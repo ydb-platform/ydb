@@ -3,9 +3,12 @@
 
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/auth.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/discovery/discovery.h>
+#include <ydb/public/api/protos/draft/ydb_database_management.pb.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 
 namespace NKikimr {
@@ -39,6 +42,10 @@ public:
     TCmsRPC(IRequestOpCtx* msg)
         : TBase(msg)
     {
+        if constexpr (std::is_same_v<TCmsRequest, TEvConsole::TEvTriggerRediscovery>) {
+            constexpr auto maxWait = TDuration::Minutes(1); // Older Console versions ignore this event.
+            this->OperationTimeout_ = this->OperationTimeout_ ? Min(this->OperationTimeout_, maxWait) : maxWait;
+        }
     }
 
     void Bootstrap(const TActorContext &ctx)
@@ -57,9 +64,8 @@ public:
         auto pipe = NTabletPipe::CreateClient(ctx.SelfID, MakeConsoleID(), pipeConfig);
         CmsPipe = ctx.RegisterWithSameMailbox(pipe);
 
-        SendRequest(ctx);
-
         this->Become(&TThis::StateWork);
+        SendRequest(ctx);
     }
 
 private:
@@ -129,6 +135,48 @@ private:
             Undelivered(ctx);
     }
 
+    void Handle(TEvConsole::TEvTriggerRediscoveryResponse::TPtr& ev, const TActorContext& ctx) {
+        this->Reply(ev->Get()->Record.GetCode(), ctx);
+    }
+
+    void StateAuthorizeRediscovery(TAutoPtr<IEventHandle>& ev) {
+        if (ev->GetTypeRewrite() != NSchemeShard::TEvSchemeShard::EvDescribeSchemeResult) {
+            return StateWork(ev);
+        }
+        const auto& record = ev->Get<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>()->GetRecord();
+        if (record.GetStatus() != NKikimrScheme::StatusSuccess) {
+            return this->Reply(record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist ? StatusIds::NOT_FOUND : StatusIds::UNAVAILABLE);
+        }
+        const auto& desc = record.GetPathDescription();
+        const auto& self = desc.GetSelf();
+        if (self.GetPathId() != NSchemeShard::RootPathId && self.GetPathType() != NKikimrSchemeOp::EPathTypeSubDomain &&
+                self.GetPathType() != NKikimrSchemeOp::EPathTypeExtSubDomain) {
+            return this->Reply(StatusIds::BAD_REQUEST);
+        }
+        const auto* token = this->Request_->GetInternalToken().Get();
+        const bool clusterAdmin = !AppData()->AdministrationAllowedSIDs.empty() && IsAdministrator(AppData(), token);
+        if (!clusterAdmin && !IsDatabaseAdministrator(token, self.GetOwner())) {
+            return this->Reply(StatusIds::UNAUTHORIZED);
+        }
+        if (this->Request_->IsClientLost() || this->Request_->GetDeadline() <= TActivationContext::Now()) {
+            return this->Reply(StatusIds::TIMEOUT);
+        }
+
+        auto trigger = MakeHolder<TEvConsole::TEvTriggerRediscovery>();
+        trigger->Record = desc.GetDomainDescription().GetDomainKey();
+        NTabletPipe::SendData(this->SelfId(), CmsPipe, trigger.Release());
+        this->Become(&TThis::StateAwaitRediscovery);
+    }
+
+    void StateAwaitRediscovery(TAutoPtr<IEventHandle>& ev) {
+        const auto type = ev->GetTypeRewrite();
+        if (type == TEvTabletPipe::EvClientDestroyed ||
+            (type == TEvents::TEvWakeup::EventType && ev->Get<TEvents::TEvWakeup>()->Tag == TBase::WakeupTagTimeout)) {
+            return this->Reply(StatusIds::UNDETERMINED);
+        }
+        StateWork(ev);
+    }
+
     void StateWork(TAutoPtr<IEventHandle>& ev) {
         switch (ev->GetTypeRewrite()) {
             HFunc(TCmsResponse, Handle);
@@ -162,6 +210,38 @@ private:
         NTabletPipe::SendData(ctx, CmsPipe, request.Release());
     }
 };
+
+using TTriggerRediscoveryRPC = TCmsRPC<TGrpcRequestOperationCall<DatabaseManagement::TriggerRediscoveryRequest,
+    DatabaseManagement::TriggerRediscoveryResponse>, TEvConsole::TEvTriggerRediscovery, TEvConsole::TEvTriggerRediscoveryResponse>;
+
+template <>
+void TTriggerRediscoveryRPC::SendRequest(const TActorContext& ctx) {
+    if (!IsDiscoveryLongPollingEnabled()) {
+        return Reply(StatusIds::UNSUPPORTED);
+    }
+    // DefaultUserSIDs can synthesize an anonymous token. Its token has no original credential.
+    const auto& token = Request_->GetInternalToken();
+    if (!token || token->GetOriginalUserToken().empty() || token->GetUserSID().empty()) {
+        return Reply(StatusIds::UNAUTHORIZED);
+    }
+    const auto name = Request_->GetDatabaseName();
+    const auto database = name ? CanonizePath(*name) : TString{};
+    if (!name || !name->StartsWith('/') || database.empty()) {
+        return Reply(StatusIds::BAD_REQUEST);
+    }
+    Request_->AddAuditLogPart("target_database", database);
+    // Read the current owner from the database's SchemeShard leader.
+    auto describe = MakeHolder<TEvTxUserProxy::TEvNavigate>();
+    describe->Record.SetDatabaseName(database);
+    describe->Record.MutableDescribePath()->SetPath(database);
+    describe->Record.MutableDescribePath()->MutableOptions()->SetReturnChildren(false);
+    ctx.Send(MakeTxProxyID(), describe.Release());
+    Become(&TThis::StateAuthorizeRediscovery);
+}
+
+void DoTriggerRediscovery(std::unique_ptr<IRequestOpCtx> request, const IFacilityProvider& facility) {
+    facility.RegisterActor(new TTriggerRediscoveryRPC(request.release()));
+}
 
 void DoCreateTenantRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
     f.RegisterActor(

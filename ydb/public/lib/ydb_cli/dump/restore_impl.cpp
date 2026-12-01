@@ -1862,7 +1862,7 @@ TRestoreResult TRestoreClient::RestoreTable(
             return column.has_from_expression();
         })) {
         return Result<TRestoreResult>(dbPath, EStatus::UNSUPPORTED,
-            "Restoring data for tables with generated columns requires server-side import");
+            "Restoring data for tables with column expressions requires server-side import");
     }
 
     LOG_I("Restore table " << fsPath.GetPath().Quote() << " to " << dbPath.Quote());

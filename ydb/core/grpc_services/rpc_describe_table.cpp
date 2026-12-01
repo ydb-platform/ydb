@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/executer_actor/shards_resolver/kqp_shards_resolver_events.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
 #include <util/string/builder.h>
 
@@ -176,14 +177,18 @@ private:
                 }
 
                 const auto& tableDescription = pathDescription.GetTable();
-                // The dump schema format cannot represent generated-column definitions.
-                if (Request_->GetRequestType().GetOrElse("") == "dump") {
+                const TString requestType = Request_->GetRequestType().GetOrElse("");
+                const bool legacyReplication = requestType == "replication"
+                    && !Request_->HasClientCapability(NYdb::YDB_CLIENT_CAPABILITY_EXPRESSION_DEFAULTS);
+                if (requestType == "dump" || legacyReplication) {
                     for (const auto& column : tableDescription.GetColumns()) {
                         if (column.HasDefaultFromExpression()) {
                             Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
-                                << "Cannot dump table " << TablePath.Quote()
-                                << ": exporting tables with generated columns is not supported"));
-                            return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
+                                << "Cannot " << (legacyReplication ? "replicate" : "dump") << " table " << TablePath.Quote()
+                                << ": " << (legacyReplication ? "replicating" : "exporting") << " tables with "
+                                << (column.GetDefaultFromExpression().GetWritable()
+                                    ? "DEFAULT expressions" : "generated columns") << " is not supported"));
+                            return Reply(legacyReplication ? Ydb::StatusIds::BAD_REQUEST : Ydb::StatusIds::UNSUPPORTED, ctx);
                         }
                     }
                 }

@@ -2546,7 +2546,7 @@ Ydb::StatusIds::StatusCode CompileTableGeneratedExpressions(NKikimrSchemeOp::TTa
     }
 
     const auto status = types->Initialize(ctx)
-        ? ValidateTableGeneratedExpressions(table, cluster, config, ctx, *types, deadline)
+        ? ValidateTableColumnExpressions(table, cluster, config, ctx, *types, deadline)
         : Ydb::StatusIds::INTERNAL_ERROR;
     issues = ctx.IssueManager.GetIssues();
     return status;

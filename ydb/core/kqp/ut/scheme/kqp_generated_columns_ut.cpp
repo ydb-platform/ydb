@@ -53,6 +53,27 @@ Ydb::Table::CreateTableRequest MakeGeneratedDefaultsRequest() {
     return request;
 }
 
+constexpr const char* WritableDefaultExpression = "RandomNumber(1) * 0ul + 42ul";
+
+Ydb::Table::CreateTableRequest MakeWritableDefaultRequest() {
+    Ydb::Table::CreateTableRequest request;
+    request.set_path("/Root/WritableDefault");
+    request.add_primary_key("k");
+
+    auto& key = *request.add_columns();
+    key.set_name("k");
+    key.mutable_type()->set_type_id(Ydb::Type::INT32);
+
+    auto& value = *request.add_columns();
+    value.set_name("v");
+    value.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+    auto& expression = *value.mutable_from_expression();
+    expression.set_expr_text(WritableDefaultExpression);
+    expression.set_stored(true);
+    expression.set_writable(true);
+    return request;
+}
+
 using TTableServiceStub = Ydb::Table::V1::TableService::Stub;
 
 template <class TRequest, class TResponse>
@@ -425,53 +446,7 @@ public:
     }
 
     void RestartSchemeShard(const std::string& tablePath) {
-        auto& runtime = *Kikimr.GetTestServer().GetRuntime();
-        const auto sender = runtime.AllocateEdgeActor();
-        NTabletPipe::TClientConfig pipeConfig;
-        pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
-
-        auto connect = [&](TDuration timeout) {
-            const auto pipe = runtime.Register(
-                NTabletPipe::CreateClient(sender, Tests::SchemeRoot, pipeConfig));
-            auto connected = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(
-                sender, timeout);
-            UNIT_ASSERT_C(connected, "timed out connecting to SchemeShard");
-            UNIT_ASSERT_VALUES_EQUAL(connected->Get()->TabletId, Tests::SchemeRoot);
-            UNIT_ASSERT_VALUES_EQUAL(connected->Get()->ClientId, pipe);
-            UNIT_ASSERT_VALUES_EQUAL(connected->Get()->Status, NKikimrProto::OK);
-            return std::pair(pipe, connected->Get()->Generation);
-        };
-
-        const auto [oldPipe, oldGeneration] = connect(TDuration::Seconds(30));
-        runtime.Send(MakePipePerNodeCacheID(false), sender,
-            new TEvPipeCache::TEvForward(
-                new TEvents::TEvPoisonPill(), Tests::SchemeRoot, false));
-
-        auto destroyed = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientDestroyed>(
-            sender, TDuration::Seconds(30));
-        UNIT_ASSERT_C(destroyed, "timed out waiting for SchemeShard shutdown");
-        UNIT_ASSERT_VALUES_EQUAL(destroyed->Get()->TabletId, Tests::SchemeRoot);
-        UNIT_ASSERT_VALUES_EQUAL(destroyed->Get()->ClientId, oldPipe);
-
-        const auto [newPipe, newGeneration] = connect(TDuration::Seconds(30));
-        UNIT_ASSERT_C(newGeneration > oldGeneration,
-            "SchemeShard generation did not change after restart: " << oldGeneration);
-        runtime.Send(new IEventHandle(newPipe, sender, new TEvents::TEvPoisonPill()));
-
-        auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
-        auto& entry = request->ResultSet.emplace_back();
-        entry.Path = SplitPath(TString(tablePath));
-        entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
-        entry.SyncVersion = true;
-        runtime.Send(MakeSchemeCacheID(), sender,
-            new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
-
-        auto response = runtime.GrabEdgeEventRethrow<
-            TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender, TDuration::Seconds(30));
-        UNIT_ASSERT(response);
-        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Request->ResultSet.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Request->ResultSet.front().Status,
-            NSchemeCache::TSchemeCacheNavigate::EStatus::Ok);
+        RestartSchemeShardAndSyncCache(*Kikimr.GetTestServer().GetRuntime(), TString(tablePath));
     }
 
     std::string ShowCreateTable(const std::string& tablePath) {
@@ -972,29 +947,117 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             UNIT_ASSERT_STRING_CONTAINS_C(response.DebugString(), issue, expr);
         }
 
-        auto writable = request;
-        writable.mutable_columns(3)->mutable_from_expression()->set_writable(true);
-        const auto rejected = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, std::move(writable));
-        UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::UNSUPPORTED, rejected.DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "Writable expression defaults");
         const auto describe = kikimr.GetTestClient().Ls("/Root/GeneratedDefaults");
         UNIT_ASSERT_VALUES_EQUAL_C(describe->Record.GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist, describe->Record.DebugString());
     }
 
-    Y_UNIT_TEST(TableServiceRejectsAlteringGeneratedDefaults) {
+    Y_UNIT_TEST(TableServiceCompilesWritableDefault) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(true);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto stub = Ydb::Table::V1::TableService::NewStub(
+            grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
+        const auto created = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, MakeWritableDefaultRequest());
+        UNIT_ASSERT_VALUES_EQUAL_C(created.status(), Ydb::StatusIds::SUCCESS, created.DebugString());
+
+        const auto describe = kikimr.GetTestClient().Ls("/Root/WritableDefault");
+        const auto& columns = describe->Record.GetPathDescription().GetTable().GetColumns();
+        const auto column = std::find_if(columns.begin(), columns.end(), [](const auto& column) {
+            return column.GetName() == "v";
+        });
+        UNIT_ASSERT(column != columns.end());
+        UNIT_ASSERT_C(column->HasDefaultFromExpression(), column->DebugString());
+        const auto& expression = column->GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), WritableDefaultExpression);
+        UNIT_ASSERT(expression.GetStored());
+        UNIT_ASSERT(expression.GetWritable());
+        UNIT_ASSERT(!expression.GetNeedsValidation());
+        UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 0);
+
+        auto client = kikimr.GetQueryClient();
+        const auto sessionResult = client.GetSession().GetValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        const auto execute = [&](const std::string& query) {
+            auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << '\n' << result.GetIssues().ToString());
+            return result;
+        };
+        const auto checkRows = [&](const TString& expected) {
+            const auto result = execute("SELECT k, v FROM WritableDefault ORDER BY k;");
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+        };
+
+        execute("INSERT INTO WritableDefault (k) VALUES (1);");
+        execute("INSERT INTO WritableDefault (k, v) VALUES (2, 7ul);");
+        checkRows("[[1;[42u]];[2;[7u]]]");
+
+        execute("UPDATE WritableDefault SET v = 8ul WHERE k = 1;");
+        execute("UPSERT INTO WritableDefault (k) VALUES (2), (3);");
+        checkRows("[[1;[8u]];[2;[7u]];[3;[42u]]]");
+    }
+
+    Y_UNIT_TEST(TableServiceRejectsInvalidWritableDefault) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(true);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto stub = Ydb::Table::V1::TableService::NewStub(
+            grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
+        const auto request = MakeWritableDefaultRequest();
+        const std::pair<const char*, const char*> invalidExpressions[] = {
+            {"k + 1", "Column reference"},
+            {"AsList(42ul)", "type mismatch"},
+            {"42ul) + (1ul", "single scalar expression"},
+        };
+        for (const auto& [expr, issue] : invalidExpressions) {
+            auto bad = request;
+            bad.mutable_columns(1)->mutable_from_expression()->set_expr_text(expr);
+            const auto response = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, std::move(bad));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::BAD_REQUEST, expr << '\n' << response.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS_C(response.DebugString(), issue, expr);
+        }
+
+        auto virtualDefault = request;
+        virtualDefault.mutable_columns(1)->mutable_from_expression()->set_stored(false);
+        const auto response = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, std::move(virtualDefault));
+        UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::BAD_REQUEST, response.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "Writable expression defaults must be stored");
+
+        const auto describe = kikimr.GetTestClient().Ls("/Root/WritableDefault");
+        UNIT_ASSERT_VALUES_EQUAL_C(describe->Record.GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist, describe->Record.DebugString());
+    }
+
+    Y_UNIT_TEST(TableServiceRejectsWritableDefaultWhenDisabled) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(false);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto stub = Ydb::Table::V1::TableService::NewStub(
+            grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
+        const auto rejected = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, MakeWritableDefaultRequest());
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::UNSUPPORTED, rejected.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "DEFAULT expressions are disabled");
+    }
+
+    Y_UNIT_TEST_TWIN(TableServiceRejectsAlteringExpressionDefaults, Writable) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
         auto stub = Ydb::Table::V1::TableService::NewStub(
             grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
         const auto created = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, MakeGeneratedDefaultsRequest());
         UNIT_ASSERT_VALUES_EQUAL_C(created.status(), Ydb::StatusIds::SUCCESS, created.DebugString());
-        for (const auto* action : {"alter_columns", "add_columns"}) {
+        for (const bool addColumn : {false, true}) {
             Ydb::Table::AlterTableRequest alter;
-            TString input = TStringBuilder() << "path: '/Root/GeneratedDefaults' " << action
-                << " { name: '" << (TStringBuf(action) == "alter_columns" ? "base" : "new_column")
-                << "' type { optional_type { item { type_id: INT32 } } } from_expression { expr_text: 'k' } }";
-            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(input, &alter));
+            alter.set_path("/Root/GeneratedDefaults");
+            auto& column = *(addColumn ? alter.add_add_columns() : alter.add_alter_columns());
+            if (Writable) {
+                column.CopyFrom(MakeWritableDefaultRequest().columns(1));
+            } else {
+                column.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::INT32);
+                column.mutable_from_expression()->set_expr_text("k");
+            }
+            column.set_name(addColumn ? "new_column" : "base");
             const auto response = CallTableSchemaRpc(*stub, &TTableServiceStub::AlterTable, std::move(alter));
             UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::UNSUPPORTED, response.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), addColumn ? "ADD COLUMN" : "SET DEFAULT");
         }
     }
 
@@ -3085,6 +3148,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST(ChangefeedIncludesStoredAndExcludesVirtualColumns) {
         auto appConfig = GeneratedColumnsAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(true);
         TKikimrSettings settings(appConfig);
         settings.SetWithSampleTables(false).SetPQConfig(GeneratedColumnsPQConfig());
         TKikimrRunner kikimr(settings);
@@ -3099,7 +3163,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             CREATE TABLE `/Root/TestTable` (
                 k Int32 NOT NULL,
                 payload String,
-                value Int32,
+                value Int32 DEFAULT IF(RandomNumber(1) * 0ul = 0ul, 10, 0),
                 stored_value Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(value, 0) * 10) STORED,
                 virtual_value Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(value, 0) * 10 + 1) VIRTUAL,
                 PRIMARY KEY (k)
@@ -3113,7 +3177,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         exec("ALTER TOPIC `/Root/TestTable/feed` ADD CONSUMER `test_consumer`;");
 
         exec(R"(
-            INSERT INTO `/Root/TestTable` (k, payload, value) VALUES (1, "one", 10);
+            INSERT INTO `/Root/TestTable` (k, payload) VALUES (1, "one");
         )");
         exec(R"(
             UPDATE `/Root/TestTable` SET payload = "updated", value = 20 WHERE k = 1;
@@ -3311,6 +3375,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST(InplaceUpdateRecomputesStoredColumn) {
         auto appConfig = GeneratedColumnsAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(true);
         auto unsafeCommitSetting = NKikimrKqp::TKqpSetting();
         unsafeCommitSetting.SetName("_KqpAllowUnsafeCommit");
         unsafeCommitSetting.SetValue("true");
@@ -3325,7 +3390,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         auto scheme = session.ExecuteSchemeQuery(R"(
             CREATE TABLE `/Root/InplaceGenerated` (
                 Key Uint64 NOT NULL,
-                a Uint64 NOT NULL,
+                a Uint64 NOT NULL DEFAULT RandomNumber(1) * 0ul + 100ul,
                 g Uint64 NOT NULL GENERATED ALWAYS AS (a + 1ul) STORED,
                 PRIMARY KEY (Key)
             ) WITH (
@@ -3336,9 +3401,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             scheme.GetIssues().ToString());
 
         auto result = session.ExecuteDataQuery(R"(
-            UPSERT INTO `/Root/InplaceGenerated` (Key, a) VALUES
-                (1u, 100u),
-                (20u, 200u);
+            INSERT INTO `/Root/InplaceGenerated` (Key) VALUES (1u);
+            UPSERT INTO `/Root/InplaceGenerated` (Key, a) VALUES (20u, 200u);
         )", NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS,
             result.GetIssues().ToString());
@@ -3949,6 +4013,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST(StoredMultiShardSplitRetriesGeneratedWrites) {
         auto appConfig = GeneratedColumnsAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(true);
         auto& writeActorSettings = *appConfig.MutableTableServiceConfig()->MutableWriteActorSettings();
         writeActorSettings.SetStartRetryDelayMs(100);
         writeActorSettings.SetMaxRetryDelayMs(1000);
@@ -3961,6 +4026,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                     k Uint32 NOT NULL,
                     a Int32,
                     b Int32,
+                    v Uint64 NOT NULL DEFAULT RandomNumber(1) * 0ul + 42ul,
                     g Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) STORED,
                     PRIMARY KEY (k)
                 ) WITH (
@@ -3970,6 +4036,12 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             )", TTxControl::NoTx()).ExtractValueSync();
         });
         UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        auto seed = kikimr.RunCall([&] {
+            return client.ExecuteQuery("UPSERT INTO `/Root/SplitStored` (k, a, b, v) VALUES (1u, 8, 9, 7ul);",
+                TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
 
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const auto edgeActor = runtime.AllocateEdgeActor();
@@ -4093,12 +4165,13 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
         auto check = kikimr.RunCall([&] {
             return session.ExecuteQuery(R"(
-                SELECT k, g FROM `/Root/SplitStored` ORDER BY k;
+                SELECT k, g, v FROM `/Root/SplitStored` ORDER BY k;
             )", TTxControl::NoTx()).ExtractValueSync();
         });
 
         UNIT_ASSERT_C(check.IsSuccess(), check.GetIssues().ToString());
-        CompareYson("[[1u;11];[5u;51];[9u;91];[10u;101];[15u;151];[20u;201]]", FormatResultSetYson(check.GetResultSet(0)));
+        CompareYson("[[1u;11;7u];[5u;51;42u];[9u;91;42u];[10u;101;42u];[15u;151;42u];[20u;201;42u]]",
+            FormatResultSetYson(check.GetResultSet(0)));
     }
 
     Y_UNIT_TEST(DropGeneratedUnlocksDependencyAlterAndDrop) {
@@ -4785,13 +4858,14 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST(ExecuteScriptMaterializesStoredColumn) {
         auto appConfig = GeneratedColumnsAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(true);
         TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
         auto queryClient = kikimr.GetQueryClient();
 
         auto setup = queryClient.ExecuteQuery(R"(
             CREATE TABLE `/Root/TestTable` (
                 k Int32 NOT NULL,
-                a Int32 NOT NULL,
+                a Int32 NOT NULL DEFAULT IF(RandomNumber(1) * 0ul = 0ul, 50, 0),
                 g Int32 NOT NULL GENERATED ALWAYS AS (a + 1) STORED,
                 PRIMARY KEY (k)
             );
@@ -4805,7 +4879,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
         auto operation = queryClient.ExecuteScript(R"(
             UPDATE `/Root/TestTable` SET a = 40 WHERE k = 1;
-            SELECT k, a, g FROM `/Root/TestTable`;
+            INSERT INTO `/Root/TestTable` (k) VALUES (2);
+            SELECT k, a, g FROM `/Root/TestTable` ORDER BY k;
         )").ExtractValueSync();
         UNIT_ASSERT_C(operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
 
@@ -4823,13 +4898,13 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
         auto fetched = queryClient.FetchScriptResults(operation.Id(), 0).ExtractValueSync();
         UNIT_ASSERT_C(fetched.IsSuccess(), fetched.GetIssues().ToString());
-        CompareYson("[[1;40;41]]", FormatResultSetYson(fetched.GetResultSet()));
+        CompareYson("[[1;40;41];[2;50;51]]", FormatResultSetYson(fetched.GetResultSet()));
 
         auto selected = queryClient.ExecuteQuery(R"(
-            SELECT k, a, g FROM `/Root/TestTable`;
+            SELECT k, a, g FROM `/Root/TestTable` ORDER BY k;
         )", TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(selected.IsSuccess(), selected.GetIssues().ToString());
-        CompareYson("[[1;40;41]]", FormatResultSetYson(selected.GetResultSet(0)));
+        CompareYson("[[1;40;41];[2;50;51]]", FormatResultSetYson(selected.GetResultSet(0)));
     }
 }
 

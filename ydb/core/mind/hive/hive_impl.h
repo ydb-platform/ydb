@@ -518,6 +518,15 @@ protected:
     TResourceRawValues TotalRawResourceValues = {};
     TResourceNormalizedValues TotalNormalizedResourceValues = {};
     TInstant LastResourceChangeReaction;
+    void ReactToResourceChange();
+
+    struct TLoadSideEffects : TSideEffects {
+        bool WaitQueueRequested = false;
+        bool ResourceReactionRequested = false;
+        bool LocalSettingsChanged = false;
+    };
+    // Set only while executing a load attempt so shared helpers can defer notifications.
+    TLoadSideEffects* LoadSideEffects = nullptr;
     //TDuration ResourceChangeReactionPeriod = TDuration::Seconds(10);
     TVector<ISubActor*> SubActors;
     TResourceProfilesPtr ResourceProfiles;

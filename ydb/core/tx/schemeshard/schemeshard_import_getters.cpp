@@ -1123,7 +1123,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return Reply(result.Status, TStringBuilder() << SchemeKey << ": " << result.Issues.ToOneLineString());
         }
         if (NKqp::HasUncompiledTableExpressions(result.Table)) {
-            return Reply(Ydb::StatusIds::INTERNAL_ERROR, TStringBuilder() << SchemeKey << ": generated columns were not validated");
+            return Reply(Ydb::StatusIds::INTERNAL_ERROR, TStringBuilder() << SchemeKey << ": column expressions were not validated");
         }
 
         auto& validated = ImportInfo->Items.at(ItemIdx).ValidatedTableExpressions.ConstructInPlace();

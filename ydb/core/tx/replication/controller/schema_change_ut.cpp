@@ -1248,10 +1248,11 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(ReplicatesGeneratedColumns, GlobalConsistency) {
+    Y_UNIT_TEST_TWIN(ReplicatesGeneratedColumnsAndExpressionDefaults, GlobalConsistency) {
         NTestHelpers::TFeatureFlags flags;
         flags.FeatureFlags.SetEnableGeneratedStored(true);
         flags.FeatureFlags.SetEnableGeneratedVirtual(true);
+        flags.FeatureFlags.SetEnableDefaultFromExpression(true);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
         TTestEnv env(flags);
         auto& runtime = env.GetRuntime();
@@ -1278,10 +1279,14 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
                 payload Int32,
                 stored_value Int32 GENERATED ALWAYS AS (payload + 1) STORED,
                 virtual_value Int32 GENERATED ALWAYS AS (payload * 2) VIRTUAL,
+                defaulted_value Uint64 DEFAULT RandomNumber(1) * 0ul + 17ul,
                 PRIMARY KEY (key)
             );
         )");
-        write("UPSERT INTO `/Root/source` (key, payload) VALUES (1, 10), (2, 20);");
+        write(R"(
+            INSERT INTO `/Root/source` (key, payload, defaulted_value) VALUES (1, 10, 101ul);
+            INSERT INTO `/Root/source` (key, payload) VALUES (2, 20);
+        )");
 
         executeScheme(Sprintf(R"(
             CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
@@ -1318,8 +1323,8 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
             }, 600), query << " expected " << expected << ", last result " << actual);
         };
 
-        waitForRows("SELECT key, payload, stored_value, virtual_value FROM `/Root/replica` ORDER BY key;",
-            "[[1;[10];[11];[20]];[2;[20];[21];[40]]]");
+        waitForRows("SELECT key, payload, stored_value, virtual_value, defaulted_value FROM `/Root/replica` ORDER BY key;",
+            "[[1;[10];[11];[20];[101u]];[2;[20];[21];[40];[17u]]]");
 
         // The source changefeed holds a schema lock until its initial scan finishes.
         UNIT_ASSERT_C(WaitFor([&] {
@@ -1333,12 +1338,21 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
 
         executeScheme("ALTER TABLE `/Root/source` ADD COLUMN extra Int32;");
         write(R"(
-            UPDATE `/Root/source` SET payload = 15, extra = 100 WHERE key = 1;
+            UPDATE `/Root/source` SET payload = 15, extra = 100, defaulted_value = 102ul WHERE key = 1;
             DELETE FROM `/Root/source` WHERE key = 2;
             UPSERT INTO `/Root/source` (key, payload, extra) VALUES (3, 30, 200);
         )");
-        waitForRows("SELECT key, payload, stored_value, virtual_value, extra FROM `/Root/replica` ORDER BY key;",
-            "[[1;[15];[16];[30];[100]];[3;[30];[31];[60];[200]]]");
+        waitForRows("SELECT key, payload, stored_value, virtual_value, defaulted_value, extra FROM `/Root/replica` ORDER BY key;",
+            "[[1;[15];[16];[30];[102u];[100]];[3;[30];[31];[60];[17u];[200]]]");
+
+        executeScheme("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        AssertEventuallyDone(env, info);
+        write(R"(
+            INSERT INTO `/Root/replica` (key, payload) VALUES (4, 40);
+            INSERT INTO `/Root/replica` (key, payload, defaulted_value) VALUES (5, 50, 103ul);
+        )");
+        waitForRows("SELECT key, payload, stored_value, virtual_value, defaulted_value FROM `/Root/replica` WHERE key >= 4 ORDER BY key;",
+            "[[4;[40];[41];[80];[17u]];[5;[50];[51];[100];[103u]]]");
     }
 }
 

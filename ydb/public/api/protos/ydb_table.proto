@@ -838,11 +838,11 @@ message ColumnEncoding {
 }
 
 message DefaultFromExpression {
-    // A scalar YQL expression evaluated in the context of the row.
+    // A scalar YQL expression for DEFAULT or GENERATED ALWAYS AS.
     string expr_text = 1;
-    // Materialize the result in storage. If false, evaluate it on reads.
+    // Materialize the result on writes. A virtual generated column computes it on reads.
     bool stored = 2;
-    // Allow explicit values for this column. Writable expressions are not yet supported.
+    // A writable column uses DEFAULT when its value is omitted. Requires stored = true.
     bool writable = 3;
 }
 

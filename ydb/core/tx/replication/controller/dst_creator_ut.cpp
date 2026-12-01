@@ -438,6 +438,45 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         Basic("/Root/Replicated");
     }
 
+    Y_UNIT_TEST(CreateTableWithExpressionDefault) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableDefaultFromExpression(true);
+        TEnv env(flags);
+        auto source = MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}, {.Name = "value", .Type = "Uint64"}},
+            .ReplicationConfig = Nothing(),
+        });
+        auto* expression = source->MutableColumns(1)->MutableDefaultFromExpression();
+        expression->SetExprText("RandomNumber(1)");
+        expression->SetStored(true);
+        expression->SetWritable(true);
+        env.CreateTable("/Root", *source);
+
+        env.GetRuntime().Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
+            "/Root", env.GetPathId("/Root"),
+            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table,
+            "/Root/Table", "/Root/Replica", EReplicationMode::ReadOnly, EConsistencyLevel::Row));
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+
+        const auto replica = env.GetDescription("/Root/Replica");
+        UNIT_ASSERT_VALUES_EQUAL_C(replica.GetSchemeStatus(), NKikimrScheme::StatusSuccess, replica.ShortDebugString());
+        const auto* column = FindIfPtr(replica.GetPathDescription().GetTable().GetColumns(), [](const auto& column) {
+            return column.GetName() == "value";
+        });
+        UNIT_ASSERT(column);
+        UNIT_ASSERT(column->HasDefaultFromExpression());
+        const auto& replicated = column->GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(replicated.GetExprText(), "RandomNumber(1)");
+        UNIT_ASSERT(replicated.GetStored());
+        UNIT_ASSERT(replicated.GetWritable());
+        UNIT_ASSERT_VALUES_EQUAL(replicated.DependencyColumnNamesSize(), 0);
+        UNIT_ASSERT(!replicated.GetNeedsValidation());
+    }
+
     Y_UNIT_TEST(CreateTableWithLiteralDefaults) {
         TEnv env;
         auto source = MakeTableDescription(TTestTableDescription{

@@ -25,6 +25,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -245,6 +246,8 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             } else {
                 Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, NYdb::NTable::TDescribeTableSettings()
                     .WithSetVal(true)
+                    .RequestType("replication")
+                    .Header({{NYdb::YDB_CLIENT_CAPABILITIES, NYdb::YDB_CLIENT_CAPABILITY_EXPRESSION_DEFAULTS}})
                     .WithKeyShardBoundary(true)),
                     0,
                     RetryGeneration);
@@ -420,7 +423,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         auto& response = *ev->Get();
         if (response.Status != Ydb::StatusIds::SUCCESS) {
             return Error(ConvertStatus(static_cast<NYdb::EStatus>(response.Status)), TStringBuilder()
-                << "Cannot compile generated columns for destination table '" << DstPath << "': "
+                << "Cannot compile column expressions for destination table '" << DstPath << "': "
                 << response.Issues.ToOneLineString());
         }
 

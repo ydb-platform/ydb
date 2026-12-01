@@ -735,23 +735,24 @@ public:
         if (TxType == TTxState::TxBackup && context.SS->Tables.contains(path.Base()->PathId)) {
             TTableInfo::TPtr table = context.SS->Tables.at(path.Base()->PathId);
             const auto& backup = Transaction.GetBackup();
-            const bool supportsGeneratedColumns = internal && table->IsBackup && backup.GetTable().HasTable()
+            const bool supportsExpressionDefaults = internal && table->IsBackup && backup.GetTable().HasTable()
                 && (backup.HasS3Settings() || backup.HasFSSettings());
-            bool hasGeneratedColumns = false;
+            bool hasExpressionDefaults = false;
             for (const auto& [_, column] : table->Columns) {
                 if (column.DefaultKind != ETableColumnDefaultKind::FromExpression || column.IsDropped()) {
                     continue;
                 }
-                hasGeneratedColumns = true;
-                if (!supportsGeneratedColumns || column.IsBuildInProgress) {
-                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                        TStringBuilder() << "Cannot backup table with generated column '" << column.Name << "'");
+                hasExpressionDefaults = true;
+                if (!supportsExpressionDefaults || column.IsBuildInProgress) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                        << "Cannot backup table with " << (column.IsGenerated() ? "generated" : "DEFAULT expression")
+                        << " column '" << column.Name << "'");
                     return result;
                 }
             }
 
             const auto& exported = backup.GetTable().GetTable();
-            if (supportsGeneratedColumns && (hasGeneratedColumns || std::ranges::any_of(exported.GetColumns(),
+            if (supportsExpressionDefaults && (hasExpressionDefaults || std::ranges::any_of(exported.GetColumns(),
                     [](const auto& column) { return column.HasDefaultFromExpression(); }))) {
                 NKikimrSchemeOp::TTableDescription snapshot;
                 context.SS->DescribeTable(*table, AppData(context.Ctx)->TypeRegistry, false, &snapshot);

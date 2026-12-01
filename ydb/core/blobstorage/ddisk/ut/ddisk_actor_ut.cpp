@@ -3880,15 +3880,17 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvErasePersistentBuffer(creds, 10));
         auto erase = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
         ctx.SendPDiskResponse(disk, *erase, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
-        AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+        auto reply = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);
+        AssertStatus(reply, TReplyStatus::OK);
+        UNIT_ASSERT(reply->Get()->Record.HasFreeSpace());
+        UNIT_ASSERT_GE(reply->Get()->Record.GetFreeSpace(), 0.0);
+        UNIT_ASSERT_LE(reply->Get()->Record.GetFreeSpace(), 1.0);
 
+        // Make sure the scenario really covers the bug: more chunks owned than MaxChunks allows.
         UNIT_ASSERT(ctx.Runtime.WrapInActorContext(actorId, [](IActor* actor) {
             auto* ddisk = static_cast<NDDisk::TDDiskActor*>(actor);
             UNIT_ASSERT_GT(ddisk->PersistentBufferSpaceAllocator.OwnedChunks.size(),
                 ddisk->PersistentBufferFormat.MaxChunks);
-            const double freeSpace = ddisk->GetPersistentBufferFreeSpace();
-            UNIT_ASSERT_GE(freeSpace, 0.0);
-            UNIT_ASSERT_LE(freeSpace, 1.0);
         }));
     }
 

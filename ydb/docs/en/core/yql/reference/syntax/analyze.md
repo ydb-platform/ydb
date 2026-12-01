@@ -1,5 +1,13 @@
 # ANALYZE
 
+{% if feature_flags.enable_column_statistics == false %}
+{% note info "Feature is disabled by default" %}
+
+In this version, column statistics are disabled by the [`enable_column_statistics`](../../../reference/configuration/feature_flags.md) flag. `ANALYZE` and the use of statistics by the optimizer become available after you enable the flag in the cluster configuration. [How to check availability](../../../reference/configuration/feature_flags.md#check-availability).
+
+{% endnote %}
+{% endif %}
+
 `ANALYZE` forces the collection of statistics for [{{ ydb-short-name }} cost-based optimizer](../../../concepts/query_execution/optimizer.md).
 
 ## Syntax

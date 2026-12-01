@@ -203,6 +203,22 @@ class TableFiller:
         execute_command(host, ['ln', '-sT', '--', data_path, f'{staged}/import'], timeout=30)
         return staged
 
+    @staticmethod
+    def _validate_query_input(host, suite_path, tables):
+        import_path = f'{suite_path}/import'
+        result = execute_command(host, [
+            'find', '-L', import_path, '-mindepth', '2', '-maxdepth', '2', '-type', 'f', '-size', '+0c',
+            '(', '-name', '*.csv', '-o', '-name', '*.csv.gz', '-o',
+            '-name', '*.tsv', '-o', '-name', '*.tsv.gz', '-o', '-name', '*.parquet', ')', '-printf', r'%h\0',
+        ], timeout=30)
+        available = {Path(path).name for path in result.stdout.split('\0') if path}
+        selected = {table for table in re.split('[, ]+', tables) if table}
+        missing = selected - available
+        if missing:
+            raise ValueError(f'No import data on {host} in {import_path} for tables: {", ".join(sorted(missing))}')
+        if not available:
+            raise ValueError(f'No table import data on {host} in {import_path}')
+
     def _import_part(self, dataset, worker, index, part, count, resource):
         host = worker.host if worker.remote else 'localhost'
         directory = f'{worker.directory}/dataset-{index}/part-{part}'
@@ -236,6 +252,7 @@ class TableFiller:
             command += ['files', '--input', data_path]
         else:
             suite_path = self._stage_query_suite(dataset.suite_path, data_path, directory, host, worker.remote)
+            self._validate_query_input(host, suite_path, dataset.tables)
             command += ['--suite-path', suite_path]
         if dataset.tables:
             command += ['--tables', dataset.tables]

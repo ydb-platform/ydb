@@ -54,6 +54,7 @@ def test_query_import_uses_selected_data(monkeypatch, tmp_path, remote, input_ki
         bundled_data.mkdir(parents=True)
     data = tmp_path / 'selected'
     (data / 'selected_table').mkdir(parents=True)
+    (data / 'selected_table' / 'data.csv').write_text('1\n')
     monkeypatch.chdir(tmp_path)
     imports = []
 
@@ -73,7 +74,8 @@ def test_query_import_uses_selected_data(monkeypatch, tmp_path, remote, input_ki
         elif command[0] == 'ydb':
             check_import(command)
         else:
-            subprocess.run(command, check=True)
+            result = subprocess.run(command, check=True, capture_output=True, text=True)
+            return ExecutionResult(result.stdout, result.stderr, False, 0)
         return ExecutionResult('', '', False, 0)
 
     class RemoteImport:
@@ -187,3 +189,32 @@ def test_fill_validates_all_explicit_inputs_before_clear(monkeypatch, tmp_path, 
             Dataset('clickbench', 'first', input_path=str(tmp_path), clear=True),
             Dataset(workload, 'second', input_path=str(invalid_input), clear=True),
         ])
+
+
+@pytest.mark.parametrize(('with_table_data', 'tables', 'error'), [
+    (False, '', 'No table import data'),
+    (True, '', None),
+    (True, 'populated', None),
+    (True, 'populated, empty', 'for tables: empty'),
+])
+def test_validate_query_input(monkeypatch, tmp_path, with_table_data, tables, error):
+    from ydb.tests.olap.lib import fill_tables
+
+    import_path = tmp_path / 'import'
+    (import_path / 'empty').mkdir(parents=True)
+    (import_path / 'empty' / 'empty.csv').touch()
+    (import_path / 'root.csv').write_text('1')
+    if with_table_data:
+        (import_path / 'populated').mkdir()
+        (import_path / 'populated' / 'data.tsv').write_text('1')
+
+    def execute(host, command, **kwargs):
+        result = subprocess.run(command, check=True, capture_output=True, text=True)
+        return ExecutionResult(result.stdout, result.stderr, False, 0)
+
+    monkeypatch.setattr(fill_tables, 'execute_command', execute)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            TableFiller._validate_query_input('worker', str(tmp_path), tables)
+    else:
+        TableFiller._validate_query_input('worker', str(tmp_path), tables)

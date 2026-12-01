@@ -95,7 +95,7 @@ Verify that the replication owner can read the secret. Remove the local file acc
 
 Run this section only for `INITIAL_SCAN = TRUE`. For backup-based synchronization, go directly to [section 3.2](#export-import-sync).
 
-When choosing replication contents, follow the [table selection recommendations](../../devops/migration/index.md#replication-scope).
+When choosing replication contents, follow the [table selection recommendations](index.md#replication-scope).
 
 Save the following statement in `create-replication.sql`:
 
@@ -333,4 +333,4 @@ The target state alone cannot prove that all latest source writes arrived. `DONE
 ## See Also {#see-also}
 
 - [Asynchronous replication](../../concepts/async-replication.md).
-- [Choosing a migration method](../../devops/migration/index.md).
+- [Choosing a migration method](index.md).

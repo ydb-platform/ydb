@@ -107,7 +107,7 @@ Both methods require reading the source data and writing it to the target. Their
 | Network transfer | Initial data is transferred from the source changefeeds to the target | Data is transferred from the source to S3 and then from S3 to the target; export compression can reduce the transfer volume |
 | Setup and operation | Synchronization starts automatically when replication is created | Requires S3 storage, separate backup and restore operations, checking their completion, and starting replication |
 
-[Choosing an initial synchronization method](../devops/migration/index.md#initial-sync).
+[Choosing an initial synchronization method](../recipes/async-replication/index.md#initial-sync).
 
 ### Change Data Replication {#replication-of-changes}
 
@@ -239,6 +239,6 @@ To drop an asynchronous replication instance, use the [DROP ASYNC REPLICATION](.
 
 ## Practical Guides {#guides}
 
-- [Choosing a migration method](../devops/migration/index.md).
+- [Choosing a migration method](../recipes/async-replication/index.md).
 - [Migration using asynchronous replication](../recipes/async-replication/migration.md).
 - [Initial synchronization using a backup](../devops/async-replication-initial-sync.md).

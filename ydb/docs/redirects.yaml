@@ -544,10 +544,14 @@ common:
     to: /concepts/query_execution/federated_query/$1
 
 ru:
+  - from: /devops/migration/index(?:[.]html|[.]md)?/?$
+    to: /recipes/async-replication/index
+  - from: /devops/migration/?$
+    to: /recipes/async-replication/index
   - from: /devops/migration/async-replication(?:[.]html|[.]md)?/?$
     to: /recipes/async-replication/migration
   - from: /best_practices/cross-cluster-migration(?:[.]html|[.]md)?/?$
-    to: /devops/migration/index
+    to: /recipes/async-replication/index
   - from: /recipes/async-replication/async-replication-migration(?:[.]html|[.]md)?/?$
     to: /recipes/async-replication/migration
   - from: /getting_started/ansible(?:[.]html|[.]md)?/?$
@@ -598,10 +602,14 @@ ru:
     to: /devops/concepts/node-authorization.md
 
 en:
+  - from: /devops/migration/index(?:[.]html|[.]md)?/?$
+    to: /recipes/async-replication/index
+  - from: /devops/migration/?$
+    to: /recipes/async-replication/index
   - from: /devops/migration/async-replication(?:[.]html|[.]md)?/?$
     to: /recipes/async-replication/migration
   - from: /best_practices/cross-cluster-migration(?:[.]html|[.]md)?/?$
-    to: /devops/migration/index
+    to: /recipes/async-replication/index
   - from: /recipes/async-replication/async-replication-migration(?:[.]html|[.]md)?/?$
     to: /recipes/async-replication/migration
   - from: /getting_started/ansible(?:[.]html|[.]md)?/?$

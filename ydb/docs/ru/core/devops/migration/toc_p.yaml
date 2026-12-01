@@ -1,5 +1,0 @@
-items:
-- name: Выбор способа миграции
-  href: index.md
-- name: Первоначальная синхронизация через резервную копию
-  href: ../async-replication-initial-sync.md

@@ -9,4 +9,4 @@
 * [{#T}](backup/index.md)
 * [{#T}](./streaming_queries/index.md)
 
-* [{#T}](async-replication/migration.md)
+* [{#T}](async-replication/index.md)

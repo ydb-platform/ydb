@@ -84,6 +84,21 @@ NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonot
     return result;
 }
 
+std::optional<TString> EffectivePrimaryAfter(const TClusterView& view, const TPlan& plan) {
+    std::optional<TString> primary;
+    for (const auto& [pile, before] : view.Piles) {
+        const auto update = plan.Update.find(pile);
+        const auto after = update == plan.Update.end() ? before : update->second;
+        if (after == EPileState::Promoted) {
+            return pile;
+        }
+        if (after == EPileState::Primary) {
+            primary = pile;
+        }
+    }
+    return primary;
+}
+
 TDatabaseImpact TDatabaseStatus::Assess(const TClusterView& view, const TPlan& plan, EOperationKind kind,
     TMonotonic now, TDuration ttl) const {
     TDatabaseImpact impact;
@@ -91,21 +106,13 @@ TDatabaseImpact TDatabaseStatus::Assess(const TClusterView& view, const TPlan& p
         return impact;
     }
     impact.CoverageIssue = Coverage(plan.ExpectedGeneration, now, ttl);
-    std::optional<TString> primary, promoted;
+    const auto target = EffectivePrimaryAfter(view, plan);
     std::set<TString> removed;
-    for (const auto& [pile, before] : view.Piles) {
-        const auto update = plan.Update.find(pile);
-        const auto after = update == plan.Update.end() ? before : update->second;
-        if (after == EPileState::Primary) {
-            primary = pile;
-        } else if (after == EPileState::Promoted) {
-            promoted = pile;
-        }
-        if (before != after && (after == EPileState::Disconnected || after == EPileState::Suspended)) {
+    for (const auto& [pile, after] : plan.Update) {
+        if (after == EPileState::Disconnected || after == EPileState::Suspended) {
             removed.insert(pile);
         }
     }
-    const auto target = promoted ? promoted : primary;
     for (const auto& [path, entry] : DatabaseEntries()) {
         auto warn = [&](TString message) { impact.Warnings[path].insert(std::move(message)); };
         if (entry.Incomplete) {

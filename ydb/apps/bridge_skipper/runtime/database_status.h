@@ -30,6 +30,8 @@ struct TDatabaseOwner {
 };
 using TDatabaseCatalog = std::map<TString, TDatabaseOwner>;
 
+std::optional<TString> EffectivePrimaryAfter(const TClusterView& view, const TPlan& plan);
+
 struct TDatabaseImpact {
     TString CoverageIssue;
     std::map<TString, std::set<TString>> Warnings;

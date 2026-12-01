@@ -1702,7 +1702,7 @@ async function reviewAlternates(browser) {
   const offline = await (await offlineResponse).json();
   await until(async () => !(await byId(page, 'review-execute').isDisabled()), 'take offline review ready');
   assert.match(await dialog.innerText(), /Verify application availability/,
-    'the durability statement explicitly distinguishes application availability');
+    'the review asks the operator to verify application availability');
   assert.match(await dialog.innerText(), /After this change: no alternate synchronized pile remains for failover\./);
   assert.deepEqual(offline.alternate_synchronized_pile_names, []);
   assert.equal(offline.alternate_synchronized_piles, 0);

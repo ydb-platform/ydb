@@ -1328,16 +1328,7 @@ private:
             after[pile] = state;
         }
         result.Body["after"] = UpdateJson(after);
-        std::optional<TString> effectivePrimary;
-        if (command.Action == EOperationKind::Switchover) {
-            effectivePrimary = command.Target;
-        } else {
-            for (const auto& [pile, state] : after) {
-                if (state == EPileState::Primary) {
-                    effectivePrimary = pile;
-                }
-            }
-        }
+        const auto effectivePrimary = EffectivePrimaryAfter(*Selection.View, *decision.Plan);
         NJson::TJsonValue alternates(NJson::JSON_ARRAY);
         for (const auto& [pile, state] : after) {
             if (IsSynchronized(state) && (!effectivePrimary || pile != *effectivePrimary)) {

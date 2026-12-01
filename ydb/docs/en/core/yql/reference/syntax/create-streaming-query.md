@@ -167,3 +167,4 @@ Other examples: [{#T}](../../../dev/streaming-query/patterns.md).
 * [{#T}](../../../concepts/streaming-query/streaming-query.md)
 * [{#T}](alter-streaming-query.md)
 * [{#T}](drop-streaming-query.md)
+* [SHOW CREATE STREAMING QUERY](show_create.md#streaming-queries)

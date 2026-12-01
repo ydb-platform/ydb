@@ -74,6 +74,7 @@ Streaming queries are created, modified, and deleted using YQL commands:
 - [ALTER STREAMING QUERY](../yql/reference/syntax/alter-streaming-query.md) — change settings and control lifecycle;
 - [DROP STREAMING QUERY](../yql/reference/syntax/drop-streaming-query.md) — delete.
 
+{% if feature_federated_queries %}Use [SHOW CREATE STREAMING QUERY](../yql/reference/syntax/show_create.md#streaming-queries) to view the current query definition.{% endif %}
 Query state is available in the system table [`.sys/streaming_queries`](../dev/system-views.md#streaming).
 
 ## Query language {#syntax}

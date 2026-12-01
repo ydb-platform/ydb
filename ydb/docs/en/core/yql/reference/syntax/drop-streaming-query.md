@@ -40,3 +40,4 @@ DROP STREAMING QUERY my_streaming_query
 * [{#T}](../../../concepts/streaming-query/streaming-query.md)
 * [{#T}](create-streaming-query.md)
 * [{#T}](alter-streaming-query.md)
+* [SHOW CREATE STREAMING QUERY](show_create.md#streaming-queries)

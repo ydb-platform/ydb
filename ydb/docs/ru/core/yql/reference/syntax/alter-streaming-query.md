@@ -187,3 +187,4 @@ FROM
 * [{#T}](../../../concepts/streaming-query/streaming-query.md)
 * [{#T}](create-streaming-query.md)
 * [{#T}](drop-streaming-query.md)
+* [SHOW CREATE STREAMING QUERY](show_create.md#streaming-queries)

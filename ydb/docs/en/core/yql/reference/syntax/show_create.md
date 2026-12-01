@@ -1,16 +1,26 @@
 # SHOW CREATE
 
-`SHOW CREATE` returns a query required to recreate the structure of the specified object: a [table](../../../concepts/datamodel/table.md) or [view](../../../concepts/datamodel/view.md). The returned query may contain multiple DDL statements.
+`SHOW CREATE` returns a query required to recreate the structure of the specified object: a [table](../../../concepts/datamodel/table.md){% if feature_federated_queries %}, [streaming query](../../../concepts/streaming-query/streaming-query.md),{% endif %} or [view](../../../concepts/datamodel/view.md). The returned query may contain multiple DDL statements.
 
 ## Syntax
+
+{% if feature_federated_queries %}
+
+```yql
+SHOW CREATE [TABLE|VIEW|STREAMING QUERY] <name>;
+```
+
+{% else %}
 
 ```yql
 SHOW CREATE [TABLE|VIEW] <name>;
 ```
 
+{% endif %}
+
 ## Parameters
 
-* `TABLE|VIEW` — The object type. Valid values are `TABLE` or `VIEW`.
+* `TABLE|VIEW{% if feature_federated_queries %}|STREAMING QUERY{% endif %}` — The object type. Valid values are `TABLE`{% if feature_federated_queries %}, `VIEW`, or `STREAMING QUERY`{% else %} or `VIEW`{% endif %}.
 * `<name>` — The object name. An absolute path may also be specified.
 
 ## Result
@@ -19,16 +29,19 @@ The command always returns **exactly one row** with three columns:
 
 | Path            | PathType   | CreateQuery                      |
 |-----------------|------------|----------------------------------|
-| Path            | Table/View | DDL statements for creation      |
+| Path            | Table/View{% if feature_federated_queries %}/StreamingQuery{% endif %} | DDL statements for creation      |
 
 - **Path** — The path to the object (for example, `MyTable` or `MyView`).
-- **PathType** — The type of object: `Table` or `View`.
+- **PathType** — The type of object: `Table`{% if feature_federated_queries %}, `View`, or `StreamingQuery`{% else %} or `View`{% endif %}.
 - **CreateQuery** — The complete set of DDL statements needed to create the object:
     - For tables: the main [CREATE TABLE](create_table/index.md) statement (with the path relative to the database root), plus any additional statements describing the current configuration, such as:
         - [ALTER TABLE ... ALTER INDEX](alter_table/secondary_index#alter-index) — for index partitioning settings.
         - [ALTER TABLE ... ADD CHANGEFEED](alter_table/changefeed.md) — for adding a changefeed.
         - `ALTER SEQUENCE` — for restoring a `Sequence` state for `Serial` columns.
     - For views: the definition via [CREATE VIEW](create-view.md), and, if necessary, the statements the view has captured from the creation context, for example, [PRAGMA TablePathPrefix](pragma#table-path-prefix).
+    {% if feature_federated_queries %}
+    - For streaming queries, the [CREATE STREAMING QUERY](create-streaming-query.md) statement contains the stored query body and the current settings, including changes made with [ALTER STREAMING QUERY](alter-streaming-query.md).
+    {% endif %}
 
 
 ## Examples
@@ -122,3 +135,28 @@ FROM
     test_table
 ;
 ```
+
+{% if feature_federated_queries %}
+
+### Streaming queries {#streaming-queries}
+
+Viewing the definition requires the [`DESCRIBE SCHEMA` permission](grant.md#permissions-list) on the streaming query. The `Path` column contains the path relative to the database root.
+
+```yql
+SHOW CREATE STREAMING QUERY `/Root/my_folder/my_query`;
+```
+
+| Path                 | PathType         | CreateQuery                              |
+|----------------------|------------------|------------------------------------------|
+| `my_folder/my_query` | `StreamingQuery` | `CREATE STREAMING QUERY...` — see below   |
+
+```yql
+CREATE STREAMING QUERY `my_folder/my_query` WITH (
+    RUN = FALSE,
+    CHECKPOINT_INTERVAL = 'PT3S'
+) AS DO BEGIN
+    INSERT INTO output_topic SELECT Data FROM input_topic;
+END DO;
+```
+
+{% endif %}

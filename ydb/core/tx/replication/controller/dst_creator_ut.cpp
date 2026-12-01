@@ -47,6 +47,75 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(txId));
     }
 
+    struct TFeed {
+        TString Name;
+        ui64 CreateStep = 0;
+        ui64 CreateTxId = 0;
+    };
+
+    // Adds a changefeed on the source through the proxy and returns it as the export records it.
+    TFeed AddFeed(TEnv<>& env, const TString& table, const TString& name) {
+        const auto created = env.Send<TEvYdbProxy::TEvAlterTableResponse>(env.GetYdbProxy(),
+            new TEvYdbProxy::TEvAlterTableRequest(table,
+                NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(
+                    NYdb::NTable::TChangefeedDescription(name, NYdb::NTable::EChangefeedMode::Updates,
+                        NYdb::NTable::EChangefeedFormat::Json))));
+        UNIT_ASSERT_C(created->Get()->Result.IsSuccess(), created->Get()->Result.GetIssues().ToString());
+        const auto self = env.GetDescription(table + "/" + name).GetPathDescription().GetSelf();
+        return {.Name = name, .CreateStep = self.GetCreateStep(), .CreateTxId = self.GetCreateTxId()};
+    }
+
+    void StampProvenance(TEnv<>& env, const TString& path, const TMaybe<TVector<TFeed>>& feeds) {
+        const auto schemeShardId = env.GetSchemeshardId(path);
+        static std::atomic<ui64> nextTxId{200500};
+        const ui64 txId = nextTxId++;
+        auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShardId);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetInternal(true);
+        env.GetPathId(path).ToProto(tx.MutableAlterTable()->MutablePathId());
+        auto& config = *tx.MutableAlterTable()->MutableReplicationConfig();
+        FillReplicationConfig(config, EReplicationMode::ReadOnly, EConsistencyLevel::Row);
+        config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
+        if (feeds) {
+            config.SetSnapshotFeedsKnown(true);
+            for (const auto& feed : *feeds) {
+                auto& out = *config.AddSnapshotReplicationFeeds();
+                out.SetName(feed.Name);
+                out.SetCreateStep(feed.CreateStep);
+                out.SetCreateTxId(feed.CreateTxId);
+            }
+        }
+        auto result = env.Send<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult>(schemeShardId, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted, result->Get()->Record.GetReason());
+        env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(schemeShardId,
+            new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(txId));
+    }
+
+    // Attaches /Root/Dst, stamped with feeds, as a replica fed by stream-x on /Root/Source.
+    TEvPrivate::TEvCreateDstResult::TPtr AttachStamped(TEnv<>& env,
+            TReplication::ETargetKind kind, const std::function<TMaybe<TVector<TFeed>>(const TFeed&)>& feeds)
+    {
+        auto table = TTestTableDescription{
+            .Name = "Source",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}},
+            .ReplicationConfig = Nothing(),
+        };
+        env.CreateTable("/Root", *MakeTableDescription(table));
+        const auto ours = AddFeed(env, "/Root/Source", "stream-x");
+        table.Name = "Dst";
+        env.CreateTable("/Root", *MakeTableDescription(table));
+        StampProvenance(env, "/Root/Dst", feeds(ours));
+
+        env.GetRuntime().Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
+            "/Root", env.GetPathId("/Root"), 1, 1, kind,
+            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Row,
+            false, TReplication::EState::Ready, false, "stream-x", "/Root/Source/stream-x"));
+        return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+    }
+
     void CheckTableReplica(
             const TTestTableDescription& tableDesc,
             const NKikimrSchemeOp::TTableDescription& replicatedDesc,
@@ -85,7 +154,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         };
     }
 
-    NKikimrScheme::EStatus RunSwitchover(TEnv<>& env, bool switchover) {
+    NKikimrScheme::EStatus RunSwitchover(TEnv<>& env, bool switchover, const TString& streamName = {}) {
         const auto src = PlainTable("Table");
         env.CreateTable("/Root", *MakeTableDescription(src));
         env.CreateTable("/Root", *MakeTableDescription(PlainTable("Replica")));
@@ -98,7 +167,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             "/Root", env.GetPathId("/Root"),
             1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Table", "/Root/Replica",
             EReplicationMode::ReadOnly, EConsistencyLevel::Row, false /* initialScan */,
-            TReplication::EState::Ready, switchover
+            TReplication::EState::Ready, switchover, streamName
         ));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
@@ -119,6 +188,15 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         // one that already holds its data satisfies that by definition.
         UNIT_ASSERT_VALUES_EQUAL(replica.GetReplicationConfig().GetImportState(),
             NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
+    }
+
+    // The demote marks the table IMPORTED without a stamp, and the re-describe that follows sees a
+    // read-only table; provenance must not refuse it.
+    Y_UNIT_TEST(SwitchoverWithSnapshotProvenance) {
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationSnapshotProvenance(true);
+        TEnv env(flags);
+        UNIT_ASSERT_VALUES_EQUAL(RunSwitchover(env, true, "stream-x"), NKikimrScheme::StatusSuccess);
     }
 
     Y_UNIT_TEST(SwitchoverAcceptsAnAlreadyDemotedTable) {
@@ -518,6 +596,86 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             UNIT_ASSERT(!result->Get()->IsSuccess());
             UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "expected IMPORTED");
         }
+    }
+
+    Y_UNIT_TEST_TWIN(SnapshotProvenance, IndexTable) {
+        using TFeeds = TMaybe<TVector<TFeed>>;
+        struct TCase {
+            std::function<TFeeds(const TFeed&)> Feeds;
+            const char* Expect; // nullptr: the attach succeeds
+        };
+        const TCase cases[] = {
+            // Nothing recorded: a check that passes when it cannot see anything is no check.
+            {[](const TFeed&) { return TFeeds(); }, "records no async replication provenance"},
+            // Looked and found no feed: the snapshot predates replication.
+            {[](const TFeed&) { return TFeeds(TVector<TFeed>{}); }, "was not covered by changefeed"},
+            {[](const TFeed& ours) { return TFeeds(TVector<TFeed>{ours}); }, nullptr},
+            {[](const TFeed& ours) {
+                return TFeeds(TVector<TFeed>{{.Name = "stream-y", .CreateStep = ours.CreateStep, .CreateTxId = ours.CreateTxId}});
+            }, "was not covered by changefeed"},
+            // Same name, another instance: the feed was recreated after this snapshot was taken.
+            {[](const TFeed& ours) {
+                return TFeeds(TVector<TFeed>{{.Name = ours.Name, .CreateStep = ours.CreateStep, .CreateTxId = ours.CreateTxId + 1}});
+            }, "was not covered by changefeed"},
+            // Fan-out: membership, not equality, so other targets' feeds are inert.
+            {[](const TFeed& ours) {
+                return TFeeds(TVector<TFeed>{{.Name = "stream-y", .CreateStep = 1, .CreateTxId = 1}, ours});
+            }, nullptr},
+        };
+
+        for (const auto& [feeds, expect] : cases) {
+            NTestHelpers::TFeatureFlags flags;
+            flags.FeatureFlags.SetEnableAsyncReplicationSnapshotProvenance(true);
+            TEnv env(flags);
+            const auto kind = IndexTable ? TReplication::ETargetKind::IndexTable : TReplication::ETargetKind::Table;
+            const auto result = AttachStamped(env, kind, feeds);
+            if (expect) {
+                UNIT_ASSERT_C(!result->Get()->IsSuccess(), result->Get()->Error);
+                UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, expect);
+            } else {
+                UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(SnapshotProvenanceRetriedOnProxyUpdate) {
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationSnapshotProvenance(true);
+        TEnv env(flags);
+        auto& runtime = env.GetRuntime();
+        auto table = TTestTableDescription{
+            .Name = "Source",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}},
+            .ReplicationConfig = Nothing(),
+        };
+        env.CreateTable("/Root", *MakeTableDescription(table));
+        const auto ours = AddFeed(env, "/Root/Source", "stream-x");
+        table.Name = "Dst";
+        env.CreateTable("/Root", *MakeTableDescription(table));
+        StampProvenance(env, "/Root/Dst", TVector<TFeed>{ours});
+
+        const auto oldProxy = runtime.AllocateEdgeActor();
+        const auto creator = runtime.Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root/Source"), oldProxy,
+            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
+            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Row,
+            false, TReplication::EState::Ready, false, "stream-x", "/Root/Source/stream-x"));
+        const auto stale = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(oldProxy);
+
+        runtime.Send(new IEventHandle(creator, env.GetSender(), new TEvPrivate::TEvUpdateYdbProxy(env.GetYdbProxy())));
+        runtime.Send(new IEventHandle(creator, oldProxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {}), NYdb::NScheme::TSchemeEntry()), 0, stale->Cookie));
+
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+    }
+
+    Y_UNIT_TEST(SnapshotProvenanceIgnoredWhenDisabled) {
+        TEnv env;
+        const auto result = AttachStamped(env, TReplication::ETargetKind::Table,
+            [](const TFeed&) { return TMaybe<TVector<TFeed>>(TVector<TFeed>{}); });
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
     }
 
     Y_UNIT_TEST_TWIN(ReplicaOwnership, TableOwnership) {

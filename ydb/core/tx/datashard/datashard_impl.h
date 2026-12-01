@@ -1690,6 +1690,8 @@ public:
         return NKikimrServices::TActivity::TX_DATASHARD_ACTOR;
     }
 
+    static constexpr ui32 HnswIndexBuildResultEvent = TEvPrivate::EvHnswIndexBuildResult;
+
     TDataShard(const TActorId &tablet, TTabletStorageInfo *info);
     ~TDataShard();
 
@@ -2000,7 +2002,10 @@ public:
     void UpdateHnswSnapshotPin(const TSnapshotKey& snapshot, bool add);
     std::vector<TRowVersion> GetHnswReadVersions(ui32 localTid) const;
     void ScheduleHnswRebuild(ui32 localTid, TPathId indexId = {});
+    bool IsHnswInitialBuildDeferred(const TUserTable& table, TPathId indexId) const;
     void ScheduleHnswInitialBuilds();
+    void CheckHnswBuildGates(const TActorContext& ctx);
+    TInstant NextHnswBuildGateCheck;
     void TrackHnswOpenTransactions(ui32 localTid, const NTable::TDatabase& db, TPathId indexId = {});
     TRowVersion GetHnswBuildVersion() const;
     void StartHnswSnapshotScan(ui32 localTid, TUserTable::TCPtr table, TRowVersion base,
@@ -3274,6 +3279,7 @@ private:
         ui64 RetryMemoryBytes = 4 * 1024 * 1024;
         ui64 EvictedMemoryBytes = 0;
         ui32 InitialBuildAttemptsLeft = 0;
+        ui64 CoordinatedBuildId = 0;
         bool RebuildScheduled = false;
         bool Building = false;
         TInstant NextScanAttemptAt;

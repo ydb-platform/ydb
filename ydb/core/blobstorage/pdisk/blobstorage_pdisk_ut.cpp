@@ -7,6 +7,8 @@
 #include "blobstorage_pdisk_tools.h"
 #include "blobstorage_pdisk_ut_env.h"
 
+#include <algorithm>
+#include <tuple>
 #include <type_traits>
 #include <library/cpp/logger/record.h>
 #include <library/cpp/logger/stream.h>
@@ -659,6 +661,93 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 UNIT_ASSERT_C(line.Contains(isDDisk && state != TState::DATA_COMMITTED ? "WARN" : "ERROR"), line);
             }
         }
+    }
+
+    void TestRawChunkBounds(bool write) {
+        auto settings = FewChunksSettings();
+        settings.PlainDataChunks = true;
+        TActorTestContext testCtx(settings);
+        TVDiskMock vdisk(&testCtx);
+        vdisk.InitFull();
+        auto chunks = ReserveUntilOutOfSpace(testCtx, vdisk);
+        std::sort(chunks.begin(), chunks.end());
+        auto adjacent = std::adjacent_find(chunks.begin(), chunks.end(), [](ui32 a, ui32 b) { return b == a + 1; });
+        UNIT_ASSERT_C(adjacent != chunks.end(), "no adjacent reserved chunks");
+        const ui32 chunk = *adjacent;
+        const auto owner = vdisk.PDiskParams->Owner;
+        const auto round = vdisk.PDiskParams->OwnerRound;
+        const auto [chunkSize, sectorSize] = testCtx.SafeRunOnPDisk([](NPDisk::TPDisk* p) {
+            return std::pair{p->Format.ChunkSize, p->Format.SectorSize};
+        });
+        const TString seedTail(sectorSize, 's');
+        const TString validTail(sectorSize, 'v');
+        const TString neighbor(2 * sectorSize, 'n');
+        testCtx.TestResponse<NPDisk::TEvChunkWriteRawResult>(
+            new NPDisk::TEvChunkWriteRaw(owner, round, chunk, chunkSize - sectorSize, TRope(seedTail)), NKikimrProto::OK);
+        testCtx.TestResponse<NPDisk::TEvChunkWriteRawResult>(
+            new NPDisk::TEvChunkWriteRaw(owner, round, chunk + 1, 0, TRope(neighbor)), NKikimrProto::OK);
+
+        ui64 cookie = 0x1234'5678'9abc'def0ULL;
+        auto request = [&](ui32 offset, ui32 size, NKikimrProto::EReplyStatus status) {
+            ++cookie;
+            if (write) {
+                testCtx.Send(new NPDisk::TEvChunkWriteRaw(owner, round, chunk, offset,
+                    TRope(TString(size, status == NKikimrProto::OK ? 'v' : 'r'))), cookie);
+                auto reply = testCtx.GetRuntime()->GrabEdgeEventRethrow<NPDisk::TEvChunkWriteRawResult>(
+                    testCtx.Sender, TDuration::Seconds(10));
+                UNIT_ASSERT(reply);
+                UNIT_ASSERT_VALUES_EQUAL_C(reply->Get()->Status, status, reply->Get()->ToString());
+                UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, cookie);
+                if (status != NKikimrProto::OK) {
+                    UNIT_ASSERT(!reply->Get()->ErrorReason.empty());
+                }
+            } else {
+                testCtx.Send(new NPDisk::TEvChunkReadRaw(owner, round, chunk, offset, size), cookie);
+                auto reply = testCtx.GetRuntime()->GrabEdgeEventRethrow<NPDisk::TEvChunkReadRawResult>(
+                    testCtx.Sender, TDuration::Seconds(10));
+                UNIT_ASSERT(reply);
+                UNIT_ASSERT_VALUES_EQUAL_C(reply->Get()->Status, status, reply->Get()->ToString());
+                UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, cookie);
+                if (status == NKikimrProto::OK) {
+                    UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Data.ConvertToString(), seedTail);
+                } else {
+                    UNIT_ASSERT(!reply->Get()->ErrorReason.empty());
+                    UNIT_ASSERT(reply->Get()->Data.empty());
+                }
+            }
+        };
+
+        request(chunkSize - sectorSize, sectorSize, NKikimrProto::OK);
+        if (write) {
+            const auto read = testCtx.TestResponse<NPDisk::TEvChunkReadRawResult>(
+                new NPDisk::TEvChunkReadRaw(owner, round, chunk, chunkSize - sectorSize, sectorSize), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(read->Data.ConvertToString(), validTail);
+        }
+        // On a broken PDisk this first invalid write only reaches another reserved data chunk.
+        request(chunkSize - sectorSize, 2 * sectorSize, NKikimrProto::ERROR);
+        request(chunkSize, sectorSize, NKikimrProto::ERROR);
+        request(chunkSize + sectorSize, sectorSize, NKikimrProto::ERROR);
+        const ui32 largeOffset = Max<ui32>() - Max<ui32>() % sectorSize;
+        UNIT_ASSERT(ui64(largeOffset) + 2 * sectorSize > Max<ui32>());
+        request(largeOffset, 2 * sectorSize, NKikimrProto::ERROR);
+        if (!write) {
+            request(2 * sectorSize, largeOffset, NKikimrProto::ERROR);
+        }
+
+        const auto tailRead = testCtx.TestResponse<NPDisk::TEvChunkReadRawResult>(
+            new NPDisk::TEvChunkReadRaw(owner, round, chunk, chunkSize - sectorSize, sectorSize), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(tailRead->Data.ConvertToString(), write ? validTail : seedTail);
+        const auto neighborRead = testCtx.TestResponse<NPDisk::TEvChunkReadRawResult>(
+            new NPDisk::TEvChunkReadRaw(owner, round, chunk + 1, 0, 2 * sectorSize), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(neighborRead->Data.ConvertToString(), neighbor);
+    }
+
+    Y_UNIT_TEST(RawChunkReadChecksBounds) {
+        TestRawChunkBounds(false);
+    }
+
+    Y_UNIT_TEST(RawChunkWriteChecksBounds) {
+        TestRawChunkBounds(true);
     }
 
     void TestChunkForgetWaitsForRawIo(bool write, bool failRead = false) {

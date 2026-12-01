@@ -246,6 +246,14 @@ public:
         return Runtime.GrabEdgeEventRethrow<TEvents::TEvCompleted>(ReplyTo);
     }
 
+    i64 ReadUploadRequests() const {
+        return GetServiceCounters(Runtime.GetDynamicCounters(0), "tablets")
+            ->GetSubgroup("subsystem", "columnshard")
+            ->GetSubgroup("module_id", "CSUpload")
+            ->GetCounter("Deriviative/Requests", true)
+            ->Val();
+    }
+
     // Read a FlowControl derivative counter value by its short name (as passed to
     // GetDeriviative, e.g. "FlowControl/WaitQueue/TimedOut/Count"). Mirrors the
     // subgroup layout from TCommonCountersOwner (module_id=CSFlowControlManager,
@@ -419,20 +427,12 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         runtime.GetAppData().FeatureFlags.SetEnableCsOverloadsSubscriptionRetries(false);
         runtime.GetAppData().ColumnShardConfig.SetProxyMaxRetriesPerShard(1);
         env.EnableSchedulesForAllActors();
-        const auto requests = GetServiceCounters(runtime.GetDynamicCounters(0), "tablets")
-                                  ->GetSubgroup("subsystem", "columnshard")
-                                  ->GetSubgroup("module_id", "CSUpload")
-                                  ->GetCounter("Deriviative/Requests", true);
-
-        env.DoLongTxWriteSameMailbox(env.BuildLongTxWrite(MakeNavigateWithSchemeError()));
-        UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)env.WaitCompleted()->Get()->Status, Ydb::StatusIds::SCHEME_ERROR);
-        UNIT_ASSERT_VALUES_EQUAL(requests->Val(), 0);
 
         const ui64 first = TTestTxConfig::TxTablet0;
         const ui64 second = TTestTxConfig::TxTablet1;
         std::map<ui64, ui32> attempts;
         InstallFakeShardWriteResponder(runtime, std::nullopt, [&](ui64 tabletId) {
-            UNIT_ASSERT_VALUES_EQUAL(requests->Val(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(env.ReadUploadRequests(), 1);
             if (++attempts[tabletId] == 1 && tabletId == first) {
                 return MakeFakeShardWriteOverloaded(tabletId);
             }
@@ -445,17 +445,19 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)env.WaitCompleted()->Get()->Status, Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(attempts[first], 2);
         UNIT_ASSERT_VALUES_EQUAL(attempts[second], 1);
-        UNIT_ASSERT_VALUES_EQUAL(requests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadUploadRequests(), 1);
     }
 
-    Y_UNIT_TEST(StartLongTxWriteRepliesOnNavigateError) {
+    Y_UNIT_TEST_DUO(StartLongTxWriteRepliesOnNavigateError, FlowControl) {
         TTestBasicRuntime runtime;
         TFlowControlManagerTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableCsFlowControl(FlowControl);
 
-        env.StartLongTxWrite(env.BuildLongTxWrite(MakeNavigateWithSchemeError()));
+        env.DoLongTxWriteSameMailbox(env.BuildLongTxWrite(MakeNavigateWithSchemeError()));
 
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SCHEME_ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadUploadRequests(), 0);
     }
 
     Y_UNIT_TEST(StartLongTxWriteRepliesWhenSplitterIsMissing) {

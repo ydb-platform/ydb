@@ -8,6 +8,7 @@
 #include <ydb/library/actors/struct_log/create_message.h>
 
 #include <library/cpp/json/json_writer.h>
+#include <library/cpp/openssl/crypto/sha.h>
 
 #include <util/generic/yexception.h>
 #include <util/generic/guid.h>
@@ -1325,9 +1326,10 @@ private:
                 : decision.Blocker == EBlockerReason::PendingMutation ? TString("PENDING_MUTATION") : code, decision.Reason);
         }
         const TString id = BootId + ":plan:" + ::ToString(++NextPlan);
-        auto impact = Databases.Assess(*Selection.View, *decision.Plan, command.Action, now, Options.Config.Timing.EvidenceTtl);
-        auto impactJson = impact.ToJson();
-        Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, now + TDuration::Seconds(120), std::move(impact)});
+        auto impactJson = Databases.Assess(*Selection.View, *decision.Plan, command.Action, now, Options.Config.Timing.EvidenceTtl).ToJson();
+        // Keep only the reviewed assessment's digest for the lifetime of the plan.
+        Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, now + TDuration::Seconds(120),
+            NOpenSsl::NSha256::Calc(Compact(impactJson))});
         ReviewOrder.push_back(id);
         while (ReviewOrder.size() > 256) {
             Reviews.erase(ReviewOrder.front());
@@ -1401,7 +1403,7 @@ private:
             return Error(409, "PLAN_CHANGED", decision.Reason);
         }
         const auto impact = Databases.Assess(*Selection.View, review.Plan, review.Command.Action, now, Options.Config.Timing.EvidenceTtl);
-        if (impact != review.Impact) {
+        if (NOpenSsl::NSha256::Calc(Compact(impact.ToJson())) != review.ImpactDigest) {
             return Error(409, "DATABASE_IMPACT_CHANGED", "Refresh the plan to review the current database impact");
         }
         if (impact.RequiresAcknowledgement() && !command.AcknowledgeDatabaseRisk) {
@@ -1583,7 +1585,7 @@ private:
         TPlan Plan;
         ui64 ModeRevision = 0;
         TMonotonic ExpiresAt;
-        TDatabaseImpact Impact;
+        NOpenSsl::NSha256::TDigest ImpactDigest;
     };
 
     TSkipperOptions Options;

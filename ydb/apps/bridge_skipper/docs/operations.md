@@ -164,8 +164,8 @@ review showing expected generation, complete exact overlay, before/after states,
 actual endpoint, reasons, pending interaction and alternate synchronized-pile
 availability. All failed piles are disconnected in one failover request;
 abandoned PROMOTED roles are reset explicitly. Unlisted piles retain their exact
-internal state. Failover preserves zero data loss; verify application
-availability after the observed transition.
+internal state. Check database storage coverage in the review and verify
+application availability after the observed transition.
 
 The plan response supplies `alternate_synchronized_pile_names` and the matching
 `alternate_synchronized_piles` count. These exclude the effective primary after

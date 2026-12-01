@@ -1462,13 +1462,14 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
     Y_UNIT_TEST(OrdinaryDatabasesRequireManualConsentButNeverBlockEmergencyFailover) {
         for (const auto mode : {EMode::Manual, EMode::Auto}) {
             THarness f(mode);
+            f.Failed = {"a"};
             f.Clients->DatabaseStorage.emplace();
             auto& storage = *f.Clients->DatabaseStorage;
             storage.Generation = f.Generation;
             for (const TString& path : {TString("/Root/one"), TString("/Root/two")}) {
-                storage.Owners[path][TString("b")] = {"ORDINARY", "NOT_REQUIRED"};
+                storage.Owners[path][TString("a")] = {"ORDINARY", "NOT_REQUIRED"};
             }
-            storage.Owners["/Root/three"][TString("a")] = {"BRIDGED", "SYNCED"};
+            storage.Owners["/Root/three"][TString("b")] = {"BRIDGED", "SYNCED"};
             f.Run(22);
             if (mode == EMode::Manual) {
                 auto review = f.Review();
@@ -1477,7 +1478,7 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
                 UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "DATABASE_RISK_ACKNOWLEDGEMENT_REQUIRED");
                 UNIT_ASSERT(f.Clients->Updates.empty());
                 review = f.Review();
-                storage.Owners["/Root/three"] = {{TString("b"), {"ORDINARY", "NOT_REQUIRED"}}};
+                storage.Owners["/Root/three"] = {{TString("a"), {"ORDINARY", "NOT_REQUIRED"}}};
                 const auto changed = f.Execute(review.Body["plan_id"].GetString(), "changed");
                 UNIT_ASSERT_VALUES_EQUAL(changed.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
                 UNIT_ASSERT(f.Clients->Updates.empty());
@@ -1488,12 +1489,14 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
                 UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 0);
             }
             UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
+            UNIT_ASSERT(f.Clients->Updates.front().Plan.Update == TExactUpdate({{"a", EPileState::Disconnected}, {"b", EPileState::Primary}}));
             UNIT_ASSERT_VALUES_EQUAL(f.Logs("database_availability_risk").size(), 1);
         }
     }
 
     Y_UNIT_TEST(AutoFailoverWithUnavailableDatabaseDiagnostics) {
         THarness f(EMode::Auto);
+        f.Failed = {"a"};
         f.Run(22);
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 0);

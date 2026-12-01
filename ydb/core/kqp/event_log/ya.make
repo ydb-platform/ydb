@@ -6,11 +6,14 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/formats/arrow
+    ydb/core/grpc_services/local_rpc
     ydb/core/kqp
     ydb/core/protos
     ydb/core/tx/columnshard
     ydb/core/wrappers
     ydb/library/actors/core
+    ydb/public/api/protos
 )
 
 

@@ -75,7 +75,7 @@ protected:
 
     struct TState {
         TStateKind Kind {TStateKind::Started};
-        std::uint8_t CreateAttempCount{5};
+        std::uint8_t CreateAttemptCount{5};
 
         TState() = default;
         TState(TStateKind kind): Kind(kind) {};

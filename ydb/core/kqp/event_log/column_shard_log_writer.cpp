@@ -1,16 +1,15 @@
 #include "column_shard_log_writer.h"
 
 #include <ydb/core/formats/arrow/arrow_helpers.h>
+#include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
-#include <ydb/core/tx/columnshard/hooks/testing/controller.h>
-#include <ydb/core/tx/columnshard/test_helper/controllers.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/wrappers/fake_storage.h>
-
-#include <library/cpp/testing/unittest/registar.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 
@@ -251,7 +250,7 @@ void TBaseColumnShardLogWriter::CreateTable(const TString& sessionId) {
                 {"sessionId", sessionId},
                 {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName});
-            pThis->State.store(TState(TStateKind::Working));
+            pThis->State.store(TState{TStateKind::Working});
             pThis->Flush();
         });
 }
@@ -294,6 +293,7 @@ void TBaseColumnShardLogWriter::CreateOrUpdateStorage() {
         if (!response.operation().result().UnpackTo(&tableDescription)) {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Can't unpack table description");
             pThis->SetTryCreateAgainState();
+            return ;
         }
 
         if (tableDescription.columns().empty()) {
@@ -314,11 +314,11 @@ void TBaseColumnShardLogWriter::CreateOrUpdateStorage() {
 
             if (existedNames != requiredNames) {
                 YDB_LOG_ERROR("TBaseColumnShardLogWriter: Table structure is changed");
-                pThis->State.store(TStateKind::StorageStructureChanged);
+                pThis->State.store(TState{TStateKind::StorageStructureChanged});
                 return;
             }
 
-            pThis->State.store(TStateKind::Working);
+            pThis->State.store(TState{TStateKind::Working});
             pThis->Flush();
         }
     });
@@ -336,8 +336,8 @@ void TBaseColumnShardLogWriter::SetTryCreateAgainState() {
 void TBaseColumnShardLogWriter::SetCreateErrorState() {
     auto oldState = State.load();
     auto newState = oldState;
-    if (newState.CreateAttempCount != 0) {
-        newState.CreateAttempCount--;
+    if (newState.CreateAttemptCount != 0) {
+        newState.CreateAttemptCount--;
         newState.Kind = TStateKind::Started;
     } else {
         newState.Kind = TStateKind::StorageCreateError;

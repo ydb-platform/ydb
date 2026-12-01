@@ -150,7 +150,10 @@ std::shared_ptr<arrow::RecordBatch> TBaseEventLogWriter::CreateCurrentBatch() {
     TGuard<TMutex> guard(BatchMutex);
     std::vector<std::shared_ptr<arrow::Array>> arrays;
     for (auto& column : Columns) {
-        arrays.push_back(column->MakeArray());
+        auto array = column->MakeArray();
+        if (array != nullptr) {
+            arrays.push_back(array);
+        }
     }
     auto batch = arrow::RecordBatch::Make(GetArrowSchema(), CurrentBatchSize.load(), arrays);
     CurrentBatchSize.store(0);

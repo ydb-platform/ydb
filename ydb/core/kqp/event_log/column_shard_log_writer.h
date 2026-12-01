@@ -10,8 +10,6 @@
 
 namespace NKikimr::NKqp {
 
-class TKikimrRunner;
-
 namespace NEventLog {
 
 class TBaseColumnShardLogWriter : public TBaseEventLogWriter {

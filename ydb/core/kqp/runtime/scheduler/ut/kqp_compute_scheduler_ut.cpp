@@ -2618,6 +2618,182 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         UNIT_ASSERT_GE(query->CpuBurstThrottle.load(), kThrottleTime.MicroSeconds());
     }
 
+    Y_UNIT_TEST(ReleasedSlotWakesOwnQueryThenSiblingsInTheSamePool) {
+        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        TComputeScheduler scheduler(counters, {.DelayParams = kDefaultDelayParams});
+        scheduler.SetTotalCpuLimit(1);
+        scheduler.AddOrUpdatePool("db", "pool", {.CpuLimit = 1});
+        scheduler.AddOrUpdatePool("db", "blocked", {.CpuLimit = 0});
+        auto query = scheduler.AddOrUpdateQuery("db", "pool", 3);
+        TSchedulableBase running({.Query = query, .IsSchedulable = true});
+        TSchedulableBase own({.Query = query, .IsSchedulable = true});
+        TSchedulableBase first({.Query = scheduler.AddOrUpdateQuery("db", "pool", 1), .IsSchedulable = true});
+        TSchedulableBase second({.Query = scheduler.AddOrUpdateQuery("db", "pool", 2), .IsSchedulable = true});
+        TSchedulableBase other({.Query = scheduler.AddOrUpdateQuery("db", "blocked", 0), .IsSchedulable = true});
+
+        std::vector<ui32> wakeups;
+        const auto now = TMonotonic::Now();
+        own.RegisterForResume([&] { wakeups.push_back(3); });
+        first.RegisterForResume([&] {
+            wakeups.push_back(1);
+            first.NotifyResumed(true);
+            first.TryStartExecution(now); // Claim the slot synchronously.
+        });
+        second.RegisterForResume([&] { wakeups.push_back(2); });
+        other.RegisterForResume([&] { wakeups.push_back(0); });
+        scheduler.UpdateFairShare();
+
+        UNIT_ASSERT(!running.TryStartExecution(now));
+        UNIT_ASSERT(second.TryStartExecution(now));
+        UNIT_ASSERT(first.TryStartExecution(now));
+        UNIT_ASSERT(own.TryStartExecution(now));
+        UNIT_ASSERT(other.TryStartExecution(now));
+
+        running.StopExecution();
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{3}));
+        own.NotifyResumed(true);
+        UNIT_ASSERT(!own.TryStartExecution(now));
+        own.StopExecution();
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{3, 1}));
+        UNIT_ASSERT(first.IsExecuting());
+        first.StopExecution();
+        second.NotifyResumed(true);
+        UNIT_ASSERT(!second.TryStartExecution(now));
+        second.StopExecution();
+        other.StopExecution();
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{3, 1, 2}));
+    }
+
+    Y_UNIT_TEST(PoolRotatesBetweenQueriesBeforeWakeupDelivery) {
+        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        TComputeScheduler scheduler(counters, {.DelayParams = kDefaultDelayParams});
+        scheduler.SetTotalCpuLimit(2);
+        scheduler.AddOrUpdatePool("db", "pool", {});
+        const auto holder = scheduler.AddOrUpdateQuery("db", "pool", 4);
+        TSchedulableBase runningA({.Query = holder, .IsSchedulable = true});
+        TSchedulableBase runningB({.Query = holder, .IsSchedulable = true});
+        std::vector<ui32> wakeups;
+        std::vector<std::unique_ptr<TSchedulableBase>> waiters;
+        for (ui32 id : {1, 2, 3}) {
+            const auto query = scheduler.AddOrUpdateQuery("db", "pool", id);
+            auto& task = waiters.emplace_back(std::make_unique<TSchedulableBase>(
+                TSchedulableBase::TOptions{.Query = query, .IsSchedulable = true}));
+            task->RegisterForResume([&, id] { wakeups.push_back(id); }); // Queue delivery.
+        }
+        scheduler.UpdateFairShare();
+
+        const auto now = TMonotonic::Now();
+        UNIT_ASSERT(!runningA.TryStartExecution(now));
+        UNIT_ASSERT(!runningB.TryStartExecution(now));
+        for (const auto& waiter : waiters) {
+            UNIT_ASSERT(waiter->TryStartExecution(now));
+        }
+        runningA.StopExecution();
+        runningB.StopExecution();
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{1, 2}));
+
+        // No callback has started its task. Advance to query 3, then wrap to 1.
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT(!runningA.TryStartExecution(now));
+            runningA.StopExecution();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{1, 2, 3, 1}));
+
+        // Unregister the child at the cursor while the others are still waiting.
+        waiters[0]->StopExecution();
+        waiters[0].reset();
+        UNIT_ASSERT(scheduler.RemoveQuery(1));
+        UNIT_ASSERT(!runningA.TryStartExecution(now));
+        runningA.StopExecution();
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{1, 2, 3, 1, 2}));
+        for (size_t i = 1; i < waiters.size(); ++i) {
+            waiters[i]->StopExecution();
+        }
+    }
+
+    Y_UNIT_TEST(NewSiblingBecomesAWakeupCandidateAtNextSnapshot) {
+        TComputeScheduler scheduler(MakeIntrusive<NMonitoring::TDynamicCounters>(), {.DelayParams = kDefaultDelayParams});
+        scheduler.SetTotalCpuLimit(1);
+        scheduler.AddOrUpdatePool("db", "pool", {});
+        TSchedulableBase holder({.Query = scheduler.AddOrUpdateQuery("db", "pool", 1), .IsSchedulable = true});
+        scheduler.UpdateFairShare();
+        const auto now = TMonotonic::Now();
+        UNIT_ASSERT(!holder.TryStartExecution(now));
+
+        TSchedulableBase late({.Query = scheduler.AddOrUpdateQuery("db", "pool", 2), .IsSchedulable = true});
+        ui32 wakeups = 0;
+        late.RegisterForResume([&] { ++wakeups; });
+        UNIT_ASSERT(late.TryStartExecution(now));
+        holder.StopExecution();
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, 0);
+
+        UNIT_ASSERT(!holder.TryStartExecution(now));
+        scheduler.UpdateFairShare();
+        holder.StopExecution();
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, 1);
+        late.StopExecution();
+    }
+
+    Y_UNIT_TEST(ReleasedSlotSkipsSiblingWithZeroFairShare) {
+        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        TComputeScheduler scheduler(counters, {.DelayParams = kDefaultDelayParams});
+        scheduler.SetTotalCpuLimit(1);
+        scheduler.AddOrUpdatePool("db", "pool", {});
+        auto idle = scheduler.AddOrUpdateQuery("db", "pool", 1);
+        TSchedulableBase ready({.Query = scheduler.AddOrUpdateQuery("db", "pool", 2), .IsSchedulable = true});
+        TSchedulableBase running({.Query = scheduler.AddOrUpdateQuery("db", "pool", 3), .IsSchedulable = true});
+        scheduler.UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(idle->GetSnapshot()->CpuFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(idle->GetSnapshot()->CpuMaxDemand.load(), 0);
+
+        TSchedulableBase late({.Query = idle, .IsSchedulable = true});
+        std::vector<ui32> wakeups;
+        late.RegisterForResume([&] { wakeups.push_back(1); });
+        ready.RegisterForResume([&] { wakeups.push_back(2); });
+        const auto now = TMonotonic::Now();
+        UNIT_ASSERT(!running.TryStartExecution(now));
+        UNIT_ASSERT(late.TryStartExecution(now)); // Spends the minimum while the slot is occupied.
+        UNIT_ASSERT(ready.TryStartExecution(now));
+        running.StopExecution();
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{2}));
+        ready.NotifyResumed(true);
+        UNIT_ASSERT(!ready.TryStartExecution(now));
+        ready.StopExecution();
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{2}));
+
+        scheduler.UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{2, 1}));
+        late.NotifyResumed(true);
+        UNIT_ASSERT(!late.TryStartExecution(now));
+        late.StopExecution();
+    }
+
+    Y_UNIT_TEST_TWIN(ReturningReadQuotaWakesComputeTask, AdmittedRead) {
+        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        TComputeScheduler scheduler(counters, {.DelayParams = kDefaultDelayParams});
+        scheduler.SetTotalCpuLimit(1);
+        scheduler.AddOrUpdatePool("db", "pool", {});
+        TSchedulableBase compute({.Query = scheduler.AddOrUpdateQuery("db", "pool", 1), .IsSchedulable = true});
+        const auto readQuery = scheduler.GetReadQuery("db", "pool");
+        ui32 wakeups = 0;
+        compute.RegisterForResume([&] { ++wakeups; });
+        scheduler.UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(readQuery->GetSnapshot()->CpuFairShare, 0);
+
+        TSchedulableRead read(readQuery);
+        const auto quota = TDuration::MilliSeconds(1);
+        UNIT_ASSERT(AdmittedRead ? read.ConsumeQuotaForAdmittedRead(quota) : read.TryConsumeQuota(quota));
+        const auto now = TMonotonic::Now();
+        UNIT_ASSERT(compute.TryStartExecution(now));
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, 0);
+        read.ReturnQuota();
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, 1);
+        compute.NotifyResumed(true);
+        UNIT_ASSERT(!compute.TryStartExecution(now));
+        compute.StopExecution();
+        UNIT_ASSERT_VALUES_EQUAL(readQuery->GetParent()->CpuUsage.load(), 0);
+    }
+
     Y_UNIT_TEST(CallbackWakeupDoesNotRequireAnActorContextOrVirtualClock) {
         auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
         TComputeScheduler scheduler(counters, {.DelayParams = kDefaultDelayParams});
@@ -2798,6 +2974,41 @@ namespace {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpComputeSchedulerHierarchy) {
+
+    Y_UNIT_TEST(WakeNearestWaitingBranchWithRoomAtEveryLevel) {
+        THierarchy h(3, {.CpuLimit = 2}); // poolA1 and poolA2 share two slots; poolB has one.
+        TSchedulableTask releasing(h.Query1);
+        TSchedulableTask extra1(h.Query1);
+        TSchedulableTask extra2(h.Query1);
+        auto near = std::make_shared<TSchedulableTask>(h.Query2);
+        auto far = std::make_shared<TSchedulableTask>(h.Query3);
+        std::vector<ui32> wakeups;
+        near->RegisterForResume([&] { wakeups.push_back(2); });
+        far->RegisterForResume([&] { wakeups.push_back(3); });
+        near->IncreaseThrottle();
+        far->IncreaseThrottle();
+        h.UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(h.PoolA()->CpuFairShare, 2);
+        UNIT_ASSERT_VALUES_EQUAL(h.PoolA2()->CpuFairShare, 1);
+        UNIT_ASSERT_VALUES_EQUAL(h.PoolB()->CpuFairShare, 1);
+
+        UNIT_ASSERT(releasing.TryIncreaseUsage());
+        releasing.DecreaseUsage(TDuration::Zero(), TSchedulableTask::CPU_DEFAULT);
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{2}));
+
+        // Already-admitted work can fill poolA even though poolA2 itself is idle.
+        // The next release must skip that whole branch and find poolB via the database.
+        extra1.IncreaseUsage();
+        extra2.IncreaseUsage();
+        releasing.IncreaseUsage();
+        releasing.DecreaseUsage(TDuration::Zero(), TSchedulableTask::CPU_DEFAULT);
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{2, 3}));
+
+        near->DecreaseThrottle();
+        far->DecreaseThrottle();
+        extra1.DecreaseUsage(TDuration::Zero(), TSchedulableTask::CPU_DEFAULT);
+        extra2.DecreaseUsage(TDuration::Zero(), TSchedulableTask::CPU_DEFAULT);
+    }
 
     Y_UNIT_TEST(CpuRemainsUpdatedByFairShareCalculation) {
         THierarchy h(2);

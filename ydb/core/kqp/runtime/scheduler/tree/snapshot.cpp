@@ -2,6 +2,8 @@
 
 #include "dynamic.h" // IWYU pragma: keep
 
+#include <iterator>
+
 namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
 namespace {
@@ -371,6 +373,52 @@ TPool::TPool(const NDynamic::TPoolPtr& origin, const std::optional<TPoolCounters
     , StaticPool(pool)
 {
     Counters = counters;
+}
+
+bool TPool::ResumeOne(NDynamic::TQuery* preferred) const {
+    const auto pool = std::static_pointer_cast<NDynamic::TPool>(Origin.lock());
+    if (!pool || !pool->CpuThrottle || pool->CpuUsage >= CpuFairShare) {
+        return false;
+    }
+
+    // Visit the releaser's branch first, so nearer siblings get the first chance.
+    NDynamic::TTreeElement* own = preferred;
+    while (own && own->GetParent() != pool.get()) {
+        own = own->GetParent();
+    }
+    if (own && own == preferred) {
+        if (preferred->ResumeTasks(1)) {
+            return true;
+        }
+    } else if (own && !IsLeaf()) {
+        const auto child = std::static_pointer_cast<TPool>(GetPool(std::get<TPoolId>(own->GetId())));
+        if (child && child->Origin.lock().get() == own && child->ResumeOne(preferred)) {
+            return true;
+        }
+    }
+
+    const auto& children = GetChildren();
+    if (children.empty()) {
+        return false;
+    }
+    const size_t start = pool->NextWakeChild.fetch_add(1, std::memory_order_relaxed) % children.size();
+    auto it = std::next(children.begin(), start);
+    for (size_t left = children.size(); left; --left) {
+        const auto& child = dynamic_cast<const TTreeElement&>(**it);
+        if (auto live = child.Origin.lock(); live && live.get() != own) {
+            if (auto* query = dynamic_cast<NDynamic::TQuery*>(live.get())) {
+                if (query->ResumeTasks(1)) {
+                    return true;
+                }
+            } else if (static_cast<const TPool&>(child).ResumeOne()) {
+                return true;
+            }
+        }
+        if (++it == children.end()) {
+            it = children.begin();
+        }
+    }
+    return false;
 }
 
 void TPool::AccountSnapshotDuration(TDuration period) {

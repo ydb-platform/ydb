@@ -73,6 +73,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
         const NStatic::TPoolPtr StaticPool;
 
+        bool ResumeOne(NDynamic::TQuery* preferred = nullptr) const;
         void AccountSnapshotDuration(TDuration period) override;
     };
 

@@ -8,11 +8,10 @@
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
 #include <yql/essentials/sql/sql.h>
-#include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
-#include <yql/essentials/sql/v1/proto_parser/antlr4_ansi/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/parse_tree.h>
-#include <yql/essentials/sql/v1/proto_parser/proto_parser.h>
 #include <yql/essentials/sql/v1/translation/sql_query.h>
+
+#include <google/protobuf/arena.h>
 
 #include <util/generic/hash_set.h>
 #include <util/string/builder.h>
@@ -405,20 +404,21 @@ bool CheckDefaultExpressionPragmas(const TStringBuf prefix, const NSQLTranslatio
         return true;
     }
 
-    const NSQLTranslationV1::TParsers parsers{
-        NSQLTranslationV1::MakeAntlr4ParserFactory(), NSQLTranslationV1::MakeAntlr4AnsiParserFactory()
-    };
     TIssues issues;
     google::protobuf::Arena arena;
-    const auto* ast = NSQLTranslationV1::SqlAST(parsers, TString(prefix), settings.File, issues,
-        NSQLTranslation::SQL_MAX_PARSER_ERRORS, settings.AnsiLexer, &arena);
+    auto parseSettings = settings;
+    parseSettings.Arena = &arena;
+    const auto translator = NKikimr::NKqp::MakeKqpSqlV1Translator(/*isAmbiguityError=*/false, /*enableRemoteEmbedderAlias=*/false);
+    const auto* ast = translator->TextToMessage(
+        TString(prefix), settings.File, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS, parseSettings);
     if (!ast) {
         ctx.AddError(TIssue(ctx.GetPosition(pos), "Cannot parse the SQL context of the DEFAULT expression"));
         return false;
     }
 
+    // Pragma replay only consumes the parsed AST.
     const NSQLTranslation::TParsedTokenList tokens;
-    NSQLTranslationV1::TContext sqlContext({}, parsers, settings, {}, tokens, issues);
+    NSQLTranslationV1::TContext sqlContext({}, {}, settings, {}, tokens, issues);
     NSQLTranslationV1::TSqlQuery sqlQuery(sqlContext, settings.Mode, /*topLevel=*/true);
     const auto& query = static_cast<const NSQLv1Generated::TSQLv1ParserAST&>(*ast).GetRule_sql_query();
     static const THashSet<TStringBuf> checkedPragmas = {

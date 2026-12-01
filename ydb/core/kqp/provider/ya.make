@@ -81,8 +81,6 @@ PEERDIR(
     yql/essentials/sql
     yql/essentials/sql/settings
     yql/essentials/sql/v1/proto_parser
-    yql/essentials/sql/v1/proto_parser/antlr4
-    yql/essentials/sql/v1/proto_parser/antlr4_ansi
     yql/essentials/sql/v1/translation
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber

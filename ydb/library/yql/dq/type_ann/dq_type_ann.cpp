@@ -633,11 +633,6 @@ bool EnsureHashJoinCoreKindAndKeys(const TExprNode& joinTypeNode, TExprNode& lef
     return true;
 }
 
-template <typename TJoinCore>
-bool EnsureHashJoinCoreArgsCount(const TExprNode& node, TExprContext& ctx) {
-    return EnsureMinMaxArgsCount(node, TJoinCore::idx_Settings + 1, TJoinCore::idx_CommonFilter + 1, ctx);
-}
-
 const TTypeAnnotationNode* MakeHashJoinNullableSideType(const TTypeAnnotationNode* itemType, TStringBuf joinType,
     TExprContext& ctx)
 {
@@ -707,13 +702,8 @@ TStatus AnnotateHashJoinCoreFilters(const TExprNode::TPtr& node, const TTypeAnno
     return TStatus::Ok;
 }
 
-template <typename TJoinCore>
-bool EnsureHashJoinCoreSettings(TExprNode& node, TExprContext& ctx) {
-    return EnsureTuple(*node.Child(TJoinCore::idx_Settings), ctx);
-}
-
 TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& ctx) {
-    if (!EnsureHashJoinCoreArgsCount<TDqScalarHashJoinCore>(*node, ctx)) {
+    if (!EnsureMinMaxArgsCount(*node, 8, 11, ctx)) {
         return TStatus::Error;
     }
 
@@ -724,7 +714,7 @@ TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& 
             *node->Child(TDqScalarHashJoinCore::idx_RightKeyColumns), ctx)) {
         return TStatus::Error;
     }
-    if (!EnsureHashJoinCoreSettings<TDqScalarHashJoinCore>(*node, ctx)) {
+    if (!EnsureTuple(*node->Child(TDqScalarHashJoinCore::idx_Settings), ctx)) {
         return TStatus::Error;
     }
     if (!EnsureWideFlowType(leftInputNode, ctx) || !EnsureWideFlowType(rightInputNode, ctx)) {
@@ -753,7 +743,7 @@ TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& 
 }
 
 TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& ctx) {
-    if (!EnsureHashJoinCoreArgsCount<TDqBlockHashJoinCore>(*node, ctx)) {
+    if (!EnsureMinMaxArgsCount(*node, 8, 11, ctx)) {
         return TStatus::Error;
     }
 
@@ -764,7 +754,7 @@ TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& c
             *node->Child(TDqBlockHashJoinCore::idx_RightKeyColumns), ctx)) {
         return TStatus::Error;
     }
-    if (!EnsureHashJoinCoreSettings<TDqBlockHashJoinCore>(*node, ctx)) {
+    if (!EnsureTuple(*node->Child(TDqBlockHashJoinCore::idx_Settings), ctx)) {
         return TStatus::Error;
     }
     const auto joinType = joinTypeNode.Content();
@@ -806,6 +796,15 @@ TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& c
     return TStatus::Ok;
 }
 
+TStatus AnnotateDqPhyHashJoin(const TExprNode::TPtr& node, TExprContext& ctx) {
+    if (!EnsureArgsCount(*node, TDqPhyHashJoin::idx_Settings + 1, ctx) ||
+        !EnsureTuple(*node->Child(TDqPhyHashJoin::idx_Settings), ctx))
+    {
+        return TStatus::Error;
+    }
+    return AnnotateDqMapOrDictJoin(node, ctx);
+}
+
 class TDqTypeAnnotationTransformer final : public TVisitorTransformerBase {
 public:
     TDqTypeAnnotationTransformer()
@@ -840,10 +839,12 @@ public:
             TDqCnBroadcast::CallableName(),
         }, Hndl(&AnnotateDqConnection));
         AddHandler({
-            TDqPhyGraceJoin::CallableName(),
             TDqPhyBlockHashJoin::CallableName(),
             TDqPhyHashJoin::CallableName(),
             TDqPhyScalarHashJoin::CallableName(),
+        }, Hndl(&AnnotateDqPhyHashJoin));
+        AddHandler({
+            TDqPhyGraceJoin::CallableName(),
             TDqPhyMapJoin::CallableName(),
             TDqPhyJoinDict::CallableName(),
         }, Hndl(&AnnotateDqMapOrDictJoin));

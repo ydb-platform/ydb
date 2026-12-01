@@ -267,16 +267,6 @@ TGraceJoinRenames MakeHashJoinRenames(int leftWidth, int rightWidth, NMiniKQL::E
     return TGraceJoinRenames::FromDq(renames);
 }
 
-template <bool IsBlock>
-int HashJoinInputWidth(TRuntimeNode input) {
-    auto* type = input.GetStaticType();
-    if constexpr (IsBlock) {
-        return AS_TYPE(TMultiType, AS_TYPE(TStreamType, type)->GetItemType())->GetElementsCount() - 1;
-    } else {
-        return AS_TYPE(TMultiType, AS_TYPE(TFlowType, type)->GetItemType())->GetElementsCount();
-    }
-}
-
 template <typename TJoinCore>
 TRuntimeNode CompileHashJoinCore(const TExprNode& node, TMkqlBuildContext& buildCtx, NMiniKQL::TDqProgramBuilder& pgmBuilder) {
     constexpr bool isBlock = std::is_same_v<TJoinCore, TDqBlockHashJoinCore>;
@@ -293,7 +283,8 @@ TRuntimeNode CompileHashJoinCore(const TExprNode& node, TMkqlBuildContext& build
     const auto returnType = NCommon::BuildType(*node.GetTypeAnn(), pgmBuilder, errorStream);
     YQL_ENSURE(returnType, "Failed to build return type: " << errorStream.Str());
 
-    const auto renames = MakeHashJoinRenames(HashJoinInputWidth<isBlock>(leftInput), HashJoinInputWidth<isBlock>(rightInput), joinKind);
+    const auto renames = MakeHashJoinRenames(GetWideComponentsCount(leftInput.GetStaticType()) - isBlock,
+        GetWideComponentsCount(rightInput.GetStaticType()) - isBlock, joinKind);
     const auto settings = ParseHashJoinSettings(join.Settings().Ref(), leftKeyColumns.size());
 
     const auto filterAt = [&node](ui32 index) -> const TExprNode* {

@@ -19,8 +19,8 @@ struct TRunSettings {
 const TVector<TString>& Queries() {
     static const TVector<TString> queries = {
         R"(
-            SELECT Key % 10 AS K, COUNT(*) AS Cnt, SUM(Data) AS Total FROM `/Root/EightShard`
-            GROUP BY Key % 10 ORDER BY K;
+            SELECT K, COUNT(*) AS Cnt, SUM(Data) AS Total FROM `/Root/EightShard`
+            GROUP BY Key % 10 AS K ORDER BY K;
         )",
         R"(
             SELECT COUNT(*) AS Cnt, MIN(Key) AS MinKey, MAX(Key) AS MaxKey FROM `/Root/EightShard`;
@@ -84,7 +84,7 @@ TString ExecuteFailing(const TRunSettings& run) {
 
     auto result = db.ExecuteQuery(R"(
             SELECT Ensure(K, K < 5, "anonymous compute failure") AS K FROM (
-                SELECT Key % 10 AS K FROM `/Root/EightShard` GROUP BY Key % 10
+                SELECT K FROM `/Root/EightShard` GROUP BY Key % 10 AS K
             );
         )", TTxControl::NoTx(), TExecuteQuerySettings().ClientTimeout(TDuration::Seconds(60))).ExtractValueSync();
     UNIT_ASSERT(!result.IsSuccess());

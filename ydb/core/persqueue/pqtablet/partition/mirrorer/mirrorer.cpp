@@ -536,7 +536,9 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
 }
 
 void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
-    if (OffsetsByConsumers.empty() && !MirroredOffsetToSend && !NewTabletConfig) {
+    const bool sendConfig = NewTabletConfig
+        && (!LastSentConfigVersion || *LastSentConfigVersion != NewTabletConfig->GetVersion());
+    if (OffsetsByConsumers.empty() && !MirroredOffsetToSend && !sendConfig) {
         return;
     }
 
@@ -550,7 +552,7 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         offsetsByConsumersToSend[consumer] = offsetToSend;
     }
 
-    if (offsetsByConsumersToSend.empty() && !MirroredOffsetToSend && !NewTabletConfig) {
+    if (offsetsByConsumersToSend.empty() && !MirroredOffsetToSend && !sendConfig) {
         return;
     }
 
@@ -565,8 +567,9 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         }
     }
 
-    if (NewTabletConfig) {
+    if (sendConfig) {
         event->TabletConfig = *NewTabletConfig;
+        LastSentConfigVersion = NewTabletConfig->GetVersion();
     }
 
     if (MirroredOffsetToSend) {
@@ -593,6 +596,8 @@ void TMirrorer::Handle(TEvPQ::TEvPersistDone::TPtr& ev, const TActorContext& ctx
 }
 
 void TMirrorer::Handle(TEvPQ::TEvReadBalancerChanged::TPtr&, const TActorContext& ctx) {
+    // The new balancer needs pending configs even if they were sent to its predecessor.
+    LastSentConfigVersion = Nothing();
     TryToSendReplicationData(ctx);
 }
 

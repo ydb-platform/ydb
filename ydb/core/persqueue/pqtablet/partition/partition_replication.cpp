@@ -172,34 +172,37 @@ void TPartition::RestoreReadSessionActor(TUserInfo& userInfo, const TString& ses
 
 void TPartition::SendDataToReplicationConsumers(const TActorContext& ctx, bool sendSchema,
                                                TConstArrayRef<const TUserInfo*> userInfos) {
-    NKikimrPQ::TReplicationDataPayload replicationData;
-    if (userInfos.empty()) {
-        for (const auto& [consumer, info] : UsersInfoStorage->ViewAll()) {
-            (*replicationData.MutableOffsetsByConsumers())[consumer] = info.Offset;
-        }
-    }
-
-    for (const auto* userInfo : userInfos) {
-        (*replicationData.MutableOffsetsByConsumers())[userInfo->User] = userInfo->Offset;
-    }
-
-    if (sendSchema) {
-        *replicationData.MutableConfig() = Config;
-        replicationData.MutableConfig()->MutablePartitionConfig()->ClearMirrorFrom();
-    }
-
-    const TString payload = replicationData.SerializeAsString();
+    TMaybe<TString> payload;
     for (const auto& [consumer, info] : UsersInfoStorage->ViewAll()) {
         if (info.Type != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION
             || info.Session.empty() || !info.ReadSessionActor) {
             continue;
+        }
+        if (!payload) {
+            NKikimrPQ::TReplicationDataPayload replicationData;
+            if (userInfos.empty()) {
+                for (const auto& [name, userInfo] : UsersInfoStorage->ViewAll()) {
+                    (*replicationData.MutableOffsetsByConsumers())[name] = userInfo.Offset;
+                }
+            }
+
+            for (const auto* userInfo : userInfos) {
+                (*replicationData.MutableOffsetsByConsumers())[userInfo->User] = userInfo->Offset;
+            }
+
+            if (sendSchema) {
+                *replicationData.MutableConfig() = Config;
+                replicationData.MutableConfig()->MutablePartitionConfig()->ClearMirrorFrom();
+            }
+
+            payload = replicationData.SerializeAsString();
         }
         auto event = MakeHolder<TEvPersQueue::TEvReplicationData>();
         event->Record.SetPartitionId(Partition.OriginalPartitionId);
         event->Record.SetSession(info.Session);
         event->Record.SetGeneration(info.Generation);
         event->Record.SetStep(info.Step);
-        event->Record.SetPayload(payload);
+        event->Record.SetPayload(*payload);
         event->Record.SetPartitionSessionId(info.PartitionSessionId);
         ctx.Send(info.ReadSessionActor, event.Release());
     }

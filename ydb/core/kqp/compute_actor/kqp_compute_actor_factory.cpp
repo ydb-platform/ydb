@@ -41,15 +41,12 @@ class TKqpCaFactory : public IKqpNodeComputeActorFactory {
     std::atomic<ui64> ChannelChunkSizeLimit = 48_MB;
     std::atomic<bool> EnableOperatorMemoryQuota = false;
 
-    // pure compute tasks run their TaskRunner->Run() in the anonymous compute actors of the node
     std::atomic<bool> EnableAnonymousComputeActors = false;
     std::atomic<ui32> AnonymousComputeActorsCount = 0;
     std::atomic<ui64> AnonymousComputeActorActivationBudgetUs = 2000;
     std::mutex AnonymousComputeQueueMutex;
     NComputeActor::TKqpComputeTaskQueuePtr AnonymousComputeQueue;
 
-    // The workers are started on the first queued task: the factory is created before the actor system runs.
-    // The count and the budget are taken at start, later config changes only switch the queue on and off.
     NComputeActor::TKqpComputeTaskQueuePtr GetAnonymousComputeQueue() {
         std::lock_guard lock(AnonymousComputeQueueMutex);
         if (!AnonymousComputeQueue) {
@@ -240,7 +237,6 @@ public:
             if (!args.SerializedGUCSettings.empty()) {
                 GUCSettings = std::make_shared<TGUCSettings>(args.SerializedGUCSettings);
             }
-            // HDRF accountable tasks (schedulableOptions.Query) stay with the old compute actor
             const bool queued = EnableAnonymousComputeActors.load()
                 && tableKind == ETableKind::Unknown
                 && !schedulableOptions.Query

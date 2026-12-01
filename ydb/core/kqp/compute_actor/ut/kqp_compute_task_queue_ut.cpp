@@ -59,7 +59,6 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
         }
         UNIT_ASSERT_VALUES_EQUAL(order, TVector<int>({0, 1, 2, 3, 4}));
         UNIT_ASSERT_VALUES_EQUAL(queue.Size(), 0);
-        // the empty Take() parked the worker
         UNIT_ASSERT_VALUES_EQUAL(queue.ParkedCount(), 1);
         UNIT_ASSERT(wakeups.empty());
     }
@@ -76,12 +75,10 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
 
         UNIT_ASSERT(queue.Cancel(runs[1]));
         UNIT_ASSERT_VALUES_EQUAL(queue.Size(), 2);
-        // already cancelled
         UNIT_ASSERT(!queue.Cancel(runs[1]));
 
         auto first = queue.Take(Worker(1));
         UNIT_ASSERT(first);
-        // a taken run can't be cancelled anymore
         UNIT_ASSERT(!queue.Cancel(runs[0]));
         first->Execute();
 
@@ -105,14 +102,12 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
         UNIT_ASSERT_VALUES_EQUAL(wakeups[0], Worker(1));
         UNIT_ASSERT_VALUES_EQUAL(queue.ParkedCount(), 2);
 
-        // the woken worker takes the run, nobody else is woken for it
         UNIT_ASSERT(queue.Take(Worker(1)));
         UNIT_ASSERT_VALUES_EQUAL(wakeups.size(), 1);
 
         queue.Enqueue(MakeRun([] {}));
         queue.Enqueue(MakeRun([] {}));
         queue.Enqueue(MakeRun([] {}));
-        // two parked workers left, the third run waits for a busy one
         UNIT_ASSERT_VALUES_EQUAL(wakeups.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(wakeups[1], Worker(2));
         UNIT_ASSERT_VALUES_EQUAL(wakeups[2], Worker(3));
@@ -141,7 +136,6 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
                     while (auto run = queue.Take(self)) {
                         run->Execute();
                     }
-                    // parked: no timeout, a lost wakeup leaves runs behind and fails the check below
                     events[i]->WaitI();
                 }
             });
@@ -176,7 +170,6 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
     }
 
     Y_UNIT_TEST(ConcurrentEnqueueTakeCancel) {
-        // producers enqueue and cancel, workers take, park and get woken, all at once and many times over
         constexpr ui32 Workers = 6;
         constexpr ui32 Producers = 4;
         constexpr ui32 Rounds = 50;
@@ -223,7 +216,6 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
                             done.fetch_add(1);
                         }));
                         queue.Enqueue(runs.back());
-                        // cancel some of the runs while the workers take the others
                         if (j % 3 == 0) {
                             const ui32 victim = j / 2;
                             if (!cancelled[p][victim] && queue.Cancel(runs[victim])) {
@@ -242,7 +234,6 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
                 t.join();
             }
 
-            // no timeout in the workers: a lost wakeup leaves runs behind and fails here
             const auto deadline = TInstant::Now() + TDuration::Seconds(30);
             while (done.load() < expected.load() && TInstant::Now() < deadline) {
                 Sleep(TDuration::MicroSeconds(100));
@@ -251,13 +242,11 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
 
             for (ui32 p = 0; p < Producers; ++p) {
                 for (ui32 j = 0; j < RunsPerRound; ++j) {
-                    // every run is executed exactly once, a cancelled one never
                     UNIT_ASSERT_VALUES_EQUAL_C(executed[p * RunsPerRound + j].load(), cancelled[p][j] ? 0u : 1u,
                         "round " << round << " producer " << p << " run " << j);
                 }
             }
 
-            // the queue is drained: every worker ends up parked, none of them is parked while there is work
             while (queue.ParkedCount() < Workers && TInstant::Now() < deadline) {
                 Sleep(TDuration::MicroSeconds(100));
             }
@@ -265,7 +254,6 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
             UNIT_ASSERT_VALUES_EQUAL_C(queue.Size(), 0, "round " << round);
         }
 
-        // a parked worker is woken at most once per parking
         UNIT_ASSERT(wakeups.load() <= Rounds * Producers * RunsPerRound);
 
         stop.store(true);
@@ -299,7 +287,6 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
         runtime.DispatchEvents(options, TDuration::Seconds(10));
 
         UNIT_ASSERT_VALUES_EQUAL(executed, Runs);
-        // all the runs are executed by the single anonymous actor
         UNIT_ASSERT_VALUES_EQUAL(executors.size(), 1);
     }
 
@@ -307,7 +294,6 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
         TTestActorRuntimeBase runtime;
         runtime.Initialize();
 
-        // a zero-ish budget: one run per activation, the worker wakes itself up for the rest
         auto queue = StartKqpAnonymousComputeActors(runtime.GetAnyNodeActorSystem(), 0, 2,
             TDuration::MicroSeconds(1), nullptr);
 
@@ -322,7 +308,6 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
         runtime.DispatchEvents(options, TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(executed, Runs);
 
-        // the queue is drained, the workers park again and a new run wakes one of them
         options.CustomFinalCondition = [&] { return queue->ParkedCount() == 2; };
         runtime.DispatchEvents(options, TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(queue->ParkedCount(), 2);

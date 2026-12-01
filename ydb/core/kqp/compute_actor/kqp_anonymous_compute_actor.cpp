@@ -42,12 +42,10 @@ private:
         while (auto run = Queue->Take(SelfId())) {
             run->Execute();
             if (TMonotonic::Now() >= deadline) {
-                // not parked: the queue may still have work, let the other actors of the pool run in between
                 Send(SelfId(), new TEvents::TEvWakeup());
                 return;
             }
         }
-        // parked by Take(), Enqueue() sends the wakeup
     }
 
 private:

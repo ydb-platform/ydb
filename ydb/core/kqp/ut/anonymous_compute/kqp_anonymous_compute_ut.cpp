@@ -18,16 +18,13 @@ struct TRunSettings {
 
 const TVector<TString>& Queries() {
     static const TVector<TString> queries = {
-        // aggregation
         R"(
             SELECT Key % 10 AS K, COUNT(*) AS Cnt, SUM(Data) AS Total FROM `/Root/EightShard`
             GROUP BY Key % 10 ORDER BY K;
         )",
-        // aggregation without keys
         R"(
             SELECT COUNT(*) AS Cnt, MIN(Key) AS MinKey, MAX(Key) AS MaxKey FROM `/Root/EightShard`;
         )",
-        // hash join of two stages
         R"(
             $input = SELECT Key, Data FROM `/Root/EightShard`;
             SELECT a.Key AS Key, COUNT(*) AS Matches
@@ -35,7 +32,6 @@ const TVector<TString>& Queries() {
             WHERE b.Key >= 100
             GROUP BY a.Key ORDER BY Key;
         )",
-        // sort + limit
         R"(
             SELECT Key, Text FROM `/Root/EightShard` ORDER BY Key DESC LIMIT 7;
         )",
@@ -86,7 +82,6 @@ TString ExecuteFailing(const TRunSettings& run) {
     TKikimrRunner kikimr(MakeSettings(run));
     auto db = kikimr.GetQueryClient();
 
-    // the Ensure fails inside TaskRunner->Run(), with the flag on it's on a worker
     auto result = db.ExecuteQuery(R"(
             SELECT Ensure(K, K < 5, "anonymous compute failure") AS K FROM (
                 SELECT Key % 10 AS K FROM `/Root/EightShard` GROUP BY Key % 10
@@ -106,7 +101,6 @@ Y_UNIT_TEST_SUITE(KqpAnonymousComputeActors) {
     }
 
     Y_UNIT_TEST(FewerWorkersThanTasks) {
-        // one worker for all the tasks of the query: the queue unit is one Run(), so the pipeline can't deadlock
         const auto baseline = Execute({.Enabled = false});
         UNIT_ASSERT_VALUES_EQUAL(Execute({.Enabled = true, .Workers = 1}), baseline);
     }

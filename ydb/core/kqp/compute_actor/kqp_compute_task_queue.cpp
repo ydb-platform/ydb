@@ -45,16 +45,13 @@ void TKqpComputeTaskQueue::Enqueue(IKqpComputeRunPtr run) {
     Inc(Counters.Enqueued);
     Inc(Counters.QueueSize);
 
-    // the run must be visible before its token: whoever claims the token finds the run
     Items.Enqueue(TItem{std::move(run), TMonotonic::Now()});
     if (Tokens.fetch_add(1) >= 0) {
         return;
     }
 
-    // there was a parked worker: hand the token off and wake it up
     HandedOff.fetch_add(1);
     NActors::TActorId worker;
-    // the worker has already registered itself in Tokens but may not have pushed its id yet, it's a few instructions
     while (!Waiters.Dequeue(&worker)) {
         SpinLockPause();
     }
@@ -73,7 +70,6 @@ bool TKqpComputeTaskQueue::ClaimToken(const NActors::TActorId& worker) {
         return true;
     }
 
-    // registered as a waiter, the next Enqueue() takes the id and wakes the worker
     Inc(Counters.ParkedWorkers);
     Waiters.Enqueue(worker);
     return false;
@@ -82,14 +78,12 @@ bool TKqpComputeTaskQueue::ClaimToken(const NActors::TActorId& worker) {
 IKqpComputeRunPtr TKqpComputeTaskQueue::Take(const NActors::TActorId& worker) {
     while (ClaimToken(worker)) {
         TItem item;
-        // a token guarantees a run, it's in the queue already or is being pushed right now
         while (!Items.Dequeue(&item)) {
             SpinLockPause();
         }
 
         ui8 state = IKqpComputeRun::Queued;
         if (!item.Run->State.compare_exchange_strong(state, IKqpComputeRun::Taken)) {
-            // cancelled, Cancel() has already updated the counters
             Y_DEBUG_ABORT_UNLESS(state == IKqpComputeRun::Cancelled);
             continue;
         }
@@ -110,7 +104,6 @@ bool TKqpComputeTaskQueue::Cancel(const IKqpComputeRunPtr& run) {
         return false;
     }
 
-    // the run stays in Items until a worker gets to it and drops it
     Pending.fetch_sub(1);
     Inc(Counters.QueueSize, -1);
     return true;

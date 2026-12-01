@@ -19,11 +19,6 @@ using namespace NYql::NDq;
 
 namespace {
 
-// One TaskRunner->Run() of a queued task, executed by an anonymous compute actor. The owner doesn't touch the task
-// runner, its allocator or its memory quota till TEvRunFinished, it also keeps them alive. A run that no worker has
-// taken yet can be cancelled by the owner (TKqpComputeTaskQueue::Cancel()), then nobody executes it. The queue drops a
-// cancelled run lazily on a worker thread, so the owner releases its references first (Release()). A run object is
-// queued only once, the next Run() of the task is a new object.
 class TKqpComputeRun : public NComputeActor::IKqpComputeRun {
 public:
     TKqpComputeRun(TIntrusivePtr<IDqTaskRunner> taskRunner, std::shared_ptr<NMiniKQL::TScopedAlloc> alloc,
@@ -47,13 +42,11 @@ public:
                 ev->Error = std::current_exception();
             }
         }
-        // the owner may pass away right after TEvRunFinished, the last references must be dropped on its thread
         TaskRunner.Reset();
         Alloc.reset();
         ActorSystem->Send(Owner, ev.Release());
     }
 
-    // only for a cancelled run, on the owner's thread
     void Release() {
         TaskRunner.Reset();
         Alloc.reset();
@@ -219,7 +212,6 @@ bool TKqpQueuedComputeActor::IsTerminationEvent(NActors::IEventHandle& ev) {
 
 STFUNC(TKqpQueuedComputeActor::StateFunc) {
     if ((RunInFlight || PendingSubmit) && ev->GetTypeRewrite() != TEvRunFinished::EventType) {
-        // the task runner belongs to a worker now; the termination goes before the other deferred events
         if (IsTerminationEvent(*ev)) {
             Deferred.emplace_front(ev.Release());
         } else {
@@ -236,8 +228,6 @@ void TKqpQueuedComputeActor::ProcessDeferred() {
     while (!PassedAway && !Deferred.empty()) {
         bool cancelled = false;
         if (RunInFlight) {
-            // the abort and the timeout must not wait behind a busy queue: a run that no worker has taken yet is
-            // cancelled and the termination is handled now, a run that is executing finishes first
             if (!IsTerminationEvent(*Deferred.front()) || !Queue->Cancel(QueuedRun)) {
                 break;
             }
@@ -252,7 +242,6 @@ void TKqpQueuedComputeActor::ProcessDeferred() {
         ProcessEvent(deferred);
 
         if (cancelled && !PassedAway && !RunInFlight) {
-            // the task goes on (e.g. the timeout was re-armed), the run is queued again as a new one
             EnqueueRun();
         }
     }
@@ -296,13 +285,10 @@ void TKqpQueuedComputeActor::DoExecuteImpl() {
     }
 
     if (!InStateFunc) {
-        // not expected: the handlers run in StateFunc, run inline to stay safe
         TBase::DoExecuteImpl();
         return;
     }
 
-    // there are no sources here, PollSources()/GetSourcesState() of the sync base are no-ops,
-    // and no checkpoints, so this is the sync DoExecuteImpl() split around Run()
     LastPollResult = TBase::PollAsyncInput();
     PendingSubmit = true;
 }
@@ -331,7 +317,6 @@ void TKqpQueuedComputeActor::HandleRunFinished(TEvRunFinished::TPtr& ev) {
         std::rethrow_exception(msg->Error);
     }
 
-    // the tail of DoExecute(): the same allocator and quota binding around the outputs, the memory shrink and stats
     auto guard = BindAllocator();
     TDqOperatorMemoryQuotaScope operatorQuotaScope(MemoryQuota ? MemoryQuota->GetOperatorQuota() : nullptr);
 
@@ -366,7 +351,6 @@ void TKqpQueuedComputeActor::FillExtraStats(NDqProto::TDqComputeActorStats* dst,
 }
 
 void TKqpQueuedComputeActor::PassAway() {
-    // a worker may still use the task runner, the allocator and the memory quota
     Y_ABORT_UNLESS(!RunInFlight, "queued compute actor passes away with a run in flight");
     PendingSubmit = false;
     PassedAway = true;

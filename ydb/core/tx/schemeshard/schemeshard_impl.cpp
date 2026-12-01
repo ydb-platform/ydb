@@ -17,6 +17,7 @@
 #include <ydb/core/base/logoblob.h>
 #include <ydb/core/base/metadata.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index_placement.h>
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/engine/mkql_proto.h>
@@ -105,10 +106,16 @@ NKikimrSchemeOp::TFamilyDescription MakeTierFamily(const NKikimrSchemeOp::TTierD
     NKikimrSchemeOp::TFamilyDescription family;
     family.SetId(tier.GetId());
     ApplyTierSettingsToFamily(tier, family);
+    family.SetKeyIndexInDescriptor(tier.GetKeyIndexInDescriptor());
+    family.SetGroupIndexesInDescriptor(tier.GetGroupIndexesInDescriptor());
     return family;
 }
 
 void ProjectTierFamilies(NKikimrSchemeOp::TPartitionConfig& config) {
+    // Older DataShards use true for omitted family flags.
+    for (auto& family : *config.MutableColumnFamilies()) {
+        SetDefaultTierIndexPlacement(family);
+    }
     for (const auto& tier : config.GetTiers()) {
         *config.AddColumnFamilies() = MakeTierFamily(tier);
     }

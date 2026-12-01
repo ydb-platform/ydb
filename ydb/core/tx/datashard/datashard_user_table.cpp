@@ -60,16 +60,13 @@ TUserTable::TUserTable(ui32 localTid, NKikimrSchemeOp::TTableDescription descr, 
     : LocalTid(localTid)
     , ShadowTid(shadowTid)
 {
-    if (descr.HasPartitionConfig()) {
-        SetDefaultFamilyIndexPlacement(*descr.MutablePartitionConfig());
-    }
-    SetSchema(descr);
     Name = ExtractBase(descr.GetPath());
     Path = descr.GetPath();
     ParseProto(descr);
+    SetSchema(descr);
 }
 
-TUserTable::TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr)
+TUserTable::TUserTable(const TUserTable& table, NKikimrSchemeOp::TTableDescription descr)
     : TUserTable(table)
 {
     Y_ENSURE(Name == descr.GetName(), "Name: " << Name << " descr.Name: " << descr.GetName());
@@ -317,7 +314,7 @@ bool TUserTable::IsIncrementalRestore() const {
     return IncrementalBackupConfig.Mode == NKikimrSchemeOp::TTableIncrementalBackupConfig::RESTORE_MODE_INCREMENTAL_BACKUP;
 }
 
-void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
+void TUserTable::ParseProto(NKikimrSchemeOp::TTableDescription& descr)
 {
     const auto& config = descr.GetPartitionConfig();
     const bool hasFullRoomMap = config.StorageRoomsSize() != 0;
@@ -330,12 +327,38 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         Rooms[room->GetId()] = room;
     }
 
-    for (const auto& family : config.GetColumnFamilies()) {
-        auto it = Families.find(family.GetId());
-        if (it == Families.end()) {
-            it = Families.emplace(std::make_pair(family.GetId(), TUserFamily(family))).first;
-        } else {
-            it->second.Update(family, hasFullRoomMap);
+    if (config.ColumnFamiliesSize()) {
+        // Older DataShards persisted true for ordinary families and older SchemeShards
+        // could omit a named tier's flags. After projection its generation identifies it.
+        NKikimrSchemeOp::TTableDescription previous;
+        if (!config.HasCompactionPolicy() && !Families.empty()) {
+            GetSchema(previous);
+        }
+        const auto& policy = config.HasCompactionPolicy()
+            ? config.GetCompactionPolicy() : previous.GetPartitionConfig().GetCompactionPolicy();
+        THashSet<ui32> tierFamilies;
+        for (const auto& generation : policy.GetGeneration()) {
+            if (const ui32 id = generation.GetTierId()) {
+                tierFamilies.insert(id);
+            }
+        }
+        for (auto& family : *descr.MutablePartitionConfig()->MutableColumnFamilies()) {
+            auto it = Families.find(family.GetId());
+            if (!tierFamilies.contains(family.GetId())) {
+                SetDefaultTierIndexPlacement(family);
+            } else if (it == Families.end()) {
+                if (!family.HasKeyIndexInDescriptor()) {
+                    family.SetKeyIndexInDescriptor(true);
+                }
+                if (!family.HasGroupIndexesInDescriptor()) {
+                    family.SetGroupIndexesInDescriptor(true);
+                }
+            }
+            if (it == Families.end()) {
+                Families.emplace(family.GetId(), TUserFamily(family));
+            } else {
+                it->second.Update(family, hasFullRoomMap);
+            }
         }
     }
 
@@ -890,6 +913,21 @@ void TUserTable::ApplyDefaults(TTransactionContext& txc) const
     {
         // Protobuf defaults for erase cache changed, apply to local database
         txc.DB.Alter().SetEraseCache(LocalTid, config.GetEnableEraseCache(), config.GetEraseCacheMinRows(), config.GetEraseCacheMaxBytes());
+    }
+
+    // Older local schema snapshots used different defaults for omitted placement flags.
+    for (ui32 tid : {LocalTid, ShadowTid}) {
+        const auto* localTable = tid ? txc.DB.GetScheme().GetTableInfo(tid) : nullptr;
+        if (!localTable) {
+            continue;
+        }
+        for (const auto& [id, family] : Families) {
+            const auto* local = localTable->Families.FindPtr(id);
+            if (local && (local->KeyIndexInDescriptor != family.KeyIndexInDescriptor ||
+                          local->GroupIndexesInDescriptor != family.GroupIndexesInDescriptor)) {
+                txc.DB.Alter().SetFamilyIndexPlacement(tid, id, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
+            }
+        }
     }
 }
 

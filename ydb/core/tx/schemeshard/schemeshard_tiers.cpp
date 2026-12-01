@@ -32,12 +32,6 @@ void ApplyTierSettingsToFamily(const TTierDescription& tier, TFamilyDescription&
             storage->MutableExternal()->MergeFrom(tier.GetStorageConfig());
         }
     }
-    if (tier.HasKeyIndexInDescriptor()) {
-        family.SetKeyIndexInDescriptor(tier.GetKeyIndexInDescriptor());
-    }
-    if (tier.HasGroupIndexesInDescriptor()) {
-        family.SetGroupIndexesInDescriptor(tier.GetGroupIndexesInDescriptor());
-    }
 }
 
 bool ValidateColumnCodecLevel(EColumnCodec codec, i32 level, TString& errDescr) {

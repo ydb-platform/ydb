@@ -5571,9 +5571,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             UNIT_ASSERT(!tier.GetGroupIndexesInDescriptor());
             for (const auto& family : current.GetColumnFamilies()) {
                 UNIT_ASSERT_UNEQUAL(family.GetId(), archiveId);
+                UNIT_ASSERT(!family.GetKeyIndexInDescriptor());
+                UNIT_ASSERT(!family.GetGroupIndexesInDescriptor());
                 if (family.GetId() == 0) {
-                    UNIT_ASSERT(!family.GetKeyIndexInDescriptor());
-                    UNIT_ASSERT(!family.GetGroupIndexesInDescriptor());
                     UNIT_ASSERT_EQUAL(family.GetColumnCodec(), NKikimrSchemeOp::ColumnCodecLZ4);
                 }
             }
@@ -5593,8 +5593,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             const auto* archive = FindIfPtr(families, [=](const auto& family) { return family.GetId() == archiveId; });
             UNIT_ASSERT(primary && archive);
             UNIT_ASSERT_EQUAL(primary->GetColumnCodec(), NKikimrSchemeOp::ColumnCodecLZ4);
-            UNIT_ASSERT(!primary->GetKeyIndexInDescriptor());
-            UNIT_ASSERT(!primary->GetGroupIndexesInDescriptor());
+            for (const auto& family : families) {
+                if (family.GetId() != archiveId) {
+                    UNIT_ASSERT(!family.GetKeyIndexInDescriptor());
+                    UNIT_ASSERT(!family.GetGroupIndexesInDescriptor());
+                }
+            }
             UNIT_ASSERT_UNEQUAL(archive->GetRoom(), primary->GetRoom());
             UNIT_ASSERT_EQUAL(archive->GetColumnCodec(), NKikimrSchemeOp::ColumnCodecZSTD);
             UNIT_ASSERT_VALUES_EQUAL(archive->GetColumnCodecLevel(), level);
@@ -5640,7 +5644,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         const TStringBuf schema = R"(Columns { Name: "key" Type: "Uint64" } KeyColumnNames: ["key"])";
         TestCreateTable(runtime, ++txId, "/MyRoot",
             TStringBuilder() << R"(Name: "Table" )" << schema << R"( PartitionConfig {
-                ColumnFamilies { Id: 0 KeyIndexInDescriptor: false GroupIndexesInDescriptor: false }
+                ColumnFamilies { Id: 0 KeyIndexInDescriptor: false GroupIndexesInDescriptor: false
+                    StorageConfig {
+                        SysLog { PreferredPoolKind: "pool-kind-1" }
+                        Log { PreferredPoolKind: "pool-kind-1" }
+                        Data { PreferredPoolKind: "pool-kind-1" }
+                    }
+                }
+                ColumnFamilies { Id: 7 Name: "payload" KeyIndexInDescriptor: false GroupIndexesInDescriptor: false }
             })");
         env.TestWaitNotification(runtime, txId);
 
@@ -5655,6 +5666,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         for (const char* setting : {"KeyIndexInDescriptor: true", "GroupIndexesInDescriptor: true"}) {
             const TString family = TStringBuilder() << "ColumnFamilies { Id: 0 " << setting << " }";
             reject(family, family);
+            const TString payload = TStringBuilder() << R"(ColumnFamilies { Name: "payload" )" << setting << " }";
+            reject(TStringBuilder() << "ColumnFamilies { Id: 0 StorageConfig {} } " << payload, payload);
             reject(TStringBuilder() << R"(Tiers { Name: "default" )" << setting << " }",
                 TStringBuilder() << R"(AlterTiers { Name: "default" )" << setting << " }");
         }

@@ -45,8 +45,8 @@ struct TUserTable : public TThrRefBase {
             , Codec(ExtractDbCodec(family))
             , Cache(ExtractDbCache(family))
             , CacheMode(ExtractDbCacheMode(family))
-            , KeyIndexInDescriptor(family.GetId() != 0 && family.GetKeyIndexInDescriptor())
-            , GroupIndexesInDescriptor(family.GetId() != 0 && family.GetGroupIndexesInDescriptor())
+            , KeyIndexInDescriptor(family.GetKeyIndexInDescriptor())
+            , GroupIndexesInDescriptor(family.GetGroupIndexesInDescriptor())
             , Room(new TStorageRoom(family.GetRoom()))
             , Name(family.GetName())
         {
@@ -72,10 +72,10 @@ struct TUserTable : public TThrRefBase {
                 CacheMode = ToDbCacheMode(ColumnCacheMode);
             }
             if (family.HasKeyIndexInDescriptor()) {
-                KeyIndexInDescriptor = family.GetId() != 0 && family.GetKeyIndexInDescriptor();
+                KeyIndexInDescriptor = family.GetKeyIndexInDescriptor();
             }
             if (family.HasGroupIndexesInDescriptor()) {
-                GroupIndexesInDescriptor = family.GetId() != 0 && family.GetGroupIndexesInDescriptor();
+                GroupIndexesInDescriptor = family.GetGroupIndexesInDescriptor();
             }
             if (family.GetStorageConfig().HasDataThreshold()) {
                 OuterThreshold = SaveGetThreshold(family.GetStorageConfig().GetDataThreshold());
@@ -597,7 +597,7 @@ struct TUserTable : public TThrRefBase {
     TUserTable() { }
 
     TUserTable(ui32 localTid, NKikimrSchemeOp::TTableDescription descr, ui32 shadowTid); // for create
-    TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr); // for alter
+    TUserTable(const TUserTable& table, NKikimrSchemeOp::TTableDescription descr); // for alter
 
     void ApplyCreate(NTabletFlatExecutor::TTransactionContext& txc, const TString& tableName,
                      const NKikimrSchemeOp::TPartitionConfig& partConfig) const;
@@ -662,7 +662,7 @@ private:
 
     void CheckSpecialColumns();
     void AlterSchema();
-    void ParseProto(const NKikimrSchemeOp::TTableDescription& descr);
+    void ParseProto(NKikimrSchemeOp::TTableDescription& descr);
 };
 
 }}

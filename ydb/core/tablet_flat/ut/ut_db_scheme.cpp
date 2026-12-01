@@ -326,6 +326,7 @@ namespace {
 
     void AddTier(TAlter& alter, ui32 tier) {
         alter.AddFamily(TableId, tier, ColdRoom);
+        alter.SetFamilyIndexPlacement(TableId, tier, true, true);
         alter.SetFamilyCompression(TableId, tier, ECodec::LZ4);
     }
 
@@ -564,8 +565,10 @@ Y_UNIT_TEST_SUITE(TSchemeTiering) {
         leaderPlacement.SetFamilyIndexPlacement(TableId, TColumn::LeaderFamily, false, false);
         UNIT_ASSERT(!TSchemeModifier(scheme).Apply(*leaderPlacement.Flush()));
 
-        // Other families and named tiers keep indexes in the descriptor by default.
-        for (ui32 family : {ui32(TModel::GroupId2), HddTier, ArchiveTier}) {
+        const auto& group = Table(scheme).Families.at(TModel::GroupId2);
+        UNIT_ASSERT(!group.KeyIndexInDescriptor);
+        UNIT_ASSERT(!group.GroupIndexesInDescriptor);
+        for (ui32 family : {HddTier, ArchiveTier}) {
             const auto& settings = Table(scheme).Families.at(family);
             UNIT_ASSERT(settings.KeyIndexInDescriptor);
             UNIT_ASSERT(settings.GroupIndexesInDescriptor);
@@ -611,8 +614,12 @@ Y_UNIT_TEST_SUITE(TSchemeTiering) {
             return false;
         };
 
-        // Snapshots of tables with default flags are the same as before the flags
-        UNIT_ASSERT(!hasIndexPlacement(*Apply(BuildTiered()).GetSnapshot()));
+        // Ordinary families keep the legacy snapshot format.
+        UNIT_ASSERT(!hasIndexPlacement(*Apply(TModel().Build()).GetSnapshot()));
+        TScheme tiered = Apply(BuildTiered());
+        TScheme restoredTiers;
+        TSchemeModifier(restoredTiers).Apply(*tiered.GetSnapshot());
+        UNIT_ASSERT(TCompare().Do(TableId, tiered, restoredTiers));
 
         auto alter = BuildTiered();
         alter.SetFamilyIndexPlacement(TableId, HddTier, false, false);

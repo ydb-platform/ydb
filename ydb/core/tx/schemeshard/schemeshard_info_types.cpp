@@ -1422,7 +1422,6 @@ bool TPartitionConfigMerger::ApplyChanges(
     if (!ApplyChangesInTiers(result, changes, appData, isServerlessDomain, errDescr)) {
         return false;
     }
-    SetDefaultFamilyIndexPlacement(result);
 
     if (changes.StorageRoomsSize()) {
         errDescr = TStringBuilder()
@@ -1730,7 +1729,7 @@ bool TPartitionConfigMerger::ApplyChangesInColumnFamilies(
         const auto& familyId = dstFamily.GetId();
         const auto& familyName = dstFamily.GetName();
 
-        if (familyId == 0 && !ValidateDefaultTierIndexPlacement(changesFamily, errDescr)) {
+        if (!ValidateDefaultTierIndexPlacement(changesFamily, errDescr)) {
             return false;
         }
 
@@ -1794,13 +1793,6 @@ bool TPartitionConfigMerger::ApplyChangesInColumnFamilies(
                 return false;
             }
             dstFamily.SetColumnCacheMode(changesFamily.GetColumnCacheMode());
-        }
-
-        if (changesFamily.HasKeyIndexInDescriptor()) {
-            dstFamily.SetKeyIndexInDescriptor(changesFamily.GetKeyIndexInDescriptor());
-        }
-        if (changesFamily.HasGroupIndexesInDescriptor()) {
-            dstFamily.SetGroupIndexesInDescriptor(changesFamily.GetGroupIndexesInDescriptor());
         }
 
         if (changesFamily.HasStorage()) {
@@ -2001,12 +1993,12 @@ bool TPartitionConfigMerger::VerifyCreateParams(
     THashSet<ui32> familyIds{0}; // The default family may be implicit.
 
     for (const auto& family : config.GetColumnFamilies()) {
+        if (!ValidateDefaultTierIndexPlacement(family, errDescr)) {
+            return false;
+        }
         ui32 fId = family.GetId();
         familyIds.insert(fId);
         if (fId == 0) {
-            if (!ValidateDefaultTierIndexPlacement(family, errDescr)) {
-                return false;
-            }
             hasStorageConfig = family.HasStorageConfig();
         } else {
             hasAuxilaryFamilies = true;
@@ -2364,7 +2356,7 @@ void TTableInfo::FinishAlter() {
             partitionConfig.ClearColumnFamilies();
             auto* family = partitionConfig.AddColumnFamilies();
             family->CopyFrom(*newConfig.GetColumnFamilies().rbegin());
-            SetDefaultFamilyIndexPlacement(*family);
+            ClearLegacyFamilyIndexPlacement(partitionConfig);
         }
         if (newConfig.HasKeepSnapshotTimeout()) {
             partitionConfig.SetKeepSnapshotTimeout(newConfig.GetKeepSnapshotTimeout());

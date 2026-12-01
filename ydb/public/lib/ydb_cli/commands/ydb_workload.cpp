@@ -91,6 +91,13 @@ TCommandWorkload::TCommandWorkload()
     }
 }
 
+void TCommandWorkload::Validate(TConfig& config) {
+    TClientCommandTree::Validate(config);
+    if (!config.Database.empty() && !config.Database.StartsWith('/')) {
+        throw TMisuseException() << "Workload commands require an absolute database path.";
+    }
+}
+
 TWorkloadCommand::TWorkloadCommand(const TString& name, const std::initializer_list<TString>& aliases, const TString& description)
     : TYdbCommand(name, aliases, description)
     , TotalSec(0)
@@ -383,7 +390,7 @@ TWorkloadCommandRun::TWorkloadCommandRun(NYdbWorkload::TWorkloadParams& params, 
 int TWorkloadCommandRun::Run(TConfig& config) {
     PrepareForRun(config);
     Params.SetClients(QueryClient.get(), nullptr, TableClient.get(), nullptr);
-    Params.DbPath = config.Database.empty() || config.Database.StartsWith('/') ? config.Database : TString(".");
+    Params.DbPath = config.Database;
     Params.Verbose = config.IsVerbose();
     auto workloadGen = Params.CreateGenerator();
     Params.Validate(NYdbWorkload::TWorkloadParams::ECommandType::Run, Type);
@@ -427,7 +434,7 @@ int TWorkloadCommandBase::Run(TConfig& config) {
         QueryClient = MakeHolder<NQuery::TQueryClient>(*Driver);
         Params.SetClients(QueryClient.Get(), SchemeClient.Get(), TableClient.Get(), TopicClient.Get());
     }
-    Params.DbPath = config.Database.empty() || config.Database.StartsWith('/') ? config.Database : TString(".");
+    Params.DbPath = config.Database;
     Params.Verbose = config.IsVerbose();
     auto workloadGen = Params.CreateGenerator();
     auto result = DoRun(*workloadGen, config);
@@ -449,11 +456,11 @@ void TWorkloadCommandBase::CleanTables(NYdbWorkload::IWorkloadQueryGenerator& wo
     settings.NotExistsIsOk(true);
     settings.CreateProgressBar(true);
     for (const auto& path : pathsToDelete) {
-        if (NormalizePath("/" + TString(path)).empty()) {
+        if (NormalizePath("/" + TString(path)).empty() || TStringBuf(path).EndsWith("/.")) {
             throw TMisuseException() << "Cannot remove the database root";
         }
         Cout << "Remove path " << path << "..."  << Endl;
-        auto fullPath = config.Database.empty() || config.Database.StartsWith('/') ? config.Database + "/" + path.c_str() : TString(path);
+        auto fullPath = config.Database + "/" + path.c_str();
         if (DryRun) {
             Cout << "Remove " << fullPath << Endl;
         } else {
@@ -469,9 +476,7 @@ void TWorkloadCommandBase::RmParentIfEmpty(TStringBuf path, TConfig& config) {
     if (!path || NormalizePath("/" + TString(path)).empty()) {
         return;
     }
-    auto fullPath = config.Database.empty() || config.Database.StartsWith('/')
-        ? std::string(config.Database.c_str()) + "/" + std::string(path.cbegin(), path.cend())
-        : std::string(path.cbegin(), path.cend());
+    auto fullPath = std::string(config.Database.c_str()) + "/" + std::string(path.cbegin(), path.cend());
     auto lsResult = SchemeClient->ListDirectory(fullPath).GetValueSync();
     if (lsResult.IsSuccess() && lsResult.GetChildren().empty() && lsResult.GetEntry().Type == NScheme::ESchemeEntryType::Directory) {
         Cout << "Folder " << path << " is empty, remove it..." << Endl;
@@ -540,7 +545,7 @@ int TWorkloadCommandInit::DoRun(NYdbWorkload::IWorkloadQueryGenerator& workloadG
         } else {
             TVector<TString> existPaths;
             for (const auto& path: workloadGen.GetCleanPaths()) {
-                const auto fullPath = config.Database.empty() || config.Database.StartsWith('/') ? config.Database + "/" + path.c_str() : TString(path);
+                const auto fullPath = config.Database + "/" + path.c_str();
                 if (SchemeClient->DescribePath(fullPath).GetValueSync().IsSuccess()) {
                     existPaths.emplace_back(path);
                 }

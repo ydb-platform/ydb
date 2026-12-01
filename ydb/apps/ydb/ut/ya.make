@@ -14,7 +14,7 @@ DEPENDS(
 )
 
 ENV(YDB_CLI_BINARY="ydb/apps/ydb/ydb")
-ENV(YDB_FEATURE_FLAGS="enable_topic_service_tx")
+ENV(YDB_FEATURE_FLAGS="enable_topic_service_tx,enable_relative_paths")
 
 SRCS(
     export.cpp

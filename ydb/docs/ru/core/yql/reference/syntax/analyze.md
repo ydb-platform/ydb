@@ -1,8 +1,5 @@
 # ANALYZE
 
-<<<<<<< HEAD
-`ANALYZE` принудительно запускает сбор статистики для [стоимостного оптимизатора {{ ydb-short-name }}](../../../concepts/query_execution/optimizer.md).
-=======
 {% if feature_flags.enable_column_statistics == false %}
 {% note info "Функциональность выключена по умолчанию" %}
 
@@ -11,10 +8,7 @@
 {% endnote %}
 {% endif %}
 
-`ANALYZE` собирает статистику таблицы и её столбцов. [Стоимостной оптимизатор {{ ydb-short-name }}](../../../concepts/query_execution/optimizer.md) использует её, чтобы оценивать объём обрабатываемых данных и выбирать план запроса.
-
-Оператор работает с одной таблицей и завершается после обновления статистики.
->>>>>>> 68997f0c935 (add description about feature flag enable_column_statistics (#59841))
+`ANALYZE` принудительно запускает сбор статистики для [стоимостного оптимизатора {{ ydb-short-name }}](../../../concepts/query_execution/optimizer.md).
 
 ## Синтаксис
 

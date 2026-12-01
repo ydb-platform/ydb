@@ -371,18 +371,11 @@ public:
 
             if (managedCdcTopic) {
                 const auto& consumer = tabletConfig->GetReplicationSourceConsumer();
-                if (!consumer.empty()) {
-                    if (alterConfig.HasReplicationSourceConsumer() && alterConfig.GetReplicationSourceConsumer() != consumer) {
-                        errStr = "Cannot change the replication source consumer of a managed CDC topic";
-                        return nullptr;
-                    }
-                    alterConfig.SetReplicationSourceConsumer(consumer);
+                if (alterConfig.HasReplicationSourceConsumer() && alterConfig.GetReplicationSourceConsumer() != consumer) {
+                    errStr = "Cannot change the replication source consumer of a managed CDC topic";
+                    return nullptr;
                 }
-
-                alterConfig.SetCdcReplication(true);
-            } else if (alterConfig.GetCdcReplication()) {
-                errStr = "CDC replication settings require a managed changefeed";
-                return nullptr;
+                alterConfig.SetReplicationSourceConsumer(consumer);
             }
 
             if (tabletConfig->HasId()) {
@@ -755,11 +748,10 @@ public:
 
         const auto streamPath = path.Parent();
         const bool cdcTopic = streamPath.IsCdcStream();
-        const bool managedCdcTopic = cdcTopic && tabletConfig.GetCdcReplication()
-            && !tabletConfig.GetReplicationSourceConsumer().empty();
+        const bool managedCdcTopic = cdcTopic && !tabletConfig.GetReplicationSourceConsumer().empty();
         const bool attachCdcTopic = cdcTopic && !managedCdcTopic
             && !alter.GetPQTabletConfig().GetReplicationSourceConsumer().empty();
-        TTopicInfo::TPtr alterData = ParseParams(context, &newTabletConfig, topic, alter, managedCdcTopic || attachCdcTopic, errStr);
+        TTopicInfo::TPtr alterData = ParseParams(context, &newTabletConfig, topic, alter, managedCdcTopic, errStr);
 
         if (!alterData) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);

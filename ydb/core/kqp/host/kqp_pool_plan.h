@@ -4,7 +4,8 @@
 
 namespace NKikimr::NKqp {
 
-bool PreparePoolPlanKey(const NYql::TExprNode::TPtr& root, NYql::TExprContext& ctx, TPoolPlanRequest& request);
+std::shared_ptr<TPoolPlanRequest> PrepareFdwPlanRequest(const NYql::TExprNode::TPtr& root, NYql::TExprContext& ctx,
+    const TGetFdwPlanRequest& getRequest);
 
 TAutoPtr<NYql::IGraphTransformer> WrapPoolPlanOptimizer(
     TAutoPtr<NYql::IGraphTransformer> optimizer, TAutoPtr<NYql::IGraphTransformer> annotateBoundPlan,

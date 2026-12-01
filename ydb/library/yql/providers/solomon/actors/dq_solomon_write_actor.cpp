@@ -146,38 +146,37 @@ public:
 
         if (!batch.empty()) {
             YQL_ENSURE(dataSize >= 0, "Negative input batch size");
-            i64 estimatedRowsSize = batch.RowCount() *
+            const auto rowCount = batch.RowCount();
+            i64 estimatedRowsSize = rowCount *
                                     (1 + WriteParams.Shard.GetScheme().LabelsSize() + WriteParams.Shard.GetScheme().SensorsSize()) *
                                     sizeof(NUdf::TUnboxedValue);
-            batch.ForEachRow([&](const NUdf::TUnboxedValue& value) {
-                for (const auto& label : WriteParams.Shard.GetScheme().GetLabels()) {
-                    const auto labelValue = value.GetElement(label.GetIndex());
-                    estimatedRowsSize += labelValue.AsStringRef().Size();
-                }
-            });
-            dataSize = Max(dataSize, estimatedRowsSize);
-
-            FreeSpace -= dataSize;
-            EgressStats.Rows += batch.RowCount();
             auto* pending = SendingBuffer.empty() ? nullptr : std::get_if<TPendingBatch>(&SendingBuffer.back());
             const auto sensorsPerRow = WriteParams.Shard.GetScheme().SensorsSize();
-            if (!pending || (pending->Rows.size() - pending->NextRow + batch.RowCount()) * sensorsPerRow > MaxPointsPerRequest) {
+            if (!pending || (pending->Rows.size() - pending->NextRow + rowCount) * sensorsPerRow > MaxPointsPerRequest) {
                 SendingBuffer.emplace(TPendingBatch{});
                 pending = &std::get<TPendingBatch>(SendingBuffer.back());
             }
 
             const auto capacityBefore = pending->Rows.capacity();
             if (pending->Rows.empty()) {
-                pending->Rows.reserve(batch.RowCount());
+                pending->Rows.reserve(rowCount);
             }
-            pending->ReservedBytes += dataSize;
-            batch.ForEachRow([&](NUdf::TUnboxedValue& value) {
+            // ForEachRow can dereference end() after the last row of a full page.
+            while (!batch.empty()) {
+                auto& value = *batch.Head();
+                for (const auto& label : WriteParams.Shard.GetScheme().GetLabels()) {
+                    const auto labelValue = value.GetElement(label.GetIndex());
+                    estimatedRowsSize += labelValue.AsStringRef().Size();
+                }
                 pending->Rows.emplace_back(std::move(value));
-            });
+                batch.Pop();
+            }
             batch.clear();
+            dataSize = Max(dataSize, estimatedRowsSize);
             const i64 storageGrowth = (pending->Rows.capacity() - capacityBefore) * sizeof(NUdf::TUnboxedValue);
-            pending->ReservedBytes += storageGrowth;
-            FreeSpace -= storageGrowth;
+            pending->ReservedBytes += dataSize + storageGrowth;
+            FreeSpace -= dataSize + storageGrowth;
+            EgressStats.Rows += rowCount;
         }
 
         if (checkpoint) {

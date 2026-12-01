@@ -1,3 +1,4 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
@@ -9,6 +10,7 @@
 #include <ydb/core/tx/columnshard/overload_manager/overload_manager_events.h>
 #include <ydb/core/tx/columnshard/overload_manager/overload_manager_service.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
+#include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/long_tx_service/public/types.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -26,6 +28,8 @@
 
 #include <cmath>
 #include <functional>
+#include <map>
+#include <numeric>
 
 namespace NKikimr {
 namespace {
@@ -303,7 +307,7 @@ std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateWithoutColumnTab
 constexpr ui64 TestTableId = 1;
 constexpr ui64 TestSchemaVersion = 1;
 
-std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForSingleColumnShard(ui64 shardTabletId) {
+std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForColumnShards(std::initializer_list<ui64> shardTabletIds) {
     auto navigate = std::make_shared<NSchemeCache::TSchemeCacheNavigate>();
     NSchemeCache::TSchemeCacheNavigate::TEntry entry;
     entry.Kind = NSchemeCache::TSchemeCacheNavigate::KindColumnTable;
@@ -319,7 +323,9 @@ std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForSingleColumnS
     schemaProto->SetVersion(TestSchemaVersion);
 
     auto* sharding = columnTableInfo->Description.MutableSharding();
-    sharding->AddColumnShards(shardTabletId);
+    for (ui64 tabletId : shardTabletIds) {
+        sharding->AddColumnShards(tabletId);
+    }
     auto* hashSharding = sharding->MutableHashSharding();
     hashSharding->AddColumns("id");
     hashSharding->SetFunction(NKikimrSchemeOp::TColumnTableSharding::THashSharding::HASH_FUNCTION_CONSISTENCY_64);
@@ -327,6 +333,10 @@ std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForSingleColumnS
     entry.ColumnTableInfo = columnTableInfo;
     navigate->ResultSet.push_back(std::move(entry));
     return navigate;
+}
+
+std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForSingleColumnShard(ui64 shardTabletId) {
+    return MakeNavigateForColumnShards({ shardTabletId });
 }
 
 std::shared_ptr<arrow::RecordBatch> MakeHappyPathBatch() {
@@ -352,11 +362,13 @@ void DisableShardWriteRetries(TTestBasicRuntime& runtime) {
 }
 
 void InstallFakeShardWriteResponder(
-    TTestBasicRuntime& runtime, ui64 shardTabletId, TFakeShardWriteResultFactory factory, bool* writeObserved = nullptr) {
-    runtime.SetEventFilter([shardTabletId, writeObserved, factory = std::move(factory)](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
+    TTestBasicRuntime& runtime, std::optional<ui64> expectedTabletId, TFakeShardWriteResultFactory factory, bool* writeObserved = nullptr) {
+    runtime.SetEventFilter([expectedTabletId, writeObserved, factory = std::move(factory)](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
         if (ev->GetTypeRewrite() == TEvPipeCache::TEvForward::EventType) {
             const auto* forward = ev->Get<TEvPipeCache::TEvForward>();
-            if (forward->TabletId == shardTabletId && forward->Ev && forward->Ev->Type() == NEvents::TDataEvents::TEvWrite::EventType) {
+            const ui64 shardTabletId = forward->TabletId;
+            if ((!expectedTabletId || *expectedTabletId == shardTabletId) && forward->Ev &&
+                forward->Ev->Type() == NEvents::TDataEvents::TEvWrite::EventType) {
                 if (writeObserved) {
                     *writeObserved = true;
                 }
@@ -399,6 +411,40 @@ void SeedOverloadManagerNodes(TTestBasicRuntime& runtime, const TActorId& sender
 }
 
 Y_UNIT_TEST_SUITE(TFlowControlManager) {
+    Y_UNIT_TEST_DUO(CountsDispatchedUploadOnce, FlowControl) {
+        TTestBasicRuntime runtime;
+        TFlowControlManagerTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableCsFlowControl(FlowControl);
+        runtime.GetAppData().FeatureFlags.SetEnableCsOverloadsSubscriptionRetries(false);
+        runtime.GetAppData().ColumnShardConfig.SetProxyMaxRetriesPerShard(1);
+        env.EnableSchedulesForAllActors();
+        const auto requests = GetServiceCounters(runtime.GetDynamicCounters(0), "tablets")->GetSubgroup("subsystem", "columnshard")
+            ->GetSubgroup("module_id", "CSUpload")->GetCounter("Deriviative/Requests", true);
+
+        env.DoLongTxWriteSameMailbox(env.BuildLongTxWrite(MakeNavigateWithSchemeError()));
+        UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)env.WaitCompleted()->Get()->Status, Ydb::StatusIds::SCHEME_ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(requests->Val(), 0);
+
+        const ui64 first = TTestTxConfig::TxTablet0;
+        const ui64 second = TTestTxConfig::TxTablet1;
+        std::map<ui64, ui32> attempts;
+        InstallFakeShardWriteResponder(runtime, std::nullopt, [&](ui64 tabletId) {
+            UNIT_ASSERT_VALUES_EQUAL(requests->Val(), 1);
+            if (++attempts[tabletId] == 1 && tabletId == first) {
+                return MakeFakeShardWriteOverloaded(tabletId);
+            }
+            return MakeFakeShardWriteCompleted(tabletId);
+        });
+        std::vector<uint64_t> ids(128);
+        std::iota(ids.begin(), ids.end(), 0);
+        env.DoLongTxWriteSameMailbox(env.BuildLongTxWrite(
+            MakeNavigateForColumnShards({ first, second }), MakeTestBatch<arrow::UInt64Type>({ "id" }, ids)));
+        UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)env.WaitCompleted()->Get()->Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(attempts[first], 2);
+        UNIT_ASSERT_VALUES_EQUAL(attempts[second], 1);
+        UNIT_ASSERT_VALUES_EQUAL(requests->Val(), 1);
+    }
+
     Y_UNIT_TEST(StartLongTxWriteRepliesOnNavigateError) {
         TTestBasicRuntime runtime;
         TFlowControlManagerTestEnv env(runtime);

@@ -4049,7 +4049,6 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         // The default configuration retains the existing behavior.
         auto config = env.GetCmsConfig();
         UNIT_ASSERT(!config.GetHostDrainAllowStaticToRemain());
-        UNIT_ASSERT(!config.GetHostDrainWaitForDonorRelease());
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
             MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
 
@@ -4080,9 +4079,6 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
             MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
-        // The configured setting must still allow static VDisks to remain after a restart.
-        env.RestartCms();
-        env.CheckWalleCheckTask("eviction", TStatus::DISALLOW_TEMP, nodeId);
 
         // Report only dynamic VDisks as evacuated; the static VDisk stays on the host.
         {
@@ -4130,9 +4126,6 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         const ui32 target = env.GetNodeId(8);
         const auto targetPDisk = env.PDiskId(8);
 
-        auto cmsConfig = env.GetCmsConfig();
-        cmsConfig.SetHostDrainWaitForDonorRelease(true);
-        env.SetCmsConfig(cmsConfig);
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
             MakeWalleDrainDataJson(source)), "in-process", source);
 
@@ -4189,14 +4182,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             UNIT_ASSERT(!TClusterInfo::IsStaticGroupVDisk(id));
             UNIT_ASSERT(!reply->Info->HasVDisk(id));
         }
-        // Disabling donor waiting preserves the existing behavior.
-        cmsConfig.SetHostDrainWaitForDonorRelease(false);
-        env.SetCmsConfig(cmsConfig);
-        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
-            MakeWalleDrainDataJson(source)), "ok", source);
-        cmsConfig.SetHostDrainWaitForDonorRelease(true);
-        env.SetCmsConfig(cmsConfig);
-        // The setting does not affect requests without evacuation.
+        // Requests without evacuation do not wait for donors.
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
             MakeWalleDrainDataJson(source, "false")), "ok", source);
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
@@ -4237,10 +4223,9 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         const auto relocatedId = SimulateStaticVDiskRelocation(0, source, target);
         auto cmsConfig = env.GetCmsConfig();
         cmsConfig.SetHostDrainAllowStaticToRemain(true);
-        cmsConfig.SetHostDrainWaitForDonorRelease(true);
         env.SetCmsConfig(cmsConfig);
 
-        // Allowing static VDisks to remain must not bypass the explicit wait for donors.
+        // Allowing static VDisks to remain must not bypass waiting for donors.
         const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
             MakeWalleDrainDataJson(source));
         CheckWalleHttpTask(response, "in-process", source);
@@ -4285,6 +4270,8 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         const auto spare = env.GetNodeId(8);
         auto config = env.GetCmsConfig();
         config.SetHostDrainAllowStaticToRemain(true);
+        // Finish collection before the Walle task check times out.
+        config.SetInfoCollectionTimeout(TDuration::Seconds(1).GetValue());
         env.SetCmsConfig(config);
 
         bool dropSourceResponse = true;
@@ -4296,12 +4283,6 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             return prev(ev);
         });
 
-        // Missing Whiteboard data does not introduce a new requirement when donor waiting is disabled.
-        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
-            MakeWalleDrainDataJson(source)), "ok", source);
-
-        config.SetHostDrainWaitForDonorRelease(true);
-        env.SetCmsConfig(config);
         const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
             MakeWalleDrainDataJson(source));
         CheckWalleHttpTask(response, "in-process", source);

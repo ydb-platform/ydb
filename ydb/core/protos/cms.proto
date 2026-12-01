@@ -534,14 +534,9 @@ message TCmsConfig {
     // Time after a state storage replica starts before other rings may be restarted, in microseconds.
     optional uint64 StateStorageRestartCooldown = 10 [default = 120000000];
     // Allow CMS to grant host maintenance without waiting for static VDisks to move.
-    // Waiting for static group donors is controlled by HostDrainWaitForDonorRelease.
+    // Still waits for donors from static groups to be released.
     // Only affects host requests with EvictVDisks=true.
     optional bool HostDrainAllowStaticToRemain = 11 [default = false];
-    // Require CMS to wait for all donors to be released before granting host maintenance.
-    // Includes donors from static groups.
-    // Waits if Whiteboard information for the host's VDisks is missing or incomplete.
-    // Only affects host requests with EvictVDisks=true.
-    optional bool HostDrainWaitForDonorRelease = 12 [default = false];
 }
 
 message TPDiskID {

@@ -288,7 +288,6 @@ struct TCmsConfig {
     NKikimrCms::TLimits TenantLimits;
     NKikimrCms::TLimits ClusterLimits;
     bool HostDrainAllowStaticToRemain = false;
-    bool HostDrainWaitForDonorRelease = false;
     TCmsSentinelConfig SentinelConfig;
     TCmsLogConfig LogConfig;
 
@@ -309,7 +308,6 @@ struct TCmsConfig {
         config.MutableTenantLimits()->CopyFrom(TenantLimits);
         config.MutableClusterLimits()->CopyFrom(ClusterLimits);
         config.SetHostDrainAllowStaticToRemain(HostDrainAllowStaticToRemain);
-        config.SetHostDrainWaitForDonorRelease(HostDrainWaitForDonorRelease);
         SentinelConfig.Serialize(*config.MutableSentinelConfig());
         LogConfig.Serialize(*config.MutableLogConfig());
     }
@@ -323,7 +321,6 @@ struct TCmsConfig {
         TenantLimits.CopyFrom(config.GetTenantLimits());
         ClusterLimits.CopyFrom(config.GetClusterLimits());
         HostDrainAllowStaticToRemain = config.GetHostDrainAllowStaticToRemain();
-        HostDrainWaitForDonorRelease = config.GetHostDrainWaitForDonorRelease();
         SentinelConfig.Deserialize(config.GetSentinelConfig());
         LogConfig.Deserialize(config.GetLogConfig());
     }

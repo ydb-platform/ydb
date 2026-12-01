@@ -1125,6 +1125,355 @@ void AssertReadMessage(
 }
 
 Y_UNIT_TEST(RejectForwardedWriteFromStoppedMirrorer) {
+<<<<<<< HEAD
+=======
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    TActorId tablet;
+    auto init = tc.Runtime->AddObserver<TEvPQ::TEvInitComplete>([&](auto& ev) {
+        tablet = ev->Recipient;
+    });
+    TActorId mirrorer;
+    auto credentials = tc.Runtime->AddObserver<TEvPQ::TEvInitCredentials>([&](auto& ev) {
+        mirrorer = ev->Sender;
+        ev.Reset();
+    });
+
+    auto config = MakePQTabletConfig({.partitions = 1, .writeSpeed = 50_MB}, {}, *tc.Runtime, 1);
+    auto applyConfig = [&] {
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
+        tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    };
+    config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+    applyConfig();
+    UNIT_ASSERT(tablet && mirrorer);
+    const auto oldMirrorer = mirrorer;
+
+    auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+    request->FromMirrorer = true;
+    auto* partition = request->Record.MutablePartitionRequest();
+    partition->SetPartition(0);
+    partition->SetMessageNo(0);
+    partition->SetCmdWriteOffset(0);
+    auto* message = partition->AddCmdWrite();
+    message->SetSeqNo(1);
+    message->SetDisableDeduplication(true);
+    message->SetLogicalMessageCount(1);
+    message->SetData("payload");
+    TBlockEvents<TEvPQ::TEvWrite> writes(*tc.Runtime);
+    tc.Runtime->Send(tablet, oldMirrorer, request.Release());
+    tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(writes.size(), 1);
+
+    config.SetVersion(2);
+    config.MutablePartitionConfig()->ClearMirrorFrom();
+    applyConfig();
+    config.SetVersion(3);
+    config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+    applyConfig();
+    UNIT_ASSERT_UNEQUAL(mirrorer, oldMirrorer);
+
+    TBlockEvents<TEvPQ::TEvError> errors(*tc.Runtime);
+    writes.Stop().Unblock();
+    tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(errors.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(errors.front()->Get()->Error, "Mirroring has stopped");
+    errors.Stop().Unblock();
+    PQGetPartInfo(0, 0, tc);
+}
+
+void ReadAndAssertBatchAwareMessages(
+    TTestContext& tc,
+    const TVector<TExpectedReadMessage>& expected,
+    ui64 endOffset)
+{
+    size_t readIdx = 0;
+    while (readIdx < expected.size()) {
+        const ui64 offset = expected[readIdx].Offset;
+        auto readSettings = MakeBatchAwareReadSettings(
+            offset,
+            static_cast<ui32>(endOffset - offset));
+
+        const auto readResult = CmdReadAndGetResult(readSettings, tc);
+        UNIT_ASSERT_C(readResult.ResultSize() > 0,
+            "read returned no messages at offset " << offset);
+        UNIT_ASSERT_C(readIdx + readResult.ResultSize() <= expected.size(),
+            "read returned more physical messages than expected at offset " << offset);
+
+        for (ui32 i = 0; i < readResult.ResultSize(); ++i) {
+            AssertReadMessage(readResult.GetResult(i), expected[readIdx + i]);
+        }
+
+        readIdx += readResult.ResultSize();
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(readIdx, expected.size());
+}
+
+size_t FindExpectedMessageForOffset(const TVector<TExpectedReadMessage>& expected, ui64 offset) {
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const auto& msg = expected[i];
+        const ui64 nextOffset = msg.Offset + msg.LogicalMessageCount;
+        if (msg.Offset <= offset && offset < nextOffset) {
+            return i;
+        }
+    }
+
+    UNIT_FAIL("offset " << offset << " is not covered by expected messages");
+    return 0;
+}
+
+TExpectedReadMessage MakeExpectedMessage(ui64 offset, ui64 logicalMessageCount, size_t dataSize, char fill) {
+    return {
+        .SeqNo = offset + 1,
+        .LogicalMessageCount = logicalMessageCount,
+        .Offset = offset,
+        .Data = TString(dataSize, fill),
+    };
+}
+
+void WriteBatchedMessage(
+    TTestContext& tc,
+    const TString& sourceId,
+    const TExpectedReadMessage& msg)
+{
+    CmdWriteBatched(
+        0,
+        sourceId,
+        msg.SeqNo,
+        msg.Data,
+        msg.LogicalMessageCount,
+        tc,
+        static_cast<i64>(msg.Offset));
+}
+
+void WritePlainMessage(
+    TTestContext& tc,
+    const TString& sourceId,
+    const TExpectedReadMessage& msg)
+{
+    CmdWrite(
+        0,
+        sourceId,
+        {{msg.SeqNo, msg.Data}},
+        tc,
+        false,
+        {},
+        false,
+        "",
+        -1,
+        static_cast<i64>(msg.Offset));
+}
+
+struct TTransactionalOwnership {
+    TString OwnerCookie;
+    TActorId Pipe;
+    ui32 SupportivePartition = 0;
+};
+
+TTransactionalOwnership CreateTransactionalOwnership(
+    TTestContext& tc,
+    const TWriteId& writeId,
+    ui64 cookie = 123)
+{
+    auto pipe = tc.Runtime->ConnectToPipe(
+        tc.TabletId,
+        tc.Edge,
+        0,
+        GetPipeConfigWithRetries());
+
+    auto event = MakeHolder<TEvPersQueue::TEvRequest>();
+    auto* request = event->Record.MutablePartitionRequest();
+    request->SetTopic("/topic");
+    request->SetPartition(0);
+    request->SetCookie(cookie);
+    request->SetNeedSupportivePartition(true);
+    SetWriteId(*request, writeId);
+    ActorIdToProto(pipe, request->MutablePipeClient());
+
+    auto* cmdGetOwnership = request->MutableCmdGetOwnership();
+    cmdGetOwnership->SetOwner("default");
+    cmdGetOwnership->SetForce(true);
+
+    tc.Runtime->SendToPipe(
+        tc.TabletId,
+        tc.Edge,
+        event.Release(),
+        0,
+        GetPipeConfigWithRetries(),
+        pipe);
+
+    TAutoPtr<IEventHandle> handle;
+    auto* response = tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvResponse>(handle);
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), NMsgBusProxy::MSTATUS_OK);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response->Record.GetErrorCode()), static_cast<int>(NPersQueue::NErrorCode::OK));
+    UNIT_ASSERT(response->Record.GetPartitionResponse().HasCmdGetOwnershipResult());
+
+    const auto& result = response->Record.GetPartitionResponse().GetCmdGetOwnershipResult();
+    UNIT_ASSERT(result.HasOwnerCookie());
+    UNIT_ASSERT(result.HasSupportivePartition());
+
+    return {
+        .OwnerCookie = result.GetOwnerCookie(),
+        .Pipe = pipe,
+        .SupportivePartition = static_cast<ui32>(result.GetSupportivePartition()),
+    };
+}
+
+void WriteTransactionalBatchedMessage(
+    TTestContext& tc,
+    const TTransactionalOwnership& ownership,
+    const TWriteId& writeId,
+    const TString& sourceId,
+    const TExpectedReadMessage& msg,
+    ui32 messageNo)
+{
+    auto event = MakeHolder<TEvPersQueue::TEvRequest>();
+    auto* request = event->Record.MutablePartitionRequest();
+    request->SetTopic("/topic");
+    request->SetPartition(0);
+    request->SetCookie(messageNo);
+    request->SetOwnerCookie(ownership.OwnerCookie);
+    request->SetMessageNo(messageNo);
+    SetWriteId(*request, writeId);
+    ActorIdToProto(ownership.Pipe, request->MutablePipeClient());
+
+    auto* cmdWrite = request->AddCmdWrite();
+    cmdWrite->SetSourceId(sourceId);
+    cmdWrite->SetSeqNo(msg.SeqNo);
+    cmdWrite->SetData(msg.Data);
+    cmdWrite->SetCreateTimeMS(TInstant::Now().MilliSeconds());
+    cmdWrite->SetUncompressedSize(msg.Data.size());
+    cmdWrite->SetLogicalMessageCount(msg.LogicalMessageCount);
+    cmdWrite->SetMaxSeqNo(msg.SeqNo + msg.LogicalMessageCount - 1);
+    cmdWrite->SetIgnoreQuotaDeadline(true);
+
+    tc.Runtime->SendToPipe(
+        tc.TabletId,
+        tc.Edge,
+        event.Release(),
+        0,
+        GetPipeConfigWithRetries(),
+        ownership.Pipe);
+
+    TAutoPtr<IEventHandle> handle;
+    auto* response = tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvResponse>(handle);
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), NMsgBusProxy::MSTATUS_OK);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response->Record.GetErrorCode()), static_cast<int>(NPersQueue::NErrorCode::OK));
+    UNIT_ASSERT(response->Record.HasPartitionResponse());
+    UNIT_ASSERT(response->Record.GetPartitionResponse().HasCookie());
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetPartitionResponse().GetCookie(), messageNo);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetPartitionResponse().CmdWriteResultSize(), 1);
+}
+
+void ProposeTopicWriteTransaction(
+    TTestContext& tc,
+    const TWriteId& writeId,
+    ui32 supportivePartition,
+    ui64 txId)
+{
+    auto event = MakeHolder<TEvPersQueue::TEvProposeTransactionBuilder>();
+    ActorIdToProto(tc.Edge, event->Record.MutableSourceActor());
+    event->Record.SetTxId(txId);
+
+    auto* body = event->Record.MutableData();
+    body->AddSendingShards(tc.TabletId);
+    body->AddReceivingShards(tc.TabletId);
+    body->SetImmediate(false);
+    SetWriteId(*body, writeId);
+
+    auto* operation = body->MutableOperations()->Add();
+    operation->SetPartitionId(0);
+    operation->SetPath("/topic");
+    operation->MutableWrite()->MutableTopic()->SetSupportivePartition(supportivePartition);
+
+    tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries());
+}
+
+void WaitProposeTransactionResult(
+    TTestContext& tc,
+    ui64 txId,
+    NKikimrPQ::TEvProposeTransactionResult::EStatus status)
+{
+    TAutoPtr<IEventHandle> handle;
+    auto* event = tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvProposeTransactionResult>(handle);
+    UNIT_ASSERT(event);
+    UNIT_ASSERT(event->Record.HasTxId());
+    UNIT_ASSERT_VALUES_EQUAL(event->Record.GetTxId(), txId);
+    UNIT_ASSERT(event->Record.HasStatus());
+    UNIT_ASSERT_EQUAL_C(
+        event->Record.GetStatus(),
+        status,
+        "expected " << NKikimrPQ::TEvProposeTransactionResult_EStatus_Name(status)
+            << ", got " << NKikimrPQ::TEvProposeTransactionResult_EStatus_Name(event->Record.GetStatus()));
+}
+
+void SendPlanStep(TTestContext& tc, ui64 step, ui64 txId)
+{
+    auto event = MakeHolder<TEvTxProcessing::TEvPlanStep>();
+    event->Record.SetStep(step);
+    auto* tx = event->Record.AddTransactions();
+    tx->SetTxId(txId);
+    ActorIdToProto(tc.Edge, tx->MutableAckTo());
+
+    tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries());
+}
+
+void WaitPlanStepAck(TTestContext& tc, ui64 step, ui64 txId)
+{
+    TAutoPtr<IEventHandle> handle;
+    auto* event = tc.Runtime->GrabEdgeEvent<TEvTxProcessing::TEvPlanStepAck>(handle);
+    UNIT_ASSERT(event);
+    UNIT_ASSERT(event->Record.HasStep());
+    UNIT_ASSERT_VALUES_EQUAL(event->Record.GetStep(), step);
+    UNIT_ASSERT_VALUES_EQUAL(event->Record.TxIdSize(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(event->Record.GetTxId(0), txId);
+}
+
+void WaitPlanStepAccepted(TTestContext& tc, ui64 step)
+{
+    TAutoPtr<IEventHandle> handle;
+    auto* event = tc.Runtime->GrabEdgeEvent<TEvTxProcessing::TEvPlanStepAccepted>(handle);
+    UNIT_ASSERT(event);
+    UNIT_ASSERT(event->Record.HasStep());
+    UNIT_ASSERT_VALUES_EQUAL(event->Record.GetStep(), step);
+}
+
+void CommitTopicWriteTransaction(
+    TTestContext& tc,
+    const TWriteId& writeId,
+    ui32 supportivePartition,
+    ui64 txId,
+    ui64 step)
+{
+    ProposeTopicWriteTransaction(tc, writeId, supportivePartition, txId);
+    WaitProposeTransactionResult(tc, txId, NKikimrPQ::TEvProposeTransactionResult::PREPARED);
+    SendPlanStep(tc, step, txId);
+    WaitProposeTransactionResult(tc, txId, NKikimrPQ::TEvProposeTransactionResult::COMPLETE);
+    WaitPlanStepAck(tc, step, txId);
+    WaitPlanStepAccepted(tc, step);
+}
+
+void CancelTopicWriteTransaction(
+    TTestContext& tc,
+    const TWriteId& writeId,
+    ui32 supportivePartition,
+    ui64 txId)
+{
+    ProposeTopicWriteTransaction(tc, writeId, supportivePartition, txId);
+    WaitProposeTransactionResult(tc, txId, NKikimrPQ::TEvProposeTransactionResult::PREPARED);
+
+    auto event = MakeHolder<TEvPersQueue::TEvCancelTransactionProposal>(txId);
+    tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries());
+}
+
+// Write many topic batches with different logical counts and payload sizes, compact them,
+// restart the tablet, and verify that a batch-aware reader sees every physical batch intact.
+Y_UNIT_TEST(BatchedMessagesManyShapesCompactionReadAll) {
+>>>>>>> 63517c41eb9 ([KIKIMR-27673] [3/7] Reject writes and consumer offsets from a stopped mirrorer (#61428))
     TTestContext tc;
     TFinalizer finalizer(tc);
     tc.Prepare();
@@ -1207,7 +1556,14 @@ void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
             mirrorer = ev->Sender;
             ev.Reset();
         });
+<<<<<<< HEAD
         PQTabletPrepare({.partitions = 1, .specVersion = 2, .writeSpeed = 50_MB, .MirrorConsumerOffsets = true}, {{"user1", true}}, tc);
+=======
+        auto config = MakePQTabletConfig({.partitions = 1, .writeSpeed = 50_MB},
+            {{.Name = "user1", .Important = true}}, *tc.Runtime, 2);
+        config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
+>>>>>>> 63517c41eb9 ([KIKIMR-27673] [3/7] Reject writes and consumer offsets from a stopped mirrorer (#61428))
         tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT(mirrorer);
         constexpr ui64 mirroredOffset = 1000;
@@ -1220,7 +1576,13 @@ void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
         tc.Runtime->SimulateSleep(TDuration::Seconds(1));
         PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
 
+<<<<<<< HEAD
         PQTabletPrepare({.partitions = 1, .specVersion = 3, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+=======
+        config.SetVersion(3);
+        config.MutablePartitionConfig()->ClearMirrorFrom();
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
+>>>>>>> 63517c41eb9 ([KIKIMR-27673] [3/7] Reject writes and consumer offsets from a stopped mirrorer (#61428))
         PQTabletRestart(tc);
         PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
 

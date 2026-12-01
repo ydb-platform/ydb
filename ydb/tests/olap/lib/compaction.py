@@ -140,6 +140,7 @@ def force_datashard_compact_sdk(driver, tables: list[str], timeout: float):
             request.compact.max_shards_in_flight = 1000
             operation = driver(request, _apis.TableService.Stub, _apis.TableService.AlterTable,
                                settings=request_settings(table), preferred_endpoint=session._state.endpoint).operation
+            operation_id = operation.id
             while not operation.ready:
                 issues._process_response(operation)
                 if not operation.id:
@@ -148,7 +149,19 @@ def force_datashard_compact_sdk(driver, tables: list[str], timeout: float):
                 operation = driver(_apis.ydb_operation.GetOperationRequest(id=operation.id),
                                    _apis.OperationService.Stub, _apis.OperationService.GetOperation,
                                    settings=request_settings(table)).operation
-            issues._process_response(operation)
+            try:
+                issues._process_response(operation)
+            finally:
+                if operation_id:
+                    try:
+                        response = driver(_apis.ydb_operation.ForgetOperationRequest(id=operation_id),
+                                          _apis.OperationService.Stub, _apis.OperationService.ForgetOperation,
+                                          settings=ydb.BaseRequestSettings().with_timeout(5))
+                        issues._process_response(response)
+                    except issues.NotFound:
+                        pass  # The server may already have removed the operation.
+                    except Exception:
+                        logging.warning('Could not forget compaction operation %s for %s', operation_id, table, exc_info=True)
 
 
 def column_compaction_query(tables):

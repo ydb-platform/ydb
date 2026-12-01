@@ -805,3 +805,83 @@ def test_short_process_reports_timeout_with_partial_output():
     result = execute_command('localhost', "printf out; printf err >&2; exec sleep 10",
                              raise_on_timeout=False, timeout=1, capture_with_pipes=True)
     assert result == ExecutionResult('out', 'err', True, None)
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_query_table_selection_spans_resource_parts(monkeypatch, tmp_path, missing):
+    from ydb.tests.olap.lib import fill_tables
+
+    suite = tmp_path / 'suite'
+    (suite / 'init').mkdir(parents=True)
+    (suite / 'init' / 'schema.sql').write_text('schema')
+    part_tables = ['orders', 'unselected' if missing else 'customer', 'unselected']
+    imports = []
+    initialized = []
+
+    def execute(host, command, **options):
+        if command[:2] == ['ya', 'download']:
+            if command[-1] != '--help':
+                table = Path(command[-2]) / part_tables[int(command[-1].split(':')[1])]
+                table.mkdir(parents=True)
+                (table / 'rows.csv').write_text('1')
+            return ExecutionResult('', '', False, 0)
+        if command[0] == 'ydb':
+            imports.append(command[command.index('--tables') + 1])
+            return ExecutionResult('', '', False, 0)
+        result = subprocess.run(command, check=True, capture_output=True, text=True)
+        return ExecutionResult(result.stdout, result.stderr, False, 0)
+
+    monkeypatch.setattr(fill_tables, 'execute_command', execute)
+    monkeypatch.setattr(fill_tables, 'find_resources', lambda workload, count: [
+        {'id': index, 'multifile': True} for index in range(count)
+    ])
+    filler = TableFiller('ydb', resource_parts=3)
+    filler.workers = [fill_tables.Worker('localhost', 'grpc://localhost:2135', str(tmp_path / 'worker'), 'ydb', (), False)]
+    monkeypatch.setattr(filler, 'init', lambda dataset: initialized.append(dataset.path))
+    dataset = fill_tables.Dataset('external_a1', 'data', suite_path=str(suite), tables='orders, customer', clear=True)
+    if missing:
+        with pytest.raises(ValueError, match='No import data for data for tables: customer'):
+            filler.fill([dataset], compaction_timeout=0)
+        assert initialized == imports == []
+    else:
+        filler.fill([dataset], compaction_timeout=0)
+        assert initialized == ['data']
+        assert imports == ['orders', 'customer']
+
+
+@pytest.mark.parametrize('success', [True, False])
+def test_sdk_compaction_forgets_terminal_operations(monkeypatch, success):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import compaction
+
+    session = SimpleNamespace(session_id='session', _state=SimpleNamespace(endpoint='worker'))
+    pool = SimpleNamespace(checkout=lambda **kwargs: nullcontext(session))
+    monkeypatch.setattr(compaction.ydb, 'SessionPool', lambda driver: nullcontext(pool))
+    monkeypatch.setattr(compaction.time, 'sleep', lambda delay: None)
+    calls = []
+
+    def driver(request, stub, rpc, **kwargs):
+        calls.append(rpc)
+        if rpc == compaction._apis.TableService.AlterTable:
+            return SimpleNamespace(operation=SimpleNamespace(id='compaction-id', ready=False, success=True))
+        assert request.id == 'compaction-id'
+        if rpc == compaction._apis.OperationService.GetOperation:
+            return SimpleNamespace(operation=SimpleNamespace(id='compaction-id', ready=True, success=success))
+        return SimpleNamespace(success=True)
+
+    def check(response):
+        if not response.success:
+            raise RuntimeError('compaction failed')
+
+    monkeypatch.setattr(compaction.issues, '_process_response', check)
+    if success:
+        compaction.force_datashard_compact_sdk(driver, ['/Root/db/table'], 10)
+    else:
+        with pytest.raises(RuntimeError, match='compaction failed'):
+            compaction.force_datashard_compact_sdk(driver, ['/Root/db/table'], 10)
+    assert calls == [
+        compaction._apis.TableService.AlterTable,
+        compaction._apis.OperationService.GetOperation,
+        compaction._apis.OperationService.ForgetOperation,
+    ]

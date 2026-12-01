@@ -309,7 +309,7 @@ class TableFiller:
         raise ValueError(f'Unsupported import entry on {host}: {path}')
 
     @classmethod
-    def _validate_query_input(cls, host, suite_path, tables):
+    def _validate_query_input(cls, host, suite_path, tables, *, multipart=False):
         import_path = Path(suite_path) / 'import'
         selected = {table for table in re.split('[, ]+', tables) if table}
         available = set()
@@ -321,6 +321,8 @@ class TableFiller:
                 continue
             if cls._validate_import_entry(host, kind, size, path):
                 available.add(table)
+        if multipart and selected:
+            return available
         missing = selected - available
         if missing:
             raise ValueError(f'No import data on {host} in {import_path} for tables: {", ".join(sorted(missing))}')
@@ -364,10 +366,14 @@ class TableFiller:
             command += ['files', '--input', data_path]
         else:
             suite_path = self._stage_query_suite(dataset.suite_path, data_path, directory, host, worker.remote)
-            tables = self._validate_query_input(host, suite_path, dataset.tables)
+            tables = self._validate_query_input(host, suite_path, dataset.tables, multipart=count > 1)
             command += ['--suite-path', suite_path]
-        if dataset.tables:
-            command += ['--tables', dataset.tables]
+        if dataset.table_selectors:
+            if dataset.command[1] == 'query':
+                if tables:
+                    command += ['--tables', ','.join(sorted(tables))]
+            else:
+                command += ['--tables', dataset.tables]
         command += ['--state', f'{directory}/state.json']
         return command, directory, tables
 
@@ -432,6 +438,8 @@ class TableFiller:
             # Keep one active import per worker for this dataset, even when there are more resource parts.
             def import_parts(worker_index, worker):
                 for part in range(worker_index, count, len(self.workers)):
+                    if prepared is not None and dataset.command[1] == 'query' and not prepared[part][2]:
+                        continue
                     options = {'prepared': prepared[part]} if prepared is not None else {}
                     self._import_part(dataset, worker, index, part, count, resources[part] if resources else None, **options)
 
@@ -589,6 +597,13 @@ class TableFiller:
                 ]
             # Validate every replacement before any dataset can be cleared.
             prepared = {index: [job.result() for job in jobs] for index, jobs in preparation.items()}
+            imported_tables = {index: set().union(*(part[2] for part in parts)) for index, parts in prepared.items()}
+            for index, available in imported_tables.items():
+                dataset = datasets[index]
+                if dataset.command[1] == 'query':
+                    missing = dataset.table_selectors - available
+                    if missing:
+                        raise ValueError(f'No import data for {dataset.path} for tables: {", ".join(sorted(missing))}')
             jobs = []
             for index, dataset in enumerate(datasets):
                 if initialize:
@@ -602,9 +617,8 @@ class TableFiller:
             if compaction_timeout:
                 jobs = []
                 for index, dataset in enumerate(datasets):
-                    imported_tables = set().union(*(part[2] for part in prepared.get(index, ())))
                     jobs.append(executor.submit(self._wait_compaction, dataset, compaction_timeout, datashard_compaction,
-                                                imported_tables=imported_tables))
+                                                imported_tables=imported_tables.get(index)))
                 for job in jobs:
                     job.result()
 

@@ -3,6 +3,7 @@
 #include "global_write_txs.h"
 #include "logging.h"
 #include "nodes_manager.h"
+#include "partition_split_merge_transitions.h"
 #include "private_events.h"
 #include "public_events.h"
 #include "replication.h"
@@ -201,6 +202,7 @@ private:
     void StopWorker(ui32 nodeId, const TWorkerId& id);
     void RemoveWorker(const TWorkerId& id, const TActorContext& ctx);
     bool MaybeRemoveWorker(const TWorkerId& id, const TActorContext& ctx);
+    void RemoveParentsWithReadyChildren(const TActorContext& ctx);
     TReplication::ITarget* FindTarget(const TWorkerId& id) const;
     bool IsHeartbeatParticipant(const TWorkerId& id) const;
     size_t CountHeartbeatParticipants() const;
@@ -357,6 +359,7 @@ private:
     THashSet<TWorkerId> BootQueue;
     THashSet<std::pair<TWorkerId, ui32>> StopQueue;
     THashSet<TWorkerId> RemoveQueue;
+    TPartitionSplitMergeTransitions SplitMergeTransitions;
 
     bool ProcessQueuesScheduled = false;
     static constexpr ui32 ProcessBatchLimit = 100;
@@ -389,6 +392,7 @@ private:
     THashSet<TWorkerId> WorkersWithHeartbeat;
     TMap<TRowVersion, THashSet<TWorkerId>> WorkersByHeartbeat;
     THashMap<TWorkerId, TRowVersion> PendingHeartbeats;
+    bool PendingRecheck = false;
     bool ProcessHeartbeatsInFlight = false;
     ui64 CommittingTxId = 0;
     THashMap<ui64, std::pair<ui64, ui64>> SchemaTargetFlushes;

@@ -183,55 +183,13 @@ bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
 
 } // namespace
 
-bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
-        bool tieringPolicySpecified,
+bool PrepareTieringPolicy(TPartitionConfig& config,
         const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
         const TMap<ui32, TTableInfo::TColumn>& alterColumns,
         const THashMap<TString, ui32>& colName2Id, TString& errDescr) {
-    TTieringPolicySettings policy;
     if (config.HasTieringPolicy()) {
-        policy.CopyFrom(config.GetTieringPolicy());
-    }
-    bool resolved = false;
-    if (ttl && ttl->HasEnabled()) {
-        const auto& settings = ttl->GetEnabled();
-        TTieringPolicySettings fromTtl;
-        fromTtl.SetColumnName(settings.GetColumnName());
-        fromTtl.SetUnit(settings.GetColumnUnit());
-        // TTL actions are ordered by increasing age. The predicate selects the
-        // first matching rule, so its relative offsets must decrease.
-        for (auto it = settings.GetTiers().rbegin(); it != settings.GetTiers().rend(); ++it) {
-            if (!it->HasMoveToTier()) {
-                continue;
-            }
-            auto* rule = fromTtl.AddRules();
-            rule->SetTierName(it->GetMoveToTier().GetTierName());
-            auto* range = rule->AddRanges();
-            range->MutableTo()->SetRelativeOffsetUs(TDuration::Seconds(it->GetApplyAfterSeconds()).MicroSeconds());
-            range->SetToInclusive(true);
-        }
-        if (fromTtl.RulesSize()) {
-            if (!ResolveTieringPolicy(fromTtl, config, sourceColumns, alterColumns, colName2Id, errDescr)) {
-                return false;
-            }
-            if (config.HasTieringPolicy() && tieringPolicySpecified) {
-                if (!ResolveTieringPolicy(policy, config, sourceColumns, alterColumns, colName2Id, errDescr)) {
-                    return false;
-                }
-                if (NTable::TieringPolicyFromProto(policy) != NTable::TieringPolicyFromProto(fromTtl)) {
-                    errDescr = "TTL settings and partition config specify different tiering policies";
-                    return false;
-                }
-            }
-            policy.Swap(&fromTtl);
-            resolved = true;
-        }
-    }
-    if (config.HasTieringPolicy() || policy.RulesSize()) {
-        if (!resolved && !ResolveTieringPolicy(policy, config, sourceColumns, alterColumns, colName2Id, errDescr)) {
-            return false;
-        }
-        config.MutableTieringPolicy()->CopyFrom(policy);
+        return ResolveTieringPolicy(*config.MutableTieringPolicy(), config,
+            sourceColumns, alterColumns, colName2Id, errDescr);
     }
     return true;
 }

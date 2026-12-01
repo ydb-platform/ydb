@@ -73,9 +73,6 @@ namespace NKikimr {
 namespace NSchemeShard {
 using namespace NTableIndex;
 
-// DELETE schedules conditional erases; MOVE-only settings are handled by compaction.
-bool IsDeleteTtlEnabled(const NKikimrSchemeOp::TTTLSettings& ttl);
-
 class TSchemeShard;
 
 struct TForceShardSplitSettings {
@@ -1056,9 +1053,7 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
 
     bool HasTTLSettings() const { return TableDescription.HasTTLSettings(); }
     const NKikimrSchemeOp::TTTLSettings& TTLSettings() const { return TableDescription.GetTTLSettings(); }
-    bool IsTTLEnabled() const {
-        return IsDeleteTtlEnabled(TTLSettings());
-    }
+    bool IsTTLEnabled() const { return HasTTLSettings() && TTLSettings().HasEnabled(); }
 
     NKikimrSchemeOp::TTTLSettings& MutableTTLSettings() {
         TTLColumnId.Clear();
@@ -4874,10 +4869,7 @@ struct TTestShardSetInfo : public TSimpleRefCount<TTestShardSetInfo> {
 };
 
 // Resolve request names and validate the policy against the final table schema.
-// tieringPolicySpecified distinguishes an explicit replacement from inheritance.
 bool PrepareTieringPolicy(NKikimrSchemeOp::TPartitionConfig& config,
-    const NKikimrSchemeOp::TTTLSettings* ttl,
-    bool tieringPolicySpecified,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
     const THashMap<TString, ui32>& colName2Id,
@@ -4887,7 +4879,7 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
     const THashMap<TString, ui32>& colName2Id,
-    const TSubDomainInfo& subDomain, bool disablePgCompatibility, bool enableDataTiering, TString& errStr);
+    const TSubDomainInfo& subDomain, bool disablePgCompatibility, TString& errStr);
 
 /**
  * Check if the given detailed metrics settings (for a table) are valid.

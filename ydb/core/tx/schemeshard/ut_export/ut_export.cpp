@@ -2345,7 +2345,7 @@ namespace {
 } // anonymous
 
 Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
-    Y_UNIT_TEST(DescribeProjectsTieringButDumpAndExportRejectIt) {
+    Y_UNIT_TEST(DescribeAcceptsTieringButDumpAndExportRejectIt) {
         Env();
         Runtime().GetAppData().FeatureFlags.SetEnableDataTiering(true);
         Runtime().GetAppData().FeatureFlags.SetEnableFsBackups(true);
@@ -2372,15 +2372,6 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
                 }
             })",
             "",
-            R"(TTLSettings { Enabled {
-                ColumnName: "created"
-                Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "archive" } }
-            } })",
-            R"(TTLSettings { Enabled {
-                ColumnName: "created"
-                Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "archive" } }
-                Tiers { ApplyAfterSeconds: 86400 Delete {} }
-            } })",
         };
         TTempDir exportDir;
         for (size_t i = 0; i < policies.size(); ++i) {
@@ -2393,14 +2384,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
                     Columns { Name: "created" Type: "Timestamp" }
                     KeyColumnNames: ["key"]
                     PartitionConfig { Tiers { Name: "archive" Id: 42 }
-                )";
-            if (i == 0) {
-                schema << policies[i];
-            }
-            schema << "} ";
-            if (i != 0) {
-                schema << policies[i];
-            }
+                )" << policies[i] << "} ";
             TestCreateTable(Runtime(), ++txId, "/MyRoot", schema);
             Env().TestWaitNotification(Runtime(), txId);
 
@@ -2409,10 +2393,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
             Ydb::Table::DescribeTableResult table;
             UNIT_ASSERT(response.operation().result().UnpackTo(&table));
             UNIT_ASSERT_VALUES_EQUAL(table.columns_size(), 2);
-            UNIT_ASSERT_VALUES_EQUAL(table.has_ttl_settings(), i == 3);
-            if (i == 3) {
-                UNIT_ASSERT_VALUES_EQUAL(table.ttl_settings().date_type_column().expire_after_seconds(), 86400);
-            }
+            UNIT_ASSERT(!table.has_ttl_settings());
             const auto dump = describe(path, true);
             UNIT_ASSERT_VALUES_EQUAL_C(dump.operation().status(), Ydb::StatusIds::UNSUPPORTED, dump.DebugString());
             UNIT_ASSERT_STRING_CONTAINS(dump.DebugString(), "data tiering settings is not supported");

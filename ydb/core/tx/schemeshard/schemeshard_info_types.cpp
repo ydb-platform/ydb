@@ -866,9 +866,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 errStr = Sprintf("Duplicate drop column: %s", colName.data());
                 return nullptr;
             }
-            // Explicit TTL settings are validated against the resulting columns below.
-            if (!op.HasTTLSettings() && source->IsTTLEnabled()
-                && source->TTLSettings().GetEnabled().GetColumnName() == colName) {
+            if (source->TTLSettings().HasEnabled() && source->TTLSettings().GetEnabled().GetColumnName() == colName) {
                 errStr = Sprintf("Can't drop TTL column: '%s', disable TTL first ", colName.data());
                 return nullptr;
             }
@@ -918,57 +916,25 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     }
 
     if (op.HasTTLSettings()) {
-        if (IsDeleteTtlEnabled(op.GetTTLSettings())) {
-            for (const auto& indexDescription : op.GetTableIndexes()) {
-                if (!DoesIndexSupportTTL(indexDescription.GetType())) {
-                    errStr = TStringBuilder() << "Table with " << indexDescription.GetType() << " index doesn't support TTL";
-                    return nullptr;
-                }
+        for (const auto& indexDescription : op.GetTableIndexes()) {
+            if (!DoesIndexSupportTTL(indexDescription.GetType())) {
+                errStr = TStringBuilder() << "Table with " << indexDescription.GetType() << " index doesn't support TTL";
+                return nullptr;
             }
         }
 
         const auto& ttl = op.GetTTLSettings();
 
         if (!ValidateTtlSettings(ttl, sourceColumns, alterData->Columns,
-                colName2Id, subDomain, featureFlags.DisablePgCompatibility, featureFlags.EnableDataTiering, errStr)) {
+                colName2Id, subDomain, featureFlags.DisablePgCompatibility, errStr)) {
             return nullptr;
-        }
-
-        if (source && source->PartitionConfig().HasTieringPolicy()) {
-            const bool hadMoveActions = AnyOf(source->TTLSettings().GetEnabled().GetTiers(),
-                [](const auto& tier) { return tier.HasMoveToTier(); });
-            const bool hasMoveActions = AnyOf(ttl.GetEnabled().GetTiers(),
-                [](const auto& tier) { return tier.HasMoveToTier(); });
-            if (hadMoveActions && !hasMoveActions && !tieringPolicySpecified && !changesTieringPolicy) {
-                errStr = "Cannot reset an active tiering policy";
-                return nullptr;
-            }
         }
         alterData->TableDescriptionFull->MutableTTLSettings()->CopyFrom(ttl);
     }
 
-    if (!PrepareTieringPolicy(alterData->PartitionConfigFull(), op.HasTTLSettings() ? &op.GetTTLSettings() : nullptr,
-            tieringPolicySpecified || changesTieringPolicy, sourceColumns,
+    if (!PrepareTieringPolicy(alterData->PartitionConfigFull(), sourceColumns,
             alterData->Columns, colName2Id, errStr)) {
         return nullptr;
-    }
-
-    if (source && !op.HasTTLSettings() && (tieringPolicySpecified || changesTieringPolicy)
-        && AnyOf(source->TTLSettings().GetEnabled().GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); })) {
-        // A direct policy replacement supersedes inherited cooling actions.
-        // Preserve DELETE settings independently from the new tiering column.
-        auto* ttl = alterData->TableDescriptionFull->MutableTTLSettings();
-        ttl->CopyFrom(source->TTLSettings());
-        auto* settings = ttl->MutableEnabled();
-        settings->ClearTiers();
-        for (const auto& tier : source->TTLSettings().GetEnabled().GetTiers()) {
-            if (!tier.HasMoveToTier()) {
-                settings->AddTiers()->CopyFrom(tier);
-            }
-        }
-        if (!settings->TiersSize()) {
-            ttl->MutableDisabled();
-        }
     }
 
     // Multi-column statistics.

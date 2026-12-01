@@ -27,7 +27,6 @@ namespace NKikimrSchemeOp {
     class TPartitionConfig;
     class TSequenceDescription;
     class TTableDescription;
-    class TTTLSettings;
 }
 
 namespace NYql{
@@ -62,8 +61,7 @@ enum class EAlterOperationKind {
 struct TPathId;
 
 // The current dump schema cannot represent named tiers or their placement policy.
-bool HasDataTieringSettings(const NKikimrSchemeOp::TPartitionConfig& config,
-    const NKikimrSchemeOp::TTTLSettings& ttl);
+bool HasDataTieringSettings(const NKikimrSchemeOp::TPartitionConfig& config);
 bool HasDataTieringSettings(const NKikimrSchemeOp::TTableDescription& table);
 
 

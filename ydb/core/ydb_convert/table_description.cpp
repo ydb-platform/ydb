@@ -1146,14 +1146,12 @@ void FillColumnDescription(Ydb::Table::ColumnMeta& out, const NKikimrSchemeOp::T
     AddColumn(&out, in);
 }
 
-bool HasDataTieringSettings(const NKikimrSchemeOp::TPartitionConfig& config,
-        const NKikimrSchemeOp::TTTLSettings& ttl) {
-    return config.TiersSize() || config.HasTieringPolicy()
-        || AnyOf(ttl.GetEnabled().GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); });
+bool HasDataTieringSettings(const NKikimrSchemeOp::TPartitionConfig& config) {
+    return config.TiersSize() || config.HasTieringPolicy();
 }
 
 bool HasDataTieringSettings(const NKikimrSchemeOp::TTableDescription& table) {
-    return HasDataTieringSettings(table.GetPartitionConfig(), table.GetTTLSettings());
+    return HasDataTieringSettings(table.GetPartitionConfig());
 }
 
 template <typename TYdbProto>
@@ -1195,28 +1193,9 @@ void FillColumnDescriptionImpl(TYdbProto& out,
     if constexpr (!std::is_same_v<TYdbProto, Ydb::Table::DescribeSystemViewResult>) {
         if (in.HasTTLSettings()) {
             if (in.GetTTLSettings().HasEnabled()) {
-                const auto* ttl = &in.GetTTLSettings().GetEnabled();
-                NKikimrSchemeOp::TTTLSettings::TEnabled publicTtl;
-                if constexpr (std::is_same_v<TYdbProto, Ydb::Table::DescribeTableResult>) {
-                    if (AnyOf(ttl->GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); })) {
-                        // Describe the supported TTL settings until the public API exposes tiers.
-                        // Schema export must continue using the strict conversion below.
-                        publicTtl.CopyFrom(*ttl);
-                        publicTtl.ClearTiers();
-                        for (const auto& tier : ttl->GetTiers()) {
-                            if (!tier.HasMoveToTier()) {
-                                publicTtl.AddTiers()->CopyFrom(tier);
-                            }
-                        }
-                        if (!publicTtl.TiersSize()) {
-                            return;
-                        }
-                        ttl = &publicTtl;
-                    }
-                }
                 Ydb::StatusIds::StatusCode code;
                 TString error;
-                if (!FillTtlSettings(*out.mutable_ttl_settings(), *ttl, code, error)) {
+                if (!FillTtlSettings(*out.mutable_ttl_settings(), in.GetTTLSettings().GetEnabled(), code, error)) {
                     ythrow yexception() << "invalid TTL settings: " << error;
                 }
             }

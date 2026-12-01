@@ -3,7 +3,6 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 
 #include <google/protobuf/util/message_differencer.h>
-#include <google/protobuf/text_format.h>
 
 #include <util/generic/algorithm.h>
 
@@ -78,107 +77,21 @@ const TString CoolingTable = R"(
     PartitionConfig {
         Tiers { Name: "warm" Id: 42 }
         Tiers { Name: "archive" Id: 7 }
+        TieringPolicy {
+            ColumnName: "created" Unit: UNIT_AUTO
+            Rules { TierName: "archive"
+                Ranges { To { RelativeOffsetUs: 7200000000 } ToInclusive: true }
+            }
+            Rules { TierName: "warm"
+                Ranges { To { RelativeOffsetUs: 3600000000 } ToInclusive: true }
+            }
+        }
     }
-    TTLSettings { Enabled {
-        ColumnName: "created"
-        Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "warm" } }
-        Tiers { ApplyAfterSeconds: 7200 MoveToTier { TierName: "archive" } }
-    } }
 )";
 
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
-    Y_UNIT_TEST_FLAG(CopyPolicyOverrideReplacesInheritedCooling, WithDelete) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
-        ui64 txId = 100;
-
-        NKikimrSchemeOp::TTableDescription definition;
-        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(CoolingTable, &definition));
-        definition.MutableColumns(1)->SetType("Uint64");
-        auto* sourceTtl = definition.MutableTTLSettings()->MutableEnabled();
-        sourceTtl->SetColumnUnit(NKikimrSchemeOp::TTTLSettings::UNIT_SECONDS);
-        if (WithDelete) {
-            auto* deletion = sourceTtl->AddTiers();
-            deletion->SetApplyAfterSeconds(86400);
-            deletion->MutableDelete();
-        }
-        TestCreateTable(runtime, ++txId, "/MyRoot", definition.DebugString());
-        env.TestWaitNotification(runtime, txId);
-        const auto source = DescribePath(runtime, "/MyRoot/Table", true);
-        const auto& sourceTable = source.GetPathDescription().GetTable();
-        const auto sourcePolicy = sourceTable.GetPartitionConfig().GetTieringPolicy();
-        const auto* updated = FindIfPtr(sourceTable.GetColumns(),
-            [](const auto& column) { return column.GetName() == "updated"; });
-        UNIT_ASSERT(updated);
-        auto expected = RelativePolicy(updated->GetId());
-        expected.MutableRules()->RemoveLast();
-        UNIT_ASSERT_VALUES_UNEQUAL(expected.GetColumnTag(), sourcePolicy.GetColumnTag());
-
-        const ui64 copyTxId = ++txId;
-        auto request = THolder<TEvSchemeShard::TEvModifySchemeTransaction>(
-            CopyTableRequest(copyTxId, "/MyRoot", "Copy", "/MyRoot/Table"));
-        auto* replacement = request->Record.MutableTransaction(0)->MutableCreateTable()
-            ->MutablePartitionConfig()->MutableTieringPolicy();
-        replacement->CopyFrom(expected);
-        replacement->ClearColumnTag();
-        replacement->SetColumnName("updated");
-        replacement->MutableRules(0)->ClearTierId();
-        replacement->MutableRules(0)->SetTierName("archive");
-        const auto sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.Release());
-        TestModificationResult(runtime, copyTxId);
-        env.TestWaitNotification(runtime, copyTxId);
-        const auto copyShards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Copy");
-        UNIT_ASSERT_VALUES_EQUAL(copyShards.size(), 2);
-
-        const auto checkTtl = [&](const NKikimrSchemeOp::TTableDescription& table) {
-            const auto& ttl = table.GetTTLSettings();
-            if (WithDelete) {
-                UNIT_ASSERT(ttl.HasEnabled());
-                const auto& settings = ttl.GetEnabled();
-                UNIT_ASSERT_VALUES_EQUAL(settings.GetColumnName(), "created");
-                UNIT_ASSERT_VALUES_EQUAL(settings.GetColumnUnit(), NKikimrSchemeOp::TTTLSettings::UNIT_SECONDS);
-                UNIT_ASSERT_VALUES_EQUAL(settings.TiersSize(), 1);
-                UNIT_ASSERT(settings.GetTiers(0).HasDelete());
-                UNIT_ASSERT_VALUES_EQUAL(settings.GetTiers(0).GetApplyAfterSeconds(), 86400);
-                const auto expiry = GetExpireAfter(settings, true);
-                UNIT_ASSERT_C(expiry.IsSuccess(), expiry.GetErrorMessage());
-                UNIT_ASSERT_VALUES_EQUAL(*expiry, TDuration::Days(1));
-            } else {
-                UNIT_ASSERT(ttl.HasDisabled());
-            }
-        };
-        const auto check = [&] {
-            const auto copied = DescribePath(runtime, "/MyRoot/Copy", true);
-            const auto& table = copied.GetPathDescription().GetTable();
-            CheckPolicy(table.GetPartitionConfig(), expected);
-            checkTtl(table);
-            for (const ui64 shard : copyShards) {
-                const auto local = GetDatashardSchema(runtime, shard, copied.GetPathId());
-                CheckPolicy(local.GetPartitionConfig(), expected);
-                checkTtl(local);
-                CheckLocalPolicy(runtime, shard, expected);
-            }
-            const auto original = DescribePath(runtime, "/MyRoot/Table", true);
-            UNIT_ASSERT_VALUES_EQUAL(original.GetPathDescription().GetTable().GetPartitionConfig().DebugString(),
-                sourceTable.GetPartitionConfig().DebugString());
-            UNIT_ASSERT_VALUES_EQUAL(original.GetPathDescription().GetTable().GetTTLSettings().DebugString(),
-                sourceTable.GetTTLSettings().DebugString());
-            for (const ui64 shard : GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table")) {
-                CheckLocalPolicy(runtime, shard, sourcePolicy);
-            }
-        };
-        check();
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
-        for (const ui64 shard : copyShards) {
-            RebootTablet(runtime, shard, sender);
-        }
-        check();
-    }
-
     Y_UNIT_TEST(CoolingPolicyReachesEveryShardAndSurvivesAlterAndRestart) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -245,10 +158,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
             DropColumns { Name: "created" }
-            TTLSettings { Enabled {
-                ColumnName: "updated"
-                Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "warm" } }
-                Tiers { ApplyAfterSeconds: 10800 MoveToTier { TierName: "archive" } }
+            PartitionConfig { TieringPolicy {
+                ColumnName: "updated" Unit: UNIT_AUTO
+                Rules { TierName: "archive"
+                    Ranges { To { RelativeOffsetUs: 10800000000 } ToInclusive: true }
+                }
+                Rules { TierName: "warm"
+                    Ranges { To { RelativeOffsetUs: 3600000000 } ToInclusive: true }
+                }
             } }
         )");
         env.TestWaitNotification(runtime, txId);
@@ -321,12 +238,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
             Rules { TierName: "archive" Ranges { From { AbsoluteMicros: 50 } To { AbsoluteMicros: 150 } } }
         } })");
         reject(R"(DropColumns { Name: "created" })");
-        reject(R"(TTLSettings { Disabled {} })");
+        reject(R"(PartitionConfig { TieringPolicy {} })");
 
         flags.SetEnableDataTiering(false);
-        reject(R"(TTLSettings { Enabled {
-            ColumnName: "created"
-            Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "warm" } }
+        reject(R"(PartitionConfig { TieringPolicy {
+            ColumnName: "created" Unit: UNIT_AUTO
+            Rules { TierName: "warm"
+                Ranges { To { RelativeOffsetUs: 3600000000 } ToInclusive: true }
+            }
         } })");
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
@@ -340,68 +259,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
         for (const ui64 shard : GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table")) {
             CheckPolicy(GetDatashardSchema(runtime, shard, described.GetPathId()).GetPartitionConfig(), expected);
             CheckLocalPolicy(runtime, shard, expected);
-        }
-    }
-
-    Y_UNIT_TEST(CoolingAndDeleteKeepSeparateThresholds) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
-        ui64 txId = 100;
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint64" }
-            Columns { Name: "created" Type: "Timestamp" }
-            Columns { Name: "updated" Type: "Timestamp" }
-            KeyColumnNames: ["key"]
-            PartitionConfig { Tiers { Name: "archive" Id: 42 } }
-            TTLSettings { Enabled {
-                ColumnName: "created"
-                Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "archive" } }
-                Tiers { ApplyAfterSeconds: 86400 Delete {} }
-            } }
-        )");
-        env.TestWaitNotification(runtime, txId);
-        const auto described = DescribePath(runtime, "/MyRoot/Table", true);
-        const auto& table = described.GetPathDescription().GetTable();
-        const auto& policy = table.GetPartitionConfig().GetTieringPolicy();
-        UNIT_ASSERT_VALUES_EQUAL(policy.RulesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(0).GetTierId(), 42u);
-        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(0).GetRanges(0).GetTo().GetRelativeOffsetUs(), TDuration::Hours(1).MicroSeconds());
-        const auto expireAfter = GetExpireAfter(table.GetTTLSettings().GetEnabled(), true);
-        UNIT_ASSERT_C(expireAfter.IsSuccess(), expireAfter.GetErrorMessage());
-        UNIT_ASSERT_VALUES_EQUAL(*expireAfter, TDuration::Days(1));
-        for (const ui64 shard : GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table")) {
-            const auto local = GetDatashardSchema(runtime, shard, described.GetPathId());
-            CheckPolicy(local.GetPartitionConfig(), policy);
-            CheckLocalPolicy(runtime, shard, policy);
-        }
-
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            DropColumns { Name: "created" }
-            TTLSettings { Enabled {
-                ColumnName: "updated"
-                Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "archive" } }
-                Tiers { ApplyAfterSeconds: 86400 Delete {} }
-            } }
-        )");
-        env.TestWaitNotification(runtime, txId);
-        const auto altered = DescribePath(runtime, "/MyRoot/Table", true);
-        const auto& alteredTable = altered.GetPathDescription().GetTable();
-        const auto* updated = FindIfPtr(alteredTable.GetColumns(),
-            [](const auto& column) { return column.GetName() == "updated"; });
-        UNIT_ASSERT(updated);
-        auto replacement = policy;
-        replacement.SetColumnTag(updated->GetId());
-        CheckPolicy(alteredTable.GetPartitionConfig(), replacement);
-        UNIT_ASSERT_VALUES_EQUAL(alteredTable.ColumnsSize(), 2);
-        const auto deleteAfter = GetExpireAfter(alteredTable.GetTTLSettings().GetEnabled(), true);
-        UNIT_ASSERT_C(deleteAfter.IsSuccess(), deleteAfter.GetErrorMessage());
-        UNIT_ASSERT_VALUES_EQUAL(*deleteAfter, TDuration::Days(1));
-        for (const ui64 shard : GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table")) {
-            CheckPolicy(GetDatashardSchema(runtime, shard, altered.GetPathId()).GetPartitionConfig(), replacement);
-            CheckLocalPolicy(runtime, shard, replacement);
         }
     }
 
@@ -432,12 +289,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
                     StorageConfig { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false }
                 }
                 Tiers { Name: "archive" Id: 7 }
+                TieringPolicy {
+                    ColumnName: "created" Unit: UNIT_AUTO
+                    Rules { TierName: "archive"
+                        Ranges { To { RelativeOffsetUs: 7200000000 } ToInclusive: true }
+                    }
+                    Rules { TierName: "warm"
+                        Ranges { To { RelativeOffsetUs: 3600000000 } ToInclusive: true }
+                    }
+                }
             }
-            TTLSettings { Enabled {
-                ColumnName: "created"
-                Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "warm" } }
-                Tiers { ApplyAfterSeconds: 7200 MoveToTier { TierName: "archive" } }
-            } }
         )");
         env.TestWaitNotification(runtime, txId);
         const auto initial = DescribePath(runtime, "/MyRoot/Table", true);
@@ -511,11 +372,15 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
-            PartitionConfig { DropTiers: "warm" }
-            TTLSettings { Enabled {
-                ColumnName: "created"
-                Tiers { ApplyAfterSeconds: 7200 MoveToTier { TierName: "archive" } }
-            } }
+            PartitionConfig {
+                DropTiers: "warm"
+                TieringPolicy {
+                    ColumnName: "created" Unit: UNIT_AUTO
+                    Rules { TierName: "archive"
+                        Ranges { To { RelativeOffsetUs: 7200000000 } ToInclusive: true }
+                    }
+                }
+            }
         )");
         env.TestWaitNotification(runtime, txId);
         draining = true;
@@ -529,9 +394,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
             CheckPolicy(config, expected);
         }
         check();
-        reject(R"(TTLSettings { Enabled {
-            ColumnName: "created"
-            Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "warm" } }
+        reject(R"(PartitionConfig { TieringPolicy {
+            ColumnName: "created" Unit: UNIT_AUTO
+            Rules { TierName: "warm"
+                Ranges { To { RelativeOffsetUs: 3600000000 } ToInclusive: true }
+            }
         } })");
         reject(R"(PartitionConfig { Tiers { Name: "warm" } })");
         reject(R"(PartitionConfig { Tiers { Name: "replacement" Id: 42 } })");
@@ -587,12 +454,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
                     StorageConfig { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false }
                 }
                 Tiers { Name: "archive" Id: 7 }
+                TieringPolicy {
+                    ColumnName: "created" Unit: UNIT_AUTO
+                    Rules { TierName: "archive"
+                        Ranges { To { RelativeOffsetUs: 7200000000 } ToInclusive: true }
+                    }
+                    Rules { TierName: "warm"
+                        Ranges { To { RelativeOffsetUs: 3600000000 } ToInclusive: true }
+                    }
+                }
             }
-            TTLSettings { Enabled {
-                ColumnName: "created"
-                Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "warm" } }
-                Tiers { ApplyAfterSeconds: 7200 MoveToTier { TierName: "archive" } }
-            } }
         )");
         env.TestWaitNotification(runtime, txId);
 
@@ -624,7 +495,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
         UNIT_ASSERT(updatedTag > static_cast<ui32>(sourceTable.ColumnsSize()));
         UNIT_ASSERT_VALUES_EQUAL(expectedPolicy.GetColumnTag(), updatedTag);
         UNIT_ASSERT(sourceConfig.GetTiers(0).GetDraining());
-        UNIT_ASSERT(sourceTable.GetTTLSettings().HasDisabled());
+        UNIT_ASSERT(!sourceTable.HasTTLSettings());
         const auto sourceShards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(sourceShards.size(), 2);
         const auto sourceLocal = GetDatashardSchema(runtime, sourceShards.front(), source.GetPathId());
@@ -642,7 +513,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
                 [](const auto& column) { return column.GetName() == "updated"; });
             UNIT_ASSERT(copiedUpdated);
             UNIT_ASSERT_VALUES_EQUAL(copiedUpdated->GetId(), updatedTag);
-            UNIT_ASSERT(table.GetTTLSettings().HasDisabled());
+            UNIT_ASSERT(!table.HasTTLSettings());
             CheckPolicy(config, expectedPolicy);
             UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), sourceConfig.TiersSize());
             for (size_t i = 0; i < config.TiersSize(); ++i) {

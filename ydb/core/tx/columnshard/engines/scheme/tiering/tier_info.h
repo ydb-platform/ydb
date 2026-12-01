@@ -232,8 +232,6 @@ public:
             }
             std::shared_ptr<TTierInfo> tierInfo;
             switch (tier.GetActionCase()) {
-                case NKikimrSchemeOp::TTTLSettings_TTier::kMoveToTier:
-                    return TConclusionStatus::Fail("MoveToTier is supported only for row tables");
                 case NKikimrSchemeOp::TTTLSettings_TTier::kDelete:
                     tierInfo = TTierInfo::MakeTtl(TDuration::Seconds(tier.GetApplyAfterSeconds()), ttlColumnName, unitsInSecond);
                     break;

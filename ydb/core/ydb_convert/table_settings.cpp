@@ -730,8 +730,6 @@ bool FillPublicTtlSettingsImpl(Ydb::Table::TtlSettings& out, const TTtl& in, Ydb
             }
 
             switch (inTier.GetActionCase()) {
-            case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kMoveToTier:
-                return bad_request("MoveToTier is not supported by the public TTL API");
             case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kDelete:
                 outTier.mutable_delete_();
                 break;

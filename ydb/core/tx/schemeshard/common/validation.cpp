@@ -81,12 +81,6 @@ bool TTTLValidator::ValidateTiers(const google::protobuf::RepeatedPtrField<NKiki
                 break;
             case NKikimrSchemeOp::TTTLSettings_TTier::kEvictToExternalStorage:
                 break;
-            case NKikimrSchemeOp::TTTLSettings_TTier::kMoveToTier:
-                if (tier.GetMoveToTier().GetTierName().empty()) {
-                    errStr = TStringBuilder() << "Tier " << i << ": missing target tier name";
-                    return false;
-                }
-                break;
             case NKikimrSchemeOp::TTTLSettings_TTier::ACTION_NOT_SET:
                 errStr = TStringBuilder() << "Tier " << i << ": missing Action";
                 return false;

@@ -46,7 +46,7 @@ SHOW CREATE [TABLE|VIEW] <name>;
     - Для представлений: определение посредством команды [CREATE VIEW](create-view.md), а также, если необходимо, выражения, которые были зафиксированы представлением из контекста создания, например, [PRAGMA TablePathPrefix](pragma#table-path-prefix).
     {% endif %}
     {% if feature_federated_queries %}
-    - Для потоковых запросов команда [CREATE STREAMING QUERY](create-streaming-query.md) содержит сохранённый текст запроса и текущие настройки с учётом изменений, внесённых с помощью [ALTER STREAMING QUERY](alter-streaming-query.md).
+    - Для потоковых запросов: команда [CREATE STREAMING QUERY](create-streaming-query.md) содержит сохранённый текст запроса и текущие настройки с учётом изменений, внесённых с помощью [ALTER STREAMING QUERY](alter-streaming-query.md).
     {% endif %}
 
 ## Примеры

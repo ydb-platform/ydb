@@ -2422,8 +2422,7 @@ namespace NKikimr::NDDisk {
                 if (it != PersistentBufferDiskOperationInflight.end()) {
                     it->second.Status = NKikimrBlobStorage::NDDisk::TReplyStatus::MISSING_RECORD;
                     it->second.ErrorMessage = "Record is erased during read operation inflight";
-                    ReplyReadPersistentBuffer(readCookie);
-                    PersistentBufferDiskOperationInflight.erase(it);
+                    ReplyReadPersistentBuffer(readCookie); // erases the inflight entry
                 }
             }
 

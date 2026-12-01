@@ -162,6 +162,16 @@ message CreateDatabaseRequest {
     ScaleRecommenderPolicies scale_recommender_policies = 11;
 }
 
+// Additional details for a failed database creation.
+message CreateDatabaseOperationMetadata {
+    enum FailureReason {
+        FAILURE_REASON_UNSPECIFIED = 0;
+        // BlobStorage could not place the requested groups while maintaining its reserve.
+        INSUFFICIENT_STORAGE_CAPACITY = 1;
+    }
+    FailureReason failure_reason = 1;
+}
+
 message CreateDatabaseResponse {
     Ydb.Operations.Operation operation = 1;
 }

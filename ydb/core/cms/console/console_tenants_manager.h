@@ -522,6 +522,7 @@ public:
         // Error code and issue are used to report the last
         // problem with tenant.
         Ydb::StatusIds::StatusCode ErrorCode;
+        Ydb::Cms::CreateDatabaseOperationMetadata::FailureReason CreateFailureReason = Ydb::Cms::CreateDatabaseOperationMetadata::FAILURE_REASON_UNSPECIFIED;
         TString Issue;
         ui64 TxId;
         NACLib::TUserToken UserToken;
@@ -565,6 +566,7 @@ public:
         Ydb::StatusIds::StatusCode Code;
         // Error code copied from tenant state.
         Ydb::StatusIds::StatusCode ErrorCode;
+        Ydb::Cms::CreateDatabaseOperationMetadata::FailureReason CreateFailureReason = Ydb::Cms::CreateDatabaseOperationMetadata::FAILURE_REASON_UNSPECIFIED;
         // Idempotency key used in a creation request
         TString CreateIdempotencyKey;
     };
@@ -699,16 +701,19 @@ public:
         };
 
         struct TEvPoolFailed : public TEventLocal<TEvPoolFailed, EvPoolFailed> {
-            TEvPoolFailed(TTenant::TPtr tenant, TStoragePool::TPtr pool, const TString &issue)
+            TEvPoolFailed(TTenant::TPtr tenant, TStoragePool::TPtr pool, const TString &issue,
+                          Ydb::Cms::CreateDatabaseOperationMetadata::FailureReason reason = Ydb::Cms::CreateDatabaseOperationMetadata::FAILURE_REASON_UNSPECIFIED)
                 : Tenant(tenant)
                 , Pool(pool)
                 , Issue(issue)
+                , CreateFailureReason(reason)
             {
             }
 
             TTenant::TPtr Tenant;
             TStoragePool::TPtr Pool;
             TString Issue;
+            Ydb::Cms::CreateDatabaseOperationMetadata::FailureReason CreateFailureReason;
         };
 
         struct TEvPoolDeleted : public TEventLocal<TEvPoolDeleted, EvPoolDeleted> {

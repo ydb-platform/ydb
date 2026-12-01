@@ -101,7 +101,7 @@ TDirectReadSessionControlCallbacks::TDirectReadSessionControlCallbacks(TSingleCl
     {}
 
 void TDirectReadSessionControlCallbacks::OnDirectReadDone(
-    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses
+    std::shared_ptr<TLockFreeQueue<TDirectReadResponseEnvelope>> responses
     // Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
     // TDeferredActions<false>& deferred
 ) {
@@ -161,9 +161,13 @@ TDirectReadSessionManager::TDirectReadSessionManager(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log
+    TLog log,
+    std::shared_ptr<TReaderMetrics> readerMetrics,
+    size_t controlConnectionGeneration
 )
     : ReadSessionSettings(settings)
+    , ReaderMetrics(std::move(readerMetrics))
+    , ControlConnectionGeneration(controlConnectionGeneration)
     , ServerSessionId(std::move(serverSessionId))
     , ClientContext(clientContext)
     , ProcessorFactory(processorFactory)
@@ -187,7 +191,7 @@ TDirectReadSessionContextPtr TDirectReadSessionManager::CreateDirectReadSession(
         ControlCallbacks,
         ClientContext->CreateContext(),
         ProcessorFactory,
-        Log);
+        Log, ReaderMetrics, ControlConnectionGeneration);
 }
 
 void TDirectReadSessionManager::Close() {
@@ -334,14 +338,18 @@ TDirectReadSession::TDirectReadSession(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log
+    TLog log,
+    std::shared_ptr<TReaderMetrics> readerMetrics,
+    size_t controlConnectionGeneration
 )
     : ClientContext(clientContext)
     , ReadSessionSettings(settings)
+    , ReaderMetrics(std::move(readerMetrics))
+    , ControlConnectionGeneration(controlConnectionGeneration)
     , ServerSessionId(std::move(serverSessionId))
     , ProcessorFactory(processorFactory)
     , NodeId(nodeId)
-    , IncomingMessagesForControlSession(std::make_shared<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>())
+    , IncomingMessagesForControlSession(std::make_shared<TLockFreeQueue<TDirectReadResponseEnvelope>>())
     , ControlCallbacks(controlCallbacks)
     , State(EState::CREATED)
     , Log(log)
@@ -755,6 +763,10 @@ void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::Sto
 void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response, TDeferredActions<false>&) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
+    if (ReaderMetrics) {
+        ReaderMetrics->GetBufferMetrics().RecordCreditReceived(ControlConnectionGeneration, response.bytes_size());
+    }
+
     auto partitionSessionId = response.partition_session_id();
     Y_ABORT_UNLESS(partitionSessionId == response.partition_data().partition_session_id());
 
@@ -782,7 +794,31 @@ void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::Dir
 
     ++partitionSession.NextDirectReadId;
 
-    IncomingMessagesForControlSession->Enqueue(std::move(response));
+    std::shared_ptr<TDirectReadLocalBufferData> localBufferData;
+    if (auto ledger = ReaderMetrics ? ReaderMetrics->GetBufferMetrics().GetLocalBufferLedger() : nullptr) {
+        const auto receivedAt = TLocalBufferLedger::Now();
+        try {
+            localBufferData = std::make_shared<TDirectReadLocalBufferData>();
+            const auto& partitionData = response.partition_data();
+            localBufferData->SourceLeases.reserve(partitionData.batches_size());
+            localBufferData->SourceMessageCounts.reserve(partitionData.batches_size());
+            for (const auto& batch : partitionData.batches()) {
+                auto& leases = localBufferData->SourceLeases.emplace_back();
+                auto& counts = localBufferData->SourceMessageCounts.emplace_back();
+                leases.reserve(batch.message_data_size());
+                counts.reserve(batch.message_data_size());
+                for (const auto& message : batch.message_data()) {
+                    const auto count = GetReadMessageCount(message, batch.codec());
+                    leases.emplace_back(ledger->Acquire(count, receivedAt));
+                    counts.emplace_back(count);
+                }
+            }
+        } catch (...) {
+            ledger->MarkUnavailable();
+            localBufferData.reset();
+        }
+    }
+    IncomingMessagesForControlSession->Enqueue({std::move(response), std::move(localBufferData)});
 
     // ControlCallbacks->OnDirectReadDone(std::move(response), deferred);
 

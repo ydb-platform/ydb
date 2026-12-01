@@ -139,6 +139,10 @@ inline constexpr std::string_view kTopicReaderCommitAcknowledged = "ydb.topic.re
 inline constexpr std::string_view kTopicReaderPartitionSessionCount = "ydb.topic.reader.partition_session.count";
 inline constexpr std::string_view kTopicReaderCommitOffsetLagMax = "ydb.topic.reader.commit_offset.lag.max";
 
+inline constexpr std::string_view kTopicReaderLocalBufferMessages = "ydb.topic.reader.local_buffer.messages";
+inline constexpr std::string_view kTopicReaderLocalBufferMessageAgeMax = "ydb.topic.reader.local_buffer.message_age.max";
+inline constexpr std::string_view kTopicReaderCreditBalanceBytes = "ydb.topic.reader.credit_balance_bytes";
+
 } // namespace MetricName
 
 // ---------------------------------------------------------------------------
@@ -159,6 +163,13 @@ inline constexpr std::string_view kTopicReaderCommitOffsetLagMax =
 inline constexpr std::string_view kTopicReaderPartitionSessionCount =
     "Current number of partition sessions assigned to the reader, including sessions awaiting start confirmation or graceful release; terminal readers contribute zero.";
 
+inline constexpr std::string_view kTopicReaderLocalBufferMessages =
+    "Current number of logical messages across all topics owned by the Reader and not yet delivered to the application.";
+inline constexpr std::string_view kTopicReaderLocalBufferMessageAgeMax =
+    "Current age in seconds of the oldest logical message across all topics owned by the Reader and not yet delivered to the application.";
+inline constexpr std::string_view kTopicReaderCreditBalanceBytes =
+    "Reader-wide signed sum of requested bytes minus received bytes for active Topic read streams.";
+
 } // namespace MetricDescription
 
 // ---------------------------------------------------------------------------
@@ -173,6 +184,8 @@ inline constexpr std::string_view kTimeout   = "{timeout}";
 inline constexpr std::string_view kSession   = "{session}";
 inline constexpr std::string_view kMessage   = "{message}";
 inline constexpr std::string_view kOffset = "{offset}";
+
+inline constexpr std::string_view kBytes = "By";
 
 } // namespace MetricUnit
 

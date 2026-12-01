@@ -11,6 +11,7 @@ SRCS(
     offsets_collector.cpp
     proto_accessor.cpp
     read_session_event.cpp
+    reader_buffer_metrics.cpp
     reader_metrics.cpp
     read_session_impl.ipp
     read_session.h

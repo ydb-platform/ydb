@@ -43,6 +43,11 @@ public:
     void ClearAllEvents();
 
 private:
+    std::vector<TReadSessionEvent::TEvent> GetEventsImpl(bool block, std::optional<size_t> maxEventsCount,
+        size_t maxByteSize, TLocalBufferDelivery& delivery);
+    std::optional<TReadSessionEvent::TEvent> GetEventImpl(bool block, size_t maxByteSize,
+        TLocalBufferDelivery& delivery);
+
     TStringBuilder GetLogPrefix() const;
 
     // Start

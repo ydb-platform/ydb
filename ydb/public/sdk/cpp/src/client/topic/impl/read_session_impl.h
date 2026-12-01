@@ -139,6 +139,8 @@ class TUserRetrievedEventsInfoAccumulator {
 public:
     void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1);
     void OnUserRetrievedEvent() const;
+    void AddLocalBufferLease(TLocalBufferLease&& lease) noexcept;
+    std::vector<TLocalBufferLease> ExtractLocalBufferLeases() noexcept;
 
 private:
     struct TCounter {
@@ -147,6 +149,7 @@ private:
     };
 
     std::map<TDataDecompressionInfoPtr<UseMigrationProtocol>, TCounter> Counters;
+    std::shared_ptr<std::vector<TLocalBufferLease>> LocalBufferLeases;
 };
 
 // Special class that stores actions to be done after lock will be released.
@@ -265,11 +268,14 @@ public:
         TCallbackContextPtr<UseMigrationProtocol> cbContext,
         bool doDecompress,
         i64 serverBytesSize = 0, // to increment read request bytes size
-        ui64 committedOffset = 0
+        ui64 committedOffset = 0,
+        std::vector<std::vector<TLocalBufferLease>> sourceLeases = {}
     );
     ~TDataDecompressionInfo();
 
     void Cleanup();
+
+    void DiscardSourceLease(size_t batch, size_t message) noexcept;
 
     i64 StartDecompressionTasks(const typename IExecutor::TPtr& executor,
                                 i64 availableMemory,
@@ -285,6 +291,7 @@ public:
     }
 
     bool AllDecompressionTasksStarted() const {
+        std::lock_guard guard(TasksLock);
         return Tasks.empty();
     }
 
@@ -309,6 +316,7 @@ public:
     }
 
     size_t GetNotStartedTasksCunt() const {
+        std::lock_guard guard(TasksLock);
         return Tasks.size();
     }
 
@@ -349,7 +357,7 @@ public:
     TDecompressedData TakeData(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
                                size_t batch,
                                size_t message,
-                               size_t& maxByteSize);
+                               size_t& maxByteSize, TLocalBufferLease& localBufferLease);
 
     size_t GetPreparedDataSize(size_t batch, size_t message) const;
     size_t GetPreparedMessageCount(size_t batch, size_t message) const;
@@ -386,6 +394,7 @@ private:
         }
 
         void ClearParent();
+        void DiscardSourceLeases() const noexcept;
 
     private:
         TDataDecompressionInfo::TPtr Parent;
@@ -401,6 +410,7 @@ private:
         TReadyMessageThreshold* Ready;
     };
 
+    void ReconcileSourceLease(size_t batch, size_t message, std::uint64_t logicalMessageCount) noexcept;
     void BuildBatchesMeta();
     TDecompressedData BuildDecompressedData(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
                                             size_t batch,
@@ -412,6 +422,9 @@ private:
 
 private:
     TPartitionData<UseMigrationProtocol> ServerMessage;
+    std::vector<std::vector<TLocalBufferLease>> SourceLeases;
+    mutable std::mutex SourceLeasesLock;
+    const bool TracksLocalBufferLeases;
     using TMetadataPtrVector = std::vector<typename TAWriteSessionMeta<UseMigrationProtocol>::TPtr>;
     using TMessageMetaPtrVector = std::vector<typename TAMessageMeta<UseMigrationProtocol>::TPtr>;
     TMetadataPtrVector BatchesMeta;
@@ -435,6 +448,7 @@ private:
     std::atomic<i64> CompressedDataSize = 0;
     std::atomic<i64> DecompressedDataSize = 0;
 
+    mutable std::mutex TasksLock;
     std::deque<TDecompressionTask> Tasks;
 };
 
@@ -469,7 +483,11 @@ public:
 
     typename TDataDecompressionInfo<UseMigrationProtocol>::TDecompressedData
     TakeData(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
-             size_t& maxByteSize) const;
+             size_t& maxByteSize, TLocalBufferLease& localBufferLease) const;
+
+    void DiscardLocalBufferLease() const noexcept {
+        Parent->DiscardSourceLease(Batch, Message);
+    }
 
     size_t GetDataSize() const;
     size_t GetMessageCount() const;
@@ -1003,11 +1021,11 @@ public:
     std::vector<typename TAReadSessionEvent<UseMigrationProtocol>::TEvent>
     GetEvents(bool block = false,
               std::optional<size_t> maxEventsCount = std::nullopt,
-              size_t maxByteSize = std::numeric_limits<size_t>::max());
+              size_t maxByteSize = std::numeric_limits<size_t>::max(), TLocalBufferDelivery* delivery = nullptr);
 
     std::optional<typename TAReadSessionEvent<UseMigrationProtocol>::TEvent>
     GetEvent(bool block = false,
-             size_t maxByteSize = std::numeric_limits<size_t>::max());
+             size_t maxByteSize = std::numeric_limits<size_t>::max(), TLocalBufferDelivery* delivery = nullptr);
 
     bool Close(const TASessionClosedEvent<UseMigrationProtocol>& event, TDeferredActions<UseMigrationProtocol>& deferred) {
         TWaiter waiter;
@@ -1453,7 +1471,9 @@ private:
 
     // TODO(qyryq) Is it possible to revert back to the approach without TLockFreeQueue?
     // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&);
-    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>); //, TDeferredActions<false>&);
+    void OnReadResponse(Ydb::Topic::StreamReadMessage::ReadResponse&& response,
+        TDeferredActions<false>& deferred, TDirectReadResponseEnvelope* directEnvelope);
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<TDirectReadResponseEnvelope>>); //, TDeferredActions<false>&);
 
     void StopPartitionSession(TPartitionSessionId);
     void StopPartitionSessionImpl(TIntrusivePtr<TPartitionStreamImpl<false>>, bool graceful, TDeferredActions<false>&);

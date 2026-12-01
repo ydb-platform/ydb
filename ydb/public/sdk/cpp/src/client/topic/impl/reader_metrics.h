@@ -1,5 +1,7 @@
 #pragma once
 
+#include "reader_buffer_metrics.h"
+
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metrics.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/read_session.h>
 
@@ -97,9 +99,14 @@ public:
     void Flush();
     void MarkPartitionAssignmentsTerminal() noexcept;
 
+    TReaderBufferMetrics& GetBufferMetrics() noexcept {
+        return Buffer;
+    }
+
 private:
     std::shared_ptr<NMetrics::IMetricRegistry> Registry;
     NMetrics::TLabels Labels;
+    TReaderBufferMetrics Buffer;
 
     std::mutex Lock;
     std::unordered_map<std::string, std::shared_ptr<TTopic>> Topics;

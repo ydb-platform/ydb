@@ -328,6 +328,7 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
 TReaderMetrics::TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
     : Registry(std::move(registry))
     , Labels(std::move(labels))
+    , Buffer(Registry, Labels)
 {
 }
 

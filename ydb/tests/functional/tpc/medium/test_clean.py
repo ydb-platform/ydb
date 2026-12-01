@@ -74,7 +74,7 @@ class TestClean(FunctionalTestBase):
 
     @classmethod
     def setup_class(cls) -> None:
-        cls.setup_cluster_ext(extra_feature_flags=["enable_relative_paths"])
+        cls.setup_cluster()
 
     @classmethod
     def teardown_class(cls) -> None:

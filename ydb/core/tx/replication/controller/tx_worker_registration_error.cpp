@@ -31,7 +31,7 @@ public:
         // Validate in Execute: a newer ALTER/PAUSE/DROP may run while this
         // transaction is queued, replacing the registrar or its desired state.
         if (!target || target->GetDstState() != TReplication::EDstState::Ready
-            || !target->IsExpectedWorkerRegistar(Ev->Sender))
+            || !target->IsExpectedWorkerRegistrar(Ev->Sender))
         {
             return true;
         }

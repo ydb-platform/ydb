@@ -11,7 +11,7 @@ public:
     TTxRefreshCredentials(TController* self, TEvPrivate::TEvRefreshCredentials::TPtr& ev)
         : TTxBase("TxRefreshCredentials", self), Event(ev) {}
 
-    TTxType GetTxType() const override { return TXTYPE_RESOLVE_SECRET_RESULT; }
+    TTxType GetTxType() const override { return TXTYPE_REFRESH_CREDENTIALS; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         const auto& result = *Event->Get();

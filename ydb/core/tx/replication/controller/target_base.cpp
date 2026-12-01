@@ -133,7 +133,7 @@ bool TTargetBase::IsExpectedDstAlterer(const TActorId& actorId) const {
     return DstAlterer && DstAlterer == actorId;
 }
 
-bool TTargetBase::IsExpectedWorkerRegistar(const TActorId& actorId) const {
+bool TTargetBase::IsExpectedWorkerRegistrar(const TActorId& actorId) const {
     return WorkerRegistar && WorkerRegistar == actorId;
 }
 

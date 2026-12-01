@@ -254,6 +254,11 @@ public:
 
         Result = new TEvDataShard::TEvGetTableStatsResult(Self->TabletID(), Self->PathOwnerId, tableId);
         Result->Record.SetFollowerId(Self->FollowerId());
+        if (Ev->Get()->Record.HasHnswIndexBuildId()) {
+            Result->Record.SetHnswIndexBuildId(Ev->Get()->Record.GetHnswIndexBuildId());
+            Result->Record.SetHnswProbeRound(Ev->Get()->Record.GetHnswProbeRound());
+            Result->Record.SetHnswStatisticsDisabled(Self->StatisticsDisabled);
+        }
 
         const auto appData = AppData(ctx);
         const bool dropHistogram = appData->FeatureFlags.GetEnableDataShardSplitHistogramOmission();
@@ -270,7 +275,72 @@ public:
             return true;
         }
 
-        const TUserTable& tableInfo = *(tableInfoIt->second);
+        const auto& request = Ev->Get()->Record;
+        if (request.HasHnswIndexBuildId() && !Self->IsFollower() && Self->State == TShardState::Ready) {
+            const auto& table = *tableInfoIt->second;
+            const bool matchingBuild = table.HnswInitialBuildId == request.GetHnswIndexBuildId();
+            if (request.GetHnswReleaseBuild() && matchingBuild) {
+                // Persist before acknowledging. Split children that inherit this
+                // schema must be able to rebuild without the coordinator.
+                auto updated = MakeIntrusive<TUserTable>(table);
+                NKikimrSchemeOp::TTableDescription schema;
+                updated->GetSchema(schema);
+                schema.ClearHnswInitialBuildId();
+                schema.ClearHnswInitialBuildDeadlineUs();
+                updated->HnswInitialBuildId = 0;
+                updated->HnswInitialBuildDeadline = TInstant::Zero();
+                updated->SetSchema(schema);
+                NIceDb::TNiceDb db(txc.DB);
+                Self->PersistUserTable(db, tableId, *updated);
+                Self->SetUserTable(TPathId(Self->PathOwnerId, tableId), updated);
+            } else if (request.GetHnswStartBuild() && appData->FeatureFlags.GetEnableHnswIndex()
+                    && (matchingBuild || !table.HnswInitialBuildId)) {
+                for (const auto& [indexId, metadata] : table.HnswIndexes) {
+                    if (metadata.Settings.vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT) {
+                        continue;
+                    }
+                    auto* entry = Self->GetOrCreateHnswIndexEntry(table.LocalTid, indexId);
+                    if (entry && entry->CoordinatedBuildId != request.GetHnswIndexBuildId()) {
+                        entry->CoordinatedBuildId = request.GetHnswIndexBuildId();
+                        Self->RequestHnswIndexBuild(table.LocalTid, metadata.VectorColumnTag, metadata.Settings, indexId);
+                    }
+                }
+            }
+        }
+        const TUserTable& tableInfo = *tableInfoIt->second;
+        if (request.HasHnswIndexBuildId()) {
+            Result->Record.SetShardState(Self->State);
+            bool building = false;
+            bool finished = !tableInfo.HnswIndexes.empty();
+            TString fallback;
+            for (const auto& [indexId, metadata] : tableInfo.HnswIndexes) {
+                const auto* entry = Self->FindHnswIndexEntry(tableInfo.LocalTid, indexId);
+                const bool active = entry && (entry->Building || entry->RebuildScheduled
+                    || (entry->InitialBuildAttemptsLeft && entry->NextScanAttemptAt != TInstant::Max()));
+                building |= active;
+                if (Self->GetHnswIndex(tableInfo.LocalTid, metadata.VectorColumnTag, metadata.Settings,
+                        false, TRowVersion::Max(), indexId)) {
+                    continue;
+                }
+                TString reason;
+                if (!appData->FeatureFlags.GetEnableHnswIndex()) {
+                    reason = "feature disabled";
+                } else if (Self->IsHnswCacheMemoryLimitKnown() && !Self->GetHnswCacheMemoryLimit()) {
+                    reason = "cache disabled";
+                } else if (entry && entry->CoordinatedBuildId == request.GetHnswIndexBuildId() && !active) {
+                    reason = "graph build finished without a graph";
+                }
+                finished &= !reason.empty();
+                if (!reason.empty()) {
+                    fallback = std::move(reason);
+                }
+            }
+            Result->Record.SetHnswBuildInProgress(building);
+            Result->Record.SetHnswBuildFinished(finished);
+            Result->Record.SetHnswFallbackReason(fallback);
+            Result->Record.SetHnswBuildReleased(!tableInfo.HnswInitialBuildId);
+            Result->Record.SetHnswStatsFresh(!tableInfo.StatsNeedUpdate && !tableInfo.StatsUpdateInProgress);
+        }
 
         // Return the key access sample if it has been collected no more
         // than 30 seconds ago or it has been active for at least 5 seconds
@@ -481,10 +551,6 @@ private:
         }
     }
 };
-
-void TDataShard::Handle(TEvDataShard::TEvGetTableStats::TPtr& ev, const TActorContext& ctx) {
-    Executor()->Execute(new TTxGetTableStats(this, ev), ctx);
-}
 
 template <class TTables>
 void ListTableNames(const TTables& tables, TStringBuilder& names) {
@@ -740,6 +806,15 @@ public:
         Y_UNUSED(ctx);
     }
 };
+
+void TDataShard::Handle(TEvDataShard::TEvGetTableStats::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Get()->Record.HasHnswIndexBuildId() && !IsFollower() && !StatisticsDisabled) {
+        // Readiness must not depend on the periodic reporting interval. This
+        // transaction starts a builder only when the part statistics changed.
+        Executor()->Execute(new TTxInitiateStatsUpdate(this), ctx);
+    }
+    Executor()->Execute(new TTxGetTableStats(this, ev), ctx);
+}
 
 TDuration TDataShard::GetStatsReportInterval(const TAppData& appData) const {
     const auto& userTables = GetUserTables();

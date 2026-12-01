@@ -1,6 +1,6 @@
 #pragma once
 
-#include "consumers_advanced_monitoring_settings.h"
+#include <ydb/core/persqueue/public/schema/consumers_advanced_monitoring_settings.h>
 
 #include <ydb/core/grpc_services/rpc_scheme_base.h>
 #include <ydb/core/persqueue/public/schema/common.h>

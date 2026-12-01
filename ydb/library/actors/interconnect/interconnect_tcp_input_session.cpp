@@ -1243,8 +1243,11 @@ namespace NActors {
             if (ev) {
                 // Give the direct-session interface a chance to consume the event via a registered
                 // receiver; otherwise fall back to normal actor-system delivery.
-                NWilson::TSpan handoff(15, NWilson::TTraceId(ev->TraceId),
-                    "Interconnect.ReceiverHandoff", NWilson::EFlags::AUTO_END);
+                NWilson::TSpan handoff;
+                if (ev->TraceId && ev->TraceId.GetVerbosity() >= 15) {
+                    handoff = NWilson::TSpan(15, NWilson::TTraceId(ev->TraceId),
+                        "Interconnect.ReceiverHandoff", NWilson::EFlags::AUTO_END);
+                }
                 if (handoff) {
                     if (!TraceConnectionEpoch) {
                         TraceConnectionEpoch = RandomNumber<ui64>(Max<i64>()) + 1;
@@ -1264,13 +1267,17 @@ namespace NActors {
                 TAutoPtr<IEventHandle> evPtr(ev.release());
                 if (!Context->DirectSession->DeliverIncoming(evPtr)) {
                     const bool accepted = TActivationContext::Send(evPtr.Release());
-                    handoff.Attribute("ydb.ic.delivery_route", TString("actor_system"));
-                    handoff.Attribute("ydb.ic.actor_system_send_accepted", accepted);
-                } else {
+                    if (handoff) {
+                        handoff.Attribute("ydb.ic.delivery_route", TString("actor_system"));
+                        handoff.Attribute("ydb.ic.actor_system_send_accepted", accepted);
+                    }
+                } else if (handoff) {
                     handoff.Attribute("ydb.ic.delivery_route", TString("direct_session"));
                 }
-                handoff.Event("receiver handoff returned", {{"monotonic_us", static_cast<i64>(TMonotonic::Now().MicroSeconds())}});
-                handoff.End();
+                if (handoff) {
+                    handoff.Event("receiver handoff returned", {{"monotonic_us", static_cast<i64>(TMonotonic::Now().MicroSeconds())}});
+                    handoff.End();
+                }
             }
         }
     }

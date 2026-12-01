@@ -400,7 +400,7 @@ Y_UNIT_TEST_SUITE(EventOutputChannel) {
             // Edge mailboxes retain unconsumed events between dispatches.
             ev.Reset();
         });
-        for (ui8 level : {14, 15}) {
+        for (ui8 level : {0, 14, 15}) {
             spans.clear();
             runtime.Register(new TSerializeActor(edge, level));
             runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge);

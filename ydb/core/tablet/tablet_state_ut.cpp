@@ -250,7 +250,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
             });
         }
 
-        void ExpectLookupTimeout(TFlags flags, TActorId respondingReplica = {}, TActorId reportedFollower = {}) {
+        void WithLookupTimeout(TActorId respondingReplica, TActorId reportedFollower, auto&& sendRequests) {
             auto enableLookupTimeout = Runtime.AddObserver<TEvStateStorage::TEvLookup>([&](const auto& ev) {
                 if (ev->Get()->TabletID == TabletId) {
                     Runtime.EnableScheduleForActor(ev->GetRecipientRewrite());
@@ -268,21 +268,13 @@ Y_UNIT_TEST_SUITE(TabletState) {
                 return reportedFollower ? AnyOf(followers, [&](const auto& item) { return item.Follower == reportedFollower; })
                                         : followers.empty();
             });
-            SendResolve(Sender, flags);
-            if (respondingReplica) {
-                const auto waiting = Runtime.AllocateEdgeActor();
-                SendResolve(waiting);
-                if (reportedFollower) {
-                    const auto result = Runtime.GrabEdgeEventRethrow<TResult>(waiting, TDuration::Seconds(35));
-                    UNIT_ASSERT(result);
-                    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
-                    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Tablet, Leader);
-                } else {
-                    ExpectResolveError(waiting, TDuration::Seconds(35));
-                }
-            }
-            ExpectResolveError(Sender, TDuration::Seconds(35));
-            timeout.Wait(TDuration::Seconds(1));
+            sendRequests();
+            timeout.Wait(TDuration::Seconds(35));
+        }
+
+        void ExpectLookupTimeout(TFlags flags, TActorId respondingReplica = {}) {
+            WithLookupTimeout(respondingReplica, {}, [&] { SendResolve(Sender, flags); });
+            ExpectResolveError(Sender, TDuration::Seconds(1));
         }
 
         void ExpectPartialLookup(TFlags flags, NKikimrProto::EReplyStatus status, const TActorId& reportedLeader) {
@@ -479,8 +471,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         TWaitForFirstEvent<TEvTabletResolver::TEvTabletProblem> invalidated(Runtime, [&](const auto& ev) {
             return ev->Sender == client && ev->Get()->Actor == follower;
         });
-        connect.Stop();
-        Runtime.Send(connect.front().Release(), 0, true);
+        connect.Stop().Unblock(1);
         invalidated.Wait(TDuration::Seconds(5));
         const auto result = Runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(Sender, TDuration::Seconds(5));
         UNIT_ASSERT(result);
@@ -560,14 +551,27 @@ Y_UNIT_TEST_SUITE(TabletState) {
         WaitForReadyFollower(follower);
         DisconnectFollowerWatch(subscribe);
 
+        const auto waiting = Runtime.AllocateEdgeActor();
+        auto sendRequests = [&] {
+            SendResolve(Sender, Follower(1));
+            SendResolve(waiting);
+        };
+
         // Both timeouts complete within the five-minute lifetime of the leader's announcement.
         ExpectLookupTimeout(Follower(1));
-        ExpectLookupTimeout(Follower(1), replica);
+        WithLookupTimeout(replica, {}, sendRequests);
+        ExpectResolveError(Sender, TDuration::Seconds(1));
+        ExpectResolveError(waiting, TDuration::Seconds(1));
 
         // A follower in the reply itself has always allowed the queued leader request to proceed.
         const auto registeredReplica = Runtime.GetLocalServiceId(MakeStateStorageReplicaID(Runtime.GetNodeId(0), 1));
         ExpectLookupTimeout(Follower(1));
-        ExpectLookupTimeout(Follower(1), registeredReplica, follower);
+        WithLookupTimeout(registeredReplica, follower, sendRequests);
+        ExpectResolveError(Sender, TDuration::Seconds(1));
+        auto result = Runtime.GrabEdgeEventRethrow<TResult>(waiting, TDuration::Seconds(1));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Tablet, Leader);
     }
 
     Y_UNIT_TEST_F(UnreachableFollowerSurvivesOmissionFromSuccessfulLookup, TFollowerDiscovery) {

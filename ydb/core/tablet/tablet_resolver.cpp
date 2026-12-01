@@ -414,6 +414,10 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         return it != NodeToDcMapping.end() ? std::make_optional(it->second) : std::nullopt;
     }
 
+    std::pair<bool, bool> GetFollowerLocality(ui32 nodeId, const std::optional<TString>& selfDc) const {
+        return {nodeId == SelfId().NodeId(), selfDc && FindNodeDc(nodeId) == selfDc};
+    }
+
     async<TEvStateStorage::TEvInfo::TPtr> LookupTablet(ui64 tabletId) {
         const ui64 cookie = ++LastSeqNo;
         const TActorId proxy = MakeStateStorageProxyID();
@@ -932,8 +936,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                     }
                 }
 
-                bool isLocal = (actorId.NodeId() == selfNode);
-                bool isLocalDc = selfDc && FindNodeDc(actorId.NodeId()) == selfDc;
+                const auto [isLocal, isLocalDc] = GetFollowerLocality(actorId.NodeId(), selfDc);
                 info.Count(isLocal, isLocalDc);
 
                 ui32 prio = info.ResFlags.GetTabletPriority(isLocal, isLocalDc, true);
@@ -1043,9 +1046,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         if (!follower.IsSelectable(TActivationContext::Monotonic())) {
             return;
         }
-        const bool local = actor.NodeId() == SelfId().NodeId();
-        const auto selfDc = FindNodeDc(SelfId().NodeId());
-        const bool localDc = selfDc && FindNodeDc(actor.NodeId()) == selfDc;
+        const auto [local, localDc] = GetFollowerLocality(actor.NodeId(), FindNodeDc(SelfId().NodeId()));
         entry.Queue->TakeMatching(std::nullopt, local, localDc, matches);
         if (const auto id = follower.GetFollowerId(); id.Defined()) {
             entry.Queue->TakeMatching(id.Get(), local, localDc, matches);

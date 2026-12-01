@@ -1,5 +1,9 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 
+#include <library/cpp/logger/stream.h>
+
+#include <util/stream/str.h>
+
 namespace {
     using namespace NSchemeShardUT_Private;
     using NKikimrScheme::EStatus;
@@ -152,6 +156,39 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         NKikimr::NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder result;
         result.Record.MutablePathDescription()->MutableSecretDescription()->SetValue("private-test-value");
         UNIT_ASSERT(!result.ToString().Contains("private-test-value"));
+    }
+
+    Y_UNIT_TEST(DescribeSecretCompletionLogRedactsValue) {
+        TStringStream logs;
+        TTestBasicRuntime runtime;
+        runtime.SetLogBackend(new TStreamLogBackend(&logs));
+        TTestEnv env(runtime);
+        const ui64 txId = 100;
+
+        TestCreateSecret(runtime, txId, "/MyRoot", R"(Name: "secret-for-debug-log" Value: "private-test-value")");
+        env.TestWaitNotification(runtime, txId);
+
+        runtime.SetLogPriority(NKikimrServices::SCHEMESHARD_DESCRIBE, NActors::NLog::PRI_DEBUG);
+        const auto result = DescribePathWithSecretValue(runtime, "/MyRoot/secret-for-debug-log");
+        const auto& secret = result.GetPathDescription().GetSecretDescription();
+        UNIT_ASSERT(secret.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), "private-test-value");
+
+        TString completionLog;
+        runtime.WaitFor("SchemeShard describe completion log", [&] {
+            TStringBuf lines(logs.Str());
+            while (lines) {
+                const auto line = lines.NextTok('\n');
+                if (line.Contains("TTxDescribeScheme DoComplete") && line.Contains("/MyRoot/secret-for-debug-log")) {
+                    completionLog = line;
+                    return true;
+                }
+            }
+            return false;
+        }, TDuration::Seconds(5));
+        UNIT_ASSERT(completionLog.Contains("value:"));
+        UNIT_ASSERT(completionLog.Contains("***"));
+        UNIT_ASSERT(!completionLog.Contains("private-test-value"));
     }
 
     Y_UNIT_TEST(CreateSecretAndIntermediateDirs) {

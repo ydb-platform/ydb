@@ -273,7 +273,22 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_VALUES_EQUAL(env.SdkTransactions(true).value().Assigned.size(), 0);
     }
 
-    Y_UNIT_TEST(ShouldReplyIntervalBeginWhenTxIdIsAssigned) {
+    Y_UNIT_TEST(ShouldReplyIntervalBeginWhenKeyRangeHeartbeatsAreEnabled) {
+        // given
+        TTransactionsEnv env;
+        env.GetRuntime().GetAppData().FeatureFlags.SetEnableCdcKeyRangeHeartbeats(true);
+
+        // when
+        const auto result = env.Send<TEvService::TEvTxIdResult>(env.TabletId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(15000, 0)}));
+
+        // then
+        const auto& assigned = result->Get()->Record.GetVersionTxIds(0);
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetVersion()), TRowVersion(20000, 0));
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetBegin()), TRowVersion(10000, 0));
+    }
+
+    Y_UNIT_TEST(ShouldNotReplyIntervalBeginWhenKeyRangeHeartbeatsAreDisabled) {
         // given
         TTransactionsEnv env;
 
@@ -284,7 +299,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         // then
         const auto& assigned = result->Get()->Record.GetVersionTxIds(0);
         UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetVersion()), TRowVersion(20000, 0));
-        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetBegin()), TRowVersion(10000, 0));
+        UNIT_ASSERT(!assigned.HasBegin());
     }
 
     Y_UNIT_TEST(ShouldReuseExtendedTxIdForItsFirstIntervalWhenEarlierTxIdIsCommitted) {

@@ -496,8 +496,8 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
     }
     {
         auto table = makeTable("Transactions (controller-wide)", {"Version", "Assigned write transaction ID", "Waiting nodes"});
-        for (const auto& [version, txId] : GlobalWriteTxs.GetAssignedTxIds()) {
-            table.Row(version, txId, 0);
+        for (const auto& [range, txId] : GlobalWriteTxs.GetAssignedTxIds()) {
+            table.Row(range.To, txId, 0);
         }
         for (const auto& [version, nodes] : PendingTxId) {
             table.Row(version, "pending", nodes.size());

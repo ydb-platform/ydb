@@ -70,7 +70,7 @@ public:
             Self->PendingTxId.clear();
             return true;
         }
-        if (replication) {
+        if (replication && AppData()->FeatureFlags.GetEnableCdcKeyRangeHeartbeats()) {
             CommitIntervalMs = replication->GetConfig().GetConsistencySettings()
                 .GetGlobal().GetCommitIntervalMilliSeconds();
         }

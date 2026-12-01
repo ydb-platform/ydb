@@ -320,11 +320,12 @@ class TableFiller:
     def _import_part(self, dataset, worker, index, part, count, resource, *, prepared=None):
         host = worker.host if worker.remote else 'localhost'
         command, directory, _ = prepared or self._prepare_part(dataset, worker, index, part, count, resource)
+        token = os.getenv('YDB_TOKEN') if worker.remote and not worker.auth else None
         for attempt in range(1, self.attempts + 1):
             LOGGER.info('Import %s, part %s/%s on %s (attempt %s)',
                         dataset.path, part + 1, count, worker.host, attempt)
             if worker.remote:
-                with LongRemoteExecution(host, *command) as execution:
+                with LongRemoteExecution(host, *command, env={'YDB_TOKEN': token} if token else None) as execution:
                     while execution.is_running():
                         sleep(5)
                     return_code = execution.return_code

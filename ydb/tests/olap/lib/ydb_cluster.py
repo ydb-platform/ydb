@@ -152,14 +152,14 @@ class YdbCluster:
         return f'{host}:{port}'
 
     @classmethod
-    def _get_service_url(cls, host=None, port=None, *, probe=False):
+    def _get_service_url(cls, host=None, port=None, *, probe=False, deadline=None):
         endpoint = cls.ydb_endpoint
         seed = urlsplit(endpoint if '://' in endpoint else f'//{endpoint}').hostname
         seed_authority = cls._monitoring_authority(seed, cls.ydb_mon_port)
         if probe:
             with cls._monitoring_scheme_lock:
                 if cls._monitoring_scheme is None or cls._monitoring_scheme[0] != seed_authority:
-                    cls._monitoring_scheme = (seed_authority, cls._probe_monitoring_scheme(seed_authority))
+                    cls._monitoring_scheme = (seed_authority, cls._probe_monitoring_scheme(seed_authority, deadline=deadline))
 
         cached = cls._monitoring_scheme
         scheme = cached[1] if cached and cached[0] == seed_authority else 'http'
@@ -167,15 +167,21 @@ class YdbCluster:
         return f'{scheme}://{authority}'
 
     @classmethod
-    def _probe_monitoring_scheme(cls, authority):
+    def _probe_monitoring_scheme(cls, authority, *, deadline=None):
+        def probe(scheme):
+            timeout = 5 if deadline is None else min(5, deadline - time())
+            if timeout <= 0:
+                raise TimeoutError('Monitoring scheme probe timed out')
+            cls.monitoring_get(f'{scheme}://{authority}/', headers={}, follow_redirects=False, timeout=timeout, stream=True).close()
+
         try:
-            cls.monitoring_get(f'https://{authority}/', headers={}, follow_redirects=False, timeout=5, stream=True).close()
+            probe('https')
             return 'https'
         except requests.exceptions.SSLError as error:
             # Only a protocol mismatch can trigger the unauthenticated HTTP probe.
             if not any(reason in str(error) for reason in ('WRONG_VERSION_NUMBER', 'UNEXPECTED_EOF_WHILE_READING')):
                 raise
-            cls.monitoring_get(f'http://{authority}/', headers={}, follow_redirects=False, timeout=5, stream=True).close()
+            probe('http')
             return 'http'
 
     @classmethod
@@ -228,12 +234,12 @@ class YdbCluster:
         timeout = int(os.getenv('WAIT_CLUSTER_ALIVE_TIMEOUT', 2 * 60))  # По умолчанию 20 минут
         retry_interval = 2  # Интервал между попытками в секундах
 
-        service_url = cls._get_service_url(probe=True)
         deadline = time() + timeout
         last_error = None
 
         while time() < deadline:
             try:
+                service_url = cls._get_service_url(probe=True, deadline=deadline)
                 url = f'{service_url}/viewer/json/nodes?'
                 if db_only or path is not None:
                     url += f'database=/{cls.ydb_database}'

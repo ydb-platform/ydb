@@ -81,7 +81,7 @@ def test_query_import_uses_selected_data(monkeypatch, tmp_path, remote, input_ki
     class RemoteImport:
         return_code = 0
 
-        def __init__(self, host, *command):
+        def __init__(self, host, *command, env=None):
             check_import(command)
 
         def __enter__(self):
@@ -482,3 +482,77 @@ def test_legacy_compaction_does_not_start_queued_tablets_after_deadline(monkeypa
     with pytest.raises(TimeoutError, match='deadline'):
         compaction.force_datashard_compact_legacy(['table'], 5, threads=1)
     assert started == [1]
+
+
+@pytest.mark.parametrize(('remote', 'auth', 'expected_env'), [
+    (True, (), {'YDB_TOKEN': 'test-token'}),
+    (True, ('--token-file', '/tmp/token'), None),
+    (False, (), None),
+])
+def test_import_passes_environment_token_only_to_remote_cli_without_auth_file(monkeypatch, remote, auth, expected_env):
+    from ydb.tests.olap.lib import fill_tables
+
+    monkeypatch.setenv('YDB_TOKEN', 'test-token')
+    calls = []
+
+    class RemoteImport:
+        return_code = 0
+
+        def __init__(self, host, *command, env):
+            calls.append(env)
+            assert 'test-token' not in command
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def is_running(self):
+            return False
+
+    def execute(host, command, **options):
+        assert host == 'localhost'
+        calls.append(None)
+        return ExecutionResult('', '', False, 0)
+
+    monkeypatch.setattr(fill_tables, 'LongRemoteExecution', RemoteImport)
+    monkeypatch.setattr(fill_tables, 'execute_command', execute)
+    worker = fill_tables.Worker('worker', 'grpc://worker:2135', '/tmp/worker', 'ydb', auth, remote)
+    dataset = fill_tables.Dataset('tpch', 'data')
+    TableFiller('ydb')._import_part(dataset, worker, 0, 0, 1, None, prepared=(['ydb'], '/tmp/worker', set()))
+    assert calls == [expected_env]
+
+
+def test_discovery_retries_transient_monitoring_probe(monkeypatch):
+    from ydb.tests.olap.lib import ydb_cluster
+
+    calls = []
+    now = [0]
+
+    def get(url, *, timeout, **options):
+        calls.append((url, timeout))
+        if len(calls) == 1:
+            raise ydb_cluster.requests.exceptions.ConnectTimeout('try again')
+        response = ydb_cluster.requests.Response()
+        response.status_code = 200
+        response._content = b'{"Nodes": []}'
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setenv('WAIT_CLUSTER_ALIVE_TIMEOUT', '4')
+    monkeypatch.setattr(ydb_cluster, 'time', lambda: now[0])
+    monkeypatch.setattr(ydb_cluster, 'sleep', lambda delay: now.__setitem__(0, now[0] + delay))
+    monkeypatch.setattr(ydb_cluster.requests, 'get', get)
+    monkeypatch.setattr(YdbCluster, 'ydb_endpoint', 'grpc://seed:2135')
+    monkeypatch.setattr(YdbCluster, 'ydb_mon_port', 8765)
+    monkeypatch.setattr(YdbCluster, '_monitoring_scheme', None)
+
+    assert YdbCluster.get_cluster_nodes(headers={}) == []
+    assert YdbCluster.get_cluster_nodes(headers={}) == []
+    assert calls == [
+        ('https://seed:8765/', 4),
+        ('https://seed:8765/', 2),
+        ('https://seed:8765/viewer/json/nodes?', 2),
+        ('https://seed:8765/viewer/json/nodes?', 4),
+    ]

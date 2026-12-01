@@ -662,7 +662,11 @@ class LongRemoteExecution(AbstractContextManager):
             with tempfile.TemporaryDirectory() as directory:
                 local_script = os.path.join(directory, 'run.sh')
                 with open(local_script, 'w') as script_file:
-                    script_file.write(f'#!/bin/bash\nexec setsid bash -c {shlex.quote(script)}\n')
+                    # Re-execute by filename so environment values stay out of bash's arguments.
+                    script_file.write('#!/bin/bash\n'
+                                      'if [[ $1 != --session ]]; then exec setsid bash "$0" --session; fi\n'
+                                      'rm -f -- "$0" || exit 1\n'
+                                      + script)
                 os.chmod(local_script, 0o700)
                 copy_file(local_script, self.host, script_path, prepare_destination=False)
             launch = shlex.join(['start-stop-daemon', '--start', '--background', '--exec', script_path])

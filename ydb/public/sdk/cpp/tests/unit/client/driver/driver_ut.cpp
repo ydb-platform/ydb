@@ -330,6 +330,8 @@ not-base64
             };
 
         client.CreateSession().Apply(handler).GetValueSync();
+        // The final future can be ready before the SDK callback releases its client.
+        driver.Stop(true);
         UNIT_ASSERT_EQUAL(counter, 5);
     }
 

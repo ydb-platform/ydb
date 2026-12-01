@@ -663,6 +663,7 @@ public:
             .EnableGeneratedStored = AppData()->FeatureFlags.GetEnableGeneratedStored(),
             .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
             .EnableDataTiering = AppData()->FeatureFlags.GetEnableDataTiering(),
+            .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
         };
         TTableInfo::TAlterDataPtr alterData = TTableInfo::CreateAlterData(
             nullptr,

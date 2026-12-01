@@ -176,20 +176,24 @@ private:
                 }
 
                 const auto& tableDescription = pathDescription.GetTable();
-                // The dump schema format cannot represent generated-column definitions.
-                if (Request_->GetRequestType().GetOrElse("") == "dump") {
-                    if (HasDataTieringSettings(tableDescription)) {
-                        Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
-                            << "Cannot dump table " << TablePath.Quote()
-                            << ": exporting tables with data tiering settings is not supported"));
-                        return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
-                    }
+                const TString requestType = Request_->GetRequestType().GetOrElse("");
+                if (requestType == "dump" && HasDataTieringSettings(tableDescription)) {
+                    Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
+                        << "Cannot dump table " << TablePath.Quote()
+                        << ": exporting tables with data tiering settings is not supported"));
+                    return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
+                }
+                // Neither the dump schema nor replication's public schema can represent expressions.
+                if (requestType == "dump" || requestType == "replication") {
                     for (const auto& column : tableDescription.GetColumns()) {
                         if (column.HasDefaultFromExpression()) {
+                            const bool replication = requestType == "replication";
                             Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
-                                << "Cannot dump table " << TablePath.Quote()
-                                << ": exporting tables with generated columns is not supported"));
-                            return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
+                                << "Cannot " << (replication ? "replicate" : "dump") << " table " << TablePath.Quote()
+                                << ": " << (replication ? "replicating" : "exporting") << " tables with "
+                                << (column.GetDefaultFromExpression().GetWritable()
+                                    ? "DEFAULT expressions" : "generated columns") << " is not supported"));
+                            return Reply(replication ? Ydb::StatusIds::BAD_REQUEST : Ydb::StatusIds::UNSUPPORTED, ctx);
                         }
                     }
                 }

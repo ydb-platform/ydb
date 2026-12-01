@@ -81,7 +81,7 @@ bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig&
         errDescr = TStringBuilder() << "Tiering column " << columnId << " does not exist or is dropped";
         return false;
     }
-    if (column->DefaultKind == ETableColumnDefaultKind::FromExpression) {
+    if (column->IsGenerated()) {
         errDescr = "Generated columns cannot be used by a tiering policy";
         return false;
     }

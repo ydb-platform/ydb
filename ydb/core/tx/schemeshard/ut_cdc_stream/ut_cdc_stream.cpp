@@ -2677,7 +2677,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         });
     }
 
-    Y_UNIT_TEST(ShouldUseDirectPartitioningWhenReplicationStreamHasSchemaChanges) {
+    Y_UNIT_TEST(ShouldUseKeyRangePartitioningWhenReplicationStreamHasSchemaChanges) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
@@ -2694,10 +2694,11 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
+            NLs::StreamSchemaChanges(true),
         });
         const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
-        UNIT_ASSERT(!topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
+        UNIT_ASSERT(topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
     }
 
     Y_UNIT_TEST_FLAG(ShouldRejectTopicPartitioningWhenKeyRangePartitioning, topicAutoPartitioning) {

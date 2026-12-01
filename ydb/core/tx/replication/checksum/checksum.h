@@ -43,6 +43,7 @@ struct TSettings {
     TInstant Deadline;
     TMaybe<TString> UserToken;
     TString Algorithm = "CityHash64";
+    bool ShowPrivatePath = false;
 };
 
 IActor* CreateChecksum(const TActorId& parent, TSettings settings);

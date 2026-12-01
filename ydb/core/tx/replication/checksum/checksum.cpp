@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/request_types.h>
+#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
@@ -126,6 +127,7 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
         entry.Operation = TNavigate::OpTable;
         entry.Access = NACLib::DescribeSchema | NACLib::SelectRow;
         entry.SyncVersion = true;
+        entry.ShowPrivatePath = Settings.ShowPrivatePath;
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
     }
 
@@ -287,18 +289,25 @@ public:
         if (now >= Deadline) {
             return Timeout();
         }
+        auto timeout = Deadline - now;
         auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
         request->Record.SetDatabaseName(Database);
-        request->Record.SetExecTimeoutPeriod((Deadline - now).MilliSeconds());
         if (Proposal.HasCreateVolatileSnapshot()) {
-            Proposal.MutableCreateVolatileSnapshot()->SetTimeoutMs((Deadline - now).MilliSeconds());
+            auto* snapshot = Proposal.MutableCreateVolatileSnapshot();
+            if (snapshot->HasChecksumCheckpoint()) {
+                // A submitted checkpoint may commit before its reply arrives. Wait for its version
+                // through the retention deadline so publication can enqueue a terminal result.
+                timeout = TInstant::MicroSeconds(snapshot->GetChecksumCheckpoint().GetDeadlineUs()) - now;
+            }
+            snapshot->SetTimeoutMs(timeout.MilliSeconds());
         }
+        request->Record.SetExecTimeoutPeriod(timeout.MilliSeconds());
         *request->Record.MutableTransaction() = std::move(Proposal);
         if (UserToken) {
             request->Record.SetUserToken(*UserToken);
         }
         Send(MakeTxProxyID(), request.Release());
-        Schedule(Deadline - now, new TEvents::TEvWakeup());
+        Schedule(timeout, new TEvents::TEvWakeup());
         Become(&TThis::StateWork);
     }
 

@@ -10,6 +10,7 @@
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/replication/checksum/checksum.h>
@@ -588,6 +589,63 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         }
     }
 
+    Y_UNIT_TEST(CheckpointAcknowledgedAfterDeadlinePublishesTerminalTimeout) {
+        TEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        CreateSourceTable(env, "source");
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        const auto feed =
+            NYdb::NTable::TChangefeedDescription("feed", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json);
+        const auto created =
+            runtime.WaitFuture(session.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(feed)));
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> committed(runtime, [](const auto& ev) {
+            return ev->Get()->GetTxKind() == NKikimrTxDataShard::TX_KIND_SNAPSHOT && ev->Get()->IsComplete();
+        });
+        NKikimrChangeExchange::TCdcChecksumResult terminal;
+        auto writes = runtime.AddObserver<TEvPQ::TEvWrite>([&](auto& ev) {
+            for (const auto& msg : ev->Get()->Msgs) {
+                NKikimrPQClient::TDataChunk chunk;
+                NJson::TJsonValue json;
+                if (chunk.ParseFromString(msg.Data) && NJson::ReadJsonTree(chunk.GetData(), &json) && json.Has("checksum_result")) {
+                    UNIT_ASSERT(NChangeExchange::ParseCdcChecksum(json, terminal));
+                }
+            }
+        });
+
+        const auto deadline = runtime.GetCurrentTime() + TDuration::Seconds(10);
+        NChecksum::TSettings settings;
+        settings.Database = "/Root";
+        settings.Path = "/Root/source";
+        settings.Deadline = deadline;
+        runtime.EnableScheduleForActor(runtime.GetLocalServiceId(MakeTxProxyID()));
+        const auto publisher = runtime.Register(NChecksum::PublishChecksum(env.GetSender(), std::move(settings), { "feed" }));
+        runtime.EnableScheduleForActor(publisher);
+        runtime.WaitFor("committed checkpoint", [&] {
+            return !committed.empty();
+        }, TDuration::Seconds(5));
+        const auto& ack = committed.front()->Get()->Record;
+        const TRowVersion version(ack.GetStep(), ack.GetTxId());
+
+        runtime.SimulateSleep(deadline - runtime.GetCurrentTime() + TDuration::MilliSeconds(1));
+        const auto reply = runtime.GrabEdgeEvent<NChecksum::TEvResult>(env.GetSender(), TDuration::Seconds(1));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, Ydb::StatusIds::TIMEOUT);
+        UNIT_ASSERT(!terminal.HasStatus());
+
+        committed.Stop().Unblock();
+        runtime.WaitFor("terminal timeout on the feed", [&] {
+            return terminal.HasStatus();
+        }, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(terminal.GetStatus(), Ydb::StatusIds::TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion(terminal.GetMeta().GetSnapshotStep(), terminal.GetMeta().GetSnapshotTxId()), version);
+        UNIT_ASSERT(!terminal.HasChecksum());
+    }
+
     Y_UNIT_TEST(ScanTimeoutPublishesTerminalRecord) {
         TEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
@@ -812,7 +870,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         auto& runtime = env.GetRuntime();
         runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
         runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangeHeartbeats(true);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
         CreateSourceTable(env, "source", 2);
         auto client = CreateTableClient(env);
         auto session = CreateTableSession(env, client);
@@ -1723,38 +1781,43 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         flags.FeatureFlags.SetEnableChecksumTable(true);
         flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
-        TEnv env(flags);
-        auto& runtime = env.GetRuntime();
+        flags.FeatureFlags.SetEnableAccessToIndexImplTables(true);
+        TEnv source(flags);
+        flags.FeatureFlags.SetEnableAccessToIndexImplTables(false);
+        TEnv destination(flags);
+        auto& runtime = destination.GetRuntime();
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
-        const auto scheme = [&](const TString& query) {
+        auto sourceClient = CreateTableClient(source);
+        auto sourceSession = CreateTableSession(source, sourceClient);
+        auto destinationClient = CreateTableClient(destination);
+        auto destinationSession = CreateTableSession(destination, destinationClient);
+        const auto scheme = [](NYdb::NTable::TSession& session, const TString& query) {
             const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         };
-        scheme(R"(
+        scheme(sourceSession, R"(
             CREATE TABLE source (
                 key Uint32, value Utf8, code Uint32, PRIMARY KEY (key),
                 INDEX by_value GLOBAL SYNC ON (value),
                 INDEX by_code GLOBAL UNIQUE SYNC ON (code)
             );
         )");
-        scheme(Sprintf(R"(
+        scheme(destinationSession, Sprintf(R"(
             CREATE ASYNC REPLICATION replication FOR `/Root/source` AS `/Root/replica` WITH (
                 CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
                 CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE
             );
-        )", env.GetEndpoint().c_str()));
+        )", source.GetEndpoint().c_str()));
         TReplicationTestInfo info;
-        info.ControllerId = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
-        info.PathId = env.GetPathId("/Root/replication");
+        info.ControllerId = destination.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
+        info.PathId = destination.GetPathId("/Root/replication");
 
         const TString byValue = "/Root/source/by_value";
         const TString byCode = "/Root/source/by_code";
         ui64 droppedTarget = 0;
         THashMap<TString, TString> feeds;
         UNIT_ASSERT_C(WaitFor([&] {
-            const auto description = DescribeReplication(env, info);
+            const auto description = DescribeReplication(destination, info);
             const auto& record = description->Get()->Record;
             UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
             for (const auto& item : record.GetTargets()) {
@@ -1763,28 +1826,28 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                     droppedTarget = item.GetId();
                 }
                 if ((index == byValue || index == byCode) && item.HasSrcStreamName()) {
-                    const auto stream = env.GetDescription(index + "/indexImplTable/" + item.GetSrcStreamName());
+                    const auto stream = source.GetDescription(index + "/indexImplTable/" + item.GetSrcStreamName());
                     if (stream.GetPathDescription().GetCdcStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady) {
                         feeds[index] = item.GetSrcStreamName();
                     }
                 }
             }
             return feeds.size() == 2;
-        }, 600), DescribeReplication(env, info)->Get()->Record.DebugString());
+        }, 600), DescribeReplication(destination, info)->Get()->Record.DebugString());
 
         const auto write = [&](const TString& query) {
-            const auto result = session.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            const auto result = sourceSession.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         };
         write("UPSERT INTO source (key, value, code) VALUES (1u, 'old'u, 10u)");
         write("UPDATE source SET value = 'new'u, code = 11u WHERE key = 1u");
-        const auto valueHash = Publish(session, byValue + "/indexImplTable", feeds.at(byValue), 1);
+        const auto valueHash = Publish(sourceSession, byValue + "/indexImplTable", feeds.at(byValue), 1);
         write("UPSERT INTO source (key, value, code) VALUES (2u, 'new'u, 20u)");
-        const auto codeHash = Publish(session, byCode + "/indexImplTable", feeds.at(byCode), 2);
+        const auto codeHash = Publish(sourceSession, byCode + "/indexImplTable", feeds.at(byCode), 2);
         write("DELETE FROM source WHERE key = 1u");
 
         UNIT_ASSERT_C(WaitFor([&] {
-            const auto description = DescribeReplication(env, info);
+            const auto description = DescribeReplication(destination, info);
             const auto& record = description->Get()->Record;
             UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
             size_t finished = 0;
@@ -1809,7 +1872,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                 ++finished;
             }
             return finished == 2;
-        }, 600), DescribeReplication(env, info)->Get()->Record.DebugString());
+        }, 600), DescribeReplication(destination, info)->Get()->Record.DebugString());
+
+        const auto publicRead = destinationSession.ExecuteDataQuery(
+            R"(CHECKSUM TABLE `/Root/replica/by_value/indexImplTable` WITH (ALGORITHM = "CityHash64");)",
+            NYdb::NTable::TTxControl::BeginTx(NYdb::NTable::TTxSettings::SnapshotRO()).CommitTx()).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(publicRead.GetStatus(), NYdb::EStatus::SCHEME_ERROR, publicRead.GetIssues().ToString());
+
         const auto countDroppedTargetMembers = [&] {
             const auto result = ReadControllerQuery(runtime, info.ControllerId, Sprintf(R"((
                 (let range '('('ReplicationId (Uint64 '1) (Uint64 '1)) '('TargetId (Uint64 '%lu) (Uint64 '%lu)) '('WorkerId (Null) (Void))))
@@ -1818,24 +1887,24 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             return result.GetValue().GetStruct(0).GetOptional().GetStruct(0).ListSize();
         };
         UNIT_ASSERT(countDroppedTargetMembers() > 0);
-        scheme("ALTER TABLE source DROP INDEX by_value");
+        scheme(sourceSession, "ALTER TABLE source DROP INDEX by_value");
         UNIT_ASSERT_C(WaitFor([&] {
-            const auto description = DescribeReplication(env, info);
+            const auto description = DescribeReplication(destination, info);
             const auto& record = description->Get()->Record;
             UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
             return record.TargetsSize() == 2 && AllOf(record.GetTargets(), [&](const auto& item) {
                 return item.GetId() != droppedTarget;
             });
-        }, 600), DescribeReplication(env, info)->Get()->Record.DebugString());
+        }, 600), DescribeReplication(destination, info)->Get()->Record.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(countDroppedTargetMembers(), 0);
 
         const auto previous = ResolveTablet(runtime, info.ControllerId);
-        env.SendAsync(info.ControllerId, new TEvents::TEvPoisonPill());
+        destination.SendAsync(info.ControllerId, new TEvents::TEvPoisonPill());
         UNIT_ASSERT(WaitFor([&] {
             InvalidateTabletResolverCache(runtime, info.ControllerId);
             return ResolveTablet(runtime, info.ControllerId) != previous;
         }));
-        const auto restarted = DescribeReplication(env, info);
+        const auto restarted = DescribeReplication(destination, info);
         const auto& record = restarted->Get()->Record;
         UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(record.TargetsSize(), 2);

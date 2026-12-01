@@ -1,7 +1,6 @@
 #include "change_record_cdc_serializer.h"
 #include "change_record.h"
 #include "type_serialization.h"
-#include <ydb/core/change_exchange/cdc_checksum.h>
 
 #include <ydb/core/change_exchange/visitor.h>
 #include <ydb/core/io_formats/json/json.h>
@@ -13,6 +12,9 @@
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 #include <ydb/public/api/protos/draft/persqueue_common.pb.h>
+#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <yql/essentials/types/binary_json/read.h>
 #include <yql/essentials/types/uuid/uuid.h>
@@ -565,6 +567,36 @@ protected:
         SerializeVirtualTimestamp(json["ts"], {record.GetStep(), record.GetTxId()});
     }
 
+    static void SerializeChecksumMetadata(NJson::TJsonValue& value, const NKikimrChangeExchange::TCdcChecksumMetadata& metadata) {
+        SerializeVirtualTimestamp(value["ts"], {metadata.GetSnapshotStep(), metadata.GetSnapshotTxId()});
+        value["algorithm"] = metadata.GetAlgorithm();
+        value["algorithm_version"] = metadata.GetAlgorithmVersion();
+    }
+
+    static void SerializeChecksum(NJson::TJsonValue& json, const TChangeRecord& record) {
+        NKikimrChangeExchange::TChangeRecord proto;
+        record.Serialize(proto);
+        if (proto.HasCdcChecksumCheckpoint()) {
+            const auto& checkpoint = proto.GetCdcChecksumCheckpoint();
+            auto& value = json["checksum_checkpoint"];
+            SerializeChecksumMetadata(value, checkpoint.GetMeta());
+            value["partition_count"] = checkpoint.GetPartitionCount();
+            return;
+        }
+
+        const auto& result = proto.GetCdcChecksumResult();
+        auto& value = json["checksum_result"];
+        SerializeChecksumMetadata(value, result.GetMeta());
+        value["status"] = Ydb::StatusIds::StatusCode_Name(result.GetStatus());
+        for (const auto& issue : result.GetIssues()) {
+            value["issues"].AppendValue(issue.message());
+        }
+        if (result.GetStatus() == Ydb::StatusIds::SUCCESS) {
+            value["row_count"] = result.GetChecksum().row_count();
+            value["hash"] = result.GetChecksum().hash();
+        }
+    }
+
     void SerializeHeartbeat(NJson::TJsonValue& json, const TChangeRecord& record) {
         SerializeVirtualTimestamp(json["resolved"], {record.GetStep(), record.GetTxId()});
     }
@@ -572,13 +604,8 @@ protected:
     void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record) override {
         switch (record.GetKind()) {
         case TChangeRecord::EKind::CdcChecksumCheckpoint:
-        case TChangeRecord::EKind::CdcChecksumResult: {
-            NKikimrChangeExchange::TChangeRecord proto;
-            record.Serialize(proto);
-            json = proto.HasCdcChecksumCheckpoint() ? NChangeExchange::SerializeCdcChecksum(proto.GetCdcChecksumCheckpoint())
-                                                    : NChangeExchange::SerializeCdcChecksum(proto.GetCdcChecksumResult());
-            return;
-        }
+        case TChangeRecord::EKind::CdcChecksumResult:
+            return SerializeChecksum(json, record);
         case TChangeRecord::EKind::AsyncIndex:
         case TChangeRecord::EKind::CdcDataChange:
             return SerializeDataChange(json, record);

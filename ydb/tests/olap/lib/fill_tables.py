@@ -345,6 +345,12 @@ class TableFiller:
         if not paths or any(b[:len(a)] == a for a, b in zip(paths, paths[1:])):
             raise ValueError('Specify datasets with distinct, non-overlapping table paths')
         datasets = [replace(dataset, path=str(path.relative_to(self.database))) for dataset, path in normalized]
+        for dataset in datasets:
+            if dataset.input_path:
+                source = Path(dataset.input_path)
+                if not source.is_dir() and (dataset.command[1] == 'query' or not source.is_file()):
+                    expected = 'a directory' if dataset.command[1] == 'query' else 'a file or directory'
+                    raise ValueError(f'input_path for {dataset.path} must be {expected}: {source}')
         resources = {
             workload: find_resources(workload, self.resource_parts)
             for workload in sorted({d.workload for d in datasets if d.needs_resources})

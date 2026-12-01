@@ -169,3 +169,21 @@ def test_wait_column_compaction_checks_all_tables_until_idle_together():
 
     wait_column_compaction(tables, execute, timeout=10, interval=0)
     assert next(pending_counts, None) is None
+
+
+@pytest.mark.parametrize('workload', ['clickbench', 'query'])
+def test_fill_validates_all_explicit_inputs_before_clear(monkeypatch, tmp_path, workload):
+    from ydb.tests.olap.lib.fill_tables import Dataset
+
+    invalid_input = tmp_path / 'invalid'
+    if workload == 'query':
+        invalid_input.write_text('A query suite requires an import directory')
+    filler = TableFiller('ydb')
+    filler.workers = []
+    monkeypatch.setattr(filler, 'init', lambda dataset: pytest.fail(f'Unexpected init for {dataset.path}'))
+
+    with pytest.raises(ValueError, match='input_path for second'):
+        filler.fill([
+            Dataset('clickbench', 'first', input_path=str(tmp_path), clear=True),
+            Dataset(workload, 'second', input_path=str(invalid_input), clear=True),
+        ])

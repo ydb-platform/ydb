@@ -76,6 +76,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
         TSchedulableTaskList::iterator AddTask(const TSchedulableTaskPtr& task);
         ui32 ResumeTasks(ui32 count);
+        void ResumeAfterCpuRelease();
 
     public:
         std::atomic<ui64> CurrentTasksTime = 0; // sum of average execution time for all active tasks
@@ -109,6 +110,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         NStatic::TPoolPtr GetStaticPool() const;
         TStaticAttributes GetConfiguredAttributes() const;
 
+        std::atomic<size_t> NextWakeChild = 0; // starting offset, shared across snapshots
+
         void CollectDelay(ui64 microseconds) const {
             if (Counters) {
                 Counters->Delay->Collect(microseconds);
@@ -117,6 +120,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
     protected:
         virtual NSnapshot::TPool* CreateSnapshot(const NStatic::TPoolPtr& pool);
+
     };
 
     // The memory of the default pool is accounted, but not limited by the pool itself

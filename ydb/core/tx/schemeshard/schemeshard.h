@@ -11,6 +11,7 @@
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/tx/tx.h>
 
+#include <ydb/library/protobuf_printer/security_printer.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
 
 #include <library/cpp/deprecated/enum_codegen/enum_codegen.h>
@@ -371,7 +372,13 @@ namespace TEvSchemeShard {
         // That could be expensive for NKikimrScheme::TEvDescribeSchemeResult (e.g.
         // table with huge number of partitions).
         // Override ToString() to avoid unintentional message reconstruction.
-        TString ToString() const override;
+        TString ToString() const override {
+            TStringStream str;
+            str << ToStringHeader()
+                << " PreSerializedData size# " << PreSerializedData.size()
+                << " Record# " << SecureDebugString(Record);
+            return str.Str();
+        }
     };
 
     struct TEvDescribeSchemeResultBuilder : TEvDescribeSchemeResult {

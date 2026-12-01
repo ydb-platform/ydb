@@ -1,7 +1,6 @@
 LIBRARY()
 
 SRCS(
-    consumers_advanced_monitoring_settings.cpp
     pq_schema_actor.cpp
 )
 

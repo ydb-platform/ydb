@@ -104,6 +104,7 @@ public:
         YDB_LOG_DEBUG_CTX(ctx, "Execute",
             {"pending", Self->PendingHeartbeats.size()});
 
+        Self->PendingRecheck = false;
         HadHeartbeats = !Self->PendingHeartbeats.empty();
         if (Self->Workers.empty()) {
             YDB_LOG_WARN_CTX(ctx, "There are no workers");
@@ -193,6 +194,13 @@ public:
             return true;
         }
 
+        if (!AllOf(Self->Workers, [this](const auto& item) {
+            return !Self->IsHeartbeatParticipant(item.first)
+                || Self->CompleteWorkerSets.contains(std::make_pair(item.first.ReplicationId(), item.first.TargetId()));
+        })) {
+            return true;
+        }
+
         Self->CommittingTxId = nextWriteTx->WriteTxId;
         CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
 
@@ -227,7 +235,11 @@ public:
             }
         }
 
-        if (Self->PendingHeartbeats) {
+        if (HadHeartbeats) {
+            Self->RemoveParentsWithReadyChildren(ctx);
+        }
+
+        if (Self->PendingHeartbeats || Self->PendingRecheck) {
             Self->Execute(new TTxHeartbeat(Self), ctx);
         } else {
             Self->ProcessHeartbeatsInFlight = false;
@@ -237,6 +249,7 @@ public:
 }; // TTxHeartbeat
 
 void TController::RunTxHeartbeat(const TActorContext& ctx) {
+    PendingRecheck = true;
     if (!ProcessHeartbeatsInFlight) {
         ProcessHeartbeatsInFlight = true;
         Execute(new TTxHeartbeat(this), ctx);
@@ -332,6 +345,13 @@ public:
         }
 
         if (!Self->CanCommitIndexBuilds(nextWriteTx->Version)) {
+            return true;
+        }
+
+        if (!AllOf(Self->Workers, [this](const auto& item) {
+            return !Self->IsHeartbeatParticipant(item.first)
+                || Self->CompleteWorkerSets.contains(std::make_pair(item.first.ReplicationId(), item.first.TargetId()));
+        })) {
             return true;
         }
 

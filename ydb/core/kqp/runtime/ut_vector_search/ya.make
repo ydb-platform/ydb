@@ -14,6 +14,7 @@ SRCS(
 # clashes with pg_dummy's anyway.
 PEERDIR(
     library/cpp/testing/unittest
+    ydb/core/kqp/rm_service
     ydb/core/testlib/actors
     ydb/core/testlib/basics
     yql/essentials/minikql/comp_nodes/llvm16

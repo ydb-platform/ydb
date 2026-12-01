@@ -18,7 +18,8 @@ TPartitionScaleRequest::TPartitionScaleRequest(
     std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionMerge> merges,
     std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionBoundary> setBoundaries,
     const NActors::TActorId& parentActorId,
-    TMaybe<NKikimrPQ::TPQTabletConfig> tabletConfig
+    TMaybe<NKikimrPQ::TPQTabletConfig> tabletConfig,
+    TMaybe<ui32> totalGroupCount
 )
     : Topic(topicName)
     , TopicPath(topicPath)
@@ -29,6 +30,7 @@ TPartitionScaleRequest::TPartitionScaleRequest(
     , Merges(std::move(merges))
     , SetBoundaries(std::move(setBoundaries))
     , TabletConfig(std::move(tabletConfig))
+    , TotalGroupCount(totalGroupCount)
     , ParentActorId(parentActorId) {
 
     }
@@ -60,6 +62,9 @@ void TPartitionScaleRequest::FillProposeRequest(TEvTxUserProxy::TEvProposeTransa
 
     NKikimrSchemeOp::TPersQueueGroupDescription groupDescription;
     groupDescription.SetName(Topic);
+    if (TotalGroupCount) {
+        groupDescription.SetTotalGroupCount(*TotalGroupCount);
+    }
     TStringBuilder logMessage;
     logMessage << "TPartitionScaleRequest::FillProposeRequest trying to alter '" << workingDir << "/" << Topic << "'.";
     if (TabletConfig) {

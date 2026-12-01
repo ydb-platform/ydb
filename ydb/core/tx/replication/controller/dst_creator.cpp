@@ -683,6 +683,62 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             && got.GetReplicationConfig().GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE;
     }
 
+    // Only a destination an import filled through a placeholder carries a stamp. A SWITCHOVER
+    // target is demoted to IMPORTED without one, and a table the controller created was never
+    // imported, so neither is checked.
+    bool NeedsSnapshotProvenance(const NKikimrSchemeOp::TTableReplicationConfig& config) const {
+        return AppData()->FeatureFlags.GetEnableAsyncReplicationSnapshotProvenance()
+            && !Switchover
+            && StreamName
+            && (Kind == TReplication::ETargetKind::Table || Kind == TReplication::ETargetKind::IndexTable)
+            && config.GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTED;
+    }
+
+    // Refuses a snapshot that this replication's feed did not cover. The feed is identified by its
+    // name, a GUID this replication minted on that source table, and by its creation version, since
+    // a feed recreated after a failed setup keeps the name. The source database is diagnostics
+    // only. An unstamped snapshot is refused: a check that passes when it cannot see anything is
+    // indistinguishable from no check, and the feature flag is what keeps older sources working.
+    bool CheckSnapshotProvenance(const NKikimrSchemeOp::TTableReplicationConfig& config,
+            TString& error) const
+    {
+        if (!NeedsSnapshotProvenance(config)) {
+            return true;
+        }
+
+        if (!config.GetSnapshotFeedsKnown()) {
+            error = TStringBuilder() << "Cannot attach destination table '" << DstPath
+                << "': the snapshot that filled it records no async replication provenance, so"
+                << " there is no way to tell whether it predates this replication's changefeed."
+                << " Export the source with a version that records it, or disable"
+                << " EnableAsyncReplicationSnapshotProvenance";
+            return false;
+        }
+
+        if (!StreamCreated) {
+            error = TStringBuilder() << "Cannot attach destination table '" << DstPath
+                << "': cannot read the creation version of changefeed '" << StreamPath << "'";
+            return false;
+        }
+
+        for (const auto& feed : config.GetSnapshotReplicationFeeds()) {
+            if (feed.GetName() == StreamName
+                && feed.GetCreateStep() == StreamCreated->first
+                && feed.GetCreateTxId() == StreamCreated->second)
+            {
+                return true;
+            }
+        }
+
+        error = TStringBuilder() << "Cannot attach destination table '" << DstPath
+            << "': the snapshot that filled it was not covered by changefeed '" << StreamPath
+            << "', so it was taken before that changefeed began capturing changes."
+            << " Changes made in between are in neither the snapshot nor the feed. Drop the"
+            << " destination table, drop and recreate the replication, then export the source"
+            << " only after its changefeeds are ready and import that snapshot";
+        return false;
+    }
+
     bool CheckTableScheme(const NKikimrSchemeOp::TTableDescription& got, TString& error) const {
         if (!NeedsSwitchover(got)) {
             if (!got.HasReplicationConfig()) {
@@ -716,6 +772,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
                 }
 
                 error = "Destination table import is not complete (expected IMPORTED)";
+                return false;
+            }
+
+            if (!CheckSnapshotProvenance(got.GetReplicationConfig(), error)) {
                 return false;
             }
         }
@@ -1017,6 +1077,8 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         const auto state = CurrentStateFunc();
         if (state == &TThis::StateDescribeSrcPath) {
             DescribeSrcPath();
+        } else if (state == &TThis::StateDescribeStream) {
+            DescribeStream();
         } else if (state == &TThis::StateDescribeDstPath) {
             DescribeDstPath();
         } else if (state == &TThis::StateExecuteSchemeTx) {
@@ -1039,11 +1101,14 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         YdbProxy = ev->Get()->YdbProxy;
+        // The old proxy discards its outstanding requests on shutdown.
+        // Ignore late replies/retries and validate using the new credentials.
         if (CurrentStateFunc() == &TThis::StateDescribeSrcPath) {
-            // The old proxy discards its outstanding requests on shutdown.
-            // Ignore late replies/retries and validate using the new credentials.
             ++RetryGeneration;
             DescribeSrcPath();
+        } else if (CurrentStateFunc() == &TThis::StateDescribeStream) {
+            ++RetryGeneration;
+            DescribeStream();
         }
         // Other states either have not used the source yet or are already
         // reconciling local DDL. Keep their requests and retries intact.
@@ -1077,7 +1142,9 @@ public:
             bool initialScan,
             TReplication::EState desiredState,
             bool switchover,
-            TTopicMirrorSettings&& topicMirror)
+            TTopicMirrorSettings&& topicMirror,
+            const TString& streamName,
+            const TString& streamPath)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , YdbProxy(proxy)
@@ -1086,6 +1153,8 @@ public:
         , TargetId(tid)
         , Kind(kind)
         , SrcPath(srcPath)
+        , StreamName(streamName)
+        , StreamPath(streamPath)
         , DstPath(dstPath)
         , Mode(mode)
         , Consistency(consistency)
@@ -1105,6 +1174,52 @@ public:
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
         AssignOwner = AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
+        if (AppData()->FeatureFlags.GetEnableAsyncReplicationSnapshotProvenance()
+            && !InitialScan && !Switchover && StreamName && StreamPath
+            && (Kind == TReplication::ETargetKind::Table || Kind == TReplication::ETargetKind::IndexTable))
+        {
+            return DescribeStream();
+        }
+        Start();
+    }
+
+    void DescribeStream() {
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(StreamPath, {}), 0, RetryGeneration);
+        Become(&TThis::StateDescribeStream);
+    }
+
+    STATEFN(StateDescribeStream) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StateDescribeStream"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribePathResponse::TPtr& ev) {
+        if (ev->Cookie != RetryGeneration) {
+            return;
+        }
+
+        const auto& result = ev->Get()->Result;
+        if (result.IsSuccess()) {
+            const auto& createdAt = result.GetEntry().CreatedAt;
+            StreamCreated.emplace(createdAt.PlanStep, createdAt.TxId);
+        } else if (IsRetryableError(result)) {
+            return Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(RetryGeneration));
+        } else {
+            // Left unset: the check refuses rather than guesses.
+            YDB_LOG_WARN("Cannot describe changefeed",
+                {"path", StreamPath},
+                {"issues", result.GetIssues().ToOneLineString()});
+        }
+        Start();
+    }
+
+    void Start() {
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::Topic:
@@ -1141,6 +1256,10 @@ private:
     const ui64 TargetId;
     const TReplication::ETargetKind Kind;
     const TString SrcPath;
+    const TString StreamName;
+    const TString StreamPath;
+    // Creation version of this replication's own changefeed, read from the source.
+    std::optional<std::pair<ui64, ui64>> StreamCreated;
     const TString DstPath;
     const EReplicationMode Mode;
     const EConsistencyLevel Consistency;
@@ -1251,16 +1370,20 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         replication->GetId(), target->GetId(), target->GetKind(), target->GetSrcPath(), target->GetDstPath(),
         EReplicationMode::ReadOnly, ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()),
         replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
-        IsSwitchover(replication->GetConfig()));
+        IsSwitchover(replication->GetConfig()),
+        target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString());
 }
 
 IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
         const TString& database, const TPathId& pathId,
         ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TString& srcPath, const TString& dstPath,
         EReplicationMode mode, EConsistencyLevel consistency, bool initialScan,
-        TReplication::EState desiredState, bool switchover)
+        TReplication::EState desiredState, bool switchover,
+        const TString& streamName, const TString& streamPath)
 {
-    return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, kind, srcPath, dstPath, mode, consistency, database, initialScan, desiredState, switchover, {});
+    return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, kind, srcPath, dstPath,
+        mode, consistency, database, initialScan, desiredState, switchover, {},
+        streamName, streamPath);
 }
 
 IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
@@ -1270,7 +1393,7 @@ IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const 
 {
     return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, TReplication::ETargetKind::Topic,
         srcPath, dstPath, EReplicationMode::ReadOnly, EConsistencyLevel::Row, database, true,
-        TReplication::EState::Ready, false, std::move(topicMirror));
+        TReplication::EState::Ready, false, std::move(topicMirror), {}, {});
 }
 
 }

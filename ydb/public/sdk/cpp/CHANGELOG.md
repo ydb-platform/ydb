@@ -1,3 +1,5 @@
+* Added opt-in long polling for endpoint discovery via `SetDiscoveryLongPolling(true)`.
+
 ## v3.28.0
 
 * Fixed Topic producers to retry temporary overloads within the configured limits and reroute writes from inactive partitions.

@@ -16,6 +16,7 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 PRODUCT_PATHS = [
     "ydb/public/sdk/cpp/**",
     "ydb/apps/ydb/**",
+    "!ydb/apps/ydb/experimental/**",
     "ydb/public/lib/ydb_cli/**",
     "ydb/tests/functional/ydb_cli/**",
     "ydb/library/workload/**",
@@ -106,7 +107,10 @@ class WorkflowScopeTest(unittest.TestCase):
         for event, trigger in events.items():
             with self.subTest(event=event):
                 self.assertEqual(trigger["branches"], ["main"])
-                self.assertEqual(trigger["paths"], PRODUCT_PATHS)
+                expected_paths = PRODUCT_PATHS if event == "push" else [
+                    pattern for pattern in PRODUCT_PATHS if pattern != "!ydb/apps/ydb/experimental/**"
+                ]
+                self.assertEqual(trigger["paths"], expected_paths)
                 self.assertNotIn("paths-ignore", trigger)
                 self.assertNotIn("branches-ignore", trigger)
         self.assertEqual(
@@ -136,6 +140,19 @@ class WorkflowScopeTest(unittest.TestCase):
                 with self.subTest(path=path, patterns=patterns):
                     self.assertFalse(path_is_selected(path, patterns))
         result = self.run_decide_step(paths)
+        self.assertEqual(json.loads(result["matrix"]), [])
+        self.assertEqual(result["should_run"], "false")
+
+    def test_reverting_stable_cli_changes_admits_pr_update_and_skips_coverage(self) -> None:
+        experimental = "ydb/apps/ydb/experimental/ydb/main.cpp"
+        self.assertEqual(
+            json.loads(self.run_decide_step(["ydb/apps/ydb/main.cpp", experimental])["matrix"]),
+            ["cli"],
+        )
+        events = self.product["on"]
+        self.assertTrue(path_is_selected(experimental, events["pull_request_target"]["paths"]))
+        self.assertFalse(path_is_selected(experimental, events["push"]["paths"]))
+        result = self.run_decide_step([experimental])
         self.assertEqual(json.loads(result["matrix"]), [])
         self.assertEqual(result["should_run"], "false")
 

@@ -4198,6 +4198,11 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
         }
         case ERequestType::RequestChunkReadRaw: {
             auto& ev = *static_cast<TChunkReadRaw*>(request);
+            if (errStatus != NKikimrProto::OK) {
+                PCtx->ActorSystem->Send(ev.Sender, new TEvChunkReadRawResult(errStatus, err.Str()), 0, ev.Cookie);
+                delete request;
+                return false;
+            }
 
             auto errorPrefix = [&] {
                 return std::ref(err
@@ -4214,6 +4219,8 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 errorPrefix() << "unaligned size";
             } else if (!ev.Size) {
                 errorPrefix() << "zero size";
+            } else if (ev.Offset > Format.ChunkSize || ev.Size > Format.ChunkSize - ev.Offset) {
+                errorPrefix() << "request goes past the end of the chunk";
             } else if (!ev.ChunkIdx || ChunkState.size() <= ev.ChunkIdx) {
                 errorPrefix() << "incorrect chunk index";
             } else if (TChunkState& state = ChunkState[ev.ChunkIdx]; state.OwnerId != ev.Owner) {
@@ -4240,12 +4247,17 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 return false;
             }
 
-            PCtx->ActorSystem->Send(ev.Sender, new TEvChunkReadRawResult(NKikimrProto::ERROR, err.Str()), ev.Cookie);
+            PCtx->ActorSystem->Send(ev.Sender, new TEvChunkReadRawResult(NKikimrProto::ERROR, err.Str()), 0, ev.Cookie);
             delete request;
             return false;
         }
         case ERequestType::RequestChunkWriteRaw: {
             auto& ev = *static_cast<TChunkWriteRaw*>(request);
+            if (errStatus != NKikimrProto::OK) {
+                PCtx->ActorSystem->Send(ev.Sender, new TEvChunkWriteRawResult(errStatus, err.Str()), 0, ev.Cookie);
+                delete request;
+                return false;
+            }
 
             auto errorPrefix = [&] {
                 return std::ref(err
@@ -4262,6 +4274,8 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 errorPrefix() << "unaligned size";
             } else if (!ev.Data.size()) {
                 errorPrefix() << "zero size";
+            } else if (ev.Offset > Format.ChunkSize || ev.Data.size() > Format.ChunkSize - ev.Offset) {
+                errorPrefix() << "request goes past the end of the chunk";
             } else if (!ev.ChunkIdx || ChunkState.size() <= ev.ChunkIdx) {
                 errorPrefix() << "incorrect chunk index";
             } else if (TChunkState& state = ChunkState[ev.ChunkIdx]; state.OwnerId != ev.Owner) {
@@ -4298,7 +4312,7 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 return false;
             }
 
-            PCtx->ActorSystem->Send(ev.Sender, new TEvChunkWriteRawResult(NKikimrProto::ERROR, err.Str()), ev.Cookie);
+            PCtx->ActorSystem->Send(ev.Sender, new TEvChunkWriteRawResult(NKikimrProto::ERROR, err.Str()), 0, ev.Cookie);
             delete request;
             return false;
         }

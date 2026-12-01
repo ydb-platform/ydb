@@ -23,10 +23,21 @@ void MergeLocalHnswIndex(NKikimrSchemeOp::TTableDescription& schema,
     if (delta.HasLocalHnswIndex()) {
         schema.MutableLocalHnswIndex()->CopyFrom(delta.GetLocalHnswIndex());
     }
+    if (delta.HasHnswInitialBuildId()) {
+        if (delta.GetHnswInitialBuildId()) {
+            schema.SetHnswInitialBuildId(delta.GetHnswInitialBuildId());
+            schema.SetHnswInitialBuildDeadlineUs(delta.GetHnswInitialBuildDeadlineUs());
+        } else {
+            schema.ClearHnswInitialBuildId();
+            schema.ClearHnswInitialBuildDeadlineUs();
+        }
+    }
 }
 
 void ParseLocalHnswSettings(TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr) {
     table.HnswIndexes.clear();
+    table.HnswInitialBuildId = descr.GetHnswInitialBuildId();
+    table.HnswInitialBuildDeadline = TInstant::MicroSeconds(descr.GetHnswInitialBuildDeadlineUs());
     if (!descr.HasLocalHnswIndex()) {
         return;
     }

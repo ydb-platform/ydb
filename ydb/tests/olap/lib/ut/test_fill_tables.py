@@ -210,6 +210,26 @@ def test_fill_validates_generator_selectors_before_any_init(monkeypatch, workloa
         ])
 
 
+@pytest.mark.parametrize(('workload', 'options', 'error'), [
+    ('tpch', {'scale': 'sf1'}, 'scale for tpch dataset second'),
+    ('tpcds', {'scale': 'NaN'}, 'scale for tpcds dataset second'),
+    ('tpch', {'init_scale': 'sf1'}, 'init_scale for tpch dataset second'),
+    ('tpch', {'datetime_types': 'dt16'}, 'Invalid datetime_types'),
+    ('tpcds', {'float_mode': 'float'}, 'Invalid float_mode'),
+    ('tpch', {'import_options': ('--bulk-size', 'oops')}, '--bulk-size .* positive integer'),
+    ('tpcds', {'import_options': ('--max-in-flight', '4294967296')}, '--max-in-flight .* positive integer'),
+    ('clickbench', {'tables': 'hits'}, '--tables is unsupported'),
+])
+def test_fill_rejects_invalid_options_before_deploying_workers(monkeypatch, workload, options, error):
+    from ydb.tests.olap.lib.fill_tables import Dataset
+
+    filler = TableFiller('ydb')
+    monkeypatch.setattr(filler, '_deploy_workers', lambda: pytest.fail('Unexpected deployment'))
+    monkeypatch.setattr(filler, 'init', lambda dataset: pytest.fail(f'Unexpected init for {dataset.path}'))
+    with pytest.raises(ValueError, match=error):
+        filler.fill([Dataset('tpch', 'first', clear=True), Dataset(workload, 'second', clear=True, **options)])
+
+
 @pytest.mark.parametrize(('with_table_data', 'tables', 'error'), [
     (False, '', 'No table import data'),
     (True, '', None),
@@ -341,6 +361,7 @@ def test_cli_zero_compaction_timeout_skips_compaction(monkeypatch):
     monkeypatch.setattr(YdbCluster, 'reset', lambda *args: None)
     monkeypatch.setattr(TableFiller, '__enter__', lambda self: self)
     monkeypatch.setattr(TableFiller, '__exit__', lambda *args: None)
+    monkeypatch.setattr(TableFiller, '_deploy_workers', lambda self: None)
     monkeypatch.setattr(TableFiller, 'init', lambda self, dataset: None)
     monkeypatch.setattr(TableFiller, '_wait_compaction', lambda *args: pytest.fail('Unexpected compaction'))
     loaded = []
@@ -423,6 +444,7 @@ def test_query_replacement_is_validated_before_init(monkeypatch, tmp_path):
     from ydb.tests.olap.lib import fill_tables
 
     suite = tmp_path / 'suite'
+    (suite / 'init').mkdir(parents=True)
     table = suite / 'import' / 'first'
     table.mkdir(parents=True)
     (table / 'rows.csv').write_text('1')

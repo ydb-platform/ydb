@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
 import logging
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -49,6 +50,14 @@ BENCHMARK_TABLES = {
     '''.split()),
 }
 
+
+SUPPORTED_WORKLOADS = {'tpch', 'tpcds', 'clickbench', 'query', 'external_a1', 'external_x1', 'external_m1', 'external_b1'}
+IMPORT_TUNING_OPTIONS = {
+    '--upload-threads': 2**32 - 1,
+    '-t': 2**32 - 1,
+    '--bulk-size': 2**64 - 1,
+    '--max-in-flight': 2**32 - 1,
+}
 
 GENERATOR_SELECTORS = {
     workload: (BENCHMARK_TABLES[workload] - {table for tables in aliases.values() for table in tables}) | aliases.keys()
@@ -163,13 +172,19 @@ class TableFiller:
         return endpoints
 
     def __enter__(self):
+        self._stack = ExitStack()
+        return self
+
+    def _deploy_workers(self):
+        if hasattr(self, 'workers'):
+            return
         if not os.access(self.cli, os.X_OK) or not os.path.isfile(self.cli):
             raise ValueError(f'YDB CLI is not an executable file: {self.cli}')
         endpoints = self.static_nodes or self._discover_static_nodes(self.token_file)
         if not endpoints:
             raise RuntimeError('No connected static nodes with a gRPC endpoint')
         with ExitStack() as stack:
-            self.workers = []
+            workers = []
             for host, endpoint in endpoints.items():
                 remote = not is_localhost(host)
                 target = host if remote else 'localhost'
@@ -188,12 +203,15 @@ class TableFiller:
                         key_path = f'{directory}/credentials'
                         copy_file(auth[1], host, key_path, prepare_destination=False)
                         auth = (auth[0], key_path)
-                self.workers.append(Worker(host, endpoint, directory, cli, auth, remote))
-            self._stack = stack.pop_all()
-        return self
+                workers.append(Worker(host, endpoint, directory, cli, auth, remote))
+            self._stack.enter_context(stack.pop_all())
+            self.workers = workers
 
     def __exit__(self, *exc):
-        self._stack.close()
+        try:
+            self._stack.close()
+        finally:
+            self.__dict__.pop('workers', None)
 
     @staticmethod
     def _cleanup(host, directory):
@@ -205,8 +223,10 @@ class TableFiller:
             LOGGER.warning('Failed to remove %s on %s', directory, host or 'localhost', exc_info=True)
 
     def init(self, dataset: Dataset):
+        self._validate_dataset(dataset, initialize=True)
         if not dataset.store:
             return
+        self._deploy_workers()
         command = [self.cli, '-e', YdbCluster.ydb_endpoint, '-d', self.database,
                    *self.auth, *dataset.command, 'init']
         if dataset.suite_path:
@@ -217,7 +237,7 @@ class TableFiller:
                 command += ['--datetime-types', dataset.datetime_types]
             if dataset.uses_generator:
                 if dataset.init_scale:
-                    command += ['--scale', dataset.init_scale]
+                    command += ['--scale', str(dataset.init_scale)]
                 if dataset.float_mode:
                     command += ['--float-mode', dataset.float_mode]
         if dataset.clear:
@@ -296,7 +316,7 @@ class TableFiller:
         if dataset.uses_generator:
             command += ['generator', '--scale', str(dataset.scale), '-C', str(count), '-i', str(part)]
         elif dataset.workload == 'clickbench':
-            if dataset.clear and not self._has_clickbench_data(host, data_path):
+            if not self._has_clickbench_data(host, data_path):
                 raise ValueError(f'No ClickBench import data on {host} at {data_path}')
             command += ['files', '--input', data_path]
         else:
@@ -426,26 +446,69 @@ class TableFiller:
         wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)
         LOGGER.info('Compaction complete for %s', path)
 
+    @staticmethod
+    def _validate_dataset(dataset: Dataset, *, initialize):
+        location = f'{dataset.workload} dataset {dataset.path}'
+        if dataset.workload not in SUPPORTED_WORKLOADS:
+            raise ValueError(f'Unsupported workload: {dataset.workload}')
+        if dataset.store not in ('', 'column', 'row'):
+            raise ValueError(f'Invalid store for {location}: {dataset.store!r}')
+        if not isinstance(dataset.tables, str):
+            raise ValueError(f'tables for {location} must be a string')
+        query = dataset.command[1] == 'query'
+        if dataset.uses_generator:
+            scales = {'scale': dataset.scale}
+            if initialize and dataset.store and dataset.init_scale != '':
+                scales['init_scale'] = dataset.init_scale
+            for name, value in scales.items():
+                try:
+                    scale = float(str(value))
+                    if '_' in str(value) or not math.isfinite(scale) or scale <= 0:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise ValueError(f'{name} for {location} must be a positive finite number: {value!r}') from None
+            unknown = dataset.table_selectors - GENERATOR_SELECTORS[dataset.workload]
+            if unknown:
+                raise ValueError(f'Unknown {dataset.workload} --tables selectors for {dataset.path}: {", ".join(sorted(unknown))}')
+        elif not query and dataset.tables:
+            raise ValueError(f'--tables is unsupported for {location}')
+        if dataset.input_path:
+            source = Path(dataset.input_path)
+            if not source.is_dir() and (query or not source.is_file()):
+                expected = 'a directory' if query else 'a file or directory'
+                raise ValueError(f'input_path for {dataset.path} must be {expected}: {source}')
+        if query:
+            suite = Path(dataset.suite_path)
+            if not dataset.suite_path or not suite.is_dir() or (initialize and dataset.store and not (suite / 'init').is_dir()):
+                raise ValueError(f'Specify a valid suite_path for {location}')
+        elif initialize and dataset.store:
+            if dataset.datetime_types not in ('', 'dt32', 'dt64'):
+                raise ValueError(f'Invalid datetime_types for {location}: {dataset.datetime_types!r}')
+            if dataset.uses_generator and dataset.float_mode not in ('', 'double', 'decimal'):
+                raise ValueError(f'Invalid float_mode for {location}: {dataset.float_mode!r}')
+
+        options = dataset.import_options
+        if not isinstance(options, (list, tuple)) or len(options) % 2:
+            raise ValueError(f'Expected option/value pairs in import_options for {location}')
+        for option, value in zip(options[::2], options[1::2]):
+            if not isinstance(option, str) or option not in IMPORT_TUNING_OPTIONS:
+                raise ValueError(f'Unsupported import option for {location}: {option!r}')
+            if not isinstance(value, str) or not re.fullmatch(r'[0-9]+', value) or not 0 < int(value) <= IMPORT_TUNING_OPTIONS[option]:
+                raise ValueError(f'{option} for {location} must be a positive integer: {value!r}')
+
     def fill(self, datasets: list[Dataset], *, initialize=True, compaction_timeout=3600, datashard_compaction='sdk'):
         if datashard_compaction not in ('sdk', 'legacy'):
             raise ValueError(f'Unknown DataShard compaction method: {datashard_compaction}')
-        if compaction_timeout < 0:
-            raise ValueError('Compaction timeout must be nonnegative')
+        if not math.isfinite(compaction_timeout) or compaction_timeout < 0:
+            raise ValueError('Compaction timeout must be nonnegative and finite')
         normalized = [(dataset, self._dataset_path(dataset.path)) for dataset in datasets]
         paths = sorted(path.parts for _, path in normalized)
         if not paths or any(b[:len(a)] == a for a, b in zip(paths, paths[1:])):
             raise ValueError('Specify datasets with distinct, non-overlapping table paths')
         datasets = [replace(dataset, path=str(path.relative_to(self.database))) for dataset, path in normalized]
         for dataset in datasets:
-            if dataset.uses_generator:
-                unknown = dataset.table_selectors - GENERATOR_SELECTORS[dataset.workload]
-                if unknown:
-                    raise ValueError(f'Unknown {dataset.workload} --tables selectors for {dataset.path}: {", ".join(sorted(unknown))}')
-            if dataset.input_path:
-                source = Path(dataset.input_path)
-                if not source.is_dir() and (dataset.command[1] == 'query' or not source.is_file()):
-                    expected = 'a directory' if dataset.command[1] == 'query' else 'a file or directory'
-                    raise ValueError(f'input_path for {dataset.path} must be {expected}: {source}')
+            self._validate_dataset(dataset, initialize=initialize)
+        self._deploy_workers()
         resources = {
             workload: find_resources(workload, self.resource_parts)
             for workload in sorted({d.workload for d in datasets if d.needs_resources})
@@ -457,7 +520,7 @@ class TableFiller:
         with ThreadPoolExecutor(max_workers=len(datasets)) as executor:
             preparation = {}
             for index, dataset in enumerate(datasets):
-                if dataset.command[1] != 'query' and not (initialize and dataset.store and dataset.clear and dataset.workload == 'clickbench'):
+                if dataset.uses_generator:
                     continue
                 dataset_resources = resources.get(dataset.workload) if dataset.needs_resources else None
                 count = len(dataset_resources) if dataset_resources else 1
@@ -527,16 +590,6 @@ def main():
         datasets = [Dataset(**spec) for spec in args.dataset]
     except TypeError as error:
         parser.error(f'Invalid dataset: {error}')
-    for dataset in datasets:
-        if dataset.workload not in ('tpch', 'tpcds', 'clickbench', 'query',
-                                    'external_a1', 'external_x1', 'external_m1', 'external_b1'):
-            parser.error(f'Unsupported workload: {dataset.workload}')
-        if not isinstance(dataset.path, str) or not dataset.path.strip('/') or dataset.store not in ('', 'column', 'row'):
-            parser.error(f'Invalid path or store for {dataset.workload}')
-        if dataset.command[1] == 'query':
-            suite = Path(dataset.suite_path)
-            if not dataset.suite_path or not suite.is_dir() or (dataset.store and not (suite / 'init').is_dir()):
-                parser.error(f'Specify a valid suite_path for {dataset.workload}')
     YdbCluster.reset(args.endpoint, args.database.lstrip('/'), args.mon_port, None)
     with TableFiller(args.cli, static_nodes=static_nodes, key_file=args.sa_key_file, token_file=args.token_file,
                      resource_parts=args.resource_parts, attempts=args.attempts) as filler:

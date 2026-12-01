@@ -533,10 +533,11 @@ message TCmsConfig {
     optional bool DisableMaintenance = 9;
     // Time after a state storage replica starts before other rings may be restarted, in microseconds.
     optional uint64 StateStorageRestartCooldown = 10 [default = 120000000];
-    // Applied on every check of host evacuation (EvictVDisks=true), including pending requests.
-    // Skip waiting for static VDisks, without changing relocation or availability checks.
+    // Allow CMS to grant host maintenance without waiting for static VDisks to move.
+    // Only affects hosts requests with EvictVDisks=true.
     optional bool HostDrainAllowStaticToRemain = 11 [default = false];
-    // Wait for donor VDisks to be released, including donors from static groups.
+    // Require CMS to wait for all donors to be released before granting host maintenance.
+    // Only affects hosts requests with EvictVDisks=true.
     optional bool HostDrainWaitForDonorRelease = 12 [default = false];
 }
 

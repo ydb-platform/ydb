@@ -1038,8 +1038,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
     void ApplyEntryInfo(TEntry& entry, TEvStateStorage::TEvInfo& msg) {
         const auto now = TActivationContext::Monotonic();
-        const bool unknownLeader = !msg.CurrentLeader &&
-            (msg.Status == NKikimrProto::TIMEOUT || msg.Status == NKikimrProto::ERROR);
+        const bool incompleteLookup = msg.Status == NKikimrProto::TIMEOUT || msg.Status == NKikimrProto::ERROR;
+        const bool unknownLeader = !msg.CurrentLeader && incompleteLookup;
         const bool changeWatch = !unknownLeader && entry.WatchedLeader != msg.CurrentLeader;
         if (changeWatch) {
             if (entry.WatchedLeader) {
@@ -1081,7 +1081,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         entry.CacheEpoch = ++LastCacheEpoch;
         for (auto& [actorId, follower] : entry.KnownFollowers) {
             // A failed lookup cannot establish that an unreachable actor has disappeared.
-            follower.Registration = unknownLeader && follower.Unreachable
+            follower.Registration = incompleteLookup && follower.Unreachable && actorId != entry.WatchedLeader
                 ? TCachedFollower::ERegistration::Unknown : TCachedFollower::ERegistration::Absent;
             if (changeWatch) {
                 follower.AnnouncedUntil = TMonotonic::Zero();
@@ -1112,7 +1112,12 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             TabletStateSubscriptionLoop(entry.TabletId, entry.KnownLeader, &entry.LeaderWatch.Scope, ETabletRole::Leader);
         }
 
-        SendQueued(entry, msg.Status == NKikimrProto::OK || !entry.KnownFollowers.empty());
+        if (entry.Queue) {
+            const bool tryForward = msg.Status == NKikimrProto::OK || AnyOf(entry.KnownFollowers, [now](const auto& route) {
+                return route.second.IsRegistered(now);
+            });
+            SendQueued(entry, tryForward);
+        }
     }
 
     TEntry& GetEntry(ui64 tabletId) {

@@ -622,7 +622,7 @@ namespace NKikimr::NDDisk {
         }
 
         if (msg.Status != NKikimrProto::OK) {
-            if (it->second.Op->IsCriticalDDiskIo()) {
+            if (!IsPDiskOwnerError(msg.Status) && it->second.Op->IsCriticalDDiskIo()) {
                 // A fallback integrity/format write is a DDisk failure, not a reason to enter
                 // the passive PDisk-session termination state. Finish it through the same op path
                 // as an io_uring EIO so the health latch is published before any success reply.
@@ -1012,9 +1012,7 @@ namespace NKikimr::NDDisk {
         if (msg.Status != NKikimrProto::OK) {
             // A metadata read matches a standalone data read on explicit session loss:
             // stopping cancels it instead of latching Broken.
-            const bool sessionLost = it->second.Op->IsCriticalDDiskIo()
-                && (msg.Status == NKikimrProto::INVALID_OWNER || msg.Status == NKikimrProto::INVALID_ROUND);
-            if (!sessionLost && (it->second.Op->IsCriticalDDiskIo() || it->second.Op->IsRestoreIo())) {
+            if (!IsPDiskOwnerError(msg.Status) && (it->second.Op->IsCriticalDDiskIo() || it->second.Op->IsRestoreIo())) {
                 // Complete fallback integrity and PB restore reads through the same path as an io_uring EIO
                 // so that Broken is latched before any joined client request can be answered.
                 std::unique_ptr<TDirectIoOpBase> op = std::move(it->second.Op);

@@ -58,6 +58,7 @@ namespace NKikimr::NDDisk {
         void Handle(TEvWritePersistentBuffers::TPtr ev);
         void Handle(TEvReadThenWritePersistentBuffers::TPtr ev);
         void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr ev);
+        void Handle(TEvents::TEvUndelivered::TPtr ev);
 
     public:
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {

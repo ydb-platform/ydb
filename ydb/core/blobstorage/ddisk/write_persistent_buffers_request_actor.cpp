@@ -74,6 +74,36 @@ namespace NKikimr::NDDisk {
         }
     }
 
+    void TWritePersistentBuffersRequestActor::Handle(TEvents::TEvUndelivered::TPtr ev) {
+        if (ev->Get()->SourceType != TEvWritePersistentBuffer::EventType) {
+            return;
+        }
+        const ui64 partCookie = ev->Cookie;
+        auto itCookie = InflightParts.find(partCookie);
+        if (itCookie == InflightParts.end()) {
+            // A lost session reports the same part through TEvNodeDisconnected too.
+            return;
+        }
+        const ui64 cookie = itCookie->second;
+        InflightParts.erase(itCookie);
+        auto itInflight = Inflights.find(cookie);
+        Y_ABORT_UNLESS(itInflight != Inflights.end());
+        auto& i = itInflight->second;
+
+        auto itInflight2 = i.Inflights.find(partCookie);
+        Y_ABORT_UNLESS(itInflight2 != i.Inflights.end());
+        auto& inflight = itInflight2->second;
+        Y_ABORT_UNLESS(!inflight.Received);
+        inflight.Status = NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR;
+        inflight.ErrorReason = TStringBuilder() << "PersistentBuffer write was not delivered: "
+            << (ev->Get()->Reason == TEvents::TEvUndelivered::ReasonActorUnknown
+                ? "no such PersistentBuffer"
+                : "node disconnected");
+        inflight.Received = true;
+        i.Received++;
+        CheckReply(cookie);
+    }
+
     void TWritePersistentBuffersRequestActor::CheckReply(ui64 cookie) {
         auto itInflight = Inflights.find(cookie);
         Y_ABORT_UNLESS(itInflight != Inflights.end());
@@ -86,7 +116,11 @@ namespace NKikimr::NDDisk {
     void TWritePersistentBuffersRequestActor::Handle(TEvWritePersistentBufferResult::TPtr ev) {
         auto partCookie = ev->Cookie;
         auto itCookie = InflightParts.find(partCookie);
-        Y_ABORT_UNLESS(itCookie != InflightParts.end());
+        if (itCookie == InflightParts.end()) {
+            // The part was already failed by TEvNodeDisconnected. That event reports the end of
+            // one session, while this result may have come through a newer one.
+            return;
+        }
         auto cookie = itCookie->second;
         InflightParts.erase(partCookie);
         auto itInflight = Inflights.find(cookie);
@@ -232,7 +266,11 @@ namespace NKikimr::NDDisk {
             msg->AddPayload(TRope(payload));
             msg->Record.MutableChecksums()->CopyFrom(record.GetChecksums());
             auto pbServiceId = MakeBlobStoragePersistentBufferId(pbId.GetNodeId(), pbId.GetPDiskId(), pbId.GetDDiskSlotId());
-            auto h = std::make_unique<IEventHandle>(pbServiceId, SelfId(), msg.release(), IEventHandle::FlagSubscribeOnSession, partCookie);
+            // Session subscription doesn't cover a local destination or a missing actor on a
+            // connected node, so delivery is tracked too. FlagGenerateUnsureUndelivered stays
+            // unset: TEvUndelivered then always means that the destination didn't get the write.
+            auto h = std::make_unique<IEventHandle>(pbServiceId, SelfId(), msg.release(),
+                IEventHandle::FlagSubscribeOnSession | IEventHandle::FlagTrackDelivery, partCookie);
             TActivationContext::Send(h.release());
             auto [_, inserted2] = InflightParts.try_emplace(partCookie, cookie);
             Y_ABORT_UNLESS(inserted2);
@@ -300,6 +338,7 @@ namespace NKikimr::NDDisk {
             hFunc(TEvReadThenWritePersistentBuffers, Handle)
             hFunc(TEvents::TEvWakeup, Timeout)
             hFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
+            hFunc(TEvents::TEvUndelivered, Handle)
 
             cFunc(TEvents::TSystem::Poison, PassAway)
             IgnoreFunc(TEvInterconnect::TEvNodeConnected)

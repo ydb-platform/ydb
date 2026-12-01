@@ -3620,6 +3620,131 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT(part.GetResult().GetStatus() == TReplyStatus::SESSION_MISMATCH);
     }
 
+    Y_UNIT_TEST(PersistentBufferFanOutCompletesUndeliveredPartWithError) {
+        // https://github.com/ydb-platform/ydb/issues/60302
+        TTestContext ctx;
+        const auto coordinator = ctx.Runtime.Register(
+            new NDDisk::TWritePersistentBuffersRequestActor(ctx.Edge), NodeId);
+        const auto destination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 6, 1), destination);
+        // There is no persistent buffer service for {NodeId, 7, 1}: the part is dropped by the actor system.
+        const auto creds = NDDisk::TQueryCredentials::ForInternal(100, 1, std::nullopt, 0);
+        const std::vector<std::tuple<ui32, ui32, ui32>> destinations{{NodeId, 6, 1}, {NodeId, 7, 1}};
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds,
+            NDDisk::TBlockSelector(0, 0, BlockSize), 10, NDDisk::TWriteInstruction(0), destinations, 1000000);
+        write->AddPayloadThenChecksum(MakeAlignedRope(MakeData('P', BlockSize)));
+        SendToDDisk(ctx, coordinator, write.release(), 123);
+        const auto part = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+        ctx.Runtime.Send(new IEventHandle(coordinator, destination,
+            new NDDisk::TEvWritePersistentBufferResult(TReplyStatus::OK), 0, part->Cookie), NodeId);
+
+        // The reply must come as soon as the last part is accounted for, long before the 1 s reply timeout.
+        const auto result = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 123);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), 2);
+        std::map<ui32, TReplyStatus::E> statuses;
+        for (const auto& r : result->Get()->Record.GetResult()) {
+            statuses[r.GetPersistentBufferId().GetPDiskId()] = r.GetResult().GetStatus();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(statuses.size(), 2);
+        UNIT_ASSERT(statuses.at(6) == TReplyStatus::OK);
+        UNIT_ASSERT(statuses.at(7) == TReplyStatus::ERROR);
+
+        // The request is finished: neither the reply timeout nor poison produce another reply.
+        AdvanceDDiskTestTime(ctx, TDuration::Seconds(2));
+        SendToDDisk(ctx, coordinator, new TEvents::TEvPoison());
+        AdvanceDDiskTestTime(ctx, TDuration::Seconds(1));
+    }
+
+    Y_UNIT_TEST(PersistentBufferFanOutIgnoresLateResultAfterNodeDisconnected) {
+        // https://github.com/ydb-platform/ydb/issues/60302
+        TTestContext ctx;
+        const auto coordinator = ctx.Runtime.Register(
+            new NDDisk::TWritePersistentBuffersRequestActor(ctx.Edge), NodeId);
+        const auto destination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const auto otherDestination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 6, 1), destination);
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 7, 1), otherDestination);
+        const auto creds = NDDisk::TQueryCredentials::ForInternal(100, 1, std::nullopt, 0);
+        const std::vector<std::tuple<ui32, ui32, ui32>> destinations{{NodeId, 6, 1}, {NodeId, 7, 1}};
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds,
+            NDDisk::TBlockSelector(0, 0, BlockSize), 10, NDDisk::TWriteInstruction(0), destinations, 1000000);
+        write->AddPayloadThenChecksum(MakeAlignedRope(MakeData('P', BlockSize)));
+        SendToDDisk(ctx, coordinator, write.release(), 123);
+        const auto first = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+        const auto second = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(otherDestination, false);
+
+        // TEvNodeDisconnected reports the end of one session. It fails both pending parts even
+        // though the destinations got the writes, as when they were sent through a newer session.
+        ctx.Runtime.Send(new IEventHandle(coordinator, destination,
+            new TEvInterconnect::TEvNodeDisconnected(NodeId), 0, 0), NodeId);
+        const auto result = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 123);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), 2);
+        for (const auto& r : result->Get()->Record.GetResult()) {
+            UNIT_ASSERT(r.GetResult().GetStatus() == TReplyStatus::ERROR);
+        }
+
+        // The answers to the finished request are ignored: no crash and no further reply.
+        ctx.Runtime.Send(new IEventHandle(coordinator, destination,
+            new NDDisk::TEvWritePersistentBufferResult(TReplyStatus::OK), 0, first->Cookie), NodeId);
+        ctx.Runtime.Send(new IEventHandle(coordinator, otherDestination,
+            new NDDisk::TEvWritePersistentBufferResult(TReplyStatus::OK), 0, second->Cookie), NodeId);
+        AdvanceDDiskTestTime(ctx, TDuration::Seconds(2));
+        SendToDDisk(ctx, coordinator, new TEvents::TEvPoison());
+        AdvanceDDiskTestTime(ctx, TDuration::Seconds(1));
+    }
+
+    Y_UNIT_TEST(PersistentBufferFanOutIgnoresDuplicateCompletionEvents) {
+        // https://github.com/ydb-platform/ydb/issues/60302
+        TTestContext ctx;
+        const auto coordinator = ctx.Runtime.Register(
+            new NDDisk::TWritePersistentBuffersRequestActor(ctx.Edge), NodeId);
+        const auto destination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const auto otherDestination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const auto otherServiceId = MakeBlobStoragePersistentBufferId(NodeId, 7, 1);
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 6, 1), destination);
+        ctx.Runtime.RegisterService(otherServiceId, otherDestination);
+        const auto creds = NDDisk::TQueryCredentials::ForInternal(100, 1, std::nullopt, 0);
+        const std::vector<std::tuple<ui32, ui32, ui32>> destinations{{NodeId, 6, 1}, {NodeId, 7, 1}};
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds,
+            NDDisk::TBlockSelector(0, 0, BlockSize), 10, NDDisk::TWriteInstruction(0), destinations, 1000000);
+        write->AddPayloadThenChecksum(MakeAlignedRope(MakeData('P', BlockSize)));
+        SendToDDisk(ctx, coordinator, write.release(), 123);
+        const auto first = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+        const auto second = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(otherDestination, false);
+        const auto sendUndelivered = [&] {
+            ctx.Runtime.Send(new IEventHandle(coordinator, otherServiceId,
+                new TEvents::TEvUndelivered(NDDisk::TEvWritePersistentBuffer::EventType,
+                    TEvents::TEvUndelivered::Disconnected), 0, second->Cookie), NodeId);
+        };
+
+        // A session loss reports an unsent part through TEvUndelivered.
+        sendUndelivered();
+        ctx.Runtime.Send(new IEventHandle(coordinator, destination,
+            new NDDisk::TEvWritePersistentBufferResult(TReplyStatus::OK), 0, first->Cookie), NodeId);
+        const auto result = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 123);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), 2);
+        std::map<ui32, TReplyStatus::E> statuses;
+        for (const auto& r : result->Get()->Record.GetResult()) {
+            statuses[r.GetPersistentBufferId().GetPDiskId()] = r.GetResult().GetStatus();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(statuses.size(), 2);
+        UNIT_ASSERT(statuses.at(6) == TReplyStatus::OK);
+        UNIT_ASSERT(statuses.at(7) == TReplyStatus::ERROR);
+
+        // The same loss also comes as TEvNodeDisconnected, and every signal may repeat.
+        ctx.Runtime.Send(new IEventHandle(coordinator, destination,
+            new TEvInterconnect::TEvNodeDisconnected(NodeId), 0, 0), NodeId);
+        sendUndelivered();
+        ctx.Runtime.Send(new IEventHandle(coordinator, otherDestination,
+            new NDDisk::TEvWritePersistentBufferResult(TReplyStatus::OK), 0, second->Cookie), NodeId);
+        AdvanceDDiskTestTime(ctx, TDuration::Seconds(2));
+        SendToDDisk(ctx, coordinator, new TEvents::TEvPoison());
+        AdvanceDDiskTestTime(ctx, TDuration::Seconds(1));
+    }
+
     Y_UNIT_TEST(StoppingDoesNotWaitForPDiskFallbackIo) {
         TTestContext ctx;
         const TDiskHandle disk = ctx.CreateDDisk(96, 1);

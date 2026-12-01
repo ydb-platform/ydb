@@ -1,3 +1,5 @@
+#include "cdc_aggregated_heartbeats.h"
+#include "cdc_stream_key_range.h"
 #include "change_exchange.h"
 #include "change_exchange_impl.h"
 #include "change_record.h"
@@ -7,9 +9,11 @@
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/change_sender_monitoring.h>
 #include <ydb/core/change_exchange/util.h>
+#include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/core/tx/cdc_aggregator/public/events.h>
 #include <ydb/core/tx/scheme_cache/helpers.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/library/aclib/user_context.h>
@@ -20,12 +24,52 @@
 
 #include <library/cpp/json/json_writer.h>
 
+#include <optional>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CHANGE_EXCHANGE
 
 namespace NKikimr::NDataShard {
 
 using namespace NPQ;
 using ESenderType = TEvChangeExchange::ESenderType;
+
+static THolder<IChangeRecordSerializer> CreateCdcStreamSerializer(const TUserTable::TCdcStream& stream, ui64 shardId) {
+    return THolder<IChangeRecordSerializer>(CreateChangeRecordSerializer({
+        .StreamFormat = stream.Format,
+        .StreamMode = stream.Mode,
+        .AwsRegion = stream.AwsRegion.GetOrElse(AppData()->AwsCompatibilityConfig.GetAwsRegion()),
+        .VirtualTimestamps = stream.VirtualTimestamps,
+        .ShardId = shardId,
+        .UserSIDs = stream.UserSIDs,
+        .TraceIds = stream.TraceIds,
+        .Compression = stream.Compression,
+        .CompressionLevel = stream.CompressionLevel,
+        .WriteRowKeys = stream.HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange,
+    }));
+}
+
+namespace {
+
+TVector<ui64> MakeIntersectingPartitionIds(const TVector<TKeyDesc::TPartitionInfo>& partitions,
+        const TSerializedTableRange& shardKeyRange, TConstArrayRef<NScheme::TTypeInfo> keyTypes)
+{
+    const auto shardRange = MakeKeyRange(shardKeyRange.From, shardKeyRange.To);
+    TVector<ui64> partitionIds;
+    TPartitionKeyRange partitionRange;
+    for (const auto& partition : partitions) {
+        partitionRange.ToBound.Clear();
+        if (partition.Range && !partition.Range->EndKeyPrefix.GetCells().empty()) {
+            partitionRange.ToBound = partition.Range->EndKeyPrefix;
+        }
+        if (KeyRangesIntersect(partitionRange, shardRange, keyTypes)) {
+            partitionIds.push_back(partition.ShardId);
+        }
+        partitionRange.FromBound = partitionRange.ToBound;
+    }
+    return partitionIds;
+}
+
+} // anonymous
 
 class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderPartition> {
 
@@ -98,22 +142,6 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
         }
     }
 
-    class TSerializer: public NChangeExchange::TBaseVisitor {
-        IChangeRecordSerializer& Serializer;
-        NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& Cmd;
-
-    public:
-        explicit TSerializer(IChangeRecordSerializer& serializer, NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd)
-            : Serializer(serializer)
-            , Cmd(cmd)
-        {
-        }
-
-        void Visit(const TChangeRecord& record) override {
-            Serializer.Serialize(Cmd, record);
-        }
-    };
-
     void Handle(NChangeExchange::TEvChangeExchange::TEvRecords::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
@@ -131,8 +159,7 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
             cmd.SetSourceId(NSourceIdEncoding::EncodeSimple(SourceId));
             cmd.SetIgnoreQuotaDeadline(true);
 
-            TSerializer serializer(*Serializer, cmd);
-            record.Accept(serializer);
+            Serializer->Serialize(cmd, record);
 
             Pending.push_back(seqNo);
         }
@@ -288,15 +315,7 @@ public:
         , PartitionId(partitionId)
         , ShardId(shardId)
         , SourceId(ToString(DataShard.TabletId))
-        , Serializer(CreateChangeRecordSerializer({
-            .StreamFormat = stream.Format,
-            .StreamMode = stream.Mode,
-            .AwsRegion = stream.AwsRegion.GetOrElse(AppData()->AwsCompatibilityConfig.GetAwsRegion()),
-            .VirtualTimestamps = stream.VirtualTimestamps,
-            .ShardId = DataShard.TabletId,
-            .UserSIDs = stream.UserSIDs,
-            .TraceIds = stream.TraceIds,
-        }))
+        , Serializer(CreateCdcStreamSerializer(stream, DataShard.TabletId))
     {
     }
 
@@ -516,12 +535,18 @@ class TCdcChangeSenderMain
         if (entry.Self && entry.Self->Info.GetPathState() == NKikimrSchemeOp::EPathStateDrop) {
             YDB_LOG_DEBUG("CDC stream is planned to drop, waiting for remove sender command");
 
+            if (AggregatedHeartbeats) {
+                RemoveRecords(AggregatedHeartbeats->Clear());
+            }
             RemoveRecords();
             KillSenders();
             return Become(&TThis::StatePendingRemove);
         }
 
         Stream = TUserTable::TCdcStream(entry.CdcStreamInfo->Description);
+        if (AggregatedHeartbeats) {
+            AggregatedHeartbeats->SetAggregator(Stream.AggregatorTabletId);
+        }
 
         Y_ENSURE(entry.ListNodeEntry->Children.size() == 1);
         const auto& topic = entry.ListNodeEntry->Children.at(0);
@@ -585,6 +610,10 @@ class TCdcChangeSenderMain
             return;
         }
 
+        if (Stream.HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange && !entry.PQGroupInfo->Schema) {
+            return LogCritAndRetry("Empty schema for key range heartbeats");
+        }
+
         const auto topicVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
         if (TopicVersion && TopicVersion == topicVersion) {
             CreateSenders();
@@ -612,7 +641,10 @@ class TCdcChangeSenderMain
         Y_ENSURE(entry.PQGroupInfo->Partitioning);
         KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
 
-        if (topicAutoPartitioning) {
+        const bool shouldUseKeyRangeHeartbeats = ShouldUseKeyRangeHeartbeats(Stream.HeartbeatMode, entry.PQGroupInfo->Schema);
+        if (shouldUseKeyRangeHeartbeats) {
+            SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
+        } else if (topicAutoPartitioning) {
             Y_ENSURE(entry.PQGroupInfo->PartitionChooser);
             SetPartitionResolver(new TBoundaryPartitionResolver(entry.PQGroupInfo->PartitionChooser));
         } else if (NKikimrSchemeOp::ECdcStreamFormatProto == Stream.Format) {
@@ -621,7 +653,9 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
-        CreateSenders(NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
+        CreateSenders(shouldUseKeyRangeHeartbeats
+            ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
+            : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
         Become(&TThis::StateMain);
     }
 
@@ -652,18 +686,30 @@ class TCdcChangeSenderMain
     void Handle(NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
+        if (AggregatedHeartbeats) {
+            AggregatedHeartbeats->RegisterPendingRecordIds(ev->Get()->Records);
+        }
         EnqueueRecords(std::move(ev->Get()->Records));
     }
 
     void Handle(NChangeExchange::TEvChangeExchange::TEvRecords::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
-        ProcessRecords(std::move(ev->Get()->Records));
+        if (AggregatedHeartbeats) {
+            auto [records, heartbeats] = AggregatedHeartbeats->BufferHeartbeats(std::move(ev->Get()->Records));
+            ForgetRecords(std::move(heartbeats));
+            ProcessRecords(std::move(records));
+        } else {
+            ProcessRecords(std::move(ev->Get()->Records));
+        }
     }
 
     void Handle(NChangeExchange::TEvChangeExchange::TEvForgetRecords::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
+        if (AggregatedHeartbeats) {
+            AggregatedHeartbeats->RemovePendingRecordIds(ev->Get()->Records);
+        }
         ForgetRecords(std::move(ev->Get()->Records));
     }
 
@@ -684,8 +730,23 @@ class TCdcChangeSenderMain
             {"eventDetails", ev->Get()->ToString()});
         Y_ENSURE(ev->Get()->PathId == GetChangeSenderIdentity());
 
+        if (AggregatedHeartbeats) {
+            RemoveRecords(AggregatedHeartbeats->Clear());
+        }
         RemoveRecords();
         PassAway();
+    }
+
+    void OnRecordsRemoved(const TVector<ui64>& orders) override {
+        if (AggregatedHeartbeats) {
+            AggregatedHeartbeats->RemovePendingRecordIds(orders);
+        }
+    }
+
+    void HandleHeartbeatEvent(TAutoPtr<IEventHandle>& ev) {
+        if (AggregatedHeartbeats) {
+            RemoveRecords(AggregatedHeartbeats->HandleHeartbeatEvent(ev));
+        }
     }
 
     void AutoRemove(NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TPtr& ev) {
@@ -708,13 +769,21 @@ public:
         return NKikimrServices::TActivity::CHANGE_SENDER_CDC_ACTOR_MAIN;
     }
 
-    explicit TCdcChangeSenderMain(const TDataShardId& dataShard, const TPathId& streamPathId)
+    explicit TCdcChangeSenderMain(
+            const TDataShardId& dataShard,
+            const TPathId& streamPathId,
+            const TUserTable::TCdcStream& stream,
+            const TSerializedTableRange& shardKeyRange)
         : TActorBootstrapped()
         , TChangeSender(this, this, this, this, dataShard.ActorId)
         , StreamPathId(streamPathId)
         , DataShard(dataShard)
+        , ShardKeyRange(shardKeyRange)
         , TopicVersion(0)
     {
+        if (stream.HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeAggregated) {
+            AggregatedHeartbeats.emplace(CreateCdcStreamSerializer(stream, dataShard.TabletId), dataShard.TabletId);
+        }
     }
 
     TPathId GetChangeSenderIdentity() const override final {
@@ -735,6 +804,9 @@ public:
             hFunc(TEvChangeExchange::TEvRemoveSender, Handle);
             hFunc(NChangeExchange::TEvChangeExchangePrivate::TEvReady, Handle);
             hFunc(NChangeExchange::TEvChangeExchangePrivate::TEvGone, Handle);
+            fFunc(NCdcAggregator::TEvCdcAggregatorService::TEvWriteHeartbeatResult::EventType, HandleHeartbeatEvent);
+            fFunc(TEvents::TEvUndelivered::EventType, HandleHeartbeatEvent);
+            fFunc(TCdcAggregatedHeartbeats::TEvRetryHeartbeat::EventType, HandleHeartbeatEvent);
             HFunc(NMon::TEvRemoteHttpInfo, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
@@ -754,6 +826,7 @@ public:
 private:
     const TPathId StreamPathId;
     const TDataShardId DataShard;
+    const TSerializedTableRange ShardKeyRange;
 
     TUserTable::TCdcStream Stream;
     TPathId TopicPathId;
@@ -761,10 +834,17 @@ private:
     THolder<NKikimr::TKeyDesc> KeyDesc;
     THashMap<ui32, ui64> PartitionToShard;
 
+    std::optional<TCdcAggregatedHeartbeats> AggregatedHeartbeats;
+
 }; // TCdcChangeSenderMain
 
-IActor* CreateCdcStreamChangeSender(const TDataShardId& dataShard, const TPathId& streamPathId) {
-    return new TCdcChangeSenderMain(dataShard, streamPathId);
+IActor* CreateCdcStreamChangeSender(
+    const TDataShardId& dataShard,
+    const TPathId& streamPathId,
+    const TUserTable::TCdcStream& stream,
+    const TSerializedTableRange& shardKeyRange)
+{
+    return new TCdcChangeSenderMain(dataShard, streamPathId, stream, shardKeyRange);
 }
 
 }

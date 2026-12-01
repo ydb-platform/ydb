@@ -83,7 +83,7 @@ struct TEndpointData {
 bool ShouldPollPile(const TClusterView& view, const TString& name) {
     const auto pile = view.Piles.find(name);
     return pile != view.Piles.end() && pile->second != EPileState::Inactive
-        && pile->second != EPileState::Disconnected;
+        && pile->second != EPileState::Disconnected && pile->second != EPileState::HotStandby;
 }
 
 void SetEndpointError(TEndpointData& endpoint, EYdbMethod method, TString error) {
@@ -1006,9 +1006,11 @@ private:
         if (LastMutation && LastMutation->Id == sequence) {
             LastMutation->SentAt = result.Rpc.SentAt;
             LastMutation->Status = result.Rpc.Status;
+            LastMutation->Issues = result.Rpc.Issues;
             LastMutation->Outcome = outcome;
         }
-        YDB_LOG_INFO_CTX_COMP(*NActors::TlsActivationContext, SkipperLogComponent, "Mutation completed",
+        const auto priority = outcome == EMutationOutcome::Success ? NActors::NLog::PRI_INFO : NActors::NLog::PRI_ERROR;
+        YDB_LOG_CTX_COMP(*NActors::TlsActivationContext, priority, SkipperLogComponent, "Mutation completed",
             {"event", "mutation_outcome"}, {"invocation_id", sequence},
             {"expected_generation", plan.ExpectedGeneration}, {"endpoint", plan.Endpoint},
             {"status", result.Rpc.Status}, {"outcome", ToString(outcome)}, {"issues", result.Rpc.Issues});
@@ -1016,6 +1018,7 @@ private:
         auto operation = Options.Diagnostics->ReadOperation(id).value_or(PlanJson(plan));
         operation["status"] = result.Rpc.Status;
         operation["outcome"] = ToString(outcome);
+        operation["issues"] = result.Rpc.Issues;
         operation["finished_at"] = NActors::TActivationContext::Now().ToString();
         operation["may_still_complete"] = outcome == EMutationOutcome::Ambiguous;
         Options.Diagnostics->Operation(id, operation, false);

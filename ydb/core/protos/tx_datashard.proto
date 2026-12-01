@@ -388,6 +388,8 @@ message TKqpVectorResolveSettings {
     optional uint64 QuerySpanId = 20;
 
     optional string PoolId = 21;
+    optional NKqpProto.TKqpPhyCnVectorResolve.EIndexType IndexType = 22;
+    optional NKqpProto.TKqpPhyCnVectorResolve.EOperation Operation = 23;
 }
 
 // Settings of the input-transform actor reading top-K rows from a vector KMeans tree index.
@@ -454,6 +456,10 @@ message TKqpVectorSearchSettings {
     // Inconsistent online RO: the reads carry neither a snapshot nor a lock.
     optional bool AllowInconsistentReads = 28;
     optional NKikimrProto.TPathID HnswIndexId = 29;
+
+    // Search all posting partitions without k-means cluster-range pruning.
+    optional bool FullRangeHnsw = 30;
+    optional uint32 HnswEfSearch = 31 [default = 15];
 }
 
 message TKqpTaskInfo {
@@ -599,6 +605,10 @@ message TFinalizeBuildIndex {
     optional uint64 BuildIndexId = 5;
 
     optional NKikimrSchemeOp.TBuildIndexOutcome Outcome = 6;
+
+    // Additional snapshot to remove in the same transaction (vector index delta scan).
+    optional uint64 ExtraSnapshotStep = 7;
+    optional uint64 ExtraSnapshotTxId = 8;
 }
 
 message TDropIndexNotice {
@@ -719,6 +729,9 @@ message TFlatSchemeTransaction {
     optional TTruncateTable TruncateTable = 25;
 
     optional TPrepareIndexValidation PrepareIndexValidation = 26;
+
+    // Seed the sole leaf of an inline, unprefixed HNSW index during table creation.
+    optional bytes InitialHnswCentroid = 27;
 }
 
 message TDistributedEraseTransaction {
@@ -1606,6 +1619,7 @@ message TEvEraseRowsRequest {
     repeated bytes KeyColumns = 3; // SerilializedCellVector
     optional uint64 SchemaVersion = 5;
     optional uint64 OverloadSubscribe = 6;
+    optional bool WriteToTableShadow = 7;
 
     oneof Condition {
         TExpirationCondition Expiration = 4;
@@ -1862,6 +1876,8 @@ message TEvLocalKMeansRequest {
     optional bool OverlapOutForeign = 26;
 
     optional NKikimrTx.TKeyRange KeyRange = 27;
+
+    optional NKikimrSchemeOp.EIndexType IndexType = 28 [default = EIndexTypeGlobalVectorKmeansTree];
 }
 
 message TEvLocalKMeansResponse {
@@ -1920,6 +1936,8 @@ message TEvReshuffleKMeansRequest {
     optional bool OverlapOutForeign = 20;
 
     optional NKikimrTx.TKeyRange KeyRange = 21;
+
+    optional NKikimrSchemeOp.EIndexType IndexType = 22 [default = EIndexTypeGlobalVectorKmeansTree];
 }
 
 message TEvReshuffleKMeansResponse {
@@ -2048,9 +2066,79 @@ message TEvPrefixKMeansRequest {
 
     optional bool Adaptive = 25;
     optional uint32 Levels = 26;
+
+    optional NKikimrSchemeOp.EIndexType IndexType = 27 [default = EIndexTypeGlobalVectorKmeansTree];
 }
 
 message TEvPrefixKMeansResponse {
+    optional uint64 Id = 1;
+
+    optional uint64 TabletId = 2;
+    optional NKikimrProto.TPathID PathId = 3;
+
+    optional uint64 RequestSeqNoGeneration = 4;
+    optional uint64 RequestSeqNoRound = 5;
+
+    optional NKikimrIndexBuilder.EBuildStatus Status = 6;
+    repeated Ydb.Issue.IssueMessage Issues = 7;
+
+    reserved 8 to 11;
+    optional NKikimrIndexBuilder.TMeteringStats MeteringStats = 12;
+
+    optional bytes LastKeyAck = 13;
+}
+
+// Applies main table changes in (FromSnapshot, ToSnapshot] to the shadow copy of
+// a vector index posting table. Changed rows are resolved into clusters via the
+// already built level tables: old posting rows are erased, new ones are inserted,
+// and newly discovered prefixes are added to the prefix table.
+//
+// The scan is queued at ToSnapshot, so the whole row version history down to
+// FromSnapshot has to be retained.
+message TEvDeltaKMeansRequest {
+    optional uint64 Id = 1;
+
+    optional uint64 TabletId = 2;
+    optional NKikimrProto.TPathID PathId = 3;
+
+    optional uint64 FromSnapshotTxId = 4;
+    optional uint64 FromSnapshotStep = 5;
+    optional uint64 ToSnapshotTxId = 6;
+    optional uint64 ToSnapshotStep = 7;
+
+    optional uint64 SeqNoGeneration = 8;
+    optional uint64 SeqNoRound = 9;
+
+    optional Ydb.Table.VectorIndexSettings Settings = 10;
+
+    optional string LevelName = 11;
+    optional string OutputName = 12;
+    // Empty for a non-prefixed index.
+    optional string PrefixName = 13;
+    // Number of leading index key columns forming the prefix, 0 for a non-prefixed index.
+    optional uint32 PrefixColumns = 14;
+
+    optional string EmbeddingColumn = 15;
+    repeated string DataColumns = 16;
+
+    optional NKikimrIndexBuilder.TIndexBuildScanSettings ScanSettings = 17;
+    optional string DatabaseName = 18;
+
+    optional uint32 OverlapClusters = 19;
+    optional double OverlapRatio = 20;
+
+    optional NKikimrTx.TKeyRange KeyRange = 21;
+
+    // Names of the index prefix columns, in the index key order. Empty for a
+    // non-prefixed index; when empty, PrefixColumns leading table key columns are used.
+    repeated string PrefixColumnNames = 22;
+
+    // An HNSW index stores vectors in the posting table to build its graph,
+    // so the scan has to add the embedding column to posting rows.
+    optional NKikimrSchemeOp.EIndexType IndexType = 23 [default = EIndexTypeGlobalVectorKmeansTree];
+}
+
+message TEvDeltaKMeansResponse {
     optional uint64 Id = 1;
 
     optional uint64 TabletId = 2;
@@ -2339,6 +2427,11 @@ message TEvCompactTable {
     optional NKikimrProto.TPathID PathId = 1;
     optional bool CompactBorrowed = 2; // i.e. taken
     optional bool CompactSinglePartedShards = 3;
+    // Column tables: Cascade also rewrites every portion to the current schema before the reply. TxId is the forced
+    // compaction's id in the schemeshard (the TxId of its create request): the same id again is a retry of the request
+    // being served, another id a new forced compaction, none a plain compaction (pre-upgrade schemeshards).
+    optional bool Cascade = 4;
+    optional uint64 TxId = 5;
 }
 
 message TEvCompactTableResult {
@@ -2500,6 +2593,9 @@ message TEvRead {
         // will attempt to use low-priority reads when possible, minimizing
         // effects on concurrent OLTP queries.
         HINT_LOW_PRIORITY = 2;
+
+        // Internal KQP reads of a private export copy.
+        HINT_READ_BACKUP_COPY = 4;
     }
 
     // Optional bit flags with hints

@@ -73,6 +73,8 @@ SRCS(
     sql_values.cpp
     query.cpp
     object_processing.cpp
+    antlr_token.cpp
+    sql_call_param.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(match_recognize.h)
@@ -80,6 +82,13 @@ GENERATE_ENUM_SERIALIZATION(match_recognize.h)
 GENERATE_ENUM_SERIALIZATION(node.h)
 
 GENERATE_ENUM_SERIALIZATION(sql_call_param.h)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    classifieds/vsdwh/tools/ci/jobs/yql_udf/parser
+    logos/projects/ads/mldwh/querygen
+    toloka/analytics/programs/yql_parser
+)
 
 END()
 

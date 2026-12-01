@@ -260,13 +260,15 @@ public:
 
     template <class T>
     const T* GetAs() const {
-        AFL_VERIFY(T::CheckTypeCast(Type))("type", Type);
+        YDB_LOG_VERIFY(T::CheckTypeCast(Type),
+            {"type", Type});
         return static_cast<const T*>(this);
     }
 
     template <class T>
     T* MutableAs() {
-        AFL_VERIFY(T::CheckTypeCast(Type))("type", Type);
+        YDB_LOG_VERIFY(T::CheckTypeCast(Type),
+            {"type", Type});
         return static_cast<T*>(this);
     }
 
@@ -380,6 +382,9 @@ public:
     virtual ui64 GetColumnRawBytes(const std::set<ui32>& columnIds) const = 0;
     virtual ui64 GetColumnBlobBytes(const std::set<ui32>& columnsIds) const = 0;
 
+    static ui64 GetAbsentColumnsRawBytes(const TPortionDataAccessor& accessor, const ISnapshotSchema& sourceSchema,
+        const ISnapshotSchema& resultSchema, const std::set<ui32>& columnIds);
+
     void AssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential = false);
 
     TExecutionResult StartFetchingColumns(const TFetchingScriptCursor& step, const TColumnsSetIds& columns) {
@@ -391,7 +396,7 @@ public:
     }
 
     void SetInFlightReleased() {
-        AFL_VERIFY(!InFlightReleasedFlag);
+        YDB_LOG_VERIFY(!InFlightReleasedFlag);
         InFlightReleasedFlag = true;
     }
 
@@ -454,7 +459,7 @@ public:
     explicit TDataSourceLease(std::shared_ptr<IDataSource>&& source)
         : Source(std::move(source))
     {
-        AFL_VERIFY(Source);
+        YDB_LOG_VERIFY(Source);
     }
 
     IDataSource& GetSource() const {
@@ -467,7 +472,8 @@ public:
 
     template <class T>
     std::shared_ptr<const T> ShareReadOnlyAs() const {
-        AFL_VERIFY(T::CheckTypeCast(Source->GetType()))("type", Source->GetType());
+        YDB_LOG_VERIFY(T::CheckTypeCast(Source->GetType()),
+            {"type", Source->GetType()});
         return std::static_pointer_cast<const T>(Source);
     }
 };

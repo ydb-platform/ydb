@@ -5,7 +5,7 @@
 #include <array>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/provider/yql_kikimr_expr_nodes.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
@@ -19,6 +19,7 @@
 #include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 #include <yql/essentials/providers/common/transform/yql_visit.h>
 #include <yql/essentials/providers/result/provider/yql_result_provider.h>
+#include <yql/essentials/utils/parse_double.h>
 
 namespace NYql {
 
@@ -48,6 +49,7 @@ struct TKikimrData {
         DataSourceNames.insert(TKiReadTable::CallableName());
         DataSourceNames.insert(TKiReadTableScheme::CallableName());
         DataSourceNames.insert(TKiReadTableList::CallableName());
+        DataSourceNames.insert(TKiChecksumTable::CallableName());
 
         DataSinkNames.insert(TKiAlterDatabase::CallableName());
 
@@ -273,11 +275,18 @@ bool TKikimrTablesData::IsTableImmutable(const TStringBuf& cluster, const TStrin
     auto mainTableImpl = GetMainTableIfTableIsImplTableOfIndex(cluster, path);
     if (mainTableImpl) {
         for (const auto& index: mainTableImpl->Metadata->Indexes) {
-            if (index.Type == TIndexDescription::EType::GlobalSyncVectorKMeansTree) {
+            if (TIndexDescription::IsVectorIndex(index.Type)) {
                 const auto levelTablePath = TStringBuilder() << mainTableImpl->Metadata->Name << "/" << index.Name << "/" << NKikimr::NTableIndex::NKMeans::LevelTable;
+                if (path == levelTablePath) {
+                    return true;
+                }
+                if (index.Type == TIndexDescription::EType::GlobalSyncHnsw) {
+                    // HNSW postings and prefix groups are maintained by DML.
+                    continue;
+                }
                 const auto postingTablePath = TStringBuilder() << mainTableImpl->Metadata->Name << "/" << index.Name << "/" << NKikimr::NTableIndex::NKMeans::PostingTable;
                 const auto prefixTablePath = TStringBuilder() << mainTableImpl->Metadata->Name << "/" << index.Name << "/" << NKikimr::NTableIndex::NKMeans::PrefixTable;
-                if (path == levelTablePath || path == postingTablePath || path == prefixTablePath) {
+                if (path == postingTablePath || path == prefixTablePath) {
                     return true;
                 }
             }
@@ -828,10 +837,10 @@ void FillLiteralProto(const NNodes::TCoDataCtor& literal, Ydb::TypedValue& proto
             protoValue.set_text_value(ToString(value));
             break;
         case EDataSlot::Double:
-            protoValue.set_double_value(FromString<double>(value));
+            protoValue.set_double_value(DoubleFromString(value));
             break;
         case EDataSlot::Float:
-            protoValue.set_float_value(FromString<float>(value));
+            protoValue.set_float_value(FloatFromString(value));
             break;
         case EDataSlot::Yson:
             protoValue.set_bytes_value(ToString(value));
@@ -1009,6 +1018,7 @@ constexpr auto ShowCreateSettingsMap = std::to_array<TShowCreateSettingMapping>(
     {"showCreateView", "View"},
     {"showCreateExternalDataSource", "ExternalDataSource"},
     {"showCreateExternalTable", "ExternalTable"},
+    {"showCreateStreamingQuery", "StreamingQuery"},
 });
 
 } // anonymous namespace
@@ -1038,6 +1048,25 @@ TStringBuf GetShowCreateSetting(const TExprNode& settings) {
         }
     }
     return {};
+}
+
+TExprNode::TPtr TryRewriteShowCreateAtIntent(const TExprNode& read, const TKikimrKey& key, bool sysViewRewritten,
+    const TKikimrSessionContext& sessionCtx, TExprContext& ctx) {
+    if (sysViewRewritten || read.ChildrenSize() <= TKiReadTable::idx_Settings ||
+        !HasSetting(*read.Child(TKiReadTable::idx_Settings), "showCreateStreamingQuery")) {
+        return {};
+    }
+
+    // Streaming queries have no table schema to load before the regular SHOW CREATE rewrite.
+    const auto pos = read.Pos();
+    const auto viewPath = NKikimr::CanonizePath(NKikimr::JoinPath({sessionCtx.GetDatabase(), ".sys/show_create"}));
+    auto path = ctx.NewCallable(pos, "String", {ctx.NewAtom(pos, viewPath)});
+    auto table = ctx.NewList(pos, {ctx.NewAtom(pos, "table"), path});
+    auto args = read.ChildrenList();
+    args.reserve(args.size() + 1);
+    args[TKiReadBase::idx_TableKey] = ctx.NewCallable(pos, "Key", {table});
+    args.push_back(ctx.NewList(pos, {ctx.NewAtom(pos, "sysViewRewritten"), ctx.NewAtom(pos, key.GetTablePath())}));
+    return ctx.ChangeChildren(read, std::move(args));
 }
 
 bool ValidateTableHasIndex(TKikimrTableMetadataPtr metadata, TExprContext& ctx, const TPositionHandle& pos) {

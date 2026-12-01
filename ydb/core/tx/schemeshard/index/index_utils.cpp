@@ -2,6 +2,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_generated_column_utils.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 
+#include <ydb/core/base/domain.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/persqueue/public/utils.h>
 
@@ -25,7 +26,8 @@ TIndexObjectCounts GetIndexObjectCounts(const NKikimrSchemeOp::TIndexCreationCon
         case NKikimrSchemeOp::EIndexTypeGlobalAsync:
         case NKikimrSchemeOp::EIndexTypeGlobalUnique:
             break;
-        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree: {
+        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
             const bool prefixVectorIndex = indexDesc.GetKeyColumnNames().size() > 1;
             res.IndexTableCount = (prefixVectorIndex ? 3 : 2);
             res.SequenceCount = (prefixVectorIndex ? 1 : 0);
@@ -139,6 +141,21 @@ TTableColumns ExtractInfo(const NSchemeShard::TTableInfo::TPtr &tableInfo) {
     return result;
 }
 
+void FilterIndexTableTierIds(NKikimrSchemeOp::TPartitionConfig& config) {
+    if (!config.HasCompactionPolicy()) {
+        return;
+    }
+    THashSet<ui32> familyIds{0}; // The default family can be implicit.
+    for (const auto& family : config.GetColumnFamilies()) {
+        familyIds.insert(family.GetId());
+    }
+    for (auto& generation : *config.MutableCompactionPolicy()->MutableGeneration()) {
+        if (!familyIds.contains(generation.GetTierId())) {
+            generation.ClearTierId();
+        }
+    }
+}
+
 namespace {
 
 NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
@@ -148,12 +165,6 @@ NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
     // KIKIMR-6687
     NKikimrSchemeOp::TPartitionConfig result;
 
-    if (baseTablePartitionConfig.HasNamedCompactionPolicy()) {
-        result.SetNamedCompactionPolicy(baseTablePartitionConfig.GetNamedCompactionPolicy());
-    }
-    if (baseTablePartitionConfig.HasCompactionPolicy()) {
-        result.MutableCompactionPolicy()->CopyFrom(baseTablePartitionConfig.GetCompactionPolicy());
-    }
     // skip optional uint64 FollowerCount = 3;
     if (baseTablePartitionConfig.HasExecutorCacheSize()) {
         result.SetExecutorCacheSize(baseTablePartitionConfig.GetExecutorCacheSize());
@@ -176,18 +187,33 @@ NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
     if (baseTablePartitionConfig.HasPipelineConfig()) {
         result.MutablePipelineConfig()->CopyFrom(baseTablePartitionConfig.GetPipelineConfig());
     }
-    if (baseTablePartitionConfig.ColumnFamiliesSize()) {
-        // Indexes don't need column families unless it's the default column family
-        for (const auto& family : baseTablePartitionConfig.GetColumnFamilies()) {
-            const bool isDefaultFamily = (
-                (!family.HasId() && !family.HasName()) ||
-                (family.HasId() && family.GetId() == 0) ||
-                (family.HasName() && family.GetName() == "default"));
-            if (isDefaultFamily) {
-                result.AddColumnFamilies()->CopyFrom(family);
-            }
+    for (const auto& family : baseTablePartitionConfig.GetColumnFamilies()) {
+        const bool isDefaultFamily = (
+            (!family.HasId() && !family.HasName()) ||
+            (family.HasId() && family.GetId() == 0) ||
+            (family.HasName() && family.GetName() == "default"));
+        if (isDefaultFamily) {
+            result.AddColumnFamilies()->CopyFrom(family);
         }
     }
+    // Resolve presets before filtering their generation-to-family references.
+    if (baseTablePartitionConfig.HasNamedCompactionPolicy()) {
+        const auto& name = baseTablePartitionConfig.GetNamedCompactionPolicy();
+        const auto* preset = HasAppData() && !name.empty()
+            ? AppData()->DomainsInfo->NamedCompactionPolicies.FindPtr(name) : nullptr;
+        if (preset) {
+            (*preset)->Serialize(*result.MutableCompactionPolicy());
+        } else {
+            // Keep an unresolved name for normal CREATE validation.
+            result.SetNamedCompactionPolicy(name);
+        }
+    } else if (baseTablePartitionConfig.HasCompactionPolicy()) {
+        result.MutableCompactionPolicy()->CopyFrom(baseTablePartitionConfig.GetCompactionPolicy());
+    } else if (HasAppData()) {
+        // Older tables may have no stored policy. Derive their index from the domain default.
+        AppData()->DomainsInfo->GetDefaultUserTablePolicy()->Serialize(*result.MutableCompactionPolicy());
+    }
+    FilterIndexTableTierIds(result);
     if (baseTablePartitionConfig.HasResourceProfile()) {
         result.SetResourceProfile(baseTablePartitionConfig.GetResourceProfile());
     }
@@ -1071,7 +1097,13 @@ TVector<NKikimrSchemeOp::TTableDescription> CalcIndexImplTables(
         impl.push_back(CalcImplTableDesc(baseTable, implTableColumns, userIndexDesc, uniqueKeySize));
         break;
     }
-    case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree: {
+    case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+    case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
+        // Backup metadata can reach this path before index validation. Let the
+        // caller reject materialization when no vector column was specified.
+        if (indexColumns.KeyColumns.empty()) {
+            break;
+        }
         const bool prefixVectorIndex = indexDesc.GetKeyColumnNames().size() > 1;
         NKikimrSchemeOp::TTableDescription levelTableDesc, postingTableDesc, prefixTableDesc;
         if (static_cast<int>(indexDesc.IndexImplTableDescriptionsSize()) == 2 + static_cast<int>(prefixVectorIndex)) {
@@ -1081,8 +1113,12 @@ TVector<NKikimrSchemeOp::TTableDescription> CalcIndexImplTables(
                 prefixTableDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NKMeans::PrefixTablePosition);
             }
         }
+        auto postingDataColumns = indexDataColumns;
+        if (indexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
+            postingDataColumns.insert(indexColumns.KeyColumns.back());
+        }
         impl.push_back(CalcVectorKmeansTreeLevelImplTableDesc(basePartitionConfig, levelTableDesc));
-        impl.push_back(CalcVectorKmeansTreePostingImplTableDesc(baseTable, basePartitionConfig, indexDataColumns, postingTableDesc));
+        impl.push_back(CalcVectorKmeansTreePostingImplTableDesc(baseTable, basePartitionConfig, postingDataColumns, postingTableDesc));
         if (prefixVectorIndex) {
             const THashSet<TString> prefixKeys{indexDesc.GetKeyColumnNames().begin(), indexDesc.GetKeyColumnNames().end() - 1};
             const auto implTableColumns = CalcTableImplDescription(indexType, baseTableColumns, indexColumns);
@@ -1141,7 +1177,6 @@ TVector<NKikimrSchemeOp::TTableDescription> CalcIndexImplTables(
         }
         break;
     }
-    case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
     case NKikimrSchemeOp::EIndexTypeInvalid:
     case NKikimrSchemeOp::EIndexTypeLocalBloomFilter:
     case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter:

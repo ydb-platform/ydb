@@ -112,9 +112,10 @@ Y_UNIT_TEST_SUITE(KqpReadQuotaRegression) {
         auto quota = std::make_shared<TSchedulableRead::TQuotaState>();
         auto read = std::make_shared<TSchedulableRead>(f.Scheduler->GetReadQuery("db", "pool"), quota);
         quota->LastRefill = TMonotonic::Max();
+        // The samples total 10.4 ms, safely between integer millisecond thresholds.
         for (size_t i = 0; i < 20; ++i) {
             UNIT_ASSERT(read->ForceConsumeQuota(TDuration::MilliSeconds(10)));
-            read->ReturnWriteQuota(TFixture::Cycles(TDuration::MicroSeconds(500)));
+            read->ReturnWriteQuota(TFixture::Cycles(TDuration::MicroSeconds(520)));
         }
         UNIT_ASSERT_VALUES_EQUAL(quota->AvailableQuotaMs, 0);
     }

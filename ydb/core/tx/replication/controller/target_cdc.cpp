@@ -44,7 +44,7 @@ bool TTargetCdc::OnDstAltered(NIceDb::TNiceDb& db, const TActorContext& ctx) {
 }
 
 bool TTargetCdc::IsExpectedDstCreator(const TActorId& actor) const {
-    return (HandoffActor && HandoffActor == actor) || TTargetTopic::IsExpectedDstCreator(actor);
+    return (HandoffActor && HandoffActor == actor) || TBase::IsExpectedDstCreator(actor);
 }
 
 void TTargetCdc::Progress(const TActorContext& ctx) {

@@ -582,6 +582,8 @@ not-base64
                 snapshot.set_snapshot_hash("initial");
             }
 
+            // A 250 ms timer between even half these responses would exceed the 10 s wait.
+            constexpr unsigned expectedPolls = 100;
             std::atomic_uint initial = 0, polls = 0;
             std::atomic<double> pollTimeoutSeconds = 0;
             TManualEvent renewed, afterWithdrawal;
@@ -592,15 +594,22 @@ not-base64
                 const auto& hash = request.snapshot_hash();
                 if (hash.empty()) {
                     ++initial;
-                } else if (hash == "initial") {
-                    if (++polls == 1) {
+                } else if (hash != snapshot.snapshot_hash()) {
+                    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "stale snapshot hash");
+                } else {
+                    const auto poll = ++polls;
+                    if (poll == 1) {
                         pollTimeoutSeconds = std::chrono::duration<double>(context.deadline() - std::chrono::system_clock::now()).count();
+                    }
+                    if (poll % 2 == 1) {
                         return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "unchanged");
                     }
-                    snapshot.set_snapshot_hash("changed");
-                } else if (hash == "changed") {
-                    snapshot.clear_snapshot_hash();
-                    renewed.Signal();
+                    if (poll == expectedPolls) {
+                        snapshot.clear_snapshot_hash();
+                        renewed.Signal();
+                    } else {
+                        snapshot.set_snapshot_hash(hash == "initial" ? "changed" : "initial");
+                    }
                 }
                 return grpc::Status::OK;
             };
@@ -613,7 +622,7 @@ not-base64
                 UNIT_ASSERT(!afterWithdrawal.WaitT(TDuration::Seconds(1)));
             }
             UNIT_ASSERT_VALUES_EQUAL(initial.load(), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(polls.load(), expectPoll ? 2u : 0u);
+            UNIT_ASSERT_VALUES_EQUAL(polls.load(), expectPoll ? expectedPolls : 0u);
         };
         check({}, true, TDuration::Minutes(1));
         check({}, false, TDuration::Zero());
@@ -643,6 +652,7 @@ not-base64
                 endpoint->set_address("127.0.0.1");
                 endpoint->set_port(tablePort);
             } else if (request.snapshot_hash() == "restored") {
+                snapshot.clear_snapshot_hash();
                 recovered.Signal();
             }
             return grpc::Status::OK;

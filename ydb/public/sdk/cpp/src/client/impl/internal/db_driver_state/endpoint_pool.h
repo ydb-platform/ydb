@@ -36,8 +36,11 @@ class TEndpointPool {
 public:
     TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
     ~TEndpointPool();
-    std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(bool forUserRequest = false);
+    enum class EUpdate { Ordinary, UserRequest, RenewLongPoll };
+    std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(
+        EUpdate reason = EUpdate::Ordinary, std::function<void(const TEndpointUpdateResult&)> onUpdate = {});
     std::string GetSnapshotHash();
+    void SetLongPollCallback(std::function<void()> callback);
     void SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context);
     void CancelLongPoll();
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
@@ -64,6 +67,8 @@ private:
     TListEndpointsResultProvider Provider_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
+    std::function<void()> LongPollCallback_;
+    bool RenewalPending_ = false;
     std::weak_ptr<NYdbGrpc::IQueueClientContext> LongPollContext_;
     TEndpointElectorSafe Elector_;
     NThreading::TPromise<TEndpointUpdateResult> DiscoveryPromise_;

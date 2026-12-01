@@ -26,21 +26,26 @@ TEndpointPool::~TEndpointPool() {
     }
 }
 
-std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::UpdateAsync(bool forUserRequest) {
+std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::UpdateAsync(
+    EUpdate reason, std::function<void(const TEndpointUpdateResult&)> onUpdate) {
     NThreading::TFuture<TEndpointUpdateResult> future;
     {
         std::lock_guard guard(Mutex_);
-        if (forUserRequest && !SnapshotHash_.empty()) {
+        if (reason == EUpdate::UserRequest && !SnapshotHash_.empty()) {
             return {}; // A user request must not wait for a topology change.
+        }
+        if (reason == EUpdate::RenewLongPoll && !RenewalPending_) {
+            return {};
         }
         if (DiscoveryPromise_.Initialized()) {
             return {DiscoveryPromise_.GetFuture(), false};
         } else {
+            RenewalPending_ = false;
             DiscoveryPromise_ = NThreading::NewPromise<TEndpointUpdateResult>();
             future = DiscoveryPromise_.GetFuture();
         }
     }
-    auto handler = [this](const TAsyncListEndpointsResult& future) {
+    auto handler = [this, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
         TListEndpointsResult result = future.GetValue();
         std::vector<std::string> removed;
         if (result.DiscoveryStatus.Ok() && !result.Unchanged) {
@@ -118,18 +123,31 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
             LastUpdateTime_ = TInstant::Now().MicroSeconds();
             removed = Elector_.SetNewState(std::move(records));
         }
+        TEndpointUpdateResult update{std::move(removed), result.DiscoveryStatus, result.Unchanged};
+        if (onUpdate) {
+            onUpdate(update);
+        }
         NThreading::TPromise<TEndpointUpdateResult> promise;
+        std::function<void()> nextPoll;
         {
             std::lock_guard guard(Mutex_);
             if (result.DiscoveryStatus.Ok()) {
                 SnapshotHash_ = result.Result.snapshot_hash();
             } else if (!result.Unchanged && !SnapshotHash_.empty()) {
+                nextPoll = LongPollCallback_;
                 SnapshotHash_.clear();
                 LastUpdateTime_ = 0; // Retry a failed poll with ordinary discovery.
             }
+            if (!SnapshotHash_.empty()) {
+                nextPoll = LongPollCallback_;
+            }
+            RenewalPending_ = static_cast<bool>(nextPoll);
             DiscoveryPromise_.Swap(promise);
         }
-        promise.SetValue({std::move(removed), result.DiscoveryStatus, result.Unchanged});
+        promise.SetValue(std::move(update));
+        if (nextPoll) {
+            nextPoll();
+        }
     };
 
     Provider_().Subscribe(handler);
@@ -144,6 +162,18 @@ std::string TEndpointPool::GetSnapshotHash() {
         return {};
     }
     return SnapshotHash_;
+}
+
+void TEndpointPool::SetLongPollCallback(std::function<void()> callback) {
+    {
+        std::lock_guard guard(Mutex_);
+        LongPollCallback_ = callback;
+        if (SnapshotHash_.empty() || DiscoveryPromise_.Initialized()) {
+            return;
+        }
+        RenewalPending_ = true;
+    }
+    callback();
 }
 
 void TEndpointPool::SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context) {

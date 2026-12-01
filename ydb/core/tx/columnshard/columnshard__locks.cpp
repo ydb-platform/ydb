@@ -43,7 +43,7 @@ void TColumnShard::TransactionToAbort(const ui64 lockId) {
     if (auto lock = OperationsManager->GetLockOptional(lockId); lock && !lock->IsTxIdAssigned()) {
         lock->SetNeedsAborting();
         TWriteGate::TWritesOfLock writes = GetWriteGate().ExtractWritesOfLock(lockId);
-        for (const TWriteTask& task : writes.WaitingForCompaction) {
+        for (TWriteTask& task : writes.WaitingForCompaction) {
             task.Abort(this, "transaction is aborted", ActorContext(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
         }
         for (const NOlap::TEvPassWriteGate::TPtr& ev : writes.WaitingForLoadedPortions) {

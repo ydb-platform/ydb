@@ -33,6 +33,7 @@ private:
     const bool IsBulk;
     const std::shared_ptr<NLWTrace::TOrbit> Orbit;
     const TMonotonic ReceivedAt;
+    NEvWrite::TWriteFlowCounters::TStageGuard Stage;
 
 public:
     bool operator<(const TWriteTask& item) const {
@@ -52,7 +53,8 @@ public:
         const std::optional<ui32>& granuleShardingVersionId, const TUnifiedPathId pathId, const ui64 cookie,
         const NOlap::TSnapshot& mvccSnapshot, const ui64 lockId, const ui64 lockNodeId, const NKikimrDataEvents::ELockMode lockMode,
         const NEvWrite::EModificationType modificationType, const EOperationBehaviour behaviour, const std::optional<TDuration> timeout,
-        const ui64 txId, const bool isBulk, std::shared_ptr<NLWTrace::TOrbit> orbit, const TMonotonic receivedAt)
+        const ui64 txId, const bool isBulk, std::shared_ptr<NLWTrace::TOrbit> orbit, const TMonotonic receivedAt,
+        NEvWrite::TWriteFlowCounters& flow)
         : ArrowData(arrowData)
         , Schema(schema)
         , SourceId(sourceId)
@@ -70,7 +72,9 @@ public:
         , IsBulk(isBulk)
         , Orbit(std::move(orbit))
         , ReceivedAt(receivedAt)
+        , Stage(flow.MutableTracing().BuildGuard(NEvWrite::EWriteStage::Created))
     {
+        Stage.SetState(NEvWrite::EWriteStage::Queued);
     }
 
     const TInternalPathId& GetInternalPathId() const {
@@ -85,10 +89,10 @@ public:
         return Created;
     }
 
-    bool Execute(TColumnShard* owner, const TActorContext& ctx) const;
+    bool Execute(TColumnShard* owner, const TActorContext& ctx);
     void Abort(TColumnShard* owner, const TString& reason, const TActorContext& ctx,
-        const NKikimrDataEvents::TEvWriteResult::EStatus& status = NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR) const;
-    void FailByOverload(TColumnShard* owner, const EOverloadStatus overloadStatus, const TActorContext& ctx) const;
+        const NKikimrDataEvents::TEvWriteResult::EStatus& status = NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR);
+    void FailByOverload(TColumnShard* owner, const EOverloadStatus overloadStatus, const TActorContext& ctx);
 };
 
 }   // namespace NKikimr::NColumnShard

@@ -32,12 +32,10 @@ TWriteOperation::TWriteOperation(const TUnifiedPathId& pathId, const TOperationW
 {
 }
 
-void TWriteOperation::Start(TColumnShard& owner, const NEvWrite::IDataContainer::TPtr& data, const NActors::TActorId& source,
-    const NOlap::TWritingContext& context, const std::shared_ptr<NLWTrace::TOrbit>& orbit, const ui64 txId, const TMonotonic orbitStartInstant) {
+void TWriteOperation::Start(TColumnShard& owner, const NEvWrite::IDataContainer::TPtr& data, const NOlap::TWritingContext& context,
+    const std::shared_ptr<NEvWrite::TWriteMeta>& writeMeta) {
     Y_ABORT_UNLESS(Status == EOperationStatus::Draft);
 
-    auto writeMeta = std::make_shared<NEvWrite::TWriteMeta>((ui64)WriteId, PathId, source, GranuleShardingVersionId, GetIdentifier(),
-        context.GetWritingCounters()->GetWriteFlowCounters(), orbit, context.GetTabletId(), Cookie, txId, orbitStartInstant);
     writeMeta->SetModificationType(ModificationType);
     writeMeta->SetBulk(IsBulk());
     auto writingAction = owner.StoragesManager->GetInsertOperator()->StartWritingAction(NOlap::NBlobOperations::EConsumer::WRITING_OPERATOR);

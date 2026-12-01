@@ -6,6 +6,8 @@ namespace NKikimr::NEvWrite {
 
 enum class EWriteStage {
     Created = 0,
+    Queued,
+    Started,
     BuildBatch,
     WaitFlush,
     SlicesConstruction,
@@ -30,6 +32,8 @@ private:
     NOlap::NCounters::TStateSignalsOperator<EWriteStage> Tracing;
 
 public:
+    using TStageGuard = NOlap::NCounters::TStateSignalsOperator<EWriteStage>::TGuard;
+
     NOlap::NCounters::TStateSignalsOperator<EWriteStage>& MutableTracing() {
         return Tracing;
     }

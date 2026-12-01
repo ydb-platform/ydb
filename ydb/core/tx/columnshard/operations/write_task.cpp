@@ -39,7 +39,8 @@ TString OverloadReason(const EOverloadStatus status) {
 
 }   // namespace
 
-bool TWriteTask::Execute(TColumnShard* owner, const TActorContext& ctx) const {
+bool TWriteTask::Execute(TColumnShard* owner, const TActorContext& ctx) {
+    Stage.SetState(NEvWrite::EWriteStage::Started);
     owner->Counters.GetCSCounters().WritingCounters->OnWritingTaskDequeue(ctx.Monotonic() - Created);
     if (Orbit) {
         LWTRACK(WriteDequeued, *Orbit, PathId.GetInternalPathId().GetRawValue(), owner->TabletID(), TxId, Cookie, ctx.Monotonic() - Created);
@@ -66,12 +67,16 @@ bool TWriteTask::Execute(TColumnShard* owner, const TActorContext& ctx) const {
         IsBulk, !owner->TablesManager.GetPrimaryIndexSafe().AreAllPortionsLoaded(PathId.GetInternalPathId()));
     // We don't need to split here portions by the last level
     // ArrowData->SetSeparationPoints(owner->GetIndexAs<NOlap::TColumnEngineForLogs>().GetGranulePtrVerified(PathId.InternalPathId)->GetBucketPositions());
-    writeOperation->Start(*owner, ArrowData, SourceId, wContext, Orbit, TxId, ReceivedAt);
+    auto writeMeta = std::make_shared<NEvWrite::TWriteMeta>((ui64)writeOperation->GetWriteId(), PathId, SourceId, GranuleShardingVersionId,
+        writeOperation->GetIdentifier(), wContext.GetWritingCounters()->GetWriteFlowCounters(), std::move(Stage), Orbit, owner->TabletID(), Cookie,
+        TxId, ReceivedAt);
+    writeOperation->Start(*owner, ArrowData, wContext, writeMeta);
     return true;
 }
 
 void TWriteTask::Abort(
-    TColumnShard* owner, const TString& reason, const TActorContext& ctx, const NKikimrDataEvents::TEvWriteResult::EStatus& status) const {
+    TColumnShard* owner, const TString& reason, const TActorContext& ctx, const NKikimrDataEvents::TEvWriteResult::EStatus& status) {
+    Stage.SetState(std::nullopt);
     if (Orbit) {
         TrackWriteFailed(*Orbit, PathId.GetInternalPathId().GetRawValue(), owner->TabletID(), TxId, Cookie, SourceId.ToString(), "write_queue",
             ToString(status), reason);
@@ -81,7 +86,7 @@ void TWriteTask::Abort(
     ctx.Send(SourceId, result.release(), 0, Cookie);
 }
 
-void TWriteTask::FailByOverload(TColumnShard* owner, const EOverloadStatus overloadStatus, const TActorContext& ctx) const {
+void TWriteTask::FailByOverload(TColumnShard* owner, const EOverloadStatus overloadStatus, const TActorContext& ctx) {
     YDB_LOG_VERIFY(overloadStatus != EOverloadStatus::None);
     const TString reason = TStringBuilder{} << "Column shard " << owner->TabletID()
                                             << " is overloaded. Reason: " << OverloadReason(overloadStatus);
@@ -94,7 +99,7 @@ void TWriteTask::FailByOverload(TColumnShard* owner, const EOverloadStatus overl
     owner->Counters.GetWritesMonitor()->OnFinishWrite(ArrowData->GetSize());
     // only a timeout answers here, and the writer gives up at the same deadline: a subscription would reach nobody
     owner->OverloadWriteFail(overloadStatus, NEvWrite::TWriteMeta(0, PathId, SourceId, {}, TGUID::CreateTimebased().AsGuidString(),
-                                                 owner->Counters.GetCSCounters().WritingCounters->GetWriteFlowCounters()), ArrowData->GetSize(),
+                                                 owner->Counters.GetCSCounters().WritingCounters->GetWriteFlowCounters(), std::move(Stage)), ArrowData->GetSize(),
         Cookie, std::move(result), ctx);
 }
 

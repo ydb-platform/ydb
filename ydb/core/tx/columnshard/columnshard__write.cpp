@@ -619,19 +619,20 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     LWTRACK(WriteEnqueued, *orbit, rawPathId, TabletID(), record.GetTxId(), cookie, TMonotonic::Now() - receivedAt);
 
     GetWriteGate().AddToWriteQueue(TWriteTask(arrowData, schema, source, granuleShardingVersionId, pathId, cookie, mvccSnapshot, lockId,
-        record.GetLockNodeId(), lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk, std::move(orbit), receivedAt));
+        record.GetLockNodeId(), lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk, std::move(orbit), receivedAt,
+        *Counters.GetCSCounters().WritingCounters->GetWriteFlowCounters()));
     DrainWriteQueue(ctx);
 }
 
 void TColumnShard::DrainWriteQueue(const TActorContext& ctx, const bool isRetryWakeup) {
     TWriteGate::TDrainedWrites drained = GetWriteGate().DrainWriteQueue(ctx, isRetryWakeup);
-    for (const TWriteTask& task : drained.TableDropped) {
+    for (TWriteTask& task : drained.TableDropped) {
         task.Abort(this, "table is dropped", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED);
     }
-    for (const TWriteTask& task : drained.LockAborted) {
+    for (TWriteTask& task : drained.LockAborted) {
         task.Abort(this, "transaction is aborted", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
     }
-    for (const auto& [task, overload] : drained.TimedOut) {
+    for (auto& [task, overload] : drained.TimedOut) {
         if (overload != EOverloadStatus::None) {
             task.FailByOverload(this, overload, ctx);
         } else {
@@ -641,7 +642,7 @@ void TColumnShard::DrainWriteQueue(const TActorContext& ctx, const bool isRetryW
     for (const NOlap::TEvPassWriteGate::TPtr& ev : drained.TimedOutWaitingForLoadedPortions) {
         FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED, "timeout", ctx);
     }
-    for (const TWriteTask& task : drained.ToStart) {
+    for (TWriteTask& task : drained.ToStart) {
         task.Execute(this, ctx);
     }
 }

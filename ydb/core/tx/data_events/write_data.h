@@ -56,7 +56,7 @@ private:
     YDB_READONLY(ui64, Cookie, 0);
     YDB_READONLY(ui64, TxId, 0);
     const std::shared_ptr<TWriteFlowCounters> Counters;
-    mutable NOlap::NCounters::TStateSignalsOperator<NEvWrite::EWriteStage>::TGuard StateGuard;
+    mutable TWriteFlowCounters::TStageGuard StateGuard;
     std::shared_ptr<NLWTrace::TOrbit> Orbit;
 
     YDB_FLAG_ACCESSOR(Bulk, false);
@@ -91,7 +91,8 @@ public:
 
     TWriteMeta(const ui64 writeId, const NColumnShard::TUnifiedPathId& pathId, const NActors::TActorId& source,
         const std::optional<ui32> granuleShardingVersion, const TString& writingIdentifier, const std::shared_ptr<TWriteFlowCounters>& counters,
-        std::shared_ptr<NLWTrace::TOrbit> orbit = nullptr, const ui64 tabletId = 0, const ui64 cookie = 0, const ui64 txId = 0,
+        TWriteFlowCounters::TStageGuard&& stageGuard, std::shared_ptr<NLWTrace::TOrbit> orbit = nullptr,
+        const ui64 tabletId = 0, const ui64 cookie = 0, const ui64 txId = 0,
         const TMonotonic orbitStartInstant = TMonotonic::Now())
         : WriteId(writeId)
         , PathId(pathId)
@@ -103,8 +104,16 @@ public:
         , Cookie(cookie)
         , TxId(txId)
         , Counters(counters)
-        , StateGuard(Counters->MutableTracing().BuildGuard(NEvWrite::EWriteStage::Created))
+        , StateGuard(std::move(stageGuard))
         , Orbit(std::move(orbit)) {
+    }
+
+    TWriteMeta(const ui64 writeId, const NColumnShard::TUnifiedPathId& pathId, const NActors::TActorId& source,
+        const std::optional<ui32> granuleShardingVersion, const TString& writingIdentifier, const std::shared_ptr<TWriteFlowCounters>& counters,
+        std::shared_ptr<NLWTrace::TOrbit> orbit = nullptr, const ui64 tabletId = 0, const ui64 cookie = 0, const ui64 txId = 0,
+        const TMonotonic orbitStartInstant = TMonotonic::Now())
+        : TWriteMeta(writeId, pathId, source, granuleShardingVersion, writingIdentifier, counters,
+            counters->MutableTracing().BuildGuard(EWriteStage::Created), std::move(orbit), tabletId, cookie, txId, orbitStartInstant) {
     }
 };
 

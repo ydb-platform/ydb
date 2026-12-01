@@ -103,8 +103,12 @@ public:
             SetState(start);
         }
 
+        TGuard(TGuard&&) noexcept = default;
+
         ~TGuard() {
-            SetState(std::nullopt);
+            if (Signals) {
+                SetState(std::nullopt);
+            }
         }
     };
 

@@ -19,10 +19,6 @@
 
 #include <tuple>
 
-namespace NLWTrace {
-class TOrbit;
-}
-
 namespace NKikimr::NTabletFlatExecutor {
 class TTransactionContext;
 }
@@ -81,9 +77,8 @@ public:
         const EOperationStatus& status, const TInstant createdAt, const std::optional<ui32> granuleShardingVersionId,
         const NEvWrite::EModificationType mType, const bool isBulk);
 
-    void Start(TColumnShard& owner, const NEvWrite::IDataContainer::TPtr& data, const NActors::TActorId& source,
-        const NOlap::TWritingContext& context, const std::shared_ptr<NLWTrace::TOrbit>& orbit, const ui64 txId,
-        const TMonotonic orbitStartInstant);
+    void Start(TColumnShard& owner, const NEvWrite::IDataContainer::TPtr& data, const NOlap::TWritingContext& context,
+        const std::shared_ptr<NEvWrite::TWriteMeta>& writeMeta);
     void OnWriteFinish(NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds,
         const std::vector<ui64>& portionIds, const bool ephemeralFlag);
     void CommitOnExecute(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot) const;

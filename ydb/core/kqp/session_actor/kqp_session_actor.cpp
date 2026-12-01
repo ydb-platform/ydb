@@ -442,9 +442,17 @@ public:
         }
     }
 
+    bool HasDetailedQueryTrace() const {
+        if (!QueryState) {
+            return false;
+        }
+        // Child spans may legitimately use the context after the parent ends.
+        const auto traceId = QueryState->KqpSessionSpan.GetTraceId();
+        return traceId.IsWilsonTrace() && traceId.GetVerbosity() >= 10;
+    }
+
     void TraceCancellation(ui64 sourceQueryId, TStringBuf source) {
-        if (!QueryState || !QueryState->KqpSessionSpan
-                || QueryState->KqpSessionSpan.GetTraceId().GetVerbosity() < 10) {
+        if (!HasDetailedQueryTrace()) {
             return;
         }
         if (!CancellationSpan) {
@@ -4036,8 +4044,7 @@ public:
     }
 
     void Cleanup(bool isFinal = false) {
-        if (QueryState && !CleanupSpan && QueryState->KqpSessionSpan
-                && QueryState->KqpSessionSpan.GetTraceId().GetVerbosity() >= 10) {
+        if (!CleanupSpan && HasDetailedQueryTrace()) {
             CleanupSpan = QueryState->KqpSessionSpan.CreateChild(10,
                 "Session query cleanup", NWilson::EFlags::AUTO_END);
             CleanupTraceEvents = 0;

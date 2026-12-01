@@ -106,9 +106,12 @@ void TDirectReadSessionControlCallbacks::OnDirectReadDone(
     // TDeferredActions<false>& deferred
 ) {
     std::shared_ptr<TReaderMetrics> readerMetrics;
-    if (auto s = SingleClusterReadSessionContextPtr->LockShared()) {
-        s->OnDirectReadDone(responses);
-        readerMetrics = s->GetReaderMetrics();
+    {
+        TDeferredActions<false> deferred;
+        if (auto s = SingleClusterReadSessionContextPtr->LockShared()) {
+            s->OnDirectReadDone(responses, deferred);
+            readerMetrics = s->GetReaderMetrics();
+        }
     }
     if (readerMetrics) {
         readerMetrics->Flush();
@@ -161,9 +164,11 @@ TDirectReadSessionManager::TDirectReadSessionManager(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log
+    TLog log,
+    std::shared_ptr<TReaderMetrics> readerMetrics
 )
     : ReadSessionSettings(settings)
+    , ReaderMetrics(std::move(readerMetrics))
     , ServerSessionId(std::move(serverSessionId))
     , ClientContext(clientContext)
     , ProcessorFactory(processorFactory)
@@ -187,7 +192,7 @@ TDirectReadSessionContextPtr TDirectReadSessionManager::CreateDirectReadSession(
         ControlCallbacks,
         ClientContext->CreateContext(),
         ProcessorFactory,
-        Log);
+        Log, ReaderMetrics);
 }
 
 void TDirectReadSessionManager::Close() {
@@ -203,7 +208,7 @@ void TDirectReadSessionManager::Close() {
     }
 }
 
-void TDirectReadSessionManager::StartPartitionSession(TDirectReadPartitionSession&& partitionSession) {
+void TDirectReadSessionManager::StartPartitionSession(TDirectReadPartitionSession&& partitionSession, TDeferredActions<false>& deferred) {
     auto nodeId = partitionSession.Location.GetNodeId();
     const TPartitionSessionId partitionSessionId = partitionSession.PartitionSessionId;
     const TPartitionLocation location = partitionSession.Location;
@@ -213,7 +218,7 @@ void TDirectReadSessionManager::StartPartitionSession(TDirectReadPartitionSessio
         session = CreateDirectReadSession(nodeId);
     }
     if (auto s = session->LockShared()) {
-        s->Start();
+        s->Start(deferred);
         if (s->AddPartitionSession(std::move(partitionSession))) {
             Locations.emplace(partitionSessionId, location);
         }
@@ -243,7 +248,7 @@ void TDirectReadSessionManager::DeletePartitionSession(TPartitionSessionId parti
     }
 }
 
-void TDirectReadSessionManager::UpdatePartitionSession(TPartitionSessionId partitionSessionId, TPartitionId partitionId, TPartitionLocation newLocation) {
+void TDirectReadSessionManager::UpdatePartitionSession(TPartitionSessionId partitionSessionId, TPartitionId partitionId, TPartitionLocation newLocation, TDeferredActions<false>& deferred) {
     LOG_LAZY(Log, TLOG_DEBUG, GetLogPrefix() << "UpdatePartitionSession " << partitionSessionId
                                              << ", partitionId=" << partitionId
                                              << ", newLocation={" << newLocation.GetNodeId() << ", " << newLocation.GetGeneration() << "}");
@@ -283,7 +288,7 @@ void TDirectReadSessionManager::UpdatePartitionSession(TPartitionSessionId parti
         .Location = newLocation,
         .NextDirectReadId = next,
         .LastDirectReadId = last,
-    });
+    }, deferred);
 }
 
 void TDirectReadSessionManager::StopPartitionSession(TPartitionSessionId partitionSessionId) {
@@ -334,10 +339,12 @@ TDirectReadSession::TDirectReadSession(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log
+    TLog log,
+    std::shared_ptr<TReaderMetrics> readerMetrics
 )
     : ClientContext(clientContext)
     , ReadSessionSettings(settings)
+    , ReaderMetrics(std::move(readerMetrics))
     , ServerSessionId(std::move(serverSessionId))
     , ProcessorFactory(processorFactory)
     , NodeId(nodeId)
@@ -349,13 +356,18 @@ TDirectReadSession::TDirectReadSession(
     }
 
 
-void TDirectReadSession::Start()  {
+void TDirectReadSession::Start() {
+    TDeferredActions<false> deferred;
+    Start(deferred);
+}
+
+void TDirectReadSession::Start(TDeferredActions<false>& deferred) {
     with_lock (Lock) {
         if (State != EState::CREATED) {
             return;
         }
     }
-    Reconnect(TPlainStatus());
+    Reconnect(TPlainStatus(), deferred);
 }
 
 void TDirectReadSession::Close() {
@@ -605,11 +617,7 @@ void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t c
     if (!errorStatus.Ok()) {
         ReadSessionSettings.Counters_->Errors->Inc();
 
-        if (!Reconnect(errorStatus)) {
-            with_lock (Lock) {
-                AbortImpl(std::move(errorStatus), deferred);
-            }
-        }
+        Reconnect(errorStatus, deferred, errorStatus);
     }
 }
 
@@ -679,6 +687,9 @@ void TDirectReadSession::DelayStartRequestImpl(TDirectReadPartitionSession& part
 
     TMaybe<TDuration> delay = partitionSession.RetryState->GetNextRetryDelay(status.Status);
     if (!delay.Defined()) {
+        if (ReaderMetrics && State < EState::CLOSING && !ClientContext->IsCancelled()) {
+            deferred.DeferSessionError(ReaderMetrics, ESessionErrorRetryDecision::Stop, status.Status);
+        }
         AbortImpl(std::move(status), deferred);
         return;
     }
@@ -758,6 +769,11 @@ void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::Dir
     auto partitionSessionId = response.partition_session_id();
     Y_ABORT_UNLESS(partitionSessionId == response.partition_data().partition_session_id());
 
+    // Retransmissions and released partitions still consume bytes on the active stream.
+    if (ReaderMetrics) {
+        ReaderMetrics->AddReceivedBytes(response.bytes_size());
+    }
+
     auto it = PartitionSessions.find(partitionSessionId);
 
     if (it == PartitionSessions.end()) {
@@ -821,17 +837,23 @@ void TDirectReadSession::ReadFromProcessorImpl(TDeferredActions<false>& deferred
                          // Capture message & processor not to read in freed memory.
                          serverMessage = ServerMessage,
                          connectionGeneration = ConnectionGeneration,
-                         processor = Processor](NYdbGrpc::TGrpcStatus&& grpcStatus) {
-            bool cancelContext = false;
-            TDeferredActions<false> deferred;
-            if (auto s = cbContext->LockShared()) {
-                s->OnReadDone(std::move(grpcStatus), connectionGeneration, deferred);
-                if (s->State == EState::CLOSED) {
-                    cancelContext = true;
+                         processor = Processor,
+                         readerMetrics = ReaderMetrics](NYdbGrpc::TGrpcStatus&& grpcStatus) {
+            {
+                bool cancelContext = false;
+                TDeferredActions<false> deferred;
+                if (auto s = cbContext->LockShared()) {
+                    s->OnReadDone(std::move(grpcStatus), connectionGeneration, deferred);
+                    if (s->State == EState::CLOSED) {
+                        cancelContext = true;
+                    }
+                }
+                if (cancelContext) {
+                    cbContext->Cancel();
                 }
             }
-            if (cancelContext) {
-                cbContext->Cancel();
+            if (readerMetrics) {
+                readerMetrics->FlushReceivedBytes();
             }
         };
 
@@ -902,19 +924,18 @@ void TDirectReadSession::OnConnect(
 
     if (!status.Ok()) {
         ReadSessionSettings.Counters_->Errors->Inc();
-        if (!Reconnect(status)) {
-            with_lock (Lock) {
-                AbortImpl(TPlainStatus(
-                    status.Status,
-                    MakeIssueWithSubIssues(
-                        TStringBuilder() << "Failed to establish connection to server \"" << status.Endpoint << "\". Attempts done: " << ConnectionAttemptsDone,
-                        status.Issues)), deferred);
-            }
-        }
+        Reconnect(status, deferred, TPlainStatus(
+            status.Status,
+            MakeIssueWithSubIssues(
+                TStringBuilder() << "Failed to establish connection to server \"" << status.Endpoint
+                                 << "\". Attempts done: " << ConnectionAttemptsDone,
+                status.Issues)));
     }
 }
 
-bool TDirectReadSession::Reconnect(const TPlainStatus& status) {
+bool TDirectReadSession::Reconnect(const TPlainStatus& status, TDeferredActions<false>& deferred,
+    std::optional<TPlainStatus> terminalStatus)
+{
     // TODO(qyryq) Are concurrent calls possible here?
 
     TDuration delay = TDuration::Zero();
@@ -945,6 +966,9 @@ bool TDirectReadSession::Reconnect(const TPlainStatus& status) {
         connectContext = ClientContext->CreateContext();
         connectTimeoutContext = ClientContext->CreateContext();
         if (!connectContext || !connectTimeoutContext) {
+            if (terminalStatus) {
+                AbortImpl(std::move(*terminalStatus), deferred);
+            }
             return false;
         }
 
@@ -974,12 +998,24 @@ bool TDirectReadSession::Reconnect(const TPlainStatus& status) {
             }
             TMaybe<TDuration> nextDelay = RetryState->GetNextRetryDelay(status.Status == EStatus::BAD_REQUEST ? EStatus::OVERLOADED : status.Status);
             if (!nextDelay) {
+                if (terminalStatus) {
+                    if (ReaderMetrics && !ClientContext->IsCancelled()) {
+                        deferred.DeferSessionError(ReaderMetrics, ESessionErrorRetryDecision::Stop, terminalStatus->Status);
+                    }
+                    AbortImpl(std::move(*terminalStatus), deferred);
+                }
                 return false;
             }
             delay = std::max(*nextDelay, TDuration::MicroSeconds(1)); // Keep reconnect callbacks asynchronous.
             connectDelayContext = ClientContext->CreateContext();
             if (!connectDelayContext) {
+                if (terminalStatus) {
+                    AbortImpl(std::move(*terminalStatus), deferred);
+                }
                 return false;
+            }
+            if (ReaderMetrics && !ClientContext->IsCancelled()) {
+                deferred.DeferSessionError(ReaderMetrics, ESessionErrorRetryDecision::Retry, status.Status);
             }
         }
 
@@ -1024,15 +1060,16 @@ bool TDirectReadSession::Reconnect(const TPlainStatus& status) {
     Y_ASSERT(connectContext);
     Y_ASSERT(connectTimeoutContext);
     Y_ASSERT((delay == TDuration::Zero()) == !connectDelayContext);
-    ProcessorFactory->CreateProcessor(
-        std::move(connectCallback),
-        TRpcRequestSettings::Make(ReadSessionSettings, TEndpointKey(NodeId)),
-        std::move(connectContext),
-        TDuration::Seconds(30) /* connect timeout */, // TODO: make connect timeout setting.
-        std::move(connectTimeoutContext),
-        std::move(connectTimeoutCallback),
-        delay,
-        std::move(connectDelayContext));
+    deferred.DeferConnectionStart(
+        [factory = ProcessorFactory, settings = TRpcRequestSettings::Make(ReadSessionSettings, TEndpointKey(NodeId)),
+         connectCallback = std::move(connectCallback), connectContext = std::move(connectContext),
+         connectTimeoutContext = std::move(connectTimeoutContext), connectTimeoutCallback = std::move(connectTimeoutCallback),
+         delay, connectDelayContext = std::move(connectDelayContext)]() mutable {
+            factory->CreateProcessor(
+                std::move(connectCallback), settings, std::move(connectContext),
+                TDuration::Seconds(30), std::move(connectTimeoutContext),
+                std::move(connectTimeoutCallback), delay, std::move(connectDelayContext));
+        });
     return true;
 }
 

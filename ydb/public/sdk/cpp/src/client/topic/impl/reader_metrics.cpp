@@ -2,6 +2,10 @@
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
+#include <ydb/public/sdk/cpp/src/client/impl/observability/error_category/error_category.h>
+
+#include <util/generic/serialized_enum.h>
+
 #include <vector>
 
 namespace NYdb::inline Dev::NTopic {
@@ -97,7 +101,65 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
     return topic;
 }
 
+void TReaderMetrics::AddReceivedBytes(std::int64_t bytes) {
+    if (bytes > 0) {
+        ReceivedBytes.Add(static_cast<std::uint64_t>(bytes));
+    }
+}
+
+void TReaderMetrics::FlushReceivedBytes() {
+    ReceivedBytes.Flush([this] {
+        return Registry->Counter(
+            std::string(NObs::MetricName::kTopicReaderReceivedBytes), Labels,
+            std::string(NObs::MetricDescription::kTopicReaderReceivedBytes),
+            std::string(NObs::MetricUnit::kBytes));
+    });
+}
+
+bool TReaderMetrics::AdmitSessionError(ESessionErrorRetryDecision decision) noexcept {
+    if (decision == ESessionErrorRetryDecision::Stop) {
+        return !SessionErrorsTerminal.exchange(true);
+    }
+    return !SessionErrorsTerminal.load();
+}
+
+void TReaderMetrics::MarkSessionErrorsTerminal() noexcept {
+    SessionErrorsTerminal.store(true);
+}
+
+void TReaderMetrics::RecordSessionError(ESessionErrorRetryDecision decision, EStatus status) noexcept {
+    if (status == EStatus::SUCCESS) {
+        return;
+    }
+    try {
+        const auto& names = GetEnumNames<EStatus>();
+        if (names.find(status) == names.end()) {
+            status = EStatus::STATUS_UNDEFINED;
+        }
+        TSessionCounter* counter;
+        {
+            std::lock_guard guard(Lock);
+            counter = &SessionErrors.try_emplace({decision, status}).first->second;
+        }
+        counter->Add(1);
+        counter->Flush([&] {
+            auto labels = Labels;
+            labels.emplace(std::string(NObs::MetricLabel::kRetryDecision),
+                decision == ESessionErrorRetryDecision::Retry ? "retry" : "stop");
+            labels.emplace(std::string(NObs::MetricLabel::kStatusCode), names.at(status));
+            labels.emplace(std::string(NObs::SpanAttr::kErrorType), NObs::CategorizeErrorType(status));
+            return Registry->Counter(
+                std::string(NObs::MetricName::kTopicReaderSessionErrors), labels,
+                std::string(NObs::MetricDescription::kTopicReaderSessionErrors),
+                std::string(NObs::MetricUnit::kError));
+        });
+    } catch (...) {
+        // Observability must not change the stream's recovery decision.
+    }
+}
+
 void TReaderMetrics::Flush() {
+    FlushReceivedBytes();
     std::vector<std::shared_ptr<TTopic>> topics;
     {
         std::lock_guard guard(Lock);

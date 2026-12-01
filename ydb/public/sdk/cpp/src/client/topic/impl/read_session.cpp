@@ -233,6 +233,9 @@ bool TReadSession::Close(TDuration timeout) {
                 return false;
             }
 
+            if (ReaderMetrics) {
+                ReaderMetrics->MarkSessionErrorsTerminal();
+            }
             if (!timeout) {
                 AbortImpl(EStatus::ABORTED, "Close with zero timeout", deferred);
                 zeroTimeout = true;

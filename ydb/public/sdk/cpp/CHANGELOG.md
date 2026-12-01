@@ -1,5 +1,7 @@
 * Added Topic reader metrics `ydb.topic.reader.received.messages`, `ydb.topic.reader.delivered.messages`, `ydb.topic.reader.commit.queued` and `ydb.topic.reader.commit.acknowledged`, published for readers with `TReadSessionSettings::ReaderName` set.
 
+* Added Topic reader counters `ydb.topic.reader.received.bytes` and `ydb.topic.reader.session.errors` for named readers.
+
 * Added opt-in long polling for endpoint discovery via `SetDiscoveryLongPolling(true)`.
 
 ## v3.28.0

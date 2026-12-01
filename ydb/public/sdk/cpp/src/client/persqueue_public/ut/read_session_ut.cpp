@@ -9,6 +9,8 @@
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/impl/read_session.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
+#include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
+
 #include <library/cpp/streams/zstd/zstd.h>
 #include <library/cpp/testing/gmock_in_unittest/gmock.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -956,6 +958,11 @@ public:
     enum class EFailure { Connect, Read, Start, Reconnect };
 
     static void CheckTerminalCallback(EFailure failure) {
+        struct TDirectContext : ::TReadSessionImplTestSetup::TFakeContext {
+            bool IsCancelled() const override {
+                return false;
+            }
+        };
         struct TImmediateRetry : IRetryPolicy::IRetryState {
             TMaybe<TDuration> GetNextRetryDelay(EStatus status) override {
                 return status == EStatus::TRANSPORT_UNAVAILABLE ? TMaybe<TDuration>(TDuration::Zero()) : Nothing();
@@ -969,18 +976,38 @@ public:
             std::make_shared<::TReadSessionImplTestSetup::TFakeContext>(), 1, 1);
         Y_DEFER { parentContext->Cancel(); };
         auto parent = parentContext->TryGet();
+        auto registry = std::make_shared<NYdb::NTests::TFakeMetricRegistry>();
+        auto metrics = std::make_shared<TReaderMetrics>(registry, NMetrics::TLabels{{"reader.name", "direct-reader"}});
         auto callbacks = std::make_shared<TDirectReadSessionControlCallbacks>(parentContext);
         auto factory = std::make_shared<::TMockProcessorFactory<TDirectReadClientMessage, TDirectReadServerMessage>>();
         auto context = MakeWithCallbackContext<TDirectReadSession>(0, "", settings, callbacks,
-            parent->ClientContext->CreateContext(), factory, TLog{});
+            std::make_shared<TDirectContext>(), factory, TLog{}, metrics);
         auto session = context->TryGet();
+        {
+            TDeferredActions<false> deferred;
+            Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
+            response.set_partition_session_id(123);
+            response.mutable_partition_data()->set_partition_session_id(123);
+            response.set_bytes_size(237);
+            with_lock (session->Lock) {
+                session->OnReadDoneImpl(std::move(response), deferred);
+            }
+        }
+        metrics->FlushReceivedBytes();
+        auto bytes = registry->GetCounter("ydb.topic.reader.received.bytes", {{"reader.name", "direct-reader"}});
+        UNIT_ASSERT(bytes);
+        UNIT_ASSERT_VALUES_EQUAL(bytes->Get(), 237);
+
         auto& manager = parent->DirectReadSessionManager.emplace("", settings, callbacks, parent->ClientContext, factory, TLog{});
         manager.NodeSessions[0] = context;
         auto stream = MakeIntrusive<TPartitionStreamImpl<false>>(ui64{1}, "topic", "", 0, 1, 0, std::nullopt, parentContext);
         stream->SetLastDirectReadId(3);
         parent->PartitionStreams[1] = stream;
         EXPECT_CALL(*factory, OnCreateProcessor(1));
-        manager.StartPartitionSession({.PartitionSessionId = 1, .Location = {0, 1}});
+        {
+            TDeferredActions<false> deferred;
+            manager.StartPartitionSession({.PartitionSessionId = 1, .Location = {0, 1}}, deferred);
+        }
         auto responses = std::make_shared<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>();
         callbacks->OnDirectReadDone(responses);
         Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
@@ -1014,7 +1041,7 @@ public:
                 }
             }
             if (failure != EFailure::Reconnect) {
-                manager.StartPartitionSession({.PartitionSessionId = 2, .Location = {0, 1}});
+                manager.StartPartitionSession({.PartitionSessionId = 2, .Location = {0, 1}}, deferred);
                 UNIT_ASSERT(!parent->Aborting);
                 UNIT_ASSERT(session->PartitionSessions.size() == 1 && manager.Locations.size() == 1);
             }
@@ -1026,7 +1053,20 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(stream->GetNextDirectReadId(), 2);
         auto event = parent->GetEventsQueue()->GetEvent(false);
         UNIT_ASSERT(event);
-        UNIT_ASSERT_VALUES_EQUAL(std::get<TSessionClosedEvent>(*event).GetStatus(), failure == EFailure::Read ? EStatus::TRANSPORT_UNAVAILABLE : EStatus::UNAVAILABLE);
+        const bool transport = failure == EFailure::Read;
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TSessionClosedEvent>(*event).GetStatus(),
+            transport ? EStatus::TRANSPORT_UNAVAILABLE : EStatus::UNAVAILABLE);
+        const std::string metric = "ydb.topic.reader.session.errors";
+        const auto stop = registry->GetCounter(metric, {
+            {"reader.name", "direct-reader"}, {"retry_decision", "stop"},
+            {"status_code", transport ? "TRANSPORT_UNAVAILABLE" : "UNAVAILABLE"},
+            {"error.type", transport ? "transport_error" : "ydb_error"}});
+        UNIT_ASSERT(stop);
+        UNIT_ASSERT_VALUES_EQUAL(stop->Get(), 1);
+        const auto retry = registry->GetCounter(metric, {
+            {"reader.name", "direct-reader"}, {"retry_decision", "retry"},
+            {"status_code", "TRANSPORT_UNAVAILABLE"}, {"error.type", "transport_error"}});
+        UNIT_ASSERT_VALUES_EQUAL(retry ? retry->Get() : 0, failure == EFailure::Reconnect ? 1 : 0);
     }
 };
 } // namespace NYdb::NTopic::NTests

@@ -6,7 +6,7 @@
 #include <ydb/core/testlib/common_helper.h>
 #include <ydb/core/kqp/provider/yql_kikimr_expr_nodes.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
-#include <ydb/core/kqp/compile_service/pool_plan.h>
+#include <ydb/core/kqp/common/simple/pool_plan.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
@@ -448,25 +448,18 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT_VALUES_EQUAL(stats.compilation().from_cache(), true);
     }
 
-    Y_UNIT_TEST(QueryCachePoolTableMarkers) {
-        auto key = [](TStringBuf left, TStringBuf right) {
-            return ExtractPoolPlanKey(TStringBuilder()
-                << R"(PRAGMA TablePathPrefix = "//Root/"; SELECT l.v FROM )" << left
-                << " AS l INNER JOIN " << right << " AS r ON l.id = r.id");
-        };
-        constexpr TStringBuf left = "/*ydb_pg_pool_v1:0*/`_temp/a`";
-
-        // Абсолютный и относительный пути к A должны занимать один слот.
-        auto self = key(left, "/*ydb_pg_pool_v1:0*/`/Root/_temp/a`");
-        UNIT_ASSERT(self);
-        UNIT_ASSERT_VALUES_EQUAL(self->Paths.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(self->Paths.front(), "/Root/_temp/a");
-        UNIT_ASSERT(!key(left, "/*ydb_pg_pool_v1:1*/`/Root/_temp/a`"));
-        UNIT_ASSERT(!key(left, "/*ydb_pg_pool_v1:0*/`_temp/b`"));
-
-        // Оба источника должны быть явно отмечены и принадлежать каталогу пула.
-        UNIT_ASSERT(!key(left, "`_temp/b`"));
-        UNIT_ASSERT(!key(left, "/*ydb_pg_pool_v1:1*/`/Root/regular`"));
+    Y_UNIT_TEST(QueryCacheFdwTableSizeTolerance) {
+        const TFdwTableSize reference{100, 200};
+        UNIT_ASSERT(reference.Fits({50, 400}));
+        UNIT_ASSERT(reference.Fits({200, 100}));
+        UNIT_ASSERT(!reference.Fits({49, 200}));
+        UNIT_ASSERT(!reference.Fits({100, 401}));
+        const TFdwTableSize empty{0, 0};
+        UNIT_ASSERT(empty.Fits({0, 0}));
+        UNIT_ASSERT(!empty.Fits({1, 0}));
+        const TFdwTableSize largest{Max<ui64>(), 0};
+        UNIT_ASSERT(largest.Fits({Max<ui64>() / 2 + 1, 0}));
+        UNIT_ASSERT(!largest.Fits({Max<ui64>() / 2, 0}));
     }
 
     Y_UNIT_TEST_TWIN(QueryCacheWithPoolTablePaths, NewRbo) {
@@ -474,7 +467,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
         config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
 #if defined(_darwin_) && defined(_arm64_)
-        // Фоновый JIT MiniKQL на macOS arm64 пока не поддерживается (YDBREQUESTS-7823).
+        // Background MiniKQL JIT is unavailable on macOS arm64 (YDBREQUESTS-7823).
         config.MutableTableServiceConfig()->SetEnableAsyncComputationPatternCompilation(false);
 #endif
         TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
@@ -489,7 +482,9 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             const auto result = schema.ExecuteSchemeQuery(sql).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         };
-        for (const auto* name : {"a", "b", "c", "d"}) {
+        constexpr const char* poolC = "_pool_7631c1c1-10fc-49f6-8842-5c0d26c37323";
+        constexpr const char* poolD = "_pool_171ad1ee-cd70-4c57-b446-093626061a74";
+        for (const auto* name : {"_pool_1", "_pool_2", poolC, poolD, "regular_a", "_pool_invalid"}) {
             ddl(TStringBuilder()
                 << "CREATE TABLE `/Root/_temp/" << name
                 << "` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id))");
@@ -500,98 +495,179 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         };
         write(R"(
-            UPSERT INTO `/Root/_temp/a` (id, v) VALUES (1ul, 11ul);
-            UPSERT INTO `/Root/_temp/b` (id, v) VALUES (1ul, 22ul);
-            UPSERT INTO `/Root/_temp/c` (id, v) VALUES (1ul, 33ul);
-            UPSERT INTO `/Root/_temp/d` (id, v) VALUES (1ul, 44ul);
+            UPSERT INTO `/Root/_temp/regular_a` (id, v) VALUES (1ul, 11ul);
+            UPSERT INTO `/Root/_temp/_pool_invalid` (id, v) VALUES (1ul, 22ul);
+            UPSERT INTO `/Root/_temp/_pool_1` (id, v) VALUES (1ul, 11ul);
+            UPSERT INTO `/Root/_temp/_pool_2` (id, v) VALUES (1ul, 22ul);
+            UPSERT INTO `/Root/_temp/_pool_7631c1c1-10fc-49f6-8842-5c0d26c37323` (id, v) VALUES (1ul, 33ul);
+            UPSERT INTO `/Root/_temp/_pool_171ad1ee-cd70-4c57-b446-093626061a74` (id, v) VALUES (1ul, 44ul);
         )");
 
         const auto ydbCounters = kikimr.GetTestServer().GetRuntime()->GetAppData().Counters->FindSubgroup("counters", "ydb");
         UNIT_ASSERT(ydbCounters);
-        const auto hits = ydbCounters->FindNamedCounter("name", "table.query.compilation.pool_plan_hits");
+        const auto hits = ydbCounters->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits");
         UNIT_ASSERT(hits);
         enum class EHit { Miss, Exact, Template };
-        auto checkJoin = [&](const char* left, const char* right, std::optional<EHit> hit, const char* expected, bool markPool = false) {
-            const TString rightSlot = TStringBuf(left) == right ? "/*ydb_pg_pool_v1:0*/" : "/*ydb_pg_pool_v1:1*/";
-            const TString query = TStringBuilder()
-                << R"(PRAGMA TablePathPrefix = "//Root/"; PRAGMA config.flags("DecimalCommonTypeConversionMode", "with_common_type_fixup");)"
-                << "\nSELECT `t1`.`v` AS `lv`, `t2`.`v` AS `rv` FROM " << (markPool ? "/*ydb_pg_pool_v1:0*/" : "")
-                << "`_temp/" << left << "` AS `t1` INNER JOIN " << (markPool ? rightSlot : TString())
-                << "`_temp/" << right << "` AS `t2` ON ((`t1`.`id` = `t2`.`id`))";
+        auto checkQuery = [&](const TString& query, std::optional<EHit> hit, const char* expected,
+                std::initializer_list<const char*> tables = {}, std::optional<ui64> value = {}) {
+            TParamsBuilder params;
+            if (value) {
+                params.AddParam("$const_0").Uint64(*value).Build();
+            }
             const auto before = hits->Val();
-            auto result = session.ExecuteQuery(query, tx,
+            auto result = session.ExecuteQuery(query, tx, params.Build(),
                 NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             CompareYsonUnordered(expected, FormatResultSetYson(result.GetResultSet(0)), query);
             UNIT_ASSERT(result.GetStats());
             const auto& stats = TProtoAccessor::GetProto(*result.GetStats());
             UNIT_ASSERT(stats.has_compilation());
-            if (markPool) {
+            if (tables.size()) {
                 THashSet<TString> accessed;
                 for (const auto& phase : stats.query_phases()) {
                     for (const auto& table : phase.table_access()) {
                         accessed.insert(table.name());
                     }
                 }
-                const THashSet<TString> expectedPaths{TString("Root/_temp/") + left, TString("Root/_temp/") + right};
+                THashSet<TString> expectedPaths;
+                for (const auto* name : tables) {
+                    expectedPaths.insert(TString("Root/_temp/") + name);
+                }
                 UNIT_ASSERT_C(accessed == expectedPaths, query);
             }
             if (hit) {
                 UNIT_ASSERT_VALUES_EQUAL_C(stats.compilation().from_cache(), *hit == EHit::Exact, query);
-                UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, *hit == EHit::Template ? 1 : 0, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, !NewRbo && *hit == EHit::Template ? 1 : 0, query);
             }
         };
 
-        checkJoin("a", "b", EHit::Miss, "[[11u;22u]]");
-        checkJoin("a", "b", EHit::Exact, "[[11u;22u]]");
-        checkJoin("c", "d", EHit::Miss, "[[33u;44u]]");
-        checkJoin("c", "d", EHit::Exact, "[[33u;44u]]");
-        checkJoin("a", "a", EHit::Miss, "[[11u;11u]]");
+        const TString prelude = R"(PRAGMA TablePathPrefix = "//Root/"; PRAGMA config.flags("DecimalCommonTypeConversionMode", "with_common_type_fixup"); PRAGMA ydb.EnableNewRBOPhysicalStagePeephole = "false";)";
+        auto checkJoin = [&](const char* left, const char* right, std::optional<EHit> hit, const char* expected,
+                TStringBuf extra = {}, std::optional<ui64> value = {}) {
+            const TString query = TStringBuilder() << prelude
+                << (value ? "\nDECLARE $const_0 AS Uint64;" : "")
+                << "\nSELECT `t1`.`v` AS `lv`, `t2`.`v` AS `rv` FROM "
+                << "`_temp/" << left << "` AS `t1` INNER JOIN "
+                << "`_temp/" << right << "` AS `t2` ON ((`t1`.`id` = `t2`.`id`))" << extra;
+            if (extra.empty()) {
+                checkQuery(query, hit, expected, {left, right}, value);
+            } else {
+                checkQuery(query, hit, expected, {}, value);
+            }
+        };
+        auto single = [&](const char* table) -> TString {
+            return TStringBuilder() << prelude << " SELECT t.v FROM `_temp/" << table << "` AS t";
+        };
+        checkQuery(single("regular_a"), EHit::Miss, "[[11u]]", {"regular_a"});
+        checkQuery(single("regular_a"), EHit::Exact, "[[11u]]", {"regular_a"});
+        checkQuery(single("_pool_1"), EHit::Miss, "[[11u]]", {"_pool_1"});
+        checkQuery(single(poolC), EHit::Template, "[[33u]]", {poolC});
+        checkQuery(single(poolC), EHit::Exact, "[[33u]]", {poolC});
+        if (!NewRbo) {
+            // EXPLAIN after a template hit must still have estimates for the current table.
+            const auto explained = session.ExecuteQuery(single(poolC), NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+            UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+            UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetPlan());
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(*explained.GetStats()->GetPlan(), &plan, true);
+            bool estimated = false;
+            for (const auto& operators : FindPlanNodes(plan["Plan"], "Operators")) {
+                for (const auto& op : operators.GetArraySafe()) {
+                    double rows = 0;
+                    if (op["E-Rows"].IsString() && TryFromString(op["E-Rows"].GetStringSafe(), rows)) {
+                        estimated = true;
+                    }
+                }
+            }
+            UNIT_ASSERT_C(estimated, plan);
+        }
+        auto leftJoin = [&](const char* left, const char* right) -> TString {
+            return TStringBuilder() << prelude << " SELECT l.v, COALESCE(r.v, 0ul) AS rv FROM `_temp/" << left
+                << "` AS l LEFT JOIN `_temp/" << right << "` AS r ON l.v = r.v";
+        };
+        checkQuery(leftJoin("_pool_1", "_pool_2"), EHit::Miss, "[[11u;0u]]");
+        checkQuery(leftJoin(poolC, poolD), EHit::Template, "[[33u;0u]]");
+        auto three = [&](const char* a, const char* b, const char* c) -> TString {
+            return TStringBuilder() << prelude << " SELECT a.v AS av, b.v AS bv, c.v AS cv FROM `_temp/" << a
+                << "` AS a JOIN `_temp/" << b << "` AS b ON a.id = b.id JOIN `_temp/" << c << "` AS c ON b.id = c.id";
+        };
+        checkQuery(three("_pool_1", "_pool_2", poolC), EHit::Miss, "[[11u;22u;33u]]", {"_pool_1", "_pool_2", poolC});
+        checkQuery(three(poolC, poolD, "_pool_1"), EHit::Template, "[[33u;44u;11u]]", {poolC, poolD, "_pool_1"});
 
-        checkJoin("a", "b", EHit::Miss, "[[11u;22u]]", true);
-        checkJoin("c", "d", EHit::Template, "[[33u;44u]]", true);
-        checkJoin("d", "c", EHit::Template, "[[44u;33u]]", true);
-        checkJoin("c", "c", EHit::Miss, "[[33u;33u]]", true);
-        checkJoin("a", "a", EHit::Template, "[[11u;11u]]", true);
+        checkJoin("regular_a", "_pool_invalid", EHit::Miss, "[[11u;22u]]");
+        checkJoin("regular_a", "_pool_invalid", EHit::Exact, "[[11u;22u]]");
+        checkJoin("_pool_1", "_pool_invalid", EHit::Miss, "[[11u;22u]]");
+        checkJoin(poolC, "_pool_invalid", EHit::Template, "[[33u;22u]]");
+        checkJoin(poolC, "regular_a", EHit::Miss, "[[33u;11u]]");
+        ddl("DROP TABLE `/Root/_temp/_pool_invalid`");
+        ddl("CREATE TABLE `/Root/_temp/_pool_invalid` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id))");
+        write("UPSERT INTO `/Root/_temp/_pool_invalid` (id, v) VALUES (1ul, 99ul)");
+        checkJoin(poolD, "_pool_invalid", EHit::Miss, "[[44u;99u]]");
+        checkJoin("_pool_2", "_pool_invalid", EHit::Template, "[[22u;99u]]");
+        checkJoin("_pool_1", "_pool_2", EHit::Miss, "[[11u;22u]]");
+        checkJoin(poolC, poolD, EHit::Template, "[[33u;44u]]");
+        checkJoin(poolD, poolC, EHit::Template, "[[44u;33u]]");
+        checkJoin(poolC, poolC, EHit::Miss, "[[33u;33u]]");
+        checkJoin("_pool_1", "_pool_1", EHit::Template, "[[11u;11u]]");
+        constexpr TStringBuf filter = " WHERE t1.v = $const_0";
+        checkJoin("_pool_1", "_pool_2", EHit::Miss, "[[11u;22u]]", filter, 11);
+        checkJoin(poolC, poolD, EHit::Template, "[[33u;44u]]", filter, 33);
+        checkJoin(poolC, poolD, EHit::Exact, "[]", filter, 11);
+        constexpr TStringBuf secondKey = " AND t1.v = t2.v";
+        checkJoin("_pool_1", "_pool_2", EHit::Miss, "[]", secondKey);
+        checkJoin(poolC, poolD, EHit::Template, "[]", secondKey);
+        checkJoin("_pool_2", "_pool_1", EHit::Template, "[[22u;11u]]", " /* read _temp/_pool_99 */");
+        checkJoin("_pool_1", "_pool_2", EHit::Miss, "[[11u;22u]]", " WHERE '_temp/_pool_1' = '_temp/_pool_1'");
+        checkJoin(poolC, poolD, EHit::Miss, "[]", " WHERE '_temp/_pool_2' = '_temp/_pool_1'");
+        checkJoin("_pool_1", "_pool_2", EHit::Miss, "[[11u;22u]]", " WHERE t1.v = 11ul");
+        checkJoin(poolC, poolD, EHit::Miss, "[[33u;44u]]", " WHERE t1.v = 33ul");
 
-        // Видимая схема совпадает с B, но после удаления промежуточной колонки у v другой ID.
-        ddl("CREATE TABLE `/Root/_temp/h` (id Uint64 NOT NULL, spare Uint64, v Uint64 NOT NULL, PRIMARY KEY (id))");
-        ddl("ALTER TABLE `/Root/_temp/h` DROP COLUMN spare");
-        write("UPSERT INTO `/Root/_temp/h` (id, v) VALUES (1ul, 70ul)");
-        checkJoin("a", "h", EHit::Miss, "[[11u;70u]]", true);
+        // Dropping an intermediate column changes the column ID without changing the visible schema.
+        ddl("CREATE TABLE `/Root/_temp/_pool_8` (id Uint64 NOT NULL, spare Uint64, v Uint64 NOT NULL, PRIMARY KEY (id))");
+        ddl("ALTER TABLE `/Root/_temp/_pool_8` DROP COLUMN spare");
+        write("UPSERT INTO `/Root/_temp/_pool_8` (id, v) VALUES (1ul, 70ul)");
+        checkJoin("_pool_1", "_pool_8", EHit::Miss, "[[11u;70u]]");
 
-        // Схемы слотов различаются. В F и G ключом служит v, поэтому одной строке слева отвечают две справа.
-        const TString createG = "CREATE TABLE `/Root/_temp/g` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (v))";
-        ddl("CREATE TABLE `/Root/_temp/f` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (v))");
+        // F and G use v as their primary key, allowing two rows per join key.
+        const TString createG = "CREATE TABLE `/Root/_temp/_pool_7` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (v))";
+        ddl("CREATE TABLE `/Root/_temp/_pool_6` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (v))");
         ddl(createG);
         write(R"(
-            UPSERT INTO `/Root/_temp/f` (id, v) VALUES (1ul, 71ul), (1ul, 72ul);
-            UPSERT INTO `/Root/_temp/g` (id, v) VALUES (1ul, 81ul), (1ul, 82ul);
+            UPSERT INTO `/Root/_temp/_pool_6` (id, v) VALUES (1ul, 71ul), (1ul, 72ul);
+            UPSERT INTO `/Root/_temp/_pool_7` (id, v) VALUES (1ul, 81ul), (1ul, 82ul);
         )");
-        checkJoin("a", "f", EHit::Miss, "[[11u;71u];[11u;72u]]", true);
-        checkJoin("c", "g", EHit::Template, "[[33u;81u];[33u;82u]]", true);
-        checkJoin("f", "a", EHit::Miss, "[[71u;11u];[72u;11u]]", true);
+        checkJoin("_pool_1", "_pool_6", EHit::Miss, "[[11u;71u];[11u;72u]]");
+        checkJoin(poolC, "_pool_7", EHit::Template, "[[33u;81u];[33u;82u]]");
+        checkJoin("_pool_6", "_pool_1", EHit::Miss, "[[71u;11u];[72u;11u]]");
 
-        // У нового G прежние путь и схема, другой PathId и другие данные.
-        ddl("DROP TABLE `/Root/_temp/g`");
+        // Both primary-key variants remain available under different schema keys.
+        checkJoin("_pool_2", poolD, EHit::Template, "[[22u;44u]]");
+        // Recreate G with the same schema and path, but new data and a new PathId.
+        ddl("DROP TABLE `/Root/_temp/_pool_7`");
         ddl(createG);
-        write("UPSERT INTO `/Root/_temp/g` (id, v) VALUES (1ul, 91ul), (1ul, 92ul)");
-        checkJoin("g", "d", EHit::Template, "[[91u;44u];[92u;44u]]", true);
-        // Повторяем точный текст запроса к прежнему G после DDL. Проверяем чтение новой таблицы.
-        checkJoin("c", "g", std::nullopt, "[[33u;91u];[33u;92u]]", true);
+        write("UPSERT INTO `/Root/_temp/_pool_7` (id, v) VALUES (1ul, 91ul), (1ul, 92ul)");
+        checkJoin("_pool_7", poolD, EHit::Template, "[[91u;44u];[92u;44u]]");
+        // Repeat a previously cached query after DDL and check the new rows.
+        checkJoin(poolC, "_pool_7", std::nullopt, "[[33u;91u];[33u;92u]]");
 
-        ddl("CREATE TABLE `/Root/_temp/e` (id Uint64 NOT NULL, v Uint64 NOT NULL, extra Bool, PRIMARY KEY (id))");
-        write("UPSERT INTO `/Root/_temp/e` (id, v) VALUES (1ul, 77ul)");
-        checkJoin("a", "e", EHit::Miss, "[[11u;77u]]", true);
-        checkJoin("c", "d", EHit::Exact, "[[33u;44u]]", true);
+        ddl("CREATE TABLE `/Root/_temp/_pool_5` (id Uint64 NOT NULL, v Uint64 NOT NULL, extra Bool, PRIMARY KEY (id))");
+        write("UPSERT INTO `/Root/_temp/_pool_5` (id, v) VALUES (1ul, 77ul)");
+        checkJoin("_pool_1", "_pool_5", EHit::Miss, "[[11u;77u]]");
+        checkJoin(poolC, poolD, EHit::Exact, "[[33u;44u]]");
 
-        // Следующая выдача той же физической пары с другими данными.
+        const auto beforeWrite = hits->Val();
+        ddl("CREATE TABLE `/Root/_temp/copy` (v Uint64 NOT NULL, PRIMARY KEY (v))");
+        write("UPSERT INTO `/Root/_temp/copy` SELECT v FROM `/Root/_temp/_pool_1`");
+        write(TStringBuilder() << "UPSERT INTO `/Root/_temp/copy` SELECT v FROM `/Root/_temp/" << poolC << "`");
+        checkQuery("SELECT v FROM `/Root/_temp/copy` ORDER BY v", EHit::Miss, "[[11u];[33u]]");
+        UNIT_ASSERT_VALUES_EQUAL(beforeWrite, hits->Val());
+        // Reuse the same pair of physical tables after updating the rows.
         write(R"(
-            UPSERT INTO `/Root/_temp/a` (id, v) VALUES (1ul, 55ul);
-            UPSERT INTO `/Root/_temp/b` (id, v) VALUES (1ul, 66ul);
+            UPSERT INTO `/Root/_temp/_pool_1` (id, v) VALUES (1ul, 55ul);
+            UPSERT INTO `/Root/_temp/_pool_2` (id, v) VALUES (1ul, 66ul);
         )");
-        checkJoin("a", "b", EHit::Exact, "[[55u;66u]]");
-        checkJoin("a", "b", EHit::Exact, "[[55u;66u]]", true);
+        checkJoin("_pool_1", "_pool_2", EHit::Exact, "[[55u;66u]]");
     }
 
     Y_UNIT_TEST(QueryCacheTtl) {

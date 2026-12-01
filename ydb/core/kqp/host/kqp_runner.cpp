@@ -301,6 +301,11 @@ private:
         const TKiDataQueryBlocks& dataQueryBlocks, TExprContext& ctx,
         const IKikimrQueryExecutor::TExecuteSettings& settings)
     {
+        auto& pool = SessionCtx->Query().PoolPlan;
+        if (pool && (dataQueryBlocks.ArgCount() != 1 || dataQueryBlocks.Arg(0).Results().Size() != 1 ||
+            dataQueryBlocks.Arg(0).Effects().ArgCount() != 0)) {
+            pool.reset();
+        }
         CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry);
 
         YQL_ENSURE(cluster == Cluster);
@@ -413,7 +418,11 @@ private:
             .Add(CreateKqpSinkPrecomputeTransformer(OptimizeCtx), "KqpSinkPrecompute")
             .Add(CreateKqpCheckPhysicalQueryTransformer(OptimizeCtx), "CheckKqlPhysicalQuery");
         if (usePool) {
-            physicalOptimizePipeline.Add(WrapPoolPlanOptimizer(poolOptimization.Build(false), sessionCtx, Cluster, *typesCtx), "PoolPlanOptimizer");
+            auto annotateBoundPlan = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
+                .AddTypeAnnotationTransformer()
+                .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics");
+            physicalOptimizePipeline.Add(WrapPoolPlanOptimizer(poolOptimization.Build(false), annotateBoundPlan.Build(false),
+                sessionCtx, Cluster, *typesCtx), "FdwPlanOptimizer");
         }
         auto physicalOptimizeTransformer = CreateKqpQueryBlocksTransformer(physicalOptimizePipeline.Build(false));
 
@@ -504,17 +513,6 @@ private:
             //    .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
             //    .Build(false);
 
-            auto rewriteSelect = CreateKqpRewriteSelectTransformer(OptimizeCtx, *typesCtx);
-            if (queryCtx->PoolPlan && !OptimizeCtx->GetOverrideStatistics()) {
-                // В новом RBO сохраняем логический JOIN. Оценка стоимости и EXPLAIN
-                // строятся уже для таблиц текущего запроса.
-                auto typedRewrite = TTransformationPipeline(typesCtx,
-                    CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
-                    .Add(WrapPoolPlanOptimizer(std::move(rewriteSelect), sessionCtx, Cluster, *typesCtx), "PoolPlanRewriteSelect")
-                    .AddTypeAnnotationTransformer()
-                    .Build(false);
-                rewriteSelect = std::move(typedRewrite);
-            }
             auto newRBOPhysicalOptimizeTransformer = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
                 .AddServiceTransformers()
                 .Add(Log("NewRBOPhysicalOptimize"), "LogNewRBOPhysicalOptimize")
@@ -532,7 +530,7 @@ private:
                     "TraceEndAnnotateKqlQuery")
                 //.AddCommonOptimization()
 
-                .Add(traced(std::move(rewriteSelect), "Rewrite select",
+                .Add(traced(CreateKqpRewriteSelectTransformer(OptimizeCtx, *typesCtx), "Rewrite select",
                     TCompileTraceLevels::Step), "RewriteSelect")
                 .Add(traced(CreateKqpNewRBOTransformer(OptimizeCtx, *typesCtx, std::move(rboKqpTypeAnnTransformer),
                     SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx),

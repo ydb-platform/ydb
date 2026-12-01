@@ -448,7 +448,7 @@ private:
         }
         prepareSettings.UsePessimisticLocks = UsePessimisticLocks;
         prepareSettings.CompileTrace = CompileTrace;
-        if (PoolPlan) {
+        if (PoolPlan && !EnableNewRBO) {
             PoolPlan->Reused = false;
             PoolPlan->Captured.reset();
             prepareSettings.PoolPlan = PoolPlan;
@@ -551,7 +551,7 @@ private:
         auto& stats = responseEv->Stats;
         stats.FromCache = false;
         if (PoolPlan && PoolPlan->Reused && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
-            Counters->ReportPoolPlanHit(DbCounters);
+            Counters->ReportFdwTempTablePlanHit(DbCounters);
             CompileActorSpan.Attribute("ydb.compile.pool_plan_hit", true);
         }
         stats.DurationUs = (TInstant::Now() - StartTime).MicroSeconds();
@@ -635,8 +635,11 @@ private:
             return;
         }
 
-        if (PoolPlan && PoolPlan->Reused && (status == Ydb::StatusIds::INTERNAL_ERROR || status == Ydb::StatusIds::GENERIC_ERROR)) {
-            // При ошибке компиляции привязанного графа один раз построить обычный план тем же оптимизатором.
+        if (PoolPlan && PoolPlan->Reused && (status == Ydb::StatusIds::INTERNAL_ERROR || status == Ydb::StatusIds::GENERIC_ERROR ||
+            status == Ydb::StatusIds::BAD_REQUEST || status == Ydb::StatusIds::SCHEME_ERROR || status == Ydb::StatusIds::PRECONDITION_FAILED)) {
+            // Only remove the template we actually tried. A concurrent compilation may have replaced it.
+            PoolPlan->Reject(*PoolPlan->Candidate);
+            PoolPlan->Lookup = {};
             PoolPlan->Candidate.reset();
             RebuildConfigAndStartCompilation(ctx, "Retry compilation without the pool plan template", status, kqpResult.Issues());
             return;

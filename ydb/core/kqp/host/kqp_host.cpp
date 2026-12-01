@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace_transformer.h>
 #include "kqp_statement_rewrite.h"
+#include "kqp_pool_plan.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/external_sources/external_source_factory.h>
@@ -1757,6 +1758,10 @@ private:
             } else {
                 if (!compileResult.QueryExpr) {
                     return nullptr;
+                }
+                auto& pool = SessionCtx->Query().PoolPlan;
+                if (pool && !PreparePoolPlanKey(compileResult.QueryExpr, ctx, *pool)) {
+                    pool.reset();
                 }
                 auto& yqlTransformer = SessionCtx->Config().GetEnableNewRBO() ? *YqlTransformerNewRBO : *YqlTransformer;
                 return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx->QueryPtr(),

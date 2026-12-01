@@ -5,6 +5,7 @@
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 
+#include <util/digest/multi.h>
 #include <util/system/spinlock.h>
 
 #include <optional>
@@ -76,6 +77,25 @@ private:
 // in benchmark both versions (RW spinlock and adaptive W spinlock) show same
 // performance. Might consider RW lock again in future.
 class TKqpQueryCache: public TThrRefBase {
+    struct TFdwPlanKey {
+        TString QueryContext;
+        bool DisablePgCompatibility;
+        TString NormalizedPlan;
+
+        TFdwPlanKey(const TKqpQueryId& query, const TString& plan)
+            : QueryContext(query.CompilationContextKey())
+            , DisablePgCompatibility(query.DisablePgCompatibility())
+            , NormalizedPlan(plan)
+        {}
+
+        bool operator==(const TFdwPlanKey&) const = default;
+        struct THasher {
+            size_t operator()(const TFdwPlanKey& key) const {
+                return MultiHash(key.QueryContext, key.DisablePgCompatibility, key.NormalizedPlan);
+            }
+        };
+    };
+
 public:
     // Opens lazily on first non-warmup access with non-empty pending set,
     // closes once after the duration (no timer, checked on access).
@@ -100,7 +120,9 @@ public:
     }
 
     bool Replace(const TKqpCompileResult::TConstPtr& compileResult);
-    std::shared_ptr<const TPoolPlanTemplate> FindPoolTemplate(const TKqpQueryId& key);
+    std::shared_ptr<const TPoolPlanTemplate> FindPoolTemplate(const TKqpQueryId& query, const TString& key,
+        const TVector<TFdwTableSize>& sizes, ui64 generation);
+    void RejectPoolTemplate(const TKqpQueryId& query, const TPoolPlanTemplate& candidate);
 
     TKqpCompileResult::TConstPtr FindByQuery(const TKqpQueryId& query, bool promote) {
         TGuard<TAdaptiveLock> guard(Lock);
@@ -150,7 +172,7 @@ public:
     TVector<TKqpQueryCacheSnapshot::TEntry> GetSnapshot() const;
     size_t EraseExpiredQueries();
 
-    void Clear();
+    ui64 Clear();
 
 private:
     TKqpCompileResult::TConstPtr FindByUidImpl(const TString& uid, bool promote, std::optional<bool> disablePgCompatibility = std::nullopt);
@@ -193,7 +215,8 @@ private:
     TList List;
     THashSet<TItem, TItem::THash> Index;
     THashMap<TKqpQueryId, TString, THash<TKqpQueryId>> QueryIndex;
-    THashMap<TKqpQueryId, TString> PoolTemplateIndex;
+    THashMap<TFdwPlanKey, TString, TFdwPlanKey::THasher> PoolTemplateIndex;
+    ui64 PoolGeneration = 0;
     ui64 ByteSize = 0;
     TDuration Ttl;
 

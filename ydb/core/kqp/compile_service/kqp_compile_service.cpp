@@ -1,5 +1,4 @@
 #include "kqp_compile_service.h"
-#include "pool_plan.h"
 #include "helpers/kqp_compile_service_helpers.h"
 
 #include <ydb/core/kqp/tracing/kqp_trace_flow.h>
@@ -505,8 +504,7 @@ private:
             YDB_LOG_NOTICE("Query cache was invalidated due to config change, config change differencer",
                 {"output", diff.value_or("path aliases changed")});
 
-            QueryCache->Clear();
-            ++ConfigGeneration;
+            ConfigGeneration = QueryCache->Clear();
         }
 
         TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
@@ -1000,14 +998,19 @@ private:
         request.WaitSpan.EndOk();
         std::shared_ptr<TPoolPlanRequest> poolPlan;
         if (!request.RecompileByUid && !request.RevalidatePgCompatibility && !request.SplitExpr
-            && !request.CompileSettings.IsQueryActionPrepare
+            && request.CompileSettings.KeepInCache && !request.CollectDiagnostics && !request.CompileSettings.IsQueryActionPrepare
             && !request.CompileSettings.IsWarmupCompilation && request.CompileSettings.Action == ECompileActorAction::COMPILE
             && (request.Query.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
                 || request.Query.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY)) {
-            if (auto key = ExtractPoolPlanKey(request.Query.Text())) {
+            // Cheap admission filter. Only YQL read nodes can identify a pool table.
+            if (request.Query.Text().size() <= 65536 && request.Query.Text().Contains("_pool_")) {
                 poolPlan = std::make_shared<TPoolPlanRequest>();
-                poolPlan->Paths = std::move(key->Paths);
-                poolPlan->Candidate = QueryCache->FindPoolTemplate(request.Query.WithText(key->Text));
+                poolPlan->Lookup = [cache = QueryCache, query = request.Query, generation = ConfigGeneration](const TString& key, const TVector<TFdwTableSize>& sizes) {
+                    return cache->FindPoolTemplate(query, key, sizes, generation);
+                };
+                poolPlan->Reject = [cache = QueryCache, query = request.Query](const TPoolPlanTemplate& candidate) {
+                    cache->RejectPoolTemplate(query, candidate);
+                };
             }
         }
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
@@ -1487,7 +1490,7 @@ size_t TKqpQueryCache::EraseExpiredQueries() {
     return prevSize - SizeImpl();
 }
 
-void TKqpQueryCache::Clear() {
+ui64 TKqpQueryCache::Clear() {
     TGuard<TAdaptiveLock> guard(Lock);
 
     List = TList(List.GetMaxSize());
@@ -1501,6 +1504,7 @@ void TKqpQueryCache::Clear() {
     WarmupWindowOpened = false;
     AtomicSet(WarmupWindowClosedAtomic, 0);
     AtomicSet(WarmupHasPendingAtomic, 0);
+    return ++PoolGeneration;
 }
 
 void TKqpQueryCache::MarkWarmupInsert(const TString& uid) {
@@ -1536,22 +1540,43 @@ bool TKqpQueryCache::RefreshWarmupWindowStateImpl() {
     return true;
 }
 
-std::shared_ptr<const TPoolPlanTemplate> TKqpQueryCache::FindPoolTemplate(const TKqpQueryId& key) {
+std::shared_ptr<const TPoolPlanTemplate> TKqpQueryCache::FindPoolTemplate(const TKqpQueryId& query, const TString& key,
+        const TVector<TFdwTableSize>& sizes, ui64 generation) {
     TGuard<TAdaptiveLock> guard(Lock);
-    const auto* uid = PoolTemplateIndex.FindPtr(key);
+    if (generation != PoolGeneration) {
+        return {};
+    }
+    const auto* uid = PoolTemplateIndex.FindPtr(TFdwPlanKey(query, key));
     auto result = uid ? FindByUidImpl(*uid, false) : nullptr;
-    return result ? result->PoolTemplate : nullptr;
+    if (!result || !result->PoolTemplate || result->PoolTemplate->Sizes.size() != sizes.size()) {
+        return {};
+    }
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (!sizes[i].Fits(result->PoolTemplate->Sizes[i])) {
+            YDB_LOG_DEBUG("FDW plan template miss: table size changed", {"tableIndex", i});
+            return {};
+        }
+    }
+    FindByUidImpl(*uid, true);
+    return result->PoolTemplate;
+}
+
+void TKqpQueryCache::RejectPoolTemplate(const TKqpQueryId& query, const TPoolPlanTemplate& candidate) {
+    TGuard<TAdaptiveLock> guard(Lock);
+    auto it = PoolTemplateIndex.find(TFdwPlanKey(query, candidate.Key));
+    if (it != PoolTemplateIndex.end()) {
+        auto result = FindByUidImpl(it->second, false);
+        if (result && result->PoolTemplate.get() == &candidate) {
+            PoolTemplateIndex.erase(it);
+        }
+    }
 }
 
 void TKqpQueryCache::ErasePoolTemplate(const TKqpCompileResult& compileResult) {
     if (!compileResult.PoolTemplate) {
         return;
     }
-    auto key = ExtractPoolPlanKey(compileResult.Query->Text());
-    if (!key) {
-        return;
-    }
-    auto it = PoolTemplateIndex.find(compileResult.Query->WithText(key->Text));
+    auto it = PoolTemplateIndex.find(TFdwPlanKey(*compileResult.Query, compileResult.PoolTemplate->Key));
     if (it != PoolTemplateIndex.end() && it->second == compileResult.Uid) {
         PoolTemplateIndex.erase(it);
     }
@@ -1559,9 +1584,7 @@ void TKqpQueryCache::ErasePoolTemplate(const TKqpCompileResult& compileResult) {
 
 void TKqpQueryCache::InsertPoolTemplate(const TKqpCompileResult& compileResult) {
     if (compileResult.PoolTemplate) {
-        if (auto key = ExtractPoolPlanKey(compileResult.Query->Text())) {
-            PoolTemplateIndex[compileResult.Query->WithText(key->Text)] = compileResult.Uid;
-        }
+        PoolTemplateIndex[TFdwPlanKey(*compileResult.Query, compileResult.PoolTemplate->Key)] = compileResult.Uid;
     }
 }
 

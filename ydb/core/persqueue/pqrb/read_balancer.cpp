@@ -1211,6 +1211,7 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
         TConfig::kIdFieldNumber,
         TConfig::kReplicationSourceConsumerFieldNumber,
         TConfig::kVersionFieldNumber,
+        TConfig::kWriteModeFieldNumber,
         TConfig::kTopicNameFieldNumber,
         TConfig::kTopicFieldNumber,
         TConfig::kTopicPathFieldNumber,

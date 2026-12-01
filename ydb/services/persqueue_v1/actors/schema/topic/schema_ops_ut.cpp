@@ -932,9 +932,13 @@ Y_UNIT_TEST(ReplicationConsumerAttributeLifecycle) {
     alter(request);
     check("");
 
+    request.add_drop_consumers("next");
+    request.add_add_consumers()->set_name("user");
     (*request.mutable_alter_attributes())[attribute] = "user";
     alter(request);
     check("user");
+    request.clear_drop_consumers();
+    request.clear_add_consumers();
 
     // Dropping and recreating the name must not restore the old designation.
     request.clear_alter_attributes();
@@ -945,9 +949,13 @@ Y_UNIT_TEST(ReplicationConsumerAttributeLifecycle) {
     request.clear_drop_consumers();
     request.clear_add_consumers();
 
+    request.add_drop_consumers("user");
+    request.add_add_consumers()->set_name("next");
     (*request.mutable_alter_attributes())[attribute] = "next";
     alter(request);
     check("next");
+    request.clear_drop_consumers();
+    request.clear_add_consumers();
     request.clear_alter_attributes();
     request.add_drop_consumers("next");
     alter(request);

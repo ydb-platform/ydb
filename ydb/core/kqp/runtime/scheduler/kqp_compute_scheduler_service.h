@@ -26,6 +26,8 @@ public:
     }
 
     void SetTotalCpuLimit(ui64 cpu);
+    // Apply the target pool limits and guarantees together with the capacity change.
+    void SetTotalCpuLimit(ui64 cpu, const THashMap<NHdrf::TFullPoolId, NHdrf::TStaticAttributes>& poolCpuUpdates);
     ui64 GetTotalCpuLimit() const;
 
     // The memory of all the queries on the node never exceeds it

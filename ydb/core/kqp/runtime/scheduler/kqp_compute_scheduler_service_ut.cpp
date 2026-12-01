@@ -2,12 +2,14 @@
 #include "kqp_schedulable_memory.h"
 
 #include <ydb/services/workload_manager/events.h>
+#include <ydb/services/workload_manager/service/service.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/node_service/kqp_query_control_plane.h>
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
+#include <ydb/library/actors/core/subsystems/stats.h>
 
 #include <ydb/core/base/memory_controller_iface.h>
 #include <ydb/core/cms/console/console.h>
@@ -23,7 +25,81 @@ namespace NKikimr::NKqp {
 
 using namespace NWorkloadManager;
 
+namespace {
+
+class TUserPoolStats final : public NActors::TActorSystemStatsSubSystem {
+public:
+    float Potential = 4;
+    void GetExecutorPoolState(i16 poolId, NActors::TExecutorPoolState& state) const override {
+        UNIT_ASSERT_VALUES_EQUAL(poolId, 0); // UserPoolId in the test runtime
+        state.PossibleMaxLimit = Potential;
+    }
+    void GetPoolStats(ui32, NActors::TExecutorPoolStats&, TVector<NActors::TExecutorThreadStats>&) const override {}
+    void GetPoolStats(ui32, NActors::TExecutorPoolStats&, TVector<NActors::TExecutorThreadStats>&, TVector<NActors::TExecutorThreadStats>&) const override {}
+    void GetExecutorPoolStates(std::vector<NActors::TExecutorPoolState>&) const override {}
+    void GetHarmonizerStats(NActors::THarmonizerStats&) const override {}
+};
+
+} // namespace
+
 Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
+
+    Y_UNIT_TEST(ResizePreservesAcceptedGuarantees) {
+        TTestBasicRuntime runtime;
+        TUserPoolStats* stats = nullptr;
+        runtime.SetupNodeSubSystems = [&](ui32, NActors::TActorSystemSetup* setup) {
+            auto mock = std::make_unique<TUserPoolStats>();
+            stats = mock.get();
+            setup->RegisterSubSystem<NActors::TActorSystemStatsSubSystem>(std::move(mock));
+        };
+        runtime.Initialize(TAppPrepare().Unwrap());
+        auto scheduler = std::make_shared<NScheduler::TComputeScheduler>(
+            MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()),
+            NScheduler::TOptions{.MemoryEnabled = false});
+        runtime.GetAppData().KqpComputeScheduler = scheduler;
+        const auto config = runtime.AllocateEdgeActor();
+        runtime.RegisterService(NConsole::MakeConfigsDispatcherID(runtime.GetNodeId()), config);
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.RegisterService(NWorkloadManager::MakeServiceId(runtime.GetNodeId()), sender);
+        const auto service = runtime.Register(CreateKqpComputeSchedulerService(TDuration::Hours(1)));
+        runtime.GrabEdgeEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(config);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), 4);
+
+        NResourcePool::TPoolSettings settings;
+        settings.TotalCpuLimitPercentPerNode = 50;
+        settings.TotalCpuGuaranteePercentPerNode = 50;
+        auto add = [&](const TString& poolId) {
+            runtime.Send(service, sender, new NScheduler::TEvAddPool("db", poolId, settings));
+            const auto query = scheduler->GetReadQuery("db", poolId);
+            UNIT_ASSERT(query);
+            return query->GetParent();
+        };
+        const auto a = add("a");
+        const auto b = add("b");
+        const auto rejected = add("c");
+        auto check = [&](ui64 cpu) {
+            UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), cpu);
+            UNIT_ASSERT_VALUES_EQUAL(a->GetParent()->GetCpuGuarantee(), cpu);
+            for (const auto* pool : {a, b}) {
+                UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), Max<ui64>(1, cpu / 2));
+                UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuGuarantee(), cpu / 2);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(rejected->GetCpuGuarantee(), 0);
+        };
+        check(4);
+        for (auto [potential, cpu] : {std::pair{7.5f, 8}, {0.f, 1}, {4.f, 4}}) {
+            stats->Potential = potential;
+            runtime.Send(service, sender, new NActors::TEvents::TEvWakeup());
+            check(cpu);
+        }
+        // Make room for c. Resizing alone must not retry its rejected configuration.
+        settings.TotalCpuGuaranteePercentPerNode = -1;
+        runtime.Send(service, sender, new TEvUpdatePoolInfo("db", "b", settings, std::nullopt));
+        stats->Potential = 8;
+        runtime.Send(service, sender, new NActors::TEvents::TEvWakeup());
+        UNIT_ASSERT_VALUES_EQUAL(rejected->GetCpuLimit(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(rejected->GetCpuGuarantee(), 0);
+    }
 
     /* Scenario:
         - Cancel a remote Start while waiting for QueryResponse.

@@ -71,7 +71,8 @@ public:
             return true;
         }
         if (replication) {
-            CommitIntervalMs = replication->GetConfig().GetConsistencySettings().GetGlobal().GetCommitIntervalMilliSeconds();
+            CommitIntervalMs = replication->GetConfig().GetConsistencySettings()
+                .GetGlobal().GetCommitIntervalMilliSeconds();
         }
 
         NIceDb::TNiceDb db(txc.DB);

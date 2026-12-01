@@ -3,6 +3,7 @@
 #include "table_writer.h"
 #include "worker.h"
 
+#include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
@@ -427,6 +428,36 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         TAutoPtr<IEventHandle> next;
         env.GetRuntime().GrabEdgeEvents<TEvService::TEvGetTxId, TEvWorker::TEvPoll>(next);
         UNIT_ASSERT_VALUES_EQUAL(next->GetTypeRewrite(), TEvService::TEvGetTxId::EventType);
+    }
+
+    Y_UNIT_TEST(ShouldEnqueueRecordsInTopicOrderWhenLaterIntervalIsAssignedFirst) {
+        // given
+        TEnv env;
+        CreateConsistentTable(env);
+        TVector<ui64> enqueued;
+        auto observer = env.GetRuntime().AddObserver<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords>([&](auto& ev) {
+            for (const auto& record : ev->Get()->Records) {
+                enqueued.push_back(record.Order);
+            }
+        });
+        const auto writer = env.GetRuntime().Register(CreateLocalTableWriter(
+            "/Root", env.GetPathId("/Root/Table"), EWriteMode::Consistent));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        env.Send<TEvService::TEvGetTxId>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"earlier"},"ts":[5,9]})"),
+            TRecord(2, R"({"key":[2],"update":{"value":"later"},"ts":[15,7]})"),
+        }));
+        auto later = MakeTxIdResult({{TRowVersion(20, 0), 102}});
+        TRowVersion(10, 0).ToProto(later->Record.MutableVersionTxIds(0)->MutableBegin());
+        env.SendAsync(writer, std::move(later));
+        auto earlier = MakeTxIdResult({{TRowVersion(10, 0), 101}});
+        TRowVersion(0, 0).ToProto(earlier->Record.MutableVersionTxIds(0)->MutableBegin());
+
+        // when
+        env.Send<TEvWorker::TEvPoll>(writer, std::move(earlier));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(enqueued, TVector<ui64>({1, 2}));
     }
 
     Y_UNIT_TEST(WaitTxIds) {

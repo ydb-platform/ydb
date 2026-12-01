@@ -5088,14 +5088,14 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         DescribeReplication(env, info);
 
-        // Allocate the later source interval first, making its write ID
-        // numerically smaller than the earlier interval's ID.
-        const auto laterResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
-            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(19000, 0)}));
-        const auto laterTxId = laterResult->Get()->Record.GetVersionTxIds(0).GetTxId();
+        // Allocate the earlier source interval first, so each interval
+        // gets its own write ID.
         const auto earlierResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
             new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
         const auto earlierTxId = earlierResult->Get()->Record.GetVersionTxIds(0).GetTxId();
+        const auto laterResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(19000, 0)}));
+        const auto laterTxId = laterResult->Get()->Record.GetVersionTxIds(0).GetTxId();
         UNIT_ASSERT(laterTxId);
         UNIT_ASSERT(earlierTxId);
         UNIT_ASSERT_VALUES_UNEQUAL(laterTxId, earlierTxId);

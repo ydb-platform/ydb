@@ -1,3 +1,4 @@
+#include "conflicts_cache.h"
 #include "datashard_active_transaction.h"
 #include "datashard_ut_common_kqp.h"
 #include <ydb/core/tablet_flat/shared_cache_counters.h>
@@ -1841,6 +1842,12 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
 
         UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasCPUWithKeys(), hasCpu, label);
         UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasCPUWithoutKeys(), hasCpu, label);
+        if (hasCpu) {
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                result.GetTabletMetrics().GetCPU(),
+                tableStats.GetCPUWithKeys() + tableStats.GetCPUWithoutKeys(),
+                label);
+        }
         if (expectReady) {
             UNIT_ASSERT_C(hasCpu, label);
         }
@@ -1967,6 +1974,12 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
         auto idleAfter = sampleStats("idle after the load stopped");
 
         UNIT_ASSERT_LT(idleAfter.GetCPUWithKeys(), afterRead.GetCPUWithKeys());
+    }
+
+    Y_UNIT_TEST(DeferredWriteConflictsAreKeyedOperations) {
+        TConflictsCache::TTxFindWriteConflicts tx(nullptr, 1);
+        const NTabletFlatExecutor::ITransaction& transaction = tx;
+        UNIT_ASSERT(transaction.IsKeyedOperation());
     }
 
     Y_UNIT_TEST(DistributedEraseKeepsCpuClassificationAfterUnloadingKeys) {

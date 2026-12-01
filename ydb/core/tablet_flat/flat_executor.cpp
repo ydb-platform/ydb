@@ -3136,9 +3136,7 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectio
     if (ResourceMetrics) {
         const ui64 cpuTimeuS = bookkeepingTimeuS + execTimeuS;
         const TInstant now = Time->Now();
-        ResourceMetrics->CPU.Increment(cpuTimeuS, now);
-        ResourceMetrics->CPUWithKeys.Increment(isKeyedOperation ? cpuTimeuS : 0, now);
-        ResourceMetrics->CPUWithoutKeys.Increment(isKeyedOperation ? 0 : cpuTimeuS, now);
+        ResourceMetrics->CPU.Increment(cpuTimeuS, isKeyedOperation, now);
         ResourceMetrics->TryUpdate(SelfCtx());
     }
 
@@ -3935,8 +3933,6 @@ void TExecutor::Handle(NOps::TEvScanStat::TPtr &ev, const TActorContext &ctx) {
     if (ResourceMetrics) {
         const TInstant now = Time->Now();
         ResourceMetrics->CPU.Increment(msg->ElapsedUs, now);
-        ResourceMetrics->CPUWithKeys.Increment(0, now);
-        ResourceMetrics->CPUWithoutKeys.Increment(msg->ElapsedUs, now);
         ResourceMetrics->TryUpdate(ctx);
     }
 }

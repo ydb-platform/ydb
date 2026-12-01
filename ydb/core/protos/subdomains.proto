@@ -187,7 +187,7 @@ message TDomainDescription {
     // and in the parent SchemeShard's description of an external subdomain: describe it via its tenant SchemeShard.
     optional TDiskSpaceQuotaUsage DiskSpaceQuotaUsage = 27;
 
-    // Grows when a scheme operation that changes schema objects completes. Set only by the database's own SchemeShard.
+    // Grows whenever a scheme operation changes schema objects, in the same SchemeShard transaction. Set only by the database's own SchemeShard.
     optional uint64 DatabaseSchemaVersion = 28;
 }
 

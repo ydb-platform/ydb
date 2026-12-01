@@ -1,4 +1,5 @@
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/tx.h>
 #include <ydb/library/aclib/aclib.h>
@@ -32,7 +33,7 @@ ui64 WaitStableSchemaVersion(TTestActorRuntime& runtime, TTestEnv& env, ui64 sch
 
 Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSchemaVersion) {
 
-    Y_UNIT_TEST(GrowsOnCompletion) {
+    Y_UNIT_TEST(GrowsAtEveryVisibleStep) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;
@@ -42,12 +43,54 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSchemaVersion) {
         TBlockEvents<TEvTxProxy::TEvProposeTransaction> plan(runtime);
 
         TestMkDir(runtime, ++txId, "/MyRoot", "dir");
-        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), initial);
         UNIT_ASSERT(!plan.empty());
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/dir"), {NLs::PathExist});
+        const ui64 accepted = SchemaVersion(runtime);
+        UNIT_ASSERT_GT(accepted, initial);
 
         plan.Stop().Unblock();
         env.TestWaitNotification(runtime, txId);
-        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), initial + 1);
+        UNIT_ASSERT_GT(SchemaVersion(runtime), accepted);
+    }
+
+    Y_UNIT_TEST(DropMovesItBeforeCompletion) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto listed = [&] {
+            return DescribePath(runtime, "/MyRoot/table").GetStatus() == NKikimrScheme::StatusSuccess;
+        };
+
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plan(runtime);
+        TestDropTable(runtime, ++txId, "/MyRoot", "table");
+        runtime.WaitFor("plan", [&] { return !plan.empty(); });
+        UNIT_ASSERT(listed());
+        const ui64 whileListed = SchemaVersion(runtime);
+
+        // the drop cannot complete until the shard reports
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> schemaChanged(runtime);
+        plan.Stop().Unblock();
+
+        for (ui32 i = 0; i < 100 && listed(); ++i) {
+            env.SimulateSleep(runtime, TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT(!listed());
+        const ui64 whenGone = SchemaVersion(runtime);
+        UNIT_ASSERT_GT(whenGone, whileListed);
+
+        runtime.WaitFor("schema changed", [&] { return !schemaChanged.empty(); });
+        schemaChanged.Stop().Unblock();
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_GT(SchemaVersion(runtime), whenGone);
     }
 
     Y_UNIT_TEST(AccessChangesKeepIt) {
@@ -186,7 +229,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSchemaVersion) {
         TestMkDir(runtime, tenantSchemeShard, ++txId, "/MyRoot/USER_0", "dir");
         env.TestWaitNotification(runtime, txId, tenantSchemeShard);
 
-        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0"), tenantBefore + 1);
+        const ui64 tenantAfter = SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0");
+        UNIT_ASSERT_GT(tenantAfter, tenantBefore);
         UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), rootBefore);
 
         // attributes the parent pushes into the tenant move neither counter
@@ -194,7 +238,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSchemaVersion) {
         env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/USER_0"),
             {NLs::UserAttrsEqual({{"user__attr_1", "value"}})});
-        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0"), tenantBefore + 1);
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0"), tenantAfter);
         UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), rootBefore);
     }
 }

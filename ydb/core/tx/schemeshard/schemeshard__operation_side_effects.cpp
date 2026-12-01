@@ -626,6 +626,31 @@ void TSideEffects::DoUpdateTenant(TSchemeShard* ss, NTabletFlatExecutor::TTransa
     }
 }
 
+// Split, merge and changes of access rights, owner, logins or user attributes do not move the database schema version.
+static bool ChangesDatabaseSchema(TSchemeShard* ss, TTxId txId, const TOperation& operation) {
+    for (ui32 partId = 0; partId < operation.Parts.size(); ++partId) {
+        if (const auto* txState = ss->FindTx(TOperationId(txId, partId))) {
+            switch (txState->TxType) {
+            case TTxState::TxSplitTablePartition:
+            case TTxState::TxMergeTablePartition:
+            case TTxState::TxAlterUserAttributes:
+                continue;
+            default:
+                return true;
+            }
+        }
+        // done at propose, has no tx state
+        switch (operation.Parts[partId]->GetModifyScheme().GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpModifyACL:
+        case NKikimrSchemeOp::ESchemeOpAlterLogin:
+            continue;
+        default:
+            return true;
+        }
+    }
+    return operation.Parts.empty();
+}
+
 void TSideEffects::DoPersistPublishPaths(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
     NIceDb::TNiceDb db(txc.DB);
 
@@ -641,6 +666,11 @@ void TSideEffects::DoPersistPublishPaths(TSchemeShard* ss, NTabletFlatExecutor::
         TOperation::TPtr operation = ss->Operations.at(txId);
 
         const auto& paths = kv.second;
+        // what is published here is already visible in describe
+        if (!paths.empty() && ChangesDatabaseSchema(ss, txId, *operation)) {
+            ss->BumpDatabaseSchemaVersion(db);
+        }
+
         for (TPathId pathId : paths) {
             Y_ABORT_UNLESS(ss->PathsById.contains(pathId));
 
@@ -1032,31 +1062,6 @@ void TSideEffects::DoFireFullBackupItemDone(TSchemeShard* ss, const TActorContex
     PendingFullBackupItemDone.clear();
 }
 
-// Split, merge and changes of access rights, owner, logins or user attributes do not move the database schema version.
-static bool ChangesDatabaseSchema(TSchemeShard* ss, TTxId txId, const TOperation& operation) {
-    for (ui32 partId = 0; partId < operation.Parts.size(); ++partId) {
-        if (const auto* txState = ss->FindTx(TOperationId(txId, partId))) {
-            switch (txState->TxType) {
-            case TTxState::TxSplitTablePartition:
-            case TTxState::TxMergeTablePartition:
-            case TTxState::TxAlterUserAttributes:
-                continue;
-            default:
-                return true;
-            }
-        }
-        // done at propose, has no tx state
-        switch (operation.Parts[partId]->GetModifyScheme().GetOperationType()) {
-        case NKikimrSchemeOp::ESchemeOpModifyACL:
-        case NKikimrSchemeOp::ESchemeOpAlterLogin:
-            continue;
-        default:
-            return true;
-        }
-    }
-    return operation.Parts.empty();
-}
-
 void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTransactionContext &txc, const TActorContext &ctx) {
     for (auto& txId: DoneTransactions) {
 
@@ -1071,6 +1076,7 @@ void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTr
 
         NIceDb::TNiceDb db(txc.DB);
 
+        // covers a change that was not published
         if (ChangesDatabaseSchema(ss, txId, *operation)) {
             ss->BumpDatabaseSchemaVersion(db);
         }

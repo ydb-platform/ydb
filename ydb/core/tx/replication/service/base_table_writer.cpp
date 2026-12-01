@@ -562,8 +562,11 @@ class TLocalTableWriter
                     continue;
                 }
 
-                if (auto it = TxIds.upper_bound(version); !IndexBuild && it != TxIds.end()
-                        && TRowVersion::FromProto(it->second.GetBegin()) <= version) {
+                if (auto it = TxIds.upper_bound(version);
+                    !IndexBuild
+                    && it != TxIds.end()
+                    && TRowVersion::FromProto(it->second.GetBegin()) <= version)
+                {
                     record->RewriteTxId(it->second.GetTxId());
                     if (PendingTxId.empty()) {
                         records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
@@ -639,8 +642,10 @@ class TLocalTableWriter
             RewritePendingTxIds(kv);
         }
 
-        for (auto it = BlockedRecords.begin(); it != BlockedRecords.end()
-                && (PendingTxId.empty() || *it < *PendingTxId.begin());) {
+        for (auto it = BlockedRecords.begin();
+            it != BlockedRecords.end()
+            && (PendingTxId.empty() || *it < *PendingTxId.begin());)
+        {
             Y_ABORT_UNLESS(PendingRecords.contains(*it));
             records.emplace_back(*it, TablePathId, PendingRecords.at(*it)->GetBody().size());
             it = BlockedRecords.erase(it);

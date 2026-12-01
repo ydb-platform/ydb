@@ -243,6 +243,7 @@ def test_fill_validates_generator_selectors_before_any_init(monkeypatch, workloa
     ('tpch', {'import_options': ('--bulk-size', 'oops')}, '--bulk-size .* positive integer'),
     ('tpcds', {'import_options': ('--max-in-flight', '4294967296')}, '--max-in-flight .* positive integer'),
     ('clickbench', {'tables': 'hits'}, '--tables is unsupported'),
+    ('tpch', {'suite_path': 'suite'}, 'suite_path is unsupported for tpch dataset second'),
 ])
 def test_fill_rejects_invalid_options_before_deploying_workers(monkeypatch, workload, options, error):
     from ydb.tests.olap.lib.fill_tables import Dataset

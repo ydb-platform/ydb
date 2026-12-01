@@ -252,7 +252,7 @@ class TableFiller:
         self._deploy_workers()
         command = [self.cli, '-e', YdbCluster.ydb_endpoint, '-d', self.database,
                    *self.auth, *dataset.command, 'init']
-        if dataset.suite_path:
+        if dataset.command[1] == 'query':
             command += ['--suite-path', dataset.suite_path]
         else:
             command += ['--store', dataset.store]
@@ -502,6 +502,8 @@ class TableFiller:
         if not isinstance(dataset.tables, str):
             raise ValueError(f'tables for {location} must be a string')
         query = dataset.command[1] == 'query'
+        if dataset.suite_path and not query:
+            raise ValueError(f'suite_path is unsupported for {location}')
         if dataset.uses_generator:
             scales = {'scale': dataset.scale}
             if initialize and dataset.store and dataset.init_scale != '':

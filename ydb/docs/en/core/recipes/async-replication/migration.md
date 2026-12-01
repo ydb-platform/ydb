@@ -53,7 +53,7 @@ Identify the replication and secret owners. Grant them and the application the r
 | Verify data | `SELECT ROW` on the source and target tables for the users performing verification |
 | Application access to the target | `SELECT ROW`, `UPDATE ROW`, and `ERASE ROW` as required by the application |
 
-For the backup method, also prepare the export and import permissions described in the [initial synchronization guide](../async-replication-initial-sync.md#prerequisites).
+For the backup method, also prepare the export and import permissions described in the [initial synchronization guide](../../devops/async-replication-initial-sync.md#prerequisites).
 
 ## 1. Prepare the Connection and Secret {#setup}
 
@@ -93,7 +93,7 @@ Verify that the replication owner can read the secret. Remove the local file acc
 
 Run this section only for `INITIAL_SCAN = TRUE`. For backup-based synchronization, go directly to [section 3.2](#export-import-sync).
 
-When choosing replication contents, follow the [table selection recommendations](index.md#replication-scope).
+When choosing replication contents, follow the [table selection recommendations](../../devops/migration/index.md#replication-scope).
 
 Save the following statement in `create-replication.sql`:
 
@@ -157,16 +157,16 @@ A completed scan does not prove that accumulated changes have been applied. Cont
 
 ### 3.2. Synchronization Using a Backup {#export-import-sync}
 
-For the backup method, **do not run section 2 above**. First complete the [initial synchronization prerequisites](../async-replication-initial-sync.md#prerequisites): prepare S3 storage, access credentials, an unused prefix, and the change availability period. The `source_token` secret was already created in section 1; reuse it instead of creating a second secret. Then complete steps 1–5 of the same guide: create replication with `INITIAL_SCAN = FALSE`, verify CDC readiness, export, import, and start change replication.
+For the backup method, **do not run section 2 above**. First complete the [initial synchronization prerequisites](../../devops/async-replication-initial-sync.md#prerequisites): prepare S3 storage, access credentials, an unused prefix, and the change availability period. The `source_token` secret was already created in section 1; reuse it instead of creating a second secret. Then complete steps 1–5 of the same guide: create replication with `INITIAL_SCAN = FALSE`, verify CDC readiness, export, import, and start change replication.
 
 Use the same names: `my_replication`, `replica_table`, `source_token`, `original_table`, and the `source` and `target` profiles. After the instance enters `running`, return to [lag assessment](#replication-lag) below.
 
 Individual steps in the guide:
 
-- [Check changefeed readiness](../async-replication-initial-sync.md#wait-for-changefeeds). {#s3-changefeeds}
-- [Export the source data](../async-replication-initial-sync.md#export). {#s3-export}
-- [Import into the target](../async-replication-initial-sync.md#import). {#s3-import}
-- [Start applying changes](../async-replication-initial-sync.md#start-replication). {#s3-start-replication}
+- [Check changefeed readiness](../../devops/async-replication-initial-sync.md#wait-for-changefeeds). {#s3-changefeeds}
+- [Export the source data](../../devops/async-replication-initial-sync.md#export). {#s3-export}
+- [Import into the target](../../devops/async-replication-initial-sync.md#import). {#s3-import}
+- [Start applying changes](../../devops/async-replication-initial-sync.md#start-replication). {#s3-start-replication}
 
 ### 3.3. Assess Replication Lag {#replication-lag}
 
@@ -322,4 +322,4 @@ The target state alone cannot prove that all latest source writes arrived. `DONE
 ## See Also {#see-also}
 
 - [Asynchronous replication](../../concepts/async-replication.md).
-- [Choosing a migration method](index.md).
+- [Choosing a migration method](../../devops/migration/index.md).

@@ -9,7 +9,7 @@ Migrating a database between clusters involves transferring data and switching t
 * **Backup and restore.** Writes to the source database stop before copying begins and resume on the target after restoring data and switching the application.
 * **Asynchronous replication.** Most data is transferred while the application is running, significantly reducing downtime compared with backup and restore. Writes stop only to apply the remaining changes, verify data, complete replication, and switch the application.
 
-For asynchronous replication, see the [DDL migration recipe](async-replication.md).
+For asynchronous replication, see the [DDL migration recipe](../../recipes/async-replication/migration.md).
 
 Database migration consists of the following stages:
 
@@ -77,15 +77,15 @@ Migration stages:
 
 Migration stages:
 
-1. [Create asynchronous replication](async-replication.md#create) on the target database.
-2. Wait for [initial synchronization to finish](async-replication.md#initial-sync) and [replication lag to decrease](async-replication.md#replication-lag). From creation onward, [monitor source overload and replication progress](async-replication.md#replication-overload).
+1. [Create asynchronous replication](../../recipes/async-replication/migration.md#create) on the target database.
+2. Wait for [initial synchronization to finish](../../recipes/async-replication/migration.md#initial-sync) and [replication lag to decrease](../../recipes/async-replication/migration.md#replication-lag). From creation onward, [monitor source overload and replication progress](../../recipes/async-replication/migration.md#replication-overload).
 3. [Stop write traffic](#stopping-traffic). **Start of write downtime.** Wait for active write queries and transactions to finish.
-4. Wait for [the remaining changes to be applied](async-replication.md#check-replication) and [verify data readiness](async-replication.md#check-data).
-5. [Complete replication](async-replication.md#cutover) and verify that tables are writable.
+4. Wait for [the remaining changes to be applied](../../recipes/async-replication/migration.md#check-replication) and [verify data readiness](../../recipes/async-replication/migration.md#check-data).
+5. [Complete replication](../../recipes/async-replication/migration.md#cutover) and verify that tables are writable.
 6. Switch the application to the new database.
 7. Enable write traffic on the target database. **End of write downtime.**
 
-For step-by-step instructions, see [Migrating a Database Using Asynchronous Replication](async-replication.md).
+For step-by-step instructions, see [Migrating a Database Using Asynchronous Replication](../../recipes/async-replication/migration.md).
 
 ## Choosing Initial Synchronization {#initial-sync}
 

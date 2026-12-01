@@ -168,7 +168,7 @@ Possible errors during asynchronous replication can be grouped into the followin
 
 {% note warning %}
 
-After fixing the cause of a critical error, you can resume asynchronous replication without dropping the instance. For the procedure, see the [guide](../devops/migration/async-replication.md#replication-overload).
+After fixing the cause of a critical error, you can resume asynchronous replication without dropping the instance. For the procedure, see the [guide](../recipes/async-replication/migration.md#replication-overload).
 
 {% endnote %}
 
@@ -202,7 +202,7 @@ The change commit interval directly affects the barrier emission interval in the
 
 After the replication process is completed, replicas become available both for reading and writing.
 
-Stopping writes, verifying applied changes, and switching the application are described in the [migration recipe](../devops/migration/async-replication.md#readiness).
+Stopping writes, verifying applied changes, and switching the application are described in the [migration recipe](../recipes/async-replication/migration.md#readiness).
 
 {% note info %}
 
@@ -238,5 +238,5 @@ To drop an asynchronous replication instance, use the [DROP ASYNC REPLICATION](.
 ## Practical Guides {#guides}
 
 - [Choosing a migration method](../devops/migration/index.md).
-- [Migration using asynchronous replication](../devops/migration/async-replication.md).
+- [Migration using asynchronous replication](../recipes/async-replication/migration.md).
 - [Initial synchronization using a backup](../devops/async-replication-initial-sync.md).

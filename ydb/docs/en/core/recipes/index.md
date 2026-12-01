@@ -8,3 +8,5 @@ This section of {{ ydb-short-name }} documentation contains ready-to-use recipes
 * [{#T}](backup/index.md)
 * [{#T}](./streaming_queries/index.md)
 * [{#T}](../yql/reference/recipes/index.md)
+
+* [{#T}](async-replication/migration.md)

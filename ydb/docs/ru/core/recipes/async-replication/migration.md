@@ -94,7 +94,7 @@ WITH (value = '<токен-источника>');
 
 Этот раздел выполняется только для первоначального сканирования (`INITIAL_SCAN = TRUE`). Для переноса через резервную копию сразу перейдите к [разделу 3.2](#export-import-sync).
 
-При выборе состава репликации учитывайте [рекомендации по выбору таблиц](index.md#replication-scope).
+При выборе состава репликации учитывайте [рекомендации по выбору таблиц](../../devops/migration/index.md#replication-scope).
 
 Сохраните в `create-replication.sql` следующий запрос:
 
@@ -161,16 +161,16 @@ WITH (
 
 ### 3.2. Первоначальная синхронизация с помощью резервной копии {#export-import-sync}
 
-Если выбран перенос через резервную копию, **не выполняйте создание репликации из раздела 2**. Сначала выполните [предварительные условия руководства по первоначальной синхронизации](../async-replication-initial-sync.md#prerequisites): подготовьте S3-хранилище, доступы, свободный префикс и период доступности изменений. Секрет `source_token` уже создан на шаге 1.3 этого рецепта; используйте его повторно, не создавая второй секрет. Затем выполните шаги 1–5 того же руководства. Оно включает создание репликации с `INITIAL_SCAN = FALSE`, проверку готовности CDC, экспорт, импорт и запуск применения изменений.
+Если выбран перенос через резервную копию, **не выполняйте создание репликации из раздела 2**. Сначала выполните [предварительные условия руководства по первоначальной синхронизации](../../devops/async-replication-initial-sync.md#prerequisites): подготовьте S3-хранилище, доступы, свободный префикс и период доступности изменений. Секрет `source_token` уже создан на шаге 1.3 этого рецепта; используйте его повторно, не создавая второй секрет. Затем выполните шаги 1–5 того же руководства. Оно включает создание репликации с `INITIAL_SCAN = FALSE`, проверку готовности CDC, экспорт, импорт и запуск применения изменений.
 
 В этом руководстве используйте те же имена объектов: `my_replication`, `replica_table`, `source_token`, `original_table` и профили `source` и `target`. После появления состояния `running` вернитесь к [оценке отставания](#replication-lag) ниже.
 
 Отдельные шаги руководства:
 
-- [Проверка готовности потоков](../async-replication-initial-sync.md#wait-for-changefeeds). {#s3-changefeeds}
-- [Экспорт исходных данных](../async-replication-initial-sync.md#export). {#s3-export}
-- [Импорт в приёмник](../async-replication-initial-sync.md#import). {#s3-import}
-- [Запуск применения изменений](../async-replication-initial-sync.md#start-replication). {#s3-start-replication}
+- [Проверка готовности потоков](../../devops/async-replication-initial-sync.md#wait-for-changefeeds). {#s3-changefeeds}
+- [Экспорт исходных данных](../../devops/async-replication-initial-sync.md#export). {#s3-export}
+- [Импорт в приёмник](../../devops/async-replication-initial-sync.md#import). {#s3-import}
+- [Запуск применения изменений](../../devops/async-replication-initial-sync.md#start-replication). {#s3-start-replication}
 
 ### 3.3. Оценка отставания репликации {#replication-lag}
 
@@ -330,4 +330,4 @@ DROP ASYNC REPLICATION my_replication;
 
 * [Асинхронная репликация: принцип работы и ограничения](../../concepts/async-replication.md).
 
-* [Выбор способа миграции между кластерами](index.md).
+* [Выбор способа миграции между кластерами](../../devops/migration/index.md).

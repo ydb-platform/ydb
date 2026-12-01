@@ -1,4 +1,6 @@
 items:
+- name: Migration using asynchronous replication
+  href: async-replication/migration.md
 - name: Backup recipes
   href: backup/index.md
   include:

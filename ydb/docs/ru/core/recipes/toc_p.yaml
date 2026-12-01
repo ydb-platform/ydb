@@ -1,4 +1,6 @@
 items:
+- name: Миграция с использованием асинхронной репликации
+  href: async-replication/migration.md
 - name: Рецепты резервного копирования
   href: backup/index.md
   include:

@@ -15,9 +15,15 @@ void PassSubscription(const TEvSubscribeGrpcCancel* ev, IRequestCtxMtSafe* reque
 {
     auto subscriber = ActorIdFromProto(ev->Record.GetSubscriber());
     const ui64 requestId = ev->Record.GetRequestId();
-    requestCtx->SetFinishAction([subscriber, as, requestId]() {
-        as->Send(subscriber, new TEvClientLost(requestId));
-    });
+    if (requestId) {
+        requestCtx->SetFinishAction([subscriber, as, requestId]() {
+            as->Send(subscriber, new TEvClientLost(requestId));
+        });
+    } else {
+        requestCtx->SetFinishAction([subscriber, as]() {
+            as->Send(subscriber, new TEvClientLost);
+        });
+    }
 }
 
 void SubscribeRemoteCancel(const NActors::TActorId& service, const NActors::TActorId& subscriber,

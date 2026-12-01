@@ -581,6 +581,47 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         UNIT_ASSERT_VALUES_EQUAL("[]", eraseNeeded.Print());
     }
 
+    Y_UNIT_TEST(ShouldReachErasedFromWriteWithoutQuorum)
+    {
+        TTestReadyQueue readyQueue;
+        TInflightInfo inflightInfo(
+            &readyQueue,
+            MakeDDisks(),
+            THostMask::MakeEmpty());
+
+        // The quorum was not reached and the client got an error: H0 holds a
+        // copy, H1 and H2 answered with an error.
+        inflightInfo.OnWriteWithoutQuorum(
+            MakePrimaryHosts(),
+            THostMask::MakeOne(THostIndex{0}),
+            MakePrimaryHosts());
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferDiscarded,
+            inflightInfo.GetState());
+
+        // The write was answered with an error, so reads go to DDisk.
+        UNIT_ASSERT_VALUES_EQUAL(true, inflightInfo.ReadMask().OnlyDDisk());
+
+        // Only the host that confirmed the write is erased. H1 and H2
+        // answered with an error, so their copies are left to the barrier.
+        UNIT_ASSERT_VALUES_EQUAL("[H0]", inflightInfo.GetEraseNeeded().Print());
+
+        inflightInfo.RequestErase(THostIndex{0});
+        inflightInfo.ConfirmErase(THostIndex{0});
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferDiscarded,
+            inflightInfo.GetState());
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.CanBeCoveredByRestoreBarrier());
+
+        inflightInfo.MarkCoveredByRestoreBarrier();
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferErased,
+            inflightInfo.GetState());
+    }
+
     Y_UNIT_TEST(ShouldReturnEraseNeededAfterEraseFailed)
     {
         TTestReadyQueue readyQueue;
@@ -798,6 +839,75 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         UNIT_ASSERT_VALUES_EQUAL(0, readyQueue.GetTotalBytes(THostIndex{2}));
     }
 
+    Y_UNIT_TEST(ShouldCountLockedBytesOfBelatedCopy)
+    {
+        TTestReadyQueue readyQueue;
+        TInflightInfo inflightInfo(
+            &readyQueue,
+            MakeDDisks(),
+            THostMask::MakeEmpty());
+
+        // H3 was asked to write too, but the quorum was reached without it.
+        inflightInfo.OnWritten(
+            THostMask::MakeAll(4),
+            MakePrimaryHosts(),
+            MakePrimaryHosts());
+
+        // Locked bytes follow the requested hosts, H3 included.
+        inflightInfo.LockPBuffer();
+        for (const auto host: THostMask::MakeAll(4)) {
+            UNIT_ASSERT_VALUES_EQUAL(4096, readyQueue.GetLockedBytes(host));
+        }
+
+        // H3 answers under the lock: nothing changes for the counter.
+        inflightInfo.OnBelatedWrite(
+            THostMask::MakeMask({THostIndex{3}}),
+            THostMask::MakeMask({THostIndex{3}}));
+        UNIT_ASSERT_VALUES_EQUAL(
+            4096,
+            readyQueue.GetLockedBytes(THostIndex{3}));
+
+        inflightInfo.UnlockPBuffer();
+        for (const auto host: THostMask::MakeAll(4)) {
+            UNIT_ASSERT_VALUES_EQUAL(0, readyQueue.GetLockedBytes(host));
+        }
+    }
+
+    Y_UNIT_TEST(ShouldNotAdvanceToErasedWhileLocked)
+    {
+        TTestReadyQueue readyQueue;
+        TInflightInfo inflightInfo(
+            &readyQueue,
+            MakeDDisks(),
+            THostMask::MakeEmpty());
+        inflightInfo.OnWritten(
+            MakePrimaryHosts(),
+            MakePrimaryHosts(),
+            MakePrimaryHosts());
+
+        inflightInfo.LockPBuffer();
+        FlushAll(inflightInfo);
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferFlushed,
+            inflightInfo.GetState());
+
+        // Every written host is disabled. The read still holds the copies,
+        // and a disabled host is not treated as erased.
+        const auto mask = MakePrimaryHosts();
+        inflightInfo.UpdateHosts(THostMask::MakeEmpty(), mask, mask);
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferFlushed,
+            inflightInfo.GetState());
+
+        inflightInfo.UnlockPBuffer();
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferFlushed,
+            inflightInfo.GetState());
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.CanBeCoveredByRestoreBarrier());
+    }
+
     Y_UNIT_TEST(ShouldTrackLockedBytes)
     {
         TTestReadyQueue readyQueue;
@@ -977,7 +1087,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         inflightInfo.ConfirmErase(THostIndex{1});
         inflightInfo.ConfirmErase(THostIndex{2});
         UNIT_ASSERT_VALUES_EQUAL(
-            TInflightInfo::EState::PBufferErasing,
+            TInflightInfo::EState::PBufferFlushed,
             inflightInfo.GetState());
         UNIT_ASSERT_VALUES_EQUAL(
             true,
@@ -1118,8 +1228,8 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             inflightInfo.GetState());
     }
 
-    // In the erasing state, disabling the last non-erased host lets the erase
-    // complete because EraseConfirmed\Disabled == WriteRequested\Disabled.
+    // Disabling the last non-erased host leaves the record flushed: its copy
+    // is covered by the restore barrier, not forgotten on the erase path.
     Y_UNIT_TEST(ShouldWaitForRestoreBarrierWhenDisablingPendingHost)
     {
         TTestReadyQueue readyQueue;
@@ -1140,7 +1250,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         inflightInfo.ConfirmErase(THostIndex{0});
         inflightInfo.ConfirmErase(THostIndex{1});
         UNIT_ASSERT_VALUES_EQUAL(
-            TInflightInfo::EState::PBufferErasing,
+            TInflightInfo::EState::PBufferFlushed,
             inflightInfo.GetState());
 
         // Disable + remove host 2. Its copy is left to the restore barrier:
@@ -1149,7 +1259,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         inflightInfo.UpdateHosts(THostMask::MakeEmpty(), mask, mask);
 
         UNIT_ASSERT_VALUES_EQUAL(
-            TInflightInfo::EState::PBufferErasing,
+            TInflightInfo::EState::PBufferFlushed,
             inflightInfo.GetState());
         UNIT_ASSERT_VALUES_EQUAL("[]", inflightInfo.GetEraseNeeded().Print());
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1489,7 +1599,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         inflightInfo.ConfirmErase(THostIndex{1});
         inflightInfo.ConfirmErase(THostIndex{2});
         UNIT_ASSERT_VALUES_EQUAL(
-            TInflightInfo::EState::PBufferErasing,
+            TInflightInfo::EState::PBufferFlushed,
             inflightInfo.GetState());
         UNIT_ASSERT_VALUES_EQUAL(
             true,

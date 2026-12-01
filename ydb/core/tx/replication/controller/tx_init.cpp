@@ -3,9 +3,22 @@
 #include "target_topic.h"
 #include "target_transfer.h"
 
+#include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
+
+namespace {
+
+void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorkerId>& parents) {
+    using Schema = TControllerSchema;
+    for (const auto& parent : parents) {
+        db.Table<Schema::CompletedSplitMergeWorkers>().Key(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()).Delete();
+    }
+}
+
+}
 
 class TController::TTxInit: public TTxBase {
     template <typename TRowset>
@@ -149,12 +162,14 @@ class TController::TTxInit: public TTxBase {
             if (barrierPhase) {
                 auto& barrier = Self->SchemaBarriers[{rid, tid}];
                 barrier.Phase = static_cast<ESchemaBarrierPhase>(barrierPhase);
-                if (barrier.Phase == ESchemaBarrierPhase::FlushingTarget) {
-                    barrier.Phase = ESchemaBarrierPhase::Altering;
-                }
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);
+                NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
+                Y_ABORT_UNLESS(flushTxIds.ParseFromString(
+                    rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierFlushTxIds>(TString())));
+                Y_ABORT_UNLESS(barrier.Phase != ESchemaBarrierPhase::FlushingTarget || flushTxIds.WriteTxIdsSize());
+                barrier.TargetFlushTxIds.assign(flushTxIds.GetWriteTxIds().begin(), flushTxIds.GetWriteTxIds().end());
             }
 
             if (!rowset.Next()) {
@@ -354,6 +369,18 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
+    bool ForgetTransitionsOfLoadedWorkers(NIceDb::TNiceDb& db) {
+        TVector<TWorkerId> parents;
+        for (const auto& [id, _] : Self->Workers) {
+            if (Self->SplitMergeTransitions.IsTransitionCompleted(id)) {
+                parents.push_back(id);
+            }
+        }
+        Self->SplitMergeTransitions.ForgetTransitions(parents);
+        DeleteCompletedSplitMergeWorkers(db, parents);
+        return true;
+    }
+
     inline bool Load(NIceDb::TNiceDb& db) {
         Self->Reset();
         return LoadSysParams(db)
@@ -365,7 +392,8 @@ class TController::TTxInit: public TTxBase {
             && LoadCompletedSplitMergeWorkers(db)
             && LoadSchemaBarrierWorkers(db)
             && LoadIndexBuildWorkers(db)
-            && LoadProcessedSourceOffsets(db);
+            && LoadProcessedSourceOffsets(db)
+            && ForgetTransitionsOfLoadedWorkers(db);
     }
 
     inline bool Load(NTable::TDatabase& toughDb) {

@@ -89,7 +89,7 @@ void TController::RunTxRunWorker(TEvService::TEvRunWorker::TPtr& ev, const TActo
 class TController::TTxRemoveWorker: public TTxBase {
     const TWorkerId Id;
     bool Remove = false;
-    bool StartAlter = false;
+    bool Collected = false;
 
 public:
     TTxRemoveWorker(TController* self, const TWorkerId& id)
@@ -114,7 +114,7 @@ public:
             if (barrier != Self->SchemaBarriers.end() && barrier->second.ExpectedWorkers.contains(Id)) {
                 barrier->second.EraseWorker(Id);
                 db.Table<Schema::SchemaBarrierWorkers>().Key(Id.ReplicationId(), Id.TargetId(), Id.WorkerId()).Delete();
-                StartAlter = Self->CompleteSchemaBarrierCollection(key, barrier->second, db, ctx);
+                Collected = Self->CompleteSchemaBarrierCollection(key, barrier->second, db, ctx);
             }
         } else {
             // Once any worker leaves, the persisted worker set is no longer
@@ -131,8 +131,8 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        if (StartAlter) {
-            Self->StartSchemaChangeDstAlter(std::make_pair(Id.ReplicationId(), Id.TargetId()), ctx);
+        if (Collected) {
+            Self->StartCollectedSchemaBarrier(std::make_pair(Id.ReplicationId(), Id.TargetId()), ctx);
         }
 
         if (!Remove || !Self->RemoveQueue.contains(Id)) {

@@ -342,6 +342,81 @@ void AssertFromExpression(const NKikimrSchemeOp::TColumnDescription& col, const 
         "a DEFAULT expression must not have dependencies: " << defaultExpression.ShortDebugString());
 }
 
+constexpr ui32 BatchedDefaultColumnCount = 64;
+constexpr ui32 DefaultValueBase = 1000;
+constexpr ui32 OverriddenValueBase = 2000;
+
+TString BatchedDefaultColumnName(ui32 index) {
+    TStringBuilder name;
+    name << "d" << (index < 10 ? "0" : "") << index;
+    return name;
+}
+
+TString ManyDefaultsTableDDL() {
+    TStringBuilder ddl;
+    ddl << "CREATE TABLE TestTable (\n";
+
+    for (ui32 position = 0; position < BatchedDefaultColumnCount; ++position) {
+        const ui32 index = (position * 37 + 11) % BatchedDefaultColumnCount;
+        ddl << "    " << BatchedDefaultColumnName(index) << " Uint64 NOT NULL DEFAULT RandomNumber("
+            << index + 1 << ") * 0ul + " << DefaultValueBase + index << "ul,\n";
+    }
+
+    ddl << "    k Int32 NOT NULL,\n"
+        << "    PRIMARY KEY (k)\n"
+        << ");";
+    return ddl;
+}
+
+TString ManyDefaultsOverrideInsert() {
+    TStringBuilder columns;
+    TStringBuilder values;
+    bool first = true;
+
+    for (ui32 position = BatchedDefaultColumnCount; position > 0; --position) {
+        const ui32 index = position - 1;
+        if (index % 2 == 0) {
+            continue;
+        }
+
+        const TStringBuf separator = first ? "" : ", ";
+        columns << separator << BatchedDefaultColumnName(index);
+        values << separator << OverriddenValueBase + index << "ul";
+        first = false;
+    }
+
+    return TStringBuilder() << "INSERT INTO TestTable (" << columns << ", k) VALUES (" << values << ", 2);";
+}
+
+TString SelectManyDefaults() {
+    TStringBuilder query;
+    query << "SELECT k";
+
+    for (ui32 index = 0; index < BatchedDefaultColumnCount; ++index) {
+        query << ", " << BatchedDefaultColumnName(index);
+    }
+
+    return query << " FROM TestTable ORDER BY k;";
+}
+
+TString ExpectedManyDefaults() {
+    TStringBuilder expected;
+    expected << "[[1";
+
+    for (ui32 index = 0; index < BatchedDefaultColumnCount; ++index) {
+        expected << ";" << DefaultValueBase + index << "u";
+    }
+
+    expected << "];[2";
+
+    for (ui32 index = 0; index < BatchedDefaultColumnCount; ++index) {
+        const ui32 value = index % 2 == 0 ? DefaultValueBase + index : OverriddenValueBase + index;
+        expected << ";" << value << "u";
+    }
+
+    return expected << "]]";
+}
+
 enum class ESecondaryIndexKind {
     None,
     Sync,
@@ -765,71 +840,13 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     }
 
     Y_UNIT_TEST(ManyBatchedDefaultsMapToCorrectColumns) {
-        constexpr ui32 ColumnCount = 64;
-        const auto columnName = [](ui32 index) {
-            TStringBuilder name;
-            name << "d" << (index < 10 ? "0" : "") << index;
-            return TString(name);
-        };
-
         TTestFixture fixture;
-        TStringBuilder ddl;
-        ddl << "CREATE TABLE TestTable (\n";
-        for (ui32 position = 0; position < ColumnCount; ++position) {
-            const ui32 index = (position * 37 + 11) % ColumnCount;
-            ddl << "    " << columnName(index) << " Uint64 NOT NULL DEFAULT RandomNumber("
-                << index + 1 << ") * 0ul + " << 1000 + index << "ul,\n";
-        }
-        ddl << "    k Int32 NOT NULL,\n"
-            << "    PRIMARY KEY (k)\n"
-            << ");";
-        fixture.Exec(ddl);
+        fixture.Exec(ManyDefaultsTableDDL());
 
         fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+        fixture.Exec(ManyDefaultsOverrideInsert());
 
-        TStringBuilder insert;
-        insert << "INSERT INTO TestTable (";
-        bool first = true;
-        for (ui32 position = ColumnCount; position > 0; --position) {
-            const ui32 index = position - 1;
-            if (index % 2 == 0) {
-                continue;
-            }
-            insert << (first ? "" : ", ") << columnName(index);
-            first = false;
-        }
-        insert << ", k) VALUES (";
-        first = true;
-        for (ui32 position = ColumnCount; position > 0; --position) {
-            const ui32 index = position - 1;
-            if (index % 2 == 0) {
-                continue;
-            }
-            insert << (first ? "" : ", ") << 2000 + index << "ul";
-            first = false;
-        }
-        insert << ", 2);";
-        fixture.Exec(insert);
-
-        TStringBuilder query;
-        query << "SELECT k";
-        for (ui32 index = 0; index < ColumnCount; ++index) {
-            query << ", " << columnName(index);
-        }
-        query << " FROM TestTable ORDER BY k;";
-
-        TStringBuilder expected;
-        expected << "[[1";
-        for (ui32 index = 0; index < ColumnCount; ++index) {
-            expected << ";" << 1000 + index << "u";
-        }
-        expected << "];[2";
-        for (ui32 index = 0; index < ColumnCount; ++index) {
-            expected << ";" << (index % 2 == 0 ? 1000 + index : 2000 + index) << "u";
-        }
-        expected << "]]";
-
-        fixture.Check(query, expected);
+        fixture.Check(SelectManyDefaults(), ExpectedManyDefaults());
     }
 
     Y_UNIT_TEST(CoercibleType) {
@@ -2023,18 +2040,17 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             );
         )");
 
-        const TString columns =
-            "k, expr_head, expr_tail, literal_middle, ordinary, stored_total, virtual_total";
-        fixture.Check(TStringBuilder()
-            << "INSERT INTO TestTable (ordinary, k) VALUES (4ul, 1) RETURNING " << columns << ";",
-            "[[1;10u;[20u];30u;4u;65u;66u]]");
-        fixture.Check(TStringBuilder()
+        const TString columns = "k, expr_head, expr_tail, literal_middle, ordinary, stored_total, virtual_total";
+        const TString defaultedInsert = TStringBuilder()
+            << "INSERT INTO TestTable (ordinary, k) VALUES (4ul, 1) RETURNING " << columns << ";";
+        const TString explicitInsert = TStringBuilder()
             << "INSERT INTO TestTable (expr_tail, k, literal_middle, expr_head, ordinary) "
-            << "VALUES (200ul, 2, 300ul, 100ul, 4ul) RETURNING " << columns << ";",
-            "[[2;100u;[200u];300u;4u;605u;606u]]");
-        fixture.Check(TStringBuilder()
-            << "SELECT " << columns << " FROM TestTable ORDER BY k;",
-            "[[1;10u;[20u];30u;4u;65u;66u];[2;100u;[200u];300u;4u;605u;606u]]");
+            << "VALUES (200ul, 2, 300ul, 100ul, 4ul) RETURNING " << columns << ";";
+        const TString select = TStringBuilder() << "SELECT " << columns << " FROM TestTable ORDER BY k;";
+
+        fixture.Check(defaultedInsert, "[[1;10u;[20u];30u;4u;65u;66u]]");
+        fixture.Check(explicitInsert, "[[2;100u;[200u];300u;4u;605u;606u]]");
+        fixture.Check(select, "[[1;10u;[20u];30u;4u;65u;66u];[2;100u;[200u];300u;4u;605u;606u]]");
     }
 
     Y_UNIT_TEST_TWIN(FailingDefaultIsEvaluatedBeforeUpsert, WithIndex) {

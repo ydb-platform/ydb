@@ -40,7 +40,7 @@ The command always returns **exactly one row** with three columns:
         - `ALTER SEQUENCE` — for restoring a `Sequence` state for `Serial` columns.
     - For views: the definition via [CREATE VIEW](create-view.md), and, if necessary, the statements the view has captured from the creation context, for example, [PRAGMA TablePathPrefix](pragma#table-path-prefix).
     {% if feature_federated_queries %}
-    - For streaming queries, the [CREATE STREAMING QUERY](create-streaming-query.md) statement contains the stored query body and the current settings, including changes made with [ALTER STREAMING QUERY](alter-streaming-query.md).
+    - For streaming queries: the [CREATE STREAMING QUERY](create-streaming-query.md) statement contains the stored query body and the current settings, including changes made with [ALTER STREAMING QUERY](alter-streaming-query.md).
     {% endif %}
 
 

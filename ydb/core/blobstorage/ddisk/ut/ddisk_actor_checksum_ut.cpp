@@ -65,6 +65,7 @@ public:
     }
 
     TRope Read(const NPDisk::TEvChunkReadRaw& request) const {
+        ++ReadCount;
         UNIT_ASSERT_VALUES_EQUAL(request.Offset % BlockSize, 0u);
         UNIT_ASSERT_VALUES_EQUAL(request.Size % BlockSize, 0u);
         auto data = TRcBuf::UninitializedPageAligned(request.Size);
@@ -76,6 +77,11 @@ public:
             }
         }
         return TRope(std::move(data));
+    }
+
+    // The number of served Read calls.
+    ui32 GetReadCount() const {
+        return ReadCount;
     }
 
     TString GetBlock(ui32 chunkIdx, ui32 offset) const {
@@ -99,6 +105,7 @@ public:
 
 private:
     std::map<std::pair<ui32, ui32>, TString> Blocks;
+    mutable ui32 ReadCount = 0;
 };
 
 class TTestContext {
@@ -2689,11 +2696,14 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         writeRecord(lsn, selector.VChunkIndex, payload);
 
         // The record is larger than the in-memory cache limit, so it is already evicted and the read goes to disk.
+        const ui32 readsBefore = storage.GetReadCount();
         SendToDDisk(ctx, disk.PBServiceId,
             new NDDisk::TEvReadPersistentBuffer(creds, selector, lsn, 1, {true}));
         auto readResult =
             ctx.CompletePersistentBufferIo<NDDisk::TEvReadPersistentBufferResult>(disk, storage);
         AssertStatus(readResult, TReplyStatus::OK);
+        // The test is meaningful only if the record was read from several ranges.
+        UNIT_ASSERT_GE(storage.GetReadCount() - readsBefore, 2u);
         UNIT_ASSERT_VALUES_EQUAL(readResult->Get()->GetPayload(0).ConvertToString(), payload);
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "ChecksumMismatch")->Val(), 0);
     }

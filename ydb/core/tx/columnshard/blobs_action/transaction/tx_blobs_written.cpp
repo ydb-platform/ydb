@@ -52,7 +52,6 @@ bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorCo
     }
 >>>>>>> cbcd76eb966 (CS fast start: C5: insert write ids and uncommitted portions stop depending on loading every portion (#59338))
     auto& granule = index.MutableGranuleVerified(Pack.GetPathId());
-    const ui64 firstPKColumnId = Self->TablesManager.GetIndexInfo(*CommitSnapshot).GetPKFirstColumnId();
     NOlap::TDbWrapper dbWrapper(txc.DB, nullptr);
     for (auto&& portion : Pack.MutablePortions()) {
         AFL_VERIFY(portion.GetPortionInfoConstructor()->GetPortionConstructor().GetType() == NOlap::EPortionType::Written);
@@ -62,11 +61,11 @@ bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorCo
         constructor->SetInsertWriteId(insertWriteId);
         portion.Finalize(Self, txc);
         if (PackBehaviour == EOperationBehaviour::NoTxWrite) {
-            granule.CommitImmediateOnExecute(txc, *CommitSnapshot, portion.GetPortionInfo(), firstPKColumnId);
+            granule.CommitImmediateOnExecute(txc, *CommitSnapshot, portion.GetPortionInfo());
         } else {
             InsertWriteIds.emplace_back(insertWriteId);
             PortionIds.emplace_back(portion.GetPortionInfo().GetPortionInfo().GetPortionId());
-            granule.InsertPortionOnExecute(txc, portion.GetPortionInfoPtr(), firstPKColumnId);
+            granule.InsertPortionOnExecute(txc, portion.GetPortionInfoPtr());
         }
     }
 
@@ -118,6 +117,7 @@ bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorCo
             Results.emplace_back(std::move(ev), writeMeta.GetSource(), op->GetCookie());
         }
     }
+    index.GetDataStats()->PersistEssentials(dbWrapper);
     TransactionTime = TInstant::Now() - startTransactionTime;
     return true;
 }

@@ -14,7 +14,6 @@ namespace NKikimr::NOlap {
 
 void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) {
     THashSet<ui64> usedPortionIds = PortionsToRemove.GetPortionIds();
-    auto schemaPtr = context.EngineLogs.GetVersionedIndex().GetLastSchema();
     if (PortionsToRemove.GetSize() || PortionsToMove.GetSize()) {
         AFL_VERIFY(FetchedDataAccessors);
         PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
@@ -35,8 +34,15 @@ void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self,
     AppendedPortions.erase(std::remove_if(AppendedPortions.begin(), AppendedPortions.end(), predRemoveDroppedTable), AppendedPortions.end());
     for (auto& portionInfoWithBlobs : AppendedPortions) {
         const auto& portionInfo = portionInfoWithBlobs.GetPortionResult().GetPortionInfoPtr();
+<<<<<<< HEAD
         AFL_VERIFY(usedPortionIds.emplace(portionInfo->GetPortionId()).second)("portion_info", portionInfo->DebugString(true));
         portionInfoWithBlobs.GetPortionResult().SaveToDatabase(context.DBWrapper, schemaPtr->GetIndexInfo().GetPKFirstColumnId(), false);
+=======
+        YDB_LOG_VERIFY(usedPortionIds.emplace(portionInfo->GetPortionId()).second,
+            {"portionInfo", portionInfo->DebugString(true)});
+        context.EngineLogs.GetGranuleVerified(portionInfo->GetPathId()).AppendPortionOnExecute(context.DBWrapper,
+            portionInfoWithBlobs.GetPortionResult());
+>>>>>>> 3d2d1068ae6 (CS fast start: C10: persist the essential statistics of the shard (#61318))
     }
 }
 

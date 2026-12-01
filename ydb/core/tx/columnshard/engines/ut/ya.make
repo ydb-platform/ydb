@@ -82,7 +82,11 @@ SRCS(
 >>>>>>> cbcd76eb966 (CS fast start: C5: insert write ids and uncommitted portions stop depending on loading every portion (#59338))
 =======
     ut_shard_data_stats.cpp
+<<<<<<< HEAD
 >>>>>>> db771eb88f3 (CS fast start: C8: consolidate ColumnShard portion statistics (#60772))
+=======
+    ut_blob_manager_deletion.cpp
+>>>>>>> 3d2d1068ae6 (CS fast start: C10: persist the essential statistics of the shard (#61318))
     helper.cpp
 )
 

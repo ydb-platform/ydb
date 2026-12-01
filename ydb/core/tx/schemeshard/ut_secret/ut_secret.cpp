@@ -148,6 +148,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         }
     }
 
+    Y_UNIT_TEST(DescribeResultRedactsSecretValue) {
+        NKikimr::NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder result;
+        result.Record.MutablePathDescription()->MutableSecretDescription()->SetValue("private-test-value");
+        UNIT_ASSERT(!result.ToString().Contains("private-test-value"));
+    }
+
     Y_UNIT_TEST(CreateSecretAndIntermediateDirs) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

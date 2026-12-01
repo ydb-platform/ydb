@@ -192,14 +192,15 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
             TCdcDiscoveryFixture env;
             env.AddCdc("Feed", Ydb::Table::ChangefeedDescription::STATE_ENABLED);
             env.Config.MutableConsistencySettings()->MutableGlobal();
-            env.Config.SetAllowRowForTopicsInGlobal(allow);
-            const auto result = env.Discover(allow);
-            UNIT_ASSERT_VALUES_EQUAL(result->Get()->IsSuccess(), allow);
             if (allow) {
-                UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.front().CdcStreams.size(), 1);
-            } else {
-                UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(), "AllowRowForTopicsInGlobal");
+                env.Config.SetAllowRowForTopicsInGlobal(true);
             }
+            const auto result = env.Discover(allow);
+            UNIT_ASSERT(result->Get()->IsSuccess());
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.size(), 1);
+            const auto& table = result->Get()->ToAdd.front();
+            UNIT_ASSERT_VALUES_EQUAL(table.Kind, TReplication::ETargetKind::Table);
+            UNIT_ASSERT_VALUES_EQUAL(table.CdcStreams.size(), allow ? 1u : 0u);
         }
     }
 

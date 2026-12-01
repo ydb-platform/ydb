@@ -1171,7 +1171,11 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
 
                         for (const auto& implTable : NTableIndex::GetImplTables(*indexType, indexColumns)) {
                             const TString implTablePrefix = TStringBuilder() << index.name() << "/" << implTable;
-                            IndexImplTablePrefixes.push_back({implTablePrefix, implTablePrefix});
+                            IndexImplTablePrefixes.push_back({
+                                .ExportPrefix = implTablePrefix,
+                                .ImplTablePrefix = implTablePrefix,
+                                .AsyncReplicationFeeds = {},
+                            });
                         }
                     }
                 }

@@ -900,7 +900,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         test.PrepareHandoff();
         test.Runtime.GetAppData().FeatureFlags.SetEnableCdcHandoff(true);
 
-        // A SchemeShard predating field 57 only recognizes the table path and expected owner.
+        // A SchemeShard predating ActivateCdcStreams only recognizes the table path and expected owner.
         auto* empty = test.DetachRequest(true);
         empty->Record.MutableTransaction(0)->MutableAlterTable()->ClearActivateCdcStreams();
         AsyncSend(test.Runtime, test.SchemeShard, empty);

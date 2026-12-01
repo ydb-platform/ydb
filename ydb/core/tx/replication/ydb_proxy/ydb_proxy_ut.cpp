@@ -96,6 +96,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
 
     Y_UNIT_TEST(ShutdownRepliesToPendingDeleteSession) {
         bool replied = false;
+        bool paced = false;
         {
             TEnv<> env(true, NTestHelpers::ERuntimeMode::Simulated);
             auto& runtime = env.GetRuntime();
@@ -122,13 +123,19 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
 
             auto* request = dynamic_cast<NGRpcService::IRequestProxyCtx*>(pending->GetBase());
             UNIT_ASSERT(request);
-            request->SetRespHook([&replied](NGRpcService::TRespHookCtx::TPtr ctx) {
+            request->SetRespHook([&](NGRpcService::TRespHookCtx::TPtr ctx) {
+                // Shutdown waits for real gRPC threads. Its actor dispatch must
+                // pace timers rather than racing through the simulated budget.
+                const bool fastSimulatedTime = runtime.SetFastSimulatedTime(false);
+                paced = !fastSimulatedTime;
+                runtime.SetFastSimulatedTime(fastSimulatedTime);
                 replied = true;
                 ctx->Pass();
             });
             runtime.Send(pending.Release());
         }
         UNIT_ASSERT_C(replied, "Shutdown did not reply to the accepted DeleteSession request");
+        UNIT_ASSERT_C(paced, "Shutdown advanced simulated timers without pacing external work");
     }
 
     Y_UNIT_TEST(MakeDirectory) {

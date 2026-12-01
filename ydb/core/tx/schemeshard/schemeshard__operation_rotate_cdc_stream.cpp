@@ -397,14 +397,6 @@ public:
             return result;
         }
 
-        TMaybe<TChannelsBindings> aggregatorChannels;
-        if (ShouldAggregateHeartbeats(newStreamDesc)) {
-            aggregatorChannels = CheckCdcAggregatorCanBeCreated(newStreamOp, newStreamPath, context, result);
-            if (!aggregatorChannels) {
-                return result;
-            }
-        }
-
         auto guard = context.DbGuard();
         context.MemChanges.GrabPath(context.SS, oldStreamPath.Base()->PathId);
         context.MemChanges.GrabCdcStream(context.SS, oldStreamPath.Base()->PathId);
@@ -455,10 +447,6 @@ public:
         context.SS->CdcStreams.Set(pathId, newStream);
 
         newStream->AlterData->HeartbeatMode = *heartbeatMode;
-
-        if (aggregatorChannels) {
-            PlanCdcAggregatorCreation(OperationId, newStreamPath, *aggregatorChannels, context);
-        }
 
         newStreamPath.DomainInfo()->IncPathsInside(context.SS);
         IncAliveChildrenSafeWithUndo(OperationId, tablePath, context); // for correct discard of ChildrenExist prop

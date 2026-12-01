@@ -36,6 +36,8 @@
 #include <ydb/library/testlib/backup_test_enums/backup_test_enums.h>
 #include <ydb/library/testlib/parquet_helpers/parquet_helpers.h>
 
+#include <parquet/file_reader.h>
+
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 #include <yql/essentials/types/binary_json/write.h>
@@ -2214,6 +2216,160 @@ value {
         ExportImportOnSupportedDatatypesImpl(false, false, EnableDataShardDirectPartImport, false, EBackupTestDataFormat::Parquet);
     }
 
+    // Exports /MyRoot/Table in Parquet to the mock under Backup1.
+    void ExportTableToParquet(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId, ui16 port) {
+        TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: "Backup1"
+              }
+              parquet {}
+            }
+        )", port));
+        env.TestWaitNotification(runtime, txId);
+        TestGetExport(runtime, txId, "/MyRoot");
+    }
+
+    // Imports the backup of ExportTableToParquet as /MyRoot/Restored, expecting success, and
+    // checks that the original and the restored table both have the keys 1..rowCount.
+    void ImportParquetAndCheckKeys(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId, ui16 port, ui32 rowCount) {
+        TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_prefix: "Backup1"
+                destination_path: "/MyRoot/Restored"
+              }
+            }
+        )", port));
+        env.TestWaitNotification(runtime, txId);
+        TestGetImport(runtime, txId, "/MyRoot");
+
+        TStringBuilder expected;
+        expected << "[[[[";
+        for (ui32 key = 1; key <= rowCount; ++key) {
+            if (key > 1) {
+                expected << ";";
+            }
+            expected << "[[\"" << key << "\"]]";
+        }
+        expected << "];%false]]]";
+        NKqp::CompareYson(expected, ReadTable(runtime, TTestTxConfig::FakeHiveTablets, "Table", {"key"}, {"key"}));
+        NKqp::CompareYson(expected, ReadTable(runtime, TTestTxConfig::FakeHiveTablets + 2, "Restored", {"key"}, {"key"}));
+    }
+
+    std::shared_ptr<parquet::FileMetaData> ParquetMetadata(const TString& data) {
+        return parquet::ReadMetaData(std::make_shared<arrow::io::BufferReader>(
+            reinterpret_cast<const uint8_t*>(data.data()), static_cast<int64_t>(data.size())));
+    }
+
+    // The export cuts row groups by bytes, so a wide table of long values gives many row groups
+    // where there was one. With column statistics each would add the min and max of every
+    // column (up to 4 KB each) to the footer: 6 row groups of 32 columns are 1.5 MB of footer,
+    // over the eighth of the restore read buffer that restore allows a footer, where one row
+    // group was 258 KB. Statistics are off, so the footer stays small and the backup restores.
+    Y_UNIT_TEST(ExportImportParquetWideTableWithManyRowGroups) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableExportInParquet(true);
+        runtime.GetAppData().FeatureFlags.SetEnableImportInParquet(true);
+        // Restore allows a footer of an eighth of this, 1 MB; export cuts row groups at 1 MB too.
+        runtime.GetAppData().DataShardConfig.SetRestoreReadBufferSizeLimit(8_MB);
+        ui64 txId = 100;
+
+        const ui32 columnCount = 32;
+        const ui32 rowCount = 48; // rows of 128 KB: 8 per row group, 6 row groups
+        const TString value(4000, 'v');
+
+        TStringBuilder scheme;
+        scheme << "Name: \"Table\"\n";
+        scheme << "Columns { Name: \"key\" Type: \"Uint32\" }\n";
+        for (ui32 i = 0; i < columnCount; ++i) {
+            scheme << "Columns { Name: \"value" << i << "\" Type: \"Utf8\" }\n";
+        }
+        scheme << "KeyColumnNames: [\"key\"]\n";
+        TestCreateTable(runtime, ++txId, "/MyRoot", scheme);
+        env.TestWaitNotification(runtime, txId);
+
+        TVector<ui32> valueTags(columnCount);
+        std::iota(valueTags.begin(), valueTags.end(), 2);
+        const TVector<TCell> values(columnCount, TCell(value.data(), value.size()));
+        for (ui32 key = 1; key <= rowCount; ++key) {
+            UploadRow(runtime, "/MyRoot/Table", 0, {1}, valueTags, {TCell::Make(key)}, values);
+        }
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock({}, TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        ExportTableToParquet(runtime, env, txId, port);
+
+        const auto* data = s3Mock.GetData().FindPtr("/Backup1/data_00.parquet");
+        UNIT_ASSERT(data);
+        const auto metadata = ParquetMetadata(*data);
+        UNIT_ASSERT_VALUES_EQUAL(metadata->num_row_groups(), 6);
+        // With statistics the footer would be 1.5 MB.
+        UNIT_ASSERT_LT(metadata->size(), 128_KB);
+
+        ImportParquetAndCheckKeys(runtime, env, txId, port, rowCount);
+    }
+
+    // A raised upload batch makes larger S3 parts, not larger row groups: those are also cut
+    // at an eighth of the restore read buffer, so a restore with the same buffer reads the
+    // backup. Otherwise the 20 MB of rows below would be one row group, which restore rejects
+    // against a 16 MB buffer.
+    Y_UNIT_TEST(ExportImportParquetWithRaisedBackupBatch) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableExportInParquet(true);
+        runtime.GetAppData().FeatureFlags.SetEnableImportInParquet(true);
+        runtime.GetAppData().DataShardConfig.SetBackupBytesBatchSize(64_MB);
+        // The buffer must hold a read batch (8 MB) next to the footer; export cuts row groups at
+        // an eighth of it, 2 MB.
+        runtime.GetAppData().DataShardConfig.SetRestoreReadBufferSizeLimit(16_MB);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // Distinct values encode about as they are, so a row group is about its cell bytes.
+        const ui32 rowCount = 160; // 20 MB of rows
+        TString value(128_KB, 'x');
+        for (ui32 key = 1; key <= rowCount; ++key) {
+            const TString keyText = TStringBuilder() << key;
+            memcpy(value.begin(), keyText.data(), keyText.size());
+            UploadRow(runtime, "/MyRoot/Table", 0, {1}, {2}, {TCell::Make(key)}, {TCell(value.data(), value.size())});
+        }
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock({}, TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        ExportTableToParquet(runtime, env, txId, port);
+
+        const auto* data = s3Mock.GetData().FindPtr("/Backup1/data_00.parquet");
+        UNIT_ASSERT(data);
+        const auto metadata = ParquetMetadata(*data);
+        // Row groups of 2 MB are 15 rows: 11 of them.
+        UNIT_ASSERT_GE(metadata->num_row_groups(), 10);
+        for (int i = 0; i < metadata->num_row_groups(); ++i) {
+            UNIT_ASSERT_LE_C(static_cast<ui64>(metadata->RowGroup(i)->total_byte_size()), 2_MB + 64_KB, "row group " << i);
+        }
+
+        ImportParquetAndCheckKeys(runtime, env, txId, port, rowCount);
+    }
+
     Y_UNIT_TEST_FLAG(ZeroLengthEncryptedFileTreatedAsCorrupted, EnableDataShardDirectPartImport) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableParameterizedDecimal(true));
@@ -4222,13 +4378,26 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
-    void CheckImportedReplica(TTestBasicRuntime& runtime, const TString& path) {
+    void CheckImportedReplica(TTestBasicRuntime& runtime, const TString& path,
+            const TMaybe<TString>& expectedSourceDatabase = Nothing(),
+            const TMaybe<TVector<TString>>& expectedFeeds = Nothing()) {
         const auto desc = DescribePrivatePath(runtime, path, true, true);
         UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
         const auto& config = desc.GetPathDescription().GetTable().GetReplicationConfig();
         UNIT_ASSERT_VALUES_EQUAL(config.GetMode(), TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
         UNIT_ASSERT_VALUES_EQUAL(config.GetConsistencyLevel(), TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL);
         UNIT_ASSERT_VALUES_EQUAL(config.GetImportState(), TTableReplicationConfig::IMPORTED);
+        if (expectedSourceDatabase) {
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSnapshotSourceDatabase(), *expectedSourceDatabase);
+        }
+        if (expectedFeeds) {
+            UNIT_ASSERT_C(config.GetSnapshotFeedsKnown(),
+                "the metadata listed the feeds, so the table must record that they are known");
+            UNIT_ASSERT_VALUES_EQUAL(config.SnapshotReplicationFeedsSize(), expectedFeeds->size());
+            for (size_t i = 0; i < expectedFeeds->size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(config.GetSnapshotReplicationFeeds(i).GetName(), expectedFeeds->at(i));
+            }
+        }
     }
 
     enum class EFinalizeReboot {
@@ -4245,7 +4414,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         CreateReplicaPlaceholder(runtime, env, 10);
         const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
         const auto data = GenerateTestData("", 3);
-        const TTestDataWithScheme backup(R"(
+        TTestDataWithScheme backup(R"(
             columns { name: "key" type { optional_type { item { type_id: UINT32 } } } }
             columns { name: "value" type { optional_type { item { type_id: UTF8 } } } }
             primary_key: "key"
@@ -4253,6 +4422,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
                 value_since_unix_epoch { column_name: "key" column_unit: UNIT_SECONDS expire_after_seconds: 1 }
             }
         )", {data});
+        backup.Metadata = R"({"version": 0, "source_database": "/MyRoot", "async_replication_feeds": [{"name": "repl_feed", "created_at": [10, 20]}]})";
         TPortManager ports;
         const auto port = ports.GetPort();
         TS3Mock s3(ConvertTestData(backup), TS3Mock::TSettings(port));
@@ -4319,7 +4489,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         }
         env.TestWaitNotification(runtime, 20);
         TestGetImport(runtime, 20, "/MyRoot");
-        CheckImportedReplica(runtime, "/MyRoot/Table");
+        CheckImportedReplica(runtime, "/MyRoot/Table", TString("/MyRoot"),
+            TVector<TString>{"repl_feed"});
         const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
         UNIT_ASSERT_UNEQUAL(desc.GetPathId(), placeholder);
         UNIT_ASSERT(desc.GetPathDescription().GetTable().GetTTLSettings().HasEnabled());
@@ -4329,7 +4500,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         runtime.AdvanceCurrentTime(TDuration::Hours(1));
         env.SimulateSleep(runtime, TDuration::Seconds(10));
-        CheckImportedReplica(runtime, "/MyRoot/Table");
+        CheckImportedReplica(runtime, "/MyRoot/Table", TString("/MyRoot"),
+            TVector<TString>{"repl_feed"});
         NKqp::CompareYson(data.YsonStr, ReadTable(runtime, shardId, "Table", {"key"}, {"key", "value"}));
     }
 
@@ -8265,12 +8437,31 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         bool applicationChangefeedExported = false;
         for (const auto& [key, content] : s3Mock.GetData()) {
             UNIT_ASSERT_C(!key.Contains(AsyncReplicationChangefeedName), key);
-            UNIT_ASSERT_C(!content.Contains(AsyncReplicationChangefeedName), key);
+            // metadata.json is checked below: a replication feed's name is recorded there on
+            // purpose, and the substring also occurs in the field name itself.
+            if (!key.EndsWith("metadata.json")) {
+                UNIT_ASSERT_C(!content.Contains(AsyncReplicationChangefeedName), key);
+            }
             if (key.EndsWith("/Stream_1/changefeed_description.pb")) {
                 applicationChangefeedExported = true;
             }
         }
         UNIT_ASSERT(applicationChangefeedExported);
+
+        // The definition is never exported, but a feed installed by async replication has its
+        // name recorded as snapshot provenance, while a user-omitted one has not.
+        const bool isReplicationFeed = AnyOf(attrs, [](const auto& attr) {
+            return attr.first == "__async_replication";
+        });
+        const auto metadata = NBackup::TMetadata::Deserialize(s3Mock.GetData().at("/metadata.json"));
+        const auto& feeds = metadata.GetAsyncReplicationFeeds();
+        UNIT_ASSERT(feeds);
+        if (isReplicationFeed) {
+            UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].Name, TString(AsyncReplicationChangefeedName));
+        } else {
+            UNIT_ASSERT(feeds->empty());
+        }
 
         TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
             ImportFromS3Settings {
@@ -9031,7 +9222,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
     void MaterializedIndex(
             Ydb::Import::ImportFromS3Settings::IndexPopulationMode mode,
             bool enableDataShardDirectPartImport,
-            const TString& metadata = R"({"version": 1})", bool replica = false, bool asyncIndex = false)
+            const TString& metadata = R"({"version": 1})", bool replica = false, bool asyncIndex = false,
+            const TMaybe<TVector<TString>>& baseFeeds = Nothing(), const TMaybe<TVector<TString>>& indexFeeds = Nothing())
     {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
@@ -9108,9 +9300,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         });
         UNIT_ASSERT_VALUES_EQUAL(finalAlterRequests, replica ? 1 : 0);
         if (replica) {
-            CheckImportedReplica(runtime, "/MyRoot/Table");
+            CheckImportedReplica(runtime, "/MyRoot/Table", Nothing(), baseFeeds);
             if (!asyncIndex) {
-                CheckImportedReplica(runtime, "/MyRoot/Table/by_value/indexImplTable");
+                CheckImportedReplica(runtime, "/MyRoot/Table/by_value/indexImplTable", Nothing(), indexFeeds);
             }
         }
         const auto table = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
@@ -9126,6 +9318,15 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         MaterializedIndex(Materialized ? Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT
                                       : Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD,
             EnableDataShardDirectPartImport, R"({"version": 1})", true);
+    }
+
+    // Implementation tables inherit the base table's stamp, so it carries the index feeds as well.
+    Y_UNIT_TEST_FLAG(ReplicaImportIndexFeeds, EnableDataShardDirectPartImport) {
+        MaterializedIndex(Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT, EnableDataShardDirectPartImport,
+            R"({"version": 1, "async_replication_feeds": [{"name": "base_feed", "created_at": [1, 2]}],)"
+            R"( "indexes": [{"export_prefix": "by_value/indexImplTable", "impl_table_prefix": "by_value/indexImplTable",)"
+            R"( "async_replication_feeds": [{"name": "index_feed", "created_at": [3, 4]}]}]})",
+            true, false, TVector<TString>{"base_feed", "index_feed"}, TVector<TString>{"base_feed", "index_feed"});
     }
 
     Y_UNIT_TEST_QUAD(AsyncIndexAlwaysBuilt, Replica, EnableDataShardDirectPartImport) {

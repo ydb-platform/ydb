@@ -70,6 +70,28 @@ TString RetentionCount(const TJson& logs, TStringBuf field, TStringBuf label) {
     return TString(label) + " count unavailable";
 }
 
+void DatabaseRows(TStringStream& html, const TJson& report) {
+    for (const auto& database : report["databases"].GetArray()) {
+        const auto path = Escape(database["path"].GetString());
+        const auto& copies = database["copies"].GetArray();
+        if (copies.empty()) {
+            html << "<tr><td>" << path << "</td><td>"
+                << (database["storage_owner"].IsString() ? Escape(database["storage_owner"].GetString()) : TString("Unknown"))
+                << "</td><td>Unknown</td><td>Unknown</td><td>Unknown</td></tr>";
+        }
+        for (const auto& copy : copies) {
+            const auto& pile = copy["pile"];
+            html << "<tr><td>" << path << "</td><td>" << Escape(copy["owner"].GetString())
+                << "</td><td>" << Escape(copy["mode"].GetString()) << "</td><td>"
+                << (!pile.IsString() ? TString("Unknown") : pile.GetString().empty() ? TString("(unnamed)") : Escape(pile.GetString()))
+                << "</td><td>" << Escape(copy["sync"].GetString()) << "</td></tr>";
+        }
+        if (database["incomplete"].GetBoolean()) {
+            html << "<tr><td colspan=\"5\">" << path << " · Incomplete storage information</td></tr>";
+        }
+    }
+}
+
 TString ScriptJson(const TJson& value) {
     // JSON is embedded as inert data. Escape HTML-significant characters even
     // inside quoted JSON strings so a pile name cannot terminate the script.
@@ -509,10 +531,7 @@ constexpr TStringBuf Javascript = R"js(
         const body=$('#database-rows');
         body.replaceChildren();
         const databases=report?.databases||[];
-        const summary=[databases.length+' databases', (report?.without_full_bridge_protection||0)+' without full bridge protection'];
-        if(report?.observed_at)summary.push('Observed '+report.observed_at);
-        if(report?.coverage_issue)summary.push(report.coverage_issue);
-        text($('#database-summary'),summary.join(' · '));
+        text($('#database-summary'),report.summary);
         for(const db of databases){
             for(const copy of db.copies.length?db.copies:[{}]){
                 const row=node('tr');
@@ -536,8 +555,12 @@ constexpr TStringBuf Javascript = R"js(
         if(next.controller_boot_id===state.controller_boot_id&&BigInt(next.mode_revision||'0')<BigInt(state.mode_revision||'0'))return;
         acceptedSequence=sequence;
         const bootChanged=next.controller_boot_id!==state.controller_boot_id;
+        if(next.database_revision!==state.database_revision && next.database_status){
+            renderDatabases(next.database_status);
+        }else if(!next.database_status && next.database_revision===state.database_revision){
+            next.database_status=state.database_status;
+        }
         state=next;
-        renderDatabases(state.database_status);
         if(bootChanged){
             logWindow=null;
             resetLogQuery({discardPrevious:true});
@@ -584,7 +607,7 @@ constexpr TStringBuf Javascript = R"js(
         const seq=++readSequence;
         try{
             const r=await fetch('/api/state',{
-                cache:'no-store'
+                cache:'no-store',headers:{'X-Skipper-Database-Revision':state.database_revision}
             });
             if(!r.ok)throw Error('State request failed ('+r.status+')');
             apply(await r.json(),seq)
@@ -1135,8 +1158,10 @@ TString RenderPage(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wa
         Card(html, card, index++);
     }
     html << "</div><section aria-labelledby=\"database-heading\"><h2 id=\"database-heading\">Databases</h2>"
-        << "<p id=\"database-summary\"></p><table><thead><tr><th>Database</th><th>Storage owner</th><th>Storage mode</th>"
-        << "<th>Pile</th><th>Synchronization</th></tr></thead><tbody id=\"database-rows\"></tbody></table></section>"
+        << "<p id=\"database-summary\">" << Escape(state["database_status"]["summary"].GetString()) << "</p><table><thead><tr><th>Database</th><th>Storage owner</th><th>Storage mode</th>"
+        << "<th>Pile</th><th>Synchronization</th></tr></thead><tbody id=\"database-rows\">";
+    DatabaseRows(html, state["database_status"]);
+    html << "</tbody></table></section>"
         << "<section class=\"history\" aria-label=\"Transition history\"><div class=\"section-heading\"><h2>Transition history</h2><button type=\"button\" id=\"history-expand\">Show more</button></div>"
         << "<p id=\"history-coverage\" class=\"coverage\">"
         << (state["history"]["coverage_gap"].GetBoolean() ? "History coverage gap: older or previous-boot events are unavailable." : "")

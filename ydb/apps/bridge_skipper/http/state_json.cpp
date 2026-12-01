@@ -274,7 +274,7 @@ TString DecisionText(const TJson& state) {
 
 } // namespace
 
-NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow) {
+NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow, TStringBuf knownDatabaseRevision) {
     const auto& pending = snapshot.PersistentState.PendingMutation;
     const bool matchingPendingAttempt = pending && snapshot.LastMutation
         && snapshot.LastMutation->Plan.ExpectedGeneration == pending->ExpectedGeneration
@@ -284,7 +284,14 @@ NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic
     auto result = Object();
     result["schema"] = 3;
     const auto generation = snapshot.Selection.View ? std::optional(snapshot.Selection.View->Generation) : std::nullopt;
-    result["database_status"] = snapshot.Databases.ToJson(generation, now, snapshot.EvidenceTtl);
+    const auto& databases = snapshot.Databases;
+    const auto revision = snapshot.ControllerBootId + ":" + ::ToString(databases.Revision) + ":"
+        + (generation ? ::ToString(*generation) : TString("-")) + ":"
+        + ::ToString(databases.NextExpiry(now, snapshot.EvidenceTtl).MicroSeconds());
+    result["database_revision"] = revision;
+    if (knownDatabaseRevision != revision) {
+        result["database_status"] = databases.ToJson(generation, now, snapshot.EvidenceTtl);
+    }
     result["cluster_id"] = snapshot.ClusterId;
     result["mode"] = ToString(snapshot.Mode);
     result["mode_text"] = ModeText(result);
@@ -572,8 +579,8 @@ NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic
     return result;
 }
 
-TString RenderStateJson(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow) {
-    return NJson::WriteJson(BuildPresentation(snapshot, now, wallNow), false, true);
+TString RenderStateJson(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow, TStringBuf knownDatabaseRevision) {
+    return NJson::WriteJson(BuildPresentation(snapshot, now, wallNow, knownDatabaseRevision), false, true);
 }
 
 } // namespace NBridgeSkipper

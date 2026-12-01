@@ -2,7 +2,38 @@
 
 #include <util/string/cast.h>
 
+#include <algorithm>
+
 namespace NBridgeSkipper {
+
+TDatabaseDirectory::TDatabaseDirectory(const TDatabaseCatalog& owners)
+    : Owners(owners) {
+    for (const auto& [path, owner] : Owners) {
+        if (owner.Path && owner.ValidUntil) {
+            OwnerExpirations.push_back(owner.ValidUntil);
+        }
+    }
+    std::sort(OwnerExpirations.begin(), OwnerExpirations.end());
+}
+
+TMonotonic TDatabaseStatus::NextExpiry(TMonotonic now, TDuration ttl) const {
+    auto next = TMonotonic::Max();
+    if (Storage && StorageError.empty() && now < Storage->SentAt + ttl) {
+        next = Storage->SentAt + ttl;
+    }
+    if (Catalog) {
+        const auto expires = CatalogSentAt + TDuration::Minutes(1);
+        if (CatalogError.empty() && now < expires) {
+            next = std::min(next, expires);
+        }
+        const auto& owners = Catalog->OwnerExpirations;
+        const auto it = std::upper_bound(owners.begin(), owners.end(), now);
+        if (it != owners.end()) {
+            next = std::min(next, *it);
+        }
+    }
+    return next;
+}
 
 TString TDatabaseStatus::Coverage(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const {
     if (!StorageError.empty()) {
@@ -34,10 +65,10 @@ std::map<TString, TDatabaseStatus::TEntry> TDatabaseStatus::DatabaseEntries(TMon
         }
     }
     if (Catalog) {
-        for (const auto& [path, owner] : *Catalog) {
+        for (const auto& [path, owner] : Catalog->Owners) {
             auto& entry = entries[path];
             entry.StorageOwner = owner.Path;
-            entry.Incomplete = !owner.CheckedAt || now >= owner.CheckedAt + TDuration::Minutes(1);
+            entry.Incomplete = now >= owner.ValidUntil;
             if (owner.Path && Storage && Storage->Owners.contains(*owner.Path)) {
                 entry.Owners.emplace(*owner.Path, &Storage->Owners.at(*owner.Path));
             } else {
@@ -82,6 +113,16 @@ NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonot
         result["databases"].AppendValue(std::move(database));
     }
     result["without_full_bridge_protection"] = unprotected;
+    TString summary = ::ToString(result["databases"].GetArray().size()) + " databases · "
+        + ::ToString(unprotected) + " without full bridge protection";
+    if (Storage) {
+        summary += " · Observed " + Storage->ObservedAt.ToString();
+    }
+    const auto& issue = result["coverage_issue"].GetString();
+    if (!issue.empty()) {
+        summary += " · " + issue;
+    }
+    result["summary"] = std::move(summary);
     return result;
 }
 

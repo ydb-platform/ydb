@@ -17,6 +17,7 @@ PEERDIR(
     ydb/apps/bridge_skipper/domain
     ydb/library/actors/core
     ydb/library/actors/struct_log
+    ydb/library/bridge
     ydb/public/api/protos
     ydb/public/sdk/cpp/src/client/cms
     ydb/public/sdk/cpp/src/client/config

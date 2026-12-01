@@ -96,6 +96,12 @@ public:
 
     std::optional<TDatabaseStorage> DatabaseStorage;
     ui64 DatabaseRechecks = 0;
+    ui64 DatabasePolls = 0;
+    std::vector<std::string> DatabasePaths;
+    bool HoldOwner = false;
+    bool HoldRecheck = false;
+    std::function<void(TDatabaseResult)> RecheckReply;
+    TDatabaseResult RecheckResult;
 
     void ReadDatabases(TRpcRequest request, EYdbMethod method, TString database,
         std::function<void(TDatabaseResult)> completed) override {
@@ -107,6 +113,8 @@ public:
         result.Database = std::move(database);
         if (method == EYdbMethod::DatabaseRecheck) {
             ++DatabaseRechecks;
+        } else if (method == EYdbMethod::DatabaseStorage) {
+            ++DatabasePolls;
         }
         if (DatabaseStorage) {
             result.Rpc.Success = true;
@@ -114,9 +122,20 @@ public:
             if (method == EYdbMethod::DatabaseStorage || method == EYdbMethod::DatabaseRecheck) {
                 result.Storage = std::make_shared<TDatabaseStorage>(*DatabaseStorage);
                 result.Storage->SentAt = Now();
+            } else if (method == EYdbMethod::DatabaseList) {
+                result.Paths = DatabasePaths;
+            } else if (HoldOwner) {
+                return;
+            } else {
+                result.Owner = result.Database;
             }
         }
-        completed(std::move(result));
+        if (HoldRecheck && method == EYdbMethod::DatabaseRecheck) {
+            RecheckResult = std::move(result);
+            RecheckReply = std::move(completed);
+        } else {
+            completed(std::move(result));
+        }
     }
 
     void Discover(TRpcRequest request, std::function<void(TInventoryResult)> completed) override {
@@ -706,7 +725,7 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         storage->SentAt = now;
         storage->Owners["/Root/x"][TString("a")] = {"ORDINARY", "NOT_REQUIRED"};
         status.Storage = storage;
-        status.Catalog = std::make_shared<TDatabaseCatalog>();
+        status.Catalog = std::make_shared<TDatabaseDirectory>(TDatabaseCatalog{});
         status.CatalogSentAt = now;
         TClusterView view;
         view.Generation = 7;
@@ -1459,6 +1478,89 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         }
     }
 
+    Y_UNIT_TEST(ManualDatabaseRecheckOwnsTheObservationUntilItSettles) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/db"][TString("b")] = {"BRIDGED", "SYNCED"};
+        f.Run(22);
+        const auto review = f.Review();
+        UNIT_ASSERT(!review.Body["database_impact"]["requires_acknowledgement"].GetBoolean());
+
+        f.Clients->HoldRecheck = true;
+        TControllerCommand execute;
+        execute.Kind = ECommandKind::Execute;
+        execute.RequestId = "delayed";
+        execute.PlanId = review.Body["plan_id"].GetString();
+        f.Runtime.SendAsync(new NActors::IEventHandle(f.Actor, f.Edge, new TEvSkipper::TEvCommand(execute)));
+        f.Tick();
+        UNIT_ASSERT(f.Clients->RecheckReply);
+        const auto polls = f.Clients->DatabasePolls;
+        f.Run(6); // Cross the next periodic storage poll with the command outstanding.
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, polls);
+        auto& reply = f.Clients->RecheckResult;
+        reply.Storage->Owners["/Root/db"] = {{TString("a"), {"ORDINARY", "NOT_REQUIRED"}}};
+        f.Clients->RecheckReply(std::move(reply));
+        const auto result = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(f.Edge);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(ManualDatabaseOwnerExpiresWhilePersistingPending) {
+        THarness f(EMode::Manual);
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/db"][TString("a")] = {"BRIDGED", "SYNCED"};
+        f.Clients->DatabasePaths = {"/Root/db"};
+        f.Run(22);
+        f.Clients->HoldOwner = true;
+        const auto expires = f.Store->Read()->Databases.Catalog->OwnerExpirations.at(0);
+        while (f.Clients->Now() + TDuration::Seconds(1) < expires) {
+            f.Step();
+        }
+        f.Runtime.AdvanceCurrentTime(expires - f.Clients->Now() - TDuration::MilliSeconds(1));
+        const auto review = f.Review();
+        UNIT_ASSERT(!review.Body["database_impact"]["requires_acknowledgement"].GetBoolean());
+        f.AfterWrite = [&](const TPersistentState& state) {
+            if (state.PendingMutation) {
+                f.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(1));
+            }
+        };
+        const auto result = f.Execute(review.Body["plan_id"].GetString(), "expires", false);
+        UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "EVIDENCE_EXPIRED");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+
+        // Growing the directory changes the budget for new reads only. An
+        // old observation cannot become fresh again without a new owner reply.
+        for (size_t i = 0; i < 10; ++i) {
+            f.Clients->DatabasePaths.push_back("/Root/new" + std::to_string(i));
+        }
+        f.Run(21);
+        const auto snapshot = f.Store->Read();
+        UNIT_ASSERT_VALUES_EQUAL(snapshot->Databases.Catalog->Owners.size(), 11);
+        const auto report = snapshot->Databases.ToJson(f.Generation, f.Clients->Now(), snapshot->EvidenceTtl);
+        const auto& original = report["databases"][0];
+        UNIT_ASSERT_VALUES_EQUAL(original["path"].GetString(), "/Root/db");
+        UNIT_ASSERT(original["incomplete"].GetBoolean());
+    }
+
+    Y_UNIT_TEST(LargeHealthyDatabaseDirectoryCompletesItsSweep) {
+        THarness f(EMode::Manual);
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        for (size_t i = 0; i < 241; ++i) {
+            const auto path = "/Root/db" + std::to_string(i);
+            f.Clients->DatabasePaths.push_back(path);
+            storage.Owners[TString(path)][TString("a")] = {"BRIDGED", "SYNCED"};
+        }
+        f.Run(250);
+        const auto review = f.Review();
+        UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(f.Store->Read()->Databases.Catalog->OwnerExpirations.size(), 241);
+        UNIT_ASSERT(!review.Body["database_impact"]["requires_acknowledgement"].GetBoolean());
+    }
+
     Y_UNIT_TEST(OrdinaryDatabasesRequireManualConsentButNeverBlockEmergencyFailover) {
         for (const auto mode : {EMode::Manual, EMode::Auto}) {
             THarness f(mode);
@@ -1490,6 +1592,22 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
             }
             UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
             UNIT_ASSERT(f.Clients->Updates.front().Plan.Update == TExactUpdate({{"a", EPileState::Disconnected}, {"b", EPileState::Primary}}));
+            f.Outcome(0, NYdb::EStatus::SUCCESS);
+            const auto diagnostics = f.Store->Read()->Diagnostics;
+            const auto history = diagnostics->ReadHistory();
+            size_t records = 0;
+            for (const auto& row : history["rows"].GetArray()) {
+                const auto type = row["type"].GetString();
+                if (type == "operation_sent" || type == "operation_outcome") {
+                    ++records;
+                    UNIT_ASSERT(!row.Has("database_impact"));
+                    const auto operation = diagnostics->ReadOperation(row["operation_id"].GetString());
+                    UNIT_ASSERT(operation);
+                    UNIT_ASSERT_VALUES_EQUAL(row["affected_databases"].GetUInteger(),
+                        (*operation)["database_impact"]["warnings"].GetArray().size());
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(records, 2);
             UNIT_ASSERT_VALUES_EQUAL(f.Logs("database_availability_risk").size(), 1);
         }
     }

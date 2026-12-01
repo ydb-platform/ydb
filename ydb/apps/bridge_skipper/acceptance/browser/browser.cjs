@@ -806,6 +806,7 @@ async function canonicalPresentation(browser) {
   });
   const expected = {
     mode: snapshot.mode_text, decision: snapshot.decision_text, operation: snapshot.operation_details,
+    databases: snapshot.database_status.summary,
     cards: snapshot.cards.map(card => ({
       name: card.name, health: card.health_text, evidence: card.evidence_age_text, action: card.context_action
     }))
@@ -821,6 +822,7 @@ async function canonicalPresentation(browser) {
     await page.route('**/api/logs*', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(snapshot.logs) }));
     await page.goto(url);
     const actual = {
+      databases: await page.locator('#database-summary').textContent(),
       mode: await page.locator('#effective-mode').textContent(),
       decision: await page.locator('#decision-title').textContent(),
       operation: JSON.parse(await page.locator('#operation-json').textContent()),

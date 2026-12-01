@@ -27,8 +27,15 @@ struct TDatabaseStorage {
 struct TDatabaseOwner {
     std::optional<TString> Path;
     TMonotonic CheckedAt;
+    TMonotonic ValidUntil;
 };
 using TDatabaseCatalog = std::map<TString, TDatabaseOwner>;
+
+struct TDatabaseDirectory {
+    explicit TDatabaseDirectory(const TDatabaseCatalog& owners);
+    TDatabaseCatalog Owners;
+    std::vector<TMonotonic> OwnerExpirations;
+};
 
 std::optional<TString> EffectivePrimaryAfter(const TClusterView& view, const TPlan& plan);
 
@@ -42,13 +49,15 @@ struct TDatabaseImpact {
 
 struct TDatabaseStatus {
     std::shared_ptr<const TDatabaseStorage> Storage;
-    std::shared_ptr<const TDatabaseCatalog> Catalog;
+    std::shared_ptr<const TDatabaseDirectory> Catalog;
+    ui64 Revision = 0;
     TMonotonic CatalogSentAt;
     TString StorageError;
     TString CatalogError;
 
     TDatabaseImpact Assess(const TClusterView& view, const TPlan& plan, EOperationKind kind,
         TMonotonic now, TDuration ttl) const;
+    TMonotonic NextExpiry(TMonotonic now, TDuration ttl) const;
     TString Coverage(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
     NJson::TJsonValue ToJson(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
 

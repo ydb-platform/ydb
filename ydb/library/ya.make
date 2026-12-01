@@ -10,6 +10,7 @@ RECURSE(
     backup
     benchmarks
     breakpad
+    bridge
     chunks_limiter
     drr
     folder_service

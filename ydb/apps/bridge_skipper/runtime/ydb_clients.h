@@ -151,6 +151,8 @@ TString SdkStatusName(NYdb::EStatus status);
 EMutationOutcome ClassifyUpdateOutcome(NYdb::EStatus status);
 
 // Decode before constructing name-keyed maps; an invalid response retains Error.
+TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchronizationResult& result,
+    TRpcResult rpc, const TRedactor& redactor);
 TStateResult DecodeStateResult(
     const NYdb::NBridge::TGetClusterStateResult& result,
     TRpcResult rpc,

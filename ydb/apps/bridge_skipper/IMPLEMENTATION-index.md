@@ -283,7 +283,7 @@ Fresh state starts Observe; persisted schema 3 stores mode and pending
 there is no migration. External clear-pending atomically stores Observe and
 preserves high-water.
 
-Commands execute in one controller turn. A review binds boot ID, mode revision,
+The actor serializes commands. Manual failover, switchover and take-offline resume after a storage recheck and validate the reviewed plan again before dispatch. A review binds boot ID, mode revision,
 action, target, exact generation/vector/endpoint and a 120-second single-use
 plan ID; execute freshly evaluates, consumes, persists pending and hands off.
 The controller retains 256 plans and 1024 process-local receipts. Receipt

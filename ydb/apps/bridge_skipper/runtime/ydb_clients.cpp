@@ -1,5 +1,7 @@
 #include "ydb_clients.h"
 
+#include <ydb/library/bridge/synchronization.h>
+#include <ydb/public/api/protos/draft/ydb_bridge.pb.h>
 #include <ydb/public/api/protos/ydb_monitoring.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/config/config.h>
 #include <yaml-cpp/yaml.h>
@@ -60,52 +62,6 @@ void Fail(TInventoryResult& result, TStringBuf status) {
 void Fail(TDatabaseResult& result, TStringBuf status) {
     result.Rpc.Success = false;
     result.Rpc.Status = status;
-}
-
-TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchronizationResult& result,
-    TRpcResult rpc, const TRedactor& redactor) {
-    TDatabaseResult decoded;
-    decoded.Rpc = std::move(rpc);
-    FillStatus(decoded.Rpc, result, redactor);
-    if (!decoded.Rpc.Success) {
-        return decoded;
-    }
-    auto storage = std::make_shared<TDatabaseStorage>();
-    storage->Generation = result.GetClusterStateGeneration();
-    storage->ObservedAt = result.GetObservedAt();
-    storage->SentAt = decoded.Rpc.SentAt;
-    for (const auto& row : result.GetDatabases()) {
-        if (!row.DatabasePath || row.DatabasePath->empty()) {
-            storage->Unattributed = true;
-            continue;
-        }
-        TDatabaseCopy copy;
-        using EMode = NYdb::NBridge::EStorageMode;
-        switch (row.StorageMode) {
-            case EMode::Ordinary: copy.Mode = "ORDINARY"; break;
-            case EMode::Bridged: copy.Mode = "BRIDGED"; break;
-            case EMode::Mixed: copy.Mode = "MIXED"; break;
-            default: copy.Mode = "UNKNOWN"; break;
-        }
-        const auto& counts = row.Groups;
-        // Match the storage controller and Viewer aggregate precedence.
-        if (!counts.Required) {
-            copy.Sync = "NOT_REQUIRED";
-        } else if (counts.Synced == counts.Required) {
-            copy.Sync = "SYNCED";
-        } else if (counts.Syncing) {
-            copy.Sync = "SYNCING";
-        } else {
-            copy.Sync = counts.Unknown ? "UNKNOWN" : "PENDING";
-        }
-        auto& copies = storage->Owners[TString(*row.DatabasePath)];
-        if (!copies.emplace(row.PileName, std::move(copy)).second) {
-            Fail(decoded, "AMBIGUOUS_DATABASE_STORAGE");
-            return decoded;
-        }
-    }
-    decoded.Storage = std::move(storage);
-    return decoded;
 }
 
 struct TTokenFactory final : NYdb::ICredentialsProviderFactory {
@@ -748,6 +704,45 @@ EMutationOutcome ClassifyUpdateOutcome(NYdb::EStatus status) {
         default:
             return EMutationOutcome::Ambiguous;
     }
+}
+
+TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchronizationResult& result,
+    TRpcResult rpc, const TRedactor& redactor) {
+    TDatabaseResult decoded;
+    decoded.Rpc = std::move(rpc);
+    FillStatus(decoded.Rpc, result, redactor);
+    if (!decoded.Rpc.Success) {
+        return decoded;
+    }
+    auto storage = std::make_shared<TDatabaseStorage>();
+    storage->Generation = result.GetClusterStateGeneration();
+    storage->ObservedAt = result.GetObservedAt();
+    storage->SentAt = decoded.Rpc.SentAt;
+    for (const auto& row : result.GetDatabases()) {
+        if (!row.DatabasePath || row.DatabasePath->empty()) {
+            storage->Unattributed = true;
+            continue;
+        }
+        TDatabaseCopy copy;
+        using EMode = NYdb::NBridge::EStorageMode;
+        switch (row.StorageMode) {
+            case EMode::Ordinary: copy.Mode = "ORDINARY"; break;
+            case EMode::Bridged: copy.Mode = "BRIDGED"; break;
+            case EMode::Mixed: copy.Mode = "MIXED"; break;
+            default: copy.Mode = "UNKNOWN"; break;
+        }
+        const auto& counts = row.Groups;
+        const auto sync = NKikimr::NBridge::SynchronizationStatus<Ydb::Bridge::SynchronizationStatus>(
+            counts.Required, counts.Synced, counts.Syncing, counts.Unknown);
+        copy.Sync = Ydb::Bridge::SynchronizationStatus_Name(sync);
+        auto& copies = storage->Owners[TString(*row.DatabasePath)];
+        if (!copies.emplace(row.PileName, std::move(copy)).second) {
+            Fail(decoded, "AMBIGUOUS_DATABASE_STORAGE");
+            return decoded;
+        }
+    }
+    decoded.Storage = std::move(storage);
+    return decoded;
 }
 
 TStateResult DecodeStateResult(

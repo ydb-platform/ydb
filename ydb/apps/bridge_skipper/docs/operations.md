@@ -217,12 +217,14 @@ JavaScript floating-point number.
 | `GET /api/state` | Schema 3 canonical controller, eligibility, evidence and pending projection. |
 | `POST /api/mode` | `{mode, expected_boot_id, expected_mode_revision, request_id}`; Auto also supplies `reviewed_snapshot_revision`. |
 | `POST /api/plans` | `{action, snapshot_revision, target_pile?}`; action is `failover`, `switchover`, `take_offline` or `rejoin`. |
-| `POST /api/operations` | `{plan_id, request_id}`; `202 {operation_id}` means one handoff. |
+| `POST /api/operations` | `{plan_id, request_id, acknowledge_database_risk?}`; `202 {operation_id}` means one handoff. |
 | `GET /api/operations/{id}` | Current-boot attempt status. Missing/evicted records do not prove cancellation or that nothing was sent. |
 | `GET /api/history?after=…` | Typed bounded history with coverage-gap metadata. |
 | `GET /api/logs?after=…` | Retained redacted logs with filters and coverage metadata. |
 | `GET /api/logs/export` | Retained-log export with the same filters and UTC/cursor coverage metadata. |
 
+While a Manual storage recheck is pending, a concurrent execute can return
+`409 DATABASE_RECHECK_IN_PROGRESS`. The original command continues.
 Use a fresh unique `request_id` for an intentional mode or execute command. A
 retained identical receipt replays the response; the same ID with a different
 body conflicts. After eviction, consumed plans and mode revisions still prevent
@@ -411,7 +413,7 @@ control have been established.
 
 ## Database availability during pile operations
 
-The **Databases** table shows storage mode and synchronization per pile. Serverless databases list their shared storage owner and any pools of their own. An ordinary pool has no bridge synchronization requirement. A synchronized pile can still contain no usable copy of an ordinary database. The report uses the Bridge storage RPC and the CMS database directory. Missing permissions, unavailable services, and stale observations are visible in the report.
+The **Databases** table shows storage mode and synchronization per pile. Serverless databases list their shared storage owner and any pools of their own. An ordinary pool has no bridge synchronization requirement. A synchronized pile can still contain no usable copy of an ordinary database. The report uses the Bridge storage RPC and the CMS database directory. Missing permissions, unavailable services, and stale observations are visible in the report. The directory listing expires after one minute. Owner lookups run serially. Their freshness window is at least one minute and allows one complete directory sweep at the configured read deadline plus the directory publication interval. Storage observations use the shorter configured evidence TTL.
 
 Review the database impact before a manual switchover, failover, or take-offline. When the review lists risks or incomplete coverage, the operator must acknowledge them. API clients read `database_impact` from `POST /api/plans` and send `acknowledge_database_risk: true` with that plan ID after confirmation. Execution reads storage state again. A changed assessment requires a new plan. Storage mode can change concurrently after this read because the server's generation guard applies to the pile update.
 

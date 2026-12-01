@@ -614,6 +614,26 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         }
     }
 
+    Y_UNIT_TEST(DatabaseSynchronizationMatchesViewerPrecedence) {
+        using namespace NYdb::NBridge;
+        const std::vector<std::pair<TGroupSyncCounts, TString>> cases = {
+            {{}, "NOT_REQUIRED"}, {{.Required = 2, .Synced = 2}, "SYNCED"},
+            {{.Required = 3, .Syncing = 1, .Pending = 1, .Unknown = 1}, "SYNCING"},
+            {{.Required = 2, .Pending = 1, .Unknown = 1}, "UNKNOWN"}, {{.Required = 1, .Pending = 1}, "PENDING"}
+        };
+        for (const auto& [counts, expected] : cases) {
+            TDatabaseSynchronization row;
+            row.DatabasePath = "/Root/db";
+            row.PileName = "a";
+            row.StorageMode = EStorageMode::Bridged;
+            row.Groups = counts;
+            const auto result = DecodeDatabaseStorage(TListDatabaseSynchronizationResult(Status(), {row}),
+                Rpc(EYdbMethod::DatabaseStorage), TRedactor(TLoadedCredentials{}));
+            UNIT_ASSERT(result.Storage);
+            UNIT_ASSERT_VALUES_EQUAL(result.Storage->Owners.at("/Root/db").at(TString("a")).Sync, expected);
+        }
+    }
+
     Y_UNIT_TEST(DecodeStatePreservesMetadataTimesAndAbsentConnectivity) {
         const auto result = DecodeStateResult(State(), Rpc(), TRedactor(TLoadedCredentials{}));
         UNIT_ASSERT(result.Rpc.Success);

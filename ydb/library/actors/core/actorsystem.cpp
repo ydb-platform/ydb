@@ -265,9 +265,10 @@ namespace NActors {
     }
 
     TActorId TActorSystem::InterconnectProxy(ui32 destinationNode) const {
-        if (destinationNode < InterconnectCount)
+        // Sparse startup tables may have no proxy for a node added later.
+        if (destinationNode < InterconnectCount && Interconnect[destinationNode])
             return Interconnect[destinationNode];
-        else if (destinationNode != NodeId)
+        else if (destinationNode && destinationNode != NodeId)
             return MakeInterconnectProxyId(destinationNode);
         else
             return TActorId();

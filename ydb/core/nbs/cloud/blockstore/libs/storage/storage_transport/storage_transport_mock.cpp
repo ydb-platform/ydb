@@ -248,15 +248,10 @@ void TStorageTransportMock::WriteToManyPBuffers(
         r.MutablePersistentBufferId()->SetDDiskSlotId(ddiskId.GetDDiskSlotId());
     };
 
-    if (WriteToManyPBuffersUndeliveredStatus) {
-        for (const auto& ddiskId: persistentBufferIds) {
-            addResult(
-                ddiskId,
-                *WriteToManyPBuffersUndeliveredStatus,
-                UndeliveryErrorMessage);
-        }
-    } else {
-        for (const auto& ddiskId: persistentBufferIds) {
+    for (const auto& ddiskId: persistentBufferIds) {
+        if (WriteToManyPBuffersUndelivered) {
+            addResult(ddiskId, TReplyStatus::ERROR, UndeliveryErrorMessage);
+        } else {
             addResult(ddiskId, WriteToManyPBufferStatus, {});
         }
     }

@@ -55,12 +55,10 @@ private:
     // Sends one direct write in place of a failed one, or replies when the
     // quorum is unreachable. Does nothing after the reply.
     void MaybeSendReplacementDirectWrite(const NProto::TError& error);
-
-    // Late notifications include only hosts with all write requests answered.
-    void MaybeReplyOrNotifyBelated(THostMask hostsWithAllWritesAnswered);
+    void MaybeReplyOrNotifyBelated(THostMask answeredOnCurrentResponse);
     void Reply(NProto::TError error);
-    // Hosts whose last in-flight write closed in this response.
-    void NotifyBelated(THostMask hostsWithAllWritesAnswered);
+    // Reports hosts whose last write request answered in this response.
+    void NotifyBelated(THostMask answeredOnCurrentResponse);
 
     void ScheduleHedging(TDuration hedgingDelay);
     void ScheduleRequestTimeout();

@@ -14,8 +14,6 @@
 
 #include <util/string/cast.h>
 
-#include <optional>
-
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 namespace {
@@ -141,9 +139,10 @@ void TWriteRequestExecutor::SendIndirectWriteRequest(THostMask hosts)
 void TWriteRequestExecutor::OnIndirectWriteResponse(
     const TDBGWriteBlocksToManyPBuffersResponse& response)
 {
-    THostMask hostsWithAllWritesAnswered;
+    THostMask answeredOnCurrentResponse;
     for (const auto& pbufferResponse: response.Responses) {
         const auto host = pbufferResponse.HostIndex;
+        answeredOnCurrentResponse.Set(host);
         AnsweredIndirectWrites.Set(host);
 
         // Undelivery does not fail a non-coordinator: a direct write may land.
@@ -171,13 +170,9 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
 
             FailedWrites.Set(host);
         }
-
-        if (GetHostsWithAllWritesAnswered().Get(host)) {
-            hostsWithAllWritesAnswered.Set(host);
-        }
     }
 
-    MaybeReplyOrNotifyBelated(hostsWithAllWritesAnswered);
+    MaybeReplyOrNotifyBelated(answeredOnCurrentResponse);
     MaybeSendAdditionalDirectWrites();
 }
 
@@ -324,25 +319,23 @@ void TWriteRequestExecutor::OnDirectWriteResponse(
         FormatError(response.Error).Quote().c_str());
 
     AnsweredDirectWrites.Set(host);
-    const auto hostsWithAllWritesAnswered =
-        GetHostsWithAllWritesAnswered().LogicalAnd(THostMask::MakeOne(host));
 
-    std::optional<TEndSpanWithError> ender;
     if (!HasError(response.Error)) {
         CompletedWrites.Set(host);
-    } else {
-        FailedWrites.Set(host);
-        ender.emplace(std::move(span), response.Error);
+        MaybeReplyOrNotifyBelated(THostMask::MakeOne(host));
+        return;
     }
 
-    MaybeReplyOrNotifyBelated(hostsWithAllWritesAnswered);
+    FailedWrites.Set(host);
+    auto ender = TEndSpanWithError(std::move(span), response.Error);
+    MaybeReplyOrNotifyBelated(THostMask::MakeOne(host));
     MaybeSendReplacementDirectWrite(response.Error);
 }
 
 void TWriteRequestExecutor::MaybeSendReplacementDirectWrite(
     const NProto::TError& error)
 {
-    if (!HasError(error) || IsReplied) {
+    if (IsReplied) {
         return;
     }
 
@@ -380,10 +373,10 @@ void TWriteRequestExecutor::MaybeSendReplacementDirectWrite(
 }
 
 void TWriteRequestExecutor::MaybeReplyOrNotifyBelated(
-    THostMask hostsWithAllWritesAnswered)
+    THostMask answeredOnCurrentResponse)
 {
     if (IsReplied) {
-        NotifyBelated(hostsWithAllWritesAnswered);
+        NotifyBelated(answeredOnCurrentResponse);
         return;
     }
 
@@ -436,9 +429,10 @@ void TWriteRequestExecutor::Reply(NProto::TError error)
         GetHostsWithAllWritesAnswered());
 }
 
-void TWriteRequestExecutor::NotifyBelated(THostMask hostsWithAllWritesAnswered)
+void TWriteRequestExecutor::NotifyBelated(THostMask answeredOnCurrentResponse)
 {
-    // This response completes the last outstanding write to these hosts.
+    const auto hostsWithAllWritesAnswered =
+        answeredOnCurrentResponse.LogicalAnd(GetHostsWithAllWritesAnswered());
     if (hostsWithAllWritesAnswered.Empty()) {
         return;
     }
@@ -577,11 +571,9 @@ THostMask TWriteRequestExecutor::GetRunningDirectWrites() const
 
 THostMask TWriteRequestExecutor::GetHostsWithAllWritesAnswered() const
 {
-    const auto inFlight =
-        RequestedDirectWrites.Exclude(AnsweredDirectWrites)
-            .Union(RequestedIndirectWrites.Exclude(AnsweredIndirectWrites));
     return RequestedDirectWrites.Union(RequestedIndirectWrites)
-        .Exclude(inFlight);
+        .Exclude(RequestedDirectWrites.Exclude(AnsweredDirectWrites))
+        .Exclude(RequestedIndirectWrites.Exclude(AnsweredIndirectWrites));
 }
 
 TString TWriteRequestExecutor::ExtendedDebugState() const

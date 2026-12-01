@@ -1434,8 +1434,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TStorageTransportMock>();
-        transport->WriteToManyPBuffersUndeliveredStatus =
-            NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR;
+        transport->WriteToManyPBuffersUndelivered = true;
         auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
 
         TPartitionDirectServiceMock service(true);

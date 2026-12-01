@@ -11,8 +11,6 @@
 #include <util/generic/map.h>
 #include <util/generic/vector.h>
 
-#include <optional>
-
 namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -49,7 +47,7 @@ public:
     TReplyStatusE DeleteTabletChunksStatus = TReplyStatus::OK;
 
     // When set, WriteToManyPBuffers replies Undelivered for every DDisk.
-    std::optional<TReplyStatusE> WriteToManyPBuffersUndeliveredStatus;
+    bool WriteToManyPBuffersUndelivered = false;
 
     // Every barrier erase sent: (pbuffer node id, barrier lsn).
     TVector<std::pair<ui32, ui64>> BarrierErases;

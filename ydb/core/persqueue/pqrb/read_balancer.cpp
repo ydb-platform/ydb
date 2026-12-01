@@ -9,6 +9,7 @@
 #include "mirror_describer_factory.h"
 
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/tablet/tablet_exception.h>
 
@@ -1237,6 +1238,21 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
     for (auto& consumer : *consumers) {
         if (auto* local = GetConsumer(localConfig, consumer.GetName())) {
             preserveLocalFields(consumer, *local, {TConfig::TConsumer::kReplicateOffsetsFieldNumber});
+        }
+        const auto& dlq = consumer.GetDeadLetterQueue();
+        if (consumer.GetType() == TConfig::CONSUMER_TYPE_MLP && !dlq.empty()) {
+            // Keep the DLQ's path within its database when moving the config to the replica.
+            const auto sourceDatabase = CanonizePath(sourceConfig.GetYdbDatabasePath());
+            const auto sourcePath = NormalizeDlqTopicPath(dlq, sourceDatabase);
+            TStringBuf relativePath(sourcePath);
+            relativePath.SkipPrefix(sourceDatabase);
+            relativePath.SkipPrefix("/");
+            const auto destinationPath = CanonizePath(TStringBuilder()
+                << config.GetYdbDatabasePath() << "/" << relativePath);
+            // Some relative paths look like database-qualified paths to the DLQ normalizer.
+            consumer.SetDeadLetterQueue(NormalizeDlqTopicPath(TString(relativePath), config.GetYdbDatabasePath()) == destinationPath
+                ? TString(relativePath)
+                : destinationPath);
         }
     }
     for (const auto& consumer : TabletConfig.GetConsumers()) {

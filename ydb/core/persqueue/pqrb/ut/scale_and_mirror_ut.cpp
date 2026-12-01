@@ -81,6 +81,62 @@ Y_UNIT_TEST(ReplicationConfigPreservesLocalReplicateOffsets) {
     UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), 3600);
 }
 
+Y_UNIT_TEST(ReplicationConfigMapsDlqPathsToDestinationDatabase) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+    PQTabletPrepare({}, {}, tc);
+    SendBalancerUpdate(tc, TBalancerUpdate{
+        .Partitions = {{0, {tc.TabletId, 1}}},
+        .Database = "/Root/dst",
+        .MirrorFrom = NKikimrPQ::TMirrorPartitionConfig{},
+    });
+    NotifyDatabasePath(tc);
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+    auto* config = request->Record.MutableTabletConfig();
+    config->SetVersion(1);
+    config->SetYdbDatabasePath("/Root/src/");
+    config->AddPartitions()->SetPartitionId(0);
+    const TVector<std::pair<TString, TString>> paths = {
+        {"/Root/src/queues/dlq", "queues/dlq"},
+        {"queues/dlq", "queues/dlq"},
+        // A relative Root/dst/dlq would resolve to /Root/dst/dlq, losing the nested directories.
+        {"/Root/src/Root/dst/dlq", "/Root/dst/Root/dst/dlq"},
+        {"/Root/src2/dlq", "Root/src2/dlq"},
+        {"", ""},
+    };
+    for (size_t i = 0; i < paths.size(); ++i) {
+        auto* consumer = config->AddConsumers();
+        consumer->SetName(TStringBuilder() << "consumer-" << i);
+        consumer->SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_MLP);
+        consumer->SetDeadLetterPolicyEnabled(true);
+        consumer->SetDeadLetterPolicy(NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_MOVE);
+        consumer->SetMaxProcessingAttempts(5);
+        if (!paths[i].first.empty()) {
+            consumer->SetDeadLetterQueue(paths[i].first);
+        }
+    }
+    ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+    WaitProposes(tc, captured);
+
+    const auto& prepared = captured.Records.front().GetTransaction().GetModifyScheme()
+        .GetAlterPersQueueGroup().GetPQTabletConfig();
+    UNIT_ASSERT_VALUES_EQUAL(prepared.GetYdbDatabasePath(), "/Root/dst");
+    UNIT_ASSERT_VALUES_EQUAL(prepared.ConsumersSize(), paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) {
+        const auto* consumer = GetConsumer(prepared, TStringBuilder() << "consumer-" << i);
+        UNIT_ASSERT(consumer);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->GetDeadLetterQueue(), paths[i].second);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->HasDeadLetterQueue(), !paths[i].first.empty());
+        UNIT_ASSERT(consumer->GetDeadLetterPolicyEnabled());
+        UNIT_ASSERT(consumer->GetDeadLetterPolicy() == NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_MOVE);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->GetMaxProcessingAttempts(), 5);
+    }
+}
+
 Y_UNIT_TEST(ReplicationConfigWaitsForMinimumPartitionCount) {
     TTestContext tc;
     tc.Prepare();

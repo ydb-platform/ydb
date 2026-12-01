@@ -7,10 +7,10 @@
 ```yql
 ALTER TABLE `<table_name>`
   ADD INDEX `<index_name>`
-    [GLOBAL|LOCAL]
-    [UNIQUE]
-    [SYNC|ASYNC]
-    [USING <index_type>]
+    { GLOBAL [SYNC | ASYNC]
+    | GLOBAL UNIQUE [SYNC]
+    | GLOBAL [SYNC] USING <index_type>
+    | LOCAL USING <index_type> }
     ON ( <index_columns> )
     [COVER ( <cover_columns> )]
     [WITH ( <parameter_name> = <parameter_value>[, ...])]

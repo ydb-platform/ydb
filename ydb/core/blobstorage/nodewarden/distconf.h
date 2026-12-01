@@ -110,6 +110,7 @@ namespace NKikimr::NStorage {
                EvScatterTaskTimeout,
                EvUpdateBridgeFeatureRequirement,
                EvHalt,
+               EvFailoverQueued,
             };
 
             struct TEvUpdateBridgeFeatureRequirement

@@ -722,7 +722,7 @@ namespace NKikimr::NStorage {
             },
             [&](TProposeConfig&) {
                 if (status != TResult::OK && InvokePipelineGeneration == Self->InvokePipelineGeneration &&
-                        !(Self->IsBridged() && Self->InvokeQ.size() > 1)) {
+                        !Self->ShouldYieldToFailover(SelfId())) {
                     // we were asked to commit config, but error has occured
                     Y_ABORT_UNLESS(errorReason);
                     switchToError.emplace(*errorReason);
@@ -820,6 +820,7 @@ namespace NKikimr::NStorage {
         try {
             STRICT_STFUNC_BODY(
                 cFunc(TEvPrivate::EvExecuteQuery, HandleExecuteQuery);
+                cFunc(TEvPrivate::EvFailoverQueued, YieldIfValidatingReplace);
                 hFunc(TEvPrivate::TEvAbortQuery, Handle);
                 hFunc(TEvNodeConfigInvokeOnRootResult, Handle);
                 hFunc(TEvNodeConfigGather, Handle);
@@ -1126,10 +1127,14 @@ namespace NKikimr::NStorage {
         queue.insert(pos, TInvokeOperation{actorId, kind});
         if (start) {
             TActivationContext::Send(new IEventHandle(TEvPrivate::EvExecuteQuery, 0, actorId, {}, nullptr, 0));
-        } else if (!deferExecution && kind == EKind::Failover && CurrentProposition &&
-                ShouldYieldToFailover(CurrentProposition->ActorId) && queue[1].ActorId == actorId) {
-            const auto& command = std::get<TInvokeExternalOperation>(handler->Query).Command.GetSwitchBridgeClusterState();
-            ExpireScatterTask(CurrentProposition->ScatterCookie, false, &command.GetNewClusterState());
+        } else if (!deferExecution && kind == EKind::Failover &&
+                ShouldYieldToFailover(queue.front().ActorId) && queue[1].ActorId == actorId) {
+            if (CurrentProposition) {
+                const auto& command = std::get<TInvokeExternalOperation>(handler->Query).Command.GetSwitchBridgeClusterState();
+                ExpireScatterTask(CurrentProposition->ScatterCookie, false, &command.GetNewClusterState());
+            } else {
+                TActivationContext::Send(new IEventHandle(TEvPrivate::EvFailoverQueued, 0, queue.front().ActorId, SelfId(), nullptr, 0));
+            }
         }
     }
 

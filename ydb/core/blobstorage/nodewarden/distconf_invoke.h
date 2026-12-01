@@ -213,6 +213,7 @@ namespace NKikimr::NStorage {
         void FinishConfigChange();
         void CollectCommittedConfig();
         void TryEnableDistconf();
+        void YieldIfValidatingReplace() const;
         void ConnectToController();
         void Handle(TEvTabletPipe::TEvClientConnected::TPtr ev);
         void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev);

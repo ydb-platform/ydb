@@ -8444,6 +8444,57 @@ selector_config: []
         CheckBridgeFencesOldQuorum(EBridgeRecoveryCollect::PartialWithoutProposal);
     }
 
+    Y_UNIT_TEST(BridgeFailoverInterruptsReplaceValidation) {
+        TCommitConfirmationFixture fixture(true, 8);
+        fixture.Config = MakeBridgeStorageConfig();
+        fixture.State.RequiredRootNodeId = 1;
+        auto& runtime = fixture.Runtime;
+        auto& bridge = runtime.GetAppDataBridgeConfig();
+        bridge.AddPiles()->SetName("pile0");
+        bridge.AddPiles()->SetName("pile1");
+        for (const auto& node : fixture.Config.GetAllNodes()) {
+            *fixture.Metadata(node.GetNodeId()).MutableCommittedStorageConfig() = fixture.Config;
+        }
+
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        TActorId replaceEdge, failoverEdge;
+        std::optional<TResult> replaceResponse, failoverResponse;
+        std::vector<std::unique_ptr<IEventHandle>> validationReplies;
+        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (replaceEdge && !replaceResponse && ev->Sender == replaceEdge &&
+                    ev->GetTypeRewrite() == TEvBlobStorage::TEvControllerDistconfResponse::EventType) {
+                validationReplies.push_back(std::move(ev));
+                return false;
+            }
+            return !HandleReplaceEvent(runtime, nodeId, *ev, replaceEdge, replaceResponse) &&
+                !(failoverEdge && CaptureInvokeResult(*ev, failoverEdge, failoverResponse));
+        };
+        Y_DEFER { runtime.FilterFunction = {}; };
+        fixture.Start(false, &bridge);
+        const auto root = fixture.Root();
+        replaceEdge = runtime.AllocateEdgeActor(1);
+        const TString settings = "  bridge_config:\n    piles: [{name: pile0}, {name: pile1}]\n  log_config: {default_level: 5}\n";
+        auto replace = fixture.MakeReplaceRequest(0, "mirror-3-dc", settings);
+        runtime.Send(new IEventHandle(root, replaceEdge, replace.release()), 1);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return !validationReplies.empty(); }));
+
+        auto failover = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        auto* target = failover->Record.MutableSwitchBridgeClusterState()->MutableNewClusterState();
+        *target = fixture.Config.GetClusterState();
+        target->SetGeneration(target->GetGeneration() + 1);
+        target->SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
+        failoverEdge = runtime.AllocateEdgeActor(1);
+        runtime.Send(new IEventHandle(root, failoverEdge, failover.release()), 1);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return replaceResponse && failoverResponse; }, TDuration::Seconds(5)));
+        UNIT_ASSERT_C(replaceResponse->GetStatus() == TResult::RACE, replaceResponse->DebugString());
+        UNIT_ASSERT_C(failoverResponse->GetStatus() == TResult::OK, failoverResponse->DebugString());
+        const auto winner = fixture.Metadata(1).GetCommittedStorageConfig();
+        UNIT_ASSERT_VALUES_EQUAL(winner.GetPrevConfig().GetFingerprint(), fixture.Config.GetFingerprint());
+        UNIT_ASSERT(winner.GetClusterState().GetPerPileState(1) == NKikimrBridge::TClusterState::DISCONNECTED);
+        ReplayDelayedEvents(runtime, validationReplies);
+        CheckDurableConfigConverges(fixture, winner);
+    }
+
     Y_UNIT_TEST(BridgeFailoverRecoversCommitted) {
         TCommitConfirmationFixture fixture(true, 8);
         fixture.Config = MakeBridgeStorageConfig();
@@ -8509,10 +8560,10 @@ selector_config: []
         }));
     }
 
-    enum class EStalledProposal { Replace, Rejoin, ReplaceWithQuorum };
+    enum class EStalledProposal { Replace, Rejoin, RejoinWithQueryOnly, ReplaceWithQuorum };
 
-    void CheckFailoverAfterStalledProposal(EStalledProposal scenario) {
-        const bool rejoining = scenario == EStalledProposal::Rejoin;
+    void CheckStalledBridgeProposal(EStalledProposal scenario) {
+        const bool rejoining = scenario == EStalledProposal::Rejoin || scenario == EStalledProposal::RejoinWithQueryOnly;
         const bool hasQuorum = scenario == EStalledProposal::ReplaceWithQuorum;
         TCommitConfirmationFixture fixture(true, 8);
         fixture.Config = MakeBridgeStorageConfig();
@@ -8600,16 +8651,25 @@ selector_config: []
                 NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
         }
 
+        client = runtime.AllocateEdgeActor(1);
+        auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        query->Record.MutableQueryConfig();
+        runtime.Send(new IEventHandle(root, client, query.release(), 0, 1), 1);
+        if (scenario == EStalledProposal::RejoinWithQueryOnly) {
+            UNIT_ASSERT(SimUntil(runtime, [&] { return !replies.empty(); }));
+            const auto& result = replies.front().second;
+            UNIT_ASSERT_C(result.GetStatus() == TResult::RACE, result.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "no quorum for ProposedStorageConfig");
+            UNIT_ASSERT(!QueryKeeper(runtime, root, true).HasScepter());
+            return;
+        }
+
         auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         auto* target = request->Record.MutableSwitchBridgeClusterState()->MutableNewClusterState();
         *target = fixture.Config.GetClusterState();
         target->SetGeneration(target->GetGeneration() + 1);
         target->SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
         const auto oldProposal = fixture.Metadata(1).GetProposedStorageConfig();
-        client = runtime.AllocateEdgeActor(1);
-        auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-        query->Record.MutableQueryConfig();
-        runtime.Send(new IEventHandle(root, client, query.release(), 0, 1), 1);
         auto invalid = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         invalid->Record = request->Record;
         invalid->Record.MutableSwitchBridgeClusterState()->SetExpectedGeneration(0);
@@ -8654,15 +8714,19 @@ selector_config: []
     }
 
     Y_UNIT_TEST(BridgeFailoverCompletesAfterStalledReplace) {
-        CheckFailoverAfterStalledProposal(EStalledProposal::Replace);
+        CheckStalledBridgeProposal(EStalledProposal::Replace);
     }
 
     Y_UNIT_TEST(BridgeFailoverCompletesAfterStalledRejoin) {
-        CheckFailoverAfterStalledProposal(EStalledProposal::Rejoin);
+        CheckStalledBridgeProposal(EStalledProposal::Rejoin);
+    }
+
+    Y_UNIT_TEST(BridgeQueryConfigKeepsFailedRejoinBackoff) {
+        CheckStalledBridgeProposal(EStalledProposal::RejoinWithQueryOnly);
     }
 
     Y_UNIT_TEST(BridgeFailoverPreservesInterruptedReplaceWithQuorum) {
-        CheckFailoverAfterStalledProposal(EStalledProposal::ReplaceWithQuorum);
+        CheckStalledBridgeProposal(EStalledProposal::ReplaceWithQuorum);
     }
 
     Y_UNIT_TEST(BridgeFailoverRecoversPossiblyChosenProposalWithoutScepter) {

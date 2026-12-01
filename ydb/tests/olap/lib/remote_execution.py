@@ -35,6 +35,11 @@ class ExecutionResult(NamedTuple):
     exit_code: Optional[int] = None
 
 
+def _execute_process(command, **options):
+    # The standalone table loader uses the same helpers outside the test runtime.
+    return yatest.common.execute(command, check_sanitizer=False, collect_cores=False, **options)
+
+
 class RemoteExecutor:
     """Класс для выполнения команд на удаленных хостах и localhost"""
 
@@ -257,7 +262,7 @@ class RemoteExecutor:
 
             full_cmd = cmd
             try:
-                execution = yatest.common.execute(
+                execution = _execute_process(
                     full_cmd,
                     wait=True,
                     check_exit_code=False,
@@ -311,7 +316,7 @@ class RemoteExecutor:
             full_cmd = ssh_cmd + ['--', host, shlex.join(cmd) if isinstance(cmd, list) else cmd]
 
             try:
-                execution = yatest.common.execute(
+                execution = _execute_process(
                     full_cmd,
                     wait=True,
                     check_exit_code=False,
@@ -516,7 +521,7 @@ def _scp(local_path: str, host: str, remote_path: str) -> None:
     user = os.getenv('SSH_USER')
     target = f'{user}@{target_host}' if user else target_host
     recursive = ['-r'] if os.path.isdir(local_path) else []
-    yatest.common.execute(['scp', *_ssh_options(), *recursive, '--', local_path, f'{target}:{remote_path}'])
+    _execute_process(['scp', *_ssh_options(), *recursive, '--', local_path, f'{target}:{remote_path}'])
 
 
 def deploy_binary(local_path: str, host: str, target_dir: str, make_executable: bool = True) -> dict:

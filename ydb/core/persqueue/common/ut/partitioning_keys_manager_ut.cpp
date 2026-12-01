@@ -126,6 +126,31 @@ Y_UNIT_TEST(ShouldSplitAtMedianKeyWhenCutAfterItIsNotMoreBalanced) {
     UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(splitKey), 20u);
 }
 
+Y_UNIT_TEST(ShouldSplitAtMedianKeyWhenNoKeyFollowsIt) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(10, 16, t0);
+    m.Add(20, 32, t0);
+
+    // when
+    const auto splitKey = m.GetSplitKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(splitKey), 20u);
+}
+
+Y_UNIT_TEST(ShouldReturnEmptySplitKeyWhenWindowIsEmpty) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+
+    // when
+    const auto splitKey = m.GetSplitKey(TInstant::Now());
+
+    // then
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(splitKey), 0u);
+}
+
 } // Y_UNIT_TEST_SUITE(TPartitioningKeysManagerCommonTest)
 
 } // namespace NKikimr::NPQ

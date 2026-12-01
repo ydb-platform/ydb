@@ -10,7 +10,6 @@
 #include <ydb/library/kll_median/dynamic_sketch.h>
 
 #include <deque>
-#include <optional>
 #include <random>
 
 namespace NKikimr::NPQ {
@@ -135,7 +134,7 @@ TKey TBasicPartitioningKeysManager<TKey>::GetSplitKey(TInstant now) {
     ui64 totalWeight = 0;
     ui64 weightBeforeMedian = 0;
     ui64 medianWeight = 0;
-    std::optional<TKey> keyAfterMedian;
+    const TKey* keyAfterMedian = nullptr;
     for (const auto& sketch : Sketches) {
         for (const auto& level : sketch.Sketch.GetLevels()) {
             for (const auto& key : level.Items) {
@@ -144,7 +143,7 @@ TKey TBasicPartitioningKeysManager<TKey>::GetSplitKey(TInstant now) {
                     weightBeforeMedian += level.Weight;
                 } else if (median < key) {
                     if (!keyAfterMedian || key < *keyAfterMedian) {
-                        keyAfterMedian = key;
+                        keyAfterMedian = &key;
                     }
                 } else {
                     medianWeight += level.Weight;
@@ -154,9 +153,9 @@ TKey TBasicPartitioningKeysManager<TKey>::GetSplitKey(TInstant now) {
     }
 
     const ui64 weightUpToMedian = weightBeforeMedian + medianWeight;
-    const ui64 largerPartBeforeMedian = Max(weightBeforeMedian, totalWeight - weightBeforeMedian);
-    const ui64 largerPartAfterMedian = Max(weightUpToMedian, totalWeight - weightUpToMedian);
-    if (keyAfterMedian && largerPartAfterMedian < largerPartBeforeMedian) {
+    const ui64 largerPartCutAtMedian = Max(weightBeforeMedian, totalWeight - weightBeforeMedian);
+    const ui64 largerPartCutAfterMedian = Max(weightUpToMedian, totalWeight - weightUpToMedian);
+    if (keyAfterMedian && largerPartCutAfterMedian < largerPartCutAtMedian) {
         return *keyAfterMedian;
     }
     return median;

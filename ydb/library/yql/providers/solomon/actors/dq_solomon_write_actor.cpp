@@ -147,8 +147,7 @@ public:
         if (!batch.empty()) {
             YQL_ENSURE(dataSize >= 0, "Negative input batch size");
             const auto rowCount = batch.RowCount();
-            i64 estimatedRowsSize = rowCount *
-                                    (1 + WriteParams.Shard.GetScheme().LabelsSize() + WriteParams.Shard.GetScheme().SensorsSize()) *
+            i64 estimatedRowsSize = rowCount * (1 + WriteParams.Shard.GetScheme().LabelsSize() + WriteParams.Shard.GetScheme().SensorsSize()) *
                                     sizeof(NUdf::TUnboxedValue);
             auto* pending = SendingBuffer.empty() ? nullptr : std::get_if<TPendingBatch>(&SendingBuffer.back());
             const auto sensorsPerRow = WriteParams.Shard.GetScheme().SensorsSize();

@@ -258,12 +258,11 @@ private:
 // The execution units are taken from the resource manager, the memory - from the compute scheduler
 class TSchedulerQueryQuotaManager final : public IQueryQuotaManager {
 public:
-    TSchedulerQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, NScheduler::TSchedulableMemoryPtr memory, ui64 taskMemory,
+    TSchedulerQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, NScheduler::TSchedulableMemoryPtr memory,
         bool enableTaskAwareMemoryAvailability)
         : IQueryQuotaManager(enableTaskAwareMemoryAvailability)
         , Tx(std::move(tx))
         , Memory(std::move(memory))
-        , TaskMemory(taskMemory)
     {
         Y_ABORT_UNLESS(Tx && Tx->ResourceManager && Tx->Counters);
     }
@@ -291,18 +290,17 @@ public:
             return result;
         }
 
-        const ui64 memory = externalMemory + executionUnits * TaskMemory;
-        if (!TryIncreaseUsage(memory, /* isOptional = */ false)) {
+        if (!TryIncreaseUsage(externalMemory, /* isOptional = */ false)) {
             Tx->ResourceManager->FreeResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
             Tx->Counters->RmNotEnoughMemory->Inc();
-            AckFailedAllocation(memory);
+            AckFailedAllocation(externalMemory);
             result.SetError(NKikimrKqp::TEvStartKqpTasksResponse::NOT_ENOUGH_MEMORY, TStringBuilder()
-                << "TxId: " << Tx->TxId << ". Not enough memory for query, requested: " << memory << ". " << MemoryConsumptionDetails());
+                << "TxId: " << Tx->TxId << ". Not enough memory for query, requested: " << externalMemory << ". " << MemoryConsumptionDetails());
             return result;
         }
 
-        if (Memory && memory + elasticMemory) {
-            Memory->IncreaseDemand(memory + elasticMemory);
+        if (Memory && externalMemory + elasticMemory) {
+            Memory->IncreaseDemand(externalMemory + elasticMemory);
         }
         ExecutionUnits.fetch_add(executionUnits);
         ExternalMemory.fetch_add(externalMemory);
@@ -324,10 +322,9 @@ public:
             ", %" PRIu64 " bytes of elastic memory of %" PRIu64,
             Tx->TxId, executionUnits, prevUnits, externalMemory, prevExternal, elasticMemory, prevElastic);
 
-        const ui64 memory = externalMemory + executionUnits * TaskMemory;
-        DecreaseUsage(memory);
-        if (Memory && memory + elasticMemory) {
-            Memory->DecreaseDemand(memory + elasticMemory);
+        DecreaseUsage(externalMemory);
+        if (Memory && externalMemory + elasticMemory) {
+            Memory->DecreaseDemand(externalMemory + elasticMemory);
         }
         Tx->Counters->RmExternalMemory->Sub(externalMemory);
         if (executionUnits) {
@@ -417,7 +414,7 @@ public:
 
         const ui64 externalMemory = ExternalMemory.load();
         const ui64 allocatedMemory = AllocatedMemory.load();
-        res << ", tx initially granted memory: " << HumanReadableSize(externalMemory + ExecutionUnits.load() * TaskMemory, SF_BYTES)
+        res << ", tx initially granted memory: " << HumanReadableSize(externalMemory, SF_BYTES)
             << ", tx expected elastic memory: " << HumanReadableSize(ElasticMemory.load(), SF_BYTES)
             << ", tx total memory allocations: " << HumanReadableSize(allocatedMemory > externalMemory ? allocatedMemory - externalMemory : 0, SF_BYTES)
             << ", tx largest successful memory allocation: " << HumanReadableSize(MaxAllocationSize.load(), SF_BYTES)
@@ -501,9 +498,6 @@ private:
 
     const TIntrusivePtr<NRm::TTxState> Tx;
     const NScheduler::TSchedulableMemoryPtr Memory;
-    // Fixed for the whole life of the tx, so that a config change between the allocation and the release doesn't
-    // break the accounting
-    const ui64 TaskMemory;
 
     // not returned yet
     std::atomic<ui64> ExecutionUnits = 0;
@@ -534,8 +528,8 @@ TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, b
 }
 
 TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, NScheduler::TSchedulableMemoryPtr memory,
-    ui64 taskMemory, bool enableTaskAwareMemoryAvailability) {
-    return std::make_shared<TSchedulerQueryQuotaManager>(std::move(tx), std::move(memory), taskMemory, enableTaskAwareMemoryAvailability);
+    bool enableTaskAwareMemoryAvailability) {
+    return std::make_shared<TSchedulerQueryQuotaManager>(std::move(tx), std::move(memory), enableTaskAwareMemoryAvailability);
 }
 
 // for CA/task, is NOT thread safe
@@ -933,7 +927,7 @@ public:
                 QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(ResourceManager_, txId, TInstant::Now(),
                     poolId, /* memoryPoolPercent */ 100.0, msg.GetDatabase(), CaFactory_->GetVerboseMemoryLimitException()),
                     NScheduler::CreateSchedulableMemory(query, databaseId, poolId, CaFactory_->ElasticMemoryPercent),
-                    CaFactory_->TaskMemory, CaFactory_->EnableTaskAwareMemoryAvailability.load());
+                    CaFactory_->EnableTaskAwareMemoryAvailability.load());
             } else {
                 QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(ResourceManager_, txId, TInstant::Now(),
                     poolId, msg.GetMemoryPoolPercent(),

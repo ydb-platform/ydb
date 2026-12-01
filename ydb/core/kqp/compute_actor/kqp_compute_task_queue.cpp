@@ -1,5 +1,6 @@
 #include "kqp_compute_task_queue.h"
 
+#include <util/system/spinlock.h>
 #include <util/system/yassert.h>
 
 #include <algorithm>
@@ -37,67 +38,90 @@ TKqpComputeTaskQueue::TKqpComputeTaskQueue(TWakeupFunc wakeup, TCounters counter
 
 void TKqpComputeTaskQueue::Enqueue(IKqpComputeRunPtr run) {
     Y_ABORT_UNLESS(run);
+    ui8 state = IKqpComputeRun::Created;
+    Y_ABORT_UNLESS(run->State.compare_exchange_strong(state, IKqpComputeRun::Queued), "a run is enqueued only once");
 
-    NActors::TActorId worker;
-    {
-        std::lock_guard lock(Mutex);
-        Items.push_back(TItem{std::move(run), TMonotonic::Now()});
-        if (!Parked.empty()) {
-            worker = Parked.front();
-            Parked.pop_front();
-        }
-    }
-
+    Pending.fetch_add(1);
     Inc(Counters.Enqueued);
     Inc(Counters.QueueSize);
-    if (worker) {
-        Inc(Counters.ParkedWorkers, -1);
-        Inc(Counters.Wakeups);
-        Wakeup(worker);
+
+    // the run must be visible before its token: whoever claims the token finds the run
+    Items.Enqueue(TItem{std::move(run), TMonotonic::Now()});
+    if (Tokens.fetch_add(1) >= 0) {
+        return;
     }
+
+    // there was a parked worker: hand the token off and wake it up
+    HandedOff.fetch_add(1);
+    NActors::TActorId worker;
+    // the worker has already registered itself in Tokens but may not have pushed its id yet, it's a few instructions
+    while (!Waiters.Dequeue(&worker)) {
+        SpinLockPause();
+    }
+    Inc(Counters.ParkedWorkers, -1);
+    Inc(Counters.Wakeups);
+    Wakeup(worker);
+}
+
+bool TKqpComputeTaskQueue::ClaimToken(const NActors::TActorId& worker) {
+    for (i64 handedOff = HandedOff.load(); handedOff > 0;) {
+        if (HandedOff.compare_exchange_weak(handedOff, handedOff - 1)) {
+            return true;
+        }
+    }
+    if (Tokens.fetch_sub(1) > 0) {
+        return true;
+    }
+
+    // registered as a waiter, the next Enqueue() takes the id and wakes the worker
+    Inc(Counters.ParkedWorkers);
+    Waiters.Enqueue(worker);
+    return false;
 }
 
 IKqpComputeRunPtr TKqpComputeTaskQueue::Take(const NActors::TActorId& worker) {
-    TItem item;
-    {
-        std::lock_guard lock(Mutex);
-        if (Items.empty()) {
-            Parked.push_back(worker);
-            Inc(Counters.ParkedWorkers);
-            return nullptr;
+    while (ClaimToken(worker)) {
+        TItem item;
+        // a token guarantees a run, it's in the queue already or is being pushed right now
+        while (!Items.Dequeue(&item)) {
+            SpinLockPause();
         }
-        item = std::move(Items.front());
-        Items.pop_front();
-    }
 
-    Inc(Counters.QueueSize, -1);
-    Inc(Counters.Runs);
-    Inc(Counters.WaitUs, (TMonotonic::Now() - item.EnqueuedAt).MicroSeconds());
-    return std::move(item.Run);
+        ui8 state = IKqpComputeRun::Queued;
+        if (!item.Run->State.compare_exchange_strong(state, IKqpComputeRun::Taken)) {
+            // cancelled, Cancel() has already updated the counters
+            Y_DEBUG_ABORT_UNLESS(state == IKqpComputeRun::Cancelled);
+            continue;
+        }
+
+        Pending.fetch_sub(1);
+        Inc(Counters.QueueSize, -1);
+        Inc(Counters.Runs);
+        Inc(Counters.WaitUs, (TMonotonic::Now() - item.EnqueuedAt).MicroSeconds());
+        return std::move(item.Run);
+    }
+    return nullptr;
 }
 
 bool TKqpComputeTaskQueue::Cancel(const IKqpComputeRunPtr& run) {
-    {
-        std::lock_guard lock(Mutex);
-        auto it = std::find_if(Items.begin(), Items.end(), [&](const TItem& item) { return item.Run == run; });
-        if (it == Items.end()) {
-            return false;
-        }
-        Items.erase(it);
+    Y_ABORT_UNLESS(run);
+    ui8 state = IKqpComputeRun::Queued;
+    if (!run->State.compare_exchange_strong(state, IKqpComputeRun::Cancelled)) {
+        return false;
     }
 
+    // the run stays in Items until a worker gets to it and drops it
+    Pending.fetch_sub(1);
     Inc(Counters.QueueSize, -1);
     return true;
 }
 
 size_t TKqpComputeTaskQueue::Size() const {
-    std::lock_guard lock(Mutex);
-    return Items.size();
+    return std::max<i64>(Pending.load(std::memory_order_relaxed), 0);
 }
 
 size_t TKqpComputeTaskQueue::ParkedCount() const {
-    std::lock_guard lock(Mutex);
-    return Parked.size();
+    return std::max<i64>(-Tokens.load(std::memory_order_relaxed), 0);
 }
 
 } // namespace NKikimr::NKqp::NComputeActor

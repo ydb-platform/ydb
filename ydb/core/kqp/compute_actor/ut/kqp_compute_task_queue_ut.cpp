@@ -76,7 +76,7 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
 
         UNIT_ASSERT(queue.Cancel(runs[1]));
         UNIT_ASSERT_VALUES_EQUAL(queue.Size(), 2);
-        // already removed
+        // already cancelled
         UNIT_ASSERT(!queue.Cancel(runs[1]));
 
         auto first = queue.Take(Worker(1));
@@ -173,6 +173,108 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
 
         UNIT_ASSERT_VALUES_EQUAL(executed.load(), Producers * RunsPerProducer);
         UNIT_ASSERT_VALUES_EQUAL(queue.Size(), 0);
+    }
+
+    Y_UNIT_TEST(ConcurrentEnqueueTakeCancel) {
+        // producers enqueue and cancel, workers take, park and get woken, all at once and many times over
+        constexpr ui32 Workers = 6;
+        constexpr ui32 Producers = 4;
+        constexpr ui32 Rounds = 50;
+        constexpr ui32 RunsPerRound = 500;
+
+        TVector<THolder<TAutoEvent>> events;
+        for (ui32 i = 0; i < Workers; ++i) {
+            events.emplace_back(MakeHolder<TAutoEvent>());
+        }
+        std::atomic<ui64> wakeups = 0;
+        TKqpComputeTaskQueue queue([&](const TActorId& worker) {
+            wakeups.fetch_add(1);
+            events[worker.LocalId() - 1]->Signal();
+        });
+
+        std::atomic<bool> stop = false;
+        TVector<std::thread> workers;
+        for (ui32 i = 0; i < Workers; ++i) {
+            workers.emplace_back([&, i] {
+                const auto self = Worker(i + 1);
+                while (!stop.load()) {
+                    while (auto run = queue.Take(self)) {
+                        run->Execute();
+                    }
+                    events[i]->WaitI();
+                }
+            });
+        }
+
+        for (ui32 round = 0; round < Rounds; ++round) {
+            TVector<std::atomic<ui32>> executed(Producers * RunsPerRound);
+            TVector<TVector<bool>> cancelled(Producers);
+            std::atomic<ui64> expected = 0;
+            std::atomic<ui64> done = 0;
+
+            TVector<std::thread> producers;
+            for (ui32 p = 0; p < Producers; ++p) {
+                cancelled[p].assign(RunsPerRound, false);
+                producers.emplace_back([&, p] {
+                    TVector<IKqpComputeRunPtr> runs;
+                    for (ui32 j = 0; j < RunsPerRound; ++j) {
+                        runs.push_back(MakeRun([&, p, j] {
+                            executed[p * RunsPerRound + j].fetch_add(1);
+                            done.fetch_add(1);
+                        }));
+                        queue.Enqueue(runs.back());
+                        // cancel some of the runs while the workers take the others
+                        if (j % 3 == 0) {
+                            const ui32 victim = j / 2;
+                            if (!cancelled[p][victim] && queue.Cancel(runs[victim])) {
+                                cancelled[p][victim] = true;
+                            }
+                        }
+                    }
+                    ui64 notCancelled = 0;
+                    for (ui32 j = 0; j < RunsPerRound; ++j) {
+                        notCancelled += !cancelled[p][j];
+                    }
+                    expected.fetch_add(notCancelled);
+                });
+            }
+            for (auto& t : producers) {
+                t.join();
+            }
+
+            // no timeout in the workers: a lost wakeup leaves runs behind and fails here
+            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+            while (done.load() < expected.load() && TInstant::Now() < deadline) {
+                Sleep(TDuration::MicroSeconds(100));
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(done.load(), expected.load(), "round " << round);
+
+            for (ui32 p = 0; p < Producers; ++p) {
+                for (ui32 j = 0; j < RunsPerRound; ++j) {
+                    // every run is executed exactly once, a cancelled one never
+                    UNIT_ASSERT_VALUES_EQUAL_C(executed[p * RunsPerRound + j].load(), cancelled[p][j] ? 0u : 1u,
+                        "round " << round << " producer " << p << " run " << j);
+                }
+            }
+
+            // the queue is drained: every worker ends up parked, none of them is parked while there is work
+            while (queue.ParkedCount() < Workers && TInstant::Now() < deadline) {
+                Sleep(TDuration::MicroSeconds(100));
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(queue.ParkedCount(), Workers, "round " << round);
+            UNIT_ASSERT_VALUES_EQUAL_C(queue.Size(), 0, "round " << round);
+        }
+
+        // a parked worker is woken at most once per parking
+        UNIT_ASSERT(wakeups.load() <= Rounds * Producers * RunsPerRound);
+
+        stop.store(true);
+        for (auto& e : events) {
+            e->Signal();
+        }
+        for (auto& t : workers) {
+            t.join();
+        }
     }
 
     Y_UNIT_TEST(OneWorkerRunsManyTasks) {

@@ -21,7 +21,9 @@ namespace {
 
 // One TaskRunner->Run() of a queued task, executed by an anonymous compute actor. The owner doesn't touch the task
 // runner, its allocator or its memory quota till TEvRunFinished, it also keeps them alive. A run that no worker has
-// taken yet can be cancelled by the owner (TKqpComputeTaskQueue::Cancel()), then nobody executes it.
+// taken yet can be cancelled by the owner (TKqpComputeTaskQueue::Cancel()), then nobody executes it. The queue drops a
+// cancelled run lazily on a worker thread, so the owner releases its references first (Release()). A run object is
+// queued only once, the next Run() of the task is a new object.
 class TKqpComputeRun : public NComputeActor::IKqpComputeRun {
 public:
     TKqpComputeRun(TIntrusivePtr<IDqTaskRunner> taskRunner, std::shared_ptr<NMiniKQL::TScopedAlloc> alloc,
@@ -49,6 +51,12 @@ public:
         TaskRunner.Reset();
         Alloc.reset();
         ActorSystem->Send(Owner, ev.Release());
+    }
+
+    // only for a cancelled run, on the owner's thread
+    void Release() {
+        TaskRunner.Reset();
+        Alloc.reset();
     }
 
 private:
@@ -235,6 +243,8 @@ void TKqpQueuedComputeActor::ProcessDeferred() {
             }
             RunInFlight = false;
             cancelled = true;
+            static_cast<TKqpComputeRun&>(*QueuedRun).Release();
+            QueuedRun.reset();
         }
 
         auto deferred = std::move(Deferred.front());
@@ -242,9 +252,8 @@ void TKqpQueuedComputeActor::ProcessDeferred() {
         ProcessEvent(deferred);
 
         if (cancelled && !PassedAway && !RunInFlight) {
-            // the task goes on (e.g. the timeout was re-armed), the cancelled run goes back to the queue
-            RunInFlight = true;
-            Queue->Enqueue(QueuedRun);
+            // the task goes on (e.g. the timeout was re-armed), the run is queued again as a new one
+            EnqueueRun();
         }
     }
 
@@ -301,6 +310,11 @@ void TKqpQueuedComputeActor::DoExecuteImpl() {
 void TKqpQueuedComputeActor::SubmitRun() {
     Y_ABORT_UNLESS(PendingSubmit && !RunInFlight);
     PendingSubmit = false;
+    EnqueueRun();
+}
+
+void TKqpQueuedComputeActor::EnqueueRun() {
+    Y_ABORT_UNLESS(!RunInFlight);
     RunInFlight = true;
     QueuedRun = std::make_shared<TKqpComputeRun>(TaskRunner, TBase::GetAllocatorPtr(),
         MemoryQuota ? MemoryQuota->GetOperatorQuota() : nullptr, TlsActivationContext->ActorSystem(), SelfId());

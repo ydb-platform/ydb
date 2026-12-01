@@ -66,6 +66,7 @@ private:
     void HandleRunFinished(TEvRunFinished::TPtr& ev);
 
     void SubmitRun();
+    void EnqueueRun();
 
     static bool IsTerminationEvent(NActors::IEventHandle& ev);
 

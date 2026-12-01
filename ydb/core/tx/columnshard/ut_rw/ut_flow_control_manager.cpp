@@ -363,25 +363,26 @@ void DisableShardWriteRetries(TTestBasicRuntime& runtime) {
 
 void InstallFakeShardWriteResponder(
     TTestBasicRuntime& runtime, std::optional<ui64> expectedTabletId, TFakeShardWriteResultFactory factory, bool* writeObserved = nullptr) {
-    runtime.SetEventFilter([expectedTabletId, writeObserved, factory = std::move(factory)](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
-        if (ev->GetTypeRewrite() == TEvPipeCache::TEvForward::EventType) {
-            const auto* forward = ev->Get<TEvPipeCache::TEvForward>();
-            const ui64 shardTabletId = forward->TabletId;
-            if ((!expectedTabletId || *expectedTabletId == shardTabletId) && forward->Ev &&
-                forward->Ev->Type() == NEvents::TDataEvents::TEvWrite::EventType) {
-                if (writeObserved) {
-                    *writeObserved = true;
+    runtime.SetEventFilter(
+        [expectedTabletId, writeObserved, factory = std::move(factory)](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvPipeCache::TEvForward::EventType) {
+                const auto* forward = ev->Get<TEvPipeCache::TEvForward>();
+                const ui64 shardTabletId = forward->TabletId;
+                if ((!expectedTabletId || *expectedTabletId == shardTabletId) && forward->Ev &&
+                    forward->Ev->Type() == NEvents::TDataEvents::TEvWrite::EventType) {
+                    if (writeObserved) {
+                        *writeObserved = true;
+                    }
+                    // Prefer a real node id so FCM tablet→node learning matches remoted service addressing.
+                    // Must use (nodeId, poolId, localId, hint) — TActorId(ui32, ui64) is the raw (x1,x2) ctor.
+                    const ui32 tabletNodeId = ev->Sender.NodeId() ? ev->Sender.NodeId() : rt.GetNodeId(0);
+                    rt.Schedule(new IEventHandle(ev->Sender, TActorId(tabletNodeId, 0, shardTabletId, 0), factory(shardTabletId).release()),
+                        TDuration::Zero());
+                    return true;
                 }
-                // Prefer a real node id so FCM tablet→node learning matches remoted service addressing.
-                // Must use (nodeId, poolId, localId, hint) — TActorId(ui32, ui64) is the raw (x1,x2) ctor.
-                const ui32 tabletNodeId = ev->Sender.NodeId() ? ev->Sender.NodeId() : rt.GetNodeId(0);
-                rt.Schedule(new IEventHandle(ev->Sender, TActorId(tabletNodeId, 0, shardTabletId, 0), factory(shardTabletId).release()),
-                    TDuration::Zero());
-                return true;
             }
-        }
-        return false;
-    });
+            return false;
+        });
 }
 
 void InstallFakeShardDeliveryProblem(TTestBasicRuntime& runtime, ui64 shardTabletId, bool* writeObserved = nullptr) {
@@ -418,8 +419,10 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         runtime.GetAppData().FeatureFlags.SetEnableCsOverloadsSubscriptionRetries(false);
         runtime.GetAppData().ColumnShardConfig.SetProxyMaxRetriesPerShard(1);
         env.EnableSchedulesForAllActors();
-        const auto requests = GetServiceCounters(runtime.GetDynamicCounters(0), "tablets")->GetSubgroup("subsystem", "columnshard")
-            ->GetSubgroup("module_id", "CSUpload")->GetCounter("Deriviative/Requests", true);
+        const auto requests = GetServiceCounters(runtime.GetDynamicCounters(0), "tablets")
+                                  ->GetSubgroup("subsystem", "columnshard")
+                                  ->GetSubgroup("module_id", "CSUpload")
+                                  ->GetCounter("Deriviative/Requests", true);
 
         env.DoLongTxWriteSameMailbox(env.BuildLongTxWrite(MakeNavigateWithSchemeError()));
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)env.WaitCompleted()->Get()->Status, Ydb::StatusIds::SCHEME_ERROR);
@@ -437,8 +440,8 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         });
         std::vector<uint64_t> ids(128);
         std::iota(ids.begin(), ids.end(), 0);
-        env.DoLongTxWriteSameMailbox(env.BuildLongTxWrite(
-            MakeNavigateForColumnShards({ first, second }), MakeTestBatch<arrow::UInt64Type>({ "id" }, ids)));
+        env.DoLongTxWriteSameMailbox(
+            env.BuildLongTxWrite(MakeNavigateForColumnShards({ first, second }), MakeTestBatch<arrow::UInt64Type>({ "id" }, ids)));
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)env.WaitCompleted()->Get()->Status, Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(attempts[first], 2);
         UNIT_ASSERT_VALUES_EQUAL(attempts[second], 1);

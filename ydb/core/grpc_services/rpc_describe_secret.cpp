@@ -34,6 +34,7 @@ public:
 
         auto& root = request->ResultSet.emplace_back();
         root.Path = NKikimr::SplitPath(request->DatabaseName);
+        // Approximate IsDatabaseAdmin with the CreateDatabase and DropDatabase permissions on the root.
         root.Access = NACLib::GenericManage;
 
         auto& secret = request->ResultSet.emplace_back();

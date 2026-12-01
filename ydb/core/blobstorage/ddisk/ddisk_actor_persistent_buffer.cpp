@@ -1893,8 +1893,8 @@ namespace NKikimr::NDDisk {
 
     TRope TDDiskActor::TPersistentBufferDiskOperationInFlight::TRecord::JoinData(ui32 sectorSize) {
         Y_ABORT_UNLESS(DataParts.size() == PartsCount && PartsCount > 0);
-        // Part cookies are allocated in ascending sector order, so appending each next part keeps the
-        // fragments in their on-disk range order.
+        // Part cookies are allocated in the order of the record's Sectors, which is the order of its data,
+        // so appending each next part in cookie order restores the payload.
         while (DataParts.size() > 1) {
             auto first = DataParts.begin();
             auto second = std::next(first);

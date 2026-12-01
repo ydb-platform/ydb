@@ -2636,6 +2636,8 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
 
         TTestContext ctx;
         NDDisk::TPersistentBufferFormat pbFormat{256, PersistentBufferChunks, BlockSize, 8, 5000, 16 * 1024 * 1024};
+        // Erase records one by one through the slow path, and keep the allocator from reserving
+        // sectors or adding chunks: the test needs the small persistent buffer to become full.
         pbFormat.EnableFastErases = false;
         pbFormat.MinFreeSectorsReserve = 0;
         pbFormat.PreallocateFreeSpaceThresholdPercent = 0;
@@ -2660,7 +2662,7 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         // lsn + 4, lsn + 8 and so on.
         for (ui64 lsn = 1; lsn <= FillerCount; ++lsn) {
             writeRecord(lsn, 100 + lsn,
-                MakeData(static_cast<char>('a' + lsn % 26), FillerDataSectors * BlockSize));
+                MakeData('F', FillerDataSectors * BlockSize));
         }
 
         // Erase every other record of each chunk. This leaves separated free ranges that are
@@ -2686,9 +2688,7 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         const NDDisk::TBlockSelector selector{1, 0, static_cast<ui32>(payload.size())};
         writeRecord(lsn, selector.VChunkIndex, payload);
 
-        // Evict the record from the in-memory cache so that the read goes to disk.
-        writeRecord(lsn + 1, 2, MakeData('E', BlockSize));
-
+        // The record is larger than the in-memory cache limit, so it is already evicted and the read goes to disk.
         SendToDDisk(ctx, disk.PBServiceId,
             new NDDisk::TEvReadPersistentBuffer(creds, selector, lsn, 1, {true}));
         auto readResult =

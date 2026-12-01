@@ -209,7 +209,11 @@ bool NeedCollectDiagnostics(const Ydb::Query::ExecuteQueryRequest& req) {
 // The finish callback reports transport completion, without identifying whether
 // it was cancellation, a deadline or another transport outcome.
 struct TEvRpcFinishObserved : TEventLocal<TEvRpcFinishObserved, EventSpaceBegin(TEvents::ES_PRIVATE)> {
-    const TMonotonic ObservedAt = TMonotonic::Now();
+    explicit TEvRpcFinishObserved(bool tracing)
+        : ObservedAt(tracing ? TMonotonic::Now() : TMonotonic())
+    {}
+
+    const TMonotonic ObservedAt;
 };
 
 class TExecuteQueryRPC : public TActorBootstrapped<TExecuteQueryRPC> {
@@ -237,9 +241,15 @@ public:
         auto selfId = this->SelfId();
         auto as = TActivationContext::ActorSystem();
 
-        Request_->SetFinishAction([selfId, as]() {
-            as->Send(selfId, new TEvRpcFinishObserved());
-        });
+        if (Span_) {
+            Request_->SetFinishAction([selfId, as]() {
+                as->Send(selfId, new TEvRpcFinishObserved(true));
+            });
+        } else {
+            Request_->SetFinishAction([selfId, as]() {
+                as->Send(selfId, new TEvRpcFinishObserved(false));
+            });
+        }
 
         Request_->SetStreamingNotify([selfId, as](size_t left) {
             as->Send(selfId, new TRpcServices::TEvGrpcNextReply(left));
@@ -351,12 +361,14 @@ private:
     }
 
     void Handle(TEvRpcFinishObserved::TPtr& ev, const TActorContext& ctx) {
-        FinishObserved_ = true;
-        Span_.Attribute("ydb.rpc.finish_origin", TString("unknown"));
-        Span_.Event("RPC finish callback observed", {
-            {"callback_monotonic_us", static_cast<i64>(ev->Get()->ObservedAt.MicroSeconds())},
-            {"handler_delay_us", static_cast<i64>((TMonotonic::Now() - ev->Get()->ObservedAt).MicroSeconds())},
-        });
+        if (Span_) {
+            FinishObserved_ = true;
+            Span_.Attribute("ydb.rpc.finish_origin", TString("unknown"));
+            Span_.Event("RPC finish callback observed", {
+                {"callback_monotonic_us", static_cast<i64>(ev->Get()->ObservedAt.MicroSeconds())},
+                {"handler_delay_us", static_cast<i64>((TMonotonic::Now() - ev->Get()->ObservedAt).MicroSeconds())},
+            });
+        }
         HandleClientLost(ctx);
     }
 
@@ -573,6 +585,9 @@ private:
     }
 
     void TraceResponseFinish(Ydb::StatusIds::StatusCode status) {
+        if (!Span_) {
+            return;
+        }
         Span_.Attribute("ydb.rpc.finish_callback_observed", FinishObserved_);
         Span_.Attribute("ydb.rpc.response_status", static_cast<i64>(status));
         // This is the handoff to gRPC, not proof that the client received it.

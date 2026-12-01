@@ -75,6 +75,7 @@ PEERDIR(
     ydb/core/keyvalue
     ydb/core/kqp
     ydb/core/kqp/common/dynamic_function_registry
+    ydb/core/kqp/common/shutdown
     ydb/core/kqp/common/warmup
     ydb/core/kqp/federated_query/actors
     ydb/core/kqp/rm_service

@@ -5,6 +5,7 @@
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/persqueue/pqrb/mirror_describer_factory.h>
 #include <ydb/core/persqueue/pqrb/mirror_describer.h>
+#include <ydb/core/persqueue/pqrb/partition_scale_manager.h>
 #include <ydb/core/persqueue/pqrb/partition_scale_request.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -42,6 +43,7 @@ Y_UNIT_TEST_SUITE(TPqrbScaleRequest) {
 Y_UNIT_TEST(ReplicationConfigPreservesLocalReplicateOffsets) {
     TTestContext tc;
     tc.Prepare();
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
     tc.Runtime->SetScheduledLimit(10000);
     PQTabletPrepare({}, {}, tc);
     const auto streaming = NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_STREAMING;
@@ -82,6 +84,7 @@ Y_UNIT_TEST(ReplicationConfigPreservesLocalReplicateOffsets) {
 Y_UNIT_TEST(ReplicationConfigMapsDlqPathsToDestinationDatabase) {
     TTestContext tc;
     tc.Prepare();
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
     tc.Runtime->SetScheduledLimit(10000);
     PQTabletPrepare({}, {}, tc);
     SendBalancerUpdate(tc, TBalancerUpdate{
@@ -135,9 +138,91 @@ Y_UNIT_TEST(ReplicationConfigMapsDlqPathsToDestinationDatabase) {
     }
 }
 
+Y_UNIT_TEST(ReplicationConfigCreatesFixedRootPartitions) {
+    for (const ui32 snapshotPartition : {0, 2}) {
+        TTestContext tc;
+        tc.Prepare();
+        tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
+        tc.Runtime->SetScheduledLimit(10000);
+        PQTabletPrepare({}, {}, tc);
+        SendBalancerUpdate(tc, TBalancerUpdate{
+            .Partitions = {{0, {tc.TabletId, 1}}, {1, {tc.TabletId, 2}}},
+            .MirrorFrom = NKikimrPQ::TMirrorPartitionConfig{},
+        });
+        NotifyDatabasePath(tc);
+
+        TProposeCapture captured;
+        InstallProposeCapture(tc, captured);
+        auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+        auto* config = request->Record.MutableTabletConfig();
+        config->SetVersion(7);
+        config->MutablePartitionConfig()->SetTotalPartitions(3);
+        config->MutablePartitionConfig()->SetLifetimeSeconds(3600);
+        // Both an unaffected shard and the new root's shard must trigger the same topology alter.
+        config->AddPartitions()->SetPartitionId(snapshotPartition);
+        config->AddAllPartitions()->SetPartitionId(snapshotPartition);
+        if (snapshotPartition == 2) {
+            auto* strategy = config->MutablePartitionStrategy();
+            strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
+            strategy->SetMinPartitionCount(3);
+            strategy->SetMaxPartitionCount(3);
+        }
+        ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+        WaitProposes(tc, captured);
+        UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+        const auto& group = captured.Records.front().GetTransaction().GetModifyScheme().GetAlterPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(group.GetTotalGroupCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(group.SplitSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(group.MergeSize(), 0);
+        const auto& prepared = group.GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedConfigVersion(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), 3600);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.PartitionIdsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.PartitionsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.AllPartitionsSize(), 0);
+
+        // SchemeShard delivers the new roots and applied version together before completion.
+        SendBalancerUpdate(tc, TBalancerUpdate{
+            .Partitions = {{0, {tc.TabletId, 1}}, {1, {tc.TabletId, 2}}, {2, {tc.TabletId, 3}}},
+            .MirrorFrom = NKikimrPQ::TMirrorPartitionConfig{},
+            .ReplicatedConfigVersion = 7,
+        });
+        ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
+            new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+        DispatchFor(tc);
+        UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+    }
+}
+
+Y_UNIT_TEST(ReplicationConfigDoesNotShrinkFixedRootPartitions) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
+    tc.Runtime->SetScheduledLimit(10000);
+    PQTabletPrepare({}, {}, tc);
+    SendBalancerUpdate(tc, TBalancerUpdate{
+        .Partitions = {{0, {tc.TabletId, 1}}, {1, {tc.TabletId, 2}}},
+        .MirrorFrom = NKikimrPQ::TMirrorPartitionConfig{},
+    });
+    NotifyDatabasePath(tc);
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+    auto* config = request->Record.MutableTabletConfig();
+    config->SetVersion(1);
+    config->MutablePartitionConfig()->SetTotalPartitions(1);
+    config->AddPartitions()->SetPartitionId(0);
+    ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+    WaitProposes(tc, captured);
+    UNIT_ASSERT(!captured.Records.front().GetTransaction().GetModifyScheme()
+        .GetAlterPersQueueGroup().HasTotalGroupCount());
+}
+
 Y_UNIT_TEST(ReplicationConfigWaitsForMinimumPartitionCount) {
     TTestContext tc;
     tc.Prepare();
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
     tc.Runtime->SetScheduledLimit(10000);
     PQTabletPrepare({}, {}, tc);
     tc.Runtime->GetAppData(0).FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
@@ -155,6 +240,7 @@ Y_UNIT_TEST(ReplicationConfigWaitsForMinimumPartitionCount) {
     auto* config = request->Record.MutableTabletConfig();
     config->SetVersion(1);
     // An unaffected source shard reports only its own part of the graph.
+    config->MutablePartitionConfig()->SetTotalPartitions(3);
     config->AddPartitions()->SetPartitionId(1);
     config->AddAllPartitions()->SetPartitionId(1);
     auto* strategy = config->MutablePartitionStrategy();
@@ -173,6 +259,8 @@ Y_UNIT_TEST(ReplicationConfigWaitsForMinimumPartitionCount) {
     });
     WaitProposes(tc, captured);
     UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+    UNIT_ASSERT(!captured.Records.front().GetTransaction().GetModifyScheme()
+        .GetAlterPersQueueGroup().HasTotalGroupCount());
     const auto& prepared = captured.Records.front().GetTransaction().GetModifyScheme()
         .GetAlterPersQueueGroup().GetPQTabletConfig();
     UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionStrategy().GetMinPartitionCount(), 3);
@@ -183,6 +271,7 @@ Y_UNIT_TEST(ReplicationConfigSupersedesRejectedSnapshotWithNewestReadyVersion) {
     for (const bool newestReady : {false, true}) {
         TTestContext tc;
         tc.Prepare();
+        tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
         tc.Runtime->SetScheduledLimit(10000);
         PQTabletPrepare({}, {}, tc);
         SendBalancerUpdate(tc, TBalancerUpdate{
@@ -244,6 +333,7 @@ Y_UNIT_TEST(ReplicationConfigQueueIsClearedWhenMirrorIsDetached) {
     for (const bool inBackoff : {false, true}) {
         TTestContext tc;
         tc.Prepare();
+        tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
         tc.Runtime->SetScheduledLimit(10000);
         PQTabletPrepare({}, {}, tc);
         const auto updateMirror = [&](bool enabled) {
@@ -300,9 +390,83 @@ Y_UNIT_TEST(ReplicationConfigQueueIsClearedWhenMirrorIsDetached) {
     }
 }
 
+Y_UNIT_TEST(ReplicationConfigQueueIsClearedWhenDisabledByFlag) {
+    for (const bool disableDestination : {false, true}) {
+        for (const bool inBackoff : {false, true}) {
+            TTestContext tc;
+            tc.Prepare();
+            auto& flags = tc.Runtime->GetAppData(0).FeatureFlags;
+            flags.SetEnableTopicSchemaReplication(true);
+            flags.SetEnableDstTopicReplicationDisabled(false);
+            tc.Runtime->SetScheduledLimit(10000);
+            PQTabletPrepare({}, {}, tc);
+            SendBalancerUpdate(tc, TBalancerUpdate{
+                .Partitions = {{0, {tc.TabletId, 1}}},
+                .MirrorFrom = NKikimrPQ::TMirrorPartitionConfig{},
+            });
+            NotifyDatabasePath(tc);
+
+            TProposeCapture captured;
+            InstallProposeCapture(tc, captured);
+            const auto sendConfig = [&](ui64 version) {
+                auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+                auto* config = request->Record.MutableTabletConfig();
+                config->SetVersion(version);
+                config->AddPartitions()->SetPartitionId(0);
+                config->MutablePartitionConfig()->SetLifetimeSeconds(3600);
+                ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+            };
+            const auto retry = [&] {
+                ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
+                    new TEvents::TEvWakeup(TPartitionScaleManager::TRY_SCALE_REQUEST_WAKE_UP_TAG));
+                DispatchFor(tc);
+            };
+            sendConfig(1);
+            WaitProposes(tc, captured);
+            sendConfig(2);
+            DispatchFor(tc);
+            UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+            if (inBackoff) {
+                ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
+                    new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecError));
+                DispatchFor(tc);
+            }
+
+            // Failover keeps MirrorFrom installed; either flag must still stop queued alters.
+            if (disableDestination) {
+                flags.SetEnableDstTopicReplicationDisabled(true);
+            } else {
+                flags.SetEnableTopicSchemaReplication(false);
+            }
+            if (!inBackoff) {
+                ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
+                    new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+                DispatchFor(tc);
+            }
+            tc.Runtime->AdvanceCurrentTime(TDuration::Seconds(2));
+            retry();
+            UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+            sendConfig(3);
+            DispatchFor(tc);
+            UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+
+            // Re-enabling replication must not revive discarded snapshots.
+            flags.SetEnableDstTopicReplicationDisabled(false);
+            flags.SetEnableTopicSchemaReplication(true);
+            retry();
+            UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+            sendConfig(4);
+            WaitProposes(tc, captured, 2);
+            UNIT_ASSERT_VALUES_EQUAL(captured.Records.back().GetTransaction().GetModifyScheme()
+                .GetAlterPersQueueGroup().GetPQTabletConfig().GetReplicatedConfigVersion(), 4);
+        }
+    }
+}
+
 Y_UNIT_TEST(ReplicationConfigRaisesMaximumBeforePendingSplit) {
     TTestContext tc;
     tc.Prepare();
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
     tc.Runtime->SetScheduledLimit(10000);
     PQTabletPrepare({}, {}, tc);
     // Topology is supplied by the test; no source connection is needed.
@@ -410,6 +574,7 @@ Y_UNIT_TEST(ReplicationConfigRaisesMaximumBeforePendingSplit) {
 Y_UNIT_TEST(ReplicationConfigRequestDoesNotContainTopology) {
     TTestContext tc;
     tc.Prepare();
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
     tc.Runtime->SetScheduledLimit(10000);
     PQTabletPrepare({}, {}, tc);
     SendBalancerUpdate(tc, TBalancerUpdate{

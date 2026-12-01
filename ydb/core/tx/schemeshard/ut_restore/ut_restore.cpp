@@ -8345,7 +8345,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         ImportSkipsChangefeed(ReplicationFeedWithOmitBackupAttrs(), EnableDataShardDirectPartImport, true);
     }
 
-    void ExportSkipsChangefeed(const TAttrs& attrs, bool enableDataShardDirectPartImport, bool removeOmitBackup = false, bool keyRangeHeartbeats = false) {
+    void ExportSkipsChangefeed(const TAttrs& attrs, bool enableDataShardDirectPartImport, bool removeOmitBackup = false, bool keyRangePartitioning = false) {
         TPortManager portManager;
         const ui16 port = portManager.GetPort();
 
@@ -8357,7 +8357,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(true);
-        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangeHeartbeats(keyRangeHeartbeats);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(keyRangePartitioning);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -8386,12 +8386,12 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             }
             RetentionPeriodSeconds: 1
         )", AsyncReplicationChangefeedName.data(), CdcStreamAttrsProto(attrs).c_str(),
-            keyRangeHeartbeats ? "VirtualTimestamps: true ResolvedTimestampsIntervalMs: 1000" : ""));
+            keyRangePartitioning ? "VirtualTimestamps: true ResolvedTimestampsIntervalMs: 1000" : ""));
         env.TestWaitNotification(runtime, txId);
 
-        if (keyRangeHeartbeats) {
+        if (keyRangePartitioning) {
             TestDescribeResult(DescribePrivatePath(runtime, TStringBuilder() << "/MyRoot/Original/" << AsyncReplicationChangefeedName), {
-                NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
+                NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
             });
         }
 

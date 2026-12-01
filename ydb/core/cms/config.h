@@ -287,8 +287,8 @@ struct TCmsConfig {
     TDuration StateStorageRestartCooldown;
     NKikimrCms::TLimits TenantLimits;
     NKikimrCms::TLimits ClusterLimits;
-    bool HostEvictionAllowStaticToRemain = false;
-    bool HostEvictionWaitForDonorRelease = false;
+    bool HostDrainAllowStaticToRemain = false;
+    bool HostDrainWaitForDonorRelease = false;
     TCmsSentinelConfig SentinelConfig;
     TCmsLogConfig LogConfig;
 
@@ -308,8 +308,8 @@ struct TCmsConfig {
         config.SetStateStorageRestartCooldown(StateStorageRestartCooldown.GetValue());
         config.MutableTenantLimits()->CopyFrom(TenantLimits);
         config.MutableClusterLimits()->CopyFrom(ClusterLimits);
-        config.SetHostEvictionAllowStaticToRemain(HostEvictionAllowStaticToRemain);
-        config.SetHostEvictionWaitForDonorRelease(HostEvictionWaitForDonorRelease);
+        config.SetHostDrainAllowStaticToRemain(HostDrainAllowStaticToRemain);
+        config.SetHostDrainWaitForDonorRelease(HostDrainWaitForDonorRelease);
         SentinelConfig.Serialize(*config.MutableSentinelConfig());
         LogConfig.Serialize(*config.MutableLogConfig());
     }
@@ -322,8 +322,8 @@ struct TCmsConfig {
         StateStorageRestartCooldown = TDuration::MicroSeconds(config.GetStateStorageRestartCooldown());
         TenantLimits.CopyFrom(config.GetTenantLimits());
         ClusterLimits.CopyFrom(config.GetClusterLimits());
-        HostEvictionAllowStaticToRemain = config.GetHostEvictionAllowStaticToRemain();
-        HostEvictionWaitForDonorRelease = config.GetHostEvictionWaitForDonorRelease();
+        HostDrainAllowStaticToRemain = config.GetHostDrainAllowStaticToRemain();
+        HostDrainWaitForDonorRelease = config.GetHostDrainWaitForDonorRelease();
         SentinelConfig.Deserialize(config.GetSentinelConfig());
         LogConfig.Deserialize(config.GetLogConfig());
     }

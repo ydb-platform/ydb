@@ -535,9 +535,9 @@ message TCmsConfig {
     optional uint64 StateStorageRestartCooldown = 10 [default = 120000000];
     // Applied on every check of host evacuation (EvictVDisks=true), including pending requests.
     // Skip waiting for static VDisks, without changing relocation or availability checks.
-    optional bool HostEvictionAllowStaticToRemain = 11 [default = false];
+    optional bool HostDrainAllowStaticToRemain = 11 [default = false];
     // Wait for donor VDisks to be released, including donors from static groups.
-    optional bool HostEvictionWaitForDonorRelease = 12 [default = false];
+    optional bool HostDrainWaitForDonorRelease = 12 [default = false];
 }
 
 message TPDiskID {

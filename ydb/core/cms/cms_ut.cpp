@@ -200,7 +200,7 @@ void SetVDisksMoved(TCmsTestEnv &env, const TTestEnvOpts &opts, ui32 nodeId, boo
     env.RegenerateBSConfig(TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig(), opts);
 }
 
-void CheckWalleHostEvictionRequest(TCmsTestEnv &env, ui32 nodeId,
+void CheckWalleHostDrainRequest(TCmsTestEnv &env, ui32 nodeId,
     const TString &expectedStatus, bool blockedByGroup = false) {
     const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
         MakeWalleDrainDataJson(nodeId, "true", "redeploy", "policy"));
@@ -221,35 +221,35 @@ TTestEnvOpts MakeWalleStaticGroupTestOptions(bool mirror3dc) {
     return opts.WithSentinel();
 }
 
-void TestWalleHostEvictionPreservesStaticGroupAvailability(bool mirror3dc) {
+void TestWalleHostDrainPreservesStaticGroupAvailability(bool mirror3dc) {
     TCmsTestEnv env(MakeWalleStaticGroupTestOptions(mirror3dc));
     const auto first = env.GetNodeId(0);
     auto config = env.GetCmsConfig();
-    config.SetHostEvictionAllowStaticToRemain(true);
+    config.SetHostDrainAllowStaticToRemain(true);
     env.SetCmsConfig(config);
 
     // Existing permissions and failed static VDisks must still block maintenance.
     // Static VDisks stay in place; this test does not check BSC relocation settings.
-    CheckWalleHostEvictionRequest(env, first, "ok");
+    CheckWalleHostDrainRequest(env, first, "ok");
     CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
         MakeWalleDrainDataJson(first, "true", "redeploy", "first")), "ok", first);
     for (ui32 peer : {1, 2}) {
-        CheckWalleHostEvictionRequest(env, env.GetNodeId(peer), "in-process", true);
+        CheckWalleHostDrainRequest(env, env.GetNodeId(peer), "in-process", true);
     }
     env.RestartCms();
     for (ui32 peer : {1, 2}) {
-        CheckWalleHostEvictionRequest(env, env.GetNodeId(peer), "in-process", true);
+        CheckWalleHostDrainRequest(env, env.GetNodeId(peer), "in-process", true);
     }
     env.CheckWalleRemoveTask("first");
-    CheckWalleHostEvictionRequest(env, env.GetNodeId(1), "ok");
+    CheckWalleHostDrainRequest(env, env.GetNodeId(1), "ok");
 
     auto &vdisk = TFakeNodeWhiteboardService::Info.at(first).VDiskStateInfo.begin()->second;
     vdisk.SetVDiskState(NKikimrWhiteboard::PDiskError);
     for (ui32 peer : {1, 2}) {
-        CheckWalleHostEvictionRequest(env, env.GetNodeId(peer), "in-process", true);
+        CheckWalleHostDrainRequest(env, env.GetNodeId(peer), "in-process", true);
     }
     vdisk.SetVDiskState(NKikimrWhiteboard::OK);
-    CheckWalleHostEvictionRequest(env, env.GetNodeId(1), "ok");
+    CheckWalleHostDrainRequest(env, env.GetNodeId(1), "ok");
     env.CheckWalleListTasks(0);
 }
 
@@ -316,25 +316,25 @@ TVDiskID SimulateStaticVDiskRelocation(ui32 groupId, ui32 source, ui32 target) {
     return *relocatedId;
 }
 
-void TestWalleHostEvictionChecksAvailabilityDuringStaticVDiskRelocation(bool mirror3dc) {
+void TestWalleHostDrainChecksAvailabilityDuringStaticVDiskRelocation(bool mirror3dc) {
     TCmsTestEnv env(MakeWalleStaticGroupTestOptions(mirror3dc));
     auto config = env.GetCmsConfig();
-    config.SetHostEvictionAllowStaticToRemain(true);
+    config.SetHostDrainAllowStaticToRemain(true);
     env.SetCmsConfig(config);
     const auto source = env.GetNodeId(0);
     const auto peer = env.GetNodeId(1);
     const auto target = env.GetNodeId(mirror3dc ? 9 : 8);
-    CheckWalleHostEvictionRequest(env, peer, "ok");
+    CheckWalleHostDrainRequest(env, peer, "ok");
 
     const auto relocatedId = SimulateStaticVDiskRelocation(0, source, target);
     // The new copy is not replicated. Taking another member must be blocked by the group.
-    CheckWalleHostEvictionRequest(env, peer, "in-process", true);
+    CheckWalleHostDrainRequest(env, peer, "in-process", true);
 
     {
         TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
         TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo.at(relocatedId).SetReplicated(true);
     }
-    CheckWalleHostEvictionRequest(env, peer, "ok");
+    CheckWalleHostDrainRequest(env, peer, "ok");
 }
 
 } // anonymous namespace
@@ -4035,7 +4035,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckWalleListTasks(0);
     }
 
-    Y_UNIT_TEST(WalleHostEvictionAllowsStaticVDisksToRemain)
+    Y_UNIT_TEST(WalleHostDrainAllowsStaticVDisksToRemain)
     {
         // Without WithDynamicGroups(), all generated groups are static.
         TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
@@ -4048,34 +4048,34 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
         // The default configuration retains the existing behavior.
         auto config = env.GetCmsConfig();
-        UNIT_ASSERT(!config.GetHostEvictionAllowStaticToRemain());
-        UNIT_ASSERT(!config.GetHostEvictionWaitForDonorRelease());
+        UNIT_ASSERT(!config.GetHostDrainAllowStaticToRemain());
+        UNIT_ASSERT(!config.GetHostDrainWaitForDonorRelease());
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
             MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
 
         // Configuration changes also apply to pending tasks and survive a CMS restart.
-        config.SetHostEvictionAllowStaticToRemain(true);
+        config.SetHostDrainAllowStaticToRemain(true);
         env.SetCmsConfig(config);
         env.RestartCms();
-        UNIT_ASSERT(env.GetCmsConfig().GetHostEvictionAllowStaticToRemain());
+        UNIT_ASSERT(env.GetCmsConfig().GetHostDrainAllowStaticToRemain());
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"),
             "ok", nodeId);
         env.CheckWalleRemoveTask("eviction");
 
-        config.SetHostEvictionAllowStaticToRemain(false);
+        config.SetHostDrainAllowStaticToRemain(false);
         env.SetCmsConfig(config);
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
             MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
         env.CheckWalleListTasks(0);
     }
 
-    Y_UNIT_TEST(WalleHostEvictionWaitsForDynamicVDisks)
+    Y_UNIT_TEST(WalleHostDrainWaitsForDynamicVDisks)
     {
         const auto opts = TTestEnvOpts(8).WithSentinel().WithDynamicGroups();
         TCmsTestEnv env(opts);
         const auto nodeId = env.GetNodeId(0);
         auto config = env.GetCmsConfig();
-        config.SetHostEvictionAllowStaticToRemain(true);
+        config.SetHostDrainAllowStaticToRemain(true);
         env.SetCmsConfig(config);
 
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
@@ -4123,7 +4123,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckWalleRemoveTask("eviction");
     }
 
-    Y_UNIT_TEST(WalleHostEvictionWaitsForDonorRelease)
+    Y_UNIT_TEST(WalleHostDrainWaitsForDonorRelease)
     {
         TCmsTestEnv env(TTestEnvOpts(9).WithSentinel().WithDynamicGroups());
         const ui32 source = env.GetNodeId(0);
@@ -4131,7 +4131,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         const auto targetPDisk = env.PDiskId(8);
 
         auto cmsConfig = env.GetCmsConfig();
-        cmsConfig.SetHostEvictionWaitForDonorRelease(true);
+        cmsConfig.SetHostDrainWaitForDonorRelease(true);
         env.SetCmsConfig(cmsConfig);
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
             MakeWalleDrainDataJson(source)), "in-process", source);
@@ -4190,11 +4190,11 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             UNIT_ASSERT(!reply->Info->HasVDisk(id));
         }
         // Disabling donor waiting preserves the existing behavior.
-        cmsConfig.SetHostEvictionWaitForDonorRelease(false);
+        cmsConfig.SetHostDrainWaitForDonorRelease(false);
         env.SetCmsConfig(cmsConfig);
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
             MakeWalleDrainDataJson(source)), "ok", source);
-        cmsConfig.SetHostEvictionWaitForDonorRelease(true);
+        cmsConfig.SetHostDrainWaitForDonorRelease(true);
         env.SetCmsConfig(cmsConfig);
         // The setting does not affect requests without evacuation.
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
@@ -4229,15 +4229,15 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckWalleRemoveTask("eviction");
     }
 
-    Y_UNIT_TEST(WalleHostEvictionWaitsForStaticDonorRelease)
+    Y_UNIT_TEST(WalleHostDrainWaitsForStaticDonorRelease)
     {
         TCmsTestEnv env(MakeWalleStaticGroupTestOptions(false));
         const auto source = env.GetNodeId(0);
         const auto target = env.GetNodeId(8);
         const auto relocatedId = SimulateStaticVDiskRelocation(0, source, target);
         auto cmsConfig = env.GetCmsConfig();
-        cmsConfig.SetHostEvictionAllowStaticToRemain(true);
-        cmsConfig.SetHostEvictionWaitForDonorRelease(true);
+        cmsConfig.SetHostDrainAllowStaticToRemain(true);
+        cmsConfig.SetHostDrainWaitForDonorRelease(true);
         env.SetCmsConfig(cmsConfig);
 
         // Allowing static VDisks to remain must not bypass the explicit wait for donors.
@@ -4269,24 +4269,24 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckWalleRemoveTask("eviction");
     }
 
-    Y_UNIT_TEST(WalleHostEvictionPreservesStaticGroupAvailabilityBlock42)
+    Y_UNIT_TEST(WalleHostDrainPreservesStaticGroupAvailabilityBlock42)
     {
-        TestWalleHostEvictionPreservesStaticGroupAvailability(false);
+        TestWalleHostDrainPreservesStaticGroupAvailability(false);
     }
 
-    Y_UNIT_TEST(WalleHostEvictionPreservesStaticGroupAvailabilityMirror3dc)
+    Y_UNIT_TEST(WalleHostDrainPreservesStaticGroupAvailabilityMirror3dc)
     {
-        TestWalleHostEvictionPreservesStaticGroupAvailability(true);
+        TestWalleHostDrainPreservesStaticGroupAvailability(true);
     }
 
-    Y_UNIT_TEST(WalleHostEvictionChecksAvailabilityDuringStaticVDiskRelocationBlock42)
+    Y_UNIT_TEST(WalleHostDrainChecksAvailabilityDuringStaticVDiskRelocationBlock42)
     {
-        TestWalleHostEvictionChecksAvailabilityDuringStaticVDiskRelocation(false);
+        TestWalleHostDrainChecksAvailabilityDuringStaticVDiskRelocation(false);
     }
 
-    Y_UNIT_TEST(WalleHostEvictionChecksAvailabilityDuringStaticVDiskRelocationMirror3dc)
+    Y_UNIT_TEST(WalleHostDrainChecksAvailabilityDuringStaticVDiskRelocationMirror3dc)
     {
-        TestWalleHostEvictionChecksAvailabilityDuringStaticVDiskRelocation(true);
+        TestWalleHostDrainChecksAvailabilityDuringStaticVDiskRelocation(true);
     }
 
     Y_UNIT_TEST(WalleDrainDataDryRun)

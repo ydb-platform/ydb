@@ -740,13 +740,13 @@ bool TCms::CheckEvictVDisks(const TAction &action, TErrorInfo &error) const {
     }
 
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
-        if (State->Config.HostEvictionWaitForDonorRelease && !node->DonorVDisks.empty()) {
+        if (State->Config.HostDrainWaitForDonorRelease && !node->DonorVDisks.empty()) {
             error.Code = TStatus::DISALLOW_TEMP;
             error.Reason = TStringBuilder() << "Donor VDisks release from host " << action.GetHost() << " has not yet been completed";
             return false;
         }
         for (const auto &vdiskId : node->VDisks) {
-            if (State->Config.HostEvictionAllowStaticToRemain && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
+            if (State->Config.HostDrainAllowStaticToRemain && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
                 continue;
             }
 

@@ -6,7 +6,6 @@ import allure
 import json
 import re
 import time
-import requests
 import logging
 import ydb
 from ydb import _apis, issues
@@ -25,20 +24,20 @@ RE_FORCED_COMPACTION_STATE = re.compile(r'Forced compaction: (\w+)', re.S)
 
 
 def load_json(url, *, headers=None):
-    response = requests.get(url, headers=YdbCluster.monitoring_headers() if headers is None else headers, verify=False, timeout=30)
+    response = YdbCluster.monitoring_get(url, headers=headers, timeout=30)
     response.raise_for_status()
     return response.json()
 
 
 def describe_table(path, *, headers=None):
     full_path = path if path.startswith('/') else YdbCluster.get_full_tables_path(path)
-    url = URL_TABLE_DESCRIPTION.format(url_base=YdbCluster._get_service_url(), path=quote_plus(full_path))
+    url = URL_TABLE_DESCRIPTION.format(url_base=YdbCluster._get_service_url(probe=True), path=quote_plus(full_path))
     return load_json(url, headers=headers)
 
 
 def tablet_internals(tablet_id, *, headers=None):
-    url = URL_EXECUTOR_INTERNALS.format(url_base=YdbCluster._get_service_url(), tablet_id=tablet_id)
-    response = requests.get(url, headers=YdbCluster.monitoring_headers() if headers is None else headers, verify=False, timeout=30)
+    url = URL_EXECUTOR_INTERNALS.format(url_base=YdbCluster._get_service_url(probe=True), tablet_id=tablet_id)
+    response = YdbCluster.monitoring_get(url, headers=headers, timeout=30)
     response.raise_for_status()
     return response.text
 
@@ -60,8 +59,8 @@ def extract_force_compaction_state(text):
 
 
 def start_force_compaction(tablet_id, local_table_id=1001, *, headers=None):
-    url = URL_FORCE_COMPACT.format(url_base=YdbCluster._get_service_url(), tablet_id=tablet_id, local_table_id=local_table_id)
-    response = requests.get(url, headers=YdbCluster.monitoring_headers() if headers is None else headers, verify=False, timeout=30)
+    url = URL_FORCE_COMPACT.format(url_base=YdbCluster._get_service_url(probe=True), tablet_id=tablet_id, local_table_id=local_table_id)
+    response = YdbCluster.monitoring_get(url, headers=headers, timeout=30)
     response.raise_for_status()
     text = response.text
     if 'Table will be compacted in the near future' not in text:
@@ -100,7 +99,7 @@ def force_datashard_compact_legacy(tables: list[str], timeout: float, threads: i
 
     def process_task(task):
         index, count, tablet_id = task
-        tablet_url = URL_EXECUTOR_INTERNALS.format(url_base=YdbCluster._get_service_url(), tablet_id=tablet_id)
+        tablet_url = URL_EXECUTOR_INTERNALS.format(url_base=YdbCluster._get_service_url(probe=True), tablet_id=tablet_id)
         logging.info(f'[{time.ctime()}] [{index}/{count}] Compacting {tablet_id} url: {tablet_url}')
         force_compact(tablet_id, timeout=timeout, headers=headers)
         if extract_loaned_parts(tablet_internals(tablet_id, headers=headers)):

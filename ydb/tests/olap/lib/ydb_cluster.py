@@ -12,6 +12,8 @@ from time import sleep, time
 from typing import List, Optional, Callable, Dict, Any, Union
 from enum import Enum
 from pathlib import Path
+from threading import Lock
+from urllib.parse import urljoin, urlsplit
 
 LOGGER = logging.getLogger()
 
@@ -41,8 +43,8 @@ class YdbCluster:
             if not host or mon_port <= 0:
                 return 0
             try:
-                url = f'http://{host}:{mon_port}/viewer/json/config'
-                response = requests.get(url, headers=headers, timeout=10)
+                url = YdbCluster._get_service_url(host, mon_port, probe=True) + '/viewer/json/config'
+                response = YdbCluster.monitoring_get(url, headers=headers, timeout=10)
                 response.raise_for_status()
                 config = response.json()
                 kafka_config = config.get('KafkaProxyConfig') or config.get('kafka_proxy_config') or {}
@@ -94,6 +96,8 @@ class YdbCluster:
     _monitoring_urls: list[YdbCluster.MonitoringUrl] = None
     _dyn_nodes_count: Optional[int] = None
     _client_host: Optional[str] = None
+    _monitoring_scheme = None
+    _monitoring_scheme_lock = Lock()
 
     @classmethod
     def get_client_host(cls) -> str:
@@ -141,11 +145,58 @@ class YdbCluster:
             ]
         return cls._monitoring_urls
 
+    @staticmethod
+    def _monitoring_authority(host, port):
+        if ':' in host and not host.startswith('['):
+            host = f'[{host}]'
+        return f'{host}:{port}'
+
     @classmethod
-    def _get_service_url(cls):
-        host = cls.ydb_endpoint.split('://', 2)
-        host = host[1 if len(host) > 1 else 0].split('/')[0].split(':')[0]
-        return f'http://{host}:{cls.ydb_mon_port}'
+    def _get_service_url(cls, host=None, port=None, *, probe=False):
+        endpoint = cls.ydb_endpoint
+        seed = urlsplit(endpoint if '://' in endpoint else f'//{endpoint}').hostname
+        seed_authority = cls._monitoring_authority(seed, cls.ydb_mon_port)
+        if probe:
+            with cls._monitoring_scheme_lock:
+                if cls._monitoring_scheme is None or cls._monitoring_scheme[0] != seed_authority:
+                    cls._monitoring_scheme = (seed_authority, cls._probe_monitoring_scheme(seed_authority))
+
+        cached = cls._monitoring_scheme
+        scheme = cached[1] if cached and cached[0] == seed_authority else 'http'
+        authority = cls._monitoring_authority(host or seed, cls.ydb_mon_port if port is None else port)
+        return f'{scheme}://{authority}'
+
+    @classmethod
+    def _probe_monitoring_scheme(cls, authority):
+        try:
+            cls.monitoring_get(f'https://{authority}/', headers={}, follow_redirects=False, timeout=5, stream=True).close()
+            return 'https'
+        except requests.exceptions.SSLError as error:
+            # Only a protocol mismatch can trigger the unauthenticated HTTP probe.
+            if not any(reason in str(error) for reason in ('WRONG_VERSION_NUMBER', 'UNEXPECTED_EOF_WHILE_READING')):
+                raise
+            cls.monitoring_get(f'http://{authority}/', headers={}, follow_redirects=False, timeout=5, stream=True).close()
+            return 'http'
+
+    @classmethod
+    def monitoring_get(cls, url, *, headers=None, follow_redirects=True, **options):
+        origin = urlsplit(url)
+        if origin.scheme == 'https':
+            headers = cls.monitoring_headers() if headers is None else headers
+        else:
+            headers = {key: value for key, value in (headers or {}).items() if key.lower() != 'authorization'}
+        # An explicit auth handler also prevents requests from reading credentials from .netrc.
+        for _ in range(5):
+            response = requests.get(url, headers=headers, auth=lambda request: request, verify=True, allow_redirects=False, **options)
+            if not follow_redirects or not response.is_redirect:
+                return response
+            target = urljoin(url, response.headers['Location'])
+            response.close()
+            destination = urlsplit(target)
+            if (destination.scheme, destination.netloc) != (origin.scheme, origin.netloc):
+                raise ValueError('Monitoring redirect changed the scheme or authority')
+            url = target
+        raise requests.exceptions.TooManyRedirects('Too many monitoring redirects')
 
     @classmethod
     def monitoring_headers(cls, token_file=None) -> dict[str, str]:
@@ -177,12 +228,13 @@ class YdbCluster:
         timeout = int(os.getenv('WAIT_CLUSTER_ALIVE_TIMEOUT', 2 * 60))  # По умолчанию 20 минут
         retry_interval = 2  # Интервал между попытками в секундах
 
+        service_url = cls._get_service_url(probe=True)
         deadline = time() + timeout
         last_error = None
 
         while time() < deadline:
             try:
-                url = f'{cls._get_service_url()}/viewer/json/nodes?'
+                url = f'{service_url}/viewer/json/nodes?'
                 if db_only or path is not None:
                     url += f'database=/{cls.ydb_database}'
                 if path is not None:
@@ -193,7 +245,7 @@ class YdbCluster:
                 if request_timeout <= 0:
                     break
 
-                response = requests.get(url, headers=headers, timeout=request_timeout)
+                response = cls.monitoring_get(url, headers=headers, timeout=request_timeout)
                 response.raise_for_status()
                 data = response.json()
 
@@ -237,11 +289,11 @@ class YdbCluster:
         nodes = cls.get_cluster_nodes(db_only=db_only, role=role, headers=headers)
         result = {}
         for node in nodes:
-            url = f'http://{node.host}:{node.mon_port}/counters/'
+            url = cls._get_service_url(node.host, node.mon_port, probe=True) + '/counters/'
             if counters:
                 url += f'counters={counters}/'
             url += 'json'
-            response = requests.get(url, headers=headers)
+            response = cls.monitoring_get(url, headers=headers, timeout=30)
             response.raise_for_status()
             sensor_values = {}
             for name, labels in metrics.items():
@@ -302,6 +354,7 @@ class YdbCluster:
         cls._dyn_nodes_count = dyn_nodes_count
         cls._ydb_driver = None
         cls._client_host = None
+        cls._monitoring_scheme = None
 
     @classmethod
     def get_ydb_driver(cls):

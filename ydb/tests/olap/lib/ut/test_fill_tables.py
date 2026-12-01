@@ -228,10 +228,15 @@ def test_monitoring_token_file_reaches_viewer_and_legacy_compaction(monkeypatch,
     monkeypatch.setenv('OLAP_YDB_OAUTH', 'fallback-token')
     monkeypatch.setattr(YdbCluster, 'ydb_endpoint', 'grpc://seed:2135')
     monkeypatch.setattr(YdbCluster, 'ydb_mon_port', 8765)
+    monkeypatch.setattr(YdbCluster, '_monitoring_scheme', None)
     calls = []
 
     class Response:
         text = 'Table will be compacted in the near future'
+        is_redirect = False
+
+        def close(self):
+            pass
 
         def raise_for_status(self):
             pass
@@ -240,7 +245,11 @@ def test_monitoring_token_file_reaches_viewer_and_legacy_compaction(monkeypatch,
             return {'Nodes': [], 'PathDescription': {'TablePartitions': [{'DatashardId': 42}]}}
 
     def get(url, *, headers, **kwargs):
-        assert headers == {'Authorization': 'Bearer test-token'}
+        assert kwargs['verify'] is True
+        assert kwargs['allow_redirects'] is False
+        assert url.startswith('https://')
+        expected = {} if url == 'https://seed:8765/' else {'Authorization': 'Bearer test-token'}
+        assert headers == expected
         calls.append(url)
         return Response()
 
@@ -249,6 +258,8 @@ def test_monitoring_token_file_reaches_viewer_and_legacy_compaction(monkeypatch,
     assert TableFiller._discover_static_nodes(str(token_file)) == {}
     compaction.force_datashard_compact_legacy(['/Root/db/table'], 10, threads=1, token_file=str(token_file))
 
+    assert calls.count('https://seed:8765/') == 1
+    assert YdbCluster._get_service_url('worker', 8766, probe=True) == 'https://worker:8766'
     assert any('/viewer/json/nodes' in url for url in calls)
     assert any('/viewer/json/describe' in url for url in calls)
     assert any('force_compaction=' in url for url in calls)
@@ -317,3 +328,71 @@ def test_cli_zero_compaction_timeout_skips_compaction(monkeypatch):
     fill_tables.main()
 
     assert loaded == ['data']
+
+
+def test_monitoring_confirms_plain_http_and_omits_authorization(monkeypatch):
+    from ydb.tests.olap.lib import ydb_cluster
+
+    calls = []
+
+    def get(url, *, headers, **options):
+        assert headers == {}
+        calls.append(url)
+        if url.startswith('https://'):
+            raise ydb_cluster.requests.exceptions.SSLError('WRONG_VERSION_NUMBER')
+        return type('Response', (), {'close': lambda self: None, 'is_redirect': False})()
+
+    monkeypatch.setattr(ydb_cluster.requests, 'get', get)
+    monkeypatch.setattr(YdbCluster, 'ydb_endpoint', 'grpc://[2001:db8::1]:2135')
+    monkeypatch.setattr(YdbCluster, 'ydb_mon_port', 8765)
+    monkeypatch.setattr(YdbCluster, '_monitoring_scheme', None)
+
+    url = YdbCluster._get_service_url('2001:db8::2', 8766, probe=True)
+    YdbCluster.monitoring_get(url + '/counters/json', headers={'authorization': 'Bearer test-token'})
+    assert YdbCluster._get_service_url(probe=True) == 'http://[2001:db8::1]:8765'
+    assert calls == ['https://[2001:db8::1]:8765/', 'http://[2001:db8::1]:8765/', 'http://[2001:db8::2]:8766/counters/json']
+
+
+@pytest.mark.parametrize('error_name', ['SSLError', 'ConnectTimeout'])
+def test_monitoring_never_downgrades_on_certificate_failure_or_timeout(monkeypatch, error_name):
+    from ydb.tests.olap.lib import ydb_cluster
+
+    error_type = getattr(ydb_cluster.requests.exceptions, error_name)
+
+    def get(url, **kwargs):
+        assert url.startswith('https://')
+        raise error_type('certificate verification failed or timed out')
+
+    monkeypatch.setattr(ydb_cluster.requests, 'get', get)
+    monkeypatch.setattr(YdbCluster, '_monitoring_scheme', None)
+    with pytest.raises(error_type):
+        YdbCluster._get_service_url(probe=True)
+    assert YdbCluster._monitoring_scheme is None
+
+
+@pytest.mark.parametrize('location', ['/viewer/nodes', 'http://seed:8765/viewer/nodes', 'https://other:8765/viewer/nodes'])
+def test_monitoring_redirect_keeps_scheme_and_authority(monkeypatch, location):
+    from ydb.tests.olap.lib import ydb_cluster
+
+    calls = []
+
+    def get(url, *, headers, **options):
+        assert headers == {'Authorization': 'Bearer test-token'}
+        calls.append(url)
+        response = ydb_cluster.requests.Response()
+        response.status_code = 307 if len(calls) == 1 else 200
+        response.headers['Location'] = location
+        response._content = b''
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(ydb_cluster.requests, 'get', get)
+    url = 'https://seed:8765/viewer/json/nodes'
+    headers = {'Authorization': 'Bearer test-token'}
+    if location.startswith('/'):
+        assert YdbCluster.monitoring_get(url, headers=headers).status_code == 200
+        assert calls == [url, 'https://seed:8765/viewer/nodes']
+    else:
+        with pytest.raises(ValueError, match='changed the scheme or authority'):
+            YdbCluster.monitoring_get(url, headers=headers)
+        assert calls == [url]

@@ -682,9 +682,10 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
                 const auto& response = *fixture.WriteClient->Response;
                 UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
                 UNIT_ASSERT(response.CompletedWrites.Get(duplicatedHost));
-                UNIT_ASSERT(!response.AllWritesAnswered.Get(duplicatedHost));
                 UNIT_ASSERT(
-                    fixture.WriteClient->BelatedAllWritesAnswered.Empty());
+                    !response.HostsWithAllWritesAnswered.Get(duplicatedHost));
+                UNIT_ASSERT(fixture.WriteClient
+                                ->BelatedHostsWithAllWritesAnswered.Empty());
 
                 if (directFirst) {
                     auto lateResponse = fixture.CreateOkResponse();
@@ -702,14 +703,17 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
                     }
                 }
 
-                UNIT_ASSERT(fixture.WriteClient->BelatedAllWritesAnswered.Get(
-                    duplicatedHost));
-                UNIT_ASSERT(fixture.WriteClient->BelatedCompletedWrites.Get(
-                    duplicatedHost));
+                UNIT_ASSERT(
+                    fixture.WriteClient->BelatedHostsWithAllWritesAnswered.Get(
+                        duplicatedHost));
+                UNIT_ASSERT(
+                    fixture.WriteClient->BelatedHostsWithSuccessfulWrites.Get(
+                        duplicatedHost));
                 UNIT_ASSERT_EQUAL(
                     MakeAllHostsMask(),
-                    response.AllWritesAnswered.Union(
-                        fixture.WriteClient->BelatedAllWritesAnswered));
+                    response.HostsWithAllWritesAnswered.Union(
+                        fixture.WriteClient
+                            ->BelatedHostsWithAllWritesAnswered));
                 UNIT_ASSERT_VALUES_EQUAL(3, directHosts.size());
             }
         }
@@ -797,7 +801,7 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT(!reply.CompletedWrites.Get(coordinator));
         UNIT_ASSERT_VALUES_EQUAL(3, reply.CompletedWrites.Count());
         for (auto host: desired) {
-            UNIT_ASSERT(reply.AllWritesAnswered.Get(host));
+            UNIT_ASSERT(reply.HostsWithAllWritesAnswered.Get(host));
         }
     }
 

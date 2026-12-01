@@ -152,7 +152,7 @@ public:
     void OnWritten(
         THostMask writeRequested,
         THostMask writeConfirmed,
-        THostMask allWritesAnswered);
+        THostMask hostsWithAllWritesAnswered);
 
     // Records hosts whose last outstanding write request has answered.
     void MarkWritesAnswered(THostMask hosts);
@@ -239,7 +239,7 @@ private:
     THostMask WriteRequested;
     THostMask WriteConfirmed;
     // Hosts whose direct and indirect write requests have all answered.
-    THostMask AllWritesAnswered;
+    THostMask HostsWithAllWritesAnswered;
     THostMask FlushRequested;
     THostMask FlushConfirmed;
     THostMask EraseRequested;

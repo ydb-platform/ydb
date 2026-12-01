@@ -477,7 +477,7 @@ void TVChunk::OnWriteBlocksResponse(
             bundle->GetVChunkRange(),
             response.RequestedWrites,
             response.CompletedWrites,
-            response.AllWritesAnswered);
+            response.HostsWithAllWritesAnswered);
     }
 
     bool ok = !HasError(response.Error);

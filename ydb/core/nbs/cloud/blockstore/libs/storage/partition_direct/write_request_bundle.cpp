@@ -43,7 +43,7 @@ void TWriteRequestBundle::Reply(
     NProto::TError error,
     THostMask requestedWrites,
     THostMask completedWrites,
-    THostMask allWritesAnswered)
+    THostMask hostsWithAllWritesAnswered)
 {
     SgList.Close();
 
@@ -55,7 +55,7 @@ void TWriteRequestBundle::Reply(
                 .PBufferKey = PBufferKey,
                 .RequestedWrites = requestedWrites,
                 .CompletedWrites = completedWrites,
-                .AllWritesAnswered = allWritesAnswered});
+                .HostsWithAllWritesAnswered = hostsWithAllWritesAnswered});
     } else {
         SendFinalReply(TWriteBlocksLocalResponse{
             .Error = MakeWriteClientDestroyedError()});

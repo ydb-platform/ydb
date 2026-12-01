@@ -22,10 +22,10 @@ void TWriteClientMock::OnBelatedWriteBlocksResponse(
 {
     Y_UNUSED(bundle);
     AllCompletedWrites = AllCompletedWrites.Union(hostsWithSuccessfulWrites);
-    BelatedCompletedWrites =
-        BelatedCompletedWrites.Union(hostsWithSuccessfulWrites);
-    BelatedAllWritesAnswered =
-        BelatedAllWritesAnswered.Union(hostsWithAllWritesAnswered);
+    BelatedHostsWithSuccessfulWrites =
+        BelatedHostsWithSuccessfulWrites.Union(hostsWithSuccessfulWrites);
+    BelatedHostsWithAllWritesAnswered =
+        BelatedHostsWithAllWritesAnswered.Union(hostsWithAllWritesAnswered);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -359,7 +359,7 @@ void TBlocksDirtyMap::WriteFinished(
     TBlockRange16 range,
     THostMask requested,
     THostMask confirmed,
-    THostMask allWritesAnswered)
+    THostMask hostsWithAllWritesAnswered)
 {
     // Every write is pre-registered as pending at generation time (see
     // RegisterInflightWrite), so the entry always exists here.
@@ -379,7 +379,7 @@ void TBlocksDirtyMap::WriteFinished(
         return;
     }
 
-    inflightItem.OnWritten(requested, confirmed, allWritesAnswered);
+    inflightItem.OnWritten(requested, confirmed, hostsWithAllWritesAnswered);
 }
 
 void TBlocksDirtyMap::FlushFinished(

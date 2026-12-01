@@ -73,7 +73,7 @@ public:
         TBlockRange16 range,
         THostMask requested,
         THostMask confirmed,
-        THostMask allWritesAnswered);
+        THostMask hostsWithAllWritesAnswered);
     void FlushFinished(
         THostRoute route,
         const TVector<TPBufferKey>& flushOk,

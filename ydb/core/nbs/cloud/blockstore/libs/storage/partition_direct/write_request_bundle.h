@@ -23,7 +23,7 @@ struct TWriteRequestResponse
     // The PBuffer hosts where exactly the data was written and confirmed.
     THostMask CompletedWrites;
     // PBuffer hosts whose direct and indirect write requests have all answered.
-    THostMask AllWritesAnswered;
+    THostMask HostsWithAllWritesAnswered;
 };
 
 // The class is designed to store the state during the execution of a write
@@ -47,7 +47,7 @@ public:
         NProto::TError error,
         THostMask requestedWrites,
         THostMask completedWrites,
-        THostMask allWritesAnswered);
+        THostMask hostsWithAllWritesAnswered);
     // Reports hosts whose last write request answered after the client reply.
     void NotifyBelated(
         THostMask hostsWithSuccessfulWrites,

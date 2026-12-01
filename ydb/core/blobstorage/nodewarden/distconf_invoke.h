@@ -41,6 +41,7 @@ namespace NKikimr::NStorage {
         bool Detached = false;
         bool AdvancesConflictingGeneration = false;
         bool RecoveryProposition = false;
+        bool RetriedFailoverVote = false;
 
     public: // Error handling
         struct TExError : yexception {
@@ -224,7 +225,8 @@ namespace NKikimr::NStorage {
         void NeedBridgeMode();
         void CheckPileNotification(TBridgePileId bridgePileId, ui64 generation);
 
-        void SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd);
+        void SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd,
+            const NKikimrBlobStorage::TStorageConfig* replacement = nullptr);
 
         void NotifyBridgeSyncFinished(const TQuery::TNotifyBridgeSyncFinished& cmd);
         void NotifyBridgeSuspended(const TQuery::TNotifyBridgeSuspended& cmd);
@@ -269,6 +271,8 @@ namespace NKikimr::NStorage {
         void QueryConfig(const TQuery::TQueryConfig& request);
         void CollectConfig(std::function<void(TProcessCollectConfigsResult&&)> callback, bool allowConflictingGenerationAdvance = false);
         void StartRecoveryProposition(TProcessCollectConfigsResult& result);
+        bool IsHandlingFailover() const;
+        bool ConfirmRecoveredFailover(const NKikimrBlobStorage::TStorageConfig& config);
         void CollectBridgeConfig(const NKikimrBlobStorage::TStorageConfig& config, std::function<void()> callback);
         void StartProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev = true,
             const NKikimrBlobStorage::TStorageConfig *propositionBase = nullptr, bool fromBootstrap = false);

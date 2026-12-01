@@ -94,10 +94,14 @@ message TEvNodeConfigUnbind {
 message TEvNodeConfigScatter {
     message TCollectConfigs {
         bool MetadataOnly = 1;
+        reserved 2;
+        bool SupportsFailoverConfig = 3; // the collecting root can replay a guarded disconnect
     }
 
     message TProposeStorageConfig {
         TStorageConfig Config = 1;
+        reserved 2;
+        TStorageConfig FailoverConfig = 3; // older voters see an empty proposal
     }
 
     message TDemandRetroTrace {

@@ -18,6 +18,19 @@ namespace NKikimr::NStorage {
         }
         if (std::holds_alternative<TActorId>(origin)) {
             Y_ABORT_UNLESS(std::get<TActorId>(origin));
+            if (request.HasCollectConfigs()) {
+                request.MutableCollectConfigs()->SetSupportsFailoverConfig(true); // relays preserve the origin's capability
+            }
+        }
+        if (request.GetProposeStorageConfig().HasFailoverConfig()) {
+            auto* p = request.MutableProposeStorageConfig();
+            p->MutableConfig()->Swap(p->MutableFailoverConfig());
+            p->ClearFailoverConfig();
+        }
+        if (!Binding && !InvokeQ.empty() && InvokeQ.front().Emergency &&
+                (std::holds_alternative<TScatterTaskOriginFsm>(origin) ||
+                 (std::get_if<TActorId>(&origin) && std::get<TActorId>(origin) == InvokeQ.front().ActorId))) {
+            request.SetTimeoutUs(2'000'000);
         }
         const bool timed = IsTimedScatterRequest(request);
         if (timed) {
@@ -64,6 +77,12 @@ namespace NKikimr::NStorage {
     void TDistributedConfigKeeper::PrepareScatterTaskRequest(ui64 cookie, const TScatterTask& task,
             ui32 subtreeHeight, TEvScatter& request) {
         request.CopyFrom(task.Request);
+        const auto& config = request.GetProposeStorageConfig().GetConfig();
+        if (IsBridgeFailover(config)) {
+            auto* p = request.MutableProposeStorageConfig();
+            p->MutableFailoverConfig()->Swap(p->MutableConfig());
+            p->ClearConfig();
+        }
         request.SetCookie(cookie);
         if (IsTimedScatterRequest(task.Request)) {
             const TMonotonic deadline = task.GetRequestDeadline();

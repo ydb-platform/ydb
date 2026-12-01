@@ -121,6 +121,7 @@ namespace NKikimr::NStorage {
                     {"record", Request->Record});
 
                 const TActorId nodeWardenId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
+                Request->CountedVote = Cookie != 0;
                 Send(nodeWardenId, Request.release());
 
                 Become(&TThis::StateFunc);
@@ -134,6 +135,7 @@ namespace NKikimr::NStorage {
                     {"guid", ev->Get()->Guid});
 
                 auto response = std::make_unique<TEvPrivate::TEvStorageConfigStored>();
+                response->Superseded = ev->Get()->Superseded;
                 response->StatusPerPath.emplace_back(Path, ev->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK,
                     ev->Get()->Guid);
                 Send(ParentId, response.release(), 0, Cookie);
@@ -145,6 +147,49 @@ namespace NKikimr::NStorage {
             )
         };
         Register(new TWriterActor(std::move(path), std::move(record), cookie));
+    }
+
+    bool CanStoreBridgeMetadata(const NKikimrBlobStorage::TPDiskMetadataRecord& disk,
+            const NKikimrBlobStorage::TPDiskMetadataRecord& update, bool countedVote) {
+        const auto& active = disk.GetCommittedStorageConfig();
+        const auto& vote = disk.GetProposedStorageConfig();
+        const auto& published = update.GetCommittedStorageConfig();
+        const auto& next = update.GetProposedStorageConfig();
+        const auto same = [](const auto& a, const auto& b) { return TStorageConfigMeta(a) == TStorageConfigMeta(b); };
+        const auto passedOver = [&](const auto& f, const auto& c) {
+            const auto& parent = f.GetPrevConfig();
+            return c.GetGeneration() >= parent.GetGeneration() && c.GetGeneration() <= f.GetGeneration() &&
+                !same(c, parent) && !same(c, f);
+        };
+
+        // A newer publication or competing vote can reach this disk after the root collected C.
+        if (IsBridgeFailover(next) && !same(active, next) && (countedVote || !same(published, next)) &&
+                (passedOver(next, active) || passedOver(next, published) ||
+                active.GetGeneration() > next.GetGeneration() ||
+                (vote.GetGeneration() >= next.GetGeneration() && !same(vote, next)))) {
+            return false;
+        }
+        if (countedVote && IsBridgeFailover(published) && passedOver(published, active)) {
+            return false; // a duplicate proposal may acknowledge only the real winner
+        }
+        // The outstanding disconnect keeps its vote until it is published, extended or superseded by a newer publication.
+        if (IsBridgeFailover(vote) && vote.GetGeneration() > active.GetGeneration() &&
+                published.GetGeneration() <= vote.GetGeneration() && !same(published, vote) &&
+                (passedOver(vote, published) || (!same(next, vote) && !same(next.GetPrevConfig(), vote)))) {
+            return false;
+        }
+        // A node that missed a disk at boot may have an empty or stale cached Committed.
+        if (active.HasClusterState() && (next.HasClusterState() || published.HasClusterState())) {
+            const auto rollsBackDisconnect = [&](const auto& config) {
+                return config.HasClusterState() && config.GetClusterState().GetGeneration() < active.GetClusterState().GetGeneration() &&
+                    IsBridgeFailover(config.GetClusterState(), active.GetClusterState());
+            };
+            return published.GetGeneration() >= active.GetGeneration() &&
+                (published.GetGeneration() != active.GetGeneration() || same(active, published)) &&
+                !rollsBackDisconnect(published) &&
+                (next.GetGeneration() <= published.GetGeneration() || !rollsBackDisconnect(next));
+        }
+        return true;
     }
 
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent) {
@@ -167,6 +212,9 @@ namespace NKikimr::NStorage {
         // A repeated disable or conversion-finished request must recognize the transition it is confirming.
         if (!config.GetSelfManagementConfig().GetEnabled() && parent.GetSelfManagementConfig().GetEnabled()) {
             prev.MutableSelfManagementConfig()->SetEnabled(true);
+        }
+        if (parent.HasClusterState() && IsBridgeFailover(parent.GetClusterState(), config.GetClusterState())) {
+            prev.MutableClusterState()->CopyFrom(parent.GetClusterState());
         }
         const auto& details = parent.GetClusterStateDetails();
         if (!config.GetClusterStateDetails().GetBscConversionPending() && details.GetBscConversionPending()) {
@@ -297,7 +345,7 @@ namespace NKikimr::NStorage {
                 StartPersistWrite(path);
             } else {
                 PersistQ.erase(it);
-                if (status) {
+                if (status || ev->Get()->Superseded) {
                     PathsToRetry.erase(path);
                 } else {
                     PathsToRetry.insert(path);
@@ -382,6 +430,15 @@ namespace NKikimr::NStorage {
                         }
                     };
 
+                    const auto& pending = m.GetProposedStorageConfig();
+                    if (!task.Request.GetCollectConfigs().GetSupportsFailoverConfig() &&
+                            pending.GetGeneration() > m.GetCommittedStorageConfig().GetGeneration() && IsBridgeFailover(pending)) {
+                        // An old root would replay this vote via Config. Reporting C alone would count this disk against F.
+                        auto* disk = res->AddErrors();
+                        SelfNode.Serialize(disk->MutableNodeId());
+                        disk->SetPath(path);
+                        continue;
+                    }
                     if (m.HasCommittedStorageConfig()) {
                         addConfig(m.GetCommittedStorageConfig(), &TEvGather::TCollectConfigs::AddCommittedConfigs, committed);
                     }

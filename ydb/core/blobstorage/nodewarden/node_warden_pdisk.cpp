@@ -1057,7 +1057,11 @@ namespace NKikimr::NStorage {
             ParentId = parentId;
             Y_ABORT_UNLESS(PDiskKey.NodeId == SelfId().NodeId());
             if (PDiskActorId) {
-                Send(PDiskActorId, ConvertedEv.release(), IEventHandle::FlagTrackDelivery);
+                auto* write = OriginalEv->GetTypeRewrite() == TEvNodeWardenWriteMetadata::EventType
+                    ? OriginalEv->Get<TEvNodeWardenWriteMetadata>() : nullptr;
+                const bool guard = write && (write->Record.GetCommittedStorageConfig().HasClusterState() ||
+                    write->Record.GetProposedStorageConfig().HasClusterState());
+                Send(PDiskActorId, guard ? new NPDisk::TEvReadMetadata : ConvertedEv.release(), IEventHandle::FlagTrackDelivery);
             } else {
                 Send(SelfId(), new TEvents::TEvUndelivered(ConvertedEv->Type(), TEvents::TEvUndelivered::ReasonActorUnknown));
             }
@@ -1085,6 +1089,18 @@ namespace NKikimr::NStorage {
                     {"marker", "NW44"},
                     {"PDiskId", PDiskKey.PDiskId});
                 msg->Outcome = NPDisk::EPDiskMetadataOutcome::ERROR;
+            }
+            if (OriginalEv->GetTypeRewrite() == TEvNodeWardenWriteMetadata::EventType) {
+                const auto* write = OriginalEv->Get<TEvNodeWardenWriteMetadata>();
+                const bool readable = msg->Outcome != NPDisk::EPDiskMetadataOutcome::ERROR;
+                if (readable && CanStoreBridgeMetadata(record, write->Record, write->CountedVote)) {
+                    // Distconf serializes its writes per path until the physical result. Keep the same PDisk reference.
+                    Send(PDiskActorId, ConvertedEv.release(), IEventHandle::FlagTrackDelivery);
+                    return;
+                }
+                Forward = std::make_unique<IEventHandle>(OriginalEv->Sender, SelfId(),
+                    new TEvNodeWardenWriteMetadataResult(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, readable), 0, OriginalEv->Cookie);
+                return PassAway();
             }
             Forward = std::make_unique<IEventHandle>(OriginalEv->Sender, SelfId(),
                 new TEvNodeWardenReadMetadataResult(msg->PDiskGuid, msg->Outcome, std::move(record)),

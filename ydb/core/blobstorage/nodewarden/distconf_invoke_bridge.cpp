@@ -25,7 +25,8 @@ namespace NKikimr::NStorage {
         }
     }
 
-    void TInvokeRequestHandlerActor::SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd) {
+    void TInvokeRequestHandlerActor::SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd,
+            const NKikimrBlobStorage::TStorageConfig* replacement) {
         NeedBridgeMode();
 
         RunCommonChecks(/*requireScepter=*/ false);
@@ -126,7 +127,7 @@ namespace NKikimr::NStorage {
             }
         }
 
-        NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
+        NKikimrBlobStorage::TStorageConfig config = replacement ? *replacement : *Self->StorageConfig;
         auto *clusterState = config.MutableClusterState();
         auto *details = config.MutableClusterStateDetails();
         std::vector<std::pair<size_t, NKikimrBridge::TClusterState::EPileState>> changedPiles;
@@ -227,6 +228,10 @@ namespace NKikimr::NStorage {
             ResetStaticGroupPileParts(&config, pileIds, clusterState->GetGeneration());
         }
 
+        if (replacement) {
+            // Collection has validated the replace and the published parent of this single disconnect vote.
+            return StartPropositionImpl(&config, false, Self->StorageConfig.get(), false);
+        }
         if (std::ranges::find(clusterState->GetPerPileState(), NKikimrBridge::TClusterState::HOT_STANDBY) !=
                 clusterState->GetPerPileState().end() &&
                 GetRequiredBridgeFeatureLevel(config) < BridgeFeatureLevelHotStandby) {

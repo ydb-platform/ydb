@@ -868,6 +868,9 @@ namespace NKikimr::NStorage {
                 {"proposedStorageConfig", proposition.StorageConfig},
                 {"actorId", proposition.ActorId},
                 {"error", err.Str()});
+            if (!InvokeQ.empty() && InvokeQ.front().Emergency) {
+                MaxObservedConfigGeneration = Max(MaxObservedConfigGeneration, proposition.StorageConfig.GetGeneration());
+            }
             finishWithError(TStringBuilder() << "no quorum for ProposedStorageConfig:" << err.Str());
             if (proposition.RecoveryProposition) {
                 ScheduleConfigRecovery();

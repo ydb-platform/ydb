@@ -141,6 +141,7 @@ namespace NKikimr::NStorage {
             struct TEvStorageConfigStored : TEventLocal<TEvStorageConfigStored, EvStorageConfigStored> {
                 std::vector<std::tuple<TString, bool, std::optional<ui64>>> StatusPerPath;
                 bool Complete = false;
+                bool Superseded = false;
             };
 
             struct TEvAbortQuery : TEventLocal<TEvAbortQuery, EvAbortQuery> {
@@ -813,6 +814,8 @@ namespace NKikimr::NStorage {
 
         struct TInvokeOperation {
             TActorId ActorId; // originating actor id or empty if this was triggered by system
+            bool Emergency = false;
+            bool Interrupted = false;
         };
         std::deque<TInvokeOperation> InvokeQ; // operations queue; first is always the being executed one
         std::deque<TInvokeOperation> InvokePending; // collected while in ERROR_TIMEOUT state
@@ -1002,6 +1005,12 @@ namespace NKikimr::NStorage {
             const NKikimrBlobStorage::TStorageConfig& proposed);
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config);
+
+    bool IsBridgeFailover(const NKikimrBridge::TClusterState& from, const NKikimrBridge::TClusterState& to);
+    inline bool IsBridgeFailover(const NKikimrBlobStorage::TStorageConfig& config) {
+        const auto& parent = config.GetPrevConfig();
+        return parent.HasClusterState() && IsBridgeFailover(parent.GetClusterState(), config.GetClusterState());
+    }
 
     std::optional<TString> ValidateBridgeClusterState(const NKikimrBridge::TClusterState& state);
 

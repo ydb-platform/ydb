@@ -801,7 +801,7 @@ namespace NKikimr::NStorage {
             }
             const bool committedQuorum = HasConfigQuorum(*ConfigAwaitingCommit, successfulDisks,
                 TBridgePileId(), *Self->Cfg);
-            const bool checkRecovery = !Self->IsBridged() && op.FullCommitConfirmationNeeded
+            const bool checkRecovery = (!Self->IsBridged() || IsHandlingFailover()) && op.FullCommitConfirmationNeeded
                 && (committedQuorum || Self->ConfigRecoveryRequired);
             if (checkRecovery || newerCommit || (selfHeal && !metadataOnly && std::ranges::any_of(proposedConfigs, extendsStep))) {
                 auto result = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), std::nullopt, true);

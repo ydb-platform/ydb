@@ -115,9 +115,14 @@ namespace NKikimr::NStorage {
         {}
     };
 
+    bool CanStoreBridgeMetadata(const NKikimrBlobStorage::TPDiskMetadataRecord& disk,
+        const NKikimrBlobStorage::TPDiskMetadataRecord& update, bool countedVote);
+
     struct TEvNodeWardenWriteMetadata : TEventLocal<TEvNodeWardenWriteMetadata, TEvBlobStorage::EvNodeWardenWriteMetadata> {
         TString Path;
         NKikimrBlobStorage::TPDiskMetadataRecord Record;
+
+        bool CountedVote = false;
 
         TEvNodeWardenWriteMetadata(TString path, NKikimrBlobStorage::TPDiskMetadataRecord record)
             : Path(std::move(path))
@@ -129,9 +134,12 @@ namespace NKikimr::NStorage {
         std::optional<ui64> Guid;
         NPDisk::EPDiskMetadataOutcome Outcome;
 
-        TEvNodeWardenWriteMetadataResult(std::optional<ui64> guid, NPDisk::EPDiskMetadataOutcome outcome)
+        bool Superseded;
+
+        TEvNodeWardenWriteMetadataResult(std::optional<ui64> guid, NPDisk::EPDiskMetadataOutcome outcome, bool superseded = false)
             : Guid(guid)
             , Outcome(outcome)
+            , Superseded(superseded)
         {}
     };
 

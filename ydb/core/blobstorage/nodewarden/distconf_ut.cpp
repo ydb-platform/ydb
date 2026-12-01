@@ -194,9 +194,13 @@ namespace {
                         found ? it->second : NKikimrBlobStorage::TPDiskMetadataRecord()), 0, ev->Cookie);
                 } else if (type == NStorage::TEvNodeWardenWriteMetadata::EventType) {
                     const auto *msg = ev->Get<NStorage::TEvNodeWardenWriteMetadata>();
-                    State.Metadata[std::make_pair(SelfId().NodeId(), msg->Path)] = msg->Record;
-                    Send(ev->Sender, new NStorage::TEvNodeWardenWriteMetadataResult(
-                        std::nullopt, NPDisk::EPDiskMetadataOutcome::OK), 0, ev->Cookie);
+                    auto& record = State.Metadata[std::make_pair(SelfId().NodeId(), msg->Path)];
+                    const bool ok = NStorage::CanStoreBridgeMetadata(record, msg->Record, msg->CountedVote);
+                    if (ok) {
+                        record = msg->Record;
+                    }
+                    Send(ev->Sender, new NStorage::TEvNodeWardenWriteMetadataResult(std::nullopt,
+                        ok ? NPDisk::EPDiskMetadataOutcome::OK : NPDisk::EPDiskMetadataOutcome::ERROR, !ok), 0, ev->Cookie);
                 } else if (type == TEvNodeWardenStorageConfig::EventType) {
                     State.NodeWardenConfigs[SelfId().NodeId()] = ev->Get<TEvNodeWardenStorageConfig>()->Config;
                 }
@@ -7997,6 +8001,88 @@ selector_config: []
         return config;
     }
 
+    Y_UNIT_TEST(BridgeFailoverOldCollectorCannotRecoverGuardedVote) {
+        TCommitConfirmationFixture fixture(true, 8);
+        const auto& base = fixture.Config = MakeBridgeStorageConfig();
+        auto& runtime = fixture.Runtime;
+        auto& bridge = runtime.GetAppDataBridgeConfig();
+        bridge.AddPiles()->SetName("pile0");
+        bridge.AddPiles()->SetName("pile1");
+        fixture.State.RequiredRootNodeId = 1;
+        fixture.State.RequiredParentNodeIds[2] = 1;
+        for (const auto& node : base.GetAllNodes()) {
+            *fixture.Metadata(node.GetNodeId()).MutableCommittedStorageConfig() = base;
+        }
+        fixture.Start(false, &bridge);
+        auto& vote = *fixture.Metadata(2).MutableProposedStorageConfig();
+        vote = MakeNextConfig(base);
+        auto* state = vote.MutableClusterState();
+        state->SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
+        state->SetGeneration(state->GetGeneration() + 1);
+        NStorage::UpdateClusterStateGuid(state);
+        NStorage::SetStorageConfigParent(vote, base);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&vote);
+
+        for (bool legacy : {true, false}) {
+            runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+                if (legacy && node == 2 && ev->GetTypeRewrite() == NStorage::TEvNodeConfigScatter::EventType) {
+                    auto& request = ev->Get<NStorage::TEvNodeConfigScatter>()->Record;
+                    if (request.HasCollectConfigs()) {
+                        request.MutableCollectConfigs()->ClearSupportsFailoverConfig();
+                    }
+                }
+                return true;
+            };
+            Y_DEFER { runtime.FilterFunction = {}; };
+            const auto edge = runtime.AllocateEdgeActor(1);
+            UNIT_ASSERT(runtime.WrapInActorContext(fixture.Root(), [&](IActor* actor) {
+                NKikimrBlobStorage::TEvNodeConfigScatter request;
+                request.MutableCollectConfigs();
+                static_cast<NStorage::TDistributedConfigKeeper*>(actor)->IssueScatterTask(TActorId(edge), std::move(request));
+            }));
+            const auto gather = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigGather>(edge);
+            const auto& result = gather->Get()->Record.GetCollectConfigs();
+            auto node2 = [](const auto& disk) { return disk.GetNodeId().GetNodeId() == 2; };
+            auto hasVote = [&](const auto& entry) { return std::ranges::any_of(entry.GetDisks(), node2); };
+            UNIT_ASSERT_VALUES_EQUAL(std::ranges::any_of(result.GetErrors(), node2), legacy);
+            UNIT_ASSERT_VALUES_EQUAL(std::ranges::any_of(result.GetCommittedConfigs(), hasVote), !legacy);
+            UNIT_ASSERT_VALUES_EQUAL(std::ranges::any_of(result.GetProposedConfigs(), hasVote), !legacy);
+        }
+    }
+
+    Y_UNIT_TEST(BridgeFailoverRejectsLateVoteAndPreservesPublishedWinner) {
+        const auto c = MakeBridgeStorageConfig();
+        const auto h = MakeNextConfig(c);
+        auto f = MakeNextConfig(c, 3);
+        auto* state = f.MutableClusterState();
+        state->SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
+        state->SetGeneration(state->GetGeneration() + 1);
+        NStorage::UpdateClusterStateGuid(state);
+        NStorage::SetStorageConfigParent(f, c);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&f);
+        const auto record = [](const auto& committed, const auto& proposed) {
+            NKikimrBlobStorage::TPDiskMetadataRecord r;
+            *r.MutableCommittedStorageConfig() = committed;
+            *r.MutableProposedStorageConfig() = proposed;
+            return r;
+        };
+
+        // H was published between collection and the disconnect vote.
+        UNIT_ASSERT(!NStorage::CanStoreBridgeMetadata(record(h, h), record(c, f), true));
+        UNIT_ASSERT(!NStorage::CanStoreBridgeMetadata(record(h, h), record(f, f), true));
+        // A minority disk can still learn the already selected F.
+        UNIT_ASSERT(NStorage::CanStoreBridgeMetadata(record(h, h), record(f, f), false));
+
+        // F voted first. A late H can neither replace this vote nor obtain a commit acknowledgement.
+        UNIT_ASSERT(NStorage::CanStoreBridgeMetadata(record(c, h), record(c, f), true));
+        UNIT_ASSERT(!NStorage::CanStoreBridgeMetadata(record(c, f), record(c, h), true));
+        UNIT_ASSERT(!NStorage::CanStoreBridgeMetadata(record(c, f), record(h, h), false));
+        UNIT_ASSERT(NStorage::CanStoreBridgeMetadata(record(c, f), record(f, f), false));
+        auto unread = record(c, h);
+        unread.ClearCommittedStorageConfig();
+        UNIT_ASSERT(!NStorage::CanStoreBridgeMetadata(record(f, f), unread, true));
+    }
+
     Y_UNIT_TEST(BridgeAdvanceRejectsPeerCommitAfterProposal) {
         TCommitConfirmationFixture fixture(true, 8);
         fixture.Config = MakeBridgeStorageConfig();
@@ -8444,76 +8530,186 @@ selector_config: []
         CheckBridgeFencesOldQuorum(EBridgeRecoveryCollect::PartialWithoutProposal);
     }
 
-    Y_UNIT_TEST(BridgeFailoverRecoversCommitted) {
+    enum class EFailoverRecovery { NewerCommit, PublishedTarget, SingleReplace, ConflictingVotes, CommitDuringVote, PendingRejoin, BusyReplace };
+
+    void CheckFailoverFromCommitted(EFailoverRecovery fault) {
+        const bool publishedTarget = fault == EFailoverRecovery::PublishedTarget;
+        const bool race = fault == EFailoverRecovery::CommitDuringVote;
+        const bool single = fault == EFailoverRecovery::SingleReplace;
+        const bool ambiguous = race || fault == EFailoverRecovery::ConflictingVotes;
+        bool injected = false;
+        const bool rejoining = fault == EFailoverRecovery::PendingRejoin;
+        const bool busy = fault == EFailoverRecovery::BusyReplace;
         TCommitConfirmationFixture fixture(true, 8);
         fixture.Config = MakeBridgeStorageConfig();
         fixture.State.RequiredRootNodeId = 1;
-        fixture.State.RequiredParentNodeIds[1] = 0;
+        fixture.State.RequiredParentNodeIds = {{1, 0}, {2, 1}, {3, 1}, {4, 1}};
+        const std::vector<ui32> survivors = ambiguous ? std::vector<ui32>{1, 2} : std::vector<ui32>{1, 2, 3, 4};
         auto& runtime = fixture.Runtime;
         auto& bridge = runtime.GetAppDataBridgeConfig();
         bridge.AddPiles()->SetName("pile0");
         bridge.AddPiles()->SetName("pile1");
-        auto committed = MakeNextConfig(fixture.Config);
-        committed.MutableSelfManagementConfig()->SetAutomaticBootstrap(true);
-        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&committed);
-        for (ui32 nodeId : {1, 2, 3, 4}) {
-            fixture.Metadata(nodeId).MutableCommittedStorageConfig()->CopyFrom(nodeId == 1 ? fixture.Config : committed);
+        auto& base = fixture.Config;
+        const auto unavailable = TBridgePileId::FromPileIndex(1);
+        const auto oldPrimary = busy || rejoining ? TBridgePileId::FromPileIndex(0) : unavailable;
+        if (rejoining) {
+            base.MutableClusterState()->SetPerPileState(1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+            auto* sync = base.MutableClusterStateDetails()->AddPileSyncState();
+            unavailable.CopyToProto(sync, &NKikimrBridge::TClusterStateDetails::TPileSyncState::SetBridgePileId);
+            sync->SetBecameUnsyncedGeneration(base.GetClusterState().GetGeneration());
+            sync->SetUnsyncedBSC(true);
         }
+        oldPrimary.CopyToProto(base.MutableClusterState(), &NKikimrBridge::TClusterState::SetPrimaryPile);
+        oldPrimary.CopyToProto(base.MutableClusterState(), &NKikimrBridge::TClusterState::SetPromotedPile);
+        NStorage::UpdateClusterStateGuid(base.MutableClusterState());
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&base);
+        auto failover = fixture.Config;
+        failover.MutableClusterState()->SetGeneration(failover.GetClusterState().GetGeneration() + 1);
+        failover.MutableClusterState()->SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
+        const auto newPrimary = TBridgePileId::FromPileIndex(0);
+        newPrimary.CopyToProto(failover.MutableClusterState(), &NKikimrBridge::TClusterState::SetPrimaryPile);
+        newPrimary.CopyToProto(failover.MutableClusterState(), &NKikimrBridge::TClusterState::SetPromotedPile);
+        auto committed = MakeNextConfig(base);
+        if (rejoining || publishedTarget) {
+            const ui64 generation = base.GetClusterState().GetGeneration() + 1;
+            if (publishedTarget) {
+                *committed.MutableClusterState() = failover.GetClusterState();
+                auto* sync = committed.MutableClusterStateDetails()->AddPileSyncState();
+                unavailable.CopyToProto(sync, &NKikimrBridge::TClusterStateDetails::TPileSyncState::SetBridgePileId);
+                sync->SetUnsyncedBSC(true);
+            } else {
+                committed.MutableClusterState()->SetPerPileState(1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
+            }
+            auto* sync = committed.MutableClusterStateDetails()->MutablePileSyncState(0);
+            sync->SetBecameUnsyncedGeneration(generation);
+            sync->SetFromHotStandby(false);
+            NStorage::ResetStaticGroupPileParts(&committed, {unavailable}, generation);
+            UNIT_ASSERT(!NStorage::TDistributedConfigKeeper::TransformConfigBeforeCommit(&committed, base));
+        } else if (fault == EFailoverRecovery::NewerCommit) {
+            committed.MutableSelfManagementConfig()->SetAutomaticBootstrap(true);
+        }
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&committed);
+        const std::vector<ui32> live = busy ? std::vector<ui32>{1, 2, 3, 4, 5, 6, 7, 8} : survivors;
+        for (ui32 nodeId : live) {
+            if (nodeId > 1) {
+                fixture.State.RequiredParentNodeIds[nodeId] = 1;
+            }
+            auto& record = fixture.Metadata(nodeId);
+            *record.MutableCommittedStorageConfig() = fault == EFailoverRecovery::NewerCommit && nodeId != 1 ? committed : base;
+            if (ambiguous || single) {
+                auto& sibling = *record.MutableProposedStorageConfig();
+                sibling = committed;
+                sibling.SetExpectedStorageYamlVersion(single ? 41 : nodeId);
+                NStorage::TDistributedConfigKeeper::UpdateFingerprint(&sibling);
+            } else if (rejoining) {
+                *record.MutableProposedStorageConfig() = committed;
+            }
+        }
+        std::vector<std::unique_ptr<IEventHandle>> delayed;
+        TActorId replaceEdge;
+        std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult> replaceResponse;
+        bool hold = false;
+        bool heldLocalVote = false;
         THashSet<ui32> boundNodes;
-        ui32 proposals = 0;
         TActorId edge;
         std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult> response;
         runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
-            SetMetadataDiskGuid(nodeId, *ev);
-            if (edge && CaptureInvokeResult(*ev, edge, response)) {
+            if (HandleReplaceEvent(runtime, nodeId, *ev, replaceEdge, replaceResponse) ||
+                    (edge && CaptureInvokeResult(*ev, edge, response))) {
+                return false;
+            }
+            const auto type = ev->GetTypeRewrite();
+            if (race && !injected && type == NStorage::TEvNodeWardenWriteMetadata::EventType &&
+                    ev->Get<NStorage::TEvNodeWardenWriteMetadata>()->Record.GetProposedStorageConfig().GetGeneration() > committed.GetGeneration()) {
+                for (auto id : survivors) {
+                    *fixture.Metadata(id).MutableCommittedStorageConfig() = committed;
+                    *fixture.Metadata(id).MutableProposedStorageConfig() = committed;
+                }
+                injected = true;
+            }
+            if (hold) {
+                if (type == NStorage::TEvNodeWardenWriteMetadata::EventType && nodeId == 1 &&
+                        ev->Get<NStorage::TEvNodeWardenWriteMetadata>()->Record.GetProposedStorageConfig().GetGeneration() == committed.GetGeneration()) {
+                    heldLocalVote = true;
+                } else if (!(type == NStorage::TEvNodeConfigScatter::EventType &&
+                        ev->Get<NStorage::TEvNodeConfigScatter>()->Record.GetProposeStorageConfig().GetConfig().GetGeneration() == committed.GetGeneration()) &&
+                        !(heldLocalVote && nodeId > 4 && type == NStorage::TEvNodeWardenReadMetadata::EventType)) {
+                    return true;
+                }
+                delayed.push_back(std::move(ev));
                 return false;
             }
             if (ev->InterconnectSession && ev->GetTypeRewrite() == NStorage::TEvNodeConfigReversePush::EventType
                 && ev->Sender.NodeId() == 1 && !ev->Get<NStorage::TEvNodeConfigReversePush>()->Record.GetRejected()) {
                 boundNodes.insert(nodeId);
             }
-            if (ev->GetTypeRewrite() == NStorage::TEvNodeConfigScatter::EventType
-                && ev->Get<NStorage::TEvNodeConfigScatter>()->Record.HasProposeStorageConfig()) {
-                ++proposals;
-            }
             return true;
         };
+        Y_DEFER { runtime.FilterFunction = {}; };
         runtime.Start();
-        for (ui32 nodeId : {1, 2, 3, 4}) {
+        for (ui32 nodeId : live) {
             fixture.Keepers.push_back(RegisterKeeper(runtime, fixture.Config, nodeId, fixture.State, {}, &bridge));
         }
         UNIT_ASSERT(SimUntil(runtime, [&] {
-            return boundNodes.size() == 3 && fixture.State.NodeWardenConfigs.size() == 4;
+            return boundNodes.size() + 1 == live.size() && fixture.State.NodeWardenConfigs.size() == live.size();
         }));
-        UNIT_ASSERT(!QueryKeeper(runtime, fixture.Keepers.front(), true).HasScepter());
-        UNIT_ASSERT_VALUES_EQUAL(QueryKeeper(runtime, fixture.Keepers.front()).GetQueryConfig().GetConfig()
-            .GetFingerprint(), fixture.Config.GetFingerprint());
-        UNIT_ASSERT(!HasTestConfigQuorum(fixture.Config, {1, 2, 3, 4}, &bridge));
-        auto failover = fixture.Config;
-        failover.MutableClusterState()->SetGeneration(failover.GetClusterState().GetGeneration() + 1);
-        failover.MutableClusterState()->SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
-        UNIT_ASSERT(HasTestConfigQuorum(failover, {1, 2, 3, 4}, &bridge));
-        const auto switchState = [&] {
-            response.reset();
-            edge = runtime.AllocateEdgeActor(1);
-            auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-            request->Record.MutableSwitchBridgeClusterState()->MutableNewClusterState()->CopyFrom(failover.GetClusterState());
-            runtime.Send(new IEventHandle(fixture.Keepers.front(), edge, request.release()), 1);
-            UNIT_ASSERT_C(SimUntil(runtime, [&] { return response.has_value(); }, TDuration::Seconds(35)),
-                "bridge failover waited for the unavailable pile");
-        };
+        if (!rejoining) {
+            UNIT_ASSERT_VALUES_EQUAL(QueryKeeper(runtime, fixture.Keepers.front(), true).HasScepter(), busy);
+            UNIT_ASSERT_VALUES_EQUAL(QueryKeeper(runtime, fixture.Keepers.front()).GetQueryConfig().GetConfig()
+                .GetFingerprint(), base.GetFingerprint());
+        }
+        // NOT_SYNCHRONIZED_1 can elect a root without the absent pile; its in-flight transition to stage 2 needs that pile.
+        UNIT_ASSERT(!HasTestConfigQuorum(rejoining ? committed : base, survivors, &bridge));
+        if (busy) {
+            hold = true;
+            replaceEdge = runtime.AllocateEdgeActor(1);
+            const TString settings = "  bridge_config:\n    piles: [{name: pile0}, {name: pile1}]\n  log_config: {default_level: 5}\n";
+            auto replace = fixture.MakeReplaceRequest(0, "mirror-3-dc", settings);
+            runtime.Send(new IEventHandle(fixture.Keepers.front(), replaceEdge, replace.release()), 1);
+            UNIT_ASSERT(SimUntil(runtime, [&] { return heldLocalVote || replaceResponse; }));
+            UNIT_ASSERT_C(!replaceResponse, replaceResponse->DebugString());
+        }
+        if (publishedTarget) {
+            // The invoke is addressed to a root still serving C. Its first collection finds the exact requested disconnect.
+            for (ui32 id : {2, 3, 4}) {
+                *fixture.Metadata(id).MutableCommittedStorageConfig() = committed;
+            }
+        }
+        UNIT_ASSERT(HasTestConfigQuorum(failover, survivors, &bridge));
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
-        switchState();
-        UNIT_ASSERT_C(response->GetStatus() == TResult::RACE, response->DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(proposals, 0);
-        UNIT_ASSERT(SimUntil(runtime, [&] {
-            return fixture.State.NodeWardenConfigs.at(1)->GetFingerprint() == committed.GetFingerprint();
-        }));
-        switchState();
+        edge = runtime.AllocateEdgeActor(1);
+        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        request->Record.MutableSwitchBridgeClusterState()->MutableNewClusterState()->CopyFrom(failover.GetClusterState());
+        runtime.Send(new IEventHandle(fixture.Keepers.front(), edge, request.release()), 1);
+        UNIT_ASSERT_C(SimUntil(runtime, [&] { return response.has_value(); }, TDuration::Seconds(10)),
+            "bridge failover waited for the unavailable pile");
         UNIT_ASSERT_C(response->GetStatus() == TResult::OK, response->DebugString());
-        const auto winner = QueryKeeper(runtime, fixture.Keepers.front()).GetQueryConfig().GetConfig();
-        UNIT_ASSERT(winner.GetGeneration() > committed.GetGeneration());
-        UNIT_ASSERT(winner.GetSelfManagementConfig().GetAutomaticBootstrap());
+        const auto winner = *fixture.State.NodeWardenConfigs.at(1);
+        if (publishedTarget) {
+            UNIT_ASSERT_VALUES_EQUAL(winner.GetFingerprint(), committed.GetFingerprint());
+        } else {
+            UNIT_ASSERT(winner.GetGeneration() > committed.GetGeneration());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(injected, race);
+        UNIT_ASSERT_VALUES_EQUAL(winner.GetPrevConfig().GetFingerprint(),
+            (fault == EFailoverRecovery::NewerCommit || race ? committed : base).GetFingerprint());
+        if (single) {
+            UNIT_ASSERT_VALUES_EQUAL(winner.GetExpectedStorageYamlVersion(), 41u);
+        } else if (fault == EFailoverRecovery::NewerCommit) {
+            UNIT_ASSERT(winner.GetSelfManagementConfig().GetAutomaticBootstrap());
+        }
+        std::vector<ui32> committedVoters;
+        for (ui32 id : survivors) {
+            if (fixture.Metadata(id).GetCommittedStorageConfig().GetFingerprint() == winner.GetFingerprint()) {
+                committedVoters.push_back(id);
+            }
+        }
+        UNIT_ASSERT(HasTestConfigQuorum(winner, committedVoters, &bridge));
+        if (busy) {
+            UNIT_ASSERT(replaceResponse && replaceResponse->GetStatus() == TResult::RACE);
+            hold = false;
+            ReplayDelayedEvents(runtime, delayed);
+        }
         auto expectedClusterState = failover.GetClusterState();
         NStorage::UpdateClusterStateGuid(&expectedClusterState);
         UNIT_ASSERT_VALUES_EQUAL(winner.GetClusterState().SerializeAsString(), expectedClusterState.SerializeAsString());
@@ -8523,6 +8719,34 @@ selector_config: []
                 return fixture.State.NodeWardenConfigs.at(id.NodeId())->GetFingerprint() == winner.GetFingerprint();
             });
         }));
+    }
+
+    Y_UNIT_TEST(BridgeFailoverConfirmsAlreadyPublishedTarget) {
+        CheckFailoverFromCommitted(EFailoverRecovery::PublishedTarget);
+    }
+
+    Y_UNIT_TEST(BridgeFailoverRecoversCommitted) {
+        CheckFailoverFromCommitted(EFailoverRecovery::NewerCommit);
+    }
+
+    Y_UNIT_TEST(BridgeFailoverKeepsCompatibleReplace) {
+        CheckFailoverFromCommitted(EFailoverRecovery::SingleReplace);
+    }
+
+    Y_UNIT_TEST(BridgeFailoverUsesReplaceCommittedDuringVote) {
+        CheckFailoverFromCommitted(EFailoverRecovery::CommitDuringVote);
+    }
+
+    Y_UNIT_TEST(BridgeFailoverDropsConflictingPendingReplaces) {
+        CheckFailoverFromCommitted(EFailoverRecovery::ConflictingVotes);
+    }
+
+    Y_UNIT_TEST(BridgeFailoverDropsPendingRejoin) {
+        CheckFailoverFromCommitted(EFailoverRecovery::PendingRejoin);
+    }
+
+    Y_UNIT_TEST(BridgeFailoverPreemptsStalledReplace) {
+        CheckFailoverFromCommitted(EFailoverRecovery::BusyReplace);
     }
 
     Y_UNIT_TEST(BridgeFailoverRecoversPossiblyChosenProposalWithoutScepter) {
@@ -8560,6 +8784,7 @@ selector_config: []
 
         bool recovering = false;
         bool holdRecoveryWrites = true;
+        bool holdPublications = true;
         bool publishedBeforeRecoveryQuorum = false;
         THashSet<ui32> boundNodes;
         THashSet<ui32> delayedPublicationNodes;
@@ -8582,7 +8807,7 @@ selector_config: []
                 if (ev->Sender.NodeId() == 1 && !record.GetRejected()) {
                     boundNodes.insert(nodeId);
                 }
-                if ((nodeId == 2 || nodeId == 3) && record.GetCommittedStorageConfig().GetGeneration() == 2) {
+                if (holdPublications && (nodeId == 2 || nodeId == 3) && record.GetCommittedStorageConfig().GetGeneration() == 2) {
                     delayedPublicationNodes.insert(nodeId);
                     delayedPublications.push_back(std::move(ev));
                     return false;
@@ -8623,6 +8848,8 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(3).GetCommittedStorageConfig().GetGeneration(), 1);
 
         runtime.StopNode(1);
+        delayedPublications.clear(); // the old root and its withheld messages are gone
+        delayedPublicationNodes.clear();
         recovering = true;
         fixture.State.RequiredRootNodeId = 4;
         fixture.State.RequiredParentNodeIds = {{2, 4}, {3, 4}, {4, 0}};
@@ -8657,10 +8884,22 @@ selector_config: []
         }
         holdRecoveryWrites = false;
         ReplayDelayedEvents(runtime, delayedRecoveryWrites);
-        UNIT_ASSERT_C(SimUntil(runtime, [&] { return newResponse.has_value(); }, TDuration::Seconds(35), 4),
-            "bridge recovery did not finish after the target quorum accepted its proposal");
-        UNIT_ASSERT_C(newResponse->GetStatus() == TResult::RACE, newResponse->DebugString());
-        const auto recovered = QueryKeeper(runtime, fixture.Keepers[3]).GetQueryConfig().GetConfig();
+        UNIT_ASSERT(SimUntil(runtime, [&] { return newResponse || delayedPublicationNodes.size() == 2; },
+            TDuration::Seconds(10), 4));
+        UNIT_ASSERT(!SimUntil(runtime, [&] { return newResponse.has_value(); }, TDuration::MilliSeconds(500), 4));
+        holdPublications = false;
+        ReplayDelayedEvents(runtime, delayedPublications);
+        UNIT_ASSERT_C(SimUntil(runtime, [&] { return newResponse.has_value(); }, TDuration::Seconds(10), 4),
+            "bridge recovery did not confirm the requested disconnect after its publication");
+        UNIT_ASSERT_C(newResponse->GetStatus() == TResult::OK, newResponse->DebugString());
+        const auto recovered = *fixture.State.NodeWardenConfigs.at(4);
+        std::vector<ui32> committedVoters;
+        for (ui32 id : {2, 3, 4}) {
+            if (fixture.Metadata(id).GetCommittedStorageConfig().GetFingerprint() == accepted.GetFingerprint()) {
+                committedVoters.push_back(id);
+            }
+        }
+        UNIT_ASSERT(HasTestConfigQuorum(accepted, committedVoters, &bridge));
         UNIT_ASSERT_VALUES_EQUAL(recovered.SerializeAsString(), accepted.SerializeAsString());
         auto acceptedBody = accepted;
         acceptedBody.ClearGeneration();

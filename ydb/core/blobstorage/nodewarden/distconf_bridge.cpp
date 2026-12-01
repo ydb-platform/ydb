@@ -120,6 +120,28 @@ namespace NKikimr::NStorage {
         return changes;
     }
 
+    bool IsBridgeFailover(const NKikimrBridge::TClusterState& from, const NKikimrBridge::TClusterState& to) {
+        using TState = NKikimrBridge::TClusterState;
+        if (from.PerPileStateSize() != to.PerPileStateSize() || ValidateBridgeClusterState(to)) {
+            return false;
+        }
+        const auto losesRole = [&](auto role) {
+            const auto old = TBridgePileId::FromProto(&from, role);
+            return old == TBridgePileId::FromProto(&to, role) ||
+                NBridge::GetPileState(to, old) == TState::DISCONNECTED;
+        };
+        bool disconnects = false;
+        for (size_t i = 0; i < from.PerPileStateSize(); ++i) {
+            if (from.GetPerPileState(i) != to.GetPerPileState(i)) {
+                if (from.GetPerPileState(i) == TState::INACTIVE || to.GetPerPileState(i) != TState::DISCONNECTED) {
+                    return false;
+                }
+                disconnects = true;
+            }
+        }
+        return disconnects && losesRole(&TState::GetPrimaryPile) && losesRole(&TState::GetPromotedPile);
+    }
+
     std::optional<NKikimrBridge::TPileRegistry> GetPileRegistry(const NKikimrBlobStorage::TStorageConfig& config,
             const NKikimrConfig::TBridgeConfig *bridgeConfig) {
         if (!bridgeConfig) {

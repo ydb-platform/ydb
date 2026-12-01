@@ -201,12 +201,27 @@ Y_UNIT_TEST_SUITE(DqHashJoinCoreFilters) {
         UNIT_ASSERT(Annotate(join, ctx) == IGraphTransformer::TStatus::Error);
     }
 
-    Y_UNIT_TEST_HASH_JOIN_CORES(RequiresSettings) {
+    Y_UNIT_TEST_HASH_JOIN_CORES(SettingsAreOptional) {
         TExprContext ctx;
         const auto* key = ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Uint64);
         const auto inputs = MakeHashJoinCoreInputs(ctx, Block, {key}, {key});
 
         auto join = MakeHashJoinCore(ctx, inputs, "Inner", {}, /* withSettings */ false);
+        UNIT_ASSERT_VALUES_EQUAL(join->ChildrenSize(), 7U);
+        UNIT_ASSERT_C(Annotate(join, ctx) == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(GetSeqItemType(*join->GetTypeAnn()).Cast<TMultiExprType>()->GetSize(), Block ? 3U : 2U);
+    }
+
+    Y_UNIT_TEST_HASH_JOIN_CORES(RejectsNonTupleSettings) {
+        TExprContext ctx;
+        const auto pos = ctx.AppendPosition({});
+        const auto* key = ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Uint64);
+        const auto inputs = MakeHashJoinCoreInputs(ctx, Block, {key}, {key});
+
+        auto join = MakeHashJoinCore(ctx, inputs, "Inner", {}, /* withSettings */ false);
+        auto children = join->ChildrenList();
+        children.push_back(ctx.NewAtom(pos, "settings"));
+        join = ctx.ChangeChildren(*join, std::move(children));
         UNIT_ASSERT(Annotate(join, ctx) == IGraphTransformer::TStatus::Error);
     }
 

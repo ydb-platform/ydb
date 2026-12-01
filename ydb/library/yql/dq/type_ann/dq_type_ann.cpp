@@ -634,7 +634,7 @@ bool EnsureHashJoinCoreKindAndKeys(const TExprNode& joinTypeNode, TExprNode& lef
 }
 
 // BlockHashJoinCore and ScalarHashJoinCore share the same argument list:
-// leftInput, rightInput, joinKind, leftKeys, rightKeys, leftKeyNames, rightKeyNames, settings,
+// leftInput, rightInput, joinKind, leftKeys, rightKeys, leftKeyNames, rightKeyNames, (settings:optional),
 // (leftFilter:optional), (rightFilter:optional), (commonFilter:optional).
 // Inputs are wide streams of blocks for BlockHashJoinCore and wide flows for ScalarHashJoinCore.
 // Filter lambdas always take scalar (unwrapped) column types.
@@ -643,7 +643,7 @@ static_assert(TDqBlockHashJoinCore::idx_LeftFilter == TDqScalarHashJoinCore::idx
 static_assert(TDqBlockHashJoinCore::idx_RightFilter == TDqScalarHashJoinCore::idx_RightFilter);
 static_assert(TDqBlockHashJoinCore::idx_CommonFilter == TDqScalarHashJoinCore::idx_CommonFilter);
 
-constexpr ui32 HashJoinCoreMinArgs = TDqBlockHashJoinCore::idx_Settings + 1;
+constexpr ui32 HashJoinCoreMinArgs = TDqBlockHashJoinCore::idx_Settings;
 constexpr ui32 HashJoinCoreMaxArgs = TDqBlockHashJoinCore::idx_CommonFilter + 1;
 
 const TTypeAnnotationNode* MakeHashJoinNullableSideType(const TTypeAnnotationNode* itemType, TStringBuf joinType,
@@ -715,8 +715,9 @@ TStatus AnnotateHashJoinCoreFilters(const TExprNode::TPtr& node, const TTypeAnno
     return TStatus::Ok;
 }
 
-bool EnsureHashJoinCoreSettings(TExprNode& settingsNode, TExprContext& ctx) {
-    return EnsureTuple(settingsNode, ctx);
+bool EnsureHashJoinCoreSettings(TExprNode& node, TExprContext& ctx) {
+    return node.ChildrenSize() <= TDqBlockHashJoinCore::idx_Settings
+        || EnsureTuple(*node.Child(TDqBlockHashJoinCore::idx_Settings), ctx);
 }
 
 TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& ctx) {
@@ -731,7 +732,7 @@ TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& 
             *node->Child(TDqScalarHashJoinCore::idx_RightKeyColumns), ctx)) {
         return TStatus::Error;
     }
-    if (!EnsureHashJoinCoreSettings(*node->Child(TDqScalarHashJoinCore::idx_Settings), ctx)) {
+    if (!EnsureHashJoinCoreSettings(*node, ctx)) {
         return TStatus::Error;
     }
     if (!EnsureWideFlowType(leftInputNode, ctx) || !EnsureWideFlowType(rightInputNode, ctx)) {
@@ -771,7 +772,7 @@ TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& c
             *node->Child(TDqBlockHashJoinCore::idx_RightKeyColumns), ctx)) {
         return TStatus::Error;
     }
-    if (!EnsureHashJoinCoreSettings(*node->Child(TDqBlockHashJoinCore::idx_Settings), ctx)) {
+    if (!EnsureHashJoinCoreSettings(*node, ctx)) {
         return TStatus::Error;
     }
     const auto joinType = joinTypeNode.Content();

@@ -10,6 +10,7 @@
 #include <yql/essentials/core/dq_integration/yql_dq_integration.h>
 #include <ydb/library/yql/dq/comp_nodes/type_utils.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <type_traits>
 #include <cstdlib>
 
 namespace NKikimr::NKqp {
@@ -253,50 +254,6 @@ NMiniKQL::TBlockHashJoinSettings ParseHashJoinSettings(const TExprNode& settings
     return settings;
 }
 
-struct THashJoinFilterLambdas {
-    NMiniKQL::TDqProgramBuilder::TJoinFilterLambda Left;
-    NMiniKQL::TDqProgramBuilder::TJoinFilterLambda Right;
-    NMiniKQL::TDqProgramBuilder::TJoinCommonFilterLambda Common;
-};
-
-// BlockHashJoinCore and ScalarHashJoinCore keep optional filter lambdas at the same positions.
-// A lambda whose body is Void means "no filter".
-THashJoinFilterLambdas MakeHashJoinFilterLambdas(const TExprNode& node, TMkqlBuildContext& buildCtx) {
-    static_assert(TDqBlockHashJoinCore::idx_LeftFilter == TDqScalarHashJoinCore::idx_LeftFilter);
-    static_assert(TDqBlockHashJoinCore::idx_RightFilter == TDqScalarHashJoinCore::idx_RightFilter);
-    static_assert(TDqBlockHashJoinCore::idx_CommonFilter == TDqScalarHashJoinCore::idx_CommonFilter);
-
-    const auto filterAt = [&node](ui32 index) -> const TExprNode* {
-        if (node.ChildrenSize() <= index) {
-            return nullptr;
-        }
-        const TExprNode* lambda = node.Child(index);
-        if (TCoLambda(lambda).Body().Maybe<TCoVoid>()) {
-            return nullptr;
-        }
-        return lambda;
-    };
-
-    THashJoinFilterLambdas filters;
-    if (const auto* lambda = filterAt(TDqBlockHashJoinCore::idx_LeftFilter)) {
-        filters.Left = [lambda, &buildCtx](TRuntimeNode::TList leftInputs) {
-            return MkqlBuildLambda(*lambda, buildCtx, leftInputs);
-        };
-    }
-    if (const auto* lambda = filterAt(TDqBlockHashJoinCore::idx_RightFilter)) {
-        filters.Right = [lambda, &buildCtx](TRuntimeNode::TList rightInputs) {
-            return MkqlBuildLambda(*lambda, buildCtx, rightInputs);
-        };
-    }
-    if (const auto* lambda = filterAt(TDqBlockHashJoinCore::idx_CommonFilter)) {
-        filters.Common = [lambda, &buildCtx](TRuntimeNode::TList leftInputs, TRuntimeNode::TList rightInputs) {
-            leftInputs.insert(leftInputs.end(), rightInputs.begin(), rightInputs.end());
-            return MkqlBuildLambda(*lambda, buildCtx, leftInputs);
-        };
-    }
-    return filters;
-}
-
 TGraceJoinRenames MakeHashJoinRenames(int leftWidth, int rightWidth, NMiniKQL::EJoinKind joinKind) {
     TDqUserRenames renames{};
     for (int index = 0; index < leftWidth; ++index) {
@@ -308,6 +265,73 @@ TGraceJoinRenames MakeHashJoinRenames(int leftWidth, int rightWidth, NMiniKQL::E
         }
     }
     return TGraceJoinRenames::FromDq(renames);
+}
+
+// BlockHashJoinCore and ScalarHashJoinCore have the same children. They differ only in the inputs
+// (a wide stream of blocks with a trailing length column vs. a wide flow) and in the runtime callable.
+template <typename TJoinCore>
+TRuntimeNode CompileHashJoinCore(const TExprNode& node, TMkqlBuildContext& buildCtx, NMiniKQL::TDqProgramBuilder& pgmBuilder) {
+    constexpr bool isBlock = std::is_same_v<TJoinCore, TDqBlockHashJoinCore>;
+    static_assert(isBlock || std::is_same_v<TJoinCore, TDqScalarHashJoinCore>);
+
+    const TJoinCore join(&node);
+    const auto leftInput = MkqlBuildExpr(join.LeftInput().Ref(), buildCtx);
+    const auto rightInput = MkqlBuildExpr(join.RightInput().Ref(), buildCtx);
+
+    const auto joinKind = ParseHashJoinKind(join.JoinKind().Ref());
+    const auto leftKeyColumns = ExtractJoinColumnIndices(join.LeftKeyColumns().Ref());
+    const auto rightKeyColumns = ExtractJoinColumnIndices(join.RightKeyColumns().Ref());
+
+    TStringStream errorStream;
+    const auto returnType = NCommon::BuildType(*node.GetTypeAnn(), pgmBuilder, errorStream);
+    YQL_ENSURE(returnType, "Failed to build return type: " << errorStream.Str());
+
+    // Number of user columns: block streams carry an extra length column.
+    const auto width = [](TRuntimeNode input) -> int {
+        auto* type = input.GetStaticType();
+        auto* itemType = isBlock ? AS_TYPE(TStreamType, type)->GetItemType() : AS_TYPE(TFlowType, type)->GetItemType();
+        return AS_TYPE(TMultiType, itemType)->GetElementsCount() - (isBlock ? 1 : 0);
+    };
+    const auto renames = MakeHashJoinRenames(width(leftInput), width(rightInput), joinKind);
+    NMiniKQL::TBlockHashJoinSettings settings;
+    if (const auto maybeSettings = join.Settings()) {
+        settings = ParseHashJoinSettings(maybeSettings.Cast().Ref(), leftKeyColumns.size());
+    }
+
+    // A filter lambda whose body is Void means "no filter".
+    const auto filterAt = [&node](ui32 index) -> const TExprNode* {
+        if (node.ChildrenSize() <= index || TCoLambda(node.Child(index)).Body().Maybe<TCoVoid>()) {
+            return nullptr;
+        }
+        return node.Child(index);
+    };
+    NMiniKQL::TDqProgramBuilder::TJoinFilterLambda leftFilter;
+    if (const auto* lambda = filterAt(TJoinCore::idx_LeftFilter)) {
+        leftFilter = [lambda, &buildCtx](TRuntimeNode::TList leftInputs) {
+            return MkqlBuildLambda(*lambda, buildCtx, leftInputs);
+        };
+    }
+    NMiniKQL::TDqProgramBuilder::TJoinFilterLambda rightFilter;
+    if (const auto* lambda = filterAt(TJoinCore::idx_RightFilter)) {
+        rightFilter = [lambda, &buildCtx](TRuntimeNode::TList rightInputs) {
+            return MkqlBuildLambda(*lambda, buildCtx, rightInputs);
+        };
+    }
+    NMiniKQL::TDqProgramBuilder::TJoinCommonFilterLambda commonFilter;
+    if (const auto* lambda = filterAt(TJoinCore::idx_CommonFilter)) {
+        commonFilter = [lambda, &buildCtx](TRuntimeNode::TList leftInputs, TRuntimeNode::TList rightInputs) {
+            leftInputs.insert(leftInputs.end(), rightInputs.begin(), rightInputs.end());
+            return MkqlBuildLambda(*lambda, buildCtx, leftInputs);
+        };
+    }
+
+    if constexpr (isBlock) {
+        return pgmBuilder.DqBlockHashJoin(leftInput, rightInput, joinKind, leftKeyColumns, rightKeyColumns,
+            renames.Left, renames.Right, returnType, settings, leftFilter, rightFilter, commonFilter);
+    } else {
+        return pgmBuilder.DqScalarHashJoin(leftInput, rightInput, joinKind, leftKeyColumns, rightKeyColumns,
+            renames.Left, renames.Right, returnType, settings, leftFilter, rightFilter, commonFilter);
+    }
 }
 
 } // anonymous namespace
@@ -453,61 +477,14 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
                 ctx.StreamLookupJoinCookieVersion());
         });
 
-    compiler->AddCallable(
-        TDqBlockHashJoinCore::CallableName(), [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
-            TDqBlockHashJoinCore join(&node);
-            auto leftInput = MkqlBuildExpr(join.LeftInput().Ref(), buildCtx);
-            auto rightInput = MkqlBuildExpr(join.RightInput().Ref(), buildCtx);
-
-            const auto joinKind = ParseHashJoinKind(join.JoinKind().Ref());
-            const auto leftKeyColumns = ExtractJoinColumnIndices(join.LeftKeyColumns().Ref());
-            const auto rightKeyColumns = ExtractJoinColumnIndices(join.RightKeyColumns().Ref());
-
-            TStringStream errorStream;
-            auto returnType = NCommon::BuildType(*node.GetTypeAnn(), ctx.PgmBuilder(), errorStream);
-            YQL_ENSURE(returnType, "Failed to build return type: " << errorStream.Str());
-
-            auto wideStreamComponentsSize = [](TRuntimeNode node) -> int {
-                return AS_TYPE(TMultiType, AS_TYPE(TStreamType, node.GetStaticType())->GetItemType())->GetElementsCount();
-            };
-            // Block streams have an extra length column
-            const auto renames = MakeHashJoinRenames(
-                wideStreamComponentsSize(leftInput) - 1, wideStreamComponentsSize(rightInput) - 1, joinKind);
-
-            const auto settings = ParseHashJoinSettings(join.Settings().Ref(), leftKeyColumns.size());
-            const auto filters = MakeHashJoinFilterLambdas(node, buildCtx);
-
-            return ctx.PgmBuilder().DqBlockHashJoin(leftInput, rightInput, joinKind, leftKeyColumns, rightKeyColumns,
-                                                    renames.Left, renames.Right, returnType, settings,
-                                                    filters.Left, filters.Right, filters.Common);
+    compiler->AddCallable(TDqBlockHashJoinCore::CallableName(),
+        [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
+            return CompileHashJoinCore<TDqBlockHashJoinCore>(node, buildCtx, ctx.PgmBuilder());
         });
 
-    compiler->AddCallable(
-        TDqScalarHashJoinCore::CallableName(), [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
-            TDqScalarHashJoinCore join(&node);
-            auto leftInput = MkqlBuildExpr(join.LeftInput().Ref(), buildCtx);
-            auto rightInput = MkqlBuildExpr(join.RightInput().Ref(), buildCtx);
-
-            const auto joinKind = ParseHashJoinKind(join.JoinKind().Ref());
-            const auto leftKeyColumns = ExtractJoinColumnIndices(join.LeftKeyColumns().Ref());
-            const auto rightKeyColumns = ExtractJoinColumnIndices(join.RightKeyColumns().Ref());
-
-            TStringStream errorStream;
-            auto returnType = NCommon::BuildType(*node.GetTypeAnn(), ctx.PgmBuilder(), errorStream);
-            YQL_ENSURE(returnType, "Failed to build return type: " << errorStream.Str());
-
-            auto wideFlowComponentsSize = [](TRuntimeNode node) -> int {
-                return AS_TYPE(TMultiType, AS_TYPE(TFlowType, node.GetStaticType())->GetItemType())->GetElementsCount();
-            };
-            const auto renames = MakeHashJoinRenames(
-                wideFlowComponentsSize(leftInput), wideFlowComponentsSize(rightInput), joinKind);
-
-            const auto settings = ParseHashJoinSettings(join.Settings().Ref(), leftKeyColumns.size());
-            const auto filters = MakeHashJoinFilterLambdas(node, buildCtx);
-
-            return ctx.PgmBuilder().DqScalarHashJoin(leftInput, rightInput, joinKind, leftKeyColumns, rightKeyColumns,
-                                                     renames.Left, renames.Right, returnType, settings,
-                                                     filters.Left, filters.Right, filters.Common);
+    compiler->AddCallable(TDqScalarHashJoinCore::CallableName(),
+        [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
+            return CompileHashJoinCore<TDqScalarHashJoinCore>(node, buildCtx, ctx.PgmBuilder());
         });
 
     compiler->AddCallable(TDqPhyHashCombine::CallableName(), [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {

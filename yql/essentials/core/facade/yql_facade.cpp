@@ -76,6 +76,7 @@ const TString DynamicUserFilesLabel = "DynamicUserFiles";
 const TString StaticCredentialsLabel = "Credentials";
 const TString DynamicCredentialsLabel = "DynamicCredentials";
 const TString FullCaptureLabel = "FullCapture";
+const TString FlexibleStatsLabel = "FlexibleStats";
 
 const TString GeneralInfoComponent = "GeneralInfo";
 const TString StartTimeLabel = "StartTime";
@@ -1951,6 +1952,22 @@ TMaybe<TString> TProgram::GetTasksInfo() {
         return out.Str();
     } else {
         return Nothing();
+    }
+}
+
+void TProgram::SaveFlexibleStats() const {
+    if (!QContext_.CanWrite() && !FlexibleStatsOutput_) {
+        return;
+    }
+
+    static const auto EmptyStats = NYT::TNode::CreateMap();
+    const auto& stats = TypeCtx_ ? TypeCtx_->FlexibleStats : EmptyStats;
+    if (QContext_.CanWrite()) {
+        const auto binary = NYT::NodeToYsonString(stats, NYson::EYsonFormat::Binary);
+        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = FlexibleStatsLabel}, binary).GetValueSync();
+    }
+    if (FlexibleStatsOutput_) {
+        NYT::NodeToYsonStream(stats, FlexibleStatsOutput_, FlexibleStatsOutputFormat_);
     }
 }
 

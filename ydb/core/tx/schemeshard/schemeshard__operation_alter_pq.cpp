@@ -11,6 +11,7 @@
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/persqueue/public/config.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range_sequence.h>
 #include <ydb/core/persqueue/public/partition_index_generator/partition_index_generator.h>
@@ -1419,7 +1420,9 @@ bool IsReplicationConsumerOnlyAlter(
         }
         auto* quotas = config.MutablePartitionConfig()->MutableReadQuota();
         for (int i = quotas->size() - 1; i >= 0; --i) {
-            if (replicationConsumers.contains(quotas->Get(i).GetClientId())) {
+            const auto& clientId = quotas->Get(i).GetClientId();
+            // This ID protects a topic setting, even if a replication consumer has the same name.
+            if (clientId != NPQ::CLIENTID_WITHOUT_CONSUMER && replicationConsumers.contains(clientId)) {
                 quotas->DeleteSubrange(i, 1);
             }
         }
@@ -1430,8 +1433,12 @@ bool IsReplicationConsumerOnlyAlter(
     };
     normalize(oldConfig);
     normalize(newConfig);
-    return hasReplicationConsumer
-        && google::protobuf::util::MessageDifferencer::Equivalent(oldConfig, newConfig);
+    google::protobuf::util::MessageDifferencer differencer;
+    differencer.set_message_field_comparison(google::protobuf::util::MessageDifferencer::EQUIVALENT);
+    differencer.TreatAsMap(
+        NKikimrPQ::TPartitionConfig::descriptor()->FindFieldByName("ReadQuota"),
+        NKikimrPQ::TPartitionConfig::TReadQuota::descriptor()->FindFieldByName("ClientId"));
+    return hasReplicationConsumer && differencer.Compare(oldConfig, newConfig);
 }
 
 }

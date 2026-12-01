@@ -935,6 +935,7 @@ public:
             && !schemeOp.HasKillSession()
             && !schemeOp.HasCompactTable()
             && !schemeOp.HasAnalyzeTable()
+            && !schemeOp.HasTruncateTable()
             && !IsClientSchemaModificationAllowed(AppData(), UserToken.Get()))
         {
             return ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,

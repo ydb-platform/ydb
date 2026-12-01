@@ -461,6 +461,111 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
             .BeginAddConsumer("allowed_after_unlock").EndAddConsumer()).GetValueSync(), true);
     }
 
+    Y_UNIT_TEST_QUAD(SchemaRestrictionsTruncateTable, enableClientModifications, eraseRow) {
+        auto settings = Settings(true);
+        settings.SetAuthToken("root@builtin");
+        settings.FeatureFlags.SetEnableClientSchemaRestrictions(true);
+        TKikimrRunner kikimr(settings);
+        auto rootSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto& client = kikimr.GetTestClient();
+        client.SetSecurityToken("root@builtin");
+        client.TestGrantConnect("user@builtin");
+
+        for (const TString& name : {"TruncateScheme", "TruncateQuery"}) {
+            auto create = rootSession.ExecuteSchemeQuery(TStringBuilder()
+                << "CREATE TABLE `/Root/" << name << "` (Key Uint64, Value String, PRIMARY KEY(Key))").GetValueSync();
+            UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+            auto write = rootSession.ExecuteDataQuery(TStringBuilder()
+                << "UPSERT INTO `/Root/" << name << "` (Key, Value) VALUES (1u, 'one'), (2u, 'two')",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+            client.TestGrant("/Root", name, "user@builtin", NACLib::EAccessRights::DescribeSchema);
+            if (eraseRow) {
+                client.TestGrant("/Root", name, "user@builtin", NACLib::EAccessRights::EraseRow);
+            }
+        }
+        kikimr.GetTestServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableClientModifications(enableClientModifications);
+        WaitForProxy(kikimr, "user@builtin");
+
+        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
+            .SetDatabase("/Root").SetAuthToken("user@builtin"));
+        NYdb::NTable::TTableClient tables(driver);
+        NYdb::NQuery::TQueryClient queries(driver);
+        auto session = tables.CreateSession().GetValueSync().GetSession();
+        for (bool generic : {false, true}) {
+            const TString name = generic ? "TruncateQuery" : "TruncateScheme";
+            const TString query = TStringBuilder() << "TRUNCATE TABLE `/Root/" << name << "`";
+            const NYdb::TStatus result = generic
+                ? queries.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync()
+                : session.ExecuteSchemeQuery(query).GetValueSync();
+            const auto expected = !eraseRow ? NYdb::EStatus::UNAUTHORIZED
+                : enableClientModifications ? NYdb::EStatus::SUCCESS : NYdb::EStatus::PRECONDITION_FAILED;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected, result.GetIssues().ToString());
+
+            auto read = rootSession.ExecuteDataQuery(TStringBuilder() << "SELECT COUNT(*) FROM `/Root/" << name << "`",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+            NYdb::TResultSetParser parser(read.GetResultSet(0));
+            UNIT_ASSERT(parser.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser(0).GetUint64(), enableClientModifications && eraseRow ? 0 : 2);
+            auto describe = rootSession.DescribeTable("/Root/" + name).GetValueSync();
+            UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(describe.GetTableDescription().GetColumns().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(describe.GetTableDescription().GetPrimaryKeyColumns().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(describe.GetTableDescription().GetPrimaryKeyColumns().front(), "Key");
+        }
+    }
+
+    Y_UNIT_TEST(SchemaRestrictionsTruncateCdcTable) {
+        auto settings = Settings(true);
+        settings.SetAuthToken("root@builtin");
+        settings.FeatureFlags.SetEnableClientSchemaRestrictions(true);
+        TKikimrRunner kikimr(settings);
+        auto rootSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto create = rootSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/TruncateCdc` (Key Uint64, Value String, PRIMARY KEY(Key));
+            ALTER TABLE `/Root/TruncateCdc` ADD CHANGEFEED feed WITH (MODE = 'UPDATES', FORMAT = 'JSON');
+        )").GetValueSync();
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        auto write = rootSession.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/TruncateCdc` (Key, Value) VALUES (1u, 'one'), (2u, 'two');
+        )", NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+
+        auto& client = kikimr.GetTestClient();
+        client.SetSecurityToken("root@builtin");
+        client.TestGrantConnect("user@builtin");
+        client.TestGrant("/Root", "TruncateCdc", "user@builtin", NACLib::EAccessRights::DescribeSchema);
+        client.TestGrant("/Root", "TruncateCdc", "user@builtin", NACLib::EAccessRights::EraseRow);
+        WaitForProxy(kikimr, "user@builtin");
+        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
+            .SetDatabase("/Root").SetAuthToken("user@builtin"));
+        NYdb::NTable::TTableClient tables(driver);
+        NYdb::NQuery::TQueryClient queries(driver);
+        auto session = tables.CreateSession().GetValueSync().GetSession();
+        const TString query = "TRUNCATE TABLE `/Root/TruncateCdc`";
+        for (bool generic : {false, true}) {
+            const NYdb::TStatus result = generic
+                ? queries.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync()
+                : session.ExecuteSchemeQuery(query).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Cannot truncate table with CDC streams");
+        }
+
+        auto read = rootSession.ExecuteDataQuery("SELECT COUNT(*) FROM `/Root/TruncateCdc`",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        NYdb::TResultSetParser parser(read.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser(0).GetUint64(), 2);
+        auto describe = rootSession.DescribeTable("/Root/TruncateCdc").GetValueSync();
+        UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
+        const auto& changefeeds = describe.GetTableDescription().GetChangefeedDescriptions();
+        UNIT_ASSERT_VALUES_EQUAL(changefeeds.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(changefeeds.front().GetName(), "feed");
+        UNIT_ASSERT_VALUES_EQUAL(changefeeds.front().GetState(), NYdb::NTable::EChangefeedState::Enabled);
+    }
+
 }
 
 namespace {
@@ -510,10 +615,16 @@ void CheckSchemaModifications(bool enableClientModifications, bool admin, bool s
     for (bool generic : {false, true}) {
         const TString name = generic ? "QuerySql" : "SchemeSql";
 
+        const TString truncateQuery = TStringBuilder() << "TRUNCATE TABLE `/Root/" << name << "`";
+        const NYdb::TStatus truncate = generic
+            ? queries.ExecuteQuery(truncateQuery, NYdb::NQuery::TTxControl::NoTx()).GetValueSync()
+            : session.ExecuteSchemeQuery(truncateQuery).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(truncate.GetStatus(), (enableClientModifications || admin)
+            ? NYdb::EStatus::SUCCESS : NYdb::EStatus::PRECONDITION_FAILED, truncate.GetIssues().ToString());
+
         for (const TString& query : TVector<TString>{
             TStringBuilder() << "CREATE TABLE `/Root/" << name << "New` (Key Uint64, PRIMARY KEY(Key))",
             TStringBuilder() << "ALTER TABLE `/Root/" << name << "` ADD COLUMN Value String",
-            TStringBuilder() << "TRUNCATE TABLE `/Root/" << name << "`",
             TStringBuilder() << "DROP TABLE `/Root/" << name << "`"})
         {
             if (generic) {

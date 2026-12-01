@@ -1141,6 +1141,9 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, 
 }
 
 bool TPersQueueReadBalancer::IsReplicationConfigReady(const NKikimrPQ::TPQTabletConfig& config) const {
+    if (ActivePartitions.size() < config.GetPartitionStrategy().GetMinPartitionCount()) {
+        return false;
+    }
     const auto partitionsReady = [&](const auto& partitions) {
         for (const auto& partition : partitions) {
             const auto* current = PartitionGraph.GetPartition(partition.GetPartitionId());

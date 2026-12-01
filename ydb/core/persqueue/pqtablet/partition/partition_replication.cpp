@@ -180,6 +180,7 @@ void TPartition::SendDataToReplicationConsumers(const TActorContext& ctx, bool s
 
     if (sendSchema) {
         *replicationData.MutableConfig() = Config;
+        replicationData.MutableConfig()->MutablePartitionConfig()->ClearMirrorFrom();
     }
 
     const TString payload = replicationData.SerializeAsString();

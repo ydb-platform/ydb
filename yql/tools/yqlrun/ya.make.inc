@@ -28,6 +28,7 @@ PEERDIR(
     yql/essentials/core/facade
     yql/essentials/core/pg_ext
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/impl
     yql/essentials/core/file_storage/proto
     yql/essentials/core
     yql/essentials/public/udf/service/exception_policy

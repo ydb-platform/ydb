@@ -2,6 +2,7 @@
 
 #include <yql/essentials/core/project_settings/convert/convert.h>
 
+#include <yql/essentials/core/layers/impl/layers.h>
 #include <yql/essentials/core/yql_execution.h>
 #include <yql/essentials/core/yql_expr_csee.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -2258,6 +2259,7 @@ TString TProgram::ResultsAsString() const {
 
 TTypeAnnotationContextPtr TProgram::BuildTypeAnnotationContext(const TString& username) {
     auto typeAnnotationContext = MakeIntrusive<TTypeAnnotationContext>();
+    typeAnnotationContext->LayersRegistryFactory = NLayers::MakeLayersRegistry;
 
     const auto activatedGroups = GatewaysConfig_
                                      ? NCommon::ApplyActivationGroupsInplace(*GatewaysConfig_, username, Credentials_, QContext_)

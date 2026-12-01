@@ -39,6 +39,7 @@ PEERDIR(
     yql/essentials/public/langver
     yql/essentials/core/langver
     yql/essentials/core
+    yql/essentials/core/layers/impl
     yql/essentials/core/type_ann
     yql/essentials/sql
     yql/essentials/sql/v1/translation

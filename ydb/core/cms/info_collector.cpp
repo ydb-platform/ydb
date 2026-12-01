@@ -477,6 +477,7 @@ void TInfoCollector::Handle(TEvWhiteboard::TEvVDiskStateResponse::TPtr& ev) {
         return;
     }
 
+    Info->AddNodeVDiskState(nodeId, record);
     for (ui32 i = 0; i < record.VDiskStateInfoSize(); ++i) {
         auto* info = record.MutableVDiskStateInfo(i);
         const auto id = VDiskIDFromVDiskID(info->GetVDiskId());

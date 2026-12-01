@@ -4246,27 +4246,72 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         CheckWalleHttpTask(response, "in-process", source);
         UNIT_ASSERT_C(ParseHttpOkJson(response)["message"].GetString().Contains("Donor VDisks release"), response);
 
+        NKikimrWhiteboard::TVDiskStateInfo donorState;
         {
             TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
             auto& states = TFakeNodeWhiteboardService::Info.at(source).VDiskStateInfo;
             for (auto it = states.begin(); it != states.end();) {
                 if (it->second.GetDonorMode()) {
+                    donorState = it->second;
                     it = states.erase(it);
                 } else {
                     ++it;
                 }
             }
-            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
-            for (int i = config.VSlotSize() - 1; i >= 0; --i) {
-                const auto& slot = config.GetVSlot(i);
-                if (slot.GetGroupId() == relocatedId.GroupID.GetRawId() && slot.GetVSlotId().GetNodeId() == source) {
-                    config.MutableVSlot()->DeleteSubrange(i, 1);
-                }
-            }
+        }
+
+        UNIT_ASSERT(donorState.GetDonorMode());
+        // A Whiteboard reply without the VDisk still listed by BSC does not confirm donor release.
+        const auto waitingResponse = SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction");
+        CheckWalleHttpTask(waitingResponse, "in-process", source);
+        UNIT_ASSERT_C(ParseHttpOkJson(waitingResponse)["message"].GetString().Contains("VDisk information for host"), waitingResponse);
+
+        // Complete information confirms the VDisk is no longer a donor; physical removal is not required.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            donorState.SetDonorMode(false);
+            const auto donorId = VDiskIDFromVDiskID(donorState.GetVDiskId());
+            TFakeNodeWhiteboardService::Info.at(source).VDiskStateInfo.emplace(donorId, donorState);
             UNIT_ASSERT(!TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo.at(relocatedId).GetReplicated());
         }
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "ok", source);
         env.CheckWalleRemoveTask("eviction");
+    }
+
+    Y_UNIT_TEST(WalleHostDrainWaitsForWhiteboard)
+    {
+        TCmsTestEnv env(MakeWalleStaticGroupTestOptions(false));
+        const auto source = env.GetNodeId(0);
+        const auto spare = env.GetNodeId(8);
+        auto config = env.GetCmsConfig();
+        config.SetHostDrainAllowStaticToRemain(true);
+        env.SetCmsConfig(config);
+
+        bool dropSourceResponse = true;
+        TTestActorRuntime::TEventObserver prev = env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvWhiteboard::EvVDiskStateResponse
+                && ((ev->Sender.NodeId() == source && dropSourceResponse) || ev->Sender.NodeId() == spare)) {
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return prev(ev);
+        });
+
+        // Missing Whiteboard data does not introduce a new requirement when donor waiting is disabled.
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            MakeWalleDrainDataJson(source)), "ok", source);
+
+        config.SetHostDrainWaitForDonorRelease(true);
+        env.SetCmsConfig(config);
+        const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(source));
+        CheckWalleHttpTask(response, "in-process", source);
+        UNIT_ASSERT_C(ParseHttpOkJson(response)["message"].GetString().Contains("VDisk information for host"), response);
+
+        // Only the requested host needs complete VDisk information for this check.
+        dropSourceResponse = false;
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "ok", source);
+        env.CheckWalleRemoveTask("eviction");
+        env.SetObserverFunc(prev);
     }
 
     Y_UNIT_TEST(WalleHostDrainPreservesStaticGroupAvailabilityBlock42)

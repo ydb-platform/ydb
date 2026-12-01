@@ -365,6 +365,18 @@ public:
         }
     }
 
+    bool HasCompleteVDiskState() const {
+        if (!WhiteboardVDisks) {
+            return false;
+        }
+        for (const auto &vdiskId : VDisks) {
+            if (!WhiteboardVDisks->contains(vdiskId)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void MigrateOldInfo(const TLockableItem &old) override;
 
     ui32 NodeId = 0;
@@ -377,6 +389,7 @@ public:
     TSet<TPDiskID> PDisks;
     TSet<TVDiskID> VDisks;
     TSet<TVDiskID> DonorVDisks;
+    std::optional<TSet<TVDiskID>> WhiteboardVDisks;
     bool HasTenantInfo = false;
     TString Tenant;
     TString PreviousTenant;
@@ -1015,6 +1028,7 @@ public:
     void UpdatePDiskState(const TPDiskID &id, const NKikimrWhiteboard::TPDiskStateInfo &info);
     void AddVDisk(const NKikimrBlobStorage::TBaseConfig::TVSlot &info);
     void UpdateVDiskState(const TVDiskID &id, const NKikimrWhiteboard::TVDiskStateInfo &info);
+    void AddNodeVDiskState(ui32 nodeId, const NKikimrWhiteboard::TEvVDiskStateResponse &info);
     void AddBSGroup(const NKikimrBlobStorage::TBaseConfig::TGroup &info);
     void AddNodeTenants(ui32 nodeId, const NKikimrTenantPool::TTenantPoolStatus &info);
 

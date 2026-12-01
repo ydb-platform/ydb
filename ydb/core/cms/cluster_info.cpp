@@ -473,6 +473,7 @@ void TClusterInfo::ClearNode(ui32 nodeId)
 
     auto &node = NodeRef(nodeId);
     RunningSystemTabletsByNode.erase(nodeId);
+    node.WhiteboardVDisks.reset();
     for (auto tablet : node.Tablets)
         Tablets.erase(tablet);
     node.Tablets.clear();
@@ -639,13 +640,23 @@ void TClusterInfo::UpdateVDiskState(const TVDiskID &id, const NKikimrWhiteboard:
     }
 
     auto &vdisk = VDiskRef(id);
-    if (info.GetDonorMode()) {
-        NodeRef(vdisk.NodeId).DonorVDisks.insert(id);
-    }
     if (info.GetVDiskState() == NKikimrWhiteboard::OK && info.GetReplicated())
         vdisk.State = UP;
     else
         vdisk.State = DOWN;
+}
+
+void TClusterInfo::AddNodeVDiskState(ui32 nodeId, const NKikimrWhiteboard::TEvVDiskStateResponse &info)
+{
+    auto &node = NodeRef(nodeId);
+    auto &vdisks = node.WhiteboardVDisks.emplace();
+    for (const auto &state : info.GetVDiskStateInfo()) {
+        const auto id = VDiskIDFromVDiskID(state.GetVDiskId());
+        vdisks.insert(id);
+        if (state.GetDonorMode()) {
+            node.DonorVDisks.insert(id);
+        }
+    }
 }
 
 void TClusterInfo::AddBSGroup(const NKikimrBlobStorage::TBaseConfig::TGroup &info)

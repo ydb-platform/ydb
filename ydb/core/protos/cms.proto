@@ -539,6 +539,7 @@ message TCmsConfig {
     optional bool HostDrainAllowStaticToRemain = 11 [default = false];
     // Require CMS to wait for all donors to be released before granting host maintenance.
     // Includes donors from static groups.
+    // Waits if Whiteboard information for the host's VDisks is missing or incomplete.
     // Only affects host requests with EvictVDisks=true.
     optional bool HostDrainWaitForDonorRelease = 12 [default = false];
 }

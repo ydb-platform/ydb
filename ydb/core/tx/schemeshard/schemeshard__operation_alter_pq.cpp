@@ -275,8 +275,14 @@ public:
             }
         }
         if (alter.HasPartitionPerTablet()) {
-            ui32 maxPartsPerTablet = alter.GetPartitionPerTablet();
-            if (!maxPartsPerTablet) {
+            const ui32 maxPartsPerTablet = alter.GetPartitionPerTablet();
+            // A value inherited unchanged from the stored config may predate
+            // the cap (older versions had no upper bound); reject only a
+            // genuine change above the cap.
+            const bool isZero = maxPartsPerTablet == 0;
+            const bool isStoredValue = maxPartsPerTablet == topic->MaxPartsPerTablet;
+            const bool aboveCap = maxPartsPerTablet > TSchemeShard::MaxPQTabletPartitionsCount;
+            if (isZero || (aboveCap && !isStoredValue)) {
                 errStr = Sprintf("Invalid partition per tablet count specified: %u", maxPartsPerTablet);
                 return nullptr;
             }
@@ -995,6 +1001,12 @@ public:
                     return result;
                 }
 
+                if (!partition->KeyRange || !adjacentPartition->KeyRange) {
+                    errStr = TStringBuilder() << "You cannot merge non-contiguous partitions";
+                    result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+                    return result;
+                }
+
                 NKikimr::NSchemeShard::TTopicTabletInfo::TTopicPartitionInfo *left, *right;
                 if (partition->KeyRange->FromBound && adjacentPartition->KeyRange->ToBound &&
                     *partition->KeyRange->FromBound == *adjacentPartition->KeyRange->ToBound) {
@@ -1223,9 +1235,16 @@ public:
 
         const auto& partConfig = newTabletConfig.GetPartitionConfig();
 
-        if ((ui32)partConfig.GetWriteSpeedInBytesPerSecond() > TSchemeShard::MaxPQWriteSpeedPerPartition) {
+        // The config may carry a value inherited unchanged from the stored
+        // topic config (e.g. internal split/merge requests carry no
+        // PQTabletConfig at all). Such a value may predate the cap (older
+        // versions truncated the field to ui32); enforce the cap only when
+        // the alter changes it.
+        const ui64 writeSpeed = partConfig.GetWriteSpeedInBytesPerSecond();
+        const bool writeSpeedChanged = writeSpeed != tabletConfig.GetPartitionConfig().GetWriteSpeedInBytesPerSecond();
+        if (writeSpeedChanged && writeSpeed > TSchemeShard::MaxPQWriteSpeedPerPartition) {
             errStr = TStringBuilder() << "Invalid write speed"
-                << ": specified: " << partConfig.GetWriteSpeedInBytesPerSecond() << "bps"
+                << ": specified: " << writeSpeed << "bps"
                 << ", max: " << TSchemeShard::MaxPQWriteSpeedPerPartition << "bps";
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;

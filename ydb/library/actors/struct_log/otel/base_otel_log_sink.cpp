@@ -1,7 +1,9 @@
 #include "base_otel_log_sink.h"
 
 #include <ydb/library/actors/core/actor.h>
+#include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/core/log_settings.h>
+
 
 #include <algorithm>
 #include <chrono>
@@ -217,21 +219,42 @@ void TBaseOtelLogSink::RemoveActiveRequest(ui64 requestId) {
 }
 
 void TBaseOtelLogSink::ProcessLogResponse(TRequestSPtr request, const grpc::Status& status) {
+    ScheduleReportDropedRecords();
     if (status.ok()) {
         if (request->Response.has_partial_success() &&
             request->Response.partial_success().rejected_log_records() != 0) {
+
+            // Check retry count
+            request->RequestNum++;
+            if (request->RequestNum >= Settings.MaxRetryCount) {
+                SkipedRecords += request->RecordCount;
+                RemoveActiveRequest(request->Id);
+                return ;
+            }
+
             ScheduleRetryRequest(request, TRetryReason::PartialSuccess);
         } else {
             RemoveActiveRequest(request->Id);
         }
-    } else if (status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED) {
-        ScheduleRetryRequest(request, TRetryReason::DeadlineExceeded);
-    } else if (status.error_code() == grpc::StatusCode::CANCELLED) {
-        RemoveActiveRequest(request->Id);
-    } else if (status.error_code() == grpc::StatusCode::UNAVAILABLE) {
-        ScheduleRetryRequest(request, TRetryReason::Unavailable);
     } else {
-        ScheduleRetryRequest(request, TRetryReason::Error);
+
+        // Check retry count
+        request->RequestNum++;
+        if (request->RequestNum >= Settings.MaxRetryCount) {
+            SkipedRecords += request->RecordCount;
+            RemoveActiveRequest(request->Id);
+            return ;
+        }
+
+        if (status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED) {
+            ScheduleRetryRequest(request, TRetryReason::DeadlineExceeded);
+        } else if (status.error_code() == grpc::StatusCode::CANCELLED) {
+            RemoveActiveRequest(request->Id);
+        } else if (status.error_code() == grpc::StatusCode::UNAVAILABLE) {
+            ScheduleRetryRequest(request, TRetryReason::Unavailable);
+        } else {
+            ScheduleRetryRequest(request, TRetryReason::Error);
+        }
     }
 }
 
@@ -243,6 +266,7 @@ void TBaseOtelLogSink::Write(const TLogMessage& message) {
     {
         TGuard<TAdaptiveLock> lock(MessagesLock);
         if (Messages.size() >= Settings.MaxQueuedMessages) {
+            SkipedRecords++;
             return;
         }
         Messages.push_back(message);
@@ -255,6 +279,16 @@ void TBaseOtelLogSink::Write(const TLogMessage& message) {
         Flush();
     } else if (Settings.AutoFlushInterval.has_value()) {
         ScheduleFlush();
+    }
+
+    bool expected {true};
+    if (ReportDropedRecords.compare_exchange_strong(expected, false)) {
+        auto skipedRecords = SkipedRecords.exchange(0);
+        if (skipedRecords != 0) {
+            YDB_LOG_NOTICE_COMP(0, "Otel log sink has droped records",
+                {"count", skipedRecords});
+        }
+        return;
     }
 }
 
@@ -287,6 +321,7 @@ void TBaseOtelLogSink::Flush() {
                     std::make_move_iterator(batch.end()));
 
                 if (Messages.size() > Settings.MaxQueuedMessages) {
+                    SkipedRecords += (Messages.size() - Settings.MaxQueuedMessages);
                     Messages.erase(begin(Messages) + Settings.MaxQueuedMessages, end(Messages));
                 }
 
@@ -300,6 +335,7 @@ void TBaseOtelLogSink::Flush() {
         }
 
         FillLogRequest(batch, logRequest->Request, offset, offset + count);
+        logRequest->RecordCount += count;
         SendLogRequest(logRequest);
 
         offset += count;
@@ -308,6 +344,8 @@ void TBaseOtelLogSink::Flush() {
     if (Settings.AutoFlushInterval.has_value()) {
         ScheduleFlush();
     }
+
+    ScheduleReportDropedRecords();
 }
 
 void TBaseOtelLogSink::Stop() {
@@ -339,6 +377,20 @@ void TBaseOtelLogSink::Stop() {
 
     Stub.reset();
     Channel.reset();
+}
+
+void TBaseOtelLogSink::ScheduleReportDropedRecords() {
+    TGuard<TAdaptiveLock> lock(MessagesLock);
+
+    if (SkipedRecords.load() == 0) {
+        return ;
+    }
+
+    const auto now = TInstant::Now();
+    if (!LastDropedReportTime || (now - LastDropedReportTime) > Settings.ReportDropedTimeout) {
+        ReportDropedRecords.store(true);
+        LastDropedReportTime = now;
+    }
 }
 
 }  // namespace NActors::NStructuredLog

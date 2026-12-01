@@ -53,7 +53,9 @@ public:
         ui64 MaxQueuedMessages = 10;
         TDuration FirstRetryBackoff = TDuration::MilliSeconds(100);
         TDuration LastRetryBackoff = TDuration::MilliSeconds(5000);
+        ui16 MaxRetryCount = 5;
 
+        TDuration ReportDropedTimeout = TDuration::Seconds(1);
         grpc::ChannelArguments ChannelArgs;
 
         TOtelSettings();
@@ -115,10 +117,12 @@ private:
         };
         TState State{TState::Sent};
         grpc::ClientContext Context;
+        unsigned RequestNum{0};
         otel_collector_logs_v1::ExportLogsServiceRequest Request;
         otel_collector_logs_v1::ExportLogsServiceResponse Response;
         std::shared_ptr<grpc::Alarm> RetryAlarm;
         std::optional<TDuration> LastRetryBackoff;
+        ui64 RecordCount{0};
     };
     using TRequestSPtr = std::shared_ptr<TRequest>;
 
@@ -152,6 +156,14 @@ private:
     std::shared_ptr<grpc::Alarm> FlushAlarm;
     std::atomic<bool> FlushScheduled;
     std::atomic<bool> Stopped{false};
+
+    std::atomic<ui64> SkipedRecords{false};
+
+    std::atomic<bool> ReportDropedRecords{false};
+
+    TAdaptiveLock ScheduleReportLock;
+    TInstant LastDropedReportTime;
+    void ScheduleReportDropedRecords();
 };
 
 }  // namespace NActors::NStructuredLog

@@ -268,6 +268,8 @@ TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TS
     SET_MS_PROPERTY_FROM(FirstRetryBackoff, FirstRetryTimeout);
     SET_MS_PROPERTY_FROM(LastRetryBackoff, MaxRetryTimeout);
 
+    SET_PROPERTY_FROM(MaxRetryCount, MaxWriteAttempts);
+
     return settings;
 }
 

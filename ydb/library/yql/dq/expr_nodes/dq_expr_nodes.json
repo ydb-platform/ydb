@@ -97,7 +97,7 @@
         "Base": "TDqJoinBase",
         "Match": {"Type": "Callable", "Name": "DqPhyScalarHashJoin"},
         "Children": [
-            {"Index": 8, "Name": "Settings", "Type": "TCoNameValueTupleList", "Optional": true}
+            {"Index": 8, "Name": "Settings", "Type": "TCoNameValueTupleList"}
         ]
     },
     {

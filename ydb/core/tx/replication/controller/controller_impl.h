@@ -89,6 +89,15 @@ private:
             return CompletedWorkers.size() == ExpectedWorkers.size();
         }
 
+        void EraseWorker(const TWorkerId& id) {
+            ExpectedWorkers.erase(id);
+            ReportedWorkers.erase(id);
+            IndexMetadataWorkers.erase(id);
+            AppliedWorkers.erase(id);
+            CompletedWorkers.erase(id);
+            WorkerOffsets.erase(id);
+        }
+
         // Applied and Error are terminal phases; earlier phases may still
         // need a global heartbeat quorum, even before DDL starts.
         bool IsInProgress() const {
@@ -243,6 +252,7 @@ private:
     class TTxRemoveWorker;
     class TTxCompleteWorkerSet;
     class TTxSchemaChangeReport;
+    class TTxSchemaChangeWorkerDataEnd;
     class TTxSchemaChangeDstAlterTxId;
     class TTxSchemaChangeDstAlterResult;
     class TTxResumeDeferredAlter;
@@ -276,6 +286,7 @@ private:
     void RunTxRemoveWorker(const TWorkerId& id, const TActorContext& ctx);
     void RunTxCompleteWorkerSet(TEvPrivate::TEvCompleteWorkerSet::TPtr& ev, const TActorContext& ctx);
     void RunTxSchemaChangeReport(TEvService::TEvSchemaChangeReport::TPtr& ev, const TActorContext& ctx);
+    void RunTxSchemaChangeWorkerDataEnd(const TWorkerId& id, const TVector<TWorkerId>& children, const TActorContext& ctx);
     void RunTxSchemaChangeDstAlterTxId(TEvPrivate::TEvSchemaChangeDstAlterTxId::TPtr& ev, const TActorContext& ctx);
     void RunTxSchemaChangeDstAlterResult(TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev, const TActorContext& ctx);
     void RunTxResumeDeferredAlter(TEvPrivate::TEvResumeDeferredAlter::TPtr& ev, const TActorContext& ctx);

@@ -108,6 +108,11 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         if (Self->SplitMergeTransitions.IsParentRemovalRequested(Id)) {
             SaveCompletedSplitMergeWorker(db, Id);
+            const auto barrier = Self->SchemaBarriers.find(std::make_pair(Id.ReplicationId(), Id.TargetId()));
+            if (barrier != Self->SchemaBarriers.end() && barrier->second.ExpectedWorkers.contains(Id)) {
+                barrier->second.EraseWorker(Id);
+                db.Table<Schema::SchemaBarrierWorkers>().Key(Id.ReplicationId(), Id.TargetId(), Id.WorkerId()).Delete();
+            }
         } else {
             // Once any worker leaves, the persisted worker set is no longer
             // complete. Keep schema reports blocked until

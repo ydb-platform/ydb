@@ -794,6 +794,9 @@ void TController::Handle(TEvService::TEvWorkerDataEnd::TPtr& ev, const TActorCon
     if (!children.empty() && Replications.at(id.ReplicationId())->GetConfig().GetConsistencySettings().HasGlobal()) {
         SplitMergeTransitions.StartTransition(id, children);
     }
+    if (!children.empty() && SchemaBarriers.contains(std::make_pair(id.ReplicationId(), id.TargetId()))) {
+        RunTxSchemaChangeWorkerDataEnd(id, children, ctx);
+    }
 
     auto allParentsEnded = AllOf(record.GetAdjacentPartitionsIds(), [&](auto partitionId) {
         auto it = Workers.find(TWorkerId{id.ReplicationId(), id.TargetId(), partitionId});

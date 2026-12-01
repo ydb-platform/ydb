@@ -6,11 +6,14 @@ SRCS(
 
 PEERDIR(
     ydb/core/base
+    ydb/core/external_sources
     ydb/core/fq/libs/credentials
     ydb/core/fq/libs/db_id_async_resolver_impl
+    ydb/core/kqp/provider
     ydb/core/local_proxy/local_pq_client
     ydb/core/protos
     ydb/library/logger
+    ydb/library/yql/providers/abstract
     ydb/library/yql/providers/common/http_gateway
     ydb/library/yql/providers/generic/connector/libcpp
     ydb/library/yql/providers/pq/comp_nodes
@@ -24,9 +27,9 @@ PEERDIR(
     ydb/library/yql/providers/ydb_external/provider
     ydb/library/yql/providers/yt/gateway/clients/message_stream
     ydb/public/api/protos
-    ydb/public/sdk/cpp/adapters/issue
     ydb/public/sdk/cpp/src/client/extensions/discovery_mutator
     yql/essentials/core/dq_integration/transform
+    yql/essentials/providers/common/provider
     yql/essentials/public/issue
     yt/yql/providers/yt/gateway/native
     yt/yql/providers/yt/lib/yt_download

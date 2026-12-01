@@ -830,6 +830,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     logicalStage_I_Rules.emplace_back(std::make_unique<TPushFilterUnderMapRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TPushFilterThroughAggregateRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TPushFilterThroughUnionAllRule>());
+    logicalStage_I_Rules.emplace_back(std::make_unique<TEliminateDuplicateAggregationsRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Logical rewrites I", std::move(logicalStage_I_Rules)));
 
     TVector<std::unique_ptr<IRule>> logicalStage_II_Rules;
@@ -867,6 +868,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
 
     TVector<std::unique_ptr<IRule>> indexSelectionRules;
     indexSelectionRules.emplace_back(std::make_unique<TPushRangesRule>(NYql::EStorageType::RowStorage));
+    indexSelectionRules.emplace_back(std::make_unique<TSelectIndexForTopSortRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Index selection rules", std::move(indexSelectionRules)));
 
     // CBO stages.
@@ -904,6 +906,12 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     TVector<std::unique_ptr<IRule>> physicalJoinRules;
     physicalJoinRules.emplace_back(std::make_unique<TRewriteJoinToIndexLookupJoinRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Physical rewrites II", std::move(physicalJoinRules)));
+
+    // A read of the index named by VIEW stays on the main table until the range pushdown or a lookup join reads the
+    // index, so both know which index to read. Otherwise the read reads the whole index.
+    TVector<std::unique_ptr<IRule>> viewIndexRules;
+    viewIndexRules.emplace_back(std::make_unique<TExpandViewIndexReadRule>());
+    RBO.AddStage(std::make_unique<TRuleBasedStage>("Expand view index reads", std::move(viewIndexRules)));
 
     // Assign physical stages.
     RBO.AddStage(std::make_unique<TAssignStagesStage>());

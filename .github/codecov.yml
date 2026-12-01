@@ -47,6 +47,7 @@ flag_management:
       paths:
         - ydb/apps/ydb/**
         - ydb/public/lib/ydb_cli/**
+        - "!ydb/apps/ydb/experimental/**"
       statuses:
         - type: project
           target: auto

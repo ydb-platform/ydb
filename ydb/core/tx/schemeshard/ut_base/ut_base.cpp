@@ -7812,6 +7812,60 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                         "TotalGroupCount: 4 "
                         "PartitionPerTablet: 2 ",
                          {NKikimrScheme::StatusInvalidParameter});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot",
+                        "Name: \"PQGroup\""
+                        "PartitionPerTablet: 1001 ",
+                         {{NKikimrScheme::StatusInvalidParameter, "Invalid partition per tablet count"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot",
+                        "Name: \"PQGroup\""
+                        "TotalGroupCount: 0 ",
+                         {{NKikimrScheme::StatusInvalidParameter, "Invalid total groups count specified: 0"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot",
+                        "Name: \"PQGroup\""
+                        "PartitionPerTablet: 0 ",
+                         {{NKikimrScheme::StatusInvalidParameter, "Invalid partition per tablet count specified: 0"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 0 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid retention period"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 2678401 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid retention period"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PQTabletConfig {}
+        )", {{NKikimrScheme::StatusInvalidParameter, "no PartitionConfig"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PartitionsToDelete: 1
+        )", {{NKikimrScheme::StatusInvalidParameter, "deletion of partitions is not supported yet"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            TotalGroupCount: 5
+            PartitionsToAdd { PartitionId: 8 GroupId: 5 }
+        )", {{NKikimrScheme::StatusInvalidParameter, "providing TotalGroupCount and PartitionsToAdd"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PartitionsToAdd { PartitionId: 8 GroupId: 5 }
+            PartitionsToAdd { PartitionId: 8 GroupId: 5 }
+        )", {{NKikimrScheme::StatusInvalidParameter, "several times in PartitionsToAdd"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PartitionsToAdd { PartitionId: 8 GroupId: 0 }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid partition group id 0"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PartitionsToAdd { PartitionId: 8 GroupId: 5 }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid partition group id 5"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PartitionsToAdd { PartitionId: 0 GroupId: 1 }
+        )", {{NKikimrScheme::StatusSchemeError, "Partition already exists: 0"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            BootstrapConfig {}
+        )", {{NKikimrScheme::StatusInvalidParameter, "Bootstrap config can be passed only upon creation"}});
 
         // TODO: describe + alter by PathId
 
@@ -8172,6 +8226,157 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                 PartitionKeySchema { Name: "key2" TypeId: 2 }
             }
         )", {NKikimrScheme::StatusInvalidParameter});
+    }
+
+    Y_UNIT_TEST(CreatePersQueueGroupWithInvalidPartitionParams) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {
+                PartitionConfig { LifetimeSeconds: 10 }
+                PartitionStrategy {
+                    MinPartitionCount: 5
+                    MaxPartitionCount: 1
+                    PartitionStrategyType: CAN_SPLIT_AND_MERGE
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid min and max partition count"}});
+
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {
+                PartitionConfig { LifetimeSeconds: 10 }
+            }
+            PartitionsToAdd { PartitionId: 1 GroupId: 1 }
+        )", {NKikimrScheme::StatusSchemeError});
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/PQGroup"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(CreatePersQueueGroupValidationBoundaries) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "DeleteOnCreate"
+            TotalGroupCount: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 10 } }
+            PartitionsToDelete: 1
+        )", {{NKikimrScheme::StatusSchemeError, "trying to delete partitions from not created PQGroup"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "ZeroCount"
+            TotalGroupCount: 0
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 10 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid total partition count specified: 0"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "MissingTabletConfig"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+        )", {{NKikimrScheme::StatusSchemeError, "No PQTabletConfig specified"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "MissingPartitionConfig"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {}
+        )", {{NKikimrScheme::StatusSchemeError, "no PartitionConfig"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "ZeroRetention"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 0 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid retention period"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "NegativeRetention"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: -1 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid retention period"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "TooLongRetention"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 2678401 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid retention period"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "ZeroPartsPerTablet"
+            TotalGroupCount: 1
+            PartitionPerTablet: 0
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 10 } }
+        )", {{NKikimrScheme::StatusSchemeError, "Invalid partition per tablet count specified: 0"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "TooManyPartsPerTablet"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1001
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 10 } }
+        )", {{NKikimrScheme::StatusSchemeError, "Invalid partition per tablet count specified: 1001"}});
+
+        TString tooManyChannels = R"(
+            Name: "TooManyChannels"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 10
+        )";
+        // Hive supports at most 256 tablet channels.
+        for (ui32 i = 0; i <= 256; ++i) {
+            tooManyChannels += " ExplicitChannelProfiles { PoolKind: \"pool-kind-1\" }";
+        }
+        tooManyChannels += "} }";
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", tooManyChannels,
+                          {{NKikimrScheme::StatusInvalidParameter, "ExplicitChannelProfiles"}});
+
+        for (const auto& name : {"DeleteOnCreate", "ZeroCount", "MissingTabletConfig", "MissingPartitionConfig", "ZeroRetention",
+                                 "NegativeRetention", "TooLongRetention", "ZeroPartsPerTablet", "TooManyPartsPerTablet",
+                                 "TooManyChannels"}) {
+            TestDescribeResult(DescribePath(runtime, TStringBuilder() << "/MyRoot/" << name), {NLs::PathNotExist});
+        }
+    }
+
+    Y_UNIT_TEST(PersQueueGroupWriteSpeedLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        constexpr ui64 excessiveWriteSpeed = (ui64(1) << 32) + 50 * 1024 * 1024;
+        const TString writeSpeed = ToString(excessiveWriteSpeed);
+
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+            Name: "CreateTooFast"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {
+                PartitionConfig {
+                    LifetimeSeconds: 3600
+                    WriteSpeedInBytesPerSecond: )" << writeSpeed << R"(
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid write speed"}});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/CreateTooFast"), {NLs::PathNotExist});
+
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "AlterTooFast"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 3600 } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+            Name: "AlterTooFast"
+            PQTabletConfig {
+                PartitionConfig {
+                    WriteSpeedInBytesPerSecond: )" << writeSpeed << R"(
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid write speed"}});
     }
 
     Y_UNIT_TEST(TopicMeteringMode) {
@@ -11365,6 +11570,117 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             }
             )",
             { NKikimrScheme::StatusInvalidParameter });
+    }
+
+    Y_UNIT_TEST(CreateTableRejectsZeroCompactionCountWithoutExplicitSizes) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        for (const auto* sizes : {"", "ExtraCompactionExpMaxSize: 200", "UpliftPartSize: 200"}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint32" }
+                KeyColumnNames: [ "key" ]
+                PartitionConfig {
+                    CompactionPolicy {
+                        Generation {
+                            GenerationId: 0
+                            SizeToCompact: 1000
+                            CountToCompact: 0
+                            %s
+                        }
+                    }
+                }
+            )", sizes), {{NKikimrScheme::StatusInvalidParameter,
+                          "CountToCompact must be nonzero"}});
+
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+        }
+    }
+
+    Y_UNIT_TEST(CreateTableAcceptsZeroCompactionCountWithExplicitSizes) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: [ "key" ]
+            PartitionConfig {
+                CompactionPolicy {
+                    Generation {
+                        GenerationId: 0
+                        SizeToCompact: 1000
+                        CountToCompact: 0
+                        ForceSizeToCompact: 20000
+                        ExtraCompactionExpMaxSize: 200
+                        UpliftPartSize: 200
+                    }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::IsTable, NLs::Finished});
+        const auto policy = GetCompactionPolicy(runtime, TTestTxConfig::FakeHiveTablets, 1001);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations[0].CountToCompact, 0);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations[0].ExtraCompactionExpMaxSize, 200);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations[0].UpliftPartSize, 200);
+    }
+
+    Y_UNIT_TEST(CreateTableRejectsInterleavedGenerationTiers) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: [ "key" ]
+            PartitionConfig {
+                CompactionPolicy {
+                    Generation { GenerationId: 0 SizeToCompact: 1000 CountToCompact: 5 TierId: 42 }
+                    Generation { GenerationId: 1 SizeToCompact: 10000 CountToCompact: 5 TierId: 7 }
+                    Generation { GenerationId: 2 SizeToCompact: 100000 CountToCompact: 5 TierId: 42 }
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter,
+              "generations of each tier must form a contiguous block"}});
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(CreateTableAcceptsOmittedAndExplicitDefaultGenerationTiers) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: [ "key" ]
+            PartitionConfig {
+                CompactionPolicy {
+                    Generation { GenerationId: 0 SizeToCompact: 1000 ForceSizeToCompact: 20000 }
+                    Generation { GenerationId: 1 SizeToCompact: 10000 CountToCompact: 5 ForceSizeToCompact: 200000 TierId: 0 }
+                    Generation { GenerationId: 2 SizeToCompact: 100000 CountToCompact: 5 ForceSizeToCompact: 2000000 TierId: 0 }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::IsTable, NLs::Finished});
+        const auto policy = GetCompactionPolicy(runtime, TTestTxConfig::FakeHiveTablets, 1001);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations[0].CountToCompact, 5);
+        UNIT_ASSERT(!policy->Generations[0].TierId);
+        UNIT_ASSERT(policy->Generations[1].TierId);
+        UNIT_ASSERT_VALUES_EQUAL(*policy->Generations[1].TierId, 0);
+        UNIT_ASSERT(policy->Generations[2].TierId);
+        UNIT_ASSERT_VALUES_EQUAL(*policy->Generations[2].TierId, 0);
     }
 
     Y_UNIT_TEST(AlterTableWithCompactionStrategies) { //+

@@ -368,7 +368,8 @@ std::pair<TInstant, TInstant> TPartition::GetTime(const TUserInfo& userInfo, ui6
 
 void TPartition::Handle(TEvPQ::TEvGetClientOffset::TPtr& ev, const TActorContext& ctx) {
     auto& userInfo = UsersInfoStorage->GetOrCreate(ev->Get()->ClientId, ctx);
-    PQ_ENSURE(userInfo.Offset >= -1)("Unexpected Offset", userInfo.Offset);
+    PQ_ENSURE(userInfo.Offset >= -1,
+        {"unexpectedOffset", userInfo.Offset});
     ui64 offset = Max<i64>(userInfo.Offset, 0);
     auto ts = GetTime(userInfo, offset);
     TabletCounters.Cumulative()[COUNTER_PQ_GET_CLIENT_OFFSET_OK].Increment(1);
@@ -384,7 +385,8 @@ void TPartition::Handle(TEvPQ::TEvSetClientInfo::TPtr& ev, const TActorContext& 
     }
 
     const ui64& offset = ev->Get()->Offset;
-    PQ_ENSURE(offset <= (ui64)Max<i64>())("Unexpected Offset", offset);
+    PQ_ENSURE(offset <= (ui64)Max<i64>(),
+        {"unexpectedOffset", offset});
 
     AddUserAct(ev->Release());
 
@@ -715,23 +717,27 @@ TReadAnswer TReadInfo::FormAnswer(
 
             readResult->SetBlobsCachedSize(readResult->GetBlobsCachedSize() + writeBlob.GetSerializedSize());
 
-            const ui64 resultOffset = writeBlob.IsLastPart()
-                && cachedBlobOffset <= Offset
-                && Offset < cachedBlobOffset + writeBlob.LogicalMessageCount
-                    ? cachedBlobOffset
-                    : Offset;
+            // Example: a client batch covers [100, 105) and has two parts.
+            // A read at (103, 0) must return (100, 0), then (100, 1), not (103, 0).
+            // Both parts belong to the same batch and must carry its base offset.
+            // Normalize the cursor before emitting either part: if the response
+            // ends after part 0, the next cursor is (100, 1); after part 1 it is (105, 0).
+            // The response's RealReadOffset retains the original request offset, 103.
+            if (cachedBlobOffset <= Offset && Offset < cachedBlobOffset + writeBlob.LogicalMessageCount) {
+                Offset = cachedBlobOffset;
+            }
 
             if (userInfo) {
                 userInfo->AddTimestampToCache(
-                    resultOffset, writeBlob.WriteTimestamp, writeBlob.CreateTimestamp,
+                    Offset, writeBlob.WriteTimestamp, writeBlob.CreateTimestamp,
                     Destination != 0, ctx.Now()
                 );
             }
 
-            AddResultBlob(readResult, writeBlob, resultOffset);
+            AddResultBlob(readResult, writeBlob, Offset);
             if (writeBlob.IsLastPart()) {
                 PartNo = 0;
-                Offset = resultOffset + writeBlob.LogicalMessageCount;
+                Offset += writeBlob.LogicalMessageCount;
                 cachedBlobOffset += writeBlob.LogicalMessageCount;
             } else {
                 ++PartNo;

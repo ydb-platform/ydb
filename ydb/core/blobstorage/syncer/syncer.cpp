@@ -1,23 +1,31 @@
 #include "syncer.h"
 #include "syncer_impl.h"
+#include <ydb/core/base/counters.h>
+#include <ydb/core/blobstorage/bridge/keep_check.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
-#include <ydb/core/util/stlog.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT BS_BRIDGE_SYNC
 
 namespace NKikimr::NGroupSyncer {
 
     TSyncerActor::TSyncerActor(TIntrusivePtr<TBlobStorageGroupInfo> info, TGroupId sourceGroupId, TGroupId targetGroupId,
-            std::shared_ptr<TSyncerDataStats> syncerDataStats, TReplQuoter::TPtr syncRateQuoter)
+            std::shared_ptr<TSyncerDataStats> syncerDataStats, TReplQuoter::TPtr syncRateQuoter, bool reconcile,
+            bool thorough)
         : Info(std::move(info))
         , SourceGroupId(sourceGroupId)
         , TargetGroupId(targetGroupId)
         , SyncerDataStats(std::move(syncerDataStats))
         , SyncRateQuoter(std::move(syncRateQuoter))
+        , Reconcile(reconcile)
+        , Thorough(thorough)
     {
         Y_ABORT_UNLESS(Info);
         Y_ABORT_UNLESS(Info->IsBridged());
     }
 
     void TSyncerActor::Bootstrap() {
+        PayloadBytesWritten = GetServiceCounters(AppData()->Counters, "bridge|nodewarden")
+            ->GetSubgroup("mode", Reconcile ? "reconcile" : "sync")->GetCounter("SyncPayloadBytesWritten", true);
         LogId = TStringBuilder() << SelfId() << Info->GroupID << '{' << SourceGroupId << "->" << TargetGroupId << '}';
 
         const auto& state = Info->Group->GetBridgeGroupState();
@@ -35,14 +43,17 @@ namespace NKikimr::NGroupSyncer {
             return Terminate("target group not found in TGroupState");
         }
         Stage = target->GetStage();
-        if (Stage == NKikimrBridge::TGroupState::SYNCED) {
+        if (Stage == NKikimrBridge::TGroupState::SYNCED && !Reconcile) {
             return Terminate(std::nullopt); // everything is already synced
         }
 
         LogId = TStringBuilder() << SelfId() << Info->GroupID << '{' << SourceGroupId << "->" << TargetGroupId << '#'
-            << NKikimrBridge::TGroupState::EStage_Name(Stage) << '}';
+            << (Reconcile ? TString(Thorough ? "RECONCILE_THOROUGH" : "RECONCILE")
+                : TString(NKikimrBridge::TGroupState::EStage_Name(Stage))) << '}';
 
-        STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS00, "bootstrapping bridged blobstorage syncer", (LogId, LogId));
+        YDB_LOG_DEBUG("Bootstrapping bridged blobstorage syncer",
+            {"marker", "BRSS00"},
+            {"logId", LogId});
 
         Become(&TThis::StateFunc);
 
@@ -56,14 +67,21 @@ namespace NKikimr::NGroupSyncer {
         std::ranges::fill(GroupAssimilateState, TAssimilateState());
 
         // reset sync states to their original state and decide what to synchronize
-        if (Stage != NKikimrBridge::TGroupState::BLOCKS) {
-            // we can blocks only in BLOCKS stage
-            SourceState.SkipBlocksUpTo.emplace(TargetState.SkipBlocksUpTo.emplace());
-        }
+        if (Reconcile) {
+            if (Step != 1) {
+                SourceState.SkipBlocksUpTo.emplace(TargetState.SkipBlocksUpTo.emplace());
+                SourceState.SkipBarriersUpTo.emplace(TargetState.SkipBarriersUpTo.emplace());
+            }
+        } else {
+            if (Stage != NKikimrBridge::TGroupState::BLOCKS) {
+                // we can blocks only in BLOCKS stage
+                SourceState.SkipBlocksUpTo.emplace(TargetState.SkipBlocksUpTo.emplace());
+            }
 
-        if (Stage != NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP || Step != 1) {
-            // we need barriers only at first step while syncing barriers and do not keep flags
-            SourceState.SkipBarriersUpTo.emplace(TargetState.SkipBarriersUpTo.emplace());
+            if (Stage != NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP || Step != 1) {
+                // we need barriers only at first step while syncing barriers and do not keep flags
+                SourceState.SkipBarriersUpTo.emplace(TargetState.SkipBarriersUpTo.emplace());
+            }
         }
 
         if (!ScansBlobs()) {
@@ -80,6 +98,9 @@ namespace NKikimr::NGroupSyncer {
     }
 
     bool TSyncerActor::ScansBlobs() const {
+        if (Reconcile) {
+            return Step != 1; // step 1 merges blocks and barriers, step 2 scans blobs
+        }
         // blobs not needed only at the first stage, when we are syncing blocks, or when we are syncing barriers solely
         return Stage != NKikimrBridge::TGroupState::BLOCKS &&
             (Stage != NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP || Step != 1);
@@ -94,12 +115,17 @@ namespace NKikimr::NGroupSyncer {
     }
 
     void TSyncerActor::PassAway() {
-        STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS15, "PassAway", (LogId, LogId));
+        YDB_LOG_DEBUG("PassAway",
+            {"marker", "BRSS15"},
+            {"logId", LogId});
         TActorBootstrapped::PassAway();
     }
 
     void TSyncerActor::Terminate(std::optional<TString> errorReason) {
-        STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS04, "syncing finished", (LogId, LogId), (ErrorReason, errorReason));
+        YDB_LOG_DEBUG("Syncing finished",
+            {"marker", "BRSS04"},
+            {"logId", LogId},
+            {"errorReason", errorReason});
         Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new NStorage::TEvNodeWardenNotifySyncerFinished(Info->GroupID,
             Info->GroupGeneration, SourceGroupId, TargetGroupId, std::move(errorReason)));
         PassAway();
@@ -107,7 +133,10 @@ namespace NKikimr::NGroupSyncer {
 
     void TSyncerActor::Handle(TEvBlobStorage::TEvControllerConfigResponse::TPtr ev) {
         auto& record = ev->Get()->Record;
-        STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS01, "TEvControllerConfigResponse", (LogId, LogId), (Record, record));
+        YDB_LOG_DEBUG("TEvControllerConfigResponse",
+            {"marker", "BRSS01"},
+            {"logId", LogId},
+            {"record", record});
         const auto& response = record.GetResponse();
         if (!response.GetSuccess()) {
             Terminate(TStringBuilder() << "failed to switch group state in BSC: " << response.GetErrorDescription());
@@ -116,7 +145,10 @@ namespace NKikimr::NGroupSyncer {
 
     void TSyncerActor::Handle(NStorage::TEvNodeConfigInvokeOnRootResult::TPtr ev) {
         auto& record = ev->Get()->Record;
-        STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS12, "TEvNodeConfigInvokeOnRootResult", (LogId, LogId), (Record, record));
+        YDB_LOG_DEBUG("TEvNodeConfigInvokeOnRootResult",
+            {"marker", "BRSS12"},
+            {"logId", LogId},
+            {"record", record});
         if (record.GetStatus() != NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
             Terminate(TStringBuilder() << "failed to switch static group state: " << record.GetErrorReason());
         }
@@ -131,14 +163,20 @@ namespace NKikimr::NGroupSyncer {
         std::vector<TLogoBlobID> doNotKeepToIssue;
 
         auto mergeBlocks = [&](auto *sourceItem, auto *targetItem, const auto& key) {
-            STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS05, "merging block", (LogId, LogId), (SourceItem, sourceItem),
-                (TargetItem, targetItem));
+            YDB_LOG_DEBUG("Merging block",
+                {"marker", "BRSS05"},
+                {"logId", LogId},
+                {"sourceItem", sourceItem},
+                {"targetItem", targetItem});
             // this operation is only possible while syncing blocks, so enforce it
-            Y_ABORT_UNLESS(Stage == NKikimrBridge::TGroupState::BLOCKS);
+            Y_ABORT_UNLESS(Stage == NKikimrBridge::TGroupState::BLOCKS || Reconcile);
             const auto& [tabletId] = key;
             const ui32 generation = Max(sourceItem ? sourceItem->BlockedGeneration : 0,
                 targetItem ? targetItem->BlockedGeneration : 0);
             for (bool toTargetGroup : {false, true}) {
+                if (Reconcile && (!toTargetGroup || (targetItem && generation <= targetItem->BlockedGeneration))) {
+                    continue; // reconciliation writes to the standby part only, and only what it misses
+                }
                 auto request = std::make_unique<TEvBlobStorage::TEvBlock>(tabletId, generation, TInstant::Max(),
                     TWriteSource::SyncerMergeBlock);
                 request->IsIdempotent = true;
@@ -147,9 +185,12 @@ namespace NKikimr::NGroupSyncer {
         };
 
         auto mergeBarriers = [&](auto *sourceItem, auto *targetItem, const auto& /*key*/) {
-            STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS06, "merging barrier", (LogId, LogId), (SourceItem, sourceItem),
-                (TargetItem, targetItem));
-            Y_ABORT_UNLESS(Stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP);
+            YDB_LOG_DEBUG("Merging barrier",
+                {"marker", "BRSS06"},
+                {"logId", LogId},
+                {"sourceItem", sourceItem},
+                {"targetItem", targetItem});
+            Y_ABORT_UNLESS(Stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP || Reconcile);
             if (!sourceItem) {
                 return;
             }
@@ -169,39 +210,83 @@ namespace NKikimr::NGroupSyncer {
                         // we have newer key, maybe it was written just now
                         return;
                     } else {
-                        STLOG(PRI_CRIT, BS_BRIDGE_SYNC, BRSS13, "incorrect barrier",
-                            (LogId, LogId),
-                            (Target.RecordGeneration, existingItem->RecordGeneration),
-                            (Target.PerGenerationCounter, existingItem->PerGenerationCounter),
-                            (Target.CollectGeneration, existingItem->CollectGeneration),
-                            (Target.CollectStep, existingItem->CollectStep),
-                            (Source.RecordGeneration, item.RecordGeneration),
-                            (Source.PerGenerationCounter, item.PerGenerationCounter),
-                            (Source.CollectGeneration, item.CollectGeneration),
-                            (Source.CollectStep, item.CollectStep),
-                            (Hard, hard));
+                        YDB_LOG_CRIT("Incorrect barrier",
+                            {"marker", "BRSS13"},
+                            {"logId", LogId},
+                            {"targetRecordGeneration", existingItem->RecordGeneration},
+                            {"targetPerGenerationCounter", existingItem->PerGenerationCounter},
+                            {"targetCollectGeneration", existingItem->CollectGeneration},
+                            {"targetCollectStep", existingItem->CollectStep},
+                            {"sourceRecordGeneration", item.RecordGeneration},
+                            {"sourcePerGenerationCounter", item.PerGenerationCounter},
+                            {"sourceCollectGeneration", item.CollectGeneration},
+                            {"sourceCollectStep", item.CollectStep},
+                            {"hard", hard});
                     }
                 }
 
                 if (item.RecordGeneration || item.PerGenerationCounter || item.CollectGeneration || item.CollectStep) {
-                    IssueQuery(true, std::make_unique<TEvBlobStorage::TEvCollectGarbage>(sourceItem->TabletId,
+                    auto ev = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(sourceItem->TabletId,
                         item.RecordGeneration, item.PerGenerationCounter, sourceItem->Channel, true,
-                        item.CollectGeneration, item.CollectStep, nullptr, nullptr, TInstant::Max(), false, TWriteSource::SyncerMergeGC, hard, true));
+                        item.CollectGeneration, item.CollectStep, nullptr, nullptr, TInstant::Max(), false, TWriteSource::SyncerMergeGC, hard, true);
+                    if (Reconcile) {
+                        PendingBarriers.push_back(std::move(ev)); // sent when the part keeps what the source does
+                    } else {
+                        IssueQuery(true, std::move(ev));
+                    }
                 }
             };
             issueCollectGarbage(sourceItem->Soft, targetItem ? &targetItem->Soft : nullptr, false);
             issueCollectGarbage(sourceItem->Hard, targetItem ? &targetItem->Hard : nullptr, true);
         };
 
+        // check the target blob (restoring its redundancy) and copy it from the source when it is missing
+        auto restoreBlob = [&](auto *sourceItem, auto *targetItem, const TLogoBlobID& blobId, bool missingData) {
+            RestoreQueue.push_back(blobId);
+            if (missingData) {
+                CountToCopy(blobId);
+                CountedToCopy.insert(blobId);
+            } else {
+                ++UnverifiedTargetBlobs;
+            }
+            if (sourceItem->Keep || sourceItem->DoNotKeep) {
+                SourceBlobFlags.emplace(blobId, TSourceBlobFlags{sourceItem->Keep, sourceItem->DoNotKeep});
+            }
+            if (sourceItem->DoNotKeep && (!targetItem || !targetItem->DoNotKeep)) {
+                doNotKeepToIssue.push_back(blobId);
+            }
+            SyncerDataStats->BytesTotal += blobId.BlobSize();
+            ++SyncerDataStats->BlobsTotal;
+        };
+
         auto mergeBlobs = [&](auto *sourceItem, auto *targetItem, const auto& key) {
-            STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS03, "merging blob", (LogId, LogId), (SourceItem, sourceItem),
-                (TargetItem, targetItem));
+            YDB_LOG_DEBUG("Merging blob",
+                {"marker", "BRSS03"},
+                {"logId", LogId},
+                {"sourceItem", sourceItem},
+                {"targetItem", targetItem});
 
             const auto& [blobId] = key;
 
             // Is the target missing the data of this source blob? A Keep flag reaches the target before the data
             // does, so the target may have a record of the blob with no data in it.
             const bool missingData = sourceItem && (!targetItem || !targetItem->HasData);
+
+            if (Reconcile) {
+                if (sourceItem && (Thorough || missingData)) {
+                    restoreBlob(sourceItem, targetItem, blobId, missingData);
+                } else if (sourceItem) {
+                    if (sourceItem->DoNotKeep && !targetItem->DoNotKeep) {
+                        doNotKeepToIssue.push_back(blobId);
+                    } else if (sourceItem->Keep && !targetItem->Keep && !targetItem->DoNotKeep) {
+                        keepToIssue.push_back(blobId);
+                    }
+                } else if (targetItem->Keep && !targetItem->DoNotKeep) {
+                    // the source has collected the blob (or the write racing the scan has got to the target first)
+                    AbsenceQueue.push_back(blobId);
+                }
+                return;
+            }
 
             switch (Stage) {
                 case NKikimrBridge::TGroupState::WRITE_KEEP:
@@ -224,7 +309,7 @@ namespace NKikimr::NGroupSyncer {
                         // The source scan may predate a concurrent Put followed by Keep, which reaches the target
                         // even though Put does not at this stage. Confirm absence after observing the target's Keep
                         // before releasing it. Genuinely collected source blobs must still be collected in the target.
-                        RestoreQueue.push_back(blobId);
+                        AbsenceQueue.push_back(blobId);
                     }
                     break;
 
@@ -235,19 +320,7 @@ namespace NKikimr::NGroupSyncer {
                         // there is a bug and this blob is a phantom; or there is a data loss
                         break;
                     }
-                    RestoreQueue.push_back(blobId);
-                    if (missingData) {
-                        CountToCopy(blobId);
-                        CountedToCopy.insert(blobId);
-                    }
-                    if (sourceItem->Keep || sourceItem->DoNotKeep) {
-                        SourceBlobFlags.emplace(blobId, TSourceBlobFlags{sourceItem->Keep, sourceItem->DoNotKeep});
-                    }
-                    if (sourceItem->DoNotKeep && (!targetItem || !targetItem->DoNotKeep)) {
-                        doNotKeepToIssue.push_back(blobId);
-                    }
-                    SyncerDataStats->BytesTotal += blobId.BlobSize();
-                    ++SyncerDataStats->BlobsTotal;
+                    restoreBlob(sourceItem, targetItem, blobId, missingData);
                     break;
 
                 default:
@@ -297,20 +370,23 @@ namespace NKikimr::NGroupSyncer {
         MERGE(Blobs)
 #undef MERGE
 
-        if (ScansBlobs()) {
-            SyncerDataStats->ScanFinished = true;
-        }
         finish();
         Finished = true;
         CheckIfDone();
     }
 
     void TSyncerActor::ProcessRestoreQueue() {
-        while (!RestoreQueue.empty() && QueriesInFlight < MaxQueriesInFlight) {
+        while (QueriesInFlight < MaxQueriesInFlight) {
+            const bool absenceCheck = !AbsenceQueue.empty();
+            auto& queue = absenceCheck ? AbsenceQueue : RestoreQueue;
+            if (queue.empty()) {
+                break;
+            }
+
             std::optional<ui64> tabletId;
             ui32 dataSize = 0;
-            auto it = RestoreQueue.begin();
-            for (; it != RestoreQueue.end(); ++it) {
+            auto it = queue.begin();
+            for (; it != queue.end(); ++it) {
                 if (tabletId && (it->TabletID() != *tabletId || dataSize + it->BlobSize() > MaxDataPerIndexQuery)) {
                     break;
                 }
@@ -318,8 +394,8 @@ namespace NKikimr::NGroupSyncer {
                 dataSize += it->BlobSize();
             }
 
-            auto jt = RestoreQueue.begin();
-            size_t numBlobs = std::distance(RestoreQueue.begin(), it);
+            auto jt = queue.begin();
+            size_t numBlobs = std::distance(queue.begin(), it);
             TArrayHolder<TEvBlobStorage::TEvGet::TQuery> q(new TEvBlobStorage::TEvGet::TQuery[numBlobs]);
             for (size_t i = 0; i < numBlobs; ++i) {
                 q[i].Set(*jt++);
@@ -327,11 +403,11 @@ namespace NKikimr::NGroupSyncer {
             auto ev = std::make_unique<TEvBlobStorage::TEvGet>(q, numBlobs, TInstant::Max(),
                 NKikimrBlobStorage::FastRead, true, true);
             ev->DoNotReportIndexRestoreGetMissingBlobs = true; // they may be missing, do not report errors in this case
-            if (Stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP) {
+            if (absenceCheck) {
                 // Cluster state may advance before BSC resets the physical generations. A different synchronized
                 // source can then accept a write while our assigned source is suspended and genuinely lacks it.
                 auto check = std::make_shared<TAbsenceCheck>();
-                check->Ids.assign(RestoreQueue.begin(), it);
+                check->Ids.assign(queue.begin(), it);
                 check->Observations.resize(numBlobs);
                 NBridge::ForEachGroupPile(Info->Group->GetBridgeGroupState(), [&](TBridgePileId, const auto& pile) {
                     if (pile.GetStage() == NKikimrBridge::TGroupState::SYNCED) {
@@ -346,20 +422,30 @@ namespace NKikimr::NGroupSyncer {
                 IssueQuery(true, std::move(ev));
             }
 
-            RestoreQueue.erase(RestoreQueue.begin(), it);
+            queue.erase(queue.begin(), it);
         }
     }
 
     void TSyncerActor::CheckIfDone() {
         ProcessRestoreQueue();
 
+        if (Finished && ScansBlobs() && !UnverifiedTargetBlobs && !SyncerDataStats->ScanFinished.load(std::memory_order_relaxed)) {
+            SyncerDataStats->ScanFinished = true;
+        }
         if (Finished && !QueriesInFlight) {
-            Y_VERIFY_S(Payloads.empty() && RestoreQueue.empty(), " Payloads.size# " << Payloads.size()
-                << " RestoreQueue.size# " << RestoreQueue.size());
+            Y_VERIFY_S(Payloads.empty() && RestoreQueue.empty() && AbsenceQueue.empty(), " Payloads.size# "
+                << Payloads.size() << " RestoreQueue.size# " << RestoreQueue.size()
+                << " AbsenceQueue.size# " << AbsenceQueue.size());
             if (Errors) {
                 Terminate("errors encountered during sync");
-            } else if (Stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP && Step == 1) {
+            } else if (Step == 1 && (Reconcile || Stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP)) {
                 BeginNextStep();
+            } else if (Reconcile && Step == 2 && !PendingBarriers.empty()) {
+                // the part keeps everything the source does now, and its blobs may be collected the same way
+                ++Step;
+                for (auto& ev : std::exchange(PendingBarriers, {})) {
+                    IssueQuery(true, std::move(ev));
+                }
             } else {
                 // sync stage finished successfully for this group
                 Terminate(std::nullopt);
@@ -392,6 +478,7 @@ namespace NKikimr::NGroupSyncer {
             Y_DEBUG_ABORT_UNLESS(!targetItem || targetItem->GetKey() == key);
             lastMerged.emplace(key);
             merge(sourceItem, targetItem, key);
+            ++SyncerDataStats->ScannedItems;
             if (sourceItem) {
                 source.pop_front();
             }
@@ -423,11 +510,17 @@ namespace NKikimr::NGroupSyncer {
 #define MSG(TYPE) \
             case TEvBlobStorage::TYPE: { \
                 auto& msg = static_cast<TEvBlobStorage::T##TYPE&>(*ev); \
-                STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS07, #TYPE, (LogId, LogId), (GroupId, groupId), \
-                    (Msg, msg), (QueriesInFlight, QueriesInFlight), \
-                    (PendingQueries.size, PendingQueries.size()), (PendingPuts.size, PendingPuts.size()), \
-                    (MaxQueriesInFlight, MaxQueriesInFlight), \
-                    (Payloads.size, Payloads.size())); \
+                YDB_LOG_DEBUG("Process message", \
+                    {"type", #TYPE}, \
+                    {"marker", "BRSS07"}, \
+                    {"logId", LogId}, \
+                    {"groupId", groupId}, \
+                    {"msg", msg}, \
+                    {"queriesInFlight", QueriesInFlight}, \
+                    {"pendingQueriesSize", PendingQueries.size()}, \
+                    {"pendingPutsSize", PendingPuts.size()}, \
+                    {"maxQueriesInFlight", MaxQueriesInFlight}, \
+                    {"payloadsSize", Payloads.size()}); \
                 msg.ForceGroupGeneration.emplace(pile->GetGroupGeneration()); \
                 break; \
             }
@@ -463,8 +556,29 @@ namespace NKikimr::NGroupSyncer {
             QuotaQueue.emplace_back(std::move(handle), quoterBytes);
             ProcessQuotaQueue();
         } else {
-            TActivationContext::Send(handle.release());
+            DispatchQuery(std::move(handle));
         }
+    }
+
+    void TSyncerActor::DispatchQuery(std::unique_ptr<IEventHandle> handle) {
+        TVector<TLogoBlobID> kept;
+        if (handle->GetTypeRewrite() == TEvBlobStorage::EvPut) {
+            const auto& put = *handle->Get<TEvBlobStorage::TEvPut>();
+            if (put.IssueKeepFlag) {
+                kept.push_back(put.Id);
+            }
+        } else if (handle->GetTypeRewrite() == TEvBlobStorage::EvCollectGarbage) {
+            const auto& gc = *handle->Get<TEvBlobStorage::TEvCollectGarbage>();
+            if (gc.Keep) {
+                kept = *gc.Keep;
+            }
+        }
+        if (!kept.empty()) {
+            const auto& state = Info->Group->GetBridgeGroupState();
+            handle->Sender = Register(NBridge::CreateKeepCheckActor(SelfId(), {*NBridge::FindGroupPileByGroupId(state, SourceGroupId)},
+                *NBridge::FindGroupPileByGroupId(state, TargetGroupId), std::move(kept), /*waitForCheck=*/true));
+        }
+        TActivationContext::Send(handle.release());
     }
 
     void TSyncerActor::ProcessQuotaQueue() {
@@ -478,7 +592,7 @@ namespace NKikimr::NGroupSyncer {
                 WaitingForQuota = true;
                 Schedule(timeout, new TEvents::TEvWakeup);
             } else {
-                TActivationContext::Send(handle.release());
+                DispatchQuery(std::move(handle));
                 QuotaQueue.pop_front();
             }
         }
@@ -488,14 +602,17 @@ namespace NKikimr::NGroupSyncer {
         Y_ABORT_UNLESS(WaitingForQuota && !QuotaQueue.empty());
         WaitingForQuota = false;
         auto& [handle, quoterBytes] = QuotaQueue.front();
-        TActivationContext::Send(handle.release());
+        DispatchQuery(std::move(handle));
         QuotaQueue.pop_front();
         ProcessQuotaQueue();
     }
 
     void TSyncerActor::Handle(TEvBlobStorage::TEvBlockResult::TPtr ev) {
         auto& msg = *ev->Get();
-        STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS09, "TEvBlockResult", (LogId, LogId), (Msg, msg));
+        YDB_LOG_DEBUG("TEvBlockResult",
+            {"marker", "BRSS09"},
+            {"logId", LogId},
+            {"msg", msg});
         const NKikimrProto::EReplyStatus status = msg.Status;
         const bool success = status == NKikimrProto::OK;
         OnQueryFinished(ev->Cookie, success);
@@ -504,7 +621,10 @@ namespace NKikimr::NGroupSyncer {
 
     void TSyncerActor::Handle(TEvBlobStorage::TEvCollectGarbageResult::TPtr ev) {
         auto& msg = *ev->Get();
-        STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS10, "TEvCollectGarbageResult", (LogId, LogId), (Msg, msg));
+        YDB_LOG_DEBUG("TEvCollectGarbageResult",
+            {"marker", "BRSS10"},
+            {"logId", LogId},
+            {"msg", msg});
         const NKikimrProto::EReplyStatus status = msg.Status;
         const bool success = status == NKikimrProto::OK;
         OnQueryFinished(ev->Cookie, success);
@@ -513,11 +633,15 @@ namespace NKikimr::NGroupSyncer {
 
     void TSyncerActor::Handle(TEvBlobStorage::TEvPutResult::TPtr ev) {
         auto& msg = *ev->Get();
-        STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS11, "TEvPutResult", (LogId, LogId), (Msg, msg));
+        YDB_LOG_DEBUG("TEvPutResult",
+            {"marker", "BRSS11"},
+            {"logId", LogId},
+            {"msg", msg});
         const NKikimrProto::EReplyStatus status = msg.Status;
         const bool success = status == NKikimrProto::OK;
         OnQueryFinished(ev->Cookie, success);
         if (success) {
+            *PayloadBytesWritten += msg.Id.BlobSize();
             SyncerDataStats->BytesDone += msg.Id.BlobSize();
             ++SyncerDataStats->BlobsDone;
             CountCopied(msg.Id);
@@ -535,8 +659,8 @@ namespace NKikimr::NGroupSyncer {
         if (msg.Status != NKikimrProto::OK) {
             errorReason = TStringBuilder() << "TEvGet failed Status# " << msg.Status
                 << " ErrorReason# " << msg.ErrorReason;
-        } else if (Stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP) {
-            auto& check = *Payloads.at(ev->Cookie).AbsenceCheck;
+        } else if (const auto& absenceCheck = Payloads.at(ev->Cookie).AbsenceCheck) {
+            auto& check = *absenceCheck;
             Y_ABORT_UNLESS(msg.ResponseSz == check.Ids.size());
             for (size_t i = 0; i < msg.ResponseSz; ++i) {
                 const auto& r = msg.Responses[i];
@@ -585,10 +709,16 @@ namespace NKikimr::NGroupSyncer {
         } else if (msg.GroupId == TargetGroupId.GetRawId()) { // it was an index query for checking target blob
             std::unique_ptr<TVector<TLogoBlobID>> keep;
             for (size_t i = 0; i < msg.ResponseSz; ++i) {
-                if (auto& r = msg.Responses[i]; r.Status == NKikimrProto::OK) {
+                const auto& r = msg.Responses[i];
+                const bool counted = CountedToCopy.erase(r.Id);
+                if (!counted && (r.Status == NKikimrProto::OK || r.Status == NKikimrProto::NODATA)) {
+                    Y_DEBUG_ABORT_UNLESS(UnverifiedTargetBlobs);
+                    --UnverifiedTargetBlobs;
+                }
+                if (r.Status == NKikimrProto::OK) {
                     // blob exists and okay; its redundancy has been restored; its keep flag was synced earlier, unless
                     // the blob has been written since then without it, as the bridge proxy restoring it may do
-                    if (CountedToCopy.erase(r.Id)) {
+                    if (counted) {
                         CountCopied(r.Id); // it has been written since the scan
                     }
                     const auto sourceFlags = TakeSourceBlobFlags(r.Id);
@@ -602,7 +732,7 @@ namespace NKikimr::NGroupSyncer {
                     ++SyncerDataStats->BlobsDone;
                 } else if (r.Status == NKikimrProto::NODATA) {
                     // we have to query this blob and do full rewrite -- there was no data for it
-                    if (!CountedToCopy.erase(r.Id)) {
+                    if (!counted) {
                         CountToCopy(r.Id); // the target has a record of the blob, but its data can't be read
                     }
                     // the rate limits traffic between piles, and the read brings about one copy of the blob data across
@@ -610,7 +740,6 @@ namespace NKikimr::NGroupSyncer {
                         NKikimrBlobStorage::AsyncRead), {}, r.Id.BlobSize());
                 } else if (r.Status == NKikimrProto::ERROR) {
                     SourceBlobFlags.erase(r.Id);
-                    CountedToCopy.erase(r.Id);
                     SyncerDataStats->BytesError += r.Id.BlobSize();
                     ++SyncerDataStats->BlobsError;
                     errorReason = "TEvGet from target group failed with ERROR";
@@ -629,8 +758,11 @@ namespace NKikimr::NGroupSyncer {
             Y_DEBUG_ABORT();
             errorReason = "TEvGetResult from unexpected group";
         }
-        STLOG(errorReason ? PRI_NOTICE : PRI_DEBUG, BS_BRIDGE_SYNC, BRSS08, "TEvGetResult", (LogId, LogId), (Msg, msg),
-            (ErrorReason, errorReason));
+        YDB_LOG(errorReason ? PRI_NOTICE : PRI_DEBUG, "TEvGetResult",
+            {"marker", "BRSS08"},
+            {"logId", LogId},
+            {"msg", msg},
+            {"errorReason", errorReason});
         OnQueryFinished(ev->Cookie, !errorReason);
         CheckIfDone();
     }
@@ -696,11 +828,18 @@ namespace NKikimr::NGroupSyncer {
         Y_ABORT_UNLESS(state.BarriersFinished >= state.BlobsFinished);
         Y_ABORT_UNLESS(!state.BlobsFinished);
 
-        STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS02, "issuing assimilate request", (LogId, LogId), (ToTargetGroup, toTargetGroup),
-            (SkipBlocksUpTo, state.SkipBlocksUpTo ? ToString(*state.SkipBlocksUpTo) : "<none>"),
-            (SkipBarriersUpTo, state.SkipBarriersUpTo ? TString(TStringBuilder() << '[' <<
-                std::get<0>(*state.SkipBarriersUpTo) << ':' << (int)std::get<1>(*state.SkipBarriersUpTo) << ']') : "<none>"),
-            (SkipBlobsUpTo, state.SkipBlobsUpTo ? state.SkipBlobsUpTo->ToString() : "<none>"));
+        YDB_LOG_DEBUG("Issuing assimilate request",
+            {"marker", "BRSS02"},
+            {"logId", LogId},
+            {"toTargetGroup", toTargetGroup},
+            {"skipBlocksUpTo", state.SkipBlocksUpTo ? ToString(*state.SkipBlocksUpTo) : "<none>"},
+            {"skipBarriersUpTo", state.SkipBarriersUpTo
+                ? TString(TStringBuilder() << '['
+                    << std::get<0>(*state.SkipBarriersUpTo)
+                    << ':' << (int)std::get<1>(*state.SkipBarriersUpTo)
+                    << ']')
+                : "<none>"},
+            {"skipBlobsUpTo", state.SkipBlobsUpTo ? state.SkipBlobsUpTo->ToString() : "<none>"});
 
         // The size of a page is known only after it has come, so a page gets charged when the next one is requested. There
         // is one such request at a time, so this can't let much through. Reading ends with a result having no items, and it
@@ -726,9 +865,14 @@ namespace NKikimr::NGroupSyncer {
         TQueryPayload payload = OnQueryFinished(ev->Cookie, true);
         TAssimilateState& state = GroupAssimilateState[payload.ToTargetGroup];
 
-        STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS14, "got assimilate result", (LogId, LogId), (Status, msg.Status),
-            (Blocks.size, msg.Blocks.size()), (Barriers.size, msg.Barriers.size()), (Blobs.size, msg.Blobs.size()),
-            (ToTargetGroup, payload.ToTargetGroup));
+        YDB_LOG_DEBUG("Got assimilate result",
+            {"marker", "BRSS14"},
+            {"logId", LogId},
+            {"status", msg.Status},
+            {"blocksSize", msg.Blocks.size()},
+            {"barriersSize", msg.Barriers.size()},
+            {"blobsSize", msg.Blobs.size()},
+            {"toTargetGroup", payload.ToTargetGroup});
 
         Y_ABORT_UNLESS(state.RequestInFlight);
         state.RequestInFlight = false;
@@ -764,8 +908,11 @@ namespace NKikimr::NGroupSyncer {
 
     void TSyncerActor::Handle(TEvents::TEvUndelivered::TPtr ev) {
         // the group has gone (e.g. it was deleted while being synced), so this syncer is useless now
-        STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS16, "TEvUndelivered", (LogId, LogId), (SourceType, ev->Get()->SourceType),
-            (Reason, ev->Get()->Reason));
+        YDB_LOG_DEBUG("TEvUndelivered",
+            {"marker", "BRSS16"},
+            {"logId", LogId},
+            {"sourceType", ev->Get()->SourceType},
+            {"reason", ev->Get()->Reason});
         Terminate(TStringBuilder() << "request undelivered SourceType# " << ev->Get()->SourceType);
     }
 
@@ -783,9 +930,10 @@ namespace NKikimr::NGroupSyncer {
     )
 
     IActor *CreateSyncerActor(TIntrusivePtr<TBlobStorageGroupInfo> info, TGroupId sourceGroupId, TGroupId targetGroupId,
-            std::shared_ptr<TSyncerDataStats> syncerDataStats, TReplQuoter::TPtr syncRateQuoter) {
+            std::shared_ptr<TSyncerDataStats> syncerDataStats, TReplQuoter::TPtr syncRateQuoter, bool reconcile,
+            bool thorough) {
         return new TSyncerActor(std::move(info), sourceGroupId, targetGroupId, std::move(syncerDataStats),
-            std::move(syncRateQuoter));
+            std::move(syncRateQuoter), reconcile, thorough);
     }
 
 } // NKikimr::NGroupSyncer

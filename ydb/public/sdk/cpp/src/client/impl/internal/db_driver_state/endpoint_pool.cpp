@@ -26,10 +26,13 @@ TEndpointPool::~TEndpointPool() {
     }
 }
 
-std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::UpdateAsync() {
+std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::UpdateAsync(bool forUserRequest) {
     NThreading::TFuture<TEndpointUpdateResult> future;
     {
         std::lock_guard guard(Mutex_);
+        if (forUserRequest && !SnapshotHash_.empty()) {
+            return {}; // A user request must not wait for a topology change.
+        }
         if (DiscoveryPromise_.Initialized()) {
             return {DiscoveryPromise_.GetFuture(), false};
         } else {
@@ -40,7 +43,7 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
     auto handler = [this](const TAsyncListEndpointsResult& future) {
         TListEndpointsResult result = future.GetValue();
         std::vector<std::string> removed;
-        if (result.DiscoveryStatus.Status == EStatus::SUCCESS) {
+        if (result.DiscoveryStatus.Ok() && !result.Unchanged) {
             std::vector<TEndpointRecord> records;
             // Is used to convert float to integer load factor
             // same integer values will be selected randomly.
@@ -118,13 +121,45 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
         NThreading::TPromise<TEndpointUpdateResult> promise;
         {
             std::lock_guard guard(Mutex_);
+            if (result.DiscoveryStatus.Ok()) {
+                SnapshotHash_ = result.Result.snapshot_hash();
+            } else if (!result.Unchanged && !SnapshotHash_.empty()) {
+                SnapshotHash_.clear();
+                LastUpdateTime_ = 0; // Retry a failed poll with ordinary discovery.
+            }
             DiscoveryPromise_.Swap(promise);
         }
-        promise.SetValue({std::move(removed), result.DiscoveryStatus});
+        promise.SetValue({std::move(removed), result.DiscoveryStatus, result.Unchanged});
     };
 
     Provider_().Subscribe(handler);
     return {future, true};
+}
+
+std::string TEndpointPool::GetSnapshotHash() {
+    std::lock_guard guard(Mutex_);
+    // An ordinary snapshot restores local priorities after transport failures.
+    if (!SnapshotHash_.empty() && (GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD ||
+        (TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD && Elector_.HasPessimizedEndpoints()))) {
+        return {};
+    }
+    return SnapshotHash_;
+}
+
+void TEndpointPool::SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context) {
+    std::lock_guard guard(Mutex_);
+    LongPollContext_ = context;
+}
+
+void TEndpointPool::CancelLongPoll() {
+    NYdbGrpc::IQueueClientContextPtr context;
+    {
+        std::lock_guard guard(Mutex_);
+        context = LongPollContext_.lock();
+    }
+    if (context) {
+        context->Cancel();
+    }
 }
 
 TEndpointRecord TEndpointPool::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {
@@ -212,6 +247,8 @@ EPileState TEndpointPool::GetPileState(const Ydb::Bridge::PileState::State& stat
             return EPileState::DISCONNECTED;
         case Ydb::Bridge::PileState::INACTIVE:
             return EPileState::INACTIVE;
+        case Ydb::Bridge::PileState::HOT_STANDBY:
+            return EPileState::HOT_STANDBY;
         case Ydb::Bridge::PileState::UNSPECIFIED:
         case Ydb::Bridge::PileState_State_PileState_State_INT_MIN_SENTINEL_DO_NOT_USE_:
         case Ydb::Bridge::PileState_State_PileState_State_INT_MAX_SENTINEL_DO_NOT_USE_:

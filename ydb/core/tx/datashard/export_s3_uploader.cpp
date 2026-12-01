@@ -1142,6 +1142,22 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
     metadata.SetSourceDatabase(Task.GetSourceDatabase());
 
     TVector<TChangefeedExportDescriptions> changefeeds;
+    // Computed by the SchemeShard against the snapshot the export copied, and recorded whether
+    // or not changefeed definitions are exported.
+    const auto toFeedMetadata = [](const NKikimrSchemeOp::TAsyncReplicationFeed& feed) {
+        return TAsyncReplicationFeedMetadata{
+            .Name = feed.GetName(),
+            .CreateStep = feed.GetCreateStep(),
+            .CreateTxId = feed.GetCreateTxId(),
+        };
+    };
+    if (Task.GetAsyncReplicationFeedsKnown()) {
+        metadata.MarkAsyncReplicationFeedsKnown();
+        for (const auto& feed : Task.GetAsyncReplicationFeeds()) {
+            metadata.AddAsyncReplicationFeed(toFeedMetadata(feed));
+        }
+    }
+
     const bool exportChangefeeds = AppData()->FeatureFlags.GetEnableChangefeedsExport();
     if (exportChangefeeds) {
         const auto& persQueues = Task.GetChangefeedUnderlyingTopics();
@@ -1191,6 +1207,9 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
         // match ComputeIndexItemSuffix in the SchemeShard export path.
         int idx = exportChangefeeds ? Task.GetTable().GetTable().CdcStreamsSize() + 1 : 1;
         for (const auto& index : scheme->indexes()) {
+            if (index.has_global_async_index()) {
+                continue;
+            }
             const auto indexType = NTableIndex::TryConvertIndexType(index.type_case(), AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
             if (!indexType) {
                 continue;
@@ -1209,9 +1228,21 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
                     exportPrefix = implTablePrefix;
                 }
 
+                TAsyncReplicationFeeds feeds;
+                if (Task.GetAsyncReplicationFeedsKnown()) {
+                    feeds.emplace();
+                    for (const auto& entry : Task.GetIndexAsyncReplicationFeeds()) {
+                        if (entry.GetImplTablePrefix() == implTablePrefix) {
+                            for (const auto& feed : entry.GetFeeds()) {
+                                feeds->push_back(toFeedMetadata(feed));
+                            }
+                        }
+                    }
+                }
                 metadata.AddIndex(TIndexMetadata{
                     .ExportPrefix = exportPrefix,
                     .ImplTablePrefix = implTablePrefix,
+                    .AsyncReplicationFeeds = std::move(feeds),
                 });
             }
         }

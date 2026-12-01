@@ -14,7 +14,6 @@
 #include "bridge_storage.h"
 #include "indir.h"
 #include "self_heal.h"
-#include "group_state.h"
 #include "storage_pool_stat.h"
 #include "database_space.h"
 #include "yaml_config_helpers.h"
@@ -33,6 +32,7 @@
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
+#include <ydb/core/blobstorage/syncer/group_state.h>
 #include <ydb/core/mind/table_adapter.h>
 #include <ydb/core/tablet/tablet_responsiveness_pinger.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
@@ -46,6 +46,8 @@
 #include <util/generic/hash_multi_map.h>
 
 #include <array>
+#include <expected>
+#include <list>
 #include <unordered_map>
 
 inline IOutputStream& operator <<(IOutputStream& o, NKikimr::TErasureType::EErasureSpecies p) {
@@ -781,6 +783,17 @@ public:
         // be recalculated too
         bool CalculateGroupStatus();
 
+        TMirror3dcGroupConfiguration GetMirror3dcConfiguration() const {
+            using NKikimrBlobStorage::TDataCenterState;
+            using NKikimrBlobStorage::TGroupState;
+            constexpr TMirror3dcFailRealmStates allRealmsIncluded{
+                TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED};
+            return {
+                .State = Mirror3dcState.value_or(TGroupState::NORMAL),
+                .Realms = FailRealmStates.value_or(allRealmsIncluded),
+            };
+        }
+
         // group layout status: whether it is positioned correctly
         bool LayoutCorrect = false;
 
@@ -1421,6 +1434,7 @@ public:
         Table::DDisk::Type DDisk = false;
         Table::PersistentBufferAllocationMode::Type PersistentBufferAllocationMode = NKikimrBlobStorage::BALANCED;
         TMaybe<Table::VDiskHeapAllocatorNumLeadingDisks::Type> VDiskHeapAllocatorNumLeadingDisks;
+        TMaybe<Table::TargetInvariant::Type> TargetInvariant;
 
         void SetGroupGeometry(const NKikimrBlobStorage::TGroupGeometry& geometry) {
             RealmLevelBegin = geometry.GetRealmLevelBegin();
@@ -1542,6 +1556,7 @@ public:
                     Table::DDisk,
                     Table::VDiskHeapAllocatorNumLeadingDisks,
                     Table::PersistentBufferAllocationMode,
+                    Table::TargetInvariant,
                     TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
                 > adapter(
                     &TStoragePoolInfo::Name,
@@ -1572,6 +1587,7 @@ public:
                     &TStoragePoolInfo::DDisk,
                     &TStoragePoolInfo::VDiskHeapAllocatorNumLeadingDisks,
                     &TStoragePoolInfo::PersistentBufferAllocationMode,
+                    &TStoragePoolInfo::TargetInvariant,
                     &TStoragePoolInfo::UserIds
                 );
             callback(&adapter);
@@ -1722,6 +1738,10 @@ private:
     TTabletResponsivenessPinger* ResponsivenessPinger;
     using TDataCenterStates = std::unordered_map<TString, NKikimrBlobStorage::TDataCenterState::EState>;
     TDataCenterStates DataCenterStates;
+    bool HasDataCenterPolicy = false;
+    void ReconcileDataCenterStates();
+    void RetryDataCenterStates();
+    bool DataCenterRetryScheduled = false;
     TMap<THostConfigId, THostConfigInfo> HostConfigs;
     TMap<TBoxId, TBoxInfo> Boxes;
     TMap<TBoxStoragePoolId, TStoragePoolInfo> StoragePools;
@@ -1820,6 +1840,7 @@ private:
             EvRetryBridgeGroupModes,
             EvCheckBridgeGroupModes,
             EvRetrySyncers,
+            EvReconcileDataCenterStates,
         };
 
         struct TEvUpdateSystemViews : public TEventLocal<TEvUpdateSystemViews, EvUpdateSystemViews> {};
@@ -1858,6 +1879,7 @@ private:
     void UpdateSystemViews();
 
     struct TValidateConfigUpdatesParameters {
+        bool FromGroupStateActor = false;
         bool SuppressFailModelChecking = false;
         bool SuppressDegradedGroupsChecking = false;
         bool SuppressDisintegratedGroupsChecking = false;
@@ -2072,12 +2094,18 @@ private:
     void RenderGroupTable(IOutputStream& out, std::function<void()> callback);
     void RenderGroupRow(IOutputStream& out, const TGroupInfo& group);
 
+    static TString DescribeStartupEvent(const IEventHandle& ev) {
+        // Configuration requests can contain credentials.
+        return ev.GetTypeRewrite() == TEvBlobStorage::TEvControllerConfigRequest::EventType
+            ? TString("TEvControllerConfigRequest") : ev.ToString();
+    }
+
     void Enqueue(STFUNC_SIG) override {
         YDB_LOG_DEBUG_COMP(BS_CONTROLLER, "Enqueue",
             {"marker", "BSC04"},
             {"tabletId", TabletID()},
             {"type", ev->GetTypeRewrite()},
-            {"event", ev->ToString()});
+            {"event", DescribeStartupEvent(*ev)});
         InitQueue.push_back(ev);
     }
 
@@ -2097,6 +2125,8 @@ public:
     IActor *CreateSelfHealActor();
     TActorId SelfHealId;
     TActorId GroupStateActorId;
+    using TGroupPolicyStepResult = std::expected<std::optional<TMirror3dcGroupConfiguration>, TString>;
+    TGroupPolicyStepResult GetGroupPolicyStep(const TGroupInfo& group, const TMirror3dcGroupConfiguration& current) const;
     void UpdateGroupStateActor(TGroupId groupId);
 
     TActorId ClusterBalanceActorId;
@@ -2127,6 +2157,7 @@ private:
     void Handle(TEvBlobStorage::TEvRequestControllerInfo::TPtr &ev);
     void Handle(TEvBlobStorage::TEvControllerNodeReport::TPtr &ev);
     void Handle(TEvBlobStorage::TEvControllerConfigRequest::TPtr &ev);
+    void Handle(NGroupSyncer::TEvGroupState::TEvPropose::TPtr& ev);
     void Handle(TEvBlobStorage::TEvControllerProposeGroupKey::TPtr &ev);
     void ForwardToSystemViewsCollector(STATEFN_SIG);
     void Handle(TEvPrivate::TEvUpdateSystemViews::TPtr &ev);
@@ -2297,16 +2328,43 @@ private:
         ui64 BytesToCopy = 0;
         ui64 BytesCopied = 0;
         bool ScanFinished = false;
+        ui64 ScannedItems = 0;
     };
 
     struct TSyncersRequiringAction;
+
+    enum class EStandbyDirty {
+        None,
+        Garbage, // garbage collection only: barriers and do-not-keep flags are not forwarded, keep flags may be lost
+        Data, // a blob write may have been lost as well, so the data of every blob is checked
+    };
+
+    enum class ESyncerMode {
+        Sync, // the syncer moves the part to its next stage
+        Reconcile, // the pass reconciling the part of HOT_STANDBY pile, its stage stays as it is
+        Promote, // the reconciliation of the part promoted from HOT_STANDBY, synced by the seal following it
+    };
 
     struct TSyncerState
         : TIntrusiveListItem<TSyncerState, TSyncersRequiringAction>
     {
         struct TPerNodeInfo {
+            struct TProgressBaseline {
+                ui64 BytesDone = 0;
+                ui64 BlobsDone = 0;
+                ui64 BytesCopied = 0;
+                ui64 ScannedItems = 0;
+            };
             TGroupId SourceGroupId;
             TSyncerProgress Progress;
+            std::optional<NKikimrBridge::TGroupState::EStage> ProgressStage;
+            ui64 ProgressRound = 0;
+            ui32 ProgressGeneration = 0;
+            ui32 ProgressBaselineFields = 0;
+            TProgressBaseline ProgressBaseline;
+            ui64 AssignmentId = 0; // the attempt the node reports the result of, zero for the one adopted from the node
+            ESyncerMode Mode = ESyncerMode::Sync;
+            EStandbyDirty Repairs = EStandbyDirty::None; // what the reconciliation repairs, every blob's data for Data
         };
         const TGroupId BridgeProxyGroupId;
         const TGroupId TargetGroupId;
@@ -2319,13 +2377,42 @@ private:
 
         // what is left to copy into the target, see GetBridgeSyncRemaining; it outlives the syncers of the stage, as
         // each of them starts from zero
-        std::optional<NKikimrBridge::TGroupState::EStage> CopyStage; // the stage the two fields below belong to
+        std::optional<NKikimrBridge::TGroupState::EStage> CopyStage;
+        ui64 CopyRound = 0; // BecameUnsyncedGeneration of LastProgress and KnownRemaining
         std::optional<TSyncerProgress> LastProgress; // the latest report of a syncer in CopyStage
         std::optional<ui64> KnownRemaining; // what was left at the latest report with a finished scan in CopyStage
         // bytes copied into the target by all of its syncers, and its samples over BridgeSyncRateWindow for the rate
         ui64 CopiedTotal = 0;
         std::deque<std::tuple<TMonotonic, ui64>> CopiedSamples;
         ui64 CopyRate = 0; // bytes per second
+        // What the part of HOT_STANDBY pile may have missed since the last reconciliation pass started; nothing is
+        // known about the part when the entry gets created (BSC has started, or the part has been reset).
+        EStandbyDirty StandbyDirty = EStandbyDirty::Data;
+        // Unset for ordinary sync. A full standby scan is current only if it covers all reported data misses.
+        std::optional<bool> StandbyScanCurrent;
+        // the passes are this far apart at least, and the failed ones are retried with backoff; the sync of the part of
+        // the pile rejoining doesn't wait for them
+        TMonotonic StandbyNotBefore;
+        TBackoffTimer StandbyRetryBackoff{100, 30000};
+
+        // The writers BSC can't learn the misses of: the nodes lost since the part entered standby (that haven't
+        // registered again), and the ones of the time before BSC started, unless the part has been reset since.
+        THashSet<TNodeId> StandbyLostWriters;
+        bool StandbyWritersUnknown = true;
+
+        // When the pile goes NOT_SYNCHRONIZED_2 right from HOT_STANDBY, the part has to have missed nothing written before
+        // its fence to be taken for synced: every node reports when its bridge proxies have resolved their background
+        // writes to it and the client writes they copy, and every miss with them. Every reconciliation pass of the part
+        // is followed by a seal, and the part is synced when a seal finds nothing missed since the last pass started.
+        ui64 StandbySealId = 0; // zero when the next step of the promotion starts a seal
+        ui32 StandbySealGeneration = 0; // the generation of the bridge proxy group sealed
+        bool StandbySealDone = false;
+        THashSet<TNodeId> StandbySealPendingNodes;
+        THashSet<TNodeId> StandbySealSentNodes; // the pending nodes asked over their current registration
+        THashSet<TNodeId> StandbySealFlushSentNodes; // and asked to flush
+        bool StandbySealFlushing = false; // the background writes of client writes over are not waited for
+        THashSet<TNodeId> StandbySealExcludedNodes; // the unregistered ones given up are not waited for again
+        TMonotonic StandbySealStarted;
 
         TSyncerState(TGroupId bridgeProxyGroupId, TGroupId targetGroupId)
             : BridgeProxyGroupId(bridgeProxyGroupId)
@@ -2434,6 +2521,57 @@ private:
     // its inline pile goes away
     void DropBridgeGroupPart(TConfigState& state, TGroupId proxyGroupId, TBridgePileId pileId);
 
+    // the parts of HOT_STANDBY piles are reconciled with their sources by this many syncers at most, and a part not more
+    // often than this
+    static constexpr size_t MaxStandbyReconcilers = 16;
+    static constexpr TDuration StandbyReconcileInterval = TDuration::Minutes(1);
+
+    void MarkStandbyDirty(TSyncerState& syncerState, EStandbyDirty dirty) {
+        syncerState.StandbyDirty = Max(syncerState.StandbyDirty, dirty);
+        if (dirty == EStandbyDirty::Data && syncerState.StandbyScanCurrent.value_or(false)) {
+            syncerState.StandbyScanCurrent = false;
+            SysViewChangedGroups.insert(syncerState.TargetGroupId);
+        }
+    }
+
+    // the node has registered anew: the reports of the parts it has found missing a write may have got lost with its
+    // pipe, and its bridge proxies may have restarted with background writes in flight
+    void MarkAllStandbyDirty();
+
+    // the node can't tell BSC what it misses until it registers again
+    void OnStandbyWriterLost(TNodeId nodeId);
+
+    // the node has registered, and it gets the seals in progress in its response
+    void OnStandbyWriterRegistered(TNodeId nodeId, NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *response);
+
+    // The seal of the part promoted from HOT_STANDBY waits for every registered node, as it answers when its client
+    // writes are over; after this time, the nodes don't wait for the background writes of the client writes that are
+    // over, as one may hang with no event to tell, and report them lost. The node that is not registered is given up when
+    // it is still not there this long after the seal has started and the node has disconnected (or after the seal has
+    // started, for the writers unknown since BSC start), and the part gets thoroughly reconciled after the fence then: a
+    // node may be gone for good, with no event to tell either.
+    static constexpr TDuration StandbySealTimeout = TDuration::Seconds(30);
+    ui64 NextStandbySealId = 0;
+    THashSet<TGroupId> StandbySealingTargets; // the parts with seals in progress, some may have gone
+
+    void StartStandbySeal(TSyncerState& syncerState, const TGroupInfo& proxyGroup, TMonotonic now,
+        THashSet<TNodeId>& nodesToUpdate);
+    // flush the seal and give up the pending nodes that are not registered, when it is time; returns when it is next
+    TMonotonic AdvanceStandbySeal(TSyncerState& syncerState, TMonotonic now, THashSet<TNodeId>& nodesToUpdate);
+    // add the seals the node is to answer and hasn't been asked for
+    void AddStandbySeals(TNodeId nodeId, NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *update);
+
+    // switch the part promoted from HOT_STANDBY to SYNCED, as it has missed nothing
+    void CommitStandbyPromotion(TSyncerState& syncerState, TGroupId groupId, const TGroupInfo& group);
+
+    // commit the new stage of the part in the group state, along with the stage update of its sync state made by caller
+    void CommitBridgeGroupStage(TSyncerState& syncerState, TGroupId groupId, ui32 generation,
+        NKikimrBlobStorage::TGroupInfo bridgeGroupInfo, bool staticGroup);
+
+    // syncer attempts are told apart across BSC restarts
+    ui64 NextSyncerAssignmentId = 0;
+    ui64 MakeSyncerAssignmentId();
+
     // pile with pending operation, which BSC has not finished yet; such pile is not synced in any case
     TBridgePileId GetPendingOperationPileId() const;
 
@@ -2453,6 +2591,7 @@ private:
     NBridgeStorage::TCopyObservation ObserveBridgeStorageCopy(const NBridgeStorage::TGroupContext& group,
         const TBridgeInfo::TPile& pile, const NKikimrBridge::TClusterStateDetails::TPileSyncState* syncState,
         bool bridged) const;
+    NKikimrBridge::ESynchronizationStatus GetBridgeSyncStatus(TGroupId groupId);
     void Handle(TEvBlobStorage::TEvControllerQueryBridgeStorage::TPtr& ev);
     Ydb::StatusIds::StatusCode SelectBridgeStoragePools(const NKikimrBridge::TStorageQuery& query,
         std::set<TBoxStoragePoolId>& selected, NBridgeStorage::TReportBudget& budget, TString& error) const;
@@ -2464,12 +2603,12 @@ private:
         ui64 Bytes = 0;
         bool Complete = false;
     };
-    std::optional<TBridgeSyncRemaining> GetBridgeSyncRemaining(TGroupId targetGroupId,
-        NKikimrBridge::TGroupState::EStage stage) const;
-    // the stage of the target group of a pile, if it is one
-    std::optional<NKikimrBridge::TGroupState::EStage> GetBridgeSyncStage(TGroupId targetGroupId);
-    // returns the bytes copied since the previous report
-    ui64 UpdateBridgeSyncCopyProgress(TSyncerState& syncerState, NKikimrBridge::TGroupState::EStage stage,
+    std::optional<TBridgeSyncRemaining> GetBridgeSyncRemaining(const NKikimrBridge::TGroupState::TPile& pile) const;
+    const NKikimrBridge::TGroupState::TPile* FindBridgeSyncPile(TGroupId targetGroupId, ui64* currentRound = nullptr);
+    std::optional<TInstant> GetBridgeSyncLastProgressTimestamp(TGroupId targetGroupId);
+    void RecordBridgeSyncProgress(TGroupId targetGroupId, ui64 round, TInstant timestamp);
+    void ForgetBridgeSyncProgress(TGroupId targetGroupId, ui64 round);
+    void UpdateBridgeSyncCopyProgress(TSyncerState& syncerState, const NKikimrBridge::TGroupState::TPile& pile,
         const TSyncerProgress& progress);
     void UpdateBridgeSyncCopyRates();
     static constexpr TDuration BridgeSyncRateWindow = TDuration::Minutes(1);
@@ -2528,8 +2667,16 @@ private:
         // what the blob scan of the stage before Stage has found missing from the target, in blob bytes; there is a row
         // with this field and no errors, so that BSC restarts don't lose it
         std::optional<ui64> EstimatedBytesToCopy;
+        ui64 EstimateRound = 0;
     };
     THashMap<TGroupId, TBridgeSyncState> BridgeSyncState;
+
+    // Progress belongs to a whole synchronization round and survives stage/error cleanup.
+    struct TBridgeSyncProgress {
+        ui64 BecameUnsyncedGeneration = 0;
+        TInstant LastConfirmedProgressAt;
+    };
+    THashMap<TGroupId, TBridgeSyncProgress> BridgeSyncProgress;
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Node warden interoperation
@@ -2563,7 +2710,7 @@ public:
         YDB_LOG_DEBUG_COMP(BS_CONTROLLER, "StateInit event",
             {"marker", "BSC05"},
             {"type", ev->GetTypeRewrite()},
-            {"event", ev->ToString()});
+            {"event", DescribeStartupEvent(*ev)});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvInterconnect::TEvNodesInfo, Handle);
             hFunc(TEvNodeWardenStorageConfig, Handle);
@@ -2678,6 +2825,7 @@ public:
             hFunc(TEvBlobStorage::TEvRequestControllerInfo, Handle);
             hFunc(TEvBlobStorage::TEvControllerNodeReport, Handle);
             hFunc(TEvBlobStorage::TEvControllerConfigRequest, Handle);
+            hFunc(NGroupSyncer::TEvGroupState::TEvPropose, Handle);
             hFunc(TEvBlobStorage::TEvControllerProposeGroupKey, Handle);
             hFunc(TEvPrivate::TEvUpdateSystemViews, Handle);
             cFunc(TEvPrivate::EvUpdateSelfHealCounters, UpdateSelfHealCounters);
@@ -2717,7 +2865,7 @@ public:
         UpdateSystemViews();
         UpdateSelfHealCounters();
         SignalTabletActive(TActivationContext::AsActorContext());
-        GroupStateActorId = Register(CreateGroupStateActor(SelfId()));
+        GroupStateActorId = Register(NGroupSyncer::CreateGroupStateActor(SelfId()));
         for (const auto& [groupId, group] : GroupMap) {
             UpdateGroupStateActor(groupId);
         }
@@ -2725,6 +2873,7 @@ public:
         LoadedAt = TActivationContext::Monotonic();
         UpdatePileOverrides();
         ApplyStorageConfig();
+        ReconcileDataCenterStates();
 
         // configs handled while loading (the first one at least) didn't make BSC check parts of its groups in unsynced
         // piles: the ones not reset for the current sync of the pile yet are reset now, and if everything is synced
@@ -2749,7 +2898,7 @@ public:
                 {"marker", "BSC08"},
                 {"tabletId", TabletID()},
                 {"type", ev->GetTypeRewrite()},
-                {"event", ev->ToString()});
+                {"event", DescribeStartupEvent(*ev)});
             StateWork(ev);
         }
 

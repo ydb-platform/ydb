@@ -1,5 +1,7 @@
 #include <ydb/library/yql/providers/ydb_external/common/provider_names.h>
 #include "kqp_host_impl.h"
+
+#include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace_transformer.h>
 #include "kqp_statement_rewrite.h"
 
@@ -362,7 +364,9 @@ public:
         for (auto id : SessionCtx->Query().ExecutionOrder) {
             auto result = SessionCtx->Query().Results.FindPtr(id);
             if (result) {
-                queryPlans.push_back(SerializeAnalyzePlan(result->QueryStats, SessionCtx->Config().GetEnableNewRBO()));
+                queryPlans.push_back(result->QueryPlan.empty()
+                    ? SerializeAnalyzePlan(result->QueryStats)
+                    : result->QueryPlan);
                 AddQueryStats(queryResult.QueryStats, std::move(result->QueryStats));
             }
         }
@@ -1439,8 +1443,8 @@ private:
         TKqpTranslationSettingsBuilder& settingsBuilder) const
     {
         TCompileExprResult result;
-        std::shared_ptr<NYql::TAstParseResult> queryAst;
-        if (!query.AstResult) {
+        NYql::TAstParseResult queryAst;
+        {
             settingsBuilder.SetKqpTablePathPrefix(SessionCtx->Config()._KqpTablePathPrefix.Get().GetRef())
                 .SetIsEnableExternalDataSources(SessionCtx->Config().FeatureFlags.GetEnableExternalDataSources())
                 .SetQueryParameters(query.ParameterTypes)
@@ -1488,20 +1492,11 @@ private:
             }
             traceScope.SetSuccess(astRes.IsOk() && astRes.Root);
             SessionCtx->Query().TranslationSettings = std::move(effectiveSettings);
-            queryAst = std::make_shared<NYql::TAstParseResult>(std::move(astRes));
-        } else {
-            queryAst = query.AstResult->Ast;
-            result.KeepInCache = query.AstResult->KeepInCache;
-            result.CommandTagName = query.AstResult->CommandTagName;
-            sqlVersion = query.AstResult->SqlVersion;
-            if (query.AstResult->DeprecatedSQL) {
-               TypesCtx->DeprecatedSQL = *query.AstResult->DeprecatedSQL;
-            }
+            queryAst = std::move(astRes);
         }
 
-        YQL_ENSURE(queryAst);
-        ctx.IssueManager.AddIssues(queryAst->Issues);
-        if (!queryAst->IsOk()) {
+        ctx.IssueManager.AddIssues(queryAst.Issues);
+        if (!queryAst.IsOk()) {
             return result;
         }
 
@@ -1522,11 +1517,11 @@ private:
             }
         }
 
-        YQL_ENSURE(queryAst->Root);
+        YQL_ENSURE(queryAst.Root);
         TExprNode::TPtr queryExpr;
         YQL_CLOG(INFO, CoreDq) << "Good place to weld in";
 
-        if (!CompileExpr(*queryAst->Root, queryExpr, ctx, ModuleResolver.get(), nullptr)) {
+        if (!CompileExpr(*queryAst.Root, queryExpr, ctx, ModuleResolver.get(), nullptr)) {
             return result;
         }
         YQL_CLOG(INFO, CoreDq) << "Compiled query:\n" << KqpExprToPrettyString(*queryExpr, ctx);
@@ -1640,6 +1635,15 @@ private:
         return PrepareScanQueryInternal(query, isSql, ctx, {});
     }
 
+    TMaybe<NSQLTranslation::EYqlSelect> GetYqlSelect(const TPrepareSettings& settings) const {
+        if (settings.YqlSelect || !SessionCtx->Config().GetEnableNewRBO()) {
+            return settings.YqlSelect;
+        }
+
+        // Direct host callers need the same translation mode as the NewRBO compile actor.
+        return NSQLTranslation::EYqlSelect::Force;
+    }
+
     IAsyncQueryResultPtr PrepareDataQueryInternal(const TKqpQueryRef& query, const TPrepareSettings& settings,
         TExprContext& ctx)
     {
@@ -1665,7 +1669,7 @@ private:
         TKqpTranslationSettingsBuilder settingsBuilder(SessionCtx->Query().Type, Cluster, query.Text, SessionCtx->Config().GetYqlBindingsMode(), GUCSettings);
         settingsBuilder.SetSqlAutoCommit(false)
             .SetFromConfig(SessionCtx->Config())
-            .SetYqlSelect(settings.YqlSelect);
+            .SetYqlSelect(GetYqlSelect(settings));
         auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
         if (!compileResult.QueryExpr) {
             return nullptr;
@@ -1754,7 +1758,7 @@ private:
             settingsBuilder.SetSqlAutoCommit(false)
                 .SetFromConfig(SessionCtx->Config())
                 .SetValidateViewStatement(!settings.IsInternalCall.GetOrElse(false))
-                .SetYqlSelect(settings.YqlSelect);
+                .SetYqlSelect(GetYqlSelect(settings));
             auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
 
             if (compileResult.NeedToSplit) {
@@ -1833,7 +1837,7 @@ private:
         TKqpTranslationSettingsBuilder settingsBuilder(SessionCtx->Query().Type, Cluster, query.Text, SessionCtx->Config().GetYqlBindingsMode(), GUCSettings);
         settingsBuilder.SetSqlAutoCommit(false)
             .SetFromConfig(SessionCtx->Config())
-            .SetYqlSelect(prepareSettings.YqlSelect);
+            .SetYqlSelect(GetYqlSelect(prepareSettings));
         auto compileResult = CompileYqlQuery(query, true, ctx, sqlVersion, settingsBuilder);
         YQL_ENSURE(!compileResult.NeedToSplit);
         if (!compileResult.QueryExpr) {
@@ -1946,7 +1950,7 @@ private:
             return nullptr;
         }
 
-        auto transformer = TTransformationPipeline(TypesCtx)
+        auto transformer = TTransformationPipeline(TypesCtx, CreateKqpTypeAnnCallableFactory(*TypesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
             .AddServiceTransformers()
             .AddPreTypeAnnotation()
             .Add(TSecretValueExprTransformer::Sync(SessionCtx->QueryPtr()), "SecretValueExpr")
@@ -2239,7 +2243,9 @@ private:
             TypesCtx->StreamLookupJoin = Config->GetEnableDqSourceStreamLookupJoin();
         }
 
-        InitPgProvider();
+        if (!Config->FeatureFlags.GetDisablePgCompatibility()) {
+            InitPgProvider();
+        }
 
         TypesCtx->UdfResolver = CreateSimpleUdfResolver(FuncRegistry);
         TypesCtx->TimeProvider = TAppData::TimeProvider;
@@ -2305,7 +2311,7 @@ private:
             return CreateCompileTraceEnd(getTrace, name, &passes);
         };
 
-        YqlTransformer = TTransformationPipeline(TypesCtx)
+        YqlTransformer = TTransformationPipeline(TypesCtx, CreateKqpTypeAnnCallableFactory(*TypesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
             .AddServiceTransformers()
             .Add(TLogExprTransformer::Sync("YqlTransformer", NYql::NLog::EComponent::ProviderKqp,
                 NYql::NLog::ELevel::TRACE), "LogYqlTransform")
@@ -2376,7 +2382,7 @@ private:
                 false
             );
 
-        YqlTransformerNewRBO = TTransformationPipeline(TypesCtx)
+        YqlTransformerNewRBO = TTransformationPipeline(TypesCtx, CreateKqpTypeAnnCallableFactory(*TypesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
             .AddServiceTransformers()
             .Add(TLogExprTransformer::Sync("YqlTransformerNewRBO", NYql::NLog::EComponent::ProviderKqp,
                 NYql::NLog::ELevel::TRACE), "LogYqlTransformNewRBO")
@@ -2404,7 +2410,7 @@ private:
             .Add(endTrace("Prepare physical query"), "TraceEndPreparePhysicalQuery")
             .Build();
 
-        DataQueryAstTransformer = TTransformationPipeline(TypesCtx)
+        DataQueryAstTransformer = TTransformationPipeline(TypesCtx, CreateKqpTypeAnnCallableFactory(*TypesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
             .AddServiceTransformers()
             .AddIntentDeterminationTransformer()
             .AddTableMetadataLoaderTransformer()

@@ -271,10 +271,11 @@ SUSPENDED pile yields `SUSPENDED_PILE_LOST`; public update cannot disconnect it,
 so restore its quorum or follow a separate server recovery procedure.
 
 When BSC is unavailable and outside connectivity stays binding, Auto can
-confirm failure of the BSC host (PROMOTED, otherwise PRIMARY) from fresh
-agreeing fallback RED static parts with complete VDisk reasons, provided
-the host has no own node-quorum claim. A separate storage-failure proof
-permits a live own quorum only when every current outside fallback reply names
+confirm failure of a known participating pile from fresh agreeing fallback RED
+static parts with complete VDisk reasons, provided the pile has no own
+node-quorum claim. For the BSC host (PROMOTED, otherwise PRIMARY), a separate
+storage-failure proof permits a live own quorum only when every current outside
+fallback reply names
 a RED static group whose complete unique reason graph contains only RED
 VDisks caused by an explicitly reported same-node, same-pile PDisk
 `DeviceIoError`. A hardware error mixed with transport loss or replication
@@ -364,6 +365,8 @@ All updates remain guarded at their decision generation.
 | Server `UNAVAILABLE` or `PRECONDITION_FAILED` / `NOT_APPLIED_HERE` | Keep pending. Auto may resend the identical failover update at once to another eligible endpoint; Manual needs a new review after local settlement and never resends automatically. Every endpoint that answered this way stays excluded (exclusions accumulate) until the next state poll that follows an evaluation with no selectable endpoint (`NO_MUTATION_ENDPOINT`); then all are eligible again, so Auto resends are bounded to about one per endpoint per state poll. Earlier invocations may remain in flight. |
 | `BAD_REQUEST` or `UNAUTHORIZED` / `REJECTED` | Keep pending: only this invocation was refused before distconf; earlier ambiguous or superseded attempts may still commit. Rejected failover latches all sends at G; rejected lifecycle latches lifecycle sends only, and the retained lifecycle record blocks incompatible failover work. The latch is process-local and resolves at a fresh coherent newer generation. |
 | `INTERNAL_ERROR`, timeout, transport/client errors or other status / `AMBIGUOUS` | Keep pending. Auto may resend an identical failover no earlier than the mutation client deadline (`mutation_operation_timeout_seconds` + 2 s) after the last send, doubling after each ambiguous outcome up to 5 minutes; `last_mutation.ambiguous_resends` counts them. Manual never retries automatically or applies this backoff; another handoff needs local settlement and a new review. |
+
+After Execute, the operation status, history and Logs show the SDK error for a failed RPC. A quorum issue returned with `INTERNAL_ERROR` still has outcome `AMBIGUOUS`. Check the observed generation and pile roles before reviewing another attempt.
 
 A coherent selected view above pending G clears it automatically. After restart,
 Auto permits one immediate identical failover resend, subject to a current valid

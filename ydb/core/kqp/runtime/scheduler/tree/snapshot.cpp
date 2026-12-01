@@ -223,7 +223,8 @@ void TTreeElement::DistributeFairShare() {
         // limit so new work can start without waiting for the next snapshot.
         for (size_t i = 0; i < children.size(); ++i) {
             const auto* child = children.at(i);
-            unsatisfiedDemand.at(i) = child->GetCpuLimit() - child->CpuFairShare;
+            unsatisfiedDemand.at(i) = dynamic_cast<const TDefaultPool*>(child)
+                ? 0 : child->GetCpuLimit() - child->CpuFairShare;
         }
         FillDemand(children, unsatisfiedDemand, idle);
     }

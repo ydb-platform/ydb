@@ -885,3 +885,57 @@ def test_sdk_compaction_forgets_terminal_operations(monkeypatch, success):
         compaction._apis.OperationService.GetOperation,
         compaction._apis.OperationService.ForgetOperation,
     ]
+
+
+@pytest.mark.parametrize('hosts', [('worker-a',), ('worker-a', 'worker-b')])
+def test_preparation_runs_concurrently_and_preserves_part_order(monkeypatch, hosts):
+    from threading import Barrier
+    from ydb.tests.olap.lib.fill_tables import Dataset, Worker
+
+    filler = TableFiller('ydb')
+    filler.workers = [Worker(host, '', '', 'ydb', (), True) for host in hosts]
+    barrier = Barrier(4)
+
+    def prepare(dataset, worker, index, part, count, resource):
+        barrier.wait(timeout=5)
+        return part, worker.host
+
+    monkeypatch.setattr(filler, '_prepare_part', prepare)
+    result = filler._prepare_inputs([Dataset('external_a1', 'data')], {'external_a1': [1, 2, 3, 4]}, 'test')
+    assert result == {0: [(part, hosts[part % len(hosts)]) for part in range(4)]}
+
+
+@pytest.mark.parametrize('standalone', [True, False])
+def test_process_capture_respects_yatest_runtime(monkeypatch, standalone):
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import remote_execution
+
+    def params():
+        if standalone:
+            raise remote_execution.yatest.common.NoRuntimeFormed
+        return {}
+
+    def execute(command, **options):
+        assert not standalone
+        assert 'check_sanitizer' not in options
+        assert 'collect_cores' not in options
+        return SimpleNamespace(exit_code=0, std_out=b'pytest', std_err=b'')
+
+    monkeypatch.setattr(remote_execution.runtime, 'get_param_dict_copy', params)
+    monkeypatch.setattr(remote_execution.yatest.common, 'execute', execute)
+    result = remote_execution.execute_command('localhost', ['printf', 'standalone'], timeout=5)
+    assert result == ExecutionResult('standalone' if standalone else 'pytest', '', False, 0)
+
+
+def test_yatest_sanitizer_failure_is_not_treated_as_success(monkeypatch):
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import remote_execution
+
+    def execute(command, **options):
+        execution = SimpleNamespace(command=command, exit_code=0, std_out=b'', std_err=b'sanitizer report', backtrace=None)
+        raise remote_execution.yatest.common.ExecutionError(execution)
+
+    monkeypatch.setattr(remote_execution.runtime, 'get_param_dict_copy', dict)
+    monkeypatch.setattr(remote_execution.yatest.common, 'execute', execute)
+    with pytest.raises(remote_execution.yatest.common.ExecutionError):
+        remote_execution.execute_command('localhost', ['ydb'], raise_on_error=False)

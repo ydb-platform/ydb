@@ -559,6 +559,21 @@ class TableFiller:
             if not isinstance(value, str) or not re.fullmatch(r'[0-9]+', value) or not 0 < int(value) <= IMPORT_TUNING_OPTIONS[option]:
                 raise ValueError(f'{option} for {location} must be a positive integer: {value!r}')
 
+    def _prepare_inputs(self, datasets, resources, run_id):
+        with ThreadPoolExecutor() as executor:
+            preparation = {}
+            for index, dataset in enumerate(datasets):
+                if dataset.uses_generator:
+                    continue
+                dataset_resources = resources.get(dataset.workload) if dataset.needs_resources else None
+                count = len(dataset_resources) if dataset_resources else 1
+                preparation[index] = [
+                    executor.submit(self._prepare_part, dataset, self.workers[part % len(self.workers)],
+                                    f'{run_id}-{index}', part, count, dataset_resources[part] if dataset_resources else None)
+                    for part in range(count)
+                ]
+            return {index: [job.result() for job in jobs] for index, jobs in preparation.items()}
+
     def fill(self, datasets: list[Dataset], *, initialize=True, compaction_timeout=3600, datashard_compaction='sdk'):
         if datashard_compaction not in ('sdk', 'legacy'):
             raise ValueError(f'Unknown DataShard compaction method: {datashard_compaction}')
@@ -583,20 +598,9 @@ class TableFiller:
             execute_command(worker.host if worker.remote else 'localhost', ['ya', 'download', '--help'], timeout=30)
         # A new namespace also allows successive fills using the same deployed CLI.
         run_id = uuid4().hex
+        # Validate every replacement before any dataset can be cleared.
+        prepared = self._prepare_inputs(datasets, resources, run_id)
         with ThreadPoolExecutor(max_workers=len(datasets)) as executor:
-            preparation = {}
-            for index, dataset in enumerate(datasets):
-                if dataset.uses_generator:
-                    continue
-                dataset_resources = resources.get(dataset.workload) if dataset.needs_resources else None
-                count = len(dataset_resources) if dataset_resources else 1
-                preparation[index] = [
-                    executor.submit(self._prepare_part, dataset, self.workers[part % len(self.workers)],
-                                    f'{run_id}-{index}', part, count, dataset_resources[part] if dataset_resources else None)
-                    for part in range(count)
-                ]
-            # Validate every replacement before any dataset can be cleared.
-            prepared = {index: [job.result() for job in jobs] for index, jobs in preparation.items()}
             imported_tables = {index: set().union(*(part[2] for part in parts)) for index, parts in prepared.items()}
             for index, available in imported_tables.items():
                 dataset = datasets[index]

@@ -6,6 +6,7 @@ import os
 import subprocess
 import logging
 import yatest.common
+from yatest.common import runtime
 import shutil
 import shlex
 import allure
@@ -35,9 +36,16 @@ class ExecutionResult(NamedTuple):
     exit_code: Optional[int] = None
 
 
-def _execute_process(command, **options):
-    # The standalone table loader uses the same helpers outside the test runtime.
-    return yatest.common.execute(command, check_sanitizer=False, collect_cores=False, **options)
+def _execute_process(command, *, shell=False, timeout=None, check=True, capture_with_pipes=False):
+    if not capture_with_pipes:
+        try:
+            runtime.get_param_dict_copy()
+        except yatest.common.NoRuntimeFormed:
+            capture_with_pipes = True
+    if capture_with_pipes:
+        return subprocess.run(command, shell=shell, timeout=timeout, capture_output=True, check=check)
+    result = yatest.common.execute(command, shell=shell, timeout=timeout, check_exit_code=check)
+    return subprocess.CompletedProcess(command, result.exit_code, result.std_out, result.std_err)
 
 
 class RemoteExecutor:
@@ -227,6 +235,10 @@ class RemoteExecutor:
                 elif hasattr(execution_obj, 'returncode'):
                     exit_code = execution_obj.returncode
 
+            if exit_code == 0:
+                # yatest can report a sanitizer failure even when the process exits successfully.
+                raise e
+
             # Фильтруем SSH предупреждения для удаленных команд
             if not is_local:
                 stderr = cls._filter_ssh_warnings(stderr)
@@ -257,11 +269,8 @@ class RemoteExecutor:
             )
 
         def _run_command(command, *, shell=False):
-            if capture_with_pipes:
-                result = subprocess.run(command, shell=shell, timeout=timeout, capture_output=True)
-                return cls._safe_decode(result.stdout), cls._safe_decode(result.stderr), result.returncode
-            result = _execute_process(command, wait=True, check_exit_code=False, timeout=timeout, shell=shell)
-            return cls._safe_decode(result.std_out or b''), cls._safe_decode(result.std_err or b''), result.exit_code
+            result = _execute_process(command, shell=shell, timeout=timeout, check=False, capture_with_pipes=capture_with_pipes)
+            return cls._safe_decode(result.stdout or b''), cls._safe_decode(result.stderr or b''), result.returncode
 
         def _execute_local_command(cmd: Union[str, list]) -> ExecutionResult:
             """Выполняет команду локально"""

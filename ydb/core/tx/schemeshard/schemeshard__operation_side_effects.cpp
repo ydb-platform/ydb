@@ -1032,17 +1032,29 @@ void TSideEffects::DoFireFullBackupItemDone(TSchemeShard* ss, const TActorContex
     PendingFullBackupItemDone.clear();
 }
 
-static bool IsSplitMergeOnly(TSchemeShard* ss, TTxId txId, const TOperation& operation) {
+// Split, merge and changes of access rights, owner, logins or user attributes do not move the database schema version.
+static bool ChangesDatabaseSchema(TSchemeShard* ss, TTxId txId, const TOperation& operation) {
     for (ui32 partId = 0; partId < operation.Parts.size(); ++partId) {
-        const auto* txState = ss->FindTx(TOperationId(txId, partId));
-        if (!txState) {
-            return false;
+        if (const auto* txState = ss->FindTx(TOperationId(txId, partId))) {
+            switch (txState->TxType) {
+            case TTxState::TxSplitTablePartition:
+            case TTxState::TxMergeTablePartition:
+            case TTxState::TxAlterUserAttributes:
+                continue;
+            default:
+                return true;
+            }
         }
-        if (txState->TxType != TTxState::TxSplitTablePartition && txState->TxType != TTxState::TxMergeTablePartition) {
-            return false;
+        // done at propose, has no tx state
+        switch (operation.Parts[partId]->GetModifyScheme().GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpModifyACL:
+        case NKikimrSchemeOp::ESchemeOpAlterLogin:
+            continue;
+        default:
+            return true;
         }
     }
-    return !operation.Parts.empty();
+    return operation.Parts.empty();
 }
 
 void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTransactionContext &txc, const TActorContext &ctx) {
@@ -1059,7 +1071,7 @@ void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTr
 
         NIceDb::TNiceDb db(txc.DB);
 
-        if (!IsSplitMergeOnly(ss, txId, *operation)) {
+        if (ChangesDatabaseSchema(ss, txId, *operation)) {
             ss->BumpDatabaseSchemaVersion(db);
         }
 

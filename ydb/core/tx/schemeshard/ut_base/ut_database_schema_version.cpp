@@ -1,6 +1,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/tx.h>
+#include <ydb/library/aclib/aclib.h>
 
 using namespace NKikimr;
 using namespace NSchemeShard;
@@ -31,26 +32,25 @@ ui64 WaitStableSchemaVersion(TTestActorRuntime& runtime, TTestEnv& env, ui64 sch
 
 Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSchemaVersion) {
 
-    Y_UNIT_TEST(GrowsOnAcceptAndOnCompletion) {
+    Y_UNIT_TEST(GrowsOnCompletion) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;
 
         const ui64 initial = SchemaVersion(runtime);
-        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), initial);
 
         TBlockEvents<TEvTxProxy::TEvProposeTransaction> plan(runtime);
 
         TestMkDir(runtime, ++txId, "/MyRoot", "dir");
-        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), initial + 1);
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), initial);
         UNIT_ASSERT(!plan.empty());
 
         plan.Stop().Unblock();
         env.TestWaitNotification(runtime, txId);
-        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), initial + 2);
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), initial + 1);
     }
 
-    Y_UNIT_TEST(GrowsTwiceWhenDoneAtPropose) {
+    Y_UNIT_TEST(AccessChangesKeepIt) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;
@@ -59,8 +59,30 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSchemaVersion) {
         env.TestWaitNotification(runtime, txId);
         const ui64 before = SchemaVersion(runtime);
 
-        TestModifyACL(runtime, ++txId, "/MyRoot", "dir", TString(), "user0");
-        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), before + 2);
+        NACLib::TDiffACL diffACL;
+        diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericUse, "user0@staff");
+        TestModifyACL(runtime, ++txId, "/MyRoot", "dir", diffACL.SerializeAsString(), TString());
+        TestModifyACL(runtime, ++txId, "/MyRoot", "dir", TString(), "user0@staff");
+        CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", "user1", MakeTestPasswordHashes("password1").HashedPassword);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/dir"), {NLs::HasOwner("user0@staff")});
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), before);
+    }
+
+    Y_UNIT_TEST(UserAttrsKeepIt) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestMkDir(runtime, ++txId, "/MyRoot", "dir");
+        env.TestWaitNotification(runtime, txId);
+        const ui64 before = SchemaVersion(runtime);
+
+        TestUserAttrs(runtime, ++txId, "/MyRoot", "dir", AlterUserAttrs({{"AttrA1", "ValA1"}}));
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/dir"), {NLs::UserAttrsEqual({{"AttrA1", "ValA1"}})});
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), before);
     }
 
     Y_UNIT_TEST(RolledBackProposeKeepsIt) {
@@ -164,14 +186,15 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSchemaVersion) {
         TestMkDir(runtime, tenantSchemeShard, ++txId, "/MyRoot/USER_0", "dir");
         env.TestWaitNotification(runtime, txId, tenantSchemeShard);
 
-        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0"), tenantBefore + 2);
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0"), tenantBefore + 1);
         UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), rootBefore);
 
-        // a change the parent pushes into the tenant is not a tenant operation
+        // attributes the parent pushes into the tenant move neither counter
         TestUserAttrs(runtime, ++txId, "/MyRoot", "USER_0", AlterUserAttrs({{"user__attr_1", "value"}}));
         env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/USER_0"),
             {NLs::UserAttrsEqual({{"user__attr_1", "value"}})});
-        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0"), tenantBefore + 3);
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0"), tenantBefore + 1);
+        UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), rootBefore);
     }
 }

@@ -280,12 +280,6 @@ bool IsAsyncReplicationOperation(const NKikimrSchemeOp::TModifyScheme& tx, TSche
     }
 }
 
-bool IsSplitMergeOnly(const NKikimrScheme::TEvModifySchemeTransaction& record) {
-    return record.TransactionSize() && AllOf(record.GetTransaction(), [](const auto& tx) {
-        return tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpSplitMergeTablePartitions;
-    });
-}
-
 } // anonymous namespace
 
 THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOperation(TEvSchemeShard::TEvModifySchemeTransaction& request, TProposeContext& context) {
@@ -571,9 +565,6 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
                         {"schemeshard", context.SS->SelfTabletId()},
                     );
                 }
-            } else if (!IsSplitMergeOnly(record)) {
-                NIceDb::TNiceDb db(txc.DB);
-                Self->BumpDatabaseSchemaVersion(db);
             }
         }
 

@@ -2,6 +2,8 @@
 
 * Added opt-in long polling for endpoint discovery via `SetDiscoveryLongPolling(true)`.
 
+* Added Topic Reader observable gauges `ydb.topic.reader.partition_session.count` and `ydb.topic.reader.commit_offset.lag.max` per topic. Points appear on the first assignment and remain at zero after the last assignment ends for the lifetime of the OpenTelemetry provider.
+
 ## v3.28.0
 
 * Fixed Topic producers to retry temporary overloads within the configured limits and reroute writes from inactive partitions.

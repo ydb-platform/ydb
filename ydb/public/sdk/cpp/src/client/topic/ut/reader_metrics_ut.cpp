@@ -7,6 +7,11 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <chrono>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 
 namespace NYdb::inline Dev::NTopic::NTests {
@@ -29,7 +34,33 @@ public:
         return counter;
     }
 
+    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
+        const std::string& name, TObservableGaugeCallback callback, const NMetrics::TLabels&,
+        const std::string&, const std::string&) override
+    {
+        std::lock_guard guard(GaugeLock);
+        Gauges.emplace(name, std::move(callback));
+        GaugeRegistered.notify_all();
+        return std::make_shared<NMetrics::IObservableGauge>();
+    }
+
+    bool WaitForGauge(const std::string& name) {
+        std::unique_lock guard(GaugeLock);
+        return GaugeRegistered.wait_for(guard, std::chrono::seconds(5), [&] { return Gauges.contains(name); });
+    }
+
+    std::optional<double> Observe(const std::string& name) {
+        std::lock_guard guard(GaugeLock);
+        const auto it = Gauges.find(name);
+        return it == Gauges.end() ? std::nullopt : std::optional{it->second()};
+    }
+
     std::function<std::shared_ptr<NMetrics::ICounter>(const std::string&, std::shared_ptr<NMetrics::ICounter>)> OnCounter;
+
+private:
+    std::mutex GaugeLock;
+    std::condition_variable GaugeRegistered;
+    std::map<std::string, TObservableGaugeCallback> Gauges;
 };
 
 class TCallbackCounter : public NMetrics::ICounter {
@@ -159,6 +190,43 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
             UNIT_ASSERT_VALUES_EQUAL_C(counter->Get(), 3, name);
         }
         reader->Close(TDuration::Zero());
+    }
+
+    Y_UNIT_TEST(PartitionGaugesObserveAnAssignmentUntilClose) {
+        const std::string count = "ydb.topic.reader.partition_session.count";
+        const std::string lag = "ydb.topic.reader.commit_offset.lag.max";
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        UNIT_ASSERT(!registry->Observe(count));
+        UNIT_ASSERT(!registry->Observe(lag));
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+
+        auto event = reader->GetEvent(true);
+        UNIT_ASSERT(event);
+        auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event);
+        UNIT_ASSERT(start);
+        UNIT_ASSERT(registry->WaitForGauge(count));
+        UNIT_ASSERT(registry->WaitForGauge(lag));
+        UNIT_ASSERT(registry->Observe(count) == 1.0);
+        UNIT_ASSERT(registry->Observe(lag) == 0.0);
+
+        start->Confirm();
+        auto data = reader->GetEvent(true);
+        UNIT_ASSERT(data);
+        auto* received = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*data);
+        UNIT_ASSERT(received);
+        received->Commit();
+        auto ack = reader->GetEvent(true);
+        UNIT_ASSERT(ack);
+        UNIT_ASSERT(std::holds_alternative<TReadSessionEvent::TCommitOffsetAcknowledgementEvent>(*ack));
+        UNIT_ASSERT(registry->Observe(lag) == 0.0);
+
+        reader->Close(TDuration::Zero());
+        UNIT_ASSERT(registry->Observe(count) == 0.0);
+        UNIT_ASSERT(registry->Observe(lag) == 0.0);
     }
 
     Y_UNIT_TEST(NoMetricsWithoutReaderName) {

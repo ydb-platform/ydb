@@ -136,6 +136,8 @@ inline constexpr std::string_view kTopicReaderReceivedMessages   = "ydb.topic.re
 inline constexpr std::string_view kTopicReaderDeliveredMessages  = "ydb.topic.reader.delivered.messages";
 inline constexpr std::string_view kTopicReaderCommitQueued       = "ydb.topic.reader.commit.queued";
 inline constexpr std::string_view kTopicReaderCommitAcknowledged = "ydb.topic.reader.commit.acknowledged";
+inline constexpr std::string_view kTopicReaderPartitionSessionCount = "ydb.topic.reader.partition_session.count";
+inline constexpr std::string_view kTopicReaderCommitOffsetLagMax = "ydb.topic.reader.commit_offset.lag.max";
 
 } // namespace MetricName
 
@@ -152,6 +154,10 @@ inline constexpr std::string_view kTopicReaderCommitQueued =
     "The number of messages in commit ranges accepted by the SDK.";
 inline constexpr std::string_view kTopicReaderCommitAcknowledged =
     "The number of messages in commit ranges completed by successful acknowledgements.";
+inline constexpr std::string_view kTopicReaderCommitOffsetLagMax =
+    "Maximum current offset distance between a Topic commit request end and its acknowledged committed offset across active partition sessions.";
+inline constexpr std::string_view kTopicReaderPartitionSessionCount =
+    "Current number of partition sessions assigned to the reader, including sessions awaiting start confirmation or graceful release; terminal readers contribute zero.";
 
 } // namespace MetricDescription
 
@@ -166,6 +172,7 @@ inline constexpr std::string_view kRequest   = "{request}";
 inline constexpr std::string_view kTimeout   = "{timeout}";
 inline constexpr std::string_view kSession   = "{session}";
 inline constexpr std::string_view kMessage   = "{message}";
+inline constexpr std::string_view kOffset = "{offset}";
 
 } // namespace MetricUnit
 

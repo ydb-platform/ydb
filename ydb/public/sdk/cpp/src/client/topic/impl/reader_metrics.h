@@ -12,7 +12,10 @@
 
 namespace NYdb::inline Dev::NTopic {
 
-// Topic reader counters of the SDK metrics contract.
+class TPartitionAssignmentSeriesSnapshot;
+class TPartitionAssignmentSeries;
+
+// Topic reader metrics of the SDK metrics contract.
 //
 // The reader accumulates values in atomics, often under its own locks. Flush exports
 // them to the external registry and must be called only after the reader has released
@@ -41,13 +44,38 @@ public:
         TCounter CommitQueued;
         TCounter CommitAcknowledged;
 
+        ~TTopic();
         void Flush();
+        void StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset) noexcept;
+        void RemovePartitionAssignment(std::uint64_t incarnationId) noexcept;
+        void UpdateCommitOffsetLagMaxRequestedEnd(std::uint64_t incarnationId, std::uint64_t requestedEnd) noexcept;
+        void UpdateCommitOffsetLagMaxAcknowledged(std::uint64_t incarnationId, std::int64_t committedOffset) noexcept;
+        void MarkPartitionAssignmentsTerminal() noexcept;
 
     private:
         friend class TReaderMetrics;
+        friend class TPartitionAssignmentSeriesSnapshot;
+
+        struct TPartitionOffsets {
+            std::uint64_t RequestedEnd;
+            std::uint64_t Acknowledged;
+        };
+
+        std::mutex AssignmentLock;
+        std::unordered_map<std::uint64_t, TPartitionOffsets> PartitionOffsets;
+        std::uint64_t AssignmentCount = 0;
+        bool HadAssignment = false;
+        bool AssignmentRegistrationStarted = false;
+        bool AssignmentTerminal = false;
+        bool LagAvailable = true;
+        // Linked only while this owner holds its series alive.
+        std::shared_ptr<TPartitionAssignmentSeries> AssignmentSeries;
+        TTopic* PreviousAssignmentContributor = nullptr;
+        TTopic* NextAssignmentContributor = nullptr;
 
         TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
         void RegisterCounters();
+        void RegisterPartitionAssignment() noexcept;
 
         std::shared_ptr<NMetrics::IMetricRegistry> Registry;
         NMetrics::TLabels Labels;
@@ -67,6 +95,7 @@ public:
     std::shared_ptr<TTopic> GetTopic(const std::string& path);
 
     void Flush();
+    void MarkPartitionAssignmentsTerminal() noexcept;
 
 private:
     std::shared_ptr<NMetrics::IMetricRegistry> Registry;

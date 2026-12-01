@@ -385,6 +385,29 @@ Y_UNIT_TEST_SUITE(SnapshotExchangeSubscription) {
         UNIT_ASSERT_VALUES_EQUAL(test.CollectRequests, 1);
     }
 
+    Y_UNIT_TEST(DroppedCollectionDoesNotBlockLaterRounds) {
+        TSnapshotSubscriptionTest test;
+        auto& appData = test.Runtime.GetAppData();
+        appData.LongTxServiceConfig.SetSnapshotsExchangeIntervalSeconds(1);
+        appData.FeatureFlags.SetEnableSnapshotsLocking(true);
+        test.StartHealthy();
+        test.StopReplicas({1, 2});
+        test.WaitForFailure(1);
+        test.RestoreReplicas({1, 2});
+        test.WaitForSuccess(2);
+        UNIT_ASSERT(test.Peer < test.Exchanger);
+        const auto publisher = test.PublishPeer();
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(1100));
+        auto collect = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvCollectSnapshots>(test.Peer, TDuration::Seconds(3));
+        UNIT_ASSERT(collect);
+
+        test.Runtime.SimulateSleep(TDuration::Seconds(65));
+        auto retry = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvCollectSnapshots>(test.Peer, TDuration::Seconds(3));
+        UNIT_ASSERT(retry);
+        UNIT_ASSERT_VALUES_EQUAL(test.CollectRequests, 2);
+        test.Runtime.Send(new IEventHandle(publisher, {}, new TEvents::TEvPoisonPill()), 1, true);
+    }
+
     Y_UNIT_TEST(ExponentialBackoffIsCapped) {
         TSnapshotSubscriptionTest test(1, 100, 400);
         test.StopReplicas({1, 2});

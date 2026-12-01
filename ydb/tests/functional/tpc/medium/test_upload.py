@@ -33,9 +33,9 @@ class TestDataShardCompaction:
         name = f'force_datashard_compact_{method}'
         compact = getattr(fill_tables, name)
 
-        def record_compaction(*args):
+        def record_compaction(*args, **kwargs):
             calls.extend(args[-2])
-            return compact(*args)
+            return compact(*args, **kwargs)
 
         monkeypatch.setattr(fill_tables, name, record_compaction)
         path = 'upload/row_tpch'

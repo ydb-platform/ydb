@@ -218,3 +218,50 @@ def test_validate_query_input(monkeypatch, tmp_path, with_table_data, tables, er
             TableFiller._validate_query_input('worker', str(tmp_path), tables)
     else:
         TableFiller._validate_query_input('worker', str(tmp_path), tables)
+
+
+def test_monitoring_token_file_reaches_viewer_and_legacy_compaction(monkeypatch, tmp_path):
+    from ydb.tests.olap.lib import compaction, ydb_cluster
+
+    token_file = tmp_path / 'token'
+    token_file.write_text('test-token\n')
+    monkeypatch.setenv('OLAP_YDB_OAUTH', 'fallback-token')
+    monkeypatch.setattr(YdbCluster, 'ydb_endpoint', 'grpc://seed:2135')
+    monkeypatch.setattr(YdbCluster, 'ydb_mon_port', 8765)
+    calls = []
+
+    class Response:
+        text = 'Table will be compacted in the near future'
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {'Nodes': [], 'PathDescription': {'TablePartitions': [{'DatashardId': 42}]}}
+
+    def get(url, *, headers, **kwargs):
+        assert headers == {'Authorization': 'Bearer test-token'}
+        calls.append(url)
+        return Response()
+
+    monkeypatch.setattr(ydb_cluster.requests, 'get', get)
+    monkeypatch.setattr(compaction.time, 'sleep', lambda seconds: None)
+    assert TableFiller._discover_static_nodes(str(token_file)) == {}
+    compaction.force_datashard_compact_legacy(['/Root/db/table'], 10, threads=1, token_file=str(token_file))
+
+    assert any('/viewer/json/nodes' in url for url in calls)
+    assert any('/viewer/json/describe' in url for url in calls)
+    assert any('force_compaction=' in url for url in calls)
+    assert any('/tablets/executorInternals' in url and 'force_compaction=' not in url for url in calls)
+
+    monkeypatch.setattr(ydb_cluster, 'get_external_param', lambda name, default: str(token_file) if name == 'ydb-token-file' else default)
+    assert YdbCluster.monitoring_headers() == {'Authorization': 'Bearer test-token'}
+
+
+def test_monitoring_does_not_send_service_account_key(monkeypatch, tmp_path):
+    key = tmp_path / 'key.json'
+    key.write_text('{"private_key":"test-key"}')
+    monkeypatch.delenv('OLAP_YDB_OAUTH', raising=False)
+    monkeypatch.setattr(YdbCluster, 'ydb_iam_file', str(key))
+
+    assert YdbCluster.monitoring_headers() == {}

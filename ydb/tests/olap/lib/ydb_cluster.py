@@ -11,6 +11,7 @@ from copy import deepcopy
 from time import sleep, time
 from typing import List, Optional, Callable, Dict, Any, Union
 from enum import Enum
+from pathlib import Path
 
 LOGGER = logging.getLogger()
 
@@ -36,12 +37,12 @@ class YdbCluster:
                 self.count: int = desc.get('Count', 0)
 
         @staticmethod
-        def _load_kafka_port(host: str, mon_port: int) -> int:
+        def _load_kafka_port(host: str, mon_port: int, headers=None) -> int:
             if not host or mon_port <= 0:
                 return 0
             try:
                 url = f'http://{host}:{mon_port}/viewer/json/config'
-                response = requests.get(url, timeout=10)
+                response = requests.get(url, headers=headers, timeout=10)
                 response.raise_for_status()
                 config = response.json()
                 kafka_config = config.get('KafkaProxyConfig') or config.get('kafka_proxy_config') or {}
@@ -54,7 +55,7 @@ class YdbCluster:
                 LOGGER.debug(f'Failed to get kafka port from {host}:{mon_port}: {e}')
                 return 0
 
-        def __init__(self, desc: dict, load_kafka_port: bool = False):
+        def __init__(self, desc: dict, load_kafka_port: bool = False, *, headers=None):
             ss = desc.get('SystemState', {})
             self.host: str = ss.get('Host', '')
             ports = {
@@ -65,7 +66,7 @@ class YdbCluster:
             self.mon_port: int = ports.get('http-mon', 0)
             self.grpc_port: int = ports.get('grpc', 0)
             self.grpcs_port: int = ports.get('grpcs', 0)
-            self.kafka_port: int = self._load_kafka_port(self.host, self.mon_port) if load_kafka_port else 0
+            self.kafka_port: int = self._load_kafka_port(self.host, self.mon_port, headers) if load_kafka_port else 0
             self.disconnected: bool = desc.get('Disconnected', False)
             self.version: str = ss.get('Version', '')
             self.start_time: float = 0.001 * int(ss.get('StartTime', time() * 1000))
@@ -147,12 +148,30 @@ class YdbCluster:
         return f'http://{host}:{cls.ydb_mon_port}'
 
     @classmethod
+    def monitoring_headers(cls, token_file=None) -> dict[str, str]:
+        token_file = token_file or get_external_param('ydb-token-file', None)
+        if token_file:
+            return {'Authorization': 'Bearer ' + Path(token_file).read_text().strip()}
+        oauth = os.getenv('OLAP_YDB_OAUTH')
+        if oauth:
+            return {'Authorization': 'OAuth ' + oauth}
+        if cls.ydb_iam_file:
+            token = Path(cls.ydb_iam_file).read_text().strip()
+            # Some legacy callers use this setting for an access token.
+            # Service-account JSON contains a private key, never an HTTP token.
+            if token and not token.startswith('{'):
+                return {'Authorization': 'Bearer ' + token}
+        return {}
+
+    @classmethod
     def get_cluster_nodes(cls, path: Optional[str] = None, db_only: bool = False,
                           role: Optional[YdbCluster.Node.Role] = None,
-                          load_kafka_port: bool = False,
+                          load_kafka_port: bool = False, *, headers=None,
                           ) -> list[YdbCluster.Node]:
         if cls.ydb_mon_port == 0:
             return []
+
+        headers = cls.monitoring_headers() if headers is None else headers
 
         # Получаем таймаут из переменной окружения, как в wait_ydb_alive
         timeout = int(os.getenv('WAIT_CLUSTER_ALIVE_TIMEOUT', 2 * 60))  # По умолчанию 20 минут
@@ -169,7 +188,6 @@ class YdbCluster:
                 if path is not None:
                     url += f'&path={path}&tablets=true'
 
-                headers = {}
                 # Добавляем таймаут для каждого запроса
                 request_timeout = min(30, deadline - time())
                 if request_timeout <= 0:
@@ -183,7 +201,7 @@ class YdbCluster:
                     raise Exception(f'Incorrect response type: {data}')
 
                 # Create nodes from the response
-                nodes = [YdbCluster.Node(n, load_kafka_port=load_kafka_port) for n in data.get('Nodes', [])]
+                nodes = [YdbCluster.Node(n, load_kafka_port=load_kafka_port, headers=headers) for n in data.get('Nodes', [])]
 
                 # Filter nodes by role if specified
                 if role is not None:
@@ -206,20 +224,21 @@ class YdbCluster:
         return []
 
     @classmethod
-    def get_metrics(cls, metrics: dict[str, dict[str, str]], db_only: bool = False, role: Optional[YdbCluster.Node.Role] = None, counters: str = 'tablets') -> dict[str, dict[str, float]]:
+    def get_metrics(cls, metrics: dict[str, dict[str, str]], db_only: bool = False, role: Optional[YdbCluster.Node.Role] = None, counters: str = 'tablets', *, headers=None) -> dict[str, dict[str, float]]:
         def sensor_has_labels(sensor, labels: dict[str, str]) -> bool:
             for k, v in labels.items():
                 if sensor.get('labels', {}).get(k, '') != v:
                     return False
             return True
-        nodes = cls.get_cluster_nodes(db_only=db_only, role=role)
+        headers = cls.monitoring_headers() if headers is None else headers
+        nodes = cls.get_cluster_nodes(db_only=db_only, role=role, headers=headers)
         result = {}
         for node in nodes:
             url = f'http://{node.host}:{node.mon_port}/counters/'
             if counters:
                 url += f'counters={counters}/'
             url += 'json'
-            response = requests.get(url)
+            response = requests.get(url, headers=headers)
             response.raise_for_status()
             sensor_values = {}
             for name, labels in metrics.items():

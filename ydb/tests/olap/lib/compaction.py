@@ -4,7 +4,6 @@
 
 import allure
 import json
-import os
 import re
 import time
 import requests
@@ -25,33 +24,21 @@ RE_LOANED_PARTS = re.compile(r'<h4>Loaned parts</h4><pre>(.*?)</pre>', re.S)
 RE_FORCED_COMPACTION_STATE = re.compile(r'Forced compaction: (\w+)', re.S)
 
 
-def get_headers() -> dict[str, str]:
-    result = {}
-    oauth = os.getenv('OLAP_YDB_OAUTH')
-    if oauth:
-        result['Authorization'] = 'OAuth ' + oauth
-    elif YdbCluster.ydb_iam_file:
-        with open(YdbCluster.ydb_iam_file) as token_file:
-            token = token_file.read().strip()
-        result['Authorization'] = 'Bearer ' + token
-    return result
-
-
-def load_json(url):
-    response = requests.get(url, headers=get_headers(), verify=False, timeout=30)
+def load_json(url, *, headers=None):
+    response = requests.get(url, headers=YdbCluster.monitoring_headers() if headers is None else headers, verify=False, timeout=30)
     response.raise_for_status()
     return response.json()
 
 
-def describe_table(path):
+def describe_table(path, *, headers=None):
     full_path = path if path.startswith('/') else YdbCluster.get_full_tables_path(path)
     url = URL_TABLE_DESCRIPTION.format(url_base=YdbCluster._get_service_url(), path=quote_plus(full_path))
-    return load_json(url)
+    return load_json(url, headers=headers)
 
 
-def tablet_internals(tablet_id):
+def tablet_internals(tablet_id, *, headers=None):
     url = URL_EXECUTOR_INTERNALS.format(url_base=YdbCluster._get_service_url(), tablet_id=tablet_id)
-    response = requests.get(url, headers=get_headers(), verify=False, timeout=30)
+    response = requests.get(url, headers=YdbCluster.monitoring_headers() if headers is None else headers, verify=False, timeout=30)
     response.raise_for_status()
     return response.text
 
@@ -72,24 +59,24 @@ def extract_force_compaction_state(text):
         return None
 
 
-def start_force_compaction(tablet_id, local_table_id=1001):
+def start_force_compaction(tablet_id, local_table_id=1001, *, headers=None):
     url = URL_FORCE_COMPACT.format(url_base=YdbCluster._get_service_url(), tablet_id=tablet_id, local_table_id=local_table_id)
-    response = requests.get(url, headers=get_headers(), verify=False, timeout=30)
+    response = requests.get(url, headers=YdbCluster.monitoring_headers() if headers is None else headers, verify=False, timeout=30)
     response.raise_for_status()
     text = response.text
     if 'Table will be compacted in the near future' not in text:
         logging.warning(text)
 
 
-def force_compact(tablet_id, timeout: float, local_table_id=1001):
-    state = extract_force_compaction_state(tablet_internals(tablet_id))
+def force_compact(tablet_id, timeout: float, local_table_id=1001, *, headers=None):
+    state = extract_force_compaction_state(tablet_internals(tablet_id, headers=headers))
     if state is None:
-        start_force_compaction(tablet_id, local_table_id)
+        start_force_compaction(tablet_id, local_table_id, headers=headers)
         time.sleep(0.1)
     start_time = time.time()
     while time.time() - start_time < timeout:
         prev_state = state
-        state = extract_force_compaction_state(tablet_internals(tablet_id))
+        state = extract_force_compaction_state(tablet_internals(tablet_id, headers=headers))
         if state is None:
             return
         if state != 'Compacting' and state != prev_state:
@@ -99,10 +86,11 @@ def force_compact(tablet_id, timeout: float, local_table_id=1001):
 
 
 @allure.step
-def force_datashard_compact_legacy(tables: list[str], timeout: float, threads: int = 100):
+def force_datashard_compact_legacy(tables: list[str], timeout: float, threads: int = 100, *, token_file=None):
+    headers = YdbCluster.monitoring_headers(token_file)
     tablet_ids = []
     for table in tables:
-        for p in describe_table(table)['PathDescription']['TablePartitions']:
+        for p in describe_table(table, headers=headers)['PathDescription']['TablePartitions']:
             tablet_ids.append(int(p['DatashardId']))
     tablet_ids.sort()
 
@@ -114,8 +102,8 @@ def force_datashard_compact_legacy(tables: list[str], timeout: float, threads: i
         index, count, tablet_id = task
         tablet_url = URL_EXECUTOR_INTERNALS.format(url_base=YdbCluster._get_service_url(), tablet_id=tablet_id)
         logging.info(f'[{time.ctime()}] [{index}/{count}] Compacting {tablet_id} url: {tablet_url}')
-        force_compact(tablet_id, timeout=timeout)
-        if extract_loaned_parts(tablet_internals(tablet_id)):
+        force_compact(tablet_id, timeout=timeout, headers=headers)
+        if extract_loaned_parts(tablet_internals(tablet_id, headers=headers)):
             logging.info(f'[{time.ctime()}] [{index}/{count}] !!! WARNING !!! Tablet {tablet_id} has loaned parts after compaction')
 
     with ThreadPool(threads) as pool:

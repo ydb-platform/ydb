@@ -91,21 +91,25 @@ class TableFiller:
         self.static_nodes = static_nodes
         self.database = '/' + YdbCluster.ydb_database.strip('/')
         self.auth = ()
+        self.token_file = None
         if key_file:
             self.auth = ('--sa-key-file', os.path.abspath(key_file))
         elif token_file:
-            self.auth = ('--token-file', os.path.abspath(token_file))
+            self.token_file = os.path.abspath(token_file)
+            self.auth = ('--token-file', self.token_file)
         if resource_parts < 1 or attempts < 1:
             raise ValueError('Resource part count and import attempts must be positive')
         self.resource_parts = resource_parts
         self.attempts = attempts
 
     @staticmethod
-    def _discover_static_nodes() -> dict[str, str]:
+    def _discover_static_nodes(token_file=None) -> dict[str, str]:
         if YdbCluster.ydb_mon_port == 0:
             return {'localhost': YdbCluster.ydb_endpoint}
         scheme = 'grpcs' if YdbCluster.ydb_endpoint.startswith('grpcs://') else 'grpc'
-        nodes = YdbCluster.get_cluster_nodes(role=YdbCluster.Node.Role.STORAGE, db_only=False)
+        nodes = YdbCluster.get_cluster_nodes(
+            role=YdbCluster.Node.Role.STORAGE, db_only=False, headers=YdbCluster.monitoring_headers(token_file),
+        )
         host_ports = sorted(
             (node.host, node.grpcs_port if scheme == 'grpcs' else node.grpc_port)
             for node in nodes if node.host and not node.disconnected
@@ -120,7 +124,7 @@ class TableFiller:
     def __enter__(self):
         if not os.access(self.cli, os.X_OK) or not os.path.isfile(self.cli):
             raise ValueError(f'YDB CLI is not an executable file: {self.cli}')
-        endpoints = self.static_nodes or self._discover_static_nodes()
+        endpoints = self.static_nodes or self._discover_static_nodes(self.token_file)
         if not endpoints:
             raise RuntimeError('No connected static nodes with a gRPC endpoint')
         with ExitStack() as stack:
@@ -325,7 +329,7 @@ class TableFiller:
             if datashard_compaction == 'legacy':
                 if not YdbCluster.ydb_mon_port:
                     raise ValueError('Legacy DataShard compaction requires a monitoring port')
-                force_datashard_compact_legacy(row_tables, timeout)
+                force_datashard_compact_legacy(row_tables, timeout, token_file=self.token_file)
             elif self.auth:
                 option, credentials_path = self.auth
                 oauth = Path(credentials_path).read_text().strip() if option == '--token-file' else None

@@ -5245,7 +5245,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         AttachWorkers(env, controllerId, {parent});
 
         const auto children = EndWithChildren(env, controllerId, parent);
-        AttachWorkers(env, controllerId, {parent, children[0], children[1]});
+        AttachWorkers(env, controllerId, {children[0], children[1]});
 
         const auto schema = MakeSchemaChange();
         for (const auto& child : children) {
@@ -5322,7 +5322,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             ->Get()->Record.GetApplied());
 
         const auto children = EndWithChildren(env, controllerId, parent);
-        AttachWorkers(env, controllerId, {parent, children[0], children[1]});
+        AttachWorkers(env, controllerId, {children[0], children[1]});
         for (const auto& child : children) {
             SendHeartbeat(env, controllerId, child, TRowVersion(101, 0));
         }

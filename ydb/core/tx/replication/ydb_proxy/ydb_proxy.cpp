@@ -25,6 +25,8 @@ using namespace NYdb;
 using namespace NYdb::NScheme;
 using namespace NYdb::NTable;
 using namespace NYdb::NTopic;
+using namespace NYdb::NExport;
+using namespace NYdb::NOperation;
 
 void TEvYdbProxy::TReadTopicResult::Out(IOutputStream& out) const {
     out << "{"
@@ -420,6 +422,10 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
             return EnsureClient<TClient, TClientSettings>(TableClient);
         } else if constexpr (std::is_same_v<TClient, TTopicClient>) {
             return EnsureClient<TClient, TTopicClientSettings>(TopicClient);
+        } else if constexpr (std::is_same_v<TClient, TExportClient>) {
+            return EnsureClient<TClient, TCommonClientSettings>(ExportClient);
+        } else if constexpr (std::is_same_v<TClient, TOperationClient>) {
+            return EnsureClient<TClient, TCommonClientSettings>(OperationClient);
         } else {
             Y_ABORT("unreachable");
         }
@@ -544,6 +550,26 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
         Call<TEvYdbProxy::TEvCommitOffsetResponse>(ev, &TTopicClient::CommitOffset);
     }
 
+    void Handle(TEvYdbProxy::TEvExportToS3Request::TPtr& ev) {
+        Call<TEvYdbProxy::TEvExportToS3Response>(ev, &TExportClient::ExportToS3);
+    }
+
+    void Handle(TEvYdbProxy::TEvGetExportOperationRequest::TPtr& ev) {
+        // Get() is overloaded on settings, so the member pointer needs disambiguating.
+        using TGet = NThreading::TFuture<TExportToS3Response> (TOperationClient::*)(
+            const NYdb::TOperation::TOperationId&);
+        Call<TEvYdbProxy::TEvGetExportOperationResponse>(ev,
+            static_cast<TGet>(&TOperationClient::Get<TExportToS3Response>));
+    }
+
+    void Handle(TEvYdbProxy::TEvCancelOperationRequest::TPtr& ev) {
+        Call<TEvYdbProxy::TEvCancelOperationResponse>(ev, &TOperationClient::Cancel);
+    }
+
+    void Handle(TEvYdbProxy::TEvForgetOperationRequest::TPtr& ev) {
+        Call<TEvYdbProxy::TEvForgetOperationResponse>(ev, &TOperationClient::Forget);
+    }
+
     static TCommonClientSettings BaseSettings(const TString& endpoint, const TString& database, bool ssl, const TString& caCert) {
         return TCommonClientSettings()
             .DiscoveryEndpoint(endpoint)
@@ -614,6 +640,11 @@ public:
             hFunc(TEvYdbProxy::TEvDescribeConsumerRequest, Handle);
             hFunc(TEvYdbProxy::TEvCreateTopicReaderRequest, Handle);
             hFunc(TEvYdbProxy::TEvCommitOffsetRequest, Handle);
+            // Export
+            hFunc(TEvYdbProxy::TEvExportToS3Request, Handle);
+            hFunc(TEvYdbProxy::TEvGetExportOperationRequest, Handle);
+            hFunc(TEvYdbProxy::TEvCancelOperationRequest, Handle);
+            hFunc(TEvYdbProxy::TEvForgetOperationRequest, Handle);
 
         default:
             return StateBase(ev);
@@ -625,6 +656,8 @@ private:
     THolder<TSchemeClient> SchemeClient;
     THolder<TTableClient> TableClient;
     THolder<TTopicClient> TopicClient;
+    THolder<TExportClient> ExportClient;
+    THolder<TOperationClient> OperationClient;
 
 }; // TYdbProxy
 

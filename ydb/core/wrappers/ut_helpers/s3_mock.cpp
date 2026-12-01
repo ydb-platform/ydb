@@ -483,20 +483,27 @@ bool TS3Mock::TRequest::DoReply(const TReplyParams& params) {
     TCgiParameters queryParams;
     queryParams.ScanAddAll(uriStr);
 
-    if (Parent->Settings.ErrorResponse) {
-        if (const TString response = Parent->Settings.ErrorResponse(methodStr, pathStr)) {
-            MaybeContinue(params);
-            if (params.Input.HasContent()) {
-                params.Input.ReadAll();
-            }
-
-            params.Output.EnableKeepAlive(false);
-            params.Output << response;
-            params.Output.Flush();
-            return true;
+    TString hooked;
+    if (Parent->Settings.ErrorResponseWithHeaders) {
+        hooked = Parent->Settings.ErrorResponseWithHeaders(methodStr, pathStr, params.Input.Headers());
+    }
+    if (!hooked && Parent->Settings.ErrorResponse) {
+        hooked = Parent->Settings.ErrorResponse(methodStr, pathStr);
+    }
+    if (hooked) {
+        MaybeContinue(params);
+        if (params.Input.HasContent()) {
+            params.Input.ReadAll();
         }
+
+        params.Output.EnableKeepAlive(false);
+        params.Output << hooked;
+        params.Output.Flush();
+        return true;
     }
 
+    // With several server threads the stored objects are shared; the error hook above stays outside so it may block.
+    const auto guard = Guard(Parent->Lock);
     switch (method) {
     case EMethod::NotImplemented:
         return HttpNotImplemented(params);

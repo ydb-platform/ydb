@@ -47,10 +47,17 @@ class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
         }
 
         const auto& userSID = entry.SecurityObject->GetOwnerSID();
-        SecretId = NMetadata::NSecret::TSecretId(userSID, SecretName);
+        SecretIds.clear();
+        for (const auto& name : SecretNames) {
+            SecretIds.emplace_back(userSID, name);
+        }
 
-        if (NSecret::UseSchemaSecrets(AppData()->FeatureFlags, SecretId.GetSecretId())) {
-            const TVector<TString> secretNames{SecretId.GetSecretId()};
+        TVector<TString> secretNames;
+        for (const auto& id : SecretIds) {
+            secretNames.push_back(id.GetSecretId());
+        }
+
+        if (NSecret::UseSchemaSecrets(AppData()->FeatureFlags, secretNames)) {
             auto userToken = MakeIntrusiveConst<NACLib::TUserToken>(userSID, TVector<TString>());
             const auto actorSystem = ActorContext().ActorSystem();
             const auto replyActorId = SelfId();
@@ -75,12 +82,16 @@ class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
     void Handle(NMetadata::NProvider::TEvRefreshSubscriberData::TPtr& ev) {
         const auto* snapshot = ev->Get()->GetSnapshotAs<NMetadata::NSecret::TSnapshot>();
 
-        auto secretValue = snapshot->GetSecretValue(NMetadata::NSecret::TSecretIdOrValue::BuildAsId(SecretId));
-        if (secretValue.IsFail()) {
-            return Reply(false, secretValue.GetErrorMessage());
+        TVector<TString> values;
+        for (const auto& id : SecretIds) {
+            auto secretValue = snapshot->GetSecretValue(NMetadata::NSecret::TSecretIdOrValue::BuildAsId(id));
+            if (secretValue.IsFail()) {
+                return Reply(false, secretValue.GetErrorMessage());
+            }
+            values.push_back(secretValue.DetachResult());
         }
 
-        Reply(secretValue.DetachResult());
+        ReplyValues(std::move(values));
     }
 
     void Handle(NKqp::TEvDescribeSecretsResponse::TPtr& ev) {
@@ -88,13 +99,28 @@ class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
             return Reply(false, ev->Get()->Description.Issues.ToOneLineString());
         }
 
-        Y_ENSURE(ev->Get()->Description.SecretValues.size() == 1);
-        Reply(ev->Get()->Description.SecretValues[0]);
+        const auto& values = ev->Get()->Description.SecretValues;
+        Y_ENSURE(values.size() == SecretNames.size());
+        ReplyValues(TVector<TString>(values.begin(), values.end()));
     }
 
-    template <typename... Args>
-    void Reply(Args&&... args) {
-        Send(Parent, new TEvPrivate::TEvResolveSecretResult(ReplicationId, std::forward<Args>(args)...), 0, Cookie);
+    // The singular event keeps the credential path unchanged.
+    void ReplyValues(TVector<TString>&& values) {
+        if (Plural) {
+            Send(Parent, new TEvPrivate::TEvResolveSecretsResult(ReplicationId, std::move(values)), 0, Cookie);
+        } else {
+            Y_ENSURE(values.size() == 1);
+            Send(Parent, new TEvPrivate::TEvResolveSecretResult(ReplicationId, values[0]), 0, Cookie);
+        }
+        PassAway();
+    }
+
+    void Reply(bool success, const TString& error) {
+        if (Plural) {
+            Send(Parent, new TEvPrivate::TEvResolveSecretsResult(ReplicationId, success, error), 0, Cookie);
+        } else {
+            Send(Parent, new TEvPrivate::TEvResolveSecretResult(ReplicationId, success, error), 0, Cookie);
+        }
         PassAway();
     }
 
@@ -107,17 +133,20 @@ public:
             const TActorId& parent,
             ui64 rid,
             const TPathId& pathId,
-            const TString& secretName,
+            TVector<TString> secretNames,
             const ui64 cookie,
-            const TString& database)
+            const TString& database,
+            bool plural)
         : Parent(parent)
         , ReplicationId(rid)
         , PathId(pathId)
-        , SecretName(secretName)
+        , SecretNames(std::move(secretNames))
         , Cookie(cookie)
         , Database(database)
+        , Plural(plural)
         , LogPrefix(CreateActorLogPrefix("SecretResolver", ReplicationId))
     {
+        Y_ABORT_UNLESS(!SecretNames.empty());
     }
 
     void Bootstrap() {
@@ -155,20 +184,27 @@ private:
     const TActorId Parent;
     const ui64 ReplicationId;
     const TPathId PathId;
-    const TString SecretName;
+    const TVector<TString> SecretNames;
     const ui64 Cookie;
     const TString Database;
+    const bool Plural;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     static constexpr auto RetryInterval = TDuration::Seconds(1);
-    NMetadata::NSecret::TSecretId SecretId;
+    TVector<NMetadata::NSecret::TSecretId> SecretIds;
 
 }; // TSecretResolver
 
 IActor* CreateSecretResolver(const TActorId& parent, ui64 rid,
         const TPathId& pathId, const TString& secretName, const ui64 cookie, const TString& database)
 {
-    return new TSecretResolver(parent, rid, pathId, secretName, cookie, database);
+    return new TSecretResolver(parent, rid, pathId, {secretName}, cookie, database, false);
+}
+
+IActor* CreateSecretsResolver(const TActorId& parent, ui64 rid,
+        const TPathId& pathId, const TVector<TString>& secretNames, const ui64 cookie, const TString& database)
+{
+    return new TSecretResolver(parent, rid, pathId, secretNames, cookie, database, true);
 }
 
 }

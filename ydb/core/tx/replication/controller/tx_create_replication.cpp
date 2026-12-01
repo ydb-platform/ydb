@@ -1,5 +1,7 @@
 #include "controller_impl.h"
 
+#include <util/generic/guid.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -56,10 +58,29 @@ public:
             NIceDb::TUpdate<Schema::Replications::State>(initialState),
             NIceDb::TUpdate<Schema::Replications::DesiredState>(initialState)
         );
+
+        const bool autoImport = record.GetConfig().GetBootstrap()
+            == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_AUTO_IMPORT;
+        TString bootstrapId;
+        if (autoImport) {
+            // Persisted with the row, so it survives restarts.
+            bootstrapId = CreateGuidAsString();
+            db.Table<Schema::Replications>().Key(rid).Update(
+                NIceDb::TUpdate<Schema::Replications::BootstrapPhase>(TReplication::EBootstrapPhase::Preparing),
+                NIceDb::TUpdate<Schema::Replications::BootstrapId>(bootstrapId),
+                NIceDb::TUpdate<Schema::Replications::BootstrapAttempt>(1)
+            );
+        }
         if (record.HasLocation()) {
             record.MutableConfig()->MutableLocation()->CopyFrom(record.GetLocation());
         }
         Replication = Self->Add(rid, pathId, std::move(*record.MutableConfig()), std::move(record.GetDatabase()));
+        if (autoImport) {
+            auto& bootstrap = Replication->MutableBootstrap();
+            bootstrap.Phase = TReplication::EBootstrapPhase::Preparing;
+            bootstrap.Id = bootstrapId;
+            bootstrap.Attempt = 1;
+        }
         if (initialState == TReplication::EState::Paused) {
             Replication->SetState(initialState);
             Replication->SetDesiredState(initialState);

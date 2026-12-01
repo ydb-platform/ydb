@@ -5,6 +5,9 @@
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/json_reader.h>
 
+#include <util/string/builder.h>
+#include <util/string/split.h>
+
 namespace NKikimr::NBackup {
 
 namespace {
@@ -368,6 +371,33 @@ TString NormalizeItemPrefix(TString prefix) {
         prefix.pop_back();
     }
     return prefix;
+}
+
+bool TryNormalizeObjectPrefix(const TString& prefix, TString& normalized, TString& error) {
+    // Leaves room in S3's 1024-byte keys for the generated <id>/attempt-<n>/<target>/<file> suffix.
+    static constexpr size_t MaxPrefixSize = 512;
+    if (prefix.size() > MaxPrefixSize) {
+        error = TStringBuilder() << "is longer than " << MaxPrefixSize << " bytes";
+        return false;
+    }
+    for (const char c : prefix) {
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
+            error = "contains a control character";
+            return false;
+        }
+    }
+    for (const auto& segment : StringSplitter(prefix).Split('/')) {
+        if (segment.Token() == "." || segment.Token() == "..") {
+            error = "contains a '.' or '..' segment";
+            return false;
+        }
+    }
+    normalized = NormalizeItemPrefix(NormalizeItemPath(prefix));
+    if (prefix && !normalized) {
+        error = "has no path segments";
+        return false;
+    }
+    return true;
 }
 
 TString NormalizeExportPrefix(TString prefix) {

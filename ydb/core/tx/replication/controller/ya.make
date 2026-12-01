@@ -17,8 +17,12 @@ PEERDIR(
     ydb/core/tx/replication/ydb_proxy
     ydb/core/tx/replication/ydb_proxy/local_proxy
     ydb/core/tx/scheme_board
+    ydb/core/tx/scheme_cache
+    ydb/core/tx/tx_proxy
+    ydb/core/wrappers
     ydb/core/tx/tx_allocator_client
     ydb/core/util
+    ydb/core/util/s3_uri
     ydb/core/ydb_convert
     ydb/library/naming_conventions
     ydb/public/api/protos
@@ -32,6 +36,9 @@ PEERDIR(
 
 SRCS(
     allocated_tx_ids.cpp
+    bootstrap_marker.cpp
+    bootstrap_storage.cpp
+    bootstrapper.cpp
     controller.cpp
     dst_alterer.cpp
     dst_creator.cpp
@@ -63,6 +70,7 @@ SRCS(
     tx_assign_tx_id.cpp
     tx_alter_dst_result.cpp
     tx_alter_replication.cpp
+    tx_bootstrap_progress.cpp
     tx_assign_stream_name.cpp
     tx_create_dst_result.cpp
     tx_create_replication.cpp

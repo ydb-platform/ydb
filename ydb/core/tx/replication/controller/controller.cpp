@@ -86,6 +86,8 @@ STFUNC(TController::StateWork) {
         HFunc(TEvPrivate::TEvCancelCreateStream, Handle);
         HFunc(TEvPrivate::TEvCancelDropStream, Handle);
         HFunc(TEvPrivate::TEvCreateDstResult, Handle);
+        HFunc(TEvPrivate::TEvBootstrapProgress, Handle);
+        HFunc(TEvPrivate::TEvBootstrapReleased, Handle);
         HFunc(TEvPrivate::TEvAlterDstResult, Handle);
         HFunc(TEvPrivate::TEvSchemaChangeDstAlterResult, Handle);
         HFunc(TEvPrivate::TEvSchemaChangeDstAlterTxId, Handle);
@@ -381,6 +383,18 @@ void TController::Handle(TEvPrivate::TEvCancelDropStream::TPtr& ev, const TActor
     std::erase(RequestedDropStream, ev->Sender);
     InflightDropStream.erase(ev->Sender);
     ProcessDropStreamQueue(ctx);
+}
+
+void TController::Handle(TEvPrivate::TEvBootstrapProgress::TPtr& ev, const TActorContext& ctx) {
+    YDB_LOG_TRACE_CTX(ctx, "Handle",
+        {"ev", ev->Get()->ToString()});
+    RunTxBootstrapProgress(ev, ctx);
+}
+
+void TController::Handle(TEvPrivate::TEvBootstrapReleased::TPtr& ev, const TActorContext& ctx) {
+    YDB_LOG_TRACE_CTX(ctx, "Handle",
+        {"ev", ev->Get()->ToString()});
+    RunTxBootstrapReleased(ev, ctx);
 }
 
 void TController::Handle(TEvPrivate::TEvCreateDstResult::TPtr& ev, const TActorContext& ctx) {

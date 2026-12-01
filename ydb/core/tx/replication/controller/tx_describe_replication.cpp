@@ -222,6 +222,46 @@ public:
         Result->Record.SetStatus(NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
         Result->Record.MutableConnectionParams()->CopyFrom(replication->GetConfig().GetSrcConnectionParams());
         Result->Record.MutableConsistencySettings()->CopyFrom(replication->GetConfig().GetConsistencySettings());
+        if (const auto& bootstrap = replication->GetBootstrap();
+            bootstrap.Phase != TReplication::EBootstrapPhase::None)
+        {
+            using TProto = NKikimrReplication::TBootstrapState;
+            auto& out = *Result->Record.MutableBootstrapState();
+            switch (bootstrap.Phase) {
+            case TReplication::EBootstrapPhase::None:
+                break;
+            case TReplication::EBootstrapPhase::Preparing:
+                out.SetPhase(TProto::PREPARING);
+                break;
+            case TReplication::EBootstrapPhase::Exporting:
+                out.SetPhase(TProto::EXPORTING);
+                break;
+            case TReplication::EBootstrapPhase::Verifying:
+                out.SetPhase(TProto::VERIFYING);
+                break;
+            case TReplication::EBootstrapPhase::Importing:
+                out.SetPhase(TProto::IMPORTING);
+                break;
+            case TReplication::EBootstrapPhase::HandingOver:
+                out.SetPhase(TProto::HANDING_OVER);
+                break;
+            case TReplication::EBootstrapPhase::Completed:
+                out.SetPhase(TProto::COMPLETED);
+                break;
+            }
+            out.SetBootstrapId(bootstrap.Id);
+            out.SetAttempt(bootstrap.Attempt);
+            if (bootstrap.Prefix) {
+                out.SetPrefix(bootstrap.Prefix);
+            }
+            if (bootstrap.ExportId) {
+                out.SetExportId(bootstrap.ExportId);
+            }
+            if (bootstrap.ImportId) {
+                out.SetImportId(bootstrap.ImportId);
+            }
+        }
+
         if (replication->GetConfig().HasAvailabilityPeriod()) {
             Result->Record.MutableAvailabilityPeriod()->CopyFrom(replication->GetConfig().GetAvailabilityPeriod());
         } else if (!replication->GetConfig().HasTransferSpecific()) {

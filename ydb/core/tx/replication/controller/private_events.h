@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bootstrap_storage.h"
 #include "replication.h"
 
 #include <ydb/core/base/defs.h>
@@ -48,6 +49,12 @@ struct TEvPrivate {
         EvCancelCreateStream,
         EvCancelDropStream,
         EvExpireWorkerLag,
+        EvResolveSecretsResult,
+        EvResolveBootstrapStorageResult,
+        EvBootstrapMarkerVerified,
+        EvBootstrapProgress,
+        EvStopBootstrap,
+        EvBootstrapReleased,
 
         EvEnd,
     };
@@ -229,6 +236,82 @@ struct TEvPrivate {
         , public TResolveValueResult
     {
         using TResolveValueResult::TResolveValueResult;
+        TString ToString() const override;
+    };
+
+    // Values[i] belongs to the i-th requested secret name.
+    struct TEvResolveSecretsResult: public TEventLocal<TEvResolveSecretsResult, EvResolveSecretsResult> {
+        const ui64 ReplicationId;
+        const TVector<TString> Values;
+        const bool Success;
+        const TString Error;
+
+        explicit TEvResolveSecretsResult(ui64 rid, TVector<TString>&& values);
+        explicit TEvResolveSecretsResult(ui64 rid, bool success, const TString& error);
+        TString ToString() const override;
+        bool IsSuccess() const;
+    };
+
+    struct TEvResolveBootstrapStorageResult
+        : public TEventLocal<TEvResolveBootstrapStorageResult, EvResolveBootstrapStorageResult>
+    {
+        const ui64 ReplicationId;
+        const TBootstrapStorage Storage;
+        const TString AccessKeyIdSecretName;
+        const TString SecretAccessKeySecretName;
+        const bool Success;
+        const TString Error;
+
+        explicit TEvResolveBootstrapStorageResult(ui64 rid, TBootstrapStorage&& storage,
+            const TString& accessKeyIdSecretName, const TString& secretAccessKeySecretName);
+        explicit TEvResolveBootstrapStorageResult(ui64 rid, const TString& error);
+        TString ToString() const override;
+        bool IsSuccess() const;
+    };
+
+    struct TEvBootstrapMarkerVerified
+        : public TEventLocal<TEvBootstrapMarkerVerified, EvBootstrapMarkerVerified>
+    {
+        const ui64 ReplicationId;
+        const TString Error;
+
+        explicit TEvBootstrapMarkerVerified(ui64 rid, const TString& error = {});
+        TString ToString() const override;
+        bool IsSuccess() const;
+    };
+
+    // A bootstrapper reports exactly one of these when it exits.
+    struct TEvBootstrapProgress: public TEventLocal<TEvBootstrapProgress, EvBootstrapProgress> {
+        const ui64 ReplicationId;
+        const TReplication::EBootstrapPhase Phase;
+        const TString Prefix;
+        const ui64 ExportId;
+        const ui64 ImportId;
+        const TString Error;
+        const bool Released; // the operations the bootstrapper knows of are cancelled and forgotten
+
+        explicit TEvBootstrapProgress(ui64 rid, TReplication::EBootstrapPhase phase,
+            const TString& prefix = {}, ui64 exportId = 0, ui64 importId = 0, bool released = false);
+        static TEvBootstrapProgress* Failure(ui64 rid, const TString& error, bool released);
+        TString ToString() const override;
+
+    private:
+        explicit TEvBootstrapProgress(ui64 rid, const TString& error, bool released);
+    };
+
+    // Asks a bootstrapper to exit once no create request is in flight.
+    struct TEvStopBootstrap: public TEventLocal<TEvStopBootstrap, EvStopBootstrap> {
+    };
+
+    struct TEvBootstrapReleased: public TEventLocal<TEvBootstrapReleased, EvBootstrapReleased> {
+        const ui64 ReplicationId;
+        const ui64 ExportId;
+        const ui64 ImportId;
+        const TString Error;
+        const TVector<std::pair<ui64, TPathId>> Destinations;
+
+        explicit TEvBootstrapReleased(ui64 rid, ui64 exportId, ui64 importId, const TString& error,
+            TVector<std::pair<ui64, TPathId>>&& destinations = {});
         TString ToString() const override;
     };
 

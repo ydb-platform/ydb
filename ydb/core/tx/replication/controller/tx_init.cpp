@@ -69,6 +69,19 @@ class TController::TTxInit: public TTxBase {
             }
             replication->SetNextTargetId(nextTid);
             replication->SetDesiredState(desiredState);
+            {
+                auto& bootstrap = replication->MutableBootstrap();
+                bootstrap.Phase = rowset.GetValueOrDefault<Schema::Replications::BootstrapPhase>(
+                    TReplication::EBootstrapPhase::None);
+                bootstrap.Id = rowset.GetValueOrDefault<Schema::Replications::BootstrapId>();
+                bootstrap.Attempt = rowset.GetValueOrDefault<Schema::Replications::BootstrapAttempt>(0);
+                bootstrap.Prefix = rowset.GetValueOrDefault<Schema::Replications::BootstrapPrefix>();
+                bootstrap.ExportId = rowset.GetValueOrDefault<Schema::Replications::BootstrapExportId>(0);
+                bootstrap.ImportId = rowset.GetValueOrDefault<Schema::Replications::BootstrapImportId>(0);
+                bootstrap.Released = rowset.GetValueOrDefault<Schema::Replications::BootstrapReleased>(false);
+            }
+            replication->SetDropSourceCleanupAbandon(
+                rowset.GetValueOrDefault<Schema::Replications::DropSourceCleanupAbandon>(false));
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));

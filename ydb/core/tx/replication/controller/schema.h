@@ -36,6 +36,20 @@ struct TControllerSchema: NIceDb::Schema {
 
         struct SourceOffsetMismatch: Column<15, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
 
+        // AUTO_IMPORT progress; kept through DROP, which needs the operation ids to release.
+        struct BootstrapPhase: Column<16, NScheme::NTypeIds::Uint8> {
+            using Type = TReplication::EBootstrapPhase;
+            static constexpr Type Default = TReplication::EBootstrapPhase::None;
+        };
+        // Random: path ids collide between clusters sharing a bucket.
+        struct BootstrapId: Column<17, NScheme::NTypeIds::Utf8> {};
+        struct BootstrapAttempt: Column<18, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
+        struct BootstrapPrefix: Column<19, NScheme::NTypeIds::Utf8> {};
+        struct BootstrapExportId: Column<20, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct BootstrapImportId: Column<21, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct DropSourceCleanupAbandon: Column<22, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+        struct BootstrapReleased: Column<23, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
             Id,
@@ -50,7 +64,15 @@ struct TControllerSchema: NIceDb::Schema {
             DeferredAlter,
             CommittedStep,
             CommittedTxId,
-            SourceOffsetMismatch
+            SourceOffsetMismatch,
+            BootstrapPhase,
+            BootstrapId,
+            BootstrapAttempt,
+            BootstrapPrefix,
+            BootstrapExportId,
+            BootstrapImportId,
+            DropSourceCleanupAbandon,
+            BootstrapReleased
         >;
     };
 

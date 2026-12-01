@@ -28,11 +28,27 @@ To make sure that the process is stoppable, follow these steps.
 
 ## Replacing equipment {#replace-hardware}
 
-Before replacing equipment, make sure that the {{ ydb-short-name }} process is [stoppable](#restart_process).
-If the replacement is going to take a long time, first move all the VDisks from this node and wait until replication is complete.
-After replication is complete, you can safely shut down the node.
+Before replacing equipment, [check whether the {{ ydb-short-name }} process can be stopped](#restart_process). A request with the `--dry` flag performs a preliminary check only.
 
-To relocate VDisks through CMS, use a request with `EvictVDisks` enabled, which is set by the `--evict-vdisks` flag in the `ydbd cms request` command. The [`MAINTENANCE`](../../devops/concepts/selfheal-storage.md#planned-maintenance) mode performs this relocation while keeping healthy PDisks `ACTIVE`. For configuration details, see [`cms_config`](../../reference/configuration/cms_config.md#evict-vdisks-status). Do not shut down the host until CMS grants permission.
+If you need to move VDisks off the host before replacing equipment, set [`cms_config.sentinel_config.evict_vdisks_status`](../../reference/configuration/cms_config.md#evict-vdisks-status) to `MAINTENANCE`. In this mode, healthy PDisks remain `ACTIVE` during [planned VDisk relocation](../../devops/concepts/selfheal-storage.md#planned-maintenance).
+
+1. Run the command with the `--evict-vdisks` flag to start relocation and request maintenance permission for one host.
+
+   ```bash
+   ydbd cms request restart host <node_id> --user <user> --duration 60 --evict-vdisks
+   ```
+
+   Replace `<node_id>` with the ID of the node on that host and `<user>` with your CMS username. The `--duration 60` option sets the permission duration in minutes.
+
+1. If CMS returns `DISALLOW_TEMP` and a `RequestId`, save the ID and check the same request using the same username.
+
+   ```bash
+   ydbd cms request check <request_id> --user <user>
+   ```
+
+   Replace `<request_id>` with the returned `RequestId`.
+
+1. Wait for `ALLOW` and for replication to complete. Shut down the host while the CMS permission is valid.
 
 To make sure that disabling the dynamic node doesn't affect query handling, drain the tablets from this node first.
 

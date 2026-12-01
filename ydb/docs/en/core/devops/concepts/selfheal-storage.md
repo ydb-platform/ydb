@@ -32,7 +32,12 @@ To check the statuses during relocation, run the following [{{ ydb-short-name }}
 ydb-dstool -e <bs_endpoint> pdisk list
 ```
 
-Here, `<bs_endpoint>` is the endpoint of any [storage node](../../concepts/glossary.md#storage-node) in the cluster. Healthy PDisks of the host being evacuated are expected to show `Status = ACTIVE` and `MaintenanceStatus = LONG_TERM_MAINTENANCE_PLANNED`. These statuses indicate a maintenance request rather than completed relocation. For the host shutdown procedure, see [Safe restart and shutdown of nodes](../../maintenance/manual/node_restarting.md#replace-hardware).
+Here, `<bs_endpoint>` is the endpoint of any [storage node](../../concepts/glossary.md#storage-node) in the cluster. When VDisks are being moved off a healthy PDisk, the expected values depend on the mode.
+
+- In `MAINTENANCE` mode, expect `Status = ACTIVE` and `MaintenanceStatus = LONG_TERM_MAINTENANCE_PLANNED`.
+- In the default `FAULTY` mode, expect `Status = FAULTY` even for a healthy PDisk.
+
+To check whether CMS has granted permission to shut down the host, follow the [equipment replacement instructions](../../maintenance/manual/node_restarting.md#replace-hardware).
 
 ## Enabling and disabling SelfHeal {#on-off}
 

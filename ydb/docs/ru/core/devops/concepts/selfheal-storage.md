@@ -32,7 +32,12 @@ Sentinel продолжает следить за фактическим сос�
 ydb-dstool -e <bs_endpoint> pdisk list
 ```
 
-Где `<bs_endpoint>` задаёт эндпоинт произвольного [узла хранения](../../concepts/glossary.md#storage-node) кластера. Для исправных PDisk выводимого хоста ожидаются значения `Status = ACTIVE` и `MaintenanceStatus = LONG_TERM_MAINTENANCE_PLANNED`. Эти статусы показывают запрос на обслуживание, а не завершение переноса. Порядок остановки хоста описан в разделе [«Безопасный рестарт и выключение узлов»](../../maintenance/manual/node_restarting.md#replace-hardware).
+Где `<bs_endpoint>` задаёт эндпоинт произвольного [узла хранения](../../concepts/glossary.md#storage-node) кластера. Во время вывода VDisk статусы исправного PDisk зависят от режима.
+
+- В режиме `MAINTENANCE` ожидаются `Status = ACTIVE` и `MaintenanceStatus = LONG_TERM_MAINTENANCE_PLANNED`.
+- В режиме `FAULTY`, который используется по умолчанию, даже у исправного PDisk ожидается `Status = FAULTY`.
+
+Разрешение на выключение хоста проверяйте в CMS по [инструкции по замене оборудования](../../maintenance/manual/node_restarting.md#replace-hardware).
 
 ## Включение и выключение SelfHeal {#on-off}
 

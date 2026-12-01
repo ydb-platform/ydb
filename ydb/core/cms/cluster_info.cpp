@@ -580,7 +580,6 @@ void TClusterInfo::UpdatePDiskState(const TPDiskID &id, const NKikimrWhiteboard:
 
 void TClusterInfo::AddVDisk(const NKikimrBlobStorage::TBaseConfig::TVSlot &info)
 {
-    // Collect donors from the BSC VSlot's Donors field.
     for (const auto &donor : info.GetDonors()) {
         const ui32 nodeId = donor.GetVSlotId().GetNodeId();
         if (HasNode(nodeId)) {
@@ -640,7 +639,6 @@ void TClusterInfo::UpdateVDiskState(const TVDiskID &id, const NKikimrWhiteboard:
     }
 
     auto &vdisk = VDiskRef(id);
-    // Also collect known VDisks reported by Whiteboard with DonorMode enabled.
     if (info.GetDonorMode()) {
         NodeRef(vdisk.NodeId).DonorVDisks.insert(id);
     }

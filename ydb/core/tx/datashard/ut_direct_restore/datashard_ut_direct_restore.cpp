@@ -2,7 +2,9 @@
 #include <ydb/core/tx/datashard/ut_common/database_freeze.h>
 
 #include <ydb/core/backup/common/checksum.h>
+#include <ydb/core/tx/datashard/background_write_throttler.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_read.h>
+#include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -436,19 +438,24 @@ Y_UNIT_TEST_TWIN(BackgroundWriteGuardPicksUpPoolCreatedAfterStartup, ZeroQuota) 
     const auto scheduler = env.Runtime.GetAppData().KqpComputeScheduler;
     env.StartS3(MakeCsv(1));
     NKqp::NScheduler::TSchedulableReadFactory factory(scheduler);
-    auto holder = factory.Get("/Root", "background_write");
+    auto holder = TBackgroundWriteThrottler::TQuota::Acquire(factory, "/Root");
     UNIT_ASSERT(holder);
     if (!ZeroQuota) {
-        UNIT_ASSERT(holder->ForceConsumeQuota(TDuration::MilliSeconds(10)));
+        UNIT_ASSERT(holder.ForceReserve());
     }
     bool retried = false;
     auto uploads = env.Runtime.AddObserver<TEvDataShard::TEvS3UploadRowsRequest>([&](auto& ev) {
         if (!ZeroQuota && ev->Get()->QuotaRetry && !retried) {
             retried = true;
-            holder->ReturnQuota();
+            holder.ReturnQuota(0);
         }
     });
     auto result = env.ProposeAndPlanRestore(shards.front(), tableId, desc);
+    // Both successful and rejected batches release their demand.
+    const auto writeQuery = scheduler->GetReadQuery("/Root", "background_write");
+    UNIT_ASSERT(writeQuery);
+    holder = {};
+    UNIT_ASSERT_VALUES_EQUAL(writeQuery->CpuMaxDemand.load(), 0u);
     if (ZeroQuota) {
         UNIT_ASSERT(!result.GetSuccess());
         UNIT_ASSERT_STRING_CONTAINS(result.GetExplain(), "Zero CPU quota");
@@ -468,8 +475,8 @@ Y_UNIT_TEST(BackgroundWriteCancelledRestoreDropsDelayedRows) {
     const auto desc = env.TableDescription(shards.front(), tableId);
     env.CreateBackgroundWritePool(1);
     NKqp::NScheduler::TSchedulableReadFactory factory(env.Runtime.GetAppData().KqpComputeScheduler);
-    auto holder = factory.Get("/Root", "background_write");
-    UNIT_ASSERT(holder && holder->ForceConsumeQuota(TDuration::MilliSeconds(10)));
+    auto holder = TBackgroundWriteThrottler::TQuota::Acquire(factory, "/Root");
+    UNIT_ASSERT(holder.ForceReserve());
     env.StartS3(MakeCsv(1));
     TBlockEvents<TEvDataShard::TEvS3UploadRowsRequest> delayed(env.Runtime,
         [](const auto& ev) { return ev->Get()->QuotaRetry; });
@@ -477,8 +484,12 @@ Y_UNIT_TEST(BackgroundWriteCancelledRestoreDropsDelayedRows) {
     env.StartRestore(shards.front(), tableId.PathId.OwnerId, txId,
         env.BuildRestoreBody(tableId, desc, 0, 128, txId));
     env.Runtime.WaitFor("restore waiting for quota", [&] { return !delayed.empty(); });
+    const auto writeQuery = env.Runtime.GetAppData().KqpComputeScheduler->GetReadQuery("/Root", "background_write");
+    UNIT_ASSERT(writeQuery);
+    UNIT_ASSERT_VALUES_EQUAL(writeQuery->CpuMaxDemand.load(), 2u);
     env.CancelRestore(shards.front(), tableId, txId);
-    holder->ReturnQuota();
+    UNIT_ASSERT_VALUES_EQUAL(writeQuery->CpuMaxDemand.load(), 1u);
+    holder.ReturnQuota(0);
     delayed.Stop().Unblock();
     env.Runtime.SimulateSleep(TDuration::Seconds(1));
     UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, shards, tableId), EmptyTableState);

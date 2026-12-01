@@ -5,6 +5,7 @@
 #include "datashard__engine_host.h"
 #include "operation.h"
 
+#include "background_write_throttler.h"
 #include <ydb/core/tx/tx_processing.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/library/aclib/user_context.h>
@@ -524,7 +525,11 @@ public:
     void SetScanTask(ui64 id) { ScanTask = id; }
     ui64 GetScanTask() const { return ScanTask; }
 
-    void SetAsyncJobActor(TActorId aid) { AsyncJobActor = aid; }
+    void SetAsyncJobActor(TActorId aid) {
+        AsyncJobActor = aid;
+        RestoreRetryQuota = {};
+    }
+    TBackgroundWriteThrottler::TQuota RestoreRetryQuota;
     TActorId GetAsyncJobActor() const { return AsyncJobActor; }
     void KillAsyncJobActor(const TActorContext& ctx);
 

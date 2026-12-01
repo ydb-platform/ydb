@@ -3,9 +3,10 @@
 
 namespace NKikimr::NDataShard {
 
-TDataShard::TTxS3UploadRows::TTxS3UploadRows(TDataShard* ds, TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev)
+TDataShard::TTxS3UploadRows::TTxS3UploadRows(TDataShard* ds, TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev, TBackgroundWriteThrottler::TGo admission)
     : TBase(ds)
     , TCommonUploadOps(ev, false, false)
+    , Admission(std::move(admission))
 {
     ++Self->DatabaseFreezeLocalWrites;
 }
@@ -14,7 +15,7 @@ bool TDataShard::TTxS3UploadRows::Execute(TTransactionContext& txc, const TActor
     auto& throttler = Self->BackgroundWriteThrottler;
     if (throttler) {
         if (Started) {
-            throttler->ForceBegin();
+            Admission = throttler->ForceBegin();
         } else {
             Admission = throttler->TryBegin();
             if (!std::holds_alternative<TBackgroundWriteThrottler::TGo>(Admission)) {
@@ -26,7 +27,7 @@ bool TDataShard::TTxS3UploadRows::Execute(TTransactionContext& txc, const TActor
     const auto start = GetCycleCountFast();
     Y_DEFER {
         if (throttler) {
-            throttler->End(GetCycleCountFast() - start);
+            std::get<TBackgroundWriteThrottler::TGo>(Admission).Quota.ReturnQuota(GetCycleCountFast() - start);
         }
     };
     auto mvccVersion = Self->GetMvccVersion();

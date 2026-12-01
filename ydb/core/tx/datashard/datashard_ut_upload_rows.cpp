@@ -1,7 +1,9 @@
 #include "defs.h"
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include "datashard_ut_common_kqp.h"
+#include "background_write_throttler.h"
 #include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_read.h>
+#include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
 
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -144,7 +146,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
         auto& runtime = *server->GetRuntime();
         auto sender = runtime.AllocateEdgeActor();
         InitRoot(server, sender);
-        CreateShardedTable(server, sender, "/Root", "table-1", 1, false);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", 1, false);
         const auto scheduler = runtime.GetAppData().KqpComputeScheduler;
         auto execDdl = [&](const TString& sql) {
             auto request = MakeSQLRequest(sql, false);
@@ -165,8 +167,8 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
         execDdl("ALTER RESOURCE POOL background_write SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE = \"1\");");
         runtime.WaitFor("positive write quota", [&] { return scheduler->GetPoolReadLimitMs("/Root", "background_write") == 10; });
         NKqp::NScheduler::TSchedulableReadFactory factory(scheduler);
-        auto holder = factory.Get("/Root", "background_write");
-        UNIT_ASSERT(holder && holder->ForceConsumeQuota(TDuration::MilliSeconds(10)));
+        auto holder = NDataShard::TBackgroundWriteThrottler::TQuota::Acquire(factory, "/Root");
+        UNIT_ASSERT(holder.ForceReserve());
         bool subscribed = false;
         auto responses = runtime.AddObserver<TEvDataShard::TEvUploadRowsResponse>([&](auto& ev) {
             const auto& record = ev->Get()->Record;
@@ -181,11 +183,28 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
         runtime.WaitFor("index upload subscribes to quota", [&] { return subscribed; });
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT(!notified);
-        holder->ReturnQuota();
+        const auto writeQuery = scheduler->GetReadQuery("/Root", "background_write");
+        UNIT_ASSERT(writeQuery);
+        UNIT_ASSERT_VALUES_EQUAL(writeQuery->CpuMaxDemand.load(), 2u);
+        holder.ReturnQuota(0);
         DoWaitUploadTestRows(server, sender, Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT(notified);
+        // Only the test's holder should still contribute demand.
+        UNIT_ASSERT_VALUES_EQUAL(writeQuery->CpuMaxDemand.load(), 1u);
 
-        UNIT_ASSERT(holder->ForceConsumeQuota(TDuration::MilliSeconds(10)));
+        UNIT_ASSERT(holder.ForceReserve());
+        const auto waiter = runtime.AllocateEdgeActor();
+        const auto pipe = runtime.ConnectToPipe(shards.at(0), waiter, 0, NTabletPipe::TClientConfig());
+        auto request = MakeHolder<TEvDataShard::TEvUploadRowsRequest>();
+        request->Record.SetSource(NKikimrTxDataShard::TEvUploadRowsRequest::SOURCE_INDEX_BUILD);
+        request->Record.SetOverloadSubscribe(123);
+        runtime.SendToPipe(pipe, waiter, request.Release());
+        auto blocked = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsResponse>(waiter);
+        UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Record.GetOverloadSubscribed(), 123u);
+        UNIT_ASSERT_VALUES_EQUAL(writeQuery->CpuMaxDemand.load(), 2u);
+        runtime.SendToPipe(pipe, waiter, new TEvDataShard::TEvOverloadUnsubscribe(123));
+        runtime.WaitFor("last index waiter releases its quota", [&] { return writeQuery->CpuMaxDemand.load() == 1; });
+
         subscribed = false;
         notified = false;
         DoStartUploadTestRows(server, sender, "/Root", "/Root/table-1", Ydb::Type::UINT32, TBackoff(0), true);
@@ -194,7 +213,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
         runtime.WaitFor("zero write quota", [&] { return scheduler->GetPoolReadLimitMs("/Root", "background_write") == 0; });
         DoWaitUploadTestRows(server, sender, Ydb::StatusIds::GENERIC_ERROR);
         UNIT_ASSERT(notified);
-        holder->ReturnQuota();
+        holder.ReturnQuota(0);
         bool sawColumnUpload = false;
         auto columns = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](auto& ev) {
             sawColumnUpload = true;

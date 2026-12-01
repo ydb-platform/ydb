@@ -111,9 +111,10 @@ public:
 
 class TDataShard::TTxUploadRows : public TTxDirectBase<TEvDataShard::TEvUploadRowsRequest::TPtr> {
 public:
-    TTxUploadRows(TDataShard* self, TEvDataShard::TEvUploadRowsRequest::TPtr& ev)
+    TTxUploadRows(TDataShard* self, TEvDataShard::TEvUploadRowsRequest::TPtr& ev, TBackgroundWriteThrottler::TGo admission)
         : TTxDirectBase(self, ev)
         , IndexBuild(Ev->Get()->Record.GetSource() == NKikimrTxDataShard::TEvUploadRowsRequest::SOURCE_INDEX_BUILD)
+        , Admission(std::move(admission))
     {}
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
@@ -127,10 +128,10 @@ public:
                 return true;
             }
         } else {
-            throttler->ForceBegin();
+            Admission = throttler->ForceBegin();
         }
         const auto start = GetCycleCountFast();
-        Y_DEFER { throttler->End(GetCycleCountFast() - start); };
+        Y_DEFER { std::get<TBackgroundWriteThrottler::TGo>(Admission).Quota.ReturnQuota(GetCycleCountFast() - start); };
         return TTxDirectBase::Execute(txc, ctx);
     }
 
@@ -336,14 +337,16 @@ void TDataShard::Handle(TEvDataShard::TEvUploadRowsRequest::TPtr& ev, const TAct
     }
 
     if (!MaybeReject<TEvDataShard::TEvUploadRowsResponse, true>(this, ev, ctx, "bulk upsert", TDataShard::ELogThrottlerType::UploadRows_Reject)) {
+        TBackgroundWriteThrottler::TGo admission;
         if (BackgroundWriteThrottler && ev->Get()->Record.GetSource() == NKikimrTxDataShard::TEvUploadRowsRequest::SOURCE_INDEX_BUILD) {
             auto result = BackgroundWriteThrottler->Check();
             if (!std::holds_alternative<TBackgroundWriteThrottler::TGo>(result)) {
                 DeferBackgroundWrite(ev, result, ctx);
                 return;
             }
+            admission = std::get<TBackgroundWriteThrottler::TGo>(std::move(result));
         }
-        Executor()->Execute(new TTxUploadRows(this, ev), ctx);
+        Executor()->Execute(new TTxUploadRows(this, ev, std::move(admission)), ctx);
     }
 }
 
@@ -352,22 +355,26 @@ void TDataShard::Handle(TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev, const TA
         return;
     }
 
+    TBackgroundWriteThrottler::TQuota retryQuota;
     if (ev->Get()->QuotaRetry) {
         auto op = Pipeline.FindOp(ev->Get()->TxId);
         auto* tx = dynamic_cast<TActiveTransaction*>(op.Get());
         if (!tx || tx->GetAsyncJobActor() != ev->Sender) {
             return;
         }
+        retryQuota = std::move(tx->RestoreRetryQuota);
     }
     if (!MaybeReject<TEvDataShard::TEvS3UploadRowsResponse, true>(this, ev, ctx, "s3 bulk upsert", TDataShard::ELogThrottlerType::S3UploadRows_Reject)) {
+        TBackgroundWriteThrottler::TGo admission;
         if (BackgroundWriteThrottler) {
             auto result = BackgroundWriteThrottler->Check();
             if (!std::holds_alternative<TBackgroundWriteThrottler::TGo>(result)) {
                 DeferBackgroundWrite(ev, result, ctx);
                 return;
             }
+            admission = std::get<TBackgroundWriteThrottler::TGo>(std::move(result));
         }
-        Executor()->Execute(new TTxS3UploadRows(this, ev), ctx);
+        Executor()->Execute(new TTxS3UploadRows(this, ev, std::move(admission)), ctx);
     }
 }
 

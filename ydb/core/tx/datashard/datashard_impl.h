@@ -424,7 +424,13 @@ class TDataShard
         struct TEvProgressOperationHistogramScan : public TEventLocal<TEvProgressOperationHistogramScan, EvProgressOperationHistogramScan> {};
 
         struct TEvPeriodicWakeup : public TEventLocal<TEvPeriodicWakeup, EvPeriodicWakeup> {};
-        struct TEvBackgroundWriteWakeup : public TEventLocal<TEvBackgroundWriteWakeup, EvBackgroundWriteWakeup> {};
+        struct TEvBackgroundWriteWakeup : public TEventLocal<TEvBackgroundWriteWakeup, EvBackgroundWriteWakeup> {
+            explicit TEvBackgroundWriteWakeup(ui64 generation)
+                : Generation(generation)
+            {}
+
+            const ui64 Generation;
+        };
 
         struct TEvAdvanceSequencesTimeout
             : public TEventLocal<TEvAdvanceSequencesTimeout, EvAdvanceSequencesTimeout>
@@ -3040,6 +3046,7 @@ private:
     size_t OverloadSubscribersByReason[RejectReasonCount] = { 0 };
 
     void DiscardOverloadSubscribers(TPipeServerInfo& pipeServer);
+    void DecrementOverloadSubscribers(ERejectReason reason);
 
     class TProposeQueue : private TTxProgressIdempotentScalarQueue<TEvPrivate::TEvDelayedProposeTransaction> {
     public:
@@ -3756,7 +3763,8 @@ private:
 
     NKqp::NScheduler::TSchedulableReadFactoryPtr SchedulableReadFactory;
     std::optional<TBackgroundWriteThrottler> BackgroundWriteThrottler;
-    bool BackgroundWriteWakeupPending = false;
+    TBackgroundWriteThrottler::TQuota BackgroundWriteWaitQuota;
+    ui64 BackgroundWriteWakeupGeneration = 0;
 
 public:
     struct TBreakerInfo {

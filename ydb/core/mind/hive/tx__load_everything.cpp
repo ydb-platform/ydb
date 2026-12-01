@@ -1070,7 +1070,7 @@ public:
         for (auto& [dcId, dcInfo] : Self->DataCenters) {
             if (!dcInfo.IsRegistered() && !dcInfo.UpdateScheduled && !dcInfo.Followers.empty()) {
                 dcInfo.UpdateScheduled = true;
-                Self->Schedule(TDuration::Seconds(1), new TEvPrivate::TEvUpdateDataCenterFollowers(dcId));
+                Self->Schedule(Self->GetDataCenterChangeReactionPeriod(), new TEvPrivate::TEvUpdateDataCenterFollowers(dcId));
             }
         }
 

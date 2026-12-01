@@ -432,7 +432,7 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
 
     Y_UNIT_TEST(ShouldReleaseRecordsInTopicOrderWhenLaterIntervalIsAssignedFirst) {
         // given
-        TEnv env;
+        TEnv env(true, ERuntimeMode::Simulated);
         CreateConsistentTable(env);
         TVector<ui64> requested;
         auto observer = env.GetRuntime().AddObserver<NChangeExchange::TEvChangeExchange::TEvRequestRecords>([&](auto& ev) {

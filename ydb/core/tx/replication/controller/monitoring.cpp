@@ -654,8 +654,9 @@ public:
                 S::ProcessedSourceOffsets::TargetId, S::ProcessedSourceOffsets::WorkerId, S::ProcessedSourceOffsets::NextOffset>(db,
                 {"Replication", "Target", "Worker", "Next offset"});
         } else if (TableName == "TxIds") {
-            return ReadTable<S::TxIds, S::TxIds::VersionStep, S::TxIds::VersionTxId, S::TxIds::WriteTxId>(db,
-                {"Version step", "Version tx ID", "Write tx ID"});
+            return ReadTable<S::TxIds, S::TxIds::VersionStep, S::TxIds::VersionTxId, S::TxIds::WriteTxId,
+                S::TxIds::FromVersionStep, S::TxIds::FromVersionTxId>(db,
+                {"Version step", "Version tx ID", "Write tx ID", "From version step", "From version tx ID"});
         } else if (TableName == "SysParams") {
             return ReadTable<S::SysParams, S::SysParams::Id, S::SysParams::IntValue>(db,
                 {"Parameter ID (1 = next replication ID)", "Integer value"});

@@ -1228,17 +1228,26 @@ namespace NKikimr::NBsController {
         }
 
         void UpdateReservation(ui32 groupId, ui32 groupSizeInUnits, TPDiskId previous, TPDiskId next) {
+            auto adjustRackFreeSlots = [&](const TPDiskInfo& pdisk, i32 delta) {
+                if (PDiskSlotTracker && pdisk.Usable) {
+                    PDiskSlotTracker->AdjustFreeSlotsOnRack(pdisk.Location.GetRackId(), delta);
+                }
+            };
             if (previous != TPDiskId()) {
                 auto& pdisk = PDisks.at(previous);
-                pdisk.NumActiveSlots -= pdisk.GetOwnerWeight(groupSizeInUnits);
+                const ui32 slots = pdisk.GetOwnerWeight(groupSizeInUnits);
+                pdisk.NumActiveSlots -= slots;
                 pdisk.NumActiveUnits -= Max(1u, groupSizeInUnits);
                 pdisk.EraseGroup(groupId);
+                adjustRackFreeSlots(pdisk, static_cast<i32>(slots));
             }
             if (next != TPDiskId()) {
                 auto& pdisk = PDisks.at(next);
-                pdisk.NumActiveSlots += pdisk.GetOwnerWeight(groupSizeInUnits);
+                const ui32 slots = pdisk.GetOwnerWeight(groupSizeInUnits);
+                pdisk.NumActiveSlots += slots;
                 pdisk.NumActiveUnits += Max(1u, groupSizeInUnits);
                 pdisk.InsertGroup(groupId);
+                adjustRackFreeSlots(pdisk, -static_cast<i32>(slots));
             }
         }
 

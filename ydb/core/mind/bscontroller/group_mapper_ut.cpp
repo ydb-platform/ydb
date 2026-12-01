@@ -1238,6 +1238,62 @@ Y_UNIT_TEST_SUITE(TGroupMapperTest) {
         UNIT_ASSERT_VALUES_EQUAL(outcome.Group[0][0][0], TPDiskId(2, 1));
     }
 
+    Y_UNIT_TEST(RackFreeSlotsFollowGroupReservations) {
+        const auto geometry = TTestContext::CreateGroupGeometry(TBlobStorageGroupType::ErasureNone, 1, 1, 1);
+        TGroupMapper mapper(geometry, {.PreferLessOccupiedRack = true});
+        TGroupMapper::TPlacementBuilder builder(mapper);
+        const auto firstRack = MakeTestLocation(1);
+        const auto secondRack = MakeTestLocation(2);
+        const TPDiskId firstDisk(1, 1);
+        const TPDiskId secondDisk(2, 1);
+        builder.AddPDisk({
+            .PDiskId = firstDisk,
+            .Location = firstRack,
+            .ExpectedSlotCount = 4,
+            .SlotSizeInUnits = 1,
+            .Operational = true,
+        });
+        builder.AddPDisk({
+            .PDiskId = secondDisk,
+            .Location = secondRack,
+            .ExpectedSlotCount = 4,
+            .SlotSizeInUnits = 1,
+            .Operational = true,
+        });
+        builder.Finish();
+
+        const auto& tracker = mapper.GetPDiskSlotTracker();
+        UNIT_ASSERT_VALUES_EQUAL(tracker.GetFreeSlotsOnRack(firstRack.GetRackId()), 4);
+        UNIT_ASSERT_VALUES_EQUAL(tracker.GetFreeSlotsOnRack(secondRack.GetRackId()), 4);
+
+        TGroupMapperError error;
+        TGroupMapper::TGroupDefinition firstGroup;
+        UNIT_ASSERT_C(mapper.AllocateGroup(1, firstGroup, {}, {}, 2, 0, true, {}, error), error.ErrorMessage);
+        UNIT_ASSERT_EQUAL(firstGroup[0][0][0], firstDisk);
+        UNIT_ASSERT_VALUES_EQUAL(tracker.GetFreeSlotsOnRack(firstRack.GetRackId()), 2);
+        UNIT_ASSERT_VALUES_EQUAL(tracker.GetFreeSlotsOnRack(secondRack.GetRackId()), 4);
+
+        TGroupMapper::TGroupDefinition secondGroup;
+        UNIT_ASSERT_C(mapper.AllocateGroup(2, secondGroup, {}, {}, 2, 0, true, {}, error), error.ErrorMessage);
+        UNIT_ASSERT_EQUAL(secondGroup[0][0][0], secondDisk);
+        UNIT_ASSERT_VALUES_EQUAL(tracker.GetFreeSlotsOnRack(firstRack.GetRackId()), 2);
+        UNIT_ASSERT_VALUES_EQUAL(tracker.GetFreeSlotsOnRack(secondRack.GetRackId()), 2);
+
+        TGroupMapper::TReassignmentRequest request;
+        request.GroupId = 1;
+        request.GroupSizeInUnits = 2;
+        request.VDisks.push_back({
+            .VDiskId = TVDiskIdShort(0, 0, 0),
+            .PDiskId = firstDisk,
+            .Reassignment = TGroupMapper::TReplaceVDiskOnPDisk{secondDisk},
+        });
+        const auto outcome = mapper.AllocateGroupReassignment(request);
+        UNIT_ASSERT_C(outcome.Success, outcome.Error.ErrorMessage);
+        UNIT_ASSERT_EQUAL(outcome.Group[0][0][0], secondDisk);
+        UNIT_ASSERT_VALUES_EQUAL(tracker.GetFreeSlotsOnRack(firstRack.GetRackId()), 4);
+        UNIT_ASSERT_VALUES_EQUAL(tracker.GetFreeSlotsOnRack(secondRack.GetRackId()), 0);
+    }
+
     Y_UNIT_TEST(PlacementBuilderBuildsTrackers) {
         const TPDiskId pdiskId(1, 1);
         const TVSlotId vslotId(pdiskId, 1);

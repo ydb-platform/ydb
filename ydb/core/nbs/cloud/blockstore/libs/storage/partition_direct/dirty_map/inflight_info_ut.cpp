@@ -977,7 +977,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         inflightInfo.ConfirmErase(THostIndex{1});
         inflightInfo.ConfirmErase(THostIndex{2});
         UNIT_ASSERT_VALUES_EQUAL(
-            TInflightInfo::EState::PBufferErasing,
+            TInflightInfo::EState::PBufferFlushed,
             inflightInfo.GetState());
         UNIT_ASSERT_VALUES_EQUAL(
             true,
@@ -1118,8 +1118,8 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             inflightInfo.GetState());
     }
 
-    // In the erasing state, disabling the last non-erased host lets the erase
-    // complete because EraseConfirmed\Disabled == WriteRequested\Disabled.
+    // Disabling the last non-erased host leaves the record flushed: its copy
+    // is covered by the restore barrier, not forgotten on the erase path.
     Y_UNIT_TEST(ShouldWaitForRestoreBarrierWhenDisablingPendingHost)
     {
         TTestReadyQueue readyQueue;
@@ -1140,7 +1140,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         inflightInfo.ConfirmErase(THostIndex{0});
         inflightInfo.ConfirmErase(THostIndex{1});
         UNIT_ASSERT_VALUES_EQUAL(
-            TInflightInfo::EState::PBufferErasing,
+            TInflightInfo::EState::PBufferFlushed,
             inflightInfo.GetState());
 
         // Disable + remove host 2. Its copy is left to the restore barrier:
@@ -1149,7 +1149,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         inflightInfo.UpdateHosts(THostMask::MakeEmpty(), mask, mask);
 
         UNIT_ASSERT_VALUES_EQUAL(
-            TInflightInfo::EState::PBufferErasing,
+            TInflightInfo::EState::PBufferFlushed,
             inflightInfo.GetState());
         UNIT_ASSERT_VALUES_EQUAL("[]", inflightInfo.GetEraseNeeded().Print());
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1489,7 +1489,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         inflightInfo.ConfirmErase(THostIndex{1});
         inflightInfo.ConfirmErase(THostIndex{2});
         UNIT_ASSERT_VALUES_EQUAL(
-            TInflightInfo::EState::PBufferErasing,
+            TInflightInfo::EState::PBufferFlushed,
             inflightInfo.GetState());
         UNIT_ASSERT_VALUES_EQUAL(
             true,

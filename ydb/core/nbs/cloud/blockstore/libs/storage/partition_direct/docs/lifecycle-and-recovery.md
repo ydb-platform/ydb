@@ -76,7 +76,7 @@ The per-record progression is:
 PendingWrite -- write quorum --> Written --> Flushing --> Flushed
 IncompleteWrite -- restored quorum --^                     |
                                                           v
-                                                       Erasing --> Erased
+                                                        Erased
 ```
 
 [TVChunk::DoFlush](../vchunk.cpp) obtains dirty-map hints and creates one

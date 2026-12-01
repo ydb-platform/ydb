@@ -121,6 +121,65 @@ Y_UNIT_TEST(ReplicationConfigWaitsForMinimumPartitionCount) {
     UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedConfigVersion(), 1);
 }
 
+Y_UNIT_TEST(ReplicationConfigSupersedesRejectedSnapshotWithNewestReadyVersion) {
+    for (const bool newestReady : {false, true}) {
+        TTestContext tc;
+        tc.Prepare();
+        tc.Runtime->SetScheduledLimit(10000);
+        PQTabletPrepare({}, {}, tc);
+        SendBalancerUpdate(tc, TBalancerUpdate{
+            .Partitions = {{0, {tc.TabletId, 1}}},
+        });
+        NotifyDatabasePath(tc);
+
+        TProposeCapture captured;
+        InstallProposeCapture(tc, captured);
+        const auto sendConfig = [&](ui64 version, ui32 lifetimeSeconds, bool ready) {
+            auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+            auto* config = request->Record.MutableTabletConfig();
+            config->SetVersion(version);
+            auto* partition = config->AddPartitions();
+            partition->SetPartitionId(0);
+            if (!ready) {
+                partition->AddChildPartitionIds(1);
+            }
+            config->MutablePartitionConfig()->SetLifetimeSeconds(lifetimeSeconds);
+            ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+        };
+
+        sendConfig(1, 7200, true);
+        WaitProposes(tc, captured);
+        // Arrival order must not override source version order. Neither snapshot may interrupt an active request.
+        sendConfig(3, 1800, newestReady);
+        sendConfig(2, 3600, true);
+        DispatchFor(tc);
+        UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+
+        ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
+            new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecError));
+        DispatchFor(tc);
+        tc.Runtime->AdvanceCurrentTime(TDuration::Seconds(2));
+        NotifyDatabasePath(tc);
+        WaitProposes(tc, captured, 2);
+        UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 2u);
+        const auto& prepared = captured.Records.back().GetTransaction().GetModifyScheme()
+            .GetAlterPersQueueGroup().GetPQTabletConfig();
+        const ui64 appliedVersion = newestReady ? 3 : 2;
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedConfigVersion(), appliedVersion);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), newestReady ? 1800 : 3600);
+
+        // Persistence retires the applied snapshot and every older version, including the rejected one.
+        SendBalancerUpdate(tc, TBalancerUpdate{
+            .Partitions = {{0, {tc.TabletId, 1}}},
+            .ReplicatedConfigVersion = appliedVersion,
+        });
+        ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
+            new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+        DispatchFor(tc);
+        UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 2u);
+    }
+}
+
 Y_UNIT_TEST(ReplicationConfigRaisesMaximumBeforePendingSplit) {
     TTestContext tc;
     tc.Prepare();
@@ -138,6 +197,15 @@ Y_UNIT_TEST(ReplicationConfigRaisesMaximumBeforePendingSplit) {
     auto split = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>(0, NKikimrPQ::EScaleStatus::NEED_SPLIT);
     split->Record.SetSplitBoundary("m");
     ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, split.Release());
+    DispatchFor(tc);
+    UNIT_ASSERT(captured.Records.empty());
+
+    // An older blocked snapshot must not hide the newer snapshot's enabling limit.
+    auto blockedRequest = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+    auto* blockedConfig = blockedRequest->Record.MutableTabletConfig();
+    blockedConfig->SetVersion(0);
+    blockedConfig->AddPartitions()->SetPartitionId(1);
+    ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, blockedRequest.Release());
     DispatchFor(tc);
     UNIT_ASSERT(captured.Records.empty());
 

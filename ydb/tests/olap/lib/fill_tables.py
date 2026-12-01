@@ -433,7 +433,7 @@ def main():
     parser.add_argument('--resource-parts', type=int, default=16)
     parser.add_argument('--attempts', type=int, default=3)
     parser.add_argument('--compaction-timeout', type=int, default=3600,
-                        help='Seconds to wait for table compaction (default: 3600)')
+                        help='Seconds to wait for table compaction. Use 0 to skip compaction (default: 3600)')
     parser.add_argument('--datashard-compaction', choices=('sdk', 'legacy'), default='sdk',
                         help='DataShard compaction method (default: sdk)')
     auth = parser.add_mutually_exclusive_group()
@@ -452,8 +452,8 @@ def main():
             if url.scheme not in ('grpc', 'grpcs') or not url.hostname:
                 parser.error(f'Expected a grpc:// or grpcs:// endpoint for {host}')
         static_nodes[host] = endpoint or args.endpoint
-    if args.compaction_timeout <= 0:
-        parser.error('Compaction timeout must be positive')
+    if args.compaction_timeout < 0:
+        parser.error('Compaction timeout must be nonnegative')
     if args.mon_port < 0:
         parser.error('Monitoring port must be nonnegative')
     try:

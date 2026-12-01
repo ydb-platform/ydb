@@ -296,3 +296,24 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
 
     assert observed.get('row', []) == [f'/Root/db/data/{name}' for name in row_names]
     assert observed.get('column', []) == [f'/Root/db/data/{name}' for name in column_names]
+
+
+def test_cli_zero_compaction_timeout_skips_compaction(monkeypatch):
+    import sys
+    from ydb.tests.olap.lib import fill_tables
+
+    monkeypatch.setattr(sys, 'argv', [
+        'fill-tables', '--cli', 'ydb', '--endpoint', 'grpc://localhost:2135', '--database', '/Root/db',
+        '--dataset', '{"workload":"tpch","path":"data"}', '--compaction-timeout', '0',
+    ])
+    monkeypatch.setattr(YdbCluster, 'reset', lambda *args: None)
+    monkeypatch.setattr(TableFiller, '__enter__', lambda self: self)
+    monkeypatch.setattr(TableFiller, '__exit__', lambda *args: None)
+    monkeypatch.setattr(TableFiller, 'init', lambda self, dataset: None)
+    monkeypatch.setattr(TableFiller, '_wait_compaction', lambda *args: pytest.fail('Unexpected compaction'))
+    loaded = []
+    monkeypatch.setattr(TableFiller, '_fill', lambda self, dataset, *args: loaded.append(dataset.path))
+
+    fill_tables.main()
+
+    assert loaded == ['data']

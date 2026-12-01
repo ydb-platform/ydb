@@ -158,15 +158,13 @@ TQueryTraceDescription DescribePhysicalQuery(const NKqpProto::TKqpPhyQuery& quer
         }
     };
     auto noteTableSink = [&](const NKqpProto::TKqpInternalSink& sink) {
-        if (!sink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
+        if (!sink.HasTableSinkSettings()) {
             return;
         }
-        NKikimrKqp::TKqpTableSinkSettings settings;
-        if (sink.GetSettings().UnpackTo(&settings)) {
-            if (const char* verb = GetTableSinkModeVerb(settings.GetType())) {
-                noteWriteVerb(verb);
-                noteTable(writeTable, multiWrite, settings.GetTable().GetPath());
-            }
+        const auto& settings = sink.GetTableSinkSettings();
+        if (const char* verb = GetTableSinkModeVerb(settings.GetType())) {
+            noteWriteVerb(verb);
+            noteTable(writeTable, multiWrite, settings.GetTable().GetPath());
         }
     };
     for (const auto& tx : query.GetTransactions()) {

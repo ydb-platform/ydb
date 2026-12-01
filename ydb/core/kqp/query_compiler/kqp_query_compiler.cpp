@@ -1186,9 +1186,7 @@ private:
                     YDB_LOG_ENSURE(IsTableSink(transformNode.DataSink().Cast<TCoDataSink>().Category()));
 
                     auto* transformProto = stageProto.AddOutputTransforms();
-                    transformProto->MutableInternalSink()->SetType(TString(NYql::KqpTableSinkName));
-
-                    NKikimrKqp::TKqpTableSinkSettings settingsProto;
+                    auto& settingsProto = *transformProto->MutableInternalSink()->MutableTableSinkSettings();
                     auto settings = transformNode.Settings().Maybe<TKqpTableSinkSettings>();
                     YQL_ENSURE(settings, "Unsupported sink type");
 
@@ -1201,7 +1199,6 @@ private:
                     // compilation so New RBO can fall back before any effects.
                     YQL_ENSURE(!settingsProto.GetReturningColumns().empty(),
                         "Returning table sink requires returning-column metadata");
-                    transformProto->MutableInternalSink()->MutableSettings()->PackFrom(settingsProto);
                     transformProto->SetOutputIndex(FromString(TStringBuf(transformNode.Index())));
 
                     const auto inputRowType = transformNode.InputType().Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
@@ -2694,20 +2691,11 @@ private:
         const TStringBuf dataSinkCategory = sink.DataSink().Cast<TCoDataSink>().Category();
         if (dataSinkCategory == KqpTableTruncateSinkName) {
             const auto settings = sink.Settings().Cast<TKqpTableTruncateSettings>();
-            NKikimrKqp::TKqpTableTruncateSettings settingsProto;
-            settingsProto.SetTablePath(settings.TablePath().StringValue());
-            auto& internalSink = *protoSink->MutableInternalSink();
-            internalSink.SetType(TString(KqpTableTruncateSinkName));
-            internalSink.MutableSettings()->PackFrom(settingsProto);
+            protoSink->MutableInternalSink()->MutableTableTruncateSettings()->SetTablePath(settings.TablePath().StringValue());
         } else if (IsTableSink(dataSinkCategory)) {
             auto settings = sink.Settings().Maybe<TKqpTableSinkSettings>();
             YQL_ENSURE(settings, "Unsupported sink type");
-            NKqpProto::TKqpInternalSink& internalSinkProto = *protoSink->MutableInternalSink();
-            internalSinkProto.SetType(TString(NYql::KqpTableSinkName));
-
-            NKikimrKqp::TKqpTableSinkSettings settingsProto;
-            FillKqpSinkSettings(settings.Cast(), settingsProto, tablesMap, stage);
-            internalSinkProto.MutableSettings()->PackFrom(settingsProto);
+            FillKqpSinkSettings(settings.Cast(), *protoSink->MutableInternalSink()->MutableTableSinkSettings(), tablesMap, stage);
         } else {
             // Delegate sink filling to dq integration of specific provider
             const auto provider = TypesCtx.DataSinkMap.find(dataSinkCategory);

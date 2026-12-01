@@ -17,11 +17,10 @@ NKqpProto::TKqpPhyStage& AddStage(NKqpProto::TKqpPhyTx& tx) {
 }
 
 void SetWrite(NKqpProto::TKqpInternalSink* sink, bool olap, bool batch = false) {
-    NKikimrKqp::TKqpTableSinkSettings settings;
-    settings.SetType(NKikimrKqp::TKqpTableSinkSettings::MODE_FILL);
-    settings.SetIsOlap(olap);
-    settings.SetIsBatch(batch);
-    sink->MutableSettings()->PackFrom(settings);
+    auto* settings = sink->MutableTableSinkSettings();
+    settings->SetType(NKikimrKqp::TKqpTableSinkSettings::MODE_FILL);
+    settings->SetIsOlap(olap);
+    settings->SetIsBatch(batch);
 }
 
 } // namespace
@@ -33,9 +32,11 @@ Y_UNIT_TEST_SUITE(KqpPreparedQueryProperties) {
         auto& query = *graph.MutablePreparedQuery()->MutablePhysicalQuery();
         auto& write = AddStage(*query.AddTransactions());
         auto& sink = *write.AddSinks()->MutableInternalSink();
+        SetWrite(&sink, false, true);
         sink.MutableTableSinkSettings()->SetPriority(42);
         sink.MutableTableSinkSettings()->MutableTable()->SetPath("/Root/Write");
         auto& transform = *write.AddOutputTransforms()->MutableInternalSink();
+        SetWrite(&transform, true);
         transform.MutableTableSinkSettings()->AddReturningColumns()->SetName("key");
 
         auto& truncateTx = *query.AddTransactions();
@@ -58,8 +59,11 @@ Y_UNIT_TEST_SUITE(KqpPreparedQueryProperties) {
 
         NKikimrKqp::TQueryPhysicalGraph restored;
         UNIT_ASSERT(restored.ParseFromString(legacyGraph));
-        DecodeLegacyInternalSinks(*restored.MutablePreparedQuery()->MutablePhysicalQuery());
-        UNIT_ASSERT_VALUES_EQUAL(restored.GetPreparedQuery().GetPhysicalQuery().SerializeAsString(), typedQuery);
+        TPreparedQueryHolder holder(new NKikimrKqp::TPreparedQuery(restored.GetPreparedQuery()), nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(holder.GetPhysicalQuery().SerializeAsString(), typedQuery);
+        UNIT_ASSERT(holder.IsBatchQuery());
+        UNIT_ASSERT(holder.GetPhyTx(1)->HasUnsafeTruncate());
+        UNIT_ASSERT_VALUES_EQUAL(holder.GetPhyTx(1)->GetUnsafeTruncate().GetTablePath(), "/Root/Truncate");
     }
 
     Y_UNIT_TEST(FirstTableWriteInQueryAndInStage) {
@@ -171,8 +175,11 @@ Y_UNIT_TEST_SUITE(KqpPreparedQueryProperties) {
         auto proto = std::make_unique<NKikimrKqp::TPreparedQuery>();
         auto& stage = AddStage(*proto->MutablePhysicalQuery()->AddTransactions());
         auto* sink = stage.AddSinks()->MutableInternalSink();
-        SetWrite(sink, false);
+        UNIT_ASSERT(sink->MutableSettings()->PackFrom(NKikimrKqp::TKqpTableSinkSettings{}));
         sink->MutableSettings()->set_value("\xff");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            TPreparedQueryHolder(new NKikimrKqp::TPreparedQuery(*proto), nullptr),
+            yexception, "Failed to unpack table sink settings");
         TPreparedQueryHolder holder(proto.release(), nullptr, /* noFillTables */ true);
         UNIT_ASSERT_EXCEPTION_CONTAINS(holder.GetTableAccess(), yexception, "Incomplete prepared query");
         UNIT_ASSERT_EXCEPTION_CONTAINS(holder.IsBatchQuery(), yexception, "Incomplete prepared query");

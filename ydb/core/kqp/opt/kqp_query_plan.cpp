@@ -1189,28 +1189,23 @@ private:
         if (dataSinkCategory == NYql::KqpTableSinkName) {
             auto settings = sinkLike.Settings().template Cast<TKqpTableSinkSettings>();
 
-            NKikimrKqp::TKqpTableSinkSettings tableSinkSettings;
-            {
-                YDB_LOG_ENSURE(stagePlanNode.StageProto);
-                bool found = false;
-                for (const auto& protoSink : stagePlanNode.StageProto->GetSinks()) {
-                    if (FromString<ui32>(TStringBuf(sinkLike.Index())) == protoSink.GetOutputIndex()
-                            && protoSink.HasInternalSink()
-                            && protoSink.GetInternalSink().GetSettings().UnpackTo(&tableSinkSettings)) {
-                                found = true;
-                                break;
+            YDB_LOG_ENSURE(stagePlanNode.StageProto);
+            const auto outputIndex = FromString<ui32>(TStringBuf(sinkLike.Index()));
+            auto findSettings = [outputIndex](const auto& outputs) -> const NKikimrKqp::TKqpTableSinkSettings* {
+                for (const auto& output : outputs) {
+                    if (output.GetOutputIndex() == outputIndex && output.HasInternalSink()
+                        && output.GetInternalSink().HasTableSinkSettings()) {
+                        return &output.GetInternalSink().GetTableSinkSettings();
                     }
                 }
-                for (const auto& protoTransform : stagePlanNode.StageProto->GetOutputTransforms()) {
-                    if (FromString<ui32>(TStringBuf(sinkLike.Index())) == protoTransform.GetOutputIndex()
-                            && protoTransform.HasInternalSink()
-                            && protoTransform.GetInternalSink().GetSettings().UnpackTo(&tableSinkSettings)) {
-                                found = true;
-                                break;
-                    }
-                }
-                YDB_LOG_ENSURE(found);
+                return nullptr;
+            };
+            const auto* sinkSettings = findSettings(stagePlanNode.StageProto->GetOutputTransforms());
+            if (!sinkSettings) {
+                sinkSettings = findSettings(stagePlanNode.StageProto->GetSinks());
             }
+            YDB_LOG_ENSURE(sinkSettings);
+            const auto& tableSinkSettings = *sinkSettings;
 
             TString tablePath;
             TTableWrite writeInfo;

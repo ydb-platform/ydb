@@ -1,8 +1,8 @@
 #include "external_table_utils.h"
 #include "query_utils.h"
 
+#include <ydb/library/backup/restore_path/restore_path.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
-#include <ydb/public/lib/ydb_cli/dump/path_rewrite/path_rewrite.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
 
 #include <library/cpp/json/json_reader.h>
@@ -100,7 +100,7 @@ bool RewriteDataSourcePath(
         return false;
     }
 
-    dataSourcePath = RewriteAbsolutePath(dataSourcePath, GetDatabase(query), dbRestoreRoot);
+    dataSourcePath = NBackup::RewritePathForRestore(dataSourcePath, GetDatabase(query), dbRestoreRoot);
     return RewriteCreateQuery(query, "DATA_SOURCE = '{}'", dataSourcePath, issues);
 }
 

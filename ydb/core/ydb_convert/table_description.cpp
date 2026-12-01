@@ -28,9 +28,9 @@
 #include <ydb/core/tx/columnshard/engines/scheme/defaults/common/scalar.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc/misc.h>
+#include <ydb/library/backup/restore_path/restore_path.h>
 #include <ydb/library/formats/arrow/protos/accessor.pb.h>
 #include <ydb/library/ydb_issue/proto/issue_id.pb.h>
-#include <ydb/public/lib/ydb_cli/dump/path_rewrite/path_rewrite.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
 #include <library/cpp/protobuf/json/util.h>
@@ -3601,7 +3601,7 @@ bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         for (auto& tier : *tableDesc.MutableTtlSettings()->MutableEnabled()->MutableTiers()) {
             if (tier.HasEvictToExternalStorage()) {
                 auto* storage = tier.MutableEvictToExternalStorage();
-                storage->SetStorage(NYdb::NDump::RewriteAbsolutePath(storage->GetStorage(), sourceDatabase, targetDatabase));
+                storage->SetStorage(NYdb::NBackup::RewritePathForRestore(storage->GetStorage(), sourceDatabase, targetDatabase));
             }
         }
     }

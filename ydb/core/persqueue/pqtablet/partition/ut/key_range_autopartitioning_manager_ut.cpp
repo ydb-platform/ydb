@@ -26,6 +26,11 @@ TSerializedCellVec MakeKey(ui64 value) {
     return TSerializedCellVec(TSerializedCellVec::Serialize(cells));
 }
 
+TSerializedCellVec MakeNullKey() {
+    const TVector<TCell> cells = {TCell()};
+    return TSerializedCellVec(TSerializedCellVec::Serialize(cells));
+}
+
 TSerializedCellVec MakePairKey(std::optional<ui64> first, std::optional<ui64> second) {
     const TVector<TCell> cells = {
         first ? TCell::Make<ui64>(*first) : TCell(),
@@ -136,6 +141,19 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenMedianIsPartition
     SetPartition(MakeRange(100, 300), 1);
     auto manager = CreateManager();
     WriteKeys(*manager, 100, 101, 1024);
+    WriteKeys(*manager, 200, 201, 16);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitFirstPartitionWhenMedianIsAllNull) {
+    // given
+    auto manager = CreateManager();
+    manager->OnWrite("ds1", 1024, 1, MakeNullKey().GetBuffer());
     WriteKeys(*manager, 200, 201, 16);
 
     // when

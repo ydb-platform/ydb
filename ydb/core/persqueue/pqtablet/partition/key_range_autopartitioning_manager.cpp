@@ -52,6 +52,7 @@ public:
     }
 
     void CleanUp() override {
+        WrittenKeys->RemoveOldSketches(TAppData::TimeProvider->Now());
     }
 
     NKikimrPQ::EScaleStatus GetScaleStatus(NKikimrPQ::EScaleStatus) override {

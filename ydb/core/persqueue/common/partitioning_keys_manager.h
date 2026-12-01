@@ -25,9 +25,9 @@ struct TBasicPartitioningKeysManager {
     TKey GetMedianKey(TInstant now);
     bool MoreThanOneKey(TInstant since);
     void Merge(const TBasicPartitioningKeysManager& other);
+    void RemoveOldSketches(TInstant now);
 
 private:
-    void RemoveOldSketches(TInstant now);
     void EnsureSketch(TInstant now);
 
     static constexpr auto DEFAULT_SKETCH_LEVEL_SIZE = 100;

@@ -3,6 +3,7 @@
 #include <ydb/core/scheme/scheme_borders.h>
 #include <ydb/core/scheme/scheme_types_defs.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
 
 namespace NKikimr::NPQ {
@@ -13,6 +14,10 @@ constexpr size_t MaxPartitionKeySize = 1_KB;
 
 bool IsUnbounded(const TMaybe<TSerializedCellVec>& bound) {
     return !bound || bound->GetCells().empty();
+}
+
+bool IsAllNull(TConstArrayRef<TCell> cells) {
+    return AllOf(cells, [](const TCell& cell) { return cell.IsNull(); });
 }
 
 }
@@ -44,7 +49,7 @@ bool TKeyRangePartitionKey::IsInside(const TPartitionKeyRange& range) const {
 }
 
 bool TKeyRangePartitionKey::IsStrictlyInside(const TPartitionKeyRange& range) const {
-    return (IsUnbounded(range.FromBound) || Compare(*range.FromBound) > 0)
+    return (IsUnbounded(range.FromBound) ? !IsAllNull(Key.GetCells()) : Compare(*range.FromBound) > 0)
         && (IsUnbounded(range.ToBound) || Compare(*range.ToBound) < 0);
 }
 

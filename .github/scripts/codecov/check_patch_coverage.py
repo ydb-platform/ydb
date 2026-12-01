@@ -426,6 +426,36 @@ class Totals:
             f"{self.hits}/{self.lines} covered; {self.misses} missed, {self.partials} partial"
         )
 
+    def check_result(self, policy: PatchPolicy) -> dict:
+        if not self.lines:
+            return {"conclusion": "neutral", "output": {
+                "title": "No changed lines measured",
+                "summary": "No changed lines were measured in the uploaded LCOV; the patch target does not apply.",
+            }}
+
+        def display_limit(value: Decimal) -> str:
+            return f"{value:.2f}" if value == round(value, 2) else str(value)
+
+        passed = self.passes(policy.minimum)
+        percent = Decimal(100 * self.hits) / self.lines
+        measured = f"{percent:.2f}"
+        if (Decimal(measured) >= policy.minimum) != passed:
+            # A near miss must not read "80.00% (target 80.00%)" on a red check.
+            measured = str(percent.normalize())
+        limit = f"target {display_limit(policy.target)}%"
+        if policy.tolerance:
+            limit += f", minimum {display_limit(policy.minimum)}%"
+        return {
+            "conclusion": "success" if passed else "failure",
+            "output": {
+                "title": f"{measured}% of changed lines covered ({limit})",
+                "summary": (
+                    f"{self.hits}/{self.lines} measured changed lines covered; "
+                    f"{self.misses} missed, {self.partials} partial.\n\n{policy.description()}"
+                ),
+            },
+        }
+
 
 def check(args: argparse.Namespace) -> int:
     policy = load_patch_policy(args.policy_file, args.flag)
@@ -460,6 +490,14 @@ def check(args: argparse.Namespace) -> int:
                 for path in absent:
                     output.write(f"- {json.dumps(path).replace('<', '&lt;').replace('>', '&gt;')}\n")
                 output.write("\n")
+    if args.check_result:
+        # A low score is a valid measurement. The separate GitHub Check gets
+        # the failing conclusion; the job that produced the result succeeds.
+        try:
+            args.check_result.write_text(json.dumps(totals.check_result(policy)) + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise CoverageError("could not write the patch check result") from exc
+        return 0
     return 0 if totals.passes(policy.minimum) else 1
 
 
@@ -479,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
     check_parser.add_argument("--run-id", type=positive, required=True, help="expected workflow run ID")
     check_parser.add_argument("--changed-lines-file", type=Path, required=True)
     check_parser.add_argument("--policy-file", type=Path, required=True, help="trusted .github/codecov.yml converted to JSON")
+    check_parser.add_argument("--check-result", type=Path, help="write a GitHub Check result as JSON instead of failing below target")
     args = parser.parse_args(argv)
     try:
         if args.command == "collect":

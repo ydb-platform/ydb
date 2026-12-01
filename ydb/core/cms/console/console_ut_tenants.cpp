@@ -9,6 +9,7 @@
 #include <ydb/core/mind/tenant_slot_broker.h>
 #include <ydb/core/mind/tenant_slot_broker_impl.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/core/testlib/tenant_runtime.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -345,38 +346,16 @@ void CheckNotificationRequest(TTenantTestRuntime &runtime, const TString &id, Yd
 }
 
 template <typename TEvent>
-class THeldConsoleEvents : public TVector<typename TEvent::TPtr> {
-public:
-    THeldConsoleEvents(TTenantTestRuntime &runtime,
-                       std::function<bool(const typename TEvent::TPtr&)> condition = {})
-        : Runtime(runtime)
-        , Observer(runtime.AddObserver<TEvent>([this, condition](auto& ev) {
-            // Private event IDs are reused by unrelated actors.
-            if (dynamic_cast<TEvent*>(ev->GetBase()) && (!condition || condition(ev))) {
-                this->emplace_back(std::move(ev));
-            }
-        }))
-    {
-    }
+bool HasEventType(const typename TEvent::TPtr& ev)
+{
+    // Private event IDs are reused by unrelated actors.
+    return ev->HasEvent() && dynamic_cast<const TEvent*>(ev->GetBase());
+}
 
-    THeldConsoleEvents& Stop() {
-        Observer.Remove();
-        return *this;
-    }
-
-    THeldConsoleEvents& Unblock() {
-        Stop();
-        for (auto& ev : *this) {
-            Runtime.Send(ev.Release(), 0, true);
-        }
-        this->clear();
-        return *this;
-    }
-
-private:
-    TTenantTestRuntime& Runtime;
-    TTestActorRuntime::TEventObserverHolder Observer;
-};
+bool IsConsoleCommitResult(const TEvTablet::TEvCommitResult::TPtr& ev)
+{
+    return HasEventType<TEvTablet::TEvCommitResult>(ev) && ev->Get()->TabletID == MakeConsoleID();
+}
 
 void WaitForOperationCompletion(TTenantTestRuntime &runtime, const TString &id,
                                 Ydb::StatusIds::StatusCode code)
@@ -1670,7 +1649,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
         CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
         RestartTenantPool(runtime);
 
-        THeldConsoleEvents<TEvRemoved> removed(runtime);
+        TBlockEvents<TEvRemoved> removed(runtime, HasEventType<TEvRemoved>);
         auto operationId = SendTenantRemovalCommand(runtime, TENANT1_1_NAME);
         runtime.WaitFor("subdomain removal", [&] { return !removed.empty(); });
         auto tenant = removed.front()->Get()->Tenant;
@@ -1685,12 +1664,10 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
 
         // Both notifications pass the handler checks before the first cleanup
         // commits. The second transaction must revalidate the state at Execute.
-        THeldConsoleEvents<TEvTablet::TEvCommitResult> commits(runtime, [](const auto& ev) {
-            return ev->Get()->TabletID == MakeConsoleID();
-        });
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, IsConsoleCommitResult);
         size_t notifications = 0;
         auto observer = runtime.AddObserver<TEvRemoved>([&](auto&& ev) {
-            if (dynamic_cast<TEvRemoved*>(ev->GetBase())) {
+            if (HasEventType<TEvRemoved>(ev)) {
                 ++notifications;
             }
         });
@@ -1738,12 +1715,12 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
             runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie));
             ev.Reset();
         });
-        THeldConsoleEvents<TEvShrinking> shrinking(runtime);
+        TBlockEvents<TEvShrinking> shrinking(runtime, HasEventType<TEvShrinking>);
         CheckAlterTenantPools(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1, 2}}, false);
         runtime.WaitFor("pool shrink started", [&] { return !shrinking.empty(); });
         auto console = shrinking.front()->Recipient;
 
-        THeldConsoleEvents<TEvDecommitted> decommitted(runtime);
+        TBlockEvents<TEvDecommitted> decommitted(runtime, HasEventType<TEvDecommitted>);
         if (finishShrinking) {
             shrinking.Stop().Unblock();
             CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
@@ -1769,9 +1746,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
                               Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 1, 2}}, {});
         }
 
-        THeldConsoleEvents<TEvTablet::TEvCommitResult> commits(runtime, [](const auto& ev) {
-            return ev->Get()->TabletID == MakeConsoleID();
-        });
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, IsConsoleCommitResult);
         size_t removalRequests = 0;
         auto observer = runtime.AddObserver<TEvConsole::TEvRemoveTenantRequest>([&](auto&&) { ++removalRequests; });
         auto request = std::make_unique<TEvConsole::TEvRemoveTenantRequest>();
@@ -1791,7 +1766,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
             runtime.WaitFor("tenant removal commit", [&] { return !commits.empty(); });
             size_t shrinkNotifications = 0;
             auto shrinkObserver = runtime.AddObserver<TEvShrinking>([&](auto&& ev) {
-                if (dynamic_cast<TEvShrinking*>(ev->GetBase())) {
+                if (HasEventType<TEvShrinking>(ev)) {
                     ++shrinkNotifications;
                 }
             });

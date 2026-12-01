@@ -299,12 +299,10 @@ public:
             return result;
         }
 
-        if (Memory && externalMemory + elasticMemory) {
-            Memory->IncreaseDemand(externalMemory + elasticMemory);
-        }
         ExecutionUnits.fetch_add(executionUnits);
         ExternalMemory.fetch_add(externalMemory);
         ElasticMemory.fetch_add(elasticMemory);
+        PublishDemand();
         Allocated(externalMemory);
         Tx->Counters->RmExternalMemory->Add(externalMemory);
         return result;
@@ -323,9 +321,7 @@ public:
             Tx->TxId, executionUnits, prevUnits, externalMemory, prevExternal, elasticMemory, prevElastic);
 
         DecreaseUsage(externalMemory);
-        if (Memory && externalMemory + elasticMemory) {
-            Memory->DecreaseDemand(externalMemory + elasticMemory);
-        }
+        PublishDemand();
         Tx->Counters->RmExternalMemory->Sub(externalMemory);
         if (executionUnits) {
             Tx->ResourceManager->FreeResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
@@ -333,15 +329,14 @@ public:
     }
 
     void IncreaseDemand(ui64 bytes) override {
-        if (Memory) {
-            Memory->IncreaseDemand(bytes);
-        }
+        ExtraDemand += bytes;
+        PublishDemand();
     }
 
     void DecreaseDemand(ui64 bytes) override {
-        if (Memory) {
-            Memory->DecreaseDemand(bytes);
-        }
+        [[maybe_unused]] const auto previous = ExtraDemand.fetch_sub(bytes);
+        Y_DEBUG_ABORT_UNLESS(previous >= bytes);
+        PublishDemand();
     }
 
     const TIntrusivePtr<NRm::TTxState>& GetTx() const override {
@@ -440,6 +435,14 @@ public:
     }
 
 private:
+    void PublishDemand() {
+        if (Memory) {
+            // Serialize read + publish: a delayed publisher must not overwrite a newer value.
+            std::lock_guard lock(PublishDemandMutex);
+            Memory->SetDemand(ExternalMemory.load() + ElasticMemory.load() + ExtraDemand.load());
+        }
+    }
+
     bool TryIncreaseUsage(ui64 bytes, bool isOptional) {
         return !Memory || Memory->TryIncreaseUsage(bytes, isOptional);
     }
@@ -503,6 +506,8 @@ private:
     std::atomic<ui64> ExecutionUnits = 0;
     std::atomic<ui64> ExternalMemory = 0;
     std::atomic<ui64> ElasticMemory = 0;
+    std::atomic<ui64> ExtraDemand = 0;
+    std::mutex PublishDemandMutex;
     // Memory + ExternalMemory
     std::atomic<ui64> AllocatedMemory = 0;
     std::atomic<ui64> MaxAllocatedMemory = 0;

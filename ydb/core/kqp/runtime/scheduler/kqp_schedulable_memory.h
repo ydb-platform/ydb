@@ -2,6 +2,8 @@
 
 #include "fwd.h"
 
+#include <util/system/spinlock.h>
+
 #include <variant>
 
 namespace NKikimr::NKqp::NScheduler {
@@ -21,6 +23,7 @@ public:
     // Without the query - for the cheap accounting of the default pool, which may have no query nodes.
     // Then the fair-share of the pool isn't checked, only the total limit.
     explicit TSchedulableMemory(const NHdrf::NDynamic::TPoolPtr& pool, double elasticMemoryPercent = 100);
+    ~TSchedulableMemory();
 
     // Refused when the memory doesn't fit into the fair-shares or the total limit; the optional
     // memory - into their elastic parts.
@@ -30,9 +33,8 @@ public:
     // Increases the usage unconditionally - may exceed any limit.
     void IncreaseUsage(ui64 bytes);
 
-    // The expected memory - accounted for the leaf and for the root (its live total).
-    void IncreaseDemand(ui64 bytes);
-    void DecreaseDemand(ui64 bytes);
+    // Absolute expected memory of this consumer. Multiple consumers can share one leaf.
+    void SetDemand(ui64 bytes);
 
     // The least memory left in the elastic parts of the fair-shares and the node limit.
     // Negative on overuse, |value| is the overuse.
@@ -55,6 +57,8 @@ private:
     NHdrf::NDynamic::TPool* const Pool;
     NHdrf::NDynamic::TRoot* const Root; // owned by the scheduler, which outlives any tx
     const double ElasticMemoryPercent;
+    TAdaptiveLock DemandLock;
+    ui64 Demand = 0; // protected by DemandLock
 };
 
 using TSchedulableMemoryPtr = std::shared_ptr<TSchedulableMemory>;

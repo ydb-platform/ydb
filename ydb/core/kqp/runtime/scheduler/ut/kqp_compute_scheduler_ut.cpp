@@ -3594,21 +3594,21 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto read = scheduler->GetReadQuery("db1", "pool1");
         TSchedulableMemory memory1(first);
         TSchedulableMemory memory2(second);
-        memory1.IncreaseDemand(500);
-        memory2.IncreaseDemand(100);
+        memory1.SetDemand(500);
+        memory2.SetDemand(100);
 
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(first->GetSnapshot()->MemoryFairShare, 500);
         UNIT_ASSERT_VALUES_EQUAL(second->GetSnapshot()->MemoryFairShare, 100);
         UNIT_ASSERT_VALUES_EQUAL(read->GetSnapshot()->MemoryFairShare, 0);
 
-        memory1.DecreaseDemand(350);
+        memory1.SetDemand(150);
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(first->GetSnapshot()->MemoryFairShare, 325);
         UNIT_ASSERT_VALUES_EQUAL(second->GetSnapshot()->MemoryFairShare, 275);
         UNIT_ASSERT_VALUES_EQUAL(read->GetSnapshot()->MemoryFairShare, 0);
-        memory1.DecreaseDemand(150);
-        memory2.DecreaseDemand(100);
+        memory1.SetDemand(0);
+        memory2.SetDemand(0);
     }
 
     Y_UNIT_TEST(MemoryDemandIsSummedUp) {
@@ -3626,9 +3626,15 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         TSchedulableMemory memory2(query2);
         TSchedulableMemory defaultMemory(scheduler->GetOrCreateMemoryPool("db1", ""));
 
-        memory1.IncreaseDemand(100);
-        memory2.IncreaseDemand(200);
-        defaultMemory.IncreaseDemand(50);
+        memory1.SetDemand(100);
+        memory2.SetDemand(200);
+        defaultMemory.SetDemand(50);
+        defaultMemory.SetDemand(50);
+        {
+            TSchedulableMemory other(scheduler->GetOrCreateMemoryPool("db1", ""));
+            other.SetDemand(2'000);
+            UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 2'350);
+        }
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 350);
 
         scheduler->UpdateFairShare();
@@ -3637,9 +3643,11 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->MemoryDemand, 300);
         UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->GetParent()->MemoryDemand, 300);
 
-        memory1.DecreaseDemand(100);
-        memory2.DecreaseDemand(200);
-        defaultMemory.DecreaseDemand(50);
+        UNIT_ASSERT(scheduler->RemoveQuery(1));
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 250);
+        memory1.SetDemand(0);
+        memory2.SetDemand(0);
+        defaultMemory.SetDemand(0);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     }
 

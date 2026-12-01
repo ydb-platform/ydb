@@ -500,20 +500,19 @@ public:
                 ProcessResultRow(batch, resultRow, resultStats, result.ShardId, result.ReadResult->Get()->Record.HasStats());
             }
 
-            if (result.UnprocessedResultRow == result.ReadResult->Get()->GetRowsCount()) {
-                if (result.ReadResult->Get()->Record.GetFinished()) {
-                    // delete finished read
-                    auto it = ReadStateByReadId.find(result.ReadResult->Get()->Record.GetReadId());
-                    if (it->second.CacheKey.has_value()) {
-                        auto entryIt = CacheKeysMap.find(it->second.CacheKey.value());
-                        YQL_ENSURE(entryIt != CacheKeysMap.end());
-                        auto& entry = entryIt->second;
+            auto it = ReadStateByReadId.find(result.ReadResult->Get()->Record.GetReadId());
+            if (it != ReadStateByReadId.end()) {
+                if (it->second.CacheKey.has_value()) {
+                    auto entryIt = CacheKeysMap.find(it->second.CacheKey.value());
+                    YQL_ENSURE(entryIt != CacheKeysMap.end());
+                    auto& entry = entryIt->second;
+                    for (ui32 idx = 0; idx < result.ReadResult->Get()->GetRowsCount(); idx++) {
+                        const auto row = result.ReadResult->Get()->GetCells(idx);
+                        const TCell cacheRow[2] = {row[VectorCacheIdColumn], row[VectorCacheCentroidColumn]};
+                        entry.Batch.Append(TConstArrayRef<TCell>(cacheRow, 2));
+                    }
+                    if (result.ReadResult->Get()->Record.GetFinished()) {
                         entry.PendingReads--;
-                        for(ui32 idx = 0; idx < result.ReadResult->Get()->GetRowsCount(); idx++) {
-                            const auto row = result.ReadResult->Get()->GetCells(idx);
-                            const TCell cacheRow[2] = {row[VectorCacheIdColumn], row[VectorCacheCentroidColumn]};
-                            entry.Batch.Append(TConstArrayRef<TCell>(cacheRow, 2));
-                        }
                         if (entry.PendingReads == 0) {
                             auto ptr = MakeIntrusive<TEvKqp::TCachedLevelTableData>();
                             ptr->BatchRows = std::move(entry.Batch);
@@ -521,13 +520,14 @@ public:
                             CacheKeysMap.erase(entryIt);
                         }
                     }
-
+                }
+                if (result.ReadResult->Get()->Record.GetFinished()) {
+                    // delete finished read
                     ReadStateByReadId.erase(it);
                 }
-
-                ReadResults.front().Untrack(&TypeEnv.GetAllocator().Ref());
-                ReadResults.pop_front();
             }
+            ReadResults.front().Untrack(&TypeEnv.GetAllocator().Ref());
+            ReadResults.pop_front();
         }
 
         return resultStats;

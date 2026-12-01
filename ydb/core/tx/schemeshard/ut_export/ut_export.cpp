@@ -14,6 +14,8 @@
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 #include <ydb/core/grpc_services/rpc_export_base.h>
 #include <ydb/core/kesus/tablet/events.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/metering/metering.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -35,6 +37,7 @@
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
 #include <ydb/public/lib/value/value.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 
@@ -54,6 +57,9 @@
 #include <util/string/cast.h>
 #include <util/string/printf.h>
 #include <util/system/env.h>
+
+#include <array>
+#include <initializer_list>
 
 using namespace NSchemeShardUT_Private;
 using namespace NKikimr::NWrappers::NTestHelpers;
@@ -2873,14 +2879,47 @@ partitioning_settings {
             UNIT_ASSERT(!expression.GetNeedsValidation());
         }
 
-        UNIT_ASSERT_VALUES_EQUAL(description.TablePartitionsSize(), 1);
-        const auto row = ReadTable(Runtime(), description.GetTablePartitions(0).GetDatashardId(),
-            "Restored", {"key"}, {"key", "a", "stored_value"});
-        const auto rows = NClient::TValue::Create(row)["Result"]["List"];
-        UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["key"]), 4);
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["a"]), 7);
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["stored_value"]), 42);
+        const auto execute = [&](const TString& sql) {
+            using NKikimr::NKqp::TEvKqp;
+            const auto sender = Runtime().AllocateEdgeActor();
+            auto event = MakeHolder<TEvKqp::TEvQueryRequest>();
+            auto& request = *event->Record.MutableRequest();
+            request.SetDatabase("/MyRoot");
+            request.SetQuery(sql);
+            request.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+            request.SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
+            request.SetUsePublicResponseDataFormat(true);
+            request.MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
+            request.MutableTxControl()->set_commit_tx(true);
+            const auto proxy = NKikimr::NKqp::MakeKqpProxyID(Runtime().GetNodeId());
+            Runtime().Send(new IEventHandle(proxy, sender, event.Release()), 0, true);
+            auto response = Runtime().GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
+            auto& record = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(record.GetYdbStatus(), Ydb::StatusIds::SUCCESS, sql << '\n' << record.DebugString());
+            return std::move(*record.MutableResponse());
+        };
+
+        const auto checkRows = [&](std::initializer_list<std::array<i32, 4>> expected) {
+            const auto response = execute("SELECT key, a, stored_value, virtual_value FROM `/MyRoot/Restored` ORDER BY key;");
+            UNIT_ASSERT_VALUES_EQUAL(response.YdbResultsSize(), 1);
+            const NYdb::TResultSet result(response.GetYdbResults(0));
+            NYdb::TResultSetParser parser(result);
+            for (const auto& [key, a, stored, computed] : expected) {
+                UNIT_ASSERT_C(parser.TryNextRow(), "Missing restored row for key " << key);
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("key").GetOptionalInt32().value(), key);
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("a").GetOptionalInt32().value(), a);
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("stored_value").GetOptionalInt32().value(), stored);
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("virtual_value").GetOptionalInt32().value(), computed);
+            }
+            UNIT_ASSERT(!parser.TryNextRow());
+        };
+
+        checkRows({{4, 7, 42, 11}});
+        execute(R"(
+            UPDATE `/MyRoot/Restored` SET a = 9 WHERE key = 4;
+            INSERT INTO `/MyRoot/Restored` (key, a) VALUES (5, 20);
+        )");
+        checkRows({{4, 9, 10, 13}, {5, 20, 21, 25}});
     }
 
     Y_UNIT_TEST(ShouldRejectImportWithInvalidGeneratedExpression) {

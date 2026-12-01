@@ -176,13 +176,12 @@ public:
     // unconfirmed, so the restore barrier finishes the record.
     void DiscardBelowQuorum(THostMask allHosts);
 
-    // Transitions a pending write to the written state once a quorum of
-    // PBuffers confirmed it. `writeAnswered` are the hosts with no write
-    // request left in flight.
+    // Transitions a pending write (see the byteCount-only constructor) to the
+    // written state once a quorum of PBuffers confirmed it.
     void OnWritten(
         THostMask writeRequested,
         THostMask writeConfirmed,
-        THostMask writeAnswered);
+        THostMask hostsWithAllWritesAnswered);
 
     // The quorum was not reached and the client got an error. Confirmed
     // copies still have to be erased. A host that did not confirm is
@@ -190,11 +189,13 @@ public:
     void OnWriteWithoutQuorum(
         THostMask writeRequested,
         THostMask writeConfirmed,
-        THostMask writeAnswered);
+        THostMask hostsWithAllWritesAnswered);
 
     // Answers that came after the client had been replied to. A belated
     // success confirms the host, and only then is it erased.
-    void OnBelatedWrite(THostMask completed, THostMask failed);
+    void OnBelatedWrite(
+        THostMask hostsWithSuccessfulWrites,
+        THostMask hostsWithAllWritesAnswered);
 
     [[nodiscard]] EState GetState() const;
 
@@ -283,7 +284,8 @@ private:
     THostMask Disabled;
     THostMask WriteRequested;
     THostMask WriteConfirmed;
-    THostMask WriteAnswered;
+    // Hosts whose direct and indirect write requests have all answered.
+    THostMask HostsWithAllWritesAnswered;
     THostMask FlushRequested;
     THostMask FlushConfirmed;
     THostMask EraseRequested;

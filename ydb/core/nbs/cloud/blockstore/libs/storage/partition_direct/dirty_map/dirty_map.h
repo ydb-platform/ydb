@@ -70,17 +70,7 @@ public:
         TBlockRange16 range,
         THostMask requested,
         THostMask confirmed,
-        THostMask answered);
-    // Every requested host has already answered.
-    void WriteFinished(
-        TPBufferKey pBufferKey,
-        TBlockRange16 range,
-        THostMask requested,
-        THostMask confirmed);
-    void OnBelatedWrite(
-        TPBufferKey pBufferKey,
-        THostMask completed,
-        THostMask failed);
+        THostMask hostsWithAllWritesAnswered);
     void FlushFinished(
         THostRoute route,
         const TVector<TPBufferKey>& flushOk,
@@ -89,6 +79,12 @@ public:
         THostIndex host,
         const TVector<TPBufferKey>& eraseOk,
         const TVector<TPBufferKey>& eraseFailed);
+
+    // Confirms belated successes and completes the writes of a tracked record.
+    void OnBelatedWrite(
+        TPBufferKey pBufferKey,
+        THostMask hostsWithSuccessfulWrites,
+        THostMask hostsWithAllWritesAnswered);
 
     // Sets the readable prefix of one DDisk for tests.
     void SetReadablePrefixDebugOnly(THostIndex host, ui64 bytesOffset);

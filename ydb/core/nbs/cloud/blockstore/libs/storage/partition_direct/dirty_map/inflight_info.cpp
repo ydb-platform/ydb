@@ -36,7 +36,7 @@ TInflightInfo::TInflightInfo(TInflightInfo&& other) noexcept
     , Disabled(other.Disabled)
     , WriteRequested(other.WriteRequested)
     , WriteConfirmed(other.WriteConfirmed)
-    , WriteAnswered(other.WriteAnswered)
+    , HostsWithAllWritesAnswered(other.HostsWithAllWritesAnswered)
     , FlushRequested(other.FlushRequested)
     , FlushConfirmed(other.FlushConfirmed)
     , EraseRequested(other.EraseRequested)
@@ -72,7 +72,7 @@ void TInflightInfo::RestorePBuffer(THostIndex host)
 
     WriteRequested.Set(host);
     WriteConfirmed.Set(host);
-    WriteAnswered.Set(host);
+    HostsWithAllWritesAnswered.Set(host);
 
     ApplyBytes(host, IReadyQueue::EPBufferCounter::Total, true);
 
@@ -112,17 +112,18 @@ void TInflightInfo::DiscardBelowQuorum(THostMask allHosts)
 void TInflightInfo::OnWritten(
     THostMask writeRequested,
     THostMask writeConfirmed,
-    THostMask writeAnswered)
+    THostMask hostsWithAllWritesAnswered)
 {
     Y_ABORT_UNLESS(State == EState::PBufferPendingWrite);
     Y_ABORT_UNLESS(WriteConfirmed.Count() == 0);
     Y_ABORT_UNLESS(writeConfirmed.Count() >= QuorumDirectBlockGroupHostCount);
-    Y_ABORT_UNLESS(writeAnswered.Exclude(writeRequested).Empty());
+
     Y_ABORT_UNLESS(writeConfirmed.Exclude(writeRequested).Empty());
+    Y_ABORT_UNLESS(hostsWithAllWritesAnswered.Exclude(writeRequested).Empty());
 
     WriteRequested = writeRequested;
     WriteConfirmed = writeConfirmed;
-    WriteAnswered = writeAnswered;
+    HostsWithAllWritesAnswered = hostsWithAllWritesAnswered;
     SetState(EState::PBufferWritten);
 
     ApplyBytes(WriteRequested, IReadyQueue::EPBufferCounter::Total, true);
@@ -132,17 +133,17 @@ void TInflightInfo::OnWritten(
 void TInflightInfo::OnWriteWithoutQuorum(
     THostMask writeRequested,
     THostMask writeConfirmed,
-    THostMask writeAnswered)
+    THostMask hostsWithAllWritesAnswered)
 {
     Y_ABORT_UNLESS(State == EState::PBufferPendingWrite);
     Y_ABORT_UNLESS(WriteConfirmed.Count() == 0);
     Y_ABORT_UNLESS(writeConfirmed.Count() < QuorumDirectBlockGroupHostCount);
-    Y_ABORT_UNLESS(writeAnswered.Exclude(writeRequested).Empty());
+    Y_ABORT_UNLESS(hostsWithAllWritesAnswered.Exclude(writeRequested).Empty());
     Y_ABORT_UNLESS(writeConfirmed.Exclude(writeRequested).Empty());
 
     WriteRequested = writeRequested;
     WriteConfirmed = writeConfirmed;
-    WriteAnswered = writeAnswered;
+    HostsWithAllWritesAnswered = hostsWithAllWritesAnswered;
     SetState(EState::PBufferDiscarded);
 
     ApplyBytes(WriteRequested, IReadyQueue::EPBufferCounter::Total, true);
@@ -150,15 +151,18 @@ void TInflightInfo::OnWriteWithoutQuorum(
     MaybeQueryErase();
 }
 
-void TInflightInfo::OnBelatedWrite(THostMask completed, THostMask failed)
+void TInflightInfo::OnBelatedWrite(
+    THostMask hostsWithSuccessfulWrites,
+    THostMask hostsWithAllWritesAnswered)
 {
-    const auto answered = completed.Include(failed);
-    Y_ABORT_UNLESS(completed.LogicalAnd(failed).Empty());
-    Y_ABORT_UNLESS(answered.Exclude(WriteRequested).Empty());
+    Y_ABORT_UNLESS(
+        hostsWithSuccessfulWrites.Exclude(hostsWithAllWritesAnswered).Empty());
+    Y_ABORT_UNLESS(hostsWithAllWritesAnswered.Exclude(WriteRequested).Empty());
     Y_ABORT_UNLESS(State != EState::PBufferErased);
 
-    WriteConfirmed = WriteConfirmed.Include(completed);
-    WriteAnswered = WriteAnswered.Include(answered);
+    WriteConfirmed = WriteConfirmed.Union(hostsWithSuccessfulWrites);
+    HostsWithAllWritesAnswered =
+        HostsWithAllWritesAnswered.Union(hostsWithAllWritesAnswered);
 
     MaybeAdvanceToErased();
     MaybeQueryErase();
@@ -283,7 +287,7 @@ void TInflightInfo::RequestErase(THostIndex host)
 {
     Y_ABORT_UNLESS(CanErase());
     Y_ABORT_UNLESS(WriteConfirmed.Get(host));
-    Y_ABORT_UNLESS(WriteAnswered.Get(host));
+    Y_ABORT_UNLESS(HostsWithAllWritesAnswered.Get(host));
     Y_ABORT_UNLESS(!EraseRequested.Get(host));
     Y_ABORT_UNLESS(!EraseConfirmed.Get(host));
     Y_ABORT_UNLESS(PBuffersLockCount == 0);
@@ -322,7 +326,7 @@ void TInflightInfo::EraseFailed(THostIndex host)
 THostMask TInflightInfo::GetEraseNeeded() const
 {
     // An unconfirmed host is finished by the restore barrier, not by erase.
-    return WriteConfirmed.LogicalAnd(WriteAnswered)
+    return WriteConfirmed.LogicalAnd(HostsWithAllWritesAnswered)
         .Exclude(Disabled)
         .Exclude(EraseRequested)
         .Exclude(EraseConfirmed);
@@ -378,17 +382,17 @@ void TInflightInfo::UpdateHosts(
         case EState::PBufferIncompleteWrite:
         case EState::PBufferWritten: {
             // Just update DesiredDDisks and Disabled.
-            DesiredDDisks = DesiredDDisks.Include(added).Exclude(removed);
+            DesiredDDisks = DesiredDDisks.Union(added).Exclude(removed);
             Disabled = disabled;
             break;
         }
         case EState::PBufferFlushing: {
             // Just update DesiredDDisks and Disabled.
-            const auto unavailableDDisks = disabled.Include(removed);
+            const auto unavailableDDisks = disabled.Union(removed);
             const auto droppedFlushes =
                 GetInflightFlushes().LogicalAnd(unavailableDDisks);
 
-            DesiredDDisks = DesiredDDisks.Include(added).Exclude(removed);
+            DesiredDDisks = DesiredDDisks.Union(added).Exclude(removed);
             Disabled = disabled;
             FlushRequested = FlushRequested.Exclude(unavailableDDisks);
             FlushConfirmed = FlushConfirmed.Exclude(removed);
@@ -474,7 +478,7 @@ TString TInflightInfo::DebugPrint(TInstant now) const
            << ", dd:" << DesiredDDisks.Print() << ", d:" << Disabled.Print()
            << ", wr:" << WriteRequested.Print()
            << ", wc:" << WriteConfirmed.Print()
-           << ", wa:" << WriteAnswered.Print()
+           << ", wa:" << HostsWithAllWritesAnswered.Print()
            << ", fr:" << FlushRequested.Print()
            << ", fc:" << FlushConfirmed.Print()
            << ", er:" << EraseRequested.Print()
@@ -560,9 +564,9 @@ void TInflightInfo::SetState(EState newState)
 void TInflightInfo::CheckInvariants() const
 {
     Y_ABORT_UNLESS(WriteConfirmed.Exclude(WriteRequested).Empty());
-    Y_ABORT_UNLESS(WriteAnswered.Exclude(WriteRequested).Empty());
+    Y_ABORT_UNLESS(HostsWithAllWritesAnswered.Exclude(WriteRequested).Empty());
     Y_ABORT_UNLESS(EraseRequested.Exclude(WriteConfirmed).Empty());
-    Y_ABORT_UNLESS(EraseRequested.Exclude(WriteAnswered).Empty());
+    Y_ABORT_UNLESS(EraseRequested.Exclude(HostsWithAllWritesAnswered).Empty());
     Y_ABORT_UNLESS(
         FlushConfirmed.Exclude(Disabled).Exclude(FlushRequested).Empty());
     Y_ABORT_UNLESS(
@@ -617,9 +621,10 @@ void TInflightInfo::CheckInvariants() const
             // finished by the restore barrier, so neither an answer nor an
             // erase is required from them.
             const THostMask excused =
-                Disabled.Include(HostsWithUnconfirmedWrite());
-            Y_ABORT_UNLESS(
-                WriteRequested.Exclude(excused).Exclude(WriteAnswered).Empty());
+                Disabled.Union(HostsWithUnconfirmedWrite());
+            Y_ABORT_UNLESS(WriteRequested.Exclude(excused)
+                               .Exclude(HostsWithAllWritesAnswered)
+                               .Empty());
             Y_ABORT_UNLESS(WriteRequested.Exclude(excused)
                                .Exclude(EraseConfirmed)
                                .Empty());

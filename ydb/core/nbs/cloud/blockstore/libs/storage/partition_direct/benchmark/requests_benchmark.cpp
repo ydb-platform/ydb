@@ -134,6 +134,7 @@ void InitFixture(TWriteRequestTestFixture& f)
         MakeKey(100),
         TBlockRange16::WithLength(20, 10),
         f.VChunkConfig.GetDesiredPBuffers(),
+        f.VChunkConfig.GetDesiredPBuffers(),
         f.VChunkConfig.GetDesiredPBuffers());
 }
 
@@ -334,7 +335,8 @@ static void BM_RestoreRequestExecutorCreation(benchmark::State& state)
 
         auto executor = std::make_shared<TRestoreRequestExecutor>(
             fixture.Runtime->GetActorSystem(0),
-            fixture.DirectBlockGroup);
+            fixture.DirectBlockGroup,
+            THostMask::MakeAll(fixture.VChunkConfig.GetHostCount()));
         auto* executorPtr = &executor;
         benchmark::DoNotOptimize(executorPtr);
         previous = std::move(executor);

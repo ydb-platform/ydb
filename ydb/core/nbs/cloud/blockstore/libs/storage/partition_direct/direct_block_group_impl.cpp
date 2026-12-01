@@ -936,13 +936,18 @@ void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
         const bool isCoordinator = coordinatorHostIndex == *hostIndex;
         coordinatorFound = coordinatorFound || isCoordinator;
 
-        OnResponse(
-            *hostIndex,
-            executionTime,
-            isCoordinator ? EOperation::WriteToManyPBuffers
-                          : EOperation::WriteToPBuffer,
-            isCoordinator,
-            error);
+        // Only the coordinator's health is affected by indirect undelivery.
+        if (isCoordinator || !HasError(error) ||
+            !error.GetMessage().Contains(UndeliveryErrorMessage))
+        {
+            OnResponse(
+                *hostIndex,
+                executionTime,
+                isCoordinator ? EOperation::WriteToManyPBuffers
+                              : EOperation::WriteToPBuffer,
+                isCoordinator,
+                error);
+        }
 
         dbgResponse.Responses.push_back(
             {.HostIndex = *hostIndex, .Error = std::move(error)});
@@ -1989,9 +1994,17 @@ TString TDirectBlockGroup::ValidateRemoveHost(THostIndex hostIndex) const
 void TDirectBlockGroup::DoListPBuffers()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    THostMask hostsToList;
+    for (THostIndex host = 0; host < Connections.GetSlotCount(); ++host) {
+        if (!Connections.IsSlotDead(host)) {
+            hostsToList.Set(host);
+        }
+    }
+
     auto restoreExecutor = std::make_shared<TRestoreRequestExecutor>(
         ActorSystem,
-        shared_from_this());
+        shared_from_this(),
+        hostsToList);
 
     auto future = restoreExecutor->GetFuture();
     future.Subscribe(

@@ -477,7 +477,7 @@ void TVChunk::OnWriteBlocksResponse(
             bundle->GetVChunkRange(),
             response.RequestedWrites,
             response.CompletedWrites,
-            response.AnsweredWrites);
+            response.HostsWithAllWritesAnswered);
     }
 
     bool ok = !HasError(response.Error);
@@ -492,8 +492,8 @@ void TVChunk::OnWriteBlocksResponse(
 
 void TVChunk::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    THostMask completedWrites,
-    THostMask failedWrites)
+    THostMask hostsWithSuccessfulWrites,
+    THostMask hostsWithAllWritesAnswered)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
@@ -506,10 +506,10 @@ void TVChunk::OnBelatedWriteBlocksResponse(
 
     BlocksDirtyMap->OnBelatedWrite(
         bundle->GetPBufferKey(),
-        completedWrites,
-        failedWrites);
+        hostsWithSuccessfulWrites,
+        hostsWithAllWritesAnswered);
 
-    DoErase(false);
+    DoErase(false /* force */);
     MaybeStartPersist();
     ScheduleCleaningUp();
 }
@@ -587,7 +587,7 @@ void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
     }
 
     DoFlush(false);
-    DoErase(false);
+    DoErase(false /* force */);
     MaybeStartPersist();
 }
 
@@ -886,7 +886,7 @@ void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
 
     UpdatePendingCounters();
 
-    DoErase(false);
+    DoErase(false /* force */);
     MaybeStartPersist();
     ScheduleCleaningUp();
 }
@@ -959,7 +959,7 @@ void TVChunk::OnEraseResponse(const TEraseRequestExecutor::TResponse& response)
     }
 
     UpdatePendingCounters();
-    DoErase(false);
+    DoErase(false /* force */);
     // EraseFinished may have raised the restore barrier target.
     MaybeStartPersist();
     ScheduleCleaningUp();
@@ -1051,7 +1051,7 @@ void TVChunk::OnDirtyMapPersisted(
     BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
     PersistedFreshDDisks = freshDDisks;
     // Covered records left the map and no longer block newer overlapping ones.
-    DoErase(false);
+    DoErase(false /* force */);
     MaybeStartPersist();
     DemoteIfNeeded();
     ScheduleCleaningUp();
@@ -1162,7 +1162,7 @@ void TVChunk::CleaningUp()
         BlocksDirtyMap->NeedErase() ? "NeedErase" : "");
 
     DoFlush(true);
-    DoErase(true);
+    DoErase(true /* force */);
     MaybeStartPersist();
 }
 
@@ -1285,7 +1285,7 @@ void TVChunk::OnConfigPersisted(
     PersistedFreshDDisks = freshDDisks;
     ApplyConfig(config, message);
     DirectBlockGroup->CommitDDiskPromotion(config);
-    DoErase(false);
+    DoErase(false /* force */);
     MaybeStartPersist();
     DemoteIfNeeded();
 }

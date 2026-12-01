@@ -366,17 +366,8 @@ void TBlocksDirtyMap::WriteFinished(
     TPBufferKey pBufferKey,
     TBlockRange16 range,
     THostMask requested,
-    THostMask confirmed)
-{
-    WriteFinished(pBufferKey, range, requested, confirmed, requested);
-}
-
-void TBlocksDirtyMap::WriteFinished(
-    TPBufferKey pBufferKey,
-    TBlockRange16 range,
-    THostMask requested,
     THostMask confirmed,
-    THostMask answered)
+    THostMask hostsWithAllWritesAnswered)
 {
     // Every write is pre-registered as pending at generation time (see
     // RegisterInflightWrite), so the entry always exists here.
@@ -387,30 +378,16 @@ void TBlocksDirtyMap::WriteFinished(
     auto& inflightItem = item->Value;
 
     if (confirmed.Count() < QuorumDirectBlockGroupHostCount) {
-        inflightItem.OnWriteWithoutQuorum(requested, confirmed, answered);
+        inflightItem.OnWriteWithoutQuorum(
+            requested,
+            confirmed,
+            hostsWithAllWritesAnswered);
         Y_UNUSED(RemoveIfErased(pBufferKey, inflightItem));
         MaybeAdvanceRestoreBarrier();
         return;
     }
 
-    inflightItem.OnWritten(requested, confirmed, answered);
-}
-
-void TBlocksDirtyMap::OnBelatedWrite(
-    TPBufferKey pBufferKey,
-    THostMask completed,
-    THostMask failed)
-{
-    auto item = Inflight.GetValue(pBufferKey);
-    if (!item) {
-        // The record left the map while this host was disabled.
-        return;
-    }
-
-    auto& inflight = item->Value;
-    inflight.OnBelatedWrite(completed, failed);
-    Y_UNUSED(RemoveIfErased(pBufferKey, inflight));
-    MaybeAdvanceRestoreBarrier();
+    inflightItem.OnWritten(requested, confirmed, hostsWithAllWritesAnswered);
 }
 
 void TBlocksDirtyMap::FlushFinished(
@@ -486,6 +463,25 @@ void TBlocksDirtyMap::EraseFinished(
         inflight.EraseFailed(host);
     }
 
+    MaybeAdvanceRestoreBarrier();
+}
+
+void TBlocksDirtyMap::OnBelatedWrite(
+    TPBufferKey pBufferKey,
+    THostMask hostsWithSuccessfulWrites,
+    THostMask hostsWithAllWritesAnswered)
+{
+    auto item = Inflight.GetValue(pBufferKey);
+    if (!item) {
+        // The record left the map while this host was disabled.
+        return;
+    }
+
+    auto& inflight = item->Value;
+    inflight.OnBelatedWrite(
+        hostsWithSuccessfulWrites,
+        hostsWithAllWritesAnswered);
+    Y_UNUSED(RemoveIfErased(pBufferKey, inflight));
     MaybeAdvanceRestoreBarrier();
 }
 
@@ -1126,7 +1122,7 @@ TReadRangeHint TBlocksDirtyMap::MakeReadRangeHint(
     }
     mask = mask.Exclude(DisabledHosts);
     if (mask.Empty()) {
-        mask = mask.Include(DesiredDDisks);
+        mask = mask.Union(DesiredDDisks);
         // If we don't have enabled hosts, we can return error or fail on
         // assert. Or we can try to use disabled hosts because it could return
         // to life. We choose 2 option and try to read from desired hosts.

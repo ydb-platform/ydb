@@ -22,9 +22,8 @@ struct TWriteRequestResponse
     THostMask RequestedWrites;
     // The PBuffer hosts where exactly the data was written and confirmed.
     THostMask CompletedWrites;
-    // The PBuffer hosts with no write request in flight, whatever they
-    // answered. A host outside this mask may still get a copy.
-    THostMask AnsweredWrites;
+    // PBuffer hosts whose direct and indirect write requests have all answered.
+    THostMask HostsWithAllWritesAnswered;
 };
 
 // The class is designed to store the state during the execution of a write
@@ -48,10 +47,11 @@ public:
         NProto::TError error,
         THostMask requestedWrites,
         THostMask completedWrites,
-        THostMask answeredWrites);
-    // Notify VChunk about hosts that answered after the client had been
-    // replied to.
-    void NotifyBelated(THostMask completedWrites, THostMask failedWrites);
+        THostMask hostsWithAllWritesAnswered);
+    // Reports hosts whose last write request answered after the client reply.
+    void NotifyBelated(
+        THostMask hostsWithSuccessfulWrites,
+        THostMask hostsWithAllWritesAnswered);
 
     // Respond via Promise to FastPathService.
     void SendFinalReply(TWriteBlocksLocalResponse response);
@@ -86,8 +86,8 @@ struct IWriteClient
 
     virtual void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
-        THostMask completedWrites,
-        THostMask failedWrites) = 0;
+        THostMask hostsWithSuccessfulWrites,
+        THostMask hostsWithAllWritesAnswered) = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

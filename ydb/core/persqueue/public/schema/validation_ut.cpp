@@ -359,8 +359,10 @@ Y_UNIT_TEST(ValidatePartitionStrategyThresholdPercents) {
     }
     {
         auto config = makeOkBase();
-        config.MutablePartitionStrategy()->SetMaxPartitionCount(0); // unlimited
-        UNIT_ASSERT(ValidatePartitionStrategy(config));
+        config.MutablePartitionStrategy()->SetMaxPartitionCount(0);
+        auto r = ValidatePartitionStrategy(config);
+        UNIT_ASSERT(!r);
+        UNIT_ASSERT_STRING_CONTAINS(r.GetErrorMessage(), "Max active partitions");
     }
 }
 
@@ -836,6 +838,9 @@ Y_UNIT_TEST(ProcessTopicAttributesInvalidValues) {
 
         expectBad("_allow_unauthenticated_read", "not-bool", "not bool");
         expectBad("_allow_unauthenticated_write", "xx", "not bool");
+        for (const auto* value : {"", "true", "false", "unknown", "AVAILABLE"}) {
+            expectBad("_write_mode", value, "expected available, unavailable or prohibited");
+        }
         expectBad("_abc_id", "NaN", "not integer");
         expectBad("_max_partition_storage_size", "-5", "can't be negative");
         expectBad("_max_partition_storage_size", "oops", "not ui64");

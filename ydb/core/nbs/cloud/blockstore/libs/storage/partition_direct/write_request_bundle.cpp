@@ -43,7 +43,7 @@ void TWriteRequestBundle::Reply(
     NProto::TError error,
     THostMask requestedWrites,
     THostMask completedWrites,
-    THostMask answeredWrites)
+    THostMask hostsWithAllWritesAnswered)
 {
     SgList.Close();
 
@@ -55,7 +55,7 @@ void TWriteRequestBundle::Reply(
                 .PBufferKey = PBufferKey,
                 .RequestedWrites = requestedWrites,
                 .CompletedWrites = completedWrites,
-                .AnsweredWrites = answeredWrites});
+                .HostsWithAllWritesAnswered = hostsWithAllWritesAnswered});
     } else {
         SendFinalReply(TWriteBlocksLocalResponse{
             .Error = MakeWriteClientDestroyedError()});
@@ -63,14 +63,14 @@ void TWriteRequestBundle::Reply(
 }
 
 void TWriteRequestBundle::NotifyBelated(
-    THostMask completedWrites,
-    THostMask failedWrites)
+    THostMask hostsWithSuccessfulWrites,
+    THostMask hostsWithAllWritesAnswered)
 {
     if (auto client = WriteClient.lock()) {
         client->OnBelatedWriteBlocksResponse(
             shared_from_this(),
-            completedWrites,
-            failedWrites);
+            hostsWithSuccessfulWrites,
+            hostsWithAllWritesAnswered);
     }
 }
 

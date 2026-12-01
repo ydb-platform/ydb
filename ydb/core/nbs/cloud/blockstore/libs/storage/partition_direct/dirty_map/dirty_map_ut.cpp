@@ -390,6 +390,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         // After write, we should be able to get read hints (read from
@@ -438,6 +439,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -446,6 +448,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(124),
             TBlockRange16::WithLength(10, 10),
+            MakeHostMask(true, true, false, true, false),
             MakeHostMask(true, true, false, true, false),
             MakeHostMask(true, true, false, true, false));
 
@@ -516,7 +519,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         // WriteFinished should generate one inflight item
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
@@ -531,7 +535,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(124),
             TBlockRange16::WithLength(20, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         // Second writeFinished should generate one more inflight item
         UNIT_ASSERT_VALUES_EQUAL(2, dirtyMap->GetInflightCount());
@@ -662,8 +667,18 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // The lsn stays inflight through the written and flushed states, so the
         // barrier does not advance past a not-yet-erased write.
-        dirtyMap->WriteFinished(MakeKey(123), range1, requested, confirmed);
-        dirtyMap->WriteFinished(MakeKey(124), range2, requested, confirmed);
+        dirtyMap->WriteFinished(
+            MakeKey(123),
+            range1,
+            requested,
+            confirmed,
+            requested);
+        dirtyMap->WriteFinished(
+            MakeKey(124),
+            range2,
+            requested,
+            confirmed,
+            requested);
         UNIT_ASSERT_VALUES_EQUAL(
             MakeKey(123).Print(),
             dirtyMap->GetSafeBarrierForErase()->Print());
@@ -771,6 +786,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             range,
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
@@ -803,6 +819,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             range,
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -869,7 +886,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -925,6 +943,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
+            requested,
             requested);
 
         // Finish flushes to every DDisk.
@@ -968,7 +987,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1022,7 +1042,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1071,7 +1092,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1122,7 +1144,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
         // Range crosses readable prefix. Should be flushed to 3 enabled ddisks.
         dirtyMap->RegisterInflightWrite(
             MakeKey(124),
@@ -1131,7 +1154,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(124),
             TBlockRange16::WithLength(95, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
         // Range beyond readable prefix. Should be flushed to 3 enabled ddisks.
         // Because it overlaps 124, this record must be flushed after 124.
         dirtyMap->RegisterInflightWrite(
@@ -1141,7 +1165,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(125),
             TBlockRange16::WithLength(100, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         auto flushHint = dirtyMap->MakeFlushHint(3);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1174,12 +1199,14 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(20),
             range,
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(MakeKey(30), disjointRange);
         dirtyMap->WriteFinished(
             MakeKey(30),
             disjointRange,
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -1197,6 +1224,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(10),
             range,
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
         auto olderHint = dirtyMap->MakeFlushHint(1);
@@ -1242,6 +1270,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(12),
             range,
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
         FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
@@ -1315,7 +1344,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
 
             // H0 has a successful copy and its last write has now answered.
-            dirtyMap->OnBelatedWrite(key, pending, THostMask{});
+            dirtyMap->OnBelatedWrite(key, pending, pending);
             eraseHints = dirtyMap->MakeEraseHint(1);
             UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
             EraseAll(eraseHints, *dirtyMap);
@@ -1360,7 +1389,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
 
-        dirtyMap->OnBelatedWrite(key, pending, THostMask{});
+        dirtyMap->OnBelatedWrite(key, pending, pending);
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
         UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
     }
@@ -1398,7 +1427,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->OnBelatedWrite(
             MakeKey(5),
             THostMask::MakeMask({THostIndex{3}}),
-            THostMask{});
+            THostMask::MakeMask({THostIndex{3}}));
 
         // H3 confirmed after the others were erased. This is its first erase.
         eraseHints = dirtyMap->MakeEraseHint(1);
@@ -1437,7 +1466,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->OnBelatedWrite(
             MakeKey(5),
             THostMask::MakeMask({THostIndex{1}}),
-            THostMask{});
+            THostMask::MakeMask({THostIndex{1}}));
         eraseHints = dirtyMap->MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL("H1:1:5;", eraseHints.DebugPrint());
         dirtyMap->EraseFinished(THostIndex{1}, {MakeKey(5)}, {});
@@ -1495,7 +1524,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->OnBelatedWrite(
             MakeKey(5),
             THostMask::MakeMask({THostIndex{1}}),
-            THostMask{});
+            THostMask::MakeMask({THostIndex{1}}));
         eraseHints = dirtyMap->MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL("H1:1:5;", eraseHints.DebugPrint());
         dirtyMap->EraseFinished(THostIndex{1}, {MakeKey(5)}, {});
@@ -1510,7 +1539,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->OnBelatedWrite(
             MakeKey(5),
             THostMask::MakeMask({THostIndex{2}}),
-            THostMask{});
+            THostMask::MakeMask({THostIndex{2}}));
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
         UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
 
@@ -1533,6 +1562,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             dirtyMap->WriteFinished(
                 MakeKey(lsn),
                 writeRange,
+                MakePrimaryHosts(),
                 MakePrimaryHosts(),
                 MakePrimaryHosts());
             FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
@@ -1582,6 +1612,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
@@ -1620,6 +1651,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -1762,6 +1794,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(0, 100),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
@@ -1787,6 +1820,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(124),
             TBlockRange16::WithLength(10, 10),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -1879,6 +1913,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(12),
             range,
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
         FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
         UNIT_ASSERT_VALUES_EQUAL("", dirtyMap->MakeEraseHint(1).DebugPrint());
@@ -1931,6 +1966,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -1939,6 +1975,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(30, 10),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -1967,6 +2004,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             TBlockRange16::WithLength(10, 41),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -1975,6 +2013,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(20, 11),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -1994,6 +2033,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(300),
             TBlockRange16::WithLength(0, 50),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
         readHint = dirtyMap->MakeReadHint(TBlockRange16::WithLength(5, 40));
@@ -2016,6 +2056,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             TBlockRange16::WithLength(10, 21),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -2024,6 +2065,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(25, 21),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -2049,6 +2091,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             TBlockRange16::WithLength(10, 41),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -2058,6 +2101,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(150),
             TBlockRange16::WithLength(20, 21),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -2066,6 +2110,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(30, 6),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -2094,6 +2139,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         auto readHint =
@@ -2117,6 +2163,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             TBlockRange16::WithLength(10, 100),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -2125,6 +2172,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(10, 40),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -2152,6 +2200,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             dirtyMap->WriteFinished(
                 MakeKey(i),
                 TBlockRange16::WithLength(i, 1),
+                MakePrimaryHosts(),
                 MakePrimaryHosts(),
                 MakePrimaryHosts());
         }
@@ -2188,6 +2237,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             TBlockRange16::WithLength(10, 21),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -2197,6 +2247,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(200),
             TBlockRange16::WithLength(25, 21),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -2205,6 +2256,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(300),
             TBlockRange16::WithLength(40, 21),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -2231,6 +2283,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             TBlockRange16::WithLength(10, 6),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -2240,6 +2293,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(200),
             TBlockRange16::WithLength(25, 6),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -2248,6 +2302,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(300),
             TBlockRange16::WithLength(45, 6),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -2278,6 +2333,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             TBlockRange16::WithLength(10, 91),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -2286,6 +2342,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(20, 6),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -2296,6 +2353,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(300),
             TBlockRange16::WithLength(40, 6),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         dirtyMap->RegisterInflightWrite(
@@ -2304,6 +2362,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(400),
             TBlockRange16::WithLength(70, 6),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -2359,7 +2418,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(200),
             TBlockRange16::WithLength(10, 41),
             MakePrimaryHosts(),
-            MakeHostMask(true, true, true, false, false));
+            MakeHostMask(true, true, true, false, false),
+            MakePrimaryHosts());
         auto readHint1 =
             dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 41));
         UNIT_ASSERT_VALUES_EQUAL(1, readHint1.RangeHints.size());
@@ -2392,6 +2452,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         readHint = dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 10));
@@ -2413,6 +2474,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
 
         // Second write overlaps and is pending.
@@ -2433,6 +2495,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(10, 10),
+            MakePrimaryHosts(),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
@@ -2457,7 +2520,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         // Flush all hosts.
         auto flushHint = dirtyMap->MakeFlushHint(1);
@@ -2535,6 +2599,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(5),
             otherRange,
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
         FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
         vchunkConfig.DisableHost(2);
@@ -2585,6 +2650,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
                 MakeKey(lsn),
                 r,
                 MakePrimaryHosts(),
+                MakePrimaryHosts(),
                 MakePrimaryHosts());
         }
         FlushAll(dirtyMap->MakeFlushHint(2), *dirtyMap);
@@ -2620,6 +2686,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             dirtyMap->WriteFinished(
                 MakeKey(lsn),
                 r,
+                MakePrimaryHosts(),
                 MakePrimaryHosts(),
                 MakePrimaryHosts());
         }
@@ -2666,6 +2733,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
                 MakeKey(lsn),
                 r,
                 MakePrimaryHosts(),
+                MakePrimaryHosts(),
                 MakePrimaryHosts());
         }
         FlushAll(dirtyMap->MakeFlushHint(2), *dirtyMap);
@@ -2703,6 +2771,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             dirtyMap->WriteFinished(
                 MakeKey(lsn),
                 r,
+                MakePrimaryHosts(),
                 MakePrimaryHosts(),
                 MakePrimaryHosts());
         }
@@ -2781,6 +2850,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(200),
             TBlockRange16::WithLength(20, 10),
             MakePrimaryHosts(),
+            MakePrimaryHosts(),
             MakePrimaryHosts());
         UNIT_ASSERT_VALUES_EQUAL(
             MakeKey(200).Print(),
@@ -2802,7 +2872,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
@@ -2875,7 +2946,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         // Flush all hosts.
         auto flushHint = dirtyMap->MakeFlushHint(1);
@@ -2933,7 +3005,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         // Verify all 3 primary hosts have byte counters.
         for (THostIndex h: MakePrimaryHosts()) {
@@ -2979,7 +3052,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_EQUAL(false, flushHint.Empty());
@@ -3043,7 +3117,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         // Quorum is still held by the two remaining hosts, so the inflight item
         // survives.
@@ -3099,7 +3174,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
             requested,
-            confirmed);
+            confirmed,
+            requested);
 
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
@@ -3309,6 +3385,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
             requested,
+            requested,
             requested);
 
         // Flush all DDisks; H3's Behind field changes → generation increments.
@@ -3366,6 +3443,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         source->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
+            requested,
             requested,
             requested);
 
@@ -3445,7 +3523,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const auto range = TBlockRange16::WithLength(10, 10);
         const auto requested = MakePrimaryHosts();
         dirtyMap->RegisterInflightWrite(pBufferKey, range);
-        dirtyMap->WriteFinished(pBufferKey, range, requested, requested);
+        dirtyMap
+            ->WriteFinished(pBufferKey, range, requested, requested, requested);
 
         UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedPersist());
         UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->MakeFlushHint(1).Empty());
@@ -3500,6 +3579,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
+            requested,
             requested,
             requested);
 

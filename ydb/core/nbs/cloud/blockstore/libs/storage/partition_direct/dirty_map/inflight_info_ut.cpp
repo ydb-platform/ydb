@@ -862,7 +862,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         // H3 answers under the lock: nothing changes for the counter.
         inflightInfo.OnBelatedWrite(
             THostMask::MakeMask({THostIndex{3}}),
-            THostMask{});
+            THostMask::MakeMask({THostIndex{3}}));
         UNIT_ASSERT_VALUES_EQUAL(
             4096,
             readyQueue.GetLockedBytes(THostIndex{3}));

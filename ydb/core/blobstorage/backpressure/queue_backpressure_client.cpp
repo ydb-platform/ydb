@@ -353,7 +353,7 @@ private:
         struct TExFatal : yexception {};
 
         try {
-            auto getField = [&](const auto& base, auto hasfn, auto getfn, const char *baseName, const char *fieldName) {
+            auto getField = [&](const auto& base, auto hasfn, auto getfn, const char *baseName, const char *fieldName) -> decltype(auto) {
                 if (!(base.*hasfn)()) {
                     throw TExFatal() << "missing " << fieldName << " in " << baseName << " T# " << TypeName<TEv>();
                 }

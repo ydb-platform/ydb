@@ -209,7 +209,9 @@ private:
             return false;
         }
         Outstanding.erase(slot);
-        ++Counters.RpcTotal[{rpc.Method, MetricStatus(rpc)}];
+        // Periodic reads and execution-time rechecks invoke the same wire method.
+        const auto method = rpc.Method == EYdbMethod::DatabaseRecheck ? EYdbMethod::DatabaseStorage : rpc.Method;
+        ++Counters.RpcTotal[{method, MetricStatus(rpc)}];
         YDB_LOG_DEBUG_CTX_COMP(*NActors::TlsActivationContext, SkipperLogComponent, "RPC result",
             {"event", "rpc_result"}, {"category", "sdk"}, {"method", ToString(rpc.Method)},
             {"endpoint", rpc.Request.Endpoint}, {"sequence", rpc.Request.Sequence},
@@ -1324,7 +1326,7 @@ private:
         }
         const TString id = BootId + ":plan:" + ::ToString(++NextPlan);
         auto impact = Databases.Assess(*Selection.View, *decision.Plan, command.Action, now, Options.Config.Timing.EvidenceTtl);
-        const auto impactJson = impact.ToJson();
+        auto impactJson = impact.ToJson();
         Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, now + TDuration::Seconds(120), std::move(impact)});
         ReviewOrder.push_back(id);
         while (ReviewOrder.size() > 256) {
@@ -1333,7 +1335,7 @@ private:
         }
         TCommandResult result;
         result.Body["plan"] = PlanJson(*decision.Plan);
-        result.Body["database_impact"] = impactJson;
+        result.Body["database_impact"] = std::move(impactJson);
         result.Body["plan_id"] = id;
         result.Body["action"] = ToString(command.Action);
         result.Body["target_pile"] = command.Target ? NJson::TJsonValue(*command.Target) : NJson::TJsonValue();
@@ -1377,7 +1379,7 @@ private:
         if (found == Reviews.end()) {
             return Error(409, command.PlanId.StartsWith(BootId + ":plan:") ? "PLAN_CONSUMED" : "PLAN_UNKNOWN");
         }
-        const auto review = found->second;
+        const auto review = std::move(found->second);
         Reviews.erase(found); // refusal also consumes the review
         const auto decision = Available(review.Command.Action, review.Command.Target.value_or(TString()));
         if (Desired.Mode != EMode::Manual) {

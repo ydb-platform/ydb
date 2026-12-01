@@ -1468,6 +1468,7 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
             for (const TString& path : {TString("/Root/one"), TString("/Root/two")}) {
                 storage.Owners[path][TString("b")] = {"ORDINARY", "NOT_REQUIRED"};
             }
+            storage.Owners["/Root/three"][TString("a")] = {"BRIDGED", "SYNCED"};
             f.Run(22);
             if (mode == EMode::Manual) {
                 auto review = f.Review();
@@ -1476,7 +1477,7 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
                 UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "DATABASE_RISK_ACKNOWLEDGEMENT_REQUIRED");
                 UNIT_ASSERT(f.Clients->Updates.empty());
                 review = f.Review();
-                storage.Owners["/Root/three"][TString("b")] = {"ORDINARY", "NOT_REQUIRED"};
+                storage.Owners["/Root/three"] = {{TString("b"), {"ORDINARY", "NOT_REQUIRED"}}};
                 const auto changed = f.Execute(review.Body["plan_id"].GetString(), "changed");
                 UNIT_ASSERT_VALUES_EQUAL(changed.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
                 UNIT_ASSERT(f.Clients->Updates.empty());

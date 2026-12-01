@@ -209,20 +209,18 @@ namespace NKikimr {
                 return ReplyAndDie(TSyncStatusVal::ProtocolError);
             }
 
-            const TSyncState oldSyncState = GetCurrent().SyncState;
-            SetSyncState(newSyncState);
             EndOfStream = record.GetFinished();
 
             if (!data.empty()) {
                 Phase = EWaitLocal;
+                PendingSyncState = newSyncState;
                 const TVDiskID vdisk(VDiskIDFromVDiskID(record.GetVDiskID()));
-                auto syncState = GetCurrent().SyncState;
-                auto msg = std::make_unique<TEvLocalSyncData>(vdisk, syncState, data);
+                auto msg = std::make_unique<TEvLocalSyncData>(vdisk, newSyncState, data);
 
                 if (Ctx->SyncerCtx->Config->EnableLocalSyncLogDataCutting) {
                     std::unique_ptr<IActor> actor(CreateLocalSyncDataCutter(Ctx->SyncerCtx->Config,
                             Ctx->SyncerCtx->VCtx, Ctx->SyncerCtx->SkeletonId, parentId, std::move(msg),
-                            oldSyncState));
+                            GetCurrent().SyncState));
                     return TSjOutcome::Actor(std::move(actor), true);
                 } else {
 
@@ -243,6 +241,7 @@ namespace NKikimr {
                                   "data.empty() && !EndOfStream"));
                     return ReplyAndDie(TSyncStatusVal::ProtocolError);
                 } else {
+                    SetSyncState(newSyncState);
                     return ReplyAndDie(TSyncStatusVal::SyncDone);
                 }
             }
@@ -479,6 +478,11 @@ namespace NKikimr {
             Y_VERIFY_S(ev->Get()->Status == NKikimrProto::OK,
                 Ctx->SyncerCtx->VCtx->VDiskLogPrefix << "msg# " << ev->Get()->ToString() <<
                 "Phase# " << EPhaseToStr(Phase) << " Log# " << Sublog.Get());
+
+            if (PendingSyncState) {
+                SetSyncState(*PendingSyncState);
+                PendingSyncState.Clear();
+            }
 
             if (EndOfStream) {
                 return ReplyAndDie(TSyncStatusVal::SyncDone);

@@ -204,6 +204,8 @@ namespace NKikimr {
             // previous sync state
             const TSyncState OldSyncState;
             NSyncer::TPeerSyncState Current;
+            // Checkpoint of an incremental batch awaiting TEvLocalSyncDataResult.
+            TMaybe<TSyncState> PendingSyncState;
             // stat counter
             ui64 BytesReceived = 0;
             // stat counter

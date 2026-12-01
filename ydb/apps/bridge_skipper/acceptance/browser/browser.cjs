@@ -74,6 +74,11 @@ async function manual(browser) {
   await byId(page, 'review-cancel').click();
   assert.equal(await review.evaluate(element => element === document.activeElement), true, 'Cancel restores opener focus');
   await review.click();
+  const risk = page.locator('#acknowledge-database-risk');
+  await risk.waitFor();
+  await byId(page, 'review-execute').click();
+  assert.match(await page.locator('#review-status').innerText(), /Confirm the database availability risk/);
+  await risk.check();
   await byId(page, 'review-execute').click();
   await until(async () => {
     const current = await state(page);

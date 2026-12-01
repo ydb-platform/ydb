@@ -736,6 +736,11 @@ constexpr TStringBuf Javascript = R"js(
                     warnings.append(node('li',null,db.path+' — '+db.reasons.join('. ')));
                 }
                 content.append(warnings);
+                const label=node('label'), acknowledgement=node('input');
+                acknowledgement.type='checkbox';
+                acknowledgement.id='acknowledge-database-risk';
+                label.append(acknowledgement,document.createTextNode(' I accept the database availability risk for this plan'));
+                content.append(label);
             }
             const tableWrap=node('div','scroll-region');
             tableWrap.append(reviewTable(data.before||{
@@ -784,6 +789,11 @@ constexpr TStringBuf Javascript = R"js(
     }
     async function executeReview(){
         if(!review||review.stale||reviewPosting)return;
+        if(review.plan?.database_impact?.requires_acknowledgement&&!$('#acknowledge-database-risk')?.checked){
+            text($('#review-status'),'Confirm the database availability risk before executing.');
+            $('#acknowledge-database-risk')?.focus();
+            return;
+        }
         const executing=review;
         const generation=reviewGeneration;
         const stillCurrent=()=>generation===reviewGeneration&&review===executing&&$('#review-dialog').open;
@@ -803,7 +813,8 @@ constexpr TStringBuf Javascript = R"js(
                 }
             }else{
                 const data=await post('/api/operations',{
-                    plan_id:executing.plan.plan_id,request_id:requestId()
+                    plan_id:executing.plan.plan_id,request_id:requestId(),
+                    acknowledge_database_risk:!!$('#acknowledge-database-risk')?.checked
                 });
                 status('Submitted request '+data.operation_id+'.');
                 if(stillCurrent()){

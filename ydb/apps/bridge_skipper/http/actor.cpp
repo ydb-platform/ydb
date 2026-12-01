@@ -359,7 +359,10 @@ std::optional<TControllerCommand> ParseCommand(TStringBuf path, TStringBuf conte
         }
     } else if (path == "/api/operations") {
         command.Kind = ECommandKind::Execute;
-        allowed = {"request_id", "plan_id"};
+        allowed = {"request_id", "plan_id", "acknowledge_database_risk"};
+        if (json.Has("acknowledge_database_risk") && !json["acknowledge_database_risk"].GetBoolean(&command.AcknowledgeDatabaseRisk)) {
+            return {};
+        }
         if (!string("request_id", command.RequestId) || !string("plan_id", command.PlanId)) {
             return {};
         }

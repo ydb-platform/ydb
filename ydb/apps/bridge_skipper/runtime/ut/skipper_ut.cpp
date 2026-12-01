@@ -94,6 +94,9 @@ public:
     std::set<TString> FailedInventory;
     std::vector<TString> InventoryCalls;
 
+    std::optional<TDatabaseStorage> DatabaseStorage;
+    ui64 DatabaseRechecks = 0;
+
     void ReadDatabases(TRpcRequest request, EYdbMethod method, TString database,
         std::function<void(TDatabaseResult)> completed) override {
         TDatabaseResult result;
@@ -102,6 +105,17 @@ public:
         result.Rpc.SentAt = result.Rpc.FinishedAt = Now();
         result.Rpc.Status = "UNSUPPORTED";
         result.Database = std::move(database);
+        if (method == EYdbMethod::DatabaseRecheck) {
+            ++DatabaseRechecks;
+        }
+        if (DatabaseStorage) {
+            result.Rpc.Success = true;
+            result.Rpc.Status = "SUCCESS";
+            if (method == EYdbMethod::DatabaseStorage || method == EYdbMethod::DatabaseRecheck) {
+                result.Storage = std::make_shared<TDatabaseStorage>(*DatabaseStorage);
+                result.Storage->SentAt = Now();
+            }
+        }
         completed(std::move(result));
     }
 
@@ -286,10 +300,11 @@ struct THarness {
         return Command(command);
     }
 
-    TCommandResult Execute(const TString& plan, const TString& id) {
+    TCommandResult Execute(const TString& plan, const TString& id, bool acknowledge = true) {
         TControllerCommand command;
         command.Kind = ECommandKind::Execute;
         command.PlanId = plan;
+        command.AcknowledgeDatabaseRisk = acknowledge;
         command.RequestId = id;
         return Command(command);
     }
@@ -1442,6 +1457,46 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
             UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.back().Plan.Endpoint, capable);
         }
+    }
+
+    Y_UNIT_TEST(OrdinaryDatabasesRequireManualConsentButNeverBlockEmergencyFailover) {
+        for (const auto mode : {EMode::Manual, EMode::Auto}) {
+            THarness f(mode);
+            f.Clients->DatabaseStorage.emplace();
+            auto& storage = *f.Clients->DatabaseStorage;
+            storage.Generation = f.Generation;
+            for (const TString& path : {TString("/Root/one"), TString("/Root/two")}) {
+                storage.Owners[path][TString("b")] = {"ORDINARY", "NOT_REQUIRED"};
+            }
+            f.Run(22);
+            if (mode == EMode::Manual) {
+                auto review = f.Review();
+                UNIT_ASSERT_VALUES_EQUAL(review.Body["database_impact"]["warnings"].GetArray().size(), 2);
+                const auto refused = f.Execute(review.Body["plan_id"].GetString(), "missing-consent", false);
+                UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "DATABASE_RISK_ACKNOWLEDGEMENT_REQUIRED");
+                UNIT_ASSERT(f.Clients->Updates.empty());
+                review = f.Review();
+                storage.Owners["/Root/three"][TString("b")] = {"ORDINARY", "NOT_REQUIRED"};
+                const auto changed = f.Execute(review.Body["plan_id"].GetString(), "changed");
+                UNIT_ASSERT_VALUES_EQUAL(changed.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+                UNIT_ASSERT(f.Clients->Updates.empty());
+                review = f.Review();
+                UNIT_ASSERT_VALUES_EQUAL(f.Execute(review.Body["plan_id"].GetString(), "accepted").Status, 202);
+                UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 3);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 0);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(f.Logs("database_availability_risk").size(), 1);
+        }
+    }
+
+    Y_UNIT_TEST(AutoFailoverWithUnavailableDatabaseDiagnostics) {
+        THarness f(EMode::Auto);
+        f.Run(22);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Logs("database_availability_risk").size(), 1);
     }
 
     Y_UNIT_TEST(ObserveManualReviewAndReceiptDoNotDoubleSend) {

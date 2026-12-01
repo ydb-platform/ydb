@@ -58,7 +58,7 @@ private:
         std::map<TString, const TDatabaseCopies*> Owners;
         bool Incomplete = false;
     };
-    std::map<TString, TEntry> DatabaseEntries() const;
+    std::map<TString, TEntry> DatabaseEntries(TMonotonic now) const;
 };
 
 } // namespace NBridgeSkipper

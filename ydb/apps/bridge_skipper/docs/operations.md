@@ -408,3 +408,11 @@ forgets later high-water advancement and pending mutations; reconcile all
 activity since it was taken before dispatch. Never run original and restored
 copies concurrently. Keep restored operation manual until history and exclusive
 control have been established.
+
+## Database availability during pile operations
+
+The **Databases** table shows storage mode and synchronization per pile. Serverless databases list their shared storage owner and any pools of their own. An ordinary pool has no bridge synchronization requirement. A synchronized pile can still contain no usable copy of an ordinary database. The report uses the Bridge storage RPC and the CMS database directory. Missing permissions, unavailable services, and stale observations are visible in the report.
+
+Review the database impact before a manual switchover, failover, or take-offline. When the review lists risks or incomplete coverage, the operator must acknowledge them. API clients read `database_impact` from `POST /api/plans` and send `acknowledge_database_risk: true` with that plan ID after confirmation. Execution reads storage state again. A changed assessment requires a new plan. Storage mode can change concurrently after this read because the server's generation guard applies to the pile update.
+
+An emergency Auto failover proceeds as soon as the existing pile failure and routing checks authorize it, including when database diagnostics are unavailable. Inspect the operation's `database_impact` and the `database_availability_risk` log entry to identify recovery work after failover. Rejoining a pile does not require this acknowledgement.

@@ -22,7 +22,7 @@
 namespace NBridgeSkipper {
 
 // The two GetClusterState variants have independent outstanding-call slots.
-enum class EYdbMethod { PlainState, ConnectivityState, SelfCheck, Update, Inventory, DatabaseStorage, DatabaseList, DatabaseOwner };
+enum class EYdbMethod { PlainState, ConnectivityState, SelfCheck, Update, Inventory, DatabaseStorage, DatabaseRecheck, DatabaseList, DatabaseOwner };
 
 // The metric and log name of a method.
 TString ToString(EYdbMethod method);

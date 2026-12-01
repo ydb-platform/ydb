@@ -241,7 +241,7 @@ public:
             return;
         }
         const auto timeout = Timing.ReadTimeout;
-        if (method == EYdbMethod::DatabaseStorage) {
+        if (method == EYdbMethod::DatabaseStorage || method == EYdbMethod::DatabaseRecheck) {
             Launch(std::move(base), std::move(completed), [client, timeout] {
                 return client->Bridge.ListDatabaseSynchronization(NYdb::NBridge::TListDatabaseSynchronizationSettings()
                     .OperationTimeout(timeout).ClientTimeout(timeout + TDuration::Seconds(2)));
@@ -710,6 +710,7 @@ TString ToString(EYdbMethod method) {
             return "get_cluster_state_connectivity";
         case EYdbMethod::SelfCheck:
             return "self_check";
+        case EYdbMethod::DatabaseRecheck:
         case EYdbMethod::DatabaseStorage: return "ListDatabaseSynchronization";
         case EYdbMethod::DatabaseList: return "ListDatabases";
         case EYdbMethod::DatabaseOwner: return "GetDatabaseStatus";

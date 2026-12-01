@@ -26,7 +26,7 @@ TString TDatabaseStatus::Coverage(std::optional<ui64> generation, TMonotonic now
     return {};
 }
 
-std::map<TString, TDatabaseStatus::TEntry> TDatabaseStatus::DatabaseEntries() const {
+std::map<TString, TDatabaseStatus::TEntry> TDatabaseStatus::DatabaseEntries(TMonotonic now) const {
     std::map<TString, TEntry> entries;
     if (Storage) {
         for (const auto& [path, copies] : Storage->Owners) {
@@ -37,6 +37,7 @@ std::map<TString, TDatabaseStatus::TEntry> TDatabaseStatus::DatabaseEntries() co
         for (const auto& [path, owner] : *Catalog) {
             auto& entry = entries[path];
             entry.StorageOwner = owner.Path;
+            entry.Incomplete = !owner.CheckedAt || now >= owner.CheckedAt + TDuration::Minutes(1);
             if (owner.Path && Storage && Storage->Owners.contains(*owner.Path)) {
                 entry.Owners.emplace(*owner.Path, &Storage->Owners.at(*owner.Path));
             } else {
@@ -57,7 +58,7 @@ NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonot
         result["observed_at"] = Storage->ObservedAt.ToString();
     }
     ui64 unprotected = 0;
-    for (const auto& [path, entry] : DatabaseEntries()) {
+    for (const auto& [path, entry] : DatabaseEntries(now)) {
         TJsonValue database(JSON_MAP);
         database["path"] = path;
         if (entry.StorageOwner) {
@@ -113,7 +114,7 @@ TDatabaseImpact TDatabaseStatus::Assess(const TClusterView& view, const TPlan& p
             removed.insert(pile);
         }
     }
-    for (const auto& [path, entry] : DatabaseEntries()) {
+    for (const auto& [path, entry] : DatabaseEntries(now)) {
         auto warn = [&](TString message) { impact.Warnings[path].insert(std::move(message)); };
         if (entry.Incomplete) {
             warn("Storage owner or pool information is incomplete");

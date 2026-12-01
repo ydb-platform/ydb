@@ -2677,7 +2677,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         });
     }
 
-    Y_UNIT_TEST(ShouldUseDirectHeartbeatsWhenReplicationStreamHasSchemaChanges) {
+    Y_UNIT_TEST(ShouldUseKeyRangeHeartbeatsWhenReplicationStreamHasSchemaChanges) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
@@ -2694,10 +2694,11 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect),
+            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
+            NLs::StreamSchemaChanges(true),
         });
         const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
-        UNIT_ASSERT(!topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
+        UNIT_ASSERT(topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
     }
 
     Y_UNIT_TEST_FLAG(ShouldRejectTopicPartitioningWhenKeyRangeHeartbeats, topicAutoPartitioning) {

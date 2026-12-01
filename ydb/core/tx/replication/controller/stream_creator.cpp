@@ -36,7 +36,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     {
         using namespace NYdb::NTable;
 
-        if (supportsKeyRangeAutopartitioning && !schemaChanges) {
+        if (supportsKeyRangeAutopartitioning) {
             attrs["supports_key_range_autopartitioning"] = true;
         }
 

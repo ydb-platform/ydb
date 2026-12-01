@@ -35,8 +35,7 @@ TAutoPtr<TSchemeChanges> TScheme::GetSnapshot() const {
             delta.SetFamilyCacheMode(table, it.first, family.CacheMode);
             delta.SetFamilyCache(table, it.first, family.Cache);
             delta.SetFamilyBlobs(table, it.first, family.Small, family.Large);
-            if (!family.KeyIndexInDescriptor || !family.GroupIndexesInDescriptor) {
-                // Only when changed, so that snapshots of tables without tiers stay as they were
+            if (it.first != TColumn::LeaderFamily && (!family.KeyIndexInDescriptor || !family.GroupIndexesInDescriptor)) {
                 delta.SetFamilyIndexPlacement(table, it.first, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
             }
         }
@@ -281,6 +280,8 @@ TAlter& TAlter::SetFamilyBlobs(ui32 table, ui32 family, ui32 small, ui32 large)
 
 TAlter& TAlter::SetFamilyIndexPlacement(ui32 table, ui32 family, bool keyIndexInDescriptor, bool groupIndexesInDescriptor)
 {
+    Y_ENSURE(family != TColumn::LeaderFamily || !(keyIndexInDescriptor || groupIndexesInDescriptor),
+        "Index placement flags must be false for the default tier");
     TAlterRecord& delta = *Log.AddDelta();
     delta.SetDeltaType(TAlterRecord::SetFamily);
     delta.SetTableId(table);

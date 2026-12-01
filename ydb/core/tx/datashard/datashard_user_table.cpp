@@ -1,6 +1,7 @@
 #include "datashard_user_table.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index_placement.h>
 
 #include <util/generic/algorithm.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
@@ -44,10 +45,13 @@ void ParseLocalHnswSettings(TUserTable& table, const NKikimrSchemeOp::TTableDesc
 
 } // namespace
 
-TUserTable::TUserTable(ui32 localTid, const NKikimrSchemeOp::TTableDescription& descr, ui32 shadowTid)
+TUserTable::TUserTable(ui32 localTid, NKikimrSchemeOp::TTableDescription descr, ui32 shadowTid)
     : LocalTid(localTid)
     , ShadowTid(shadowTid)
 {
+    if (descr.HasPartitionConfig()) {
+        SetDefaultFamilyIndexPlacement(*descr.MutablePartitionConfig());
+    }
     SetSchema(descr);
     Name = ExtractBase(descr.GetPath());
     Path = descr.GetPath();

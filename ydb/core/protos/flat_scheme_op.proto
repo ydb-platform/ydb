@@ -163,6 +163,7 @@ message TFamilyDescription {
     optional TStorageConfig StorageConfig = 9;
     optional int32 ColumnCodecLevel = 10;
     optional EColumnCacheMode ColumnCacheMode = 11;
+    // Both flags are fixed to false for family 0 (the default tier).
     optional bool KeyIndexInDescriptor = 12 [default = true]; // Main group index of tier parts
     optional bool GroupIndexesInDescriptor = 13 [default = true]; // Other group indexes of tier parts
 }
@@ -174,6 +175,7 @@ message TTierDescription {
     optional int32 CodecLevel = 4;
     optional EColumnCacheMode CacheMode = 5;
     optional TStorageSettings StorageConfig = 6;
+    // These defaults apply to named tiers. Both flags are fixed to false for "default".
     optional bool KeyIndexInDescriptor = 7 [default = true];
     optional bool GroupIndexesInDescriptor = 8 [default = true];
     // Set by DROP TIER until all data has been evacuated. Managed by SchemeShard.

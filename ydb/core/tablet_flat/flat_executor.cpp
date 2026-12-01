@@ -5343,6 +5343,8 @@ THolder<TDirectPartWriter> TExecutor::BeginWritePart(ui32 tableId)
 
             cfg.Writer.ChannelsShares = NUtil::TChannelsShares(Database->Counters().NormalizedFreeSpaceShareByChannel);
 
+            cfg.Layout.Layout.KeyIndexInDescriptor = family.KeyIndexInDescriptor;
+            cfg.Layout.Layout.GroupIndexesInDescriptor = family.GroupIndexesInDescriptor;
             descriptorChannel = room->Main;
         }
     }
@@ -5494,6 +5496,8 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
 
             output.Writer.ChannelsShares = NUtil::TChannelsShares(Database->Counters().NormalizedFreeSpaceShareByChannel);
 
+            output.Layout.Layout.KeyIndexInDescriptor = family.KeyIndexInDescriptor;
+            output.Layout.Layout.GroupIndexesInDescriptor = family.GroupIndexesInDescriptor;
             descriptorChannel = room->Main;
         }
     }

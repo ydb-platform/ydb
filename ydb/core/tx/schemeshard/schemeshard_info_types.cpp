@@ -10,6 +10,7 @@
 #include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/base/channel_profiles.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/base/table_index_placement.h>
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/engine/mkql_proto.h>
@@ -1421,6 +1422,7 @@ bool TPartitionConfigMerger::ApplyChanges(
     if (!ApplyChangesInTiers(result, changes, appData, isServerlessDomain, errDescr)) {
         return false;
     }
+    SetDefaultFamilyIndexPlacement(result);
 
     if (changes.StorageRoomsSize()) {
         errDescr = TStringBuilder()
@@ -1728,6 +1730,10 @@ bool TPartitionConfigMerger::ApplyChangesInColumnFamilies(
         const auto& familyId = dstFamily.GetId();
         const auto& familyName = dstFamily.GetName();
 
+        if (familyId == 0 && !ValidateDefaultTierIndexPlacement(changesFamily, errDescr)) {
+            return false;
+        }
+
         if (!changedCFamilies.insert(familyId).second) {
             errDescr = TStringBuilder()
                 << "Multiple changes for the same column family are not allowed. ColumnFamily id: " << familyId << " name: " << familyName;
@@ -1998,6 +2004,9 @@ bool TPartitionConfigMerger::VerifyCreateParams(
         ui32 fId = family.GetId();
         familyIds.insert(fId);
         if (fId == 0) {
+            if (!ValidateDefaultTierIndexPlacement(family, errDescr)) {
+                return false;
+            }
             hasStorageConfig = family.HasStorageConfig();
         } else {
             hasAuxilaryFamilies = true;
@@ -2353,7 +2362,9 @@ void TTableInfo::FinishAlter() {
         if (newConfig.ColumnFamiliesSize()) {
             // N.B. there is no deduplication, assumes legacy data
             partitionConfig.ClearColumnFamilies();
-            partitionConfig.AddColumnFamilies()->CopyFrom(*newConfig.GetColumnFamilies().rbegin());
+            auto* family = partitionConfig.AddColumnFamilies();
+            family->CopyFrom(*newConfig.GetColumnFamilies().rbegin());
+            SetDefaultFamilyIndexPlacement(*family);
         }
         if (newConfig.HasKeepSnapshotTimeout()) {
             partitionConfig.SetKeepSnapshotTimeout(newConfig.GetKeepSnapshotTimeout());

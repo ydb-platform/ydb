@@ -60,7 +60,7 @@ public:
         ui32 Large = Max<ui32>();       /* When keep values in single blobs */
         ECacheMode CacheMode = ECacheMode::Regular;
 
-        /* Index placement in parts of the family as a tier with a separate descriptor page collection (see TPartLayout) */
+        /* Index placement when the family is used as a tier (see TPartLayout) */
         bool KeyIndexInDescriptor = true;       /* Main group index is in the descriptor page collection */
         bool GroupIndexesInDescriptor = true;   /* Other groups indexes are in the descriptor page collection */
     };
@@ -82,7 +82,9 @@ public:
             , Name(std::move(name))
             , CompactionPolicy(NLocalDb::CreateDefaultTablePolicy())
         {
-            Families[TColumn::LeaderFamily];
+            auto& leader = Families[TColumn::LeaderFamily];
+            leader.KeyIndexInDescriptor = false;
+            leader.GroupIndexesInDescriptor = false;
             Rooms[DefaultRoom];
         }
 

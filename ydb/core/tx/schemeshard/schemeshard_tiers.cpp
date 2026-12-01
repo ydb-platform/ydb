@@ -153,6 +153,9 @@ bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
         errDescr = "The default tier must have id 0";
         return false;
     }
+    if (!ValidateDefaultTierIndexPlacement(tier, errDescr)) {
+        return false;
+    }
     for (const auto& family : changes.GetColumnFamilies()) {
         const bool isDefault = family.HasId() ? family.GetId() == 0
             : family.GetName().empty() || family.GetName() == "default";

@@ -288,6 +288,16 @@ void ApplyTierSettingsToFamily(const NKikimrSchemeOp::TTierDescription& tier,
     NKikimrSchemeOp::TFamilyDescription& family);
 bool ValidateColumnCodecLevel(NKikimrSchemeOp::EColumnCodec codec, i32 level, TString& errDescr);
 
+template <typename TSettings>
+bool ValidateDefaultTierIndexPlacement(const TSettings& settings, TString& errDescr) {
+    if ((settings.HasKeyIndexInDescriptor() && settings.GetKeyIndexInDescriptor())
+        || (settings.HasGroupIndexesInDescriptor() && settings.GetGroupIndexesInDescriptor())) {
+        errDescr = "KeyIndexInDescriptor and GroupIndexesInDescriptor must be false for the default tier";
+        return false;
+    }
+    return true;
+}
+
 struct TPartitionConfigMerger {
     static constexpr ui32 MaxFollowersCount = 3;
 

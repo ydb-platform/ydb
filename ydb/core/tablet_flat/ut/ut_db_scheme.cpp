@@ -552,8 +552,20 @@ Y_UNIT_TEST_SUITE(TSchemeTiering) {
     Y_UNIT_TEST(IndexPlacement) {
         TScheme scheme = Apply(BuildTiered());
 
-        // Indexes are kept in the descriptor by default
-        for (ui32 family : {ui32(TModel::GroupId1), ui32(TModel::GroupId2), HddTier, ArchiveTier}) {
+        const auto& leader = Table(scheme).Families.at(TColumn::LeaderFamily);
+        UNIT_ASSERT(!leader.KeyIndexInDescriptor);
+        UNIT_ASSERT(!leader.GroupIndexesInDescriptor);
+
+        TAlter leaderPlacement;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(leaderPlacement.SetFamilyIndexPlacement(TableId, TColumn::LeaderFamily, true, false),
+            yexception, "default tier");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(leaderPlacement.SetFamilyIndexPlacement(TableId, TColumn::LeaderFamily, false, true),
+            yexception, "default tier");
+        leaderPlacement.SetFamilyIndexPlacement(TableId, TColumn::LeaderFamily, false, false);
+        UNIT_ASSERT(!TSchemeModifier(scheme).Apply(*leaderPlacement.Flush()));
+
+        // Other families and named tiers keep indexes in the descriptor by default.
+        for (ui32 family : {ui32(TModel::GroupId2), HddTier, ArchiveTier}) {
             const auto& settings = Table(scheme).Families.at(family);
             UNIT_ASSERT(settings.KeyIndexInDescriptor);
             UNIT_ASSERT(settings.GroupIndexesInDescriptor);
@@ -607,8 +619,16 @@ Y_UNIT_TEST_SUITE(TSchemeTiering) {
         alter.SetFamilyIndexPlacement(TableId, ArchiveTier, true, false);
         const TScheme origin = Apply(alter);
 
-        const auto snapshot = origin.GetSnapshot();
+        auto snapshot = origin.GetSnapshot();
         UNIT_ASSERT(hasIndexPlacement(*snapshot));
+
+        // Older snapshots could explicitly put the leader's indexes in the descriptor.
+        auto* legacy = snapshot->AddDelta();
+        legacy->SetDeltaType(TAlterRecord::SetFamily);
+        legacy->SetTableId(TableId);
+        legacy->SetFamilyId(TColumn::LeaderFamily);
+        legacy->SetKeyIndexInDescriptor(true);
+        legacy->SetGroupIndexesInDescriptor(true);
 
         TScheme restored;
         TSchemeModifier(restored).Apply(*snapshot);

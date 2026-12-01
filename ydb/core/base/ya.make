@@ -84,6 +84,7 @@ SRCS(
     subdomain.h
     superlemmer.h
     table_index.cpp
+    table_index_placement.h
     tablet.cpp
     tablet.h
     tablet_history_cutter.h

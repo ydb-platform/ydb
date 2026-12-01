@@ -46,8 +46,10 @@ struct TUserTable : public TThrRefBase {
             , Codec(ExtractDbCodec(family))
             , Cache(ExtractDbCache(family))
             , CacheMode(ExtractDbCacheMode(family))
-            , KeyIndexInDescriptor(isTierFamily && (!family.HasKeyIndexInDescriptor() || family.GetKeyIndexInDescriptor()))
-            , GroupIndexesInDescriptor(isTierFamily && (!family.HasGroupIndexesInDescriptor() || family.GetGroupIndexesInDescriptor()))
+            , KeyIndexInDescriptor(isTierFamily
+                ? (!family.HasKeyIndexInDescriptor() || family.GetKeyIndexInDescriptor()) : false)
+            , GroupIndexesInDescriptor(isTierFamily
+                ? (!family.HasGroupIndexesInDescriptor() || family.GetGroupIndexesInDescriptor()) : false)
             , Room(new TStorageRoom(family.GetRoom()))
             , Name(family.GetName())
         {

@@ -58,8 +58,8 @@ message TAlterRecord {
     optional uint32 Small = 18;     // When pack values to outer blobs
     optional uint32 CacheMode = 27; // NPage::ECacheMode
     // Omitted fields preserve the family's current index placement.
-    optional bool KeyIndexInDescriptor = 36 [default = false];     // Main group index is in the descriptor page collection
-    optional bool GroupIndexesInDescriptor = 37 [default = false]; // Other group indexes are in the descriptor page collection
+    optional bool KeyIndexInDescriptor = 36 [default = true];     // Main group index is in the descriptor page collection
+    optional bool GroupIndexesInDescriptor = 37 [default = true]; // Other group indexes are in the descriptor page collection
 
     //_ Table: Attributes of single colimn
 

@@ -486,9 +486,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         UNIT_ASSERT_GE(disconnectCount, 3);
     }
 
-<<<<<<< HEAD
     void RunSimpleSnapshotsTest(size_t nodesCount, bool hasTable, bool manySnapshots = false) {
-=======
     Y_UNIT_TEST(AutomaticSnapshotRegistrationWindow) {
         for (const ui64 ageMs : { 4999, 5000, 5001 }) {
             CheckAutomaticSnapshotRegistrationWindow(ageMs, true);
@@ -834,7 +832,6 @@ Y_UNIT_TEST_SUITE(LongTxService) {
 
     void RunSimpleSnapshotsTest(
         size_t nodesCount, bool hasTable, bool manySnapshots = false, bool explicitVersion = false) {
->>>>>>> e58fb031bbb (YDB-59537 Fix race between snapshot registration and cleanup (#59825))
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableFeatureFlags()->SetEnableSnapshotsLocking(true);
         appConfig.MutableLongTxServiceConfig()->SetInsideDataCenterExchangeFanOut(2);

@@ -499,11 +499,8 @@ namespace NLongTxService {
         void Handle(TEvLongTxService::TEvAttachColumnShardWrites::TPtr& ev);
         void Handle(TEvLongTxService::TEvAttachColumnShardWritesResult::TPtr& ev);
         void Handle(TEvLongTxService::TEvAcquireReadSnapshot::TPtr& ev);
-<<<<<<< HEAD
-=======
         void RegisterRequestedSnapshot(TEvLongTxService::TEvAcquireReadSnapshot::TPtr& ev, const TString& databaseName);
         ui64 GetOldestAllowedSnapshotStep() const;
->>>>>>> e58fb031bbb (YDB-59537 Fix race between snapshot registration and cleanup (#59825))
         void Handle(TEvPrivate::TEvAcquireSnapshotFlush::TPtr& ev);
         void Handle(TEvPrivate::TEvAcquireSnapshotFinished::TPtr& ev);
         void Handle(TEvPrivate::TEvAcquireSnapshotRetry::TPtr& ev);

@@ -99,7 +99,7 @@ struct TTaskDistribution {
     // stage by its transaction-local index, while the graph keys stages by a graph-wide unique StageId.
     TVector<ui64> StageIdBases;
 
-    THashMap<TStageId, TVector<NKikimrTxDataShard::TKqpReadRangesSourceSettings>> SampledSources;
+    THashMap<TStageId, TVector<NKikimrTxDataShard::TKqpReadRangesSourceSettings>> ReadRangesSources;
 
     // Stages with at least one HashShuffle input (their task count is chosen by GetMaxTasksAggregation) -> total
     // number of tasks of the stages feeding them through HashShuffle.
@@ -167,6 +167,9 @@ struct TBuildConfig {
     // Number of simulated cluster nodes.  Shards are distributed round-robin
     // across node IDs 1..NodeCount.  Ignored when ShardToNode is non-empty.
     ui32 NodeCount = 1;
+
+    // Sampled sources are always collected; optionally inspect ordinary read-range sources too.
+    bool CollectReadRangesSources = false;
 
     // Available memory per node (bytes), stored in TKqpNodeResources for
     // TKqpPlanner.  Does NOT affect BuildAllTasks() task counts.
@@ -421,8 +424,8 @@ public:
                     ++reply->Result.UnplacedTasks;
                 }
                 for (const auto& input : task.Inputs) {
-                    if (input.Meta.SourceSettings && input.Meta.SourceSettings->HasSampling()) {
-                        reply->Result.SampledSources[stageId].push_back(*input.Meta.SourceSettings);
+                    if (input.Meta.SourceSettings && (Config.CollectReadRangesSources || input.Meta.SourceSettings->HasSampling())) {
+                        reply->Result.ReadRangesSources[stageId].push_back(*input.Meta.SourceSettings);
                     }
                 }
             }
@@ -928,8 +931,8 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         )";
         const auto checkScan = [&](const TString& sql, ui32 expectedTasks) {
             const auto dist = BuildTasks(sql, config);
-            UNIT_ASSERT_VALUES_EQUAL(dist.SampledSources.size(), 1);
-            const auto& sources = dist.SampledSources.at(dist.Key(0, 0));
+            UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 1);
+            const auto& sources = dist.ReadRangesSources.at(dist.Key(0, 0));
             UNIT_ASSERT_VALUES_EQUAL(sources.size(), expectedTasks);
             const auto histogram = dist.NodeHistogram(0, 0);
             UNIT_ASSERT_VALUES_EQUAL(histogram.size(), 1);
@@ -947,6 +950,39 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         checkScan(TStringBuilder() << "PRAGMA ydb.MaxTasksPerStage = \"4\";\n" << query, 4);
     }
 
+    Y_UNIT_TEST_F(OrdinaryReadRangesSourceScanTaskOverride, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/ScanOverride` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (STORE = ROW, UNIFORM_PARTITIONS = 16, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 3;
+        config.CollectReadRangesSources = true;
+        const auto dist = BuildTasks(R"(
+            PRAGMA ydb.OverridePlanner = @@[{"tx":0,"stage":0,"tasks":8}]@@;
+            PRAGMA ydb.MaxTasksPerStage = "5";
+            SELECT SUM(Value) FROM `/Root/ScanOverride`;
+        )", config);
+
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 0), 5);
+        const auto histogram = dist.NodeHistogram(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(histogram.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(histogram.at(1), 1);
+        UNIT_ASSERT_VALUES_EQUAL(histogram.at(2), 2);
+
+        const auto& sources = dist.ReadRangesSources.at(dist.Key(0, 0));
+        UNIT_ASSERT_VALUES_EQUAL(sources.size(), 5);
+        THashSet<TString> ranges;
+        for (const auto& source : sources) {
+            UNIT_ASSERT(!source.HasSampling());
+            UNIT_ASSERT(source.GetRanges().KeyRangesSize() > 0);
+            for (const auto& range : source.GetRanges().GetKeyRanges()) {
+                UNIT_ASSERT(ranges.insert(range.SerializeAsString()).second);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ranges.size(), 16);
+    }
+
     Y_UNIT_TEST_F(SamplingBudgetAcrossNodes, TKqpTasksGraphBuildFixture<4>) {
         Execute(R"(
             CREATE TABLE `/Root/Sampled` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
@@ -959,8 +995,8 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             WITH (sampling_rate="0.5", sampling_seed="42", sampling_memtable_stride="16");
         )", config);
 
-        UNIT_ASSERT_VALUES_EQUAL(dist.SampledSources.size(), 1);
-        const auto& [stageId, sources] = *dist.SampledSources.begin();
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 1);
+        const auto& [stageId, sources] = *dist.ReadRangesSources.begin();
         UNIT_ASSERT(sources.size() > 1);
         UNIT_ASSERT(sources.size() <= 12);
         UNIT_ASSERT(dist.TasksPerStageNode.at(stageId).size() > 1);
@@ -993,11 +1029,11 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             SELECT SUM(Value) FROM `/Root/SampledB` WITH (sampling_rate="0.5", sampling_seed="43");
         )", config);
 
-        UNIT_ASSERT_VALUES_EQUAL(dist.SampledSources.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 2);
         ui64 slots = 0;
         ui32 actors = 0;
         ui32 ranges = 0;
-        for (const auto& [_, sources] : dist.SampledSources) {
+        for (const auto& [_, sources] : dist.ReadRangesSources) {
             UNIT_ASSERT(!sources.empty());
             actors += sources.size();
             for (const auto& source : sources) {
@@ -1020,8 +1056,8 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             SELECT SUM(Value) FROM `/Root/Sampled` WITH (sampling_rate="0.5", sampling_seed="42");
         )");
 
-        UNIT_ASSERT_VALUES_EQUAL(dist.SampledSources.size(), 1);
-        const auto& sources = dist.SampledSources.begin()->second;
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 1);
+        const auto& sources = dist.ReadRangesSources.begin()->second;
         UNIT_ASSERT(!sources.empty());
         UNIT_ASSERT(sources.size() <= 2);
         ui64 slots = 0;

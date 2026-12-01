@@ -15,6 +15,10 @@
 namespace NKikimr::NReplication::NTestHelpers {
 
 class TFeatureFlags: public TTestFeatureFlagsHolder<TFeatureFlags> {
+public:
+    TFeatureFlags() {
+        FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+    }
 };
 
 enum class ERuntimeMode {
@@ -132,6 +136,7 @@ public:
             .SetDomainName(DomainName)
             .SetNodeCount(nodeCount)
             .SetUseRealThreads(runtimeMode == ERuntimeMode::RealThreads)
+            .SetFeatureFlags(TFeatureFlags().FeatureFlags)
         )
         , Server(Settings)
         , Client(Settings)
@@ -141,10 +146,11 @@ public:
         }
     }
 
-    TEnv(const TFeatureFlags& featureFlags, bool init = true)
+    TEnv(const TFeatureFlags& featureFlags, bool init = true, ERuntimeMode runtimeMode = ERuntimeMode::RealThreads)
         : Settings(Tests::TServerSettings(PortManager.GetPort(), {}, MakePqConfig())
             .SetDomainName(DomainName)
             .SetFeatureFlags(featureFlags.FeatureFlags)
+            .SetUseRealThreads(runtimeMode == ERuntimeMode::RealThreads)
         )
         , Server(Settings)
         , Client(Settings)
@@ -197,6 +203,12 @@ public:
         }
     }
 
+    ~TEnv() {
+        RunCall([&] {
+            Server.ShutdownGRpc();
+        });
+    }
+
     template <typename... Args>
     auto ModifyOwner(Args&&... args) {
         return Client.ModifyOwner(std::forward<Args>(args)...);
@@ -228,6 +240,11 @@ public:
     template <typename... Args>
     auto CreateTable(Args&&... args) {
         return RunCall([&] { return Client.CreateTable(std::forward<Args>(args)...); });
+    }
+
+    template <typename... Args>
+    auto CreateIndexedTable(Args&&... args) {
+        return RunCall([&] { return Client.CreateIndexedTable(std::forward<Args>(args)...); });
     }
 
     template <typename... Args>

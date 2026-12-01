@@ -104,6 +104,7 @@ struct TDirectoryEntry {
 NKikimrSchemeOp::TFamilyDescription MakeTierFamily(const NKikimrSchemeOp::TTierDescription& tier) {
     NKikimrSchemeOp::TFamilyDescription family;
     family.SetId(tier.GetId());
+    family.SetIsNamedTier(true);
     ApplyTierSettingsToFamily(tier, family);
     family.SetKeyIndexInDescriptor(tier.GetKeyIndexInDescriptor());
     family.SetGroupIndexesInDescriptor(tier.GetGroupIndexesInDescriptor());

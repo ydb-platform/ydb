@@ -331,19 +331,10 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         Rooms[room->GetId()] = room;
     }
 
-    if (config.HasCompactionPolicy()) {
-        TierFamilyIds.clear();
-        for (const auto& generation : config.GetCompactionPolicy().GetGeneration()) {
-            if (const ui32 tierId = generation.GetTierId()) {
-                TierFamilyIds.insert(tierId);
-            }
-        }
-    }
     for (const auto& family : config.GetColumnFamilies()) {
-        const bool isTierFamily = TierFamilyIds.contains(family.GetId());
-        auto [it, inserted] = Families.try_emplace(family.GetId(), family, isTierFamily);
+        auto [it, inserted] = Families.try_emplace(family.GetId(), family);
         if (!inserted) {
-            it->second.Update(family, hasFullRoomMap, isTierFamily);
+            it->second.Update(family, hasFullRoomMap);
         }
     }
 
@@ -593,7 +584,7 @@ void TUserTable::DoApplyCreate(
         ui32 familyId = fam.first;
         const TUserFamily& family = fam.second;
 
-        alter.AddFamily(tid, familyId, family.GetRoomId());
+        alter.AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
         alter.SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
         alter.SetFamilyCacheMode(tid, familyId, family.CacheMode);
         alter.SetFamilyCache(tid, familyId, family.Cache);
@@ -719,7 +710,7 @@ void TUserTable::ApplyAlter(
         const TUserFamily& family = f.second;
 
         for (ui32 tid : tids) {
-            alter.AddFamily(tid, familyId, family.GetRoomId());
+            alter.AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
             alter.SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
             alter.SetFamilyCacheMode(tid, familyId, family.CacheMode);
             alter.SetFamilyCache(tid, familyId, family.Cache);
@@ -925,7 +916,7 @@ void TUserTable::Fix_KIKIMR_17222(NTable::TDatabase& db, ui32 tid) const
 
         const TUserFamily& family = fam.second;
 
-        db.Alter().AddFamily(tid, familyId, family.GetRoomId());
+        db.Alter().AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
         db.Alter().SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
         db.Alter().SetFamilyCacheMode(tid, familyId, family.CacheMode);
         db.Alter().SetFamilyCache(tid, familyId, family.Cache);

@@ -60,6 +60,8 @@ message TAlterRecord {
     // Omitted fields preserve the family's current index placement.
     optional bool KeyIndexInDescriptor = 36 [default = true];     // Main group index is in the descriptor page collection
     optional bool GroupIndexesInDescriptor = 37 [default = true]; // Other group indexes are in the descriptor page collection
+    // AddFamily records identify the family that represents an entire named tier.
+    optional bool IsNamedTier = 39 [default = false];
 
     //_ Table: Attributes of single colimn
 

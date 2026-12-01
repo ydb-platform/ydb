@@ -34,7 +34,7 @@ struct TUserTable : public TThrRefBase {
         using ECache = NTable::NPage::ECache;
         using ECacheMode = NTable::NPage::ECacheMode;
 
-        TUserFamily(const NKikimrSchemeOp::TFamilyDescription& family, bool isTierFamily = false)
+        TUserFamily(const NKikimrSchemeOp::TFamilyDescription& family)
             : ColumnCodec(family.GetColumnCodec())
             , ColumnCodecLevel(family.HasColumnCodecLevel() ? TMaybe<i32>(family.GetColumnCodecLevel()) : TMaybe<i32>())
             , ColumnCache(family.GetColumnCache())
@@ -46,16 +46,17 @@ struct TUserTable : public TThrRefBase {
             , Codec(ExtractDbCodec(family))
             , Cache(ExtractDbCache(family))
             , CacheMode(ExtractDbCacheMode(family))
-            , KeyIndexInDescriptor(isTierFamily
+            , IsNamedTier(family.GetIsNamedTier())
+            , KeyIndexInDescriptor(IsNamedTier
                 ? (!family.HasKeyIndexInDescriptor() || family.GetKeyIndexInDescriptor()) : false)
-            , GroupIndexesInDescriptor(isTierFamily
+            , GroupIndexesInDescriptor(IsNamedTier
                 ? (!family.HasGroupIndexesInDescriptor() || family.GetGroupIndexesInDescriptor()) : false)
             , Room(new TStorageRoom(family.GetRoom()))
             , Name(family.GetName())
         {
         }
 
-        void Update(const NKikimrSchemeOp::TFamilyDescription& family, bool hasFullRoomMap = false, bool isTierFamily = false) {
+        void Update(const NKikimrSchemeOp::TFamilyDescription& family, bool hasFullRoomMap = false) {
             if (family.HasColumnCodec()) {
                 ColumnCodec = family.GetColumnCodec();
                 Codec = ToDbCodec(ColumnCodec);
@@ -74,11 +75,11 @@ struct TUserTable : public TThrRefBase {
                 ColumnCacheMode = family.GetColumnCacheMode();
                 CacheMode = ToDbCacheMode(ColumnCacheMode);
             }
-            if (!isTierFamily || family.HasKeyIndexInDescriptor()) {
-                KeyIndexInDescriptor = isTierFamily && family.GetKeyIndexInDescriptor();
+            if (IsNamedTier && family.HasKeyIndexInDescriptor()) {
+                KeyIndexInDescriptor = family.GetKeyIndexInDescriptor();
             }
-            if (!isTierFamily || family.HasGroupIndexesInDescriptor()) {
-                GroupIndexesInDescriptor = isTierFamily && family.GetGroupIndexesInDescriptor();
+            if (IsNamedTier && family.HasGroupIndexesInDescriptor()) {
+                GroupIndexesInDescriptor = family.GetGroupIndexesInDescriptor();
             }
             if (family.GetStorageConfig().HasDataThreshold()) {
                 OuterThreshold = SaveGetThreshold(family.GetStorageConfig().GetDataThreshold());
@@ -132,6 +133,9 @@ struct TUserTable : public TThrRefBase {
         }
 
         void SerializeIndexPlacement(NKikimrSchemeOp::TFamilyDescription& family) const {
+            if (IsNamedTier) {
+                family.SetIsNamedTier(true);
+            }
             family.SetKeyIndexInDescriptor(KeyIndexInDescriptor);
             family.SetGroupIndexesInDescriptor(GroupIndexesInDescriptor);
         }
@@ -149,6 +153,7 @@ struct TUserTable : public TThrRefBase {
         ECodec Codec;
         ECache Cache;
         ECacheMode CacheMode;
+        bool IsNamedTier;
         bool KeyIndexInDescriptor;
         bool GroupIndexesInDescriptor;
         TStorageRoom::TPtr Room;
@@ -665,8 +670,6 @@ private:
     void Fix_KIKIMR_17222(NTable::TDatabase& db, ui32 tid) const;
 
 private:
-    // A partial family update may omit the compaction policy that identifies tier families.
-    THashSet<ui32> TierFamilyIds;
     TString Schema;
     ui64 TableSchemaVersion = 0;
 

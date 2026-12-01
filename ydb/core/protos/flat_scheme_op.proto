@@ -167,6 +167,7 @@ message TFamilyDescription {
     // SchemeShard sets these fields explicitly when projecting a named tier into a family.
     optional bool KeyIndexInDescriptor = 12 [default = false];
     optional bool GroupIndexesInDescriptor = 13 [default = false];
+    optional bool IsNamedTier = 14; // Internal, set by SchemeShard for projected tiers.
 }
 
 message TTierDescription {

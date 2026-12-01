@@ -173,15 +173,13 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
         changes |= AddColumnToKey(table, delta.GetColumnId());
     } else if (action == TAlterRecord::AddFamily) {
         auto &tableInfo = *Table(table);
-        if (!tableInfo.Families.contains(delta.GetFamilyId())) {
+        auto it = tableInfo.Families.find(delta.GetFamilyId());
+        if (it == tableInfo.Families.end()) {
             PreserveTable(table);
+            it = tableInfo.Families.try_emplace(delta.GetFamilyId(), delta.GetIsNamedTier()).first;
             changes |= true;
         }
-        auto &family = tableInfo.Families[delta.GetFamilyId()];
-
-        const ui32 room = delta.GetRoomId();
-
-        changes |= ChangeTableSetting(table, family.Room, room);
+        changes |= ChangeTableSetting(table, it->second.Room, delta.GetRoomId());
 
     } else if (action == TAlterRecord::SetFamily) {
         auto &tableInfo = *Table(table);
@@ -224,8 +222,7 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
         changes |= ChangeTableSetting(table, family.Small, small);
         changes |= ChangeTableSetting(table, family.Large, large);
         changes |= ChangeTableSetting(table, family.CacheMode, cacheMode);
-        // Old schema logs could set these flags on the leader. Keep its fixed placement on replay.
-        if (delta.GetFamilyId() != TColumn::LeaderFamily) {
+        if (family.IsNamedTier) {
             if (delta.HasKeyIndexInDescriptor()) {
                 changes |= ChangeTableSetting(table, family.KeyIndexInDescriptor, delta.GetKeyIndexInDescriptor());
             }

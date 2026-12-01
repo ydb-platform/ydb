@@ -92,7 +92,7 @@ public:
         ECompileActorAction compileAction,
         std::shared_ptr<NYql::TExprContext> splitCtx,
         NYql::TExprNode::TPtr splitExpr,
-        bool usePessimisticLocks, std::shared_ptr<TPoolPlanRequest> poolPlan)
+        bool usePessimisticLocks, TKqpQueryCachePtr fdwPlanCache, ui64 configGeneration)
         : Owner(owner)
         , ModuleResolverState(moduleResolverState)
         , Counters(counters)
@@ -121,7 +121,8 @@ public:
         , EnableNewRBO(ShouldUseNewRBO(tableServiceConfig, queryId))
         , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer())
         , UsePessimisticLocks(usePessimisticLocks)
-        , PoolPlan(std::move(poolPlan))
+        , FdwPlanCache(std::move(fdwPlanCache))
+        , ConfigGeneration(configGeneration)
     {
         Config = BuildConfiguration(tableServiceConfig);
         // The compile actor works concurrently with the compile service that started it.
@@ -448,10 +449,19 @@ private:
         }
         prepareSettings.UsePessimisticLocks = UsePessimisticLocks;
         prepareSettings.CompileTrace = CompileTrace;
-        if (PoolPlan && !EnableNewRBO) {
-            PoolPlan->Reused = false;
-            PoolPlan->Captured.reset();
-            prepareSettings.PoolPlan = PoolPlan;
+        if (FdwPlanCache && !EnableNewRBO && !CollectFullDiagnostics) {
+            prepareSettings.GetFdwPlanRequest = [this] {
+                if (!PoolPlan) {
+                    PoolPlan = std::make_shared<TPoolPlanRequest>();
+                    PoolPlan->Lookup = [cache = FdwPlanCache, query = QueryId, generation = ConfigGeneration](const TString& key, const TVector<TFdwTableSize>& sizes) {
+                        return cache->FindPoolTemplate(query, key, sizes, generation);
+                    };
+                    PoolPlan->Reject = [cache = FdwPlanCache, query = QueryId](const TPoolPlanTemplate& candidate) {
+                        cache->RejectPoolTemplate(query, candidate);
+                    };
+                }
+                return PoolPlan;
+            };
         }
 
         switch (QueryId.Settings().Syntax) {
@@ -641,6 +651,8 @@ private:
             PoolPlan->Reject(*PoolPlan->Candidate);
             PoolPlan->Lookup = {};
             PoolPlan->Candidate.reset();
+            PoolPlan->Reused = false;
+            PoolPlan->Captured.reset();
             RebuildConfigAndStartCompilation(ctx, "Retry compilation without the pool plan template", status, kqpResult.Issues());
             return;
         }
@@ -838,6 +850,8 @@ private:
     TMaybe<NYql::TIssue> FallbackToYqlOptimizerIssue;
     bool EnableFallbackToYqlOptimizer;
     bool UsePessimisticLocks;
+    TKqpQueryCachePtr FdwPlanCache;
+    ui64 ConfigGeneration;
     std::shared_ptr<TPoolPlanRequest> PoolPlan;
 };
 
@@ -852,7 +866,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     NWilson::TTraceId traceId, TKqpTempTablesState::TConstPtr tempTablesState,
     ECompileActorAction compileAction, bool collectFullDiagnostics,
     std::shared_ptr<NYql::TExprContext> splitCtx, NYql::TExprNode::TPtr splitExpr,
-    bool usePessimisticLocks, std::shared_ptr<TPoolPlanRequest> poolPlan)
+    bool usePessimisticLocks, TKqpQueryCachePtr fdwPlanCache, ui64 configGeneration)
 {
     return new TKqpCompileActor(owner, kqpSettings, tableServiceConfig, pathNormalizer, queryServiceConfig,
                                 moduleResolverState, counters, gUCSettings, applicationName,
@@ -860,7 +874,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
                                 federatedQuerySetup, userRequestContext,
                                 std::move(traceId), std::move(tempTablesState), collectFullDiagnostics,
                                 compileAction,
-                                std::move(splitCtx), std::move(splitExpr), usePessimisticLocks, std::move(poolPlan));
+                                std::move(splitCtx), std::move(splitExpr), usePessimisticLocks, std::move(fdwPlanCache), configGeneration);
 }
 
 } // namespace NKikimr::NKqp

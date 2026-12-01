@@ -194,9 +194,8 @@ TExprNode::TPtr BindTemplate(const TPoolPlanTemplate& plan, const TTables& table
 
 } // namespace
 
-bool PreparePoolPlanKey(const TExprNode::TPtr& root, TExprContext& ctx, TPoolPlanRequest& request) {
-    request.Paths.clear();
-    request.Candidate.reset();
+std::shared_ptr<TPoolPlanRequest> PrepareFdwPlanRequest(const TExprNode::TPtr& root, TExprContext& ctx,
+        const TGetFdwPlanRequest& getRequest) {
     TVector<TString> paths;
     TNodeOnNodeOwnedMap keys;
     THashMap<TString, size_t> tableIndexes;
@@ -231,24 +230,25 @@ bool PreparePoolPlanKey(const TExprNode::TPtr& root, TExprContext& ctx, TPoolPla
     });
     if (!eligible || keys.empty() || results != 1) {
         YQL_CLOG(DEBUG, ProviderKqp) << "FDW plan template skipped: expected static table reads and one read-only result";
-        return false;
+        return {};
     }
     // The full translated program keeps predicates, literals, parameters and Configure! settings in the key.
     auto normalized = ctx.ReplaceNodes(TExprNode::TPtr(root), keys);
     auto key = SerializeFdwGraph(*normalized, ctx, "program");
     if (key.size() > 65536) {
         YQL_CLOG(DEBUG, ProviderKqp) << "FDW plan template skipped: YQL key exceeds 64 KiB";
-        return false;
+        return {};
     }
-    request.SourcePositions.clear();
-    request.SourcePositions.push_back(TPositionHandle{});
+    auto request = getRequest();
+    request->SourcePositions.clear();
+    request->SourcePositions.push_back(TPositionHandle{});
     VisitExpr(normalized, [&](const TExprNode::TPtr& node) {
-        request.SourcePositions.push_back(node->Pos());
+        request->SourcePositions.push_back(node->Pos());
         return true;
     });
-    request.Key = std::move(key);
-    request.Paths = std::move(paths);
-    return true;
+    request->Key = std::move(key);
+    request->Paths = std::move(paths);
+    return request;
 }
 
 TAutoPtr<NYql::IGraphTransformer> WrapPoolPlanOptimizer(TAutoPtr<NYql::IGraphTransformer> optimizer, TAutoPtr<NYql::IGraphTransformer> annotateBoundPlan,

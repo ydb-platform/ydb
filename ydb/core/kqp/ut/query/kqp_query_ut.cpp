@@ -561,6 +561,9 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkQuery(single("regular_a"), EHit::Miss, "[[11u]]", {"regular_a"});
         checkQuery(single("regular_a"), EHit::Exact, "[[11u]]", {"regular_a"});
         checkQuery(single("_pool_1"), EHit::Miss, "[[11u]]", {"_pool_1"});
+        // SQL comments do not contribute to the parsed template key.
+        const TString padding = TStringBuilder() << "/*" << TString(70 * 1024, 'x') << "*/ ";
+        checkQuery(padding + single(poolD), EHit::Template, "[[44u]]", {poolD});
         checkQuery(single(poolC), EHit::Template, "[[33u]]", {poolC});
         checkQuery(single(poolC), EHit::Exact, "[[33u]]", {poolC});
         if (!NewRbo) {

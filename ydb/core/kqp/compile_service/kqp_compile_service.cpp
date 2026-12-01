@@ -996,27 +996,12 @@ private:
 
     void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
         request.WaitSpan.EndOk();
-        std::shared_ptr<TPoolPlanRequest> poolPlan;
-        if (!request.RecompileByUid && !request.RevalidatePgCompatibility && !request.SplitExpr
-            && request.CompileSettings.KeepInCache && !request.CollectDiagnostics && !request.CompileSettings.IsQueryActionPrepare
-            && !request.CompileSettings.IsWarmupCompilation && request.CompileSettings.Action == ECompileActorAction::COMPILE
-            && (request.Query.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
-                || request.Query.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY)) {
-            // Cheap admission filter. Only YQL read nodes can identify a pool table.
-            if (request.Query.Text().size() <= 65536 && request.Query.Text().Contains("_pool_")) {
-                poolPlan = std::make_shared<TPoolPlanRequest>();
-                poolPlan->Lookup = [cache = QueryCache, query = request.Query, generation = ConfigGeneration](const TString& key, const TVector<TFdwTableSize>& sizes) {
-                    return cache->FindPoolTemplate(query, key, sizes, generation);
-                };
-                poolPlan->Reject = [cache = QueryCache, query = request.Query](const TPoolPlanTemplate& candidate) {
-                    cache->RejectPoolTemplate(query, candidate);
-                };
-            }
-        }
+        const bool cacheableExecution = request.CompileSettings.KeepInCache
+            && !request.CompileSettings.IsQueryActionPrepare && !request.RecompileByUid;
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
             request.Uid, request.Query, request.UserToken, request.ClientAddress, FederatedQuerySetup, request.DbCounters, request.GUCSettings, request.ApplicationName, request.UserRequestContext,
             request.CompileServiceSpan.GetTraceId(), request.TempTablesState, request.CompileSettings.Action, request.CollectDiagnostics,
-            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, std::move(poolPlan));
+            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, cacheableExecution ? QueryCache : nullptr, ConfigGeneration);
         auto compileActorId = ctx.Register(compileActor, TMailboxType::HTSwap,
             AppData(ctx)->UserPoolId);
         request.WaitSpan = request.CompileServiceSpan.CreateChild(

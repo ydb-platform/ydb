@@ -46,4 +46,6 @@ struct TPoolPlanRequest {
     bool Reused = false;
 };
 
+using TGetFdwPlanRequest = std::function<std::shared_ptr<TPoolPlanRequest>()>;
+
 } // namespace NKikimr::NKqp

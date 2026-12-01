@@ -283,6 +283,37 @@ def test_validate_query_input(monkeypatch, tmp_path, with_table_data, tables, er
         TableFiller._validate_query_input('worker', str(tmp_path), tables)
 
 
+@pytest.mark.parametrize('workload', ['clickbench', 'query'])
+@pytest.mark.parametrize('extra', ['README.txt', 'nested'])
+def test_fill_rejects_unsupported_import_entries_before_clear(monkeypatch, tmp_path, workload, extra):
+    from ydb.tests.olap.lib import fill_tables
+
+    suite = tmp_path / 'suite'
+    data = tmp_path / 'data'
+    if workload == 'query':
+        (suite / 'init').mkdir(parents=True)
+        (suite / 'init' / 'schema.sql').write_text('CREATE TABLE hits (id Uint64, PRIMARY KEY (id));')
+        data = suite / 'import' / 'hits'
+    data.mkdir(parents=True)
+    (data / 'rows.csv').write_text('1')
+    if extra == 'nested':
+        (data / extra).mkdir()
+    else:
+        (data / extra).write_text('documentation')
+
+    def execute(host, command, **kwargs):
+        result = subprocess.run(command, check=True, capture_output=True, text=True)
+        return ExecutionResult(result.stdout, result.stderr, False, 0)
+
+    monkeypatch.setattr(fill_tables, 'execute_command', execute)
+    filler = TableFiller('ydb')
+    filler.workers = [fill_tables.Worker('localhost', 'grpc://localhost:2135', str(tmp_path / 'worker'), 'ydb', (), False)]
+    monkeypatch.setattr(filler, 'init', lambda dataset: pytest.fail('Unexpected init before file validation'))
+    dataset_options = {'suite_path': str(suite)} if workload == 'query' else {'input_path': str(data)}
+    with pytest.raises(ValueError, match=rf'Unsupported import entry on localhost: .*{extra}$'):
+        filler.fill([fill_tables.Dataset(workload, 'hits', clear=True, **dataset_options)])
+
+
 @pytest.mark.parametrize('auth', ['token-file', 'environment'])
 def test_monitoring_token_reaches_viewer_and_legacy_compaction(monkeypatch, tmp_path, auth):
     from ydb.tests.olap.lib import compaction, ydb_cluster
@@ -481,6 +512,7 @@ def test_query_replacement_is_validated_before_init(monkeypatch, tmp_path):
 
     suite = tmp_path / 'suite'
     (suite / 'init').mkdir(parents=True)
+    (suite / 'init' / 'schema.sql').write_text('CREATE TABLE first (id Uint64, PRIMARY KEY (id));')
     table = suite / 'import' / 'first'
     table.mkdir(parents=True)
     (table / 'rows.csv').write_text('1')
@@ -677,3 +709,79 @@ def test_remote_import_rechecks_same_process_after_ssh_failure(monkeypatch, reco
     filler._cleanup_worker('worker', home)
     assert (home in cleanups) == recovers
     assert len(set(polls)) == len(starts) == 1
+
+
+@pytest.mark.parametrize(('value', 'error'), [
+    ('null', 'JSON object'),
+    ('{"workload":"tpch"}', 'Missing dataset fields: path'),
+    ('{"workload":"tpch","path":"data","unknown":true}', 'Unknown dataset field: unknown'),
+    ('{"workload":"tpch","path":"data","clear":"false"}', 'clear.*JSON boolean'),
+    ('{"workload":"tpch","path":"data","scale":true}', 'scale.*JSON string or number'),
+    ('{"workload":"tpch","path":"data","tables":null}', 'tables.*JSON string'),
+    ('{"workload":"tpch","path":"data","import_options":["--bulk-size",100]}', 'only strings'),
+    ('{"path":}', 'Invalid dataset JSON'),
+])
+def test_parse_invalid_dataset_json(value, error):
+    from argparse import ArgumentTypeError
+    from ydb.tests.olap.lib.fill_tables import _parse_dataset
+
+    with pytest.raises(ArgumentTypeError, match=error):
+        _parse_dataset(value)
+
+
+def test_parse_dataset_preserves_boolean_and_numeric_values():
+    from ydb.tests.olap.lib.fill_tables import Dataset, _parse_dataset
+
+    assert _parse_dataset(
+        '{"workload":"tpch","path":"data","clear":false,"scale":0.1,"import_options":["--bulk-size","100"]}'
+    ) == Dataset('tpch', 'data', clear=False, scale=0.1, import_options=('--bulk-size', '100'))
+
+
+@pytest.mark.parametrize('scripts', [None, [], ['README.txt'], ['nested/schema.yql']])
+def test_query_checks_initialization_scripts_before_deploying(monkeypatch, tmp_path, scripts):
+    from ydb.tests.olap.lib.fill_tables import Dataset
+
+    if scripts is not None:
+        init = tmp_path / 'init'
+        init.mkdir()
+        for name in scripts:
+            path = init / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('CREATE TABLE hits (id Uint64, PRIMARY KEY (id));')
+    dataset = Dataset('query', 'hits', suite_path=str(tmp_path), clear=True)
+    if scripts == ['nested/schema.yql']:
+        TableFiller._validate_dataset(dataset, initialize=True)
+    else:
+        filler = TableFiller('ydb')
+        monkeypatch.setattr(filler, '_deploy_workers', lambda: pytest.fail('Unexpected deployment'))
+        with pytest.raises(ValueError, match='No readable .* initialization scripts'):
+            filler.fill([dataset])
+        TableFiller._validate_dataset(dataset, initialize=False)
+
+
+@pytest.mark.parametrize(('store', 'initialize', 'timeout', 'method', 'reject'), [
+    ('row', True, 60, 'legacy', True),
+    ('row', True, 0, 'legacy', False),
+    ('row', True, 60, 'sdk', False),
+    ('row', False, 60, 'legacy', False),
+    ('column', True, 60, 'legacy', False),
+])
+def test_fill_checks_monitoring_port_for_legacy_row_compaction(monkeypatch, store, initialize, timeout, method, reject):
+    from ydb.tests.olap.lib.fill_tables import Dataset
+
+    class DeploymentStarted(Exception):
+        pass
+
+    def deploy():
+        raise DeploymentStarted
+
+    monkeypatch.setattr(YdbCluster, 'ydb_mon_port', 0)
+    filler = TableFiller('ydb')
+    monkeypatch.setattr(filler, '_deploy_workers', deploy)
+    datasets = [Dataset('tpch', 'first', clear=True), Dataset('tpch', 'second', store=store, clear=True)]
+    if reject:
+        with pytest.raises(ValueError, match='Legacy DataShard compaction requires a monitoring port for second'):
+            filler.fill(datasets, initialize=initialize, compaction_timeout=timeout, datashard_compaction=method)
+    else:
+        with pytest.raises(DeploymentStarted):
+            filler.fill(datasets, initialize=initialize, compaction_timeout=timeout, datashard_compaction=method)

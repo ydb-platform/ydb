@@ -292,15 +292,35 @@ class TableFiller:
         return staged
 
     @staticmethod
-    def _validate_query_input(host, suite_path, tables):
-        import_path = f'{suite_path}/import'
+    def _import_entries(host, path, max_depth):
         result = execute_command(host, [
-            'find', '-L', import_path, '-mindepth', '2', '-maxdepth', '2', '-type', 'f', '-size', '+0c',
-            '(', '-name', '*.csv', '-o', '-name', '*.csv.gz', '-o',
-            '-name', '*.tsv', '-o', '-name', '*.tsv.gz', '-o', '-name', '*.parquet', ')', '-printf', r'%h\0',
+            'find', '-L', path, '-maxdepth', str(max_depth), '-printf', r'%y\0%s\0%p\0',
         ], timeout=30)
-        available = {Path(path).name for path in result.stdout.split('\0') if path}
+        fields = result.stdout.split('\0')
+        return zip(fields[0::3], fields[1::3], map(Path, fields[2::3]))
+
+    @staticmethod
+    def _validate_import_entry(host, kind, size, path):
+        text_file = path.name.endswith(('.csv', '.csv.gz', '.tsv', '.tsv.gz'))
+        if kind == 'p' and text_file:
+            return True
+        if kind == 'f' and (text_file or path.name.endswith('.parquet')):
+            return int(size) > 0
+        raise ValueError(f'Unsupported import entry on {host}: {path}')
+
+    @classmethod
+    def _validate_query_input(cls, host, suite_path, tables):
+        import_path = Path(suite_path) / 'import'
         selected = {table for table in re.split('[, ]+', tables) if table}
+        available = set()
+        for kind, size, path in cls._import_entries(host, str(import_path), 2):
+            if path.parent.parent != import_path:
+                continue
+            table = path.parent.name
+            if selected and table not in selected:
+                continue
+            if cls._validate_import_entry(host, kind, size, path):
+                available.add(table)
         missing = selected - available
         if missing:
             raise ValueError(f'No import data on {host} in {import_path} for tables: {", ".join(sorted(missing))}')
@@ -351,14 +371,15 @@ class TableFiller:
         command += ['--state', f'{directory}/state.json']
         return command, directory, tables
 
-    @staticmethod
-    def _has_clickbench_data(host, data_path):
-        result = execute_command(host, [
-            'find', '-L', data_path, '-maxdepth', '1', '-type', 'f', '-size', '+0c',
-            '(', '-name', '*.csv', '-o', '-name', '*.csv.gz', '-o',
-            '-name', '*.tsv', '-o', '-name', '*.tsv.gz', '-o', '-name', '*.parquet', ')', '-print', '-quit',
-        ], timeout=30)
-        return bool(result.stdout)
+    @classmethod
+    def _has_clickbench_data(cls, host, data_path):
+        has_data = False
+        for kind, size, path in cls._import_entries(host, data_path, 1):
+            if path == Path(data_path) and kind == 'd':
+                continue
+            if cls._validate_import_entry(host, kind, size, path):
+                has_data = True
+        return has_data
 
     def _import_part(self, dataset, worker, index, part, count, resource, *, prepared=None):
         host = worker.host if worker.remote else 'localhost'
@@ -504,8 +525,13 @@ class TableFiller:
                 raise ValueError(f'input_path for {dataset.path} must be {expected}: {source}')
         if query:
             suite = Path(dataset.suite_path)
-            if not dataset.suite_path or not suite.is_dir() or (initialize and dataset.store and not (suite / 'init').is_dir()):
+            if not dataset.suite_path or not suite.is_dir():
                 raise ValueError(f'Specify a valid suite_path for {location}')
+            if initialize and dataset.store:
+                init_path = suite / 'init'
+                if not any(path.suffix in ('.sql', '.yql') and path.is_file() and os.access(path, os.R_OK)
+                           for path in init_path.rglob('*')):
+                    raise ValueError(f'No readable .sql or .yql initialization scripts for {location} in {init_path}')
         elif initialize and dataset.store:
             if dataset.datetime_types not in ('', 'dt32', 'dt64'):
                 raise ValueError(f'Invalid datetime_types for {location}: {dataset.datetime_types!r}')
@@ -533,6 +559,9 @@ class TableFiller:
         datasets = [replace(dataset, path=str(path.relative_to(self.database))) for dataset, path in normalized]
         for dataset in datasets:
             self._validate_dataset(dataset, initialize=initialize)
+            if (initialize and dataset.store == 'row' and dataset.command[1] != 'query'
+                    and compaction_timeout and datashard_compaction == 'legacy' and not YdbCluster.ydb_mon_port):
+                raise ValueError(f'Legacy DataShard compaction requires a monitoring port for {dataset.path}')
         self._deploy_workers()
         resources = {
             workload: find_resources(workload, self.resource_parts)
@@ -576,6 +605,46 @@ class TableFiller:
                     job.result()
 
 
+def _parse_dataset(value: str) -> Dataset:
+    try:
+        spec = json.loads(value)
+    except json.JSONDecodeError as error:
+        raise argparse.ArgumentTypeError(f'Invalid dataset JSON: {error.msg}') from error
+    if not isinstance(spec, dict):
+        raise argparse.ArgumentTypeError('Expected a dataset JSON object')
+
+    schema = {
+        'workload': (str,),
+        'path': (str,),
+        'scale': (str, int, float),
+        'init_scale': (str, int, float),
+        'store': (str,),
+        'float_mode': (str,),
+        'datetime_types': (str,),
+        'clear': (bool,),
+        'tables': (str,),
+        'input_path': (str,),
+        'suite_path': (str,),
+        'import_options': (list,),
+    }
+    missing = {'workload', 'path'} - spec.keys()
+    if missing:
+        raise argparse.ArgumentTypeError(f'Missing dataset fields: {", ".join(sorted(missing))}')
+    for name, field in spec.items():
+        if name not in schema:
+            raise argparse.ArgumentTypeError(f'Unknown dataset field: {name}')
+        expected = schema[name]
+        if type(field) not in expected:
+            labels = {str: 'string', int: 'number', float: 'number', bool: 'boolean', list: 'array'}
+            types = ' or '.join(dict.fromkeys(labels[kind] for kind in expected))
+            raise argparse.ArgumentTypeError(f'Dataset field {name!r} must be a JSON {types}')
+    if 'import_options' in spec:
+        if any(not isinstance(option, str) for option in spec['import_options']):
+            raise argparse.ArgumentTypeError("Dataset field 'import_options' must contain only strings")
+        spec['import_options'] = tuple(spec['import_options'])
+    return Dataset(**spec)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     parser = argparse.ArgumentParser(description=__doc__)
@@ -594,7 +663,7 @@ def main():
     auth = parser.add_mutually_exclusive_group()
     auth.add_argument('--sa-key-file', default='')
     auth.add_argument('--token-file', default='')
-    parser.add_argument('--dataset', action='append', required=True, type=json.loads,
+    parser.add_argument('--dataset', action='append', required=True, type=_parse_dataset,
                         help='JSON object with workload and path, plus dataset options such as scale, store, clear and suite_path')
     args = parser.parse_args()
     try:
@@ -614,11 +683,7 @@ def main():
         parser.error('Compaction timeout must be nonnegative')
     if args.mon_port < 0:
         parser.error('Monitoring port must be nonnegative')
-    try:
-        datasets = [Dataset(**spec) for spec in args.dataset]
-    except TypeError as error:
-        parser.error(f'Invalid dataset: {error}')
     YdbCluster.reset(seed, args.database.lstrip('/'), args.mon_port, None)
     with TableFiller(args.cli, static_nodes=static_nodes, key_file=args.sa_key_file, token_file=args.token_file,
                      resource_parts=args.resource_parts, attempts=args.attempts) as filler:
-        filler.fill(datasets, compaction_timeout=args.compaction_timeout, datashard_compaction=args.datashard_compaction)
+        filler.fill(args.dataset, compaction_timeout=args.compaction_timeout, datashard_compaction=args.datashard_compaction)

@@ -2,6 +2,7 @@
 
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
 #include <ydb/core/formats/arrow/serializer/native.h>
+#include <ydb/core/tx/sharding/sharding.h>
 
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/formats/arrow/switch/switch_type.h>
@@ -9,6 +10,54 @@
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
 
 namespace NKikimr::NOlap {
+
+bool TPKRangesFilter::MayMatchSharding(const std::shared_ptr<arrow::Schema>& pkSchema, const NSharding::IGranuleShardingLogic& sharding) const {
+    if (IsEmpty()) {
+        return true;
+    }
+
+    ui32 requiredPrefix = 0;
+    for (const auto& name : sharding.GetColumnNames()) {
+        const int index = pkSchema->GetFieldIndex(name);
+        if (index < 0) {
+            return true;
+        }
+        requiredPrefix = std::max(requiredPrefix, static_cast<ui32>(index + 1));
+    }
+    if (!requiredPrefix) {
+        return true;
+    }
+
+    for (const auto& range : SortedRanges) {
+        const auto& from = range.GetPredicateFrom();
+        const auto& to = range.GetPredicateTo();
+        if (from.NumColumns() < requiredPrefix || to.NumColumns() < requiredPrefix) {
+            return true;
+        }
+        const auto& left = from.GetSortableBatchPosition();
+        const auto& right = to.GetSortableBatchPosition();
+        for (ui32 i = 0; i < requiredPrefix; ++i) {
+            const auto& field = pkSchema->field(i);
+            const auto& leftField = left.GetSortFields()[i];
+            const auto& rightField = right.GetSortFields()[i];
+            if (leftField->name() != field->name() || rightField->name() != field->name() || !leftField->type()->Equals(field->type()) ||
+                !rightField->type()->Equals(field->type())) {
+                return true;
+            }
+        }
+
+        // All preceding PK columns must also be fixed: equal sharding columns alone do not
+        // constrain the interior of a lexicographic range. Open suffix bounds are fine.
+        if (left.ComparePrefix(right, requiredPrefix) != std::partial_ordering::equivalent) {
+            return true;
+        }
+        auto filter = sharding.GetFilter(left.SliceKeys(left.GetPosition(), 1));
+        if (!filter || !filter->IsTotalDenyFilter()) {
+            return true;
+        }
+    }
+    return false;
+}
 
 NKikimr::NArrow::TColumnFilter TPKRangesFilter::BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const {
     if (IsEmpty()) {

@@ -8,6 +8,10 @@
 
 #include <deque>
 
+namespace NKikimr::NSharding {
+class IGranuleShardingLogic;
+}
+
 namespace NKikimr::NOlap {
 
 class TPKRangesFilter {
@@ -102,6 +106,9 @@ public:
     bool CheckPoint(const NArrow::NMerger::TSortableBatchPosition& point) const;
 
     NArrow::TColumnFilter BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const;
+
+    // False only when every range fixes the sharding key to a value outside this tablet.
+    bool MayMatchSharding(const std::shared_ptr<arrow::Schema>& pkSchema, const NSharding::IGranuleShardingLogic& sharding) const;
 
     std::set<std::string> GetColumnNames() const {
         std::set<std::string> result;

@@ -15,6 +15,7 @@ PEERDIR(
     ydb/core/tablet_flat/test/libs/table
     ydb/core/tx/columnshard/counters
     ydb/core/tx/columnshard/engines/predicate
+    ydb/core/tx/sharding
     yql/essentials/sql/pg_dummy
     yql/essentials/core/arrow_kernels/request
     ydb/core/testlib/default
@@ -54,6 +55,7 @@ SRCS(
     ut_portion_blob_validation.cpp
     ut_index_blob_size_limit.cpp
     ut_predicate_ranges_builder.cpp
+    sharding_filter_ut.cpp
     ut_index_info_schema_diff.cpp
     ut_shared_schema_cache.cpp
     ut_bloom_ngram_size.cpp

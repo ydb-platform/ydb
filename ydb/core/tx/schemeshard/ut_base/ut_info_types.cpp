@@ -537,7 +537,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         const auto& archive = changed->PartitionConfigFull().GetTiers(1);
         UNIT_ASSERT_VALUES_EQUAL(archive.GetId(), 7u);
         UNIT_ASSERT_VALUES_EQUAL(archive.GetName(), "archive");
-        UNIT_ASSERT_VALUES_EQUAL(archive.GetCodec(), NKikimrSchemeOp::ColumnCodecLZ4);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(archive.GetCodec()),
+            static_cast<int>(NKikimrSchemeOp::ColumnCodecLZ4));
 
         alter.MutablePartitionConfig()->ClearTiers();
         auto* defaultTier = alter.MutablePartitionConfig()->AddTiers();

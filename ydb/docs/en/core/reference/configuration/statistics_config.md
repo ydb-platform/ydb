@@ -22,6 +22,14 @@ Sampling (`ANALYZE SAMPLE` with a rate below `1`) does not change the schedule.
 
 ### Change threshold {#background-analyze-change-ratio-threshold-percent}
 
+{% if feature_flags.enable_background_analyze_change_ratio == false %}
+{% note warning "Experimental feature" %}
+
+This feature is under development and is disabled by default by the [`enable_background_analyze_change_ratio`](feature_flags.md) flag. Its behavior may change without backward compatibility, and the feature may never become generally available. Enabling the flag may cause errors, cluster instability, or make it impossible to change the YDB version. Do not enable this flag in production clusters.
+
+{% endnote %}
+{% endif %}
+
 `background_analyze_change_ratio_threshold_percent` allows statistics to be refreshed after data changes without waiting for the scheduled 24-hour interval. It applies when background collection is enabled and sets a threshold as a percentage of the current row count. Row updates and deletes since the last full `ANALYZE` are counted toward the threshold.
 
 For example, if the table currently has 1,000 rows, a 20% threshold corresponds to 200 updates or deletes. Repeated changes to the same row are counted separately.

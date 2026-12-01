@@ -746,7 +746,7 @@ message TDistributedEraseTransaction {
         // order. When empty, index table keys are treated as 1:1 to main keys.
         // Vector indexes need it because one main table row may produce
         // multiple posting keys (one per resolved cluster).
-        repeated uint32 MainRowIndexes = 3;
+        repeated uint32 MainRowIndexes = 3 [packed = true];
     }
 
     optional TEvEraseRowsRequest EraseRowsRequest = 1;

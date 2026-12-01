@@ -38,6 +38,43 @@ void DropScaleRequestNoise(TTestContext& tc) {
 
 Y_UNIT_TEST_SUITE(TPqrbScaleRequest) {
 
+Y_UNIT_TEST(ReplicationConfigWaitsForMinimumPartitionCount) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+    PQTabletPrepare({}, {}, tc);
+    SendBalancerUpdate(tc, TBalancerUpdate{
+        .Partitions = {{0, {tc.TabletId, 1}}, {1, {tc.TabletId, 2}}},
+    });
+    NotifyDatabasePath(tc);
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+    auto* config = request->Record.MutableTabletConfig();
+    config->SetVersion(1);
+    // An unaffected source shard reports only its own part of the graph.
+    config->AddPartitions()->SetPartitionId(1);
+    config->AddAllPartitions()->SetPartitionId(1);
+    auto* strategy = config->MutablePartitionStrategy();
+    strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+    strategy->SetMinPartitionCount(3);
+    strategy->SetMaxPartitionCount(10);
+    ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+    DispatchFor(tc);
+    UNIT_ASSERT(captured.Records.empty());
+
+    SendBalancerUpdate(tc, TBalancerUpdate{
+        .Partitions = {{0, {tc.TabletId, 1}}, {1, {tc.TabletId, 2}}, {2, {tc.TabletId, 3}}},
+    });
+    WaitProposes(tc, captured);
+    UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+    const auto& prepared = captured.Records.front().GetTransaction().GetModifyScheme()
+        .GetAlterPersQueueGroup().GetPQTabletConfig();
+    UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionStrategy().GetMinPartitionCount(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedConfigVersion(), 1);
+}
+
 Y_UNIT_TEST(ReplicationConfigRequestDoesNotContainTopology) {
     TTestContext tc;
     tc.Prepare();

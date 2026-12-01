@@ -17,9 +17,16 @@
 #include <ydb/library/ydb_issue/proto/issue_id.pb.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
+#include <contrib/libs/zstd/include/zstd.h>
 #include <util/generic/hash.h>
 
 namespace NKikimr {
+
+namespace {
+
+constexpr i32 MinZstdCompressionLevel = 1;
+
+} // anonymous namespace
 
 static NProtoBuf::Timestamp MillisecToProtoTimeStamp(ui64 ms) {
     NProtoBuf::Timestamp timestamp;
@@ -1194,6 +1201,20 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     out.set_schema_changes(in.GetSchemaChanges());
     out.set_aws_region(in.GetAwsRegion());
 
+    switch (in.GetCompression()) {
+    case NKikimrSchemeOp::ECdcStreamCompressionZstd: {
+        auto& zstd = *out.mutable_compression()->mutable_zstd();
+        if (in.HasCompressionLevel()) {
+            zstd.set_level(in.GetCompressionLevel());
+        }
+        break;
+    }
+    case NKikimrSchemeOp::ECdcStreamCompressionNone:
+        break;
+    default:
+        break;
+    }
+
     if (const auto value = in.GetResolvedTimestampsIntervalMs()) {
         out.mutable_resolved_timestamps_interval()->set_seconds(TDuration::MilliSeconds(value).Seconds());
     }
@@ -1259,6 +1280,34 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
     out.SetVirtualTimestamps(in.virtual_timestamps());
     out.SetSchemaChanges(in.schema_changes());
     out.SetAwsRegion(in.aws_region());
+
+    if (in.has_compression()) {
+        const auto& compression = in.compression();
+        switch (compression.codec_case()) {
+        case Ydb::Table::ChangefeedCompression::kNone:
+            out.SetCompression(NKikimrSchemeOp::ECdcStreamCompressionNone);
+            break;
+        case Ydb::Table::ChangefeedCompression::kZstd: {
+            out.SetCompression(NKikimrSchemeOp::ECdcStreamCompressionZstd);
+            const auto& zstd = compression.zstd();
+            if (zstd.has_level()) {
+                if (zstd.level() < MinZstdCompressionLevel || zstd.level() > ZSTD_maxCLevel()) {
+                    status = Ydb::StatusIds::BAD_REQUEST;
+                    error = TStringBuilder()
+                        << "Changefeed ZSTD compression level must be in range ["
+                        << MinZstdCompressionLevel << ", " << ZSTD_maxCLevel() << "]";
+                    return false;
+                }
+                out.SetCompressionLevel(zstd.level());
+            }
+            break;
+        }
+        case Ydb::Table::ChangefeedCompression::CODEC_NOT_SET:
+            status = Ydb::StatusIds::BAD_REQUEST;
+            error = "Invalid changefeed compression codec";
+            return false;
+        }
+    }
 
     if (in.has_resolved_timestamps_interval()) {
         out.SetResolvedTimestampsIntervalMs(TDuration::Seconds(in.resolved_timestamps_interval().seconds()).MilliSeconds());

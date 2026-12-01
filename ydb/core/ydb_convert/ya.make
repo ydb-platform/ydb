@@ -12,6 +12,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/zstd
     ydb/core/base
     ydb/core/engine
     ydb/core/formats/arrow/switch

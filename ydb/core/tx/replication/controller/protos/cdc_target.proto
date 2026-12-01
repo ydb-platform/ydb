@@ -10,19 +10,17 @@ message TCdcTarget {
     enum EPhase {
         RUNNING = 0;
         STOPPING = 1;
-        reserved 2, 3;
-        PREPARED = 4;
-        FINISHED = 5;
+        PREPARED = 2;
+        FINISHED = 3;
     }
     optional uint64 ParentTargetId = 1;
     optional bool ActivateOnDetach = 2;
     optional NKikimrProto.TPathID StreamPathId = 3;
     optional NKikimrProto.TPathID TablePathId = 4;
     optional EPhase Phase = 5 [default = RUNNING];
-    reserved 6;
-    optional NKikimrSchemeOp.TCreateCdcStream Definition = 7;
-    optional Ydb.Table.ChangefeedDescription SourceStream = 8;
-    optional uint64 InitialCreateTxId = 9;
+    optional NKikimrSchemeOp.TCreateCdcStream Definition = 6;
+    optional Ydb.Table.ChangefeedDescription SourceStream = 7;
+    optional uint64 InitialCreateTxId = 8;
     // Consumer settings for the first topic ALTER, captured with the CREATE intent.
-    optional NKikimrPQ.TPQTabletConfig TopicSetup = 10;
+    optional NKikimrPQ.TPQTabletConfig TopicSetup = 9;
 }

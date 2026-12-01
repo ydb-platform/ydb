@@ -752,18 +752,21 @@ void SendWorkerStopped(TTestEnv& env, ui64 controllerId, const TWorkerId& worker
         NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED));
 }
 
+void SendDataEnd(TTestEnv& env, ui64 controllerId, const TWorkerId& worker, const TVector<TWorkerId>& children) {
+    auto dataEnd = MakeHolder<TEvService::TEvWorkerDataEnd>();
+    worker.Serialize(*dataEnd->Record.MutableWorker());
+    for (const auto& child : children) {
+        dataEnd->Record.AddChildPartitionsIds(child.WorkerId());
+    }
+    env.SendAsync(controllerId, dataEnd.Release());
+}
+
 TVector<TWorkerId> EndWithChildren(TTestEnv& env, ui64 controllerId, const TWorkerId& parent) {
     const TVector<TWorkerId> children{
         TWorkerId(parent.ReplicationId(), parent.TargetId(), parent.WorkerId() + 10),
         TWorkerId(parent.ReplicationId(), parent.TargetId(), parent.WorkerId() + 11),
     };
-
-    auto dataEnd = MakeHolder<TEvService::TEvWorkerDataEnd>();
-    parent.Serialize(*dataEnd->Record.MutableWorker());
-    for (const auto& child : children) {
-        dataEnd->Record.AddChildPartitionsIds(child.WorkerId());
-    }
-    env.SendAsync(controllerId, dataEnd.Release());
+    SendDataEnd(env, controllerId, parent, children);
 
     THashSet<TWorkerId> pending(children.begin(), children.end());
     while (!pending.empty()) {
@@ -5248,6 +5251,29 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         }
 
         UNIT_ASSERT(GrabReleasedWorkers(env, 3) == THashSet<TWorkerId>({sibling, children[0], children[1]}));
+        WaitForColumnCount(env, "/Root/replica1", 3);
+    }
+
+    Y_UNIT_TEST(GlobalBarrierCollectsWhenRestartedParentEndsAfterChildrenReport) {
+        TEnv env;
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto controllerId = info.ControllerId;
+
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {parent});
+        const auto children = EndWithChildren(env, controllerId, parent);
+
+        RestartController(env, controllerId);
+        AttachWorkers(env, controllerId, {parent, children[0], children[1]});
+        const auto schema = MakeSchemaChange();
+        for (const auto& child : children) {
+            env.SendAsync(controllerId, MakeSchemaChangeReport(child, schema));
+        }
+        DescribeReplication(env, info);
+
+        SendDataEnd(env, controllerId, parent, children);
+        UNIT_ASSERT(GrabReleasedWorkers(env, 2) == THashSet<TWorkerId>(children.begin(), children.end()));
         WaitForColumnCount(env, "/Root/replica1", 3);
     }
 

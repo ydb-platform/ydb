@@ -89,6 +89,7 @@ void TController::RunTxRunWorker(TEvService::TEvRunWorker::TPtr& ev, const TActo
 class TController::TTxRemoveWorker: public TTxBase {
     const TWorkerId Id;
     bool Remove = false;
+    bool StartAlter = false;
 
 public:
     TTxRemoveWorker(TController* self, const TWorkerId& id)
@@ -100,7 +101,7 @@ public:
         return TXTYPE_REMOVE_WORKER;
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (!Self->RemoveQueue.contains(Id)) {
             return true;
         }
@@ -108,10 +109,12 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         if (Self->SplitMergeTransitions.IsParentRemovalRequested(Id)) {
             SaveCompletedSplitMergeWorker(db, Id);
-            const auto barrier = Self->SchemaBarriers.find(std::make_pair(Id.ReplicationId(), Id.TargetId()));
+            const auto key = std::make_pair(Id.ReplicationId(), Id.TargetId());
+            const auto barrier = Self->SchemaBarriers.find(key);
             if (barrier != Self->SchemaBarriers.end() && barrier->second.ExpectedWorkers.contains(Id)) {
                 barrier->second.EraseWorker(Id);
                 db.Table<Schema::SchemaBarrierWorkers>().Key(Id.ReplicationId(), Id.TargetId(), Id.WorkerId()).Delete();
+                StartAlter = Self->CompleteSchemaBarrierCollection(key, barrier->second, db, ctx);
             }
         } else {
             // Once any worker leaves, the persisted worker set is no longer
@@ -130,6 +133,10 @@ public:
     void Complete(const TActorContext& ctx) override {
         if (!Remove || !Self->RemoveQueue.contains(Id)) {
             return;
+        }
+
+        if (StartAlter) {
+            Self->StartSchemaChangeDstAlter(std::make_pair(Id.ReplicationId(), Id.TargetId()), ctx);
         }
 
         Self->RemoveQueue.erase(Id);

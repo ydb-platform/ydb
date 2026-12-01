@@ -153,9 +153,24 @@ ESchemaReportStage GetSchemaReportStage(const NKikimrReplication::TEvSchemaChang
     return ESchemaReportStage::Observed;
 }
 
-void AddSchemaBarrierWorker(THashSet<TWorkerId>& expectedWorkers, const TWorkerId& id, NIceDb::TNiceDb& db) {
-    using Schema = TControllerSchema;
-    if (!expectedWorkers.insert(id).second) {
+} // anonymous namespace
+
+void TController::AddSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& id, NIceDb::TNiceDb& db) const {
+    if (SplitMergeTransitions.IsParentRemovalRequested(id) || SplitMergeTransitions.IsTransitionCompleted(id)) {
+        return;
+    }
+
+    if (const auto worker = Workers.find(id); worker != Workers.end() && worker->second.IsDataEnded()) {
+        const auto& waitingParents = SplitMergeTransitions.GetWaitingParents();
+        if (const auto children = waitingParents.find(id); children != waitingParents.end()) {
+            for (const auto& child : children->second) {
+                AddSchemaBarrierWorker(barrier, child, db);
+            }
+        }
+        return;
+    }
+
+    if (!barrier.ExpectedWorkers.insert(id).second) {
         return;
     }
 
@@ -169,7 +184,24 @@ void AddSchemaBarrierWorker(THashSet<TWorkerId>& expectedWorkers, const TWorkerI
             NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(false));
 }
 
-} // anonymous namespace
+bool TController::CompleteSchemaBarrierCollection(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier,
+        NIceDb::TNiceDb& db, const TActorContext& ctx)
+{
+    if (barrier.Phase != ESchemaBarrierPhase::Collecting || barrier.ExpectedWorkers.empty()
+        || barrier.ReportedWorkers.size() != barrier.ExpectedWorkers.size())
+    {
+        return false;
+    }
+
+    YDB_LOG_NOTICE_CTX(ctx, "Schema barrier fully collected",
+        {"replicationId", key.first},
+        {"targetId", key.second},
+        {"workers", barrier.ExpectedWorkers.size()});
+    barrier.Phase = ESchemaBarrierPhase::Altering;
+    db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)));
+    return true;
+}
 
 void TController::SendSchemaChangeResult(
         const TWorkerId& id,
@@ -271,22 +303,12 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             // Snapshot the complete current target membership before recording
             // the first report. It is persisted in this same transaction, so
             // recovery cannot observe a partially collected barrier.
-            for (const auto& [workerId, worker] : Self->Workers) {
+            for (const auto& [workerId, _] : Self->Workers) {
                 if (workerId.ReplicationId() != id.ReplicationId() || workerId.TargetId() != id.TargetId()) {
                     continue;
                 }
 
-                if (!worker.IsDataEnded()) {
-                    AddSchemaBarrierWorker(barrier.ExpectedWorkers, workerId, db);
-                    continue;
-                }
-
-                const auto& waitingParents = Self->SplitMergeTransitions.GetWaitingParents();
-                if (const auto children = waitingParents.find(workerId); children != waitingParents.end()) {
-                    for (const auto& child : children->second) {
-                        AddSchemaBarrierWorker(barrier.ExpectedWorkers, child, db);
-                    }
-                }
+                Self->AddSchemaBarrierWorker(barrier, workerId, db);
             }
 
             if (barrier.ExpectedWorkers.empty() || !barrier.ExpectedWorkers.contains(id)) {
@@ -607,15 +629,8 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                     NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Offset>(record.GetOffset()));
         }
 
-        if (barrier.ReportedWorkers.size() == barrier.ExpectedWorkers.size()) {
-            YDB_LOG_NOTICE_CTX(ctx, "Schema barrier fully collected",
-                {"replicationId", key.first},
-                {"targetId", key.second},
-                {"workers", barrier.ExpectedWorkers.size()});
-            barrier.Phase = ESchemaBarrierPhase::Altering;
+        if (Self->CompleteSchemaBarrierCollection(key, barrier, db, ctx)) {
             StartAlter = true;
-            db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-                NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)));
         }
     }
 
@@ -889,6 +904,7 @@ void TController::RunTxSchemaChangeReport(TEvService::TEvSchemaChangeReport::TPt
 class TController::TTxSchemaChangeWorkerDataEnd: public TTxBase {
     const TWorkerId Id;
     const TVector<TWorkerId> Children;
+    bool StartAlter = false;
 
 public:
     TTxSchemaChangeWorkerDataEnd(TController* self, const TWorkerId& id, const TVector<TWorkerId>& children)
@@ -904,7 +920,8 @@ public:
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
-        auto it = Self->SchemaBarriers.find({Id.ReplicationId(), Id.TargetId()});
+        const auto key = std::make_pair(Id.ReplicationId(), Id.TargetId());
+        auto it = Self->SchemaBarriers.find(key);
         if (it == Self->SchemaBarriers.end() || it->second.Phase != ESchemaBarrierPhase::Collecting) {
             return true;
         }
@@ -919,14 +936,18 @@ public:
             {"children", Children.size()});
         NIceDb::TNiceDb db(txc.DB);
         for (const auto& child : Children) {
-            AddSchemaBarrierWorker(barrier.ExpectedWorkers, child, db);
+            Self->AddSchemaBarrierWorker(barrier, child, db);
         }
         barrier.EraseWorker(Id);
         db.Table<Schema::SchemaBarrierWorkers>().Key(Id.ReplicationId(), Id.TargetId(), Id.WorkerId()).Delete();
+        StartAlter = Self->CompleteSchemaBarrierCollection(key, barrier, db, ctx);
         return true;
     }
 
-    void Complete(const TActorContext&) override {
+    void Complete(const TActorContext& ctx) override {
+        if (StartAlter) {
+            Self->StartSchemaChangeDstAlter(std::make_pair(Id.ReplicationId(), Id.TargetId()), ctx);
+        }
     }
 };
 

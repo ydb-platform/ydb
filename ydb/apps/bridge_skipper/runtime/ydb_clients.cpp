@@ -88,16 +88,15 @@ TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchron
             default: copy.Mode = "UNKNOWN"; break;
         }
         const auto& counts = row.Groups;
-        if (row.StorageMode == EMode::Ordinary) {
+        // Match the storage controller and Viewer aggregate precedence.
+        if (!counts.Required) {
             copy.Sync = "NOT_REQUIRED";
-        } else if (counts.Unknown || !counts.Required || counts.Synced > counts.Required) {
-            copy.Sync = "UNKNOWN";
-        } else if (counts.Pending) {
-            copy.Sync = "PENDING";
+        } else if (counts.Synced == counts.Required) {
+            copy.Sync = "SYNCED";
         } else if (counts.Syncing) {
             copy.Sync = "SYNCING";
         } else {
-            copy.Sync = counts.Synced == counts.Required ? "SYNCED" : "UNKNOWN";
+            copy.Sync = counts.Unknown ? "UNKNOWN" : "PENDING";
         }
         auto& copies = storage->Owners[TString(*row.DatabasePath)];
         if (!copies.emplace(row.PileName, std::move(copy)).second) {

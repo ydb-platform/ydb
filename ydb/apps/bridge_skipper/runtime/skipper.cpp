@@ -548,20 +548,17 @@ private:
     void ScheduleDatabases(TMonotonic now) {
         ScheduleDatabaseRead(EYdbMethod::DatabaseStorage, now, std::min(TDuration::Seconds(5), Options.Config.Timing.EvidenceTtl / 2));
         ScheduleDatabaseRead(EYdbMethod::DatabaseList, now, TDuration::Seconds(20));
-        if (Databases.Catalog && !Databases.Catalog->empty() && !DatabaseCalls.contains(EYdbMethod::DatabaseOwner)) {
-            auto it = Databases.Catalog->upper_bound(LastDatabasePath);
-            if (it == Databases.Catalog->end()) {
-                it = Databases.Catalog->begin();
-            }
-            if (!it->second.CheckedAt || now >= it->second.CheckedAt + TDuration::Seconds(30)) {
-                ScheduleDatabaseRead(EYdbMethod::DatabaseOwner, now, TDuration::MilliSeconds(250), it->first);
-                if (DatabaseCalls.contains(EYdbMethod::DatabaseOwner)) {
-                    LastDatabasePath = it->first;
-                }
-            } else {
-                LastDatabasePath = it->first;
-            }
+        if (OwnerCatalog.empty() || DatabaseCalls.contains(EYdbMethod::DatabaseOwner)) {
+            return;
         }
+        auto it = OwnerCatalog.upper_bound(LastDatabasePath);
+        if (it == OwnerCatalog.end()) {
+            it = OwnerCatalog.begin();
+        }
+        if (!it->second.CheckedAt || now >= it->second.CheckedAt + TDuration::Seconds(30)) {
+            ScheduleDatabaseRead(EYdbMethod::DatabaseOwner, now, TDuration::MilliSeconds(250), it->first);
+        }
+        LastDatabasePath = it->first;
     }
 
     void HandleDatabase(TEvSkipper::TEvDatabaseReply::TPtr& ev) {
@@ -584,21 +581,24 @@ private:
         } else if (rpc.Method == EYdbMethod::DatabaseList) {
             Databases.CatalogError = error;
             if (error.empty()) {
-                auto catalog = std::make_shared<TDatabaseCatalog>();
+                TDatabaseCatalog catalog;
                 for (const auto& name : result.Paths) {
                     const TString path(name);
-                    (*catalog)[path] = Databases.Catalog && Databases.Catalog->contains(path)
-                        ? Databases.Catalog->at(path) : TDatabaseOwner{};
+                    const auto previous = OwnerCatalog.find(path);
+                    catalog.emplace(path, previous == OwnerCatalog.end() ? TDatabaseOwner{} : previous->second);
                 }
-                Databases.Catalog = std::move(catalog);
+                OwnerCatalog.swap(catalog);
+                Databases.Catalog = std::make_shared<const TDatabaseCatalog>(OwnerCatalog);
                 Databases.CatalogSentAt = rpc.SentAt;
             }
-        } else if (Databases.Catalog && Databases.Catalog->contains(result.Database)) {
-            auto catalog = std::make_shared<TDatabaseCatalog>(*Databases.Catalog);
-            auto& owner = catalog->at(result.Database);
-            owner.CheckedAt = rpc.SentAt;
-            owner.Path = error.empty() && !result.Owner.empty() ? std::optional(result.Owner) : std::nullopt;
-            Databases.Catalog = std::move(catalog);
+        } else if (auto owner = OwnerCatalog.find(result.Database); owner != OwnerCatalog.end()) {
+            owner->second.CheckedAt = rpc.SentAt;
+            owner->second.Path = error.empty() && !result.Owner.empty() ? std::optional(result.Owner) : std::nullopt;
+            // Publish a batch on completing a sweep. A list refresh above also
+            // publishes progress during long sweeps.
+            if (std::next(owner) == OwnerCatalog.end()) {
+                Databases.Catalog = std::make_shared<const TDatabaseCatalog>(OwnerCatalog);
+            }
         }
     }
 
@@ -1563,6 +1563,7 @@ private:
     std::map<EYdbMethod, TString> DatabaseSource;
     std::set<EYdbMethod> DatabaseCalls;
     TString LastDatabasePath;
+    TDatabaseCatalog OwnerCatalog;
     TMonotonic NextInventory;
     size_t InventoryRotation = 0;
     std::map<TString, size_t> DiscoveryRotation;

@@ -231,20 +231,18 @@ TResult ApplyChangesInt(
     }
 
     const auto& attributes = request.alter_attributes();
-    if (!isCdcStream && !attributes.empty()) {
-        const auto it = attributes.find("_ydb_replication_consumer");
-        if (it != attributes.end() && !it->second.empty()) {
-            const auto name = NPersQueue::ConvertNewConsumerName(it->second, pqConfig);
-            for (const auto& consumer : pqTabletConfig->GetConsumers()) {
-                if (consumer.GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION || consumer.GetName() == name) {
-                    continue;
-                }
-                const bool dropped = AnyOf(request.drop_consumers(), [&](const auto& drop) {
-                    return drop == consumer.GetName() || drop == NPersQueue::ConvertOldConsumerName(consumer.GetName(), pqConfig);
-                });
-                if (!dropped) {
-                    return {Ydb::StatusIds::PRECONDITION_FAILED, "Topic already has a replication consumer; drop it before assigning another one"};
-                }
+    const auto replicationConsumer = attributes.find("_ydb_replication_consumer");
+    if (!isCdcStream && replicationConsumer != attributes.end() && !replicationConsumer->second.empty()) {
+        const auto name = NPersQueue::ConvertNewConsumerName(replicationConsumer->second, pqConfig);
+        for (const auto& consumer : pqTabletConfig->GetConsumers()) {
+            if (consumer.GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION || consumer.GetName() == name) {
+                continue;
+            }
+            const bool dropped = AnyOf(request.drop_consumers(), [&](const auto& drop) {
+                return drop == consumer.GetName() || drop == NPersQueue::ConvertOldConsumerName(consumer.GetName(), pqConfig);
+            });
+            if (!dropped) {
+                return {Ydb::StatusIds::PRECONDITION_FAILED, "Topic already has a replication consumer; drop it before assigning another one"};
             }
         }
     }

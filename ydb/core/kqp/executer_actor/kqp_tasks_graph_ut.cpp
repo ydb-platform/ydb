@@ -915,6 +915,38 @@ inline void AssertShuffleEliminationHashMapping(const TTaskDistribution& dist, u
 
 Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
 
+    Y_UNIT_TEST_F(ReadRangesSourceScanTaskOverride, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/ScanOverride` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (STORE = ROW, UNIFORM_PARTITIONS = 16, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 4;
+        const TString query = R"(
+            PRAGMA ydb.OverridePlanner = @@[{"tx":0,"stage":0,"tasks":8}]@@;
+            SELECT SUM(Value) FROM `/Root/ScanOverride` WITH (sampling_rate="0.5", sampling_seed="42");
+        )";
+        const auto checkScan = [&](const TString& sql, ui32 expectedTasks) {
+            const auto dist = BuildTasks(sql, config);
+            UNIT_ASSERT_VALUES_EQUAL(dist.SampledSources.size(), 1);
+            const auto& sources = dist.SampledSources.at(dist.Key(0, 0));
+            UNIT_ASSERT_VALUES_EQUAL(sources.size(), expectedTasks);
+            const auto histogram = dist.NodeHistogram(0, 0);
+            UNIT_ASSERT_VALUES_EQUAL(histogram.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(histogram.at(expectedTasks / config.NodeCount), config.NodeCount);
+
+            THashSet<TString> ranges;
+            for (const auto& source : sources) {
+                for (const auto& range : source.GetRanges().GetKeyRanges()) {
+                    UNIT_ASSERT(ranges.insert(range.SerializeAsString()).second);
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(ranges.size(), 16);
+        };
+        checkScan(query, 8);
+        checkScan(TStringBuilder() << "PRAGMA ydb.MaxTasksPerStage = \"4\";\n" << query, 4);
+    }
+
     Y_UNIT_TEST_F(SamplingBudgetAcrossNodes, TKqpTasksGraphBuildFixture<4>) {
         Execute(R"(
             CREATE TABLE `/Root/Sampled` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))

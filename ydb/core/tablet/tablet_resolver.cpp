@@ -674,7 +674,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 // Bound background retries by the last positive discovery, even on an idle tablet.
                 if (now >= follower.AnnouncedUntil && (!follower.InStateStorage ||
                         (follower.Unreachable && now >= entry.LastResolved + TabletResolverFollowerRefreshPeriod))) {
-                    entry.KnownFollowers.erase(actorId);
+                    // Stop probing, but retain Unreachable if discovery reports this actor again.
+                    // A renewed watch must confirm StateActive before we select it.
                     entry.RefreshFollowersOnDemand = true;
                     co_return;
                 }

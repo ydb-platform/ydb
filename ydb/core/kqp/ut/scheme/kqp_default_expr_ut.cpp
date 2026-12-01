@@ -764,6 +764,74 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         )");
     }
 
+    Y_UNIT_TEST(ManyBatchedDefaultsMapToCorrectColumns) {
+        constexpr ui32 ColumnCount = 64;
+        const auto columnName = [](ui32 index) {
+            TStringBuilder name;
+            name << "d" << (index < 10 ? "0" : "") << index;
+            return TString(name);
+        };
+
+        TTestFixture fixture;
+        TStringBuilder ddl;
+        ddl << "CREATE TABLE TestTable (\n";
+        for (ui32 position = 0; position < ColumnCount; ++position) {
+            const ui32 index = (position * 37 + 11) % ColumnCount;
+            ddl << "    " << columnName(index) << " Uint64 NOT NULL DEFAULT RandomNumber("
+                << index + 1 << ") * 0ul + " << 1000 + index << "ul,\n";
+        }
+        ddl << "    k Int32 NOT NULL,\n"
+            << "    PRIMARY KEY (k)\n"
+            << ");";
+        fixture.Exec(ddl);
+
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+
+        TStringBuilder insert;
+        insert << "INSERT INTO TestTable (";
+        bool first = true;
+        for (ui32 position = ColumnCount; position > 0; --position) {
+            const ui32 index = position - 1;
+            if (index % 2 == 0) {
+                continue;
+            }
+            insert << (first ? "" : ", ") << columnName(index);
+            first = false;
+        }
+        insert << ", k) VALUES (";
+        first = true;
+        for (ui32 position = ColumnCount; position > 0; --position) {
+            const ui32 index = position - 1;
+            if (index % 2 == 0) {
+                continue;
+            }
+            insert << (first ? "" : ", ") << 2000 + index << "ul";
+            first = false;
+        }
+        insert << ", 2);";
+        fixture.Exec(insert);
+
+        TStringBuilder query;
+        query << "SELECT k";
+        for (ui32 index = 0; index < ColumnCount; ++index) {
+            query << ", " << columnName(index);
+        }
+        query << " FROM TestTable ORDER BY k;";
+
+        TStringBuilder expected;
+        expected << "[[1";
+        for (ui32 index = 0; index < ColumnCount; ++index) {
+            expected << ";" << 1000 + index << "u";
+        }
+        expected << "];[2";
+        for (ui32 index = 0; index < ColumnCount; ++index) {
+            expected << ";" << (index % 2 == 0 ? 1000 + index : 2000 + index) << "u";
+        }
+        expected << "]]";
+
+        fixture.Check(query, expected);
+    }
+
     Y_UNIT_TEST(CoercibleType) {
         TTestFixture fixture;
         // The expression is Uint64, the column is Int64

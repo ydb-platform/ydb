@@ -2,10 +2,12 @@
 
 #include <ydb/public/api/grpc/ydb_query_v1.grpc.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 
 #include <util/string/cast.h>
 
 #include <string>
+#include <tuple>
 
 namespace {
 
@@ -27,6 +29,19 @@ class TInferenceFixture : public TCliTestFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(RelativePathCompatibility) {
+    Y_UNIT_TEST_F(ShellCompletionListsSelectedDatabasePaths, TCliTestFixture) {
+        for (const auto& [database, prefix, listed] : {
+                 std::tuple<TString, TString, TString>{GetDatabase(), "", GetDatabase()},
+                 {GetDatabase(), "child/", GetDatabase() + "/child"},
+                 {"tenant", "", "."}, {"tenant", "child/", "child"}, {"", "", ""}, {"", "child/", "/child"}}) {
+            Service<TSchemeImpl>().ExpectedDatabase = database;
+            Service<TSchemeImpl>().ExpectListDirectory(listed).ExpectChild(listed, "orders", Ydb::Scheme::Entry::TABLE);
+            const auto output = RunCli({"-e", GetEndpoint(), "-d", database, "scheme", "ls", prefix,
+                "---CUSTOM-COMPLETION---", "SchemePathCompleterTable", "7", prefix, ""});
+            UNIT_ASSERT_STRING_CONTAINS(output, prefix + "\n/\n" + prefix + "orders\n");
+        }
+    }
+
     Y_UNIT_TEST_F(InferenceKeepsRelativeDirectoryNames, TInferenceFixture) {
         const auto csv = EnvFile("key,name\n1,value\n", "input.csv");
         for (const TString& database : {GetDatabase(), TString("tenant"), TString{}}) {
@@ -68,6 +83,24 @@ Y_UNIT_TEST_SUITE(RelativePathCompatibility) {
         }
     }
 
+    Y_UNIT_TEST(WorkloadCleanupRemovesOnlySelectedPaths) {
+        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetYdbEndpoint()).SetDatabase(GetYdbDatabase()));
+        NYdb::NScheme::TSchemeClient scheme(driver);
+        RunYdb({}, {"scheme", "mkdir", "coverage_cleanup_sentinel"});
+        for (const auto& [target, path] : {
+                 std::pair<TString, TString>{"coverage_cleanup/table", "coverage_cleanup/table"},
+                 {"coverage_cleanup_dot", "./coverage_cleanup_dot"}}) {
+            RunYdb({}, {"workload", "kv", "init", "--path", target, "--init-upserts=0"});
+            RunYdb({}, {"scheme", "describe", target});
+            RunYdb({}, {"workload", "kv", "clean", "--path", path});
+            UNIT_ASSERT_VALUES_EQUAL(scheme.DescribePath(GetYdbDatabase() + "/" + target).GetValueSync().GetStatus(),
+                NYdb::EStatus::SCHEME_ERROR);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(scheme.DescribePath(GetYdbDatabase() + "/coverage_cleanup").GetValueSync().GetStatus(),
+            NYdb::EStatus::SCHEME_ERROR);
+        RunYdb({}, {"scheme", "rmdir", "coverage_cleanup_sentinel"});
+    }
+
     Y_UNIT_TEST_F(BackupCommandsRequireAbsoluteDatabase, TInferenceFixture) {
         const auto metadata = EnvHomeFile(std::string("backup/") + NYdb::NDump::NFiles::Database().FileName,
             "path: \"/test_database/Root\" resources {}");
@@ -89,5 +122,15 @@ Y_UNIT_TEST_SUITE(RelativePathCompatibility) {
             ExpectFail();
             RunCli({"-e", GetEndpoint(), "-d", "tenant", "scheme", "rmdir", "-rf", path});
         }
+    }
+
+    Y_UNIT_TEST_F(RelativeDirectoryRemovalReportsLookupErrors, TCliTestFixture) {
+        Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+        Service<TSchemeImpl>().ListDirectoryStatus = Ydb::StatusIds::UNAUTHORIZED;
+        Service<TSchemeImpl>().ExpectListDirectory("directory");
+        TString error;
+        ExpectFail();
+        RunCli({"-e", GetEndpoint(), "-d", "tenant", "scheme", "rmdir", "-rf", "directory"}, {}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "UNAUTHORIZED");
     }
 }

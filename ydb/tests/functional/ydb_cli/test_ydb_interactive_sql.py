@@ -4,6 +4,7 @@ Functional tests for YDB CLI YQL interactive mode.
 """
 
 import pexpect
+import pytest
 import time
 import logging
 import uuid
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import List, Optional
 from ydb.tests.functional.ydb_cli.ydb_cli_interactive_helpers import BaseInteractiveTest
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin
+from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 
 logger = logging.getLogger(__name__)
 
@@ -804,6 +806,20 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
     # Time for schema listing.
     COMPLETION_TIMEOUT = 10
 
+    @classmethod
+    def get_cluster_configurator(cls) -> KikimrConfigGenerator:
+        return KikimrConfigGenerator(extra_feature_flags=["enable_relative_paths"])
+
+    @classmethod
+    def setup_class(cls) -> None:
+        super().setup_class()
+        cls.driver.stop()
+        cls.root_dir = "/Root/relative_cli_tests"
+        cls.cluster.create_database(cls.root_dir, storage_pool_units_count={"hdd": 1})
+        cls.cluster.register_and_start_slots(cls.root_dir, count=1)
+        cls.cluster.wait_tenant_up(cls.root_dir)
+        cls.driver = cls._start_driver(cls.root_dir)
+
     @staticmethod
     def _send_ctrl_down(child):
         child.send("\x1b[1;5B")
@@ -899,14 +915,23 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
     # 3. Schema-aware completion
     # ------------------------------------------------------------------
 
-    def test_tab_after_backtick_lists_schema_tables(self):
+    @pytest.mark.parametrize("relative_database", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_tab_after_backtick_lists_schema_tables(self, relative_database: bool, nested: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+        directory = self.tmp_path.name + "_dir" if nested else ""
+        table = self.tmp_path.name + "_nested" if nested else self.tmp_path.name
+        if nested:
+            self.driver.scheme_client.make_directory(self.root_dir + "/" + directory)
+            self.create_table(self.root_dir + "/" + directory + "/" + table)
+        if relative_database:
+            monkeypatch.setattr(type(self), "root_dir", self.root_dir.rsplit("/", 1)[1])
         child = self.spawn_interactive()
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
             self._wait_for_prompt(child)
-            child.send("SELECT 42 FROM `")
+            child.send("SELECT 42 FROM `" + (directory + "/" if nested else ""))
             child.send('\t')
-            child.expect(self.tmp_path.name, timeout=self.COMPLETION_TIMEOUT)
+            child.expect(table, timeout=self.COMPLETION_TIMEOUT)
             self._wait_for_prompt(child)
         finally:
             self._discard_and_exit(child)

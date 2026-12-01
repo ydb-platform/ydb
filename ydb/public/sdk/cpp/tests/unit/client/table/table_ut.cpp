@@ -1501,3 +1501,30 @@ TEST(TTableDescription, SequenceDescriptionRoundTrip) {
     EXPECT_EQ(result.set_val().next_value(), 42);
     EXPECT_TRUE(result.set_val().next_used());
 }
+
+TEST(TTableDescription, GeneratedColumnRoundTrip) {
+    Ydb::Table::CreateTableRequest request;
+    auto* column = request.add_columns();
+    column->set_name("generated");
+    column->mutable_type()->set_type_id(Ydb::Type::INT32);
+    auto* expression = column->mutable_from_expression();
+    expression->set_expr_text("key + 1");
+    expression->set_stored(true);
+    expression->set_writable(true);
+
+    const auto check = [](const NTable::TTableDescription& table) {
+        Ydb::Table::CreateTableRequest result;
+        table.SerializeTo(result);
+        ASSERT_EQ(result.columns_size(), 1);
+        ASSERT_TRUE(result.columns(0).has_from_expression());
+        const auto& expression = result.columns(0).from_expression();
+        EXPECT_EQ(expression.expr_text(), "key + 1");
+        EXPECT_TRUE(expression.stored());
+        EXPECT_TRUE(expression.writable());
+    };
+
+    check(TProtoAccessor::FromProto(request));
+    Ydb::Table::DescribeTableResult description;
+    description.mutable_columns()->CopyFrom(request.columns());
+    check(NTable::TTableDescription(std::move(description), NTable::TDescribeTableSettings()));
+}

@@ -129,6 +129,10 @@ public:
     virtual IAsyncSplitcResultPtr SplitQuery(const TKqpQueryRef& query, const TPrepareSettings& settings) = 0;
 };
 
+Ydb::StatusIds::StatusCode CompileTableGeneratedExpressions(NKikimrSchemeOp::TTableDescription& table,
+    const TString& cluster, const NYql::TKikimrConfiguration& config, const NYql::IModuleResolver::TPtr& moduleResolver,
+    TInstant deadline, NYql::TIssues& issues);
+
 TIntrusivePtr<IKqpHost> CreateKqpHost(TIntrusivePtr<IKqpGateway> gateway,
     const TString& cluster, const TString& database, NYql::TKikimrConfiguration::TPtr config, NYql::IModuleResolver::TPtr moduleResolver,
     std::optional<TKqpFederatedQuerySetup> federatedQuerySetup, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TGUCSettings::TPtr& gUCSettings,

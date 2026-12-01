@@ -11,11 +11,21 @@ namespace NDataShard {
 
 static void ResortColumns(
         google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& columns,
-        const TMap<ui32, TUserTable::TUserColumn>& order)
+        const TMap<ui32, TUserTable::TUserColumn>& order,
+        const NKikimrSchemeOp::TTableDescription* rowSchema = nullptr)
 {
     THashMap<TString, ui32> nameToTag;
     for (const auto& [tag, column] : order) {
         Y_ENSURE(nameToTag.emplace(column.Name, tag).second);
+    }
+
+    if (rowSchema) {
+        // Virtual generated columns have schema IDs but are absent from DataShard rows.
+        for (const auto& column : rowSchema->GetColumns()) {
+            if (column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetStored()) {
+                Y_ENSURE(nameToTag.emplace(column.GetName(), column.GetId()).second);
+            }
+        }
     }
 
     SortBy(columns, [&nameToTag](const auto& column) {
@@ -43,7 +53,7 @@ static TMaybe<Ydb::Table::CreateTableRequest> GenRowTableScheme(
         return Nothing();
     }
 
-    ResortColumns(*scheme.mutable_columns(), columns);
+    ResortColumns(*scheme.mutable_columns(), columns, &tableDesc);
 
     scheme.mutable_primary_key()->CopyFrom(tableDesc.GetKeyColumnNames());
 

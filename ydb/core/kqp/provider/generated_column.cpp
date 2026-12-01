@@ -1,4 +1,5 @@
 #include "generated_column.h"
+#include "yql_kikimr_settings.h"
 
 #include <ydb/core/kqp/sql/translator.h>
 
@@ -11,23 +12,41 @@
 
 namespace NYql {
 
-TString AssembleGeneratedQuery(const TString& exprBody) {
-    return TStringBuilder() << "SELECT " << exprBody << " FROM `__yql_generated_column_source`;";
-}
-
 namespace {
 
 using namespace NNodes;
 
-TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver)
+TExprNode::TPtr CompileText(const TString& exprText, const TString& columnName, const TString& cluster,
+    EKikimrQueryType queryType, const TKikimrConfiguration& config, TExprContext& ctx, const IModuleResolver::TPtr& moduleResolver)
 {
+    const TString sqlText = TStringBuilder() << "SELECT (" << exprText << ") FROM `__yql_generated_column_source`;";
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder settingsBuilder(queryType, cluster, sqlText, config.GetYqlBindingsMode(), nullptr);
+    settingsBuilder.SetFromConfig(config);
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
 
     NSQLTranslation::TTranslators translators(nullptr,
         NKikimr::NKqp::MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError(), /*enableRemoteEmbedderAlias=*/false),
         nullptr);
+
+    // The expression must stay inside the synthetic SELECT's parentheses. Lexing distinguishes
+    // delimiters from parentheses inside comments, strings and quoted identifiers.
+    i64 depth = 0;
+    bool closesOuterParenthesis = false;
+    TIssues lexerIssues;
+    auto lexer = translators.V1->MakeLexer(translationSettings);
+    const bool tokenized = lexer->Tokenize(exprText, columnName, [&](NSQLTranslation::TParsedToken&& token) {
+        if (token.Content == "(") {
+            ++depth;
+        } else if (token.Content == ")") {
+            closesOuterParenthesis |= --depth < 0;
+        }
+    }, lexerIssues, translationSettings.MaxErrors);
+    ctx.IssueManager.AddIssues(lexerIssues);
+    if (!tokenized || closesOuterParenthesis || depth != 0) {
+        ctx.AddError(TIssue(TStringBuilder() << "Generated column " << columnName << " must be defined by a single scalar expression"));
+        return nullptr;
+    }
 
     auto queryAst = NSQLTranslation::SqlToYql(translators, sqlText, translationSettings);
     ctx.IssueManager.AddIssues(queryAst.Issues);
@@ -265,10 +284,10 @@ bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubqu
 
 }   // namespace
 
-TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
+TExprNode::TPtr CompileGeneratedExpr(const TString& exprText, const TString& columnName, const TString& cluster,
+    EKikimrQueryType queryType, const TKikimrConfiguration& config, TExprContext& ctx, const IModuleResolver::TPtr& moduleResolver)
 {
-    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver);
+    auto queryGraph = CompileText(exprText, columnName, cluster, queryType, config, ctx, moduleResolver);
     if (!queryGraph) {
         ctx.AddError(TIssue(TStringBuilder() << "Failed to compile the expression of generated column " << columnName));
         return nullptr;

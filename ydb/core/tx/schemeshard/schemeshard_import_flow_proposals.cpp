@@ -239,6 +239,26 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             return nullptr;
         }
 
+        THashMap<TStringBuf, const NKikimrSchemeOp::TDefaultExpressionColumnDescription*> validatedExpressions;
+        if (item.ValidatedTableExpressions) {
+            for (const auto& column : item.ValidatedTableExpressions->GetColumns()) {
+                validatedExpressions.emplace(column.GetName(), &column.GetDefaultFromExpression());
+            }
+        }
+        for (auto& column : *tableDesc.MutableColumns()) {
+            if (!column.HasDefaultFromExpression()) {
+                continue;
+            }
+            const auto validated = validatedExpressions.find(column.GetName());
+            if (validated == validatedExpressions.end()) {
+                error = TStringBuilder() << "Generated column '" << column.GetName() << "' was not validated";
+                return nullptr;
+            }
+            auto* expression = column.MutableDefaultFromExpression();
+            expression->MutableDependencyColumnNames()->CopyFrom(validated->second->GetDependencyColumnNames());
+            expression->ClearNeedsValidation();
+        }
+
         if (!NeedToBuildIndexes(importInfo, itemIdx) && !FillIndexDescription(indexedTable, *item.Table,
                 ss->EnableCompactFulltextIndex, status, error)) {
             return nullptr;
@@ -410,7 +430,12 @@ static NKikimrSchemeOp::TTableDescription RebuildTableDescription(
         Y_ABORT_UNLESS(it != columnNameToIdx.end());
 
         Y_ABORT_UNLESS(it->second < src.ColumnsSize());
-        tableDesc.MutableColumns()->Add()->CopyFrom(src.GetColumns(it->second));
+        const auto& sourceColumn = src.GetColumns(it->second);
+        // The backup's schema contains virtual columns, but the data files contain physical cells only.
+        if (sourceColumn.HasDefaultFromExpression() && !sourceColumn.GetDefaultFromExpression().GetStored()) {
+            continue;
+        }
+        tableDesc.AddColumns()->CopyFrom(sourceColumn);
     }
 
     for (const auto& stat : scheme.statistics()) {

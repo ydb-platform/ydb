@@ -13,6 +13,8 @@
 #include <ydb/core/cms/console/events/configs_dispatcher.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/common/kqp_lwtrace_probes.h>
+#include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/host/kqp_host.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
@@ -250,6 +252,57 @@ private:
     THashMap<TKqpQueryId, TKqpCompileRequest> ActiveRequests;
 };
 
+class TTableExpressionCompiler : public TActorBootstrapped<TTableExpressionCompiler> {
+public:
+    static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
+        return NKikimrServices::TActivity::KQP_COMPILE_SERVICE;
+    }
+
+    TTableExpressionCompiler(TActorId replyTo, NKikimrSchemeOp::TTableDescription table, TInstant deadline,
+        const TTableServiceConfig& tableServiceConfig, TKqpSettings::TConstPtr kqpSettings,
+        TIntrusivePtr<TModuleResolverState> moduleResolverState)
+        : ReplyTo(replyTo)
+        , Table(std::move(table))
+        , Deadline(deadline)
+        , TableServiceConfig(tableServiceConfig)
+        , KqpSettings(std::move(kqpSettings))
+        , ModuleResolverState(std::move(moduleResolverState))
+    {}
+
+    void Bootstrap(const TActorContext& ctx) {
+        NYql::TIssues issues;
+        auto status = Ydb::StatusIds::INTERNAL_ERROR;
+        try {
+            if (TAppData::TimeProvider->Now() < Deadline) {
+                const TString cluster(DefaultKikimrPublicClusterName);
+                TKikimrConfiguration config;
+                config.Init(KqpSettings->DefaultSettings.GetDefaultSettings(), cluster, KqpSettings->Settings, false);
+                config.ApplyServiceConfig(TableServiceConfig);
+                config.FeatureFlags = AppData(ctx)->FeatureFlags;
+                config.FreezeDefaults();
+                status = CompileTableGeneratedExpressions(Table, cluster, config, ModuleResolverState->ModuleResolver, Deadline, issues);
+            }
+            if (TAppData::TimeProvider->Now() >= Deadline) {
+                status = Ydb::StatusIds::TIMEOUT;
+                issues = {NYql::TIssue("Timed out compiling column expressions")};
+            }
+        } catch (const std::exception& e) {
+            issues.AddIssue(NYql::ExceptionToIssue(e));
+        }
+
+        ctx.Send(ReplyTo, new TEvKqp::TEvCompileTableExpressionsResponse(status, std::move(issues), std::move(Table)));
+        PassAway();
+    }
+
+private:
+    const TActorId ReplyTo;
+    NKikimrSchemeOp::TTableDescription Table;
+    const TInstant Deadline;
+    const TTableServiceConfig TableServiceConfig;
+    const TKqpSettings::TConstPtr KqpSettings;
+    const TIntrusivePtr<TModuleResolverState> ModuleResolverState;
+};
+
 class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
     enum class EDatabaseType {
         Unknown,
@@ -310,6 +363,8 @@ private:
     STFUNC(MainState) {
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvKqp::TEvCompileRequest, Handle);
+            HFunc(TEvKqp::TEvCompileTableExpressionsRequest, Handle);
+            HFunc(TEvKqp::TEvCompileTableExpressionsResponse, Handle);
             HFunc(TEvKqp::TEvCompileResponse, Handle);
             HFunc(TEvKqp::TEvCompileInvalidateRequest, Handle);
             HFunc(TEvKqp::TEvRecompileRequest, Handle);
@@ -541,6 +596,32 @@ private:
             LogException("TEvCompileRequest", ev->Sender, e, ctx);
             ReplyInternalError(ev->Sender, "", e.what(), ctx, ev->Cookie, std::move(ev->Get()->Orbit), {});
         }
+    }
+
+    void Handle(TEvKqp::TEvCompileTableExpressionsRequest::TPtr& ev, const TActorContext& ctx) {
+        if (RequestsQueue.ActiveRequestsCount() + TableExpressionClients.size() >= TableServiceConfig.GetCompileMaxActiveRequests()) {
+            NYql::TIssues issues{NYql::TIssue("KQP compilation is busy")};
+            ctx.Send(ev->Sender, new TEvKqp::TEvCompileTableExpressionsResponse(Ydb::StatusIds::OVERLOADED, std::move(issues)),
+                0, ev->Cookie);
+            return;
+        }
+
+        auto& request = *ev->Get();
+        const auto deadline = Min(request.Deadline,
+            TAppData::TimeProvider->Now() + TDuration::MilliSeconds(TableServiceConfig.GetCompileTimeoutMs()));
+        const auto worker = ctx.Register(new TTableExpressionCompiler(SelfId(), std::move(request.Table), deadline,
+            TableServiceConfig, KqpSettings, ModuleResolverState));
+        TableExpressionClients.emplace(worker, TTableExpressionClient{ev->Sender, ev->Cookie});
+    }
+
+    void Handle(TEvKqp::TEvCompileTableExpressionsResponse::TPtr& ev, const TActorContext& ctx) {
+        const auto client = TableExpressionClients.find(ev->Sender);
+        if (client == TableExpressionClients.end()) {
+            return;
+        }
+        ctx.Send(client->second.Sender, ev->Release().Release(), 0, client->second.Cookie);
+        TableExpressionClients.erase(client);
+        ProcessQueue(ctx);
     }
 
     void PerformRequest(TEvKqp::TEvCompileRequest::TPtr& ev, const TActorContext& ctx) {
@@ -969,7 +1050,7 @@ private:
     void ProcessQueue(const TActorContext& ctx) {
         auto maxActiveRequests = TableServiceConfig.GetCompileMaxActiveRequests();
         TInstant processStartedAt = TInstant::Now();
-        while (RequestsQueue.ActiveRequestsCount() < maxActiveRequests) {
+        while (RequestsQueue.ActiveRequestsCount() + TableExpressionClients.size() < maxActiveRequests) {
             auto request = RequestsQueue.Dequeue(processStartedAt);
             if (!request) {
                 break;
@@ -1087,6 +1168,11 @@ private:
     }
 
 private:
+    struct TTableExpressionClient {
+        TActorId Sender;
+        ui64 Cookie;
+    };
+
     TKqpQueryCachePtr QueryCache;
     EDatabaseType DatabaseType = EDatabaseType::Unknown;
     bool DatabaseTypeCheckScheduled = false;
@@ -1103,6 +1189,7 @@ private:
     THolder<IQueryReplayBackend> QueryReplayBackend;
 
     TKqpRequestsQueue RequestsQueue;
+    THashMap<TActorId, TTableExpressionClient> TableExpressionClients;
     std::shared_ptr<IQueryReplayBackendFactory> QueryReplayFactory;
     std::optional<TKqpFederatedQuerySetup> FederatedQuerySetup;
 

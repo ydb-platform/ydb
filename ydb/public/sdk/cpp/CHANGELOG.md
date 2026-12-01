@@ -1,4 +1,5 @@
 * Added opt-in long polling for endpoint discovery via `SetDiscoveryLongPolling(true)`.
+* `TTableDescription::SerializeTo()` preserves column expression defaults from table schema protobufs.
 
 ## v3.28.0
 

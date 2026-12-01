@@ -837,6 +837,15 @@ message ColumnEncoding {
     }
 }
 
+message DefaultFromExpression {
+    // A scalar YQL expression evaluated in the context of the row.
+    string expr_text = 1;
+    // Materialize the result in storage. If false, evaluate it on reads.
+    bool stored = 2;
+    // Allow explicit values for this column. Writable expressions are not yet supported.
+    bool writable = 3;
+}
+
 message ColumnMeta {
     // Name of column
     string name = 1;
@@ -851,6 +860,7 @@ message ColumnMeta {
         TypedValue from_literal = 5;
         SequenceDescription from_sequence = 6;
         google.protobuf.NullValue empty_default = 7;
+        DefaultFromExpression from_expression = 10;
     }
     optional ColumnCompression compression = 8;
     repeated ColumnEncoding encoding = 9;

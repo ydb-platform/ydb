@@ -44,6 +44,8 @@
 
 #include <google/protobuf/text_format.h>
 
+#include <algorithm>
+
 namespace NYdb::NDump {
 
 using namespace NCms;
@@ -1854,6 +1856,13 @@ TRestoreResult TRestoreClient::RestoreTable(
 
     if (settings.DryRun_) {
         return CheckSchema(dbPath, dumpedDesc);
+    }
+
+    if (settings.RestoreData_ && std::ranges::any_of(scheme.columns(), [](const auto& column) {
+            return column.has_from_expression();
+        })) {
+        return Result<TRestoreResult>(dbPath, EStatus::UNSUPPORTED,
+            "Restoring data for tables with generated columns requires server-side import");
     }
 
     LOG_I("Restore table " << fsPath.GetPath().Quote() << " to " << dbPath.Quote());

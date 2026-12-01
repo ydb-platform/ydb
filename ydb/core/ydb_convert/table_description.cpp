@@ -678,6 +678,26 @@ static void FillColumnDefaultLiteral(const Ydb::TypedValue& literal,
     }
 }
 
+static bool CheckAlterExpressionDefaults(const Ydb::Table::AlterTableRequest& request,
+    Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    for (const auto& column : request.add_columns()) {
+        if (column.has_from_expression()) {
+            status = Ydb::StatusIds::UNSUPPORTED;
+            error = "ADD COLUMN with an expression default is not supported by AlterTable";
+            return false;
+        }
+    }
+    for (const auto& column : request.alter_columns()) {
+        if (column.has_from_expression()) {
+            status = Ydb::StatusIds::UNSUPPORTED;
+            error = "SET DEFAULT with an expression is not supported by AlterTable";
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
     NKikimrSchemeOp::TColumnDescription* column, const TString& workingDir,
     Ydb::StatusIds::StatusCode& code, TString& error)
@@ -1006,6 +1026,9 @@ bool BuildAlterTableModifyScheme(const TString& path, const Ydb::Table::AlterTab
     const TPathId& resolvedPathId,
     Ydb::StatusIds::StatusCode& code, TString& error)
 {
+    if (!CheckAlterExpressionDefaults(*req, code, error)) {
+        return false;
+    }
     return BuildAlterTableModifySchemeImpl(path, req, modifyScheme, profiles, resolvedPathId, code, error);
 }
 
@@ -1136,6 +1159,14 @@ Ydb::Type* AddColumn<NKikimrSchemeOp::TColumnDescription>(Ydb::Table::ColumnMeta
         }
         case NKikimrSchemeOp::TColumnDescription::kEmptyDefault: {
             newColumn->set_empty_default(google::protobuf::NullValue());
+            break;
+        }
+        case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression: {
+            const auto& expression = column.GetDefaultFromExpression();
+            auto* generated = newColumn->mutable_from_expression();
+            generated->set_expr_text(expression.GetExprText());
+            generated->set_stored(expression.GetStored());
+            generated->set_writable(expression.GetWritable());
             break;
         }
         default: break;
@@ -1607,6 +1638,15 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
                 cd->SetEmptyDefault(google::protobuf::NullValue());
                 break;
             }
+            case Ydb::Table::ColumnMeta::kFromExpression: {
+                const auto& expression = column.from_expression();
+                auto* generated = cd->MutableDefaultFromExpression();
+                generated->SetExprText(expression.expr_text());
+                generated->SetStored(expression.stored());
+                generated->SetWritable(expression.writable());
+                generated->SetNeedsValidation(true);
+                break;
+            }
             default: break;
         }
     }
@@ -1699,6 +1739,11 @@ template <typename TColumnTable>
 bool FillColumnDescriptionImpl(TColumnTable& out, const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error) {
     for (const auto& column : in) {
+        if (column.has_from_expression()) {
+            status = Ydb::StatusIds::UNSUPPORTED;
+            error = "Expression defaults are not supported in column tables";
+            return false;
+        }
         if (column.type().has_pg_type()) {
             status = Ydb::StatusIds::BAD_REQUEST;
             error = "Unsupported column type for column: " + column.name();
@@ -2306,6 +2351,9 @@ static bool BuildAlterColumnTableModifySchemeImpl(const TString& path, const TRe
 bool BuildAlterColumnTableModifyScheme(const TString& path, const Ydb::Table::AlterTableRequest* req,
     NKikimrSchemeOp::TModifyScheme* modifyScheme, const NYql::TKikimrTableMetadataPtr& alteredTable, Ydb::StatusIds::StatusCode& status, TString& error)
 {
+    if (!CheckAlterExpressionDefaults(*req, status, error)) {
+        return false;
+    }
     return BuildAlterColumnTableModifySchemeImpl(path, req, modifyScheme, alteredTable, status, error);
 }
 

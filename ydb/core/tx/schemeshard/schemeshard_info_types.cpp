@@ -786,7 +786,16 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
 
             if (col.HasDefaultFromExpression()) {
-                const bool stored = col.GetDefaultFromExpression().GetStored();
+                const auto& expression = col.GetDefaultFromExpression();
+                if (expression.GetNeedsValidation()) {
+                    errStr = Sprintf("Expression default for column '%s' must be validated by KQP", colName.c_str());
+                    return nullptr;
+                }
+                if (expression.GetWritable()) {
+                    errStr = Sprintf("Writable expression defaults are not supported. Column: %s", colName.c_str());
+                    return nullptr;
+                }
+                const bool stored = expression.GetStored();
                 if (stored && !featureFlags.EnableGeneratedStored) {
                     errStr = Sprintf("STORED GENERATED columns are disabled. Column: %s", colName.c_str());
                     return nullptr;

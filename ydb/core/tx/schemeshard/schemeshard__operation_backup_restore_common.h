@@ -11,6 +11,8 @@
 
 #include <util/generic/utility.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
@@ -732,10 +734,33 @@ public:
 
         if (TxType == TTxState::TxBackup && context.SS->Tables.contains(path.Base()->PathId)) {
             TTableInfo::TPtr table = context.SS->Tables.at(path.Base()->PathId);
+            const auto& backup = Transaction.GetBackup();
+            const bool supportsGeneratedColumns = internal && table->IsBackup && backup.GetTable().HasTable()
+                && (backup.HasS3Settings() || backup.HasFSSettings());
+            bool hasGeneratedColumns = false;
             for (const auto& [_, column] : table->Columns) {
-                if (column.DefaultKind == ETableColumnDefaultKind::FromExpression && !column.IsDropped()) {
+                if (column.DefaultKind != ETableColumnDefaultKind::FromExpression || column.IsDropped()) {
+                    continue;
+                }
+                hasGeneratedColumns = true;
+                if (!supportsGeneratedColumns || column.IsBuildInProgress) {
                     result->SetError(NKikimrScheme::StatusPreconditionFailed,
                         TStringBuilder() << "Cannot backup table with generated column '" << column.Name << "'");
+                    return result;
+                }
+            }
+
+            const auto& exported = backup.GetTable().GetTable();
+            if (supportsGeneratedColumns && (hasGeneratedColumns || std::ranges::any_of(exported.GetColumns(),
+                    [](const auto& column) { return column.HasDefaultFromExpression(); }))) {
+                NKikimrSchemeOp::TTableDescription snapshot;
+                context.SS->DescribeTable(*table, AppData(context.Ctx)->TypeRegistry, false, &snapshot);
+                if (!std::ranges::equal(snapshot.GetColumns(), exported.GetColumns(), [](const auto& left, const auto& right) {
+                        return left.SerializeAsString() == right.SerializeAsString();
+                    }) || !std::ranges::equal(snapshot.GetKeyColumnNames(), exported.GetKeyColumnNames())
+                    || !std::ranges::equal(snapshot.GetKeyColumnIds(), exported.GetKeyColumnIds())) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Table columns changed after the export snapshot. Retry the export.");
                     return result;
                 }
             }

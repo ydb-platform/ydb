@@ -423,6 +423,9 @@ class TTableDescription::TImpl {
                     sequenceDescription = std::move(currentSequenceDescription);
                     break;
                 }
+                case Ydb::Table::ColumnMeta::kFromExpression:
+                    ExpressionDefaults_.emplace(std::string(col.name()), col.from_expression());
+                    break;
                 default: break;
             }
             Columns_.emplace_back(col.name(), col.type(), col.family(), not_null, std::move(sequenceDescription));
@@ -679,6 +682,11 @@ public:
         return Columns_;
     }
 
+    const Ydb::Table::DefaultFromExpression* GetExpressionDefault(const std::string& columnName) const {
+        const auto it = ExpressionDefaults_.find(columnName);
+        return it == ExpressionDefaults_.end() ? nullptr : &it->second;
+    }
+
     const std::vector<TIndexDescription>& GetIndexDescriptions() const {
         return Indexes_;
     }
@@ -785,6 +793,7 @@ private:
     TStorageSettings StorageSettings_;
     std::vector<std::string> PrimaryKey_;
     std::vector<TTableColumn> Columns_;
+    std::unordered_map<std::string, Ydb::Table::DefaultFromExpression> ExpressionDefaults_;
     std::vector<TIndexDescription> Indexes_;
     std::vector<TMultiColumnStatisticsDescription> MultiColumnStatistics_;
     std::vector<TChangefeedDescription> Changefeeds_;
@@ -1132,6 +1141,8 @@ void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) con
                 setVal->set_next_value(sequence.SetVal->NextValue);
                 setVal->set_next_used(sequence.SetVal->NextUsed);
             }
+        } else if (const auto* expression = Impl_->GetExpressionDefault(column.Name)) {
+            protoColumn.mutable_from_expression()->CopyFrom(*expression);
         }
     }
 

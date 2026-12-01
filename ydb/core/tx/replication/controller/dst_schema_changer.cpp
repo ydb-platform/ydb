@@ -303,18 +303,32 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             }
         }
 
+        int generatedDrops = 0;
         for (const auto& column : current.GetColumns()) {
             if (!currentColumns.insert(column.GetName()).second) {
                 error = "destination table has duplicate column names";
                 return false;
             }
             const auto desired = desiredColumns.find(column.GetName());
+            // CDC describes the physical table schema. Virtual columns exist only in SchemeShard.
+            if (column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetStored()) {
+                if (desired != desiredColumns.end()) {
+                    error = TStringBuilder() << "Virtual generated column conflicts with a source column: " << column.GetName();
+                    return false;
+                }
+                continue;
+            }
             if (desired == desiredColumns.end()) {
                 if (desiredKeys.contains(column.GetName())) {
                     error = TStringBuilder() << "attempt to drop primary-key column: " << column.GetName();
                     return false;
                 }
-                Alter.MutableAlterTable()->AddDropColumns()->SetName(column.GetName());
+                auto* drops = Alter.MutableAlterTable()->MutableDropColumns();
+                drops->Add()->SetName(column.GetName());
+                if (column.HasDefaultFromExpression()) {
+                    // Dropping a dependency requires removing the generated column first.
+                    drops->SwapElements(generatedDrops++, drops->size() - 1);
+                }
                 if (error.empty()) {
                     error = TStringBuilder() << "unexpected destination column '" << column.GetName() << "'";
                 }

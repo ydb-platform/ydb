@@ -2761,41 +2761,114 @@ partitioning_settings {
 )");
     }
 
-    Y_UNIT_TEST(ShouldRejectExportOfTableWithGeneratedColumn) {
+    Y_UNIT_TEST(ExportImportGeneratedColumns, EBackupTestDataFormat) {
+        const auto format = Arg<0>();
+        EnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true);
         Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
-        Runtime().GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
+        auto& features = Runtime().GetAppData().FeatureFlags;
+        features.SetEnableGeneratedStored(true);
+        features.SetEnableGeneratedVirtual(true);
+        EnableParquetFormats(Runtime());
 
-        const TVector<TString> tables = { R"(
+        ui64 txId = 100;
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
             Name: "Table"
             Columns { Name: "key" Type: "Uint32" }
-            Columns { Name: "a"   Type: "Int32"  }
-            Columns { Name: "b"   Type: "Int32"  }
             Columns {
-              Name: "sum"
+              Name: "virtual_value"
               Type: "Int32"
               DefaultFromExpression {
-                ExprText: "a + b"
+                ExprText: "a * 2"
+                DependencyColumnNames: "a"
+              }
+            }
+            Columns { Name: "a" Type: "Int32" }
+            Columns {
+              Name: "stored_value"
+              Type: "Int32"
+              DefaultFromExpression {
+                ExprText: "a + 1"
                 Stored: true
-                DependencyColumnNames: ["a", "b"]
+                DependencyColumnNames: "a"
               }
             }
             KeyColumnNames: ["key"]
-        )" };
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
 
-        Run(Runtime(), Env(), tables,
-            Sprintf(R"(
+        const auto source = DescribePath(Runtime(), "/MyRoot/Table", true, false, true);
+        const auto sourceShard = source.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        LocalMiniKQL(Runtime(), sourceShard, R"(
+            (
+                (let key '('('key (Uint32 '4))))
+                (let row '('('a (Int32 '7)) '('stored_value (Int32 '8))))
+                (return (AsList (UpdateRow '__user__Table key row)))
+            )
+        )");
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
             ExportToS3Settings {
               endpoint: "localhost:%d"
               scheme: HTTP
+              %s
               items {
                 source_path: "/MyRoot/Table"
-                destination_prefix: ""
+                destination_prefix: "generated"
               }
             }
-        )",
-                S3Port()),
-            Ydb::StatusIds::CANCELLED);
+        )", S3Port(), ExportDataFormatSettings(format)));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        Ydb::Table::CreateTableRequest scheme;
+        const auto contents = GetS3FileContent("/generated/scheme.pb");
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(contents, &scheme));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns_size(), 4);
+        for (const auto* name : {"virtual_value", "stored_value"}) {
+            const auto column = FindIf(scheme.columns(), [name](const auto& c) { return c.name() == name; });
+            UNIT_ASSERT(column != scheme.columns().end());
+            UNIT_ASSERT_C(column->has_from_expression(), column->DebugString());
+            const bool stored = column->name() == "stored_value";
+            const auto& expression = column->from_expression();
+            UNIT_ASSERT_VALUES_EQUAL(expression.expr_text(), stored ? "a + 1" : "a * 2");
+            UNIT_ASSERT_VALUES_EQUAL(expression.stored(), stored);
+            UNIT_ASSERT(!expression.writable());
+        }
+
+        TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_prefix: "generated"
+                destination_path: "/MyRoot/Restored"
+              }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        const auto restored = DescribePath(Runtime(), "/MyRoot/Restored", true, false, true);
+        TestDescribeResult(restored, {NLs::PathExist, NLs::IsTable});
+        const auto& description = restored.GetPathDescription();
+        const auto& columns = description.GetTable().GetColumns();
+        for (const auto* name : {"virtual_value", "stored_value"}) {
+            const auto column = FindIf(columns, [name](const auto& c) { return c.GetName() == name; });
+            UNIT_ASSERT(column != columns.end());
+            UNIT_ASSERT_C(column->HasDefaultFromExpression(), column->DebugString());
+            const auto& expression = column->GetDefaultFromExpression();
+            UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "a");
+            UNIT_ASSERT(!expression.GetNeedsValidation());
+        }
+
+        const auto row = ReadTable(Runtime(), description.GetTablePartitions(0).GetDatashardId(),
+            "Restored", {"key"}, {"key", "a", "stored_value"});
+        const auto rows = NClient::TValue::Create(row)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[0]["key"]), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["a"]), 7);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["stored_value"]), 8);
     }
 
     Y_UNIT_TEST(ShouldPreserveIncrBackupFlag) {

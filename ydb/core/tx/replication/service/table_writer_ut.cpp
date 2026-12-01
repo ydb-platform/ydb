@@ -430,14 +430,14 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         UNIT_ASSERT_VALUES_EQUAL(next->GetTypeRewrite(), TEvService::TEvGetTxId::EventType);
     }
 
-    Y_UNIT_TEST(ShouldEnqueueRecordsInTopicOrderWhenLaterIntervalIsAssignedFirst) {
+    Y_UNIT_TEST(ShouldReleaseRecordsInTopicOrderWhenLaterIntervalIsAssignedFirst) {
         // given
         TEnv env;
         CreateConsistentTable(env);
-        TVector<ui64> enqueued;
-        auto observer = env.GetRuntime().AddObserver<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords>([&](auto& ev) {
+        TVector<ui64> requested;
+        auto observer = env.GetRuntime().AddObserver<NChangeExchange::TEvChangeExchange::TEvRequestRecords>([&](auto& ev) {
             for (const auto& record : ev->Get()->Records) {
-                enqueued.push_back(record.Order);
+                requested.push_back(record.Order);
             }
         });
         const auto writer = env.GetRuntime().Register(CreateLocalTableWriter(
@@ -457,7 +457,7 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         env.Send<TEvWorker::TEvPoll>(writer, std::move(earlier));
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(enqueued, TVector<ui64>({1, 2}));
+        UNIT_ASSERT_VALUES_EQUAL(requested, TVector<ui64>({1, 2}));
     }
 
     Y_UNIT_TEST(WaitTxIds) {

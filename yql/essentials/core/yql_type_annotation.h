@@ -42,6 +42,9 @@
 namespace NYql {
 
 using TTypeAnnCallableFactory = std::function<TAutoPtr<IGraphTransformer>()>;
+using TLayersRegistryFactory = std::function<NLayers::ILayersRegistryPtr(
+    const THashMap<TString, NLayers::IRemoteLayerProviderPtr>&,
+    const THashMap<TString, NLayers::ILayersIntegrationPtr>&)>;
 
 class IUrlLoader: public TThrRefBase {
 public:
@@ -558,6 +561,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     TProjectSettings ProjectSettings;
 
     THashMap<TString, NLayers::IRemoteLayerProviderPtr> RemoteLayerProviderByName;
+    TLayersRegistryFactory LayersRegistryFactory;
     NLayers::ILayersRegistryPtr LayersRegistry;
 
     TMaybe<TColumnOrder> LookupColumnOrder(const TExprNode& node) const;

@@ -3,6 +3,7 @@
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/core/cbo/simple/cbo_simple.h>
 #include <yql/essentials/core/facade/yql_facade.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yt/yql/providers/yt/gateway/file/yql_yt_file.h>

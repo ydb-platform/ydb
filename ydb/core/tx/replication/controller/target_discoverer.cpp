@@ -171,7 +171,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
             const auto description = result.GetTableDescription();
             const auto& sourceTable = NYdb::TProtoAccessor::GetProto(description);
-            if (AppData()->FeatureFlags.GetEnableFulltextIndexReplication()) {
+            if (AppData()->FeatureFlags.GetEnableChangeFeedDrivenIndexBuilds()) {
                 const auto pendingIndexes = GetBuildingFulltextIndexes(sourceTable);
                 if (!pendingIndexes.empty()) {
                     ReportStatus(*it, TStringBuilder() << "Waiting for source fulltext/JSON index builds on "

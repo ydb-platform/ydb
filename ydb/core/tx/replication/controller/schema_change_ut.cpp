@@ -3665,7 +3665,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
     Y_UNIT_TEST(RowIdIndexCompletesAfterFeatureFlagDisabled) {
         const TString name(NTableIndex::NFulltext::RowIdUniqueIndexName);
         TSchemaAltererTestEnv env({}, 0, false, false, name);
-        env.Runtime.GetAppData().FeatureFlags.SetEnableFulltextIndexReplication(false);
+        env.Runtime.GetAppData().FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(false);
         const auto reply = [&](NKikimrSchemeOp::EIndexState state) {
             env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
             auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();

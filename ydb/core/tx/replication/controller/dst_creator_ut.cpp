@@ -40,7 +40,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
     Y_UNIT_TEST_TWIN(PreservesExistingFulltextRowIdSequence, Compact) {
         TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableFulltextIndexReplication(true);
+        flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
         flags.FeatureFlags.SetEnableCompactFulltextIndex(Compact);
         TEnv env(flags, true, ERuntimeMode::Simulated);
         NYdb::NTable::TTableClient client(env.GetDriver());
@@ -79,7 +79,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
     Y_UNIT_TEST(ReportsPendingSourceIndexAndClearsStatus) {
         TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableFulltextIndexReplication(true);
+        flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
         TEnv env(flags, true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         NYdb::NTable::TTableClient client(env.GetDriver());
@@ -1934,7 +1934,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     Y_UNIT_TEST_TWIN(FulltextAttachment, Compact) {
         for (bool mismatch : {false, true}) {
             TFeatureFlags flags;
-            flags.FeatureFlags.SetEnableFulltextIndexReplication(true);
+            flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
             flags.FeatureFlags.SetEnableCompactFulltextIndex(Compact);
             TEnv env(flags);
             NYdb::NTable::TTableClient client(env.GetDriver());

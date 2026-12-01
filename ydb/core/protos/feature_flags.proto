@@ -526,5 +526,5 @@ message TFeatureFlags {
     optional bool EnableVDiskLeaderElection = 415 [default = false, (RequireRestart) = true];
     optional bool EnableCsDeduplicationInSsa = 416 [default = true];
     // Enables backing-table replication for fulltext and JSON indexes.
-    optional bool EnableFulltextIndexReplication = 417 [default = false];
+    optional bool EnableChangeFeedDrivenIndexBuilds = 417 [default = false];
 }

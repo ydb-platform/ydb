@@ -493,8 +493,7 @@ protected:
         const bool exposeBuildingRowId = stream != schema->CdcStreams.end()
             && stream->second.SchemaChanges && stream->second.Mode == NKikimrSchemeOp::ECdcStreamModeUpdate;
         for (const auto& [tag, column] : schema->Columns) {
-            const bool visible = exposeBuildingRowId ? IsCdcSchemaColumnVisible(column) : !column.IsBuildInProgress;
-            if (!visible) {
+            if (!IsCdcSchemaColumnVisible(column, exposeBuildingRowId)) {
                 continue;
             }
             table["columns"][column.Name]["type"] = NScheme::TypeName(column.Type, column.TypeMod);

@@ -341,7 +341,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             auto* added = Alter.MutableAlterTable()->AddColumns();
             added->SetName(desired.GetName());
             added->SetType(desired.GetType());
-            if (AppData()->FeatureFlags.GetEnableFulltextIndexReplication()
+            if (AppData()->FeatureFlags.GetEnableChangeFeedDrivenIndexBuilds()
                 && desired.GetName() == NTableIndex::NFulltext::RowIdColumn)
             {
                 const auto& flags = AppData()->FeatureFlags;
@@ -424,7 +424,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             if (index->GetType() == "GlobalSync" || fulltext || rowId) {
                 if (fulltext || rowId) {
                     const auto& flags = AppData()->FeatureFlags;
-                    if (!flags.GetEnableFulltextIndexReplication() || !flags.GetEnableCompactFulltextIndex()
+                    if (!flags.GetEnableChangeFeedDrivenIndexBuilds() || !flags.GetEnableCompactFulltextIndex()
                         || !flags.GetEnableFulltextIndexRowId())
                     {
                         error = TStringBuilder() << "Online fulltext/JSON replication requires fulltext replication, compact and row-id support: " << name;
@@ -597,7 +597,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         const auto& table = record.GetPathDescription().GetTable();
         RowIdColumnChange = false;
         PreparingRowIdSequence = false;
-        if (!ReadyIndex && AppData()->FeatureFlags.GetEnableFulltextIndexReplication()) {
+        if (!ReadyIndex && AppData()->FeatureFlags.GetEnableChangeFeedDrivenIndexBuilds()) {
             for (const auto& column : DesiredSchema.GetColumns()) {
                 if (column.GetName() == NTableIndex::NFulltext::RowIdColumn) {
                     RowIdColumnChange = true;

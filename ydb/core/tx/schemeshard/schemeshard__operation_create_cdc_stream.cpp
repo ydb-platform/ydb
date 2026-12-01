@@ -376,14 +376,6 @@ public:
             return result;
         }
 
-        TMaybe<TChannelsBindings> aggregatorChannels;
-        if (ShouldAggregateHeartbeats(streamDesc)) {
-            aggregatorChannels = CheckCdcAggregatorCanBeCreated(op, streamPath, context, result);
-            if (!aggregatorChannels) {
-                return result;
-            }
-        }
-
         auto stream = TCdcStreamInfo::Create(streamDesc);
         Y_ABORT_UNLESS(stream);
 
@@ -422,10 +414,6 @@ public:
         context.SS->CdcStreams.Set(pathId, stream);
 
         stream->AlterData->HeartbeatMode = *heartbeatMode;
-
-        if (aggregatorChannels) {
-            PlanCdcAggregatorCreation(OperationId, streamPath, *aggregatorChannels, context);
-        }
 
         streamPath.DomainInfo()->IncPathsInside(context.SS);
         IncAliveChildrenSafeWithUndo(OperationId, tablePath, context); // for correct discard of ChildrenExist prop
@@ -1051,13 +1039,6 @@ bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcSt
 }
 
 } // anonymous
-
-bool ShouldAggregateHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc) {
-    return AppData()->FeatureFlags.GetEnableCdcAggregator()
-        // DataShards emit heartbeats only with a resolved timestamps interval, otherwise there is nothing to aggregate
-        && streamDesc.GetResolvedTimestampsIntervalMs() > 0
-        && !ShouldUseKeyRangeHeartbeats(streamDesc, AppData()->FeatureFlags);
-}
 
 TMaybe<TChannelsBindings> CheckCdcAggregatorCanBeCreated(
         const NKikimrSchemeOp::TCreateCdcStream& op,

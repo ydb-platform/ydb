@@ -166,7 +166,7 @@ namespace NActors {
                         TDuration duration = NActors::TlsActivationContext->Now() - event.EnqueueTime;
                         Metrics->UpdateIcQueueTimeHistogram(duration.MicroSeconds());
                     }
-                    if (NWilson::TSpan* wilsonSpan = event.Span.GetWilsonSpanPtr()) {
+                    if (NWilson::TSpan* wilsonSpan = event.Span.GetWilsonSpanPtr(); wilsonSpan && *wilsonSpan) {
                         wilsonSpan->Event("FeedBuf:INITIAL", {
                             {"monotonic_us", static_cast<i64>(TMonotonic::Now().MicroSeconds())},
                         });

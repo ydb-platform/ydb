@@ -11,7 +11,7 @@
 #include <util/stream/file.h>
 #include <util/system/fstat.h>
 
-#ifdef _linux_
+#ifdef _unix_
 #include <sys/stat.h>
 #endif
 
@@ -280,7 +280,7 @@ void TWorkloadDataInitializerBase::TDataGenerator::AddFile(const TFsPath& path) 
     const bool csv = name.EndsWith(".csv") || name.EndsWith(".csv.gz");
     const TFileStat stat(path);
     bool isFifo = false;
-#ifdef _linux_
+#ifdef _unix_
     isFifo = (csv || tsv) && S_ISFIFO(stat.Mode);
 #endif
     if (!stat.IsFile() && !isFifo) {

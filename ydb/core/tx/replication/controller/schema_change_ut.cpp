@@ -752,6 +752,40 @@ void SendWorkerStopped(TTestEnv& env, ui64 controllerId, const TWorkerId& worker
         NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED));
 }
 
+void SendDataEnd(TTestEnv& env, ui64 controllerId, const TWorkerId& worker, const TVector<TWorkerId>& children) {
+    auto dataEnd = MakeHolder<TEvService::TEvWorkerDataEnd>();
+    worker.Serialize(*dataEnd->Record.MutableWorker());
+    for (const auto& child : children) {
+        dataEnd->Record.AddChildPartitionsIds(child.WorkerId());
+    }
+    env.SendAsync(controllerId, dataEnd.Release());
+}
+
+TVector<TWorkerId> EndWithChildren(TTestEnv& env, ui64 controllerId, const TWorkerId& parent) {
+    const TVector<TWorkerId> children{
+        TWorkerId(parent.ReplicationId(), parent.TargetId(), parent.WorkerId() + 10),
+        TWorkerId(parent.ReplicationId(), parent.TargetId(), parent.WorkerId() + 11),
+    };
+    SendDataEnd(env, controllerId, parent, children);
+
+    THashSet<TWorkerId> pending(children.begin(), children.end());
+    while (!pending.empty()) {
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        pending.erase(TWorkerId::Parse(run->Get()->Record.GetWorker()));
+    }
+
+    return children;
+}
+
+THashSet<TWorkerId> GrabReleasedWorkers(TTestEnv& env, ui32 count) {
+    THashSet<TWorkerId> released;
+    for (ui32 i = 0; i < count; ++i) {
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        released.insert(TWorkerId::Parse(result->Get()->Record.GetWorker()));
+    }
+    return released;
+}
+
 void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers) {
     auto status = MakeHolder<TEvService::TEvStatus>();
     for (const auto& id : workers) {
@@ -5198,6 +5232,111 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         SendHeartbeat(env, controllerId, worker, TRowVersion(101, 0));
         env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
         SendWorkerStopped(env, controllerId, worker);
+        WaitForPaused(env, info);
+    }
+
+    Y_UNIT_TEST(GlobalBarrierSnapshotReplacesEndedSplitParentWithChildren) {
+        TEnv env;
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto controllerId = info.ControllerId;
+
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {parent});
+
+        const auto children = EndWithChildren(env, controllerId, parent);
+        AttachWorkers(env, controllerId, {parent, children[0], children[1]});
+
+        const auto schema = MakeSchemaChange();
+        for (const auto& child : children) {
+            env.SendAsync(controllerId, MakeSchemaChangeReport(child, schema));
+        }
+
+        UNIT_ASSERT(GrabReleasedWorkers(env, 2) == THashSet<TWorkerId>(children.begin(), children.end()));
+        WaitForColumnCount(env, "/Root/replica1", 3);
+    }
+
+    Y_UNIT_TEST(GlobalBarrierReplacesSplitParentEndedDuringCollection) {
+        TEnv env;
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto controllerId = info.ControllerId;
+
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {parent});
+        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, controllerId, parent);
+
+        const auto schema = MakeSchemaChange();
+        env.SendAsync(controllerId, MakeSchemaChangeReport(sibling, schema));
+        DescribeReplication(env, info);
+        const auto children = EndWithChildren(env, controllerId, parent);
+
+        RestartController(env, controllerId);
+        AttachWorkers(env, controllerId, {parent, sibling, children[0], children[1]});
+        for (const auto& child : children) {
+            env.SendAsync(controllerId, MakeSchemaChangeReport(child, schema));
+        }
+
+        UNIT_ASSERT(GrabReleasedWorkers(env, 3) == THashSet<TWorkerId>({sibling, children[0], children[1]}));
+        WaitForColumnCount(env, "/Root/replica1", 3);
+    }
+
+    Y_UNIT_TEST(GlobalBarrierCollectsWhenRestartedParentEndsAfterChildrenReport) {
+        TEnv env;
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto controllerId = info.ControllerId;
+
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {parent});
+        const auto children = EndWithChildren(env, controllerId, parent);
+
+        RestartController(env, controllerId);
+        AttachWorkers(env, controllerId, {parent, children[0], children[1]});
+        const auto schema = MakeSchemaChange();
+        for (const auto& child : children) {
+            env.SendAsync(controllerId, MakeSchemaChangeReport(child, schema));
+        }
+        DescribeReplication(env, info);
+
+        SendDataEnd(env, controllerId, parent, children);
+        UNIT_ASSERT(GrabReleasedWorkers(env, 2) == THashSet<TWorkerId>(children.begin(), children.end()));
+        WaitForColumnCount(env, "/Root/replica1", 3);
+    }
+
+    Y_UNIT_TEST(GlobalBarrierCompletesWhenReleasedSplitParentIsRemoved) {
+        TEnv env;
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto controllerId = info.ControllerId;
+        auto& runtime = env.GetRuntime();
+
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {parent});
+
+        const auto schema = MakeSchemaChange();
+        env.SendAsync(controllerId, MakeSchemaChangeReport(parent, schema));
+        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        env.SendAsync(controllerId, MakeSchemaChangeReport(parent, schema, true));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender())
+            ->Get()->Record.GetApplied());
+
+        const auto children = EndWithChildren(env, controllerId, parent);
+        AttachWorkers(env, controllerId, {parent, children[0], children[1]});
+        for (const auto& child : children) {
+            SendHeartbeat(env, controllerId, child, TRowVersion(101, 0));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender())
+            ->Get()->Record.GetWorker()), parent);
+        SendWorkerStopped(env, controllerId, parent);
+
+        RequestPause(env, info, 2002);
+        for (ui32 i = 0; i < 2; ++i) {
+            runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+        }
+        for (const auto& child : children) {
+            SendWorkerStopped(env, controllerId, child);
+        }
         WaitForPaused(env, info);
     }
 

@@ -480,7 +480,7 @@ message TFeatureFlags {
     // Gate for HNSW creation and acceleration once the implementation is included.
     optional bool EnableHnswIndex = 384 [default = false];
     optional bool EnableColumnshardCutHistorySending = 385 [default = false];
-    optional bool EnableCdcAggregator = 386 [default = false];
+    optional bool EnableCdcAggregator = 386 [default = false]; // deprecated: no effect
     // Requires EnableSnapshotsLocking to publish the registry consumed by DataShard.
     optional bool EnableDataShardSnapshotLocking = 387 [default = false];
     optional bool EnableRowTableZstdCompression = 388 [default = false];
@@ -508,9 +508,10 @@ message TFeatureFlags {
     optional bool EnableConsistentVectorIndexBuild = 405 [default = true];
     optional bool EnableReadSecretRpcHandler = 406 [default = false];
     optional bool EnableCdcKeyRangeHeartbeats = 407 [default = false];
+    optional bool EnableDiscoveryLongPolling = 408 [default = false];
     // Enable before CDC enrollment, once all eligible destination SchemeShard and DataShard
     // hosts have been upgraded and rollback to a version without CDC handoff is ruled out.
     // A DataShard restarted on an older binary after PREPARED can detach the table
     // while ignoring ActivateCdcStreams.
-    optional bool EnableCdcHandoff = 408 [default = false];
+    optional bool EnableCdcHandoff = 410 [default = false];
 }

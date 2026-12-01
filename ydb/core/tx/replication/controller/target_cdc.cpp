@@ -1,6 +1,5 @@
 #include "target_cdc.h"
 #include "dst_creator.h"
-#include "schema.h"
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -20,28 +19,6 @@ TTargetCdc::TTargetCdc(TReplication* replication, ui64 id, const IConfig::TPtr& 
 
 TCdc& TTargetCdc::GetCdc() { return Cdc; }
 const TCdc& TTargetCdc::GetCdc() const { return Cdc; }
-
-bool TTargetCdc::ActivateOnDetach() const {
-    return Cdc.GetActivateOnDetach();
-}
-
-bool TTargetCdc::OnDstAltered(NIceDb::TNiceDb& db, const TActorContext& ctx) {
-    if (Cdc.GetPhase() != TCdc::STOPPING) {
-        return false;
-    }
-
-    if (GetReplication()->GetState() == TReplication::EState::Removing) {
-        Cdc.SetPhase(TCdc::FINISHED);
-        SetDstState(EDstState::Done);
-    } else {
-        Cdc.SetPhase(TCdc::PREPARED);
-    }
-
-    Shutdown(ctx);
-    db.Table<TControllerSchema::Targets>().Key(GetReplication()->GetId(), GetId()).Update(
-        NIceDb::TUpdate<TControllerSchema::Targets::Cdc>(Cdc.SerializeAsString()));
-    return true;
-}
 
 bool TTargetCdc::IsExpectedDstCreator(const TActorId& actor) const {
     return (HandoffActor && HandoffActor == actor) || TBase::IsExpectedDstCreator(actor);

@@ -8,7 +8,7 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
-#include <ydb/core/persqueue/public/schema/schema_propose.h>
+#include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -407,11 +407,37 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             return Error(NKikimrScheme::StatusInvalidParameter, error);
         }
 
-        TxBody.Clear();
-        auto proposal = NPQ::NSchema::ProposeCreateTopic(TxBody, std::move(request), Database, path.first, path.second);
-        if (!proposal) {
-            return Error(NKikimrScheme::StatusInvalidParameter, proposal.GetErrorMessage());
+        request.set_path(CanonizePath(DstPath));
+        TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {
+            .Database = Database,
+            .Request = std::move(request),
+            .PrepareOnly = true,
+        }));
+        Become(&TThis::StatePrepareTopic);
+    }
+
+    STATEFN(StatePrepareTopic) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StatePrepareTopic"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NPQ::NSchema::TEvSchemaResponse, Handle);
+        default:
+            return StateBase(ev);
         }
+    }
+
+    void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
+        if (ev->Sender != TopicPreparer) {
+            return;
+        }
+        TopicPreparer = {};
+
+        auto& response = *ev->Get();
+        if (response.Status != Ydb::StatusIds::SUCCESS) {
+            return Error(ConvertStatus(static_cast<NYdb::EStatus>(response.Status)), response.ErrorMessage);
+        }
+
+        TxBody = std::move(response.ModifyScheme);
 
         // Start mirroring only after the controller has persisted the destination id.
         TxBody.MutableCreatePersQueueGroup()->MutablePQTabletConfig()
@@ -1115,6 +1141,9 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
     }
 
     void PassAway() override {
+        if (const auto& actorId = std::exchange(TopicPreparer, {})) {
+            Send(actorId, new TEvents::TEvPoison());
+        }
         if (const auto& actorId = std::exchange(Subscriber, {})) {
             Send(actorId, new TEvents::TEvPoison());
         }
@@ -1291,6 +1320,7 @@ private:
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;
+    TActorId TopicPreparer;
 
 }; // TDstCreator
 

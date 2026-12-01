@@ -196,6 +196,28 @@ double Sample(
 } // namespace
 
 Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
+    Y_UNIT_TEST(DatabaseStorageOwnersAndFreshness) {
+        auto snapshot = Full();
+        const auto now = TMonotonic::Seconds(100);
+        auto storage = std::make_shared<TDatabaseStorage>();
+        storage->Generation = snapshot.Selection.View->Generation;
+        storage->SentAt = now;
+        storage->Owners["/Root/shared"][TString("a")] = {"ORDINARY", "NOT_REQUIRED"};
+        snapshot.Databases.Storage = storage;
+        auto catalog = std::make_shared<TDatabaseCatalog>();
+        (*catalog)["/Root/tenant"] = {TString("/Root/shared"), now};
+        snapshot.Databases.Catalog = catalog;
+        snapshot.Databases.CatalogSentAt = now;
+        const auto status = Json(RenderStateJson(snapshot, now, TInstant::Now()))["database_status"];
+        UNIT_ASSERT_VALUES_EQUAL(status["without_full_bridge_protection"].GetUInteger(), 2);
+        const auto& tenant = status["databases"].GetArray().back();
+        UNIT_ASSERT_VALUES_EQUAL(tenant["path"].GetString(), "/Root/tenant");
+        UNIT_ASSERT_VALUES_EQUAL(tenant["copies"][0]["mode"].GetString(), "ORDINARY");
+        UNIT_ASSERT(!tenant["incomplete"].GetBoolean());
+        UNIT_ASSERT(status["coverage_issue"].GetString().empty());
+        UNIT_ASSERT(!snapshot.Databases.Coverage(storage->Generation, now + snapshot.EvidenceTtl, snapshot.EvidenceTtl).empty());
+    }
+
     Y_UNIT_TEST(StateJsonContractsAndReadTimeAges) {
         const auto snapshot = Full();
         const auto rendered = RenderStateJson(snapshot, TMonotonic::Seconds(100), TInstant::Seconds(100));

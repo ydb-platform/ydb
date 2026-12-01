@@ -3,6 +3,7 @@
 #include <ydb/public/api/protos/ydb_monitoring.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/config/config.h>
 #include <yaml-cpp/yaml.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <util/generic/yexception.h>
@@ -54,6 +55,58 @@ void Fail(TInventoryResult& result, TStringBuf status) {
     result.Rpc.Status = status;
     result.Endpoints.clear();
     result.Error = status;
+}
+
+void Fail(TDatabaseResult& result, TStringBuf status) {
+    result.Rpc.Success = false;
+    result.Rpc.Status = status;
+}
+
+TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchronizationResult& result,
+    TRpcResult rpc, const TRedactor& redactor) {
+    TDatabaseResult decoded;
+    decoded.Rpc = std::move(rpc);
+    FillStatus(decoded.Rpc, result, redactor);
+    if (!decoded.Rpc.Success) {
+        return decoded;
+    }
+    auto storage = std::make_shared<TDatabaseStorage>();
+    storage->Generation = result.GetClusterStateGeneration();
+    storage->ObservedAt = result.GetObservedAt();
+    storage->SentAt = decoded.Rpc.SentAt;
+    for (const auto& row : result.GetDatabases()) {
+        if (!row.DatabasePath || row.DatabasePath->empty()) {
+            storage->Unattributed = true;
+            continue;
+        }
+        TDatabaseCopy copy;
+        using EMode = NYdb::NBridge::EStorageMode;
+        switch (row.StorageMode) {
+            case EMode::Ordinary: copy.Mode = "ORDINARY"; break;
+            case EMode::Bridged: copy.Mode = "BRIDGED"; break;
+            case EMode::Mixed: copy.Mode = "MIXED"; break;
+            default: copy.Mode = "UNKNOWN"; break;
+        }
+        const auto& counts = row.Groups;
+        if (row.StorageMode == EMode::Ordinary) {
+            copy.Sync = "NOT_REQUIRED";
+        } else if (counts.Unknown || !counts.Required || counts.Synced > counts.Required) {
+            copy.Sync = "UNKNOWN";
+        } else if (counts.Pending) {
+            copy.Sync = "PENDING";
+        } else if (counts.Syncing) {
+            copy.Sync = "SYNCING";
+        } else {
+            copy.Sync = counts.Synced == counts.Required ? "SYNCED" : "UNKNOWN";
+        }
+        auto& copies = storage->Owners[TString(*row.DatabasePath)];
+        if (!copies.emplace(row.PileName, std::move(copy)).second) {
+            Fail(decoded, "AMBIGUOUS_DATABASE_STORAGE");
+            return decoded;
+        }
+    }
+    decoded.Storage = std::move(storage);
+    return decoded;
 }
 
 struct TTokenFactory final : NYdb::ICredentialsProviderFactory {
@@ -177,6 +230,54 @@ public:
         Clients.erase(endpoint);
     }
 
+    void ReadDatabases(TRpcRequest request, EYdbMethod method, TString database,
+        std::function<void(TDatabaseResult)> completed) override {
+        TDatabaseResult base;
+        base.Rpc.Request = std::move(request);
+        base.Rpc.Method = method;
+        base.Database = database;
+        auto* client = Find(base.Rpc.Request);
+        if (!client) {
+            CompleteInvalid(std::move(base), std::move(completed));
+            return;
+        }
+        const auto timeout = Timing.ReadTimeout;
+        if (method == EYdbMethod::DatabaseStorage) {
+            Launch(std::move(base), std::move(completed), [client, timeout] {
+                return client->Bridge.ListDatabaseSynchronization(NYdb::NBridge::TListDatabaseSynchronizationSettings()
+                    .OperationTimeout(timeout).ClientTimeout(timeout + TDuration::Seconds(2)));
+            }, DecodeDatabaseStorage);
+        } else if (method == EYdbMethod::DatabaseList) {
+            Launch(std::move(base), std::move(completed), [client, timeout] {
+                return client->Cms.ListDatabases(NYdb::NCms::TListDatabasesSettings()
+                    .OperationTimeout(timeout).ClientTimeout(timeout + TDuration::Seconds(2)));
+            }, [](const auto& reply, TRpcResult rpc, const TRedactor& redactor) {
+                TDatabaseResult result;
+                result.Rpc = std::move(rpc);
+                FillStatus(result.Rpc, reply, redactor);
+                if (result.Rpc.Success) {
+                    result.Paths = reply.GetPaths();
+                }
+                return result;
+            });
+        } else {
+            Launch(std::move(base), std::move(completed), [client, timeout, database] {
+                return client->Cms.GetDatabaseStatus(Std(database), NYdb::NCms::TGetDatabaseStatusSettings()
+                    .OperationTimeout(timeout).ClientTimeout(timeout + TDuration::Seconds(2)));
+            }, [database](const auto& reply, TRpcResult rpc, const TRedactor& redactor) {
+                TDatabaseResult result;
+                result.Rpc = std::move(rpc);
+                result.Database = database;
+                FillStatus(result.Rpc, reply, redactor);
+                if (result.Rpc.Success && reply.GetPath() == Std(database)) {
+                    const auto* shared = std::get_if<NYdb::NCms::TServerlessResources>(&reply.GetResourcesKind());
+                    result.Owner = shared ? TString(shared->SharedDatabasePath) : database;
+                }
+                return result;
+            });
+        }
+    }
+
     void Discover(TRpcRequest request, std::function<void(TInventoryResult)> completed) override {
         TInventoryResult base;
         base.Rpc.Request = std::move(request);
@@ -263,12 +364,14 @@ private:
         TString Pile;
         NYdb::NBridge::TBridgeClient Bridge;
         NYdb::NMonitoring::TMonitoringClient Monitoring;
+        NYdb::NCms::TCmsClient Cms;
         NYdb::NConfig::TConfigClient Config;
 
         TClients(const NYdb::TDriver& driver, const TEndpoint& endpoint, const TString& pile)
             : Pile(pile)
             , Bridge(driver, MakePinnedClientSettings(endpoint))
             , Monitoring(driver, MakePinnedClientSettings(endpoint))
+            , Cms(driver, MakePinnedClientSettings(endpoint))
             , Config(driver, MakePinnedClientSettings(endpoint)) {
         }
     };
@@ -608,6 +711,9 @@ TString ToString(EYdbMethod method) {
             return "get_cluster_state_connectivity";
         case EYdbMethod::SelfCheck:
             return "self_check";
+        case EYdbMethod::DatabaseStorage: return "ListDatabaseSynchronization";
+        case EYdbMethod::DatabaseList: return "ListDatabases";
+        case EYdbMethod::DatabaseOwner: return "GetDatabaseStatus";
         case EYdbMethod::Inventory:
             return "endpoint_inventory";
         case EYdbMethod::Update:

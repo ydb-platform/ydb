@@ -1,5 +1,7 @@
 #pragma once
 
+#include "database_status.h"
+
 #include <ydb/apps/bridge_skipper/config/config.h>
 #include <ydb/apps/bridge_skipper/domain/health.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/common_client/settings.h>
@@ -20,7 +22,7 @@
 namespace NBridgeSkipper {
 
 // The two GetClusterState variants have independent outstanding-call slots.
-enum class EYdbMethod { PlainState, ConnectivityState, SelfCheck, Update, Inventory };
+enum class EYdbMethod { PlainState, ConnectivityState, SelfCheck, Update, Inventory, DatabaseStorage, DatabaseList, DatabaseOwner };
 
 // The metric and log name of a method.
 TString ToString(EYdbMethod method);
@@ -69,6 +71,14 @@ struct TInventoryResult {
     TRpcResult Rpc;
     std::vector<TDiscoveredEndpoint> Endpoints;
     TString Error;
+};
+
+struct TDatabaseResult {
+    TRpcResult Rpc;
+    std::shared_ptr<TDatabaseStorage> Storage;
+    std::vector<std::string> Paths;
+    TString Database;
+    TString Owner;
 };
 
 class TRedactor;
@@ -167,6 +177,8 @@ public:
     // True: an attempt was accepted and completed owns its eventual result.
     virtual bool Update(TRpcRequest request, TPlan plan, TUpdateAuthorization authorization,
         std::function<void(TUpdateResult)> completed) = 0;
+    virtual void ReadDatabases(TRpcRequest request, EYdbMethod method, TString database,
+        std::function<void(TDatabaseResult)> completed) = 0;
     virtual void Discover(TRpcRequest request, std::function<void(TInventoryResult)> completed) = 0;
     // Owning actor only; removal requires all endpoint invocations to settle.
     virtual void AddEndpoint(const TEndpoint& endpoint, const TString& pile) = 0;

@@ -283,6 +283,8 @@ NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic
         && snapshot.LastMutation->Origin == pending->Origin;
     auto result = Object();
     result["schema"] = 3;
+    const auto generation = snapshot.Selection.View ? std::optional(snapshot.Selection.View->Generation) : std::nullopt;
+    result["database_status"] = snapshot.Databases.ToJson(generation, now, snapshot.EvidenceTtl);
     result["cluster_id"] = snapshot.ClusterId;
     result["mode"] = ToString(snapshot.Mode);
     result["mode_text"] = ModeText(result);

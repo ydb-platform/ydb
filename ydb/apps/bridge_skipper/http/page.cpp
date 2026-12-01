@@ -505,12 +505,39 @@ constexpr TStringBuf Javascript = R"js(
         $('#log-level option[value=debug]').disabled=!['debug','trace'].includes(capture);
         return !blocked;
     }
+    function renderDatabases(report){
+        const body=$('#database-rows');
+        body.replaceChildren();
+        const databases=report?.databases||[];
+        const summary=[databases.length+' databases', (report?.without_full_bridge_protection||0)+' without full bridge protection'];
+        if(report?.observed_at)summary.push('Observed '+report.observed_at);
+        if(report?.coverage_issue)summary.push(report.coverage_issue);
+        text($('#database-summary'),summary.join(' · '));
+        for(const db of databases){
+            for(const copy of db.copies.length?db.copies:[{}]){
+                const row=node('tr');
+                for(const value of [db.path,copy.owner||db.storage_owner||'Unknown',copy.mode||'Unknown',
+                    copy.pile==null?'Unknown':copy.pile||'(unnamed)',copy.sync||'Unknown']){
+                    row.append(node('td',null,value));
+                }
+                body.append(row);
+            }
+            if(db.incomplete){
+                const row=node('tr'), cell=node('td',null,db.path+' · Incomplete storage information');
+                cell.colSpan=5;
+                row.append(cell);
+                body.append(row);
+            }
+        }
+    }
+
     function apply(next,sequence){
         if(sequence<acceptedSequence)return;
         if(next.controller_boot_id===state.controller_boot_id&&BigInt(next.mode_revision||'0')<BigInt(state.mode_revision||'0'))return;
         acceptedSequence=sequence;
         const bootChanged=next.controller_boot_id!==state.controller_boot_id;
         state=next;
+        renderDatabases(state.database_status);
         if(bootChanged){
             logWindow=null;
             resetLogQuery({discardPrevious:true});
@@ -1086,7 +1113,10 @@ TString RenderPage(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wa
     for (const auto& card : state["cards"].GetArray()) {
         Card(html, card, index++);
     }
-    html << "</div><section class=\"history\" aria-label=\"Transition history\"><div class=\"section-heading\"><h2>Transition history</h2><button type=\"button\" id=\"history-expand\">Show more</button></div>"
+    html << "</div><section aria-labelledby=\"database-heading\"><h2 id=\"database-heading\">Databases</h2>"
+        << "<p id=\"database-summary\"></p><table><thead><tr><th>Database</th><th>Storage owner</th><th>Storage mode</th>"
+        << "<th>Pile</th><th>Synchronization</th></tr></thead><tbody id=\"database-rows\"></tbody></table></section>"
+        << "<section class=\"history\" aria-label=\"Transition history\"><div class=\"section-heading\"><h2>Transition history</h2><button type=\"button\" id=\"history-expand\">Show more</button></div>"
         << "<p id=\"history-coverage\" class=\"coverage\">"
         << (state["history"]["coverage_gap"].GetBoolean() ? "History coverage gap: older or previous-boot events are unavailable." : "")
         << "</p><p id=\"history-empty\" class=\"history-empty\""

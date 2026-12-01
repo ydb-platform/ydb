@@ -1,6 +1,7 @@
 LIBRARY()
 
 SRCS(
+    database_status.cpp
     diagnostics.cpp
     state_file.cpp
     ydb_clients.cpp
@@ -16,6 +17,7 @@ PEERDIR(
     ydb/library/actors/core
     ydb/library/actors/struct_log
     ydb/public/api/protos
+    ydb/public/sdk/cpp/src/client/cms
     ydb/public/sdk/cpp/src/client/config
     ydb/public/sdk/cpp/src/client/discovery
     ydb/public/sdk/cpp/src/client/draft

@@ -94,6 +94,17 @@ public:
     std::set<TString> FailedInventory;
     std::vector<TString> InventoryCalls;
 
+    void ReadDatabases(TRpcRequest request, EYdbMethod method, TString database,
+        std::function<void(TDatabaseResult)> completed) override {
+        TDatabaseResult result;
+        result.Rpc.Request = std::move(request);
+        result.Rpc.Method = method;
+        result.Rpc.SentAt = result.Rpc.FinishedAt = Now();
+        result.Rpc.Status = "UNSUPPORTED";
+        result.Database = std::move(database);
+        completed(std::move(result));
+    }
+
     void Discover(TRpcRequest request, std::function<void(TInventoryResult)> completed) override {
         TInventoryResult result;
         InventoryCalls.push_back(request.Endpoint);

@@ -515,7 +515,95 @@ private:
         RefreshEndpoints(NActors::TActivationContext::Monotonic());
     }
 
+    void ScheduleDatabaseRead(EYdbMethod method, TMonotonic now, TDuration interval, TString path = {}) {
+        if (now < NextDatabasePoll[method] || DatabaseCalls.contains(method) || !Selection.View
+            || now >= Selection.ValidUntil) {
+            return;
+        }
+        auto& cursor = DatabaseSource[method];
+        auto it = Endpoints.upper_bound(cursor);
+        for (size_t i = 0; i < Endpoints.size(); ++i, ++it) {
+            if (it == Endpoints.end()) {
+                it = Endpoints.begin();
+            }
+            if (!IsVerifiedCurrentEndpoint(it->first, it->second)) {
+                continue;
+            }
+            TRpcRequest request{it->first, it->second.Snapshot.Pile, ++NextSequence};
+            if (!Begin(request, method)) {
+                return;
+            }
+            DatabaseCalls.insert(method);
+            cursor = it->first;
+            NextDatabasePoll[method] = now + interval;
+            auto* system = NActors::TActivationContext::ActorSystem();
+            const auto recipient = SelfId();
+            Options.Clients->ReadDatabases(std::move(request), method, std::move(path), [system, recipient](TDatabaseResult result) {
+                system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvDatabaseReply(std::move(result))));
+            });
+            return;
+        }
+    }
+
+    void ScheduleDatabases(TMonotonic now) {
+        ScheduleDatabaseRead(EYdbMethod::DatabaseStorage, now, std::min(TDuration::Seconds(5), Options.Config.Timing.EvidenceTtl / 2));
+        ScheduleDatabaseRead(EYdbMethod::DatabaseList, now, TDuration::Seconds(20));
+        if (Databases.Catalog && !Databases.Catalog->empty() && !DatabaseCalls.contains(EYdbMethod::DatabaseOwner)) {
+            auto it = Databases.Catalog->upper_bound(LastDatabasePath);
+            if (it == Databases.Catalog->end()) {
+                it = Databases.Catalog->begin();
+            }
+            if (!it->second.CheckedAt || now >= it->second.CheckedAt + TDuration::Seconds(30)) {
+                ScheduleDatabaseRead(EYdbMethod::DatabaseOwner, now, TDuration::MilliSeconds(250), it->first);
+                if (DatabaseCalls.contains(EYdbMethod::DatabaseOwner)) {
+                    LastDatabasePath = it->first;
+                }
+            } else {
+                LastDatabasePath = it->first;
+            }
+        }
+    }
+
+    void HandleDatabase(TEvSkipper::TEvDatabaseReply::TPtr& ev) {
+        auto& result = ev->Get()->Result;
+        const auto& rpc = result.Rpc;
+        if (!Settle(rpc)) {
+            return;
+        }
+        DatabaseCalls.erase(rpc.Method);
+        const auto now = NActors::TActivationContext::Monotonic();
+        const bool current = Selection.View && now < Selection.ValidUntil
+            && IsVerifiedCurrentEndpoint(rpc.Request.Endpoint, Endpoints.at(rpc.Request.Endpoint));
+        const TString error = !current ? TString("Database report source is no longer current")
+            : rpc.Success ? TString() : ToString(rpc.Method) + " " + rpc.Status;
+        if (rpc.Method == EYdbMethod::DatabaseStorage) {
+            Databases.StorageError = error;
+            if (error.empty() && result.Storage) {
+                Databases.Storage = std::move(result.Storage);
+            }
+        } else if (rpc.Method == EYdbMethod::DatabaseList) {
+            Databases.CatalogError = error;
+            if (error.empty()) {
+                auto catalog = std::make_shared<TDatabaseCatalog>();
+                for (const auto& name : result.Paths) {
+                    const TString path(name);
+                    (*catalog)[path] = Databases.Catalog && Databases.Catalog->contains(path)
+                        ? Databases.Catalog->at(path) : TDatabaseOwner{};
+                }
+                Databases.Catalog = std::move(catalog);
+                Databases.CatalogSentAt = rpc.SentAt;
+            }
+        } else if (Databases.Catalog && Databases.Catalog->contains(result.Database)) {
+            auto catalog = std::make_shared<TDatabaseCatalog>(*Databases.Catalog);
+            auto& owner = catalog->at(result.Database);
+            owner.CheckedAt = rpc.SentAt;
+            owner.Path = error.empty() && !result.Owner.empty() ? std::optional(result.Owner) : std::nullopt;
+            Databases.Catalog = std::move(catalog);
+        }
+    }
+
     void ScheduleCalls(TMonotonic now) {
+        ScheduleDatabases(now);
         RefreshEndpoints(now);
         ScheduleInventory(now);
         if (now >= NextStatePoll) {
@@ -1355,6 +1443,7 @@ private:
         auto actions = BuildActionMap();
         RefreshRevision(actions);
         auto snapshot = std::make_shared<TSkipperSnapshot>();
+        snapshot->Databases = Databases;
         snapshot->ClusterId = Options.Config.ClusterId;
         snapshot->Mode = Desired.Mode;
         snapshot->ControllerBootId = BootId;
@@ -1429,6 +1518,7 @@ private:
         hFunc(TEvSkipper::TEvStateReply, HandleState);
         hFunc(TEvSkipper::TEvSelfCheckReply, HandleHealth);
         hFunc(TEvSkipper::TEvUpdateReply, HandleUpdate);
+        hFunc(TEvSkipper::TEvDatabaseReply, HandleDatabase);
         hFunc(TEvSkipper::TEvInventoryReply, HandleInventory);
         hFunc(TEvSkipper::TEvStop, HandleStop);
         hFunc(TEvSkipper::TEvCommand, HandleCommand);
@@ -1468,6 +1558,11 @@ private:
     bool Stopping = false;
     TMonotonic NextStatePoll;
     TMonotonic NextHealthRound;
+    TDatabaseStatus Databases;
+    std::map<EYdbMethod, TMonotonic> NextDatabasePoll;
+    std::map<EYdbMethod, TString> DatabaseSource;
+    std::set<EYdbMethod> DatabaseCalls;
+    TString LastDatabasePath;
     TMonotonic NextInventory;
     size_t InventoryRotation = 0;
     std::map<TString, size_t> DiscoveryRotation;

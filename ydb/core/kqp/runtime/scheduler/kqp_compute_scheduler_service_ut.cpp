@@ -12,6 +12,7 @@
 #include <ydb/library/actors/core/subsystems/stats.h>
 
 #include <ydb/core/base/memory_controller_iface.h>
+#include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>

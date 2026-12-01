@@ -461,8 +461,10 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
             shard.WriteAndCommit(TableId, { 600, 610 });
         }
         shard.Runtime.GetAppData().FeatureFlags.SetEnableCompactionOverloadDetection(true);
-        const auto stages = GetServiceCounters(shard.Runtime.GetDynamicCounters(0), "tablets")->GetSubgroup("subsystem", "columnshard")
-            ->GetSubgroup("module_id", "CSWriteFlow")->GetSubgroup("states", "write_state");
+        const auto stages = GetServiceCounters(shard.Runtime.GetDynamicCounters(0), "tablets")
+                                ->GetSubgroup("subsystem", "columnshard")
+                                ->GetSubgroup("module_id", "CSWriteFlow")
+                                ->GetSubgroup("states", "write_state");
         const auto queued = stages->GetSubgroup("state_id", "Queued")->GetCounter("Value/Count");
         const auto started = stages->GetSubgroup("state_id", "Started");
         const auto starts = started->GetCounter("Deriviative/Add", true);

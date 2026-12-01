@@ -68,8 +68,8 @@ bool TWriteTask::Execute(TColumnShard* owner, const TActorContext& ctx) {
     // We don't need to split here portions by the last level
     // ArrowData->SetSeparationPoints(owner->GetIndexAs<NOlap::TColumnEngineForLogs>().GetGranulePtrVerified(PathId.InternalPathId)->GetBucketPositions());
     auto writeMeta = std::make_shared<NEvWrite::TWriteMeta>((ui64)writeOperation->GetWriteId(), PathId, SourceId, GranuleShardingVersionId,
-        writeOperation->GetIdentifier(), wContext.GetWritingCounters()->GetWriteFlowCounters(), std::move(Stage), Orbit, owner->TabletID(), Cookie,
-        TxId, ReceivedAt);
+        writeOperation->GetIdentifier(), wContext.GetWritingCounters()->GetWriteFlowCounters(), std::move(Stage), Orbit, owner->TabletID(),
+        Cookie, TxId, ReceivedAt);
     writeOperation->Start(*owner, ArrowData, wContext, writeMeta);
     return true;
 }
@@ -99,8 +99,8 @@ void TWriteTask::FailByOverload(TColumnShard* owner, const EOverloadStatus overl
     owner->Counters.GetWritesMonitor()->OnFinishWrite(ArrowData->GetSize());
     // only a timeout answers here, and the writer gives up at the same deadline: a subscription would reach nobody
     owner->OverloadWriteFail(overloadStatus, NEvWrite::TWriteMeta(0, PathId, SourceId, {}, TGUID::CreateTimebased().AsGuidString(),
-                                                 owner->Counters.GetCSCounters().WritingCounters->GetWriteFlowCounters(), std::move(Stage)), ArrowData->GetSize(),
-        Cookie, std::move(result), ctx);
+                                                 owner->Counters.GetCSCounters().WritingCounters->GetWriteFlowCounters(), std::move(Stage)),
+        ArrowData->GetSize(), Cookie, std::move(result), ctx);
 }
 
 }   // namespace NKikimr::NColumnShard

@@ -6,6 +6,7 @@
 #include <util/folder/path.h>
 #include <util/system/tls.h>
 #include <util/system/spinlock.h>
+#include <util/system/mutex.h>
 
 #include <optional>
 
@@ -36,7 +37,7 @@ private:
 
 private:
     void Load();
-    void Save() const;
+    void Save(const TState& snapshot) const;
 
 private:
     TFsPath Path;
@@ -44,6 +45,7 @@ private:
     TMap<TString, TSourceStateImpl> StateImpl;
     TState State;
     mutable TAdaptiveLock Lock;
+    TMutex SaveLock;
 };
 
 class TDataPortionWithState: public IBulkDataGenerator::TDataPortion {

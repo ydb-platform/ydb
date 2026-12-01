@@ -9,6 +9,11 @@
 
 #include <util/generic/yexception.h>
 #include <util/stream/file.h>
+#include <util/system/fstat.h>
+
+#ifdef _linux_
+#include <sys/stat.h>
+#endif
 
 namespace NYdbWorkload {
 
@@ -271,12 +276,19 @@ private:
 
 void TWorkloadDataInitializerBase::TDataGenerator::AddFile(const TFsPath& path) {
     const auto name = path.GetName();
-    if (!path.IsFile()) {
+    const bool tsv = name.EndsWith(".tsv") || name.EndsWith(".tsv.gz");
+    const bool csv = name.EndsWith(".csv") || name.EndsWith(".csv.gz");
+    const TFileStat stat(path);
+    bool isFifo = false;
+#ifdef _linux_
+    isFifo = (csv || tsv) && S_ISFIFO(stat.Mode);
+#endif
+    if (!stat.IsFile() && !isFifo) {
         throw yexception() << "Expected an import file: " << path;
     }
-    if (name.EndsWith(".tsv") || name.EndsWith(".tsv.gz")) {
+    if (tsv) {
         Files.push_back(MakeIntrusive<TTsvFile>(*this, path));
-    } else if (name.EndsWith(".csv") || name.EndsWith(".csv.gz")) {
+    } else if (csv) {
         Files.push_back(MakeIntrusive<TCsvFile>(*this, path));
 #if not defined(_win32_)
     } else if (name.EndsWith(".parquet")) {

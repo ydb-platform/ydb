@@ -1,3 +1,6 @@
+import os
+import subprocess
+
 import ydb.tests.olap.load.lib.clickbench as clickbench
 import pytest
 import yatest.common
@@ -82,3 +85,23 @@ class TestClickbenchFileImport:
         assert result.returncode != 0
         assert 'Unsupported import file:' in result.stderr.decode()
         assert 'README' in result.stderr.decode()
+
+    @pytest.mark.parametrize('scan_directory', [False, True])
+    def test_imports_csv_fifo(self, clickbench_cluster, tmp_path, scan_directory):
+        fifo = tmp_path / 'hits.csv'
+        os.mkfifo(fifo)
+        source = yatest.common.source_path('ydb/tests/functional/clickbench/data/hits.csv')
+
+        with subprocess.Popen(['bash', '-c', 'exec cat -- "$1" > "$2"', 'fifo-writer', source, str(fifo)]) as writer:
+            try:
+                yatest.common.execute(
+                    YdbCliHelper.get_cli_command() + [
+                        'workload', 'clickbench', '-p', 'olap_yatests/clickbench/hits',
+                        'import', 'files', '--input', str(tmp_path if scan_directory else fifo),
+                    ],
+                    timeout=90,
+                )
+                assert writer.wait(timeout=5) == 0
+            finally:
+                if writer.poll() is None:
+                    writer.kill()

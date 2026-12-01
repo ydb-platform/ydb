@@ -480,7 +480,11 @@ void TMirrorer::TryToWrite(const TActorContext& ctx) {
 
     bool incorrectRequest = false;
     ui64 nextOffset = 0;
+<<<<<<< HEAD
     while (!Queue.empty() && AddToWriteRequest(*req, Queue.front(), incorrectRequest, nextOffset)) {
+=======
+    while (!Queue.empty() && AppendToWriteRequest(*req, Queue.front(), incorrectRequest, nextOffset, Config.GetMirrorProducerId())) {
+>>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
         WriteInFlight.emplace_back(std::move(Queue.front()));
         Queue.pop_front();
     }

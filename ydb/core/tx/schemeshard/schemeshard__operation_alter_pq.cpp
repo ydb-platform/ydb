@@ -339,6 +339,22 @@ public:
                     return nullptr;
                 }
                 alterConfig.SetReplicationSourceConsumer(consumer);
+<<<<<<< HEAD
+=======
+            }
+
+            if (tabletConfig->HasId()) {
+                // Never change an existing topic Id; preserve it together with its fill step.
+                alterConfig.MutableId()->CopyFrom(tabletConfig->GetId());
+            } else if (alterConfig.HasId() && AppData()->FeatureFlags.GetEnableTopicSourceIdMappingById()
+                && !AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
+                // Federation back-fill: the Id is filled by this alter only for federation topics.
+                // FirstClassCitizen topics get their Id at create time, not via alter.
+                // Leave TxStep unset, it is stamped with the exact plan step at NPQState::TPropose::PersistState.
+                alterConfig.MutableId()->ClearTxStep();
+            } else {
+                alterConfig.ClearId();
+>>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
             }
 
             alterConfig.MutablePartitionKeySchema()->Swap(tabletConfig->MutablePartitionKeySchema());
@@ -737,7 +753,12 @@ public:
                 return result;
             }
 
+<<<<<<< HEAD
             const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero();
+=======
+            const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero()
+                && stream->HeartbeatMode != NKikimrSchemeOp::ECdcStreamHeartbeatModeAggregated;
+>>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
             if (attachCdcTopic && (partitionHeartbeats || stream->SchemaChanges)) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
                     "Managed CDC attachment does not support partition heartbeats or schema changes");

@@ -105,6 +105,10 @@ public:
 
     // Returns % of pessimized endpoints
     int GetPessimizationRatio() const;
+    bool HasPessimizedEndpoints() const {
+        std::shared_lock guard(Mutex_);
+        return PessimizedEndpointCount_ != 0;
+    }
 
     // Associate object with the endpoint
     // Returns false if no required endpoint, or object already registered

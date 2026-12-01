@@ -14,23 +14,14 @@ void CheckRewritePath(TStringBuf path, TStringBuf backupRoot, TStringBuf restore
 } // namespace
 
 Y_UNIT_TEST_SUITE(RestorePath) {
-    Y_UNIT_TEST(Descendant) {
+    Y_UNIT_TEST(PathsInsideBackupRoot) {
         CheckRewritePath("/Root/source/folder/table", "/Root/source", "/Root/restored/nested", "/Root/restored/nested/folder/table");
-    }
-
-    Y_UNIT_TEST(RootItself) {
         CheckRewritePath("/Root/source", "/Root/source", "/Root/restored", "/Root/restored");
     }
 
-    Y_UNIT_TEST(Sibling) {
+    Y_UNIT_TEST(ReferencesOutsideBackupRoot) {
         CheckRewritePath("/Root/source/shared", "/Root/source/folder", "/Root/restored/folder", "/Root/restored/shared");
-    }
-
-    Y_UNIT_TEST(Ancestor) {
         CheckRewritePath("/Root/source", "/Root/source/folder", "/Root/restored/folder", "/Root/restored");
-    }
-
-    Y_UNIT_TEST(ComponentBoundaries) {
         CheckRewritePath("/Root/source2/table", "/Root/source", "/Root/restored/folder", "/Root/restored/source2/table");
     }
 

@@ -90,8 +90,8 @@ def test_query_import_uses_selected_data(monkeypatch, tmp_path, remote, input_ki
         def __exit__(self, *exc):
             pass
 
-        def is_running(self):
-            return False
+        def wait(self):
+            return 0
 
     monkeypatch.setattr(fill_tables, 'execute_command', execute)
     monkeypatch.setattr(fill_tables, 'LongRemoteExecution', RemoteImport)
@@ -530,8 +530,8 @@ def test_import_passes_environment_token_only_to_remote_cli_without_auth_file(mo
         def __exit__(self, *exc):
             pass
 
-        def is_running(self):
-            return False
+        def wait(self):
+            return 0
 
     def execute(host, command, **options):
         assert host == 'localhost'
@@ -578,3 +578,66 @@ def test_discovery_retries_transient_monitoring_probe(monkeypatch):
         ('https://seed:8765/viewer/json/nodes?', 2),
         ('https://seed:8765/viewer/json/nodes?', 4),
     ]
+
+
+@pytest.mark.parametrize('recovers', [True, False])
+def test_remote_import_rechecks_same_process_after_ssh_failure(monkeypatch, recovers):
+    from ydb.tests.olap.lib import fill_tables, remote_execution
+
+    now = [0]
+    starts = []
+    polls = []
+    cleanups = []
+    home = '/tmp/import-worker'
+    run_dir = '/tmp/remote-process'
+
+    def start(execution):
+        starts.append(execution)
+        execution._directory = run_dir
+        execution._pid_path = f'{run_dir}/pid'
+        execution._return_code_path = f'{run_dir}/rc'
+        execution._out_path = f'{run_dir}/out'
+        execution._err_path = f'{run_dir}/err'
+
+    def execute(host, command, **options):
+        assert host == 'worker'
+        if isinstance(command, str):
+            assert f'{run_dir}/pid' in command
+            assert options['timeout'] <= 30
+            polls.append(command)
+            if len(polls) == 1:
+                return ExecutionResult('', 'connection lost', False, 255)
+            if len(polls) == 2 or not recovers:
+                now[0] += options['timeout']
+                return ExecutionResult('', 'connection timed out', True, None)
+            return ExecutionResult('0', '', False, 0)
+        if command[0] == 'rm':
+            cleanups.append(command[-1])
+        else:
+            assert command == ['cat', f'{run_dir}/out'] or command == ['cat', f'{run_dir}/err']
+        return ExecutionResult('', '', False, 0)
+
+    monkeypatch.setattr(remote_execution.LongRemoteExecution, 'start', start)
+    monkeypatch.setattr(remote_execution, 'execute_command', execute)
+    monkeypatch.setattr(remote_execution, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(remote_execution, 'sleep', lambda delay: now.__setitem__(0, now[0] + delay))
+    filler = TableFiller('ydb')
+    monkeypatch.setattr(filler, '_cleanup', lambda host, directory: cleanups.append(directory))
+    worker = fill_tables.Worker('worker', 'grpc://worker:2135', home, 'ydb', (), True)
+    dataset = fill_tables.Dataset('tpch', 'data')
+
+    def import_part():
+        filler._import_part(dataset, worker, 0, 0, 1, None, prepared=(['ydb'], home, set()))
+
+    if recovers:
+        import_part()
+        assert len(polls) == 3
+        assert cleanups == [run_dir]
+    else:
+        with pytest.raises(remote_execution.RemoteProcessStatusError, match=f'Remote logs: {run_dir}'):
+            import_part()
+        assert now[0] == 60
+        assert not cleanups
+    filler._cleanup_worker('worker', home)
+    assert (home in cleanups) == recovers
+    assert len(set(polls)) == len(starts) == 1

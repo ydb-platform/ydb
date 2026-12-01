@@ -12,7 +12,7 @@ import allure
 import tempfile
 import sys
 from contextlib import AbstractContextManager
-from time import time
+from time import monotonic, sleep, time
 from typing import Union, Optional, Tuple, List, Dict, Any, NamedTuple
 
 LOGGER = logging.getLogger(__name__)
@@ -635,6 +635,10 @@ def get_remote_tmp_path(host: str, *localpath: str) -> str:
     return os.path.join(tmpdir, *localpath)
 
 
+class RemoteProcessStatusError(RuntimeError):
+    pass
+
+
 class LongRemoteExecution(AbstractContextManager):
     def __init__(self, host: str, *cmd: str, env: Optional[dict[str, str]] = None):
         self.host = host or 'localhost'
@@ -685,12 +689,38 @@ class LongRemoteExecution(AbstractContextManager):
     def is_running(self) -> bool:
         if self._finished:
             return False
-        cmd = f'test ! -s {shlex.quote(self._return_code_path)} && start-stop-daemon --status --pidfile {shlex.quote(self._pid_path)}'
-        result = execute_command(self.host, cmd, raise_on_error=False, timeout=30)
-        if result.exit_code not in (0, 1, 3):
-            raise RuntimeError(f'Cannot check remote process on {self.host} (exit {result.exit_code}): {result.stderr}')
-        self._finished = result.exit_code != 0
+        rc_path = shlex.quote(self._return_code_path)
+        pid_path = shlex.quote(self._pid_path)
+        cmd = (f'if test -s {rc_path}; then cat {rc_path}; '
+               f'else start-stop-daemon --status --pidfile {pid_path}; fi')
+        deadline = monotonic() + 60
+        while True:
+            result = execute_command(self.host, cmd, raise_on_error=False, raise_on_timeout=False,
+                                     timeout=min(30, max(0.001, deadline - monotonic())))
+            if not result.is_timeout and result.exit_code in (0, 1, 3):
+                break
+            remaining = deadline - monotonic()
+            if remaining <= 1 or (not result.is_timeout and result.exit_code not in (255, None)):
+                raise RemoteProcessStatusError(
+                    f'Cannot check remote process on {self.host} (exit {result.exit_code}): '
+                    f'{result.stderr}. Remote logs: {self._directory}'
+                )
+            sleep(1)
+
+        if result.exit_code == 0 and result.stdout.strip():
+            self._return_code = int(result.stdout.strip())
+        self._finished = result.exit_code != 0 or self._return_code is not None
         return not self._finished
+
+    def wait(self) -> int:
+        while self.is_running():
+            sleep(5)
+        code = self.return_code
+        if code is None:
+            raise RemoteProcessStatusError(
+                f'Remote process on {self.host} stopped without an exit code. Remote logs: {self._directory}'
+            )
+        return code
 
     def terminate(self) -> None:
         if self.is_running():
@@ -698,7 +728,7 @@ class LongRemoteExecution(AbstractContextManager):
                             raise_on_error=False)
 
     def _get_content(self, path: str) -> Optional[str]:
-        res = execute_command(self.host, f'cat {path}', raise_on_error=False)
+        res = execute_command(self.host, ['cat', path], raise_on_error=False, raise_on_timeout=False, timeout=30)
         if res.exit_code != 0:
             return None
         return res.stdout
@@ -739,10 +769,17 @@ class LongRemoteExecution(AbstractContextManager):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.terminate()
-        if self.return_code is not None:
-            allure.attach(str(self.return_code), 'return code', allure.attachment_type.TEXT)
-        allure.attach(self.stdout, 'remote stdout', allure.attachment_type.TEXT)
-        allure.attach(self.stderr, 'remote stderr', allure.attachment_type.TEXT)
-        execute_command(self.host, ['rm', '-rf', '--', self._directory], raise_on_error=False)
-        self.allure.__exit__(exc_type, exc_val, exc_tb)
+        try:
+            if isinstance(exc_val, RemoteProcessStatusError):
+                return
+            self.terminate()
+            try:
+                if self.return_code is not None:
+                    allure.attach(str(self.return_code), 'return code', allure.attachment_type.TEXT)
+                allure.attach(self.stdout, 'remote stdout', allure.attachment_type.TEXT)
+                allure.attach(self.stderr, 'remote stderr', allure.attachment_type.TEXT)
+            finally:
+                execute_command(self.host, ['rm', '-rf', '--', self._directory], raise_on_error=False,
+                                raise_on_timeout=False, timeout=30)
+        finally:
+            self.allure.__exit__(exc_type, exc_val, exc_tb)

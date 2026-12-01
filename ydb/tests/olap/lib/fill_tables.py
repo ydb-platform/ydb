@@ -21,7 +21,7 @@ from uuid import uuid4
 import requests
 
 from .compaction import compaction_time_left, force_datashard_compact_legacy, force_datashard_compact_sdk, wait_column_compaction
-from .remote_execution import LongRemoteExecution, copy_file, execute_command, is_localhost
+from .remote_execution import LongRemoteExecution, RemoteProcessStatusError, copy_file, execute_command, is_localhost
 from .ydb_cluster import YdbCluster
 
 
@@ -151,6 +151,7 @@ class TableFiller:
             raise ValueError('Resource part count and import attempts must be positive')
         self.resource_parts = resource_parts
         self.attempts = attempts
+        self._workers_with_unknown_import_status = set()
 
     @staticmethod
     def _discover_static_nodes(token_file=None) -> dict[str, str]:
@@ -193,7 +194,7 @@ class TableFiller:
                 ).stdout.strip()
                 if not re.fullmatch(r'/tmp/ydb-fill-tables\.[A-Za-z0-9]{8}', directory):
                     raise RuntimeError(f'Unexpected temporary directory on {host}: {directory!r}')
-                stack.callback(self._cleanup, target, directory)
+                stack.callback(self._cleanup_worker, target, directory)
                 cli, auth = self.cli, self.auth
                 if remote:
                     cli = f'{directory}/ydb'
@@ -212,6 +213,12 @@ class TableFiller:
             self._stack.close()
         finally:
             self.__dict__.pop('workers', None)
+
+    def _cleanup_worker(self, host, directory):
+        if directory in self._workers_with_unknown_import_status:
+            LOGGER.warning('Preserving worker files on %s at %s because an import may still be using them', host, directory)
+            return
+        self._cleanup(host, directory)
 
     @staticmethod
     def _cleanup(host, directory):
@@ -345,12 +352,14 @@ class TableFiller:
             LOGGER.info('Import %s, part %s/%s on %s (attempt %s)',
                         dataset.path, part + 1, count, worker.host, attempt)
             if worker.remote:
-                with LongRemoteExecution(host, *command, env={'YDB_TOKEN': token} if token else None) as execution:
-                    while execution.is_running():
-                        sleep(5)
-                    return_code = execution.return_code
-                    if return_code != 0:
-                        LOGGER.warning('Import command failed on %s (exit %s): %s', host, return_code, execution.stderr)
+                try:
+                    with LongRemoteExecution(host, *command, env={'YDB_TOKEN': token} if token else None) as execution:
+                        return_code = execution.wait()
+                        if return_code != 0:
+                            LOGGER.warning('Import command failed on %s (exit %s): %s', host, return_code, execution.stderr)
+                except RemoteProcessStatusError:
+                    self._workers_with_unknown_import_status.add(worker.directory)
+                    raise
             else:
                 return_code = execute_command('localhost', command, raise_on_error=False).exit_code
             if return_code == 0:

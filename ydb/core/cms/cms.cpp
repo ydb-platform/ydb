@@ -387,12 +387,6 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
     bool allowPartial = request.GetPartialPermissionAllowed();
     bool schedule = (request.GetSchedule() || request.GetEvictVDisks()) && !request.GetDryRun();
 
-    if (request.HasEvictVDisksPolicy() && !request.GetEvictVDisks()) {
-        response.MutableStatus()->SetCode(TStatus::WRONG_REQUEST);
-        response.MutableStatus()->SetReason("EvictVDisksPolicy requires EvictVDisks=true");
-        return false;
-    }
-
     if (request.GetEvictVDisks() && request.ActionsSize() > 1) {
         response.MutableStatus()->SetCode(TStatus::WRONG_REQUEST);
         response.MutableStatus()->SetReason("Cannot perform several actions and evict vdisks");
@@ -405,9 +399,6 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
         scheduled.SetPartialPermissionAllowed(allowPartial);
         scheduled.SetSchedule(request.GetSchedule());
         scheduled.SetEvictVDisks(request.GetEvictVDisks());
-        if (request.HasEvictVDisksPolicy()) {
-            scheduled.MutableEvictVDisksPolicy()->CopyFrom(request.GetEvictVDisksPolicy());
-        }
         scheduled.SetReason(request.GetReason());
         if (request.HasDuration())
             scheduled.SetDuration(request.GetDuration());
@@ -488,7 +479,7 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
 
         bool prepared = !request.GetEvictVDisks();
         if (!prepared) {
-            prepared = CheckEvictVDisks(action, request.GetEvictVDisksPolicy(), error);
+            prepared = CheckEvictVDisks(action, error);
         }
 
         if (prepared && CheckAction(action, opts, error, ctx)) {
@@ -724,7 +715,7 @@ bool TCms::CheckAccess(const TString &token,
     return false;
 }
 
-bool TCms::CheckEvictVDisks(const TAction &action, const TEvictVDisksPolicy &policy, TErrorInfo &error) const {
+bool TCms::CheckEvictVDisks(const TAction &action, TErrorInfo &error) const {
     if (!State->Sentinel) {
         error.Code = TStatus::ERROR;
         error.Reason = "Unable to evict vdisks while Sentinel (self heal) is disabled";
@@ -749,13 +740,13 @@ bool TCms::CheckEvictVDisks(const TAction &action, const TEvictVDisksPolicy &pol
     }
 
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
-        if (policy.GetWaitForDonorVDisksRelease() && !node->DonorVDisks.empty()) {
+        if (State->Config.HostEvictionWaitForDonorRelease && !node->DonorVDisks.empty()) {
             error.Code = TStatus::DISALLOW_TEMP;
             error.Reason = TStringBuilder() << "Donor VDisks release from host " << action.GetHost() << " has not yet been completed";
             return false;
         }
         for (const auto &vdiskId : node->VDisks) {
-            if (policy.GetAllowStaticVDisksToRemain() && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
+            if (State->Config.HostEvictionAllowStaticToRemain && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
                 continue;
             }
 

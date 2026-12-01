@@ -606,7 +606,8 @@ message TKqpExternalSink {
 }
 
 message TKqpInternalSink {
-    // deprecated representation - for persisted script graphs
+    // TODO(#60562): Once all saved script graphs have been migrated or expired after rollout,
+    //               remove these legacy fields and reserve their numbers and names.
     string Type = 1;
     google.protobuf.Any Settings = 2;
 

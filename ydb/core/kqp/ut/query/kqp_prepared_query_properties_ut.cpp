@@ -1,6 +1,11 @@
+#include <ydb/core/kqp/common/simple/helpers.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
+#include <ydb/core/protos/kqp_tablemetadata.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <google/protobuf/any.pb.h>
 
 namespace NKikimr::NKqp {
 namespace {
@@ -22,6 +27,41 @@ void SetWrite(NKqpProto::TKqpInternalSink* sink, bool olap, bool batch = false) 
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpPreparedQueryProperties) {
+    // TODO(#60562): Retire this round-trip test with the legacy script graph codec.
+    Y_UNIT_TEST(InternalSinkSettingsRoundTripThroughLegacyGraph) {
+        NKikimrKqp::TQueryPhysicalGraph graph;
+        auto& query = *graph.MutablePreparedQuery()->MutablePhysicalQuery();
+        auto& write = AddStage(*query.AddTransactions());
+        auto& sink = *write.AddSinks()->MutableInternalSink();
+        sink.MutableTableSinkSettings()->SetPriority(42);
+        sink.MutableTableSinkSettings()->MutableTable()->SetPath("/Root/Write");
+        auto& transform = *write.AddOutputTransforms()->MutableInternalSink();
+        transform.MutableTableSinkSettings()->AddReturningColumns()->SetName("key");
+
+        auto& truncateTx = *query.AddTransactions();
+        truncateTx.SetType(NKqpProto::TKqpPhyTx::TYPE_GENERIC);
+        auto& truncate = *AddStage(truncateTx).AddSinks()->MutableInternalSink();
+        truncate.MutableTableTruncateSettings()->SetTablePath("/Root/Truncate");
+
+        const auto typedQuery = query.SerializeAsString();
+        EncodeLegacyInternalSinks(graph);
+        UNIT_ASSERT(!sink.HasTableSinkSettings());
+        UNIT_ASSERT(!transform.HasTableSinkSettings());
+        UNIT_ASSERT(!truncate.HasTableTruncateSettings());
+        UNIT_ASSERT_VALUES_EQUAL(sink.GetType(), "KqpTableSink");
+        UNIT_ASSERT_VALUES_EQUAL(truncate.GetType(), "KqpTableTruncateSink");
+        UNIT_ASSERT_VALUES_EQUAL(sink.GetSettings().type_url(), "type.googleapis.com/NKikimrKqp.TKqpTableSinkSettings");
+        UNIT_ASSERT_VALUES_EQUAL(truncate.GetSettings().type_url(), "type.googleapis.com/NKikimrKqp.TKqpTableTruncateSettings");
+        const auto legacyGraph = graph.SerializeAsString();
+        EncodeLegacyInternalSinks(graph);
+        UNIT_ASSERT_VALUES_EQUAL(graph.SerializeAsString(), legacyGraph);
+
+        NKikimrKqp::TQueryPhysicalGraph restored;
+        UNIT_ASSERT(restored.ParseFromString(legacyGraph));
+        DecodeLegacyInternalSinks(*restored.MutablePreparedQuery()->MutablePhysicalQuery());
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetPreparedQuery().GetPhysicalQuery().SerializeAsString(), typedQuery);
+    }
+
     Y_UNIT_TEST(FirstTableWriteInQueryAndInStage) {
         for (bool olapFirst : {false, true}) {
             NKikimrKqp::TQueryPhysicalGraph graph;
@@ -126,6 +166,7 @@ Y_UNIT_TEST_SUITE(KqpPreparedQueryProperties) {
         UNIT_ASSERT(!holder.IsBatchQuery());
     }
 
+    // TODO(#60562): Replace the malformed legacy sink fixture when legacy graph decoding is retired.
     Y_UNIT_TEST(IncompleteHolderSkipsMalformedSettings) {
         auto proto = std::make_unique<NKikimrKqp::TPreparedQuery>();
         auto& stage = AddStage(*proto->MutablePhysicalQuery()->AddTransactions());

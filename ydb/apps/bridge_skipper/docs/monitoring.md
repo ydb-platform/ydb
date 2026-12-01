@@ -31,6 +31,7 @@ the browser's IANA zone with date-specific DST offsets.
 | `cards[]` | Canonical JSON/HTML projection in exact-name alphabetical order: state, compact current/last-known assessments, incident, evidence TTL/expiry, endpoint URI references and per-action availability/reasons. |
 | `mode_text`, `decision_text`, `state_age_text`, `loop_age_text` | Shared initial HTML/live-page wording. Policy consumers use the typed mode, decision and numeric ages. |
 | `dispatch_refusal`, `auto_activation_text` | A refusal message (or null) when rejected failover blocks sends at the current or last observed generation, and the canonical Auto activation explanation. Observation expiry does not clear the refusal. The headline and Auto dialog explain that enabling Auto cannot bypass this latch; lifecycle-only rejection does not set this global warning. |
+| `operation_message`, `operation_error` | Operator-facing attempt summary and error highlighting. A non-successful RPC shows its status and available issue text alongside the outcome. |
 | `operation_details` | Shared pending record, latest attempt and next-retry object displayed by both initial HTML and the enhanced page. |
 | `endpoints[]` | Exact URI/pile identity, state/evidence ages, per-reply SelfCheck mode, truncation, redacted notes/errors. |
 | `piles[]` | Controller assessments/reasons, confirmation and per-reporter connectivity. A missing assessment does not imply health or non-participation. |
@@ -38,7 +39,7 @@ the browser's IANA zone with date-specific DST offsets.
 | `decision` | Kind/reason/blocker and nullable exact guarded failover plan/CLI command. |
 | `pending_mutation` | Durable expected generation/update/kind/origin plus current-boot uncertainty. Requested states never replace observed card roles. |
 | `state_write_error`, `save_warning` | Persistence failure and explicit save/restart warning; dispatch stays blocked until persistence succeeds. |
-| `last_mutation`, `retry_at`, `retry_message` | Latest current-boot send/outcome and guarded Auto retry scheduling. Manual never automatically retries. |
+| `last_mutation`, `retry_at`, `retry_message` | Latest current-boot send/outcome, redacted SDK issues and guarded Auto retry scheduling. Manual never automatically retries. |
 | `history`, `logs` | Bounded excerpts with cursor, coverage and whole-stream retention metadata; full retained reads are available through their respective routes. The default state/HTML log excerpt is Info+. |
 
 Pending attempt counts and first/last send times remain available until the
@@ -232,7 +233,7 @@ plans and updates are native JSON objects and an absent plan is JSON null.
 | `configured_endpoint_ignored` | Warning: `endpoint`, `pile`; the configured pile is absent, inactive or disconnected in the selected view |
 | `decision` | `kind`, `reason`, `plan`; one info record per change of any of them |
 | `mutation_sent` | `invocation_id`, `expected_generation`, `endpoint`, `update` |
-| `mutation_outcome` | `invocation_id`, `expected_generation`, `endpoint`, exact `status`, `outcome`, redacted `issues` |
+| `mutation_outcome` | Info on success, Error otherwise. `invocation_id`, `expected_generation`, `endpoint`, exact `status`, `outcome`, redacted `issues` |
 | `pending_mutation` | `action` (set/cleared), `expected_generation`, `update` |
 | `rpc_result` | Debug only: `category=sdk`, `method`, `endpoint`, `sequence`, exact `status`, redacted `issues` |
 | `state_write_failed`, `mutation_rejected` | Errors with `category` `state_write` and `sdk` |

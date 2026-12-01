@@ -213,7 +213,8 @@ class ManifestTest(unittest.TestCase):
                 self.read({CLI: ranges})
 
     def test_unowned_traversal_and_excluded_paths_are_rejected(self):
-        for path in ("other/file.cpp", "ydb/public/lib/ydb_cli/../secret", "ydb/public/lib/ydb_cli/tests/test.cpp", "ydb/public/lib/ydb_cli/foo_ut.cpp"):
+        for path in ("other/file.cpp", "ydb/public/lib/ydb_cli/../secret", "ydb/public/lib/ydb_cli/tests/test.cpp",
+                     "ydb/public/lib/ydb_cli/foo_ut.cpp", "ydb/apps/ydb/experimental/ydb/main.cpp"):
             with self.subTest(path=path), self.assertRaises(gate.CoverageError):
                 self.read({path: [[1, 2]]})
 

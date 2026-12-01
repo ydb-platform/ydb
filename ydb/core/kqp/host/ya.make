@@ -21,11 +21,14 @@ PEERDIR(
     ydb/core/kqp/opt
     ydb/core/kqp/opt/cbo/solver
     ydb/core/kqp/provider
+    ydb/core/kqp/query_compiler/remote_embedder
     ydb/core/kqp/query_data
+    ydb/core/kqp/sql
     ydb/core/kqp/tracing
     ydb/core/local_indexes/bloom
     ydb/core/path_aliasing
     ydb/core/tablet_flat/base
+    ydb/core/tx/columnshard/engines/scheme/defaults/common
     ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc
     ydb/core/tx/long_tx_service/public
     ydb/library/yql/dq/opt
@@ -46,11 +49,6 @@ PEERDIR(
     yql/essentials/providers/pg/provider
     yql/essentials/providers/result/provider
     yql/essentials/sql
-    yql/essentials/sql/v1/lexer/antlr4
-    yql/essentials/sql/v1/lexer/antlr4_ansi
-    yql/essentials/sql/v1/proto_parser/antlr4
-    yql/essentials/sql/v1/proto_parser/antlr4_ansi
-    yql/essentials/sql/v1/translation
 )
 
 YQL_LAST_ABI_VERSION()

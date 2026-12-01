@@ -67,6 +67,9 @@ struct TStoragePoolInfo {
     TString Name;
     THashMap<TStorageGroupId, TStorageGroupInfo> Groups;
     TInstant LastUpdate;
+    ui64 RefreshRevision = 0;
+    ui64 BackupPileAddedGeneration = 0;
+    bool LastRefreshWasEmpty = false;
     TVector<TTabletId> TabletsWaiting;
     ui32 ConfigurationGeneration = 0; // used to discard cache across configuration changes
     ui32 RefreshRequestInFlight = 0;

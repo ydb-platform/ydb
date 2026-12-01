@@ -536,63 +536,87 @@ void THive::Handle(TEvHive::TEvBootTablet::TPtr& ev) {
     }
 }
 
-TVector<TTabletId> THive::UpdateStoragePools(const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups) {
-    TVector<TTabletId> tabletsToUpdate;
-    std::unordered_map<TString, std::vector<const NKikimrBlobStorage::TGroupMetrics::TGroupParameters*>> poolToGroup;
-    for (const auto& gp : groups) {
-        poolToGroup[gp.GetStoragePoolName()].emplace_back(&gp);
+static bool IsBackupPile(const TBridgeInfo::TPile& pile) {
+    return !pile.IsFreeSlot && pile.Type == NKikimrBridge::BACKUP;
+}
+
+TVector<TTabletId> THive::UpdateStoragePool(TStoragePoolInfo& pool,
+        const std::vector<const NKikimrBlobStorage::TGroupMetrics::TGroupParameters*>& groups,
+        ui64 replyRevision) {
+    if (pool.RefreshRequestInFlight > 0) {
+        --pool.RefreshRequestInFlight;
+    } else {
+        YDB_LOG_WARN("THive::Handle TEvControllerSelectGroupsResult: out-of-inflight counter response received",
+            {"logPrefix", GetLogPrefix()});
     }
-    for (const auto& [poolName, groupParams] : poolToGroup) {
-        std::unordered_set<TStorageGroupId> groups;
-        TStoragePoolInfo& storagePool = GetStoragePool(poolName);
-        std::transform(storagePool.Groups.begin(), storagePool.Groups.end(), std::inserter(groups, groups.end()), [](const auto& pr) { return pr.first; });
-        for (const NKikimrBlobStorage::TGroupMetrics::TGroupParameters* group : groupParams) {
-            TStorageGroupId groupId = group->GetGroupID();
-            groups.erase(groupId);
-            storagePool.UpdateStorageGroup(groupId, *group);
-        }
-        for (TStorageGroupId groupId : groups) {
-            storagePool.DeleteStorageGroup(groupId);
-        }
-        if (storagePool.RefreshRequestInFlight > 0) {
-            --storagePool.RefreshRequestInFlight;
-        } else {
-            YDB_LOG_WARN("THive::Handle TEvControllerSelectGroupsResult: out-of-inflight counter response received",
-                {"logPrefix", GetLogPrefix()});
-        }
-        storagePool.SetAsFresh();
-        storagePool.ConfigurationGeneration = ConfigurationGeneration;
-        TVector<TTabletId> tabletsWaiting = storagePool.PullWaitingTablets();
-        tabletsToUpdate.reserve(tabletsToUpdate.size() + tabletsWaiting.size());
-        for (TTabletId tabletId : tabletsWaiting) {
-            tabletsToUpdate.emplace_back(tabletId);
-        }
-        if (storagePool.ShrinkRequest) {
-            Execute(CreateShrinkPool(std::move(storagePool.ShrinkRequest)));
+    pool.RefreshRevision = replyRevision;
+    pool.BackupPileAddedGeneration = 0;
+    pool.LastRefreshWasEmpty = groups.empty();
+    if (pool.LastRefreshWasEmpty) {
+        // A down group can still hold live tablet channels.
+        return {};
+    }
+
+    std::unordered_set<TStorageGroupId> removedGroups;
+    for (const auto& [id, _] : pool.Groups) {
+        removedGroups.insert(id);
+    }
+    for (const auto* group : groups) {
+        removedGroups.erase(group->GetGroupID());
+        pool.UpdateStorageGroup(group->GetGroupID(), *group);
+        if (BridgeInfo && !pool.BackupPileAddedGeneration) {
+            const auto pileId = TBridgePileId::FromProto(group, &NKikimrBlobStorage::TGroupMetrics::TGroupParameters::GetBackupPileId);
+            if (const auto* pile = BridgeInfo->FindPile(pileId); pile && IsBackupPile(*pile)) {
+                pool.BackupPileAddedGeneration = pile->AddedGeneration;
+            }
         }
     }
-    return tabletsToUpdate;
+    for (TStorageGroupId groupId : removedGroups) {
+        pool.DeleteStorageGroup(groupId);
+    }
+    pool.ConfigurationGeneration = ConfigurationGeneration;
+    pool.SetAsFresh();
+    auto tablets = pool.PullWaitingTablets();
+    if (pool.ShrinkRequest) {
+        Execute(CreateShrinkPool(std::move(pool.ShrinkRequest)));
+    }
+    return tablets;
 }
 
 void THive::Handle(TEvBlobStorage::TEvControllerSelectGroupsResult::TPtr& ev) {
     Requests.FinishRequest(ev->Cookie);
+    const auto request = StoragePoolRequests.extract(ev->Cookie);
+    const bool hasBackupPile = HasBackupPile();
+    if ((hasBackupPile && request.empty()) || (!request.empty() && request.mapped().BackupPileRevision != BackupPileRevision)) {
+        return;
+    }
     NKikimrBlobStorage::TEvControllerSelectGroupsResult& rec = ev->Get()->Record;
     if (rec.GetStatus() == NKikimrProto::OK) {
         YDB_LOG_DEBUG("THive::Handle TEvControllerSelectGroupsResult: success",
             {"logPrefix", GetLogPrefix()},
             {"rec", rec.ShortDebugString()});
-        if (rec.MatchingGroupsSize()) {
+        if (rec.MatchingGroupsSize() && (!hasBackupPile || rec.MatchingGroupsSize() == request.mapped().Pools.size())) {
             TVector<TTabletId> tablets;
-            for (const auto& matchingGroups : rec.GetMatchingGroups()) {
-                if (matchingGroups.GroupsSize() == 0) {
-                    YDB_LOG_ERROR("THive::Handle TEvControllerSelectGroupsResult: BSC didn't return matching groups set",
-                        {"logPrefix", GetLogPrefix()});
+            const ui64 replyRevision = hasBackupPile ? request.mapped().ReplyRevision : 0;
+            for (size_t index = 0; index < rec.MatchingGroupsSize(); ++index) {
+                const auto& groups = rec.GetMatchingGroups(index).GetGroups();
+                if (groups.empty()) {
+                    if (hasBackupPile) {
+                        UpdateStoragePool(GetStoragePool(request.mapped().Pools[index]), {}, replyRevision);
+                    } else {
+                        YDB_LOG_ERROR("THive::Handle TEvControllerSelectGroupsResult: BSC didn't return matching groups set",
+                            {"logPrefix", GetLogPrefix()});
+                    }
                     continue;
                 }
-                TVector<TTabletId> tabletsWaiting = UpdateStoragePools(matchingGroups.GetGroups());
-                tablets.reserve(tablets.size() + tabletsWaiting.size());
-                for (TTabletId tablet : tabletsWaiting) {
-                    tablets.emplace_back(tablet);
+                std::unordered_map<TString, std::vector<const NKikimrBlobStorage::TGroupMetrics::TGroupParameters*>> poolToGroups;
+                for (const auto& group : groups) {
+                    poolToGroups[group.GetStoragePoolName()].push_back(&group);
+                }
+                for (const auto& [poolName, poolGroups] : poolToGroups) {
+                    auto tabletsWaiting = UpdateStoragePool(GetStoragePool(poolName), poolGroups, replyRevision);
+                    tablets.reserve(tablets.size() + tabletsWaiting.size());
+                    tablets.insert(tablets.end(), tabletsWaiting.begin(), tabletsWaiting.end());
                 }
             }
             std::sort(tablets.begin(), tablets.end());
@@ -1280,12 +1304,12 @@ void THive::Handle(TEvHive::TEvReassignTablet::TPtr &ev) {
         {"record", ev->Get()->Record.ShortUtf8DebugString()});
     TLeaderTabletInfo* tablet = FindTablet(ev->Get()->Record.GetTabletID());
     if (tablet != nullptr) {
-        if (ev->Get()->Record.ForcedGroupIDsSize() && RequiresForcedReassignValidation(*tablet)) {
-            return StartForcedReassign(ev);
+        const auto& record(ev->Get()->Record);
+        if (record.ForcedGroupIDsSize() && RequiresForcedReassignValidation(*tablet)) {
+            return StartForcedReassign(*tablet, ev);
         }
         tablet->ChannelProfileReassignReason = ev->Get()->Record.GetReassignReason();
         std::bitset<MAX_TABLET_CHANNELS> channelProfileNewGroup;
-        const auto& record(ev->Get()->Record);
         auto channels = tablet->GetChannelCount();
         for (ui32 channel : record.GetChannels()) {
             if (channel >= channels) {
@@ -1361,7 +1385,9 @@ void THive::AssignTabletGroups(TLeaderTabletInfo& tablet) {
         if (firstInvocation || tablet.ChannelProfileNewGroup.test(channelId)) {
             tablet.ChannelProfileNewGroup.set(channelId);
             TStoragePoolInfo& storagePool = tablet.GetStoragePool(channelId);
-            if (!storagePool.IsFresh() || storagePool.ConfigurationGeneration != ConfigurationGeneration) {
+            if (!storagePool.IsFresh() || storagePool.ConfigurationGeneration != ConfigurationGeneration ||
+                    (tablet.NodeFilter.BackupPileId &&
+                        storagePool.BackupPileAddedGeneration != tablet.NodeFilter.BackupPileAddedGeneration)) {
                 storagePoolsToRefresh.insert(storagePool.Name);
             }
         }
@@ -1389,7 +1415,7 @@ void THive::AssignTabletGroups(TLeaderTabletInfo& tablet) {
                 {"logPrefix", GetLogPrefix()},
                 {"tabletId", tablet.Id},
                 {"record", ev->Record.ShortDebugString()});
-            SendToBSControllerPipe(ev.Release(), true);
+            SendToBSControllerPipe(ev.Release());
         } else {
             YDB_LOG_DEBUG("THive::AssignTabletGroups: waiting for BSC response",
                 {"logPrefix", GetLogPrefix()},
@@ -1404,17 +1430,23 @@ void THive::AssignTabletGroups(TLeaderTabletInfo& tablet) {
     }
 }
 
-void THive::SendToBSControllerPipe(IEventBase* payload, bool track) {
+void THive::SendToBSControllerPipe(TEvBlobStorage::TEvControllerSelectGroups* request) {
     if (!BSControllerPipeClient) {
         NTabletPipe::TClientConfig pipeConfig;
         pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
         BSControllerPipeClient = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(), pipeConfig));
     }
-    ui32 cookie = 0;
-    if (track) {
-        cookie = Requests.AddRequest(payload, BSControllerPipeClient);
+    const ui32 cookie = Requests.AddRequest(request, BSControllerPipeClient);
+    if (HasBackupPile()) {
+        TStoragePoolRequest selection;
+        selection.BackupPileRevision = BackupPileRevision;
+        selection.Pools.reserve(request->Record.GroupParametersSize());
+        for (const auto& parameters : request->Record.GetGroupParameters()) {
+            selection.Pools.push_back(parameters.GetStoragePoolSpecifier().GetName());
+        }
+        StoragePoolRequests.emplace(cookie, std::move(selection));
     }
-    NTabletPipe::SendData(SelfId(), BSControllerPipeClient, payload, cookie);
+    NTabletPipe::SendData(SelfId(), BSControllerPipeClient, request, cookie);
 }
 
 void THive::SendToRootHivePipe(IEventBase* payload, bool track) {
@@ -1450,6 +1482,7 @@ void THive::RestartBSControllerPipe() {
         NTabletPipe::CloseClient(SelfId(), BSControllerPipeClient);
         BSControllerPipeClient = TActorId();
     }
+    StoragePoolRequests.clear();
     RequestPoolsInformation();
     for (auto it = Tablets.begin(); it != Tablets.end(); ++it) {
         TLeaderTabletInfo& tablet(it->second);
@@ -3979,9 +4012,13 @@ TBridgePileInfo& THive::GetPile(TBridgePileId pileId) {
     return it->second;
 }
 
+bool THive::HasBackupPile() const {
+    return BridgeInfo && std::ranges::any_of(BridgeInfo->Piles, IsBackupPile);
+}
+
 const TBridgeInfo::TPile* THive::FindBackupPile(TBridgePileId pileId, ui64 addedGeneration) const {
     const auto* pile = BridgeInfo ? BridgeInfo->FindPile(pileId) : nullptr;
-    return pile && pile->Type == NKikimrBridge::BACKUP && pile->AddedGeneration == addedGeneration ? pile : nullptr;
+    return pile && IsBackupPile(*pile) && pile->AddedGeneration == addedGeneration ? pile : nullptr;
 }
 
 const TBridgePileInfo* THive::FindPile(TBridgePileId pileId) const {
@@ -4071,6 +4108,16 @@ void THive::Handle(TEvPrivate::TEvProcessIncomingEvent::TPtr&) {
     EventQueue.ProcessIncomingEvent();
 }
 
+void THive::EnqueueForcedReassign(TForcedReassign reassign) {
+    // Apply earlier pool replies before submitting the checked transaction.
+    TAutoPtr<IEventHandle> ev = new IEventHandle(SelfId(), SelfId(), new TEvApplyForcedReassign(std::move(reassign)));
+    EnqueueIncomingEvent(ev);
+}
+
+void THive::Handle(TEvApplyForcedReassign::TPtr& ev) {
+    Execute(CreateUpdateTabletGroups(std::move(ev->Get()->Reassign)));
+}
+
 void THive::InitDefaultChannelBind(TChannelBind& bind) {
     if (!bind.HasIOPS()) {
         bind.SetIOPS(GetDefaultUnitIOPS());
@@ -4083,28 +4130,25 @@ void THive::InitDefaultChannelBind(TChannelBind& bind) {
     }
 }
 
-void THive::RequestPoolsInformation() {
+void THive::RequestPoolsInformation(bool onlyWaiting) {
     YDB_LOG_DEBUG("THive::RequestPoolsInformation:",
         {"logPrefix", GetLogPrefix()});
-    TVector<THolder<NKikimrBlobStorage::TEvControllerSelectGroups::TGroupParameters>> requests;
-
-    for (auto& [poolName, storagePool] : StoragePools) {
-        THolder<NKikimrBlobStorage::TEvControllerSelectGroups::TGroupParameters> item = storagePool.BuildRefreshRequest();
-        ++storagePool.RefreshRequestInFlight;
-        requests.emplace_back(std::move(item));
-    }
-
-    if (!requests.empty()) {
-        THolder<TEvBlobStorage::TEvControllerSelectGroups> ev = MakeHolder<TEvBlobStorage::TEvControllerSelectGroups>();
-        NKikimrBlobStorage::TEvControllerSelectGroups& record = ev->Record;
-        record.SetReturnAllMatchingGroups(true);
-        record.SetBlockUntilAllResourcesAreComplete(true);
-        for (auto& request : requests) {
-            record.MutableGroupParameters()->AddAllocated(std::move(request).Release());
+    auto ev = MakeHolder<TEvBlobStorage::TEvControllerSelectGroups>();
+    auto& record = ev->Record;
+    record.SetReturnAllMatchingGroups(true);
+    record.SetBlockUntilAllResourcesAreComplete(!onlyWaiting);
+    for (auto& [_, pool] : StoragePools) {
+        if (!onlyWaiting || !pool.TabletsWaiting.empty() || pool.ShrinkRequest) {
+            record.MutableGroupParameters()->AddAllocated(pool.BuildRefreshRequest().Release());
+            ++pool.RefreshRequestInFlight;
         }
-        SendToBSControllerPipe(ev.Release(), true);
     }
-    Schedule(GetStorageInfoRefreshFrequency(), new TEvPrivate::TEvRefreshStorageInfo());
+    if (record.GroupParametersSize()) {
+        SendToBSControllerPipe(ev.Release());
+    }
+    if (!onlyWaiting) {
+        Schedule(GetStorageInfoRefreshFrequency(), new TEvPrivate::TEvRefreshStorageInfo());
+    }
 }
 
 ui32 THive::GetEventPriority(IEventHandle* ev) {
@@ -4139,6 +4183,7 @@ void THive::ProcessEvent(std::unique_ptr<IEventHandle> event) {
         hFunc(TEvLocal::TEvTabletStatus, Handle); // from bootqueue
         hFunc(TEvLocal::TEvRegisterNode, Handle); // from local
         hFunc(TEvBlobStorage::TEvControllerSelectGroupsResult, Handle);
+        hFunc(TEvApplyForcedReassign, Handle);
         hFunc(TEvTabletPipe::TEvClientConnected, Handle);
         hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
         hFunc(TEvTabletPipe::TEvServerConnected, Handle);
@@ -4236,6 +4281,14 @@ void THive::EnqueueIncomingEvent(STATEFN_SIG) {
     UpdateCounterEventQueueSize(+1);
 }
 
+void THive::EnqueueStoragePoolResult(STATEFN_SIG) {
+    // Order refreshes against forced selections when their replies reach the mailbox.
+    if (auto request = StoragePoolRequests.find(ev->Cookie); request != StoragePoolRequests.end() && !request->second.ReplyRevision) {
+        request->second.ReplyRevision = ++StoragePoolRefreshRevision;
+    }
+    EnqueueIncomingEvent(ev);
+}
+
 STFUNC(THive::StateInit) {
     switch (ev->GetTypeRewrite()) {
         hFunc(TEvInterconnect::TEvNodesInfo, Handle);
@@ -4266,7 +4319,7 @@ STFUNC(THive::StateWork) {
         fFunc(TEvLocal::TEvStatus::EventType, EnqueueIncomingEvent);
         fFunc(TEvLocal::TEvTabletStatus::EventType, EnqueueIncomingEvent); // from bootqueue
         fFunc(TEvLocal::TEvRegisterNode::EventType, EnqueueIncomingEvent); // from local
-        fFunc(TEvBlobStorage::TEvControllerSelectGroupsResult::EventType, EnqueueIncomingEvent);
+        fFunc(TEvBlobStorage::TEvControllerSelectGroupsResult::EventType, EnqueueStoragePoolResult);
         fFunc(TEvTabletPipe::TEvClientConnected::EventType, EnqueueIncomingEvent);
         fFunc(TEvTabletPipe::TEvClientDestroyed::EventType, EnqueueIncomingEvent);
         fFunc(TEvTabletPipe::TEvServerConnected::EventType, EnqueueIncomingEvent);
@@ -4753,7 +4806,23 @@ void THive::HandleInit(TEvNodeWardenStorageConfig::TPtr& ev) {
 void THive::Handle(TEvNodeWardenStorageConfig::TPtr& ev) {
     YDB_LOG_DEBUG("Handle TEvNodeWardenStorageConfig:",
         {"logPrefix", GetLogPrefix()});
-    BridgeInfo = ev->Get()->BridgeInfo;
+    const auto previous = std::exchange(BridgeInfo, ev->Get()->BridgeInfo);
+    const auto hasNewBackupPile = [](const TBridgeInfo::TPtr& current, const TBridgeInfo::TPtr& before) {
+        return current && std::ranges::any_of(current->Piles, [&](const auto& pile) {
+            if (!IsBackupPile(pile)) {
+                return false;
+            }
+            const auto* old = before ? before->FindPile(pile.BridgePileId) : nullptr;
+            return !old || !IsBackupPile(*old) || old->AddedGeneration != pile.AddedGeneration;
+        });
+    };
+    if (hasNewBackupPile(BridgeInfo, previous) || hasNewBackupPile(previous, BridgeInfo)) {
+        ++BackupPileRevision;
+        for (auto& [_, pool] : StoragePools) {
+            pool.RefreshRequestInFlight = 0;
+        }
+        RequestPoolsInformation(true);
+    }
     if (BridgeInfo) {
         UpdatePiles();
     }
@@ -4838,7 +4907,7 @@ void THive::Handle(TEvHive::TEvShrinkStoragePool::TPtr& ev) {
         NKikimrBlobStorage::TEvControllerSelectGroups& selectRecord = request->Record;
         selectRecord.SetReturnAllMatchingGroups(true);
         selectRecord.MutableGroupParameters()->AddAllocated(std::move(item).Release());
-        SendToBSControllerPipe(request.Release(), true);
+        SendToBSControllerPipe(request.Release());
     }
 }
 

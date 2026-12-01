@@ -327,6 +327,7 @@ protected:
     ITransaction* CreateKillNode(TNodeId nodeId, const TActorId& local, EHiveEventReason reason, TString reasonDetails);
     struct TForcedReassignSnapshot {
         THashMap<ui32, NKikimrBlobStorage::TGroupMetrics::TGroupParameters> Groups;
+        ui64 StoragePoolRefreshRevision = 0;
         bool Cancelled = false;
     };
 
@@ -337,6 +338,16 @@ protected:
         bool NotifyOnRestart = false;
     };
 
+    struct TEvApplyForcedReassign : TEventLocal<TEvApplyForcedReassign, TEvPrivate::EvApplyForcedReassign> {
+        TForcedReassign Reassign;
+
+        explicit TEvApplyForcedReassign(TForcedReassign reassign)
+            : Reassign(std::move(reassign))
+        {}
+    };
+
+    void EnqueueForcedReassign(TForcedReassign reassign);
+    void Handle(TEvApplyForcedReassign::TPtr& ev);
     ITransaction* CreateUpdateTabletGroups(TTabletId tabletId, TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> groups = {});
     ITransaction* CreateUpdateTabletGroups(TForcedReassign reassign);
     ITransaction* CreateCheckTablets();
@@ -413,6 +424,14 @@ protected:
     TNamedResourceRegistry NamedResourceRegistry; // configured from CurrentConfig
     size_t NextNamedResourceToCheck = 0; // round robin over named resources in balancer triggers
     std::unordered_map<TString, TStoragePoolInfo> StoragePools;
+    struct TStoragePoolRequest {
+        TVector<TString> Pools;
+        ui64 BackupPileRevision = 0;
+        ui64 ReplyRevision = 0;
+    };
+    std::unordered_map<ui64, TStoragePoolRequest> StoragePoolRequests;
+    ui64 StoragePoolRefreshRevision = 0;
+    ui64 BackupPileRevision = 0;
     std::unordered_map<TSubDomainKey, TDomainInfo> Domains;
     std::unordered_set<TOwnerId> BlockedOwners;
     ui32 ConfigurationGeneration = 0;
@@ -672,7 +691,7 @@ protected:
     void Handle(TEvHive::TEvReassignTablet::TPtr&);
     bool HasBackupPile() const;
     bool RequiresForcedReassignValidation(const TLeaderTabletInfo& tablet) const;
-    void StartForcedReassign(TEvHive::TEvReassignTablet::TPtr& ev);
+    void StartForcedReassign(TLeaderTabletInfo& tablet, TEvHive::TEvReassignTablet::TPtr& ev);
     void CancelForcedReassigns(TLeaderTabletInfo& tablet, TSideEffects& sideEffects);
     void Handle(TEvReassignTablets::TEvCreateRequest::TPtr&);
     void Handle(TEvReassignTablets::TEvCancelRequest::TPtr&);
@@ -774,7 +793,7 @@ protected:
     STATEFN(StateInit);
     STATEFN(StateWork);
 
-    void SendToBSControllerPipe(IEventBase* payload, bool track);
+    void SendToBSControllerPipe(TEvBlobStorage::TEvControllerSelectGroups* request);
     void SendToRootHivePipe(IEventBase* payload, bool track);
     void SendToConsolePipe(IEventBase* payload, bool track);
     void RestartBSControllerPipe();
@@ -1358,11 +1377,14 @@ protected:
             const TMetrics& after,
             const TTabletInfo* tablet);
     static void DivideMetrics(TMetrics& metrics, ui64 divider);
-    TVector<TTabletId> UpdateStoragePools(const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups);
+    TVector<TTabletId> UpdateStoragePool(TStoragePoolInfo& pool,
+        const std::vector<const NKikimrBlobStorage::TGroupMetrics::TGroupParameters*>& groups,
+        ui64 replyRevision);
     void InitDefaultChannelBind(TChannelBind& bind);
-    void RequestPoolsInformation();
+    void RequestPoolsInformation(bool onlyWaiting = false);
     void RequestFreeSequence();
     void EnqueueIncomingEvent(STATEFN_SIG);
+    void EnqueueStoragePoolResult(STATEFN_SIG);
 
     bool SeenDomain(TSubDomainKey domain);
     void ResolveDomain(TSubDomainKey domain);

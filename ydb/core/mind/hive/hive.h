@@ -576,6 +576,11 @@ struct TReassignOperation {
     auto* ToEvent() const {
         return new TEvHive::TEvReassignTablet(TabletId, TabletChannels, ForcedGroups, Async);
     }
+
+    auto ToRecord() const {
+        TEvHive::TEvReassignTablet event(TabletId, TabletChannels, ForcedGroups, Async);
+        return std::move(event.Record);
+    }
 };
 
 TFullTabletId ToFullTabletId(TTabletId tabletId);

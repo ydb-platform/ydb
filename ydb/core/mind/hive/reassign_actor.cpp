@@ -44,7 +44,8 @@ public:
     TEvHive::TEvReassignTablet::TPtr DirectRequest;
     TActorId GroupSelectionPipe;
     std::shared_ptr<THive::TForcedReassignSnapshot> ForcedSnapshot;
-    THashSet<TTabletId> CheckedInFlight;
+    const bool DirectNotifyOnRestart = false;
+    THashMap<TTabletId, std::shared_ptr<THive::TForcedReassignSnapshot>> CheckedInFlight;
 
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::HIVE_MON_REQUEST;
@@ -68,11 +69,14 @@ public:
         , ContinueInterrupted(true)
     {}
 
-    TReassignTabletsActor(TEvHive::TEvReassignTablet::TPtr request, THive* hive)
+    TReassignTabletsActor(TEvHive::TEvReassignTablet::TPtr request, THive* hive,
+            std::shared_ptr<THive::TForcedReassignSnapshot> snapshot, bool notifyOnRestart)
         : NextReassign(Operations.begin())
         , MaxInFlight(1)
         , Hive(hive)
         , DirectRequest(std::move(request))
+        , ForcedSnapshot(std::move(snapshot))
+        , DirectNotifyOnRestart(notifyOnRestart)
     {}
 
     TString GetLogPrefix() const {
@@ -87,7 +91,10 @@ public:
             if (ForcedSnapshot) {
                 ForcedSnapshot->Cancelled = true;
             }
-            for (TTabletId id : CheckedInFlight) {
+            for (const auto& [id, snapshot] : CheckedInFlight) {
+                if (snapshot) {
+                    snapshot->Cancelled = true;
+                }
                 if (auto* tablet = Hive->FindTablet(id)) {
                     std::erase(tablet->ActorsToNotifyOnRestart, SelfId());
                 }
@@ -139,13 +146,19 @@ public:
     }
 
     bool CanReassignNextTablet() const {
-        return ReassignInFlight < MaxInFlight && NextReassign != Operations.end();
+        return !GroupSelectionPipe && ReassignInFlight < MaxInFlight && NextReassign != Operations.end();
     }
 
     void CancelForcedReassign(TLeaderTabletInfo& tablet, TSideEffects& sideEffects) {
         if (CheckedInFlight.contains(tablet.Id) && std::erase(tablet.ActorsToNotifyOnRestart, SelfId())) {
-            sideEffects.Send(SelfId(), new TEvPrivate::TEvRestartCancelled(tablet.GetFullTabletId()));
+            sideEffects.Send(SelfId(), new TEvPrivate::TEvRestartCancelled(tablet.GetFullTabletId(), true));
         }
+    }
+
+    void ValidateQueuedReassign(TLeaderTabletInfo& tablet, const std::shared_ptr<THive::TForcedReassignSnapshot>& snapshot) {
+        // Subscribe to the restart only after the checked update changes storage.
+        std::erase(tablet.ActorsToNotifyOnRestart, SelfId());
+        CheckedInFlight.emplace(tablet.Id, snapshot);
     }
 
     void CloseGroupSelectionPipe() {
@@ -172,27 +185,30 @@ public:
     void StartReassigns() {
         CloseGroupSelectionPipe();
         if (DirectRequest) {
-            Hive->Execute(Hive->CreateUpdateTabletGroups({
-                ForcedSnapshot, std::move(DirectRequest->Get()->Record), DirectRequest->Sender, false,
-            }));
+            if (!ForcedSnapshot->Cancelled) {
+                Hive->EnqueueForcedReassign({
+                    ForcedSnapshot, std::move(DirectRequest->Get()->Record), DirectRequest->Sender, DirectNotifyOnRestart,
+                });
+            }
             return PassAway();
         }
         ReassignNextTablet();
         return CheckCompletion();
     }
 
-    void SelectForcedGroups() {
+    bool SelectForcedGroups() {
         THashSet<TString> pools;
         if (DirectRequest) {
             const auto& request = DirectRequest->Get()->Record;
             CollectForcedTargets(request.GetTabletID(), request.GetChannels(), request.GetForcedGroupIDs(), pools);
         } else {
-            for (const auto& operation : Operations) {
+            for (auto it = NextReassign; it != Operations.end(); ++it) {
+                const auto& operation = *it;
                 CollectForcedTargets(operation.TabletId, operation.TabletChannels, operation.ForcedGroups, pools);
             }
         }
         if (pools.empty()) {
-            return StartReassigns();
+            return false;
         }
 
         auto request = MakeHolder<TEvBlobStorage::TEvControllerSelectGroups>();
@@ -204,6 +220,7 @@ public:
         config.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
         GroupSelectionPipe = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(), config));
         NTabletPipe::SendData(SelfId(), GroupSelectionPipe, request.Release());
+        return true;
     }
 
     void Handle(TEvBlobStorage::TEvControllerSelectGroupsResult::TPtr& ev) {
@@ -212,6 +229,7 @@ public:
         }
         auto& result = ev->Get()->Record;
         if (result.GetStatus() == NKikimrProto::OK) {
+            ForcedSnapshot->StoragePoolRefreshRevision = Hive->StoragePoolRefreshRevision;
             for (auto& match : *result.MutableMatchingGroups()) {
                 for (auto& group : *match.MutableGroups()) {
                     if (auto it = ForcedSnapshot->Groups.find(group.GetGroupID()); it != ForcedSnapshot->Groups.end()
@@ -262,22 +280,33 @@ public:
 
     void ReassignNextTablet() {
         while (CanReassignNextTablet()) {
-            const auto& operation = *(NextReassign++);
+            const auto& operation = *NextReassign;
             TTabletId tabletId = operation.TabletId;
             TLeaderTabletInfo* tablet = Hive->FindTablet(tabletId);
+            if (tablet && !ForcedSnapshot && !operation.ForcedGroups.empty()) {
+                if (Hive->HasBackupPile()) {
+                    if (ReassignInFlight != 0) {
+                        return;
+                    }
+                    ForcedSnapshot = std::make_shared<THive::TForcedReassignSnapshot>();
+                    if (SelectForcedGroups()) {
+                        return;
+                    }
+                } else if (tablet->NodeFilter.BackupPileId) {
+                    ++NextReassign;
+                    continue;
+                }
+            }
+            ++NextReassign;
             if (tablet == nullptr) {
                 continue;
             }
             if (ForcedSnapshot) {
-                CheckedInFlight.insert(tabletId);
+                CheckedInFlight.try_emplace(tabletId);
                 ++ReassignInFlight;
-                THolder request(operation.ToEvent());
-                Hive->Execute(Hive->CreateUpdateTabletGroups({
-                    ForcedSnapshot, std::move(request->Record), SelfId(), true,
-                }));
-                continue;
-            }
-            if (!operation.ForcedGroups.empty() && Hive->RequiresForcedReassignValidation(*tablet)) {
+                Hive->EnqueueForcedReassign({
+                    ForcedSnapshot, operation.ToRecord(), SelfId(), true,
+                });
                 continue;
             }
             tablet->ActorsToNotifyOnRestart.push_back(SelfId());
@@ -294,11 +323,12 @@ public:
     }
 
     void Handle(TEvPrivate::TEvRestartComplete::TPtr& ev) {
-        if (ForcedSnapshot && !CheckedInFlight.erase(ev->Get()->TabletId.first)) {
+        const bool checked = CheckedInFlight.erase(ev->Get()->TabletId.first) != 0;
+        if (ForcedSnapshot && !checked) {
             return;
         }
         --ReassignInFlight;
-        if (!ForcedSnapshot || ev->Get()->Status != "delete") {
+        if (!checked || ev->Get()->Status != TEvPrivate::TEvRestartComplete::TabletDeleted) {
             ++TabletsDone;
         }
         ReassignNextTablet();
@@ -306,11 +336,15 @@ public:
     }
 
     void Handle(TEvPrivate::TEvRestartCancelled::TPtr& ev) {
-        if (ForcedSnapshot && !CheckedInFlight.erase(ev->Get()->TabletId.first)) {
-            return;
+        const auto& message = *ev->Get();
+        if (!message.CheckedBatch) {
+            auto* tablet = Hive->FindTablet(message.TabletId);
+            if (!tablet || !std::erase(tablet->ActorsToNotifyOnRestart, SelfId())) {
+                return;
+            }
         }
-        TTabletInfo* tablet = Hive->FindTablet(ev->Get()->TabletId);
-        if ((!tablet || std::erase(tablet->ActorsToNotifyOnRestart, SelfId()) == 0) && !ForcedSnapshot) {
+        const bool checked = CheckedInFlight.erase(message.TabletId.first) != 0;
+        if ((ForcedSnapshot || message.CheckedBatch) && !checked) {
             return;
         }
         --ReassignInFlight;
@@ -320,18 +354,16 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateWork);
-        if (!DirectRequest) {
+        if (DirectRequest) {
+            if (ForcedSnapshot->Cancelled) {
+                return PassAway();
+            }
+            if (Hive->HasBackupPile() && SelectForcedGroups()) {
+                return;
+            }
+        } else {
             ++Hive->ReassignsRunning;
             Hive->TabletCounters->Cumulative()[NHive::COUNTER_REASSIGN_EXECUTED].Increment(1);
-        }
-        if (DirectRequest || (!Operations.empty() && !Operations.front().ForcedGroups.empty())) {
-            const bool hasBackupPile = Hive->HasBackupPile();
-            if (DirectRequest || hasBackupPile) {
-                ForcedSnapshot = std::make_shared<THive::TForcedReassignSnapshot>();
-            }
-            if (hasBackupPile) {
-                return SelectForcedGroups();
-            }
         }
         StartReassigns();
     }
@@ -348,16 +380,24 @@ public:
     }
 };
 
-bool THive::HasBackupPile() const {
-    return BridgeInfo && std::ranges::any_of(BridgeInfo->Piles, [](const auto& pile) { return pile.Type == NKikimrBridge::BACKUP; });
-}
-
 bool THive::RequiresForcedReassignValidation(const TLeaderTabletInfo& tablet) const {
     return tablet.NodeFilter.BackupPileId || HasBackupPile();
 }
 
-void THive::StartForcedReassign(TEvHive::TEvReassignTablet::TPtr& ev) {
-    auto* actor = new TReassignTabletsActor(std::move(ev), this);
+void THive::StartForcedReassign(TLeaderTabletInfo& tablet, TEvHive::TEvReassignTablet::TPtr& ev) {
+    auto snapshot = std::make_shared<TForcedReassignSnapshot>();
+    bool notifyOnRestart = false;
+    const auto& waiters = tablet.ActorsToNotifyOnRestart;
+    if (std::ranges::find(waiters, ev->Sender) != waiters.end()) {
+        const auto it = std::ranges::find(SubActors, ev->Sender.LocalId(), &ISubActor::GetId);
+        if (it != SubActors.end()) {
+            if (auto* reassign = dynamic_cast<TReassignTabletsActor*>(*it); reassign && reassign->SelfId() == ev->Sender) {
+                reassign->ValidateQueuedReassign(tablet, snapshot);
+                notifyOnRestart = true;
+            }
+        }
+    }
+    auto* actor = new TReassignTabletsActor(std::move(ev), this, std::move(snapshot), notifyOnRestart);
     DirectForcedReassigns.insert(actor);
     RegisterWithSameMailbox(actor);
 }

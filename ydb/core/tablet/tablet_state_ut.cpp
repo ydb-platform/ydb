@@ -231,6 +231,23 @@ Y_UNIT_TEST_SUITE(TabletState) {
             ExpectResolveError(waiting, TDuration::Seconds(1));
         }
 
+        void ExpectLookupTimeout(TFlags flags) {
+            auto enableLookupTimeout = Runtime.AddObserver<TEvStateStorage::TEvLookup>([&](const auto& ev) {
+                if (ev->Get()->TabletID == TabletId) {
+                    Runtime.EnableScheduleForActor(ev->GetRecipientRewrite());
+                }
+            });
+            TBlockEvents<TEvStateStorage::TEvReplicaLookup> silence(Runtime, [&](const auto& ev) {
+                return ev->Get()->Record.GetTabletID() == TabletId;
+            });
+            TWaitForFirstEvent<TEvStateStorage::TEvInfo> timeout(Runtime, [&](const auto& ev) {
+                return IsResolverInfo(ev) &&
+                    ev->Get()->Status == NKikimrProto::TIMEOUT && !ev->Get()->CurrentLeader;
+            });
+            UNIT_ASSERT_UNEQUAL(Resolve(flags, TDuration::Seconds(35))->Get()->Status, NKikimrProto::OK);
+            timeout.Wait(TDuration::Seconds(1));
+        }
+
         auto HideRegisteredFollowers() {
             return Runtime.AddObserver<TEvStateStorage::TEvInfo>([&](auto& ev) {
                 if (IsResolverInfo(ev)) {
@@ -363,10 +380,13 @@ Y_UNIT_TEST_SUITE(TabletState) {
         UNIT_ASSERT_VALUES_EQUAL(Resolve({})->Get()->Tablet, Leader);
         UNIT_ASSERT(refresh.empty());
 
+        refresh.Stop();
+        ExpectLookupTimeout(Follower(1));
+        auto retry = BlockResolverLookups();
         Runtime.Send(new IEventHandle(Resolver, Sender,
             new TEvTabletResolver::TEvForward(TabletId, nullptr, Follower(1))), 0, true);
-        Runtime.WaitFor("lookup on follower demand", [&]{ return !refresh.empty(); }, TDuration::Seconds(5));
-        refresh.Stop().Unblock();
+        Runtime.WaitFor("lookup on follower demand", [&]{ return !retry.empty(); }, TDuration::Seconds(5));
+        retry.Stop().Unblock();
         ExpectResolveError(Sender, TDuration::Seconds(5));
         Runtime.WaitFor("rediscovered follower subscription", [&]{ return !subscribe.empty(); }, TDuration::Seconds(5));
         TFlags prefer;
@@ -405,20 +425,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
     Y_UNIT_TEST_F(ReadyFollowerSurvivesLookupTimeout, TFollowerDiscovery) {
         const auto follower = StartFollower(1);
         const auto restored = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvRestored>(Sender);
-        auto enableLookupTimeout = Runtime.AddObserver<TEvStateStorage::TEvLookup>([&](const auto& ev) {
-            if (ev->Get()->TabletID == TabletId) {
-                Runtime.EnableScheduleForActor(ev->GetRecipientRewrite());
-            }
-        });
-        TBlockEvents<TEvStateStorage::TEvReplicaLookup> silence(Runtime, [&](const auto& ev) {
-            return ev->Get()->Record.GetTabletID() == TabletId;
-        });
-        TWaitForFirstEvent<TEvStateStorage::TEvInfo> timeout(Runtime, [&](const auto& ev) {
-            return IsResolverInfo(ev) &&
-                ev->Get()->Status == NKikimrProto::TIMEOUT && !ev->Get()->CurrentLeader;
-        });
-        UNIT_ASSERT_UNEQUAL(Resolve(Follower(2), TDuration::Seconds(35))->Get()->Status, NKikimrProto::OK);
-        timeout.Wait(TDuration::Seconds(1));
+        ExpectLookupTimeout(Follower(2));
 
         auto refresh = BlockResolverLookups();
         UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(1), TDuration::Seconds(1))->Get()->Tablet, follower);

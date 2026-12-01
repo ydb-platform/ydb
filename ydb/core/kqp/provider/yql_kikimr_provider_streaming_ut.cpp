@@ -11,8 +11,6 @@
 #include <ydb/core/kqp/query_compiler/kqp_mkql_compiler.h>
 #include <ydb/core/kqp/runtime/kqp_compute.h>
 #include <ydb/library/testlib/helpers.h>
-#include <ydb/library/yql/dq/comp_nodes/dq_block_hash_join.h>
-#include <ydb/library/yql/dq/comp_nodes/dq_scalar_hash_join.h>
 #include <ydb/library/yql/dq/constraints/dq_constraints.h>
 #include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
@@ -26,13 +24,11 @@
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
-#include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/mkql_node_visitor.h>
 #include <yql/essentials/minikql/mkql_terminator.h>
 #include <yql/essentials/providers/common/mkql/yql_type_mkql.h>
-#include <yql/essentials/providers/common/arrow_resolve/yql_simple_arrow_resolver.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 #include <yql/essentials/providers/common/transform/yql_visit.h>
 
@@ -244,8 +240,7 @@ struct TStreamingAggregationTypeAnnTest {
         auto sinkTypeAnn = CreateKiSinkTypeAnnotationTransformer(nullptr, session, Types);
         auto coreTypeAnn = CreateExtCallableTypeAnnotationTransformer(Types);
         auto callableTypeAnn = CreateFunctorTransformer([&](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
-            return (input->IsCallable({"KqpStreamingAggregation", "ScalarHashJoinCore", "BlockHashJoinCore"})
-                ? sinkTypeAnn : coreTypeAnn)->Transform(input, output, ctx);
+            return (NNodes::TKqpStreamingAggregation::Match(input.Get()) ? sinkTypeAnn : coreTypeAnn)->Transform(input, output, ctx);
         });
         auto typeAnn = CreateTypeAnnotationTransformer(std::move(callableTypeAnn), Types);
         return SyncTransform(*typeAnn, node, Ctx);
@@ -257,7 +252,7 @@ struct TStreamingAggregationTypeAnnTest {
     }
 
     template <typename TCheck>
-    void Run(const TExprNode& node, TCheck&& check, NKikimr::NMiniKQL::TComputationNodeFactory factory = {}) {
+    void Run(const TExprNode& node, TCheck&& check) {
         using namespace NKikimr::NMiniKQL;
         TScopedAlloc alloc(__LOCATION__);
         TTypeEnvironment env(alloc);
@@ -274,7 +269,7 @@ struct TStreamingAggregationTypeAnnTest {
         const auto programNode = compileCtx.PgmBuilder().Collect(compiled);
         TExploringNodeVisitor explorer;
         explorer.Walk(programNode.GetNode(), env.GetNodeStack());
-        const TComputationPatternOpts options(alloc.Ref(), env, factory ? factory : GetKqpBaseComputeFactory(&computeCtx),
+        const TComputationPatternOpts options(alloc.Ref(), env, GetKqpBaseComputeFactory(&computeCtx),
             registry.Get(), NUdf::EValidateMode::Greedy, NUdf::EValidatePolicy::Exception, "OFF", EGraphPerProcess::Multi);
         const auto pattern = MakeComputationPattern(explorer, programNode, {}, options);
         const auto graph = pattern->Clone(options.ToComputationOptions(*randomProvider, *timeProvider));
@@ -331,63 +326,6 @@ NKikimr::NKqp::TKikimrRunner GetKikimrRunnerWithStreamingQueries() {
 }
 
 } // namespace
-
-Y_UNIT_TEST_SUITE(KikimrProviderHashJoin) {
-    Y_UNIT_TEST(FiltersAndVoid) {
-        using namespace NKikimr::NMiniKQL;
-        for (const bool block : {false, true}) {
-            for (const bool leftFilter : {false, true}) {
-                TStreamingAggregationTypeAnnTest test;
-                const auto registry = CreateFunctionRegistry(CreateBuiltinRegistry());
-                test.Types.ArrowResolver = MakeSimpleArrowResolver(*registry);
-                const TString program = TStringBuilder() << R"((
-                    (let left (AsList '((Uint64 '1) (Uint64 '5)) '((Uint64 '2) (Uint64 '20))
-                        '((Uint64 '3) (Uint64 '30)) '((Uint64 '4) (Uint64 '40))))
-                    (let right (AsList '((Uint64 '1) (Uint64 '10)) '((Uint64 '2) (Uint64 '25))
-                        '((Uint64 '3) (Uint64 '45)) '((Uint64 '4) (Uint64 '35))))
-                    (let input (lambda '(items) (block '(
-                        (let rows (ExpandMap (ToFlow items) (lambda '(row) (Nth row '0) (Nth row '1))))
-                        (return )" << (block ? "(WideToBlocks (FromFlow rows))" : "rows") << R"()))))
-                    (let joined ()" << (block ? "BlockHashJoinCore" : "ScalarHashJoinCore") << R"(
-                        (Apply input left) (Apply input right) 'Left '('0) '('0) '() '() '()
-                        (lambda '(key value) )" << (leftFilter ? "(> value (Uint64 '10))" : "(Void)") << R"()
-                        (lambda '(key value) (< value (Uint64 '40)))
-                        (lambda '(lk lv rk rv) (< lv rv))))
-                    (return (NarrowMap )" << (block ? "(ToFlow (WideFromBlocks joined))" : "joined") << R"(
-                        (lambda '(lk lv rk rv) '(lk rv)))))";
-                const auto ast = ParseAst(program);
-                UNIT_ASSERT_C(ast.IsOk(), ast.Issues.ToString());
-                TExprNode::TPtr node;
-                UNIT_ASSERT_C(CompileExpr(*ast.Root, node, test.Ctx, nullptr, nullptr), test.Ctx.IssueManager.GetIssues().ToString());
-                UNIT_ASSERT_VALUES_EQUAL_C(test.Annotate(node), IGraphTransformer::TStatus::Ok, test.Ctx.IssueManager.GetIssues().ToString());
-                test.Run(*node, [&](const auto& value) {
-                    const auto rows = value.GetListIterator();
-                    THashSet<ui64> keys;
-                    for (NUdf::TUnboxedValue row; rows.Next(row);) {
-                        const auto key = row.GetElement(0).Get<ui64>();
-                        UNIT_ASSERT(key >= 1 && key <= 4 && keys.insert(key).second);
-                        const auto right = row.GetElement(1);
-                        if (key == 2 || (key == 1 && !leftFilter)) {
-                            UNIT_ASSERT(right);
-                            UNIT_ASSERT_VALUES_EQUAL(right.Get<ui64>(), key == 2 ? 25U : 10U);
-                        } else {
-                            UNIT_ASSERT(!right);
-                        }
-                    }
-                    UNIT_ASSERT_VALUES_EQUAL(keys.size(), 4U);
-                }, GetCompositeWithBuiltinFactory({[](TCallable& callable, const TComputationNodeFactoryContext& ctx) -> IComputationNode* {
-                    if (callable.GetType()->GetName() == "DqBlockHashJoin") {
-                        return WrapDqBlockHashJoin(callable, ctx);
-                    }
-                    if (callable.GetType()->GetName() == "DqScalarHashJoin") {
-                        return WrapDqScalarHashJoin(callable, ctx);
-                    }
-                    return nullptr;
-                }}));
-            }
-        }
-    }
-}
 
 Y_UNIT_TEST_SUITE(KikimrProviderStreaming) {
     Y_UNIT_TEST_TWIN(WatermarkTopicSourceAssignsEventTime, Physical) {

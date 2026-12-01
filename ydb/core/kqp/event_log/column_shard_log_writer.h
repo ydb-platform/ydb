@@ -12,7 +12,11 @@ namespace NKikimr::NKqp {
 
 namespace NEventLog {
 
+class TRetryWriteBatchActor;
+
 class TBaseColumnShardLogWriter : public TBaseEventLogWriter {
+    friend class TRetryWriteBatchActor;
+
 public:
     static TStringBuf GetSinkDestinationName() {
         return "local-db";
@@ -31,6 +35,7 @@ public:
         ui8 MaxWriteAttempts = 10;
         ui8 MaxActiveWrites = 10;
         TDuration TryCreateTimeout;
+        TDuration WriteRetryTimeout = TDuration::Seconds(1);
 
         NKikimrSchemeOp::TColumnTableSharding::THashSharding::EHashFunction ShardingMethod =
             NKikimrSchemeOp::TColumnTableSharding::THashSharding::HASH_FUNCTION_CONSISTENCY_64;
@@ -55,6 +60,7 @@ protected:
     TString GetTablePath() const;
 
     void CreateSession();
+    void CloseSession(const TString& sessionId);
     void ExecuteSchemeQuery(const TString& sessionId, const TString& query, std::function<void()> handle);
     void CreateStorage(const TString& sessionId);
     void CreateTable(const TString& sessionId);
@@ -81,6 +87,30 @@ public:
     TColumnShardLogWriter(TDatabaseSettings settings) :
         TBaseColumnShardLogWriter(settings, TLogClass::GetColumns(), TLogClass::CreateFilter())
     {}
+};
+
+class TRetryWriteBatchActor : public NActors::TActorBootstrapped<TRetryWriteBatchActor> {
+public:
+    TRetryWriteBatchActor(
+        std::shared_ptr<TBaseColumnShardLogWriter> writer,
+        TDuration retryTimeout,
+        TBaseColumnShardLogWriter::TWriteBatch writeBatch);
+
+    void Bootstrap();
+
+    STFUNC(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(NActors::TEvents::TEvWakeup, HandleWakeup);
+        }
+    }
+
+private:
+    void HandleWakeup(NActors::TEvents::TEvWakeup::TPtr&, const NActors::TActorContext&);
+    void RetryWrite();
+
+    const std::shared_ptr<TBaseColumnShardLogWriter> Writer;
+    const TDuration RetryTimeout;
+    const TBaseColumnShardLogWriter::TWriteBatch WriteBatch;
 };
 
 } // namespace NEventLog

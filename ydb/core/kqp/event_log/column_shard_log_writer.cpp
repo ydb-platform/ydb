@@ -28,6 +28,9 @@ using TEvExecuteSchemeQueryRequest = NGRpcService::TGrpcRequestOperationCall<
 using TEvDescribeTableRequest = NGRpcService::TGrpcRequestOperationCall<
     Ydb::Table::DescribeTableRequest,
     Ydb::Table::DescribeTableResponse>;
+using TEvDeleteSessionRequest = NGRpcService::TGrpcRequestOperationCall<
+    Ydb::Table::DeleteSessionRequest,
+    Ydb::Table::DeleteSessionResponse>;
 
 } // namespace
 
@@ -43,7 +46,7 @@ TBaseColumnShardLogWriter::TBaseColumnShardLogWriter(
 void TBaseColumnShardLogWriter::Write(const NActors::NStructuredLog::TLogMessage& message) {
     TBaseEventLogWriter::Write(message);
 
-    if (Settings.FlushBatchSize.has_value() && CurrentBatchSize.load() >= Settings.FlushBatchSize.value()) {
+    if (Settings.FlushBatchSize.has_value() && GetCurrentBatchSize() >= Settings.FlushBatchSize.value()) {
         Flush();
     }
     return;
@@ -54,7 +57,7 @@ TString TBaseColumnShardLogWriter::GetCreateStoreQuery() {
     sb << " CREATE TABLESTORE IF NOT EXISTS `" << Settings.DatabasePath << "/" << Settings.StoreName << "` (";
 
     for (const auto& column : Columns) {
-        sb << column->Name << " " << column->Type;
+        sb << "`" << column->Name << "` " << column->Type;
 
         if (column->Settings.IsNotNull || column->Settings.IsPK) {
             sb << " NOT NULL";
@@ -87,7 +90,7 @@ TString TBaseColumnShardLogWriter::GetCreateTableQuery() {
 
     sb << " CREATE TABLE IF NOT EXISTS `" << Settings.DatabasePath << "/" << Settings.StoreName << "/" << Settings.TableName<< "` (";
     for (const auto& column : Columns) {
-        sb << column->Name << " " << column->Type;
+        sb << "`" << column->Name << "` " << column->Type;
 
         if (column->Settings.IsNotNull || column->Settings.IsPK) {
             sb << " NOT NULL";
@@ -108,7 +111,7 @@ TString TBaseColumnShardLogWriter::GetCreateTableQuery() {
         } else {
             first = false;
         }
-        sb << column->Name;
+        sb << "`" << column->Name << "`";
     }
     sb << ") ) WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = " << Settings.TableShardsCount << ");";
     return sb;
@@ -169,6 +172,40 @@ void TBaseColumnShardLogWriter::CreateSession() {
     });
 }
 
+void TBaseColumnShardLogWriter::CloseSession(const TString& sessionId) {
+    if (sessionId.empty()) {
+        return;
+    }
+
+    YDB_LOG_DEBUG("TBaseColumnShardLogWriter: Close session",
+        {"sessionId", sessionId});
+    Ydb::Table::DeleteSessionRequest request;
+    request.set_session_id(sessionId);
+
+    auto pThis = std::dynamic_pointer_cast<TBaseColumnShardLogWriter>(shared_from_this());
+    auto future = NRpcService::DoLocalRpc<TEvDeleteSessionRequest>(
+        std::move(request), Settings.DatabasePath, "", TActivationContext::ActorSystem());
+    future.Subscribe([pThis, sessionId](const NThreading::TFuture<Ydb::Table::DeleteSessionResponse> f) {
+        if (pThis->State.load().Kind == TStateKind::Stop) {
+            return;
+        }
+
+        const auto response = f.GetValueSync();
+        if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
+            YDB_LOG_ERROR("TBaseColumnShardLogWriter: Can't close session",
+                {"sessionId", sessionId},
+                {"storeName", pThis->Settings.StoreName},
+                {"tableName", pThis->Settings.TableName},
+                {"issue", response.operation().issues()},
+                {"status", response.operation().status()});
+            return;
+        }
+
+        YDB_LOG_DEBUG("TBaseColumnShardLogWriter: Session is closed",
+            {"sessionId", sessionId});
+    });
+}
+
 void TBaseColumnShardLogWriter::ExecuteSchemeQuery(const TString& sessionId, const TString& query, std::function<void()> handle) {
     Ydb::Table::ExecuteSchemeQueryRequest request;
     request.set_session_id(sessionId);
@@ -190,6 +227,7 @@ void TBaseColumnShardLogWriter::ExecuteSchemeQuery(const TString& sessionId, con
                 {"tableName", pThis->Settings.TableName},
                 {"query", query},
                 {"issue", response.operation().issues()});
+            pThis->CloseSession(sessionId);
             pThis->SetTryCreateAgainState();
             return ;
         }
@@ -202,6 +240,7 @@ void TBaseColumnShardLogWriter::ExecuteSchemeQuery(const TString& sessionId, con
                 {"query", query},
                 {"issue", response.operation().issues()},
                 {"status", response.operation().status()});
+            pThis->CloseSession(sessionId);
             pThis->SetCreateErrorState();
             return;
         }
@@ -250,6 +289,7 @@ void TBaseColumnShardLogWriter::CreateTable(const TString& sessionId) {
                 {"sessionId", sessionId},
                 {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName});
+            pThis->CloseSession(sessionId);
             pThis->State.store(TState{TStateKind::Working});
             pThis->Flush();
         });
@@ -318,13 +358,18 @@ void TBaseColumnShardLogWriter::CreateOrUpdateStorage() {
                 return;
             }
 
-            pThis->State.store(TState{TStateKind::Working});
+            auto expected = pThis->State.load();
+            expected.Kind = TStateKind::StorageCreating;
+            pThis->State.compare_exchange_weak(expected, TState{TStateKind::Working});
             pThis->Flush();
         }
     });
 }
 
 void TBaseColumnShardLogWriter::SetTryCreateAgainState() {
+    if (State.load().Kind == TStateKind::Stop) {
+        return ;
+    }
     State.store(TState{TStateKind::Started});
     if (Settings.TryCreateTimeout) {
         YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Schedule retry create store and table");
@@ -356,7 +401,7 @@ void TBaseColumnShardLogWriter::ProcessWriteBatch(const TWriteBatch& writeBatch)
     unsigned activeCount;
     do {
         activeCount = ActiveWriteCount.load();
-        if (activeCount > Settings.MaxActiveWrites) {
+        if (activeCount >= Settings.MaxActiveWrites) {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Max active writes reached, chunk cancelled",
                 {"maxActiveWriteCount", Settings.MaxActiveWrites});
             return ;
@@ -373,10 +418,8 @@ void TBaseColumnShardLogWriter::ProcessWriteBatch(const TWriteBatch& writeBatch)
 
     auto pThis = std::dynamic_pointer_cast<TBaseColumnShardLogWriter>(shared_from_this());
     using TEvBulkUpsertRequest = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::BulkUpsertRequest, Ydb::Table::BulkUpsertResponse>;
-    auto future = NRpcService::DoLocalRpc<TEvBulkUpsertRequest>(std::move(request), "", "", TActivationContext::ActorSystem());
+    auto future = NRpcService::DoLocalRpc<TEvBulkUpsertRequest>(std::move(request), Settings.DatabasePath, "", TActivationContext::ActorSystem());
     future.Subscribe([pThis, writeBatch](const NThreading::TFuture<Ydb::Table::BulkUpsertResponse> f) {
-        pThis->ActiveWriteCount--;
-
         if (pThis->State.load().Kind == TStateKind::Stop) {
             return ;
         }
@@ -386,13 +429,48 @@ void TBaseColumnShardLogWriter::ProcessWriteBatch(const TWriteBatch& writeBatch)
             auto newWriteBatch = writeBatch;
             newWriteBatch.AttemptNum++;
             if (newWriteBatch.AttemptNum < pThis->Settings.MaxWriteAttempts) {
-                pThis->ProcessWriteBatch(newWriteBatch);
+                NActors::TActivationContext::Register(new TRetryWriteBatchActor(
+                    pThis, pThis->Settings.WriteRetryTimeout, std::move(newWriteBatch)));
             } else {
                 YDB_LOG_ERROR("TBaseColumnShardLogWriter: Max write attempts reached, chunk cancelled",
                     {"maxActiveWriteCount", pThis->Settings.MaxWriteAttempts});
+                pThis->ActiveWriteCount--;
             }
+        } else {
+            pThis->ActiveWriteCount--;
         }
     });
+}
+
+TRetryWriteBatchActor::TRetryWriteBatchActor(
+    std::shared_ptr<TBaseColumnShardLogWriter> writer,
+    TDuration retryTimeout,
+    TBaseColumnShardLogWriter::TWriteBatch writeBatch)
+    : Writer(std::move(writer))
+    , RetryTimeout(std::move(retryTimeout))
+    , WriteBatch(std::move(writeBatch))
+{
+}
+
+void TRetryWriteBatchActor::Bootstrap() {
+    Become(&TThis::StateWork);
+    if (RetryTimeout > TDuration::Zero()) {
+        Schedule(RetryTimeout, new NActors::TEvents::TEvWakeup());
+    } else {
+        RetryWrite();
+        PassAway();
+    }
+}
+
+void TRetryWriteBatchActor::HandleWakeup(NActors::TEvents::TEvWakeup::TPtr&, const NActors::TActorContext&) {
+    RetryWrite();
+    PassAway();
+}
+
+void TRetryWriteBatchActor::RetryWrite() {
+    if (Writer && Writer->IsAlive()) {
+        Writer->ProcessWriteBatch(WriteBatch);
+    }
 }
 
 } // namespace NKikimr::NKqp::NEventLog

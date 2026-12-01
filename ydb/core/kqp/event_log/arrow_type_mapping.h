@@ -10,6 +10,54 @@
 
 namespace NKikimr::NKqp::NEventLog {
 
+struct TAppendValueResult {
+    enum class TKind {
+        Ok,
+        ErrorNoChanges,
+        ErrorSomethingAdded
+    };
+    const TKind Kind;
+
+    TAppendValueResult() : Kind(TKind::ErrorNoChanges) {
+    }
+
+    TAppendValueResult(TKind kind) : Kind(kind) {
+    }
+
+    TAppendValueResult(const TAppendValueResult& other) : Kind(other.Kind) {
+    }
+
+    operator bool() const {
+        return Kind == TKind::Ok;
+    }
+
+    template <typename TBuilder, typename TValue>
+    static TAppendValueResult AppendValue(TBuilder& builder, const TValue& value) {
+        const auto count = builder.length();
+        const auto status = builder.Append(value);
+        if (status.ok()) {
+            return TAppendValueResult(TKind::Ok);
+        }
+        if (count != builder.length()) {
+            return TAppendValueResult(TKind::ErrorSomethingAdded);
+        }
+        return TAppendValueResult(TKind::ErrorNoChanges);
+    }
+
+    template <typename TBuilder>
+    static TAppendValueResult AppendNull(TBuilder& builder) {
+        const auto count = builder.length();
+        const auto status = builder.AppendNull();
+        if (status.ok()) {
+            return TAppendValueResult(TKind::Ok);
+        }
+        if (count != builder.length()) {
+            return TAppendValueResult(TKind::ErrorSomethingAdded);
+        }
+        return TAppendValueResult(TKind::ErrorNoChanges);
+    }
+};
+
 template <typename T> struct TArrowTypeMapper {};
 
 // Support type Bool
@@ -26,12 +74,12 @@ template <> struct TArrowTypeMapper<bool> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::UInt8Builder& builder, bool value) {
-        return builder.Append(value?1:0).ok();
+    static TAppendValueResult AppendValue(arrow::UInt8Builder& builder, bool value) {
+        return TAppendValueResult::AppendValue(builder, value?1:0);
     }
 
-    static bool AppendNull(arrow::UInt8Builder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::UInt8Builder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -49,12 +97,12 @@ template <> struct TArrowTypeMapper<i8> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::Int8Builder& builder, i8 value) {
-        return builder.Append(value).ok();
+    static TAppendValueResult AppendValue(arrow::Int8Builder& builder, i8 value) {
+        return TAppendValueResult::AppendValue(builder, value);
     }
 
-    static bool AppendNull(arrow::Int8Builder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::Int8Builder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -72,12 +120,12 @@ template <> struct TArrowTypeMapper<ui8> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::UInt8Builder& builder, ui8 value) {
-        return builder.Append(value).ok();
+    static TAppendValueResult AppendValue(arrow::UInt8Builder& builder, ui8 value) {
+        return TAppendValueResult::AppendValue(builder, value);
     }
 
-    static bool AppendNull(arrow::UInt8Builder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::UInt8Builder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -95,12 +143,12 @@ template <> struct TArrowTypeMapper<i16> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::Int16Builder& builder, i16 value) {
-        return builder.Append(value).ok();
+    static TAppendValueResult AppendValue(arrow::Int16Builder& builder, i16 value) {
+        return TAppendValueResult::AppendValue(builder, value);
     }
 
-    static bool AppendNull(arrow::Int16Builder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::Int16Builder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -118,12 +166,12 @@ template <> struct TArrowTypeMapper<ui16> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::UInt16Builder& builder, ui16 value) {
-        return builder.Append(value).ok();
+    static TAppendValueResult AppendValue(arrow::UInt16Builder& builder, ui16 value) {
+        return TAppendValueResult::AppendValue(builder, value);
     }
 
-    static bool AppendNull(arrow::UInt16Builder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::UInt16Builder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -141,12 +189,12 @@ template <> struct TArrowTypeMapper<i32> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::Int32Builder& builder, i32 value) {
-        return builder.Append(value).ok();
+    static TAppendValueResult AppendValue(arrow::Int32Builder& builder, i32 value) {
+        return TAppendValueResult::AppendValue(builder, value);
     }
 
-    static bool AppendNull(arrow::Int32Builder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::Int32Builder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -164,12 +212,12 @@ template <> struct TArrowTypeMapper<ui32> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::UInt32Builder& builder, ui32 value) {
-        return builder.Append(value).ok();
+    static TAppendValueResult AppendValue(arrow::UInt32Builder& builder, ui32 value) {
+        return TAppendValueResult::AppendValue(builder, value);
     }
 
-    static bool AppendNull(arrow::UInt32Builder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::UInt32Builder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -187,12 +235,12 @@ template <> struct TArrowTypeMapper<i64> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::Int64Builder& builder, i64 value) {
-        return builder.Append(value).ok();
+    static TAppendValueResult AppendValue(arrow::Int64Builder& builder, i64 value) {
+        return TAppendValueResult::AppendValue(builder, value);
     }
 
-    static bool AppendNull(arrow::Int64Builder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::Int64Builder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -210,12 +258,12 @@ template <> struct TArrowTypeMapper<ui64> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::UInt64Builder& builder, ui64 value) {
-        return builder.Append(value).ok();
+    static TAppendValueResult AppendValue(arrow::UInt64Builder& builder, ui64 value) {
+        return TAppendValueResult::AppendValue(builder, value);
     }
 
-    static bool AppendNull(arrow::UInt64Builder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::UInt64Builder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -233,12 +281,12 @@ template <> struct TArrowTypeMapper<float> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::FloatBuilder& builder, float value) {
-        return builder.Append(value).ok();
+    static TAppendValueResult AppendValue(arrow::FloatBuilder& builder, float value) {
+        return TAppendValueResult::AppendValue(builder, value);
     }
 
-    static bool AppendNull(arrow::FloatBuilder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::FloatBuilder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -256,12 +304,12 @@ template <> struct TArrowTypeMapper<double> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::DoubleBuilder& builder, double value) {
-        return builder.Append(value).ok();
+    static TAppendValueResult AppendValue(arrow::DoubleBuilder& builder, double value) {
+        return TAppendValueResult::AppendValue(builder, value);
     }
 
-    static bool AppendNull(arrow::DoubleBuilder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::DoubleBuilder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -279,12 +327,20 @@ template <> struct TArrowTypeMapper<TString> {
         return std::make_shared<TArrowBuilderType>();
     }
 
-    static bool AppendValue(arrow::StringBuilder& builder, const TString& value) {
-        return builder.Append(value.data(), static_cast<int32_t>(value.size())).ok();
+    static TAppendValueResult AppendValue(arrow::StringBuilder& builder, const TString& value) {
+        const auto count = builder.length();
+        const auto status = builder.Append(value.data(), static_cast<int32_t>(value.size()));
+        if (status.ok()) {
+            return TAppendValueResult(TAppendValueResult::TKind::Ok);
+        }
+        if (count != builder.length()) {
+            return TAppendValueResult(TAppendValueResult::TKind::ErrorSomethingAdded);
+        }
+        return TAppendValueResult(TAppendValueResult::TKind::ErrorNoChanges);
     }
 
-    static bool AppendNull(arrow::StringBuilder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::StringBuilder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 
@@ -302,12 +358,12 @@ template <> struct TArrowTypeMapper<TInstant> {
         return std::make_shared<TArrowBuilderType>(GetArrowDataType(), arrow::default_memory_pool());
     }
 
-    static bool AppendValue(arrow::TimestampBuilder& builder, TInstant value) {
-        return builder.Append(static_cast<int64_t>(value.MicroSeconds())).ok();
+    static TAppendValueResult AppendValue(arrow::TimestampBuilder& builder, TInstant value) {
+        return TAppendValueResult::AppendValue(builder, static_cast<int64_t>(value.MicroSeconds()));
     }
 
-    static bool AppendNull(arrow::TimestampBuilder& builder) {
-        return builder.AppendNull().ok();
+    static TAppendValueResult AppendNull(arrow::TimestampBuilder& builder) {
+        return TAppendValueResult::AppendNull(builder);
     }
 };
 

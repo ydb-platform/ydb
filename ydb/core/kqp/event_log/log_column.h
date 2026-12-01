@@ -27,7 +27,6 @@ public:
     struct TDatabaseSettings {
         bool IsPK {false};
         bool IsNotNull {false};
-        bool IsShardingKey {false};
         bool IsDictionary {false};
 
         TDatabaseSettings& SetPK(bool isPK) {
@@ -40,11 +39,6 @@ public:
             return *this;
         }
 
-        TDatabaseSettings& SetShardingKey(bool isShardingKey) {
-            IsShardingKey = isShardingKey;
-            return *this;
-        }
-
         TDatabaseSettings& SetDictionary(bool isDictionary) {
             IsDictionary = isDictionary;
             return *this;
@@ -52,14 +46,6 @@ public:
 
         static TDatabaseSettings PK() {
             return TDatabaseSettings {.IsPK = true, .IsNotNull = true};
-        }
-
-        static TDatabaseSettings ShardingKey() {
-            return TDatabaseSettings {.IsNotNull = true, .IsShardingKey = true};
-        }
-
-        static TDatabaseSettings PKShardingKey() {
-            return TDatabaseSettings {.IsPK = true, .IsNotNull = true, .IsShardingKey = true};
         }
 
         static TDatabaseSettings NotNull() {
@@ -100,6 +86,7 @@ public:
         DummyValueInsteadOfNull,
         DummyValueInsteadOfCastError,
         NullInsteadOfCastError,
+        IncompleteWrite,
         ArrowError,
         UnknownError
     };
@@ -142,16 +129,29 @@ public:
         Builder->Reset();
     }
 
-    bool AppendValue(const TValueType& value) {
+    static TWriteResult FromAppendResult(const TAppendValueResult& result) {
+        switch (result.Kind) {
+            case TAppendValueResult::TKind::Ok:
+                return TWriteResultKind::Success;
+            case TAppendValueResult::TKind::ErrorSomethingAdded:
+                return TWriteResultKind::IncompleteWrite;
+            case TAppendValueResult::TKind::ErrorNoChanges:
+                return TWriteResultKind::ArrowError;
+        }
+        return TWriteResultKind::UnknownError;
+    }
+
+    TAppendValueResult AppendValue(const TValueType& value) {
         return TArrowTypeMapper<TValueType>::AppendValue(*Builder, value);
     }
 
-    bool AppendNull() {
+    TAppendValueResult AppendNull() {
         return TArrowTypeMapper<TValueType>::AppendNull(*Builder);
     }
 
     bool WriteDummyValue() override {
-        return Settings.IsNotNull ? AppendValue(T{}) : AppendNull();
+        const auto result = Settings.IsNotNull ? AppendValue(T{}) : AppendNull();
+        return result.Kind == TAppendValueResult::TKind::Ok;
     }
 
     std::shared_ptr<arrow::Array> MakeArray() override {
@@ -171,10 +171,10 @@ public:
 
     ui64 CurrentValue;
 
-    TDBLogMessageIdColumn(ui64 currentValue=0) : TBase("id", TDatabaseSettings::PKShardingKey()), CurrentValue(currentValue)  {}
+    TDBLogMessageIdColumn(ui64 currentValue = TInstant::Now().MicroSeconds()) : TBase("id", TDatabaseSettings::PK()), CurrentValue(currentValue)  {}
 
     TWriteResult Write(const NActors::NStructuredLog::TLogMessage& ) override {
-        return AppendValue(CurrentValue++) ? TWriteResultKind::Success : TWriteResultKind::ArrowError;
+        return FromAppendResult(AppendValue(CurrentValue++));
     }
 };
 
@@ -183,11 +183,11 @@ class TDBLogMessageTimeColumn : public TTypedDBLogColumn<TInstant> {
 public:
     using TBase = TTypedDBLogColumn<TInstant>;
 
-    TDBLogMessageTimeColumn() : TBase("timestamp", TDatabaseSettings::PKShardingKey())  {
+    TDBLogMessageTimeColumn() : TBase("timestamp", TDatabaseSettings::PK())  {
     }
 
     TWriteResult Write(const NActors::NStructuredLog::TLogMessage& message) override {
-        return AppendValue(message.Time) ? TWriteResultKind::Success : TWriteResultKind::ArrowError;
+        return FromAppendResult(AppendValue(message.Time));
     }
 };
 
@@ -200,7 +200,7 @@ public:
     }
 
     TWriteResult Write(const NActors::NStructuredLog::TLogMessage& message) override {
-        return AppendValue(static_cast<ui16>(message.Priority)) ? TWriteResultKind::Success : TWriteResultKind::ArrowError;
+        return FromAppendResult(AppendValue(static_cast<ui16>(message.Priority)));
     }
 };
 
@@ -213,7 +213,7 @@ public:
     }
 
     TWriteResult Write(const NActors::NStructuredLog::TLogMessage& message) override {
-        return AppendValue(message.NodeId) ? TWriteResultKind::Success : TWriteResultKind::ArrowError;
+        return FromAppendResult(AppendValue(message.NodeId));
     }
 };
 
@@ -226,7 +226,7 @@ public:
     }
 
     TWriteResult Write(const NActors::NStructuredLog::TLogMessage& message) override {
-        return AppendValue(message.TextMessage) ? TWriteResultKind::Success : TWriteResultKind::ArrowError;
+        return FromAppendResult(AppendValue(message.TextMessage));
     }
 };
 
@@ -243,7 +243,7 @@ public:
         if (message.FileName) {
             location = TString(message.FileName) + ':' + ToString(message.LineNumber);
         }
-        return AppendValue(location) ? TWriteResultKind::Success : TWriteResultKind::ArrowError;
+        return FromAppendResult(AppendValue(location));
     }
 };
 
@@ -261,10 +261,9 @@ public:
 
     TWriteResult Write(const TString& error) {
         if (error.empty()) {
-            return AppendNull()? TWriteResultKind::Success : TWriteResultKind::ArrowError;
-        } else {
-            return AppendValue(error)? TWriteResultKind::Success : TWriteResultKind::ArrowError;
+            return FromAppendResult(AppendNull());
         }
+        return FromAppendResult(AppendValue(error));
     }
 };
 
@@ -293,12 +292,16 @@ public:
         TStringValueExtractor extractor;
         auto value = extractor.ExtractValue(message.StructuredMessage, KeyName);
         if (value.has_value()) {
-            return AppendValue(value.value()) ? TWriteResultKind::Success : TWriteResultKind::ArrowError;
+            return FromAppendResult(AppendValue(value.value()));
         }
         if (TEventLogColumn::Settings.IsNotNull) {
-            return AppendValue("") ? TWriteResultKind::DummyValueInsteadOfNull : TWriteResultKind::ArrowError;
+            const auto appendResult = AppendValue("");
+            if (appendResult.Kind == TAppendValueResult::TKind::Ok) {
+                return TWriteResultKind::DummyValueInsteadOfNull;
+            }
+            return FromAppendResult(appendResult);
         }
-        return AppendNull() ? TWriteResultKind::Success : TWriteResultKind::ArrowError;
+        return FromAppendResult(AppendNull());
     }
 };
 
@@ -333,34 +336,36 @@ public:
         auto value = extractor.ExtractValue(message.StructuredMessage, KeyName);
         switch (value.first) {
             case TExtractor::TResultKind::Ok:
-                return TBase::AppendValue(value.second.value())
-                    ? TThisWriteResultKind::Success
-                    : TThisWriteResultKind::ArrowError;
+                return TBase::FromAppendResult(TBase::AppendValue(value.second.value()));
             case TExtractor::TResultKind::NoCast:
                 if (TEventLogColumn::Settings.IsNotNull) {
                     TStringValueExtractor stringExtractor;
                     auto strValue = stringExtractor.ExtractValue(message.StructuredMessage, KeyName).value_or("");
-                    return TBase::AppendValue(T{})
-                        ? TThisWriteResult(TThisWriteResultKind::DummyValueInsteadOfCastError, strValue)
-                        : TThisWriteResult(TThisWriteResultKind::ArrowError);
+                    const auto appendResult = TBase::AppendValue(T{});
+                    if (appendResult.Kind == TAppendValueResult::TKind::Ok) {
+                        return TThisWriteResult(TThisWriteResultKind::DummyValueInsteadOfCastError, strValue);
+                    }
+                    return TBase::FromAppendResult(appendResult);
                 } else {
                     TStringValueExtractor stringExtractor;
                     auto strValue = stringExtractor.ExtractValue(message.StructuredMessage, KeyName).value_or("");
-                    return TBase::AppendNull()
-                        ? TThisWriteResult(TThisWriteResultKind::NullInsteadOfCastError, strValue)
-                        : TThisWriteResult(TThisWriteResultKind::ArrowError);
+                    const auto appendResult = TBase::AppendNull();
+                    if (appendResult.Kind == TAppendValueResult::TKind::Ok) {
+                        return TThisWriteResult(TThisWriteResultKind::NullInsteadOfCastError, strValue);
+                    }
+                    return TBase::FromAppendResult(appendResult);
                 }
             case TExtractor::TResultKind::NoValue:
                 if (TEventLogColumn::Settings.IsNotNull) {
                     TStringValueExtractor stringExtractor;
                     auto strValue = stringExtractor.ExtractValue(message.StructuredMessage, KeyName).value_or("");
-                    return TBase::AppendValue(T{})
-                        ? TThisWriteResult(TThisWriteResultKind::DummyValueInsteadOfNull, strValue)
-                        : TThisWriteResult(TThisWriteResultKind::ArrowError);
+                    const auto appendResult = TBase::AppendValue(T{});
+                    if (appendResult.Kind == TAppendValueResult::TKind::Ok) {
+                        return TThisWriteResult(TThisWriteResultKind::DummyValueInsteadOfNull, strValue);
+                    }
+                    return TBase::FromAppendResult(appendResult);
                 } else {
-                    return TBase::AppendNull()
-                        ? TThisWriteResultKind::Success
-                        : TThisWriteResultKind::ArrowError;
+                    return TBase::FromAppendResult(TBase::AppendNull());
                 }
         }
         return TThisWriteResultKind::UnknownError;

@@ -41,10 +41,6 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
         return;
     }
 
-    if (CurrentBatchSize.load() >= MaxBatchSize) {
-        return;
-    }
-
     if (CheckFlushActorCreate) {
         if (FlushInterval) {
             NActors::TActivationContext::Register(
@@ -54,6 +50,11 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
     }
 
     TGuard<TMutex> guard(BatchMutex);
+
+    if (CurrentBatchSize >= MaxBatchSize) {
+        return;
+    }
+
     TStringBuilder columnWriteErrors;
     for (std::size_t i = 0; i < Columns.size(); ++i) {
         if (ErrorColumnIndex.has_value() && ErrorColumnIndex.value() == i) {
@@ -76,6 +77,10 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
                 break;
             case TEventLogColumn::TWriteResultKind::NullInsteadOfCastError:
                 errorText << "Null \"" << column->Name << "\" instead of not casted value "
+                          << TTextWriter::EscapeFieldValue(result.Value);
+                break;
+            case TEventLogColumn::TWriteResultKind::IncompleteWrite:
+                errorText << "Incomplete write \"" << column->Name << "\" "
                           << TTextWriter::EscapeFieldValue(result.Value);
                 break;
             case TEventLogColumn::TWriteResultKind::ArrowError:
@@ -129,34 +134,29 @@ void TBaseEventLogWriter::Flush() {
         return;
     }
 
-    if (CurrentBatchSize.load() == 0) {
-        return;
-    }
-
     auto batch = CreateCurrentBatch();
-    WriteBatch(batch);
-}
-
-std::shared_ptr<arrow::Schema> TBaseEventLogWriter::GetArrowSchema() const {
-    std::vector<std::shared_ptr<arrow::Field>> fields;
-    fields.reserve(Columns.size());
-    for (const auto& column : Columns) {
-        fields.emplace_back(column->MakeArrowField());
+    if (batch != nullptr) {
+        WriteBatch(batch);
     }
-    return std::make_shared<arrow::Schema>(std::move(fields));
 }
 
 std::shared_ptr<arrow::RecordBatch> TBaseEventLogWriter::CreateCurrentBatch() {
     TGuard<TMutex> guard(BatchMutex);
+    if (CurrentBatchSize == 0) {
+        return nullptr;
+    }
+    std::vector<std::shared_ptr<arrow::Field>> fields;
     std::vector<std::shared_ptr<arrow::Array>> arrays;
     for (auto& column : Columns) {
         auto array = column->MakeArray();
         if (array != nullptr) {
+            fields.emplace_back(column->MakeArrowField());
             arrays.push_back(array);
         }
     }
-    auto batch = arrow::RecordBatch::Make(GetArrowSchema(), CurrentBatchSize.load(), arrays);
-    CurrentBatchSize.store(0);
+    auto schema = std::make_shared<arrow::Schema>(std::move(fields));
+    auto batch = arrow::RecordBatch::Make(schema, CurrentBatchSize, arrays);
+    CurrentBatchSize = 0;
     return batch;
 }
 

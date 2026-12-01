@@ -39,7 +39,8 @@ public:
     virtual void Flush();
 
     unsigned GetCurrentBatchSize() const {
-        return CurrentBatchSize.load();
+        TGuard<TMutex> guard(BatchMutex);
+        return CurrentBatchSize;
     }
 
     enum class TStateKind : std::uint8_t {
@@ -63,7 +64,6 @@ protected:
     virtual void CreateOrUpdateStorage() = 0;
     virtual void WriteBatch(std::shared_ptr<arrow::RecordBatch> batch) = 0;
 
-    std::shared_ptr<arrow::Schema> GetArrowSchema() const;
     std::shared_ptr<arrow::RecordBatch> CreateCurrentBatch();
 
     const TVector<std::shared_ptr<TEventLogColumn>> Columns;
@@ -81,7 +81,7 @@ protected:
         TState(TStateKind kind): Kind(kind) {};
     };
     std::atomic<TState> State {TState(TStateKind::Started)};
-    std::atomic<unsigned> CurrentBatchSize {0};
+    unsigned CurrentBatchSize {0};
     bool CheckFlushActorCreate {true};
     TMutex BatchMutex;  // Lock access to current batch
 

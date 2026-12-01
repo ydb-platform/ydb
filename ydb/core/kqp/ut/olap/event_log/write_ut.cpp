@@ -140,7 +140,7 @@ class TBaseTestExampleLogWriter : public TBaseColumnShardLogWriter {
 public:
     TKikimrRunner& Runner;
     NLog::EComponent Component;
-    unsigned WrittenCount{0};
+    std::atomic<unsigned> WrittenCount{0};
 
     TBaseTestExampleLogWriter(TKikimrRunner& runner, NLog::EComponent component, TVector<std::shared_ptr<TEventLogColumn>> columns,
             std::optional<ui32> flushBatchSize = {}, TDuration flushTimeout = {})
@@ -198,7 +198,7 @@ public:
 
     void CheckWrittenLogContent(const TQueryResult& requiredResult, unsigned existedRecordCount = 0) {
         WaitCondition([&](){
-            return WrittenCount + existedRecordCount >= requiredResult.size();
+            return WrittenCount.load() + existedRecordCount >= requiredResult.size();
         });
 
         // Build query
@@ -216,9 +216,11 @@ public:
             Cerr << " " << Endl;
             Cerr << "QUERY:" << Endl << query << Endl;
 
-            Cerr << " " << Endl;
-            Cerr << "RESULT:" << Endl;
-            Dump(result.value());
+            if (result.has_value()) {
+                Cerr << " " << Endl;
+                Cerr << "RESULT:" << Endl;
+                Dump(result.value());
+            }
 
             Cerr << " " << Endl;
             Cerr << "REQUIRED:" << Endl;
@@ -352,10 +354,10 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLog) {
 
         // Fetch and check data
         env.Writer->CheckWrittenLogContent({
-            {"1u", "6u", R"("Test info message")",   R"("write_ut.cpp:345")", R"(["3"])",  "[3u]"},
-            {"2u", "5u", R"("Test notice message")", R"("write_ut.cpp:347")", R"(["7"])",   "[7u]"},
-            {"3u", "4u", R"("Test warn message")",   R"("write_ut.cpp:349")", R"(["ace"])", "#"},
-            {"4u", "3u", R"("Test error message")",  R"("write_ut.cpp:350")", R"(#)",       "#"}});
+            {"1u", "6u", R"("Test info message")",   R"("write_ut.cpp:347")", R"(["3"])",  "[3u]"},
+            {"2u", "5u", R"("Test notice message")", R"("write_ut.cpp:349")", R"(["7"])",   "[7u]"},
+            {"3u", "4u", R"("Test warn message")",   R"("write_ut.cpp:351")", R"(["ace"])", "#"},
+            {"4u", "3u", R"("Test error message")",  R"("write_ut.cpp:352")", R"(#)",       "#"}});
     }
 
     Y_UNIT_TEST(WriteVaryValues) {
@@ -605,7 +607,7 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLog) {
         // Check flushed
         UNIT_ASSERT(
             WaitCondition([&](){
-                return env.Writer->GetCurrentBatchSize() == 1;
+                return env.Writer->GetCurrentBatchSize() == 0;
             }));
         env.Writer->CheckWrittenLogContent({
             {"1u", "1u"},

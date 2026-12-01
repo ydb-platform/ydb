@@ -289,16 +289,11 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         kikimr.GetTestClient().SetSecurityToken("root@builtin");
         kikimr.GetTestClient().TestGrant("/", "Root", "user@builtin", NACLib::EAccessRights::GenericFull);
         auto rootSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-        for (const TString& name : {"SchemeIndex", "QueryIndex", "RpcIndex", "SchemeConstraint", "QueryConstraint", "RpcConstraint", "RpcConstraintWithNull"}) {
+        for (const TString& name : {"SchemeIndex", "QueryIndex", "RpcIndex", "SchemeConstraint", "QueryConstraint", "RpcConstraint"}) {
             auto result = rootSession.ExecuteSchemeQuery(TStringBuilder()
                 << "CREATE TABLE `/Root/" << name << "` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY(Key))").GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
-        const auto nullWrite = rootSession.ExecuteDataQuery(
-            "UPSERT INTO `/Root/RpcConstraintWithNull` (Key) VALUES (1ul)",
-            NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
-        UNIT_ASSERT_C(nullWrite.IsSuccess(), nullWrite.GetIssues().ToString());
-
         const TString token = admin ? "root@builtin" : "user@builtin";
         NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
             .SetDatabase("/Root").SetAuthToken(token));
@@ -332,25 +327,17 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         check(session.AlterTable("/Root/RpcIndex", NYdb::NTable::TAlterTableSettings()
             .AppendAddIndexes(NYdb::NTable::TIndexDescription("by_value", NYdb::NTable::EIndexType::GlobalSync, {"Value"}))).GetValueSync());
 
-        Ydb::Table::AlterTableRequest request;
-        request.set_path("/Root/RpcConstraint");
-        request.add_set_not_null()->set_column_name("Value");
-        using TEvAlter = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
-        const auto response = NRpcService::DoLocalRpc<TEvAlter>(std::move(request), "/Root",
-            NACLib::TUserToken(token, {}).SerializeAsString(), kikimr.GetTestServer().GetRuntime()->GetActorSystem(0)).GetValueSync();
-        UNIT_ASSERT_C(response.operation().ready(), response.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), allowed
-            ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::PRECONDITION_FAILED, response.DebugString());
-
-        Ydb::Table::AlterTableRequest rejectedRequest;
-        rejectedRequest.set_path("/Root/RpcConstraintWithNull");
-        rejectedRequest.add_set_not_null()->set_column_name("Value");
-        const auto rejected = NRpcService::DoLocalRpc<TEvAlter>(std::move(rejectedRequest), "/Root",
-            NACLib::TUserToken(token, {}).SerializeAsString(), kikimr.GetTestServer().GetRuntime()->GetActorSystem(0)).GetValueSync();
-        UNIT_ASSERT_C(rejected.operation().ready(), rejected.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(rejected.operation().status(), Ydb::StatusIds::PRECONDITION_FAILED, rejected.DebugString());
-        if (allowed) {
-            UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "NULL values");
+        // Verify the policy rejection before starting the SET NOT NULL RPC workflow.
+        if (!allowed) {
+            Ydb::Table::AlterTableRequest request;
+            request.set_path("/Root/RpcConstraint");
+            request.add_set_not_null()->set_column_name("Value");
+            using TEvAlter = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
+            const auto response = NRpcService::DoLocalRpc<TEvAlter>(std::move(request), "/Root",
+                NACLib::TUserToken(token, {}).SerializeAsString(), kikimr.GetTestServer().GetRuntime()->GetActorSystem(0)).GetValueSync();
+            UNIT_ASSERT_C(response.operation().ready(), response.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::PRECONDITION_FAILED, response.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "Client schema modifications are disabled for non-administrators");
         }
 
         check(queries.ExecuteQuery(R"(

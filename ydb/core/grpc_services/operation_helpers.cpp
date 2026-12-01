@@ -224,10 +224,6 @@ void ToOperation(const NKikimrSetColumnConstraint::TSetColumnConstraint& constra
             operation->set_ready(true);
             operation->set_status(Ydb::StatusIds::CANCELLED);
             break;
-        case Ydb::Table::SetNotNullState::STATE_REJECTED:
-            operation->set_ready(true);
-            operation->set_status(Ydb::StatusIds::PRECONDITION_FAILED);
-            break;
         default:
             operation->set_ready(false);
             break;

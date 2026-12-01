@@ -21,22 +21,46 @@ def _node(host, disconnected=False, **ports):
     })
 
 
-@pytest.mark.parametrize(('scheme', 'expected'), [
-    ('grpc', {'dual': 'grpc://dual:2135', 'plain-only': 'grpc://plain-only:3135'}),
-    ('grpcs', {'dual': 'grpcs://dual:2136', '2001:db8::1': 'grpcs://[2001:db8::1]:3136'}),
+@pytest.mark.parametrize(('endpoint', 'scheme'), [
+    ('grpc://seed:1234', 'grpc'),
+    ('GRPC://seed:1234', 'grpc'),
+    ('grpcs://seed:1234', 'grpcs'),
+    ('seed:1234', 'grpcs'),
+    ('seed', 'grpcs'),
 ])
-def test_discover_static_nodes_uses_matching_port(monkeypatch, scheme, expected):
+def test_discover_static_nodes_uses_matching_port(monkeypatch, endpoint, scheme):
     nodes = [
         _node('dual', grpc=2135, grpcs=2136),
         _node('plain-only', grpc=3135),
-        _node('2001:db8::1', grpcs=3136),
+        _node('tls-only', grpcs=3136),
         _node('disconnected', disconnected=True, grpc=4135, grpcs=4136),
     ]
-    monkeypatch.setattr(YdbCluster, 'ydb_endpoint', f'{scheme}://seed:1234')
+    monkeypatch.setattr(YdbCluster, 'ydb_endpoint', endpoint)
     monkeypatch.setattr(YdbCluster, 'ydb_mon_port', 8765)
     monkeypatch.setattr(YdbCluster, 'get_cluster_nodes', lambda **kwargs: nodes)
 
+    expected = (
+        {'dual': 'grpc://dual:2135', 'plain-only': 'grpc://plain-only:3135'} if scheme == 'grpc' else
+        {'dual': 'grpcs://dual:2136', 'tls-only': 'grpcs://tls-only:3136'}
+    )
     assert TableFiller._discover_static_nodes() == expected
+
+
+@pytest.mark.parametrize('ports', [(2136, 9136), (9136, 2136), (2136, 2136)])
+def test_discovery_checks_ambiguous_worker_ports(monkeypatch, ports):
+    node = YdbCluster.Node({'SystemState': {
+        'Host': 'worker',
+        'Endpoints': [{'Name': 'grpcs', 'Address': f':{port}'} for port in ports],
+    }})
+    monkeypatch.setattr(YdbCluster, 'ydb_endpoint', 'seed:2136')
+    monkeypatch.setattr(YdbCluster, 'ydb_mon_port', 8765)
+    monkeypatch.setattr(YdbCluster, 'get_cluster_nodes', lambda **kwargs: [node])
+
+    if ports[0] == ports[1]:
+        assert TableFiller._discover_static_nodes() == {'worker': 'grpcs://worker:2136'}
+    else:
+        with pytest.raises(ValueError, match=r'worker advertises multiple grpcs ports .*--static-node'):
+            TableFiller._discover_static_nodes()
 
 
 @pytest.mark.parametrize('remote', [False, True])
@@ -321,6 +345,7 @@ def test_monitoring_does_not_send_service_account_key(monkeypatch, tmp_path):
     key = tmp_path / 'key.json'
     key.write_text('{"private_key":"test-key"}')
     monkeypatch.delenv('OLAP_YDB_OAUTH', raising=False)
+    monkeypatch.delenv('YDB_TOKEN', raising=False)
     monkeypatch.setattr(YdbCluster, 'ydb_iam_file', str(key))
 
     assert YdbCluster.monitoring_headers() == {}
@@ -345,7 +370,6 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
             ('column-table', ['lineitem', 'store_sales', 'store_returns']),
         ]
         for name in names
-    monkeypatch.delenv('YDB_TOKEN', raising=False)
     ]
     monkeypatch.setattr(fill_tables, 'execute_command', lambda *args, **kwargs: ExecutionResult(json.dumps(entries), '', False, 0))
     observed = {}

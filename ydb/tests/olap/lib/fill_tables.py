@@ -117,6 +117,18 @@ class Worker:
     remote: bool
 
 
+def _normalize_cli_endpoint(endpoint: str) -> str:
+    scheme, separator, address = endpoint.partition('://')
+    if not separator:
+        scheme, address = 'grpcs', endpoint
+    scheme = scheme.lower()
+    if scheme not in ('grpc', 'grpcs') or not address:
+        raise ValueError(f'Expected a YDB gRPC endpoint: {endpoint}')
+    if ':' not in address:
+        address += ':2135'
+    return f'{scheme}://{address}'
+
+
 def find_resources(workload: str, count: int) -> list[dict]:
     headers = {}
     if os.getenv('SANDBOX_TOKEN'):
@@ -155,21 +167,25 @@ class TableFiller:
 
     @staticmethod
     def _discover_static_nodes(token_file=None) -> dict[str, str]:
+        endpoint = _normalize_cli_endpoint(YdbCluster.ydb_endpoint)
         if YdbCluster.ydb_mon_port == 0:
-            return {'localhost': YdbCluster.ydb_endpoint}
-        scheme = 'grpcs' if YdbCluster.ydb_endpoint.startswith('grpcs://') else 'grpc'
+            return {'localhost': endpoint}
+        scheme = urlsplit(endpoint).scheme
         nodes = YdbCluster.get_cluster_nodes(
             role=YdbCluster.Node.Role.STORAGE, db_only=False, headers=YdbCluster.monitoring_headers(token_file),
         )
-        host_ports = sorted(
-            (node.host, node.grpcs_port if scheme == 'grpcs' else node.grpc_port)
-            for node in nodes if node.host and not node.disconnected
-        )
         endpoints = {}
-        for host, port in host_ports:
-            if port:
-                address = f'[{host}]' if ':' in host else host
-                endpoints.setdefault(host, f'{scheme}://{address}:{port}')
+        for node in sorted(nodes, key=lambda node: (node.host, min(node.grpc_ports[scheme], default=0))):
+            if not node.host or node.disconnected:
+                continue
+            ports = node.grpc_ports[scheme]
+            if len(ports) > 1:
+                listed = ', '.join(map(str, sorted(ports)))
+                raise ValueError(f'{node.host} advertises multiple {scheme} ports ({listed}); specify --static-node HOST=ENDPOINT')
+            if ports:
+                port, = ports
+                address = f'[{node.host}]' if ':' in node.host else node.host
+                endpoints.setdefault(node.host, f'{scheme}://{address}:{port}')
         return endpoints
 
     def __enter__(self):
@@ -581,16 +597,19 @@ def main():
     parser.add_argument('--dataset', action='append', required=True, type=json.loads,
                         help='JSON object with workload and path, plus dataset options such as scale, store, clear and suite_path')
     args = parser.parse_args()
+    try:
+        seed = _normalize_cli_endpoint(args.endpoint)
+    except ValueError as error:
+        parser.error(str(error))
     static_nodes = {}
     for spec in args.static_node:
         host, _, endpoint = spec.partition('=')
         if not re.fullmatch(r'[A-Za-z0-9:][A-Za-z0-9.:%_-]*', host) or host in static_nodes:
             parser.error(f'Invalid or duplicate static node: {host}')
-        if endpoint:
-            url = urlsplit(endpoint)
-            if url.scheme not in ('grpc', 'grpcs') or not url.hostname:
-                parser.error(f'Expected a grpc:// or grpcs:// endpoint for {host}')
-        static_nodes[host] = endpoint or args.endpoint
+        try:
+            static_nodes[host] = _normalize_cli_endpoint(endpoint) if endpoint else seed
+        except ValueError as error:
+            parser.error(str(error))
     if args.compaction_timeout < 0:
         parser.error('Compaction timeout must be nonnegative')
     if args.mon_port < 0:
@@ -599,7 +618,7 @@ def main():
         datasets = [Dataset(**spec) for spec in args.dataset]
     except TypeError as error:
         parser.error(f'Invalid dataset: {error}')
-    YdbCluster.reset(args.endpoint, args.database.lstrip('/'), args.mon_port, None)
+    YdbCluster.reset(seed, args.database.lstrip('/'), args.mon_port, None)
     with TableFiller(args.cli, static_nodes=static_nodes, key_file=args.sa_key_file, token_file=args.token_file,
                      resource_parts=args.resource_parts, attempts=args.attempts) as filler:
         filler.fill(datasets, compaction_timeout=args.compaction_timeout, datashard_compaction=args.datashard_compaction)

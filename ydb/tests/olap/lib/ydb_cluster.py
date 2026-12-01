@@ -60,10 +60,14 @@ class YdbCluster:
         def __init__(self, desc: dict, load_kafka_port: bool = False, *, headers=None):
             ss = desc.get('SystemState', {})
             self.host: str = ss.get('Host', '')
-            ports = {
-                e.get('Name', ''): int(e.get('Address', '0').split(':')[-1])
-                for e in ss.get('Endpoints', [])
-            }
+            ports = {}
+            self.grpc_ports = {'grpc': set(), 'grpcs': set()}
+            for endpoint in ss.get('Endpoints', []):
+                name = endpoint.get('Name', '')
+                port = int(endpoint.get('Address', '0').split(':')[-1])
+                ports[name] = port
+                if name in self.grpc_ports and port:
+                    self.grpc_ports[name].add(port)
             self.ic_port: int = ports.get('ic', 0)
             self.mon_port: int = ports.get('http-mon', 0)
             self.grpc_port: int = ports.get('grpc', 0)
@@ -212,13 +216,13 @@ class YdbCluster:
         oauth = os.getenv('OLAP_YDB_OAUTH')
         if oauth:
             return {'Authorization': 'OAuth ' + oauth}
+        token = os.getenv('YDB_TOKEN')
+        if token:
+            return {'Authorization': 'Bearer ' + token}
         if cls.ydb_iam_file:
             token = Path(cls.ydb_iam_file).read_text().strip()
             # Some legacy callers use this setting for an access token.
             # Service-account JSON contains a private key, never an HTTP token.
-        token = os.getenv('YDB_TOKEN')
-        if token:
-            return {'Authorization': 'Bearer ' + token}
             if token and not token.startswith('{'):
                 return {'Authorization': 'Bearer ' + token}
         return {}

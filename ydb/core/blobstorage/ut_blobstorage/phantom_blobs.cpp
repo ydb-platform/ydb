@@ -5,6 +5,7 @@
 #include <ydb/core/blobstorage/vdisk/syncer/syncer_job_actor.h>
 #include <ydb/core/blobstorage/vdisk/syncer/syncer_job_task.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclog_private_events.h>
+#include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogformat.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
 
 #include <util/random/random.h>
@@ -620,18 +621,27 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         TEnvironmentSetup env{{
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .VDiskConfigPreprocessor = [](TVDiskConfig& config) {
+                config.MaxResponseSize = NSyncLog::MaxRecFullSize;
+            },
             .EnablePhantomFlagStorage = true,
         }};
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Seconds(30));
-        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(env.GetGroups().front());
         const TActorId target = info->GetActorId(1);
         const TVDiskID targetVDisk = info->GetVDiskId(1);
         const TActorId edge = env.Runtime->AllocateEdgeActor(info->GetActorId(0).NodeId());
+        // Leave a partially assembled response waiting for the phantom-flag snapshot.
+        env.Runtime->Send(new IEventHandle(target, edge,
+            new TEvBlobStorage::TEvVBlock(1, 1, targetVDisk, TInstant::Max())), edge.NodeId());
+        auto blockResult = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVBlockResult>(edge, false);
+        UNIT_ASSERT_VALUES_EQUAL(blockResult->Get()->Record.GetStatus(), NKikimrProto::OK);
+        constexpr ui64 requestCookie = 42;
         auto sendFullSync = [&](const TSyncState& syncState) {
             env.Runtime->Send(new IEventHandle(target, edge, new TEvBlobStorage::TEvVSyncFull(syncState,
                 info->GetVDiskId(0), targetVDisk, 0, NKikimrBlobStorage::LogoBlobs, {}, 0, TKeyBarrier::First(),
-                NKikimrBlobStorage::EFullSyncProtocol::UnorderedData)), edge.NodeId());
+                NKikimrBlobStorage::EFullSyncProtocol::UnorderedData), 0, requestCookie), edge.NodeId());
         };
 
         // Obtain the target's GUID before starting a FullSync session.
@@ -642,6 +652,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         TActorId session;
         std::unique_ptr<IEventHandle> snapshot;
         std::unique_ptr<IEventHandle> response;
+        ui32 responseCount = 0;
         env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
             if (!session && nodeId == target.NodeId() &&
                     ev->GetTypeRewrite() == NSyncLog::TEvPhantomFlagStorageGetSnapshotResult::EventType) {
@@ -650,6 +661,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                 return false;
             }
             if (ev->GetRecipientRewrite() == edge && ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncFullResult) {
+                ++responseCount;
                 response = std::move(ev);
                 return false;
             }
@@ -659,6 +671,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         env.Sim(TDuration::Seconds(30));
         UNIT_ASSERT_C(snapshot, "FullSync must wait for the phantom-flag snapshot");
         UNIT_ASSERT(!response);
+        UNIT_ASSERT(env.Runtime->GetActor(session));
 
         TBlobStorageGroupInfo::TDynamicInfo dynamic(info->GroupID, info->GroupGeneration + 1);
         dynamic.ServiceIdForOrderNumber = info->GetDynamicInfo().ServiceIdForOrderNumber;
@@ -673,6 +686,12 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         env.Sim(TDuration::Seconds(30));
         env.Runtime->FilterFunction = {};
         UNIT_ASSERT_C(response, "TEvVSyncFull must receive a response after GroupGeneration changes");
+        UNIT_ASSERT_VALUES_EQUAL(responseCount, 1);
+        const auto& record = response->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.GetCookie(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::ERROR);
+        UNIT_ASSERT(record.GetData().empty());
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, requestCookie);
     }
 
     Y_UNIT_TEST(TestLoweringMemoryLimit) {

@@ -256,6 +256,19 @@ Y_UNIT_TEST_SUITE(TabletState) {
             timeout.Wait(TDuration::Seconds(1));
         }
 
+        void ExpectLookupRace(TFlags flags) {
+            auto lookup = BlockResolverLookups();
+            Runtime.Send(new IEventHandle(Resolver, Sender,
+                new TEvTabletResolver::TEvForward(TabletId, nullptr, flags)), 0, true);
+            Runtime.WaitFor("resolver lookup", [&]{ return !lookup.empty(); }, TDuration::Seconds(5));
+            // A ring group can report a conflicting leader generation before another group reports its followers.
+            const auto& request = lookup.front();
+            Runtime.Send(new IEventHandle(Resolver, request->Recipient,
+                new TEvStateStorage::TEvInfo(NKikimrProto::RACE, TabletId, request->Get()->Cookie,
+                    Leader, {}, 1, 0, false, 0, {}, {}), 0, request->Cookie), 0, true);
+            ExpectResolveError(Sender, TDuration::Seconds(5));
+        }
+
         auto HideRegisteredFollowers() {
             return Runtime.AddObserver<TEvStateStorage::TEvInfo>([&](auto& ev) {
                 if (IsResolverInfo(ev)) {
@@ -395,6 +408,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         refresh.Stop();
         ExpectLookupTimeout(Follower(1));
         ExpectLookupTimeout(Follower(1), laggingReplica);
+        ExpectLookupRace(Follower(1));
         auto retry = BlockResolverLookups();
         Runtime.Send(new IEventHandle(Resolver, Sender,
             new TEvTabletResolver::TEvForward(TabletId, nullptr, Follower(1))), 0, true);

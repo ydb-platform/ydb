@@ -1038,8 +1038,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
     void ApplyEntryInfo(TEntry& entry, TEvStateStorage::TEvInfo& msg) {
         const auto now = TActivationContext::Monotonic();
-        const bool incompleteLookup = msg.Status == NKikimrProto::TIMEOUT || msg.Status == NKikimrProto::ERROR;
-        const bool unknownLeader = !msg.CurrentLeader && incompleteLookup;
+        const bool unknownLeader = !msg.CurrentLeader &&
+            (msg.Status == NKikimrProto::TIMEOUT || msg.Status == NKikimrProto::ERROR);
         const bool changeWatch = !unknownLeader && entry.WatchedLeader != msg.CurrentLeader;
         if (changeWatch) {
             if (entry.WatchedLeader) {
@@ -1079,8 +1079,9 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         entry.LastResolved = now;
         entry.RefreshFollowersOnDemand = false;
         entry.CacheEpoch = ++LastCacheEpoch;
+        // Even a RACE carrying a leader may precede the reply from the replica that knows the follower.
+        const bool incompleteLookup = msg.Status != NKikimrProto::OK && msg.Status != NKikimrProto::NODATA;
         for (auto& [actorId, follower] : entry.KnownFollowers) {
-            // A failed lookup cannot establish that an unreachable actor has disappeared.
             follower.Registration = incompleteLookup && follower.Unreachable && actorId != entry.WatchedLeader
                 ? TCachedFollower::ERegistration::Unknown : TCachedFollower::ERegistration::Absent;
             if (changeWatch) {

@@ -223,11 +223,15 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             if (bootstrap) {
                 GetTableProfiles();
             } else {
-                Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, NYdb::NTable::TDescribeTableSettings()
-                    .WithSetVal(true)
-                    .WithKeyShardBoundary(true)),
-                    0,
-                    RetryGeneration);
+                Send(
+                    YdbProxy,
+                    new TEvYdbProxy::TEvDescribeTableRequest(
+                        SrcPath,
+                        NYdb::NTable::TDescribeTableSettings()
+                            .WithSetVal(true)
+                            .RequestType("replication")
+                            .WithKeyShardBoundary(true)),
+                    0, RetryGeneration);
             }
             break;
         case TReplication::ETargetKind::Topic:

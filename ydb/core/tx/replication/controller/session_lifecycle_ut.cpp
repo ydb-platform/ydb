@@ -80,13 +80,19 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         ui64 ControllerId = 0;
         TPathId PathId;
         TWorkerId Worker{0, 0, 0};
+        TWorkerId OtherTableWorker{0, 0, 0};
         const bool Transfer;
 
+<<<<<<< HEAD
 <<<<<<< HEAD
         explicit TSetup(ui32 nodeCount = 2, bool secret = false, bool transfer = false)
 =======
         explicit TSetup(ui32 nodeCount = 2, bool transfer = false, bool secret = false, bool global = false)
 >>>>>>> e56b2735586 (feat replication : continue GLOBAL commit after a CDC topic partition split (#60923))
+=======
+        explicit TSetup(ui32 nodeCount = 2, bool transfer = false, bool secret = false, bool global = false,
+                bool secondTable = false)
+>>>>>>> 22caba2bf33 (feat replication : check worker set completeness for every table of a GLOBAL commit (#61467))
             : Env(true, ERuntimeMode::Simulated, nodeCount)
             , Transfer(transfer)
         {
@@ -138,11 +144,19 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                 )").GetValueSync();
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
+                if (secondTable) {
+                    result = session.ExecuteSchemeQuery(R"(
+                        CREATE TABLE `/Root/table2` (key Uint32, PRIMARY KEY (key));
+                    )").GetValueSync();
+                    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                }
+
                 result = session.ExecuteSchemeQuery(Sprintf(R"(
                     CREATE ASYNC REPLICATION `replication` FOR
-                        `/Root/table` AS `/Root/replica`
+                        `/Root/table` AS `/Root/replica`%s
                     WITH (CONNECTION_STRING = "grpc://%s/?database=/Root"%s%s);
-                )", Env.GetEndpoint().c_str(), secret ? ", TOKEN_SECRET_PATH = \"/Root/source-token\"" : "",
+                )", secondTable ? ", `/Root/table2` AS `/Root/replica2`" : "", Env.GetEndpoint().c_str(),
+                    secret ? ", TOKEN_SECRET_PATH = \"/Root/source-token\"" : "",
                     global ? ", CONSISTENCY_LEVEL = \"GLOBAL\", COMMIT_INTERVAL = Interval(\"PT10S\")" : "")).GetValueSync();
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             });
@@ -162,6 +176,12 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
             const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(Edges[0]);
             UNIT_ASSERT(run);
             Worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            if (secondTable) {
+                const auto secondRun = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(Edges[0]);
+                UNIT_ASSERT(secondRun);
+                OtherTableWorker = TWorkerId::Parse(secondRun->Get()->Record.GetWorker());
+                UNIT_ASSERT_VALUES_UNEQUAL(OtherTableWorker.TargetId(), Worker.TargetId());
+            }
 
             if (nodeCount > 1) {
                 Status(1, false);
@@ -1254,6 +1274,32 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.Sync();
         s.ProcessQueues();
         UNIT_ASSERT(GrabRuns(s, 1).contains(lagging));
+        SendHeartbeat(s, s.Worker, TRowVersion(20000, 0));
+        SendHeartbeat(s, lagging, TRowVersion(5000, 0));
+        AssignWriteTx(s, TRowVersion(1, 0));
+        s.AlterState("Paused");
+        s.ProcessQueues();
+        UNIT_ASSERT(GrabStops(s, 2).contains(lagging));
+        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+            new TEvService::TEvWorkerStatus(lagging, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
+        s.Sync();
+        UNIT_ASSERT_VALUES_EQUAL(commits, 0);
+
+        // when
+        s.Reboot();
+
+        // then
+        s.ProcessQueues();
+        UNIT_ASSERT_VALUES_EQUAL(commits, 0);
+    }
+
+    Y_UNIT_TEST(ShouldNotCommitWhenControllerRestartsAfterPauseRemovesLastWorkerOfLaggingTable) {
+        // given
+        TSetup s(1, false, false, true, true);
+        auto& runtime = s.Env.GetRuntime();
+        ui32 commits = 0;
+        auto proposals = DropCommits(runtime, commits);
+        const auto lagging = s.OtherTableWorker;
         SendHeartbeat(s, s.Worker, TRowVersion(20000, 0));
         SendHeartbeat(s, lagging, TRowVersion(5000, 0));
         AssignWriteTx(s, TRowVersion(1, 0));

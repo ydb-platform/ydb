@@ -8,6 +8,28 @@
 
 namespace NKikimr::NReplication::NController {
 
+namespace {
+
+bool AllTablesHaveCompleteWorkerSets(const TReplication& replication,
+        const THashSet<std::pair<ui64, ui64>>& completeWorkerSets)
+{
+    for (const auto* target : replication.GetTargets()) {
+        if (target->GetDstState() == TReplication::EDstState::Removing) {
+            continue;
+        }
+        if (target->IsIndexBuild()) {
+            continue;
+        }
+        if (!completeWorkerSets.contains(std::make_pair(replication.GetId(), target->GetId()))) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // anonymous namespace
+
 THolder<TEvTxUserProxy::TEvProposeTransaction> MakeCommitProposal(ui64 writeTxId, const TVector<TString>& tables) {
     auto ev = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
     auto& tx = *ev->Record.MutableTransaction()->MutableCommitWrites();
@@ -194,10 +216,7 @@ public:
             return true;
         }
 
-        if (!AllOf(Self->Workers, [this](const auto& item) {
-            return !Self->IsHeartbeatParticipant(item.first)
-                || Self->CompleteWorkerSets.contains(std::make_pair(item.first.ReplicationId(), item.first.TargetId()));
-        })) {
+        if (!AllTablesHaveCompleteWorkerSets(*replication, Self->CompleteWorkerSets)) {
             return true;
         }
 
@@ -348,10 +367,7 @@ public:
             return true;
         }
 
-        if (!AllOf(Self->Workers, [this](const auto& item) {
-            return !Self->IsHeartbeatParticipant(item.first)
-                || Self->CompleteWorkerSets.contains(std::make_pair(item.first.ReplicationId(), item.first.TargetId()));
-        })) {
+        if (!AllTablesHaveCompleteWorkerSets(*replication, Self->CompleteWorkerSets)) {
             return true;
         }
 

@@ -89,7 +89,7 @@ protected:
 
 } // anonymous
 
-TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtMedianKey) {
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtKeyBalancingWrittenBytes) {
     // given
     auto manager = CreateManager();
     WriteKeys(*manager, 1, 101, 16);
@@ -99,7 +99,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtMedianKey) {
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(50).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(51).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenAllLoadIsOnOneKey) {
@@ -131,32 +131,34 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldIgnoreKeysOutsidePartitionRan
     EXPECT_EQ(manager->SplitBoundary(), MakeKey(200).GetBuffer());
 }
 
-TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenMedianIsPartitionLowerBound) {
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAfterPartitionLowerBoundWhenItCarriesMostLoad) {
     // given
     SetPartition(MakeRange(100, 300), 1);
     auto manager = CreateManager();
-    WriteKeys(*manager, 100, 101, 1024);
-    WriteKeys(*manager, 200, 201, 16);
+    WriteKeys(*manager, 100, 101, 576);
+    WriteKeys(*manager, 200, 201, 384);
 
     // when
     const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
 
     // then
-    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(200).GetBuffer());
 }
 
-TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitFirstPartitionWhenMedianIsAllNull) {
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitFirstPartitionAfterAllNullKey) {
     // given
     SetPartition(MakeRange(std::nullopt, std::nullopt), 2);
     auto manager = CreateManager();
-    manager->OnWrite("ds1", 1024, 1, MakePairKey(std::nullopt, std::nullopt).GetBuffer());
-    manager->OnWrite("ds1", 16, 1, MakePairKey(1, 2).GetBuffer());
+    manager->OnWrite("ds1", 576, 1, MakePairKey(std::nullopt, std::nullopt).GetBuffer());
+    manager->OnWrite("ds1", 384, 1, MakePairKey(1, 2).GetBuffer());
 
     // when
     const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
 
     // then
-    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakePairKey(1, 2).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldOrderKeysByTypeWhenBytesOrderDiffers) {
@@ -239,7 +241,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldKeepSplitBoundaryWithinOneSec
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(50).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(51).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldRefreshSplitBoundaryAfterOneSecond) {
@@ -255,5 +257,5 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldRefreshSplitBoundaryAfterOneS
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(100).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(1001).GetBuffer());
 }

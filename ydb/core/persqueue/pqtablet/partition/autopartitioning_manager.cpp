@@ -171,9 +171,9 @@ protected:
         }
 
         if (AppData()->FeatureFlags.GetEnableTopicPartitionSplitBasedOnKllSketch()) {
-            auto medianKey = KeysManager.GetMedianKey();
-            if (medianKey) {
-                return AsKeyBound(medianKey);
+            auto splitKey = KeysManager.GetSplitKey();
+            if (splitKey) {
+                return AsKeyBound(splitKey);
             }
 
             auto* partition = GetPartition();

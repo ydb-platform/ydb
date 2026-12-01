@@ -105,11 +105,11 @@ private:
         if (!WrittenKeys->MoreThanOneKey(now - GetWindow(Config))) {
             return std::nullopt;
         }
-        const auto median = WrittenKeys->GetMedianKey(now);
-        if (median.Key.GetCells().empty() || !median.IsStrictlyInside(Range)) {
+        const auto splitKey = WrittenKeys->GetSplitKey(now);
+        if (splitKey.Key.GetCells().empty() || !splitKey.IsStrictlyInside(Range)) {
             return std::nullopt;
         }
-        return median.Key.GetBuffer();
+        return splitKey.Key.GetBuffer();
     }
 
     void RecreateWindows() {

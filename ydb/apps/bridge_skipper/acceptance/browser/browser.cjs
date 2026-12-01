@@ -866,6 +866,25 @@ async function canonicalLabels(browser) {
   const detail = JSON.parse(await canonicalRow.locator('pre').textContent());
   assert.equal(detail.message, data.logs.rows[0].message,
     'expanded log detail retains the original structured message');
+  data.database_revision = 'updated-copies';
+  data.database_status = { summary: 'Updated database copies', databases: [{
+    path: '/Root/test', storage_owner: '/Root/shared', copies: [
+      { owner: '/Root/shared', pile: 'a', mode: 'BRIDGED', sync: 'SYNCED' },
+      { owner: '/Root/shared', pile: 'b', mode: 'BRIDGED', sync: 'PENDING' }
+    ]
+  }] };
+  const table = page.getByRole('table', { name: 'Databases' });
+  const database = table.getByRole('rowheader', { name: '/Root/test', exact: true });
+  await database.waitFor();
+  assert.equal(await database.getAttribute('rowspan'), '2');
+  assert.deepEqual(await table.locator('tbody tr').evaluateAll(rows =>
+    rows.map(row => Array.from(row.cells, cell => cell.textContent))), [
+    ['/Root/test', '/Root/shared', 'Bridge', 'a', 'Synchronised'],
+    ['/Root/shared', 'Bridge', 'b', 'Pending']
+  ]);
+  data.database_revision = 'empty-directory';
+  data.database_status = { summary: 'Empty database directory', databases: [] };
+  await until(async () => await table.locator('tbody tr').count() === 0, 'old database copies disappear on refresh');
   await context.close();
   await canonicalHistoryCoverage(browser);
   await compactDrawerReferences(browser);

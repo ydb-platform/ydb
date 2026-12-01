@@ -76,12 +76,19 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
     struct TCachedFollower {
         TActorId UserActorId;
-        TEvStateStorage::TEvInfo::TFollowerIdHolder FollowerId;
+        using TFollowerId = TEvStateStorage::TEvInfo::TFollowerIdHolder;
+        TFollowerId RegisteredId;
+        TFollowerId AnnouncedId;
         ui64 CacheEpoch = 0;
         bool InStateStorage = false;
         bool Unreachable = false;
         TMonotonic AnnouncedUntil = TMonotonic::Zero();
         TTabletStateWatch Watch;
+
+        TFollowerId GetFollowerId() const {
+            // A live State Storage registration takes precedence, including an unknown ID.
+            return InStateStorage ? RegisteredId : AnnouncedId;
+        }
 
         bool IsRegistered(TMonotonic now) const {
             return InStateStorage || now < AnnouncedUntil;
@@ -178,6 +185,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         TActorId KnownLeaderTablet;
         // A lookup timeout can leave the leader watch live without a resolved leader route.
         TActorId WatchedLeader;
+        TActorId WatchedLeaderTablet;
         TTabletStateWatch LeaderWatch;
         // A non-quorum reply can supply a routable leader without authorizing its announcements.
         std::unique_ptr<TTabletStateWatch> UnconfirmedLeaderWatch;
@@ -554,16 +562,17 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             }
         }
         if (entry.WatchedLeader == actorId) {
-            OnReadyFollowers(entry, update);
+            if (const auto userActor = update.GetUserActorId()) {
+                entry.WatchedLeaderTablet = userActor;
+            }
+            CheckDelayedNodeProblem(entry);
+            const bool retryAll = leaderRecovered && !entry.CurrentLeaderProblem;
+            TVector<TPendingRequests::TIterator> matches;
+            OnReadyFollowers(entry, update, entry.Queue && !retryAll ? &matches : nullptr);
             if (entry.Queue) {
-                CheckDelayedNodeProblem(entry);
-                if (leaderRecovered && !entry.CurrentLeaderProblem) {
+                if (retryAll) {
                     RetryQueued(entry);
                 } else {
-                    TVector<TPendingRequests::TIterator> matches;
-                    for (const auto& ready : update.Record.GetReadyFollowers()) {
-                        CollectFollowerRequests(entry, ActorIdFromProto(ready.GetActorId()), matches);
-                    }
                     SendMatching(entry, matches);
                 }
             }
@@ -581,7 +590,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 if (entry.Queue) {
                     CheckDelayedNodeProblem(entry);
                     TVector<TPendingRequests::TIterator> matches;
-                    CollectFollowerRequests(entry, actorId, matches);
+                    CollectFollowerRequests(entry, actorId, follower, matches);
                     SendMatching(entry, matches);
                 }
             }
@@ -596,12 +605,12 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         }
     }
 
-    void OnReadyFollowers(TEntry& entry, const TEvTablet::TEvTabletStateUpdate& update) {
+    void OnReadyFollowers(TEntry& entry, const TEvTablet::TEvTabletStateUpdate& update,
+            TVector<TPendingRequests::TIterator>* matches) {
         if (update.Record.ReadyFollowersSize() == 0) {
             return;
         }
         const TMonotonic now = TActivationContext::Monotonic();
-        CheckDelayedNodeProblem(entry);
         const ui64 epoch = ++LastCacheEpoch;
         for (const auto& ready : update.Record.GetReadyFollowers()) {
             const TActorId actorId = ActorIdFromProto(ready.GetActorId());
@@ -614,14 +623,14 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             if (!follower) {
                 continue;
             }
-            // Preserve a live registration's ID, including an unknown ID from State Storage.
-            if (!follower->IsRegistered(now)) {
-                follower->FollowerId = TEvStateStorage::TEvInfo::TFollowerIdHolder(ready.GetFollowerId());
-            }
+            follower->AnnouncedId = TCachedFollower::TFollowerId(ready.GetFollowerId());
             follower->UserActorId = userActorId;
             follower->CacheEpoch = epoch;
             follower->AnnouncedUntil = now + TabletResolverFollowerRefreshPeriod;
             WatchFollower(entry, actorId, *follower);
+            if (matches) {
+                CollectFollowerRequests(entry, actorId, *follower, *matches);
+            }
         }
         entry.MaybePruneFollowers(now);
     }
@@ -915,8 +924,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 //       thus the code here goes through all followers and, if multiple
                 //       followers are found, goes through the same random selection path below
                 if (info.ResFlags.FollowerId) {
-                    if (!followerInfo.FollowerId.Defined()
-                        || (followerInfo.FollowerId.Get() != *info.ResFlags.FollowerId)) {
+                    const auto id = followerInfo.GetFollowerId();
+                    if (!id.Defined() || id.Get() != *info.ResFlags.FollowerId) {
                         // If the follower ID for the given follower is not known,
                         // it should be skipped for the explicit follower ID case!
                         continue;
@@ -1029,17 +1038,17 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         entry.Queue->Push(std::move(ev));
     }
 
-    void CollectFollowerRequests(TEntry& entry, const TActorId& actor, TVector<TPendingRequests::TIterator>& matches) {
-        auto it = entry.KnownFollowers.find(actor);
-        if (it == entry.KnownFollowers.end() || !it->second.IsSelectable(TActivationContext::Monotonic())) {
+    void CollectFollowerRequests(TEntry& entry, const TActorId& actor, const TCachedFollower& follower,
+            TVector<TPendingRequests::TIterator>& matches) {
+        if (!follower.IsSelectable(TActivationContext::Monotonic())) {
             return;
         }
         const bool local = actor.NodeId() == SelfId().NodeId();
         const auto selfDc = FindNodeDc(SelfId().NodeId());
         const bool localDc = selfDc && FindNodeDc(actor.NodeId()) == selfDc;
         entry.Queue->TakeMatching(std::nullopt, local, localDc, matches);
-        if (it->second.FollowerId.Defined()) {
-            entry.Queue->TakeMatching(it->second.FollowerId.Get(), local, localDc, matches);
+        if (const auto id = follower.GetFollowerId(); id.Defined()) {
+            entry.Queue->TakeMatching(id.Get(), local, localDc, matches);
         }
     }
 
@@ -1101,6 +1110,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             }
             entry.LeaderWatch.Scope.Cancel();
             entry.WatchedLeader = confirmedLeader;
+            entry.WatchedLeaderTablet = {};
         }
 
         if (msg.CurrentLeader && msg.CurrentLeader != entry.WatchedLeader && msg.CurrentLeader != entry.KnownLeader) {
@@ -1138,6 +1148,14 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             }
         }
 
+        if (entry.KnownLeader && entry.KnownLeader == entry.WatchedLeader) {
+            if (entry.KnownLeaderTablet) {
+                entry.WatchedLeaderTablet = entry.KnownLeaderTablet;
+            } else {
+                entry.KnownLeaderTablet = entry.WatchedLeaderTablet;
+            }
+        }
+
         entry.LastResolved = now;
         entry.RefreshFollowersOnDemand = false;
         entry.CacheEpoch = ++LastCacheEpoch;
@@ -1154,7 +1172,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 continue;
             }
             cached->UserActorId = follower.FollowerTablet;
-            cached->FollowerId = follower.FollowerId;
+            cached->RegisteredId = follower.FollowerId;
             cached->CacheEpoch = entry.CacheEpoch;
             cached->InStateStorage = true;
             // State Storage returns active registrations and may restore a route after a transient failure.

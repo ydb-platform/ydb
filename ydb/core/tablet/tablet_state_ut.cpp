@@ -123,26 +123,28 @@ Y_UNIT_TEST_SUITE(TabletState) {
                 CreateTestTabletInfo(TabletId, TTabletTypes::Dummy), setup.Get(), id));
         }
 
-        TActorId StartFollower(ui32 id) {
-            TWaitForFirstEvent<TUpdate> ready(Runtime, [&](const auto& ev) {
+        auto ObserveReadyFollower(const TActorId& actor) {
+            return TWaitForFirstEvent<TUpdate>(Runtime, [this, actor](const auto& ev) {
                 return ev->Sender == Leader && ev->GetRecipientRewrite() == Resolver &&
-                    AnyOf(ev->Get()->Record.GetReadyFollowers(), [id](const auto& follower) {
-                        return follower.GetFollowerId() == id;
+                    AnyOf(ev->Get()->Record.GetReadyFollowers(), [&](const auto& follower) {
+                        return ActorIdFromProto(follower.GetActorId()) == actor;
                     });
             });
+        }
+
+        void WaitForReadyFollower(const TActorId& actor) {
+            ObserveReadyFollower(actor).Wait(TDuration::Seconds(30));
+        }
+
+        TActorId StartFollower(ui32 id) {
             const auto actor = LaunchFollower(id);
-            ready.Wait(TDuration::Seconds(30));
+            WaitForReadyFollower(actor);
             return actor;
         }
 
         void ReattachFollower(const TActorId& follower, ui32 generation) {
             // A leader probes the same live actor after losing its interconnect session.
-            TWaitForFirstEvent<TUpdate> ready(Runtime, [&](const auto& ev) {
-                return ev->Sender == Leader && ev->GetRecipientRewrite() == Resolver &&
-                    AnyOf(ev->Get()->Record.GetReadyFollowers(), [&](const auto& f) {
-                        return ActorIdFromProto(f.GetActorId()) == follower;
-                    });
-            });
+            auto ready = ObserveReadyFollower(follower);
             Runtime.Send(new IEventHandle(follower, Leader,
                 new TEvTablet::TEvFollowerRefresh(TabletId, generation)), 0, true);
             ready.Wait(TDuration::Seconds(10));
@@ -164,13 +166,15 @@ Y_UNIT_TEST_SUITE(TabletState) {
             });
         }
 
-        auto BlockFollowerSubscription() {
-            return TBlockEvents<TEvTablet::TEvTabletStateSubscribe>(Runtime, [&](const auto& ev) {
-                return ev->Sender == Resolver && !ev->Get()->Record.GetWatchFollowers();
+        auto BlockFollowerSubscriptions(THashSet<TActorId> followers) {
+            return TBlockEvents<TEvTablet::TEvTabletStateSubscribe>(Runtime, [this, followers = std::move(followers)](const auto& ev) {
+                return ev->Sender == Resolver && followers.contains(ev->GetRecipientRewrite()) &&
+                    !ev->Get()->Record.GetWatchFollowers();
             });
         }
 
         void DisconnectFollowerWatch(TBlockEvents<TEvTablet::TEvTabletStateSubscribe>& subscribe) {
+            Runtime.WaitFor("follower subscription", [&]{ return !subscribe.empty(); }, TDuration::Seconds(5));
             const auto follower = subscribe.front()->Recipient;
             const auto cookie = subscribe.front()->Cookie;
             subscribe.pop_front();
@@ -368,6 +372,31 @@ Y_UNIT_TEST_SUITE(TabletState) {
         UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(2))->Get()->Tablet, next);
     }
 
+    Y_UNIT_TEST_F(PartialLookupRestoresWatchedLeaderUserActor, TFollowerDiscovery) {
+        const auto userActor = Resolve({})->Get()->TabletActor;
+        UNIT_ASSERT(userActor);
+        ExpectLookupTimeout(Follower(MissingFollowerId));
+
+        // One replica still has the lock record for this leader, without its user actor.
+        const auto replica = Runtime.GetLocalServiceId(MakeStateStorageReplicaID(Runtime.GetNodeId(0), 0));
+        auto locked = Runtime.AddObserver<TEvStateStorage::TEvReplicaInfo>([&](auto& ev) {
+            if (ev->Get()->Record.GetTabletID() == TabletId && ev->Sender == replica) {
+                ev->Get()->Record.ClearCurrentLeaderTablet();
+                ev->Get()->Record.SetLocked(true);
+            }
+        });
+        ExpectLookupTimeout(Follower(MissingFollowerId), replica);
+        auto resolve = Resolve({});
+        UNIT_ASSERT_VALUES_EQUAL(resolve->Get()->Tablet, Leader);
+        UNIT_ASSERT_VALUES_EQUAL(resolve->Get()->TabletActor, userActor);
+
+        const auto other = Runtime.AllocateEdgeActor();
+        ExpectPartialLookup(Follower(MissingFollowerId), NKikimrProto::TIMEOUT, other);
+        resolve = Resolve({});
+        UNIT_ASSERT_VALUES_EQUAL(resolve->Get()->Tablet, other);
+        UNIT_ASSERT(!resolve->Get()->TabletActor);
+    }
+
     Y_UNIT_TEST_F(PartialLeaderRouteObservesDeath, TFollowerDiscovery) {
         const auto reported = Runtime.AllocateEdgeActor();
         ExpectPartialLookup(Follower(MissingFollowerId), NKikimrProto::TIMEOUT, reported);
@@ -408,7 +437,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         const auto epoch = Resolve(Follower(1))->Get()->CacheEpoch;
         auto lookup = BlockResolverInfo();
         const auto waiting = RequestLookupContaining(lookup, follower);
-        auto subscribe = BlockFollowerSubscription();
+        auto subscribe = BlockFollowerSubscriptions({follower});
         Runtime.Send(new IEventHandle(Resolver, Sender,
             new TEvTabletResolver::TEvNodeProblem(follower.NodeId(), epoch)), 0, true);
         lookup.Stop().Unblock();
@@ -429,14 +458,14 @@ Y_UNIT_TEST_SUITE(TabletState) {
         Runtime.AdvanceCurrentTime(TDuration::Minutes(6));
         auto hide = HideRegisteredFollowers();
         UNIT_ASSERT_UNEQUAL(Resolve(Follower(MissingFollowerId))->Get()->Status, NKikimrProto::OK);
-        auto subscribe = BlockFollowerSubscription();
+        auto subscribe = BlockFollowerSubscriptions({follower});
         CheckDelayedAnnouncementAfterDeath(ready);
     }
 
     Y_UNIT_TEST_F(UndeliveredPipeConnectRetiresDeadSystemActor, TFollowerDiscovery) {
         auto ready = BlockReadyAnnouncements();
-        auto subscribe = BlockFollowerSubscription();
         const auto follower = LaunchFollower(1);
+        auto subscribe = BlockFollowerSubscriptions({follower});
         CheckRegisteredFollower(follower);
         TBlockEvents<TEvTabletPipe::TEvConnect> connect(Runtime, [&](const auto& ev) {
             return ev->GetRecipientRewrite() == follower;
@@ -497,9 +526,9 @@ Y_UNIT_TEST_SUITE(TabletState) {
     }
 
     Y_UNIT_TEST_F(FollowerWatchRetriesTransientFailureWithoutRefreshingLeader, TFollowerDiscovery) {
-        auto subscribe = BlockFollowerSubscription();
-        const auto follower = StartFollower(1);
-        Runtime.WaitFor("first follower subscription", [&]{ return !subscribe.empty(); }, TDuration::Seconds(5));
+        const auto follower = LaunchFollower(1);
+        auto subscribe = BlockFollowerSubscriptions({follower});
+        WaitForReadyFollower(follower);
         DisconnectFollowerWatch(subscribe);
         Runtime.WaitFor("follower subscription retry", [&]{ return !subscribe.empty(); }, TDuration::Seconds(5));
 
@@ -526,9 +555,9 @@ Y_UNIT_TEST_SUITE(TabletState) {
     Y_UNIT_TEST_F(PartialLookupCannotReleaseQueuedLeaderUsingFollowerAnnouncement, TFollowerDiscovery) {
         const auto replica = Runtime.GetLocalServiceId(MakeStateStorageReplicaID(Runtime.GetNodeId(0), 0));
         auto registration = BlockFollowerRegistrations(replica);
-        auto subscribe = BlockFollowerSubscription();
-        const auto follower = StartFollower(1);
-        Runtime.WaitFor("follower subscription", [&]{ return !subscribe.empty(); }, TDuration::Seconds(5));
+        const auto follower = LaunchFollower(1);
+        auto subscribe = BlockFollowerSubscriptions({follower});
+        WaitForReadyFollower(follower);
         DisconnectFollowerWatch(subscribe);
 
         // Both timeouts complete within the five-minute lifetime of the leader's announcement.
@@ -543,9 +572,9 @@ Y_UNIT_TEST_SUITE(TabletState) {
 
     Y_UNIT_TEST_F(UnreachableFollowerSurvivesOmissionFromSuccessfulLookup, TFollowerDiscovery) {
         auto registration = BlockFollowerRegistrations();
-        auto subscribe = BlockFollowerSubscription();
-        const auto follower = StartFollower(1);
-        Runtime.WaitFor("follower subscription", [&]{ return !subscribe.empty(); }, TDuration::Seconds(5));
+        const auto follower = LaunchFollower(1);
+        auto subscribe = BlockFollowerSubscriptions({follower});
+        WaitForReadyFollower(follower);
         DisconnectFollowerWatch(subscribe);
         Runtime.AdvanceCurrentTime(TDuration::Minutes(6));
 
@@ -581,7 +610,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
                 }
             }
         });
-        auto subscribe = BlockFollowerSubscription();
+        auto subscribe = BlockFollowerSubscriptions({actors.begin(), actors.end()});
         UNIT_ASSERT_UNEQUAL(Resolve(Follower(MissingFollowerId))->Get()->Status, NKikimrProto::OK);
         Runtime.WaitFor("subscriptions to all reported followers", [&]{ return subscribe.size() == actors.size(); },
             TDuration::Seconds(5));
@@ -591,19 +620,22 @@ Y_UNIT_TEST_SUITE(TabletState) {
         registrations.Remove();
         UNIT_ASSERT_UNEQUAL(Resolve(Follower(MissingFollowerId))->Get()->Status, NKikimrProto::OK);
 
-        const auto follower = StartFollower(1);
+        subscribe.Stop();
+        const auto follower = LaunchFollower(1);
+        auto followerWatch = BlockFollowerSubscriptions({follower});
+        WaitForReadyFollower(follower);
         UNIT_ASSERT_UNEQUAL(Resolve(Follower(1))->Get()->Status, NKikimrProto::OK);
-        ResumeFollowerWatch(follower, subscribe);
+        ResumeFollowerWatch(follower, followerWatch);
         UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(1))->Get()->Tablet, follower);
     }
 
     Y_UNIT_TEST_F(IdleUnreachableFollowerStopsRetryingAfterDiscoveryExpires, TFollowerDiscovery) {
         const auto laggingReplica = Runtime.GetLocalServiceId(MakeStateStorageReplicaID(Runtime.GetNodeId(0), 0));
         auto registration = BlockFollowerRegistrations(laggingReplica);
-        auto subscribe = BlockFollowerSubscription();
-        const auto follower = StartFollower(1);
+        const auto follower = LaunchFollower(1);
+        auto subscribe = BlockFollowerSubscriptions({follower});
+        WaitForReadyFollower(follower);
         CheckRegisteredFollower(follower);
-        Runtime.WaitFor("follower subscription", [&]{ return !subscribe.empty(); }, TDuration::Seconds(5));
         DisconnectFollowerWatch(subscribe);
         Runtime.WaitFor("follower subscription retry", [&]{ return !subscribe.empty(); }, TDuration::Seconds(5));
 
@@ -807,6 +839,25 @@ Y_UNIT_TEST_SUITE(TabletState) {
         UNIT_ASSERT_VALUES_EQUAL(Resolve(preferFollower)->Get()->Tablet, follower);
     }
 
+    Y_UNIT_TEST_F(AnnouncedFollowerIdSurvivesLegacyRegistration, TFollowerDiscovery) {
+        const auto follower = StartFollower(1);
+        const auto restored = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvRestored>(Sender);
+        auto legacy = Runtime.AddObserver<TEvStateStorage::TEvReplicaInfo>([&](auto& ev) {
+            if (ev->Get()->Record.GetTabletID() == TabletId) {
+                ev->Get()->Record.ClearFollowerInfo();
+            }
+        });
+        CheckRegisteredFollower(follower);
+        ReattachFollower(follower, restored->Get()->Generation);
+        UNIT_ASSERT_UNEQUAL(Resolve(Follower(1))->Get()->Status, NKikimrProto::OK);
+
+        auto omitted = HideRegisteredFollowers();
+        UNIT_ASSERT_UNEQUAL(Resolve(Follower(MissingFollowerId))->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(1))->Get()->Tablet, follower);
+        Runtime.AdvanceCurrentTime(TDuration::Minutes(6));
+        UNIT_ASSERT_UNEQUAL(Resolve(Follower(1))->Get()->Status, NKikimrProto::OK);
+    }
+
     Y_UNIT_TEST_F(ConfirmedFollowerKeepsFreshReattachmentAcrossLookup, TFollowerDiscovery) {
         const auto follower = StartFollower(1);
         const auto restored = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvRestored>(Sender);
@@ -848,8 +899,9 @@ Y_UNIT_TEST_SUITE(TabletState) {
     }
 
     Y_UNIT_TEST_F(LateFollowerSubscriptionSeesPromotion, TFollowerDiscovery) {
-        auto subscribe = BlockFollowerSubscription();
-        const auto follower = StartFollower(1);
+        const auto follower = LaunchFollower(1);
+        auto subscribe = BlockFollowerSubscriptions({follower});
+        WaitForReadyFollower(follower);
         Runtime.WaitFor("follower subscription", [&]{ return !subscribe.empty(); }, TDuration::Seconds(5));
         bool firstLookup = true;
         auto stale = Runtime.AddObserver<TEvStateStorage::TEvInfo>([&](auto& ev) {
@@ -870,8 +922,9 @@ Y_UNIT_TEST_SUITE(TabletState) {
     }
 
     Y_UNIT_TEST_F(FormerLeaderIsIgnoredInStaleFollowerRegistration, TFollowerDiscovery) {
-        auto subscribe = BlockFollowerSubscription();
-        const auto follower = StartFollower(1);
+        const auto follower = LaunchFollower(1);
+        auto subscribe = BlockFollowerSubscriptions({follower});
+        WaitForReadyFollower(follower);
         CheckRegisteredFollower(follower);
         TBlockEvents<TEvStateStorage::TEvReplicaUnregFollower> unreg(Runtime, [&](const auto& ev) {
             return ActorIdFromProto(ev->Get()->Record.GetFollower()) == follower;
@@ -893,8 +946,9 @@ Y_UNIT_TEST_SUITE(TabletState) {
 
     Y_UNIT_TEST_F(PromotedPipeRejectsDelayedFollowerRegistration, TFollowerDiscovery) {
         // Only the pipe observes the new role while the follower subscription is delayed.
-        auto subscribe = BlockFollowerSubscription();
-        const auto follower = StartFollower(1);
+        const auto follower = LaunchFollower(1);
+        auto subscribe = BlockFollowerSubscriptions({follower});
+        WaitForReadyFollower(follower);
         auto lookup = BlockResolverInfo();
         const auto waiting = RequestLookupContaining(lookup, follower);
         PromoteFollower(follower);

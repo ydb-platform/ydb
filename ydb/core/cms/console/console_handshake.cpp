@@ -180,18 +180,17 @@ void TConfigsManager::Handle(TEvBlobStorage::TEvControllerValidateConfigRequest:
     auto mainYamlConfig = ev->Get()->Record.GetYAML();
 
     TUpdateConfigOpContext opCtx;
-    ReplaceMainConfigMetadata(mainYamlConfig, bypassMetadataChecks, opCtx);
-    ValidateMainConfig(opCtx);
+    PrepareMainConfig(mainYamlConfig, bypassMetadataChecks, true, opCtx);
     bool hasForbiddenUnknownFields = !opCtx.UnknownFields.empty() && !ev->Get()->Record.GetAllowUnknownFields();
 
     if (opCtx.Error || hasForbiddenUnknownFields) {
         record.SetStatus(NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigNotValid);
         TStringStream s;
         if (opCtx.Error) {
-            s << *opCtx.Error << (opCtx.UnknownFields.empty() ? "" : " and ");
+            s << *opCtx.Error;
         }
         if (hasForbiddenUnknownFields) {
-            s << "has forbidden unknown fields";
+            s << (opCtx.Error ? " and " : "") << NYaml::ForbiddenUnknownFields;
         }
         record.SetErrorReason(s.Str()); // TODO get warnings back
     } else {

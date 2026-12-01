@@ -427,6 +427,8 @@ def test_dynconfig(ydb_cluster, prepared_test_env, _client_session_pool_with_aut
 
 def test_dynconfig_s3_credentials_round_trip(ydb_cluster, ydb_root, _good_dynconfig):
     settings = {'access_key': 'audit-test-access-key', 'secret_key': AUDIT_TEST_SECRET}
+    redacted_settings = dict.fromkeys(settings, '[REDACTED]')
+    operation = 'REPLACE DYNCONFIG'
     with Driver(DriverConfig(cluster_endpoint(ydb_cluster), ydb_root, auth_token='root@builtin')) as driver:
         driver.wait(timeout=30)
         client = DynamicConfigClient(driver)
@@ -435,16 +437,79 @@ def test_dynconfig_s3_credentials_round_trip(ydb_cluster, ydb_root, _good_dyncon
         config['metadata'].update(cluster=current.cluster, version=current.version)
         config['config']['column_shard_config'] = {'s3_client': settings}
 
-        with CaptureFileOutput(ydb_cluster.config.audit_file_path) as audit:
+        with CaptureFileOutput(ydb_cluster.config.audit_file_path, expected_console_records=(operation, 3)) as audit:
             client.replace_config(yaml.safe_dump(config), dry_run=False, allow_unknown_fields=False)
-            fetched = yaml.safe_load(client.get_config().config)
+            current = client.get_config()
+            fetched = yaml.safe_load(current.config)
+            assert fetched['config']['column_shard_config']['s3_client'] == settings
 
-    assert fetched['config']['column_shard_config']['s3_client'] == settings
+            fetched['metadata']['version'] = current.version
+            fetched['allowed_labels']['audit_test_zone'] = {'type': 'string'}
+            client.replace_config(yaml.safe_dump(fetched), dry_run=False, allow_unknown_fields=False)
+
+            current = client.get_config()
+            fetched = yaml.safe_load(current.config)
+            fetched['metadata']['version'] = current.version
+            commented = {'column_shard_config': fetched['config'].pop('column_shard_config')}
+            commented_lines = ''.join(f'  # {line}\n' for line in yaml.safe_dump(commented).splitlines())
+            commented_config = yaml.safe_dump(fetched).replace('\nconfig:\n', '\nconfig:\n' + commented_lines, 1)
+            client.replace_config(commented_config, dry_run=False, allow_unknown_fields=False)
+
     for credential in settings.values():
         assert credential not in audit.captured
-    assert {(r['status'], r['new_config']) for r in audit.records_for('REPLACE DYNCONFIG')} == {
-        ('SUCCESS', '"[REDACTED]"'),
-    }
+    initial, unrelated_edit, commented_out = audit.records_for(operation, component='console')
+    assert initial['status'] == unrelated_edit['status'] == commented_out['status'] == 'SUCCESS'
+
+    for snapshot in (
+        initial['new_config'],
+        unrelated_edit['old_config'],
+        unrelated_edit['new_config'],
+        commented_out['old_config'],
+    ):
+        document = yaml.safe_load(snapshot)
+        assert document['metadata']['kind'] == 'MainConfig'
+        assert document['config']['yaml_config_enabled'] is True
+        assert document['config']['column_shard_config']['s3_client'] == redacted_settings
+
+    assert 'audit_test_zone' not in yaml.safe_load(unrelated_edit['old_config'])['allowed_labels']
+    assert yaml.safe_load(unrelated_edit['new_config'])['allowed_labels']['audit_test_zone'] == {'type': 'string'}
+    assert yaml.safe_load(commented_out['new_config']) == fetched
+
+
+def test_dynconfig_rejected_s3_credential_alias(ydb_cluster, ydb_root):
+    operation = 'REPLACE DYNCONFIG'
+    with Driver(DriverConfig(cluster_endpoint(ydb_cluster), ydb_root, auth_token='root@builtin')) as driver:
+        driver.wait(timeout=30)
+        client = DynamicConfigClient(driver)
+        current = client.get_config()
+        metadata = {'kind': 'MainConfig', 'cluster': current.cluster, 'version': current.version}
+        config = yaml.safe_dump({'metadata': metadata}) + f'''\
+allowed_labels:
+  zone:
+    type: &label_type {AUDIT_TEST_SECRET}
+config:
+  column_shard_config:
+    s3_client:
+      secret_key: *label_type
+selector_config: []
+'''
+        clean_config = yaml.safe_dump({'metadata': metadata}) + '''\
+allowed_labels: {zone: {type: invalid-label-type}} # operator comment
+config: {}
+'''
+        with CaptureFileOutput(ydb_cluster.config.audit_file_path, expected_console_records=(operation, 2)) as audit:
+            with pytest.raises(ydb.issues.BadRequest) as error:
+                client.replace_config(config, dry_run=False, allow_unknown_fields=False)
+            with pytest.raises(ydb.issues.BadRequest, match='Unsupported label type: invalid-label-type'):
+                client.replace_config(clean_config, dry_run=False, allow_unknown_fields=False)
+
+    record, clean_record = audit.records_for(operation, component='console')
+    assert 'Unsupported label type: invalid-label-type' in clean_record['reason']
+    assert record['status'] == 'ERROR'
+    assert 'Unsupported label type' in record['reason']
+    assert 'Unsupported label type' in str(error.value)
+    assert AUDIT_TEST_SECRET not in audit.captured
+    assert AUDIT_TEST_SECRET not in str(error.value)
 
 
 @pytest.mark.parametrize('config_fixture', ["_bad_dynconfig", "_good_dynconfig"])

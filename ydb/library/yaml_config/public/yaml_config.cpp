@@ -158,7 +158,7 @@ TYamlConfigModel ParseConfig(NFyaml::TDocument& doc) {
             if (auto classIt = ClassMapping.find(type.Scalar()); classIt != ClassMapping.end()) {
                 classType = classIt->second;
             } else {
-                ythrow TYamlConfigEx() << "Unsupported label type: " << type.Scalar();
+                ythrow TUnsupportedLabelType() << "Unsupported label type: " << type.Scalar();
             }
 
             auto label = res.AllowedLabels.try_emplace(

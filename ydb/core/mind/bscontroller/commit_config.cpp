@@ -77,28 +77,17 @@ namespace NKikimr::NBsController {
             }
 
             if (AuditLogInfo) {
-                TStringBuilder oldConfig;
-                if (Self->YamlConfig) {
-                    oldConfig << GetSingleConfigYaml(*Self->YamlConfig);
-                }
-                if (Self->StorageYamlConfig) {
-                    oldConfig << *Self->StorageYamlConfig;
-                }
-
-                TStringBuilder newConfig;
-                if (YamlConfig) {
-                    newConfig << GetSingleConfigYaml(*YamlConfig);
-                }
-                if (StorageYamlConfig && *StorageYamlConfig) {
-                    newConfig << **StorageYamlConfig;
-                }
-
+                const TString empty;
+                const auto& newMainConfig = YamlConfig ? YamlConfig : Self->YamlConfig;
+                const auto& newStorageConfig = StorageYamlConfig ? *StorageYamlConfig : Self->StorageYamlConfig;
                 AuditLogCommitConfigTransaction(
                     /* peer = */ AuditLogInfo->PeerName,
                     /* userSID = */ AuditLogInfo->UserToken.GetUserSID(),
                     /* sanitizedToken = */ AuditLogInfo->UserToken.GetSanitizedToken(),
-                    /* oldConfig = */ oldConfig,
-                    /* newConfig = */ newConfig,
+                    /* oldMainConfig = */ Self->YamlConfig ? GetSingleConfigYaml(*Self->YamlConfig) : empty,
+                    /* oldStorageConfig = */ Self->StorageYamlConfig ? *Self->StorageYamlConfig : empty,
+                    /* newMainConfig = */ newMainConfig ? GetSingleConfigYaml(*newMainConfig) : empty,
+                    /* newStorageConfig = */ newStorageConfig ? *newStorageConfig : empty,
                     /* reason = */ {},
                     /* success = */ true);
             }

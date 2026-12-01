@@ -11,6 +11,7 @@ import os
 import os.path
 import ssl
 from google.protobuf import text_format
+from google.protobuf.message import Message
 from argparse import FileType
 from functools import wraps
 from inspect import signature
@@ -27,6 +28,7 @@ import ydb.core.protos.cms_pb2 as kikimr_cms
 import ydb.public.api.protos.draft.ydb_bridge_pb2 as ydb_bridge
 import ydb.public.api.protos.ydb_bridge_common_pb2 as ydb_bridge_common
 import ydb.public.api.protos.draft.ydb_distributed_storage_pb2 as ydb_distributed_storage
+from ydb.public.api.protos.annotations.sensitive_pb2 import sensitive
 from ydb.public.api.grpc.draft import ydb_bridge_v1_pb2_grpc as bridge_grpc_server
 from ydb.public.api.grpc.draft import ydb_distributed_storage_v1_pb2_grpc as distributed_storage_grpc_server
 from ydb.public.api.grpc.draft import ydb_nbs_v1_pb2_grpc as nbs_grpc_server
@@ -672,13 +674,26 @@ def fetch_storage_state(storage_pools=False, groups=False, vdisks=False, pdisks=
     return result
 
 
+def _clear_sensitive_fields(message):
+    for field, value in message.ListFields():
+        if field.GetOptions().Extensions[sensitive]:
+            message.ClearField(field.name)
+        elif isinstance(value, Message):
+            _clear_sensitive_fields(value)
+        elif field.message_type is not None:
+            children = value.values() if field.message_type.GetOptions().map_entry else value
+            for child in children:
+                if isinstance(child, Message):
+                    _clear_sensitive_fields(child)
+
+
 def _bsc_request_for_display(request):
-    if isinstance(request, kikimr_msgbus.TBlobStorageConfigRequest):
-        result = type(request)()
-        result.CopyFrom(request)
-        result.ClearField('SecurityToken')
-        return result
-    return request
+    if not isinstance(request, (kikimr_bsconfig.TConfigRequest, kikimr_msgbus.TBlobStorageConfigRequest)):
+        return request
+    result = type(request)()
+    result.CopyFrom(request)
+    _clear_sensitive_fields(result)
+    return result
 
 
 def invoke_grpc_bsc_request(request, endpoint=None):
@@ -1555,7 +1570,9 @@ def print_result(format: str, status: str, description: str = None, file=None):
 
 def print_request_result(args, request, response):
     success = is_successful_bsc_response(response)
-    error_reason = 'Request has failed: \n{0}\n{1}\n'.format(_bsc_request_for_display(request), response)
+    error_reason = None
+    if not success:
+        error_reason = 'Request has failed: \n{0}\n{1}\n'.format(_bsc_request_for_display(request), response)
     print_status(args, success, error_reason)
 
 

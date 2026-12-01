@@ -13,6 +13,7 @@
 #include <util/generic/set.h>
 #include <util/stream/null.h>
 #include <util/string/join.h>
+#include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/viewer/protos/viewer.pb.h>
 #include <ydb/core/base/bridge.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
@@ -370,6 +371,81 @@ Y_UNIT_TEST_SUITE(Viewer) {
         void Output(IMonHttpRequest&) override {
         }
     };
+
+    Y_UNIT_TEST(ConfigRedactsS3CredentialsForViewer) {
+        TPortManager ports;
+        auto settings = TServerSettings(ports.GetPort(2134))
+            .SetNodeCount(1)
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+            .SetUseSectorMap(true)
+            .InitKikimrRunConfig();
+        settings.FeatureFlags.SetEnableExtraSidsControlForHttpViewer(true);
+        auto& appConfig = *settings.AppConfig;
+        auto* security = appConfig.MutableDomainsConfig()->MutableSecurityConfig();
+        security->AddAdministrationAllowedSIDs("admin");
+        security->AddMonitoringAllowedSIDs("monitor");
+        security->AddViewerAllowedSIDs("reader");
+
+        const TString yaml = R"(
+config:
+  column_shard_config:
+    s3_client:
+      endpoint: s3.example.org
+      access_key: embedded_access
+      secret_key: embedded_secret
+)";
+        const TString storageYaml = "config:\n  log_config:\n    cluster_name: test_cluster\n";
+        auto* s3 = appConfig.MutableColumnShardConfig()->MutableS3Client();
+        s3->SetEndpoint("s3.example.org");
+        s3->SetAccessKey("typed_access");
+        s3->SetSecretKey("typed_secret");
+        s3->MutableSecretableSecretKey()->MutableValue()->SetData("typed_nested_secret");
+        appConfig.SetStartupConfigYaml(yaml);
+        appConfig.SetClusterYamlConfig(yaml);
+        appConfig.SetStartupStorageYaml(storageYaml);
+        auto* storedYaml = appConfig.MutableStoredConfigYaml();
+        storedYaml->SetMainConfig(storageYaml);
+        storedYaml->SetStorageConfig(yaml);
+        storedYaml->SetStorageConfigVersion(42);
+        storedYaml->SetCompressedStorageConfig("opaque_storage_secret");
+
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        NACLib::TUserToken::TUserTokenInitFields fields;
+        fields.UserSID = "reader";
+        auto token = MakeIntrusive<NACLib::TUserToken>(std::move(fields));
+        token->SaveSerializationInfo();
+
+        TMonPage page("viewer", "title");
+        for (const char* path : {"/config", "/json/config"}) {
+            THttpRequest httpRequest(HTTP_METHOD_GET);
+            TMonService2HttpRequest monRequest(nullptr, &httpRequest, nullptr, &page, path, nullptr);
+            runtime.Send(new IEventHandle(MakeViewerID(0), runtime.AllocateEdgeActor(),
+                new NMon::TEvHttpInfo(monRequest, token->GetSerializedToken())));
+            TAutoPtr<IEventHandle> handle;
+            const auto& answer = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle)->Answer;
+            UNIT_ASSERT_STRING_CONTAINS(answer, "HTTP/1.1 200 ");
+            const auto jsonStart = answer.find("\r\n\r\n");
+            UNIT_ASSERT_UNEQUAL(jsonStart, TString::npos);
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(answer.substr(jsonStart + 4), &json));
+
+            for (const char* secret : {"typed_access", "typed_secret", "typed_nested_secret", "embedded_access", "embedded_secret"}) {
+                UNIT_ASSERT(!answer.Contains(secret));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(json["ColumnShardConfig"]["S3Client"]["Endpoint"].GetStringSafe(), "s3.example.org");
+            UNIT_ASSERT_STRING_CONTAINS(json["StartupConfigYaml"].GetStringSafe(), "s3.example.org");
+            UNIT_ASSERT_STRING_CONTAINS(json["ClusterYamlConfig"].GetStringSafe(), "s3.example.org");
+            UNIT_ASSERT_VALUES_EQUAL(json["StartupStorageYaml"].GetStringSafe(), storageYaml);
+            UNIT_ASSERT_VALUES_EQUAL(json["StoredConfigYaml"]["MainConfig"].GetStringSafe(), storageYaml);
+            UNIT_ASSERT_STRING_CONTAINS(json["StoredConfigYaml"]["StorageConfig"].GetStringSafe(), "s3.example.org");
+            UNIT_ASSERT(json["StoredConfigYaml"].Has("StorageConfigVersion"));
+            UNIT_ASSERT(!json["StoredConfigYaml"].Has("CompressedStorageConfig"));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(appConfig.GetStartupConfigYaml(), yaml);
+        UNIT_ASSERT_VALUES_EQUAL(appConfig.GetColumnShardConfig().GetS3Client().GetSecretKey(), "typed_secret");
+    }
 
     Y_UNIT_TEST(TraceVerbositySetupWithoutActorContext) {
         auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();

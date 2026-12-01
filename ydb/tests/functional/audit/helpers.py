@@ -91,25 +91,46 @@ def parse_audit_line(line):
 
 
 class CaptureFileOutput:
-    def __init__(self, filename):
+    def __init__(self, filename, *, expected_console_records=None):
         self.filename = filename
+        self.expected_console_records = expected_console_records
 
     def __enter__(self):
         self.saved_pos = os.path.getsize(self.filename)
         return self
 
-    def __exit__(self, *exc):
-        # unreliable way to get all due audit records into the file
-        time.sleep(0.1)
+    def _read_capture(self):
         with open(self.filename, 'rb', buffering=0) as f:
             f.seek(self.saved_pos)
-            self.captured = f.read().decode('utf-8')
+            return f.read()
 
-    def records_for(self, operation):
+    def __exit__(self, exc_type, *_):
+        if self.expected_console_records is None or exc_type is not None:
+            time.sleep(0.1)
+            self.captured = self._read_capture().decode('utf-8')
+            return
+
+        operation, count = self.expected_console_records
+
+        def capture_complete_records():
+            captured = self._read_capture()
+            if not captured.endswith(b'\n'):
+                return False
+            self.captured = captured.decode('utf-8')
+            return sum(1 for _ in self.records_for(operation, component='console')) >= count
+
+        yatest.common.wait_for(
+            capture_complete_records,
+            timeout=30,
+            sleep_time=0.1,
+            fail_message=f'Expected {count} Console {operation!r} audit records',
+        )
+
+    def records_for(self, operation, *, component=None):
         for line in self.captured.splitlines():
             record = parse_audit_line(line)
             assert record is not None, line
-            if record.get('operation') == operation:
+            if record.get('operation') == operation and (component is None or record.get('component') == component):
                 yield record
 
 
@@ -209,14 +230,11 @@ class CanonicalCaptureAuditFileOutput:
                         self.read_lines += 1
                     last_read_time = time.time()
 
-    def canonize(self, component=None):
-        content = self.captured
-        if component is not None:
-            content = ''.join(line for line in content.splitlines(keepends=True) if json.loads(line)['component'] == component)
+    def canonize(self):
         return yatest.common.canonical_file(
             local=True,
             universal_lines=True,
-            path=make_test_file_with_content('audit_log.json', content)
+            path=make_test_file_with_content('audit_log.json', self.captured)
         )
 
 

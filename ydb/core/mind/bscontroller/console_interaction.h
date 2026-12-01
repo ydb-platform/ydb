@@ -53,6 +53,7 @@ namespace NKikimr::NBsController {
         std::optional<TAuditLogInfo> AuditLogInfo;
 
         std::optional<TString> PendingYamlConfig;
+        TString ValidationYamlConfig;
         bool AllowUnknownFields = false;
         bool IsDryRun = false;
         std::optional<std::optional<TString>> PendingStorageYamlConfig;

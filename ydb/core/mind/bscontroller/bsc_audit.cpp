@@ -44,14 +44,15 @@ void AuditLogCommitConfigTransaction(
     const TString& peer,
     const TString& userSID,
     const TString& sanitizedToken,
-    const TString& oldConfig,
-    const TString& newConfig,
+    const TString& oldMainConfig,
+    const TString& oldStorageConfig,
+    const TString& newMainConfig,
+    const TString& newStorageConfig,
     const TString& reason,
     bool success)
 {
-    auto peerName = NKikimr::NAddressClassifier::ExtractAddress(peer);
-
     AUDIT_LOG(
+        const auto peerName = NKikimr::NAddressClassifier::ExtractAddress(peer);
         AUDIT_PART("component", COMPONENT_NAME)
         AUDIT_PART("remote_address", (!peerName.empty() ? peerName : EMPTY_VALUE))
         AUDIT_PART("subject", (!userSID.empty() ? userSID : EMPTY_VALUE))
@@ -59,8 +60,8 @@ void AuditLogCommitConfigTransaction(
         AUDIT_PART("status", success ? "SUCCESS" : "ERROR")
         AUDIT_PART("reason", reason, !reason.empty())
         AUDIT_PART("operation", "REPLACE CONFIG")
-        const auto oldConfigForAudit = NYaml::ConfigTextForDiagnostics(oldConfig);
-        const auto newConfigForAudit = NYaml::ConfigTextForDiagnostics(newConfig);
+        const auto oldConfigForAudit = NYaml::ConfigBundleTextForDiagnostics(oldMainConfig, oldStorageConfig);
+        const auto newConfigForAudit = NYaml::ConfigBundleTextForDiagnostics(newMainConfig, newStorageConfig);
         AUDIT_PART("old_config", oldConfigForAudit)
         AUDIT_PART("new_config", newConfigForAudit)
     );

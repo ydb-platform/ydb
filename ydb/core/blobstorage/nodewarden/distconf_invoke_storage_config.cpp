@@ -7,6 +7,7 @@
 #include <ydb/core/mind/bscontroller/bsc.h>
 
 #include <ydb/library/yaml_config/yaml_config.h>
+#include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/library/yaml_config/yaml_config_parser.h>
 #include <ydb/library/yaml_config/yaml_config_compress.h>
 #include <ydb/library/yaml_config/util.h>
@@ -104,7 +105,14 @@ namespace NKikimr::NStorage {
 
                 return std::nullopt;
             } catch (const std::exception& ex) {
-                return TString(ex.what());
+                const bool ignoreComments = !dynamic_cast<const NFyaml::TFyamlEx*>(&ex);
+                if (NYaml::CanReportConfigError(yaml, ignoreComments)) {
+                    return TString(ex.what());
+                }
+                if (dynamic_cast<const NYamlConfig::TUnsupportedLabelType*>(&ex)) {
+                    return TString(NYaml::UnsupportedAllowedLabelType);
+                }
+                return TString("details omitted");
             }
         }
     }
@@ -434,9 +442,17 @@ namespace NKikimr::NStorage {
         bool pileListChanged = false;
 
         try {
+            const auto parseYaml = [&](const TString& yaml, auto&& parse) {
+                try {
+                    return parse();
+                } catch (const std::exception& ex) {
+                    throw TExError() << NYaml::ConfigParseErrorForDiagnostics(yaml, request.GetAllowUnknownFields(),
+                        TStringBuilder() << "Exception while " << state, ex.what());
+                }
+            };
             auto load = [&](const TString& yaml, ui64& version, const char *expectedKind) {
                 state = TStringBuilder() << "loading " << expectedKind << " YAML";
-                NJson::TJsonValue json = NYaml::Yaml2Json(YAML::Load(yaml), true);
+                auto json = parseYaml(yaml, [&] { return NYaml::Yaml2Json(YAML::Load(yaml), true); });
 
                 state = TStringBuilder() << "extracting " << expectedKind << " metadata";
                 if (!json.Has("metadata") || !json["metadata"].IsMap()) {
@@ -449,15 +465,18 @@ namespace NKikimr::NStorage {
                 }
                 version = metadata["version"].GetUIntegerRobust();
                 if (metadata.Has("cluster") && metadata["cluster"] != AppData()->ClusterName) {
-                    throw yexception() << "cluster name mismatch: provided# " << metadata["cluster"]
-                        << " expected# " << AppData()->ClusterName;
+                    TStringBuilder message;
+                    message << "Exception while " << state << ": cluster name mismatch";
+                    if (NYaml::CanReportConfigError(yaml, /*ignoreComments=*/false)) {
+                        message << ": provided# " << metadata["cluster"];
+                    }
+                    throw TExError() << message << " expected# " << AppData()->ClusterName;
                 }
 
                 state = TStringBuilder() << "validating " << expectedKind << " config section";
                 if (!json.Has("config") || !json["config"].IsMap()) {
                     throw yexception() << "missing config section";
                 }
-
                 return json;
             };
 
@@ -484,7 +503,9 @@ namespace NKikimr::NStorage {
                 state = "parsing final config";
 
                 NKikimrConfig::TAppConfig appConfig;
-                NYaml::Parse(*effective, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
+                parseYaml(effective == &storage ? *NewStorageYaml : *NewYaml, [&] {
+                    NYaml::Parse(*effective, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
+                });
 
                 if (TString errorReason; !DeriveStorageConfig(appConfig, &config, &errorReason)) {
                     throw TExError() << "Error while deriving StorageConfig: " << errorReason;
@@ -1150,10 +1171,11 @@ namespace NKikimr::NStorage {
             case NKikimrBlobStorage::TEvControllerValidateConfigResponse::IdPipeServerMismatch:
                 Self->DisconnectFromConsole();
                 Self->ConnectToConsole();
-                throw TExError() << "Console connection race detected: " << record.GetErrorReason();
+                throw TExError() << "Console connection race detected";
 
             case NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigNotValid:
-                throw TExError() << "Console config validation failed: " << record.GetErrorReason();
+                throw TExError() << "Console config validation failed: "
+                    << NYaml::ConsoleValidationErrorForDiagnostics(*NewYaml, record.GetErrorReason());
 
             case NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigIsValid:
                 if (const auto& error = UpdateConfigComposite(ProposedStorageConfig, *NewYaml, record.GetYAML())) {

@@ -92,11 +92,16 @@ public:
                      TString &error);
 
 
-    void ReplaceMainConfigMetadata(const TString &config, bool force, TUpdateConfigOpContext& opCtx);
-    void ValidateMainConfig(TUpdateConfigOpContext& opCtx);
+    void PrepareMainConfig(const TString& config, bool bypassMetadataChecks, bool validate, TUpdateConfigOpContext& opCtx);
+    void PrepareDatabaseConfig(const TString& config, bool force, TUpdateDatabaseConfigOpContext& opCtx);
 
+private:
+    void ReplaceMainConfigMetadata(const TString &config, bool force, TUpdateConfigOpContext& opCtx);
+    void ValidateMainConfig(const TString& config, TUpdateConfigOpContext& opCtx);
     void ReplaceDatabaseConfigMetadata(const TString &config, bool force, TUpdateDatabaseConfigOpContext& opCtx);
-    void ValidateDatabaseConfig(TUpdateDatabaseConfigOpContext& opCtx);
+    void ValidateDatabaseConfig(const TString& config, TUpdateDatabaseConfigOpContext& opCtx);
+
+public:
     bool IsDatabaseConfigSelectorsAllowed(const TString& database) const;
     // Check whether the database attribute enables config types without AllowInDatabaseConfig.
     bool IsAllTypesInDatabaseConfigAllowed(const TString& database) const;

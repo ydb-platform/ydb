@@ -31,6 +31,7 @@
 
 #include <google/protobuf/util/message_differencer.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/bitmap.h>
 #include <util/generic/ptr.h>
 #include <util/string/join.h>
@@ -537,7 +538,15 @@ NKikimrConfig::TAppConfig TConfigsDispatcher::ParseYamlProtoConfig()
         }
     } catch (const yexception& ex) {
         // Never deliver a partially-parsed config; fail loudly instead.
-        Y_ABORT("Failed to parse resolved YAML config into proto: %s", ex.what());
+        // Check the source documents because resolving aliases can copy credentials into other fields.
+        const bool ignoreComments = !dynamic_cast<const NFyaml::TFyamlEx*>(&ex);
+        const auto canUseError = [ignoreComments](const TString& config) {
+            return NYaml::CanReportConfigError(config, ignoreComments);
+        };
+        const bool includeError = canUseError(MainYamlConfig)
+            && (!DatabaseYamlConfig || canUseError(*DatabaseYamlConfig))
+            && AllOf(VolatileYamlConfigs, [&](const auto& entry) { return canUseError(entry.second); });
+        Y_ABORT("Failed to parse resolved YAML config into proto: %s", includeError ? ex.what() : "details omitted");
     }
 
     return newYamlProtoConfig;
@@ -608,7 +617,7 @@ void TConfigsDispatcher::Handle(TEvConsole::TEvConfigNotificationRequest::TPtr &
     auto resp = MakeHolder<TEvConsole::TEvConfigNotificationResponse>(rec);
 
     YDB_LOG_TRACE("Send",
-        {"ev", resp->Record});
+        {"ev", resp->Record.ShortDebugString()});
 
     Send(ev->Sender, resp.Release(), 0, ev->Cookie);
 }
@@ -1184,13 +1193,18 @@ try {
 
     CandidateStartupConfig = appConfig;
     StartupConfigProcessError = false;
-    StartupConfigProcessDiff = false;
     StartupConfigInfo.clear();
     google::protobuf::util::MessageDifferencer md;
     auto fieldComparator = google::protobuf::util::DefaultFieldComparator();
     md.set_field_comparator(&fieldComparator);
-    md.ReportDifferencesToString(&StartupConfigInfo);
     StartupConfigProcessDiff = !md.Compare(BaseConfig, CandidateStartupConfig);
+    if (StartupConfigProcessDiff) {
+        md.ReportDifferencesToString(&StartupConfigInfo);
+        md.Compare(NYaml::AppConfigForDiagnostics(BaseConfig), NYaml::AppConfigForDiagnostics(CandidateStartupConfig));
+        if (StartupConfigInfo.empty()) {
+            StartupConfigInfo = "Redacted config values differ.";
+        }
+    }
     *StartupConfigChanged = StartupConfigProcessDiff ? 1 : 0;
 }
 catch (...) {

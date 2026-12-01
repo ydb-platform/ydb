@@ -3547,6 +3547,75 @@ selector_config: []
         }
     };
 
+    Y_UNIT_TEST(ReplaceConfigParseErrorRedactsCredentialAlias) {
+        TCommitConfirmationFixture fixture;
+        fixture.Start();
+        const auto root = fixture.Root();
+        const TString credential = R"(
+  column_shard_config:
+    s3_client:
+      secret_key: &storage-key diagnostic-secret-key
+)";
+
+        const auto expectError = [&](std::unique_ptr<NStorage::TEvNodeConfigInvokeOnRoot> request,
+                TStringBuf phase, TStringBuf detail) {
+            const auto edge = fixture.Runtime.AllocateEdgeActor(root.NodeId());
+            fixture.Runtime.Send(new IEventHandle(root, edge, request.release()), root.NodeId());
+            const auto response = fixture.Runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge)->Get()->Record;
+            UNIT_ASSERT_C(response.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR,
+                response.DebugString());
+            const auto& reason = response.GetErrorReason();
+            UNIT_ASSERT_STRING_CONTAINS(reason, phase);
+            if (detail) {
+                UNIT_ASSERT_STRING_CONTAINS(reason, detail);
+            }
+            UNIT_ASSERT(!reason.Contains("diagnostic-secret-key"));
+        };
+        for (const bool dedicatedStorage : {false, true}) {
+            auto request = fixture.MakeReplaceRequest(0, "none", credential + "      scheme: *storage-key\n");
+            if (dedicatedStorage) {
+                auto& replace = *request->Record.MutableReplaceStorageConfig();
+                auto storage = replace.GetYAML();
+                const auto kind = storage.find("MainConfig");
+                UNIT_ASSERT(kind != TString::npos);
+                storage.replace(kind, TStringBuf("MainConfig").size(), "StorageConfig");
+                replace.SetYAML(fixture.MakeReplacementYaml());
+                replace.SetStorageYAML(std::move(storage));
+                replace.SetSwitchDedicatedStorageSection(true);
+                replace.SetDedicatedStorageSectionConfigMode(true);
+            }
+            expectError(std::move(request), "Exception while parsing final config", "Invalid string value of JSON enum field");
+        }
+
+        expectError(fixture.MakeReplaceRequest(0, "none", credential + R"(
+      ? *storage-key
+      : first
+      ? *storage-key
+      : second
+)"), "Exception while loading MainConfig YAML", {});
+
+        for (const TString& suffix : {credential, TString("# comment\n")}) {
+            auto request = fixture.MakeReplaceRequest(0, "none", suffix);
+            auto& replace = *request->Record.MutableReplaceStorageConfig();
+            auto yaml = replace.GetYAML();
+            const auto kind = yaml.find("MainConfig");
+            UNIT_ASSERT(kind != TString::npos);
+            yaml.replace(kind, TStringBuf("MainConfig").size(), "StorageConfig");
+            replace.SetYAML(std::move(yaml));
+            expectError(std::move(request), "Exception while extracting MainConfig metadata",
+                "missing or invalid kind provided");
+        }
+
+        auto mismatch = fixture.MakeReplaceRequest(0, "none", credential);
+        auto& replace = *mismatch->Record.MutableReplaceStorageConfig();
+        const TStringBuf yaml = replace.GetYAML();
+        const auto metadataEnd = yaml.find('\n');
+        UNIT_ASSERT(metadataEnd != TStringBuf::npos);
+        replace.SetYAML(TStringBuilder() << yaml.SubStr(metadataEnd + 1)
+            << "metadata: {kind: MainConfig, version: 0, cluster: *storage-key}\n");
+        expectError(std::move(mismatch), "Exception while extracting MainConfig metadata", "cluster name mismatch expected#");
+    }
+
     using TCollectedConfigs = NKikimrBlobStorage::TEvNodeConfigGather::TCollectConfigs;
 
     TCollectedConfigs MakeCollectedConfigs(const NKikimrBlobStorage::TStorageConfig& config,
@@ -4117,7 +4186,9 @@ selector_config: []
         UNIT_ASSERT(!rejected.GetStateStorageConfig().GetRing().GetRing(1).GetIsDisabled());
     }
 
-    void StartZeroGenerationRoot(TCommitConfirmationFixture& fixture) {
+    void StartZeroGenerationRoot(TCommitConfirmationFixture& fixture, const TString& startupYaml =
+            "metadata: {kind: MainConfig, version: 0, cluster: ''}\n"
+            "config: {}\nallowed_labels: {}\nselector_config: []\n") {
         fixture.Config.SetGeneration(0);
         auto *selfManagement = fixture.Config.MutableSelfManagementConfig();
         selfManagement->SetAutomaticBootstrap(false);
@@ -4128,9 +4199,7 @@ selector_config: []
         fixture.State.Metadata.clear();
         fixture.Runtime.Start();
         for (const auto& node : fixture.Config.GetAllNodes()) {
-            fixture.Keepers.push_back(RegisterKeeper(fixture.Runtime, fixture.Config, node.GetNodeId(), fixture.State,
-                "metadata: {kind: MainConfig, version: 0, cluster: ''}\n"
-                "config: {}\nallowed_labels: {}\nselector_config: []\n"));
+            fixture.Keepers.push_back(RegisterKeeper(fixture.Runtime, fixture.Config, node.GetNodeId(), fixture.State, startupYaml));
         }
         UNIT_ASSERT(SimUntil(fixture.Runtime, [&] {
             return FindConvergedRoot(fixture.Runtime, fixture.Keepers) == 1;
@@ -4138,6 +4207,26 @@ selector_config: []
         UNIT_ASSERT(QueryKeeper(fixture.Runtime, fixture.Root()).HasScepter());
         SimUntil(fixture.Runtime, [] { return false; }, TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(QueryKeeper(fixture.Runtime, fixture.Root()).GetQueryConfig().GetConfig().GetGeneration(), 0);
+    }
+
+    Y_UNIT_TEST(BootstrapValidationErrorRedactsCredentialAlias) {
+        for (const bool withCredential : {false, true}) {
+            const TString yaml = TString("metadata: {kind: MainConfig, version: 0, cluster: ''}\n") + (withCredential
+                ? "allowed_labels: {zone: {type: &credential bootstrap-test-secret}}\n"
+                  "config: {column_shard_config: {s3_client: {secret_key: *credential}}}\n"
+                : "allowed_labels: {zone: {type: invalid-label-type}} # Unsupported type\n"
+                  "config: {}\n");
+            TCommitConfirmationFixture fixture(true);
+            StartZeroGenerationRoot(fixture, yaml);
+
+            const auto response = BootstrapCluster(fixture.Runtime, fixture.Root());
+            UNIT_ASSERT_C(response.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR, response.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), "YAML validation failed:");
+            UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), withCredential
+                ? "Unsupported label type in allowed_labels"
+                : "Unsupported label type: invalid-label-type");
+            UNIT_ASSERT(!response.GetErrorReason().Contains("bootstrap-test-secret"));
+        }
     }
 
     Y_UNIT_TEST(SelfHealRefreshStartsAfterQuorumRecovery) {
@@ -10196,6 +10285,7 @@ selector_config: []
 
     void CheckChangedReplaceValidation(EConfigValidationWait wait, bool slowResponses = false) {
         const ui32 nodeCount = slowResponses ? 20 : 3;
+        TStringStream log;
         TCommitConfirmationFixture fixture(true, nodeCount);
         fixture.UseMirror3dcGroup(nodeCount);
         fixture.State.RequiredRootNodeId = 1;
@@ -10216,6 +10306,7 @@ selector_config: []
             }
         }
         auto& runtime = fixture.Runtime;
+        bool rejectConsoleConfig = wait == EConfigValidationWait::ConsoleConfig && !slowResponses;
         TActorId tabletServer;
         TActorId replaceEdge;
         TActorId queryEdge;
@@ -10317,8 +10408,13 @@ selector_config: []
                 response = std::move(result);
             } else if (ev->Type == TEvBlobStorage::TEvControllerValidateConfigRequest::EventType) {
                 auto result = std::make_unique<TEvBlobStorage::TEvControllerValidateConfigResponse>();
-                result->Record.SetStatus(NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigIsValid);
-                result->Record.SetYAML(fixture.MakeReplacementYaml(1, "mirror-3-dc"));
+                if (rejectConsoleConfig) {
+                    result->Record.SetStatus(NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigNotValid);
+                    result->Record.SetErrorReason("Unsupported label type: legacy-console-credential");
+                } else {
+                    result->Record.SetStatus(NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigIsValid);
+                    result->Record.SetYAML(fixture.MakeReplacementYaml(1, "mirror-3-dc"));
+                }
                 response = std::move(result);
                 blockResponse = true;
             } else {
@@ -10339,10 +10435,33 @@ selector_config: []
         };
         fixture.Start();
         CheckDurableConfigConverges(fixture, fixture.Config);
+        if (rejectConsoleConfig) {
+            // Use the logger actor to render the structured fields of the Console response.
+            auto* settings = runtime.LoggerSettings();
+            settings->AllowDrop = false;
+            runtime.SetLogPriority(NKikimrServices::BS_NODE, NActors::NLog::PRI_DEBUG);
+            for (const ui32 nodeId : runtime.GetNodes()) {
+                const auto logger = runtime.Register(new TLoggerActor(settings,
+                    TAutoPtr<TLogBackend>(new TStreamLogBackend(&log)), MakeIntrusive<NMonitoring::TDynamicCounters>()),
+                    nodeId);
+                runtime.RegisterService(settings->LoggerActorId, logger);
+            }
+        }
         replaceEdge = runtime.AllocateEdgeActor(1);
         const TInstant started = runtime.GetClock();
-        auto replace = fixture.MakeReplaceRequest(0, "mirror-3-dc");
-        replace->Record.MutableReplaceStorageConfig()->SetSkipConsoleValidation(wait != EConfigValidationWait::ConsoleConfig);
+        const auto makeReplace = [&] {
+            auto request = fixture.MakeReplaceRequest(0, "mirror-3-dc");
+            auto* replace = request->Record.MutableReplaceStorageConfig();
+            replace->SetSkipConsoleValidation(wait != EConfigValidationWait::ConsoleConfig);
+            if (rejectConsoleConfig) {
+                replace->SetYAML("allowed_labels: {zone: {type: &credential legacy-console-credential}}\n" + replace->GetYAML() + R"(
+  column_shard_config:
+    s3_client: {secret_key: *credential}
+)");
+            }
+            return request;
+        };
+        auto replace = makeReplace();
         runtime.Send(new IEventHandle(fixture.Keepers.front(), replaceEdge, replace.release()), 1);
         if (slowResponses) {
             UNIT_ASSERT(SimUntil(runtime, [&] { return slowReplies == 1; }));
@@ -10418,6 +10537,25 @@ selector_config: []
         ReplayDelayedEvents(runtime, delayedResponses);
         CheckDurableConfigConverges(fixture, fixture.Config);
         UNIT_ASSERT_VALUES_EQUAL(firstResponseCount, 1);
+        if (rejectConsoleConfig) {
+            UNIT_ASSERT_STRING_CONTAINS(log.Str(), "marker=NWDC10 ");
+            UNIT_ASSERT(!log.Str().Contains("legacy-console-credential"));
+            log.Clear();
+
+            auto invalid = makeReplace();
+            const auto edge = runtime.AllocateEdgeActor(1);
+            runtime.Send(new IEventHandle(fixture.Keepers.front(), edge, invalid.release()), 1);
+            const auto response = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge);
+            const auto& result = response->Get()->Record;
+            UNIT_ASSERT_C(result.GetStatus() == TResult::ERROR, result.DebugString());
+            const auto& reason = result.GetErrorReason();
+            UNIT_ASSERT_STRING_CONTAINS(reason, "Unsupported label type in allowed_labels");
+            UNIT_ASSERT(!reason.Contains("legacy-console-credential"));
+            UNIT_ASSERT_STRING_CONTAINS(log.Str(), "marker=NWDC10 ");
+            UNIT_ASSERT_STRING_CONTAINS(log.Str(), "marker=NWDC77 ");
+            UNIT_ASSERT(!log.Str().Contains("legacy-console-credential"));
+            rejectConsoleConfig = false;
+        }
         nextEdge = runtime.AllocateEdgeActor(1);
         auto next = fixture.MakeReplaceRequest(0, "mirror-3-dc");
         next->Record.MutableReplaceStorageConfig()->SetSkipConsoleValidation(wait != EConfigValidationWait::ConsoleConfig);

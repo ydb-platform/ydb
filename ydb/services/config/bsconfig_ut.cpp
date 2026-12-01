@@ -3,7 +3,7 @@
 #include <ydb/library/yaml_config/public/yaml_config.h>
 
 #include <ydb/core/protos/config.pb.h>
-#include <ydb/core/grpc_services/grpc_helper.h>
+#include <ydb/core/grpc_services/config_response_printer.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -30,15 +30,21 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <library/cpp/logger/backend.h>
+#include <library/cpp/logger/stream.h>
 
 #include <grpcpp/client_context.h>
 #include <grpcpp/create_channel.h>
 
 #include <util/string/builder.h>
 #include <util/string/printf.h>
+#include <util/string/split.h>
 #include <util/system/thread.h>
 
+#include <algorithm>
 #include <functional>
+#include <memory>
+#include <string>
+#include <vector>
 
 #define UNIT_ASSERT_CHECK_STATUS(got, exp) \
     UNIT_ASSERT_C(got.status() == exp, "exp# " << Ydb::StatusIds::StatusCode_Name(exp) \
@@ -106,7 +112,8 @@ public:
     TBasicKikimrWithGrpcAndRootSchema(
             NKikimrConfig::TAppConfig appConfig = {},
             TAutoPtr<TLogBackend> logBackend = {},
-            bool useRealThreads = true)
+            bool useRealThreads = true,
+            std::shared_ptr<std::vector<std::string>> auditLines = {})
     {
         ui16 port = PortManager.GetPort(2134);
         ui16 grpc = PortManager.GetPort(2135);
@@ -115,6 +122,7 @@ public:
         ServerSettings->SetLogBackend(logBackend);
         ServerSettings->SetDomainName("Root");
         ServerSettings->SetUseRealThreads(useRealThreads);
+        ServerSettings->SetAuditLogBackendLines(std::move(auditLines));
         ServerSettings->SetDynamicNodeCount(1);
         if (TestSettings::PrecreatePools) {
             ServerSettings->AddStoragePool("ssd");
@@ -246,6 +254,30 @@ Y_UNIT_TEST_SUITE(ConfigGRPCService) {
         UNIT_ASSERT_VALUES_EQUAL(actual.config(0).config(), "secret_key: fetch-config-secret");
     }
 
+    Y_UNIT_TEST(ConfigIssueDiagnosticResponse) {
+        Ydb::DynamicConfig::ResolveAllConfigResponse response;
+        auto* operation = response.mutable_operation();
+        operation->set_ready(true);
+        operation->set_status(Ydb::StatusIds::BAD_REQUEST);
+        auto* issue = operation->add_issues();
+        issue->set_message("Unsupported label type: config-secret");
+        issue->set_issue_code(123);
+        issue->set_severity(1);
+        issue->add_issues()->set_message("Invalid enum value: nested-secret");
+        const auto original = response.SerializeAsString();
+
+        TConfigOperationResponsePrinter<Ydb::DynamicConfig::ResolveAllConfigResponse> printer;
+        printer.SetSingleLineMode(true);
+        TString printed;
+        UNIT_ASSERT(printer.PrintToString(response, &printed));
+        UNIT_ASSERT_STRING_CONTAINS(printed, "status: BAD_REQUEST");
+        UNIT_ASSERT_STRING_CONTAINS(printed, "issue_code: 123");
+        UNIT_ASSERT_STRING_CONTAINS(printed, "severity: 1");
+        UNIT_ASSERT(!printed.Contains("config-secret"));
+        UNIT_ASSERT(!printed.Contains("nested-secret"));
+        UNIT_ASSERT_VALUES_EQUAL(response.SerializeAsString(), original);
+    }
+
     template <typename TCtx>
     void AdjustCtxForDB(TCtx &ctx) {
         ctx.AddMetadata(NYdb::YDB_AUTH_TICKET_HEADER, "root@builtin");
@@ -326,11 +358,22 @@ config:
         grpc::ClientContext context;
         AdjustCtxForDB(context);
 
-        stub->ReplaceConfig(&context, request, &response);
-        UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::SUCCESS);
+        auto replace = [&] {
+            const auto status = stub->ReplaceConfig(&context, request, &response);
+            UNIT_ASSERT_C(status.ok(), status.error_message());
+            UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::SUCCESS);
+        };
+        auto& runtime = *server->GetRuntime();
+        auto isConfigV2 = [&] { return runtime.GetAppData(0).FeatureFlags.GetSwitchToConfigV2(); };
+        if (!runtime.IsRealThreads()) {
+            Dispatched(runtime, replace);
+            runtime.WaitFor("SwitchToConfigV2 to be applied on the gRPC node", isConfigV2, TDuration::Seconds(10));
+            return;
+        }
 
+        replace();
         const auto deadline = TInstant::Now() + TDuration::Seconds(10);
-        while (!server->GetRuntime()->GetAppData(0).FeatureFlags.GetSwitchToConfigV2()) {
+        while (!isConfigV2()) {
             UNIT_ASSERT_C(TInstant::Now() < deadline,
                 "SwitchToConfigV2 was not applied on the gRPC node");
             Sleep(TDuration::MilliSeconds(10));
@@ -461,6 +504,176 @@ config:
         });
         UNIT_ASSERT(forwardedYaml);
         UNIT_ASSERT_VALUES_EQUAL(*forwardedYaml, yaml);
+    }
+
+    // BSC parses the main YAML with the hosts of the cluster, so each YAML of these tests has the host of the test node.
+    // Its drive keeps the type of the static PDisk, ROT: a new type changes the device type of the static group without
+    // a new generation of the group, and BSC sends the group to the cache of distconf anew when it restarts.
+    TString HostsYaml(TTestActorRuntime& runtime) {
+        return Sprintf(R"(  host_configs:
+  - host_config_id: 1
+    drive:
+    - path: %s
+      type: ROT
+  hosts:
+  - host: ::1
+    port: 12001
+    host_config_id: 1
+)", (runtime.GetTempDir() + "pdisk_1.dat").c_str());
+    }
+
+    Y_UNIT_TEST(BscConfigDiagnostics) {
+        NKikimr::TTestActorRuntimeBase::ResetFirstNodeId();
+
+        TStringStream log;
+        auto auditLines = std::make_shared<std::vector<std::string>>();
+        TKikimrWithGrpcAndRootSchema server({}, new TStreamLogBackend(&log), false, auditLines);
+        EnableConfigV2(&server);
+        auto& runtime = *server.GetRuntime();
+        auto& channel = server.GetChannel();
+        const TString storageSettings = HostsYaml(runtime);
+        const auto makeMain = [&storageSettings](ui32 version) {
+            return Sprintf(R"(
+metadata: {kind: MainConfig, cluster: "", version: %u}
+config:
+  feature_flags:
+    switch_to_config_v2: true
+)", version) + storageSettings;
+        };
+        const auto checkSuccess = [](const auto& resp) {
+            UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS);
+        };
+        const auto expectConsoleError = [&](const TString& config, TStringBuf detail) {
+            ReplaceConfig(channel, config, std::nullopt, std::nullopt, false, false, [&](const auto& resp) {
+                UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::INTERNAL_ERROR);
+                UNIT_ASSERT_VALUES_EQUAL(resp.operation().issues_size(), 1);
+                const auto& issue = resp.operation().issues(0).message();
+                UNIT_ASSERT_STRING_CONTAINS(issue, "ConsoleInvalidConfig");
+                UNIT_ASSERT_STRING_CONTAINS(issue, detail);
+                UNIT_ASSERT(!issue.Contains("console-validation-credential"));
+            });
+        };
+        const TString withCredential = "allowed_labels: {zone: {type: &credential console-validation-credential}}\n"
+            + makeMain(1) + "  column_shard_config:\n    s3_client:\n      secret_key: *credential\n";
+        Dispatched(runtime, [&] {
+            expectConsoleError(makeMain(1) + "allowed_labels: {zone: {type: invalid-label-type}}\n",
+                "Unsupported label type: invalid-label-type");
+            expectConsoleError(withCredential, "Unsupported label type in allowed_labels");
+        });
+
+        std::unique_ptr<IEventHandle> lateReply;
+        auto legacyConsole = runtime.AddObserver<TEvBlobStorage::TEvControllerValidateConfigResponse>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            UNIT_ASSERT(record.GetStatus() == NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigNotValid);
+            record.SetErrorReason("Unsupported label type: console-validation-credential");
+            auto duplicate = std::make_unique<TEvBlobStorage::TEvControllerValidateConfigResponse>();
+            duplicate->Record.CopyFrom(record);
+            lateReply = std::make_unique<IEventHandle>(ev->GetRecipientRewrite(), ev->Sender, duplicate.release(), 0, ev->Cookie);
+        });
+        Dispatched(runtime, [&] {
+            expectConsoleError(withCredential, "Unsupported label type in allowed_labels");
+        });
+        legacyConsole.Remove();
+        UNIT_ASSERT(lateReply);
+        runtime.Send(lateReply.release());
+        runtime.WaitFor("the late Console validation reply", [&] { return log.Str().Contains("BSC56"); }, TDuration::Seconds(10));
+        UNIT_ASSERT(!log.Str().Contains("console-validation-credential"));
+
+        Dispatched(runtime, [&] {
+            ReplaceConfig(channel, makeMain(1), std::nullopt, std::nullopt, false, false, checkSuccess);
+        });
+
+        // A newer configuration from Console can have been force-set without schema validation.
+        auto proposal = std::make_unique<TEvBlobStorage::TEvControllerProposeConfigResponse>();
+        proposal->Record.SetStatus(NKikimrBlobStorage::TEvControllerProposeConfigResponse::UnexpectedConfig);
+        proposal->Record.SetProposedConfigVersion(1);
+        proposal->Record.SetConsoleConfigVersion(3);
+        proposal->Record.SetYAML(R"(
+metadata: {kind: MainConfig, cluster: "", version: 3}
+defaults: {storage_key: &storage-key stored-example-value}
+config:
+  column_shard_config:
+    s3_client: {secret_key: *storage-key, scheme: unsupported-scheme}
+)");
+        runtime.SendToPipe(MakeBSControllerID(), runtime.AllocateEdgeActor(), proposal.release());
+        runtime.WaitFor("the stored configuration parse error", [&] { return log.Str().Contains("BSC26"); },
+            TDuration::Seconds(10));
+        for (const auto& line : StringSplitter(log.Str()).Split('\n')) {
+            if (const auto record = line.Token(); record.Contains("BSC26")) {
+                UNIT_ASSERT_STRING_CONTAINS(record, "failed to parse YAML config");
+                UNIT_ASSERT_STRING_CONTAINS(record, "[REDACTED]");
+                UNIT_ASSERT(!record.Contains("unsupported-scheme"));
+                UNIT_ASSERT(!record.Contains("stored-example-value"));
+            }
+        }
+
+        const TString storageS3 = R"(
+metadata: {kind: StorageConfig, cluster: "", version: 0}
+config:
+  column_shard_config:
+    s3_client:
+      bucket: retained-storage-bucket
+      access_key: diagnostic-access-key
+      secret_key: &storage-key diagnostic-secret-key
+)";
+        const auto storageConfig = storageS3 + storageSettings;
+        Dispatched(runtime, [&] {
+            const auto expectError = [&](const TString& invalidStorage, TStringBuf category, TStringBuf detail) {
+                ReplaceConfig(channel, makeMain(2), invalidStorage, true, true, true, [&](const auto& resp) {
+                    UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::INTERNAL_ERROR);
+                    UNIT_ASSERT_VALUES_EQUAL(resp.operation().issues_size(), 1);
+                    const auto& issue = resp.operation().issues(0).message();
+                    UNIT_ASSERT_STRING_CONTAINS(issue, category);
+                    UNIT_ASSERT_STRING_CONTAINS(issue, detail);
+                    UNIT_ASSERT(!issue.Contains("diagnostic-access-key"));
+                    UNIT_ASSERT(!issue.Contains("diagnostic-secret-key"));
+                });
+            };
+            expectError(storageConfig + "  unknown_storage_option: true\n", "failed to parse YAML config", "unknown_storage_option");
+            expectError(storageS3 + "      scheme: *storage-key\n" + storageSettings,
+                "failed to parse YAML config", "Invalid string value of JSON enum field");
+
+            auto mismatchedStorage = storageConfig;
+            const TStringBuf cluster = "cluster: \"\"";
+            const auto clusterPos = mismatchedStorage.find(cluster);
+            UNIT_ASSERT(clusterPos != TString::npos);
+            mismatchedStorage.replace(clusterPos, cluster.size(), "cluster: diagnostic-secret-key");
+            expectError(mismatchedStorage, "storage YAML config cluster name mismatch", "expected#");
+            expectError("metadata: {kind: StorageConfig, cluster: another-cluster, version: 0}\nconfig: {}\n",
+                "storage YAML config cluster name mismatch", "another-cluster");
+
+            ReplaceConfig(channel, makeMain(2), storageConfig, true, true, false, checkSuccess);
+            ReplaceConfig(channel, makeMain(3) + "allowed_labels: {audit_test_zone: {type: string}}\n",
+                std::nullopt, std::nullopt, true, false, checkSuccess);
+        });
+
+        const auto findAuditRecord = [&] {
+            return std::find_if(auditLines->begin(), auditLines->end(), [](const auto& line) {
+                const TStringBuf text(line);
+                return text.Contains("component=bsc,") && text.Contains("audit_test_zone");
+            });
+        };
+        runtime.WaitFor("the BSC audit record for the main-only replacement", [&] {
+            return findAuditRecord() != auditLines->end();
+        }, TDuration::Seconds(10));
+        const TStringBuf audit(*findAuditRecord());
+        const auto start = audit.find("new_config=");
+        const auto end = audit.find(", old_config=", start);
+        UNIT_ASSERT(start != std::string::npos && end != std::string::npos);
+        const auto newConfig = audit.SubString(start, end - start);
+        UNIT_ASSERT_STRING_CONTAINS(newConfig, "audit_test_zone");
+        UNIT_ASSERT_STRING_CONTAINS(newConfig, "retained-storage-bucket");
+        UNIT_ASSERT_STRING_CONTAINS(newConfig, "[REDACTED]");
+        UNIT_ASSERT(!audit.Contains("diagnostic-access-key"));
+        UNIT_ASSERT(!audit.Contains("diagnostic-secret-key"));
+
+        const auto sender = runtime.AllocateEdgeActor();
+        auto fetch = std::make_unique<TEvBlobStorage::TEvControllerFetchConfigRequest>();
+        fetch->Record.SetDedicatedStorageSection(true);
+        runtime.SendToPipe(MakeBSControllerID(), sender, fetch.release());
+        const auto response = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerFetchConfigResponse>(sender);
+        UNIT_ASSERT_C(!response->Get()->Record.HasErrorReason(), response->Get()->Record.GetErrorReason());
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStorageYaml(), storageConfig);
     }
 
     Y_UNIT_TEST(ReplaceConfigRejectsInvalidConfigSection) {
@@ -1093,22 +1306,6 @@ config:
 // replacements of the configuration overlapping with each other and with the replies of Console
 Y_UNIT_TEST_SUITE(ConfigGRPCServiceReplaceRaces) {
     using namespace NTestSuiteConfigGRPCService;
-
-    // BSC parses the main YAML with the hosts of the cluster, so each YAML of these tests has the host of the test node.
-    // Its drive keeps the type of the static PDisk, ROT: a new type changes the device type of the static group without
-    // a new generation of the group, and BSC sends the group to the cache of distconf anew when it restarts.
-    TString HostsYaml(TTestActorRuntime& runtime) {
-        return Sprintf(R"(  host_configs:
-  - host_config_id: 1
-    drive:
-    - path: %s
-      type: ROT
-  hosts:
-  - host: ::1
-    port: 12001
-    host_config_id: 1
-)", (runtime.GetTempDir() + "pdisk_1.dat").c_str());
-    }
 
     // dispatches events until the condition holds
     void WaitFor(TTestActorRuntime& runtime, std::function<bool()> condition) {

@@ -976,7 +976,7 @@ void TConfigsProvider::Handle(TEvConsole::TEvCheckConfigUpdatesRequest::TPtr &ev
     }
 
     YDB_LOG_TRACE_CTX(ctx, "Send",
-        {"ev", response->Record});
+        {"ev", response->Record.ShortDebugString()});
 
     ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
@@ -1115,7 +1115,7 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetConfigSubscriptionRequest::TPtr 
     }
 
     YDB_LOG_TRACE_CTX(ctx, "Send",
-        {"ev", resp->Record});
+        {"ev", resp->Record.ShortDebugString()});
 
     ctx.Send(ev->Sender, resp.Release(), 0, ev->Cookie);
 }
@@ -1266,7 +1266,7 @@ void TConfigsProvider::Handle(TEvConsole::TEvListConfigSubscriptionsRequest::TPt
     }
 
     YDB_LOG_TRACE_CTX(ctx, "Send",
-        {"ev", response->Record});
+        {"ev", response->Record.ShortDebugString()});
 
     ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
@@ -1344,7 +1344,7 @@ void TConfigsProvider::Handle(TEvPrivate::TEvUpdateConfigs::TPtr &ev, const TAct
     auto &event = ev->Get()->Event;
     if (event) {
         YDB_LOG_TRACE_CTX(ctx, "Send",
-            {"ev", event->ToString()});
+            {"ev", ev->ToString()});
         ctx.Send(event.Release());
     }
 

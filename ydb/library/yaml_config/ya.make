@@ -13,6 +13,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/libfyaml
     contrib/libs/openssl
     contrib/libs/protobuf
     library/cpp/protobuf/json
@@ -25,6 +26,7 @@ PEERDIR(
     ydb/core/protos/out
     ydb/library/actors/core
     ydb/library/fyamlcpp
+    ydb/library/protobuf_printer
     ydb/library/yaml_config/protos
     ydb/library/yaml_config/public
     ydb/library/yaml_json

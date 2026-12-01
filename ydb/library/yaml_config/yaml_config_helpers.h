@@ -17,6 +17,10 @@
 #include <memory>
 #include <span>
 
+namespace NKikimrConfig {
+class TAppConfig;
+}
+
 namespace NKikimr::NYaml {
 
 NJson::TJsonValue* Traverse(NJson::TJsonValue& json, const TStringBuf& path, TString* lastName = nullptr);
@@ -43,8 +47,23 @@ void IterateMut(NJson::TJsonValue& json, const TStringBuf& path, std::function<v
 
 ui64 GetConfigHash(const TString& config);
 
-// Suppress the entire document when it contains S3 credentials, including copies under YAML anchors.
+// Hide S3 credential values and YAML comments in configuration diagnostics.
 TString ConfigTextForDiagnostics(const TString& config);
+// Set ignoreComments when the error cannot include YAML comments.
+bool CanReportConfigError(const TString& config, bool ignoreComments);
+TString ConfigBundleTextForDiagnostics(const TString& mainConfig, const TString& storageConfig);
+TString ConfigParseErrorForDiagnostics(const TString& config, bool allowUnknownFields, TStringBuf prefix, TStringBuf error);
+TString ConfigParseErrorForDiagnostics(const TString& config, const TString& diagnosticConfig,
+    bool allowUnknownFields, TStringBuf prefix, TStringBuf error);
+
+NKikimrConfig::TAppConfig AppConfigForDiagnostics(const NKikimrConfig::TAppConfig& appConfig);
+
+inline constexpr TStringBuf InvalidMainConfigMetadata = "Invalid MainConfig metadata";
+inline constexpr TStringBuf MainConfigValidationFailed = "MainConfig validation failed";
+inline constexpr TStringBuf UnsupportedAllowedLabelType = "Unsupported label type in allowed_labels";
+inline constexpr TStringBuf ForbiddenUnknownFields = "has forbidden unknown fields";
+
+TString ConsoleValidationErrorForDiagnostics(const TString& config, TStringBuf error);
 
 // Default Nkikimr::NConfig::TOpaqueConfigParser implementation template.
 // Parses YAML string into template-parameter specified proto message.

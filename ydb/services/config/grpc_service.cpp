@@ -1,5 +1,6 @@
 #include "grpc_service.h"
 
+#include <ydb/core/grpc_services/config_response_printer.h>
 #include <ydb/core/grpc_services/grpc_helper.h>
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/grpc_services/service_config.h>
@@ -45,10 +46,13 @@ void TConfigGRpcService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
         GRpcRequestProxyId_,                               \
         CQ_,                                               \
         nullptr,                                           \
-        nullptr)
+        nullptr,                                           \
+        TSecurityTextFormatPrinter<methodName##Request>,   \
+        TConfigOperationResponsePrinter<methodName##Response>)
 
     SETUP_METHOD(ReplaceConfig, DoReplaceConfig, RLMODE(Rps), CONFIG_REPLACECONFIG, config,
-        TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin), EEmptyDatabaseMode::EmptyDatabaseAllowed);
+        TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin), EEmptyDatabaseMode::EmptyDatabaseAllowed,
+        TSecurityTextFormatPrinter<ReplaceConfigRequest>, TConfigOperationResponsePrinter<ReplaceConfigResponse>);
     SETUP_METHOD(FetchConfig, DoFetchConfig, RLMODE(Rps), CONFIG_FETCHCONFIG, config,
         TAuditMode::NonModifying(), EEmptyDatabaseMode::EmptyDatabaseAllowed,
         TSecurityTextFormatPrinter<FetchConfigRequest>, TConfigOperationResponsePrinter<FetchConfigResponse>);

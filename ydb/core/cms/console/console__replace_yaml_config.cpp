@@ -134,10 +134,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         TUpdateConfigOpContext opCtx;
-        Self->ReplaceMainConfigMetadata(Config, Force, opCtx);
-        if (!Force) {
-            Self->ValidateMainConfig(opCtx);
-        }
+        Self->PrepareMainConfig(Config, Force, !Force, opCtx);
 
         bool hasForbiddenUnknown = !opCtx.UnknownFields.empty() && !AllowUnknownFields;
         if (opCtx.Error) {
@@ -291,10 +288,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         TUpdateDatabaseConfigOpContext opCtx;
-        Self->ReplaceDatabaseConfigMetadata(Config, Force, opCtx);
-        if (!Force) {
-            Self->ValidateDatabaseConfig(opCtx);
-        }
+        Self->PrepareDatabaseConfig(Config, Force, opCtx);
 
         bool hasForbiddenUnknown = !opCtx.UnknownFields.empty() && !AllowUnknownFields;
         if (opCtx.Error) {

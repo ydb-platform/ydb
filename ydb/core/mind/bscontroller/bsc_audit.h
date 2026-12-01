@@ -24,8 +24,10 @@ void AuditLogCommitConfigTransaction(
     const TString& peer,
     const TString& userSID,
     const TString& sanitizedToken,
-    const TString& oldConfig,
-    const TString& newConfig,
+    const TString& oldMainConfig,
+    const TString& oldStorageConfig,
+    const TString& newMainConfig,
+    const TString& newStorageConfig,
     const TString& reason,
     bool success);
 

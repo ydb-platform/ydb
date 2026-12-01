@@ -22,6 +22,7 @@
 namespace NKikimr::NYamlConfig {
 
 struct TYamlConfigEx : public yexception {};
+struct TUnsupportedLabelType : public TYamlConfigEx {};
 
 using TDocumentConfig = std::pair<NFyaml::TDocument, NFyaml::TNodeRef>;
 

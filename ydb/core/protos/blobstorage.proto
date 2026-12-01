@@ -1596,7 +1596,7 @@ message TEvControllerValidateConfigResponse {
     }
     optional EStatus Status = 1;
     optional string YAML = 2 [(Ydb.sensitive) = true, debug_redact = true];
-    optional string ErrorReason = 3;
+    optional string ErrorReason = 3 [(Ydb.sensitive) = true, debug_redact = true];
 }
 
 message TEvControllerShredRequest {

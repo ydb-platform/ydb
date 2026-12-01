@@ -1160,6 +1160,10 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
     if (!Inited || !WaitingResponse.empty()) {
         return;
     }
+    if (!MirroringEnabled(TabletConfig)) {
+        ReplicationSchemaChangedQueue.clear();
+        return;
+    }
     if (PartitionsScaleManager && PartitionsScaleManager->IsRequestInflight()) {
         return;
     }

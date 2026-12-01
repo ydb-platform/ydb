@@ -269,8 +269,12 @@ struct TTabletPreparationParameters {
     std::optional<uint32_t> metricsLevel;
     std::optional<TString> monitoringProjectId;
     bool AddDefaultConsumer{true};
+<<<<<<< HEAD
     ui32 readSpeed{0};
     ui32 readSpeedInMessages{0};
+=======
+    bool MirrorConsumerOffsets{false};
+>>>>>>> 92f62ea7319 ([KIKIMR-27673] [3/7] Reject writes and consumer offsets from a stopped mirrorer (#61428))
 };
 
 struct TConsumerPreparationParameters {

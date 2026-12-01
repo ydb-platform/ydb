@@ -258,9 +258,97 @@ void PQTabletPrepare(const TTabletPreparationParameters& parameters,
     for (i32 retriesLeft = 2; retriesLeft > 0; --retriesLeft) {
         try {
             runtime.ResetScheduledCount();
+<<<<<<< HEAD
             SendPQTabletConfig(runtime, tabletId, edge, tabletConfig, txId, planStep);
             configApplied = true;
             break;
+=======
+
+            auto request = MakeHolder<TEvPersQueue::TEvUpdateConfigBuilder>();
+            for (ui32 i = 0; i < parameters.partitions; ++i) {
+                request->Record.MutableTabletConfig()->AddPartitionIds(i);
+            }
+            request->Record.MutableTabletConfig()->SetCacheSize(10_MB);
+            request->Record.SetTxId(12345);
+            auto* tabletConfig = request->Record.MutableTabletConfig();
+            if (runtime.GetAppData().PQConfig.GetTopicsAreFirstClassCitizen()) {
+                tabletConfig->SetTopicName("topic");
+                tabletConfig->SetTopicPath(runtime.GetAppData().PQConfig.GetDatabase() + "/topic");
+                tabletConfig->SetYcCloudId(parameters.cloudId);
+                tabletConfig->SetYcFolderId(parameters.folderId);
+                tabletConfig->SetYdbDatabaseId(parameters.databaseId);
+                tabletConfig->SetYdbDatabasePath(parameters.databasePath);
+                tabletConfig->SetFederationAccount(parameters.account);
+            } else {
+                tabletConfig->SetTopicName("rt3.dc1--asdfgs--topic");
+                tabletConfig->SetTopicPath("/Root/PQ/rt3.dc1--asdfgs--topic");
+            }
+            tabletConfig->SetTopic("topic");
+            tabletConfig->SetVersion(version);
+            tabletConfig->SetLocalDC(parameters.localDC);
+            if (parameters.AddDefaultConsumer) {
+                auto* consumer = tabletConfig->AddConsumers();
+                consumer->SetName("user");
+                consumer->SetReadFromTimestampsMs(parameters.readFromTimestampsMs);
+            }
+            tabletConfig->SetMeteringMode(parameters.meteringMode);
+            auto partitionConfig = tabletConfig->MutablePartitionConfig();
+            if (parameters.MirrorConsumerOffsets) {
+                partitionConfig->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+            }
+            if (parameters.writeSpeed > 0) {
+                partitionConfig->SetWriteSpeedInBytesPerSecond(parameters.writeSpeed);
+                partitionConfig->SetBurstSize(parameters.writeSpeed);
+            }
+
+            partitionConfig->SetMaxCountInPartition(parameters.maxCountInPartition);
+            partitionConfig->SetMaxSizeInPartition(parameters.maxSizeInPartition);
+            if (parameters.storageLimitBytes > 0) {
+                partitionConfig->SetStorageLimitBytes(parameters.storageLimitBytes);
+            } else {
+                partitionConfig->SetLifetimeSeconds(parameters.deleteTime);
+            }
+            partitionConfig->SetSourceIdLifetimeSeconds(TDuration::Hours(1).Seconds());
+            if (parameters.sidMaxCount > 0)
+                partitionConfig->SetSourceIdMaxCounts(parameters.sidMaxCount);
+            partitionConfig->SetMaxWriteInflightSize(90'000'000);
+            partitionConfig->SetLowWatermark(parameters.lowWatermark);
+
+            if (parameters.enableCompactificationByKey) {
+                tabletConfig->SetEnableCompactification(true);
+            }
+
+            if (parameters.metricsLevel) {
+                tabletConfig->SetMetricsLevel(static_cast<decltype(tabletConfig->GetMetricsLevel())>(*parameters.metricsLevel));
+            }
+
+            if (parameters.monitoringProjectId) {
+                tabletConfig->SetMonitoringProjectId(*parameters.monitoringProjectId);
+            }
+
+            for (const auto& u : users) {
+                auto* consumer = tabletConfig->AddConsumers();
+                consumer->SetName(u.Name);
+                consumer->SetImportant(u.Important);
+                if (u.MonitoringProjectId.has_value()) {
+                    consumer->SetMonitoringProjectId(*u.MonitoringProjectId);
+                }
+                if (u.MetricsLevel.has_value()) {
+                    consumer->SetMetricsLevel(*u.MetricsLevel);
+                }
+            }
+
+            runtime.SendToPipe(tabletId, edge, request.Release(), 0, GetPipeConfigWithRetries());
+            TEvPersQueue::TEvUpdateConfigResponse* result =
+                runtime.GrabEdgeEvent<TEvPersQueue::TEvUpdateConfigResponse>(handle);
+
+            UNIT_ASSERT(result);
+            auto& rec = result->Record;
+            UNIT_ASSERT(rec.HasStatus() && rec.GetStatus() == NKikimrPQ::OK);
+            UNIT_ASSERT(rec.HasTxId() && rec.GetTxId() == 12345);
+            UNIT_ASSERT(rec.HasOrigin() && result->GetOrigin() == tabletId);
+            retriesLeft = 0;
+>>>>>>> 92f62ea7319 ([KIKIMR-27673] [3/7] Reject writes and consumer offsets from a stopped mirrorer (#61428))
         } catch (NActors::TSchedulingLimitReachedException) {
             DropPendingPqConfigReplies(runtime, edge);
             txId = nextRetryTxId++;

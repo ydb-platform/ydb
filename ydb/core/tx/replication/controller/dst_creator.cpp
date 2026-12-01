@@ -334,7 +334,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         const auto description = result.GetTableDescription();
         const auto& sourceTable = NYdb::TProtoAccessor::GetProto(description);
         if (Kind == TReplication::ETargetKind::Table
-            && AppData()->FeatureFlags.GetEnableFulltextIndexReplication())
+            && AppData()->FeatureFlags.GetEnableChangeFeedDrivenIndexBuilds())
         {
             const auto pendingIndexes = GetBuildingFulltextIndexes(sourceTable);
             if (!pendingIndexes.empty()) {

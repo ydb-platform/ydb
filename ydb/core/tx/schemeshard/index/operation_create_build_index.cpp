@@ -115,7 +115,7 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     auto tableInfo = context.SS->Tables.at(table.Base()->PathId);
     const bool forReplication = op.GetForReplication();
     const auto& flags = AppData()->FeatureFlags;
-    const bool fulltextReplication = flags.GetEnableFulltextIndexReplication()
+    const bool fulltextReplication = flags.GetEnableChangeFeedDrivenIndexBuilds()
         && flags.GetEnableCompactFulltextIndex() && flags.GetEnableFulltextIndexRowId();
     const bool rowIdReplication = fulltextReplication
         && GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobalUnique

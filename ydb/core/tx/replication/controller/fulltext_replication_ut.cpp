@@ -54,7 +54,7 @@ void RunReplication(const TReplicationSettings& settings) {
         dropDuringScan, prefixAndCovering, attach, raceDiscovery, splitMerge, dropDuringReadiness,
         pauseBeforeFinish, finishDuringInitialization, restartDuringCancellation] = settings;
     NTestHelpers::TFeatureFlags flags;
-    flags.FeatureFlags.SetEnableFulltextIndexReplication(true);
+    flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
     flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
     flags.FeatureFlags.SetEnableCompactFulltextIndex(true);
     NTestHelpers::TEnv env(flags, true, stall || raceDiscovery || finish || splitMerge || dropDuringReadiness || finishDuringInitialization
@@ -660,7 +660,7 @@ void RunReplication(const TReplicationSettings& settings) {
 
 void RunUnsupportedOnlineIndex(bool sourceCompact, bool destinationCompact, bool destinationRowId, TStringBuf expectedError) {
     NTestHelpers::TFeatureFlags sourceFlags;
-    sourceFlags.FeatureFlags.SetEnableFulltextIndexReplication(true);
+    sourceFlags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
     sourceFlags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
     sourceFlags.FeatureFlags.SetEnableCompactFulltextIndex(sourceCompact);
     auto destinationFlags = sourceFlags;
@@ -712,7 +712,7 @@ void RunUnsupportedOnlineIndex(bool sourceCompact, bool destinationCompact, bool
 Y_UNIT_TEST_SUITE(FulltextReplication) {
     Y_UNIT_TEST(SourceIndexWaitIsVisibleDuringDiscovery) {
         NTestHelpers::TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableFulltextIndexReplication(true);
+        flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
         NTestHelpers::TEnv env(flags, true, NTestHelpers::ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         NYdb::NQuery::TQueryClient client(env.GetDriver());

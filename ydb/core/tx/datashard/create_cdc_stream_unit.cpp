@@ -120,7 +120,7 @@ public:
             DataShard.AddSchemaSnapshot(pathId, schemaVersion, op->GetStep(), op->GetTxId(), txc, ctx);
         }
 
-        if (schemeTx.HasCreateCdcStreamNotice() && AppData()->FeatureFlags.GetEnableFulltextIndexReplication()) {
+        if (schemeTx.HasCreateCdcStreamNotice() && AppData()->FeatureFlags.GetEnableChangeFeedDrivenIndexBuilds()) {
             const auto& stream = schemeTx.GetCreateCdcStreamNotice().GetStreamDescription();
             if (stream.GetSchemaChanges()) {
                 NKikimrSchemeOp::TTableDescription schema;

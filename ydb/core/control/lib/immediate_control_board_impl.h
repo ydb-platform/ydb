@@ -19,6 +19,7 @@ public:
     void RestoreDefaults();
     void RenderAsHtml(TControlBoardTableHtmlRenderer& renderer) const;
 
+    // Rewrites control, which must not be registered or read concurrently from other threads (see TControlWrapper).
     static void RegisterSharedControl(TControlWrapper& control, THotSwap<TControl>& icbControl);
     static void RegisterLocalControl(TControlWrapper control, THotSwap<TControl>& icbControl);
     static void SetValue(TAtomicBase value, THotSwap<TControl>& icbControl);

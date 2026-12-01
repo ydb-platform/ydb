@@ -37,12 +37,14 @@ public:
         const TControllerSystemViewsState& systemViewsState,
         const THostRecordMap& hostRecordMap,
         ui32 groupReserveMin,
-        ui32 groupReservePart)
+        ui32 groupReservePart,
+        const TGroupMapperControls& groupMapperControls)
         : TActorCoroImpl(/* stackSize */ 640_KB, /* allowUnhandledDtor */ true) // 640 KiB should be enough for anything!
         , SystemViewsState(systemViewsState)
         , HostRecordMap(hostRecordMap)
         , GroupReserveMin(groupReserveMin)
         , GroupReservePart(groupReservePart)
+        , GroupMapperControls(groupMapperControls)
     {
     }
 
@@ -185,7 +187,8 @@ private:
             bool considerDriveStatus,
             bool considerDecommitStatus,
             bool considerMaintenanceStatus) {
-        TGroupMapper mapper(TGroupGeometryInfo(erasureType, NKikimrBlobStorage::TGroupGeometry())); // default geometry
+        TGroupMapper mapper(TGroupGeometryInfo(erasureType, NKikimrBlobStorage::TGroupGeometry()), // default geometry
+            TGroupMapper::TOptions{.Controls = GroupMapperControls});
 
         for (const auto& kv : pdisks) {
             const auto& [pdiskId, pdisk] = *kv;
@@ -300,19 +303,22 @@ private:
     THashMap<TPDiskId, ui64> NumActiveUnits;
     ui32 GroupReserveMin = 0;
     ui32 GroupReservePart = 0;
+    const TGroupMapperControls GroupMapperControls;
 };
 
 std::unique_ptr<IActor> CreateStorageStatsCoroCalculator(
     const TControllerSystemViewsState& systemViewsState,
     const THostRecordMap& hostRecordMap,
     ui32 groupReserveMin,
-    ui32 groupReservePart)
+    ui32 groupReservePart,
+    const TGroupMapperControls& groupMapperControls)
 {
     auto coroCalculatorImpl = MakeHolder<TStorageStatsCoroCalculatorImpl>(
         systemViewsState,
         hostRecordMap,
         groupReserveMin,
-        groupReservePart);
+        groupReservePart,
+        groupMapperControls);
 
     return std::make_unique<TActorCoro>(std::move(coroCalculatorImpl), NKikimrServices::TActivity::BS_STORAGE_STATS_ACTOR);
 }

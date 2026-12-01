@@ -17,6 +17,7 @@ std::unique_ptr<NActors::IActor> CreateStorageStatsCoroCalculator(
     const TControllerSystemViewsState& state,
     const THostRecordMap& hostRecordMap,
     ui32 groupReserveMin,
-    ui32 groupReservePart);
+    ui32 groupReservePart,
+    const TGroupMapperControls& groupMapperControls);
 
 } // NKikimr::NBsController

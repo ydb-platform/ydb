@@ -67,6 +67,7 @@ namespace NKikimr::NStorage {
         if (const TIntrusivePtr<NKikimr::TControlBoard>& icb = AppData()->Icb) {
             TControlBoard::RegisterSharedControl(RootRetroTraceBatchIntervalSec,
                     icb->RetroTracingControls.RootBatchIntervalSec);
+            GroupMapperControls.Register(*icb);
         }
 
         Become(&TThis::StateWaitForInit);

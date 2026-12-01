@@ -765,6 +765,7 @@ namespace NKikimr {
                         .IsSelfHealReasonDecommit = IsSelfHealReasonDecommit,
                         .SpaceColorBorder = State.Self.PDiskSpaceColorBorder,
                         .SpaceMarginPromille = PDiskSpaceMarginPromille,
+                        .Controls = State.Self.GroupMapperControls,
                     });
                     Mapper = mapper.get();
                     Mappers.emplace(CurrentPileId, std::move(mapper));

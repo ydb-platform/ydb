@@ -478,6 +478,9 @@ namespace NKikimr::NStorage {
 
         // retro trace root-side batching
         TControlWrapper RootRetroTraceBatchIntervalSec = TControlWrapper(10, 1, 3600);
+
+        // registered in Bootstrap; the static group allocation passes copies to the group mapper
+        NBsController::TGroupMapperControls GroupMapperControls;
         std::vector<NWilson::TTraceId> PendingRetroTraceIds;
         bool RetroTraceBatchFlushScheduled = false;
 

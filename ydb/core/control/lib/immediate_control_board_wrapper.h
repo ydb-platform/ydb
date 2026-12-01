@@ -4,6 +4,15 @@
 
 namespace NKikimr {
 
+/**
+ * Getting and setting the value of a control (operator i64, operator=) is thread safe: TControl is atomic.
+ *
+ * The wrapper itself is not. RegisterSharedControl() replaces the TIntrusivePtr inside the wrapper, so a wrapper
+ * must not be registered from several threads concurrently, nor read on one thread while another registers it.
+ * Keep a wrapper in the object that registers it (usually an actor, registering on its own thread) and give
+ * other threads their own copies made after registration. Do not register static or global wrappers that more
+ * than one thread can reach.
+ */
 class TControlWrapper {
     TIntrusivePtr<TControl> Control;
     friend class TControlBoard;

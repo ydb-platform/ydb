@@ -3886,7 +3886,7 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         const THostRecordMap hosts = std::make_shared<THostRecordMapImpl>(config);
         auto check = [&](ui32 expectedGroups, ui64 expectedSize) {
             const auto edge = runtime.AllocateEdgeActor();
-            runtime.Register(CreateStorageStatsCoroCalculator(state, hosts, 0, 0).release(),
+            runtime.Register(CreateStorageStatsCoroCalculator(state, hosts, 0, 0, TGroupMapperControls{}).release(),
                 0, 0, TMailboxType::Simple, 0, edge);
             auto response = runtime.GrabEdgeEventRethrow<TEvCalculateStorageStatsResponse>(edge);
             bool found = false;

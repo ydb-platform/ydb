@@ -104,6 +104,7 @@ class TSystemViewsCollector : public TActorBootstrapped<TSystemViewsCollector> {
     std::vector<NKikimrSysView::TStorageStatsEntry> StorageStats;
     TActorId StorageStatsCalculatorId;
     bool InitialCalculation = true;
+    const TGroupMapperControls GroupMapperControls; // a copy made on the controller thread after registration
     static constexpr TDuration StorageStatsUpdatePeriod = TDuration::Minutes(10);
 
 public:
@@ -111,8 +112,9 @@ public:
         return NKikimrServices::TActivity::BSC_SYSTEM_VIEWS_COLLECTOR;
     }
 
-    TSystemViewsCollector(::NMonitoring::TDynamicCounterPtr counters)
+    TSystemViewsCollector(::NMonitoring::TDynamicCounterPtr counters, const TGroupMapperControls& groupMapperControls)
         : Counters(std::move(counters))
+        , GroupMapperControls(groupMapperControls)
     {}
 
     ~TSystemViewsCollector() {
@@ -274,7 +276,8 @@ public:
             State,
             HostRecords,
             GroupReserveMin,
-            GroupReservePart);
+            GroupReservePart,
+            GroupMapperControls);
 
         StorageStatsCalculatorId = RunInBatchPool(ctx, actor.release());
 
@@ -331,7 +334,7 @@ public:
 };
 
 IActor* TBlobStorageController::CreateSystemViewsCollector() {
-    return new TSystemViewsCollector(GetServiceCounters(AppData()->Counters, "storage_pool_stat"));
+    return new TSystemViewsCollector(GetServiceCounters(AppData()->Counters, "storage_pool_stat"), GroupMapperControls);
 }
 
 void TBlobStorageController::ForwardToSystemViewsCollector(STATEFN_SIG) {

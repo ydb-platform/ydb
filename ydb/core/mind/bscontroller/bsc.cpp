@@ -334,6 +334,11 @@ void TBlobStorageController::OnActivateExecutor(const TActorContext& ctx) {
     // create stat processor
     StatProcessorActorId = Register(CreateStatProcessorActor());
 
+    // register group mapper controls before anything copies them (the system views collector does)
+    if (const TIntrusivePtr<TControlBoard>& icb = AppData()->Icb) {
+        GroupMapperControls.Register(*icb);
+    }
+
     // create system views collector
     SystemViewsCollectorId = Register(CreateSystemViewsCollector());
 

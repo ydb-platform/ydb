@@ -664,6 +664,7 @@ namespace NKikimr::NStorage {
             .IsSelfHealReasonDecommit = params.IsSelfHealReasonDecommit,
             .SpaceColorBorder = pdiskSpaceColorBorder.value_or(NKikimrBlobStorage::TPDiskSpaceColor::GREEN),
             .SpaceMarginPromille = pdiskSpaceMarginPromille,
+            .Controls = GroupMapperControls,
         };
         auto outcome = NBsController::TGroupMapper::PlanGroupReassignment(std::move(geometry), options,
                                                                           std::move(placementSnapshot), std::move(request));

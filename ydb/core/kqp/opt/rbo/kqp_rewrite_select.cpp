@@ -1843,7 +1843,7 @@ TExprNode::TPtr RewriteTableEffect(const TExprNode::TPtr& node, TExprContext& ct
                 .ReturningColumns(deleteRows.ReturningColumns())
                 .IsBatch(deleteRows.IsBatch())
                 .DefaultColumns().Add(emptyList).Build()
-                .Settings().Build()
+                .Settings(deleteRows.Settings() ? deleteRows.Settings().Cast().Ptr() : ctx.NewList(node->Pos(), {}))
                 .OnConflict().Build()
             .Build()
             .ColumnOrder(deleteRows.ReturningColumns())

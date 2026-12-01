@@ -97,10 +97,13 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
             result.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST_TWIN(StreamWrite, Allowed) {
+    Y_UNIT_TEST_QUAD(StreamWrite, Allowed, NewRbo) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableStreamWrite(Allowed);
-
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableStreamWrite(Allowed);
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnDML(false);
 
         TKikimrRunner kikimr(settings);
         CreateLargeTable(kikimr, 1000, 1_KB, 64_KB);

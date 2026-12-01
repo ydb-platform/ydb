@@ -684,6 +684,42 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
+    Y_UNIT_TEST_TWIN(StreamWriteForPredicateDml, Enabled) {
+        NKikimrConfig::TAppConfig config;
+        auto& tableService = *config.MutableTableServiceConfig();
+        tableService.SetEnableNewRBO(true);
+        tableService.SetEnableFallbackToYqlOptimizer(false);
+        tableService.SetEnableFallbackOnDML(false);
+        tableService.SetEnableStreamWrite(Enabled);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE A (k Uint64 NOT NULL, v Uint64, PRIMARY KEY (k));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        auto checkStreamWrite = [&](const TString& query, bool expected) {
+            const auto prepared = CompilePreparedQuery(kikimr, query);
+            size_t sinkCount = 0;
+            for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+                for (const auto& stage : tx.GetStages()) {
+                    for (const auto& sink : stage.GetSinks()) {
+                        NKikimrKqp::TKqpTableSinkSettings settings;
+                        UNIT_ASSERT_C(sink.GetInternalSink().GetSettings().UnpackTo(&settings), query);
+                        UNIT_ASSERT_VALUES_EQUAL_C(settings.GetEnableStreamWrite(), expected, query);
+                        ++sinkCount;
+                    }
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(sinkCount, 1, query);
+        };
+
+        checkStreamWrite("UPDATE A SET v = 8ul WHERE v = 7ul;", Enabled);
+        checkStreamWrite("DELETE FROM A WHERE v = 7ul;", Enabled);
+        checkStreamWrite("UPSERT INTO A SELECT k, v + 1ul AS v FROM A WHERE v = 7ul;", false);
+        checkStreamWrite("DELETE FROM A ON SELECT k FROM A WHERE v = 7ul;", false);
+    }
+
     Y_UNIT_TEST_TWIN(MultiConsumer, ColumnStore) {
         TestMultiConsumer(ColumnStore);
     }

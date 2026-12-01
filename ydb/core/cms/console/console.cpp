@@ -8,6 +8,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/domain.h>
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/base/statestorage.h>
 #include <ydb/core/cms/console/validators/registry.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/netclassifier.pb.h>
@@ -120,6 +121,11 @@ void TConsole::Cleanup(const TActorContext &ctx)
         TenantsManager = nullptr;
     }
 
+    for (const auto& [_, marker] : RediscoveryMarkers) {
+        if (marker.Publisher)
+            ctx.Send(marker.Publisher, new TEvents::TEvPoisonPill);
+    }
+
     if (NetClassifierUpdaterId) {
         Send(NetClassifierUpdaterId, new TEvents::TEvPoisonPill);
         NetClassifierUpdaterId = {};
@@ -156,6 +162,7 @@ void TConsole::ProcessEnqueuedEvents(const TActorContext &ctx)
 
 void TConsole::ClearState()
 {
+    RediscoveryMarkers.clear();
     Config.Clear();
     if (ConfigsManager) {
         ConfigsManager->ClearState();
@@ -190,6 +197,57 @@ void TConsole::Handle(TEvConsole::TEvGetConfigRequest::TPtr &ev, const TActorCon
 void TConsole::Handle(TEvConsole::TEvSetConfigRequest::TPtr &ev, const TActorContext &ctx)
 {
     TxProcessor->ProcessTx(CreateTxSetConfig(ev), ctx);
+}
+
+struct TConsole::TTxTriggerRediscovery : TTransactionBase<TConsole> {
+    const TEvConsole::TEvTriggerRediscovery::TPtr Request;
+    const TPathId Database;
+
+    TTxTriggerRediscovery(TConsole* self, TEvConsole::TEvTriggerRediscovery::TPtr request)
+        : TBase(self)
+        , Request(std::move(request))
+        , Database(TPathId::FromDomainKey(Request->Get()->Record))
+    {}
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        if (Database && Database.OwnerId && Database.LocalPathId) {
+            using TMarkers = Schema::RediscoveryMarkers;
+            auto& marker = Self->RediscoveryMarkers[Database];
+            NIceDb::TNiceDb(txc.DB).Table<TMarkers>().Key(Database.OwnerId, Database.LocalPathId)
+                .Update<TMarkers::Generation>(++marker.Generation);
+        }
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        auto response = MakeHolder<TEvConsole::TEvTriggerRediscoveryResponse>();
+        auto* marker = Self->RediscoveryMarkers.FindPtr(Database);
+        if (marker) {
+            Self->PublishRediscovery(Database, *marker, ctx);
+        }
+        response->Record.SetCode(marker ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::BAD_REQUEST);
+        ctx.Send(Request->Sender, response.Release(), 0, Request->Cookie);
+        Self->TxProcessor->TxCompleted(this, ctx);
+    }
+};
+
+void TConsole::Handle(TEvConsole::TEvTriggerRediscovery::TPtr& ev, const TActorContext& ctx) {
+    TxProcessor->ProcessTx(new TTxTriggerRediscovery(this, ev), ctx);
+}
+
+void TConsole::PublishRediscovery(const TPathId& database, TRediscoveryMarker& marker, const TActorContext& ctx) {
+    if (marker.Publisher) {
+        ctx.Send(marker.Publisher, new TEvents::TEvPoisonPill);
+    }
+    marker.Publisher = ctx.Register(CreateBoardPublishActor(MakeRediscoveryBoardPath(database),
+        ToString(marker.Generation), SelfId(), 0, true));
+}
+
+void TConsole::ForgetRediscovery(const TPathId& database) {
+    if (auto it = RediscoveryMarkers.find(database); it != RediscoveryMarkers.end()) {
+        Send(it->second.Publisher, new TEvents::TEvPoisonPill);
+        RediscoveryMarkers.erase(it);
+    }
 }
 
 bool TConsole::HasTenant(const TString& path) const

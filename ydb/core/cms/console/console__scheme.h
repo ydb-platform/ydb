@@ -125,6 +125,15 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<GroupId, DecommitTime>;
     };
 
+    struct RediscoveryMarkers : Table<9> {
+        struct OwnerId : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct LocalPathId : Column<2, NScheme::NTypeIds::Uint64> {};
+        struct Generation : Column<3, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<OwnerId, LocalPathId>;
+        using TColumns = TableColumns<OwnerId, LocalPathId, Generation>;
+    };
+
     struct ConfigItems : Table<100> {
         struct Id : Column<1, NScheme::NTypeIds::Uint64> {};
         struct Generation : Column<2, NScheme::NTypeIds::Uint64> {};
@@ -186,7 +195,7 @@ struct Schema : NIceDb::Schema {
 
     using TTables = SchemaTables<Config, Tenants, TenantPools, TenantUnits, RemovedTenants,
                                  RegisteredUnits, LogRecords, ConfigItems, ConfigSubscriptions, DisabledValidators,
-                                 YamlConfig, DatabaseYamlConfigs, DecommittedGroups>;
+                                 YamlConfig, DatabaseYamlConfigs, DecommittedGroups, RediscoveryMarkers>;
     using TSettings = SchemaSettings<ExecutorLogBatching<true>,
                                      ExecutorLogFlushPeriod<TDuration::MicroSeconds(512).GetValue()>>;
 };

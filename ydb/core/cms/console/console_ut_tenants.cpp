@@ -4,6 +4,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/mind/tenant_slot_broker.h>
@@ -677,6 +678,29 @@ Y_UNIT_TEST_SUITE(TConsoleTxProcessorTests) {
 
 
 Y_UNIT_TEST_SUITE(TConsoleTests) {
+    Y_UNIT_TEST(RepublishRediscoveryAfterRestart) {
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        const TPathId database(SCHEME_SHARD1_ID, 1);
+        const auto path = MakeRediscoveryBoardPath(database);
+        TSet<TActorId> publishers;
+        auto observer = runtime.AddObserver<TEvStateStorage::TEvReplicaBoardPublish>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetPath() == path) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetPayload(), "1");
+                publishers.insert(ActorIdFromProto(record.GetOwner()));
+            }
+        });
+        auto* trigger = new TEvConsole::TEvTriggerRediscovery;
+        trigger->Record.SetSchemeShard(database.OwnerId);
+        trigger->Record.SetPathId(database.LocalPathId);
+        runtime.SendToConsole(trigger);
+        auto reply = runtime.GrabEdgeEvent<TEvConsole::TEvTriggerRediscoveryResponse>(runtime.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetCode(), Ydb::StatusIds::SUCCESS);
+        runtime.WaitFor("first publication", [&] { return publishers.size() == 1; });
+        RestartConsole(runtime);
+        runtime.WaitFor("new publisher for the committed marker", [&] { return publishers.size() == 2; });
+    }
+
     void RestartTenantPool(TTenantTestRuntime& runtime) {
         runtime.Send(new IEventHandle(MakeTenantPoolID(runtime.GetNodeId(0)),
                                       runtime.Sender,

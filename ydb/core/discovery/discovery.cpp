@@ -16,8 +16,10 @@
 #include <library/cpp/digest/md5/md5.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/intrlist.h>
 #include <util/generic/xrange.h>
 #include <util/random/shuffle.h>
+#include <util/string/cast.h>
 
 namespace NKikimr {
 
@@ -330,7 +332,7 @@ namespace NDiscoveryPrivate {
         THolder<TEvInterconnect::TEvNodeInfo> NameserviceResponse;
         TBridgeInfo::TPtr BridgeInfo;
 
-        struct TWaiter {
+        struct TWaiter : TIntrusiveListItem<TWaiter> {
             TActorId ActorId;
             ui64 Cookie;
             bool ReturnSerializedMessage;
@@ -338,6 +340,46 @@ namespace NDiscoveryPrivate {
 
             bool Cancelled() const { return Poll && Poll->expired(); }
         };
+
+        struct TRediscoveryWatch {
+            TActorId Board;
+            TIntrusiveList<TWaiter> Waiters;
+        };
+        THashMap<TString, TRediscoveryWatch> RediscoveryWatches;
+        THashMap<TString, ui64> RediscoveryVersions;
+        static constexpr ui64 RediscoveryCookie = Max<ui64>();
+
+        TActorId Subscribe(const TString& path) {
+            return Register(CreateBoardLookupActor(path, SelfId(), EBoardLookupMode::Subscription, {}, RediscoveryCookie));
+        }
+
+        void UpdateRediscovery(const TString& path, TActorId sender, TEvStateStorage::TEvBoardInfo::EStatus status,
+                const TMap<TActorId, TEvStateStorage::TBoardInfoEntry>& entries) {
+            auto* watch = RediscoveryWatches.FindPtr(path);
+            if (!watch || watch->Board != sender) {
+                return;
+            }
+            if (status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
+                watch->Board = {}; // The Board actor exits. Wakeup retries while polls are held.
+                return;
+            }
+            ui64 version = 0;
+            for (const auto& [_, entry] : entries) {
+                if (!entry.Dropped) {
+                    version = Max(version, FromStringWithDefault<ui64>(entry.Payload, 0));
+                }
+            }
+            if (version && version > RediscoveryVersions[path]) {
+                RediscoveryVersions[path] = version;
+                for (auto& waiter : watch->Waiters) {
+                    if (!waiter.Cancelled()) {
+                        Send(waiter.ActorId, new TEvDiscovery::TEvError(TEvDiscovery::TEvError::REDISCOVERY_REQUESTED,
+                            "Rediscovery requested. Repeat ListEndpoints without a snapshot hash."), 0, waiter.Cookie);
+                        waiter.Poll.emplace(); // Also release the waiter from the endpoint queue on its next sweep.
+                    }
+                }
+            }
+        }
 
         struct TAwaitingRequest {
             TString Database;
@@ -375,16 +417,16 @@ namespace NDiscoveryPrivate {
             return result.first;
         }
 
-        void Request(const TString& database, const TWaiter& waiter) {
+        void Request(const TString& database, TWaiter& waiter) {
             auto it = Request(database);
-            it->second.push_back(waiter);
+            it->second.push_back(std::move(waiter));
         }
 
         bool LongPolling() const {
             return EndpointId.GetOrElse({}).empty() && IsDiscoveryLongPollingEnabled();
         }
 
-        bool ReplyIfChanged(const TWaiter& waiter, const NDiscovery::TCachedMessageData& data) {
+        bool ReplyIfChanged(TWaiter& waiter, const NDiscovery::TCachedMessageData& data) {
             if (waiter.Poll) {
                 const auto poll = waiter.Poll->lock();
                 if (!poll) {
@@ -392,6 +434,13 @@ namespace NDiscoveryPrivate {
                 }
                 if (waiter.ReturnSerializedMessage && data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok
                         && poll->SnapshotHash == (poll->Ssl ? data.SnapshotHashSsl : data.SnapshotHash)) {
+                    if (waiter.Empty()) {
+                        auto [it, created] = RediscoveryWatches.try_emplace(poll->RediscoveryPath);
+                        if (created) {
+                            it->second.Board = Subscribe(poll->RediscoveryPath);
+                        }
+                        it->second.Waiters.PushBack(&waiter);
+                    }
                     return false;
                 }
             }
@@ -401,7 +450,7 @@ namespace NDiscoveryPrivate {
 
         void NotifyWaiters(const TString& path, const NDiscovery::TCachedMessageData& data) {
             if (auto it = Requested.find(path); it != Requested.end()) {
-                EraseIf(it->second, [&](const TWaiter& waiter) { return ReplyIfChanged(waiter, data); });
+                EraseIf(it->second, [&](TWaiter& waiter) { return ReplyIfChanged(waiter, data); });
                 if (it->second.empty()) {
                     Requested.erase(it);
                 }
@@ -414,6 +463,9 @@ namespace NDiscoveryPrivate {
         }
 
         void Handle(TEvStateStorage::TEvBoardInfoUpdate::TPtr ev) {
+            if (ev->Cookie == RediscoveryCookie) {
+                return UpdateRediscovery(ev->Get()->Path, ev->Sender, ev->Get()->Status, ev->Get()->Updates);
+            }
             YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY_CACHE, "Handle",
                 {"ev", ev->Get()->ToString()});
             if (!AppData()->FeatureFlags.GetEnableSubscriptionsInDiscovery()) {
@@ -442,6 +494,9 @@ namespace NDiscoveryPrivate {
         }
 
         void Handle(TEvStateStorage::TEvBoardInfo::TPtr ev) {
+            if (ev->Cookie == RediscoveryCookie) {
+                return UpdateRediscovery(ev->Get()->Path, ev->Sender, ev->Get()->Status, ev->Get()->InfoEntries);
+            }
             YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY_CACHE, "Handle",
                 {"ev", ev->Get()->ToString()});
 
@@ -494,6 +549,19 @@ namespace NDiscoveryPrivate {
                 }
                 return data && waiters.empty(); // A cold path still has a board lookup in flight.
             });
+            EraseNodesIf(RediscoveryWatches, [&](auto& entry) {
+                auto& [path, watch] = entry;
+                if (watch.Waiters.Empty()) {
+                    if (watch.Board) {
+                        Send(watch.Board, new TEvents::TEvPoisonPill());
+                    }
+                    return true;
+                }
+                if (!watch.Board) {
+                    watch.Board = Subscribe(path);
+                }
+                return false;
+            });
             if (enableSubscriptions) {
                 CachedNotAvailable.clear();
             } else {
@@ -520,7 +588,7 @@ namespace NDiscoveryPrivate {
 
             const auto* msg = ev->Get();
 
-            AwaitingRequests.push_back(TAwaitingRequest{msg->Database, {ev->Sender, ev->Cookie, msg->ReturnSerializedMessage, msg->Poll}});
+            AwaitingRequests.push_back(TAwaitingRequest{msg->Database, {{}, ev->Sender, ev->Cookie, msg->ReturnSerializedMessage, msg->Poll}});
         }
 
         void HandleOnWork(TEvPrivate::TEvRequest::TPtr& ev) {
@@ -531,7 +599,7 @@ namespace NDiscoveryPrivate {
 
             auto enableSubscriptions = AppData()->FeatureFlags.GetEnableSubscriptionsInDiscovery();
 
-            TWaiter waiter{ev->Sender, ev->Cookie, msg->ReturnSerializedMessage, msg->Poll};
+            TWaiter waiter{{}, ev->Sender, ev->Cookie, msg->ReturnSerializedMessage, msg->Poll};
             if (waiter.Cancelled()) {
                 return;
             }
@@ -605,6 +673,15 @@ namespace NDiscoveryPrivate {
             Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
         }
 
+        void PassAway() override {
+            for (const auto& [_, watch] : RediscoveryWatches) {
+                if (watch.Board) {
+                    Send(watch.Board, new TEvents::TEvPoisonPill());
+                }
+            }
+            TActorBootstrapped<TDiscoveryCache>::PassAway();
+        }
+
         void WakeupOnInitialization() {
             EraseIf(AwaitingRequests, [](const auto& request) { return request.Waiter.Cancelled(); });
             Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
@@ -620,7 +697,7 @@ namespace NDiscoveryPrivate {
 
             Become(&TThis::StateWork);
 
-            for (const auto& request : AwaitingRequests) {
+            for (auto& request : AwaitingRequests) {
                 if (!request.Waiter.Cancelled()) {
                     Request(request.Database, request.Waiter);
                 }
@@ -657,8 +734,12 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
     const bool ReturnSerializedMessage;
     const TActorId ReplyTo;
     const TActorId CacheId;
-    const NDiscovery::TDiscoveryPoll Poll;
+    NDiscovery::TDiscoveryPoll Poll;
     std::shared_ptr<const NDiscovery::TDiscoveryPoll> ActivePoll;
+
+    bool WatchRediscovery() const {
+        return ReturnSerializedMessage && !Poll.SnapshotHash.empty();
+    }
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult> SchemeCacheResponse;
@@ -699,6 +780,8 @@ public:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
+            case TEvDiscovery::EvError:
+                return Reply(ev->ReleaseBase().Release());
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
@@ -767,6 +850,9 @@ public:
         }
 
         auto info = entry.DomainInfo;
+        if (WatchRediscovery() && !ResolveResources) {
+            Poll.RediscoveryPath = MakeRediscoveryBoardPath(info->DomainKey);
+        }
         if (NeedResolveResources(info)) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Resolve resources domain",
                 {"domainKey", info->DomainKey},
@@ -774,7 +860,7 @@ public:
 
             Navigate(info->ResourcesDomainKey);
             ResolveResources = true;
-        } else if (ResolveResources) {
+        } else if (ResolveResources || WatchRediscovery()) {
             Lookup(CanonizePath(entry.Path));
         }
 
@@ -837,6 +923,10 @@ public:
             database.append("/").append(token);
         }
 
+        // Conditional lookups need the logical domain key before subscribing.
+        if (WatchRediscovery() && Poll.RediscoveryPath.empty()) {
+            return;
+        }
         const auto reqPath = MakeLookupPath(database);
 
         NDiscoveryPrivate::TPendingPoll pending;

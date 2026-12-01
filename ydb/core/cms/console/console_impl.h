@@ -12,6 +12,7 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/mind/tenant_slot_broker.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -52,6 +53,12 @@ private:
     class TTxInitScheme;
     class TTxLoadState;
     class TTxSetConfig;
+    struct TTxTriggerRediscovery;
+    struct TRediscoveryMarker {
+        ui64 Generation = 0;
+        TActorId Publisher;
+    };
+
 
     friend class TConfigsManager;
 
@@ -73,6 +80,8 @@ private:
     void ProcessEnqueuedEvents(const TActorContext &ctx);
 
     void ClearState();
+    void PublishRediscovery(const TPathId& database, TRediscoveryMarker& marker, const TActorContext& ctx);
+    void Handle(TEvConsole::TEvTriggerRediscovery::TPtr& ev, const TActorContext& ctx);
 
     void ForwardToConfigsManager(TAutoPtr<IEventHandle> &ev, const TActorContext &ctx);
     void ForwardToTenantsManager(TAutoPtr<IEventHandle> &ev, const TActorContext &ctx);
@@ -131,6 +140,7 @@ private:
             FFunc(TEvConsole::EvRemoveTenantRequest, ForwardToTenantsManager);
             FFunc(TEvConsole::EvReplaceConfigSubscriptionsRequest, ForwardToConfigsManager);
             HFuncTraced(TEvConsole::TEvSetConfigRequest, Handle);
+            HFuncTraced(TEvConsole::TEvTriggerRediscovery, Handle);
             FFunc(TEvConsole::EvToggleConfigValidatorRequest, ForwardToConfigsManager);
             FFunc(TEvBlobStorage::EvControllerProposeConfigRequest, ForwardFromPipe);
             FFunc(TEvBlobStorage::EvControllerConsoleCommitRequest, ForwardFromPipe);
@@ -184,6 +194,7 @@ public:
     }
 
     bool HasTenant(const TString& path) const;
+    void ForgetRediscovery(const TPathId& database);
 
     TString GetDomainName() const;
 
@@ -196,6 +207,7 @@ private:
     TConfigsManager* ConfigsManager;
     TTenantsManager* TenantsManager;
 
+    THashMap<TPathId, TRediscoveryMarker> RediscoveryMarkers;
     TActorId NetClassifierUpdaterId;
 
     // For handshake with BSController/distconf

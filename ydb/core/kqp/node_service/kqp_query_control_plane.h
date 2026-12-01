@@ -68,6 +68,10 @@ public:
     virtual void FreeTasks(ui64 executionUnits, ui64 externalMemory, ui64 elasticMemory = 0) = 0;
     virtual const TIntrusivePtr<NRm::TTxState>& GetTx() const = 0;
 
+    // Extra channel quota beyond the memory included in AllocateTasks().
+    virtual void IncreaseDemand(ui64 /* bytes */) {}
+    virtual void DecreaseDemand(ui64 /* bytes */) {}
+
 private:
     const bool EnableTaskAwareMemoryAvailability;
 };

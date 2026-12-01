@@ -150,6 +150,17 @@ class TestSimulator(unittest.TestCase):
             ]
         )
 
+    def test_memory_demand_precedes_headroom(self):
+        self.check_transcript([
+            ("limits 1 600", "ok"), ("pool batch 600", "ok"),
+            ("query 1 batch 100", "ok"), ("query 2 batch 100", "ok"),
+            ("demand 1 500", "ok"), ("demand 2 100", "ok"), ("update", "ok"),
+            ("avail 1", "500"), ("avail 2", "100"),
+            ("demand 1 150", "ok"), ("demand 1 -1", "error .*nonnegative.*"),
+            ("update", "ok"), ("avail 1", "325"), ("avail 2", "275"),
+            ("query_end 2", "ok"), ("update", "ok"), ("avail 1", "600"),
+        ])
+
     def test_query_end_releases_memory(self):
         self.check_transcript(
             [

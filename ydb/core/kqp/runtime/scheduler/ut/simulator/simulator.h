@@ -133,6 +133,7 @@ public:
                 if (const auto bytes = query->second->MemoryUsage.load()) {
                     GetMemory(qid).DecreaseUsage(bytes);
                 }
+                GetMemory(qid).DecreaseDemand(query->second->MemoryDemand.load());
                 Memories.erase(qid);
                 Queries.erase(query);
                 Scheduler.RemoveQuery(qid, /* isForceRemove = */ true);
@@ -177,6 +178,16 @@ public:
             reply << "ok";
         } else if (cmd == "mem") {
             reply << (GetMemory(num(1)).TryIncreaseUsage(nonNegative(2, "Bytes"), num(3) != 0) ? "ok" : "no");
+        } else if (cmd == "demand") {
+            const auto qid = num(1);
+            const auto bytes = nonNegative(2, "Demand");
+            const ui64 previous = GetQuery(qid)->MemoryDemand.load();
+            if (bytes >= previous) {
+                GetMemory(qid).IncreaseDemand(bytes - previous);
+            } else {
+                GetMemory(qid).DecreaseDemand(previous - bytes);
+            }
+            reply << "ok";
         } else if (cmd == "free") {
             const auto qid = num(1);
             const auto bytes = nonNegative(2, "Bytes");

@@ -39,12 +39,13 @@ TPool* TTreeElement::GetParent() const {
 // TQuery
 ///////////////////////////////////////////////////////////////////////////////
 
-TQuery::TQuery(const TQueryId& id, const TDelayParams* delayParams, bool initializeCpuDemand)
+TQuery::TQuery(const TQueryId& id, const TDelayParams* delayParams, bool initializeCpuDemand, bool readOnly)
     : NHdrf::TTreeElementBase<ETreeType::DYNAMIC>(id)
     , TTreeElement(id)
     , NHdrf::TQuery<ETreeType::DYNAMIC>(id)
     , DelayParams(delayParams)
     , InitializeCpuDemand(initializeCpuDemand)
+    , ReadOnly(readOnly)
 {
 }
 
@@ -70,6 +71,9 @@ NSnapshot::TQuery* TQuery::TakeSnapshot() {
     newQuery->CpuThrottle = CpuThrottle.load();
 
     newQuery->MemoryDemand = MemoryDemand.load();
+    if (ReadOnly) {
+        newQuery->MemoryLimit = 0;
+    }
 
     return newQuery;
 }
@@ -79,7 +83,12 @@ void TQuery::InitSnapshot(const NSnapshot::TPool& pool) {
 
     snapshot->CpuMaxDemand = TakeCpuMaxDemand();
     snapshot->CpuFairShare = pool.CpuFairShare > 0 ? pool.CpuFairShare : GetAllowMinFairShare();
-    snapshot->MemoryFairShare = pool.MemoryFairShare;
+    if (ReadOnly) {
+        snapshot->MemoryLimit = 0;
+    } else {
+        snapshot->MemoryFairShare = pool.MemoryFairShare;
+        snapshot->MemoryPoolFairShare = pool.MemoryFairShare;
+    }
 
     SetSnapshot(snapshot);
 }
@@ -228,6 +237,7 @@ NSnapshot::TPool* TPool::TakeSnapshot() {
     }
 
     newPool->MemoryUsage = MemoryUsage.load();
+    newPool->LocalMemoryDemand = MemoryDemand.load();
 
     if (Counters) {
         const auto& attrs = newPool->GetConfiguredAttributes();

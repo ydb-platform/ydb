@@ -335,6 +335,18 @@ public:
         }
     }
 
+    void IncreaseDemand(ui64 bytes) override {
+        if (Memory) {
+            Memory->IncreaseDemand(bytes);
+        }
+    }
+
+    void DecreaseDemand(ui64 bytes) override {
+        if (Memory) {
+            Memory->DecreaseDemand(bytes);
+        }
+    }
+
     const TIntrusivePtr<NRm::TTxState>& GetTx() const override {
         return Tx;
     }
@@ -631,6 +643,7 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         , ui64 limit, ui64 step = 1_MB)
     : Query(std::move(query))
     , Accounting(Query->MemoryAccounting)
+    , QueryDemand(dynamic_cast<IQueryQuotaManager*>(Query.get()))
     , AvailableQuota(limit)
     , DataMemoryLimit(limit)
     , AllocationStep(step)
@@ -644,6 +657,9 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         Accounting->FreeChannelMemory(limit);
         if (const ui64 memory = limit - DataMemoryLimit) {
             Query->FreeQuota(memory);
+            if (QueryDemand) {
+                QueryDemand->DecreaseDemand(memory);
+            }
         }
     }
 
@@ -657,6 +673,9 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
 
             // the resource manager refuses an optional request at the spilling threshold
             if (Query->AllocateQuota(memoryRequired, isOptional)) {
+                if (QueryDemand) {
+                    QueryDemand->IncreaseDemand(memoryRequired);
+                }
                 Accounting->AddChannelMemory(memoryRequired);
                 AvailableQuota.fetch_add(memoryRequired);
             } else {
@@ -688,6 +707,9 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
             AvailableQuota.fetch_sub(AllocationStep);
             Accounting->FreeChannelMemory(AllocationStep);
             Query->FreeQuota(AllocationStep);
+            if (QueryDemand) {
+                QueryDemand->DecreaseDemand(AllocationStep);
+            }
         }
     }
 
@@ -705,6 +727,7 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
 
     const TQueryQuotaManagerPtr Query;
     const std::shared_ptr<TQueryMemoryAccounting> Accounting;
+    IQueryQuotaManager* const QueryDemand; // owned by Query, absent for a generic quota manager
     std::atomic<ui64> AllocatedQuota = 0;
     std::atomic<i64> AvailableQuota;
     const ui64 DataMemoryLimit;

@@ -94,17 +94,13 @@ TQuery* TSchedulableMemory::GetQuery() const {
     return query ? query->get() : nullptr;
 }
 
-ui64 TSchedulableMemory::GetPoolLimit() const {
-    const auto* query = GetQuery();
-    if (!query) {
-        return NHdrf::Infinity();
+TSchedulableMemory::TMemoryLimits TSchedulableMemory::GetMemoryLimits() const {
+    if (const auto* query = GetQuery()) {
+        if (const auto snapshot = query->GetSnapshot()) {
+            return {snapshot->MemoryFairShare, snapshot->MemoryPoolFairShare};
+        }
     }
-
-    // Like the CPU: the fair-share of the pool comes with the latest snapshot of the query, the new query gets it from
-    // the snapshot of the pool, see TQuery::InitSnapshot. Before the pool gets into any snapshot it's not limited,
-    // the default pool is never limited - see NSnapshot::TDefaultPool.
-    const auto snapshot = query->GetSnapshot();
-    return snapshot ? snapshot->MemoryFairShare : NHdrf::Infinity();
+    return {NHdrf::Infinity(), NHdrf::Infinity()};
 }
 
 bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
@@ -115,20 +111,27 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
     // The optional memory is given only within the elastic part of the limits
     const double elasticPercent = optional ? ElasticMemoryPercent : 100;
 
-    if (const ui64 poolLimit = GetPoolLimit(); poolLimit == NHdrf::Infinity()) {
-        Pool->MemoryUsage += bytes;
-    } else if (!TryIncrease(Pool->MemoryUsage, bytes, GetElasticPart(poolLimit, elasticPercent))) {
+    const auto limits = GetMemoryLimits();
+    auto* query = GetQuery();
+    if (query && !TryIncrease(query->MemoryUsage, bytes, GetElasticPart(limits.Query, elasticPercent))) {
+        return false;
+    }
+    // Several new queries can inherit the whole pool share until their first full snapshot.
+    if (!TryIncrease(Pool->MemoryUsage, bytes, GetElasticPart(limits.Pool, elasticPercent))) {
+        if (query) {
+            query->MemoryUsage -= bytes;
+        }
         return false;
     }
 
     if (!TryIncrease(Root->MemoryUsage, bytes, GetElasticPart(Root->GetStaticTree()->TotalMemoryLimit, elasticPercent))) {
         Pool->MemoryUsage -= bytes;
+        if (query) {
+            query->MemoryUsage -= bytes;
+        }
         return false;
     }
 
-    if (auto* query = GetQuery()) {
-        query->MemoryUsage += bytes;
-    }
     for (TPool* parent = Pool->GetParent(); parent != Root; parent = parent->GetParent()) {
         parent->MemoryUsage += bytes;
     }
@@ -143,17 +146,13 @@ void TSchedulableMemory::IncreaseUsage(ui64 bytes) {
 }
 
 void TSchedulableMemory::IncreaseDemand(ui64 bytes) {
-    if (auto* query = GetQuery()) {
-        query->MemoryDemand += bytes;
-    }
+    GetLeaf()->MemoryDemand += bytes;
     Root->MemoryDemand += bytes;
 }
 
 void TSchedulableMemory::DecreaseDemand(ui64 bytes) {
-    if (auto* query = GetQuery()) {
-        [[maybe_unused]] const auto prevQueryDemand = query->MemoryDemand.fetch_sub(bytes);
-        Y_DEBUG_ABORT_UNLESS(prevQueryDemand >= bytes);
-    }
+    [[maybe_unused]] const auto prevLeafDemand = GetLeaf()->MemoryDemand.fetch_sub(bytes);
+    Y_DEBUG_ABORT_UNLESS(prevLeafDemand >= bytes);
     [[maybe_unused]] const auto prevRootDemand = Root->MemoryDemand.fetch_sub(bytes);
     Y_DEBUG_ABORT_UNLESS(prevRootDemand >= bytes);
 }
@@ -169,9 +168,12 @@ i64 TSchedulableMemory::GetAvailability() const {
     i64 availability = CalculateAvailability(
         Root->MemoryUsage, GetElasticPart(Root->GetStaticTree()->TotalMemoryLimit, ElasticMemoryPercent));
 
-    if (const ui64 poolLimit = GetPoolLimit(); poolLimit != NHdrf::Infinity()) {
+    if (const auto* query = GetQuery()) {
+        const auto limits = GetMemoryLimits();
         availability = Min(availability, CalculateAvailability(
-            Pool->MemoryUsage, GetElasticPart(poolLimit, ElasticMemoryPercent)));
+            query->MemoryUsage, GetElasticPart(limits.Query, ElasticMemoryPercent)));
+        availability = Min(availability, CalculateAvailability(
+            Pool->MemoryUsage, GetElasticPart(limits.Pool, ElasticMemoryPercent)));
     }
 
     return availability;

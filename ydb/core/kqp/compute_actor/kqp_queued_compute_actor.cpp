@@ -20,7 +20,8 @@ using namespace NYql::NDq;
 namespace {
 
 // One TaskRunner->Run() of a queued task, executed by an anonymous compute actor. The owner doesn't touch the task
-// runner, its allocator or its memory quota till TEvRunFinished, it also keeps them alive.
+// runner, its allocator or its memory quota till TEvRunFinished, it also keeps them alive. A run that no worker has
+// taken yet can be cancelled by the owner (TKqpComputeTaskQueue::Cancel()), then nobody executes it.
 class TKqpComputeRun : public NComputeActor::IKqpComputeRun {
 public:
     TKqpComputeRun(TIntrusivePtr<IDqTaskRunner> taskRunner, std::shared_ptr<NMiniKQL::TScopedAlloc> alloc,
@@ -44,12 +45,15 @@ public:
                 ev->Error = std::current_exception();
             }
         }
+        // the owner may pass away right after TEvRunFinished, the last references must be dropped on its thread
+        TaskRunner.Reset();
+        Alloc.reset();
         ActorSystem->Send(Owner, ev.Release());
     }
 
 private:
-    const TIntrusivePtr<IDqTaskRunner> TaskRunner;
-    const std::shared_ptr<NMiniKQL::TScopedAlloc> Alloc;
+    TIntrusivePtr<IDqTaskRunner> TaskRunner;
+    std::shared_ptr<NMiniKQL::TScopedAlloc> Alloc;
     IDqOperatorMemoryQuota* const OperatorQuota;
     TActorSystem* const ActorSystem;
     const TActorId Owner;
@@ -194,19 +198,58 @@ void TKqpQueuedComputeActor::DoBootstrap() {
     Become(&TKqpQueuedComputeActor::StateFunc);
 }
 
+bool TKqpQueuedComputeActor::IsTerminationEvent(NActors::IEventHandle& ev) {
+    switch (ev.GetTypeRewrite()) {
+        case TEvDq::TEvAbortExecution::EventType:
+            return true;
+        case NActors::TEvents::TEvWakeup::EventType:
+            return ev.Get<NActors::TEvents::TEvWakeup>()->Tag == TBase::EEvWakeupTag::TimeoutTag;
+        default:
+            return false;
+    }
+}
+
 STFUNC(TKqpQueuedComputeActor::StateFunc) {
     if ((RunInFlight || PendingSubmit) && ev->GetTypeRewrite() != TEvRunFinished::EventType) {
-        // the task runner belongs to a worker now
-        Deferred.emplace_back(ev.Release());
-        return;
+        // the task runner belongs to a worker now; the termination goes before the other deferred events
+        if (IsTerminationEvent(*ev)) {
+            Deferred.emplace_front(ev.Release());
+        } else {
+            Deferred.emplace_back(ev.Release());
+        }
+    } else {
+        ProcessEvent(ev);
     }
 
-    ProcessEvent(ev);
+    ProcessDeferred();
+}
 
-    while (!PassedAway && !RunInFlight && !Deferred.empty()) {
+void TKqpQueuedComputeActor::ProcessDeferred() {
+    while (!PassedAway && !Deferred.empty()) {
+        bool cancelled = false;
+        if (RunInFlight) {
+            // the abort and the timeout must not wait behind a busy queue: a run that no worker has taken yet is
+            // cancelled and the termination is handled now, a run that is executing finishes first
+            if (!IsTerminationEvent(*Deferred.front()) || !Queue->Cancel(QueuedRun)) {
+                break;
+            }
+            RunInFlight = false;
+            cancelled = true;
+        }
+
         auto deferred = std::move(Deferred.front());
         Deferred.pop_front();
         ProcessEvent(deferred);
+
+        if (cancelled && !PassedAway && !RunInFlight) {
+            // the task goes on (e.g. the timeout was re-armed), the cancelled run goes back to the queue
+            RunInFlight = true;
+            Queue->Enqueue(QueuedRun);
+        }
+    }
+
+    if (!RunInFlight) {
+        QueuedRun.reset();
     }
 }
 
@@ -259,13 +302,15 @@ void TKqpQueuedComputeActor::SubmitRun() {
     Y_ABORT_UNLESS(PendingSubmit && !RunInFlight);
     PendingSubmit = false;
     RunInFlight = true;
-    Queue->Enqueue(std::make_shared<TKqpComputeRun>(TaskRunner, TBase::GetAllocatorPtr(),
-        MemoryQuota ? MemoryQuota->GetOperatorQuota() : nullptr, TlsActivationContext->ActorSystem(), SelfId()));
+    QueuedRun = std::make_shared<TKqpComputeRun>(TaskRunner, TBase::GetAllocatorPtr(),
+        MemoryQuota ? MemoryQuota->GetOperatorQuota() : nullptr, TlsActivationContext->ActorSystem(), SelfId());
+    Queue->Enqueue(QueuedRun);
 }
 
 void TKqpQueuedComputeActor::HandleRunFinished(TEvRunFinished::TPtr& ev) {
     Y_ABORT_UNLESS(RunInFlight);
     RunInFlight = false;
+    QueuedRun.reset();
 
     auto* msg = ev->Get();
     if (msg->Error) {
@@ -311,6 +356,7 @@ void TKqpQueuedComputeActor::PassAway() {
     Y_ABORT_UNLESS(!RunInFlight, "queued compute actor passes away with a run in flight");
     PendingSubmit = false;
     PassedAway = true;
+    QueuedRun.reset();
     Deferred.clear();
 
     if (TaskRunner) {

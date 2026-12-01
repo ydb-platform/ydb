@@ -49,6 +49,9 @@ public:
     // Returns the next run, or nullptr after parking the worker. A parked worker gets exactly one wakeup.
     IKqpComputeRunPtr Take(const NActors::TActorId& worker);
 
+    // Removes a run that no worker has taken yet. Returns false if a worker already took it (it's executing or done).
+    bool Cancel(const IKqpComputeRunPtr& run);
+
     size_t Size() const;
     size_t ParkedCount() const;
 

@@ -2,6 +2,8 @@
 
 #include <util/system/yassert.h>
 
+#include <algorithm>
+
 namespace NKikimr::NKqp::NComputeActor {
 
 namespace {
@@ -72,6 +74,20 @@ IKqpComputeRunPtr TKqpComputeTaskQueue::Take(const NActors::TActorId& worker) {
     Inc(Counters.Runs);
     Inc(Counters.WaitUs, (TMonotonic::Now() - item.EnqueuedAt).MicroSeconds());
     return std::move(item.Run);
+}
+
+bool TKqpComputeTaskQueue::Cancel(const IKqpComputeRunPtr& run) {
+    {
+        std::lock_guard lock(Mutex);
+        auto it = std::find_if(Items.begin(), Items.end(), [&](const TItem& item) { return item.Run == run; });
+        if (it == Items.end()) {
+            return false;
+        }
+        Items.erase(it);
+    }
+
+    Inc(Counters.QueueSize, -1);
+    return true;
 }
 
 size_t TKqpComputeTaskQueue::Size() const {

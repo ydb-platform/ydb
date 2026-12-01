@@ -18,7 +18,8 @@ namespace NKikimr::NKqp {
 // It keeps everything a compute actor owns (channels, stats, memory quota, the executer protocol), only the Run()
 // step leaves the actor: DoExecuteImpl() puts the run into the node queue, a worker executes it and sends
 // TEvRunFinished back, the outputs are processed here. While a run is in flight the task runner belongs to the
-// worker, so every other event is deferred and replayed after TEvRunFinished.
+// worker, so every other event is deferred and replayed after TEvRunFinished. The abort and the timeout don't wait
+// for a run that is still in the queue: it's cancelled and the event is handled at once.
 class TKqpQueuedComputeActor : public NYql::NDq::TDqSyncComputeActorBase<TKqpQueuedComputeActor> {
     using TBase = NYql::NDq::TDqSyncComputeActorBase<TKqpQueuedComputeActor>;
 
@@ -60,9 +61,13 @@ private:
 
     void ProcessEvent(TAutoPtr<NActors::IEventHandle>& ev);
 
+    void ProcessDeferred();
+
     void HandleRunFinished(TEvRunFinished::TPtr& ev);
 
     void SubmitRun();
+
+    static bool IsTerminationEvent(NActors::IEventHandle& ev);
 
     bool IsDebugLogEnabled(const NActors::TActorSystem* actorSystem);
 
@@ -79,6 +84,8 @@ private:
     bool PendingSubmit = false;
     // the run is in the queue or on a worker
     bool RunInFlight = false;
+    // the run in flight, to cancel it while no worker has taken it
+    NComputeActor::IKqpComputeRunPtr QueuedRun;
     bool InStateFunc = false;
     bool PassedAway = false;
     TMaybe<NYql::NDq::EResumeSource> LastPollResult;

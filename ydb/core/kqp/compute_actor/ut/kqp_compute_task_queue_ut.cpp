@@ -64,6 +64,33 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
         UNIT_ASSERT(wakeups.empty());
     }
 
+    Y_UNIT_TEST(CancelledRunIsSkipped) {
+        TKqpComputeTaskQueue queue([](const TActorId&) {});
+
+        TVector<int> order;
+        TVector<IKqpComputeRunPtr> runs;
+        for (int i = 0; i < 3; ++i) {
+            runs.push_back(MakeRun([&order, i] { order.push_back(i); }));
+            queue.Enqueue(runs.back());
+        }
+
+        UNIT_ASSERT(queue.Cancel(runs[1]));
+        UNIT_ASSERT_VALUES_EQUAL(queue.Size(), 2);
+        // already removed
+        UNIT_ASSERT(!queue.Cancel(runs[1]));
+
+        auto first = queue.Take(Worker(1));
+        UNIT_ASSERT(first);
+        // a taken run can't be cancelled anymore
+        UNIT_ASSERT(!queue.Cancel(runs[0]));
+        first->Execute();
+
+        while (auto run = queue.Take(Worker(1))) {
+            run->Execute();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(order, TVector<int>({0, 2}));
+    }
+
     Y_UNIT_TEST(WakesExactlyOneParkedWorker) {
         TVector<TActorId> wakeups;
         TKqpComputeTaskQueue queue([&](const TActorId& worker) { wakeups.push_back(worker); });

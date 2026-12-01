@@ -2,14 +2,169 @@
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
+#include <ydb/public/api/protos/ydb_topic.pb.h>
+
+#include <algorithm>
+#include <array>
 #include <vector>
 
 namespace NYdb::inline Dev::NTopic {
 
 namespace NObs = NObservability;
 
+TReaderDecompressionMetrics::TReaderDecompressionMetrics(
+    std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels topicLabels)
+    : Registry_(std::move(registry))
+    , TopicLabels_(std::move(topicLabels))
+{
+}
+
+std::optional<TReaderDecompressionMetrics::ECodecKind> TReaderDecompressionMetrics::ClassifyCodec(int codec) noexcept {
+    switch (codec) {
+        case Ydb::Topic::CODEC_RAW:
+        case Ydb::Topic::CODEC_UNSPECIFIED:
+            return std::nullopt;
+        case Ydb::Topic::CODEC_GZIP:
+            return ECodecKind::Gzip;
+        case Ydb::Topic::CODEC_LZOP:
+            return ECodecKind::Lzop;
+        case Ydb::Topic::CODEC_ZSTD:
+            return ECodecKind::Zstd;
+        case Ydb::Topic::CODEC_KAFKA_BATCH:
+            return ECodecKind::KafkaBatch;
+        default:
+            return codec >= Ydb::Topic::CODEC_CUSTOM && codec <= 19999 ? ECodecKind::Custom : ECodecKind::Unknown;
+    }
+}
+
+std::shared_ptr<NMetrics::IHistogram> TReaderDecompressionMetrics::MakeHistogram(
+    EHistogram type, ECodecKind codec, EOutcome outcome) noexcept
+{
+    constexpr std::array<std::string_view, static_cast<size_t>(ECodecKind::Count)> codecNames = {
+        "gzip", "lzop", "zstd", "kafka_batch", "custom", "unknown",
+    };
+    constexpr std::array<std::string_view, static_cast<size_t>(EOutcome::Count)> errorTypes = {
+        "", "codec_lookup_error", "decompression_error",
+    };
+    try {
+        auto labels = TopicLabels_;
+        labels.emplace(std::string(NObservability::MetricLabel::kCodec), codecNames[static_cast<size_t>(codec)]);
+        labels.emplace(std::string(NObservability::MetricLabel::kOutcome), outcome == EOutcome::Ok ? "ok" : "error");
+        if (outcome != EOutcome::Ok) {
+            labels.emplace(std::string(NObservability::MetricLabel::kErrorType), errorTypes[static_cast<size_t>(outcome)]);
+        }
+        const bool compression = type == EHistogram::Compression;
+        // Use the provider's configured buckets. Registration may happen after
+        // the meter provider has been shared with other threads.
+        return Registry_->Histogram(
+            std::string(compression ? NObservability::MetricName::kTopicReaderCompressionDuration
+                                    : NObservability::MetricName::kTopicReaderMessageProcessingDuration),
+            {},
+            labels,
+            std::string(compression ? NObservability::MetricDescription::kTopicReaderCompressionDuration
+                                    : NObservability::MetricDescription::kTopicReaderMessageProcessingDuration),
+            std::string(NObservability::MetricUnit::kSeconds));
+    } catch (...) {
+        return {};
+    }
+}
+
+void TReaderDecompressionMetrics::RecordSample(NMetrics::IHistogram& instrument, TSample sample) noexcept {
+    try {
+        for (size_t i = 0; i < sample.Count; ++i) {
+            instrument.Record(sample.Elapsed);
+        }
+    } catch (...) {
+        // A backend exception skips the remaining copies of this sample.
+        return;
+    }
+}
+
+void TReaderDecompressionMetrics::Record(
+    EHistogram type, ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept
+{
+    if (!count) {
+        return;
+    }
+    try {
+        const TKey key{type, codec, outcome};
+        const TSample sample{std::max(0.0, elapsed), count};
+        std::shared_ptr<NMetrics::IHistogram> histogram;
+        bool registerSeries;
+        {
+            std::lock_guard guard(Lock_);
+            auto [entry, inserted] = Series_.try_emplace(key);
+            registerSeries = inserted;
+            if (!inserted) {
+                if (entry->second.Registering) {
+                    entry->second.Pending.push_back(sample);
+                    return;
+                }
+                histogram = entry->second.Instrument;
+            }
+        }
+        std::vector<TSample> pending;
+        if (registerSeries) {
+            histogram = MakeHistogram(type, codec, outcome);
+            std::lock_guard guard(Lock_);
+            auto& series = Series_.at(key);
+            series.Instrument = histogram;
+            series.Registering = false;
+            pending.swap(series.Pending);
+        }
+        if (!histogram) {
+            return;
+        }
+        RecordSample(*histogram, sample);
+        for (const auto& queued : pending) {
+            RecordSample(*histogram, queued);
+        }
+    } catch (...) {
+        return;
+    }
+}
+
+void TReaderDecompressionMetrics::QueueCompression(ECodecKind codec, EOutcome outcome, double elapsed) noexcept {
+    Queue({EHistogram::Compression, codec, outcome, {elapsed, 1}});
+}
+
+void TReaderDecompressionMetrics::QueueProcessing(
+    ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept
+{
+    if (count) {
+        Queue({EHistogram::Processing, codec, outcome, {elapsed, count}});
+    }
+}
+
+void TReaderDecompressionMetrics::Queue(TObservation observation) noexcept {
+    try {
+        std::lock_guard guard(Lock_);
+        Observations_.push_back(observation);
+    } catch (...) {
+        // A telemetry allocation failure must not interrupt delivery.
+    }
+}
+
+void TReaderDecompressionMetrics::Flush() noexcept {
+    // Inline executors can complete work recursively, including inside the
+    // accounting of another worker. A reentrant backend can close the Reader.
+    if (TWorkerScope::ActiveWorkers) {
+        return;
+    }
+    std::vector<TObservation> observations;
+    {
+        std::lock_guard guard(Lock_);
+        observations.swap(Observations_);
+    }
+    for (const auto& observation : observations) {
+        Record(observation.Histogram, observation.Codec, observation.Outcome,
+               observation.Sample.Elapsed, observation.Sample.Count);
+    }
+}
+
 TReaderMetrics::TTopic::TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
-    : Registry(std::move(registry))
+    : Durations(registry, labels)
+    , Registry(std::move(registry))
     , Labels(std::move(labels))
 {
 }
@@ -97,7 +252,7 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
     return topic;
 }
 
-void TReaderMetrics::Flush() {
+void TReaderMetrics::Flush(bool publishDurations) {
     std::vector<std::shared_ptr<TTopic>> topics;
     {
         std::lock_guard guard(Lock);
@@ -108,6 +263,9 @@ void TReaderMetrics::Flush() {
     }
     for (const auto& topic : topics) {
         topic->Flush();
+        if (publishDurations) {
+            topic->Durations.Flush();
+        }
     }
 }
 

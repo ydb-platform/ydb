@@ -4,13 +4,80 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/read_session.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <vector>
 
 namespace NYdb::inline Dev::NTopic {
+
+class TReaderDecompressionMetrics final {
+public:
+    enum class ECodecKind : std::uint8_t {
+        Gzip, Lzop, Zstd, KafkaBatch, Custom, Unknown, Count,
+    };
+    enum class EOutcome : std::uint8_t {
+        Ok, LookupError, DecompressionError, Count,
+    };
+
+    TReaderDecompressionMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels topicLabels);
+    using TClock = std::chrono::steady_clock;
+
+    class TWorkerScope {
+    public:
+        TWorkerScope() noexcept { ++ActiveWorkers; }
+        ~TWorkerScope() { --ActiveWorkers; }
+        TWorkerScope(const TWorkerScope&) = delete;
+        TWorkerScope& operator=(const TWorkerScope&) = delete;
+
+    private:
+        friend class TReaderDecompressionMetrics;
+        inline static thread_local unsigned ActiveWorkers = 0;
+    };
+    static std::optional<ECodecKind> ClassifyCodec(int codec) noexcept;
+
+    // Queue observations under Reader locks and publish them after leaving the Reader.
+    void QueueCompression(ECodecKind codec, EOutcome outcome, double elapsed) noexcept;
+    void QueueProcessing(ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept;
+    void Flush() noexcept;
+
+private:
+    enum class EHistogram : std::uint8_t { Compression, Processing };
+    struct TSample {
+        double Elapsed;
+        size_t Count;
+    };
+    struct TSeries {
+        std::shared_ptr<NMetrics::IHistogram> Instrument;
+        std::vector<TSample> Pending;
+        bool Registering = true;
+    };
+    struct TObservation {
+        EHistogram Histogram;
+        ECodecKind Codec;
+        EOutcome Outcome;
+        TSample Sample;
+    };
+    void Queue(TObservation observation) noexcept;
+    std::vector<TObservation> Observations_;
+
+    using TKey = std::tuple<EHistogram, ECodecKind, EOutcome>;
+
+    std::shared_ptr<NMetrics::IHistogram> MakeHistogram(EHistogram type, ECodecKind codec, EOutcome outcome) noexcept;
+    void Record(EHistogram type, ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept;
+    static void RecordSample(NMetrics::IHistogram& instrument, TSample sample) noexcept;
+
+    const std::shared_ptr<NMetrics::IMetricRegistry> Registry_;
+    const NMetrics::TLabels TopicLabels_;
+    std::mutex Lock_;
+    std::map<TKey, TSeries> Series_;
+};
 
 // Topic reader counters of the SDK metrics contract.
 //
@@ -40,6 +107,7 @@ public:
         TCounter DeliveredMessages;
         TCounter CommitQueued;
         TCounter CommitAcknowledged;
+        TReaderDecompressionMetrics Durations;
 
         void Flush();
 
@@ -66,7 +134,7 @@ public:
 
     std::shared_ptr<TTopic> GetTopic(const std::string& path);
 
-    void Flush();
+    void Flush(bool publishDurations = false);
 
 private:
     std::shared_ptr<NMetrics::IMetricRegistry> Registry;

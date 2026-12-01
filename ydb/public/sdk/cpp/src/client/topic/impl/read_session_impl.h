@@ -149,6 +149,18 @@ private:
     std::map<TDataDecompressionInfoPtr<UseMigrationProtocol>, TCounter> Counters;
 };
 
+struct TReaderProcessingSample {
+    std::shared_ptr<TReaderMetrics::TTopic> Topic;
+    TReaderDecompressionMetrics::ECodecKind Codec;
+    TReaderDecompressionMetrics::EOutcome Outcome;
+    TReaderDecompressionMetrics::TClock::time_point ReceivedAt;
+    size_t Count;
+
+    void Queue(TReaderDecompressionMetrics::TClock::time_point readyAt) const noexcept {
+        Topic->Durations.QueueProcessing(Codec, Outcome, std::chrono::duration<double>(readyAt - ReceivedAt).count(), Count);
+    }
+};
+
 // Special class that stores actions to be done after lock will be released.
 template <bool UseMigrationProtocol>
 class TDeferredActions {
@@ -165,7 +177,8 @@ public:
         NYdbGrpc::TQueueClientCallbackGuardFactory callbackGuardFactory = {});
 
     void DeferReadFromProcessor(const typename IProcessor<UseMigrationProtocol>::TPtr& processor, TServerMessage<UseMigrationProtocol>* dst, typename IProcessor<UseMigrationProtocol>::TReadCallback callback);
-    void DeferStartExecutorTask(const typename IExecutor::TPtr& executor, typename IExecutor::TFunction&& task);
+    void DeferStartExecutorTask(const typename IExecutor::TPtr& executor, typename IExecutor::TFunction&& task,
+                                std::vector<TReaderProcessingSample>&& processing = {});
     void DeferAbortSession(TCallbackContextPtr<UseMigrationProtocol> cbContext, TASessionClosedEvent<UseMigrationProtocol>&& closeEvent);
     void DeferAbortSession(TCallbackContextPtr<UseMigrationProtocol> cbContext, EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void DeferAbortSession(TCallbackContextPtr<UseMigrationProtocol> cbContext, EStatus statusCode, const std::string& message);
@@ -223,7 +236,12 @@ private:
     } DirectReadActions;
 
     // Executor tasks.
-    std::vector<std::pair<typename IExecutor::TPtr, typename IExecutor::TFunction>> ExecutorsTasks;
+    struct TExecutorTask {
+        typename IExecutor::TPtr Executor;
+        typename IExecutor::TFunction Task;
+        std::vector<TReaderProcessingSample> Processing;
+    };
+    std::vector<TExecutorTask> ExecutorsTasks;
 
     // Abort session.
     std::optional<TASessionClosedEvent<UseMigrationProtocol>> SessionClosedEvent;
@@ -256,6 +274,11 @@ public:
         std::vector<TCompressedMessage> CompressedMessages;
         size_t DataSize = 0;
         size_t MessagesTaken = 0;
+        struct TProcessingOutcome {
+            TReaderDecompressionMetrics::ECodecKind Codec;
+            TReaderDecompressionMetrics::EOutcome Outcome;
+        };
+        std::optional<TProcessingOutcome> Processing;
     };
 
     TDataDecompressionInfo(const TDataDecompressionInfo&) = default;
@@ -265,7 +288,9 @@ public:
         TCallbackContextPtr<UseMigrationProtocol> cbContext,
         bool doDecompress,
         i64 serverBytesSize = 0, // to increment read request bytes size
-        ui64 committedOffset = 0
+        ui64 committedOffset = 0,
+        std::optional<TReaderDecompressionMetrics::TClock::time_point> receivedAt = std::nullopt,
+        std::shared_ptr<TReaderMetrics::TTopic> metricsTopic = {}
     );
     ~TDataDecompressionInfo();
 
@@ -351,6 +376,15 @@ public:
                                size_t message,
                                size_t& maxByteSize);
 
+    std::optional<TReaderProcessingSample> TakeProcessingSample(size_t batch, size_t message) noexcept {
+        auto& data = DecompressedData[batch][message];
+        if (const auto outcome = std::exchange(data.Processing, std::nullopt)) {
+            return TReaderProcessingSample{
+                MetricsTopic, outcome->Codec, outcome->Outcome, *ReceivedAt, data.Messages.size()};
+        }
+        return std::nullopt;
+    }
+
     size_t GetPreparedDataSize(size_t batch, size_t message) const;
     size_t GetPreparedMessageCount(size_t batch, size_t message) const;
 
@@ -419,6 +453,8 @@ private:
     std::vector<std::vector<TDecompressedData>> DecompressedData;
     TCallbackContextPtr<UseMigrationProtocol> CbContext;
     bool DoDecompress;
+    const std::optional<TReaderDecompressionMetrics::TClock::time_point> ReceivedAt;
+    const std::shared_ptr<TReaderMetrics::TTopic> MetricsTopic;
     ui64 CommittedOffset = 0;
     std::atomic<i64> ServerBytesSize = 0;
     std::atomic<i64> SourceDataNotProcessed = 0;
@@ -473,6 +509,10 @@ public:
 
     size_t GetDataSize() const;
     size_t GetMessageCount() const;
+
+    std::optional<TReaderProcessingSample> TakeProcessingSample() noexcept {
+        return Parent->TakeProcessingSample(Batch, Message);
+    }
 
     TDataDecompressionInfoPtr<UseMigrationProtocol> GetParent() const {
         return Parent;
@@ -678,7 +718,8 @@ private:
                                  std::vector<typename TADataReceivedEvent<UseMigrationProtocol>::TMessage>& messages,
                                  std::vector<typename TADataReceivedEvent<UseMigrationProtocol>::TCompressedMessage>& compressedMessages,
                                  TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>& accumulator,
-                                 std::deque<TRawPartitionStreamEvent<UseMigrationProtocol>>& queue);
+                                 std::deque<TRawPartitionStreamEvent<UseMigrationProtocol>>& queue,
+                                 std::vector<TReaderProcessingSample>* processing = nullptr);
 
 private:
     TCallbackContextPtr<UseMigrationProtocol> CbContext;
@@ -1048,7 +1089,8 @@ public:
     bool HasDataEventCallback() const;
     void ApplyCallbackToEventImpl(TADataReceivedEvent<UseMigrationProtocol>&& event,
                                   TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>&& eventsInfo,
-                                  TDeferredActions<UseMigrationProtocol>& deferred);
+                                  TDeferredActions<UseMigrationProtocol>& deferred,
+                                  std::vector<TReaderProcessingSample>&& processing);
 
     void GetDataEventCallbackSettings(size_t& maxMessagesBytes);
 
@@ -1446,14 +1488,15 @@ private:
     // Read/Write.
     void ReadFromProcessorImpl(TDeferredActions<UseMigrationProtocol>& deferred); // Assumes that we're under lock.
     void WriteToProcessorImpl(TClientMessage<UseMigrationProtocol>&& req); // Assumes that we're under lock.
-    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
+    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration,
+                    std::optional<TReaderDecompressionMetrics::TClock::time_point> receivedAt = std::nullopt);
 
     // Direct Read
     bool IsDirectRead();
 
     // TODO(qyryq) Is it possible to revert back to the approach without TLockFreeQueue?
     // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&);
-    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>); //, TDeferredActions<false>&);
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<TDirectReadResponseEnvelope>>); //, TDeferredActions<false>&);
 
     void StopPartitionSession(TPartitionSessionId);
     void StopPartitionSessionImpl(TIntrusivePtr<TPartitionStreamImpl<false>>, bool graceful, TDeferredActions<false>&);
@@ -1461,6 +1504,9 @@ private:
     // Assumes that we're under lock.
     template<typename TMessage>
     inline void OnReadDoneImpl(TMessage&& msg, TDeferredActions<UseMigrationProtocol>& deferred);
+
+    void OnReadResponse(Ydb::Topic::StreamReadMessage::ReadResponse&& msg, TDeferredActions<UseMigrationProtocol>& deferred,
+                        std::optional<TReaderDecompressionMetrics::TClock::time_point> receivedAt);
 
     void StartDecompressionTasksImpl(TDeferredActions<UseMigrationProtocol>& deferred); // Assumes that we're under lock.
 

@@ -137,6 +137,9 @@ inline constexpr std::string_view kTopicReaderDeliveredMessages  = "ydb.topic.re
 inline constexpr std::string_view kTopicReaderCommitQueued       = "ydb.topic.reader.commit.queued";
 inline constexpr std::string_view kTopicReaderCommitAcknowledged = "ydb.topic.reader.commit.acknowledged";
 
+inline constexpr std::string_view kTopicReaderCompressionDuration = "ydb.topic.reader.compression.duration";
+inline constexpr std::string_view kTopicReaderMessageProcessingDuration = "ydb.topic.reader.message.processing.duration";
+
 } // namespace MetricName
 
 // ---------------------------------------------------------------------------
@@ -152,6 +155,11 @@ inline constexpr std::string_view kTopicReaderCommitQueued =
     "The number of messages in commit ranges accepted by the SDK.";
 inline constexpr std::string_view kTopicReaderCommitAcknowledged =
     "The number of messages in commit ranges completed by successful acknowledgements.";
+
+inline constexpr std::string_view kTopicReaderCompressionDuration =
+    "Elapsed seconds inside one Topic codec decompression call, excluding SDK queue wait and all work before and after the codec call.";
+inline constexpr std::string_view kTopicReaderMessageProcessingDuration =
+    "Seconds from SDK receipt to readiness for each prepared Topic message that required decompression.";
 
 } // namespace MetricDescription
 
@@ -187,6 +195,10 @@ inline constexpr std::string_view kDatabase   = "database";
 inline constexpr std::string_view kTopic      = "topic";
 inline constexpr std::string_view kConsumer   = "consumer";
 inline constexpr std::string_view kReaderName = "reader.name";
+
+inline constexpr std::string_view kCodec = "codec";
+inline constexpr std::string_view kOutcome = "outcome";
+using SpanAttr::kErrorType;
 
 } // namespace MetricLabel
 

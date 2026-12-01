@@ -161,6 +161,84 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         reader->Close(TDuration::Zero());
     }
 
+    Y_UNIT_TEST(RecordsOnlyMessagesThatUseADecompressor) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("raw message");
+        setup.Write("compressed message", 0, std::nullopt, std::nullopt, ECodec::GZIP);
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        settings.DirectRead(true).DecompressionExecutor(CreateSyncExecutor());
+        auto reader = TTopicClient(driver).CreateReadSession(settings);
+        const auto topicPath = ReadAndCommit(*reader, 2);
+
+        NMetrics::TLabels labels{
+            {"endpoint", setup.GetEndpoint()},
+            {"database", setup.GetDatabase()},
+            {"consumer", setup.GetConsumerName()},
+            {"reader.name", std::string(ReaderName)},
+            {"topic", topicPath},
+            {"codec", "gzip"},
+            {"outcome", "ok"},
+        };
+        constexpr auto compression = "ydb.topic.reader.compression.duration";
+        constexpr auto processing = "ydb.topic.reader.message.processing.duration";
+        const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+        auto compressionHistogram = registry->GetHistogram(compression, labels);
+        auto processingHistogram = registry->GetHistogram(processing, labels);
+        while ((!compressionHistogram || !compressionHistogram->Count()
+                || !processingHistogram || !processingHistogram->Count())
+               && TInstant::Now() < deadline) {
+            Sleep(TDuration::MilliSeconds(10));
+            compressionHistogram = registry->GetHistogram(compression, labels);
+            processingHistogram = registry->GetHistogram(processing, labels);
+        }
+        UNIT_ASSERT(compressionHistogram && processingHistogram);
+        const auto compressionSamples = compressionHistogram->GetValues();
+        const auto processingSamples = processingHistogram->GetValues();
+        UNIT_ASSERT_VALUES_EQUAL(compressionSamples.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(processingSamples.size(), 1);
+        UNIT_ASSERT(compressionSamples.front() >= 0);
+        UNIT_ASSERT(processingSamples.front() >= compressionSamples.front());
+        for (const auto* codec : {"raw", "unknown"}) {
+            labels["codec"] = codec;
+            UNIT_ASSERT(!registry->GetHistogram(compression, labels));
+            UNIT_ASSERT(!registry->GetHistogram(processing, labels));
+        }
+        reader->Close(TDuration::Zero());
+    }
+
+    Y_UNIT_TEST(SeparatesCodecFailuresFromLookupFailures) {
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TReaderDecompressionMetrics metrics(registry, {{"topic", "/Root/topic"}});
+        using ECodecKind = TReaderDecompressionMetrics::ECodecKind;
+        using EOutcome = TReaderDecompressionMetrics::EOutcome;
+        metrics.QueueCompression(ECodecKind::Gzip, EOutcome::DecompressionError, 0.125);
+        metrics.QueueProcessing(ECodecKind::Gzip, EOutcome::DecompressionError, 0.5, 1);
+        metrics.QueueProcessing(ECodecKind::Unknown, EOutcome::LookupError, 0.5, 1);
+        metrics.Flush();
+
+        constexpr auto compression = "ydb.topic.reader.compression.duration";
+        constexpr auto processing = "ydb.topic.reader.message.processing.duration";
+        NMetrics::TLabels labels{
+            {"topic", "/Root/topic"},
+            {"codec", "gzip"},
+            {"outcome", "error"},
+            {"error.type", "decompression_error"},
+        };
+        const auto compressionFailure = registry->GetHistogram(compression, labels);
+        const auto processingFailure = registry->GetHistogram(processing, labels);
+        UNIT_ASSERT(compressionFailure && processingFailure);
+        UNIT_ASSERT_VALUES_EQUAL(compressionFailure->GetValues().at(0), 0.125);
+        UNIT_ASSERT_VALUES_EQUAL(processingFailure->GetValues().at(0), 0.5);
+        labels["codec"] = "unknown";
+        labels["error.type"] = "codec_lookup_error";
+        UNIT_ASSERT(!registry->GetHistogram(compression, labels));
+        const auto lookupFailure = registry->GetHistogram(processing, labels);
+        UNIT_ASSERT(lookupFailure);
+        UNIT_ASSERT_VALUES_EQUAL(lookupFailure->GetValues().at(0), 0.5);
+    }
+
     Y_UNIT_TEST(NoMetricsWithoutReaderName) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
         setup.Write("message");

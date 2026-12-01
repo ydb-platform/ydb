@@ -105,6 +105,11 @@ public:
         , SharedLockCounter(std::make_shared<TSharedLockCounter>())
         {}
 
+    bool IsBorrowedByCurrentThread() const {
+        std::lock_guard guard(*SharedLockCounterMutex);
+        return SharedLockCounter->contains(std::this_thread::get_id());
+    }
+
     TBorrowed LockShared() {
         return TBorrowed(*this);
     }

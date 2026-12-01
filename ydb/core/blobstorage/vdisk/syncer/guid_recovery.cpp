@@ -38,7 +38,7 @@ using namespace NKikimr::NSync;
     that we even can discover 'inconsistency', which means something goes
     really wrong and the given BlobStorage group can not exist anymore.
     The decision is made according Decision Table described below.
- 4. Persist the Final GUIDs learned for other slots before reporting recovery complete.
+ 4. On a writable VDisk, persist the Final GUIDs learned for other slots before reporting recovery complete.
 
  If a verdict is FirstRun phase (i.e. we are running this group for first time),
  additional activities must take place, i.e. we must select Guid for the given
@@ -834,7 +834,7 @@ namespace NKikimr {
             // Finish
             ////////////////////////////////////////////////////////////////////////
             void Finish(const TActorContext &ctx, TOutcome &&outcome) {
-                if (outcome.Decision != EDecision::Inconsistency) {
+                if (!ReadOnly && outcome.Decision != EDecision::Inconsistency) {
                     const auto self = GInfo->GetVDiskId(VCtx->ShortSelfVDisk);
                     const auto& guids = DecisionMaker.GetFinalGuids();
                     for (ui32 i = 0; i < guids.size(); ++i) {

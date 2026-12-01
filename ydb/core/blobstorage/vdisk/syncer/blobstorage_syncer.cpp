@@ -584,8 +584,7 @@ namespace NKikimr {
                 // create reply
                 auto result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::OK, selfVDisk,
                     TAppData::TimeProvider->Now(), nullptr, nullptr, ev->GetChannel());
-                if (data.Info.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final &&
-                        (!SyncerCtx->Config->BaseInfo.ReadOnly || ev->Sender == GuidRecoveryId)) {
+                if (data.Info.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final && !SyncerCtx->Config->BaseInfo.ReadOnly) {
                     if (prevGuidInMemory != guid) {
                         result->Record.SetStatus(NKikimrProto::ERROR);
                     }
@@ -602,10 +601,6 @@ namespace NKikimr {
                     auto msg = TEvSyncerCommit::Remote(vdisk, state, guid, cookie);
                     ctx.Send(CommitterId, msg.release());
                 } else {
-                    if (ev->Sender == GuidRecoveryId) {
-                        result->Record.SetStatus(NKikimrProto::ERROR);
-                        ctx.Send(ev->Sender, result.release());
-                    }
                     YDB_LOG_WARN_CTX_COMP(ctx, BS_SYNCER, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "%s: Skipping commit of incoming EvVSyncGuid: saved guid %s", __PRETTY_FUNCTION__, prevGuidInMemory != guid ? "differs" : "matches"));
                 }
             } else {

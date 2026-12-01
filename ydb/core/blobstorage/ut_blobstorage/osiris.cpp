@@ -342,6 +342,47 @@ void DoTest(TBlobStorageGroupType::EErasureSpecies erasure) {
 
 Y_UNIT_TEST_SUITE(Osiris) {
 
+    Y_UNIT_TEST(PeerSpaceRecoversAfterFullSyncError) {
+        TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc});
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const ui32 peerNode = info->GetActorId(0).NodeId();
+        const ui32 receiverNode = info->GetActorId(6).NodeId();
+        bool failedSync = false;
+        bool reportedRed = false;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& event) {
+            if (nodeId == receiverNode && event->Sender.NodeId() == peerNode
+                    && event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
+                NKikimrBlobStorage::TEvVSyncResult& record = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                if (!failedSync && record.GetStatus() == NKikimrProto::OK && !record.GetData().empty()) {
+                    record.SetStatus(NKikimrProto::ERROR);
+                    failedSync = true;
+                } else if (failedSync && !reportedRed && record.GetStatus() == NKikimrProto::NODATA) {
+                    // The peer reports RED, then recovers before replying to full sync.
+                    record.SetStatusFlags(NKikimrBlobStorage::StatusIsValid | NKikimrBlobStorage::StatusDiskSpaceRed);
+                    reportedRed = true;
+                }
+            }
+            return true;
+        };
+        env.PutBlob(info->GetVDiskId(0), TLogoBlobID(1, 1, 1, 0, 16, 0, 1), TString(16, 'S'));
+        const TInstant deadline = env.Runtime->GetClock() + TDuration::Seconds(10);
+        env.Runtime->Sim([&] { return !failedSync && env.Runtime->GetClock() < deadline; });
+        UNIT_ASSERT(failedSync);
+
+        // Trim the record missed by the failed sync, forcing the next attempt into full sync.
+        const TActorId edge = env.Runtime->AllocateEdgeActor(peerNode);
+        env.Runtime->Send(new IEventHandle(info->GetActorId(0), edge,
+            new TEvBlobStorage::TEvVBaldSyncLog(info->GetVDiskId(0), false)), peerNode);
+        env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVBaldSyncLogResult>(edge);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT(reportedRed);
+        // A GREEN reply must clear the cached RED and allow USER writes.
+        env.PutBlob(info->GetVDiskId(6), TLogoBlobID(1, 1, 2, 0, 16, 0, 3), TString(16, 'S'));
+        env.Runtime->FilterFunction = {};
+    }
+
     Y_UNIT_TEST(mirror3dc) { DoTest(TBlobStorageGroupType::ErasureMirror3dc); }
     Y_UNIT_TEST(mirror3of4) { DoTest(TBlobStorageGroupType::ErasureMirror3of4); }
     Y_UNIT_TEST(block42) { DoTest(TBlobStorageGroupType::Erasure4Plus2Block); }

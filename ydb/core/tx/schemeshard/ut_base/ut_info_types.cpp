@@ -50,28 +50,6 @@ struct TVectorBuildRow {
 
 Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
 
-    Y_UNIT_TEST(SequenceAlterSetValCompatibility) {
-        TSequenceInfo sequence(1);
-
-        sequence.Description.SetRestart(true);
-        UNIT_ASSERT(!sequence.ShouldApplySetVal());
-
-        sequence.Description.ClearRestart();
-        sequence.Description.MutableSetVal()->SetNextValue(100);
-        UNIT_ASSERT(sequence.ShouldApplySetVal());
-
-        sequence.ApplySetVal = false;
-        UNIT_ASSERT(!sequence.ShouldApplySetVal());
-
-        TSequenceInfo restarted(2);
-        restarted.Description = sequence.Description;
-        restarted.Description.MutableSetVal()->SetNextValue(500);
-        UNIT_ASSERT(restarted.ShouldApplySetVal());
-
-        sequence.ApplySetVal = true;
-        UNIT_ASSERT(sequence.ShouldApplySetVal());
-    }
-
     NKikimrSchemeOp::TPartitionConfig MakeCompactionTierConfig() {
         NKikimrSchemeOp::TPartitionConfig config;
         auto* generation = config.MutableCompactionPolicy()->AddGeneration();

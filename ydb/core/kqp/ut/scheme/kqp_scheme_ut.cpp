@@ -10621,6 +10621,28 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         };
 
         alterSequence("RESTART WITH 100");
+        {
+            const auto describe = tableSession.DescribeTable(
+                tablePath,
+                TDescribeTableSettings().WithSetVal(true).RequestType("dump")
+            ).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(describe.GetStatus(), EStatus::SUCCESS, describe.GetIssues().ToString());
+
+            bool found = false;
+            for (const auto& column : describe.GetTableDescription().GetTableColumns()) {
+                if (column.Name != "Value") {
+                    continue;
+                }
+
+                UNIT_ASSERT(column.SequenceDescription.has_value());
+                UNIT_ASSERT(column.SequenceDescription->SetVal.has_value());
+                UNIT_ASSERT_VALUES_EQUAL(column.SequenceDescription->SetVal->NextValue, 100);
+                UNIT_ASSERT_VALUES_EQUAL(column.SequenceDescription->SetVal->NextUsed, false);
+                found = true;
+                break;
+            }
+            UNIT_ASSERT(found);
+        }
         insertRow(1);
 
         alterSequence("START WITH 200");

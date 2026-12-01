@@ -2034,10 +2034,9 @@ struct Schema : NIceDb::Schema {
         struct AlterVersion : Column<2, NScheme::NTypeIds::Uint64> {};
         struct Description : Column<3, NScheme::NTypeIds::String> {}; // TSequenceDescription
         struct Sharding : Column<4, NScheme::NTypeIds::String> {}; // TSequenceSharding
-        struct ApplySetVal : Column<5, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<PathId>;
-        using TColumns = TableColumns<PathId, AlterVersion, Description, Sharding, ApplySetVal>;
+        using TColumns = TableColumns<PathId, AlterVersion, Description, Sharding>;
     };
 
     struct Replications : Table<99> {

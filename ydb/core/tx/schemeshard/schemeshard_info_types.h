@@ -3770,16 +3770,8 @@ struct TSequenceInfo : public TSimpleRefCount<TSequenceInfo> {
 
     static bool ValidateCreate(const NKikimrSchemeOp::TSequenceDescription& p, TString& err);
 
-    bool ShouldApplySetVal() const {
-        if (ApplySetVal.has_value()) {
-            return *ApplySetVal;
-        }
-        return Description.HasSetVal();
-    }
-
     ui64 AlterVersion = 0;
     TSequenceInfo::TPtr AlterData = nullptr;
-    std::optional<bool> ApplySetVal;
     NKikimrSchemeOp::TSequenceDescription Description;
     NKikimrSchemeOp::TSequenceSharding Sharding;
 

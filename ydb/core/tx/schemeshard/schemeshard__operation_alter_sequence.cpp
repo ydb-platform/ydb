@@ -122,8 +122,7 @@ public:
             if (alterData->Description.HasCycle()) {
                 event->Record.SetCycle(alterData->Description.GetCycle());
             }
-            if (alterData->ShouldApplySetVal()) {
-                Y_ABORT_UNLESS(alterData->Description.HasSetVal());
+            if (alterData->Description.HasSetVal()) {
                 event->Record.SetNextValue(alterData->Description.GetSetVal().GetNextValue());
                 event->Record.SetNextUsed(alterData->Description.GetSetVal().GetNextUsed());
             }
@@ -180,7 +179,7 @@ public:
         NIceDb::TNiceDb db(context.GetDB());
 
         alterData->Description.ClearRestart();
-        alterData->ApplySetVal.reset();
+        alterData->Description.ClearSetVal();
         context.SS->Sequences.Set(pathId, alterData);
         context.SS->PersistSequenceAlterRemove(db, pathId);
         context.SS->PersistSequence(db, pathId, *alterData);
@@ -282,6 +281,7 @@ std::optional<NKikimrSchemeOp::TSequenceDescription> GetAlterSequenceDescription
 
     const bool restart = alter.HasRestart() && alter.GetRestart();
     result.ClearRestart();
+    result.ClearSetVal();
 
     if (restart) {
         i64 nextValue = startValue;
@@ -470,7 +470,6 @@ public:
         TSequenceInfo::TPtr alterData = sequenceInfo->CreateNextVersion();
         Y_ABORT_UNLESS(alterData);
         alterData->Description = *description;
-        alterData->ApplySetVal = sequenceAlter.HasRestart() && sequenceAlter.GetRestart();
 
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxAlterSequence, dstPath->PathId);
         txState.State = TTxState::ConfigureParts;

@@ -51,6 +51,10 @@ public:
         TBlockRange16 range,
         THostIndex host);
 
+    // After a complete restore list. A record still below quorum becomes
+    // discarded: found copies are erased, and the restore barrier finishes it.
+    void FinishPBufferRestore();
+
     // MakeReadHint can work with multiple locations and returns multiple
     // RangeHints
     [[nodiscard]] TReadHint MakeReadHint(TBlockRange16 range);

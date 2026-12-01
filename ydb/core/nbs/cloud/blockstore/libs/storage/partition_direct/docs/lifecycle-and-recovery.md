@@ -57,9 +57,21 @@ is returned as an error. The DBG aggregates PB metadata by vChunk through
 original `(Generation, Lsn)`, range and host into the dirty map. Reads and
 writes wait for the vChunk's dirty-map readiness future.
 
-The dirty map merges replicas of the same key. A recovered record without a
-PB quorum starts in `PBufferIncompleteWrite`; it becomes written after a
-quorum is known. Restored data resumes the normal flush and erase machinery.
+The dirty map merges replicas of the same key. `RestorePBuffer` applies one
+recovered copy and marks that host confirmed. While fewer than three hosts
+are confirmed the record is `PBufferIncompleteWrite`. The call that confirms
+the third host moves it to `PBufferWritten`. When every listed host has
+answered, `FinishPBufferRestore` discards a record that is still below three
+copies: the copies found are erased by address, and the restore barrier
+finishes the record.
+
+A host whose list returns an error makes the aggregated response partial.
+`TRestoreRequestExecutor` returns the copies already collected and sets
+`response.Error`. `TVChunk::UpdateDirtyMap` applies those copies and does
+not call `FinishPBufferRestore`. A host that did not answer may still hold
+a copy, so a write that reached quorum must not be discarded. Any record
+still below three copies stays in `PBufferIncompleteWrite`.
+
 PB's own restart replay is a separate layer described in the shared PB page.
 
 `TInflightInfo` registers incomplete records in `ReadyToClone`, but the current
@@ -96,7 +108,9 @@ PBufferPendingWrite -- OnWritten --> PBufferWritten                   |
 ```
 
 The vertical `RestorePBuffer` arrow is one call per recovered host. The
-call that confirms the third copy enters `PBufferWritten`.
+call that confirms the third copy enters `PBufferWritten`. After a complete
+list, `FinishPBufferRestore` moves a record still in
+`PBufferIncompleteWrite` to `PBufferDiscarded`.
 
 [TVChunk::DoFlush](../vchunk.cpp) obtains dirty-map hints and creates one
 [TFlushRequestExecutor](../flush_request.cpp) per PB-source/DDisk-destination

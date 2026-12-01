@@ -89,6 +89,25 @@ void TInflightInfo::RestorePBuffer(THostIndex host)
     }
 }
 
+void TInflightInfo::DiscardBelowQuorum(THostMask allHosts)
+{
+    Y_ABORT_UNLESS(State == EState::PBufferIncompleteWrite);
+    Y_ABORT_UNLESS(WriteConfirmed.Count() < QuorumDirectBlockGroupHostCount);
+    Y_ABORT_UNLESS(WriteConfirmed.Exclude(allHosts).Empty());
+
+    const auto unseen = allHosts.Exclude(WriteRequested);
+    WriteRequested = allHosts;
+    ApplyBytes(unseen, IReadyQueue::EPBufferCounter::Total, true);
+
+    ReadyQueue->UnRegister(*this, IReadyQueue::EQueueType::Clone);
+    if (QuorumReadyPromise.Initialized()) {
+        QuorumReadyPromise.TrySetValue();
+    }
+
+    SetState(EState::PBufferDiscarded);
+    MaybeQueryErase();
+}
+
 void TInflightInfo::OnWritten(
     THostMask writeRequested,
     THostMask writeConfirmed,
@@ -509,7 +528,9 @@ void TInflightInfo::SetState(EState newState)
             Y_ABORT_UNLESS(State == EState::PBufferFlushing);
             break;
         case EState::PBufferDiscarded:
-            Y_ABORT_UNLESS(State == EState::PBufferPendingWrite);
+            Y_ABORT_UNLESS(
+                State == EState::PBufferPendingWrite ||
+                State == EState::PBufferIncompleteWrite);
             break;
         case EState::PBufferErased:
             Y_ABORT_UNLESS(

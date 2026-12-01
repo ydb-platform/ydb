@@ -66,7 +66,7 @@ async function manual(browser) {
   await until(async () => !(await byId(page, 'review-execute').isDisabled()) &&
     (await dialog.innerText()).includes('DISCONNECTED'), 'complete failover review displayed');
   assert.match(await dialog.innerText(), /DISCONNECTED/);
-  assert.match(await dialog.innerText(), /Zero data loss/i);
+  assert.match(await dialog.innerText(), /Verify application availability/i);
   assert.match(await dialog.innerText(), /grpc:\/\//);
   const generation = (await state(page)).view.generation;
   const exact = JSON.parse(await dialog.locator('details').filter({ has: page.locator('summary').filter({ hasText: /^Exact update \/ Copy CLI$/ }) }).locator('pre').first().textContent());
@@ -1701,7 +1701,7 @@ async function reviewAlternates(browser) {
   await card.locator('[data-action="take_offline"]').click();
   const offline = await (await offlineResponse).json();
   await until(async () => !(await byId(page, 'review-execute').isDisabled()), 'take offline review ready');
-  assert.match(await dialog.innerText(), /Zero data loss\. Application availability is not guaranteed\./,
+  assert.match(await dialog.innerText(), /Verify application availability/,
     'the durability statement explicitly distinguishes application availability');
   assert.match(await dialog.innerText(), /After this change: no alternate synchronized pile remains for failover\./);
   assert.deepEqual(offline.alternate_synchronized_pile_names, []);

@@ -26,6 +26,27 @@ TString TDatabaseStatus::Coverage(std::optional<ui64> generation, TMonotonic now
     return {};
 }
 
+std::map<TString, TDatabaseStatus::TEntry> TDatabaseStatus::DatabaseEntries() const {
+    std::map<TString, TEntry> entries;
+    if (Storage) {
+        for (const auto& [path, copies] : Storage->Owners) {
+            entries[path].Owners.emplace(path, &copies);
+        }
+    }
+    if (Catalog) {
+        for (const auto& [path, owner] : *Catalog) {
+            auto& entry = entries[path];
+            entry.StorageOwner = owner.Path;
+            if (owner.Path && Storage && Storage->Owners.contains(*owner.Path)) {
+                entry.Owners.emplace(*owner.Path, &Storage->Owners.at(*owner.Path));
+            } else {
+                entry.Incomplete = true;
+            }
+        }
+    }
+    return entries;
+}
+
 NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const {
     using namespace NJson;
     TJsonValue result(JSON_MAP);
@@ -35,42 +56,17 @@ NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonot
         result["generation"] = ::ToString(Storage->Generation);
         result["observed_at"] = Storage->ObservedAt.ToString();
     }
-    std::set<TString> paths;
-    if (Storage) {
-        for (const auto& [path, copies] : Storage->Owners) {
-            paths.insert(path);
-        }
-    }
-    if (Catalog) {
-        for (const auto& [path, owner] : *Catalog) {
-            paths.insert(path);
-        }
-    }
     ui64 unprotected = 0;
-    for (const auto& path : paths) {
+    for (const auto& [path, entry] : DatabaseEntries()) {
         TJsonValue database(JSON_MAP);
         database["path"] = path;
-        std::set<TString> owners{path};
-        bool unresolved = false;
-        if (Catalog && Catalog->contains(path)) {
-            const auto& owner = Catalog->at(path);
-            if (owner.Path) {
-                owners.insert(*owner.Path);
-                database["storage_owner"] = *owner.Path;
-            } else {
-                unresolved = true;
-            }
+        if (entry.StorageOwner) {
+            database["storage_owner"] = *entry.StorageOwner;
         }
         database["copies"] = TJsonValue(JSON_ARRAY);
         bool hasOrdinary = false;
-        for (const auto& owner : owners) {
-            if (!Storage || !Storage->Owners.contains(owner)) {
-                if (owner != path || owners.size() == 1) {
-                    unresolved = true;
-                }
-                continue;
-            }
-            for (const auto& [pile, copy] : Storage->Owners.at(owner)) {
+        for (const auto& [owner, copies] : entry.Owners) {
+            for (const auto& [pile, copy] : *copies) {
                 TJsonValue row(JSON_MAP);
                 row["owner"] = owner;
                 row["pile"] = pile ? TJsonValue(*pile) : TJsonValue(JSON_NULL);
@@ -81,10 +77,83 @@ NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonot
             }
         }
         unprotected += hasOrdinary;
-        database["incomplete"] = unresolved;
+        database["incomplete"] = entry.Incomplete;
         result["databases"].AppendValue(std::move(database));
     }
     result["without_full_bridge_protection"] = unprotected;
+    return result;
+}
+
+TDatabaseImpact TDatabaseStatus::Assess(const TClusterView& view, const TPlan& plan, EOperationKind kind,
+    TMonotonic now, TDuration ttl) const {
+    TDatabaseImpact impact;
+    if (kind == EOperationKind::Rejoin) {
+        return impact;
+    }
+    impact.CoverageIssue = Coverage(plan.ExpectedGeneration, now, ttl);
+    std::optional<TString> primary, promoted;
+    std::set<TString> removed;
+    for (const auto& [pile, before] : view.Piles) {
+        const auto update = plan.Update.find(pile);
+        const auto after = update == plan.Update.end() ? before : update->second;
+        if (after == EPileState::Primary) {
+            primary = pile;
+        } else if (after == EPileState::Promoted) {
+            promoted = pile;
+        }
+        if (before != after && (after == EPileState::Disconnected || after == EPileState::Suspended)) {
+            removed.insert(pile);
+        }
+    }
+    const auto target = promoted ? promoted : primary;
+    for (const auto& [path, entry] : DatabaseEntries()) {
+        auto warn = [&](TString message) { impact.Warnings[path].insert(std::move(message)); };
+        if (entry.Incomplete) {
+            warn("Storage owner or pool information is incomplete");
+        }
+        for (const auto& [owner, copies] : entry.Owners) {
+            bool bridged = false;
+            for (const auto& [pile, copy] : *copies) {
+                if (copy.Mode == "MIXED") {
+                    warn(owner + " has ordinary pools whose availability is not covered by bridge synchronization");
+                } else if (copy.Mode == "ORDINARY") {
+                    if (!pile) {
+                        warn(owner + " has ordinary storage with unknown placement");
+                    } else if (removed.contains(*pile)) {
+                        warn(owner + " has ordinary storage on the pile being taken out of service (" + *pile + ")");
+                    } else if (kind == EOperationKind::Switchover || (target && plan.Update.contains(*target))) {
+                        warn(owner + " has ordinary storage on pile [" + *pile + "]; availability after promotion is unverified");
+                    }
+                } else if (copy.Mode != "BRIDGED") {
+                    warn(owner + " has unknown storage mode");
+                }
+                bridged |= copy.Mode == "BRIDGED" || copy.Mode == "MIXED";
+            }
+            if (bridged) {
+                const auto it = copies->find(target);
+                if (!target || it == copies->end() || it->second.Sync != "SYNCED") {
+                    const TString state = it == copies->end() ? TString("no copy reported") : it->second.Sync;
+                    warn(owner + " on the effective primary [" + target.value_or("?") + "]: " + state);
+                }
+            }
+        }
+    }
+    return impact;
+}
+
+NJson::TJsonValue TDatabaseImpact::ToJson() const {
+    NJson::TJsonValue result(NJson::JSON_MAP);
+    result["coverage_issue"] = CoverageIssue;
+    result["requires_acknowledgement"] = RequiresAcknowledgement();
+    result["warnings"] = NJson::TJsonValue(NJson::JSON_ARRAY);
+    for (const auto& [path, reasons] : Warnings) {
+        NJson::TJsonValue database(NJson::JSON_MAP);
+        database["path"] = path;
+        for (const auto& reason : reasons) {
+            database["reasons"].AppendValue(reason);
+        }
+        result["warnings"].AppendValue(std::move(database));
+    }
     return result;
 }
 

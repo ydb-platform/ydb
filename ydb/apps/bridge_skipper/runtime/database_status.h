@@ -30,6 +30,14 @@ struct TDatabaseOwner {
 };
 using TDatabaseCatalog = std::map<TString, TDatabaseOwner>;
 
+struct TDatabaseImpact {
+    TString CoverageIssue;
+    std::map<TString, std::set<TString>> Warnings;
+    bool RequiresAcknowledgement() const { return !CoverageIssue.empty() || !Warnings.empty(); }
+    NJson::TJsonValue ToJson() const;
+    bool operator==(const TDatabaseImpact&) const = default;
+};
+
 struct TDatabaseStatus {
     std::shared_ptr<const TDatabaseStorage> Storage;
     std::shared_ptr<const TDatabaseCatalog> Catalog;
@@ -37,8 +45,18 @@ struct TDatabaseStatus {
     TString StorageError;
     TString CatalogError;
 
+    TDatabaseImpact Assess(const TClusterView& view, const TPlan& plan, EOperationKind kind,
+        TMonotonic now, TDuration ttl) const;
     TString Coverage(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
     NJson::TJsonValue ToJson(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
+
+private:
+    struct TEntry {
+        std::optional<TString> StorageOwner;
+        std::map<TString, const TDatabaseCopies*> Owners;
+        bool Incomplete = false;
+    };
+    std::map<TString, TEntry> DatabaseEntries() const;
 };
 
 } // namespace NBridgeSkipper

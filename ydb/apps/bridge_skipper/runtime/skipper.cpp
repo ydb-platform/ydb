@@ -1313,6 +1313,8 @@ private:
         }
         TCommandResult result;
         result.Body["plan"] = PlanJson(*decision.Plan);
+        result.Body["database_impact"] = Databases.Assess(*Selection.View, *decision.Plan, command.Action,
+            now, Options.Config.Timing.EvidenceTtl).ToJson();
         result.Body["plan_id"] = id;
         result.Body["action"] = ToString(command.Action);
         result.Body["target_pile"] = command.Target ? NJson::TJsonValue(*command.Target) : NJson::TJsonValue();

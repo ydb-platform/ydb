@@ -683,6 +683,36 @@ void VerifyDispatchAtTtlBoundary(EMode mode, bool slowPersistence) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSkipperActor) {
+    Y_UNIT_TEST(DatabaseImpactUsesTheActualOverlay) {
+        const auto now = TMonotonic::Seconds(10);
+        TDatabaseStatus status;
+        auto storage = std::make_shared<TDatabaseStorage>();
+        storage->Generation = 7;
+        storage->SentAt = now;
+        storage->Owners["/Root/x"][TString("a")] = {"ORDINARY", "NOT_REQUIRED"};
+        status.Storage = storage;
+        status.Catalog = std::make_shared<TDatabaseCatalog>();
+        status.CatalogSentAt = now;
+        TClusterView view;
+        view.Generation = 7;
+        view.Piles = {{"a", EPileState::Primary}, {"b", EPileState::Synchronized}};
+        auto impact = [&](EOperationKind kind, TExactUpdate update) {
+            return status.Assess(view, {7, std::move(update), "endpoint"}, kind, now, TDuration::Seconds(8));
+        };
+        UNIT_ASSERT(impact(EOperationKind::Switchover, {{"b", EPileState::Promoted}}).Warnings.contains("/Root/x"));
+        UNIT_ASSERT(!impact(EOperationKind::TakeOffline, {{"b", EPileState::Suspended}}).RequiresAcknowledgement());
+        const TExactUpdate failover{{"a", EPileState::Disconnected}, {"b", EPileState::Primary}};
+        UNIT_ASSERT(impact(EOperationKind::Failover, failover).Warnings.contains("/Root/x"));
+        storage->Owners["/Root/x"] = {{TString("b"), {"BRIDGED", "SYNCING"}}};
+        UNIT_ASSERT(impact(EOperationKind::Failover, failover).Warnings.contains("/Root/x"));
+        storage->Owners["/Root/x"][TString("b")].Sync = "SYNCED";
+        UNIT_ASSERT(!impact(EOperationKind::Failover, failover).RequiresAcknowledgement());
+        storage->Owners["/Root/x"][TString("b")].Mode = "MIXED";
+        UNIT_ASSERT(impact(EOperationKind::Failover, failover).RequiresAcknowledgement());
+        status.StorageError = "UNAVAILABLE";
+        UNIT_ASSERT(!impact(EOperationKind::Rejoin, {}).RequiresAcknowledgement());
+    }
+
     Y_UNIT_TEST(DiscoveryKeepsInventoryAccessAfterAllSeedsAreRemoved) {
         THarness h;
         h.Failed.clear();

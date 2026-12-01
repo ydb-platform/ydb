@@ -727,13 +727,23 @@ constexpr TStringBuf Javascript = R"js(
             content.replaceChildren();
             content.append(node('p',null,'Cluster '+(data.cluster_id||state.cluster_id)+' · expected generation '+data.plan.expected_generation));
             content.append(node('p',null,data.reason||state.decision.reason));
+            const impact=data.database_impact;
+            if(impact?.requires_acknowledgement){
+                content.append(node('h3',null,'Database availability at risk'));
+                if(impact.coverage_issue)content.append(node('p',null,impact.coverage_issue));
+                const warnings=node('ul');
+                for(const db of impact.warnings){
+                    warnings.append(node('li',null,db.path+' — '+db.reasons.join('. ')));
+                }
+                content.append(warnings);
+            }
             const tableWrap=node('div','scroll-region');
             tableWrap.append(reviewTable(data.before||{
             },data.after||{
             }));
             content.append(tableWrap);
             content.append(node('p',null,'Endpoint: '+data.plan.endpoint));
-            content.append(node('p',null,'Zero data loss. Application availability is not guaranteed. Verify it after the observed transition.'));
+            content.append(node('p',null,'Verify application availability after the observed transition.'));
             let availability='Alternate synchronized-pile availability unavailable.';
             if(Array.isArray(data.alternate_synchronized_pile_names)){
                 const alternates=data.alternate_synchronized_pile_names.map(titleName);

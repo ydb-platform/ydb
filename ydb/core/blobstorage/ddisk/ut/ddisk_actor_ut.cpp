@@ -3251,6 +3251,14 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         memset(const_cast<void*>(read->GetIovBase()), 0, read->GetOperationBytes());
         router->CompleteSuccessfully(read);
         UNIT_ASSERT_VALUES_EQUAL(router->Outstanding.load(), 0);
+
+        // The abandoned read's completion is queued before this read, so it is handled first;
+        // if it were not ignored, it would produce a second reply for cookie 100 ahead of this one.
+        SendToDDisk(ctx, disk.PBServiceId,
+            new NDDisk::TEvReadPersistentBuffer(creds, selector, 1, 1, {true}), 102);
+        const auto nextResult = WaitFromDDisk<NDDisk::TEvReadPersistentBufferResult>(ctx);
+        AssertStatus(nextResult, TReplyStatus::MISSING_RECORD);
+        UNIT_ASSERT_VALUES_EQUAL(nextResult->Cookie, 102);
     }
 
     Y_UNIT_TEST(StoppingUringDoesNotRetryCriticalError) {

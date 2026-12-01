@@ -407,6 +407,10 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
             UNIT_ASSERT_VALUES_EQUAL(granule->GetPortions().size(), 1);
         }
 
+        shard.AllowBatches(5);
+        shard.WaitBatchesLoaded(5);
+        UNIT_ASSERT(!shard.Engine().AreAllPortionsLoaded(std::nullopt));
+
         shard.AllowBatches(std::nullopt);
         shard.WaitBatchesLoaded(6);
         UNIT_ASSERT(shard.Engine().AreAllPortionsLoaded(std::nullopt));

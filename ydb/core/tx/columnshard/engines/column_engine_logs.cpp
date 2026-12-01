@@ -442,6 +442,7 @@ bool TColumnEngineForLogs::FinishLoading(const bool portionsLoaded) {
             granule->SetLoadedKeyRanges(TLoadedKeyRanges::BuildEverything());
         }
     }
+    AllPortionsLoaded = portionsLoaded || GranulesStorage->GetTables().empty();
 
     Y_ABORT_UNLESS(!(LastPortion >> 63), "near to int overflow");
     Y_ABORT_UNLESS(!(LastGranule >> 63), "near to int overflow");
@@ -846,9 +847,7 @@ bool TColumnEngineForLogs::AreAllPortionsLoaded(const std::optional<TInternalPat
         const auto granule = GetGranuleOptional(*pathId);
         return !granule || granule->GetLoadedKeyRanges().CoversAll();
     }
-    return std::all_of(GetTables().begin(), GetTables().end(), [](const auto& table) {
-        return table.second->GetLoadedKeyRanges().CoversAll();
-    });
+    return AllPortionsLoaded;
 }
 
 bool TColumnEngineForLogs::StartActualization(const THashMap<TInternalPathId, TTiering>& specialPathEviction) {

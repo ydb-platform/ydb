@@ -67,22 +67,24 @@ void TColumnShard::ContinueDeferredPortionLoading(const TActorContext& ctx) {
 void TColumnShard::OnPortionsBatchLoaded(TDeferredPortionLoader::TBatch&& batch, const TActorContext& ctx) {
     const bool allLoaded = DeferredPortionLoader.OnBatchLoaded(std::move(batch));
     NYDBTest::TControllers::GetColumnShardController()->OnPortionsBatchLoaded(TabletID());
-    ScanGate.ReleaseLoadedPortions();
-    DrainWriteQueue(ctx);
     if (allLoaded) {
         OnAllPortionsLoaded(ctx);
     } else {
         ContinueDeferredPortionLoading(ctx);
     }
+    ScanGate.ReleaseLoadedPortions();
+    DrainWriteQueue(ctx);
 }
 
 void TColumnShard::OnAllPortionsLoaded(const TActorContext& ctx) {
+    auto& engine = TablesManager.MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
+    engine.OnAllPortionsLoaded();
     PublishShardCounters();
     Execute(new TTxRecalculateEssentialStats(this), ctx);
     TryStartFindEmptyHistoryIntervals(ctx);
     ctx.Send(SelfId(), new TEvPrivate::TEvPrefetchPortionsMetadata());
     ui64 portionsCount = 0;
-    for (auto&& [_, granule] : TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().GetTables()) {
+    for (auto&& [_, granule] : engine.GetTables()) {
         portionsCount += granule->GetPortions().size();
     }
     StartupTimeline.OnAllPortionsLoaded(portionsCount, DeferredPortionLoader.GetBatchesLoaded());

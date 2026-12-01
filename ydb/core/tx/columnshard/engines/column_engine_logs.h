@@ -55,6 +55,7 @@ class TColumnEngineForLogs: public IColumnEngine {
 
 private:
     bool ActualizationStarted = false;
+    bool AllPortionsLoaded = true;
     const NColumnShard::TEngineLogsCounters SignalCounters;
     std::shared_ptr<TGranulesStorage> GranulesStorage;
     std::shared_ptr<NDataAccessorControl::IDataAccessorsManager> DataAccessorsManager;
@@ -152,6 +153,11 @@ public:
     virtual std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector,
         std::vector<TPortionAddress>&& uncommittedPortions, const bool loadPortions) override;
     bool FinishLoading(const bool portionsLoaded = true);
+
+    void OnAllPortionsLoaded() {
+        AllPortionsLoaded = true;
+    }
+
     void AddPortionLoadedOnStart(TGranuleMeta& granule, const TPortionInfo::TPtr& portion);
     // a batch of TDeferredPortionLoader: skips the portions already in memory
     void AddPortionsLoadedInBatch(

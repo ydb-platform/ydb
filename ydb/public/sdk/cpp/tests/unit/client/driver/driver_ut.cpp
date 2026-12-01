@@ -23,6 +23,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <util/generic/mapfindptr.h>
+#include <util/system/event.h>
 
 #include <array>
 #include <atomic>
@@ -79,10 +80,12 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
             auto* op = response->mutable_operation();
             op->set_ready(true);
             op->set_status(Ydb::StatusIds::SUCCESS);
+            auto status = OnListEndpoints ? OnListEndpoints(*request) : grpc::Status::OK;
             op->mutable_result()->PackFrom(*result);
-            return grpc::Status::OK;
+            return status;
         }
 
+        std::function<grpc::Status(const Ydb::Discovery::ListEndpointsRequest&)> OnListEndpoints;
         // From database name to result
         std::unordered_map<std::string, Ydb::Discovery::ListEndpointsResult> MockResults;
         std::string BuildInfo;
@@ -528,6 +531,8 @@ not-base64
             };
 
         client.CreateSession().Apply(handler).GetValueSync();
+        // The final future can be ready before the SDK callback releases its client.
+        driver.Stop(true);
         UNIT_ASSERT_EQUAL(counter, 5);
     }
 
@@ -560,6 +565,86 @@ not-base64
         for (auto& t : ValidTokens) {
             UNIT_ASSERT_EQUAL(checkToken(t), EStatus::TRANSPORT_UNAVAILABLE);
         }
+    }
+
+    Y_UNIT_TEST(DiscoveryLongPolling) {
+        for (bool enabled : {false, true}) {
+            TPortManager ports;
+            TMockDiscoveryService service;
+            const auto port = ports.GetPort();
+            const auto address = TStringBuilder() << "127.0.0.1:" << port;
+            auto& snapshot = service.MockResults["/Root"];
+            auto* endpoint = snapshot.add_endpoints();
+            endpoint->set_address("127.0.0.1");
+            endpoint->set_port(port);
+            snapshot.set_snapshot_hash("initial");
+
+            std::atomic_uint initial = 0, polls = 0;
+            TManualEvent renewed;
+            service.OnListEndpoints = [&](const auto& request) {
+                const auto& hash = request.snapshot_hash();
+                if (hash.empty()) {
+                    ++initial;
+                } else if (hash == "initial") {
+                    if (++polls == 1) {
+                        return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "unchanged");
+                    }
+                    snapshot.set_snapshot_hash("changed");
+                } else if (hash == "changed") {
+                    renewed.Signal();
+                }
+                return grpc::Status::OK;
+            };
+            auto server = StartGrpcServer(address, service);
+            TDriverConfig config;
+            config.SetEndpoint(address).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Sync);
+            if (enabled) {
+                config.SetDiscoveryLongPolling(true);
+            }
+            TDriver driver(config);
+            UNIT_ASSERT_VALUES_EQUAL(renewed.WaitT(TDuration::Seconds(enabled ? 10 : 1)), enabled);
+            UNIT_ASSERT_VALUES_EQUAL(initial.load(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(polls.load(), enabled ? 2u : 0u);
+        }
+    }
+
+    Y_UNIT_TEST(EmptyPoolRecoversAfterFailedLongPoll) {
+        TPortManager ports;
+        TMockTableService table;
+        const auto tablePort = ports.GetPort();
+        auto tableServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << tablePort, table);
+        TManualEvent pending, fail, recovered;
+        TMockDiscoveryService discovery;
+        auto& snapshot = discovery.MockResults["/Root"];
+        snapshot.set_snapshot_hash("empty");
+        discovery.OnListEndpoints = [&](const auto& request) {
+            if (request.snapshot_hash() == "empty") {
+                pending.Signal();
+                fail.WaitT(TDuration::Seconds(10));
+                return grpc::Status(grpc::StatusCode::UNAVAILABLE, "discovery unavailable");
+            }
+            if (request.snapshot_hash().empty() && fail.WaitT(TDuration::Zero())) {
+                snapshot.set_snapshot_hash("restored");
+                auto* endpoint = snapshot.add_endpoints();
+                endpoint->set_address("127.0.0.1");
+                endpoint->set_port(tablePort);
+            } else if (request.snapshot_hash() == "restored") {
+                recovered.Signal();
+            }
+            return grpc::Status::OK;
+        };
+        const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
+        auto server = StartGrpcServer(address, discovery);
+        TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
+            .SetDiscoveryMode(EDiscoveryMode::Async).SetDiscoveryLongPolling(true).SetMaxQueuedRequests(1));
+        TTableClient client(driver);
+        UNIT_ASSERT(pending.WaitT(TDuration::Seconds(10)));
+        for (int i = 0; i < 2; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
+        }
+        fail.Signal();
+        UNIT_ASSERT(recovered.WaitT(TDuration::Seconds(10)));
+        UNIT_ASSERT(client.CreateSession().GetValue(TDuration::Seconds(3)).IsSuccess());
     }
 
     Y_UNIT_TEST(UsingIpAddresses) {

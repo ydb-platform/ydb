@@ -7,7 +7,7 @@ CREATE TABLE `<table_name>` (
     ...
     INDEX `<index_name>`
         LOCAL
-        USING bloom_filter | bloom_ngram_filter
+        USING { bloom_filter | bloom_ngram_filter }
         ON ( <index_columns> )
         [WITH ( <parameter_name> = <parameter_value>[, ...])]
     [,   ...]
@@ -33,12 +33,15 @@ CREATE TABLE `<table_name>` (
 
 ```yql
 CREATE TABLE events (
-    id Uint64,
+    id Uint64 NOT NULL,
     resource_id Utf8,
     PRIMARY KEY (id),
     INDEX idx_bloom LOCAL USING bloom_filter
         ON (resource_id)
         WITH (false_positive_probability = 0.01)
+)
+WITH (
+    STORE = COLUMN
 );
 ```
 
@@ -46,7 +49,7 @@ CREATE TABLE events (
 
 ```yql
 CREATE TABLE events (
-    id Uint64,
+    id Uint64 NOT NULL,
     message Utf8,
     PRIMARY KEY (id),
     INDEX idx_ngram LOCAL USING bloom_ngram_filter
@@ -56,5 +59,8 @@ CREATE TABLE events (
             false_positive_probability = 0.01,
             case_sensitive = true
         )
+)
+WITH (
+    STORE = COLUMN
 );
 ```

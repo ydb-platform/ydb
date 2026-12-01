@@ -93,7 +93,7 @@ TString ExecuteFailing(const TRunSettings& run) {
             );
         )", TTxControl::NoTx(), TExecuteQuerySettings().ClientTimeout(TDuration::Seconds(60))).ExtractValueSync();
     UNIT_ASSERT(!result.IsSuccess());
-    UNIT_ASSERT_C(result.GetIssues().ToString().Contains("anonymous compute failure"), result.GetIssues().ToString());
+    UNIT_ASSERT_C(TString(result.GetIssues().ToString()).Contains("anonymous compute failure"), result.GetIssues().ToString());
     return TString(ToString(result.GetStatus()));
 }
 

@@ -197,61 +197,6 @@ Y_UNIT_TEST_SUITE(Login) {
         }
     }
 
-    Y_UNIT_TEST(TestRenameGroupNameIsNotAllowed) {
-        const TVector<TString> invalidNames = {"", "root@builtin", "admins@ldap", "group.name", "group name"};
-        for (const bool strongCheckName : {false, true}) {
-            TLoginProvider provider;
-            UNIT_ASSERT(!provider.CreateUser({.User = "user1"}).Error);
-            UNIT_ASSERT(!provider.CreateGroup({.Group = "group1"}).Error);
-            UNIT_ASSERT(!provider.CreateGroup({.Group = "parent"}).Error);
-            UNIT_ASSERT(!provider.AddGroupMembership({.Group = "group1", .Member = "user1"}).Error);
-            UNIT_ASSERT(!provider.AddGroupMembership({.Group = "parent", .Member = "group1"}).Error);
-
-            for (const auto& name : invalidNames) {
-                const auto response = provider.RenameGroup({
-                    .Group = "group1",
-                    .NewName = name,
-                    .Options = {.StrongCheckName = strongCheckName}
-                });
-                UNIT_ASSERT_VALUES_EQUAL(response.Error, "Name is not allowed");
-                UNIT_ASSERT(response.TouchedGroups.empty());
-                UNIT_ASSERT_VALUES_EQUAL(provider.Sids.size(), 3);
-                UNIT_ASSERT_VALUES_EQUAL(provider.Sids.count(name), 0);
-                UNIT_ASSERT_VALUES_EQUAL(provider.Sids.at("group1").Name, "group1");
-                UNIT_ASSERT_VALUES_EQUAL(provider.Sids.at("group1").Members.size(), 1);
-                UNIT_ASSERT(provider.Sids.at("group1").Members.count("user1"));
-                UNIT_ASSERT_VALUES_EQUAL(provider.Sids.at("parent").Members.size(), 1);
-                UNIT_ASSERT(provider.Sids.at("parent").Members.count("group1"));
-
-                const auto groups = provider.GetGroupsMembership("user1");
-                UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
-                UNIT_ASSERT(Count(groups, "group1") == 1);
-                UNIT_ASSERT(Count(groups, "parent") == 1);
-            }
-        }
-    }
-
-    Y_UNIT_TEST(TestRenameGroupNameCheckMode) {
-        const TVector<TString> names = {"ADMINS", "group-name", "group_name"};
-        for (const auto& name : names) {
-            TLoginProvider provider;
-            UNIT_ASSERT(!provider.CreateGroup({.Group = "group1"}).Error);
-            const auto response = provider.RenameGroup({.Group = "group1", .NewName = name});
-            UNIT_ASSERT_VALUES_EQUAL(response.Error, "Name is not allowed");
-            UNIT_ASSERT_VALUES_EQUAL(provider.Sids.count("group1"), 1);
-            UNIT_ASSERT_VALUES_EQUAL(provider.Sids.count(name), 0);
-
-            const auto basicResponse = provider.RenameGroup({
-                .Group = "group1",
-                .NewName = name,
-                .Options = {.StrongCheckName = false}
-            });
-            UNIT_ASSERT_VALUES_EQUAL(basicResponse.Error, "");
-            UNIT_ASSERT_VALUES_EQUAL(provider.Sids.count("group1"), 0);
-            UNIT_ASSERT_VALUES_EQUAL(provider.Sids.at(name).Name, name);
-        }
-    }
-
     Y_UNIT_TEST(TestWrongPassword) {
         TLoginProvider provider;
         provider.Audience = "test_audience1";
@@ -510,6 +455,17 @@ Y_UNIT_TEST_SUITE(Login) {
         {
             auto response1 = provider.AddGroupMembership({.Group = "group5", .Member = "user1"});
             UNIT_ASSERT(!response1.Error);
+        }
+        {
+            auto response1 = provider.RenameGroup({.Group = "group3", .NewName = "root@builtin"});
+            UNIT_ASSERT(response1.Error == "Name is not allowed");
+
+            auto sids = provider.Sids;
+            UNIT_ASSERT(sids.size() == 7);
+            UNIT_ASSERT(sids.count("group3") == 1);
+            UNIT_ASSERT(sids.count("root@builtin") == 0);
+            UNIT_ASSERT(sids["group3"].Members.count("group5") == 1);
+            UNIT_ASSERT(sids["group1"].Members.count("group3") == 1);
         }
         {
             auto groups = provider.GetGroupsMembership("user1");

@@ -387,6 +387,7 @@ PEERDIR(
     ydb/core/kesus/tablet
     ydb/core/keyvalue
     ydb/core/keyvalue/protos
+    ydb/core/kqp/common/compilation
     ydb/core/metering
     ydb/core/persqueue/events
     ydb/core/persqueue/public

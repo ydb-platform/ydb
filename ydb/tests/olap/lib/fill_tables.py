@@ -505,6 +505,8 @@ class TableFiller:
         if dataset.suite_path and not query:
             raise ValueError(f'suite_path is unsupported for {location}')
         if dataset.uses_generator:
+            if dataset.input_path:
+                raise ValueError(f'input_path is unsupported for {location}')
             scales = {'scale': dataset.scale}
             if initialize and dataset.store and dataset.init_scale != '':
                 scales['init_scale'] = dataset.init_scale

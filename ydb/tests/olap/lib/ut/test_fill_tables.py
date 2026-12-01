@@ -243,6 +243,8 @@ def test_fill_validates_generator_selectors_before_any_init(monkeypatch, workloa
     ('tpch', {'import_options': ('--bulk-size', 'oops')}, '--bulk-size .* positive integer'),
     ('tpcds', {'import_options': ('--max-in-flight', '4294967296')}, '--max-in-flight .* positive integer'),
     ('clickbench', {'tables': 'hits'}, '--tables is unsupported'),
+    ('tpch', {'input_path': 'input.csv'}, 'input_path is unsupported for tpch dataset second'),
+    ('tpcds', {'input_path': 'input.csv'}, 'input_path is unsupported for tpcds dataset second'),
     ('tpch', {'suite_path': 'suite'}, 'suite_path is unsupported for tpch dataset second'),
 ])
 def test_fill_rejects_invalid_options_before_deploying_workers(monkeypatch, workload, options, error):
@@ -673,6 +675,7 @@ def test_remote_import_rechecks_same_process_after_ssh_failure(monkeypatch, reco
         if isinstance(command, str):
             assert f'{run_dir}/pid' in command
             assert options['timeout'] <= 30
+            assert options['capture_with_pipes']
             polls.append(command)
             if len(polls) == 1:
                 return ExecutionResult('', 'connection lost', False, 255)
@@ -786,3 +789,19 @@ def test_fill_checks_monitoring_port_for_legacy_row_compaction(monkeypatch, stor
     else:
         with pytest.raises(DeploymentStarted):
             filler.fill(datasets, initialize=initialize, compaction_timeout=timeout, datashard_compaction=method)
+
+
+def test_short_process_captures_output_with_pipes():
+    from ydb.tests.olap.lib.remote_execution import execute_command
+
+    result = execute_command('localhost', "printf out; printf err >&2; exit 3",
+                             raise_on_error=False, timeout=5, capture_with_pipes=True)
+    assert result == ExecutionResult('out', 'err', False, 3)
+
+
+def test_short_process_reports_timeout_with_partial_output():
+    from ydb.tests.olap.lib.remote_execution import execute_command
+
+    result = execute_command('localhost', "printf out; printf err >&2; exec sleep 10",
+                             raise_on_timeout=False, timeout=1, capture_with_pipes=True)
+    assert result == ExecutionResult('out', 'err', True, None)

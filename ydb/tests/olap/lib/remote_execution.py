@@ -140,7 +140,7 @@ class RemoteExecutor:
     @classmethod
     def execute_command(
         cls, host: str, cmd: Union[str, list], raise_on_error: bool = True,
-        timeout: Optional[float] = None, raise_on_timeout: bool = True
+        timeout: Optional[float] = None, raise_on_timeout: bool = True, *, capture_with_pipes: bool = False
     ) -> ExecutionResult:
         """
         Выполняет команду на хосте через SSH или локально
@@ -256,26 +256,20 @@ class RemoteExecutor:
                 exit_code=exit_code
             )
 
+        def _run_command(command, *, shell=False):
+            if capture_with_pipes:
+                result = subprocess.run(command, shell=shell, timeout=timeout, capture_output=True)
+                return cls._safe_decode(result.stdout), cls._safe_decode(result.stderr), result.returncode
+            result = _execute_process(command, wait=True, check_exit_code=False, timeout=timeout, shell=shell)
+            return cls._safe_decode(result.std_out or b''), cls._safe_decode(result.std_err or b''), result.exit_code
+
         def _execute_local_command(cmd: Union[str, list]) -> ExecutionResult:
             """Выполняет команду локально"""
             LOGGER.info(f"Detected localhost ({host}), executing command locally: {cmd}")
 
             full_cmd = cmd
             try:
-                execution = _execute_process(
-                    full_cmd,
-                    wait=True,
-                    check_exit_code=False,
-                    timeout=timeout,
-                    shell=isinstance(cmd, str)
-                )
-
-                stdout = (cls._safe_decode(execution.std_out)
-                          if hasattr(execution, 'std_out') and execution.std_out else "")
-                stderr = (cls._safe_decode(execution.std_err)
-                          if hasattr(execution, 'std_err') and execution.std_err else "")
-
-                exit_code = getattr(execution, 'exit_code', getattr(execution, 'returncode', 0))
+                stdout, stderr, exit_code = _run_command(full_cmd, shell=isinstance(cmd, str))
                 # Если команда завершилась с ошибкой, но stderr пустой, добавляем синтетическое сообщение
                 if exit_code != 0 and not stderr.strip():
                     stderr = f"Command failed with exit code {exit_code}, but stderr is empty"
@@ -290,6 +284,10 @@ class RemoteExecutor:
                     exit_code=exit_code
                 )
 
+            except subprocess.TimeoutExpired as e:
+                if raise_on_timeout:
+                    raise
+                return ExecutionResult(cls._safe_decode(e.output or b''), cls._safe_decode(e.stderr or b''), True)
             except yatest.common.ExecutionTimeoutError as e:
                 return _handle_timeout_error(e, full_cmd, is_local=True)
             except yatest.common.ExecutionError as e:
@@ -316,21 +314,8 @@ class RemoteExecutor:
             full_cmd = ssh_cmd + ['--', host, shlex.join(cmd) if isinstance(cmd, list) else cmd]
 
             try:
-                execution = _execute_process(
-                    full_cmd,
-                    wait=True,
-                    check_exit_code=False,
-                    timeout=timeout
-                )
-
-                stdout = (cls._safe_decode(execution.std_out)
-                          if hasattr(execution, 'std_out') and execution.std_out else "")
-                stderr = (cls._safe_decode(execution.std_err)
-                          if hasattr(execution, 'std_err') and execution.std_err else "")
-
+                stdout, stderr, exit_code = _run_command(full_cmd)
                 stderr = cls._filter_ssh_warnings(stderr)
-
-                exit_code = getattr(execution, 'exit_code', getattr(execution, 'returncode', 0))
                 # Если команда завершилась с ошибкой, но stderr пустой, добавляем синтетическое сообщение
                 if exit_code != 0 and not stderr.strip():
                     stderr = f"Command failed with exit code {exit_code}, but stderr is empty"
@@ -345,6 +330,10 @@ class RemoteExecutor:
                     exit_code=exit_code
                 )
 
+            except subprocess.TimeoutExpired as e:
+                if raise_on_timeout:
+                    raise
+                return ExecutionResult(cls._safe_decode(e.output or b''), cls._safe_decode(e.stderr or b''), True)
             except yatest.common.ExecutionTimeoutError as e:
                 return _handle_timeout_error(e, full_cmd, is_local=False)
             except yatest.common.ExecutionError as e:
@@ -370,7 +359,7 @@ class RemoteExecutor:
 # Удобные функции для прямого использования
 def execute_command(
     host: str, cmd: Union[str, list], raise_on_error: bool = True,
-    timeout: Optional[float] = None, raise_on_timeout: bool = True
+    timeout: Optional[float] = None, raise_on_timeout: bool = True, *, capture_with_pipes: bool = False
 ) -> ExecutionResult:
     """
     Удобная функция для выполнения команды на хосте
@@ -385,7 +374,7 @@ def execute_command(
     Returns:
         ExecutionResult: результат выполнения команды
     """
-    return RemoteExecutor.execute_command(host, cmd, raise_on_error, timeout, raise_on_timeout)
+    return RemoteExecutor.execute_command(host, cmd, raise_on_error, timeout, raise_on_timeout, capture_with_pipes=capture_with_pipes)
 
 
 def execute_command_legacy(
@@ -696,7 +685,7 @@ class LongRemoteExecution(AbstractContextManager):
         deadline = monotonic() + 60
         while True:
             result = execute_command(self.host, cmd, raise_on_error=False, raise_on_timeout=False,
-                                     timeout=min(30, max(0.001, deadline - monotonic())))
+                                     timeout=min(30, max(0.001, deadline - monotonic())), capture_with_pipes=True)
             if not result.is_timeout and result.exit_code in (0, 1, 3):
                 break
             remaining = deadline - monotonic()

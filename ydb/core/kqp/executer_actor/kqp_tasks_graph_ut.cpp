@@ -101,6 +101,10 @@ struct TTaskDistribution {
 
     THashMap<TStageId, TVector<NKikimrTxDataShard::TKqpReadRangesSourceSettings>> SampledSources;
 
+    // Stages with at least one HashShuffle input (their task count is chosen by GetMaxTasksAggregation) -> total
+    // number of tasks of the stages feeding them through HashShuffle.
+    THashMap<TStageId, ui32> HashShuffleInputTasks;
+
     TStageId Key(ui32 txIdx, ui32 stageIdx) const {
         return TStageId(txIdx, StageIdBases.at(txIdx) + stageIdx);
     }
@@ -178,6 +182,10 @@ struct TBuildConfig {
 
     ui64 NodeTotalMemoryBytes = 0;
     ui32 NodeComputeActors = 0;
+
+    // Nodes in the resource snapshot that own no shards, like the compute-only nodes of a database. Get IDs right
+    // after the shard-owning ones.
+    ui32 ExtraNodeCount = 0;
 
     // Emit the resource snapshot in descending node-id order instead of ascending.
     //
@@ -352,11 +360,18 @@ public:
         // GetUsableThreads() reads the actor-system pool, not the snapshot.
         TVector<NKikimrKqp::TKqpNodeResources> snapshot;
         {
+            TVector<ui64> nodeIds;
             THashSet<ui64> seen;
             for (const auto& [_, nodeId] : shardToNode) {
-                if (!seen.insert(nodeId).second) {
-                    continue;
+                if (seen.insert(nodeId).second) {
+                    nodeIds.push_back(nodeId);
                 }
+            }
+            const ui64 maxNodeId = nodeIds.empty() ? 0 : *std::max_element(nodeIds.begin(), nodeIds.end());
+            for (ui32 i = 1; i <= Config.ExtraNodeCount; ++i) {
+                nodeIds.push_back(maxNodeId + i);
+            }
+            for (const ui64 nodeId : nodeIds) {
                 auto& res = snapshot.emplace_back();
                 res.SetNodeId(nodeId);
                 if (Config.MemoryBytesPerNode > 0) {
@@ -392,6 +407,12 @@ public:
         reply->Result.StageIdBases = Graph->GetStageIdBases();
         for (const auto& [stageId, stageInfo] : Graph->GetStagesInfo()) {
             reply->Result.TasksPerStage[stageId] = static_cast<ui32>(stageInfo.Tasks.size());
+            for (const auto& input : stageInfo.Meta.GetStage(stageId).GetInputs()) {
+                if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kHashShuffle) {
+                    const auto inputStageId = Graph->MakeStageId(stageId.TxId, input.GetStageIndex());
+                    reply->Result.HashShuffleInputTasks[stageId] += static_cast<ui32>(Graph->GetStageInfo(inputStageId).Tasks.size());
+                }
+            }
             for (ui64 taskId : stageInfo.Tasks) {
                 const auto& task = Graph->GetTask(taskId);
                 if (task.Meta.ExpectedNodeId) {
@@ -977,6 +998,55 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             slots += source.GetMaxInFlightShards();
         }
         UNIT_ASSERT_VALUES_EQUAL(slots, 12);
+    }
+
+    Y_UNIT_TEST_F(MaxTasksPerStageLimitsHashShuffle, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/Shuffled` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (UNIFORM_PARTITIONS = 16, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 8;
+        const TString query = R"(
+            SELECT Value, COUNT(*) FROM `/Root/Shuffled` GROUP BY Value;
+        )";
+        constexpr ui32 maxTasksPerStage = 3;
+
+        const auto unlimited = BuildTasks(query, config);
+        UNIT_ASSERT_VALUES_EQUAL(unlimited.HashShuffleInputTasks.size(), 1);
+        const auto& unlimitedStage = unlimited.HashShuffleInputTasks.begin()->first;
+        UNIT_ASSERT_GT_C(unlimited.TasksPerStage.at(unlimitedStage), maxTasksPerStage,
+            "without the pragma the shuffle stage must get more tasks, otherwise the limit is not checked");
+
+        const auto limited = BuildTasks(TStringBuilder()
+            << "PRAGMA ydb.MaxTasksPerStage = \"" << maxTasksPerStage << "\";" << query, config);
+        AssertNoCrossNodeCopyChannels(limited);
+        UNIT_ASSERT_VALUES_EQUAL(limited.UnplacedTasks, 0);
+        UNIT_ASSERT_VALUES_EQUAL(limited.HashShuffleInputTasks.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(limited.TasksPerStage.at(limited.HashShuffleInputTasks.begin()->first), maxTasksPerStage);
+    }
+
+    // The database has more nodes than the stage before HashShuffle has tasks (as with a streaming query reading a
+    // topic with few partitions): the shuffle stage must not get a task on every node of the database.
+    Y_UNIT_TEST_F(HashShuffleTasksLimitedByInputTasks, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/Shuffled` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (UNIFORM_PARTITIONS = 4, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 4;
+        config.ExtraNodeCount = 12;
+        const auto dist = BuildTasks(R"(
+            SELECT Value, COUNT(*) FROM `/Root/Shuffled` GROUP BY Value;
+        )", config);
+        AssertNoCrossNodeCopyChannels(dist);
+        UNIT_ASSERT_VALUES_EQUAL(dist.UnplacedTasks, 0);
+
+        UNIT_ASSERT_VALUES_EQUAL(dist.HashShuffleInputTasks.size(), 1);
+        const auto& [stageId, inputTasks] = *dist.HashShuffleInputTasks.begin();
+        UNIT_ASSERT_C(inputTasks > 0 && inputTasks < config.NodeCount + config.ExtraNodeCount,
+            "input tasks " << inputTasks << " must be fewer than nodes, otherwise the case is not checked");
+        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.at(stageId), inputTasks);
     }
 
     Y_UNIT_TEST_F(TpchQuery01, TKqpTasksGraphTpchFixture) {

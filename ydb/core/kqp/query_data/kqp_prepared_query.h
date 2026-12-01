@@ -115,6 +115,11 @@ public:
         return Proto->GetHasPqSources();
     }
 
+    // PRAGMA ydb.MaxTasksPerStage of the whole query, 0 - unlimited.
+    ui64 GetMaxTasksPerStage() const {
+        return PreparedQuery ? PreparedQuery->GetPhysicalQuery().GetMaxTasksPerStage() : 0;
+    }
+
     const ::google::protobuf::RepeatedPtrField< ::NKqpProto::TKqpPhyParamBinding> & GetParamBindings() const {
         return Proto->GetParamBindings();
     }

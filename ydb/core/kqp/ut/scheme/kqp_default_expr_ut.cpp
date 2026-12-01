@@ -1660,6 +1660,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         config->SetEnableIndexStreamWrite(true);
         config->SetEnableCompileTimeDefaults(true);
         config->SetEnableNewRBO(EnableNewRBO);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackToYqlOptimizer(false);
         TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false).SetAuthToken("root@builtin"));
         fixture.Exec(ValueTableDDL());
@@ -1704,6 +1706,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto appConfig = DefaultExprAppConfig();
         auto* config = appConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackToYqlOptimizer(EnableFallback);
         config->SetEnableIndexStreamWrite(true);
         TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));

@@ -19,6 +19,8 @@
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
 #include <ydb/core/memory_controller/consumer_collection.h>
+#include <ydb/core/tablet_flat/flat_sausage_slicer.h>
+#include <ydb/core/tablet_flat/protos/flat_executor.pb.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/tx_proxy/read_table.h>
@@ -9213,20 +9215,72 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT(!fixture.ReplicaIndex()->SharesGraphWith(*stale));
     }
 
-    Y_UNIT_TEST_TWIN(HnswFollowerInvalidatesOnSchemaOrPartReplacement, SchemaChange) {
+    Y_UNIT_TEST_TWIN(HnswFollowerCompactionHonorsOriginMarker, LegacyLeader) {
+        THnswReplicaFixture fixture;
+        fixture.WarmReplica();
+        auto graph = fixture.ReplicaIndex();
+        auto* follower = fixture.Follower();
+        const auto version = follower->GetSnapshotManager().GetFollowerReadEdge().first;
+        const auto localTid = follower->GetUserTables().begin()->second->LocalTid;
+        const auto followerExecutor = follower->ExecutorID();
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto& table = fixture.Helper.Tables.at("hnsw-lifecycle");
+        ui32 compactionStep = 0;
+        auto updates = runtime.AddObserver<TEvTablet::TEvFUpdate>([&](auto& ev) {
+            auto& update = *ev->Get()->Update;
+            if (ev->GetRecipientRewrite() != fixture.ReplicaActor || !update.NeedFollowerGcAck || !update.AuxPayload) {
+                return;
+            }
+            const auto* codec = NPageCollection::TSlicer::Lz4();
+            NKikimrExecutorFlat::TFollowerPartSwitchAux aux;
+            UNIT_ASSERT(aux.ParseFromString(codec->Decode(update.AuxPayload)));
+            for (auto& info : *aux.MutableBySwitchAux()) {
+                if (!info.GetFromCompaction()) {
+                    continue;
+                }
+                const auto ref = LogoBlobIDFromLogoBlobID(info.GetPartSwitchRef());
+                const auto blob = std::find_if(update.References.begin(), update.References.end(),
+                    [&](const auto& item) { return item.first == ref; });
+                UNIT_ASSERT(blob != update.References.end());
+                NKikimrExecutorFlat::TTablePartSwitch part;
+                UNIT_ASSERT(part.ParseFromString(codec->Decode(blob->second)));
+                if (part.GetTableId() == localTid) {
+                    compactionStep = update.Step;
+                    if (LegacyLeader) {
+                        info.ClearFromCompaction();
+                        update.AuxPayload = codec->Encode(aux.SerializeAsString());
+                    }
+                    break;
+                }
+            }
+        });
+        bool compacted = false;
+        auto observe = runtime.AddObserver<TEvTablet::TEvFGcAck>([&](auto& ev) {
+            const auto& ack = *ev->Get();
+            compacted |= ev->Sender == followerExecutor
+                && ack.TabletID == table.TabletId && compactionStep && ack.Step == compactionStep;
+        });
+        const auto result = CompactTable(runtime, table.TabletId, table.TableId, false);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrTxDataShard::TEvCompactTableResult::OK);
+        runtime.WaitFor("follower to apply the compacted parts", [&] { return compacted; });
+        if (LegacyLeader) {
+            UNIT_ASSERT(!graph->CanRead(version));
+            fixture.WarmReplica();
+        } else {
+            UNIT_ASSERT(fixture.ReplicaIndex() == graph);
+        }
+        fixture.CheckPrepared(1);
+    }
+
+    Y_UNIT_TEST(HnswFollowerInvalidatesOnSchemaChange) {
         THnswReplicaFixture fixture;
         fixture.WarmReplica();
         auto old = fixture.ReplicaIndex();
         auto* follower = fixture.Follower();
         const auto oldVersion = follower->GetSnapshotManager().GetFollowerReadEdge().first;
         auto& runtime = *fixture.Helper.Server->GetRuntime();
-        if (SchemaChange) {
-            UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime,
-                "ALTER TABLE `/Root/hnsw-lifecycle` ADD COLUMN extra String;"), "SUCCESS");
-        } else {
-            const auto& table = fixture.Helper.Tables.at("hnsw-lifecycle");
-            CompactTable(runtime, table.TabletId, table.TableId, false);
-        }
+        UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime,
+            "ALTER TABLE `/Root/hnsw-lifecycle` ADD COLUMN extra String;"), "SUCCESS");
         for (ui32 attempt = 0; attempt < 20 && old->CanRead(oldVersion); ++attempt) {
             fixture.Follower();
             runtime.SimulateSleep(TDuration::Seconds(1));

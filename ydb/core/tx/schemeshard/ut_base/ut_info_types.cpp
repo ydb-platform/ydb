@@ -592,7 +592,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT(!env.Error.empty());
     }
 
-    Y_UNIT_TEST(MaxTiersSurvivesProtoRoundTripAndPartialLimitUpdates) {
+    Y_UNIT_TEST(MaxTiersIsInheritedAndCannotBeOverwrittenByLimitUpdates) {
         const NKikimrSubDomains::TSchemeLimits empty;
         UNIT_ASSERT_VALUES_EQUAL(TSchemeLimits::FromProto(empty).MaxTiers, 36u);
 
@@ -611,11 +611,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_VALUES_EQUAL(restored.MaxTiers, 5u);
         UNIT_ASSERT_VALUES_EQUAL(restored.MaxTableColumns, 321u);
 
-        update.Clear();
         update.SetMaxTiers(7);
+        update.SetMaxTableColumns(456);
         restored.MergeFromProto(update);
-        UNIT_ASSERT_VALUES_EQUAL(restored.MaxTiers, 7u);
-        UNIT_ASSERT_VALUES_EQUAL(restored.MaxTableColumns, 321u);
+        UNIT_ASSERT_VALUES_EQUAL(restored.MaxTiers, 5u);
+        UNIT_ASSERT_VALUES_EQUAL(restored.MaxTableColumns, 456u);
     }
 
     Y_UNIT_TEST(TieringPolicyResolvesRelativeNames) {

@@ -89,6 +89,34 @@ const TString CoolingTable = R"(
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
+    Y_UNIT_TEST_FLAG(CreateDomainInheritsImmutableTierLimit, External) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        TSchemeLimits limits;
+        limits.MaxTiers = 2;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        ui64 txId = 100;
+
+        const auto create = [&](const TString& definition, const TVector<TExpectedResult>& expected) {
+            if (External) {
+                TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", definition, expected);
+            } else {
+                TestCreateSubDomain(runtime, ++txId, "/MyRoot", definition, expected);
+            }
+        };
+        create("Name: \"Tenant\" SchemeLimits { MaxTiers: 3 }",
+            {{NKikimrScheme::StatusInvalidParameter, "MaxTiers cannot be changed"}});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Tenant"), {NLs::PathNotExist});
+
+        create("Name: \"Tenant\"", {{NKikimrScheme::StatusAccepted}});
+        env.TestWaitNotification(runtime, txId);
+        const auto described = DescribePath(runtime, "/MyRoot/Tenant");
+        TestDescribeResult(described, {NLs::PathExist, NLs::Finished});
+        const auto& domain = described.GetPathDescription().GetDomainDescription();
+        UNIT_ASSERT_VALUES_EQUAL(domain.GetDomainKey().GetPathId(), described.GetPathId());
+        UNIT_ASSERT_VALUES_EQUAL(domain.GetSchemeLimits().GetMaxTiers(), limits.MaxTiers);
+    }
+
     Y_UNIT_TEST_FLAG(CopyPolicyOverrideReplacesInheritedCooling, WithDelete) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

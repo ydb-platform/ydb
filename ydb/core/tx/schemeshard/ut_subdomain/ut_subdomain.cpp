@@ -2351,6 +2351,41 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                             , NLs::DatabaseQuotas(0)});
     }
 
+    Y_UNIT_TEST_TWIN(AlterCannotChangeMaxTiers, Root) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        TSchemeLimits limits;
+        limits.MaxTiers = 5;
+        SetSchemeshardSchemaLimits(runtime, limits);
+
+        if (!Root) {
+            TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "USER_0")");
+            env.TestWaitNotification(runtime, txId);
+        }
+        const TString workingDir = Root ? "/" : "/MyRoot";
+        const TString name = Root ? "MyRoot" : "USER_0";
+        const TString path = Root ? "/MyRoot" : "/MyRoot/USER_0";
+        const auto check = [&] {
+            TestDescribeResult(DescribePath(runtime, path), {NLs::SchemeLimits(limits.AsProto())});
+        };
+
+        TestAlterSubDomain(runtime, ++txId, workingDir, Sprintf(R"(
+            Name: "%s" SchemeLimits { MaxTiers: %lu MaxTableColumns: 123 }
+        )", name.c_str(), limits.MaxTiers));
+        env.TestWaitNotification(runtime, txId);
+        limits.MaxTableColumns = 123;
+        check();
+
+        for (const ui64 tiers : {4u, 6u}) {
+            TestAlterSubDomain(runtime, ++txId, workingDir, Sprintf(R"(
+                Name: "%s" SchemeLimits { MaxTiers: %lu MaxTableColumns: 321 }
+            )", name.c_str(), tiers),
+                {{NKikimrScheme::StatusInvalidParameter, "MaxTiers cannot be changed"}});
+            check();
+        }
+    }
+
     Y_UNIT_TEST(SchemeLimitsRejects) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

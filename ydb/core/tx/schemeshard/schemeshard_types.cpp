@@ -33,9 +33,6 @@ void TSchemeLimits::MergeFromProto(const NKikimrSubDomains::TSchemeLimits& proto
     if (proto.HasMaxTableCdcStreams()) {
         MaxTableCdcStreams = proto.GetMaxTableCdcStreams();
     }
-    if (proto.HasMaxTiers()) {
-        MaxTiers = proto.GetMaxTiers();
-    }
     if (proto.HasMaxShards()) {
         MaxShards = proto.GetMaxShards();
     }
@@ -65,6 +62,10 @@ void TSchemeLimits::MergeFromProto(const NKikimrSubDomains::TSchemeLimits& proto
 TSchemeLimits TSchemeLimits::FromProto(const NKikimrSubDomains::TSchemeLimits& proto) {
     TSchemeLimits result;
     result.MergeFromProto(proto);
+    // A tenant inherits MaxTiers on initialization and keeps it across subsequent updates.
+    if (proto.HasMaxTiers()) {
+        result.MaxTiers = proto.GetMaxTiers();
+    }
     return result;
 }
 

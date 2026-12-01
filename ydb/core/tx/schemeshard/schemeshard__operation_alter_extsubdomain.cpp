@@ -65,6 +65,13 @@ VerifyParams(TParamsDelta* delta, const TPathId pathId, const TSubDomainInfo::TP
 
     // First params check: single values
 
+    if (input.HasSchemeLimits()) {
+        TString error;
+        if (!CheckMaxTiers(input.GetSchemeLimits(), current->GetSchemeLimits(), error)) {
+            return paramError(error);
+        }
+    }
+
     // PlanResolution
     uint64_t planResolutionAdded = 0;
     if (input.HasPlanResolution()) {

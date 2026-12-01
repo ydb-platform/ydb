@@ -443,7 +443,8 @@ public:
     }
 
     void TraceCancellation(ui64 sourceQueryId, TStringBuf source) {
-        if (!QueryState) {
+        if (!QueryState || !QueryState->KqpSessionSpan
+                || QueryState->KqpSessionSpan.GetTraceId().GetVerbosity() < 10) {
             return;
         }
         if (!CancellationSpan) {
@@ -4035,7 +4036,8 @@ public:
     }
 
     void Cleanup(bool isFinal = false) {
-        if (QueryState && !CleanupSpan) {
+        if (QueryState && !CleanupSpan && QueryState->KqpSessionSpan
+                && QueryState->KqpSessionSpan.GetTraceId().GetVerbosity() >= 10) {
             CleanupSpan = QueryState->KqpSessionSpan.CreateChild(10,
                 "Session query cleanup", NWilson::EFlags::AUTO_END);
             CleanupTraceEvents = 0;

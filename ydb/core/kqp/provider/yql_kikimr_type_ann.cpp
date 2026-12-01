@@ -254,31 +254,50 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
 IGraphTransformer::TStatus CompileGeneratedLambdas(TKikimrTableDescription& table, const TString& cluster,
     TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& typeCtx, TExprContext& ctx)
 {
-    for (const auto& [name, col] : table.Metadata->Columns) {
-        if (!col.DefaultExpression || !col.DefaultExpression->IsGenerated() || table.DefaultExpressionLambdas.contains(name)) {
+    TVector<const TKikimrColumnMetadata*> columns;
+    TVector<TString> columnNames;
+    TVector<TString> expressions;
+    for (const auto& name : table.Metadata->ColumnOrder) {
+        const auto* col = table.Metadata->Columns.FindPtr(name);
+        YQL_ENSURE(col, "Unknown generated column " << name);
+        if (!col->DefaultExpression || !col->DefaultExpression->IsGenerated()
+            || table.DefaultExpressionLambdas.contains(name))
+        {
             continue;
         }
 
-        const TString generatedQuery = AssembleGeneratedQuery(col.DefaultExpression->ExprText);
-        NKikimr::NKqp::TKqpTranslationSettingsBuilder settingsBuilder(
-            sessionCtx.Query().Type, cluster, generatedQuery, sessionCtx.Config().GetYqlBindingsMode(), nullptr);
-        settingsBuilder.SetFromConfig(sessionCtx.Config());
+        columns.push_back(col);
+        columnNames.push_back(name);
+        expressions.push_back(col->DefaultExpression->ExprText);
+    }
 
-        auto lambda = CompileGeneratedExpr(generatedQuery, name, ctx, settingsBuilder, typeCtx.Modules);
-        if (!lambda) {
-            return IGraphTransformer::TStatus::Error;
-        }
+    if (columns.empty()) {
+        return IGraphTransformer::TStatus::Ok;
+    }
 
-        if (const auto* columnType = table.GetColumnType(name)) {
+    const TString generatedQuery = AssembleGeneratedQuery(expressions);
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder settingsBuilder(
+        sessionCtx.Query().Type, cluster, generatedQuery, sessionCtx.Config().GetYqlBindingsMode(), nullptr);
+    settingsBuilder.SetFromConfig(sessionCtx.Config());
+
+    auto lambdas = CompileGeneratedExprs(generatedQuery, columnNames, ctx, settingsBuilder, typeCtx.Modules);
+    if (!lambdas) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    YQL_ENSURE(lambdas->size() == columns.size());
+
+    for (size_t i = 0; i < columns.size(); ++i) {
+        auto lambda = std::move(lambdas->at(i));
+        if (const auto* columnType = table.GetColumnType(columnNames[i])) {
             if (auto status = CoerceColumnLambdaToColumnType(lambda, table.SchemeNode, *columnType,
-                    col, ctx, typeCtx, sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility());
+                    *columns[i], ctx, typeCtx, sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility());
                 status != IGraphTransformer::TStatus::Ok)
             {
                 return status;
             }
         }
 
-        table.DefaultExpressionLambdas.emplace(name, std::move(lambda));
+        table.DefaultExpressionLambdas.emplace(columnNames[i], std::move(lambda));
     }
 
     return IGraphTransformer::TStatus::Ok;
@@ -328,15 +347,10 @@ IGraphTransformer::TStatus ValidateColumnExprType(const TKikimrColumnMetadata& c
 }
 
 
-IGraphTransformer::TStatus CompileDefaultColumnLambda(const TKikimrColumnMetadata& column,
-    const TTypeAnnotationNode& columnType, const TString& cluster, TKikimrSessionContext& sessionCtx,
+IGraphTransformer::TStatus PrepareDefaultColumnLambda(const TKikimrColumnMetadata& column,
+    const TTypeAnnotationNode& columnType, TKikimrSessionContext& sessionCtx,
     TTypeAnnotationContext& typeCtx, TExprContext& ctx, TExprNode::TPtr& lambda)
 {
-    const TString query = AssembleDefaultQuery(column.DefaultExpression->ExprText);
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder settingsBuilder(
-        EKikimrQueryType::Query, cluster, query, sessionCtx.Config().GetYqlBindingsMode(), nullptr);
-    settingsBuilder.SetFromConfig(sessionCtx.Config());
-    lambda = CompileDefaultExpr(query, column.Name, ctx, settingsBuilder, typeCtx.Modules);
     const auto* emptyRowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
     const bool disablePgCompatibility = sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility();
     if (!lambda || !UpdateLambdaAllArgumentsTypes(lambda, {emptyRowType}, ctx)
@@ -352,25 +366,65 @@ IGraphTransformer::TStatus CompileDefaultColumnLambda(const TKikimrColumnMetadat
     return CoerceColumnLambdaToColumnType(lambda, emptyRowType, columnType, column, ctx, typeCtx, disablePgCompatibility);
 }
 
+IGraphTransformer::TStatus CompileDefaultColumnLambda(const TKikimrColumnMetadata& column,
+    const TTypeAnnotationNode& columnType, const TString& cluster, TKikimrSessionContext& sessionCtx,
+    TTypeAnnotationContext& typeCtx, TExprContext& ctx, TExprNode::TPtr& lambda)
+{
+    const TString query = AssembleDefaultQuery(column.DefaultExpression->ExprText);
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder settingsBuilder(
+        EKikimrQueryType::Query, cluster, query, sessionCtx.Config().GetYqlBindingsMode(), nullptr);
+    settingsBuilder.SetFromConfig(sessionCtx.Config());
+    lambda = CompileDefaultExpr(query, column.Name, ctx, settingsBuilder, typeCtx.Modules);
+    return PrepareDefaultColumnLambda(column, columnType, sessionCtx, typeCtx, ctx, lambda);
+}
+
 // Compile only DEFAULT expressions that an insert-like write omitted from its input
 IGraphTransformer::TStatus CompileDefaultExpressionLambdas(TKikimrTableDescription& table,
     const THashSet<TString>& columnsToCompile, const TString& cluster, TKikimrSessionContext& sessionCtx,
     TTypeAnnotationContext& typeCtx, TExprContext& ctx)
 {
-    for (const auto& name : columnsToCompile) {
+    TVector<const TKikimrColumnMetadata*> columns;
+    TVector<TString> columnNames;
+    TVector<TString> expressions;
+    for (const auto& name : table.Metadata->ColumnOrder) {
+        if (!columnsToCompile.contains(name)) {
+            continue;
+        }
+
         const auto* col = table.Metadata->Columns.FindPtr(name);
         if (!col || !col->DefaultExpression || col->DefaultExpression->IsGenerated() || table.DefaultExpressionLambdas.contains(name)) {
             continue;
         }
-        const auto* columnType = table.GetColumnType(name);
-        YQL_ENSURE(columnType, "Unknown DEFAULT expression column " << name);
-        TExprNode::TPtr lambda;
-        if (auto status = CompileDefaultColumnLambda(*col, *columnType, cluster, sessionCtx, typeCtx, ctx, lambda);
+
+        columns.push_back(col);
+        columnNames.push_back(name);
+        expressions.push_back(col->DefaultExpression->ExprText);
+    }
+
+    if (columns.empty()) {
+        return IGraphTransformer::TStatus::Ok;
+    }
+
+    const TString query = AssembleDefaultQuery(expressions);
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder settingsBuilder(
+        EKikimrQueryType::Query, cluster, query, sessionCtx.Config().GetYqlBindingsMode(), nullptr);
+    settingsBuilder.SetFromConfig(sessionCtx.Config());
+    auto lambdas = CompileDefaultExprs(query, columnNames, ctx, settingsBuilder, typeCtx.Modules);
+    if (!lambdas) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    YQL_ENSURE(lambdas->size() == columns.size());
+
+    for (size_t i = 0; i < columns.size(); ++i) {
+        const auto* columnType = table.GetColumnType(columnNames[i]);
+        YQL_ENSURE(columnType, "Unknown DEFAULT expression column " << columnNames[i]);
+        auto lambda = std::move(lambdas->at(i));
+        if (auto status = PrepareDefaultColumnLambda(*columns[i], *columnType, sessionCtx, typeCtx, ctx, lambda);
             status != IGraphTransformer::TStatus::Ok)
         {
             return status;
         }
-        table.DefaultExpressionLambdas.emplace(name, std::move(lambda));
+        table.DefaultExpressionLambdas.emplace(columnNames[i], std::move(lambda));
     }
 
     return IGraphTransformer::TStatus::Ok;

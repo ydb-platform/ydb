@@ -730,6 +730,40 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("SELECT k, a, b FROM TestTable ORDER BY k;", "[[1;[1u];[2u]];[2;[100u];[2u]]]");
     }
 
+    Y_UNIT_TEST(BatchedDefaultsPreserveProjectionOrderAndNullability) {
+        TTestFixture fixture;
+        fixture.Exec(R"(
+            CREATE TABLE TestTable (
+                expr_first Uint64 NOT NULL DEFAULT RandomNumber(1) * 0ul + 11ul,
+                ordinary_before Int32,
+                literal_middle Uint64 NOT NULL DEFAULT 22ul,
+                k Int32 NOT NULL,
+                nullable_expr Bool DEFAULT (RandomNumber(2) * 0ul + 2ul) IN AsList(1ul, NULL),
+                ordinary_after Utf8,
+                expr_last Uint64 DEFAULT RandomNumber(3) * 0ul + 33ul,
+                PRIMARY KEY (k)
+            );
+        )");
+
+        fixture.Exec(R"(
+            INSERT INTO TestTable (ordinary_after, k, ordinary_before)
+            VALUES ("first", 1, 7);
+        )");
+        fixture.Exec(R"(
+            INSERT INTO TestTable (expr_last, ordinary_before, k, expr_first, ordinary_after)
+            VALUES (99ul, 8, 2, 88ul, "second");
+        )");
+
+        fixture.Check(R"(
+            SELECT k, expr_first, ordinary_before, literal_middle,
+                nullable_expr, ordinary_after, expr_last
+            FROM TestTable ORDER BY k;
+        )", R"(
+            [[1;11u;[7];22u;#;["first"];[33u]];
+             [2;88u;[8];22u;#;["second"];[99u]]]
+        )");
+    }
+
     Y_UNIT_TEST(CoercibleType) {
         TTestFixture fixture;
         // The expression is Uint64, the column is Int64
@@ -1898,6 +1932,41 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             "[[1;7u;8u;9u]]");
         fixture.Check("SELECT k, v, s, g FROM TestTable VIEW idx_v ORDER BY k;",
             "[[1;7u;8u;9u];[2;50u;51u;52u]]");
+    }
+
+    Y_UNIT_TEST(BatchedGeneratedExpressionsPreserveStoredVirtualAndDefaultMapping) {
+        auto appConfig = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
+        appConfig.MutableFeatureFlags()->SetEnableGeneratedVirtual(true);
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        fixture.Exec(R"(
+            CREATE TABLE TestTable (
+                virtual_total Uint64 NOT NULL GENERATED ALWAYS AS (
+                    COALESCE(expr_tail, 0ul) + ordinary + literal_middle + expr_head + 2ul
+                ) VIRTUAL,
+                expr_tail Uint64 DEFAULT RandomNumber(2) * 0ul + 20ul,
+                ordinary Uint64 NOT NULL,
+                stored_total Uint64 NOT NULL GENERATED ALWAYS AS (
+                    COALESCE(expr_tail, 0ul) + ordinary + literal_middle + expr_head + 1ul
+                ) STORED,
+                literal_middle Uint64 NOT NULL DEFAULT 30ul,
+                k Int32 NOT NULL,
+                expr_head Uint64 NOT NULL DEFAULT RandomNumber(1) * 0ul + 10ul,
+                PRIMARY KEY (k)
+            );
+        )");
+
+        const TString columns =
+            "k, expr_head, expr_tail, literal_middle, ordinary, stored_total, virtual_total";
+        fixture.Check(TStringBuilder()
+            << "INSERT INTO TestTable (ordinary, k) VALUES (4ul, 1) RETURNING " << columns << ";",
+            "[[1;10u;[20u];30u;4u;65u;66u]]");
+        fixture.Check(TStringBuilder()
+            << "INSERT INTO TestTable (expr_tail, k, literal_middle, expr_head, ordinary) "
+            << "VALUES (200ul, 2, 300ul, 100ul, 4ul) RETURNING " << columns << ";",
+            "[[2;100u;[200u];300u;4u;605u;606u]]");
+        fixture.Check(TStringBuilder()
+            << "SELECT " << columns << " FROM TestTable ORDER BY k;",
+            "[[1;10u;[20u];30u;4u;65u;66u];[2;100u;[200u];300u;4u;605u;606u]]");
     }
 
     Y_UNIT_TEST_TWIN(FailingDefaultIsEvaluatedBeforeUpsert, WithIndex) {

@@ -216,6 +216,9 @@ class YdbCluster:
             token = Path(cls.ydb_iam_file).read_text().strip()
             # Some legacy callers use this setting for an access token.
             # Service-account JSON contains a private key, never an HTTP token.
+        token = os.getenv('YDB_TOKEN')
+        if token:
+            return {'Authorization': 'Bearer ' + token}
             if token and not token.startswith('{'):
                 return {'Authorization': 'Bearer ' + token}
         return {}

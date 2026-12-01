@@ -259,12 +259,21 @@ def test_validate_query_input(monkeypatch, tmp_path, with_table_data, tables, er
         TableFiller._validate_query_input('worker', str(tmp_path), tables)
 
 
-def test_monitoring_token_file_reaches_viewer_and_legacy_compaction(monkeypatch, tmp_path):
+@pytest.mark.parametrize('auth', ['token-file', 'environment'])
+def test_monitoring_token_reaches_viewer_and_legacy_compaction(monkeypatch, tmp_path, auth):
     from ydb.tests.olap.lib import compaction, ydb_cluster
 
-    token_file = tmp_path / 'token'
-    token_file.write_text('test-token\n')
-    monkeypatch.setenv('OLAP_YDB_OAUTH', 'fallback-token')
+    monkeypatch.setattr(ydb_cluster, 'get_external_param', lambda name, default: default)
+    monkeypatch.setenv('YDB_TOKEN', 'test-token')
+    token_file = None
+    if auth == 'token-file':
+        path = tmp_path / 'token'
+        path.write_text('test-token\n')
+        token_file = str(path)
+        monkeypatch.setenv('YDB_TOKEN', 'unused-env-token')
+        monkeypatch.setenv('OLAP_YDB_OAUTH', 'fallback-token')
+    else:
+        monkeypatch.delenv('OLAP_YDB_OAUTH', raising=False)
     monkeypatch.setattr(YdbCluster, 'ydb_endpoint', 'grpc://seed:2135')
     monkeypatch.setattr(YdbCluster, 'ydb_mon_port', 8765)
     monkeypatch.setattr(YdbCluster, '_monitoring_scheme', None)
@@ -294,8 +303,8 @@ def test_monitoring_token_file_reaches_viewer_and_legacy_compaction(monkeypatch,
 
     monkeypatch.setattr(ydb_cluster.requests, 'get', get)
     monkeypatch.setattr(compaction.time, 'sleep', lambda seconds: None)
-    assert TableFiller._discover_static_nodes(str(token_file)) == {}
-    compaction.force_datashard_compact_legacy(['/Root/db/table'], 10, threads=1, token_file=str(token_file))
+    assert TableFiller._discover_static_nodes(token_file) == {}
+    compaction.force_datashard_compact_legacy(['/Root/db/table'], 10, threads=1, token_file=token_file)
 
     assert calls.count('https://seed:8765/') == 1
     assert YdbCluster._get_service_url('worker', 8766, probe=True) == 'https://worker:8766'
@@ -304,7 +313,7 @@ def test_monitoring_token_file_reaches_viewer_and_legacy_compaction(monkeypatch,
     assert any('force_compaction=' in url for url in calls)
     assert any('/tablets/executorInternals' in url and 'force_compaction=' not in url for url in calls)
 
-    monkeypatch.setattr(ydb_cluster, 'get_external_param', lambda name, default: str(token_file) if name == 'ydb-token-file' else default)
+    monkeypatch.setattr(ydb_cluster, 'get_external_param', lambda name, default: token_file if name == 'ydb-token-file' else default)
     assert YdbCluster.monitoring_headers() == {'Authorization': 'Bearer test-token'}
 
 
@@ -336,6 +345,7 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
             ('column-table', ['lineitem', 'store_sales', 'store_returns']),
         ]
         for name in names
+    monkeypatch.delenv('YDB_TOKEN', raising=False)
     ]
     monkeypatch.setattr(fill_tables, 'execute_command', lambda *args, **kwargs: ExecutionResult(json.dumps(entries), '', False, 0))
     observed = {}
@@ -390,7 +400,9 @@ def test_monitoring_confirms_plain_http_and_omits_authorization(monkeypatch):
     monkeypatch.setattr(YdbCluster, '_monitoring_scheme', None)
 
     url = YdbCluster._get_service_url('2001:db8::2', 8766, probe=True)
-    YdbCluster.monitoring_get(url + '/counters/json', headers={'authorization': 'Bearer test-token'})
+    monkeypatch.setenv('YDB_TOKEN', 'test-token')
+    monkeypatch.delenv('OLAP_YDB_OAUTH', raising=False)
+    YdbCluster.monitoring_get(url + '/counters/json', headers=YdbCluster.monitoring_headers())
     assert YdbCluster._get_service_url(probe=True) == 'http://[2001:db8::1]:8765'
     assert calls == ['https://[2001:db8::1]:8765/', 'http://[2001:db8::1]:8765/', 'http://[2001:db8::2]:8766/counters/json']
 

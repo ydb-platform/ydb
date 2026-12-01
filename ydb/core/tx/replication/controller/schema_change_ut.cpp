@@ -1280,6 +1280,8 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
                 stored_value Int32 GENERATED ALWAYS AS (payload + 1) STORED,
                 virtual_value Int32 GENERATED ALWAYS AS (payload * 2) VIRTUAL,
                 defaulted_value Uint64 DEFAULT RandomNumber(1) * 0ul + 17ul,
+                obsolete_default Uint64 DEFAULT RandomNumber(1) * 0ul + 23ul,
+                obsolete_generated Uint64 GENERATED ALWAYS AS (obsolete_default + 1ul) STORED,
                 PRIMARY KEY (key)
             );
         )");
@@ -1323,8 +1325,10 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
             }, 600), query << " expected " << expected << ", last result " << actual);
         };
 
-        waitForRows("SELECT key, payload, stored_value, virtual_value, defaulted_value FROM `/Root/replica` ORDER BY key;",
-            "[[1;[10];[11];[20];[101u]];[2;[20];[21];[40];[17u]]]");
+        waitForRows(R"(
+            SELECT key, payload, stored_value, virtual_value, defaulted_value, obsolete_default, obsolete_generated
+            FROM `/Root/replica` ORDER BY key;
+        )", "[[1;[10];[11];[20];[101u];[23u];[24u]];[2;[20];[21];[40];[17u];[23u];[24u]]]");
 
         // The source changefeed holds a schema lock until its initial scan finishes.
         UNIT_ASSERT_C(WaitFor([&] {
@@ -1336,7 +1340,13 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
                 && table.GetCdcStreams(0).GetState() == NKikimrSchemeOp::ECdcStreamStateReady;
         }, 600), "Source changefeed did not finish its initial scan");
 
-        executeScheme("ALTER TABLE `/Root/source` ADD COLUMN extra Int32;");
+        // The destination sees both drops in one schema update and must drop the dependent column first.
+        executeScheme(R"(
+            ALTER TABLE `/Root/source`
+                ADD COLUMN extra Int32,
+                DROP COLUMN obsolete_generated,
+                DROP COLUMN obsolete_default;
+        )");
         write(R"(
             UPDATE `/Root/source` SET payload = 15, extra = 100, defaulted_value = 102ul WHERE key = 1;
             DELETE FROM `/Root/source` WHERE key = 2;
@@ -1344,6 +1354,10 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
         )");
         waitForRows("SELECT key, payload, stored_value, virtual_value, defaulted_value, extra FROM `/Root/replica` ORDER BY key;",
             "[[1;[15];[16];[30];[102u];[100]];[3;[30];[31];[60];[17u];[200]]]");
+        const auto replica = env.GetDescription("/Root/replica");
+        UNIT_ASSERT_C(!AnyOf(replica.GetPathDescription().GetTable().GetColumns(), [](const auto& column) {
+            return column.GetName() == "obsolete_default" || column.GetName() == "obsolete_generated";
+        }), replica.ShortDebugString());
 
         executeScheme("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
         AssertEventuallyDone(env, info);

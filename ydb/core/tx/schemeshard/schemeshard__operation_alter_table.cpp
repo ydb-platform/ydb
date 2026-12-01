@@ -923,9 +923,19 @@ public:
                     return result;
                 }
             }
-            if (AnyOf(alter.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); })) {
+            if (AnyOf(alter.GetColumns(), [&table](const auto& column) {
+                    if (column.HasDefaultFromExpression()) {
+                        return true;
+                    }
+                    if (column.GetDefaultValueCase() == NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET) {
+                        return false;
+                    }
+                    const auto id = table->GetColumnIdByNameSlow(column.GetName());
+                    const auto it = table->Columns.find(id);
+                    return it != table->Columns.end() && it->second.DefaultKind == ETableColumnDefaultKind::FromExpression;
+                })) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Cannot set an expression default on replicated table");
+                    "Cannot change an expression default on replicated table");
                 return result;
             }
         }

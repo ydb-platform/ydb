@@ -3589,16 +3589,16 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT(messages.at(4)["reset"]["v"].IsNull());
     }
 
-    Y_UNIT_TEST_TWIN(SetExpressionDefaultOnReplicationSourceRejected, SchemaChanges) {
+    Y_UNIT_TEST_TWIN(ChangeExpressionDefaultOnReplicationSourceRejected, SchemaChanges) {
         TTestFixture fixture;
-        fixture.Exec(DefaultExprDDL("v Uint64 DEFAULT 7ul"));
+        fixture.Exec(DefaultExprDDL(TStringBuilder() << "v Uint64 DEFAULT " << DefaultExpr << ", literal Uint64 DEFAULT 7ul"));
 
         auto sessionResult = fixture.Runner().GetTableClient().CreateSession().ExtractValueSync();
         UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
         auto session = sessionResult.GetSession();
         NYdb::NTable::TChangefeedDescription changefeed("feed", NYdb::NTable::EChangefeedMode::Updates,
             NYdb::NTable::EChangefeedFormat::Json);
-        changefeed.AddAttribute("__async_replication", R"({"id":"1","path":"/Root/Replication"})");
+        changefeed.AddAttribute("__async_replication", R"({"id":"1","path":"/Root/Replication","supports_expression_defaults":true})");
         if (SchemaChanges) {
             changefeed.WithSchemaChanges();
         }
@@ -3606,9 +3606,11 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(changefeed)).ExtractValueSync();
         UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
 
-        fixture.Rejects(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << DefaultExpr << ";",
+        fixture.Rejects(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN literal SET DEFAULT " << DefaultExpr << ";",
             "on replicated table");
-        fixture.Check("INSERT INTO TestTable (k) VALUES (1) RETURNING v;", "[[[7u]]]");
+        fixture.Rejects("ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT 9ul;", "on replicated table");
+        fixture.Rejects("ALTER TABLE TestTable ALTER COLUMN v DROP DEFAULT;", "on replicated table");
+        fixture.Check("INSERT INTO TestTable (k) VALUES (1) RETURNING v, literal;", "[[[42u];[7u]]]");
     }
 
     Y_UNIT_TEST_TWIN(ReplicationChangefeedRejectsExpressionDefault, ExistingChangefeed) {
@@ -3971,7 +3973,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("SELECT k, v FROM TestTable;", "[[1;[42u]]]");
     }
 
-    Y_UNIT_TEST_TWIN(DescribeTableHidesExpression, WithSequenceValue) {
+    Y_UNIT_TEST_TWIN(DescribeTablePreservesExpression, WithSequenceValue) {
         TTestFixture fixture;
         if constexpr (WithSequenceValue) {
             fixture.Exec(R"(
@@ -3991,7 +3993,6 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             NYdb::NTable::TDescribeTableSettings().WithSetVal(WithSequenceValue)).GetValueSync();
         UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
 
-        // Column expressions are not part of the public API: the column describes without a default
         const auto& proto = NYdb::TProtoAccessor::GetProto(describe.GetTableDescription());
         bool found = false;
         for (const auto& column : proto.columns()) {
@@ -3999,8 +4000,10 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                 continue;
             }
             found = true;
-            UNIT_ASSERT_VALUES_EQUAL_C(static_cast<int>(column.default_value_case()),
-                static_cast<int>(Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET), column.ShortDebugString());
+            UNIT_ASSERT_C(column.has_from_expression(), column.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(column.from_expression().expr_text(), DefaultExpr);
+            UNIT_ASSERT(column.from_expression().stored());
+            UNIT_ASSERT(column.from_expression().writable());
         }
         UNIT_ASSERT_C(found, "column v not found in DescribeTable");
 

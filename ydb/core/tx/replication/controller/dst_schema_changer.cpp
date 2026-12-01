@@ -325,7 +325,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 }
                 auto* drops = Alter.MutableAlterTable()->MutableDropColumns();
                 drops->Add()->SetName(column.GetName());
-                if (column.HasDefaultFromExpression()) {
+                if (column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetWritable()) {
                     // Dropping a dependency requires removing the generated column first.
                     drops->SwapElements(generatedDrops++, drops->size() - 1);
                 }

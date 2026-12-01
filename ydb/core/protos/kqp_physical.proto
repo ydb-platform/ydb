@@ -9,6 +9,8 @@ import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/scheme/protos/pathid.proto";
 
 
+import "ydb/core/protos/kqp_physical_types.proto";
+import "ydb/core/protos/kqp_table_sink.proto";
 import "ydb/core/protos/kqp_tablemetadata.proto";
 import "ydb/library/mkql_proto/protos/minikql.proto";
 import "ydb/library/yql/dq/proto/dq_tasks.proto";
@@ -117,14 +119,6 @@ enum EKqpPhyTableKind {
     TABLE_KIND_OLAP = 2;
     TABLE_KIND_SYS_VIEW = 3;
     TABLE_KIND_EXTERNAL = 4;
-}
-
-message TKqpPhyTableId {
-    string Path = 1;
-    uint64 OwnerId = 2;
-    uint64 TableId = 3;
-    string SysView = 4;
-    uint64 Version = 5;
 }
 
 message TKqpPhyTable {
@@ -464,15 +458,6 @@ message TKqpPhyConnection {
     };
 }
 
-enum EKqpFullTextIndexType {
-    EKqpFullTextPlain = 0;
-    EKqpFullTextRelevance = 1;
-    EKqpFullTextJson = 2;
-    EKqpFullTextCompact = 3;
-    EKqpFullTextCompactRelevance = 4;
-    EKqpFullTextJsonCompact = 5;
-}
-
 message TKqpFullTextSource {
     message TKqpQuerySettings {
         repeated NKikimrKqp.TKqpColumnMetadataProto Columns = 1;
@@ -621,8 +606,15 @@ message TKqpExternalSink {
 }
 
 message TKqpInternalSink {
+    // deprecated representation - for persisted script graphs
     string Type = 1;
     google.protobuf.Any Settings = 2;
+
+    // new representation
+    oneof TypedSettings {
+        NKikimrKqp.TKqpTableSinkSettings TableSinkSettings = 3;
+        NKikimrKqp.TKqpTableTruncateSettings TableTruncateSettings = 4;
+    }
 }
 
 message TKqpSink {

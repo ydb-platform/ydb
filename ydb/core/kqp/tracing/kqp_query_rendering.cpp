@@ -5,6 +5,8 @@
 
 #include <ydb/core/kqp/common/simple/helpers.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
+#include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/library/security/util.h>
 #include <ydb/library/wilson_ids/wilson.h>

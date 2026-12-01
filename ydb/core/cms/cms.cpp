@@ -489,6 +489,9 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
             permission->MutableAction()->CopyFrom(action);
             permission->MutableAction()->ClearIssue();
             permission->SetDeadline(error.Deadline.GetValue());
+            if (request.GetEvictVDisks()) {
+                permission->SetEvictVDisks(true);
+            }
             AddPermissionExtensions(action, *permission);
 
             ClusterInfo->AddTempLocks(action, request.GetPriority(), requestId, &ctx);
@@ -1723,12 +1726,17 @@ void TCms::RemoveRequest(TEvCms::TEvManageRequestRequest::TPtr &ev, const TActor
         if (request.Owner != user) {
             resp->Record.MutableStatus()->SetCode(TStatus::WRONG_REQUEST);
             resp->Record.MutableStatus()->SetReason(Sprintf("Request %s doesn't belong to %s", id.data(), user.data()));
-        }
-
-        if (request.Request.GetEvictVDisks() && request.Request.ActionsSize() < 1) {
-            resp->Record.MutableStatus()->SetCode(TStatus::WRONG_REQUEST);
-            resp->Record.MutableStatus()->SetReason(
-                Sprintf("Request %s used to evict vdisks and cannot be deleted while permission is valid", id.data()));
+        } else if (request.Request.GetEvictVDisks() && !request.Request.ActionsSize()) {
+            // Older CMS versions kept empty eviction requests alongside a permission.
+            if (State->MaintenanceRequests.contains(id) || State->WalleRequests.contains(id)) {
+                resp->Record.MutableStatus()->SetCode(TStatus::WRONG_REQUEST);
+                resp->Record.MutableStatus()->SetReason("Eviction request belongs to a task");
+            } else if (std::any_of(State->Permissions.begin(), State->Permissions.end(),
+                    [&](const auto& entry) { return entry.second.RequestId == id; })) {
+                resp->Record.MutableStatus()->SetCode(TStatus::WRONG_REQUEST);
+                resp->Record.MutableStatus()->SetReason(
+                    Sprintf("Request %s used to evict vdisks and cannot be deleted while permission is valid", id.data()));
+            }
         }
     }
 
@@ -1831,13 +1839,21 @@ void TCms::ManuallyApproveRequest(TEvCms::TEvManageRequestRequest::TPtr &ev, con
 
         auto* perm = resp->Record.AddPermissions();
         perm->MutableAction()->CopyFrom(action);
+        if (copy->Request.GetEvictVDisks()) {
+            perm->SetEvictVDisks(true);
+        }
         TInstant deadline = TActivationContext::Now() + TDuration::MicroSeconds(copy->Request.GetDuration());
         perm->SetDeadline(deadline.GetValue());
     }
 
     copy->Request.ClearActions();
 
-    it->second = *copy;
+    if (copy->Request.GetEvictVDisks()) {
+        ClusterInfo->UnscheduleActions(requestId);
+        State->ScheduledRequests.erase(it);
+    } else {
+        it->second = *copy;
+    }
 
     AcceptPermissions(resp->Record, rec.GetRequestId(), rec.GetUser(), Min<i32>(), ctx, true);
 
@@ -3110,7 +3126,7 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
         resp->Record.SetRequestId(reqId);
 
         TAutoPtr<TRequestInfo> copy;
-        if (scheduled.Request.ActionsSize() || scheduled.Request.GetEvictVDisks()) {
+        if (scheduled.Request.ActionsSize()) {
             scheduled.Owner = user;
             scheduled.Order = State->NextRequestId - 1;
             scheduled.Priority = priority;
@@ -3204,13 +3220,16 @@ void TCms::Handle(TEvCms::TEvCheckRequest::TPtr &ev, const TActorContext &ctx)
         auto order = request.Order;
         auto priority = request.Priority;
 
+        if (scheduled.Request.GetEvictVDisks()) {
+            resp->Record.SetRequestId(rec.GetRequestId());
+        }
         if (!ok && request.Request.GetEvictVDisks() && !scheduled.Request.ActionsSize()) {
             scheduled.Request.MutableActions()->CopyFrom(request.Request.GetActions());
         }
 
         ClusterInfo->UnscheduleActions(request.RequestId);
         State->ScheduledRequests.erase(it);
-        if (scheduled.Request.ActionsSize() || scheduled.Request.GetEvictVDisks()) {
+        if (scheduled.Request.ActionsSize()) {
             scheduled.Owner = user;
             scheduled.Order = order;
             scheduled.Priority = priority;

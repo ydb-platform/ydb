@@ -210,6 +210,7 @@ message TPermission {
   optional TAction  Action = 2;
   optional uint64   Deadline = 3;
   repeated TPermissionExtension Extentions = 4;
+  optional bool EvictVDisks = 5;
 }
 
 message TPermissionResponse {

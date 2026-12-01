@@ -10,6 +10,8 @@
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/protos/blobstorage_ddisk.pb.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/testlib/tx_helpers.h>
+#include <ydb/library/mkql_proto/protos/minikql.pb.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/monlib/service/mon_service_http_request.h>
@@ -4051,8 +4053,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         UNIT_ASSERT(storeTaskDropped);
 
         env.CheckListPermissions(WALLE_CMS_USER, 1);
-        const auto requests = env.CheckListRequests(WALLE_CMS_USER, 1);
-        UNIT_ASSERT_VALUES_EQUAL(requests.GetRequests(0).ActionsSize(), 0);
+        env.CheckListRequests(WALLE_CMS_USER, 0);
         env.CheckWalleListTasks(0);
 
         // The HTTP handler retries the original POST after CMS restarts.
@@ -4062,7 +4063,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         const auto *response = env.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
         UNIT_ASSERT(response);
         CheckWalleHttpTask(response->Answer, "ok", nodeId);
-        env.CheckListRequests(WALLE_CMS_USER, 1);
+        env.CheckListRequests(WALLE_CMS_USER, 0);
         env.CheckListPermissions(WALLE_CMS_USER, 1);
         env.CheckWalleListTasks("eviction", "ok", nodeId);
 
@@ -4095,6 +4096,47 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             ),
             TStatus::ERROR
         );
+    }
+
+    Y_UNIT_TEST(VDisksEvictionUnknownHostLeavesNoRequest)
+    {
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        auto reply = env.CheckPermissionRequest(
+            MakePermissionRequest(TRequestOptions("user").WithEvictVDisks(),
+                MakeAction(TAction::SHUTDOWN_HOST, "unknown-host", 60000000)),
+            TStatus::NO_SUCH_HOST);
+        UNIT_ASSERT_VALUES_EQUAL(reply.PermissionsSize(), 0);
+        env.CheckListRequests("user", 0);
+        env.RestartCms();
+        env.CheckListRequests("user", 0);
+    }
+
+    Y_UNIT_TEST(VDisksEvictionLegacyRequests)
+    {
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        // Restore the pre-upgrade layout with and without a linked permission.
+        NKikimrMiniKQL::TResult result;
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(env, env.CmsId, R"(
+            (
+                (let request '('('Owner (Utf8 'user)) '('Order (Uint64 '1))
+                               '('Content (Utf8 '"EvictVDisks: true"))))
+                (let permission '('('Owner (Utf8 'user)) '('RequestID (Utf8 'linked))
+                                  '('Action (Utf8 '"Type: SHUTDOWN_HOST Host: \"1\" Duration: 60000000"))
+                                  '('Deadline (Uint64 '4102444800000000)) '('Priority (Int32 '0))))
+                (return (AsList
+                    (UpdateRow 'Request '('('ID (Utf8 'orphan))) request)
+                    (UpdateRow 'Request '('('ID (Utf8 'linked))) request)
+                    (UpdateRow 'Permission '('('ID (Utf8 'permission))) permission)))
+            )
+        )", result), NKikimrProto::OK);
+        env.RestartCms();
+        env.CheckRejectRequest("user", "linked", false, TStatus::WRONG_REQUEST);
+        env.CheckRejectRequest("other", "orphan", false, TStatus::WRONG_REQUEST);
+        env.CheckRejectRequest("user", "orphan");
+        auto restored = env.CheckGetPermission("user", "permission");
+        UNIT_ASSERT(restored.GetPermissions(0).GetEvictVDisks());
+        env.CheckDonePermission("user", "permission");
+        env.CheckListRequests("user", 0);
     }
 
     Y_UNIT_TEST(VDisksEvictionShouldFailOnUnsupportedAction)
@@ -4149,7 +4191,8 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
         // prepared
         auto permission1 = env.CheckRequest("user", request1.GetRequestId(), false, TStatus::ALLOW, 1);
-        env.CheckRejectRequest("user", request1.GetRequestId(), false, TStatus::WRONG_REQUEST);
+        UNIT_ASSERT(permission1.GetPermissions(0).GetEvictVDisks());
+        env.CheckListRequests("user", 0);
         env.CheckDonePermission("user", permission1.GetPermissions(0).GetId());
 
         // allow immediately
@@ -4170,7 +4213,9 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             TStatus::WRONG_REQUEST
         );
 
-        env.CheckRejectRequest("user", request2.GetRequestId(), false, TStatus::WRONG_REQUEST);
+        env.CheckListRequests("user", 0);
+        auto restored = env.CheckGetPermission("user", request2.GetPermissions(0).GetId());
+        UNIT_ASSERT(restored.GetPermissions(0).GetEvictVDisks());
         env.CheckDonePermission("user", request2.GetPermissions(0).GetId());
 
         // restore vdisks

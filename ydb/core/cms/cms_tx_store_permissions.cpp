@@ -83,7 +83,8 @@ public:
                        NIceDb::TUpdate<Schema::Permission::Action>(actionStr),
                        NIceDb::TUpdate<Schema::Permission::Deadline>(deadline),
                        NIceDb::TUpdate<Schema::Permission::RequestID>(RequestId),
-                       NIceDb::TUpdate<Schema::Permission::Priority>(Priority));
+                       NIceDb::TUpdate<Schema::Permission::Priority>(Priority),
+                       NIceDb::TUpdate<Schema::Permission::EvictVDisks>(permission.GetEvictVDisks()));
 
             if (MaintenanceTaskId) {
                 Y_ABORT_UNLESS(Self->State->MaintenanceTasks.contains(*MaintenanceTaskId));
@@ -95,7 +96,7 @@ public:
                 << ", validity# " << TInstant::MicroSeconds(deadline)
                 << ", action# " << actionStr);
 
-            if (Scheduled && Scheduled->Request.GetEvictVDisks()) {
+            if (permission.GetEvictVDisks()) {
                 auto ret = Self->SetHostMarker(permission.GetAction().GetHost(), NKikimrCms::MARKER_DISK_FAULTY, txc, ctx);
                 std::move(ret.begin(), ret.end(), std::back_inserter(UpdateMarkers));
             }
@@ -105,7 +106,7 @@ public:
             auto &id = Scheduled->RequestId;
             auto &owner = Scheduled->Owner;
 
-            if (Scheduled->Request.ActionsSize() || Scheduled->Request.GetEvictVDisks()) {
+            if (Scheduled->Request.ActionsSize()) {
                 ui64 order = Scheduled->Order;
                 i32 priority = Scheduled->Priority;
                 TString requestStr;

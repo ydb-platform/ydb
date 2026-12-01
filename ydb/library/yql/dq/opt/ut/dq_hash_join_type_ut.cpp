@@ -41,7 +41,6 @@ struct THashJoinCoreInputs {
     const TTypeAnnotationNode* Right;
 };
 
-// Inputs with the same scalar columns for BlockHashJoinCore (wide block stream) and ScalarHashJoinCore (wide flow).
 THashJoinCoreInputs MakeHashJoinCoreInputs(TExprContext& ctx, bool block, TTypeAnnotationNode::TListType left,
     TTypeAnnotationNode::TListType right)
 {
@@ -58,9 +57,6 @@ THashJoinCoreInputs MakeHashJoinCoreInputs(TExprContext& ctx, bool block, TTypeA
     return {block ? "BlockHashJoinCore" : "ScalarHashJoinCore", wrap(std::move(left)), wrap(std::move(right))};
 }
 
-// Builds a filter lambda whose arguments are already annotated with argTypes. Its body is the argument
-// at bodyArg, or Void when bodyArg is not set. If the type annotation expects other argument types it
-// rewrites the lambda, which is visible as a non-Ok status and new argument types.
 TExprNode::TPtr MakeTypedFilter(TExprContext& ctx, TPositionHandle pos, const TTypeAnnotationNode::TListType& argTypes,
     std::optional<ui32> bodyArg)
 {
@@ -121,7 +117,6 @@ const TTypeAnnotationNode* FilterArgType(const TExprNode& join, ui32 filterIndex
 
 } // namespace
 
-// Runs the same test body for ScalarHashJoinCore (Block = false) and BlockHashJoinCore (Block = true).
 #define Y_UNIT_TEST_HASH_JOIN_CORES(N)        \
     void N(bool Block);                       \
     Y_UNIT_TEST(N##Scalar) {                  \
@@ -132,7 +127,6 @@ const TTypeAnnotationNode* FilterArgType(const TExprNode& join, ui32 filterIndex
     }                                         \
     void N(bool Block)
 
-// BlockHashJoinCore and ScalarHashJoinCore must accept the same arguments, including the filter lambdas.
 Y_UNIT_TEST_SUITE(DqHashJoinCoreFilters) {
     Y_UNIT_TEST_HASH_JOIN_CORES(AcceptsAllFilters) {
         TExprContext ctx;
@@ -142,7 +136,6 @@ Y_UNIT_TEST_SUITE(DqHashJoinCoreFilters) {
         const auto* optFlag = ctx.MakeType<TOptionalExprType>(flag);
         const auto inputs = MakeHashJoinCoreInputs(ctx, Block, {key, flag}, {key, flag});
 
-        // Inner join: the right side keeps its types in filters.
         auto join = MakeHashJoinCore(ctx, inputs, "Inner", {
             MakeTypedFilter(ctx, pos, {key, flag}, 1),
             MakeTypedFilter(ctx, pos, {key, flag}, 1),
@@ -151,7 +144,6 @@ Y_UNIT_TEST_SUITE(DqHashJoinCoreFilters) {
         UNIT_ASSERT_C(Annotate(join, ctx) == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(GetSeqItemType(*join->GetTypeAnn()).Cast<TMultiExprType>()->GetSize(), Block ? 5U : 4U);
 
-        // Left join: right columns are optional in the right and common filters.
         join = MakeHashJoinCore(ctx, inputs, "Left", {
             MakeTypedFilter(ctx, pos, {key, flag}, 1),
             MakeTypedFilter(ctx, pos, {ctx.MakeType<TOptionalExprType>(key), optFlag}, 1),
@@ -206,7 +198,7 @@ Y_UNIT_TEST_SUITE(DqHashJoinCoreFilters) {
         const auto* key = ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Uint64);
         const auto inputs = MakeHashJoinCoreInputs(ctx, Block, {key}, {key});
 
-        auto join = MakeHashJoinCore(ctx, inputs, "Inner", {}, /* withSettings */ false);
+        auto join = MakeHashJoinCore(ctx, inputs, "Inner", {}, false);
         UNIT_ASSERT_VALUES_EQUAL(join->ChildrenSize(), 7U);
         UNIT_ASSERT_C(Annotate(join, ctx) == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(GetSeqItemType(*join->GetTypeAnn()).Cast<TMultiExprType>()->GetSize(), Block ? 3U : 2U);
@@ -218,7 +210,7 @@ Y_UNIT_TEST_SUITE(DqHashJoinCoreFilters) {
         const auto* key = ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Uint64);
         const auto inputs = MakeHashJoinCoreInputs(ctx, Block, {key}, {key});
 
-        auto join = MakeHashJoinCore(ctx, inputs, "Inner", {}, /* withSettings */ false);
+        auto join = MakeHashJoinCore(ctx, inputs, "Inner", {}, false);
         auto children = join->ChildrenList();
         children.push_back(ctx.NewAtom(pos, "settings"));
         join = ctx.ChangeChildren(*join, std::move(children));

@@ -633,18 +633,10 @@ bool EnsureHashJoinCoreKindAndKeys(const TExprNode& joinTypeNode, TExprNode& lef
     return true;
 }
 
-// BlockHashJoinCore and ScalarHashJoinCore share the same argument list:
-// leftInput, rightInput, joinKind, leftKeys, rightKeys, leftKeyNames, rightKeyNames, (settings:optional),
-// (leftFilter:optional), (rightFilter:optional), (commonFilter:optional).
-// Inputs are wide streams of blocks for BlockHashJoinCore and wide flows for ScalarHashJoinCore.
-// Filter lambdas always take scalar (unwrapped) column types.
-static_assert(TDqBlockHashJoinCore::idx_Settings == TDqScalarHashJoinCore::idx_Settings);
-static_assert(TDqBlockHashJoinCore::idx_LeftFilter == TDqScalarHashJoinCore::idx_LeftFilter);
-static_assert(TDqBlockHashJoinCore::idx_RightFilter == TDqScalarHashJoinCore::idx_RightFilter);
-static_assert(TDqBlockHashJoinCore::idx_CommonFilter == TDqScalarHashJoinCore::idx_CommonFilter);
-
-constexpr ui32 HashJoinCoreMinArgs = TDqBlockHashJoinCore::idx_Settings;
-constexpr ui32 HashJoinCoreMaxArgs = TDqBlockHashJoinCore::idx_CommonFilter + 1;
+template <typename TJoinCore>
+bool EnsureHashJoinCoreArgsCount(const TExprNode& node, TExprContext& ctx) {
+    return EnsureMinMaxArgsCount(node, TJoinCore::idx_Settings, TJoinCore::idx_CommonFilter + 1, ctx);
+}
 
 const TTypeAnnotationNode* MakeHashJoinNullableSideType(const TTypeAnnotationNode* itemType, TStringBuf joinType,
     TExprContext& ctx)
@@ -668,16 +660,16 @@ TStatus AnnotateHashJoinCoreFilter(TExprNode::TPtr& filter, const TTypeAnnotatio
     if (!filter->GetTypeAnn()) {
         return TStatus::Repeat;
     }
-    // A lambda with a Void body means "no filter", otherwise the predicate must be Bool or Optional<Bool>.
     const auto& body = filter->Tail();
     if (body.GetTypeAnn()->GetKind() != ETypeAnnotationKind::Void &&
-        !EnsureSpecificDataType(body, EDataSlot::Bool, ctx, /* allowOptional */ true))
+        !EnsureSpecificDataType(body, EDataSlot::Bool, ctx, true))
     {
         return TStatus::Error;
     }
     return TStatus::Ok;
 }
 
+template <typename TJoinCore>
 TStatus AnnotateHashJoinCoreFilters(const TExprNode::TPtr& node, const TTypeAnnotationNode::TListType& leftItemTypes,
     const TTypeAnnotationNode::TListType& rightItemTypes, TStringBuf joinType, TExprContext& ctx)
 {
@@ -689,24 +681,24 @@ TStatus AnnotateHashJoinCoreFilters(const TExprNode::TPtr& node, const TTypeAnno
         rightFilterItemTypes.push_back(MakeHashJoinNullableSideType(itemType, joinType, ctx));
     }
 
-    if (childrenSize > TDqBlockHashJoinCore::idx_LeftFilter) {
-        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TDqBlockHashJoinCore::idx_LeftFilter), leftItemTypes, ctx);
+    if (childrenSize > TJoinCore::idx_LeftFilter) {
+        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_LeftFilter), leftItemTypes, ctx);
         if (status.Level != TStatus::Ok) {
             return status;
         }
     }
 
-    if (childrenSize > TDqBlockHashJoinCore::idx_RightFilter) {
-        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TDqBlockHashJoinCore::idx_RightFilter), rightFilterItemTypes, ctx);
+    if (childrenSize > TJoinCore::idx_RightFilter) {
+        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_RightFilter), rightFilterItemTypes, ctx);
         if (status.Level != TStatus::Ok) {
             return status;
         }
     }
 
-    if (childrenSize > TDqBlockHashJoinCore::idx_CommonFilter) {
+    if (childrenSize > TJoinCore::idx_CommonFilter) {
         auto commonInputs = leftItemTypes;
         commonInputs.insert(commonInputs.end(), rightFilterItemTypes.begin(), rightFilterItemTypes.end());
-        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TDqBlockHashJoinCore::idx_CommonFilter), commonInputs, ctx);
+        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_CommonFilter), commonInputs, ctx);
         if (status.Level != TStatus::Ok) {
             return status;
         }
@@ -715,13 +707,14 @@ TStatus AnnotateHashJoinCoreFilters(const TExprNode::TPtr& node, const TTypeAnno
     return TStatus::Ok;
 }
 
+template <typename TJoinCore>
 bool EnsureHashJoinCoreSettings(TExprNode& node, TExprContext& ctx) {
-    return node.ChildrenSize() <= TDqBlockHashJoinCore::idx_Settings
-        || EnsureTuple(*node.Child(TDqBlockHashJoinCore::idx_Settings), ctx);
+    return node.ChildrenSize() <= TJoinCore::idx_Settings
+        || EnsureTuple(*node.Child(TJoinCore::idx_Settings), ctx);
 }
 
 TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& ctx) {
-    if (!EnsureMinMaxArgsCount(*node, HashJoinCoreMinArgs, HashJoinCoreMaxArgs, ctx)) {
+    if (!EnsureHashJoinCoreArgsCount<TDqScalarHashJoinCore>(*node, ctx)) {
         return TStatus::Error;
     }
 
@@ -732,7 +725,7 @@ TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& 
             *node->Child(TDqScalarHashJoinCore::idx_RightKeyColumns), ctx)) {
         return TStatus::Error;
     }
-    if (!EnsureHashJoinCoreSettings(*node, ctx)) {
+    if (!EnsureHashJoinCoreSettings<TDqScalarHashJoinCore>(*node, ctx)) {
         return TStatus::Error;
     }
     if (!EnsureWideFlowType(leftInputNode, ctx) || !EnsureWideFlowType(rightInputNode, ctx)) {
@@ -743,7 +736,7 @@ TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& 
     const auto& leftItemTypes = GetWideFlowOrStreamComponents(*leftInputNode.GetTypeAnn())->GetItems();
     const auto& rightItemTypes = GetWideFlowOrStreamComponents(*rightInputNode.GetTypeAnn())->GetItems();
 
-    if (const auto status = AnnotateHashJoinCoreFilters(node, leftItemTypes, rightItemTypes, joinType, ctx);
+    if (const auto status = AnnotateHashJoinCoreFilters<TDqScalarHashJoinCore>(node, leftItemTypes, rightItemTypes, joinType, ctx);
         status.Level != TStatus::Ok)
     {
         return status;
@@ -761,7 +754,7 @@ TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& 
 }
 
 TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& ctx) {
-    if (!EnsureMinMaxArgsCount(*node, HashJoinCoreMinArgs, HashJoinCoreMaxArgs, ctx)) {
+    if (!EnsureHashJoinCoreArgsCount<TDqBlockHashJoinCore>(*node, ctx)) {
         return TStatus::Error;
     }
 
@@ -772,7 +765,7 @@ TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& c
             *node->Child(TDqBlockHashJoinCore::idx_RightKeyColumns), ctx)) {
         return TStatus::Error;
     }
-    if (!EnsureHashJoinCoreSettings(*node, ctx)) {
+    if (!EnsureHashJoinCoreSettings<TDqBlockHashJoinCore>(*node, ctx)) {
         return TStatus::Error;
     }
     const auto joinType = joinTypeNode.Content();
@@ -791,7 +784,7 @@ TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& c
     // Remove length column
     rightItemTypes.pop_back();
 
-    if (const auto status = AnnotateHashJoinCoreFilters(node, leftItemTypes, rightItemTypes, joinType, ctx);
+    if (const auto status = AnnotateHashJoinCoreFilters<TDqBlockHashJoinCore>(node, leftItemTypes, rightItemTypes, joinType, ctx);
         status.Level != TStatus::Ok)
     {
         return status;

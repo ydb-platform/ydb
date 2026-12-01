@@ -267,12 +267,9 @@ TGraceJoinRenames MakeHashJoinRenames(int leftWidth, int rightWidth, NMiniKQL::E
     return TGraceJoinRenames::FromDq(renames);
 }
 
-// BlockHashJoinCore and ScalarHashJoinCore have the same children. They differ only in the inputs
-// (a wide stream of blocks with a trailing length column vs. a wide flow) and in the runtime callable.
 template <typename TJoinCore>
 TRuntimeNode CompileHashJoinCore(const TExprNode& node, TMkqlBuildContext& buildCtx, NMiniKQL::TDqProgramBuilder& pgmBuilder) {
     constexpr bool isBlock = std::is_same_v<TJoinCore, TDqBlockHashJoinCore>;
-    static_assert(isBlock || std::is_same_v<TJoinCore, TDqScalarHashJoinCore>);
 
     const TJoinCore join(&node);
     const auto leftInput = MkqlBuildExpr(join.LeftInput().Ref(), buildCtx);
@@ -286,7 +283,6 @@ TRuntimeNode CompileHashJoinCore(const TExprNode& node, TMkqlBuildContext& build
     const auto returnType = NCommon::BuildType(*node.GetTypeAnn(), pgmBuilder, errorStream);
     YQL_ENSURE(returnType, "Failed to build return type: " << errorStream.Str());
 
-    // Number of user columns: block streams carry an extra length column.
     const auto width = [](TRuntimeNode input) -> int {
         auto* type = input.GetStaticType();
         auto* itemType = isBlock ? AS_TYPE(TStreamType, type)->GetItemType() : AS_TYPE(TFlowType, type)->GetItemType();
@@ -298,7 +294,6 @@ TRuntimeNode CompileHashJoinCore(const TExprNode& node, TMkqlBuildContext& build
         settings = ParseHashJoinSettings(maybeSettings.Cast().Ref(), leftKeyColumns.size());
     }
 
-    // A filter lambda whose body is Void means "no filter".
     const auto filterAt = [&node](ui32 index) -> const TExprNode* {
         if (node.ChildrenSize() <= index || TCoLambda(node.Child(index)).Body().Maybe<TCoVoid>()) {
             return nullptr;

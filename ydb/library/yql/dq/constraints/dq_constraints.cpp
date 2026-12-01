@@ -198,7 +198,6 @@ TStatus ConstraintDqBlockHashJoin(const TExprNode::TPtr& input, TExprContext& ct
     return TStatus::Ok;
 }
 
-// Shared by BlockHashJoinCore and ScalarHashJoinCore: both may carry optional filter lambdas.
 TStatus ConstraintDqHashJoinCore(const TExprNode::TPtr& input, TExprContext& ctx) {
     if (const auto status = UpdateAllChildLambdasConstraints(*input); status != TStatus::Ok) {
         return status;

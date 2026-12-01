@@ -13,6 +13,7 @@
 //   stop <tid>
 //   resumed <tid> <0 | 1>                    the throttled task is woken up: 1 = by the scheduler
 //   mem <qid> <bytes> <optional 0 | 1>       -> ok | no
+//   demand <qid> <bytes>                     set absolute memory demand for the next update
 //   free <qid> <bytes>
 //   avail <qid>                              -> bytes, negative on overuse
 //   update                                   UpdateFairShare

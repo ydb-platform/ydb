@@ -38,19 +38,26 @@ public:
             const TString requestId = permission.RequestId;
             const TString host = permission.Action.GetHost();
 
-            const bool evictVDisks = permission.EvictVDisks;
             Self->State->Permissions.erase(id);
             db.Table<Schema::Permission>().Key(id).Delete();
 
-            if (evictVDisks) {
-                auto ret = Self->ResetHostMarkers(host, txc, ctx);
-                std::move(ret.begin(), ret.end(), std::back_inserter(UpdateMarkers));
-            }
+            auto it = Self->State->ScheduledRequests.find(requestId);
+            if (it != Self->State->ScheduledRequests.end()) {
+                bool evictVDisks = it->second.Request.GetEvictVDisks();
+                if (Expired) {
+                    RemoveRequest(db, requestId, ctx, TStringBuilder() << "Remove request"
+                        << ": id# " << requestId
+                        << ", reason# " << "permission " << id << " has expired");
+                }
+                
+                if (evictVDisks) {
+                    auto ret = Self->ResetHostMarkers(host, txc, ctx);
+                    std::move(ret.begin(), ret.end(), std::back_inserter(UpdateMarkers));
 
-            if ((Expired || evictVDisks) && Self->State->ScheduledRequests.contains(requestId)) {
-                RemoveRequest(db, requestId, ctx, TStringBuilder() << "Remove request"
-                    << ": id# " << requestId
-                    << ", reason# " << "permission " << id << (Expired ? " has expired" : " was removed"));
+                    RemoveRequest(db, requestId, ctx, TStringBuilder() << "Remove request"
+                        << ": id# " << requestId
+                        << ", reason# " << "permission " << id << " was removed");
+                }
             }
 
             if (Self->State->WalleRequests.contains(requestId)) {

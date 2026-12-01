@@ -31,10 +31,9 @@ struct Schema : NIceDb::Schema {
         struct Deadline : Column<4, NScheme::NTypeIds::Uint64> {};
         struct RequestID : Column<5, NScheme::NTypeIds::Utf8> {};
         struct Priority : Column<6, NScheme::NTypeIds::Int32> {};
-        struct EvictVDisks : Column<7, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<ID>;
-        using TColumns = TableColumns<ID, Owner, Action, Deadline, RequestID, Priority, EvictVDisks>;
+        using TColumns = TableColumns<ID, Owner, Action, Deadline, RequestID, Priority>;
     };
 
     struct Request : Table<3> {

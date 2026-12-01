@@ -67,7 +67,6 @@ struct TPermissionInfo {
         , Action(permission.GetAction())
         , Deadline(TInstant::MicroSeconds(permission.GetDeadline()))
         , Priority(priority)
-        , EvictVDisks(permission.GetEvictVDisks())
     {
     }
 
@@ -78,9 +77,6 @@ struct TPermissionInfo {
         permission.SetId(PermissionId);
         permission.MutableAction()->CopyFrom(Action);
         permission.SetDeadline(Deadline.GetValue());
-        if (EvictVDisks) {
-            permission.SetEvictVDisks(true);
-        }
     }
 
     TString PermissionId;
@@ -89,7 +85,6 @@ struct TPermissionInfo {
     NKikimrCms::TAction Action;
     TInstant Deadline;
     i32 Priority = 0;
-    bool EvictVDisks = false;
 };
 
 /**

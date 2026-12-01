@@ -199,16 +199,6 @@ public:
             ParseFromStringSafe(actionStr, &permission.Action);
             permission.Deadline = TInstant::MicroSeconds(deadline);
             permission.Priority = priority;
-            permission.EvictVDisks = permissionRowset.GetValueOrDefault<Schema::Permission::EvictVDisks>();
-            if (!permissionRowset.HaveValue<Schema::Permission::EvictVDisks>()) {
-                auto request = state->ScheduledRequests.find(requestId);
-                if (request != state->ScheduledRequests.end() && request->second.Request.GetEvictVDisks()) {
-                    // Preserve marker ownership even if a later CHECK removes the old empty request.
-                    permission.EvictVDisks = true;
-                    db.Table<Schema::Permission>().Key(id).Update(
-                        NIceDb::TUpdate<Schema::Permission::EvictVDisks>(true));
-                }
-            }
 
             YDB_LOG_DEBUG_CTX(ctx, "Loaded permission",
                 {"permissionId", id},

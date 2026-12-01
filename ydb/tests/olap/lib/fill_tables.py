@@ -13,13 +13,13 @@ import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
-from time import sleep
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import requests
 
-from .compaction import force_datashard_compact_legacy, force_datashard_compact_sdk, wait_column_compaction
+from .compaction import compaction_time_left, force_datashard_compact_legacy, force_datashard_compact_sdk, wait_column_compaction
 from .remote_execution import LongRemoteExecution, copy_file, execute_command, is_localhost
 from .ydb_cluster import YdbCluster
 
@@ -36,6 +36,16 @@ GENERATOR_TABLES = {
         'store_sales': ('store_sales', 'store_returns'),
         'web_sales': ('web_sales', 'web_returns'),
     },
+}
+
+
+BENCHMARK_TABLES = {
+    'tpch': set('customer lineitem nation orders part partsupp region supplier'.split()),
+    'tpcds': set('''
+        call_center catalog_page catalog_returns catalog_sales customer customer_address customer_demographics
+        date_dim household_demographics income_band inventory item promotion reason ship_mode store store_returns
+        store_sales time_dim warehouse web_page web_returns web_sales web_site
+    '''.split()),
 }
 
 
@@ -242,8 +252,9 @@ class TableFiller:
             raise ValueError(f'No import data on {host} in {import_path} for tables: {", ".join(sorted(missing))}')
         if not available:
             raise ValueError(f'No table import data on {host} in {import_path}')
+        return selected or available
 
-    def _import_part(self, dataset, worker, index, part, count, resource):
+    def _prepare_part(self, dataset, worker, index, part, count, resource):
         host = worker.host if worker.remote else 'localhost'
         directory = f'{worker.directory}/dataset-{index}/part-{part}'
         execute_command(host, ['mkdir', '-p', directory], timeout=30)
@@ -270,17 +281,34 @@ class TableFiller:
                 execute_command(host, ['mkdir', '-p', f'{directory}/input'], timeout=30)
                 copy_file(dataset.input_path, host, data_path, prepare_destination=False)
 
+        tables = set()
         if dataset.uses_generator:
             command += ['generator', '--scale', str(dataset.scale), '-C', str(count), '-i', str(part)]
         elif dataset.workload == 'clickbench':
+            if dataset.clear and not self._has_clickbench_data(host, data_path):
+                raise ValueError(f'No ClickBench import data on {host} at {data_path}')
             command += ['files', '--input', data_path]
         else:
             suite_path = self._stage_query_suite(dataset.suite_path, data_path, directory, host, worker.remote)
-            self._validate_query_input(host, suite_path, dataset.tables)
+            tables = self._validate_query_input(host, suite_path, dataset.tables)
             command += ['--suite-path', suite_path]
         if dataset.tables:
             command += ['--tables', dataset.tables]
         command += ['--state', f'{directory}/state.json']
+        return command, directory, tables
+
+    @staticmethod
+    def _has_clickbench_data(host, data_path):
+        result = execute_command(host, [
+            'find', '-L', data_path, '-maxdepth', '1', '-type', 'f', '-size', '+0c',
+            '(', '-name', '*.csv', '-o', '-name', '*.csv.gz', '-o',
+            '-name', '*.tsv', '-o', '-name', '*.tsv.gz', '-o', '-name', '*.parquet', ')', '-print', '-quit',
+        ], timeout=30)
+        return bool(result.stdout)
+
+    def _import_part(self, dataset, worker, index, part, count, resource, *, prepared=None):
+        host = worker.host if worker.remote else 'localhost'
+        command, directory, _ = prepared or self._prepare_part(dataset, worker, index, part, count, resource)
         for attempt in range(1, self.attempts + 1):
             LOGGER.info('Import %s, part %s/%s on %s (attempt %s)',
                         dataset.path, part + 1, count, worker.host, attempt)
@@ -313,7 +341,7 @@ class TableFiller:
             raise ValueError(f'Dataset path {path!r} must identify a table or folder under {self.database}')
         return absolute
 
-    def _fill(self, dataset, index, resources):
+    def _fill(self, dataset, index, resources, *, prepared=None):
         count = len(resources) if resources else 1
         if dataset.uses_generator:
             count = len(self.workers)
@@ -326,20 +354,22 @@ class TableFiller:
             # Keep one active import per worker for this dataset, even when there are more resource parts.
             def import_parts(worker_index, worker):
                 for part in range(worker_index, count, len(self.workers)):
-                    self._import_part(dataset, worker, index, part, count, resources[part] if resources else None)
+                    options = {'prepared': prepared[part]} if prepared is not None else {}
+                    self._import_part(dataset, worker, index, part, count, resources[part] if resources else None, **options)
 
             jobs = [executor.submit(import_parts, i, worker) for i, worker in enumerate(self.workers[:count])]
             for job in jobs:
                 job.result()
 
-    def _wait_compaction(self, dataset: Dataset, timeout: float, datashard_compaction: str):
+    def _wait_compaction(self, dataset: Dataset, timeout: float, datashard_compaction: str, *, imported_tables=None):
+        deadline = monotonic() + timeout
         cli = [self.cli, '-e', YdbCluster.ydb_endpoint, '-d', self.database, *self.auth]
         path = str(self._dataset_path(dataset.path))
         entries = json.loads(execute_command(
             'localhost', cli + ['scheme', 'ls', '--format', 'json', '-l', '-R', path],
-            timeout=60,
+            timeout=min(60, compaction_time_left(deadline)),
         ).stdout)
-        selected = dataset.selected_tables
+        selected = dataset.selected_tables or imported_tables or BENCHMARK_TABLES.get(dataset.workload)
         if isinstance(entries, dict):
             tables = [(path, entries['type'])] if not selected or PurePosixPath(path).name in selected else []
         else:
@@ -354,18 +384,21 @@ class TableFiller:
             if datashard_compaction == 'legacy':
                 if not YdbCluster.ydb_mon_port:
                     raise ValueError('Legacy DataShard compaction requires a monitoring port')
-                force_datashard_compact_legacy(row_tables, timeout, token_file=self.token_file)
-            elif self.auth:
-                option, credentials_path = self.auth
+                force_datashard_compact_legacy(row_tables, compaction_time_left(deadline), token_file=self.token_file, deadline=deadline)
+            elif self.auth or os.getenv('YDB_TOKEN'):
+                option, credentials_path = self.auth or ('', '')
                 oauth = Path(credentials_path).read_text().strip() if option == '--token-file' else None
+                if not self.auth:
+                    oauth = os.getenv('YDB_TOKEN')
                 iam_file = credentials_path if option == '--sa-key-file' else None
                 driver = YdbCluster._create_ydb_driver(YdbCluster.ydb_endpoint, self.database, oauth=oauth, iam_file=iam_file)
                 try:
-                    force_datashard_compact_sdk(driver, row_tables, timeout)
+                    force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
                 finally:
                     driver.stop()
             else:
-                force_datashard_compact_sdk(YdbCluster.get_ydb_driver(), row_tables, timeout)
+                driver = YdbCluster.get_ydb_driver()
+                force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
 
         if not column_tables:
             return
@@ -378,7 +411,7 @@ class TableFiller:
             return json.loads(result.stdout)
 
         LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
-        wait_column_compaction(column_tables, execute_query, timeout=timeout, interval=5)
+        wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)
         LOGGER.info('Compaction complete for %s', path)
 
     def fill(self, datasets: list[Dataset], *, initialize=True, compaction_timeout=3600, datashard_compaction='sdk'):
@@ -406,17 +439,35 @@ class TableFiller:
         # A new namespace also allows successive fills using the same deployed CLI.
         run_id = uuid4().hex
         with ThreadPoolExecutor(max_workers=len(datasets)) as executor:
+            preparation = {}
+            for index, dataset in enumerate(datasets):
+                if dataset.command[1] != 'query' and not (initialize and dataset.store and dataset.clear and dataset.workload == 'clickbench'):
+                    continue
+                dataset_resources = resources.get(dataset.workload) if dataset.needs_resources else None
+                count = len(dataset_resources) if dataset_resources else 1
+                preparation[index] = [
+                    executor.submit(self._prepare_part, dataset, self.workers[part % len(self.workers)],
+                                    f'{run_id}-{index}', part, count, dataset_resources[part] if dataset_resources else None)
+                    for part in range(count)
+                ]
+            # Validate every replacement before any dataset can be cleared.
+            prepared = {index: [job.result() for job in jobs] for index, jobs in preparation.items()}
             jobs = []
             for index, dataset in enumerate(datasets):
                 if initialize:
                     # CLI init --clear can remove empty parent directories shared by datasets.
                     self.init(dataset)
                 dataset_resources = resources[dataset.workload] if dataset.needs_resources else None
-                jobs.append(executor.submit(self._fill, dataset, f'{run_id}-{index}', dataset_resources))
+                options = {'prepared': prepared[index]} if index in prepared else {}
+                jobs.append(executor.submit(self._fill, dataset, f'{run_id}-{index}', dataset_resources, **options))
             for job in jobs:
                 job.result()
             if compaction_timeout:
-                jobs = [executor.submit(self._wait_compaction, dataset, compaction_timeout, datashard_compaction) for dataset in datasets]
+                jobs = []
+                for index, dataset in enumerate(datasets):
+                    imported_tables = set().union(*(part[2] for part in prepared.get(index, ())))
+                    jobs.append(executor.submit(self._wait_compaction, dataset, compaction_timeout, datashard_compaction,
+                                                imported_tables=imported_tables))
                 for job in jobs:
                     job.result()
 

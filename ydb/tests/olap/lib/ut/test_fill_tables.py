@@ -281,7 +281,8 @@ def test_monitoring_does_not_send_service_account_key(monkeypatch, tmp_path):
 @pytest.mark.parametrize(('workload', 'selection', 'row_names', 'column_names'), [
     ('tpch', 'nation, order_line', ['nation', 'orders'], ['lineitem']),
     ('tpcds', 'store_sales', [], ['store_sales', 'store_returns']),
-    ('tpch', '', ['nation', 'orders', 'supplier', 'other/nation'], ['lineitem', 'store_sales', 'store_returns']),
+    ('tpch', '', ['nation', 'orders', 'supplier'], ['lineitem']),
+    ('query', '', ['nation'], []),
 ])
 def test_compaction_uses_import_table_selection(monkeypatch, workload, selection, row_names, column_names):
     import json
@@ -303,7 +304,8 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
     monkeypatch.setattr(fill_tables, 'wait_column_compaction', lambda tables, *a, **k: observed.update(column=tables))
 
     filler = TableFiller('ydb')
-    filler._wait_compaction(fill_tables.Dataset(workload, 'data', tables=selection), 60, 'legacy')
+    filler._wait_compaction(fill_tables.Dataset(workload, 'data', tables=selection), 60, 'legacy',
+                            imported_tables={'nation'} if workload == 'query' else None)
 
     assert observed.get('row', []) == [f'/Root/db/data/{name}' for name in row_names]
     assert observed.get('column', []) == [f'/Root/db/data/{name}' for name in column_names]
@@ -396,3 +398,68 @@ def test_monitoring_redirect_keeps_scheme_and_authority(monkeypatch, location):
         with pytest.raises(ValueError, match='changed the scheme or authority'):
             YdbCluster.monitoring_get(url, headers=headers)
         assert calls == [url]
+
+
+def test_query_replacement_is_validated_before_init(monkeypatch, tmp_path):
+    from ydb.tests.olap.lib import fill_tables
+
+    suite = tmp_path / 'suite'
+    table = suite / 'import' / 'first'
+    table.mkdir(parents=True)
+    (table / 'rows.csv').write_text('1')
+    filler = TableFiller('ydb')
+    filler.workers = [fill_tables.Worker('localhost', 'grpc://localhost:2135', str(tmp_path / 'worker'), 'ydb', (), False)]
+
+    def execute(host, command, **kwargs):
+        result = subprocess.run(command, check=True, capture_output=True, text=True)
+        return ExecutionResult(result.stdout, result.stderr, False, 0)
+
+    monkeypatch.setattr(fill_tables, 'execute_command', execute)
+    monkeypatch.setattr(filler, 'init', lambda dataset: pytest.fail('Init must not run before import validation'))
+    with pytest.raises(ValueError, match='for tables: second'):
+        filler.fill([fill_tables.Dataset('query', 'data', suite_path=str(suite), tables='first,second', clear=True)])
+
+
+def test_sdk_compaction_uses_cli_environment_token(monkeypatch):
+    from unittest.mock import Mock
+    from ydb.tests.olap.lib import fill_tables
+
+    monkeypatch.setenv('YDB_TOKEN', 'cli-env-token')
+    driver = Mock()
+    connect = Mock(return_value=driver)
+    compact = Mock()
+    monkeypatch.setattr(YdbCluster, '_create_ydb_driver', connect)
+    monkeypatch.setattr(fill_tables, 'force_datashard_compact_sdk', compact)
+    monkeypatch.setattr(fill_tables, 'execute_command', lambda *a, **k: ExecutionResult('{"type":"table"}', '', False, 0))
+    filler = TableFiller('ydb')
+
+    filler._wait_compaction(fill_tables.Dataset('clickbench', 'hits'), 60, 'sdk')
+
+    connect.assert_called_once_with(YdbCluster.ydb_endpoint, filler.database, oauth='cli-env-token', iam_file=None)
+    assert compact.call_args.args[0] is driver
+    driver.stop.assert_called_once_with()
+
+
+def test_legacy_compaction_does_not_start_queued_tablets_after_deadline(monkeypatch):
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import compaction
+
+    clock = [0]
+    started = []
+    monkeypatch.setattr(compaction, 'time', SimpleNamespace(monotonic=lambda: clock[0], ctime=compaction.time.ctime))
+    monkeypatch.setattr(compaction.YdbCluster, 'monitoring_headers', lambda *a: {})
+    monkeypatch.setattr(compaction.YdbCluster, '_get_service_url', lambda **k: 'http://localhost:8765')
+    monkeypatch.setattr(compaction, 'describe_table', lambda *a, **k: {
+        'PathDescription': {'TablePartitions': [{'DatashardId': 1}, {'DatashardId': 2}]},
+    })
+    monkeypatch.setattr(compaction, 'tablet_internals', lambda *a, **k: '')
+
+    def compact(tablet_id, deadline, **kwargs):
+        assert deadline == 5
+        started.append(tablet_id)
+        clock[0] = 5
+
+    monkeypatch.setattr(compaction, 'force_compact', compact)
+    with pytest.raises(TimeoutError, match='deadline'):
+        compaction.force_datashard_compact_legacy(['table'], 5, threads=1)
+    assert started == [1]

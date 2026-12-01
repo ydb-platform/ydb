@@ -120,6 +120,8 @@ private:
         // Set to true if there were no config update notifications
         // Last config which was delivered to all subscribers.
         TConfig CurrentConfig;
+        bool HideCurrentConfig = false;
+        bool HidePendingConfig = false;
 
         // If any yaml config delivered to all subscribers and acknowleged by them
         // This field is set to version from this yaml config
@@ -186,6 +188,7 @@ public:
 
     TDynBitMap FilterKinds(const TDynBitMap& in);
 
+    bool HideConfigDetails() const;
     void UpdateCandidateStartupConfig(TEvConsole::TEvConfigSubscriptionNotification::TPtr &ev);
 
     struct TParsedOpaqueConfig {
@@ -360,6 +363,8 @@ private:
     std::optional<TString> DatabaseYamlConfig;
     TString ResolvedYamlConfig;
     TString ResolvedJsonConfig;
+    bool HideResolvedConfig = false;
+    const bool HideStartupConfig;
     NKikimrConfig::TAppConfig YamlProtoConfig;
     bool YamlConfigEnabled = false;
     // Unknown/deprecated fields detected in the resolved config (recomputed on each change).
@@ -390,6 +395,9 @@ TConfigsDispatcher::TConfigsDispatcher(const TConfigsDispatcherInitInfo& initInf
         , RecordedInitialConfiguratorDeps(std::move(initInfo.RecordedInitialConfiguratorDeps))
         , Args(initInfo.Args)
         , NextRequestCookie(Now().GetValue())
+        , HideStartupConfig((DebugInfo && DebugInfo->HideFetchedConfig) || NYaml::ConfigHasUnsafeReferences(StartupConfigYaml)
+            || NYaml::ConfigHasUnsafeReferences(StartupStorageYaml)
+            || NYaml::ConfigHasUnsafeReferences(BaseConfig.GetClusterYamlConfig()))
         , OpaqueConfigParsers(initInfo.OpaqueConfigParsers)
 {}
 
@@ -467,7 +475,7 @@ void TConfigsDispatcher::SendUpdateToSubscriber(TSubscription::TPtr subscription
 
     YDB_LOG_TRACE("Send TEvConsole::TEvConfigNotificationRequest",
         {"subscriber", subscriber},
-        {"ev", notification->ToString()});
+        {"kinds", KindsToString(subscription->Kinds)});
 
     Send(subscriber, notification.Release(), 0, subscription->UpdateInProcessCookie);
 }
@@ -539,9 +547,8 @@ NKikimrConfig::TAppConfig TConfigsDispatcher::ParseYamlProtoConfig()
     } catch (const yexception& ex) {
         // Never deliver a partially-parsed config; fail loudly instead.
         // Check the source documents because resolving aliases can copy credentials into other fields.
-        const bool ignoreComments = !dynamic_cast<const NFyaml::TFyamlEx*>(&ex);
-        const auto canUseError = [ignoreComments](const TString& config) {
-            return NYaml::CanReportConfigError(config, ignoreComments);
+        const auto canUseError = [&ex](const TString& config) {
+            return NYaml::CanReportConfigError(config, &ex);
         };
         const bool includeError = canUseError(MainYamlConfig)
             && (!DatabaseYamlConfig || canUseError(*DatabaseYamlConfig))
@@ -565,6 +572,14 @@ void TConfigsDispatcher::Handle(NMon::TEvHttpInfo::TPtr &ev)
     HttpRequests.push_back(ev->Sender);
 }
 
+bool TConfigsDispatcher::HideConfigDetails() const {
+    // A subscription can still hold the previous config until its last subscriber acknowledges it.
+    return HideStartupConfig || HideResolvedConfig || AnyOf(SubscriptionsByKinds, [](const auto& entry) {
+        const auto& sub = *entry.second;
+        return sub.HideCurrentConfig || (sub.UpdateInProcess && sub.HidePendingConfig);
+    });
+}
+
 void TConfigsDispatcher::ReplyMonJson(TActorId mailbox) {
     TStringStream str;
     str << NMonitoring::HTTPOKJSON;
@@ -582,12 +597,6 @@ void TConfigsDispatcher::ReplyMonJson(TActorId mailbox) {
         labels.AppendValue(std::move(label));
     }
 
-    response.InsertValue("yaml_config", NYaml::ConfigTextForDiagnostics(MainYamlConfig));
-    response.InsertValue("resolved_json_config", NJson::ReadJsonFastTree(NYaml::ConfigTextForDiagnostics(ResolvedJsonConfig), true));
-
-    response.InsertValue("unknown_fields", UnknownFieldsToJsonArray(ResolvedConfigUnknownFields));
-    response.InsertValue("current_json_config", NJson::ReadJsonFastTree(SecureProto2JsonString(CurrentConfig, NYamlConfig::GetProto2JsonConfig()), true));
-
     auto state = GetState();
     if (auto it = Labels.find("config_source"); it != Labels.end()) {
         response.InsertValue("config_source", it->second);
@@ -600,10 +609,20 @@ void TConfigsDispatcher::ReplyMonJson(TActorId mailbox) {
     response.InsertValue("last_replay_seed_nodes", state.LastReplayUsedSeedNodesPath);
     response.InsertValue("last_replay_dynamic_config", state.LastReplayUsedDynamicConfigPath);
 
-    if (DebugInfo) {
-        response.InsertValue("initial_json_config", NJson::ReadJsonFastTree(SecureProto2JsonString(DebugInfo->StaticConfig, NYamlConfig::GetProto2JsonConfig()), true));
-        response.InsertValue("initial_cms_json_config", NJson::ReadJsonFastTree(SecureProto2JsonString(DebugInfo->OldDynConfig, NYamlConfig::GetProto2JsonConfig()), true));
-        response.InsertValue("initial_cms_yaml_json_config", NJson::ReadJsonFastTree(SecureProto2JsonString(DebugInfo->NewDynConfig, NYamlConfig::GetProto2JsonConfig()), true));
+    if (HideConfigDetails()) {
+        response.InsertValue("yaml_config", NYaml::RedactedConfig);
+        response.InsertValue("resolved_json_config", "[REDACTED]");
+    } else {
+        response.InsertValue("yaml_config", NYaml::ConfigTextForDiagnostics(MainYamlConfig));
+        response.InsertValue("resolved_json_config", NJson::ReadJsonFastTree(NYaml::ConfigTextForDiagnostics(ResolvedJsonConfig), true));
+
+        response.InsertValue("unknown_fields", UnknownFieldsToJsonArray(ResolvedConfigUnknownFields));
+        response.InsertValue("current_json_config", NJson::ReadJsonFastTree(SecureProto2JsonString(CurrentConfig, NYamlConfig::GetProto2JsonConfig()), true));
+        if (DebugInfo) {
+            response.InsertValue("initial_json_config", NJson::ReadJsonFastTree(SecureProto2JsonString(DebugInfo->StaticConfig, NYamlConfig::GetProto2JsonConfig()), true));
+            response.InsertValue("initial_cms_json_config", NJson::ReadJsonFastTree(SecureProto2JsonString(DebugInfo->OldDynConfig, NYamlConfig::GetProto2JsonConfig()), true));
+            response.InsertValue("initial_cms_yaml_json_config", NJson::ReadJsonFastTree(SecureProto2JsonString(DebugInfo->NewDynConfig, NYamlConfig::GetProto2JsonConfig()), true));
+        }
     }
 
     NJson::WriteJson(&str, &response, {});
@@ -650,6 +669,14 @@ void TConfigsDispatcher::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev)
     Y_UNUSED(ev);
     TStringStream str;
     str << NMonitoring::HTTPOKHTML;
+    if (HideConfigDetails()) {
+        str << "<p>Configuration details are redacted.</p>";
+        for (auto actor : HttpRequests) {
+            Send(actor, new NMon::TEvHttpInfoRes(str.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Custom));
+        }
+        HttpRequests.clear();
+        return;
+    }
     HTML(str) {
         HEAD() {
             str << "<link rel='stylesheet' href='../cms/ext/bootstrap.min.css'>" << Endl
@@ -784,6 +811,14 @@ void TConfigsDispatcher::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev)
                                     str << StartupConfigInfo;
                                 }
                             } else if (StartupConfigProcessDiff) {
+                                if (StartupConfigInfo.empty()) {
+                                    google::protobuf::util::MessageDifferencer diff;
+                                    diff.ReportDifferencesToString(&StartupConfigInfo);
+                                    diff.Compare(NYaml::AppConfigForDiagnostics(BaseConfig), NYaml::AppConfigForDiagnostics(CandidateStartupConfig));
+                                    if (StartupConfigInfo.empty()) {
+                                        StartupConfigInfo = "Redacted config values differ.";
+                                    }
+                                }
                                 str << "<b>Configs are different: </b>" << Endl;
                                 PRE() {
                                     str << StartupConfigInfo;
@@ -829,11 +864,6 @@ void TConfigsDispatcher::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev)
                                 str << Endl;
 
                                 str << "Subscriptions: " << Endl;
-                                TSecurityTextFormatPrinter<NKikimrConfig::TAppConfig> configPrinter;
-                                configPrinter.SetSingleLineMode(true);
-                                TSecurityTextFormatPrinter<NKikimrConsole::TConfigNotificationRequest> notificationPrinter;
-                                notificationPrinter.SetSingleLineMode(true);
-                                TString configText;
                                 for (auto &[kinds, subscription] : SubscriptionsByKinds) {
                                     str << "- Kinds: " << KindsToString(kinds) << Endl
                                         << "  Subscription: " << Endl
@@ -854,11 +884,9 @@ void TConfigsDispatcher::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev)
                                     } else {
                                         str << "    CurrentConfigId: " << subscription->CurrentConfig.Version.ShortDebugString() << Endl;
                                     }
-                                    configPrinter.PrintToString(subscription->CurrentConfig.Config, &configText);
-                                    str << "    CurrentConfig: " << configText << Endl;
+                                    str << "    CurrentConfig: " << SecureDebugString(subscription->CurrentConfig.Config) << Endl;
                                     if (subscription->UpdateInProcess) {
-                                        notificationPrinter.PrintToString(subscription->UpdateInProcess->Record, &configText);
-                                        str << "    UpdateInProcess: " << configText << Endl
+                                        str << "    UpdateInProcess: " << SecureDebugString(subscription->UpdateInProcess->Record) << Endl
                                             << "    SubscribersToUpdate:";
                                         for (auto &id : subscription->SubscribersToUpdate) {
                                             str << " " << id;
@@ -1194,17 +1222,7 @@ try {
     CandidateStartupConfig = appConfig;
     StartupConfigProcessError = false;
     StartupConfigInfo.clear();
-    google::protobuf::util::MessageDifferencer md;
-    auto fieldComparator = google::protobuf::util::DefaultFieldComparator();
-    md.set_field_comparator(&fieldComparator);
-    StartupConfigProcessDiff = !md.Compare(BaseConfig, CandidateStartupConfig);
-    if (StartupConfigProcessDiff) {
-        md.ReportDifferencesToString(&StartupConfigInfo);
-        md.Compare(NYaml::AppConfigForDiagnostics(BaseConfig), NYaml::AppConfigForDiagnostics(CandidateStartupConfig));
-        if (StartupConfigInfo.empty()) {
-            StartupConfigInfo = "Redacted config values differ.";
-        }
-    }
+    StartupConfigProcessDiff = !google::protobuf::util::MessageDifferencer::Equals(BaseConfig, CandidateStartupConfig);
     *StartupConfigChanged = StartupConfigProcessDiff ? 1 : 0;
 }
 catch (...) {
@@ -1337,6 +1355,14 @@ void TConfigsDispatcher::Handle(TEvConsole::TEvConfigSubscriptionNotification::T
 
     bool yamlConfigTurnedOff = false;
 
+    if (isYamlChanged) {
+        HideResolvedConfig = NYaml::ConfigHasUnsafeReferences(MainYamlConfig, DatabaseYamlConfig, VolatileYamlConfigs);
+        if (MainYamlConfig.empty()) {
+            ResolvedJsonConfig.clear();
+            ResolvedYamlConfig.clear();
+        }
+    }
+
     if (!MainYamlConfig.empty() && isYamlChanged) {
         newYamlProtoConfig = ParseYamlProtoConfig();
         bool wasYamlConfigEnabled = YamlConfigEnabled;
@@ -1444,6 +1470,7 @@ void TConfigsDispatcher::Handle(TEvConsole::TEvConfigSubscriptionNotification::T
         }
 
         if (hasAffectedKinds || !CompareConfigs(subscription->CurrentConfig.Config, trunc, FilterKinds(kinds)) || CurrentStateFunc() == &TThis::StateInit) {
+            subscription->HidePendingConfig = HideResolvedConfig;
             subscription->UpdateInProcess = MakeHolder<TEvConsole::TEvConfigNotificationRequest>();
             subscription->UpdateInProcess->Record.MutableConfig()->CopyFrom(trunc);
             subscription->UpdateInProcess->Record.SetLocal(true);
@@ -1555,7 +1582,7 @@ void TConfigsDispatcher::Handle(TEvConfigsDispatcher::TEvGetConfigRequest::TPtr 
 
     YDB_LOG_TRACE("Send",
         {"sender", ev->Sender},
-        {"ev", *resp->Config});
+        {"kinds", KindsToString(kinds)});
 
     Send(ev->Sender, std::move(resp), 0, ev->Cookie);
 }
@@ -1624,6 +1651,7 @@ void TConfigsDispatcher::Handle(TEvConfigsDispatcher::TEvSetConfigSubscriptionRe
     if (CurrentStateFunc() != &TThis::StateInit) {
         // first time we send even empty config
         if (!subscription->UpdateInProcess) {
+            subscription->HidePendingConfig = HideResolvedConfig;
             subscription->UpdateInProcess = MakeHolder<TEvConsole::TEvConfigNotificationRequest>();
             NKikimrConfig::TAppConfig trunc;
             if (subscription->Yaml && YamlConfigEnabled) {
@@ -1661,6 +1689,7 @@ void TConfigsDispatcher::Handle(TEvConfigsDispatcher::TEvRemoveConfigSubscriptio
         if (subscription->SubscribersToUpdate.empty()) {
             if (subscription->UpdateInProcess) {
                 subscription->CurrentConfig.Version = subscription->UpdateInProcessConfigVersion;
+                subscription->HideCurrentConfig = subscription->HidePendingConfig;
                 subscription->CurrentConfig.Config = subscription->UpdateInProcess->Record.GetConfig();
             }
             subscription->YamlVersion = subscription->UpdateInProcessYamlVersion;
@@ -1720,6 +1749,7 @@ void TConfigsDispatcher::Handle(TEvConsole::TEvConfigNotificationResponse::TPtr 
     subscription->SubscribersToUpdate.erase(ev->Sender);
 
     if (subscription->SubscribersToUpdate.empty()) {
+        subscription->HideCurrentConfig = subscription->HidePendingConfig;
         subscription->CurrentConfig.Config = subscription->UpdateInProcess->Record.GetConfig();
         subscription->CurrentConfig.Version = subscription->UpdateInProcessConfigVersion;
         subscription->YamlVersion = subscription->UpdateInProcessYamlVersion;

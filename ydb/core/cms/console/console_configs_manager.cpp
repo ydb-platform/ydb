@@ -28,19 +28,6 @@
 
 namespace NKikimr::NConsole {
 
-namespace {
-
-TString ConfigErrorForDiagnostics(const TString& config, TStringBuf error, TStringBuf safeError,
-        bool ignoreComments = false, const TString* mainConfig = nullptr) {
-    if (NYaml::CanReportConfigError(config, ignoreComments)
-            && (!mainConfig || NYaml::CanReportConfigError(*mainConfig, ignoreComments))) {
-        return TString(error);
-    }
-    return TString(safeError);
-}
-
-} // anonymous
-
 void TConfigsManager::ClearState()
 {
     ConfigIndex.Clear();
@@ -75,22 +62,8 @@ bool TConfigsManager::CheckConfig(const NKikimrConsole::TConfigsConfig &config,
 }
 
 void TConfigsManager::PrepareMainConfig(const TString& config, bool bypassMetadataChecks, bool validate, TUpdateConfigOpContext& opCtx) {
-    ReplaceMainConfigMetadata(config, bypassMetadataChecks, opCtx);
-    if (!opCtx.Error && validate) {
-        ValidateMainConfig(config, opCtx);
-    }
-}
-
-void TConfigsManager::PrepareDatabaseConfig(const TString& config, bool force, TUpdateDatabaseConfigOpContext& opCtx) {
-    ReplaceDatabaseConfigMetadata(config, force, opCtx);
-    if (!opCtx.Error && !force) {
-        ValidateDatabaseConfig(config, opCtx);
-    }
-}
-
-void TConfigsManager::ReplaceMainConfigMetadata(const TString &config, bool force, TUpdateConfigOpContext& opCtx) {
     try {
-        if (!force) {
+        if (!bypassMetadataChecks) {
             auto metadata = NYamlConfig::GetMainMetadata(config);
             opCtx.Cluster = metadata.Cluster.value_or(ClusterName);
             opCtx.Version = metadata.Version.value_or(0);
@@ -104,7 +77,11 @@ void TConfigsManager::ReplaceMainConfigMetadata(const TString &config, bool forc
                 .Cluster = opCtx.Cluster,
             });
     } catch (const yexception &e) {
-        opCtx.Error = ConfigErrorForDiagnostics(config, e.what(), NYaml::InvalidMainConfigMetadata);
+        opCtx.Error = NYaml::ConfigErrorForDiagnostics(config, e.what(), "Invalid MainConfig metadata");
+        return;
+    }
+    if (validate) {
+        ValidateMainConfig(config, opCtx);
     }
 }
 
@@ -136,17 +113,15 @@ void TConfigsManager::ValidateMainConfig(const TString& config, TUpdateConfigOpC
         // (idempotent fast path)
         if (opCtx.UpdatedConfig != MainYamlConfig || YamlDropped) {
             if (ClusterName != opCtx.Cluster) {
-                const TString expected = TStringBuilder() << "ClusterName mismatch expected " << ClusterName;
-                opCtx.Error = ConfigErrorForDiagnostics(config, TStringBuilder() << expected << " but got " << opCtx.Cluster,
-                    expected, /*ignoreComments=*/true);
-                return;
+                ythrow yexception() << "ClusterName mismatch"
+                    << " expected " << ClusterName
+                    << " but got " << opCtx.Cluster;
             }
 
             if (opCtx.Version != YamlVersion) {
-                opCtx.Error = TStringBuilder() << "Version mismatch"
+                ythrow yexception() << "Version mismatch"
                     << " expected " << YamlVersion
                     << " but got " << opCtx.Version;
-                return;
             }
 
             auto tree = NFyaml::TDocument::Parse(opCtx.UpdatedConfig);
@@ -199,22 +174,18 @@ void TConfigsManager::ValidateMainConfig(const TString& config, TUpdateConfigOpC
             const auto validator = NYamlConfig::CreateDefaultConfigSwissKnife();
             NYamlConfig::ValidateConfig(tree, validator.get());
         }
-    } catch (const NYamlConfig::TUnsupportedLabelType& e) {
-        opCtx.Error = ConfigErrorForDiagnostics(config, e.what(), NYaml::UnsupportedAllowedLabelType, /*ignoreComments=*/true);
     } catch (const std::exception& e) {
-        // libfyaml diagnostics can quote the source. Validators see parsed nodes or protobufs.
-        const bool ignoreComments = !dynamic_cast<const NFyaml::TFyamlEx*>(&e);
-        opCtx.Error = ConfigErrorForDiagnostics(config, e.what(), NYaml::MainConfigValidationFailed, ignoreComments);
+        opCtx.Error = NYaml::CanReportConfigError(config, &e)
+            ? e.what() : "MainConfig validation failed";
     }
 }
 
-void TConfigsManager::ReplaceDatabaseConfigMetadata(const TString &config, bool force, TUpdateDatabaseConfigOpContext& opCtx) {
+void TConfigsManager::PrepareDatabaseConfig(const TString& config, bool force, TUpdateDatabaseConfigOpContext& opCtx) {
     try {
         auto metadata = NYamlConfig::GetDatabaseMetadata(config);
 
         if (!metadata.Database) {
-            opCtx.Error = "metadata.database is not present, unable to infer target database";
-            return;
+            ythrow yexception() << "metadata.database is not present, unable to infer target database";
         }
 
         opCtx.TargetDatabase = *metadata.Database;
@@ -235,12 +206,16 @@ void TConfigsManager::ReplaceDatabaseConfigMetadata(const TString &config, bool 
                 .Database = opCtx.TargetDatabase,
             });
     } catch (const yexception &e) {
-        opCtx.Error = ConfigErrorForDiagnostics(config, e.what(), "Invalid DatabaseConfig metadata");
+        opCtx.Error = NYaml::ConfigErrorForDiagnostics(config, e.what(), "Invalid DatabaseConfig metadata");
+        return;
+    }
+    if (!force) {
+        ValidateDatabaseConfig(config, opCtx);
     }
 }
 
 void TConfigsManager::ValidateDatabaseConfig(const TString& config, TUpdateDatabaseConfigOpContext& opCtx) {
-    const TString* mainConfig = nullptr;
+    bool validatingMergedConfig = false;
     try {
         TString currentConfig;
         ui32 currentVersion = 0;
@@ -254,10 +229,9 @@ void TConfigsManager::ValidateDatabaseConfig(const TString& config, TUpdateDatab
         // (idempotent fast path)
         if (opCtx.UpdatedConfig != currentConfig) {
             if (opCtx.Version != currentVersion) {
-                opCtx.Error = TStringBuilder() << "Version mismatch"
+                ythrow yexception() << "Version mismatch"
                     << " expected " << currentVersion
                     << " but got " << opCtx.Version;
-                return;
             }
 
             auto databaseTree = NFyaml::TDocument::Parse(opCtx.UpdatedConfig);
@@ -276,8 +250,7 @@ void TConfigsManager::ValidateDatabaseConfig(const TString& config, TUpdateDatab
                 NKikimr::NConfig::EValidationResult result =
                     NKikimr::NConfig::ValidateDatabaseConfig(databaseCfg, errors);
                 if (result == NKikimr::NConfig::EValidationResult::Error) {
-                    opCtx.Error = std::move(errors.front());
-                    return;
+                    ythrow yexception() << errors.front();
                 }
 
                 // Check all declared selectors, including those that do not match current node labels.
@@ -286,39 +259,36 @@ void TConfigsManager::ValidateDatabaseConfig(const TString& config, TUpdateDatab
                     errors.clear();
                     result = NKikimr::NConfig::ValidateDatabaseConfig(selectorCfg, errors);
                     if (result == NKikimr::NConfig::EValidationResult::Error) {
-                        opCtx.Error = ConfigErrorForDiagnostics(config,
-                            TStringBuilder() << errors.front() << " (for selector with description '" << selector.Description << "')",
-                            errors.front(), /*ignoreComments=*/true);
-                        return;
+                        ythrow yexception() << errors.front()
+                            << " (for selector with description '" << selector.Description << "')";
                     }
                 }
             }
 
             if (!databaseConfig.Selectors.empty() || !databaseConfig.AllowedLabels.empty()) {
                 if (!IsDatabaseConfigSelectorsAllowed(opCtx.TargetDatabase)) {
-                    constexpr TStringBuf error = "Database config 'selector_config' and 'allowed_labels' are not allowed";
-                    opCtx.Error = ConfigErrorForDiagnostics(config, TStringBuilder() << error << " for database '" << opCtx.TargetDatabase << "'",
-                        error, /*ignoreComments=*/true);
-                    return;
+                    ythrow yexception()
+                        << "Database config 'selector_config' and 'allowed_labels' are not allowed for database '"
+                        << opCtx.TargetDatabase << "'";
                 }
 
                 if (databaseConfig.AllowedLabels.contains("tenant")) {
-                    opCtx.Error = "'tenant' label is forbidden (not applicable) for database configs";
-                    return;
+                    ythrow yexception()
+                        << "'tenant' label is forbidden (not applicable) for database configs";
                 }
 
                 for (const auto& selector : databaseConfig.Selectors) {
                     if (selector.Selector.In.contains("tenant")
                         || selector.Selector.NotIn.contains("tenant"))
                     {
-                        opCtx.Error = "'tenant' label is forbidden (not applicable) for database configs";
-                        return;
+                        ythrow yexception()
+                            << "'tenant' label is forbidden (not applicable) for database configs";
                     }
                 }
             }
 
-            mainConfig = &MainYamlConfig;
-            auto tree = NFyaml::TDocument::Parse(*mainConfig);
+            validatingMergedConfig = true;
+            auto tree = NFyaml::TDocument::Parse(MainYamlConfig);
             NYamlConfig::AppendDatabaseConfig(tree, databaseTree);
             NYamlConfig::ValidateConfig(tree, AppData()->ConfigSwissKnife, unknownFieldsCollector);
 
@@ -332,11 +302,10 @@ void TConfigsManager::ValidateDatabaseConfig(const TString& config, TUpdateDatab
                 }
             }
         }
-    } catch (const NYamlConfig::TUnsupportedLabelType& e) {
-        opCtx.Error = ConfigErrorForDiagnostics(config, e.what(), NYaml::UnsupportedAllowedLabelType, /*ignoreComments=*/true, mainConfig);
     } catch (const yexception &e) {
-        const bool ignoreComments = !dynamic_cast<const NFyaml::TFyamlEx*>(&e);
-        opCtx.Error = ConfigErrorForDiagnostics(config, e.what(), "DatabaseConfig validation failed", ignoreComments, mainConfig);
+        const bool canReport = NYaml::CanReportConfigError(config, &e)
+            && (!validatingMergedConfig || NYaml::CanReportConfigError(MainYamlConfig, &e));
+        opCtx.Error = canReport ? e.what() : "DatabaseConfig validation failed";
     }
 }
 
@@ -524,8 +493,6 @@ bool TConfigsManager::IsSupportedMergeStrategy(ui32 value) const
 
 void TConfigsManager::DumpStateHTML(IOutputStream &os) const
 {
-    TSecurityTextFormatPrinter<NKikimrConfig::TAppConfig> configPrinter;
-    TString configText;
     HTML(os) {
         PRE() {
             os << "Used config:" << Endl
@@ -546,13 +513,12 @@ void TConfigsManager::DumpStateHTML(IOutputStream &os) const
                         DIV_CLASS("tab-left") {
                             for (auto item : items) {
                                 PRE() {
-                                    configPrinter.PrintToString(item->Config, &configText);
                                     os << "#" << item->Id << Endl
                                        << "Scope: " << item->UsageScope.ToString() << Endl
                                        << "Merge: " << item->MergeStrategyName() << Endl
                                        << "Cookie: " << item->Cookie << Endl
                                        << "Config: " << Endl
-                                       << configText;
+                                       << SecureDebugStringMultiline(item->Config);
                                 }
                             }
                         }
@@ -584,7 +550,6 @@ void TConfigsManager::DumpStateHTML(IOutputStream &os) const
                         DIV_CLASS("tab-left") {
                             for (auto subscription : pr.second) {
                                 PRE() {
-                                    configPrinter.PrintToString(subscription->CurrentConfig, &configText);
                                     os << "#" << subscription->Id << Endl
                                        << "Subscriber: ";
                                     if (subscription->Subscriber.TabletId)
@@ -600,7 +565,7 @@ void TConfigsManager::DumpStateHTML(IOutputStream &os) const
                                        << "Worker: " << subscription->Worker << Endl
                                        << "Cookie: " << subscription->Cookie << Endl
                                        << "Current config:" << Endl
-                                       << configText;
+                                       << SecureDebugStringMultiline(subscription->CurrentConfig);
                                 }
                             }
                         }
@@ -986,7 +951,7 @@ void TConfigsManager::Handle(TEvConsole::TEvReplaceYamlConfigRequest::TPtr &ev, 
             },
             [&](const NYamlConfig::TError& error) {
                 NACLib::TUserToken token(ev->Get()->Record.GetUserToken());
-                const auto reason = ConfigErrorForDiagnostics(request.config(), error.Error, "Invalid configuration metadata");
+                const auto reason = NYaml::ConfigErrorForDiagnostics(request.config(), error.Error, "Invalid configuration metadata");
                 AuditLogReplaceConfigTransaction(
                     /* peer = */ ev->Get()->Record.GetPeerName(),
                     /* userSID = */ token.GetUserSID(),
@@ -1020,7 +985,7 @@ void TConfigsManager::Handle(TEvConsole::TEvSetYamlConfigRequest::TPtr &ev, cons
             },
             [&](const NYamlConfig::TError& error) {
                 NACLib::TUserToken token(ev->Get()->Record.GetUserToken());
-                const auto reason = ConfigErrorForDiagnostics(request.config(), error.Error, "Invalid configuration metadata");
+                const auto reason = NYaml::ConfigErrorForDiagnostics(request.config(), error.Error, "Invalid configuration metadata");
                 AuditLogReplaceConfigTransaction(
                     /* peer = */ ev->Get()->Record.GetPeerName(),
                     /* userSID = */ token.GetUserSID(),

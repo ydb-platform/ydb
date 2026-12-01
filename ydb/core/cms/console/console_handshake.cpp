@@ -190,7 +190,7 @@ void TConfigsManager::Handle(TEvBlobStorage::TEvControllerValidateConfigRequest:
             s << *opCtx.Error;
         }
         if (hasForbiddenUnknownFields) {
-            s << (opCtx.Error ? " and " : "") << NYaml::ForbiddenUnknownFields;
+            s << (opCtx.Error ? " and " : "") << "has forbidden unknown fields";
         }
         record.SetErrorReason(s.Str()); // TODO get warnings back
     } else {

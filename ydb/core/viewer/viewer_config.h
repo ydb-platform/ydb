@@ -25,7 +25,9 @@ public:
     {}
 
     void Bootstrap(const TActorContext& ctx) {
-        auto config = NYaml::AppConfigForDiagnostics(Viewer->GetKikimrRunConfig().AppConfig);
+        const auto& run = Viewer->GetKikimrRunConfig();
+        const auto& debug = run.ConfigsDispatcherInitInfo.DebugInfo;
+        auto config = debug && debug->HideFetchedConfig ? NKikimrConfig::TAppConfig{} : NYaml::AppConfigForDiagnostics(run.AppConfig);
         config.MutableNameserviceConfig()->ClearClusterUUID();
         config.MutableNameserviceConfig()->ClearAcceptUUID();
         config.ClearAuthConfig();

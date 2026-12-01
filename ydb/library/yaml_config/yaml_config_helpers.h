@@ -49,21 +49,15 @@ ui64 GetConfigHash(const TString& config);
 
 // Hide S3 credential values and YAML comments in configuration diagnostics.
 TString ConfigTextForDiagnostics(const TString& config);
-// Set ignoreComments when the error cannot include YAML comments.
-bool CanReportConfigError(const TString& config, bool ignoreComments);
+bool CanReportConfigError(const TString& config, const std::exception* error = nullptr);
 TString ConfigBundleTextForDiagnostics(const TString& mainConfig, const TString& storageConfig);
-TString ConfigParseErrorForDiagnostics(const TString& config, bool allowUnknownFields, TStringBuf prefix, TStringBuf error);
-TString ConfigParseErrorForDiagnostics(const TString& config, const TString& diagnosticConfig,
-    bool allowUnknownFields, TStringBuf prefix, TStringBuf error);
+TString ConfigErrorForDiagnostics(const TString& config, TStringBuf error, TStringBuf fallback);
+inline constexpr TStringBuf RedactedConfig = R"("[REDACTED]")";
+// A credential can have escaped its field in a resolved or typed view of this source.
+bool ConfigHasUnsafeReferences(const TString& config);
+bool ConfigHasUnsafeReferences(const TString& main, const std::optional<TString>& database, const TMap<ui64, TString>& overlays);
 
 NKikimrConfig::TAppConfig AppConfigForDiagnostics(const NKikimrConfig::TAppConfig& appConfig);
-
-inline constexpr TStringBuf InvalidMainConfigMetadata = "Invalid MainConfig metadata";
-inline constexpr TStringBuf MainConfigValidationFailed = "MainConfig validation failed";
-inline constexpr TStringBuf UnsupportedAllowedLabelType = "Unsupported label type in allowed_labels";
-inline constexpr TStringBuf ForbiddenUnknownFields = "has forbidden unknown fields";
-
-TString ConsoleValidationErrorForDiagnostics(const TString& config, TStringBuf error);
 
 // Default Nkikimr::NConfig::TOpaqueConfigParser implementation template.
 // Parses YAML string into template-parameter specified proto message.

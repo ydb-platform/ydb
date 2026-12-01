@@ -69,15 +69,7 @@ namespace TEvConsole {
         using TBase::TBase;
 
         TString ToString() const override {
-            static const auto printer = [] {
-                auto result = std::make_unique<TSecurityTextFormatPrinter<TRecord>>();
-                result->SetSingleLineMode(true);
-                result->SetHideUnknownFields(true);
-                return result;
-            }();
-            TString record;
-            printer->PrintToString(this->Record, &record);
-            return TypeName<TEvent>() + " { " + record + " }";
+            return TypeName<TEvent>() + " { " + SecureDebugString<TRecord, true>(this->Record) + " }";
         }
     };
 

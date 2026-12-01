@@ -24,6 +24,7 @@
 #include <util/string/subst.h>
 
 #include <ydb/core/protos/netclassifier.pb.h>
+#include <ydb/core/protos/s3_settings.pb.h>
 
 #ifdef _unix_
 #include <util/stream/file.h>
@@ -1952,27 +1953,8 @@ Y_UNIT_TEST_SUITE(TConfigsDispatcherObservabilityTests) {
         UNIT_ASSERT_VALUES_EQUAL(databaseCounter->Val(), 0);
     }
 
-    std::shared_ptr<NConfig::TRecordedInitialConfiguratorDeps> MakeRecordedStartupDependencies(
-        std::unique_ptr<NConfig::IProtoConfigFileProvider> files = std::make_unique<NConfig::TProtoConfigFileProviderMock>())
-    {
+    NConfig::TConfigsDispatcherInitInfo MakeStaticStartupTestInfo() {
         auto recorded = std::make_shared<NConfig::TRecordedInitialConfiguratorDeps>();
-        recorded->ErrorCollector = NConfig::MakeDefaultErrorCollector();
-        recorded->ProtoConfigFileProvider = std::move(files);
-        NConfig::AddProtoConfigOptions(*recorded->ProtoConfigFileProvider);
-        recorded->ConfigUpdateTracer = NConfig::MakeDefaultConfigUpdateTracer();
-        recorded->MemLogInit = NConfig::MakeNoopMemLogInitializer();
-        recorded->NodeBrokerClient = NConfig::MakeNoopNodeBrokerClient();
-        recorded->DynConfigClient = NConfig::MakeNoopDynConfigClient();
-        recorded->ConfigClient = NConfig::MakeNoopConfigClient();
-        auto env = std::make_unique<NConfig::TEnvMock>();
-        env->SavedHostName = "localhost";
-        env->SavedFQDNHostName = "localhost";
-        recorded->Env = std::move(env);
-        recorded->Logger = NConfig::MakeNoopInitLogger();
-        return recorded;
-    }
-
-    Y_UNIT_TEST(TestStartupReplayDoesNotAccumulateConfigTrace) {
         auto files = std::make_unique<NConfig::TProtoConfigFileProviderMock>();
         files->SavedFiles["config.yaml"] = R"(
 metadata:
@@ -1999,7 +1981,19 @@ allowed_labels: {}
 selector_config: []
 )";
         files->SavedFiles["kikimr.token"] = "StaffApiUserToken: \"test-token\"";
-        auto recorded = MakeRecordedStartupDependencies(std::move(files));
+        recorded->ErrorCollector = NConfig::MakeDefaultErrorCollector();
+        NConfig::AddProtoConfigOptions(*files);
+        recorded->ProtoConfigFileProvider = std::move(files);
+        recorded->ConfigUpdateTracer = NConfig::MakeDefaultConfigUpdateTracer();
+        recorded->MemLogInit = NConfig::MakeNoopMemLogInitializer();
+        recorded->NodeBrokerClient = NConfig::MakeNoopNodeBrokerClient();
+        recorded->DynConfigClient = NConfig::MakeNoopDynConfigClient();
+        recorded->ConfigClient = NConfig::MakeNoopConfigClient();
+        auto env = std::make_unique<NConfig::TEnvMock>();
+        env->SavedHostName = "localhost";
+        env->SavedFQDNHostName = "localhost";
+        recorded->Env = std::move(env);
+        recorded->Logger = NConfig::MakeNoopInitLogger();
 
         NConfig::TConfigsDispatcherInitInfo initInfo;
         initInfo.RecordedInitialConfiguratorDeps = recorded;
@@ -2009,6 +2003,12 @@ selector_config: []
             "--mbus-worker-count=4", "--mbus-max-in-flight", "10000",
             "--mbus-max-in-flight-by-size", "5000000000", "--mbus-max-message-size", "140000000"};
 
+        return initInfo;
+    }
+
+    Y_UNIT_TEST(TestStartupReplayDoesNotAccumulateConfigTrace) {
+        auto initInfo = MakeStaticStartupTestInfo();
+        auto recorded = initInfo.RecordedInitialConfiguratorDeps;
         TTenantTestRuntime runtime(ConfigWithoutDispatcher());
         auto dispatcherId = runtime.Register(CreateConfigsDispatcher(initInfo));
         runtime.EnableScheduleForActor(dispatcherId, true);
@@ -2038,53 +2038,17 @@ selector_config: []
     }
 
     Y_UNIT_TEST(TestCandidateStartupConfigDiffRedactsS3Credentials) {
-        struct TRegistrationResult : NConfig::INodeRegistrationResult {
-            void Apply(NKikimrConfig::TAppConfig& config, ui32& nodeId, TKikimrScopeId&, TString&) const override {
-                nodeId = 1024;
-                config.MutableDynamicNodeConfig()->MutableNodeInfo()->SetNodeId(nodeId);
-            }
-        };
-
-        struct TConsoleConfigResult : NConfig::IConfigurationResult {
-            std::optional<TString> Yaml;
-            NKikimrConfig::TAppConfig Config;
-
-            const NKikimrConfig::TAppConfig& GetConfig() const override { return Config; }
-            const std::optional<TString>& GetMainYamlConfig() const override { return Yaml; }
-            TMap<ui64, TString> GetVolatileYamlConfigs() const override { return {}; }
-            bool HasDatabaseYamlConfig() const override { return false; }
-            const TString& GetDatabaseYamlConfig() const override { return Default<TString>(); }
-        };
-
-        const TString yamlBase = R"(
-metadata: {kind: MainConfig, cluster: test, version: 1}
-config:
-  yaml_config_enabled: true
-  domains_config:
-    domain: [{name: Root, domain_id: 1}]
-  channel_profile_config:
-    profile: [{profile_id: 0}]
-)";
-        const TString originalYaml = yamlBase + R"(
-  column_shard_config:
+        auto initInfo = MakeStaticStartupTestInfo();
+        auto recorded = initInfo.RecordedInitialConfiguratorDeps;
+        auto& files = static_cast<NConfig::TProtoConfigFileProviderMock&>(*recorded->ProtoConfigFileProvider);
+        auto& localYaml = files.SavedFiles.at("config.yaml");
+        const TString yamlBase = localYaml;
+        SubstGlobal(localYaml, "  log_config:", R"(  column_shard_config:
     s3_client:
-      endpoint: s3.example.org
       access_key: old_access_key_value
       secret_key: old_secret_key_value
-)";
-        auto recorded = MakeRecordedStartupDependencies();
-        auto broker = std::make_unique<NConfig::TNodeBrokerClientMock>();
-        broker->SavedResult = std::make_shared<TRegistrationResult>();
-        recorded->NodeBrokerClient = std::move(broker);
-        auto consoleConfig = std::make_shared<TConsoleConfigResult>();
-        consoleConfig->Yaml = originalYaml;
-        auto console = std::make_unique<NConfig::TDynConfigClientMock>();
-        console->SavedResult = consoleConfig;
-        recorded->DynConfigClient = std::move(console);
-
-        NConfig::TConfigsDispatcherInitInfo initInfo;
-        initInfo.RecordedInitialConfiguratorDeps = recorded;
-        initInfo.Args = {"server", "--node-broker", "localhost:2135", "--ic-port", "19002", "--tenant", "/Root/db"};
+  log_config:)");
+        const TString originalYaml = localYaml;
         std::vector<const char*> args;
         for (const auto& arg : initInfo.Args) {
             args.push_back(arg.c_str());
@@ -2119,20 +2083,32 @@ config:
             ->GetSubgroup("subsystem", "configs_dispatcher")->FindCounter("StartupConfigChanged");
         UNIT_ASSERT(changed);
         auto publishAndRead = [&](const TString& yaml) {
+            localYaml = yaml;
             auto notification = MakeHolder<TEvConsole::TEvConfigSubscriptionNotification>();
             notification->Record.SetMainYamlConfig(yaml);
             runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, notification.Release()));
             QueryState(runtime, dispatcherId);
 
-            THttpRequest request(HTTP_METHOD_GET);
-            NMonitoring::TMonService2HttpRequest monRequest(nullptr, &request, nullptr, nullptr, "", nullptr);
-            runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new NMon::TEvHttpInfo(monRequest)));
-            TAutoPtr<IEventHandle> handle;
-            const TString answer = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle)->Answer;
-            for (const char* secret : {"old_access_key_value", "old_secret_key_value", "new_access_key_value", "new_secret_key_value"}) {
-                UNIT_ASSERT(!answer.Contains(secret));
+            TString html;
+            for (const bool json : {false, true}) {
+                THttpRequest request(HTTP_METHOD_GET);
+                if (json) {
+                    request.HttpHeaders.AddHeader("Content-Type", "application/json");
+                }
+                NMonitoring::TMonService2HttpRequest monRequest(nullptr, &request, nullptr, nullptr, "", nullptr);
+                runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new NMon::TEvHttpInfo(monRequest)));
+                TAutoPtr<IEventHandle> handle;
+                const auto answer = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle)->Answer;
+                for (const char* secret : {"old_access_key_value", "old_secret_key_value", "new_access_key_value", "new_secret_key_value"}) {
+                    UNIT_ASSERT(!answer.Contains(secret));
+                }
+                if (json) {
+                    UNIT_ASSERT_STRING_CONTAINS(answer, "resolved_json_config");
+                } else {
+                    html = answer;
+                }
             }
-            return answer;
+            return html;
         };
 
         UNIT_ASSERT_STRING_CONTAINS(publishAndRead(originalYaml), "Configs are same.");
@@ -2144,9 +2120,17 @@ config:
         UNIT_ASSERT_STRING_CONTAINS(publishAndRead(rotatedYaml), "Redacted config values differ.");
         UNIT_ASSERT_VALUES_EQUAL(changed->Val(), 1);
 
-        const TString withoutS3 = yamlBase + R"(
-  log_config: {cluster_name: changed_cluster}
-)";
+        auto shared = rotatedYaml;
+        SubstGlobal(shared, "secret_key: new_secret_key_value", "secret_key: &cred new_secret_key_value\n      bucket: *cred");
+        UNIT_ASSERT_STRING_CONTAINS(publishAndRead(shared), "redacted");
+        TAutoPtr<IEventHandle> handle;
+        runtime.Send(new IEventHandle(dispatcherId, runtime.Sender,
+            new TEvConfigsDispatcher::TEvGetConfigRequest(NKikimrConsole::TConfigItem::ColumnShardConfigItem)));
+        const auto* delivered = runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetConfigResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(delivered->Config->GetColumnShardConfig().GetS3Client().GetBucket(), "new_secret_key_value");
+
+        TString withoutS3 = yamlBase;
+        SubstGlobal(withoutS3, "default_level: 5", "default_level: 5\n    cluster_name: changed_cluster");
         const auto removed = publishAndRead(withoutS3);
         UNIT_ASSERT_STRING_CONTAINS(removed, "deleted: ColumnShardConfig:");
         UNIT_ASSERT_STRING_CONTAINS(removed, "changed_cluster");

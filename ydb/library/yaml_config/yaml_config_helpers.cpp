@@ -2,14 +2,15 @@
 
 #include <contrib/libs/libfyaml/include/libfyaml.h>
 #include <library/cpp/json/json_reader.h>
-#include <util/generic/hash.h>
+#include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/strbuf.h>
 #include <util/string/ascii.h>
 #include <util/string/builder.h>
+#include <util/string/split.h>
 #include <util/string/strip.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/library/protobuf_printer/security_printer.h>
-#include <ydb/library/yaml_json/yaml_to_json.h>
 
 #include <cstdlib>
 
@@ -21,7 +22,6 @@ namespace NKikimr::NYaml {
 namespace {
 
 constexpr TStringBuf RedactedValue = "[REDACTED]";
-constexpr TStringBuf RedactedDocument = R"("[REDACTED]")";
 constexpr size_t MaxConfigDepth = 200;
 
 enum class EConfigPath {
@@ -37,39 +37,8 @@ TStringBuf GetYamlScalar(fy_node* node) {
     return text ? TStringBuf(text, size) : TStringBuf();
 }
 
-TStringBuf GetAnchorLabel(fy_anchor* anchor) {
-    size_t size = 0;
-    const char* text = fy_anchor_get_text(anchor, &size);
-    return text ? TStringBuf(text, size) : TStringBuf();
-}
-
-bool IsRedactedValue(fy_node* node) {
-    return fy_node_is_scalar(node) && !fy_node_is_alias(node) &&
-        GetYamlScalar(node) == RedactedValue && !fy_node_get_tag_token(node);
-}
-
-struct TDiagnosticDocument {
-    fy_document* Document = nullptr;
-    bool TrackScalarRanges = false;
-    THashMap<TStringBuf, fy_node*> Anchors;
-    TVector<std::pair<size_t, size_t>> ScalarRanges;
-    bool Changed = false;
-
-    void TrackScalar(fy_node* node) {
-        if (TrackScalarRanges) {
-            auto* token = fy_node_get_scalar_token(node);
-            const auto* begin = fy_token_start_mark(token);
-            const auto* end = fy_token_end_mark(token);
-            if (begin && end && begin->input_pos < end->input_pos) {
-                ScalarRanges.emplace_back(begin->input_pos, end->input_pos);
-            }
-        }
-    }
-};
-
 EConfigPath GetChildConfigPath(EConfigPath path, TStringBuf key) {
-    if (path == EConfigPath::Credential ||
-            (path == EConfigPath::SecretableCredentialValue && AsciiEqualsIgnoreCase(key, "data")) ||
+    if ((path == EConfigPath::SecretableCredentialValue && AsciiEqualsIgnoreCase(key, "data")) ||
             AsciiEqualsIgnoreCase(key, "access_key") || AsciiEqualsIgnoreCase(key, "accessKey") ||
             AsciiEqualsIgnoreCase(key, "secret_key") || AsciiEqualsIgnoreCase(key, "secretKey")) {
         return EConfigPath::Credential;
@@ -84,266 +53,227 @@ EConfigPath GetChildConfigPath(EConfigPath path, TStringBuf key) {
     return EConfigPath::Ordinary;
 }
 
-bool RedactYamlValue(TDiagnosticDocument& document, fy_node_pair* pair, fy_node* value) {
-    if (IsRedactedValue(value) || fy_node_is_alias(value)) {
-        return true;
-    }
-    TStringBuf label;
-    auto target = document.Anchors.end();
-    if (auto* anchor = fy_node_get_anchor(value)) {
-        label = GetAnchorLabel(anchor);
-        target = document.Anchors.find(label);
-        const auto secret = GetYamlScalar(value);
-        if (target == document.Anchors.end() || target->second != value || (secret && label.Contains(secret))) {
-            return false;
-        }
-    }
+// Aliases and duplicate scalar values can lift a credential out of its field when
+// selectors are resolved. Omit an ambiguous snapshot, including its derived views.
+struct TDiagnosticDocument {
+    TVector<fy_node_pair*> Credentials;
+    THashSet<TStringBuf> PublicScalars;
+    bool HasAlias = false;
+    bool HasCredentialAnchor = false;
+    bool CheckComments = false;
+    TVector<std::pair<size_t, size_t>> ScalarRanges;
 
-    auto* replacement = fy_node_create_scalar_copy(document.Document, RedactedValue.data(), RedactedValue.size());
-    if (!replacement) {
-        return false;
-    }
-    fy_node_set_style(replacement, FYNS_DOUBLE_QUOTED);
-    // Parsed anchor labels refer to the config buffer, which outlives the replacement.
-    if ((label && fy_node_set_anchor(replacement, label.data(), label.size()) != 0) ||
-            fy_node_pair_set_value(pair, replacement) != 0) {
-        fy_node_free(replacement);
-        return false;
-    }
-    if (target != document.Anchors.end()) {
-        target->second = replacement;
-    }
-    document.Changed = true;
-    return true;
-}
-
-bool SanitizeYamlNode(TDiagnosticDocument& document, fy_node* node, size_t depth, EConfigPath path, bool replaceValue = false) {
-    const bool sensitive = path == EConfigPath::Credential;
-    if (!depth || (sensitive && fy_node_get_anchor(node) && !(replaceValue && fy_node_is_scalar(node)))) {
-        return false;
-    }
-    document.TrackScalar(node);
-    // Keep references intact without expanding them. A credential referenced
-    // through an alias can also appear outside the credential field.
-    if (fy_node_is_alias(node)) {
-        const auto target = document.Anchors.find(GetYamlScalar(node));
-        return target != document.Anchors.end() &&
-            (path == EConfigPath::Ordinary || (replaceValue && IsRedactedValue(target->second)));
-    }
-
-    void* iter = nullptr;
-    if (fy_node_is_mapping(node)) {
-        while (auto* pair = fy_node_mapping_iterate(node, &iter)) {
-            auto* key = fy_node_pair_key(pair);
-            if (!fy_node_is_scalar(key) || fy_node_is_alias(key) || (sensitive && fy_node_get_anchor(key))) {
-                return false;
-            }
-            document.TrackScalar(key);
-            const auto field = GetYamlScalar(key);
-            if (path != EConfigPath::Ordinary && field == "<<") {
-                return false;
-            }
-            const auto childPath = GetChildConfigPath(path, field);
-            auto* value = fy_node_pair_value(pair);
-            const bool redact = childPath == EConfigPath::Credential && !sensitive;
-            if (!SanitizeYamlNode(document, value, depth - 1, childPath, redact) ||
-                    (redact && !RedactYamlValue(document, pair, value))) {
-                return false;
-            }
-        }
-    } else if (fy_node_is_sequence(node)) {
-        while (auto* item = fy_node_sequence_iterate(node, &iter)) {
-            if (!SanitizeYamlNode(document, item, depth - 1, path)) {
-                return false;
+    void NoteScalar(fy_node* node) {
+        if (CheckComments && fy_node_is_scalar(node)) {
+            auto* token = fy_node_get_scalar_token(node);
+            if (const auto* begin = fy_token_start_mark(token)) {
+                if (const auto* end = fy_token_end_mark(token)) {
+                    ScalarRanges.emplace_back(begin->input_pos, end->input_pos);
+                }
             }
         }
     }
-    return true;
-}
 
-bool IsAliasSeparator(char ch) {
-    return IsAsciiSpace(ch) || ch == ',' || ch == '[' || ch == ']' || ch == '{' || ch == '}';
-}
-
-bool HasUnredactedCommentedAlias(const TDiagnosticDocument& document, TStringBuf source, size_t offset) {
-    if (!document.TrackScalarRanges) {
-        return false;
-    }
-    // Both the tree traversal and the source scan follow presentation order.
-    auto scalar = document.ScalarRanges.begin();
-    for (size_t hash = source.find('#'); hash != TStringBuf::npos; hash = source.find('#', hash + 1)) {
-        while (scalar != document.ScalarRanges.end() && scalar->second <= offset + hash) {
-            ++scalar;
-        }
-        if (scalar != document.ScalarRanges.end() && scalar->first <= offset + hash) {
-            continue;
-        }
-        const auto lineEnd = Min(source.size(), source.find_first_of("\r\n", hash + 1));
-        const auto comment = source.SubStr(hash + 1, lineEnd - hash - 1);
-        for (size_t star = comment.find('*'); star != TStringBuf::npos; star = comment.find('*', star + 1)) {
-            if (star && comment[star - 1] != ':' && !IsAliasSeparator(comment[star - 1])) {
+    bool HasCommentedCredentialAlias(TStringBuf source, size_t offset) const {
+        auto range = ScalarRanges.begin();
+        for (size_t pos = source.find('#'); pos != TStringBuf::npos; pos = source.find('#', pos + 1)) {
+            while (range != ScalarRanges.end() && range->second <= offset + pos) {
+                ++range;
+            }
+            if (range != ScalarRanges.end() && range->first <= offset + pos) {
                 continue;
             }
-            size_t labelEnd = star + 1;
-            while (labelEnd < comment.size() && !IsAliasSeparator(comment[labelEnd])) {
-                ++labelEnd;
+            const auto end = Min(source.size(), source.find_first_of("\r\n", pos));
+            const auto comment = source.SubStr(pos + 1, end - pos - 1);
+            const auto body = StripStringLeft(comment);
+            // A standalone alias can be the value of a commented-out key on the preceding line.
+            bool credential = body.StartsWith('*') || body.StartsWith("- ") || body.Contains('\\');
+            bool alias = false;
+            for (const auto& word : StringSplitter(body).SplitBySet(" \t,:{}[]\"'").SkipEmpty()) {
+                const auto token = word.Token();
+                credential |= GetChildConfigPath(EConfigPath::Ordinary, token) != EConfigPath::Ordinary
+                    || AsciiEqualsIgnoreCase(token, "value") || AsciiEqualsIgnoreCase(token, "data");
+                alias |= token.size() > 1 && token.StartsWith('*');
             }
-            const auto label = comment.SubStr(star + 1, labelEnd - star - 1);
-            if (auto anchor = document.Anchors.find(label); anchor != document.Anchors.end() && !IsRedactedValue(anchor->second)) {
+            if (credential && alias) {
                 return true;
             }
+            pos = end - 1;
         }
-        hash = lineEnd - 1;
+        return false;
     }
-    return false;
-}
 
-TString ConfigTextForDiagnostics(const TString& config, bool& onlyCommentsRemoved) {
-    onlyCommentsRemoved = false;
+    bool Inspect(fy_node* node, EConfigPath path, size_t depth) {
+        if (!depth || !node) {
+            return false;
+        }
+        NoteScalar(node);
+        HasCredentialAnchor |= path != EConfigPath::Ordinary && fy_node_get_anchor(node);
+        if (fy_node_is_alias(node)) {
+            HasAlias = true;
+            return path == EConfigPath::Ordinary;
+        }
+        void* iter = nullptr;
+        if (fy_node_is_mapping(node)) {
+            while (auto* pair = fy_node_mapping_iterate(node, &iter)) {
+                auto* key = fy_node_pair_key(pair);
+                if (!fy_node_is_scalar(key) || fy_node_is_alias(key)) {
+                    return false;
+                }
+                NoteScalar(key);
+                const auto name = GetYamlScalar(key);
+                PublicScalars.insert(name);
+                if (name == "<<" && path != EConfigPath::Ordinary) {
+                    return false;
+                }
+                auto* value = fy_node_pair_value(pair);
+                const auto child = GetChildConfigPath(path, name);
+                if (child == EConfigPath::Credential) {
+                    if (!fy_node_is_scalar(value) || fy_node_is_alias(value)) {
+                        return false;
+                    }
+                    NoteScalar(value);
+                    HasCredentialAnchor |= fy_node_get_anchor(value) != nullptr;
+                    if (GetYamlScalar(value) != RedactedValue || fy_node_get_tag_token(value)) {
+                        Credentials.push_back(pair);
+                    }
+                } else if (!Inspect(value, child, depth - 1)) {
+                    return false;
+                }
+            }
+        } else if (fy_node_is_sequence(node)) {
+            while (auto* item = fy_node_sequence_iterate(node, &iter)) {
+                if (!Inspect(item, path, depth - 1)) {
+                    return false;
+                }
+            }
+        } else {
+            PublicScalars.insert(GetYamlScalar(node));
+        }
+        return true;
+    }
+
+    bool Redact(fy_document* doc, bool format) {
+        if (HasAlias && HasCredentialAnchor && !Credentials.empty()) {
+            return false;
+        }
+        for (auto* pair : Credentials) {
+            const auto secret = GetYamlScalar(fy_node_pair_value(pair));
+            if (secret && PublicScalars.contains(secret)) {
+                return false;
+            }
+        }
+        if (!format) {
+            return true;
+        }
+        for (auto* pair : Credentials) {
+            auto* marker = fy_node_create_scalar_copy(doc, RedactedValue.data(), RedactedValue.size());
+            if (!marker) {
+                return false;
+            }
+            fy_node_set_style(marker, FYNS_DOUBLE_QUOTED);
+            if (fy_node_pair_set_value(pair, marker)) {
+                fy_node_free(marker);
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+enum class EVisibility { Original, WithoutComments, WithoutCredentials, Omit };
+
+EVisibility InspectConfig(const TString& config, TString* formatted = nullptr) {
     if (config.Contains('\0')) {
-        return TString(RedactedDocument);
+        return EVisibility::Omit;
     }
-
     std::unique_ptr<fy_diag, decltype(&fy_diag_destroy)> diag(fy_diag_create(nullptr), &fy_diag_destroy);
     if (!diag) {
-        return TString(RedactedDocument);
+        return EVisibility::Omit;
     }
     fy_diag_set_collect_errors(diag.get(), true);
     const fy_parse_cfg parseConfig{"", FYPCF_QUIET, nullptr, diag.get()};
     std::unique_ptr<fy_parser, decltype(&fy_parser_destroy)> parser(fy_parser_create(&parseConfig), &fy_parser_destroy);
-    if (!parser || fy_parser_set_string(parser.get(), config.c_str(), config.size()) != 0) {
-        return TString(RedactedDocument);
+    if (!parser || fy_parser_set_string(parser.get(), config.c_str(), config.size())) {
+        return EVisibility::Omit;
     }
 
-    bool changed = false;
+    auto load = [&] {
+        return std::unique_ptr<fy_document, decltype(&fy_document_destroy)>(fy_parse_load_document(parser.get()), &fy_document_destroy);
+    };
     const bool mayHaveComments = config.Contains('#');
-    TVector<std::unique_ptr<fy_document, decltype(&fy_document_destroy)>> documents;
-    while (auto* document = fy_parse_load_document(parser.get())) {
-        documents.emplace_back(document, &fy_document_destroy);
-    }
-    if (fy_parser_get_stream_error(parser.get()) || fy_diag_got_error(diag.get())) {
-        return TString(RedactedDocument);
-    }
-
+    const bool mayHaveCommentedAlias = mayHaveComments && config.Contains('*');
+    const auto input = StripString(TStringBuf(config));
+    NJson::TJsonReaderConfig reader;
+    reader.UseIterativeParser = true;
+    const bool isJson = (input.StartsWith('{') || input.StartsWith('[')) && NJson::ValidateJson(input, reader);
+    const auto flags = static_cast<fy_emitter_cfg_flags>(FYECF_DEFAULT | (isJson ? FYECF_MODE_JSON_TP : FYECF_MODE_ORIGINAL));
+    EVisibility visibility = mayHaveComments && !isJson ? EVisibility::WithoutComments : EVisibility::Original;
     size_t begin = 0;
-    for (size_t idx = 0; idx < documents.size(); ++idx) {
-        auto* document = documents[idx].get();
-        TDiagnosticDocument diagnostic;
-        diagnostic.Document = document;
-        void* iter = nullptr;
-        while (auto* anchor = fy_document_anchor_iterate(document, &iter)) {
-            const auto label = GetAnchorLabel(anchor);
-            if (!label) {
-                return TString(RedactedDocument);
-            }
-            auto [entry, added] = diagnostic.Anchors.try_emplace(label, fy_anchor_node(anchor));
-            if (!added) {
-                entry->second = nullptr;
-            }
-        }
+    for (auto doc = load(); doc;) {
+        auto next = load();
         size_t end = config.size();
-        if (idx + 1 < documents.size()) {
-            const auto* mark = fy_document_state_end_mark(fy_document_get_document_state(document));
-            if (!mark || mark->input_pos < begin || mark->input_pos > end) {
-                return TString(RedactedDocument);
-            }
-            end = mark->input_pos;
-            if (fy_document_has_explicit_document_end(document)) {
+        if (next) {
+            end = fy_document_state_end_mark(fy_document_get_document_state(doc.get()))->input_pos;
+            if (fy_document_has_explicit_document_end(doc.get())) {
                 end = Min(config.size(), config.find_first_of("\r\n", end));
             }
         }
-        const auto source = TStringBuf(config).SubStr(begin, end - begin);
-        diagnostic.TrackScalarRanges = mayHaveComments && !diagnostic.Anchors.empty() && source.Contains('#') && source.Contains('*');
-        if (!SanitizeYamlNode(diagnostic, fy_document_root(document), MaxConfigDepth, EConfigPath::Ordinary) ||
-                HasUnredactedCommentedAlias(diagnostic, source, begin)) {
-            return TString(RedactedDocument);
+        TDiagnosticDocument state;
+        void* iter = nullptr;
+        state.CheckComments = mayHaveCommentedAlias && fy_document_anchor_iterate(doc.get(), &iter);
+        if (!state.Inspect(fy_document_root(doc.get()), EConfigPath::Ordinary, MaxConfigDepth) ||
+                (state.CheckComments && state.HasCommentedCredentialAlias(TStringBuf(config).SubStr(begin, end - begin), begin)) ||
+                !state.Redact(doc.get(), formatted != nullptr)) {
+            return EVisibility::Omit;
         }
-        changed |= diagnostic.Changed;
+        if (!state.Credentials.empty()) {
+            visibility = EVisibility::WithoutCredentials;
+        }
+        if (formatted && (visibility != EVisibility::Original || next || begin)) {
+            std::unique_ptr<char, decltype(&std::free)> output(fy_emit_document_to_string(doc.get(), flags), &std::free);
+            if (!output) {
+                return EVisibility::Omit;
+            }
+            *formatted += output.get();
+        }
         begin = end;
+        doc = std::move(next);
     }
-
-    if (!changed && !mayHaveComments) {
-        return config;
-    }
-
-    // Use JSON emission for resolved dispatcher configs to preserve JSON types.
-    const auto input = StripString(TStringBuf(config));
-    NJson::TJsonReaderConfig readerConfig;
-    readerConfig.UseIterativeParser = true;
-    const bool isJson = (input.StartsWith('{') || input.StartsWith('[')) && NJson::ValidateJson(input, readerConfig);
-    if (isJson && !changed) {
-        return config;
-    }
-    const auto flags = static_cast<fy_emitter_cfg_flags>(FYECF_DEFAULT | (isJson ? FYECF_MODE_JSON_TP : FYECF_MODE_ORIGINAL));
-    TString result;
-    for (const auto& document : documents) {
-        std::unique_ptr<char, decltype(&std::free)> output(fy_emit_document_to_string(document.get(), flags), &std::free);
-        if (!output) {
-            return TString(RedactedDocument);
-        }
-        result += output.get();
-    }
-    onlyCommentsRemoved = !changed;
-    return result;
+    return fy_parser_get_stream_error(parser.get()) || fy_diag_got_error(diag.get()) ? EVisibility::Omit : visibility;
 }
 
 } // anonymous
 
 TString ConfigTextForDiagnostics(const TString& config) {
-    bool onlyCommentsRemoved;
-    return ConfigTextForDiagnostics(config, onlyCommentsRemoved);
+    TString text;
+    switch (InspectConfig(config, &text)) {
+        case EVisibility::Original: return config;
+        case EVisibility::WithoutComments:
+        case EVisibility::WithoutCredentials: return text;
+        case EVisibility::Omit: return TString(RedactedConfig);
+    }
+    Y_ABORT();
 }
 
-bool CanReportConfigError(const TString& config, bool ignoreComments) {
-    bool onlyCommentsRemoved;
-    const auto diagnostic = ConfigTextForDiagnostics(config, onlyCommentsRemoved);
-    return diagnostic == config || (ignoreComments && onlyCommentsRemoved);
+bool ConfigHasUnsafeReferences(const TString& config) {
+    return config && InspectConfig(config) == EVisibility::Omit;
 }
 
-TString ConfigParseErrorForDiagnostics(const TString& config, bool allowUnknownFields, TStringBuf prefix, TStringBuf error) {
-    return ConfigParseErrorForDiagnostics(config, ConfigTextForDiagnostics(config), allowUnknownFields, prefix, error);
+bool ConfigHasUnsafeReferences(const TString& main, const std::optional<TString>& database, const TMap<ui64, TString>& overlays) {
+    return ConfigHasUnsafeReferences(main) || (database && ConfigHasUnsafeReferences(*database))
+        || AnyOf(overlays, [](const auto& entry) { return ConfigHasUnsafeReferences(entry.second); });
 }
 
-TString ConfigParseErrorForDiagnostics(const TString& config, const TString& diagnosticConfig,
-        bool allowUnknownFields, TStringBuf prefix, TStringBuf error) {
-    if (diagnosticConfig == config) {
-        return TStringBuilder() << prefix << ": " << error;
-    }
-    if (diagnosticConfig == RedactedDocument) {
-        return TString(prefix);
-    }
-
-    // The parser can quote invalid values, including aliases to credentials.
-    try {
-        NKikimrConfig::TAppConfig scratch;
-        Parse(Yaml2Json(YAML::Load(diagnosticConfig), true), GetJsonToProtoConfig(allowUnknownFields), scratch, true);
-    } catch (const std::exception& diagnosticError) {
-        return TStringBuilder() << prefix << ": " << diagnosticError.what();
-    }
-    return TString(prefix);
+bool CanReportConfigError(const TString& config, const std::exception* error) {
+    // Only the YAML parser can quote source comments in an exception.
+    const bool ignoreComments = error && !dynamic_cast<const NFyaml::TFyamlEx*>(error);
+    const auto visibility = InspectConfig(config);
+    return visibility == EVisibility::Original || (ignoreComments && visibility == EVisibility::WithoutComments);
 }
 
-TString ConsoleValidationErrorForDiagnostics(const TString& config, TStringBuf error) {
-    if (CanReportConfigError(config, /*ignoreComments=*/false)) {
-        return TString(error);
-    }
-
-    // Older Console versions can put YAML values in this free-text error.
-    if (error == ForbiddenUnknownFields) {
-        return TString(ForbiddenUnknownFields);
-    }
-    const bool hasUnknownFields = error.ChopSuffix(" and has forbidden unknown fields");
-    TStringBuf detail = MainConfigValidationFailed;
-    if (error == InvalidMainConfigMetadata) {
-        detail = InvalidMainConfigMetadata;
-    } else if (error == UnsupportedAllowedLabelType || error.Contains("Unsupported label type: ")) {
-        detail = UnsupportedAllowedLabelType;
-    } else if (error.Contains("ClusterName mismatch expected ")) {
-        detail = "ClusterName mismatch";
-    } else if (error.Contains("Version mismatch expected ")) {
-        detail = "Version mismatch";
-    }
-    return hasUnknownFields ? TStringBuilder() << detail << " and " << ForbiddenUnknownFields : TString(detail);
+TString ConfigErrorForDiagnostics(const TString& config, TStringBuf error, TStringBuf fallback) {
+    return CanReportConfigError(config) ? TString(error) : TString(fallback);
 }
 
 TString ConfigBundleTextForDiagnostics(const TString& mainConfig, const TString& storageConfig) {
@@ -381,21 +311,30 @@ NKikimrConfig::TAppConfig AppConfigForDiagnostics(const NKikimrConfig::TAppConfi
     ClearSensitiveFields(config, /*discardUnknownFields=*/true);
 
     // Keep text YAML available with the credential values redacted.
+    bool omit = false;
+    auto redactYaml = [&](const TString& source) {
+        TString text = ConfigTextForDiagnostics(source);
+        omit |= text == RedactedConfig;
+        return text;
+    };
     if (appConfig.HasClusterYamlConfig()) {
-        config.SetClusterYamlConfig(ConfigTextForDiagnostics(appConfig.GetClusterYamlConfig()));
+        config.SetClusterYamlConfig(redactYaml(appConfig.GetClusterYamlConfig()));
     }
     if (appConfig.HasStartupConfigYaml()) {
-        config.SetStartupConfigYaml(ConfigTextForDiagnostics(appConfig.GetStartupConfigYaml()));
+        config.SetStartupConfigYaml(redactYaml(appConfig.GetStartupConfigYaml()));
     }
     if (appConfig.HasStartupStorageYaml()) {
-        config.SetStartupStorageYaml(ConfigTextForDiagnostics(appConfig.GetStartupStorageYaml()));
+        config.SetStartupStorageYaml(redactYaml(appConfig.GetStartupStorageYaml()));
     }
     const auto& storedConfig = appConfig.GetStoredConfigYaml();
     if (storedConfig.HasMainConfig()) {
-        config.MutableStoredConfigYaml()->SetMainConfig(ConfigTextForDiagnostics(storedConfig.GetMainConfig()));
+        config.MutableStoredConfigYaml()->SetMainConfig(redactYaml(storedConfig.GetMainConfig()));
     }
     if (storedConfig.HasStorageConfig()) {
-        config.MutableStoredConfigYaml()->SetStorageConfig(ConfigTextForDiagnostics(storedConfig.GetStorageConfig()));
+        config.MutableStoredConfigYaml()->SetStorageConfig(redactYaml(storedConfig.GetStorageConfig()));
+    }
+    if (omit) {
+        return {};
     }
     return config;
 }

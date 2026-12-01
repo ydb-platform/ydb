@@ -52,12 +52,12 @@ void AuditLogReplaceDatabaseConfigTransaction(
         AUDIT_PART("remote_address", (!peerName.empty() ? peerName : EMPTY_VALUE))
         AUDIT_PART("subject", (!userSID.empty() ? userSID : EMPTY_VALUE))
         AUDIT_PART("sanitized_token", (!sanitizedToken.empty() ? sanitizedToken : EMPTY_VALUE))
-        AUDIT_PART("database", (!database.empty() ? database : EMPTY_VALUE))
         AUDIT_PART("status", success ? "SUCCESS" : "ERROR")
         AUDIT_PART("reason", reason, !reason.empty())
         AUDIT_PART("operation", "REPLACE DATABASE CONFIG")
         const auto oldConfigForAudit = NYaml::ConfigTextForDiagnostics(oldConfig);
         const auto newConfigForAudit = NYaml::ConfigTextForDiagnostics(newConfig);
+        AUDIT_PART("database", newConfigForAudit == NYaml::RedactedConfig ? "[REDACTED]" : (!database.empty() ? database : EMPTY_VALUE))
         AUDIT_PART("old_config", oldConfigForAudit)
         AUDIT_PART("new_config", newConfigForAudit)
     );

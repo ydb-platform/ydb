@@ -26,6 +26,7 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/scope.h>
+#include <util/string/subst.h>
 
 #include <array>
 
@@ -3576,15 +3577,13 @@ selector_config: []
             if (dedicatedStorage) {
                 auto& replace = *request->Record.MutableReplaceStorageConfig();
                 auto storage = replace.GetYAML();
-                const auto kind = storage.find("MainConfig");
-                UNIT_ASSERT(kind != TString::npos);
-                storage.replace(kind, TStringBuf("MainConfig").size(), "StorageConfig");
+                UNIT_ASSERT_VALUES_EQUAL(SubstGlobal(storage, "kind: MainConfig", "kind: StorageConfig"), 1);
                 replace.SetYAML(fixture.MakeReplacementYaml());
                 replace.SetStorageYAML(std::move(storage));
                 replace.SetSwitchDedicatedStorageSection(true);
                 replace.SetDedicatedStorageSectionConfigMode(true);
             }
-            expectError(std::move(request), "Exception while parsing final config", "Invalid string value of JSON enum field");
+            expectError(std::move(request), "Exception while parsing final config", "details omitted");
         }
 
         expectError(fixture.MakeReplaceRequest(0, "none", credential + R"(
@@ -3597,11 +3596,7 @@ selector_config: []
         for (const TString& suffix : {credential, TString("# comment\n")}) {
             auto request = fixture.MakeReplaceRequest(0, "none", suffix);
             auto& replace = *request->Record.MutableReplaceStorageConfig();
-            auto yaml = replace.GetYAML();
-            const auto kind = yaml.find("MainConfig");
-            UNIT_ASSERT(kind != TString::npos);
-            yaml.replace(kind, TStringBuf("MainConfig").size(), "StorageConfig");
-            replace.SetYAML(std::move(yaml));
+            UNIT_ASSERT_VALUES_EQUAL(SubstGlobal(*replace.MutableYAML(), "kind: MainConfig", "kind: StorageConfig"), 1);
             expectError(std::move(request), "Exception while extracting MainConfig metadata",
                 "missing or invalid kind provided");
         }
@@ -4223,7 +4218,7 @@ selector_config: []
             UNIT_ASSERT_C(response.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR, response.DebugString());
             UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), "YAML validation failed:");
             UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), withCredential
-                ? "Unsupported label type in allowed_labels"
+                ? "details omitted"
                 : "Unsupported label type: invalid-label-type");
             UNIT_ASSERT(!response.GetErrorReason().Contains("bootstrap-test-secret"));
         }
@@ -10549,7 +10544,7 @@ selector_config: []
             const auto& result = response->Get()->Record;
             UNIT_ASSERT_C(result.GetStatus() == TResult::ERROR, result.DebugString());
             const auto& reason = result.GetErrorReason();
-            UNIT_ASSERT_STRING_CONTAINS(reason, "Unsupported label type in allowed_labels");
+            UNIT_ASSERT_STRING_CONTAINS(reason, "Console config validation failed: details omitted");
             UNIT_ASSERT(!reason.Contains("legacy-console-credential"));
             UNIT_ASSERT_STRING_CONTAINS(log.Str(), "marker=NWDC10 ");
             UNIT_ASSERT_STRING_CONTAINS(log.Str(), "marker=NWDC77 ");

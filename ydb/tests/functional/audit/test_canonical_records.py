@@ -17,7 +17,6 @@ from helpers import (
     execute_dstool_http,
     execute_ydbd,
     make_test_file_with_content,
-    parse_audit_line,
 )
 
 logger = logging.getLogger(__name__)
@@ -165,24 +164,16 @@ def test_replace_config(ydb_cluster):
                 except Unauthorized:
                     pass
 
-    def is_success(line, component, operation):
-        record = parse_audit_line(line)
-        return record is not None and (
-            record.get('component'), record.get('operation'), record.get('status'), record.get('subject')
-        ) == (component, operation, 'SUCCESS', TOKEN)
-
     capture_audit = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path)
     with capture_audit:
         call_replace_config(OTHER_TOKEN)
         call_replace_config(TOKEN)
-
-    # Console and gRPC can enqueue the successful completions in either order.
+    # Console and the gRPC proxy independently enqueue their successful completion.
     lines = capture_audit.captured.splitlines(keepends=True)
-    for index, (first, second) in enumerate(zip(lines, lines[1:])):
-        if is_success(first, 'grpc-proxy', 'SetConfigRequest') and is_success(second, 'console', 'REPLACE DYNCONFIG'):
-            lines[index:index + 2] = second, first
-            capture_audit.captured = ''.join(lines)
-            break
+    last = [json.loads(line) for line in lines[-2:]]
+    if [(r['component'], r['status']) for r in last] == [('grpc-proxy', 'SUCCESS'), ('console', 'SUCCESS')]:
+        lines[-2], lines[-1] = lines[-1], lines[-2]
+        capture_audit.captured = ''.join(lines)
     return capture_audit.canonize()
 
 

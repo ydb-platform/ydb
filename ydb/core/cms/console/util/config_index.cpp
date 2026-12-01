@@ -5,8 +5,6 @@
 #include <util/string/builder.h>
 #include <util/string/join.h>
 
-#include <memory>
-
 namespace NKikimr::NConsole {
 
 TUsageScope::TUsageScope()
@@ -189,20 +187,11 @@ TString TConfigItem::MergeStrategyName() const
 
 TString TConfigItem::ToString() const
 {
-    using TConfigPrinter = TSecurityTextFormatPrinter<NKikimrConfig::TAppConfig>;
-    static const std::unique_ptr<const TConfigPrinter> printer = [] {
-        auto result = std::make_unique<TConfigPrinter>();
-        result->SetSingleLineMode(true);
-        return result;
-    }();
-    TString config;
-    printer->PrintToString(Config, &config);
-
     TStringBuilder str;
     str << "item #" << Id << " kind=" << KindName()
         << " scope='" << UsageScope.ToString() << "'"
         << " merge=" << MergeStrategyName()
-        << " config=" << config
+        << " config=" << SecureDebugString(Config)
         << " cookie=" << Cookie;
 
     return str;

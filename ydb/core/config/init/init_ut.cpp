@@ -7,6 +7,7 @@
 #include <util/stream/output.h>
 #include <ydb/core/config/init/init.h>
 #include <ydb/core/config/validation/validators.h>
+#include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/public/lib/ydb_cli/common/common.h>
 
 using namespace NKikimr;
@@ -251,6 +252,28 @@ Y_UNIT_TEST_SUITE(DynamicNodeNameservice) {
         bool HasDatabaseYamlConfig() const override { return false; }
         const TString& GetDatabaseYamlConfig() const override { return Default<TString>(); }
     };
+
+    Y_UNIT_TEST(FetchedYamlMarksStartupDiagnosticsWhenCredentialsAreShared) {
+        TNodeBrokerClientMock broker;
+        broker.SavedResult = std::make_shared<TRegistrationResult>();
+        auto response = std::make_shared<TConsoleResult>();
+        response->MainYaml = R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  yaml_config_enabled: true
+  domains_config: {domain: [{name: Root, domain_id: 1}]}
+  channel_profile_config: {profile: [{profile_id: 0}]}
+  column_shard_config: {s3_client: {secret_key: &cred startup-test-key, bucket: *cred}}
+)";
+        TDynConfigClientMock console;
+        console.SavedResult = response;
+        TConfigsDispatcherInitInfo dispatcher;
+        const auto config = RunConfigurator({"server", "--node-broker", "localhost:2135",
+            "--ic-port", "19002", "--tenant", "/Root/db"}, *GetEnvMock(), broker, console, dispatcher);
+        UNIT_ASSERT(!config.HasStartupConfigYaml());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetColumnShardConfig().GetS3Client().GetBucket(), "startup-test-key");
+        UNIT_ASSERT(dispatcher.DebugInfo && dispatcher.DebugInfo->HideFetchedConfig);
+    }
 
     Y_UNIT_TEST(StorageYamlBridgeUsesRegisteredNodesAtStartup) {
         auto registration = std::make_shared<TRegistrationResult>();

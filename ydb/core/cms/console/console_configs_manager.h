@@ -96,9 +96,7 @@ public:
     void PrepareDatabaseConfig(const TString& config, bool force, TUpdateDatabaseConfigOpContext& opCtx);
 
 private:
-    void ReplaceMainConfigMetadata(const TString &config, bool force, TUpdateConfigOpContext& opCtx);
     void ValidateMainConfig(const TString& config, TUpdateConfigOpContext& opCtx);
-    void ReplaceDatabaseConfigMetadata(const TString &config, bool force, TUpdateDatabaseConfigOpContext& opCtx);
     void ValidateDatabaseConfig(const TString& config, TUpdateDatabaseConfigOpContext& opCtx);
 
 public:

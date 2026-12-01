@@ -1409,7 +1409,7 @@ config:
         UNIT_ASSERT_VALUES_EQUAL(record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST);
         UNIT_ASSERT_VALUES_EQUAL(record.IssuesSize(), 1);
         const auto& reason = record.GetIssues(0).message();
-        UNIT_ASSERT_STRING_CONTAINS(reason, "ClusterName mismatch expected");
+        UNIT_ASSERT_VALUES_EQUAL(reason, "MainConfig validation failed");
         UNIT_ASSERT(!reason.Contains("wrong-cluster-example"));
 
         runtime.WaitFor("failed main config audit record", [&] {
@@ -1418,6 +1418,8 @@ config:
             });
         }, TDuration::Seconds(10));
         const auto line = Tests::FindAuditLine(auditLines, "operation=REPLACE DYNCONFIG");
+        UNIT_ASSERT(!TStringBuf(line).Contains("wrong-cluster-example"));
+        UNIT_ASSERT_STRING_CONTAINS(line, "[REDACTED]");
         UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR");
         UNIT_ASSERT_STRING_CONTAINS(line, TStringBuilder() << "reason=" << reason << ", ");
     }

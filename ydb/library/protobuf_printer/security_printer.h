@@ -43,9 +43,12 @@ public:
 template<typename TMsg>
 class TSecurityTextFormatPrinter : public TSecurityTextFormatPrinterBase {
 public:
-    TSecurityTextFormatPrinter()
+    explicit TSecurityTextFormatPrinter(bool singleLine = false, bool hideUnknown = false)
         : TSecurityTextFormatPrinterBase(TMsg::descriptor())
-    {}
+    {
+        SetSingleLineMode(singleLine);
+        SetHideUnknownFields(hideUnknown);
+    }
 };
 
 TString SecureDebugString(const google::protobuf::Message& message);
@@ -54,20 +57,18 @@ TString SecureDebugStringMultiline(const google::protobuf::Message& message);
 // Clears populated fields annotated with Ydb.sensitive. Opaque payloads are handled by the caller.
 void ClearSensitiveFields(google::protobuf::Message& message, bool discardUnknownFields = false);
 
-template <typename TMsg>
+template <typename TMsg, bool HideUnknown = false>
 inline TString SecureDebugString(const TMsg& message) {
+    static const TSecurityTextFormatPrinter<TMsg> printer(/*singleLine=*/true, HideUnknown);
     TString result;
-    TSecurityTextFormatPrinter<TMsg> printer;
-    printer.SetSingleLineMode(true);
     printer.PrintToString(message, &result);
     return result;
 }
 
 template <typename TMsg>
 inline TString SecureDebugStringMultiline(const TMsg& message) {
+    static const TSecurityTextFormatPrinter<TMsg> printer;
     TString result;
-    TSecurityTextFormatPrinter<TMsg> printer;
-    printer.SetSingleLineMode(false);
     printer.PrintToString(message, &result);
     return result;
 }

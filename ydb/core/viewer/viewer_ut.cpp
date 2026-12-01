@@ -372,7 +372,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
     };
 
-    Y_UNIT_TEST(ConfigRedactsS3CredentialsForViewer) {
+    void CheckConfigRedactsS3CredentialsForViewer(bool fetchedAlias) {
         TPortManager ports;
         auto settings = TServerSettings(ports.GetPort(2134))
             .SetNodeCount(1)
@@ -410,6 +410,11 @@ config:
         storedYaml->SetStorageConfigVersion(42);
         storedYaml->SetCompressedStorageConfig("opaque_storage_secret");
 
+        if (fetchedAlias) {
+            s3->SetBucket(s3->GetSecretKey());
+            settings.KikimrRunConfig->ConfigsDispatcherInitInfo.DebugInfo.emplace().HideFetchedConfig = true;
+        }
+
         TServer server(settings);
         auto& runtime = *server.GetRuntime();
         NACLib::TUserToken::TUserTokenInitFields fields;
@@ -434,6 +439,10 @@ config:
             for (const char* secret : {"typed_access", "typed_secret", "typed_nested_secret", "embedded_access", "embedded_secret"}) {
                 UNIT_ASSERT(!answer.Contains(secret));
             }
+            if (fetchedAlias) {
+                UNIT_ASSERT(!json.Has("ColumnShardConfig"));
+                continue;
+            }
             UNIT_ASSERT_VALUES_EQUAL(json["ColumnShardConfig"]["S3Client"]["Endpoint"].GetStringSafe(), "s3.example.org");
             UNIT_ASSERT_STRING_CONTAINS(json["StartupConfigYaml"].GetStringSafe(), "s3.example.org");
             UNIT_ASSERT_STRING_CONTAINS(json["ClusterYamlConfig"].GetStringSafe(), "s3.example.org");
@@ -445,6 +454,11 @@ config:
         }
         UNIT_ASSERT_VALUES_EQUAL(appConfig.GetStartupConfigYaml(), yaml);
         UNIT_ASSERT_VALUES_EQUAL(appConfig.GetColumnShardConfig().GetS3Client().GetSecretKey(), "typed_secret");
+    }
+
+    Y_UNIT_TEST(ConfigRedactsS3CredentialsForViewer) {
+        CheckConfigRedactsS3CredentialsForViewer(false);
+        CheckConfigRedactsS3CredentialsForViewer(true);
     }
 
     Y_UNIT_TEST(TraceVerbositySetupWithoutActorContext) {

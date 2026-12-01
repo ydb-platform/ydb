@@ -78,16 +78,14 @@ namespace NKikimr::NBsController {
 
             if (AuditLogInfo) {
                 const TString empty;
-                const auto& newMainConfig = YamlConfig ? YamlConfig : Self->YamlConfig;
-                const auto& newStorageConfig = StorageYamlConfig ? *StorageYamlConfig : Self->StorageYamlConfig;
                 AuditLogCommitConfigTransaction(
                     /* peer = */ AuditLogInfo->PeerName,
                     /* userSID = */ AuditLogInfo->UserToken.GetUserSID(),
                     /* sanitizedToken = */ AuditLogInfo->UserToken.GetSanitizedToken(),
                     /* oldMainConfig = */ Self->YamlConfig ? GetSingleConfigYaml(*Self->YamlConfig) : empty,
                     /* oldStorageConfig = */ Self->StorageYamlConfig ? *Self->StorageYamlConfig : empty,
-                    /* newMainConfig = */ newMainConfig ? GetSingleConfigYaml(*newMainConfig) : empty,
-                    /* newStorageConfig = */ newStorageConfig ? *newStorageConfig : empty,
+                    /* newMainConfig = */ YamlConfig ? GetSingleConfigYaml(*YamlConfig) : empty,
+                    /* newStorageConfig = */ StorageYamlConfig && *StorageYamlConfig ? **StorageYamlConfig : empty,
                     /* reason = */ {},
                     /* success = */ true);
             }

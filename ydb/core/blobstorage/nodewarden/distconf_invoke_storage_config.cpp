@@ -105,14 +105,8 @@ namespace NKikimr::NStorage {
 
                 return std::nullopt;
             } catch (const std::exception& ex) {
-                const bool ignoreComments = !dynamic_cast<const NFyaml::TFyamlEx*>(&ex);
-                if (NYaml::CanReportConfigError(yaml, ignoreComments)) {
-                    return TString(ex.what());
-                }
-                if (dynamic_cast<const NYamlConfig::TUnsupportedLabelType*>(&ex)) {
-                    return TString(NYaml::UnsupportedAllowedLabelType);
-                }
-                return TString("details omitted");
+                return NYaml::CanReportConfigError(yaml, &ex)
+                    ? TString(ex.what()) : TString("details omitted");
             }
         }
     }
@@ -446,8 +440,8 @@ namespace NKikimr::NStorage {
                 try {
                     return parse();
                 } catch (const std::exception& ex) {
-                    throw TExError() << NYaml::ConfigParseErrorForDiagnostics(yaml, request.GetAllowUnknownFields(),
-                        TStringBuilder() << "Exception while " << state, ex.what());
+                    throw TExError() << "Exception while " << state << ": "
+                        << NYaml::ConfigErrorForDiagnostics(yaml, ex.what(), "details omitted");
                 }
             };
             auto load = [&](const TString& yaml, ui64& version, const char *expectedKind) {
@@ -467,7 +461,7 @@ namespace NKikimr::NStorage {
                 if (metadata.Has("cluster") && metadata["cluster"] != AppData()->ClusterName) {
                     TStringBuilder message;
                     message << "Exception while " << state << ": cluster name mismatch";
-                    if (NYaml::CanReportConfigError(yaml, /*ignoreComments=*/false)) {
+                    if (NYaml::CanReportConfigError(yaml)) {
                         message << ": provided# " << metadata["cluster"];
                     }
                     throw TExError() << message << " expected# " << AppData()->ClusterName;
@@ -1175,7 +1169,7 @@ namespace NKikimr::NStorage {
 
             case NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigNotValid:
                 throw TExError() << "Console config validation failed: "
-                    << NYaml::ConsoleValidationErrorForDiagnostics(*NewYaml, record.GetErrorReason());
+                    << NYaml::ConfigErrorForDiagnostics(*NewYaml, record.GetErrorReason(), "details omitted");
 
             case NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigIsValid:
                 if (const auto& error = UpdateConfigComposite(ProposedStorageConfig, *NewYaml, record.GetYAML())) {

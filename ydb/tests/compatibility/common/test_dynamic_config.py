@@ -13,10 +13,10 @@ class TestDynamicConfig(fixtures.RollingUpgradeAndDowngradeFixture):
     def setup(self):
         yield from self.setup_cluster(erasure=Erasure.NONE, nodes=2)
 
-    def get_main_config_history(self, **filters):
+    def get_main_config_history(self):
         response = requests.get(
             f'http://localhost:{self.cluster.nodes[1].mon_port}/cms/api/json/console/log',
-            params={'affected-kinds': TConfigItem.MainYamlConfigChangeItem, **filters},
+            params={'affected-kinds': TConfigItem.MainYamlConfigChangeItem},
             timeout=30,
         )
         response.raise_for_status()
@@ -24,7 +24,7 @@ class TestDynamicConfig(fixtures.RollingUpgradeAndDowngradeFixture):
         assert history['Status']['Code'] == 'SUCCESS'
         return history.get('LogRecords', [])
 
-    def replace_config(self, client, current, s3_client, *, read_history):
+    def replace_config(self, client, current, s3_client):
         config = {
             'metadata': {'kind': 'MainConfig', 'cluster': current.cluster, 'version': current.version},
             'config': {'yaml_config_enabled': True, 'column_shard_config': {'s3_client': s3_client}},
@@ -33,25 +33,14 @@ class TestDynamicConfig(fixtures.RollingUpgradeAndDowngradeFixture):
         }
         client.replace_config(yaml.safe_dump(config), dry_run=False, allow_unknown_fields=False)
 
-        if not read_history:
-            return None
+        return current.version + 1
 
-        version = current.version + 1
-        records = []
-        for record in self.get_main_config_history():
-            yaml_text = record['Data']['MainYamlConfigChange']['NewYamlConfig']
-            config = yaml.safe_load(yaml_text)
-            if config['metadata']['version'] == version:
-                assert config['config']['column_shard_config']['s3_client']['bucket'] == s3_client['bucket']
-                records.append(record)
-        assert len(records) == 1, f'Expected one Console history row for configuration version {version}'
-        return int(records[0]['Id'])
+    def assert_history_redacted(self, version, new, old=None):
+        def new_version(record):
+            text = record['Data']['MainYamlConfigChange']['NewYamlConfig']
+            return yaml.safe_load(text)['metadata']['version']
 
-    def assert_history_redacted(self, record_id, new, old=None):
-        records = self.get_main_config_history(limit=1, **{'from-id': record_id})
-        assert len(records) == 1, f'Missing Console history row {record_id}'
-        record = records[0]
-        assert int(record['Id']) == record_id
+        record, = (r for r in self.get_main_config_history() if new_version(r) == version)
         change = record['Data']['MainYamlConfigChange']
         record_text = str(record)
         configs = {'NewYamlConfig': new}
@@ -83,12 +72,12 @@ class TestDynamicConfig(fixtures.RollingUpgradeAndDowngradeFixture):
                 assert config['config']['column_shard_config']['s3_client'] == expected
 
             if step == 0:
-                initial_record_id = self.replace_config(client, current, initial, read_history=check_history)
+                initial_version = self.replace_config(client, current, initial)
             elif step == node_count:
                 if check_history:
-                    self.assert_history_redacted(initial_record_id, new=initial)
-                rotated_record_id = self.replace_config(client, current, rotated, read_history=check_history)
+                    self.assert_history_redacted(initial_version, new=initial)
+                rotated_version = self.replace_config(client, current, rotated)
             elif step == 2 * node_count and check_history:
-                self.assert_history_redacted(rotated_record_id, new=rotated, old=initial)
+                self.assert_history_redacted(rotated_version, new=rotated, old=initial)
 
         assert step == 2 * node_count

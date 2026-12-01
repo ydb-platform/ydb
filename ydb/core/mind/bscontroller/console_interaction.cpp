@@ -92,8 +92,7 @@ namespace NKikimr::NBsController {
             } catch (const std::exception& ex) {
                 YDB_LOG_ERROR("Failed to parse YAML config for V2 migration check",
                     {"marker", "BSC43"},
-                    {"errorReason", NYaml::ConfigParseErrorForDiagnostics(yamlReturnedByFetch, true,
-                        "failed to parse YAML config", ex.what())});
+                    {"errorReason", NYaml::ConfigErrorForDiagnostics(yamlReturnedByFetch, ex.what(), "failed to parse YAML config")});
             }
         }
 
@@ -175,8 +174,7 @@ namespace NKikimr::NBsController {
                 const auto diagnosticConfig = NYaml::ConfigTextForDiagnostics(yamlReturnedByFetch);
                 YDB_LOG_ERROR("Failed to parse config obtained from Console",
                     {"marker", "BSC26"},
-                    {"errorReason", NYaml::ConfigParseErrorForDiagnostics(yamlReturnedByFetch, diagnosticConfig, true,
-                        "failed to parse YAML config", ex.what())},
+                    {"errorReason", diagnosticConfig == yamlReturnedByFetch ? ex.what() : "failed to parse YAML config"},
                     {"yaml", diagnosticConfig});
             }
         };
@@ -451,7 +449,7 @@ namespace NKikimr::NBsController {
         const auto clusterMismatch = [](TStringBuf kind, const TString& yaml, const std::optional<TString>& cluster) -> TString {
             TStringBuilder message;
             message << kind << " YAML config cluster name mismatch";
-            if (NYaml::CanReportConfigError(yaml, /*ignoreComments=*/false)) {
+            if (NYaml::CanReportConfigError(yaml)) {
                 message << " got# " << cluster;
             }
             message << " expected# " << AppData()->ClusterName;
@@ -622,7 +620,7 @@ namespace NKikimr::NBsController {
 
             case NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigNotValid:
                 return IssueGRpcResponse(TResponseProto::ConsoleInvalidConfig,
-                    NYaml::ConsoleValidationErrorForDiagnostics(validationYaml, record.GetErrorReason()));
+                    NYaml::ConfigErrorForDiagnostics(validationYaml, record.GetErrorReason(), "MainConfig validation failed"));
 
             case NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigIsValid:
                 break;
@@ -647,7 +645,7 @@ namespace NKikimr::NBsController {
                         }
                     }
                 } catch (const std::exception& ex) {
-                    throw TExError(NYaml::ConfigParseErrorForDiagnostics(yaml, AllowUnknownFields, "failed to parse YAML config", ex.what()));
+                    throw TExError(TStringBuilder() << "failed to parse YAML config: " << NYaml::ConfigErrorForDiagnostics(yaml, ex.what(), "details omitted"));
                 }
             };
 

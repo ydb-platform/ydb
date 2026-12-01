@@ -82,56 +82,20 @@ def execute_dstool_http(cluster, token, cmd, check_exit_code=True):
     return proc_result.std_out
 
 
-def parse_audit_line(line):
-    # Audit records start with an ISO 8601 timestamp followed by a JSON object.
-    record_start = line.find('{')
-    if record_start == -1:
-        return None
-    return json.loads(line[record_start:])
-
-
 class CaptureFileOutput:
-    def __init__(self, filename, *, expected_console_records=None):
+    def __init__(self, filename):
         self.filename = filename
-        self.expected_console_records = expected_console_records
 
     def __enter__(self):
         self.saved_pos = os.path.getsize(self.filename)
         return self
 
-    def _read_capture(self):
+    def __exit__(self, *exc):
+        # unreliable way to get all due audit records into the file
+        time.sleep(0.1)
         with open(self.filename, 'rb', buffering=0) as f:
             f.seek(self.saved_pos)
-            return f.read()
-
-    def __exit__(self, exc_type, *_):
-        if self.expected_console_records is None or exc_type is not None:
-            time.sleep(0.1)
-            self.captured = self._read_capture().decode('utf-8')
-            return
-
-        operation, count = self.expected_console_records
-
-        def capture_complete_records():
-            captured = self._read_capture()
-            if not captured.endswith(b'\n'):
-                return False
-            self.captured = captured.decode('utf-8')
-            return sum(1 for _ in self.records_for(operation, component='console')) >= count
-
-        yatest.common.wait_for(
-            capture_complete_records,
-            timeout=30,
-            sleep_time=0.1,
-            fail_message=f'Expected {count} Console {operation!r} audit records',
-        )
-
-    def records_for(self, operation, *, component=None):
-        for line in self.captured.splitlines():
-            record = parse_audit_line(line)
-            assert record is not None, line
-            if record.get('operation') == operation and (component is None or record.get('component') == component):
-                yield record
+            self.captured = f.read().decode('utf-8')
 
 
 class CanonicalCaptureAuditFileOutput:
@@ -168,9 +132,14 @@ class CanonicalCaptureAuditFileOutput:
                 json_record[k] = replace_result
 
     def __canonize_audit_line(self, output):
-        json_record = parse_audit_line(output)
-        if json_record is None:
+        # Audit log has the following format: "<time>: {"k1": "v1", "k2": "v2", ...}"
+        # where <time> is ISO 8601 format time string, k1, k2, ..., kn - fields of audit log message
+        # and v1, v2, ..., vn are their values
+        record_start = output.find('{')
+        if record_start == -1:  # error, wrong format
             return output
+
+        json_record = json.loads(output[record_start:])
         if len(self.components) > 0:
             component = json_record.get('component')
             if component not in self.components:

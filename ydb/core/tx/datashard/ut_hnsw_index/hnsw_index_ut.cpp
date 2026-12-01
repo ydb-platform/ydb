@@ -1036,6 +1036,39 @@ namespace NKikimr::NDataShard {
         UNIT_ASSERT_EXCEPTION(THnswJournalSnapshot::Load(tooSmall, 1), yexception);
     }
 
+    Y_UNIT_TEST(SharedGraphViewsKeepIndependentSnapshotsAndOwnership) {
+        auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
+            Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 2);
+        TString error;
+        auto leader = THnswIndex::Build(settings, {{"a", SerializeFloatVector({1, 0})},
+            {"b", SerializeFloatVector({2, 0})}}, 1_MB, error);
+        UNIT_ASSERT_C(leader, error);
+        auto reservation = std::make_shared<int>(1);
+        std::weak_ptr<int> lifetime = reservation;
+        leader->SetGraphReservation(std::move(reservation));
+        auto firstChanges = std::make_shared<THnswIndexChanges>();
+        auto secondChanges = std::make_shared<THnswIndexChanges>();
+        auto first = leader->CreateView({10, 0}, firstChanges, {20, 0});
+        auto second = leader->CreateView({10, 0}, secondChanges, {30, 0});
+        UNIT_ASSERT(first->SharesGraphWith(*second));
+        UNIT_ASSERT(first->SharesGraphWith(*leader));
+        first->Erase("a", {15, 0});
+        const auto target = SerializeFloatVector({0, 0});
+        UNIT_ASSERT_VALUES_EQUAL(first->Search(target, 1, {20, 0}).Results.front().first, "b");
+        UNIT_ASSERT_VALUES_EQUAL(second->Search(target, 1, {20, 0}).Results.front().first, "a");
+        UNIT_ASSERT(!first->CanRead({25, 0}));
+        UNIT_ASSERT(second->CanRead({25, 0}));
+        firstChanges->Valid = false;
+        UNIT_ASSERT(!first->CanRead({20, 0}));
+        UNIT_ASSERT(second->CanRead({20, 0}));
+        leader.reset();
+        first.reset();
+        UNIT_ASSERT(!lifetime.expired());
+        UNIT_ASSERT_VALUES_EQUAL(second->Search(target, 1, {20, 0}).Results.front().first, "a");
+        second.reset();
+        UNIT_ASSERT(lifetime.expired());
+    }
+
     Y_UNIT_TEST(SnapshotRestoresTopologyVectorsAndCanBeExportedAgain) {
         for (const auto metric : {Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
                 Ydb::Table::VectorIndexSettings::DISTANCE_MANHATTAN,
@@ -1055,6 +1088,7 @@ namespace NKikimr::NDataShard {
             std::istringstream in(out.str(), std::ios::binary);
             auto restored = THnswIndex::LoadGraph(in, settings, original->EstimatedMemoryBytes() + 4096, error);
             UNIT_ASSERT_C(restored, error);
+            UNIT_ASSERT(!original->SharesGraphWith(*restored));
             UNIT_ASSERT_VALUES_EQUAL(restored->Size(), original->Size());
             for (const auto& [key, vector] : rows) {
                 TString actual;
@@ -1152,6 +1186,26 @@ namespace NKikimr::NDataShard {
         UNIT_ASSERT(loaded->GetVector("base", vector));
         UNIT_ASSERT_VALUES_EQUAL(vector, SerializeFloatVector({1, 2}));
         UNIT_ASSERT(!loaded->GetVector("new", vector));
+    }
+
+    Y_UNIT_TEST(SharedGraphReservationRemainsChargedUntilLastView) {
+        auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
+            Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 2);
+        TString error;
+        auto graph = THnswIndex::Build(settings, {{"a", SerializeFloatVector({1, 0})}}, 1_MB, error);
+        UNIT_ASSERT_C(graph, error);
+        auto tracker = std::make_shared<THnswCacheMemoryTracker>();
+        tracker->SetLimit(1_MB);
+        const auto bytes = graph->EstimatedMemoryBytes();
+        graph->SetGraphReservation(TryReserveHnswMemory(tracker, bytes));
+        auto view = graph->CreateView({10, 0}, std::make_shared<THnswIndexChanges>());
+        auto another = view->CreateView({20, 0}, std::make_shared<THnswIndexChanges>());
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetUsed(), bytes);
+        graph.reset();
+        view.reset();
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetUsed(), bytes);
+        another.reset();
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetUsed(), 0);
     }
 
     Y_UNIT_TEST(SnapshotWritersRejectFailedChecksumWrite) {

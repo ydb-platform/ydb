@@ -5047,11 +5047,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
         const auto writeTxId = assigned->Get()->Record.GetVersionTxIds(0).GetTxId();
         const auto nextAssigned = env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
-            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(8000, 0)}));
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(15000, 0)}));
         const auto nextWriteTxId = nextAssigned->Get()->Record.GetVersionTxIds(0).GetTxId();
         UNIT_ASSERT_VALUES_UNEQUAL(writeTxId, nextWriteTxId);
 
-        SendHeartbeat(env, info.ControllerId, worker, TRowVersion(10000, 0));
+        SendHeartbeat(env, info.ControllerId, worker, TRowVersion(20000, 0));
         const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(commit->Get()->Record.GetTransaction().GetCommitWrites().GetWriteTxId(), writeTxId);
 
@@ -5060,7 +5060,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto gate = runtime.Register(new TSchemaDescribeGate(
             pipeCache, env.GetSender(), env.GetPathId("/Root/replica1")));
         runtime.RegisterService(pipeService, gate);
-        const auto schema = MakeSchemaChange(11000, 10, 2);
+        const auto schema = MakeSchemaChange(21000, 10, 2);
 
         env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema));
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,

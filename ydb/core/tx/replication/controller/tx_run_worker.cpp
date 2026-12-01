@@ -131,12 +131,12 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        if (!Remove || !Self->RemoveQueue.contains(Id)) {
-            return;
-        }
-
         if (StartAlter) {
             Self->StartSchemaChangeDstAlter(std::make_pair(Id.ReplicationId(), Id.TargetId()), ctx);
+        }
+
+        if (!Remove || !Self->RemoveQueue.contains(Id)) {
+            return;
         }
 
         Self->RemoveQueue.erase(Id);

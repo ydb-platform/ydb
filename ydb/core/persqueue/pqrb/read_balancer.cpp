@@ -1216,6 +1216,11 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
         return consumer.GetType() == TConfig::CONSUMER_TYPE_REPLICATION
             || localReplicationConsumers.contains(consumer.GetName());
     }), consumers->end());
+    for (auto& consumer : *consumers) {
+        if (auto* local = GetConsumer(localConfig, consumer.GetName())) {
+            preserveLocalFields(consumer, *local, {TConfig::TConsumer::kReplicateOffsetsFieldNumber});
+        }
+    }
     for (const auto& consumer : TabletConfig.GetConsumers()) {
         if (consumer.GetType() == TConfig::CONSUMER_TYPE_REPLICATION) {
             *config.AddConsumers() = consumer;

@@ -5,6 +5,7 @@
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>

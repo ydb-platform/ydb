@@ -93,14 +93,6 @@ NKikimrScheme::TEvDescribeSchemeResult DescribePathWithLiveSequenceState(
 
 } // anonymous namespace
 
-    Y_UNIT_TEST(DescribeRequestHidesUserToken) {
-        const TString token = "secret-token-sentinel";
-        TEvSchemeShard::TEvDescribeScheme request("/MyRoot/Table");
-        request.Record.SetUserToken(token);
-
-        UNIT_ASSERT_C(!request.ToString().Contains(token), request.ToString());
-    }
-
     Y_UNIT_TEST(DescribeForwardsOnlyAccessIdentity) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

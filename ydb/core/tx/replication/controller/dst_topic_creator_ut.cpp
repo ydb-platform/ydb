@@ -102,10 +102,10 @@ Y_UNIT_TEST_SUITE(DstTopicCreator) {
             NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);
         const auto& tx = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction*>(
             proposal->Get()->Ev.Get())->Record.GetTransaction(0);
-        UNIT_ASSERT_VALUES_EQUAL(tx.GetWorkingDir(), "/Root/dst/nested");
+        UNIT_ASSERT_VALUES_EQUAL(tx.GetWorkingDir(), "/Root/dst");
         UNIT_ASSERT(tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup);
         const auto& destination = tx.GetCreatePersQueueGroup();
-        UNIT_ASSERT_VALUES_EQUAL(destination.GetName(), "topic");
+        UNIT_ASSERT_VALUES_EQUAL(destination.GetName(), "nested/topic");
         UNIT_ASSERT_VALUES_EQUAL(destination.GetTotalGroupCount(), 2);
         const auto& config = destination.GetPQTabletConfig();
         if (federated) {

@@ -5810,6 +5810,7 @@ state: STATE_ENABLED
 
     Y_UNIT_TEST_TWIN(SchemaMappingInvalidPersistedExportCancelled, RootObject) {
         auto request = PrepareSchemaMappingCollisionExport();
+        Runtime().UpdateCurrentTime(TInstant::Now());
         auto& settings = *request.MutableExportToS3Settings();
         if (RootObject) {
             settings.mutable_items()->RemoveLast();

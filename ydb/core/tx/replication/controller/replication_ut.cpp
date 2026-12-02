@@ -116,6 +116,25 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT(!replication->GetConfig().GetInitialScan());
     }
 
+    Y_UNIT_TEST_TWIN(ConsumerNameIsImmutable, configured) {
+        NKikimrReplication::TReplicationConfig config;
+        if (configured) {
+            config.SetConsumerName("account/replication-reader");
+        }
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+        for (const TString& replacement : {TString(), TString("another-reader")}) {
+            NKikimrReplication::TReplicationConfig update;
+            if (!replacement.empty()) {
+                update.SetConsumerName(replacement);
+            }
+            replication->SetConfig(std::move(update));
+            UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().HasConsumerName(), configured);
+            if (configured) {
+                UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetConsumerName(), "account/replication-reader");
+            }
+        }
+    }
+
     Y_UNIT_TEST(InitialStateFollowsInitialScanAndSwitchover) {
         // A replication that takes over its destination tables must start working, not wait paused
         // for an import that will never come: the tables already hold the data. Getting this wrong

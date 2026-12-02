@@ -1193,6 +1193,13 @@ namespace {
             } else if (name == "initial_scan") {
                 YQL_ENSURE(setting.Value().Maybe<TCoBool>());
                 dstSettings.InitialScan = FromString<bool>(setting.Value().Cast<TCoBool>().Literal().Value());
+            } else if (name == "consumer_name") {
+                dstSettings.ConsumerName = setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().StringValue();
+                if (dstSettings.ConsumerName->empty()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "CONSUMER_NAME must not be empty"));
+                    return false;
+                }
+
             } else if (name == "bootstrap") {
                 auto value = ToString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
                 const auto mode = to_lower(value);

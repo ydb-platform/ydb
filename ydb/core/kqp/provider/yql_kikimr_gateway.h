@@ -1558,6 +1558,7 @@ struct TReplicationSettings : public TReplicationSettingsBase {
     TMaybe<TRowConsistency> RowConsistency;
     TMaybe<TGlobalConsistency> GlobalConsistency;
     TMaybe<bool> InitialScan;
+    TMaybe<TString> ConsumerName;
     TMaybe<TString> Bootstrap;
     TMaybe<NKikimrReplication::TAvailabilityPeriod> AvailabilityPeriod;
 

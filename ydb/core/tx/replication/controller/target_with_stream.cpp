@@ -335,7 +335,8 @@ bool TTargetWithStream::IsExpectedStreamCreator(const TActorId& actorId) const {
 }
 
 TString TTargetWithStream::BuildStreamConsumerName() const {
-    return ReplicationConsumerName;
+    const auto& config = GetReplication()->GetConfig();
+    return config.HasConsumerName() ? config.GetConsumerName() : ReplicationConsumerName;
 }
 
 TString TTargetWithStream::GetStreamPath() const {

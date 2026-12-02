@@ -180,6 +180,11 @@ message TReplicationConfig {
     }
     optional EBootstrapMode Bootstrap = 13;
 
+    // Replication creates and owns this source consumer (in the source topic
+    // or a table's CDC stream). If omitted, use the target's default name.
+    // Immutable after CREATE.
+    optional string ConsumerName = 14;
+
     reserved 6; // InitialSync
 }
 

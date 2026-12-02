@@ -66,6 +66,50 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         });
     }
 
+    Y_UNIT_TEST(ConsumerNamePersistsAcrossReboots) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto scheme = DefaultScheme("Replication");
+        scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(),
+            R"( ConsumerName: "account/replication-reader" )");
+        TestCreateReplication(runtime, 101, "/MyRoot", scheme);
+        env.TestWaitNotification(runtime, 101);
+        const auto controller = ExtractControllerId(DescribePath(runtime, "/MyRoot/Replication").GetPathDescription());
+
+        const auto check = [&] {
+            const auto description = DescribePath(runtime, "/MyRoot/Replication");
+            UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetReplicationDescription()
+                .GetConfig().GetConsumerName(), "account/replication-reader");
+            const auto stored = ReadSystemTable(runtime, controller, "Replications", {"Id"}, {"Config"});
+            const auto& rows = stored.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+            UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+            NKikimrReplication::TReplicationConfig config;
+            UNIT_ASSERT(config.ParseFromString(rows.GetList(0).GetStruct(0).GetOptional().GetBytes()));
+            UNIT_ASSERT_VALUES_EQUAL(config.GetConsumerName(), "account/replication-reader");
+        };
+        check();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        RebootTablet(runtime, controller, runtime.AllocateEdgeActor());
+        check();
+
+        TestAlterReplication(runtime, 102, "/MyRoot", R"(
+            Name: "Replication"
+            Config { ConsumerName: "another-reader" }
+        )", {NKikimrScheme::StatusInvalidParameter});
+        env.TestWaitNotification(runtime, 102);
+        check();
+    }
+
+    Y_UNIT_TEST(ConsumerNameRejectsEmptyName) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto scheme = DefaultScheme("Replication");
+        scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(), R"( ConsumerName: "" )");
+        TestCreateReplication(runtime, 101, "/MyRoot", scheme, {NKikimrScheme::StatusInvalidParameter});
+        env.TestWaitNotification(runtime, 101);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathNotExist});
+    }
+
     TString AvailabilityScheme(const TString& name, const TString& period) {
         auto scheme = DefaultScheme(name);
         scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(),

@@ -194,6 +194,21 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_VALUES_EQUAL(config->GetTransformLambda(), "lambda body");
     }
 
+    Y_UNIT_TEST_TWIN(ConsumerNameAllowsTableSource, directory) {
+        TEnv env;
+        env.CreateTable("/Root", *MakeTableDescription(DummyTable()));
+        const TString source = directory ? "/Root" : "/Root/Table";
+        auto config = CreateConfig({{source, "/Root/Replica"}});
+        config.SetConsumerName("replication-reader");
+        env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
+
+        auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+        UNIT_ASSERT_C(ev->Get()->IsSuccess(), ev->Get()->ToString());
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->ToAdd.size(), 1);
+        UNIT_ASSERT(ev->Get()->ToAdd.front().Kind == TReplication::ETargetKind::Table);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->ToAdd.front().Config->GetSrcPath(), "/Root/Table");
+    }
+
     Y_UNIT_TEST(Negative) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);

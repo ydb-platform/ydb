@@ -383,11 +383,11 @@ public:
         const ui32 localNodeId = ctx.SelfID.NodeId();
 
         const bool splitClientsByBalancer = AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit();
-        const auto& badBalancers = AppData(ctx)->PQConfig.GetBadBalancers();
-        const bool usedBadBalancer = std::any_of(badBalancers.begin(), badBalancers.end(), [this](const auto& balancer) {
+        const auto& goodBalancers = AppData(ctx)->PQConfig.GetGoodBalancers();
+        const bool usedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [this](const auto& balancer) {
             return balancer == Authority;
         });
-        const ui32 nodeIdParity = usedBadBalancer ? 0 : 1;
+        const ui32 nodeIdParity = usedGoodBalancer ? 0 : 1;
         //choose random proxy
         TStringBuilder s;
         for (auto& resp : PerNodeResponse) {

@@ -30,7 +30,7 @@ class TListEndpointsRPC : public TActorBootstrapped<TListEndpointsRPC> {
     const TActorId CacheId;
     TActorId Discoverer;
     bool SplitClientsByBalancer = false;
-    bool UsedBadBalancer = false;
+    bool UsedGoodBalancer = false;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvInterconnect::TEvNodeInfo> NameserviceResponse;
@@ -58,9 +58,9 @@ public:
         const bool longPolling = IsDiscoveryLongPollingEnabled();
         SplitClientsByBalancer = AppData()->FeatureFlags.GetEnableBalancerNodeSplit();
         if (SplitClientsByBalancer) {
-            const auto& badBalancers = AppData()->PQConfig.GetBadBalancers();
+            const auto& goodBalancers = AppData()->PQConfig.GetGoodBalancers();
             const TString authority = Request->GetAuthority();
-            UsedBadBalancer = std::any_of(badBalancers.begin(), badBalancers.end(), [&authority](const auto& balancer) {
+            UsedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [&authority](const auto& balancer) {
                 return balancer == authority;
             });
         }
@@ -175,7 +175,7 @@ public:
             cachedMessageSsl = LookupResponse->CachedMessageSsl;
         } else {
             if (SplitClientsByBalancer) {
-                const ui32 nodeIdParity = UsedBadBalancer ? 0 : 1;
+                const ui32 nodeIdParity = UsedGoodBalancer ? 0 : 1;
                 auto& entries = LookupResponse->InfoEntries;
                 for (auto it = entries.begin(); it != entries.end();) {
                     NKikimrStateStorage::TEndpointBoardEntry entry;

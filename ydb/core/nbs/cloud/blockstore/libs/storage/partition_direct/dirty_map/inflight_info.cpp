@@ -110,11 +110,15 @@ void TInflightInfo::OnWritten(
     ReadyQueue->Register(*this, IReadyQueue::EQueueType::Flush);
 }
 
-void TInflightInfo::MarkWritesAnswered(THostMask hosts)
+void TInflightInfo::OnBelatedWrite(
+    THostMask hostsWithSuccessfulWrites,
+    THostMask hostsWithAllWritesAnswered)
 {
-    Y_ABORT_UNLESS(hosts.Exclude(WriteRequested).Empty());
+    Y_ABORT_UNLESS(hostsWithAllWritesAnswered.Exclude(WriteRequested).Empty());
 
-    HostsWithAllWritesAnswered = HostsWithAllWritesAnswered.Union(hosts);
+    WriteConfirmed = WriteConfirmed.Union(hostsWithSuccessfulWrites);
+    HostsWithAllWritesAnswered =
+        HostsWithAllWritesAnswered.Union(hostsWithAllWritesAnswered);
     if (CanErase()) {
         MaybeQueryErase();
     }
@@ -237,7 +241,7 @@ THostMask TInflightInfo::GetInflightFlushes() const
 void TInflightInfo::RequestErase(THostIndex host)
 {
     Y_ABORT_UNLESS(CanErase());
-    Y_ABORT_UNLESS(WriteRequested.Get(host));
+    Y_ABORT_UNLESS(WriteConfirmed.Get(host));
     Y_ABORT_UNLESS(HostsWithAllWritesAnswered.Get(host));
     Y_ABORT_UNLESS(!EraseRequested.Get(host));
     Y_ABORT_UNLESS(!EraseConfirmed.Get(host));
@@ -276,7 +280,7 @@ void TInflightInfo::EraseFailed(THostIndex host)
 
 THostMask TInflightInfo::GetEraseNeeded() const
 {
-    return WriteRequested.LogicalAnd(HostsWithAllWritesAnswered)
+    return WriteConfirmed.LogicalAnd(HostsWithAllWritesAnswered)
         .Exclude(Disabled)
         .Exclude(EraseRequested)
         .Exclude(EraseConfirmed);
@@ -302,9 +306,12 @@ bool TInflightInfo::CanBeCoveredByRestoreBarrier() const
     if (IsDataOnlyInPBuffers() || PBuffersLockCount != 0) {
         return false;
     }
-    // Every host that has not confirmed the erase is disabled.
+    // Every host that has not confirmed the erase is disabled or never
+    // confirmed the write.
     const THostMask unerased = WriteRequested.Exclude(EraseConfirmed);
-    return !unerased.Empty() && unerased.Exclude(Disabled).Empty();
+    return !unerased.Empty() && unerased.Exclude(Disabled)
+                                    .Exclude(HostsWithUnconfirmedWrite())
+                                    .Empty();
 }
 
 void TInflightInfo::MarkCoveredByRestoreBarrier()
@@ -380,7 +387,7 @@ void TInflightInfo::LockPBuffer()
     if (PBuffersLockCount == 1) {
         // When lsn locked for reading, we should not erase it.
         ReadyQueue->UnRegister(*this, IReadyQueue::EQueueType::Erase);
-        ApplyBytes(WriteConfirmed, IReadyQueue::EPBufferCounter::Locked, true);
+        ApplyBytes(WriteRequested, IReadyQueue::EPBufferCounter::Locked, true);
     }
 }
 
@@ -394,7 +401,7 @@ void TInflightInfo::UnlockPBuffer()
     --PBuffersLockCount;
 
     if (PBuffersLockCount == 0) {
-        ApplyBytes(WriteConfirmed, IReadyQueue::EPBufferCounter::Locked, false);
+        ApplyBytes(WriteRequested, IReadyQueue::EPBufferCounter::Locked, false);
         MaybeQueryErase();
     }
 }
@@ -504,6 +511,7 @@ void TInflightInfo::CheckInvariants() const
         FlushRequested.Exclude(Disabled).Exclude(DesiredDDisks).Empty());
     Y_ABORT_UNLESS(EraseConfirmed.Exclude(EraseRequested).Empty());
     Y_ABORT_UNLESS(EraseRequested.Exclude(WriteRequested).Empty());
+    Y_ABORT_UNLESS(EraseRequested.Exclude(WriteConfirmed).Empty());
     Y_ABORT_UNLESS(HostsWithAllWritesAnswered.Exclude(WriteRequested).Empty());
     Y_ABORT_UNLESS(EraseRequested.Exclude(HostsWithAllWritesAnswered).Empty());
 
@@ -548,9 +556,10 @@ void TInflightInfo::CheckInvariants() const
     }
 
     if (State == EState::PBufferErased) {
+        // The restore barrier finishes disabled and unconfirmed hosts.
+        const THostMask excused = Disabled.Union(HostsWithUnconfirmedWrite());
         Y_ABORT_UNLESS(
-            EraseConfirmed.Exclude(Disabled) ==
-            WriteRequested.Exclude(Disabled));
+            EraseConfirmed.Exclude(excused) == WriteRequested.Exclude(excused));
         Y_ABORT_UNLESS(PBuffersLockCount == 0);
     }
 }
@@ -599,6 +608,11 @@ bool TInflightInfo::CanErase() const
 bool TInflightInfo::AllPBuffersErased() const
 {
     return WriteRequested.Exclude(EraseConfirmed).Empty();
+}
+
+THostMask TInflightInfo::HostsWithUnconfirmedWrite() const
+{
+    return WriteRequested.Exclude(WriteConfirmed);
 }
 
 TPBufferKey TInflightInfo::GetPBufferKey() const

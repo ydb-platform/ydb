@@ -146,7 +146,9 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
 
-    Y_UNIT_TEST(ShouldFinishErasingAfterLateWriteError)
+    // A late error does not prove that the copy is absent, so that host is
+    // left to the restore barrier instead of an address erase.
+    Y_UNIT_TEST(ShouldCoverHostWithLateWriteErrorByRestoreBarrier)
     {
         auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
         const auto key = MakeKey(5);
@@ -166,9 +168,55 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
         dirtyMap->OnBelatedWrite(key, THostMask{}, pending);
+        UNIT_ASSERT(dirtyMap->MakeEraseHint(1).GetAllHints().empty());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT(key <= dirtyMap->GetTargetRestoreBarrier());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    Y_UNIT_TEST(ShouldEraseBelatedCopyBeforeForgettingRecord)
+    {
+        const auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+
+        // The quorum is reached without H3, which has not answered yet.
+        dirtyMap->RegisterInflightWrite(MakeKey(5), range);
+        dirtyMap->WriteFinished(
+            MakeKey(5),
+            range,
+            MakeHostMask(true, true, true, true, false),
+            MakePrimaryHosts(),
+            MakePrimaryHosts());
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+
         auto eraseHints = dirtyMap->MakeEraseHint(1);
-        UNIT_ASSERT_VALUES_EQUAL("H3:1:5;", eraseHints.DebugPrint());
+        UNIT_ASSERT_VALUES_EQUAL(
+            "H0:1:5;"
+            "H1:1:5;"
+            "H2:1:5;",
+            eraseHints.DebugPrint());
+
         EraseAll(eraseHints, *dirtyMap);
+
+        // H3 has not answered the write, so it is not erased and the record
+        // is kept: its copy may still land.
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        dirtyMap->OnBelatedWrite(
+            MakeKey(5),
+            THostMask::MakeMask({THostIndex{3}}),
+            THostMask::MakeMask({THostIndex{3}}));
+
+        // H3 confirmed after the others were erased. This is its first erase.
+        eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H3:1:5;", eraseHints.DebugPrint());
+
+        dirtyMap->EraseFinished(THostIndex{3}, {MakeKey(5)}, {});
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
 

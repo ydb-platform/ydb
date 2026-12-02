@@ -1758,6 +1758,40 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         TInflightInfo moved(std::move(inflightInfo));
         UNIT_ASSERT_VALUES_EQUAL(42u, moved.GetPersistGeneration());
     }
+
+    Y_UNIT_TEST(ShouldCountLockedBytesOfBelatedCopy)
+    {
+        TTestReadyQueue readyQueue;
+        TInflightInfo inflightInfo(
+            &readyQueue,
+            MakeDDisks(),
+            THostMask::MakeEmpty());
+
+        // H3 was asked to write too, but the quorum was reached without it.
+        inflightInfo.OnWritten(
+            THostMask::MakeAll(4),
+            MakePrimaryHosts(),
+            MakePrimaryHosts());
+
+        // Locked bytes follow the requested hosts, H3 included.
+        inflightInfo.LockPBuffer();
+        for (const auto host: THostMask::MakeAll(4)) {
+            UNIT_ASSERT_VALUES_EQUAL(4096, readyQueue.GetLockedBytes(host));
+        }
+
+        // H3 answers under the lock: nothing changes for the counter.
+        inflightInfo.OnBelatedWrite(
+            THostMask::MakeMask({THostIndex{3}}),
+            THostMask::MakeMask({THostIndex{3}}));
+        UNIT_ASSERT_VALUES_EQUAL(
+            4096,
+            readyQueue.GetLockedBytes(THostIndex{3}));
+
+        inflightInfo.UnlockPBuffer();
+        for (const auto host: THostMask::MakeAll(4)) {
+            UNIT_ASSERT_VALUES_EQUAL(0, readyQueue.GetLockedBytes(host));
+        }
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

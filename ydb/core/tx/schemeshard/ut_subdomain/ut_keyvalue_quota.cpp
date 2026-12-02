@@ -267,7 +267,6 @@ Y_UNIT_TEST(ReportAllPoolKindsAndApplyOverallDiskQuota) {
         {"ssd", 5}, {"hdd", 1}, {"virtual", 17}, {"archive", 19}, {"nvme-fast", 2}, {"rot-cold", 1},
     };
     UNIT_ASSERT_VALUES_EQUAL_C(report.bytes_by_pool_kind_size(), expected.size(), report.ShortDebugString());
-    UNIT_ASSERT_VALUES_EQUAL(report.bytes_by_channel_size(), 0);
     for (const auto& [kind, bytes] : expected) {
         UNIT_ASSERT_VALUES_EQUAL_C(report.bytes_by_pool_kind().at(kind), bytes, kind);
     }
@@ -311,14 +310,7 @@ Y_UNIT_TEST(EnforceQuotaForEachDiskPoolKind) {
 
 Y_UNIT_TEST(IgnoreOldReportsAndReleasePoolQuotaOnDrop) {
     TEnv env({.SeparatePools = true});
-    auto* legacy = new TEvKeyValue::TEvStorageUsageReport;
-    legacy->Record.set_tablet_id(env.Tablets.front());
-    legacy->Record.set_generation(100);
-    legacy->Record.set_round(2);
-    (*legacy->Record.mutable_bytes_by_channel())[2] = 20;
-    (*legacy->Record.mutable_bytes_by_channel())[4] = 30;
-    ForwardToTablet(env.Runtime, env.SchemeShard, env.Edge, legacy);
-    env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    env.ReportUsage(100, 2, {{"ssd", 20}, {"virtual", 30}});
     env.CheckUsage(50, true);
 
     RebootTablet(env.Runtime, env.SchemeShard, env.Edge);

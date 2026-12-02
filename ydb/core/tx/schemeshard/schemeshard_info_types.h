@@ -2107,8 +2107,6 @@ struct TRtmrVolumeInfo: TSimpleRefCount<TRtmrVolumeInfo> {
     THashMap<TShardIdx, TRtmrPartitionInfo::TPtr> Partitions;
 };
 
-const TString* GetPoolKind(const TChannelBind& channelBind, const TStoragePools& pools);
-
 struct TSolomonPartitionInfo: TSimpleRefCount<TSolomonPartitionInfo> {
     using TPtr = TIntrusivePtr<TSolomonPartitionInfo>;
     ui64 PartitionId;

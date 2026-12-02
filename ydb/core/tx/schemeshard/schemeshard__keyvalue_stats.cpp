@@ -41,20 +41,10 @@ struct TSchemeShard::TTxStoreKeyValueUsage : NTabletFlatExecutor::TTransactionBa
         NKikimrSubDomains::TKeyValuePartitionUsage next;
         next.set_generation(report.generation());
         next.set_round(report.round());
-        auto& bytesByPoolKind = *next.mutable_bytes_by_pool_kind();
-        bytesByPoolKind = report.bytes_by_pool_kind();
-        if (bytesByPoolKind.empty() && !report.bytes_by_channel().empty()) {
-            // Older KV tablets report a snapshot by channel.
-            const auto& pools = domain->EffectiveStoragePools();
-            for (const auto& [channel, bytes] : report.bytes_by_channel()) {
-                const auto* kind = channel < shard->BindedChannels.size()
-                    ? GetPoolKind(shard->BindedChannels[channel], pools) : nullptr;
-                bytesByPoolKind[kind ? *kind : TString()] += bytes;
-            }
-        }
+        *next.mutable_bytes_by_pool_kind() = report.bytes_by_pool_kind();
 
         ui64 totalBytes = 0;
-        for (const auto& usage : bytesByPoolKind) {
+        for (const auto& usage : report.bytes_by_pool_kind()) {
             totalBytes += usage.second;
         }
 

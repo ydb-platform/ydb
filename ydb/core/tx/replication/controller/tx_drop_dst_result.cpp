@@ -127,6 +127,25 @@ void TController::RunTxDropDstResult(TEvPrivate::TEvDropDstResult::TPtr& ev, con
 
 void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId) {
     const auto rid = replication.GetId();
+    auto* removed = replication.FindTarget(targetId);
+    const auto* removedObject = FindSchemaObject(replication, *removed);
+    if (removedObject && removedObject->TargetId == targetId && replication.GetState() != TReplication::EState::Removing
+        && HasIndexTargets(replication, *removed))
+    {
+        // Index targets find their object through this target: park it until they are gone.
+        removed->SetDstPathId({});
+        removed->SetDstState(TReplication::EDstState::Done);
+        removed->SetStreamState(TReplication::EStreamState::Removed);
+        db.Table<Schema::Targets>().Key(rid, targetId).Update(
+            NIceDb::TUpdate<Schema::Targets::DstState>(removed->GetDstState()),
+            NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(InvalidOwnerId),
+            NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(InvalidLocalPathId));
+        db.Table<Schema::SrcStreams>().Key(rid, targetId).Update<Schema::SrcStreams::State>(removed->GetStreamState());
+        return;
+    }
+    const auto* base = removedObject ? replication.FindBaseTableTarget(*removed) : nullptr;
+    const ui64 parkedBaseId = base && IsParkedTable(*base) ? base->GetId() : 0;
+
     DeleteProcessedSourceOffsets(rid, targetId, db);
     DeleteCompletedSplitMergeWorkers(db, SplitMergeTransitions.ClearTarget(rid, targetId));
     db.Table<Schema::Targets>().Key(rid, targetId).Delete();
@@ -163,6 +182,10 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         }
     }
     replication.RemoveTarget(targetId);
+
+    if (parkedBaseId && !HasIndexTargets(replication, *replication.FindTarget(parkedBaseId))) {
+        RemoveTarget(db, replication, parkedBaseId);
+    }
 }
 
 }

@@ -163,6 +163,7 @@ struct TEvPrivate {
     struct TEvCreateDstResult: public TGenericSchemeResult<TEvCreateDstResult, EvCreateDstResult> {
         const TPathId DstPathId;
         const bool WaitingImport = false;
+        TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error);
@@ -242,6 +243,7 @@ struct TEvPrivate {
     {
         const ui64 DstAlterTxId;
         bool RequiresTargetFlush = false;
+        TVector<TString> NotReplicatedIndexes; // source indexes of kinds that are not followed
 
         explicit TEvSchemaChangeDstAlterResult(ui64 rid, ui64 tid, ui64 dstAlterTxId,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});

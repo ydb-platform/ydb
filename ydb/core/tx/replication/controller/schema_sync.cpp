@@ -5,6 +5,8 @@
 
 #include <google/protobuf/timestamp.pb.h>
 
+#include <util/string/builder.h>
+
 namespace NKikimr::NReplication::NController {
 
 namespace {
@@ -41,6 +43,17 @@ TSchemaObject* TSchemaSyncState::FindByTargetId(ui64 targetId) {
     return FindObject(Objects, [&](const TSchemaObject& o) { return o.TargetId == targetId; });
 }
 
+void TSchemaSyncState::SetNotReplicatedIndexes(const TString& table, const std::optional<TVector<TString>>& indexes) {
+    if (!indexes) {
+        return;
+    }
+    if (indexes->empty()) {
+        NotReplicatedIndexes.erase(table);
+    } else {
+        NotReplicatedIndexes[table] = *indexes;
+    }
+}
+
 void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) const {
     out.SetInitialRoundDone(InitialRoundDone);
     if (LastRoundTime) {
@@ -73,6 +86,11 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
     }
     for (const auto& path : NotReplicated) {
         out.AddNotReplicated(path);
+    }
+    for (const auto& [table, indexes] : NotReplicatedIndexes) {
+        for (const auto& name : indexes) {
+            out.AddNotReplicated(TStringBuilder() << table << "/" << name);
+        }
     }
 }
 

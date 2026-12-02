@@ -11,6 +11,7 @@ PEERDIR(
     ydb/core/tx/replication/service
     ydb/core/tx/replication/ut_helpers
     ydb/public/lib/yson_value
+    ydb/public/sdk/cpp/src/client/draft
     library/cpp/testing/unittest
 )
 

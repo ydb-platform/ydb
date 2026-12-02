@@ -303,10 +303,12 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         // async indexes are unsupported if the EnableAsyncIndexReplication feature flag is unset,
         // others are always supported
         auto& indexes = *scheme.mutable_indexes();
+        NotReplicatedIndexes.clear();
         for (auto it = indexes.begin(); it != indexes.end();) {
             if (it->type_case() == Ydb::Table::TableIndex::kGlobalAsyncIndex &&
                 !AppData()->FeatureFlags.GetEnableAsyncIndexReplication())
             {
+                NotReplicatedIndexes.push_back(it->name());
                 it = indexes.erase(it);
                 continue;
             }
@@ -1116,7 +1118,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         YDB_LOG_INFO("Success",
             {"dstPathId", DstPathId});
 
-        Send(Parent, new TEvPrivate::TEvCreateDstResult(ReplicationId, TargetId, DstPathId, CreatePlaceholder));
+        auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, DstPathId, CreatePlaceholder);
+        result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
+        Sort(result->NotReplicatedIndexes);
+        Send(Parent, result.Release());
         PassAway();
     }
 
@@ -1347,6 +1352,7 @@ private:
 
     const TString Database;
     TString Owner;
+    TVector<TString> NotReplicatedIndexes;
     TTableProfiles TableProfiles;
     ui64 TxId = 0;
     ui64 WaitingTxId = 0;

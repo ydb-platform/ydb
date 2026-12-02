@@ -5,14 +5,27 @@
 #include <ydb/core/tablet_flat/test/libs/table/test_dummy.h>
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tx/replication/service/service.h>
+#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/string/join.h>
 #include <util/string/printf.h>
 
 namespace NKikimr::NReplication::NController {
 
 namespace {
+
+NYdb::NReplication::TDescribeReplicationResult PublicDescribe(TSchemaSyncEnv& env) {
+    NYdb::NReplication::TReplicationClient client(env.Destination.GetDriver());
+    auto result = env.Destination.RunCall([&] {
+        return client.DescribeReplication(TSchemaSyncEnv::ReplicationPath).ExtractValueSync();
+    });
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    return result;
+}
 
 void SeedObjects(TSchemaSyncEnv& env, ui64 rid) {
     env.LocalQuery(Sprintf(R"((
@@ -77,6 +90,18 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT(!out.GetObjects(0).HasTargetId());
         UNIT_ASSERT_VALUES_EQUAL(out.GetObjects(0).GetIssue(), "occupied");
         UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedSize(), 1);
+    }
+
+    Y_UNIT_TEST(NotReplicatedIndexes) {
+        TSchemaSyncState state;
+        state.SetNotReplicatedIndexes("/Root/src/t", TVector<TString>{"a", "b"});
+        state.SetNotReplicatedIndexes("/Root/src/t", std::nullopt);
+        NKikimrReplication::TSchemaSyncState out;
+        state.Serialize(out);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", out.GetNotReplicated()), "/Root/src/t/a,/Root/src/t/b");
+
+        state.SetNotReplicatedIndexes("/Root/src/t", TVector<TString>{});
+        UNIT_ASSERT(state.NotReplicatedIndexes.empty());
     }
 
     Y_UNIT_TEST(PersistAndErase) {
@@ -232,6 +257,110 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         const auto record = env.Describe();
         UNIT_ASSERT_C(!record.HasSchemaSync(), record.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(CountRows(env, "SchemaSync", "ReplicationId"), 0);
+    }
+
+    Y_UNIT_TEST(PublicDescribe) {
+        using EObjectState = NYdb::NReplication::TReplicationDescription::TSchemaSyncObject::EState;
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src", TSchemaSyncEnv::UnreachableEndpoint);
+        SeedObjects(env, env.GetReplicationId());
+        env.RebootController();
+
+        const auto result = PublicDescribe(env);
+        const auto& sync = result.GetReplicationDescription().GetSchemaSync();
+        UNIT_ASSERT(sync);
+        UNIT_ASSERT(sync->InitialRoundDone);
+        UNIT_ASSERT_VALUES_EQUAL(*sync->LastRoundTime, TInstant::Seconds(1700000000));
+        UNIT_ASSERT(!sync->LastWalkTime);
+        UNIT_ASSERT_VALUES_EQUAL(sync->RoundIssues.Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sync->RoundIssues.begin()->GetMessage(), "listing failed");
+        UNIT_ASSERT_VALUES_EQUAL(sync->ObjectCount, 2);
+        UNIT_ASSERT_VALUES_EQUAL(sync->Objects.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sync->Objects[0].SrcPath, "/Root/src/b");
+        UNIT_ASSERT_VALUES_EQUAL(sync->Objects[0].DstPath, "/Root/dst/b");
+        UNIT_ASSERT(sync->Objects[0].State == EObjectState::Blocked);
+        UNIT_ASSERT_VALUES_EQUAL(sync->Objects[0].Issues.Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sync->Objects[0].Issues.begin()->GetMessage(), "occupied");
+        UNIT_ASSERT(sync->NotReplicated.empty());
+    }
+
+    Y_UNIT_TEST(PublicDescribeWithoutMode) {
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(false);
+        TSchemaSyncEnv env(false, flags);
+        UNIT_ASSERT(!PublicDescribe(env).GetReplicationDescription().GetSchemaSync());
+    }
+
+    Y_UNIT_TEST(NotFollowedIndexIsListed) {
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.SetEnableAsyncIndexReplication(false);
+        TSchemaSyncEnv env(true, flags, {R"(
+            CREATE TABLE `/Root/src/table` (key Uint32, value Utf8, PRIMARY KEY (key));
+        )"});
+
+        const auto waitFor = [&](const char* what, auto&& pred) {
+            for (int i = 0; i < 600; ++i) {
+                const auto result = PublicDescribe(env);
+                const auto& desc = result.GetReplicationDescription();
+                UNIT_ASSERT_C(desc.GetState() != NYdb::NReplication::TReplicationDescription::EState::Error,
+                    desc.GetErrorState().GetIssues().ToString());
+                if (pred(desc)) {
+                    return;
+                }
+                Sleep(TDuration::MilliSeconds(100));
+            }
+            UNIT_FAIL("Timed out waiting for " << what << ": " << env.Describe().ShortDebugString());
+        };
+
+        waitFor("the source changefeed", [&](const auto& desc) {
+            const auto items = desc.GetItems();
+            return items.size() == 1 && items[0].SrcChangefeedName;
+        });
+        UNIT_ASSERT(PublicDescribe(env).GetReplicationDescription().GetSchemaSync()->NotReplicated.empty());
+
+        NYdb::NTable::TTableClient client(env.Source.GetDriver());
+        auto session = env.Source.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        for (int i = 0;; ++i) {
+            // the table can still be under the changefeed's operation
+            const auto result = env.Source.RunCall([&] {
+                return session.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` ADD INDEX by_async GLOBAL ASYNC ON (value);").GetValueSync();
+            });
+            if (result.IsSuccess()) {
+                break;
+            }
+            UNIT_ASSERT_C(i < 100, result.GetIssues().ToString());
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        waitFor("the index in not_replicated", [&](const auto& desc) {
+            const auto& notReplicated = desc.GetSchemaSync()->NotReplicated;
+            return notReplicated.size() == 1 && notReplicated[0] == "/Root/src/table/by_async";
+        });
+        const auto dst = env.Destination.GetDescription("/Root/dst/table");
+        UNIT_ASSERT_C(dst.GetPathDescription().HasTable(), dst.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().TableIndexesSize(), 0);
+    }
+
+    Y_UNIT_TEST(IndexLeftOutAtJoinIsListed) {
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.SetEnableAsyncIndexReplication(false);
+        TSchemaSyncEnv env(true, flags, {R"(
+            CREATE TABLE `/Root/src/table` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));
+        )"});
+
+        for (int i = 0;; ++i) {
+            const auto result = PublicDescribe(env);
+            const auto& desc = result.GetReplicationDescription();
+            UNIT_ASSERT_C(desc.GetState() != NYdb::NReplication::TReplicationDescription::EState::Error,
+                desc.GetErrorState().GetIssues().ToString());
+            const auto& notReplicated = desc.GetSchemaSync()->NotReplicated;
+            if (notReplicated.size() == 1 && notReplicated[0] == "/Root/src/table/by_async") {
+                break;
+            }
+            UNIT_ASSERT_C(i < 600, "Timed out waiting for the index in not_replicated: " << env.Describe().ShortDebugString());
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        const auto dst = env.Destination.GetDescription("/Root/dst/table");
+        UNIT_ASSERT_C(dst.GetPathDescription().HasTable(), dst.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().TableIndexesSize(), 0);
     }
 }
 

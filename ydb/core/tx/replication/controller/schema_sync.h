@@ -49,10 +49,12 @@ struct TSchemaSyncState {
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
     TVector<TString> NotReplicated; // last round only, not persisted
+    TMap<TString, TVector<TString>> NotReplicatedIndexes; // source table path -> index names, in memory only
 
     TSchemaObject* FindBySrcPath(const TString& path);
     TSchemaObject* FindByDstPath(const TString& path);
     TSchemaObject* FindByTargetId(ui64 targetId);
+    void SetNotReplicatedIndexes(const TString& table, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
     void Serialize(NKikimrReplication::TSchemaSyncState& out) const; // Enabled not set here
 };
 

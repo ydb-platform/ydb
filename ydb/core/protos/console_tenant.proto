@@ -38,11 +38,11 @@ message TAlterTenantResponse {
     optional Ydb.Cms.AlterDatabaseResponse Response = 1;
 }
 
-// Kept separately from create/remove transactions and retained across thaw.
-message TDatabaseFreezeOperation {
+// Kept separately from create/remove transactions and retained when writes resume.
+message TDatabaseReadOnlyOperation {
     optional string Path = 1;
     optional uint64 Epoch = 2;
-    optional bool Freeze = 3;
+    optional bool DataReadOnly = 3;
     optional bool Ready = 4;
     optional uint32 Status = 5;
     optional string Issue = 6;

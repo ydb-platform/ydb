@@ -39,13 +39,13 @@ namespace NYdb::NConsoleClient {
                 Request.SetValue(*request);
                 auto* operation = response->mutable_operation();
                 if (Reply.HasOperationId) {
-                    operation->set_id("cli-freeze-operation");
+                    operation->set_id("cli-read-only-operation");
                 }
                 operation->set_ready(!Reply.Pending);
                 if (!Reply.Pending) {
                     operation->set_status(Reply.Status);
                     if (Reply.Status != Ydb::StatusIds::SUCCESS) {
-                        operation->add_issues()->set_message("Injected database freeze failure");
+                        operation->add_issues()->set_message("Injected database read-only failure");
                     }
                 }
                 return grpc::Status::OK;
@@ -76,7 +76,7 @@ namespace NYdb::NConsoleClient {
                 operation->set_ready(true);
                 operation->set_status(Status);
                 if (Status != Ydb::StatusIds::SUCCESS) {
-                    operation->add_issues()->set_message("Injected database freeze failure");
+                    operation->add_issues()->set_message("Injected database read-only failure");
                 }
                 return grpc::Status::OK;
             }
@@ -109,8 +109,8 @@ namespace NYdb::NConsoleClient {
                 Server->Wait();
             }
 
-            int Run(bool freeze, const TVector<TString>& extraArgs = {}) {
-                TVector<TString> args = {"admin", "database", freeze ? "data-read-only" : "data-read-write", "--timeout", "5s"};
+            int Run(bool readOnly, const TVector<TString>& extraArgs = {}) {
+                TVector<TString> args = {"admin", "database", readOnly ? "data-read-only" : "data-read-write", "--timeout", "5s"};
                 args.insert(args.end(), extraArgs.begin(), extraArgs.end());
                 TVector<char*> argv;
                 for (auto& arg : args) {
@@ -128,13 +128,13 @@ namespace NYdb::NConsoleClient {
                 return command.ValidateAndRun(config);
             }
 
-            void CheckRequest(bool freeze) {
+            void CheckRequest(bool readOnly) {
                 const auto received = Cms.Request.GetFuture();
                 UNIT_ASSERT_C(received.Wait(TDuration::Seconds(5)), "CLI did not call AlterDatabase");
                 const auto& request = received.GetValueSync();
                 UNIT_ASSERT_VALUES_EQUAL(request.path(), "/Root/Database");
                 UNIT_ASSERT(request.has_data_read_only());
-                UNIT_ASSERT_VALUES_EQUAL(request.data_read_only(), freeze);
+                UNIT_ASSERT_VALUES_EQUAL(request.data_read_only(), readOnly);
                 UNIT_ASSERT(request.operation_params().operation_mode() == Ydb::Operations::OperationParams::SYNC);
             }
         };
@@ -143,67 +143,67 @@ namespace NYdb::NConsoleClient {
 
     Y_UNIT_TEST_SUITE(DatabaseReadOnlyCommand) {
         Y_UNIT_TEST(ReadOnlyAndReadWriteSendExplicitFlag) {
-            for (const bool freeze : {true, false}) {
+            for (const bool readOnly : {true, false}) {
                 TServer server;
-                UNIT_ASSERT_VALUES_EQUAL(server.Run(freeze), EXIT_SUCCESS);
-                server.CheckRequest(freeze);
+                UNIT_ASSERT_VALUES_EQUAL(server.Run(readOnly), EXIT_SUCCESS);
+                server.CheckRequest(readOnly);
                 UNIT_ASSERT_VALUES_EQUAL(server.Operations.Polls.load(), 0);
             }
         }
 
         Y_UNIT_TEST(ReadOnlyAndReadWriteWaitForOperationCompletion) {
-            for (const bool freeze : {true, false}) {
+            for (const bool readOnly : {true, false}) {
                 // Exercise the SDK fallback when an endpoint returns a pending
                 // operation despite SYNC. Acceptance must not finish the command.
                 TServer server({.Pending = true});
-                auto result = std::async(std::launch::async, [&] { return server.Run(freeze); });
+                auto result = std::async(std::launch::async, [&] { return server.Run(readOnly); });
                 Y_DEFER {
                     // Release the RPC before std::future joins its worker on failure.
                     server.Operations.Complete.TrySetValue();
                 };
                 const auto poll = server.Operations.FirstPoll.GetFuture();
                 UNIT_ASSERT_C(poll.Wait(TDuration::Seconds(5)), "CLI did not poll the pending operation");
-                UNIT_ASSERT_VALUES_EQUAL(poll.GetValueSync().id(), "cli-freeze-operation");
+                UNIT_ASSERT_VALUES_EQUAL(poll.GetValueSync().id(), "cli-read-only-operation");
                 UNIT_ASSERT_C(result.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,
                               "CLI finished before the operation completed");
                 server.Operations.Complete.SetValue();
                 UNIT_ASSERT_C(result.wait_for(std::chrono::seconds(10)) == std::future_status::ready,
                               "CLI did not finish after the operation completed");
                 UNIT_ASSERT_VALUES_EQUAL(result.get(), EXIT_SUCCESS);
-                server.CheckRequest(freeze);
+                server.CheckRequest(readOnly);
             }
         }
 
         Y_UNIT_TEST(RejectedAlterIsReported) {
-            for (const bool freeze : {true, false}) {
+            for (const bool readOnly : {true, false}) {
                 TServer server({.Status = Ydb::StatusIds::PRECONDITION_FAILED});
-                UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run(freeze), yexception, "Injected database freeze failure");
-                server.CheckRequest(freeze);
+                UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run(readOnly), yexception, "Injected database read-only failure");
+                server.CheckRequest(readOnly);
             }
         }
 
         Y_UNIT_TEST(DeferredOperationFailureIsReported) {
-            for (const bool freeze : {true, false}) {
+            for (const bool readOnly : {true, false}) {
                 TServer server({.Status = Ydb::StatusIds::PRECONDITION_FAILED, .Pending = true});
                 server.Operations.Complete.SetValue();
-                UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run(freeze), yexception, "Injected database freeze failure");
-                server.CheckRequest(freeze);
+                UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run(readOnly), yexception, "Injected database read-only failure");
+                server.CheckRequest(readOnly);
                 UNIT_ASSERT(server.Operations.Polls.load() > 0);
             }
         }
 
         Y_UNIT_TEST(LegacyServerCannotAcknowledgeReadOnlyOrReadWrite) {
-            for (const bool freeze : {true, false}) {
+            for (const bool readOnly : {true, false}) {
                 TServer server({.HasOperationId = false});
-                UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run(freeze), yexception, "Server does not support data_read_only operations");
-                server.CheckRequest(freeze);
+                UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run(readOnly), yexception, "Server does not support data_read_only operations");
+                server.CheckRequest(readOnly);
             }
         }
 
         Y_UNIT_TEST(UnexpectedPositionalArgumentsAreRejected) {
-            for (const bool freeze : {true, false}) {
+            for (const bool readOnly : {true, false}) {
                 TServer server;
-                UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run(freeze, {"unexpected"}), TMisuseException,
+                UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run(readOnly, {"unexpected"}), TMisuseException,
                                                "requires exactly 0 free arg(s)");
                 UNIT_ASSERT(!server.Cms.Request.GetFuture().HasValue());
             }

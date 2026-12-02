@@ -51,7 +51,7 @@ namespace {
             operation->set_ready(!Reply.Pending);
             operation->set_status(Reply.Status);
             if (Reply.HasOperationId) {
-                operation->set_id("freeze-operation");
+                operation->set_id("read-only-operation");
             }
             if (Reply.Status != Ydb::StatusIds::SUCCESS) {
                 operation->add_issues()->set_message("Injected server error");
@@ -128,13 +128,13 @@ Y_UNIT_TEST_SUITE(CmsDataReadOnlyClient) {
         NYdb::NCms::TAlterDatabaseSettings settings;
         settings.SerializeTo(request);
         UNIT_ASSERT(!request.has_data_read_only());
-        for (const bool freeze : {false, true}) {
-            settings.DataReadOnly(freeze);
+        for (const bool readOnly : {false, true}) {
+            settings.DataReadOnly(readOnly);
             const auto copy = settings;
             request.Clear();
             copy.SerializeTo(request);
             UNIT_ASSERT(request.has_data_read_only());
-            UNIT_ASSERT_VALUES_EQUAL(request.data_read_only(), freeze);
+            UNIT_ASSERT_VALUES_EQUAL(request.data_read_only(), readOnly);
         }
         settings.DataReadOnly(std::nullopt);
         request.Clear();
@@ -143,17 +143,17 @@ Y_UNIT_TEST_SUITE(CmsDataReadOnlyClient) {
     }
 
     Y_UNIT_TEST(LegacyServerCannotAcknowledgeReadOnlyOrReadWrite) {
-        for (const bool freeze : {false, true}) {
+        for (const bool readOnly : {false, true}) {
             TServer server({.HasOperationId = false});
-            const auto result = server.Alter(NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(freeze));
+            const auto result = server.Alter(NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(readOnly));
             UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NYdb::EStatus::UNSUPPORTED);
             UNIT_ASSERT(server.Cms.HasDataReadOnly);
-            UNIT_ASSERT_VALUES_EQUAL(server.Cms.DataReadOnly.load(), freeze);
+            UNIT_ASSERT_VALUES_EQUAL(server.Cms.DataReadOnly.load(), readOnly);
             UNIT_ASSERT(result.GetIssues().ToString().find("data_read_only") != std::string::npos);
         }
     }
 
-    Y_UNIT_TEST(LegacyAlterWithoutFreezeStillSucceeds) {
+    Y_UNIT_TEST(LegacyAlterWithoutDataReadOnlyStillSucceeds) {
         TServer server({.HasOperationId = false});
         const auto result = server.Alter(NYdb::NCms::TAlterDatabaseSettings().AlterAttributes({{"test", "value"}}));
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -163,20 +163,20 @@ Y_UNIT_TEST_SUITE(CmsDataReadOnlyClient) {
     }
 
     Y_UNIT_TEST(ReadOnlyAndReadWriteWithOperationIdSucceed) {
-        for (const bool freeze : {false, true}) {
+        for (const bool readOnly : {false, true}) {
             TServer server;
-            const auto result = server.Alter(NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(freeze));
+            const auto result = server.Alter(NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(readOnly));
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT(server.Cms.HasDataReadOnly);
-            UNIT_ASSERT_VALUES_EQUAL(server.Cms.DataReadOnly.load(), freeze);
+            UNIT_ASSERT_VALUES_EQUAL(server.Cms.DataReadOnly.load(), readOnly);
             UNIT_ASSERT_VALUES_EQUAL(server.Cms.OperationMode.load(), static_cast<int>(Ydb::Operations::OperationParams::SYNC));
         }
     }
 
     Y_UNIT_TEST(OperationTimeoutIsForwardedInSyncMode) {
-        for (const bool freeze : {false, true}) {
+        for (const bool readOnly : {false, true}) {
             TServer server;
-            const auto result = server.Alter(NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(freeze).OperationTimeout(TDuration::Seconds(1)));
+            const auto result = server.Alter(NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(readOnly).OperationTimeout(TDuration::Seconds(1)));
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(server.Cms.OperationMode.load(), static_cast<int>(Ydb::Operations::OperationParams::SYNC));
             UNIT_ASSERT_VALUES_EQUAL(server.Cms.OperationTimeoutSeconds.load(), 1);
@@ -205,12 +205,12 @@ Y_UNIT_TEST_SUITE(CmsDataReadOnlyClient) {
     }
 
     Y_UNIT_TEST(DataReadOnlyWithAttributesIsRejectedBeforeRpc) {
-        for (const bool freeze : {false, true}) {
+        for (const bool readOnly : {false, true}) {
             // An empty attribute value requests removal, so it also conflicts.
             for (const auto* value : {"value", ""}) {
                 TServer server({.HasOperationId = false});
                 const auto result = server.Alter(NYdb::NCms::TAlterDatabaseSettings()
-                    .DataReadOnly(freeze).AlterAttributes({{"test", value}}));
+                    .DataReadOnly(readOnly).AlterAttributes({{"test", value}}));
                 UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NYdb::EStatus::BAD_REQUEST);
                 UNIT_ASSERT(result.GetIssues().ToString().find("data_read_only cannot be combined") != std::string::npos);
                 UNIT_ASSERT_VALUES_EQUAL(server.Cms.Requests.load(), 0);
@@ -219,12 +219,12 @@ Y_UNIT_TEST_SUITE(CmsDataReadOnlyClient) {
         }
     }
 
-    Y_UNIT_TEST(UnsupportedFreezeOperationParametersAreRejectedBeforeRpc) {
-        for (const bool freeze : {false, true}) {
+    Y_UNIT_TEST(UnsupportedDataReadOnlyOperationParametersAreRejectedBeforeRpc) {
+        for (const bool readOnly : {false, true}) {
             for (const bool cancel : {false, true}) {
                 TServer server;
                 NYdb::NCms::TAlterDatabaseSettings settings;
-                settings.DataReadOnly(freeze);
+                settings.DataReadOnly(readOnly);
                 if (cancel) {
                     settings.CancelAfter(TDuration::Seconds(1));
                 } else {
@@ -240,31 +240,31 @@ Y_UNIT_TEST_SUITE(CmsDataReadOnlyClient) {
     }
 
     Y_UNIT_TEST(EmptyAttributesDoNotConflictWithDataReadOnly) {
-        for (const bool freeze : {false, true}) {
+        for (const bool readOnly : {false, true}) {
             TServer server;
             const auto result = server.Alter(NYdb::NCms::TAlterDatabaseSettings()
-                .DataReadOnly(freeze).AlterAttributes({}));
+                .DataReadOnly(readOnly).AlterAttributes({}));
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(server.Cms.Requests.load(), 1);
             UNIT_ASSERT(server.Cms.HasDataReadOnly);
-            UNIT_ASSERT_VALUES_EQUAL(server.Cms.DataReadOnly.load(), freeze);
+            UNIT_ASSERT_VALUES_EQUAL(server.Cms.DataReadOnly.load(), readOnly);
         }
     }
 
     Y_UNIT_TEST(OperationTimeoutBoundsPollingWithoutClientTimeout) {
-        for (const bool freeze : {false, true}) {
+        for (const bool readOnly : {false, true}) {
             TServer server({.Pending = true});
             server.Operations.Ready = false;
             NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(server.Endpoint).SetDatabase("/Root"));
             NYdb::NCms::TCmsClient client(driver, NYdb::TCommonClientSettings().DiscoveryMode(NYdb::EDiscoveryMode::Off));
             // Do not use TServer::Alter: its ClientTimeout would mask the bug.
             const auto result = client.AlterDatabase("/Root/Database",
-                NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(freeze).OperationTimeout(TDuration::Seconds(1)));
+                NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(readOnly).OperationTimeout(TDuration::Seconds(1)));
             const bool completed = result.Wait(TDuration::Seconds(5));
             // Stop pending polls before asserting so a regression cannot leave
             // an unbounded request running during test teardown.
             driver.Stop(true);
-            UNIT_ASSERT_C(completed, "OperationTimeout did not bound polling of the pending freeze operation");
+            UNIT_ASSERT_C(completed, "OperationTimeout did not bound polling of the pending read-only operation");
             const auto status = result.GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(status.GetStatus(), NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED,
                 status.GetIssues().ToString());

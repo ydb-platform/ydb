@@ -2118,10 +2118,10 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
                               Ydb::StatusIds::UNAUTHORIZED,
                               {{"hdd", 1}}, false);
 
-        for (const bool freeze : {false, true}) {
+        for (const bool readOnly : {false, true}) {
             auto request = MakeHolder<TEvConsole::TEvAlterTenantRequest>();
             request->Record.MutableRequest()->set_path(TENANT1_2_NAME);
-            request->Record.MutableRequest()->set_data_read_only(freeze);
+            request->Record.MutableRequest()->set_data_read_only(readOnly);
             request->Record.SetUserToken(NACLib::TUserToken("user1@builtin", {}).SerializeAsString());
             runtime.SendToConsole(request.Release());
             auto response = runtime.GrabEdgeEventRethrow<TEvConsole::TEvAlterTenantResponse>(runtime.Sender);

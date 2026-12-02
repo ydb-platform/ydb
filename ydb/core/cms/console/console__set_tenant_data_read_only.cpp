@@ -9,9 +9,9 @@ namespace NKikimr::NConsole {
 
     namespace {
 
-        class TDatabaseFreezeRequest: public TActorBootstrapped<TDatabaseFreezeRequest> {
+        class TDatabaseReadOnlyRequest: public TActorBootstrapped<TDatabaseReadOnlyRequest> {
             const TActorId Owner;
-            const NKikimrConsole::TDatabaseFreezeOperation Operation;
+            const NKikimrConsole::TDatabaseReadOnlyOperation Operation;
             ui64 SchemeShardId = 0;
             ui64 PathId = 0;
             TActorId Pipe;
@@ -49,7 +49,8 @@ namespace NKikimr::NConsole {
                 auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDatabaseFreeze>();
                 request->Record.SetPathId(PathId);
                 request->Record.SetEpoch(Operation.GetEpoch());
-                request->Record.SetFreeze(Operation.GetFreeze());
+                // Map the mode to the existing SchemeShard freeze protocol.
+                request->Record.SetFreeze(Operation.GetDataReadOnly());
                 NTabletPipe::SendData(SelfId(), Pipe, request.Release());
             }
 
@@ -119,7 +120,7 @@ namespace NKikimr::NConsole {
             }
 
         public:
-            TDatabaseFreezeRequest(TActorId owner, NKikimrConsole::TDatabaseFreezeOperation operation)
+            TDatabaseReadOnlyRequest(TActorId owner, NKikimrConsole::TDatabaseReadOnlyOperation operation)
                 : Owner(owner)
                 , Operation(std::move(operation))
             {
@@ -144,22 +145,22 @@ namespace NKikimr::NConsole {
 
     } // anonymous namespace
 
-    bool TTenantsManager::IsDatabaseFreezePending(TTenant::TPtr tenant) const {
-        auto it = DatabaseFreezeOperations.find(tenant->FreezeEpoch);
-        return it != DatabaseFreezeOperations.end() && !it->second.GetReady();
+    bool TTenantsManager::IsDatabaseReadOnlyPending(TTenant::TPtr tenant) const {
+        auto it = DatabaseReadOnlyOperations.find(tenant->DataReadOnlyEpoch);
+        return it != DatabaseReadOnlyOperations.end() && !it->second.GetReady();
     }
 
-    void TTenantsManager::IndexDatabaseFreezeOperation(const NKikimrConsole::TDatabaseFreezeOperation& operation) {
+    void TTenantsManager::IndexDatabaseReadOnlyOperation(const NKikimrConsole::TDatabaseReadOnlyOperation& operation) {
         if (!operation.GetIdempotencyKey() || !operation.GetDomainOwnerId() || !operation.GetDomainLocalPathId()) {
             return;
         }
         const auto key = std::make_pair(TDomainId(operation.GetDomainOwnerId(), operation.GetDomainLocalPathId()), operation.GetIdempotencyKey());
-        DatabaseFreezeIdempotencyKeys.emplace(key, operation.GetEpoch());
+        DatabaseReadOnlyIdempotencyKeys.emplace(key, operation.GetEpoch());
     }
 
-    void TTenantsManager::FillDatabaseFreezeOperation(ui64 epoch, Ydb::Operations::Operation& result) {
-        const auto& operation = DatabaseFreezeOperations.at(epoch);
-        result.set_id(NOperationId::ProtoToString(MakeOperationId(operation.GetPath(), epoch, TTenant::SET_FREEZE)));
+    void TTenantsManager::FillDatabaseReadOnlyOperation(ui64 epoch, Ydb::Operations::Operation& result) {
+        const auto& operation = DatabaseReadOnlyOperations.at(epoch);
+        result.set_id(NOperationId::ProtoToString(MakeOperationId(operation.GetPath(), epoch, TTenant::SET_DATA_READ_ONLY)));
         result.set_ready(operation.GetReady());
         if (operation.GetReady()) {
             result.set_status(static_cast<Ydb::StatusIds::StatusCode>(operation.GetStatus()));
@@ -168,41 +169,41 @@ namespace NKikimr::NConsole {
                 issue->set_message(operation.GetIssue());
                 issue->set_severity(NYql::TSeverityIds::S_ERROR);
             }
-        } else if (const auto progress = DatabaseFreezeProgress.find(epoch); progress != DatabaseFreezeProgress.end()) {
+        } else if (const auto progress = DatabaseReadOnlyProgress.find(epoch); progress != DatabaseReadOnlyProgress.end()) {
             result.mutable_metadata()->PackFrom(progress->second);
         }
     }
 
-    void TTenantsManager::NotifyDatabaseFreeze(ui64 epoch, const TActorContext& ctx) {
-        auto it = DatabaseFreezeSubscribers.find(epoch);
-        if (it == DatabaseFreezeSubscribers.end()) {
+    void TTenantsManager::NotifyDatabaseReadOnly(ui64 epoch, const TActorContext& ctx) {
+        auto it = DatabaseReadOnlySubscribers.find(epoch);
+        if (it == DatabaseReadOnlySubscribers.end()) {
             return;
         }
         for (const auto subscriber : it->second) {
             auto notification = MakeHolder<TEvConsole::TEvOperationCompletionNotification>();
-            FillDatabaseFreezeOperation(epoch, *notification->Record.MutableResponse()->mutable_operation());
+            FillDatabaseReadOnlyOperation(epoch, *notification->Record.MutableResponse()->mutable_operation());
             ctx.Send(subscriber, notification.Release());
         }
-        DatabaseFreezeSubscribers.erase(it);
+        DatabaseReadOnlySubscribers.erase(it);
     }
 
-    void TTenantsManager::StartDatabaseFreeze(ui64 epoch, const TActorContext& ctx) {
-        const auto& operation = DatabaseFreezeOperations.at(epoch);
-        if (!operation.GetReady() && !DatabaseFreezeWorkers.contains(epoch)) {
-            DatabaseFreezeWorkers[epoch] = ctx.Register(new TDatabaseFreezeRequest(SelfId(), operation));
+    void TTenantsManager::StartDatabaseReadOnly(ui64 epoch, const TActorContext& ctx) {
+        const auto& operation = DatabaseReadOnlyOperations.at(epoch);
+        if (!operation.GetReady() && !DatabaseReadOnlyWorkers.contains(epoch)) {
+            DatabaseReadOnlyWorkers[epoch] = ctx.Register(new TDatabaseReadOnlyRequest(SelfId(), operation));
         }
     }
 
-    class TTenantsManager::TTxFreezeTenant: public TTransactionBase<TTenantsManager> {
+    class TTenantsManager::TTxSetTenantDataReadOnly: public TTransactionBase<TTenantsManager> {
         TEvConsole::TEvAlterTenantRequest::TPtr Request;
         THolder<TEvConsole::TEvAlterTenantResponse> Response;
         ui64 Epoch = 0;
         ui64 CancelledEpoch = 0;
-        NKikimrConsole::TDatabaseFreezeOperation Cancelled;
+        NKikimrConsole::TDatabaseReadOnlyOperation Cancelled;
         bool Start = false;
 
     public:
-        TTxFreezeTenant(TTenantsManager* self, TEvConsole::TEvAlterTenantRequest::TPtr ev)
+        TTxSetTenantDataReadOnly(TTenantsManager* self, TEvConsole::TEvAlterTenantRequest::TPtr ev)
             : TBase(self)
             , Request(std::move(ev))
         {
@@ -245,6 +246,17 @@ namespace NKikimr::NConsole {
             if (request.operation_params().has_cancel_after() || request.operation_params().has_forget_after()) {
                 return fail(Ydb::StatusIds::UNSUPPORTED, "cancel_after and forget_after are not supported for data_read_only");
             }
+            // The C++ SDK carries its idempotency key in the operation's uid label.
+            const auto& labels = request.operation_params().labels();
+            const auto uid = labels.find("uid");
+            const TString uidKey = uid == labels.end() ? TString() : TString(uid->second);
+            const TString idempotencyKey = request.idempotency_key()
+                ? TString(request.idempotency_key())
+                : uidKey;
+            if (request.idempotency_key() && uidKey && idempotencyKey != uidKey) {
+                return fail(Ydb::StatusIds::BAD_REQUEST,
+                            "idempotency_key and operation_params.labels[uid] must match");
+            }
             auto tenant = Self->GetTenant(CanonizePath(request.path()));
             if (!tenant) {
                 return fail(Ydb::StatusIds::NOT_FOUND, "Database does not exist");
@@ -252,54 +264,54 @@ namespace NKikimr::NConsole {
             if (!tenant->IsRunning() || !tenant->HasSubDomainKey()) {
                 return fail(Ydb::StatusIds::UNAVAILABLE, "Database is not running");
             }
-            if (request.idempotency_key()) {
-                const auto key = std::make_pair(tenant->DomainId, TString(request.idempotency_key()));
-                if (const auto found = Self->DatabaseFreezeIdempotencyKeys.find(key); found != Self->DatabaseFreezeIdempotencyKeys.end()) {
-                    const auto& operation = Self->DatabaseFreezeOperations.at(found->second);
-                    if (operation.GetFreeze() != request.data_read_only()) {
+            if (idempotencyKey) {
+                const auto key = std::make_pair(tenant->DomainId, idempotencyKey);
+                if (const auto found = Self->DatabaseReadOnlyIdempotencyKeys.find(key); found != Self->DatabaseReadOnlyIdempotencyKeys.end()) {
+                    const auto& operation = Self->DatabaseReadOnlyOperations.at(found->second);
+                    if (operation.GetDataReadOnly() != request.data_read_only()) {
                         return fail(Ydb::StatusIds::BAD_REQUEST, "Idempotency key has a different data_read_only value");
                     }
-                    Self->FillDatabaseFreezeOperation(found->second, result);
+                    Self->FillDatabaseReadOnlyOperation(found->second, result);
                     return true;
                 }
             }
             if (request.generation() && request.generation() != tenant->Generation) {
                 return fail(Ydb::StatusIds::BAD_REQUEST, "Tenant generation does not match requested generation");
             }
-            if (Self->IsDatabaseFreezePending(tenant)
-                && Self->DatabaseFreezeOperations.at(tenant->FreezeEpoch).GetFreeze() == request.data_read_only())
+            if (Self->IsDatabaseReadOnlyPending(tenant)
+                && Self->DatabaseReadOnlyOperations.at(tenant->DataReadOnlyEpoch).GetDataReadOnly() == request.data_read_only())
             {
-                if (request.idempotency_key()) {
+                if (idempotencyKey) {
                     return fail(Ydb::StatusIds::UNAVAILABLE,
                                 "A data_read_only operation for this state is already in progress");
                 }
-                Self->FillDatabaseFreezeOperation(tenant->FreezeEpoch, result);
+                Self->FillDatabaseReadOnlyOperation(tenant->DataReadOnlyEpoch, result);
                 return true;
             }
 
             NIceDb::TNiceDb db(txc.DB);
-            if (Self->IsDatabaseFreezePending(tenant)) {
-                CancelledEpoch = tenant->FreezeEpoch;
-                Cancelled.CopyFrom(Self->DatabaseFreezeOperations.at(CancelledEpoch));
+            if (Self->IsDatabaseReadOnlyPending(tenant)) {
+                CancelledEpoch = tenant->DataReadOnlyEpoch;
+                Cancelled.CopyFrom(Self->DatabaseReadOnlyOperations.at(CancelledEpoch));
                 Cancelled.SetReady(true);
                 Cancelled.SetStatus(Ydb::StatusIds::CANCELLED);
                 Cancelled.SetIssue("Superseded by another data_read_only request");
-                db.Table<Schema::DatabaseFreezeOperations>().Key(CancelledEpoch).Update<Schema::DatabaseFreezeOperations::State>(Cancelled.SerializeAsString());
+                db.Table<Schema::DatabaseReadOnlyOperations>().Key(CancelledEpoch).Update<Schema::DatabaseReadOnlyOperations::State>(Cancelled.SerializeAsString());
             }
-            Epoch = Self->NextDatabaseFreezeEpoch++;
-            Y_ENSURE(Epoch && Self->NextDatabaseFreezeEpoch);
-            auto& operation = Self->DatabaseFreezeOperations[Epoch];
+            Epoch = Self->NextDatabaseReadOnlyEpoch++;
+            Y_ENSURE(Epoch && Self->NextDatabaseReadOnlyEpoch);
+            auto& operation = Self->DatabaseReadOnlyOperations[Epoch];
             operation.SetPath(tenant->Path);
             operation.SetDomainOwnerId(tenant->DomainId.OwnerId);
             operation.SetDomainLocalPathId(tenant->DomainId.LocalPathId);
             operation.SetEpoch(Epoch);
-            operation.SetFreeze(request.data_read_only());
-            operation.SetIdempotencyKey(request.idempotency_key());
-            db.Table<Schema::DatabaseFreezeOperations>().Key(Epoch).Update<Schema::DatabaseFreezeOperations::State>(operation.SerializeAsString());
-            tenant->FreezeEpoch = Epoch;
+            operation.SetDataReadOnly(request.data_read_only());
+            operation.SetIdempotencyKey(idempotencyKey);
+            db.Table<Schema::DatabaseReadOnlyOperations>().Key(Epoch).Update<Schema::DatabaseReadOnlyOperations::State>(operation.SerializeAsString());
+            tenant->DataReadOnlyEpoch = Epoch;
             Self->DbUpdateTenantGeneration(tenant, tenant->Generation + 1, txc, ctx);
             ++tenant->Generation;
-            Self->FillDatabaseFreezeOperation(Epoch, result);
+            Self->FillDatabaseReadOnlyOperation(Epoch, result);
             Start = true;
             return true;
         }
@@ -309,33 +321,33 @@ namespace NKikimr::NConsole {
             if (CancelledEpoch) {
                 // GetOperation reads this map directly, so publish cancellation
                 // only after its result has been committed.
-                Self->DatabaseFreezeOperations.at(CancelledEpoch).CopyFrom(Cancelled);
-                auto it = Self->DatabaseFreezeWorkers.find(CancelledEpoch);
-                if (it != Self->DatabaseFreezeWorkers.end()) {
+                Self->DatabaseReadOnlyOperations.at(CancelledEpoch).CopyFrom(Cancelled);
+                auto it = Self->DatabaseReadOnlyWorkers.find(CancelledEpoch);
+                if (it != Self->DatabaseReadOnlyWorkers.end()) {
                     ctx.Send(it->second, new TEvents::TEvPoisonPill);
-                    Self->DatabaseFreezeWorkers.erase(it);
+                    Self->DatabaseReadOnlyWorkers.erase(it);
                 }
-                Self->DatabaseFreezeProgress.erase(CancelledEpoch);
-                Self->NotifyDatabaseFreeze(CancelledEpoch, ctx);
+                Self->DatabaseReadOnlyProgress.erase(CancelledEpoch);
+                Self->NotifyDatabaseReadOnly(CancelledEpoch, ctx);
             }
             if (Start) {
-                Self->IndexDatabaseFreezeOperation(Self->DatabaseFreezeOperations.at(Epoch));
-                Self->StartDatabaseFreeze(Epoch, ctx);
+                Self->IndexDatabaseReadOnlyOperation(Self->DatabaseReadOnlyOperations.at(Epoch));
+                Self->StartDatabaseReadOnly(Epoch, ctx);
             }
             ctx.Send(Request->Sender, Response.Release(), 0, Request->Cookie);
             Self->TxProcessor->TxCompleted(this, ctx);
         }
     };
 
-    class TTenantsManager::TTxFreezeTenantDone: public TTransactionBase<TTenantsManager> {
+    class TTenantsManager::TTxSetTenantDataReadOnlyDone: public TTransactionBase<TTenantsManager> {
         const ui64 Epoch;
         const ui32 Status;
         const TString Issue;
-        NKikimrConsole::TDatabaseFreezeOperation Completed;
+        NKikimrConsole::TDatabaseReadOnlyOperation Completed;
         bool Changed = false;
 
     public:
-        TTxFreezeTenantDone(TTenantsManager* self, ui64 epoch, ui32 status, TString issue)
+        TTxSetTenantDataReadOnlyDone(TTenantsManager* self, ui64 epoch, ui32 status, TString issue)
             : TBase(self)
             , Epoch(epoch)
             , Status(status)
@@ -344,13 +356,13 @@ namespace NKikimr::NConsole {
         }
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
-            const auto& operation = Self->DatabaseFreezeOperations.at(Epoch);
+            const auto& operation = Self->DatabaseReadOnlyOperations.at(Epoch);
             if (!operation.GetReady()) {
                 Completed.CopyFrom(operation);
                 Completed.SetReady(true);
                 Completed.SetStatus(Status);
                 Completed.SetIssue(Issue);
-                NIceDb::TNiceDb(txc.DB).Table<Schema::DatabaseFreezeOperations>().Key(Epoch).Update<Schema::DatabaseFreezeOperations::State>(Completed.SerializeAsString());
+                NIceDb::TNiceDb(txc.DB).Table<Schema::DatabaseReadOnlyOperations>().Key(Epoch).Update<Schema::DatabaseReadOnlyOperations::State>(Completed.SerializeAsString());
                 Changed = true;
             }
             return true;
@@ -358,43 +370,40 @@ namespace NKikimr::NConsole {
 
         void Complete(const TActorContext& executorCtx) override {
             const auto ctx = executorCtx.MakeFor(Self->SelfId());
-            if (Changed && !Self->DatabaseFreezeOperations.at(Epoch).GetReady()) {
-                Self->DatabaseFreezeOperations.at(Epoch).CopyFrom(Completed);
+            if (Changed && !Self->DatabaseReadOnlyOperations.at(Epoch).GetReady()) {
+                Self->DatabaseReadOnlyOperations.at(Epoch).CopyFrom(Completed);
             }
-            Self->DatabaseFreezeWorkers.erase(Epoch);
-            Self->DatabaseFreezeProgress.erase(Epoch);
-            Self->NotifyDatabaseFreeze(Epoch, ctx);
+            Self->DatabaseReadOnlyWorkers.erase(Epoch);
+            Self->DatabaseReadOnlyProgress.erase(Epoch);
+            Self->NotifyDatabaseReadOnly(Epoch, ctx);
             Self->TxProcessor->TxCompleted(this, ctx);
         }
     };
 
-    ITransaction* TTenantsManager::CreateTxFreezeTenant(TEvConsole::TEvAlterTenantRequest::TPtr& ev) {
-        return new TTxFreezeTenant(this, ev);
+    ITransaction* TTenantsManager::CreateTxSetTenantDataReadOnly(TEvConsole::TEvAlterTenantRequest::TPtr& ev) {
+        return new TTxSetTenantDataReadOnly(this, ev);
     }
 
-    ITransaction* TTenantsManager::CreateTxFreezeTenantDone(ui64 epoch, ui32 status, const TString& issue) {
-        return new TTxFreezeTenantDone(this, epoch, status, issue);
+    ITransaction* TTenantsManager::CreateTxSetTenantDataReadOnlyDone(ui64 epoch, ui32 status, const TString& issue) {
+        return new TTxSetTenantDataReadOnlyDone(this, epoch, status, issue);
     }
 
     void TTenantsManager::Handle(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx) {
         const auto epoch = ev->Get()->Record.GetEpoch();
-        auto worker = DatabaseFreezeWorkers.find(epoch);
-        if (worker == DatabaseFreezeWorkers.end() || worker->second != ev->Sender
-            || DatabaseFreezeOperations.at(epoch).GetReady())
+        auto worker = DatabaseReadOnlyWorkers.find(epoch);
+        if (worker == DatabaseReadOnlyWorkers.end() || worker->second != ev->Sender
+            || DatabaseReadOnlyOperations.at(epoch).GetReady())
         {
             return;
         }
         const auto& result = ev->Get()->Record;
         if (result.GetReady()) {
-            TxProcessor->ProcessTx(CreateTxFreezeTenantDone(epoch, result.GetStatus(), result.GetIssue()), ctx);
+            TxProcessor->ProcessTx(CreateTxSetTenantDataReadOnlyDone(epoch, result.GetStatus(), result.GetIssue()), ctx);
         } else {
             // Progress is disposable. Persist only the final result, and rebuild
             // diagnostics from SchemeShard after a Console restart.
-            auto& progress = DatabaseFreezeProgress[epoch];
+            auto& progress = DatabaseReadOnlyProgress[epoch];
             progress.set_details(result.GetIssue());
-            const auto now = ctx.Now();
-            progress.mutable_update_time()->set_seconds(now.Seconds());
-            progress.mutable_update_time()->set_nanos((now.MicroSeconds() % 1000000) * 1000);
         }
     }
 

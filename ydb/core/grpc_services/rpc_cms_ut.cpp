@@ -33,15 +33,14 @@ namespace NKikimr::NGRpcService {
 
     namespace {
 
-        const TString Database = "/Root/FrozenDatabase";
+        const TString Database = "/Root/ReadOnlyDatabase";
 
         TString ProgressText(const Ydb::Operations::Operation& operation) {
             if (!operation.has_metadata()) {
                 return {};
             }
             Ydb::Cms::DatabaseReadOnlyMetadata metadata;
-            UNIT_ASSERT_C(operation.metadata().UnpackTo(&metadata), "Unexpected freeze metadata: " << operation.DebugString());
-            UNIT_ASSERT(metadata.has_update_time());
+            UNIT_ASSERT_C(operation.metadata().UnpackTo(&metadata), "Unexpected read-only metadata: " << operation.DebugString());
             return metadata.details();
         }
 
@@ -139,12 +138,12 @@ namespace NKikimr::NGRpcService {
                 });
             }
 
-            Ydb::Operations::Operation Freeze(bool freeze,
-                                              Ydb::Operations::OperationParams::OperationMode mode = Ydb::Operations::OperationParams::ASYNC,
-                                              const TString& key = {})
+            Ydb::Operations::Operation SetDataReadOnly(bool readOnly,
+                                                       Ydb::Operations::OperationParams::OperationMode mode = Ydb::Operations::OperationParams::ASYNC,
+                                                       const TString& key = {})
             {
                 Ydb::Cms::AlterDatabaseRequest request;
-                request.set_data_read_only(freeze);
+                request.set_data_read_only(readOnly);
                 request.set_idempotency_key(key);
                 request.mutable_operation_params()->set_operation_mode(mode);
                 return Alter(std::move(request));
@@ -183,13 +182,13 @@ namespace NKikimr::NGRpcService {
                     result = Get(id);
                     if (result.ready()) {
                         if (result.status() != Ydb::StatusIds::SUCCESS) {
-                            Cerr << "Database freeze operation: " << result.ShortDebugString() << Endl;
+                            Cerr << "Database read-only operation: " << result.ShortDebugString() << Endl;
                         }
                         return result;
                     }
                     Runtime.SimulateSleep(TDuration::MilliSeconds(100));
                 }
-                UNIT_FAIL("CMS database freeze operation did not finish: " << result.DebugString());
+                UNIT_FAIL("CMS database read-only operation did not finish: " << result.DebugString());
                 return result;
             }
 
@@ -204,7 +203,7 @@ namespace NKikimr::NGRpcService {
                     }
                     Runtime.SimulateSleep(TDuration::MilliSeconds(100));
                 }
-                UNIT_FAIL("No public freeze progress containing '" << expected << "': " << operation.DebugString());
+                UNIT_FAIL("No public read-only progress containing '" << expected << "': " << operation.DebugString());
                 return {};
             }
 
@@ -305,8 +304,8 @@ namespace NKikimr::NGRpcService {
 
     } // anonymous namespace
 
-    Y_UNIT_TEST_SUITE(CmsDatabaseFreeze) {
-        Y_UNIT_TEST(SdkPreservesFreezePresence) {
+    Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
+        Y_UNIT_TEST(SdkPreservesDataReadOnlyPresence) {
             Ydb::Cms::AlterDatabaseRequest request;
             NYdb::NCms::TAlterDatabaseSettings().SerializeTo(request);
             UNIT_ASSERT(!request.has_data_read_only());
@@ -323,7 +322,7 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT(!request.data_read_only());
         }
 
-        Y_UNIT_TEST(OperationWaitsForTopicAckAndThawRestoresWrites) {
+        Y_UNIT_TEST(OperationWaitsForTopicAckAndDisablingReadOnlyRestoresWrites) {
             TEnv env;
             const auto [shards, tableId] = env.CreateTable(true);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteResponse> ack(env.Runtime);
@@ -338,38 +337,38 @@ namespace NKikimr::NGRpcService {
                     sealed.insert(result.GetTabletId());
                 }
             });
-            const auto freeze = env.Freeze(true);
-            UNIT_ASSERT(!freeze.id().empty());
-            UNIT_ASSERT(!freeze.ready());
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
+            const auto readOnly = env.SetDataReadOnly(true);
+            UNIT_ASSERT(!readOnly.id().empty());
+            UNIT_ASSERT(!readOnly.ready());
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
 
             // Observe installation on every shard rather than relying on elapsed time.
             env.Runtime.WaitFor("all shards sealed", [&] { return sealed.size() == shards.size(); });
             auto rejected = env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);");
             UNIT_ASSERT(!rejected.IsSuccess());
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
             auto read = env.Write("SELECT * FROM `Table`;");
             UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
 
             ack.Stop().Unblock();
-            const auto done = env.Wait(freeze.id());
+            const auto done = env.Wait(readOnly.id());
             UNIT_ASSERT_VALUES_EQUAL_C(done.status(), Ydb::StatusIds::SUCCESS, done.DebugString());
             UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, shards, tableId), "key = 1, value = 10\n");
             auto reader = env.Reader();
             env.ExpectChange(reader, 1, 10);
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             const auto after = env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);");
             UNIT_ASSERT_C(after.IsSuccess(), after.GetIssues().ToString());
             env.ExpectChange(reader, 2, 20);
             env.Kikimr.RunCall([&] { return reader->Close(TDuration::Seconds(5)); });
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
-        Y_UNIT_TEST(FreezeIsExclusiveIncludingFalse) {
+        Y_UNIT_TEST(DataReadOnlyIsExclusiveIncludingFalse) {
             TEnv env;
             const auto* descriptor = Ydb::Cms::AlterDatabaseRequest::descriptor();
-            for (const bool freeze : {false, true}) {
+            for (const bool readOnly : {false, true}) {
                 for (int i = 0; i < descriptor->field_count(); ++i) {
                     const auto* field = descriptor->field(i);
                     if (field->number() == 1 || field->number() == 7 || field->number() == 8 || field->number() == 10 || field->number() == 15)
@@ -377,7 +376,7 @@ namespace NKikimr::NGRpcService {
                         continue;
                     }
                     Ydb::Cms::AlterDatabaseRequest request;
-                    request.set_data_read_only(freeze);
+                    request.set_data_read_only(readOnly);
                     const auto* reflection = request.GetReflection();
                     UNIT_ASSERT_C(field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE, field->full_name());
                     if (field->is_repeated()) {
@@ -390,30 +389,30 @@ namespace NKikimr::NGRpcService {
                     UNIT_ASSERT_VALUES_EQUAL_C(result.status(), Ydb::StatusIds::BAD_REQUEST, field->name());
                 }
                 Ydb::Cms::AlterDatabaseRequest request;
-                request.set_data_read_only(freeze);
+                request.set_data_read_only(readOnly);
                 request.GetReflection()->MutableUnknownFields(&request)->AddVarint(100, 1);
                 UNIT_ASSERT_VALUES_EQUAL(env.Alter(std::move(request)).status(), Ydb::StatusIds::BAD_REQUEST);
             }
         }
 
-        Y_UNIT_TEST(InvalidDatabaseGenerationAndOperationParametersDoNotFreeze) {
+        Y_UNIT_TEST(InvalidDatabaseGenerationAndOperationParametersDoNotChangeDataReadOnly) {
             TEnv env;
             env.CreateTable();
-            for (const bool freeze : {false, true}) {
+            for (const bool readOnly : {false, true}) {
                 Ydb::Cms::AlterDatabaseRequest missing;
                 missing.set_path("/Root/DoesNotExist");
-                missing.set_data_read_only(freeze);
+                missing.set_data_read_only(readOnly);
                 UNIT_ASSERT_VALUES_EQUAL(env.Alter(std::move(missing)).status(), Ydb::StatusIds::NOT_FOUND);
 
                 Ydb::Cms::AlterDatabaseRequest stale;
-                stale.set_data_read_only(freeze);
+                stale.set_data_read_only(readOnly);
                 stale.set_generation(Max<ui64>());
                 UNIT_ASSERT_VALUES_EQUAL(env.Alter(std::move(stale)).status(), Ydb::StatusIds::BAD_REQUEST);
 
                 for (const auto mode : {Ydb::Operations::OperationParams::SYNC, Ydb::Operations::OperationParams::ASYNC}) {
                     for (const bool cancel : {false, true}) {
                         Ydb::Cms::AlterDatabaseRequest request;
-                        request.set_data_read_only(freeze);
+                        request.set_data_read_only(readOnly);
                         auto* params = request.mutable_operation_params();
                         params->set_operation_mode(mode);
                         if (cancel) {
@@ -436,9 +435,9 @@ namespace NKikimr::NGRpcService {
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
             env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
-            const auto freeze = env.Freeze(true);
-            UNIT_ASSERT(!freeze.ready());
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(true).id(), freeze.id());
+            const auto readOnly = env.SetDataReadOnly(true);
+            UNIT_ASSERT(!readOnly.ready());
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true).id(), readOnly.id());
 
             Ydb::Cms::AlterDatabaseRequest attributes;
             (*attributes.mutable_alter_attributes())["blocked"] = "value";
@@ -458,28 +457,28 @@ namespace NKikimr::NGRpcService {
             };
             UNIT_ASSERT_VALUES_EQUAL(remove().status(), Ydb::StatusIds::UNAVAILABLE);
             delivery.Stop().Unblock();
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(remove().status(), Ydb::StatusIds::PRECONDITION_FAILED);
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
         }
 
-        Y_UNIT_TEST(LegacyConsoleSuccessDoesNotAcknowledgeFreeze) {
+        Y_UNIT_TEST(LegacyConsoleSuccessDoesNotAcknowledgeDataReadOnly) {
             TEnv env;
-            for (const bool freeze : {false, true}) {
+            for (const bool readOnly : {false, true}) {
                 auto legacy = env.Runtime.AddObserver<NConsole::TEvConsole::TEvAlterTenantResponse>([](auto& ev) {
                     auto* operation = ev->Get()->Record.MutableResponse()->mutable_operation();
                     operation->set_ready(true);
                     operation->set_status(Ydb::StatusIds::SUCCESS);
                     operation->clear_id();
                 });
-                const auto result = env.Freeze(freeze);
+                const auto result = env.SetDataReadOnly(readOnly);
                 UNIT_ASSERT(result.ready());
                 UNIT_ASSERT_VALUES_EQUAL(result.status(), Ydb::StatusIds::UNSUPPORTED);
             }
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
         Y_UNIT_TEST(SyncTimeoutDoesNotCancelDurableOperation) {
@@ -496,25 +495,25 @@ namespace NKikimr::NGRpcService {
             params->mutable_operation_timeout()->set_seconds(1);
             const auto timedOut = env.Alter(std::move(request));
             UNIT_ASSERT_VALUES_EQUAL(timedOut.status(), Ydb::StatusIds::TIMEOUT);
-            const auto operation = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "timeout");
+            const auto operation = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "timeout");
             UNIT_ASSERT(!operation.id().empty());
             UNIT_ASSERT(!operation.ready());
             delivery.Stop().Unblock();
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
-        Y_UNIT_TEST(SdkOperationTimeoutDoesNotCancelDurableFreeze) {
+        Y_UNIT_TEST(SdkOperationTimeoutDoesNotCancelDurableReadOnlyOperation) {
             TEnv env;
             env.CreateTable(true);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
             env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
 
-            // The SDK has no idempotency-key setting. Start a keyed operation
-            // through the public API; the SDK must join this same pending freeze.
-            const auto operation = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "sdk-timeout");
+            // Start an explicitly keyed operation through the public API;
+            // the unkeyed SDK request must join this same pending read-only.
+            const auto operation = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "sdk-timeout");
             UNIT_ASSERT(!operation.id().empty());
             UNIT_ASSERT(!env.Get(operation.id()).ready());
             TString sdkOperationId;
@@ -550,25 +549,25 @@ namespace NKikimr::NGRpcService {
             });
             observer.Remove();
             UNIT_ASSERT_VALUES_EQUAL(sdkOperationId, operation.id());
-            UNIT_ASSERT_C(completed, "SDK freeze ignored OperationTimeout(1s): future is still pending after 10s without ClientTimeout");
+            UNIT_ASSERT_C(completed, "SDK read-only ignored OperationTimeout(1s): future is still pending after 10s without ClientTimeout");
             const auto timedOut = result.GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(timedOut.GetStatus(), NYdb::EStatus::TIMEOUT, timedOut.GetIssues().ToString());
 
             // Timeout finishes only the SDK wait. The original operation and
             // its idempotency key must survive while CDC delivery is blocked.
             UNIT_ASSERT(!env.Get(operation.id()).ready());
-            const auto pending = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "sdk-timeout");
+            const auto pending = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "sdk-timeout");
             UNIT_ASSERT_VALUES_EQUAL(pending.id(), operation.id());
             UNIT_ASSERT(!pending.ready());
             delivery.Stop().Unblock();
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
-            const auto repeated = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "sdk-timeout");
+            const auto repeated = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "sdk-timeout");
             UNIT_ASSERT_VALUES_EQUAL(repeated.id(), operation.id());
             UNIT_ASSERT(repeated.ready());
             UNIT_ASSERT_VALUES_EQUAL(repeated.status(), Ydb::StatusIds::SUCCESS);
 
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
         Y_UNIT_TEST(PendingMetadataReportsAcceptedSchemaWork) {
@@ -579,19 +578,19 @@ namespace NKikimr::NGRpcService {
             });
             const auto txId = AsyncAlterAddExtraColumn(env.Server, Database, "Table");
             env.Runtime.WaitFor("accepted schema operation awaiting DataShard", [&] { return !schema.empty(); });
-            const auto freeze = env.Freeze(true);
-            const auto progress = env.WaitProgress(freeze.id(), "previously accepted schema operations");
+            const auto readOnly = env.SetDataReadOnly(true);
+            const auto progress = env.WaitProgress(readOnly.id(), "previously accepted schema operations");
             UNIT_ASSERT_STRING_CONTAINS(progress, "previously accepted schema operations");
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
 
             schema.Stop().Unblock();
             auto notification = MakeHolder<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion>();
             notification->Record.SetTxId(txId);
             env.Runtime.SendToPipe(env.TableSchemeShard, env.Sender, notification.Release(), 0, GetPipeConfigWithRetries());
             env.Runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(env.Sender);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
         Y_UNIT_TEST(PendingMetadataReportsCdcWaitAndRecoversAfterConsoleRestart) {
@@ -611,9 +610,9 @@ namespace NKikimr::NGRpcService {
                     response.SetIssue("Test topic acknowledgement is held");
                 }
             });
-            const auto freeze = env.Freeze(true);
+            const auto readOnly = env.SetDataReadOnly(true);
             auto checkProgress = [&] {
-                const auto progress = env.WaitProgress(freeze.id(), "Test topic acknowledgement is held");
+                const auto progress = env.WaitProgress(readOnly.id(), "Test topic acknowledgement is held");
                 UNIT_ASSERT_STRING_CONTAINS(progress, "DRAIN_CDC");
                 UNIT_ASSERT(pendingShard);
                 UNIT_ASSERT_STRING_CONTAINS(progress, ToString(pendingShard));
@@ -621,7 +620,7 @@ namespace NKikimr::NGRpcService {
                 // has replied at FENCE_WRITES before the worker reaches DRAIN_CDC.
                 UNIT_ASSERT_C(participants.size() >= shards.size(), progress);
                 UNIT_ASSERT_STRING_CONTAINS(progress, TStringBuilder() << "of " << participants.size() << " DataShards");
-                UNIT_ASSERT(!env.Get(freeze.id()).ready());
+                UNIT_ASSERT(!env.Get(readOnly.id()).ready());
             };
             checkProgress();
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
@@ -629,12 +628,12 @@ namespace NKikimr::NGRpcService {
 
             issues.Remove();
             delivery.Stop().Unblock();
-            const auto completed = env.Wait(freeze.id());
+            const auto completed = env.Wait(readOnly.id());
             UNIT_ASSERT_VALUES_EQUAL(completed.status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(completed.issues_size(), 0);
             UNIT_ASSERT(!completed.has_metadata());
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
         Y_UNIT_TEST(SupersededWorkerCannotOverwritePendingMetadata) {
@@ -652,8 +651,8 @@ namespace NKikimr::NGRpcService {
             TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> cdc(env.Runtime, [](const auto& ev) {
                 return ev->Get()->Record.GetStage() == NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC;
             });
-            const auto freeze = env.Freeze(true);
-            env.WaitProgress(freeze.id(), "DRAIN_CDC");
+            const auto readOnly = env.SetDataReadOnly(true);
+            env.WaitProgress(readOnly.id(), "DRAIN_CDC");
             TBlockEvents<NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult> progress(env.Runtime, [&](const auto& ev) {
                 return oldWorker && ev->Sender == oldWorker && !ev->Get()->Record.GetReady()
                     && ev->Get()->Record.GetIssue().Contains("DRAIN_CDC");
@@ -662,9 +661,9 @@ namespace NKikimr::NGRpcService {
             TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> open(env.Runtime, [](const auto& ev) {
                 return ev->Get()->Record.GetStage() == NKikimrTxDataShard::TDatabaseFreezeState::OPEN;
             });
-            const auto thaw = env.Freeze(false);
-            env.Runtime.WaitFor("pending thaw acknowledgement", [&] { return !open.empty(); });
-            env.WaitProgress(thaw.id(), "OPEN");
+            const auto readWrite = env.SetDataReadOnly(false);
+            env.Runtime.WaitFor("pending read-write acknowledgement", [&] { return !open.empty(); });
+            env.WaitProgress(readWrite.id(), "OPEN");
             UNIT_ASSERT(newWorker);
             // Fresh progress must not hide an incorrectly accepted stale update.
             TBlockEvents<NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult> freshProgress(env.Runtime, [&](const auto& ev) {
@@ -679,164 +678,164 @@ namespace NKikimr::NGRpcService {
             env.Runtime.Send(new IEventHandle(progress.front()->GetRecipientRewrite(), oldWorker, stale.Release()));
             progress.Stop().Unblock();
             env.Runtime.SimulateSleep(TDuration::Seconds(1));
-            const auto pending = env.Get(thaw.id());
+            const auto pending = env.Get(readWrite.id());
             UNIT_ASSERT(!pending.ready());
             const auto text = ProgressText(pending);
             UNIT_ASSERT_STRING_CONTAINS(text, "OPEN");
             UNIT_ASSERT(!text.Contains("Obsolete"));
             UNIT_ASSERT(!text.Contains("DRAIN_CDC"));
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::CANCELLED);
 
             open.Stop().Unblock();
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             freshProgress.Stop().Unblock();
             cdc.Stop().Unblock();
             env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
-            const auto completed = env.Get(thaw.id());
+            const auto completed = env.Get(readWrite.id());
             UNIT_ASSERT(completed.ready());
             UNIT_ASSERT_VALUES_EQUAL(completed.status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(!completed.has_metadata());
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::CANCELLED);
         }
 
         Y_UNIT_TEST(HistoricalIdempotencyKeysSurviveConsoleRestart) {
             TEnv env;
             env.CreateTable();
             struct TRecorded {
-                bool Freeze;
+                bool DataReadOnly;
                 TString Key;
                 TString Id;
             };
             TVector<TRecorded> history;
             for (ui32 cycle = 0; cycle < 3; ++cycle) {
-                for (const bool freeze : {true, false}) {
-                    const TString key = TStringBuilder() << "history-" << cycle << "-" << freeze;
-                    const auto operation = env.Freeze(freeze, Ydb::Operations::OperationParams::ASYNC, key);
+                for (const bool readOnly : {true, false}) {
+                    const TString key = TStringBuilder() << "history-" << cycle << "-" << readOnly;
+                    const auto operation = env.SetDataReadOnly(readOnly, Ydb::Operations::OperationParams::ASYNC, key);
                     UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
-                    history.push_back({freeze, key, operation.id()});
+                    history.push_back({readOnly, key, operation.id()});
                 }
             }
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
             for (const auto& item : history) {
-                const auto repeated = env.Freeze(item.Freeze, Ydb::Operations::OperationParams::ASYNC, item.Key);
+                const auto repeated = env.SetDataReadOnly(item.DataReadOnly, Ydb::Operations::OperationParams::ASYNC, item.Key);
                 UNIT_ASSERT_VALUES_EQUAL(repeated.id(), item.Id);
                 UNIT_ASSERT(repeated.ready());
                 UNIT_ASSERT_VALUES_EQUAL(repeated.status(), Ydb::StatusIds::SUCCESS);
-                const auto conflict = env.Freeze(!item.Freeze, Ydb::Operations::OperationParams::ASYNC, item.Key);
+                const auto conflict = env.SetDataReadOnly(!item.DataReadOnly, Ydb::Operations::OperationParams::ASYNC, item.Key);
                 UNIT_ASSERT(conflict.ready());
                 UNIT_ASSERT_VALUES_EQUAL(conflict.status(), Ydb::StatusIds::BAD_REQUEST);
             }
-            // Replaying a historical freeze must not install a new fence.
+            // Replaying a historical read-only must not install a new fence.
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            const auto active = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "active-freeze");
+            const auto active = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "active-read-only");
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(active.id()).status(), Ydb::StatusIds::SUCCESS);
-            const auto& oldThaw = history[1];
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, oldThaw.Key).id(), oldThaw.Id);
+            const auto& oldReadWrite = history[1];
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, oldReadWrite.Key).id(), oldReadWrite.Id);
             UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
-            const auto thaw = env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "active-thaw");
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "active-read-write");
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
-        Y_UNIT_TEST(CancelledFreezeIdempotencyKeySurvivesConsoleRestart) {
+        Y_UNIT_TEST(CancelledDataReadOnlyIdempotencyKeySurvivesConsoleRestart) {
             TEnv env;
             env.CreateTable();
             TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> cdc(env.Runtime, [](const auto& ev) {
                 return ev->Get()->Record.GetStage() == NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC;
             });
-            const auto freeze = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "cancelled-key");
+            const auto readOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "cancelled-key");
             env.Runtime.WaitFor("pending CDC acknowledgement", [&] { return !cdc.empty(); });
-            const auto rejected = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "cancelling-thaw");
+            const auto rejected = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "cancelling-read-write");
             UNIT_ASSERT(rejected.ready());
             UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::UNAVAILABLE, rejected.DebugString());
             UNIT_ASSERT(rejected.id().empty());
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
-            // A rejected request must not reserve its key: it can be used for thaw.
-            const auto thaw = env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "cancelling-thaw");
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
+            // A rejected request must not reserve its key: it can be used for read-write.
+            const auto readWrite = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "cancelling-read-write");
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             cdc.Stop().Unblock();
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
-            const auto repeated = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "cancelled-key");
-            UNIT_ASSERT_VALUES_EQUAL(repeated.id(), freeze.id());
+            const auto repeated = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "cancelled-key");
+            UNIT_ASSERT_VALUES_EQUAL(repeated.id(), readOnly.id());
             UNIT_ASSERT(repeated.ready());
             UNIT_ASSERT_VALUES_EQUAL(repeated.status(), Ydb::StatusIds::CANCELLED);
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "cancelled-key").status(), Ydb::StatusIds::BAD_REQUEST);
-            const auto repeatedThaw = env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "cancelling-thaw");
-            UNIT_ASSERT_VALUES_EQUAL(repeatedThaw.id(), thaw.id());
-            UNIT_ASSERT(repeatedThaw.ready());
-            UNIT_ASSERT_VALUES_EQUAL(repeatedThaw.status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "cancelled-key").status(), Ydb::StatusIds::BAD_REQUEST);
+            const auto repeatedReadWrite = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "cancelling-read-write");
+            UNIT_ASSERT_VALUES_EQUAL(repeatedReadWrite.id(), readWrite.id());
+            UNIT_ASSERT(repeatedReadWrite.ready());
+            UNIT_ASSERT_VALUES_EQUAL(repeatedReadWrite.status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
         }
 
         Y_UNIT_TEST(DifferentDatabasesHaveIndependentIdempotencyKeys) {
             TEnv env(2);
-            const TString otherDatabase = "/Root/OtherFrozenDatabase";
+            const TString otherDatabase = "/Root/OtherReadOnlyDatabase";
             env.CreateDatabase(otherDatabase, "hdd2");
-            auto freezeOther = [&](bool freeze, const TString& key) {
+            auto setOtherDataReadOnly = [&](bool readOnly, const TString& key) {
                 Ydb::Cms::AlterDatabaseRequest request;
                 request.set_path(otherDatabase);
-                request.set_data_read_only(freeze);
+                request.set_data_read_only(readOnly);
                 request.set_idempotency_key(key);
                 request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::ASYNC);
                 return env.Alter(std::move(request));
             };
-            const auto first = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "shared-key");
-            const auto second = freezeOther(true, "shared-key");
+            const auto first = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "shared-key");
+            const auto second = setOtherDataReadOnly(true, "shared-key");
             UNIT_ASSERT(first.id() != second.id());
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(first.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(second.id()).status(), Ydb::StatusIds::SUCCESS);
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "shared-key").id(), first.id());
-            UNIT_ASSERT_VALUES_EQUAL(freezeOther(true, "shared-key").id(), second.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "shared-key").status(), Ydb::StatusIds::BAD_REQUEST);
-            UNIT_ASSERT_VALUES_EQUAL(freezeOther(false, "shared-key").status(), Ydb::StatusIds::BAD_REQUEST);
-            const auto thawFirst = env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "shared-thaw-key");
-            const auto thawSecond = freezeOther(false, "shared-thaw-key");
-            UNIT_ASSERT(thawFirst.id() != thawSecond.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thawFirst.id()).status(), Ydb::StatusIds::SUCCESS);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thawSecond.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "shared-key").id(), first.id());
+            UNIT_ASSERT_VALUES_EQUAL(setOtherDataReadOnly(true, "shared-key").id(), second.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "shared-key").status(), Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_VALUES_EQUAL(setOtherDataReadOnly(false, "shared-key").status(), Ydb::StatusIds::BAD_REQUEST);
+            const auto readWriteFirst = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "shared-read-write-key");
+            const auto readWriteSecond = setOtherDataReadOnly(false, "shared-read-write-key");
+            UNIT_ASSERT(readWriteFirst.id() != readWriteSecond.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWriteFirst.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWriteSecond.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
         Y_UNIT_TEST(RecreatedDatabaseHasIndependentIdempotencyKeys) {
             TEnv env;
-            const auto oldFreeze = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "incarnation-key");
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(oldFreeze.id()).status(), Ydb::StatusIds::SUCCESS);
-            const auto oldThaw = env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "incarnation-thaw-key");
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(oldThaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto oldDataReadOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "incarnation-key");
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(oldDataReadOnly.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto oldReadWrite = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "incarnation-read-write-key");
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(oldReadWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             const auto removal = env.Remove();
             UNIT_ASSERT(!removal.id().empty());
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(removal.id()).status(), Ydb::StatusIds::SUCCESS);
             env.Tenants.Stop(Database);
             env.CreateDatabase(Database);
-            const auto newFreeze = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "incarnation-key");
-            UNIT_ASSERT(!newFreeze.id().empty());
-            UNIT_ASSERT(newFreeze.id() != oldFreeze.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(newFreeze.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto newDataReadOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "incarnation-key");
+            UNIT_ASSERT(!newDataReadOnly.id().empty());
+            UNIT_ASSERT(newDataReadOnly.id() != oldDataReadOnly.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(newDataReadOnly.id()).status(), Ydb::StatusIds::SUCCESS);
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "incarnation-key").id(), newFreeze.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(oldFreeze.id()).status(), Ydb::StatusIds::SUCCESS);
-            const auto newThaw = env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "incarnation-thaw-key");
-            UNIT_ASSERT(newThaw.id() != oldThaw.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(newThaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "incarnation-key").id(), newDataReadOnly.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(oldDataReadOnly.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto newReadWrite = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "incarnation-read-write-key");
+            UNIT_ASSERT(newReadWrite.id() != oldReadWrite.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(newReadWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
         Y_UNIT_TEST(IdempotencyAndOperationHistorySurviveConsoleRestart) {
             TEnv env;
             env.CreateTable();
-            const auto first = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "freeze-key");
+            const auto first = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "read-only-key");
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(first.id()).status(), Ydb::StatusIds::SUCCESS);
-            const auto repeat = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "freeze-key");
+            const auto repeat = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "read-only-key");
             UNIT_ASSERT_VALUES_EQUAL(repeat.id(), first.id());
-            const auto conflict = env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "freeze-key");
+            const auto conflict = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "read-only-key");
             UNIT_ASSERT_VALUES_EQUAL(conflict.status(), Ydb::StatusIds::BAD_REQUEST);
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
             const auto old = env.Get(first.id());
             UNIT_ASSERT(old.ready());
             UNIT_ASSERT_VALUES_EQUAL(old.status(), Ydb::StatusIds::SUCCESS);
         }
 
-        Y_UNIT_TEST(FreezeAfterFailedRemovalSurvivesConsoleRestart) {
+        Y_UNIT_TEST(DataReadOnlyAfterFailedRemovalSurvivesConsoleRestart) {
             TEnv env;
             env.CreateTable(true);
             {
@@ -865,15 +864,15 @@ namespace NKikimr::NGRpcService {
                 UNIT_ASSERT_VALUES_EQUAL(failedRemovals, 1);
             }
 
-            // Keep freeze pending across the reboot. Blocking the write itself
+            // Keep read-only pending across the reboot. Blocking the write itself
             // ensures that a topic cannot acknowledge it during recovery.
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
             env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
-            const auto freeze = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "after-failed-removal");
-            UNIT_ASSERT(!freeze.id().empty());
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "after-failed-removal").id(), freeze.id());
+            const auto readOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "after-failed-removal");
+            UNIT_ASSERT(!readOnly.id().empty());
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "after-failed-removal").id(), readOnly.id());
 
             auto checkPendingGuards = [&] {
                 Ydb::Cms::AlterDatabaseRequest attributes;
@@ -886,40 +885,40 @@ namespace NKikimr::NGRpcService {
             // Removal failure resets TxId only in memory. After reboot the
             // persisted removal TxId must not change the database's identity.
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
-            const auto repeated = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "after-failed-removal");
-            UNIT_ASSERT_VALUES_EQUAL_C(repeated.id(), freeze.id(), "Console must recover the same freeze operation after a failed removal");
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
+            const auto repeated = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "after-failed-removal");
+            UNIT_ASSERT_VALUES_EQUAL_C(repeated.id(), readOnly.id(), "Console must recover the same read-only operation after a failed removal");
             UNIT_ASSERT(!repeated.ready());
             checkPendingGuards();
 
             delivery.Stop().Unblock();
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
 
-            // A completed freeze must also remain associated with the tenant:
-            // Console must reject removal until an explicit thaw succeeds.
+            // A completed read-only must also remain associated with the tenant:
+            // Console must reject removal until an explicit read-write succeeds.
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
-            const auto completed = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "after-failed-removal");
-            UNIT_ASSERT_VALUES_EQUAL(completed.id(), freeze.id());
+            const auto completed = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "after-failed-removal");
+            UNIT_ASSERT_VALUES_EQUAL(completed.id(), readOnly.id());
             UNIT_ASSERT(completed.ready());
             UNIT_ASSERT_VALUES_EQUAL(completed.status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(env.Remove().status(), Ydb::StatusIds::PRECONDITION_FAILED);
             UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
 
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
         }
 
         Y_UNIT_TEST(SyncWaitsForApplication) {
             TEnv env;
             const auto [shards, tableId] = env.CreateTable();
-            const auto operation = env.Freeze(true, Ydb::Operations::OperationParams::SYNC);
+            const auto operation = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::SYNC);
             UNIT_ASSERT(operation.ready());
             UNIT_ASSERT(!operation.id().empty());
             UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, shards, tableId), "");
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(false, Ydb::Operations::OperationParams::SYNC).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, Ydb::Operations::OperationParams::SYNC).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
         }
 
@@ -927,15 +926,15 @@ namespace NKikimr::NGRpcService {
             TEnv env;
             env.CreateTable(true, true);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteResponse> ack(env.Runtime);
-            const auto operation = env.Freeze(true);
+            const auto operation = env.SetDataReadOnly(true);
             env.Runtime.WaitFor("resolved writes to multiple topic partitions", [&] { return ack.size() >= 2; });
             UNIT_ASSERT(!env.Get(operation.id()).ready());
             ack.Unblock(ack.size() - 1);
             UNIT_ASSERT(!env.Get(operation.id()).ready());
             ack.Stop().Unblock();
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             // Force a distributed write after the final resolved version.
             const auto resumed = env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10), (2147483648, 20);");
             UNIT_ASSERT_C(resumed.IsSuccess(), resumed.GetIssues().ToString());
@@ -947,8 +946,8 @@ namespace NKikimr::NGRpcService {
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
             env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
-            const auto freeze = env.Freeze(true);
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
+            const auto readOnly = env.SetDataReadOnly(true);
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
 
             TBlockEvents<TEvBlobStorage::TEvPut> commits(env.Runtime, [](const auto& ev) {
                 return ev->Get()->Id.TabletID() == MakeConsoleID() && ev->Get()->Id.Channel() == 0;
@@ -958,35 +957,35 @@ namespace NKikimr::NGRpcService {
             request.set_path(Database);
             request.set_data_read_only(false);
             request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::ASYNC);
-            auto thawFuture = NRpcService::DoLocalRpc<TAlter>(std::move(request), "", "", env.Runtime.GetActorSystem(0));
+            auto readWriteFuture = NRpcService::DoLocalRpc<TAlter>(std::move(request), "", "", env.Runtime.GetActorSystem(0));
             env.Runtime.WaitFor("Console cancellation awaiting commit", [&] { return !commits.empty(); });
-            UNIT_ASSERT(!thawFuture.IsReady());
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
+            UNIT_ASSERT(!readWriteFuture.IsReady());
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
 
             commits.Stop().Unblock();
-            const auto thaw = env.Runtime.WaitFuture(thawFuture).operation();
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::CANCELLED);
+            const auto readWrite = env.Runtime.WaitFuture(readWriteFuture).operation();
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::CANCELLED);
             delivery.Stop().Unblock();
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::CANCELLED);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
         }
 
-        Y_UNIT_TEST(ThawCancelsPendingDrainAndIgnoresLateAcknowledgements) {
+        Y_UNIT_TEST(DisablingReadOnlyCancelsPendingDrainAndIgnoresLateAcknowledgements) {
             TEnv env;
             env.CreateTable(true);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteResponse> ack(env.Runtime);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
             env.Runtime.WaitFor("unconfirmed CDC write", [&] { return !ack.empty(); });
-            const auto freeze = env.Freeze(true);
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::CANCELLED);
+            const auto readOnly = env.SetDataReadOnly(true);
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::CANCELLED);
             ack.Stop().Unblock();
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::CANCELLED);
         }
 
         Y_UNIT_TEST(PendingOperationSurvivesConsoleSchemeShardAndDataShardRestarts) {
@@ -998,27 +997,27 @@ namespace NKikimr::NGRpcService {
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteResponse> ack(env.Runtime);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
             env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
-            const auto freeze = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "restart");
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
+            const auto readOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "restart");
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
             RebootTablet(env.Runtime, tableId.PathId.OwnerId, env.Sender);
             for (const auto shard : shards) {
                 RebootTablet(env.Runtime, shard, env.Sender);
             }
-            const auto retried = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "restart");
-            UNIT_ASSERT_VALUES_EQUAL(retried.id(), freeze.id());
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
+            const auto retried = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "restart");
+            UNIT_ASSERT_VALUES_EQUAL(retried.id(), readOnly.id());
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
             delivery.Stop().Unblock();
             env.Runtime.WaitFor("replayed CDC write acknowledgement", [&] { return !ack.empty(); });
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
             ack.Stop().Unblock();
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
             auto reader = env.Reader();
             env.ExpectChange(reader, 1, 10);
             env.Kikimr.RunCall([&] { return reader->Close(TDuration::Seconds(5)); });
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
         }
 
@@ -1031,10 +1030,10 @@ namespace NKikimr::NGRpcService {
             });
             env.AddStream(false, true);
             env.Runtime.WaitFor("initial scan completion", [&] { return !scans.empty(); });
-            const auto freeze = env.Freeze(true);
-            UNIT_ASSERT(!env.Get(freeze.id()).ready());
+            const auto readOnly = env.SetDataReadOnly(true);
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
             scans.Stop().Unblock();
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
             auto reader = env.Reader();
             env.ExpectChange(reader, 1, 10);
             env.Kikimr.RunCall([&] { return reader->Close(TDuration::Seconds(5)); });
@@ -1047,29 +1046,29 @@ namespace NKikimr::NGRpcService {
             const auto altered = env.Alter(std::move(attributes));
             UNIT_ASSERT(altered.ready());
             UNIT_ASSERT_VALUES_EQUAL(altered.status(), Ydb::StatusIds::SUCCESS);
-            const auto freeze = env.Freeze(true);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readOnly = env.SetDataReadOnly(true);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
-        Y_UNIT_TEST(SchemaChangesAreBlockedUntilThaw) {
+        Y_UNIT_TEST(SchemaChangesAreBlockedUntilWritesResume) {
             TEnv env;
             env.CreateTable();
-            const auto freeze = env.Freeze(true);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readOnly = env.SetDataReadOnly(true);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(!env.Scheme("CREATE TABLE Other (key Uint32, PRIMARY KEY (key));").IsSuccess());
             UNIT_ASSERT(!env.Scheme("DROP TABLE `Table`;").IsSuccess());
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(env.Scheme("CREATE TABLE Other (key Uint32, PRIMARY KEY (key));").IsSuccess());
         }
 
-        Y_UNIT_TEST(FailedThawKeepsSchemaFencedUntilSuccessfulRetry) {
+        Y_UNIT_TEST(FailedReadWriteTransitionKeepsSchemaFencedUntilSuccessfulRetry) {
             TEnv env;
             env.CreateTable();
-            const auto freeze = env.Freeze(true);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readOnly = env.SetDataReadOnly(true);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
             bool failOnce = true;
             auto observer = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([&](auto& ev) {
                 auto& result = ev->Get()->Record;
@@ -1077,14 +1076,14 @@ namespace NKikimr::NGRpcService {
                 {
                     failOnce = false;
                     result.SetStatus(Ydb::StatusIds::UNAVAILABLE);
-                    result.SetIssue("Injected thaw failure");
+                    result.SetIssue("Injected read-write failure");
                 }
             });
-            const auto failed = env.Freeze(false);
+            const auto failed = env.SetDataReadOnly(false);
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(failed.id()).status(), Ydb::StatusIds::UNAVAILABLE);
             UNIT_ASSERT(!env.Scheme("CREATE TABLE Other (key Uint32, PRIMARY KEY (key));").IsSuccess());
             Ydb::Cms::AlterDatabaseRequest attributes;
-            (*attributes.mutable_alter_attributes())["after-thaw"] = "value";
+            (*attributes.mutable_alter_attributes())["after-read-write"] = "value";
             const auto generation = env.DatabaseStatus().generation();
             for (const bool reboot : {false, true}) {
                 if (reboot) {
@@ -1093,43 +1092,43 @@ namespace NKikimr::NGRpcService {
                 UNIT_ASSERT_VALUES_EQUAL(env.Alter(attributes).status(), Ydb::StatusIds::PRECONDITION_FAILED);
                 const auto state = env.DatabaseStatus();
                 UNIT_ASSERT_VALUES_EQUAL(state.generation(), generation);
-                UNIT_ASSERT(!state.attributes().contains("after-thaw"));
+                UNIT_ASSERT(!state.attributes().contains("after-read-write"));
             }
             observer.Remove();
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(env.Scheme("CREATE TABLE Other (key Uint32, PRIMARY KEY (key));").IsSuccess());
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10), (2147483648, 20);").IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(env.Alter(attributes).status(), Ydb::StatusIds::SUCCESS);
-            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().attributes().at("after-thaw"), "value");
+            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().attributes().at("after-read-write"), "value");
         }
 
-        Y_UNIT_TEST(UnsupportedColumnTableDoesNotFreezeRowTables) {
+        Y_UNIT_TEST(UnsupportedColumnTableDoesNotBlockRowTableWrites) {
             TEnv env;
             env.CreateTable();
             const auto column = env.Scheme("CREATE TABLE ColumnTable (key Uint64 NOT NULL, PRIMARY KEY (key)) WITH (STORE = COLUMN);");
             UNIT_ASSERT_C(column.IsSuccess(), column.GetIssues().ToString());
-            const auto freeze = env.Freeze(true);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::UNSUPPORTED);
+            const auto readOnly = env.SetDataReadOnly(true);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::UNSUPPORTED);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
             Ydb::Cms::AlterDatabaseRequest attributes;
-            (*attributes.mutable_alter_attributes())["after-thaw"] = "value";
+            (*attributes.mutable_alter_attributes())["after-read-write"] = "value";
             UNIT_ASSERT_VALUES_EQUAL(env.Alter(attributes).status(), Ydb::StatusIds::PRECONDITION_FAILED);
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(env.Alter(attributes).status(), Ydb::StatusIds::SUCCESS);
         }
 
-        Y_UNIT_TEST(FrozenDatabaseRejectsQuotaChangesUntilThaw) {
+        Y_UNIT_TEST(ReadOnlyDatabaseRejectsQuotaChangesUntilWritesResume) {
             for (const bool externalSubdomain : {false, true}) {
                 TEnv env(1, externalSubdomain);
                 env.CreateTable();
                 UNIT_ASSERT_VALUES_EQUAL(env.TableSchemeShard == Tests::SchemeRoot, !externalSubdomain);
-                const auto freeze = env.Freeze(true);
-                UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
+                const auto readOnly = env.SetDataReadOnly(true);
+                UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
 
                 Ydb::Cms::AlterDatabaseRequest quotas;
-                quotas.set_idempotency_key("quota-after-thaw");
+                quotas.set_idempotency_key("quota-after-read-write");
                 quotas.mutable_database_quotas()->set_data_size_hard_quota(1ULL << 40);
                 quotas.mutable_database_quotas()->set_data_size_soft_quota(1ULL << 39);
                 auto* bucket = quotas.mutable_schema_operation_quotas()->add_leaky_bucket_quotas();
@@ -1160,8 +1159,8 @@ namespace NKikimr::NGRpcService {
                         initialDomain.GetDeclaredSchemeQuotas().SerializeAsString());
                 }
 
-                const auto thaw = env.Freeze(false);
-                UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+                const auto readWrite = env.SetDataReadOnly(false);
+                UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
                 const auto generation = env.DatabaseStatus().generation();
                 const auto accepted = env.Alter(quotas);
                 UNIT_ASSERT_VALUES_EQUAL_C(accepted.status(), Ydb::StatusIds::SUCCESS, accepted.DebugString());
@@ -1197,102 +1196,257 @@ namespace NKikimr::NGRpcService {
             }
         }
 
-        Y_UNIT_TEST(PendingFreezeRejectsNewIdempotencyKey) {
+        Y_UNIT_TEST(PendingReadOnlyTransitionRejectsNewIdempotencyKey) {
             TEnv env;
             env.CreateTable(true);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
             env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
-            const auto freeze = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "pending-freeze");
-            UNIT_ASSERT(!freeze.id().empty());
-            UNIT_ASSERT(!freeze.ready());
-            env.WaitProgress(freeze.id(), "DRAIN_CDC");
+            const auto readOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "pending-read-only");
+            UNIT_ASSERT(!readOnly.id().empty());
+            UNIT_ASSERT(!readOnly.ready());
+            env.WaitProgress(readOnly.id(), "DRAIN_CDC");
             const auto generation = env.DatabaseStatus().generation();
 
             for (const bool reboot : {false, true}) {
                 if (reboot) {
                     RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
-                    env.WaitProgress(freeze.id(), "DRAIN_CDC");
+                    env.WaitProgress(readOnly.id(), "DRAIN_CDC");
                 }
-                const auto repeated = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "pending-freeze");
-                UNIT_ASSERT_VALUES_EQUAL(repeated.id(), freeze.id());
+                const auto repeated = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "pending-read-only");
+                UNIT_ASSERT_VALUES_EQUAL(repeated.id(), readOnly.id());
                 UNIT_ASSERT(!repeated.ready());
-                const auto unkeyed = env.Freeze(true);
-                UNIT_ASSERT_VALUES_EQUAL(unkeyed.id(), freeze.id());
+                const auto unkeyed = env.SetDataReadOnly(true);
+                UNIT_ASSERT_VALUES_EQUAL(unkeyed.id(), readOnly.id());
                 UNIT_ASSERT(!unkeyed.ready());
 
-                const auto rejected = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "next-freeze");
+                const auto rejected = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "next-read-only");
                 UNIT_ASSERT_C(rejected.ready(), rejected.DebugString());
                 UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::UNAVAILABLE, rejected.DebugString());
                 UNIT_ASSERT(rejected.id().empty());
                 UNIT_ASSERT_VALUES_EQUAL(rejected.issues_size(), 1);
                 UNIT_ASSERT_STRING_CONTAINS(rejected.issues(0).message(), "already in progress");
-                UNIT_ASSERT(!env.Get(freeze.id()).ready());
+                UNIT_ASSERT(!env.Get(readOnly.id()).ready());
                 UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
             }
 
             delivery.Stop().Unblock();
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
             // Reuse the rejected key after completion: a new epoch must be accepted.
-            const auto next = env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "next-freeze");
+            const auto next = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "next-read-only");
             UNIT_ASSERT(!next.id().empty());
-            UNIT_ASSERT(next.id() != freeze.id());
+            UNIT_ASSERT(next.id() != readOnly.id());
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(next.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "next-freeze").id(), next.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(true, Ydb::Operations::OperationParams::ASYNC, "pending-freeze").id(), freeze.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "next-read-only").id(), next.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "pending-read-only").id(), readOnly.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
-            const auto thaw = env.Freeze(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
-        Y_UNIT_TEST(PendingThawRejectsNewIdempotencyKey) {
+        Y_UNIT_TEST(PendingReadWriteTransitionRejectsNewIdempotencyKey) {
             TEnv env;
             env.CreateTable();
-            const auto freeze = env.Freeze(true);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(freeze.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readOnly = env.SetDataReadOnly(true);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
             TBlockEvents<TEvDataShard::TEvDatabaseFreeze> open(env.Runtime, [](const auto& ev) {
                 return ev->Get()->Record.GetStage() == NKikimrTxDataShard::TDatabaseFreezeState::OPEN;
             });
-            const auto thaw = env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "pending-thaw");
-            UNIT_ASSERT(!thaw.id().empty());
-            UNIT_ASSERT(!thaw.ready());
-            env.Runtime.WaitFor("pending DataShard thaw", [&] { return !open.empty(); });
+            const auto readWrite = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "pending-read-write");
+            UNIT_ASSERT(!readWrite.id().empty());
+            UNIT_ASSERT(!readWrite.ready());
+            env.Runtime.WaitFor("pending DataShard read-write", [&] { return !open.empty(); });
             const auto generation = env.DatabaseStatus().generation();
 
             for (const bool reboot : {false, true}) {
                 if (reboot) {
                     RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
                 }
-                const auto repeated = env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "pending-thaw");
-                UNIT_ASSERT_VALUES_EQUAL(repeated.id(), thaw.id());
+                const auto repeated = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "pending-read-write");
+                UNIT_ASSERT_VALUES_EQUAL(repeated.id(), readWrite.id());
                 UNIT_ASSERT(!repeated.ready());
-                const auto unkeyed = env.Freeze(false);
-                UNIT_ASSERT_VALUES_EQUAL(unkeyed.id(), thaw.id());
+                const auto unkeyed = env.SetDataReadOnly(false);
+                UNIT_ASSERT_VALUES_EQUAL(unkeyed.id(), readWrite.id());
                 UNIT_ASSERT(!unkeyed.ready());
 
-                const auto rejected = env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "next-thaw");
+                const auto rejected = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "next-read-write");
                 UNIT_ASSERT_C(rejected.ready(), rejected.DebugString());
                 UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::UNAVAILABLE, rejected.DebugString());
                 UNIT_ASSERT(rejected.id().empty());
-                UNIT_ASSERT(!env.Get(thaw.id()).ready());
+                UNIT_ASSERT(!env.Get(readWrite.id()).ready());
                 UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
             }
 
             open.Stop().Unblock();
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            const auto next = env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "next-thaw");
+            const auto next = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "next-read-write");
             UNIT_ASSERT(!next.id().empty());
-            UNIT_ASSERT(next.id() != thaw.id());
+            UNIT_ASSERT(next.id() != readWrite.id());
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(next.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "next-thaw").id(), next.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Freeze(false, Ydb::Operations::OperationParams::ASYNC, "pending-thaw").id(), thaw.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(thaw.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "next-read-write").id(), next.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "pending-read-write").id(), readWrite.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
         }
-    } // Y_UNIT_TEST_SUITE(CmsDatabaseFreeze)
+
+        Y_UNIT_TEST(SdkUidRetryAfterWritesResumeDoesNotChangeMode) {
+            TEnv env;
+            env.CreateTable();
+            NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(env.Kikimr.GetEndpoint()).SetDatabase("/Root"));
+            NYdb::NCms::TCmsClient client(driver, NYdb::TCommonClientSettings().DiscoveryMode(NYdb::EDiscoveryMode::Off));
+            TString sdkOperationId;
+            auto observer = env.Runtime.AddObserver<NConsole::TEvConsole::TEvAlterTenantResponse>([&](auto& ev) {
+                sdkOperationId = ev->Get()->Record.GetResponse().operation().id();
+            });
+            auto alter = [&](bool readOnly, const char* uid) {
+                sdkOperationId.clear();
+                return env.Kikimr.RunCall([&] {
+                    return client.AlterDatabase(Database, NYdb::NCms::TAlterDatabaseSettings()
+                        .DataReadOnly(readOnly).AddLabel("uid", uid).ClientTimeout(TDuration::Seconds(10))).GetValueSync();
+                });
+            };
+
+            const auto readOnly = alter(true, "sdk-read-only");
+            UNIT_ASSERT_C(readOnly.IsSuccess(), readOnly.GetIssues().ToString());
+            const TString readOnlyId = sdkOperationId;
+            UNIT_ASSERT(!readOnlyId.empty());
+            UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
+            const auto readWrite = alter(false, "sdk-read-write");
+            UNIT_ASSERT_C(readWrite.IsSuccess(), readWrite.GetIssues().ToString());
+            const TString readWriteId = sdkOperationId;
+            UNIT_ASSERT(!readWriteId.empty());
+            UNIT_ASSERT(readWriteId != readOnlyId);
+            const auto generation = env.DatabaseStatus().generation();
+
+            for (const bool reboot : {false, true}) {
+                if (reboot) {
+                    RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+                }
+                // A caller that lost the first response retries its original
+                // SDK request after another operation has already restored writes.
+                const auto repeated = alter(true, "sdk-read-only");
+                UNIT_ASSERT_C(repeated.IsSuccess(), repeated.GetIssues().ToString());
+                UNIT_ASSERT_VALUES_EQUAL(sdkOperationId, readOnlyId);
+                const auto conflict = alter(false, "sdk-read-only");
+                UNIT_ASSERT_VALUES_EQUAL_C(conflict.GetStatus(), NYdb::EStatus::BAD_REQUEST, conflict.GetIssues().ToString());
+                UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "sdk-read-only").id(), readOnlyId);
+                UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "sdk-read-write").id(), readWriteId);
+                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
+                UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
+            }
+            env.Kikimr.RunCall([&] {
+                driver.Stop(true);
+                return true;
+            });
+        }
+
+        Y_UNIT_TEST(UidAndExplicitIdempotencyKeysMustAgree) {
+            TEnv env;
+            env.CreateTable();
+            const auto initialGeneration = env.DatabaseStatus().generation();
+            Ydb::Cms::AlterDatabaseRequest request;
+            request.set_idempotency_key("explicit-key");
+            request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::ASYNC);
+            (*request.mutable_operation_params()->mutable_labels())["uid"] = "different-key";
+            for (const bool readOnly : {true, false}) {
+                request.set_data_read_only(readOnly);
+                const auto rejected = env.Alter(request);
+                UNIT_ASSERT_C(rejected.ready(), rejected.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::BAD_REQUEST, rejected.DebugString());
+                UNIT_ASSERT(rejected.id().empty());
+                UNIT_ASSERT_VALUES_EQUAL(rejected.issues_size(), 1);
+                UNIT_ASSERT_STRING_CONTAINS(rejected.issues(0).message(), "must match");
+                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), initialGeneration);
+                UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
+            }
+
+            request.set_data_read_only(true);
+            (*request.mutable_operation_params()->mutable_labels())["uid"] = "explicit-key";
+            const auto readOnly = env.Alter(request);
+            UNIT_ASSERT(!readOnly.id().empty());
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto readWrite = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "explicit-read-write");
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto generation = env.DatabaseStatus().generation();
+            for (const bool reboot : {false, true}) {
+                if (reboot) {
+                    RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+                }
+                const auto both = env.Alter(request);
+                UNIT_ASSERT(both.ready());
+                UNIT_ASSERT_VALUES_EQUAL(both.status(), Ydb::StatusIds::SUCCESS);
+                UNIT_ASSERT_VALUES_EQUAL(both.id(), readOnly.id());
+                auto uidOnly = request;
+                uidOnly.clear_idempotency_key();
+                const auto fromUid = env.Alter(uidOnly);
+                UNIT_ASSERT_VALUES_EQUAL(fromUid.id(), readOnly.id());
+                (*uidOnly.mutable_operation_params()->mutable_labels())["uid"] = "explicit-read-write";
+                uidOnly.set_data_read_only(false);
+                UNIT_ASSERT_VALUES_EQUAL(env.Alter(uidOnly).id(), readWrite.id());
+                auto explicitOnly = request;
+                // An empty uid is absent, just like an empty idempotency_key.
+                (*explicitOnly.mutable_operation_params()->mutable_labels())["uid"] = "";
+                UNIT_ASSERT_VALUES_EQUAL(env.Alter(explicitOnly).id(), readOnly.id());
+                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
+                UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
+            }
+        }
+
+        Y_UNIT_TEST(PendingModeTransitionsUseUidIdempotencyKeys) {
+            TEnv env;
+            env.CreateTable();
+            for (const bool readOnly : {true, false}) {
+                const auto stage = readOnly ? NKikimrTxDataShard::TDatabaseFreezeState::FENCE_WRITES
+                                            : NKikimrTxDataShard::TDatabaseFreezeState::OPEN;
+                TBlockEvents<TEvDataShard::TEvDatabaseFreeze> held(env.Runtime, [stage](const auto& ev) {
+                    return ev->Get()->Record.GetStage() == stage;
+                });
+                const TString uid = readOnly ? "pending-read-only-uid" : "pending-read-write-uid";
+                Ydb::Cms::AlterDatabaseRequest request;
+                request.set_data_read_only(readOnly);
+                request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::ASYNC);
+                (*request.mutable_operation_params()->mutable_labels())["uid"] = uid;
+                const auto pending = env.Alter(request);
+                UNIT_ASSERT(!pending.id().empty());
+                UNIT_ASSERT(!pending.ready());
+                env.Runtime.WaitFor("held DataShard mode transition", [&] { return !held.empty(); });
+                const auto generation = env.DatabaseStatus().generation();
+
+                for (const bool reboot : {false, true}) {
+                    if (reboot) {
+                        RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+                    }
+                    const auto repeated = env.Alter(request);
+                    UNIT_ASSERT_VALUES_EQUAL(repeated.id(), pending.id());
+                    UNIT_ASSERT(!repeated.ready());
+                    UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(readOnly).id(), pending.id());
+                    UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(readOnly, Ydb::Operations::OperationParams::ASYNC, uid).id(), pending.id());
+
+                    auto other = request;
+                    (*other.mutable_operation_params()->mutable_labels())["uid"] = "new-uid";
+                    const auto rejected = env.Alter(other);
+                    UNIT_ASSERT(rejected.ready());
+                    UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::UNAVAILABLE, rejected.DebugString());
+                    UNIT_ASSERT(rejected.id().empty());
+                    other = request;
+                    other.set_idempotency_key("different-key");
+                    UNIT_ASSERT_VALUES_EQUAL(env.Alter(other).status(), Ydb::StatusIds::BAD_REQUEST);
+                    other = request;
+                    other.set_data_read_only(!readOnly);
+                    UNIT_ASSERT_VALUES_EQUAL(env.Alter(other).status(), Ydb::StatusIds::BAD_REQUEST);
+                    UNIT_ASSERT(!env.Get(pending.id()).ready());
+                    UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
+                }
+                held.Stop().Unblock();
+                UNIT_ASSERT_VALUES_EQUAL(env.Wait(pending.id()).status(), Ydb::StatusIds::SUCCESS);
+                const auto write = env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);");
+                UNIT_ASSERT_VALUES_EQUAL_C(write.IsSuccess(), !readOnly, write.GetIssues().ToString());
+            }
+        }
+    } // Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly)
 
 } // namespace NKikimr::NGRpcService

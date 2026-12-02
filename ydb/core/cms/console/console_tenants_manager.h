@@ -471,7 +471,7 @@ public:
         enum EAction {
             CREATE = 1,
             REMOVE,
-            SET_FREEZE,
+            SET_DATA_READ_ONLY,
         };
 
         TTenant(const TString &path,
@@ -488,7 +488,7 @@ public:
         bool IsCreating() const;
         bool IsRemoving() const;
         bool IsRunning() const;
-        ui64 FreezeEpoch = 0;
+        ui64 DataReadOnlyEpoch = 0;
         bool HasPoolsToCreate() const;
         bool HasPoolsToDelete() const;
         bool HasSubDomainKey() const;
@@ -751,15 +751,15 @@ public:
 
 public:
     class TTxAlterTenant;
-    class TTxFreezeTenant;
-    class TTxFreezeTenantDone;
-    ITransaction* CreateTxFreezeTenant(TEvConsole::TEvAlterTenantRequest::TPtr& ev);
-    ITransaction* CreateTxFreezeTenantDone(ui64 epoch, ui32 status, const TString& issue);
-    void StartDatabaseFreeze(ui64 epoch, const TActorContext& ctx);
-    void IndexDatabaseFreezeOperation(const NKikimrConsole::TDatabaseFreezeOperation& operation);
-    void FillDatabaseFreezeOperation(ui64 epoch, Ydb::Operations::Operation& result);
-    void NotifyDatabaseFreeze(ui64 epoch, const TActorContext& ctx);
-    bool IsDatabaseFreezePending(TTenant::TPtr tenant) const;
+    class TTxSetTenantDataReadOnly;
+    class TTxSetTenantDataReadOnlyDone;
+    ITransaction* CreateTxSetTenantDataReadOnly(TEvConsole::TEvAlterTenantRequest::TPtr& ev);
+    ITransaction* CreateTxSetTenantDataReadOnlyDone(ui64 epoch, ui32 status, const TString& issue);
+    void StartDatabaseReadOnly(ui64 epoch, const TActorContext& ctx);
+    void IndexDatabaseReadOnlyOperation(const NKikimrConsole::TDatabaseReadOnlyOperation& operation);
+    void FillDatabaseReadOnlyOperation(ui64 epoch, Ydb::Operations::Operation& result);
+    void NotifyDatabaseReadOnly(ui64 epoch, const TActorContext& ctx);
+    bool IsDatabaseReadOnlyPending(TTenant::TPtr tenant) const;
     void Handle(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
     class TTxCreateTenant;
     class TTxRemoveComputationalUnits;
@@ -1085,12 +1085,12 @@ private:
     THashMap<TString, TTenant::TPtr> Tenants;
     THashMap<TDomainId, TString> TenantIdToName;
     THashMap<TString, TRemovedTenant> RemovedTenants;
-    ui64 NextDatabaseFreezeEpoch = 1;
-    THashMap<ui64, NKikimrConsole::TDatabaseFreezeOperation> DatabaseFreezeOperations;
-    THashMap<std::pair<TDomainId, TString>, ui64> DatabaseFreezeIdempotencyKeys;
-    THashMap<ui64, Ydb::Cms::DatabaseReadOnlyMetadata> DatabaseFreezeProgress;
-    THashMap<ui64, TActorId> DatabaseFreezeWorkers;
-    THashMap<ui64, TVector<TActorId>> DatabaseFreezeSubscribers;
+    ui64 NextDatabaseReadOnlyEpoch = 1;
+    THashMap<ui64, NKikimrConsole::TDatabaseReadOnlyOperation> DatabaseReadOnlyOperations;
+    THashMap<std::pair<TDomainId, TString>, ui64> DatabaseReadOnlyIdempotencyKeys;
+    THashMap<ui64, Ydb::Cms::DatabaseReadOnlyMetadata> DatabaseReadOnlyProgress;
+    THashMap<ui64, TActorId> DatabaseReadOnlyWorkers;
+    THashMap<ui64, TVector<TActorId>> DatabaseReadOnlySubscribers;
     TTenantsConfig Config;
     TTxProcessor::TPtr TxProcessor;
     TQueue<THolder<ITransaction>> DelayedTxs;

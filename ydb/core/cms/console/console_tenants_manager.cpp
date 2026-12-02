@@ -1897,11 +1897,11 @@ void TTenantsManager::ClearState()
     Tenants.clear();
     TenantIdToName.clear();
     RemovedTenants.clear();
-    DatabaseFreezeOperations.clear();
-    DatabaseFreezeIdempotencyKeys.clear();
-    DatabaseFreezeProgress.clear();
-    DatabaseFreezeSubscribers.clear();
-    NextDatabaseFreezeEpoch = 1;
+    DatabaseReadOnlyOperations.clear();
+    DatabaseReadOnlyIdempotencyKeys.clear();
+    DatabaseReadOnlyProgress.clear();
+    DatabaseReadOnlySubscribers.clear();
+    NextDatabaseReadOnlyEpoch = 1;
     SlotStats.Clear();
     DecommittedGroups.clear();
 }
@@ -1918,10 +1918,10 @@ void TTenantsManager::Bootstrap(const TActorContext &ctx)
 
 void TTenantsManager::Detach()
 {
-    for (const auto& [_, worker] : DatabaseFreezeWorkers) {
+    for (const auto& [_, worker] : DatabaseReadOnlyWorkers) {
         Send(worker, new TEvents::TEvPoisonPill);
     }
-    DatabaseFreezeWorkers.clear();
+    DatabaseReadOnlyWorkers.clear();
     PassAway();
 }
 
@@ -2712,7 +2712,7 @@ TTenantsManager::TTenant::TPtr TTenantsManager::FillOperationStatus(const TStrin
             operation.set_ready(true);
             operation.set_status(Ydb::StatusIds::NOT_FOUND);
         }
-    } else if (action == TTenant::SET_FREEZE) {
+    } else if (action == TTenant::SET_DATA_READ_ONLY) {
         Ydb::StatusIds::StatusCode code;
         TString error;
         if (!CheckAccess(token, code, error, ctx)) {
@@ -2724,12 +2724,12 @@ TTenantsManager::TTenant::TPtr TTenantsManager::FillOperationStatus(const TStrin
             return nullptr;
         }
 
-        auto it = DatabaseFreezeOperations.find(txId);
-        if (it == DatabaseFreezeOperations.end() || it->second.GetPath() != path) {
+        auto it = DatabaseReadOnlyOperations.find(txId);
+        if (it == DatabaseReadOnlyOperations.end() || it->second.GetPath() != path) {
             operation.set_ready(true);
             operation.set_status(Ydb::StatusIds::NOT_FOUND);
         } else {
-            FillDatabaseFreezeOperation(txId, operation);
+            FillDatabaseReadOnlyOperation(txId, operation);
             tenant = GetTenant(path);
         }
     } else if (action == TTenant::REMOVE) {
@@ -3019,7 +3019,7 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
     auto slotRowset = db.Table<Schema::TenantUnits>().Range().Select<Schema::TenantUnits::TColumns>();
     auto registeredRowset = db.Table<Schema::RegisteredUnits>().Range().Select<Schema::RegisteredUnits::TColumns>();
     auto decommitRowset = db.Table<Schema::DecommittedGroups>().Range().Select<Schema::DecommittedGroups::TColumns>();
-    auto freezeRowset = db.Table<Schema::DatabaseFreezeOperations>().Range().Select();
+    auto readOnlyRowset = db.Table<Schema::DatabaseReadOnlyOperations>().Range().Select();
 
     if (!tenantRowset.IsReady()
         || !removedRowset.IsReady()
@@ -3027,7 +3027,7 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         || !slotRowset.IsReady()
         || !registeredRowset.IsReady()
         || !decommitRowset.IsReady()
-        || !freezeRowset.IsReady()
+        || !readOnlyRowset.IsReady()
         )
         return false;
 
@@ -3118,21 +3118,21 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         sharedTenant->HostedTenants.emplace(tenant);
     }
 
-    while (!freezeRowset.EndOfSet()) {
-        NKikimrConsole::TDatabaseFreezeOperation operation;
-        Y_ENSURE(operation.ParseFromString(freezeRowset.GetValue<Schema::DatabaseFreezeOperations::State>()));
-        const auto epoch = freezeRowset.GetValue<Schema::DatabaseFreezeOperations::Epoch>();
+    while (!readOnlyRowset.EndOfSet()) {
+        NKikimrConsole::TDatabaseReadOnlyOperation operation;
+        Y_ENSURE(operation.ParseFromString(readOnlyRowset.GetValue<Schema::DatabaseReadOnlyOperations::State>()));
+        const auto epoch = readOnlyRowset.GetValue<Schema::DatabaseReadOnlyOperations::Epoch>();
         Y_ENSURE(operation.GetEpoch() == epoch && epoch < Max<ui64>());
-        NextDatabaseFreezeEpoch = Max(NextDatabaseFreezeEpoch, epoch + 1);
+        NextDatabaseReadOnlyEpoch = Max(NextDatabaseReadOnlyEpoch, epoch + 1);
         if (auto tenant = GetTenant(operation.GetPath()); tenant
             && tenant->DomainId.OwnerId == operation.GetDomainOwnerId()
             && tenant->DomainId.LocalPathId == operation.GetDomainLocalPathId())
         {
-            tenant->FreezeEpoch = Max(tenant->FreezeEpoch, epoch);
+            tenant->DataReadOnlyEpoch = Max(tenant->DataReadOnlyEpoch, epoch);
         }
-        IndexDatabaseFreezeOperation(operation);
-        DatabaseFreezeOperations[epoch] = std::move(operation);
-        if (!freezeRowset.Next()) {
+        IndexDatabaseReadOnlyOperation(operation);
+        DatabaseReadOnlyOperations[epoch] = std::move(operation);
+        if (!readOnlyRowset.Next()) {
             return false;
         }
     }
@@ -3649,7 +3649,7 @@ void TTenantsManager::Handle(TEvConsole::TEvAlterTenantRequest::TPtr &ev, const 
 {
     Counters.Inc(COUNTER_ALTER_REQUESTS);
     if (ev->Get()->Record.GetRequest().has_data_read_only()) {
-        TxProcessor->ProcessTx(CreateTxFreezeTenant(ev), ctx);
+        TxProcessor->ProcessTx(CreateTxSetTenantDataReadOnly(ev), ctx);
     } else {
         ProcessOrDelayTx(CreateTxAlterTenant(ev), ctx);
     }
@@ -3827,9 +3827,9 @@ void TTenantsManager::Handle(TEvConsole::TEvNotifyOperationCompletionRequest::TP
                 {"sender", ev->Sender});
             TOperationId operationId(rec.GetRequest().id());
             const auto& actions = operationId.GetValue("action");
-            if (actions.size() == 1 && *actions[0] == ToString(ui32(TTenant::SET_FREEZE))) {
+            if (actions.size() == 1 && *actions[0] == ToString(ui32(TTenant::SET_DATA_READ_ONLY))) {
                 const auto& ids = operationId.GetValue("txid");
-                DatabaseFreezeSubscribers[FromString<ui64>(*ids[0])].push_back(ev->Sender);
+                DatabaseReadOnlySubscribers[FromString<ui64>(*ids[0])].push_back(ev->Sender);
             } else {
                 tenant->Subscribers.push_back(ev->Sender);
             }
@@ -3972,9 +3972,9 @@ void TTenantsManager::Handle(TEvPrivate::TEvStateLoaded::TPtr &/*ev*/, const TAc
 {
     for (auto &pr : Tenants)
         ProcessTenantActions(pr.second, ctx);
-    for (const auto& [epoch, operation] : DatabaseFreezeOperations) {
+    for (const auto& [epoch, operation] : DatabaseReadOnlyOperations) {
         if (!operation.GetReady()) {
-            StartDatabaseFreeze(epoch, ctx);
+            StartDatabaseReadOnly(epoch, ctx);
         }
     }
 }

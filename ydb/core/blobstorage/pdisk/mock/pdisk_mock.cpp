@@ -1910,7 +1910,14 @@ public:
     }
 
     void Handle(NPDisk::TEvWriteMetadata::TPtr& ev) {
-        Impl.Metadata->emplace(std::move(ev->Get()->Metadata));
+        auto* msg = ev->Get();
+        auto& current = *Impl.Metadata;
+        if (msg->ExpectedMetadata && !NPDisk::MetadataMatches(*msg->ExpectedMetadata, current ? &*current : nullptr)) {
+            Send(ev->Sender, new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::ERROR,
+                GetPDiskGuid(), true), 0, ev->Cookie);
+            return;
+        }
+        current.emplace(std::move(msg->Metadata));
         Send(ev->Sender, new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::OK, GetPDiskGuid()), 0, ev->Cookie);
     }
 

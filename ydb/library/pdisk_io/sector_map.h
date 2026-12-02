@@ -222,6 +222,7 @@ public:
     std::optional<std::pair<TDuration, TDuration>> ImitateRandomWait;
     std::atomic<ui64> IoErrorEveryNthRequests;
     std::atomic<ui64> ReadIoErrorEveryNthRequests;
+    std::atomic<ui64> ReadErrorOffset = Max<ui64>();
 
     std::atomic<ui64> AllocatedBytes;
     NSectorMap::TFailureProbabilities FailureProbabilities;
@@ -291,7 +292,7 @@ public:
         Y_ABORT_UNLESS(size % NSectorMap::SECTOR_SIZE == 0);
         Y_ABORT_UNLESS(offset % NSectorMap::SECTOR_SIZE == 0);
 
-        if (ShouldFailRead()) {
+        if (offset == ReadErrorOffset.load(std::memory_order_relaxed) || ShouldFailRead()) {
             return false;
         }
 

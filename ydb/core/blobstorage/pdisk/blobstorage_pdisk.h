@@ -17,7 +17,9 @@
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <util/generic/map.h>
 
+#include <cstring>
 #include <memory>
+#include <optional>
 
 
 namespace NKikimr {
@@ -1957,22 +1959,32 @@ struct TEvReadMetadataResult : TEventLocal<TEvReadMetadataResult, TEvBlobStorage
     {}
 };
 
+inline bool MetadataMatches(const TRcBuf& expected, const TRcBuf* actual) {
+    const size_t size = actual ? actual->size() : 0;
+    return expected.size() == size && (size == 0 || std::memcmp(expected.data(), actual->data(), size) == 0);
+}
+
 struct TEvWriteMetadata : TEventLocal<TEvWriteMetadata, TEvBlobStorage::EvWriteMetadata> {
     TRcBuf Metadata;
+    // An empty expected payload matches NO_METADATA; an absent condition permits any payload.
+    std::optional<TRcBuf> ExpectedMetadata;
 
     // An empty payload clears metadata; subsequent reads return NO_METADATA.
-    TEvWriteMetadata(TRcBuf&& metadata)
+    TEvWriteMetadata(TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata = {})
         : Metadata(std::move(metadata))
+        , ExpectedMetadata(std::move(expectedMetadata))
     {}
 };
 
 struct TEvWriteMetadataResult : TEventLocal<TEvWriteMetadataResult, TEvBlobStorage::EvWriteMetadataResult> {
     EPDiskMetadataOutcome Outcome;
     std::optional<ui64> PDiskGuid;
+    bool ConditionFailed;
 
-    TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid)
+    TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid, bool conditionFailed = false)
         : Outcome(outcome)
         , PDiskGuid(pdiskGuid)
+        , ConditionFailed(conditionFailed)
     {}
 };
 

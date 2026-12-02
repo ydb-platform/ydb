@@ -31,6 +31,7 @@ namespace NKikimr::NPDisk {
 
             void Exec(TActorSystem *actorSystem) override {
                 if (Result != EIoResult::Ok) {
+                    Req->MetadataUnreadable = true;
                     Req->ErrorReason = std::move(ErrorReason);
                     PDisk->InputRequest(Req.release());
                     return Release(actorSystem);
@@ -45,12 +46,17 @@ namespace NKikimr::NPDisk {
                 TMetadataHeader *header = reinterpret_cast<TMetadataHeader*>(GetBuffer());
                 header->Encrypt(cypher);
                 if (header->CheckHash((ui64*)(void*)&PDisk->Format.ChunkKey)) {
-                    // check we have read it all
-                    const ui32 total = sizeof(TMetadataHeader) + header->Length;
-                    if (total <= Buffer.size()) {
+                    Req->MetadataUnreadable = true;
+                    const ui64 total = sizeof(TMetadataHeader) + ui64(header->Length);
+                    const auto& format = PDisk->Format;
+                    const ui32 slotBytes = format.ChunkSize / (2 * format.SectorSize) * format.SectorSize;
+                    if (total > slotBytes) {
+                        Req->ErrorReason = "metadata length exceeds slot size";
+                    } else if (total <= Buffer.size()) {
                         // already have all the buffer
                         header->EncryptData(cypher);
                         if (header->CheckDataHash()) {
+                            Req->MetadataUnreadable = false;
                             Req->ErrorReason = {};
                             Req->Header = *header;
                             Req->Payload = TRcBuf(TRcBuf::Piece, reinterpret_cast<const char*>(header + 1), header->Length, Buffer);
@@ -59,7 +65,7 @@ namespace NKikimr::NPDisk {
                         }
                     } else {
                         // have only the part of the buffer -- read more
-                        const size_t bytesToRead = PDisk->Format.RoundUpToSectorSize(sizeof(TMetadataHeader) + header->Length);
+                        const size_t bytesToRead = format.RoundUpToSectorSize(total);
                         Buffer = TRcBuf::UninitializedPageAligned(bytesToRead); // __header is not valid anymore__
                         const ui64 offset = PDisk->Format.Offset(Req->Key.ChunkIdx, Req->Key.OffsetInSectors);
                         auto buffer = GetBuffer();
@@ -190,7 +196,7 @@ namespace NKikimr::NPDisk {
                 }
                 if (WantEvent) {
                     actorSystem->Send(PDisk->PCtx->PDiskActor, new TEvPDiskMetadataLoaded(req->ErrorReason ? std::nullopt :
-                        std::make_optional(req->Payload)));
+                        std::make_optional(req->Payload), req->ErrorReason));
                 }
                 PDisk->InputRequest(req.release());
                 Release(actorSystem);
@@ -404,6 +410,7 @@ namespace NKikimr::NPDisk {
                     {"errorReason", request.ErrorReason},
                     {"payloadSize", request.Payload.size()});
 
+                Meta.MetadataStateUncertain |= request.MetadataUnreadable;
                 if (request.ErrorReason) { // we couldn't read the slot -- mark it as a free one
                     it->second = NMeta::ESlotState::FREE;
                 } else {
@@ -575,8 +582,22 @@ namespace NKikimr::NPDisk {
             {"marker", "BPD01"},
             {"metadataSize", write.Metadata.size()});
 
-        std::visit(TOverloaded{
-            [](std::monostate&) { Y_ABORT("incorrect case"); },
+        if (write.ExpectedMetadata) {
+            const auto *actual = std::get_if<TRcBuf>(&Meta.StoredMetadata);
+            const bool known = !Meta.MetadataStateUncertain &&
+                (actual || std::holds_alternative<NMeta::TNoMetadata>(Meta.StoredMetadata));
+            if (!known || !MetadataMatches(*write.ExpectedMetadata, actual)) {
+                const auto guid = std::holds_alternative<NMeta::TFormatted>(Meta.State)
+                    ? std::make_optional(Format.Guid) : std::nullopt;
+                PCtx->ActorSystem->Send(write.Sender, new TEvWriteMetadataResult(EPDiskMetadataOutcome::ERROR, guid,
+                    /*conditionFailed=*/known));
+                Meta.Requests.pop_front();
+                return;
+            }
+        }
+
+        const bool submitted = std::visit(TOverloaded{
+            [](std::monostate&) -> bool { Y_ABORT("incorrect case"); },
             [&](NMeta::TFormatted& formatted) {
                 // calculate number of slots required to store provided meta
                 const ui64 metadataSize = write.Metadata.size();
@@ -602,7 +623,7 @@ namespace NKikimr::NPDisk {
                         {"available", freeSlotKeys.size()});
                     PCtx->ActorSystem->Send(write.Sender, new TEvWriteMetadataResult(EPDiskMetadataOutcome::ERROR, Format.Guid));
                     Meta.Requests.pop_front();
-                    return;
+                    return false;
                 }
 
                 // generate write queue
@@ -625,6 +646,7 @@ namespace NKikimr::NPDisk {
                 }
 
                 completion.release()->IssueQuery(PCtx->ActorSystem);
+                return true;
             },
             [&](NMeta::TUnformatted& unformatted) {
                 TMetadataFormatSector& fmt = unformatted.FormatInFlight;
@@ -667,7 +689,7 @@ namespace NKikimr::NPDisk {
                         {"bytesToWrite", bytesToWrite});
                     PCtx->ActorSystem->Send(write.Sender, new TEvWriteMetadataResult(EPDiskMetadataOutcome::ERROR, std::nullopt));
                     Meta.Requests.pop_front();
-                    return;
+                    return false;
                 }
 
                 fmt.Offset = endOffset - bytesToWrite;
@@ -677,11 +699,14 @@ namespace NKikimr::NPDisk {
                 auto *completion = new TCompletionWriteUnformattedMetadata(this, write.Sender, fmt, std::move(payload),
                     write.MainKey);
                 completion->IssueQuery();
+                return true;
             },
         }, Meta.State);
 
-        ++Meta.NextSequenceNumber;
-        Meta.WriteInFlight = true;
+        if (submitted) {
+            ++Meta.NextSequenceNumber;
+            Meta.WriteInFlight = true;
+        }
     }
 
     void TPDisk::ProcessWriteMetadataResult(TWriteMetadataResult& request) {
@@ -722,6 +747,8 @@ namespace NKikimr::NPDisk {
 
         if (request.Success) { // update persisted metadata cache in memory
             Meta.StoredMetadata.emplace<TRcBuf>(std::move(write.Metadata));
+        } else {
+            Meta.MetadataStateUncertain = true;
         }
 
         PCtx->ActorSystem->Send(write.Sender, new TEvWriteMetadataResult(request.Success ? EPDiskMetadataOutcome::OK :

@@ -1174,6 +1174,7 @@ class TInitialReadMetadataResult : public TRequestBase {
 public:
     const NMeta::TSlotKey Key;
     std::optional<TString> ErrorReason;
+    bool MetadataUnreadable = false;
     TMetadataHeader Header;
     TRcBuf Payload;
 
@@ -1190,11 +1191,14 @@ public:
 class TWriteMetadata : public TRequestBase {
 public:
     TRcBuf Metadata;
+    std::optional<TRcBuf> ExpectedMetadata;
     TMainKey MainKey;
 
-    TWriteMetadata(TActorId sender, TRcBuf&& metadata, const TMainKey& mainKey, TAtomicBase reqIdx)
+    TWriteMetadata(TActorId sender, TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata,
+            const TMainKey& mainKey, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::WriteMetadata, reqIdx), OwnerSystem, 0, NPriInternal::Other)
         , Metadata(std::move(metadata))
+        , ExpectedMetadata(std::move(expectedMetadata))
         , MainKey(mainKey)
     {}
 

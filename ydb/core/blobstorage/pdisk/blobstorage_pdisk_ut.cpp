@@ -27,6 +27,7 @@
 #include <thread>
 #include <sys/file.h>
 #endif
+#include <array>
 
 namespace NKikimr {
 
@@ -2792,6 +2793,129 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         }
     };
 
+    using EMetadataOutcome = NPDisk::EPDiskMetadataOutcome;
+
+    void ExpectMetadataWriteResult(TTestActorRuntime& runtime, TActorId sender, EMetadataOutcome outcome,
+            bool conditionFailed = false) {
+        const auto result = runtime.GrabEdgeEvent<NPDisk::TEvWriteMetadataResult>(sender, TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, outcome);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ConditionFailed, conditionFailed);
+    }
+
+    void ExpectMetadataValue(TTestActorRuntime& runtime, TActorId sender, TStringBuf expected) {
+        const auto read = runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(sender, TDuration::Seconds(10));
+        UNIT_ASSERT(read);
+        UNIT_ASSERT_VALUES_EQUAL(read->Get()->Outcome, EMetadataOutcome::OK);
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(read->Get()->Metadata), expected);
+    }
+
+    Y_UNIT_TEST(MetadataCompareAndSwapOrdersWriters) {
+        for (const bool mock : {false, true}) {
+            TActorTestContext ctx({.UsePDiskMock = mock});
+            ctx.GetPDisk();
+            auto& runtime = *ctx.GetRuntime();
+            const TString oldRecord("vote\0A", 6);
+            const TString newRecord("vote\0B", 6);
+
+            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(oldRecord), TRcBuf{}));
+            ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
+            if (!mock) {
+                ctx.TestResponse<NPDisk::TEvYardControlResult>(
+                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::ActionPause, nullptr), NKikimrProto::OK);
+            }
+            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(newRecord), TRcBuf(oldRecord)));
+            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("stale")), TRcBuf(oldRecord)));
+            ctx.Send(new NPDisk::TEvReadMetadata);
+            if (!mock) {
+                ctx.TestResponse<NPDisk::TEvYardControlResult>(
+                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::ActionResume, nullptr), NKikimrProto::OK);
+            }
+            ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
+            ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR, true);
+            ExpectMetadataValue(runtime, ctx.Sender, newRecord);
+
+            if (!mock) {
+                ctx.RestartPDiskSync();
+            }
+            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("late")), TRcBuf(oldRecord)));
+            ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR, true);
+            ctx.Send(new NPDisk::TEvReadMetadata);
+            ExpectMetadataValue(runtime, ctx.Sender, newRecord);
+            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf{}));
+            ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
+            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(newRecord), TRcBuf{}));
+            ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
+        }
+    }
+
+    Y_UNIT_TEST(MetadataCompareAndSwapAfterWriteError) {
+        TActorTestContext ctx({});
+        ctx.GetPDisk();
+        auto& runtime = *ctx.GetRuntime();
+        auto cas = [&](const TString& expected, const TString& value) {
+            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(value), TRcBuf(expected)));
+        };
+        cas("", "current");
+        ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
+
+        auto& completionError = ctx.TestCtx.SectorMap->IoErrorEveryNthRequests;
+        completionError = 1;
+        cas("current", "attempted");
+        ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR);
+        completionError = 0;
+        cas("current", "next");
+        ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR);
+
+        ctx.RestartPDiskSync();
+        ctx.Send(new NPDisk::TEvReadMetadata);
+        ExpectMetadataValue(runtime, ctx.Sender, "attempted");
+        cas("attempted", "next");
+        ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
+        ctx.Send(new NPDisk::TEvReadMetadata);
+        ExpectMetadataValue(runtime, ctx.Sender, "next");
+    }
+
+    Y_UNIT_TEST(MetadataCompareAndSwapOnUnformattedDisk) {
+        TTestContext ctx(false, TTestContext::EDiskMode::DM_NONE, 8_MB);
+        const TString latest = "new promise";
+        for (const bool restart : {false, true}) {
+            TMetadataPDiskPhase disk(ctx.Path, 0, true, true);
+            const TString value = restart ? "stale" : latest;
+            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender,
+                new NPDisk::TEvWriteMetadata(TRcBuf(value), TRcBuf{})));
+            ExpectMetadataWriteResult(disk.Runtime, disk.Sender,
+                restart ? EMetadataOutcome::ERROR : EMetadataOutcome::OK, restart);
+            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
+            ExpectMetadataValue(disk.Runtime, disk.Sender, latest);
+        }
+    }
+
+    Y_UNIT_TEST(MetadataQueueContinuesAfterCapacityError) {
+        for (const bool metadataOnly : {true, false}) {
+            TTestContext ctx(false, TTestContext::EDiskMode::DM_NONE, metadataOnly ? 8_MB : 1_GB);
+            TMetadataPDiskPhase disk(ctx.Path, metadataOnly ? 0 : 12345, metadataOnly, true);
+            auto send = [&](IEventBase* request) {
+                disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, request));
+            };
+            send(new NPDisk::TEvReadMetadata);
+            const auto initial = disk.Runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(disk.Sender, TDuration::Seconds(10));
+            UNIT_ASSERT(initial);
+            UNIT_ASSERT_VALUES_EQUAL(initial->Get()->Outcome, EMetadataOutcome::NO_METADATA);
+            UNIT_ASSERT_VALUES_EQUAL(initial->Get()->PDiskGuid.has_value(), !metadataOnly);
+
+            send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("first"))));
+            send(new NPDisk::TEvWriteMetadata(TRcBuf(TString(metadataOnly ? 8_MB : 64_MB, 'x'))));
+            send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("after")), TRcBuf(TString("first"))));
+            send(new NPDisk::TEvReadMetadata);
+
+            ExpectMetadataWriteResult(disk.Runtime, disk.Sender, EMetadataOutcome::OK);
+            ExpectMetadataWriteResult(disk.Runtime, disk.Sender, EMetadataOutcome::ERROR);
+            ExpectMetadataWriteResult(disk.Runtime, disk.Sender, EMetadataOutcome::OK);
+            ExpectMetadataValue(disk.Runtime, disk.Sender, "after");
+        }
+    }
+
     void UnformattedMetadataSurvivesRestartAndFormatting(bool encryption) {
         // A real file rejects reads extending beyond EOF; a sector map would hide them.
         TTestContext testCtx(false, TTestContext::EDiskMode::DM_NONE, 1_GB);
@@ -2825,6 +2949,99 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
     Y_UNIT_TEST(UnformattedMetadataSurvivesRestartAndFormattingNoEncryption) {
         UnformattedMetadataSurvivesRestartAndFormatting(false);
+    }
+
+    Y_UNIT_TEST(ConditionalMetadataWriteRejectsIncompleteScan) {
+        enum class EFault { ReadError, BadDataHash, BadLength };
+        for (const auto fault : {EFault::ReadError, EFault::BadDataHash, EFault::BadLength}) {
+            TActorTestContext testCtx({.EnableFormatAndMetadataEncryption = false});
+            testCtx.GetPDisk();
+            for (const char* value : {"old", "new"}) {
+                testCtx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString(value))));
+                UNIT_ASSERT_VALUES_EQUAL(testCtx.Recv<NPDisk::TEvWriteMetadataResult>()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
+            }
+
+            const auto [newestSlot, chunkKey] = testCtx.SafeRunOnPDisk([](NPDisk::TPDisk* pdisk) -> std::pair<ui64, ui64> {
+                for (const auto& [key, state] : pdisk->GetFormattedMeta().Slots) {
+                    if (state == NPDisk::NMeta::ESlotState::OCCUPIED) {
+                        return {pdisk->Format.Offset(key.ChunkIdx, key.OffsetInSectors), ui64(pdisk->Format.ChunkKey)};
+                    }
+                }
+                Y_ABORT("missing occupied metadata slot");
+            });
+            auto& map = *testCtx.TestCtx.SectorMap;
+            std::array<ui8, NPDisk::NSectorMap::SECTOR_SIZE> original;
+            UNIT_ASSERT(map.Read(original.data(), original.size(), newestSlot));
+            if (fault == EFault::ReadError) {
+                map.ReadErrorOffset = newestSlot;
+            } else {
+                auto damaged = original;
+                if (fault == EFault::BadDataHash) {
+                    damaged[sizeof(NPDisk::TMetadataHeader)] ^= 1;
+                } else {
+                    NPDisk::TMetadataHeader header;
+                    std::memcpy(&header, damaged.data(), sizeof(header));
+                    header.Length = Max<ui32>();
+                    header.SetHash(&chunkKey);
+                    std::memcpy(damaged.data(), &header, sizeof(header));
+                }
+                UNIT_ASSERT(map.Write(damaged.data(), damaged.size(), newestSlot));
+            }
+
+            testCtx.RestartPDiskSync();
+            testCtx.Send(new NPDisk::TEvReadMetadata);
+            const auto read = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
+            UNIT_ASSERT_VALUES_EQUAL(read->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(read->Metadata), "old");
+            testCtx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("stale")), TRcBuf(read->Metadata)));
+            const auto rejected = testCtx.Recv<NPDisk::TEvWriteMetadataResult>();
+            UNIT_ASSERT_VALUES_EQUAL(rejected->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
+            UNIT_ASSERT(!rejected->ConditionFailed);
+
+            if (fault == EFault::ReadError) {
+                map.ReadErrorOffset = Max<ui64>();
+            } else {
+                UNIT_ASSERT(map.Write(original.data(), original.size(), newestSlot));
+            }
+            testCtx.RestartPDiskSync();
+            testCtx.Send(new NPDisk::TEvReadMetadata);
+            const auto recovered = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
+            UNIT_ASSERT_VALUES_EQUAL(recovered->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(recovered->Metadata), "new");
+        }
+    }
+
+    Y_UNIT_TEST(UnreadableUnformattedMetadataPreventsAutoformat) {
+        TTestContext testCtx(false, TTestContext::EDiskMode::DM_NONE, 1_GB);
+        const TString metadata = PrepareData(5000);
+        {
+            TMetadataPDiskPhase disk(testCtx.Path, 0, true, true);
+            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvWriteMetadata(TRcBuf(metadata))));
+            auto reply = disk.Runtime.GrabEdgeEvent<NPDisk::TEvWriteMetadataResult>(disk.Sender);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
+        }
+        auto flipPayloadByte = [&] {
+            TFile file(testCtx.Path, OpenExisting | RdWr);
+            const ui64 offset = file.GetLength() - 4096;
+            char byte;
+            UNIT_ASSERT_VALUES_EQUAL(file.Pread(&byte, 1, offset), 1);
+            byte ^= 1;
+            file.Pwrite(&byte, 1, offset);
+            file.Flush();
+        };
+        flipPayloadByte();
+        {
+            TMetadataPDiskPhase disk(testCtx.Path, 12345, false, true);
+            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
+            auto reply = disk.Runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(disk.Sender);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
+        }
+        flipPayloadByte();
+        TMetadataPDiskPhase disk(testCtx.Path, 12345, false, true);
+        disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
+        auto reply = disk.Runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(disk.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(reply->Get()->Metadata), metadata);
     }
 
     Y_UNIT_TEST(ObliterateForgetsEncryptedMetadataAndAllowsNewGuid) {

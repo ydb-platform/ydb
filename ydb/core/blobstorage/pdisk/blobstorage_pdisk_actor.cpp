@@ -424,6 +424,14 @@ public:
     }
 
     void InitHandle(TEvPDiskMetadataLoaded::TPtr ev) {
+        if (const auto& error = ev->Get()->ErrorReason) {
+            IsFormattingNow = false;
+            *PDisk->Mon.PDiskState = NKikimrBlobStorage::TPDiskState::InitialFormatReadError;
+            *PDisk->Mon.PDiskBriefState = TPDiskMon::TPDisk::Error;
+            *PDisk->Mon.PDiskDetailedState = TPDiskMon::TPDisk::ErrorPDiskCannotBeInitialised;
+            InitError(TStringBuilder() << "Cannot format PDisk with unreadable metadata: " << *error);
+            return;
+        }
         // Stop PDiskThread but use PDisk object for creation of http pages
         PDisk->Stop();
         *PDisk->Mon.PDiskDetailedState = TPDiskMon::TPDisk::BootingDeviceFormattingAndTrimming;
@@ -1204,7 +1212,7 @@ public:
 
             case EMetadataHandlingState::PROCESSING:
                 PDisk->InputRequest(PDisk->ReqCreator.CreateFromArgs<TWriteMetadata>(ev->Sender,
-                    std::move(ev->Get()->Metadata), MainKey));
+                    std::move(ev->Get()->Metadata), std::move(ev->Get()->ExpectedMetadata), MainKey));
                 break;
 
             case EMetadataHandlingState::ERROR:

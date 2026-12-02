@@ -83,9 +83,11 @@ struct TEvPDiskFormattingFinished : TEventLocal<TEvPDiskFormattingFinished, TEvB
 
 struct TEvPDiskMetadataLoaded : public TEventLocal<TEvPDiskMetadataLoaded, TEvBlobStorage::EvPDiskMetadataLoaded> {
     std::optional<TRcBuf> Metadata;
+    std::optional<TString> ErrorReason;
 
-    TEvPDiskMetadataLoaded(std::optional<TRcBuf> metadata)
+    TEvPDiskMetadataLoaded(std::optional<TRcBuf> metadata, std::optional<TString> errorReason = {})
         : Metadata(std::move(metadata))
+        , ErrorReason(std::move(errorReason))
     {}
 };
 

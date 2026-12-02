@@ -118,6 +118,7 @@ private:
         result.mutable_self()->CopyFrom(ev->Get()->SelfEntry);
         result.mutable_self()->set_name(TStringBuilder() << result.self().name() << "/" << consumerName);
 
+        bool missingCommittedLag = false;
         for (const auto& p : ev->Get()->TopicInfo.Info->Description.GetPartitions()) {
             auto& partition = *result.add_partitions();
             partition.set_partition_id(p.GetPartitionId());
@@ -125,6 +126,7 @@ private:
 
             auto it = ev->Get()->Partitions.find(p.GetPartitionId());
             if (it == ev->Get()->Partitions.end()) {
+                missingCommittedLag = true;
                 continue;
             }
 
@@ -146,6 +148,10 @@ private:
                 consumerStats->set_connection_node_id(partitionInfo.ReadSession.GetProxyNodeId());
                 consumerStats->set_reader_name(partitionInfo.ReadSession.GetClientNode());
 
+                if (!consumerStats->has_max_committed_time_lag()) {
+                    missingCommittedLag = true;
+                }
+
                 auto* consumerProto = result.mutable_consumer();
                 if (!consumerProto->has_consumer_stats()) {
                     auto* stats = consumerProto->mutable_consumer_stats();
@@ -162,6 +168,10 @@ private:
                     UpdateProtoTime(*stats->mutable_max_committed_time_lag(), consumerStats->max_committed_time_lag(), false);
                 }
             }
+        }
+
+        if (missingCommittedLag && result.consumer().has_consumer_stats()) {
+            result.mutable_consumer()->mutable_consumer_stats()->clear_max_committed_time_lag();
         }
 
         ReplyWithResult(Ydb::StatusIds::SUCCESS, result);

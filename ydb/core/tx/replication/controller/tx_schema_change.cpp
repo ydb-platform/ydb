@@ -954,6 +954,28 @@ void TController::RunTxSchemaChangeDstAlterTxId(TEvPrivate::TEvSchemaChangeDstAl
     Execute(new TTxSchemaChangeDstAlterTxId(this, ev), ctx);
 }
 
+void TController::EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, ui64>& key) {
+    const auto it = SchemaBarriers.find(key);
+    if (it == SchemaBarriers.end()) {
+        return;
+    }
+
+    for (const auto& workerId : it->second.ExpectedWorkers) {
+        db.Table<Schema::SchemaBarrierWorkers>()
+            .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();
+    }
+    db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
+        NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
+    if (const auto alterer = SchemaChangeDstAlterers.find(key); alterer != SchemaChangeDstAlterers.end()) {
+        Send(alterer->second, new TEvents::TEvPoison());
+        SchemaChangeDstAlterers.erase(alterer);
+    }
+    SchemaBarriers.erase(it);
+}
+
 void TController::RunTxSchemaChangeReport(TEvService::TEvSchemaChangeReport::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxSchemaChangeReport(this, ev), ctx);
 }

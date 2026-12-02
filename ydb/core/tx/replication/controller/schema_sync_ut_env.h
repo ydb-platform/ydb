@@ -206,8 +206,8 @@ public:
         return Destination.GetPathId("/Root").OwnerId;
     }
 
-    // Proposes an ALTER of the replication and waits for it when accepted.
-    NKikimrScheme::EStatus AlterReplication(const NKikimrSchemeOp::TReplicationDescription& alter) {
+    // Proposes an ALTER of the replication and, if asked, waits for it when accepted.
+    NKikimrScheme::EStatus AlterReplication(const NKikimrSchemeOp::TReplicationDescription& alter, bool wait = true) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = DestinationSchemeShard();
         const ui64 txId = ++NextTxId;
@@ -223,7 +223,7 @@ public:
         ForwardToTablet(runtime, schemeShard, edge, request.Release());
         auto result = runtime.GrabEdgeEvent<TEvSchemeShard::TEvModifySchemeTransactionResult>(edge);
         const auto status = result->Get()->Record.GetStatus();
-        if (status == NKikimrScheme::StatusAccepted) {
+        if (wait && status == NKikimrScheme::StatusAccepted) {
             ForwardToTablet(runtime, schemeShard, edge, new TEvSchemeShard::TEvNotifyTxCompletion(txId));
             runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionResult>(edge);
         }

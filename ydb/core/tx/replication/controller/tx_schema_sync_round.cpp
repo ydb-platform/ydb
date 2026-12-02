@@ -100,6 +100,7 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         if (Replication) {
             Replication->Progress(ctx);
+            Self->MaybeResumeDeferredAlter(Replication->GetId(), ctx);
         }
     }
 

@@ -145,9 +145,9 @@ struct TPeerSessionFixture {
 
     void ReplyReadiness(const TEvBlobStorage::TEvVCheckReadiness::TPtr& request,
             NKikimrProto::EReplyStatus status = NKikimrProto::OK,
-            ui32 protocolVersion = VDiskLeaderElectionProtocolVersion) {
+            ui32 protocolVersion = VDiskLeaderElectionProtocolVersion, const TActorId& sender = {}) {
         SendFromRemote(new TEvBlobStorage::TEvVCheckReadinessResult(status, false, protocolVersion),
-            request->Cookie);
+            request->Cookie, {}, sender);
     }
 
     THelloResultRecord MakeHelloResult(const THelloRecord& hello) {
@@ -279,6 +279,18 @@ Y_UNIT_TEST(ExactGenerationHelloConnectsAndCarriesState) {
     UNIT_ASSERT_VALUES_EQUAL(message->Get()->Cookie, fixture.LastHello.GetCookie());
     UNIT_ASSERT_VALUES_EQUAL(message->Get()->Event->Type(),
         static_cast<ui32>(TEvBlobStorage::EvVDiskLeaderElectionStateReport));
+}
+
+Y_UNIT_TEST(FrontActorOnTargetNodeCanCompleteReadiness) {
+    TPeerSessionFixture fixture;
+    auto readiness = fixture.GrabReadiness();
+    fixture.StartSession();
+    const auto front = fixture.Runtime.AllocateEdgeActor();
+    UNIT_ASSERT(front != fixture.Target);
+    UNIT_ASSERT_VALUES_EQUAL(front.NodeId(), fixture.Target.NodeId());
+    fixture.ReplyReadiness(readiness, NKikimrProto::OK, VDiskLeaderElectionProtocolVersion, front);
+    auto hello = fixture.GrabHello();
+    UNIT_ASSERT(hello);
 }
 
 Y_UNIT_TEST(ParticipantSenderOnTargetNodeCanCompleteHello) {

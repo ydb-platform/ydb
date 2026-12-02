@@ -63,12 +63,6 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
 
     template<typename T>
     bool CheckReply(const TAutoPtr<TEventHandle<T>>& ev) const {
-        return ev->Sender == TargetActorId && ev->InterconnectSession == SessionId
-            && ev->Cookie == ConnectionEpoch;
-    }
-
-    template<typename T>
-    bool CheckLeaderReply(const TAutoPtr<TEventHandle<T>>& ev) const {
         return ev->Sender.NodeId() == TargetActorId.NodeId() && ev->InterconnectSession == SessionId
             && ev->Cookie == ConnectionEpoch;
     }
@@ -155,7 +149,7 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
         if (State != EState::HelloSent || ev->Cookie != ConnectionEpoch) {
             return;
         }
-        if (!CheckLeaderReply(ev)) {
+        if (!CheckReply(ev)) {
             ResetConnection(ctx);
             return;
         }
@@ -178,7 +172,7 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
     }
 
     void HandleReadyNotify(TEvBlobStorage::TEvVReadyNotify::TPtr& ev, const TActorContext& ctx) {
-        if (ev->Sender == TargetActorId && State == EState::Initial) {
+        if (ev->Sender.NodeId() == TargetActorId.NodeId() && State == EState::Initial) {
             RequestReadiness(ctx);
         }
     }
@@ -262,7 +256,7 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
 
     template<typename T>
     void HandlePeerMessage(TAutoPtr<TEventHandle<T>>& ev, const TActorContext& ctx) {
-        if (State != EState::Connected || !CheckLeaderReply(ev) || !ValidateRemoteRecord(ev->Get()->Record)) {
+        if (State != EState::Connected || !CheckReply(ev) || !ValidateRemoteRecord(ev->Get()->Record)) {
             return;
         }
         const auto& record = ev->Get()->Record;

@@ -13,6 +13,7 @@ struct TWriteClientMock: IWriteClient
     THostMask AllCompletedWrites;
     THostMask BelatedHostsWithSuccessfulWrites;
     THostMask BelatedHostsWithAllWritesAnswered;
+    THostMask AbandonedWrites;
     std::optional<TWriteRequestResponse> Response;
 
     void OnWriteBlocksResponse(
@@ -23,6 +24,10 @@ struct TWriteClientMock: IWriteClient
         std::shared_ptr<TWriteRequestBundle> bundle,
         THostMask hostsWithSuccessfulWrites,
         THostMask hostsWithAllWritesAnswered) override;
+
+    void OnWritesAbandoned(
+        std::shared_ptr<TWriteRequestBundle> bundle,
+        THostMask hosts) override;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -462,6 +462,21 @@ void TBlocksDirtyMap::OnBelatedWrite(
     }
 }
 
+void TBlocksDirtyMap::AbandonWrites(TPBufferKey pBufferKey, THostMask hosts)
+{
+    auto item = Inflight.GetValue(pBufferKey);
+    if (!item) {
+        return;
+    }
+
+    item->Value.AbandonWrites(hosts);
+    if (MaybeCoverByRestoreBarrier(pBufferKey, item->Value)) {
+        ReadyToErase.erase(pBufferKey);
+        RemovePBuffer(pBufferKey);
+    }
+    MaybeAdvanceRestoreBarrier();
+}
+
 void TBlocksDirtyMap::SetReadablePrefixDebugOnly(
     THostIndex host,
     ui64 bytesOffset)

@@ -453,6 +453,25 @@ void TWriteRequestExecutor::NotifyBelated(THostMask answeredOnCurrentResponse)
         hostsWithAllWritesAnswered);
 }
 
+void TWriteRequestExecutor::NotifyAbandoned()
+{
+    const auto hosts = RequestedDirectWrites.Union(RequestedIndirectWrites)
+                           .Exclude(GetHostsWithAllWritesAnswered());
+    if (hosts.Empty()) {
+        return;
+    }
+
+    LOG_WARN(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s NotifyAbandoned %s %s",
+        LogTitle.GetWithTime().c_str(),
+        ExtendedDebugState().c_str(),
+        hosts.Print().c_str());
+
+    Bundle->NotifyAbandoned(hosts);
+}
+
 void TWriteRequestExecutor::ScheduleHedging(TDuration hedgingDelay)
 {
     if (!hedgingDelay) {
@@ -534,11 +553,10 @@ void TWriteRequestExecutor::OnRequestTimeout()
         LogTitle.GetWithTime().c_str(),
         ExtendedDebugState().c_str());
 
-    if (IsReplied) {
-        return;
+    if (!IsReplied) {
+        Reply(MakeError(E_TIMEOUT, "Write request timeout"));
     }
-
-    Reply(MakeError(E_TIMEOUT, "Write request timeout"));
+    NotifyAbandoned();
 }
 
 bool TWriteRequestExecutor::IsQuorumReached() const

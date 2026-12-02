@@ -413,6 +413,23 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         }
     }
 
+    Y_UNIT_TEST_F(RelativeDatabaseKeepsAbsoluteIncludeForServerExclusion, TExportFixture) {
+        const TString source = GetDatabase() + "/tenant/reports/keep";
+        const TString exclude = "^/|^skip$";
+        for (const TString& root : {TString("reports"), GetDatabase() + "/tenant/./reports"}) {
+            Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+            Service<TSchemeImpl>().ExpectListDirectory(source, Ydb::Scheme::Entry::TABLE)
+                .ExpectListDirectory(root + "/skip", Ydb::Scheme::Entry::TABLE);
+            Service<TExportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectCommonSourcePrefix(root).ExpectCommonDstPrefix("dst")
+                .ExpectItem(source, "").ExpectExcludeRegexp(exclude);
+
+            RunCli(ExportArgs({"--root-path", root, "--include", source, "--include", "skip",
+                "--exclude", exclude}, "tenant"));
+        }
+    }
+
     Y_UNIT_TEST_F(BadRequestDoesNotRetryWithTablesOnly, TExportFixture) {
         for (const bool nfs : {false, true}) {
             for (const bool includeTable : {false, true}) {

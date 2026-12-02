@@ -480,7 +480,11 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
                     item.Src = normalizedSource.empty() ? TString(".") : normalizedSource.substr(1);
                 }
             }
-            ExcludeItems(settings, ExclusionPatterns);
+            // Let the server resolve absolute paths that could not be made root-relative.
+            std::erase_if(settings.Item_, [&](const auto& item) {
+                return !TStringBuf(item.Src).StartsWith('/')
+                    && IsItemExcluded(item, ExclusionPatterns);
+            });
             for (const auto& pattern : ExclusionPatterns) {
                 settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());
             }

@@ -1,4 +1,5 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/common/kqp_compile_cache_helpers.h>
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
@@ -10,44 +11,6 @@
 namespace NKikimr::NKqp {
 
 namespace {
-
-class TTestQueryReplayBackend : public IQueryReplayBackend {
-public:
-    explicit TTestQueryReplayBackend(std::shared_ptr<TVector<TString>> collected)
-        : Collected(std::move(collected))
-    {}
-
-    void Collect(const TString& queryData) override {
-        Collected->push_back(queryData);
-    }
-
-    void UpdateConfig(const NKikimrConfig::TTableServiceConfig&) override {
-    }
-
-    bool IsNull() override {
-        return false;
-    }
-
-private:
-    std::shared_ptr<TVector<TString>> Collected;
-};
-
-class TTestQueryReplayBackendFactory : public IQueryReplayBackendFactory {
-public:
-    explicit TTestQueryReplayBackendFactory(std::shared_ptr<TVector<TString>> collected)
-        : Collected(std::move(collected))
-    {}
-
-    IQueryReplayBackend* Create(
-        const NKikimrConfig::TTableServiceConfig&,
-        TIntrusivePtr<TKqpCounters>) override
-    {
-        return new TTestQueryReplayBackend(Collected);
-    }
-
-private:
-    std::shared_ptr<TVector<TString>> Collected;
-};
 
 bool ReplayLogContainsSubstring(const TVector<TString>& collected, const TString& substring) {
     for (const auto& message : collected) {
@@ -130,9 +93,9 @@ void ExecuteQueryWithParams(TKikimrRunner& kikimr, const TString& query, const N
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpReplayLog) {
-    Y_UNIT_TEST(SensitiveQueriesAreNotWrittenToReplayLog) {
+    Y_UNIT_TEST_TWIN(SensitiveQueriesAreNotWrittenToReplayLog, CompileCacheV2) {
         auto collected = std::make_shared<TVector<TString>>();
-        auto replayFactory = std::make_shared<TTestQueryReplayBackendFactory>(collected);
+        auto replayFactory = std::make_shared<NTest::TTestQueryReplayBackendFactory>(collected);
 
         const TString secretValue = "secret-value-rand-value-mf83ezDr7";
 
@@ -155,6 +118,7 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
             TKikimrSettings settings;
             settings.SetUseRealThreads(false);
             settings.SetQueryReplayBackendFactory(replayFactory);
+            settings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
 
             TKikimrRunner kikimr(settings);
             auto& runtime = *kikimr.GetTestServer().GetRuntime();

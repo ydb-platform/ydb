@@ -105,6 +105,29 @@ Y_UNIT_TEST(TestStructType) {
     UNIT_ASSERT_EXCEPTION(TStructType::Create(duplicatedMembers.data(), duplicatedMembers.size(), env), yexception);
 }
 
+Y_UNIT_TEST(TestStructMemberLookup) {
+    TScopedAlloc allocator(__LOCATION__);
+    TTypeEnvironment environment(allocator);
+    const TVector<TString> names{"A", "a", TString("a\0", 2), "aa", "ab", "b", "z", "\x80", "\xff"};
+    TVector<std::pair<TString, TType*>> members;
+    for (const auto& name : names) {
+        members.emplace_back(name, environment.GetUi64Lazy());
+    }
+    for (const ui32 count : {0U, 1U, static_cast<ui32>(members.size())}) {
+        const auto* type = TStructType::Create(members.data(), count, environment);
+        for (ui32 index = 0; index < count; ++index) {
+            const auto found = type->FindMemberIndex(names[index]);
+            UNIT_ASSERT(found);
+            UNIT_ASSERT_VALUES_EQUAL(*found, index);
+            UNIT_ASSERT_VALUES_EQUAL(type->GetMemberIndex(names[index]), index);
+        }
+        for (const auto& name : TVector<TString>{"", "0", "B", TString("a\0x", 3), "aaa", "ac", "zz", "\x81", "\xffx"}) {
+            UNIT_ASSERT(!type->FindMemberIndex(name));
+            UNIT_ASSERT_EXCEPTION_CONTAINS(type->GetMemberIndex(name), yexception, "Member with name '");
+        }
+    }
+}
+
 Y_UNIT_TEST(TestStructLiteral) {
     TScopedAlloc alloc(__LOCATION__);
     TTypeEnvironment env(alloc);

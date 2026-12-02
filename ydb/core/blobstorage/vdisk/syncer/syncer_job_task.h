@@ -184,7 +184,6 @@ namespace NKikimr {
                     TEvBlobStorage::TEvVSyncFullResult::TPtr &ev,
                     const TSyncState &syncState,
                     const TActorId &parentId);
-            TSjOutcome HandleRestart(const TSyncState &newSyncState);
 
             void SetSyncState(const TSyncState &syncState) {
                 Current.SyncState = syncState;
@@ -204,6 +203,8 @@ namespace NKikimr {
             // previous sync state
             const TSyncState OldSyncState;
             NSyncer::TPeerSyncState Current;
+            // Checkpoint of an incremental batch awaiting TEvLocalSyncDataResult.
+            TMaybe<TSyncState> PendingSyncState;
             // stat counter
             ui64 BytesReceived = 0;
             // stat counter

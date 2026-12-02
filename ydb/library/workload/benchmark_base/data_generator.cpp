@@ -102,19 +102,21 @@ public:
         TVector<TString> lines;
         lines.reserve(Owner.Owner.Params.BulkSize);
         ui64 readBytes = 0;
+        ui64 position;
+        const bool trackLines = Owner.SizeUnit == EPortionSizeUnit::Line;
         with_lock(Lock) {
             TString line;
-            const auto position = Owner.Owner.StateProcessor ? Owner.Owner.StateProcessor->GetPosition(Path) : std::nullopt;
-            if (position) {
+            const auto checkpoint = Owner.Owner.StateProcessor ? Owner.Owner.StateProcessor->GetPosition(Path) : std::nullopt;
+            if (checkpoint) {
                 switch (Owner.SizeUnit) {
                     case EPortionSizeUnit::Byte:
-                        while (*position > ReadBytes) {
-                            ReadBytes += Decompressor->Skip(*position - ReadBytes);
+                        while (*checkpoint > ReadBytes) {
+                            ReadBytes += Decompressor->Skip(*checkpoint - ReadBytes);
                         }
                         break;
                     case EPortionSizeUnit::Line:
                         TString line;
-                        while (*position > ReadLines) {
+                        while (*checkpoint > ReadLines) {
                             if (auto read = Decompressor->ReadLine(line)) {
                                 ReadBytes += read;
                             } else {
@@ -126,6 +128,7 @@ public:
 
                 }
             }
+            position = trackLines ? ReadLines : ReadBytes;
             while (const auto read = Decompressor->ReadLine(line)) {
                 readBytes += read;
                 lines.emplace_back(line);
@@ -133,6 +136,8 @@ public:
                     break;
                 }
             }
+            ReadBytes += readBytes;
+            ReadLines += lines.size();
         }
         if (lines.empty()) {
             return {};
@@ -145,24 +150,13 @@ public:
             data << Header << Endl;
         }
         data << JoinSeq("\n", lines) << Endl;
-        const auto position = ReadBytes;
-        ReadBytes += readBytes;
-        ReadLines += lines.size();
-        auto getSize = [this, &readBytes, &lines](){
-            switch (Owner.SizeUnit) {
-                case EPortionSizeUnit::Byte:
-                    return readBytes;
-                case EPortionSizeUnit::Line:
-                    return lines.size();
-            }
-        };
         return MakeIntrusive<TDataPortionWithState>(
             Owner.Owner.StateProcessor.Get(),
             Owner.Owner.Params.GetFullTableName(Owner.TablePath.c_str()),
             Path,
             TDataPortion::TCsv(std::move(data), Foramt),
             position,
-            getSize()
+            trackLines ? lines.size() : readBytes
         );
     }
 

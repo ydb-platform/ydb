@@ -6537,8 +6537,6 @@ state: STATE_ENABLED
         Env();
         ui64 txId = 100;
 
-        Runtime().GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
-
         TestLs(Runtime(), "/MyRoot/.sys/partition_stats", false, NLs::PathExist);
 
         NACLib::TDiffACL diffACL;
@@ -6586,6 +6584,36 @@ state: STATE_ENABLED
             }
             %s
         )", InterruptInheritance ? "interrupt_inheritance: true" : "")));
+    }
+
+    Y_UNIT_TEST(SystemViewExportIcb) {
+        Env();
+        ui64 txId = 100;
+
+        auto& controls = Runtime().GetAppData().Icb->BackupControls.S3Controls;
+        UNIT_ASSERT_VALUES_EQUAL(controls.EnableSysViewPermissionsExport.AtomicLoad()->Get(), 1);
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsImport);
+
+        const auto request = NDescUT::TExportRequest(S3Port(), {
+            R"(
+                items {
+                    source_path: "/MyRoot/.sys/partition_stats"
+                    destination_prefix: "/partition_stats"
+                }
+            )",
+        });
+
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest(), "", "", Ydb::StatusIds::BAD_REQUEST);
+
+        TControlBoard::SetValue(1, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest());
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot");
+        UNIT_ASSERT(HasS3File("/partition_stats/system_view.pb"));
+
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest(), "", "", Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(ExportTableWithUniqueIndex) {

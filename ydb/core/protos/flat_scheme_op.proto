@@ -1266,10 +1266,9 @@ enum ECdcStreamCompression {
     ECdcStreamCompressionZstd = 1;
 }
 
-enum ECdcStreamHeartbeatMode {
-    ECdcStreamHeartbeatModeDirect = 0;
-    ECdcStreamHeartbeatModeAggregated = 1;
-    ECdcStreamHeartbeatModeKeyRange = 2;
+enum ECdcStreamPartitioningMode {
+    ECdcStreamPartitioningModeDirect = 0;
+    ECdcStreamPartitioningModeKeyRange = 2;
 }
 
 message TCdcStreamScanProgress {
@@ -1296,7 +1295,7 @@ message TCdcStreamDescription {
     optional bool TraceIds = 14;
     optional ECdcStreamCompression Compression = 15 [default = ECdcStreamCompressionNone];
     optional int32 CompressionLevel = 16;
-    optional ECdcStreamHeartbeatMode HeartbeatMode = 17;
+    optional ECdcStreamPartitioningMode PartitioningMode = 17;
     optional fixed64 AggregatorTabletId = 18;
 }
 

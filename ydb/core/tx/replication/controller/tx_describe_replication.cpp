@@ -89,10 +89,14 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
         std::optional<ui64> lagMs;
         const auto& result = ev->Get()->Result;
         if (result.IsSuccess()) {
-            const auto& consumer = NYdb::TProtoAccessor::GetProto(result.GetConsumerDescription()).consumer();
-            if (consumer.consumer_stats().has_max_committed_time_lag()) {
-                lagMs = google::protobuf::util::TimeUtil::DurationToMilliseconds(
-                    consumer.consumer_stats().max_committed_time_lag());
+            const auto& description = NYdb::TProtoAccessor::GetProto(result.GetConsumerDescription());
+            const auto& stats = description.consumer().consumer_stats();
+            if (stats.has_max_committed_time_lag() && !description.partitions().empty()
+                && AllOf(description.partitions(), [](const auto& partition) {
+                    return partition.partition_consumer_stats().has_max_committed_time_lag();
+                }))
+            {
+                lagMs = google::protobuf::util::TimeUtil::DurationToMilliseconds(stats.max_committed_time_lag());
             }
         }
 

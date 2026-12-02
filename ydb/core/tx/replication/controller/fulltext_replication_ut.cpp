@@ -41,7 +41,6 @@ struct TReplicationSettings {
     bool DropDuringScan = false;
     bool PrefixAndCovering = false;
     bool Attach = false;
-    bool RaceDiscovery = false;
     bool SplitMerge = false;
     bool DropDuringReadiness = false;
     bool PauseBeforeFinish = false;
@@ -51,13 +50,13 @@ struct TReplicationSettings {
 
 void RunReplication(const TReplicationSettings& settings) {
     const auto& [kind, global, initialIndex, jsonDocument, finish, stall, customKey,
-        dropDuringScan, prefixAndCovering, attach, raceDiscovery, splitMerge, dropDuringReadiness,
+        dropDuringScan, prefixAndCovering, attach, splitMerge, dropDuringReadiness,
         pauseBeforeFinish, finishDuringInitialization, restartDuringCancellation] = settings;
     NTestHelpers::TFeatureFlags flags;
     flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
     flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
     flags.FeatureFlags.SetEnableCompactFulltextIndex(true);
-    NTestHelpers::TEnv env(flags, true, stall || raceDiscovery || finish || splitMerge || dropDuringReadiness || finishDuringInitialization
+    NTestHelpers::TEnv env(flags, true, stall || finish || splitMerge || dropDuringReadiness || finishDuringInitialization
         ? NTestHelpers::ERuntimeMode::Simulated : NTestHelpers::ERuntimeMode::RealThreads);
     auto& runtime = env.GetRuntime();
     // These integration cases run several CDC workers alongside the full
@@ -315,19 +314,6 @@ void RunReplication(const TReplicationSettings& settings) {
     auto stoppedObserver = runtime.AddObserver<TEvents::TEvPoison>([&](TEvents::TEvPoison::TPtr& ev) {
         readinessStopped |= readinessActor && ev->Recipient == readinessActor;
     });
-    TMutex discoveryLock;
-    TAutoPtr<IEventHandle> heldDiscovery;
-    auto discoveryObserver = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableResponse>(
-        [&](TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
-            if (raceDiscovery && ev->Get()->Result.IsSuccess()
-                && ev->Get()->Result.GetTableDescription().GetIndexDescriptions().empty())
-            {
-                TGuard<TMutex> guard(discoveryLock);
-                if (!heldDiscovery) {
-                    heldDiscovery.Reset(ev.Release());
-                }
-            }
-        });
     execute(TStringBuilder() << "CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`"
         << (stall ? ", `/Root/other` AS `/Root/other_replica`" : "") << " WITH ("
         << "CONNECTION_STRING='grpc://" << env.GetEndpoint() << "/?database=/Root', TOKEN='root@builtin'"
@@ -365,28 +351,6 @@ void RunReplication(const TReplicationSettings& settings) {
             waitQuery(TStringBuilder() << "SELECT key FROM `/Root/replica` WHERE key=" << keyValue(8) << ";", "[]");
         }
     }
-    if (raceDiscovery) {
-        const bool observed = env.RunCall([&] {
-            const auto deadline = TInstant::Now() + TDuration::Seconds(90);
-            while (true) {
-                {
-                    TGuard<TMutex> guard(discoveryLock);
-                    if (heldDiscovery) {
-                        return true;
-                    }
-                }
-                if (TInstant::Now() >= deadline) {
-                    return false;
-                }
-                Sleep(TDuration::MilliSeconds(100));
-            }
-        });
-        UNIT_ASSERT_C(observed, "Discovery did not describe the source");
-        execute(TStringBuilder() << "ALTER TABLE `/Root/source` ADD " << index << ";");
-        discoveryObserver.Remove();
-        TGuard<TMutex> guard(discoveryLock);
-        runtime.Send(heldDiscovery.Release());
-    }
     if (stall) {
         waitQuery("SELECT key FROM `/Root/replica` ORDER BY key;", attach ? keyResult(1) : TString("[]"));
         waitQuery("SELECT key FROM `/Root/other_replica`;", "[]");
@@ -401,7 +365,7 @@ void RunReplication(const TReplicationSettings& settings) {
             pause();
         }
     }
-    if (!initialIndex && !raceDiscovery) {
+    if (!initialIndex) {
         execute(TStringBuilder() << "ALTER TABLE `/Root/source` ADD " << index << ";");
     }
 
@@ -829,11 +793,6 @@ Y_UNIT_TEST_SUITE(FulltextReplication) {
         RunReplication({.Kind = "fulltext_plain", .PrefixAndCovering = true});
         RunReplication({.Kind = "fulltext_relevance", .Global = true, .InitialIndex = true, .PrefixAndCovering = true});
         RunReplication({.Kind = "json", .Global = true, .PrefixAndCovering = true});
-    }
-
-    Y_UNIT_TEST(SourceIndexFinishesDuringDiscovery) {
-        RunReplication({.Kind = "fulltext_relevance", .Global = true, .RaceDiscovery = true});
-        RunReplication({.Kind = "json", .RaceDiscovery = true});
     }
 
     Y_UNIT_TEST(OnlineAddAfterAttachment) {

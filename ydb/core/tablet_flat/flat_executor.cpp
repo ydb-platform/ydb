@@ -4262,7 +4262,9 @@ void TExecutor::RegisterExternalTabletCounters(TAutoPtr<TTabletCountersBase> app
 void TExecutor::GetTabletCounters(TEvTablet::TEvGetCounters::TPtr &ev) {
     TAutoPtr<TEvTablet::TEvGetCountersResponse> response = new TEvTablet::TEvGetCountersResponse();
     Counters->OutputProto(*response->Record.MutableTabletCounters()->MutableExecutorCounters());
-    AppCounters->OutputProto(*response->Record.MutableTabletCounters()->MutableAppCounters());
+    if (AppCounters) {
+        AppCounters->OutputProto(*response->Record.MutableTabletCounters()->MutableAppCounters());
+    }
     Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
 

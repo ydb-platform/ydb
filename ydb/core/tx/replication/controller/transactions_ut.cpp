@@ -273,10 +273,10 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_VALUES_EQUAL(env.SdkTransactions(true).value().Assigned.size(), 0);
     }
 
-    Y_UNIT_TEST(ShouldReplyIntervalBeginWhenKeyRangeHeartbeatsAreEnabled) {
+    Y_UNIT_TEST(ShouldReplyIntervalBeginWhenKeyRangePartitioningIsEnabled) {
         // given
         TTransactionsEnv env;
-        env.GetRuntime().GetAppData().FeatureFlags.SetEnableCdcKeyRangeHeartbeats(true);
+        env.GetRuntime().GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
 
         // when
         const auto result = env.Send<TEvService::TEvTxIdResult>(env.TabletId,
@@ -288,7 +288,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetBegin()), TRowVersion(10000, 0));
     }
 
-    Y_UNIT_TEST(ShouldNotReplyIntervalBeginWhenKeyRangeHeartbeatsAreDisabled) {
+    Y_UNIT_TEST(ShouldNotReplyIntervalBeginWhenKeyRangePartitioningIsDisabled) {
         // given
         TTransactionsEnv env;
 

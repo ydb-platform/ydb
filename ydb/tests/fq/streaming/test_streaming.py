@@ -545,3 +545,1878 @@ class TestStreamingInYdb(StreamingTestBase):
         assert len(readed_data) == 10
 
         kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
+<<<<<<< HEAD
+=======
+
+    @pytest.mark.parametrize(
+        "kikimr",
+        [
+            {"enable_shared_reading_in_streaming_queries": False},
+            {"enable_shared_reading_in_streaming_queries": True},
+        ],
+        indirect=["kikimr"],
+    )
+    def test_check_shared_reading_disabled(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], request
+    ) -> None:
+        cfg = request.node.callspec.params["kikimr"]
+        enable_shared_reading_in_streaming_queries = cfg["enable_shared_reading_in_streaming_queries"]
+        source_name = entity_name("MyEDS")
+
+        if enable_shared_reading_in_streaming_queries:
+            self.create_source(kikimr, source_name, shared=True)
+            kikimr.ydb_client.query(f"DROP EXTERNAL DATA SOURCE `{source_name}`;")
+        else:
+            with pytest.raises(
+                ydb.issues.GenericError,
+                match=r"SHARED_READING in External data source is not supported",
+            ):
+                self.create_source(kikimr, source_name, shared=True)
+
+    @pytest.mark.parametrize(
+        "kikimr",
+        [
+            {
+                "enable_streaming_queries": False,
+                "enable_external_data_sources": False,
+                "enable_shared_reading_in_streaming_queries": False,
+            }
+        ],
+        indirect=["kikimr"],
+    )
+    def test_table_mode(self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str]) -> None:
+        input_name, endpoint = self.get_input_name(kikimr, "test_table_mode", True, entity_name)
+
+        message = b'{"time": "lunch time"}'
+        self.write_stream([message], endpoint=endpoint)
+
+        sql = f"SELECT * FROM {input_name}"
+
+        result_sets = kikimr.ydb_client.query(sql)
+        assert result_sets[0].rows[0]['Data'] == message
+
+    @link_test_case("#46136")
+    @link_test_case("#46137")
+    @link_test_case("#48466")
+    @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize("additional_operator", ["hop", "mr", "join"])
+    def test_precompute_and_other_ops(
+        self: StreamingTestBase,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        local_topics: bool,
+        additional_operator: str,
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr,
+            f"test_precompute_and_other_ops_{local_topics!s:.1}_{additional_operator}",
+            local_topics,
+            entity_name,
+        )
+
+        precompute_row_table = (
+            f"test_precompute_and_other_ops_precompute_row_table_{local_topics!s:.1}_{additional_operator}"
+        )
+        precompute_column_table = (
+            f"test_precompute_and_other_ops_precompute_column_table_{local_topics!s:.1}_{additional_operator}"
+        )
+        output_table = f"test_precompute_and_other_ops_output_table_{local_topics!s:.1}_{additional_operator}"
+        kikimr.ydb_client.query(f"""
+            CREATE TABLE `{precompute_row_table}` (
+                Key Int32 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key)
+            );
+            CREATE TABLE `{precompute_column_table}` (
+                Key Int32 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key)
+            ) WITH (
+                STORE = COLUMN
+            );
+            CREATE TABLE `{output_table}` (
+                Key Int32 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key, Value)
+            );
+        """)
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{precompute_row_table}`
+                (Key, Value)
+            VALUES
+                (1, "value-p-row");
+            UPSERT INTO `{precompute_column_table}`
+                (Key, Value)
+            VALUES
+                (1, "value-p-column");
+        """)
+
+        if additional_operator == "hop":
+            process = """
+                SELECT
+                    Key,
+                    SOME(Value) AS Value
+                FROM $in
+                GROUP BY
+                    Key,
+                    HOP(Ts, "PT10S", "PT10S", "PT10S")
+            """
+
+            expected_data1 = []
+            expected_data2 = ["in1-value-p-row-value-p-column:1", "in1-value-p-row-value-p-column:2"]
+        elif additional_operator == "mr":
+            process = """
+                SELECT * FROM $in MATCH_RECOGNIZE(
+                    MEASURES
+                        LAST(A.Key) as MatchKey
+                    ALL ROWS PER MATCH
+                    AFTER MATCH SKIP TO NEXT ROW
+                    PATTERN ( A B )
+                    DEFINE
+                        A as A.Key = 1,
+                        B as B.Key = 2
+                );
+            """
+
+            expected_data1 = []
+            expected_data2 = [
+                "in1-value-p-row-value-p-column:1",
+                "in1-value-p-row-value-p-column:2",
+                "in2-value-p-row-value-p-column:1",
+                "in2-value-p-row-value-p-column:2",
+            ]
+        elif additional_operator == "join":
+            join_table = f"test_precompute_and_other_ops_join_table_{local_topics!s:.1}"
+            kikimr.ydb_client.query(f"""
+                CREATE TABLE `{join_table}` (
+                    Key Int32 NOT NULL,
+                    Value String NOT NULL,
+                    PRIMARY KEY (Key)
+                );
+            """)
+            kikimr.ydb_client.query(f"""
+                UPSERT INTO `{join_table}`
+                    (Key, Value)
+                VALUES
+                    (1, "value-j1"),
+                    (2, "value-j2");
+            """)
+
+            process = f"""
+                SELECT
+                    i.Key AS Key,
+                    i.Value || "-" || j.Value AS Value
+                FROM $in AS i
+                LEFT JOIN `{join_table}` AS j ON i.Key = j.Key
+            """
+
+            expected_data1 = ["in1-value-p-row-value-j1-value-p-column:1", "in1-value-p-row-value-j2-value-p-column:2"]
+            expected_data2 = ["in2-value-p-row-value-j1-value-p-column:1", "in2-value-p-row-value-j2-value-p-column:2"]
+
+        query_name = f"test_precompute_and_other_ops_query_{local_topics!s:.1}_{additional_operator}"
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                PRAGMA FeatureR010 = "prototype";
+
+                $p_key = SELECT Key FROM `{precompute_row_table}`;
+                $p_row = SELECT Value FROM `{precompute_row_table}`;
+                $p_column = SELECT Value FROM `{precompute_column_table}`;
+
+                $in = SELECT
+                    Key,
+                    Unwrap(Value || "-" || $p_row) AS Value,
+                    Unwrap(CAST(Ts AS Timestamp)) AS Ts
+                FROM {inp} WITH (
+                    FORMAT = json_each_row,
+                    SCHEMA = (
+                        Key Int32 NOT NULL,
+                        Value String NOT NULL,
+                        Ts String NOT NULL
+                    )
+                )
+                WHERE Key % $p_key == 0;
+
+                $processed = {process};
+
+                INSERT INTO {out}
+                SELECT
+                    Unwrap(Value || "-" || $p_column || ":" || CAST(Key AS String)) AS Value
+                FROM $processed;
+
+                UPSERT INTO `{output_table}` SELECT
+                    Unwrap(Key) AS Key,
+                    Unwrap(Value) AS Value
+                FROM $processed;
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        def validate_table(expected, allow_extra_rows=False):
+            result_sets = kikimr.ydb_client.query(f"""
+                SELECT * FROM `{output_table}`
+                ORDER BY Value || ":" || CAST(Key AS String);
+            """)
+            rows = result_sets[0].rows
+            if not allow_extra_rows:
+                assert len(rows) == len(expected)
+                for row, expected_value in zip(rows, sorted(expected)):
+                    value, key = expected_value.split(":")
+                    assert value.startswith(row["Value"].decode("utf-8")), row["Value"].decode("utf-8") + " vs " + value
+                    assert row["Key"] == int(key)
+            else:
+                for expected_value in sorted(expected):
+                    value, key = expected_value.split(":")
+                    assert any(
+                        value.startswith(row["Value"].decode("utf-8")) and row["Key"] == int(key) for row in rows
+                    ), f"expected {expected_value} in {rows}"
+
+            result_sets = kikimr.ydb_client.query(f"""
+                DELETE FROM `{output_table}`;
+            """)
+
+        self.write_stream(['{"Key": 1, "Value": "in1", "Ts": "2026-07-17T07:20:53.428176Z"}'], endpoint=endpoint)
+        self.write_stream(['{"Key": 2, "Value": "in1", "Ts": "2026-07-17T08:20:53.428176Z"}'], endpoint=endpoint)
+        if expected_data1:
+            assert sorted(
+                self.read_stream(len(expected_data1), topic_path=self.output_topic, endpoint=endpoint)
+            ) == sorted(expected_data1)
+            self.wait_completed_checkpoints(kikimr, query_name)
+            validate_table(expected_data1)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET (RUN = FALSE);
+        """)
+
+        self.write_stream(['{"Key": 1, "Value": "in2", "Ts": "2026-07-17T09:20:53.428176Z"}'], endpoint=endpoint)
+        self.write_stream(['{"Key": 2, "Value": "in2", "Ts": "2026-07-17T10:20:53.428176Z"}'], endpoint=endpoint)
+
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET (RUN = TRUE);
+        """)
+
+        assert sorted(self.read_stream(len(expected_data2), topic_path=self.output_topic, endpoint=endpoint)) == sorted(
+            expected_data2
+        )
+        self.wait_completed_checkpoints(kikimr, query_name)
+        # After restart the newly written records can reach the table while the
+        # delayed records expected below are being validated.
+        validate_table(expected_data2, allow_extra_rows=True)
+        kikimr.ydb_client.query(f"""
+            DROP STREAMING QUERY `{query_name}`;
+        """)
+
+    @link_test_case("#46139")
+    @pytest.mark.parametrize("local_topics", [True, False])
+    def test_alter_query_with_precompute(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr, f"test_alter_query_with_precompute_{local_topics!s:.1}", local_topics, entity_name
+        )
+
+        precompute_table = f"test_alter_query_with_precompute_table_{local_topics!s:.1}"
+        kikimr.ydb_client.query(f"""
+            CREATE TABLE `{precompute_table}` (
+                Key Int32 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key)
+            );
+        """)
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{precompute_table}`
+                (Key, Value)
+            VALUES
+                (1, "value-p-row");
+        """)
+
+        query_name = f"test_alter_query_with_precompute_query_{local_topics!s:.1}"
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT * FROM {inp}
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        expected_data = ["test_data1"]
+        self.write_stream(expected_data, endpoint=endpoint)
+        assert self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint) == expected_data
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET (FORCE = TRUE) AS
+            DO BEGIN
+                $p_value = SELECT Value FROM `{precompute_table}`;
+                INSERT INTO {out}
+                SELECT Unwrap(Data || $p_value) FROM {inp}
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        self.write_stream(["test_data2"], endpoint=endpoint)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2value-p-row"]
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET (FORCE = TRUE) AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT * FROM {inp}
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        expected_data = ["test_data3"]
+        self.write_stream(expected_data, endpoint=endpoint)
+        assert self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint) == expected_data
+
+        kikimr.ydb_client.query(f"""
+            DROP STREAMING QUERY `{query_name}`;
+        """)
+
+    @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
+    def test_read_topic_shared_reading_structured_parsing(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr,
+            f"structured_json{local_topics!s:.1}",
+            local_topics,
+            entity_name,
+            partitions_count=1,
+            shared=True,
+        )
+
+        sql = R'''
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                $in = SELECT * FROM {inp}
+                WITH (
+                    FORMAT="json_each_row",
+                    SCHEMA=(
+                        foo Struct<
+                            bar: String?,
+                            baz: List<Int>?,
+                            bat: Tuple<Int, String?>?,
+                            bet: Dict<String, Int>?,
+                            bum: Dict<Utf8, Bool?>?>?,
+                        test String
+                    )
+                )
+                WHERE foo.bar regexp "lunch" and foo.bat.`0` > 0
+                      {comment_for_pushdown} OR ListLength(foo.baz) > 5
+                ;
+                $in = SELECT foo.bar AS bar, foo.baz AS baz, foo.bat AS bat, foo.bet AS bet, foo.bum AS bum, test FROM $in;
+                -- $in = SELECT * FROM $in FLATTEN LIST BY baz; -- prevents pushdown
+                INSERT INTO {out} SELECT UNWRAP(Yson::SerializeJson(Yson::From(TableRow()))) FROM $in;
+            END DO;'''
+
+        query_name1 = f"test_structured_json1_{local_topics!s:.1}"
+        query_name2 = f"test_structured_json2_{local_topics!s:.1}"
+        kikimr.ydb_client.query(sql.format(query_name=query_name1, inp=inp, out=out, comment_for_pushdown='--'))
+        kikimr.ydb_client.query(sql.format(query_name=query_name2, inp=inp, out=out, comment_for_pushdown=''))
+        path1 = f"{kikimr.get_database_name()}/{query_name1}"
+        path2 = f"{kikimr.get_database_name()}/{query_name2}"
+        self.wait_completed_checkpoints(kikimr, query_name1)
+        self.wait_completed_checkpoints(kikimr, query_name2)
+
+        # Check that streaming.query.tasks.count metric exists for both queries
+        self.wait_streaming_query_metric(kikimr, query_name1, "streaming.query.tasks.count", expected_value=1)
+        self.wait_streaming_query_metric(kikimr, query_name2, "streaming.query.tasks.count", expected_value=1)
+
+        longstr = '23456789876543212345678987654321'  # so that it won't fit SSO/embedded
+        data = [
+            '{"foo":{"bar":"before lunch", "bat":[0]}}',
+            '{"fo\\u006f":{"bar":"lunch time", "baz":[1,2], "bat":[1,"{longstr}"],"bet":{"a":1,"b{longstr}c":2},"bum":{"\\u043fолдни\\u043a":null,"обед":true}},"test":"xy{longstr}z"}',
+            '{"foo":{"bar":"after lunch", "baz":[], "bat":[2,"t{longstr}a"],"bet":{"a":2,"c{longstr}d":3},"bum":{"supper":false}},"test":"x{longstr}yz"}',
+        ]
+        data = [*map(lambda x: x.replace('{longstr}', longstr), data)]
+        expected_data = [
+            '{"bar":"lunch time","bat":[1,"{longstr}"],"baz":[1,2],"bet":{"a":1,"b{longstr}c":2},"bum":{"обед":true,"полдник":null},"test":"xy{longstr}z"}',
+            '{"bar":"after lunch","bat":[2,"t{longstr}a"],"baz":[],"bet":{"a":2,"c{longstr}d":3},"bum":{"supper":false},"test":"x{longstr}yz"}',
+        ] * 2
+        expected_data = [*map(lambda x: x.replace('{longstr}', longstr), expected_data)]
+
+        self.write_stream(data, endpoint=endpoint)
+        assert sorted(self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint)) == sorted(
+            expected_data
+        )
+
+        def collect_plan_nodes(plan, nodeType):
+            if plan.get("Node Type", None) == nodeType:
+                yield plan
+            for sub_plan in plan.get("Plans", []):
+                yield from collect_plan_nodes(sub_plan, nodeType)
+
+        # verify pushdown in query1
+        pushdown_key = "Filter (shared reading)"
+        result_sets = kikimr.ydb_client.query(f"""SELECT Plan FROM `.sys/streaming_queries` WHERE Path = "{path1}";""")
+        assert len(result_sets) == 1
+        assert len(result_sets[0].rows) == 1
+
+        sources = 0
+        for source in collect_plan_nodes(json.loads(result_sets[0].rows[0]["Plan"])["Plan"], "Source"):
+            for operator in source.get("Operators", []):
+                if operator.get("SourceType", None) == "pq":
+                    assert pushdown_key in operator
+                    filter = operator[pushdown_key]
+                    assert "`bar`" in filter
+                    assert "`bat`" in filter
+                    sources += 1
+        assert sources > 0
+
+        # verify no pushdown in query2
+        result_sets = kikimr.ydb_client.query(f"""SELECT Plan FROM `.sys/streaming_queries` WHERE Path = "{path2}";""")
+        assert len(result_sets) == 1
+        assert len(result_sets[0].rows) == 1
+
+        sources = 0
+        for source in collect_plan_nodes(json.loads(result_sets[0].rows[0]["Plan"])["Plan"], "Source"):
+            for operator in source.get("Operators", []):
+                if operator.get("SourceType", None) == "pq":
+                    assert pushdown_key not in operator
+                    sources += 1
+        assert sources > 0
+
+        sql = R'''DROP STREAMING QUERY `{query_name}`;'''
+        kikimr.ydb_client.query(sql.format(query_name=query_name1))
+        kikimr.ydb_client.query(sql.format(query_name=query_name2))
+
+    @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize(
+        "kikimr",
+        [{"enable_shared_reading_structured_json_parsing": True}],
+        indirect=["kikimr"],
+    )
+    def test_structured_json_skip_errors_nested(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr,
+            f"structured_json_skip_errors_nested{local_topics!s:.1}",
+            local_topics,
+            entity_name,
+            partitions_count=1,
+            shared=True,
+        )
+
+        name = f"test_structured_json_skip_errors_nested_{local_topics!s:.1}"
+        sql = R'''
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                $in = SELECT * FROM {inp}
+                WITH (
+                    FORMAT = "json_each_row",
+                    `skip.json.errors` = "true",
+                    SCHEMA = (
+                        top Struct<
+                            a: List<Int>?,
+                            b: Tuple<Int, String?>?,
+                            c: Dict<String, Int>?,
+                            d: Int?,
+                            e: String?
+                        >,
+                        req Struct<
+                            id: Int,
+                            name: String?
+                        >,
+                        note String
+                    )
+                );
+                INSERT INTO {out} SELECT UNWRAP(Yson::SerializeJson(Yson::From(TableRow()))) FROM $in;
+            END DO;'''
+
+        kikimr.ydb_client.query(sql.format(query_name=name, inp=inp, out=out))
+        self.wait_completed_checkpoints(kikimr, name)
+
+        messages = [
+            # Valid row with all nested containers (also validates Dict key unescape, \u006b is 'k')).
+            '{"top":{"a":[1,2],"b":[3,"s"],"c":{"\\u006b":1},"d":4,"e":"x"},"req":{"id":10,"name":"y"},"note":"ok"}',
+            # Errors: missing required nested field.
+            '{"req":{"name":"no"},"note":"skip-missing-req"}',
+            # Errors: top-level structured field has wrong type.
+            '{"top":"bad","note":"skip-top-type"}',
+            # Errors: list element type mismatch.
+            '{"top":{"a":[1,"bad"]},"note":"skip-list-element"}',
+            # Errors: null list element for non-optional Int.
+            '{"top":{"a":[null]},"note":"skip-list-null"}',
+            # Errors: tuple too short, missing non-optional first element.
+            '{"top":{"b":[]},"note":"skip-tuple-short"}',
+            # Errors: null first tuple element, first element is non-optional.
+            '{"top":{"b":[null,"x"]},"note":"skip-tuple-null"}',
+            # Errors: dict payload type mismatch.
+            '{"top":{"c":{"k":"bad"}},"note":"skip-dict-payload"}',
+            # Errors: null dict payload for non-optional Int.
+            '{"top":{"c":{"k":null}},"note":"skip-dict-null"}',
+            # Errors: nested required scalar wrong type.
+            '{"req":{"id":"bad"},"note":"skip-req-type"}',
+            # Errors: nested required scalar null.
+            '{"req":{"id":null},"note":"skip-req-null"}',
+            # Errors: invalid escaped unicode in top-level field name
+            '{"foo\\ud800":42,"note":"skip-top-broken-escape"}',
+            # Errors: invalid escaped unicode in Struct field name
+            '{"top":{"bar\\ud800":42},"note":"skip-struct-broken-escape"}',
+            # Errors: invalid escaped unicode in Dict field name
+            '{"top":{"c":{"bar\\ud800":42}},"note":"skip-dict-broken-escape"}',
+            # Valid: tuple has extra elements, extra tuple elements are ignored (also validates toplevel key unescape, \u006f is 'o').
+            '{"t\\u006fp":{"b":[5,"t","extra"]},"req":{"id":1},"note":"ok-extra"}',
+            # Valid: explicit nulls for optional top-level structs.
+            '{"top":null,"req":null,"note":"ok-nulls"}',
+            # Valid: optional top-level structs omitted.
+            '{"note":"ok-omitted"}',
+            # Valid: empty list and empty dict.
+            '{"top":{"a":[],"c":{}},"note":"ok-empty"}',
+            # Valid: only one nested scalar present.
+            '{"top":{"d":101},"note":"ok-only-d"}',
+            # Valid: tuple trailing optional element omitted (also validates Struct key unescape, \u0062 is 'b').
+            '{"top":{"\\u0062":[7]},"note":"ok-tuple-trailing-optional"}',
+            # Valid: explicit null for optional list.
+            '{"top":{"a":null},"note":"ok-list-null"}',
+            # Valid: unknown top-level and nested keys are ignored.
+            '{"top":{"extra":"ignored"},"extra":"ignored","note":"ok-extra-keys"}',
+        ]
+
+        self.write_stream(messages, endpoint=endpoint)
+
+        expected_notes = {
+            "ok",
+            "ok-extra",
+            "ok-nulls",
+            "ok-omitted",
+            "ok-empty",
+            "ok-only-d",
+            "ok-tuple-trailing-optional",
+            "ok-list-null",
+            "ok-extra-keys",
+        }
+
+        rows = [
+            *map(json.loads, self.read_stream(len(expected_notes), topic_path=self.output_topic, endpoint=endpoint))
+        ]
+        assert len(rows) == len(expected_notes)
+
+        parsed = {row["note"]: row for row in rows}
+        assert set(parsed) == expected_notes
+
+        # Fully populated valid row.
+        assert parsed["ok"]["top"] == {
+            "a": [1, 2],
+            "b": [3, "s"],
+            "c": {"k": 1},
+            "d": 4,
+            "e": "x",
+        }
+        assert parsed["ok"]["req"] == {"id": 10, "name": "y"}
+
+        # Extra tuple elements are ignored.
+        extra_top = parsed["ok-extra"]["top"]
+        assert extra_top == {"a": None, "b": [5, "t"], "c": None, "d": None, "e": None}
+
+        extra_req = parsed["ok-extra"]["req"]
+        assert extra_req == {"id": 1, "name": None}
+
+        # Explicit optional nulls.
+        assert parsed["ok-nulls"].get("top") is None
+        assert parsed["ok-nulls"].get("req") is None
+
+        # Omitted optional top-level structs.
+        assert parsed["ok-omitted"].get("top") is None
+        assert parsed["ok-omitted"].get("req") is None
+
+        # Empty containers are valid.
+        empty_top = parsed["ok-empty"]["top"]
+        assert empty_top == {"a": [], "b": None, "c": {}, "d": None, "e": None}
+
+        # Only one scalar field present.
+        only_d_top = parsed["ok-only-d"]["top"]
+        assert only_d_top == {"a": None, "b": None, "c": None, "d": 101, "e": None}
+        assert parsed["ok-only-d"].get("req") is None
+
+        # Tuple trailing optional element omitted.
+        trailing_b = parsed["ok-tuple-trailing-optional"]["top"].get("b")
+        assert trailing_b == [7, None]
+
+        # Explicit null optional list.
+        ok_list_top = parsed["ok-list-null"]["top"]
+        assert ok_list_top is not None
+        assert ok_list_top.get("a") is None
+        assert parsed["ok-list-null"].get("req") is None
+
+        # Unknown keys were ignored and the row was still emitted.
+        assert "ok-extra-keys" in parsed
+        ok_extra_keys = parsed["ok-extra-keys"]["top"]
+        assert ok_extra_keys == {"a": None, "b": None, "c": None, "d": None, "e": None}
+
+        kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
+
+    @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize(
+        "kikimr",
+        [{"enable_shared_reading_structured_json_parsing": True}],
+        indirect=["kikimr"],
+    )
+    def test_structured_json_skip_errors_required_top_level(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr,
+            f"structured_json_skip_errors_required{local_topics!s:.1}",
+            local_topics,
+            entity_name,
+            partitions_count=1,
+            shared=True,
+        )
+
+        name = f"test_structured_json_skip_errors_required_{local_topics!s:.1}"
+        sql = R'''
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                $in = SELECT * FROM {inp}
+                WITH (
+                    FORMAT = "json_each_row",
+                    `skip.json.errors` = "true",
+                    SCHEMA = (
+                        payload Struct<
+                            id: Int,
+                            name: String?
+                        > NOT NULL,
+                        note String
+                    )
+                );
+                INSERT INTO {out} SELECT UNWRAP(Yson::SerializeJson(Yson::From(TableRow()))) FROM $in;
+            END DO;'''
+
+        kikimr.ydb_client.query(sql.format(query_name=name, inp=inp, out=out))
+        self.wait_completed_checkpoints(kikimr, name)
+
+        # Put the valid row after several invalid rows to ensure the parser recovers.
+        messages = [
+            '{"note":"skip-missing-payload"}',
+            '{"payload":null,"note":"skip-null-payload"}',
+            '{"payload":{"name":"b"},"note":"skip-missing-id"}',
+            '{"payload":{"id":"bad"},"note":"skip-id-type"}',
+            '{"payload":{"id":null},"note":"skip-id-null"}',
+            '{"payload":{"id":1,"name":"a"},"note":"ok"}',
+        ]
+
+        self.write_stream(messages, endpoint=endpoint)
+
+        rows = [*map(json.loads, self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint))]
+        assert len(rows) == 1
+
+        row = rows[0]
+        assert row["note"] == "ok"
+        assert row["payload"] == {"id": 1, "name": "a"}
+
+        kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
+
+    @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize(
+        "kikimr",
+        [{"enable_shared_reading_structured_json_parsing": True}],
+        indirect=["kikimr"],
+    )
+    def test_structured_json_skip_errors_invalid_documents(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr,
+            f"structured_json_skip_errors_docs{local_topics!s:.1}",
+            local_topics,
+            entity_name,
+            partitions_count=1,
+            shared=True,
+        )
+
+        name = f"test_structured_json_skip_errors_docs_{local_topics!s:.1}"
+        sql = R'''
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                $in = SELECT * FROM {inp}
+                WITH (
+                    FORMAT = "json_each_row",
+                    `skip.json.errors` = "true",
+                    SCHEMA = (
+                        payload Struct<
+                            id: Int
+                        >,
+                        note String
+                    )
+                );
+                INSERT INTO {out} SELECT UNWRAP(Yson::SerializeJson(Yson::From(TableRow()))) FROM $in;
+            END DO;'''
+
+        kikimr.ydb_client.query(sql.format(query_name=name, inp=inp, out=out))
+        self.wait_completed_checkpoints(kikimr, name)
+
+        messages = [
+            # Malformed JSON document.
+            "not json",
+            # Valid JSON documents, but not JSON objects, are invalid for json_each_row.
+            "[1,2] ",
+            '"scalar" ',
+            "42 ",
+            "true ",
+            # Valid object with all optional fields omitted.
+            '{"note":"valid-empty"}',
+            # Valid object.
+            '{"payload":{"id":1},"note":"valid1"}',
+        ]
+
+        self.write_stream(messages, endpoint=endpoint)
+
+        expected_notes = {"valid-empty", "valid1"}
+
+        rows = [
+            *map(json.loads, self.read_stream(len(expected_notes), topic_path=self.output_topic, endpoint=endpoint))
+        ]
+        assert len(rows) == len(expected_notes)
+
+        parsed = {row["note"]: row for row in rows}
+        assert set(parsed) == expected_notes
+
+        assert parsed["valid1"]["payload"] == {"id": 1}
+        assert parsed["valid-empty"].get("payload") is None
+        assert parsed["valid-empty"]["note"] == "valid-empty"
+
+        kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
+
+    @pytest.mark.parametrize("local_topics", [True, False])
+    def test_read_topic_shared_reading_pushdown(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr,
+            f"shared_pushdown{local_topics!s:.1}",
+            local_topics,
+            entity_name,
+            partitions_count=1,
+            shared=True,
+        )
+
+        # YQ-5708, YQ-5727
+        sql = R'''
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                $in = SELECT * FROM {inp}
+                WITH (
+                    FORMAT="json_each_row",
+                    SCHEMA=(
+                        str1 String,
+                        str2 String,
+                        d Date, -- YQ-5737
+                        ts Timestamp, -- YQ-5738
+                        i Interval,
+                        ev String
+                    )
+                )
+                WHERE COALESCE(str1, str2) IS DISTINCT FROM "DONE"
+                  AND CAST(str1 AS Utf8) NOT REGEXP "foobar" -- YQ-5727
+                  AND CAST(str1 AS Utf8) NOT LIKE "%foo%bar%" -- YQ-4054
+                  AND str1 NOT LIKE "%foo%bar%" -- YQ-4054
+                  AND str1 NOT ILIKE "%FOO%BAR%" -- YQ-4054
+                  AND str1 NOT ILIKE "%Foo%Bar!%" ESCAPE "!" -- YQ-4054
+                  AND (CAST(CAST(d AS String) AS Date) = Date("1984-01-01"))
+                  AND (i < Interval("PT3600S"))
+                  AND (i > Interval("-PT1S"))
+                  AND (ts = Timestamp("1991-08-19T05:00:00.123456Z"))
+                  AND (str1??"x" <= MAX_OF(str1??"x", str2??"x"))
+                  AND (str2??"y" >= MIN_OF(str2??"y", str1??"y"))
+                  AND (str1??"y" IN ("xop","xep","y"))
+                  AND (str1??"tep" LIKE "%p")
+                  AND (str1??"xar" LIKE "x%")
+                  AND (str1??"pat" LIKE "%p%")
+                  AND (str1??"xyp" LIKE "x%p")
+                  AND (str1??"xtp" LIKE "%x%p")
+                  AND (CAST(str1 AS Datetime) >= CAST(str2 AS Datetime) OR ev != "foobar") -- YQ-5747
+                  AND (Unwrap(COALESCE(str1, Just(ev), str2)) IS DISTINCT FROM "DONE"
+                    OR ToBytes(COALESCE(CAST(str1 AS Utf8), CAST(ev AS Utf8))) IS NOT DISTINCT FROM "DONE")
+                ;
+                $in = SELECT * WITHOUT d, ts, i FROM $in;
+                INSERT INTO {out} SELECT UNWRAP(Yson::SerializeJson(Yson::From(TableRow()))) FROM $in;
+            END DO;'''
+
+        query_name = f"test_shared_pushdown_{local_topics!s:.1}"
+        kikimr.ydb_client.query(sql.format(query_name=query_name, inp=inp, out=out))
+        path = f"{kikimr.get_database_name()}/{query_name}"
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        # Check that streaming.query.tasks.count metric exists
+        self.wait_streaming_query_metric(kikimr, query_name, "streaming.query.tasks.count", expected_value=1)
+
+        data = [
+            '{"str1":null,"str2":"DONE","ev":"skipped","d":"1990-01-01","ts":"2012-01-01T12:13:14Z","i":"PT10S"}',
+            '{"str1":"xop","str2":"DONE","ev":"xep","d":"1984-01-01","ts":"1991-08-19T05:00:00.123456Z","i":"PT360S"}',
+            '{"str1":"foobar","str2":"DONE","ev":"xin","d":"1984-01-01","ts":"1991-08-19T05:00:00.123456Z","i":"PT102S"}',
+            '{"str1":null,"str2":null,"ev":"xap","d":"1984-01-01","ts":"1991-08-19T05:00:00.123456Z","i":"PT104S"}',
+            '{"str1":"xep","str2":"xip","ev":"xup","d":"1984-01-01","ts":"1991-08-19T05:00:00.123456Z","i":"PT1055S"}',
+        ]
+        expected_data = [
+            '{"ev":"xep","str1":"xop","str2":"DONE"}',
+            '{"ev":"xap","str1":null,"str2":null}',
+            '{"ev":"xup","str1":"xep","str2":"xip"}',
+        ]
+
+        self.write_stream(data, endpoint=endpoint)
+        assert sorted(self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint)) == sorted(
+            expected_data
+        )
+
+        def collect_plan_nodes(plan, nodeType):
+            if plan.get("Node Type", None) == nodeType:
+                yield plan
+            for sub_plan in plan.get("Plans", []):
+                yield from collect_plan_nodes(sub_plan, nodeType)
+
+        # verify pushdown in query
+        pushdown_key = "Filter (shared reading)"
+        result_sets = kikimr.ydb_client.query(f"""SELECT Plan FROM `.sys/streaming_queries` WHERE Path = "{path}";""")
+        assert len(result_sets) == 1
+        assert len(result_sets[0].rows) == 1
+
+        sources = 0
+        for source in collect_plan_nodes(json.loads(result_sets[0].rows[0]["Plan"])["Plan"], "Source"):
+            for operator in source.get("Operators", []):
+                if operator.get("SourceType", None) == "pq":
+                    assert pushdown_key in operator
+                    filter = operator[pushdown_key]
+                    logger.debug(filter)
+                    assert "`str1`" in filter
+                    assert "`str2`" in filter
+                    assert " REGEXP " in filter
+                    assert " LIKE " in filter
+                    assert " ILIKE " in filter
+                    assert " ESCAPE " in filter
+                    assert " IN (" in filter
+                    assert ">= MIN_OF(" in filter
+                    assert "<= MAX_OF(" in filter
+                    assert "1984-01-01" in filter
+                    assert "1991-08-19" in filter
+                    assert '"PT3600S"' in filter
+                    assert '"-PT1S"' in filter
+                    # validate simplified LIKE
+                    assert "EndsWith(" in filter
+                    assert "StartsWith(" in filter
+                    assert "Contains(" in filter
+                    assert '"tep"' in filter
+                    assert '"xar"' in filter
+                    assert '"pat"' in filter
+                    assert '"xyp"' in filter
+                    assert '"xtp"' in filter
+                    sources += 1
+        assert sources > 0
+
+        sql = R'''DROP STREAMING QUERY `{query_name}`;'''
+        kikimr.ydb_client.query(sql.format(query_name=query_name))
+
+    @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize("kikimr", [{"enable_discovery": False, "lease_duration_sec": "30"}], indirect=["kikimr"])
+    def test_streaming_query_stop_after_restart(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr, f"test_stop_after_restart_{local_topics!s:.1}", local_topics, entity_name
+        )
+
+        path = f"{kikimr.get_database_name()}/{entity_name(f'test_stop_after_restart_query_{local_topics!s:.1}')}"
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{path}` AS DO BEGIN
+                INSERT INTO {out}
+                SELECT * FROM {inp}
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, entity_name(f'test_stop_after_restart_query_{local_topics!s:.1}'))
+
+        expected_data = ["test_data1"]
+        self.write_stream(expected_data, endpoint=endpoint)
+        assert self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint) == expected_data
+
+        self.wait_completed_checkpoints(kikimr, entity_name(f'test_stop_after_restart_query_{local_topics!s:.1}'))
+        logger.info("Query checked")
+
+        kikimr.ydb_client.stop()
+        kikimr.first_node.stop()
+        kikimr.first_node.set_log_file_prefix("logfile_restarted_")
+        kikimr.first_node.start()
+        logger.info("Node with query restarted")
+        kikimr.ydb_client = kikimr._setup_ydb_client(kikimr.endpoint, enable_discovery=False)
+
+        second_node = list(kikimr.cluster.slots.values())[1]
+        second_ydb_client = YdbClient.from_driver_config(
+            database=kikimr.endpoint.database,
+            endpoint=f"grpc://{second_node.host}:{second_node.port}",
+            enable_discovery=False,
+        )
+        second_ydb_client.query(
+            f"""
+            ALTER STREAMING QUERY `{path}` SET (RUN = FALSE);
+        """,
+            fail_fast=True,
+        )
+        logger.info("Query stopped")
+
+        time.sleep(5)
+        expected_data = ["test_data2"]
+        self.write_stream(expected_data, endpoint=endpoint)
+
+        second_ydb_client.query(f"""
+            ALTER STREAMING QUERY `{path}` SET (RUN = TRUE);
+        """)
+        assert self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint) == expected_data
+        second_ydb_client.query(f"""
+            DROP STREAMING QUERY `{path}`;
+        """)
+
+    @link_test_case("#47255")
+    @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize("additional_operator", ["hop", "mr", "multi_output"])
+    def test_join_and_other_ops(
+        self: StreamingTestBase,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        local_topics: bool,
+        additional_operator: str,
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr, f"test_join_and_other_ops_{local_topics!s:.1}_{additional_operator}", local_topics, entity_name
+        )
+
+        join_row_table = f"test_join_and_other_ops_join_row_table_{local_topics!s:.1}_{additional_operator}"
+        join_column_table = f"test_join_and_other_ops_join_column_table_{local_topics!s:.1}_{additional_operator}"
+        output_table = f"test_join_and_other_ops_output_table_{local_topics!s:.1}_{additional_operator}"
+        kikimr.ydb_client.query(f"""
+            CREATE TABLE `{join_row_table}` (
+                Key Int32 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key)
+            );
+            CREATE TABLE `{join_column_table}` (
+                Key Int32 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key)
+            ) WITH (
+                STORE = COLUMN
+            );
+            CREATE TABLE `{output_table}` (
+                Key Int32 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key, Value)
+            );
+        """)
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_row_table}`
+                (Key, Value)
+            VALUES
+                (1, "value-j-row"),
+                (2, "value-j-row");
+            UPSERT INTO `{join_column_table}`
+                (Key, Value)
+            VALUES
+                (1, "value-j-column"),
+                (2, "value-j-column");
+        """)
+
+        if additional_operator == "hop":
+            process = """
+                SELECT
+                    Key,
+                    SOME(Value) AS Value
+                FROM $joined
+                GROUP BY
+                    Key,
+                    HOP(Ts, "PT10S", "PT10S", "PT10S")
+            """
+
+            expected_data1 = []
+            expected_data2 = ["in1-value-j-row-value-j-column:1", "in1-value-j-row-value-j-column:2"]
+        elif additional_operator == "mr":
+            process = """
+                SELECT * FROM $joined MATCH_RECOGNIZE(
+                    MEASURES
+                        LAST(A.Key) as MatchKey
+                    ALL ROWS PER MATCH
+                    AFTER MATCH SKIP TO NEXT ROW
+                    PATTERN ( A B )
+                    DEFINE
+                        A as A.Key = 1,
+                        B as B.Key = 2
+                );
+            """
+
+            expected_data1 = []
+            expected_data2 = [
+                "in1-value-j-row-value-j-column:1",
+                "in1-value-j-row-value-j-column:2",
+                "in2-value-j-row-value-j-column:1",
+                "in2-value-j-row-value-j-column:2",
+            ]
+        elif additional_operator == "multi_output":
+            process = "SELECT * FROM $joined"
+
+            expected_data1 = ["in1-value-j-row-value-j-column:1", "in1-value-j-row-value-j-column:2"]
+            expected_data2 = ["in2-value-j-row-value-j-column:1", "in2-value-j-row-value-j-column:2"]
+
+        query_name = f"test_join_and_other_ops_query_{local_topics!s:.1}_{additional_operator}"
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                PRAGMA FeatureR010 = "prototype";
+
+                $in = SELECT
+                    Key,
+                    Value,
+                    Unwrap(CAST(Ts AS Timestamp)) AS Ts
+                FROM {inp} WITH (
+                    FORMAT = json_each_row,
+                    SCHEMA = (
+                        Key Int32 NOT NULL,
+                        Value String NOT NULL,
+                        Ts String NOT NULL
+                    )
+                );
+
+                $joined = SELECT
+                    i.Key AS Key,
+                    Unwrap(i.Value || "-" || jr.Value || "-" || jc.Value) AS Value,
+                    i.Ts AS Ts
+                FROM $in AS i
+                LEFT JOIN `{join_row_table}` AS jr ON i.Key = jr.Key
+                LEFT JOIN `{join_column_table}` AS jc ON i.Key = jc.Key;
+
+                $processed = {process};
+
+                INSERT INTO {out}
+                SELECT
+                    Unwrap(Value || ":" || CAST(Key AS String)) AS Value
+                FROM $processed;
+
+                UPSERT INTO `{output_table}` SELECT
+                    Unwrap(Key) AS Key,
+                    Unwrap(Value) AS Value
+                FROM $processed;
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        def validate_table(expected, allow_extra_rows=False):
+            result_sets = kikimr.ydb_client.query(f"""
+                SELECT * FROM `{output_table}`
+                ORDER BY Value || ":" || CAST(Key AS String);
+            """)
+            rows = result_sets[0].rows
+            if not allow_extra_rows:
+                assert len(rows) == len(expected)
+                for row, expected_value in zip(rows, sorted(expected)):
+                    value, key = expected_value.split(":")
+                    assert value.startswith(row["Value"].decode("utf-8")), row["Value"].decode("utf-8") + " vs " + value
+                    assert row["Key"] == int(key)
+            else:
+                for expected_value in sorted(expected):
+                    value, key = expected_value.split(":")
+                    assert any(
+                        value.startswith(row["Value"].decode("utf-8")) and row["Key"] == int(key) for row in rows
+                    ), f"expected {expected_value} in {rows}"
+
+            result_sets = kikimr.ydb_client.query(f"""
+                DELETE FROM `{output_table}`;
+            """)
+
+        self.write_stream(['{"Key": 1, "Value": "in1", "Ts": "2026-07-17T07:20:53.428176Z"}'], endpoint=endpoint)
+        self.write_stream(['{"Key": 2, "Value": "in1", "Ts": "2026-07-17T08:20:53.428176Z"}'], endpoint=endpoint)
+        if expected_data1:
+            assert sorted(
+                self.read_stream(len(expected_data1), topic_path=self.output_topic, endpoint=endpoint)
+            ) == sorted(expected_data1)
+            self.wait_completed_checkpoints(kikimr, query_name)
+            validate_table(expected_data1)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET (RUN = FALSE);
+        """)
+
+        self.write_stream(['{"Key": 1, "Value": "in2", "Ts": "2026-07-17T09:20:53.428176Z"}'], endpoint=endpoint)
+        self.write_stream(['{"Key": 2, "Value": "in2", "Ts": "2026-07-17T10:20:53.428176Z"}'], endpoint=endpoint)
+
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET (RUN = TRUE);
+        """)
+
+        assert sorted(self.read_stream(len(expected_data2), topic_path=self.output_topic, endpoint=endpoint)) == sorted(
+            expected_data2
+        )
+        self.wait_completed_checkpoints(kikimr, query_name)
+        # After restart, records written before the query was stopped can be
+        # persisted while the expected delayed records are being validated.
+        validate_table(expected_data2, allow_extra_rows=True)
+        kikimr.ydb_client.query(f"""
+            DROP STREAMING QUERY `{query_name}`;
+        """)
+
+    @link_test_case("#47257")
+    @pytest.mark.parametrize("local_topics", [True, False])
+    def test_alter_query_with_join(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr, f"test_alter_query_with_join_{local_topics!s:.1}", local_topics, entity_name
+        )
+
+        join_table = f"test_alter_query_with_join_table_{local_topics!s:.1}"
+        kikimr.ydb_client.query(f"""
+            CREATE TABLE `{join_table}` (
+                Data String NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Data)
+            );
+        """)
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("test_data2", "-value-j");
+        """)
+
+        query_name = f"test_alter_query_with_join_query_{local_topics!s:.1}"
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT * FROM {inp}
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        expected_data = ["test_data1"]
+        self.write_stream(expected_data, endpoint=endpoint)
+        assert self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint) == expected_data
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET (FORCE = TRUE) AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT Unwrap(i.Data || j.Value) FROM {inp} AS i
+                LEFT JOIN `{join_table}` AS j ON i.Data = j.Data
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        self.write_stream(["test_data2"], endpoint=endpoint)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j"]
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET (FORCE = TRUE) AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT * FROM {inp}
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        expected_data = ["test_data3"]
+        self.write_stream(expected_data, endpoint=endpoint)
+        assert self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint) == expected_data
+
+        kikimr.ydb_client.query(f"""
+            DROP STREAMING QUERY `{query_name}`;
+        """)
+
+    @link_test_case("#48468")
+    @pytest.mark.parametrize("local_topics", [True, False])
+    def test_alter_query_outputs(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr, f"test_alter_query_outputs_{local_topics!s:.1}", local_topics, entity_name
+        )
+
+        output_table = f"test_alter_query_outputs_table_{local_topics!s:.1}"
+        kikimr.ydb_client.query(f"""
+            CREATE TABLE `{output_table}` (
+                Data String NOT NULL,
+                PRIMARY KEY (Data)
+            );
+        """)
+
+        def table_rows():
+            result_sets = kikimr.ydb_client.query(f"""
+                SELECT * FROM `{output_table}` ORDER BY Data;
+            """)
+            return [row["Data"].decode("utf-8") for row in result_sets[0].rows]
+
+        query_name = f"test_alter_query_outputs_query_{local_topics!s:.1}"
+        # 1. Single output (topic)
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT * FROM {inp}
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        expected_data = ["test_data1"]
+        self.write_stream(expected_data, endpoint=endpoint)
+        assert self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint) == expected_data
+
+        # 2. Add a second output (table)
+        self.wait_completed_checkpoints(kikimr, query_name)
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET (FORCE = TRUE) AS
+            DO BEGIN
+                $in = SELECT * FROM {inp};
+                INSERT INTO {out} SELECT * FROM $in;
+                UPSERT INTO `{output_table}` SELECT Unwrap(Data) AS Data FROM $in;
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        self.write_stream(["test_data2"], endpoint=endpoint)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2"]
+        self.wait_completed_checkpoints(kikimr, query_name)
+        assert table_rows() == ["test_data2"]
+
+        # 3. Remove the second output (back to single topic output)
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET (FORCE = TRUE) AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT * FROM {inp}
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+        expected_data = ["test_data3"]
+        self.write_stream(expected_data, endpoint=endpoint)
+        assert self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint) == expected_data
+        # Table output was removed, so it must not receive test_data3
+        assert table_rows() == ["test_data2"]
+
+        # 4. Drop query
+        kikimr.ydb_client.query(f"""
+            DROP STREAMING QUERY `{query_name}`;
+        """)
+
+    @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize("kikimr", [{"enable_discovery": False}], indirect=["kikimr"])
+    def test_streaming_query_issues_after_restart(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr, f"test_issues_after_restart_{local_topics!s:.1}", local_topics, entity_name
+        )
+
+        join_table = f"test_issues_after_restart_table_{local_topics!s:.1}"
+        kikimr.ydb_client.query(f"""
+            CREATE TABLE `{join_table}` (
+                Key Int32 NOT NULL,
+                Value String,
+                PRIMARY KEY (Key)
+            );
+        """)
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Key, Value)
+            VALUES
+                (1, "value-j-row"),
+                (2, NULL);
+        """)
+
+        path = f"{kikimr.get_database_name()}/{entity_name(f'test_issues_after_restart_query_{local_topics!s:.1}')}"
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{path}` AS DO BEGIN
+                INSERT INTO {out}
+                SELECT Unwrap(j.Value) FROM {inp} AS i
+                LEFT JOIN `{join_table}` AS j ON CAST(i.Data AS Int32) = j.Key;
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, entity_name(f'test_issues_after_restart_query_{local_topics!s:.1}'))
+        self.write_stream(["1"], endpoint=endpoint)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["value-j-row"]
+        self.wait_completed_checkpoints(kikimr, entity_name(f'test_issues_after_restart_query_{local_topics!s:.1}'))
+        logger.info("Query checked")
+
+        def get_issues(client=None):
+            """Fetch issues from .sys/streaming_queries"""
+            if client is None:
+                client = kikimr.ydb_client
+
+            result_sets = client.query(f"""
+                SELECT
+                    Issues
+                FROM `.sys/streaming_queries`
+                WHERE Path = "{path}"
+            """)
+            assert len(result_sets) == 1
+            result_set_rows = result_sets[0].rows
+            assert len(result_set_rows) == 1
+            return result_set_rows[0].Issues
+
+        def check_issues(query_issues: str, substring: str):
+            """Validate issues structure and content."""
+            assert substring in query_issues, query_issues
+            assert query_issues.count("Previous query retries") == 1, query_issues
+            depth = max_json_depth(json.loads(query_issues))
+            assert depth <= 10, f"Issues JSON depth {depth} exceeds limit: {query_issues}"
+
+        self.write_stream(["2"], endpoint=endpoint)
+        assert wait_for(
+            lambda: "Previous query retries" in get_issues(), timeout_seconds=60, step_seconds=1
+        ), "Failed to wait for Previous query retries"
+        check_issues(get_issues(), "Failed to unwrap")
+
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Key, Value)
+            VALUES
+                (2, "value-second"),
+                (3, "value-third");
+        """)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["value-second"]
+        self.wait_completed_checkpoints(kikimr, entity_name(f'test_issues_after_restart_query_{local_topics!s:.1}'))
+        logger.info("Query fixed")
+
+        kikimr.ydb_client.stop()
+        # Restart the node hosting the streaming query to trigger lease expiration.
+        self.restart_streaming_node(kikimr)
+        kikimr.ydb_client = kikimr._setup_ydb_client(kikimr.endpoint, enable_discovery=False)
+        time.sleep(5)
+        assert wait_for(
+            lambda: "Lease expired" in get_issues(), timeout_seconds=30, step_seconds=1
+        ), "Failed to trigger lease expiration after restarting streaming node"
+
+        self.write_stream(["3"], endpoint=endpoint)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["value-third"]
+        logger.info("Query checked after restart")
+
+        second_node = list(kikimr.cluster.slots.values())[1]
+        second_ydb_client = YdbClient.from_driver_config(
+            database=kikimr.endpoint.database,
+            endpoint=f"grpc://{second_node.host}:{second_node.port}",
+            enable_discovery=False,
+        )
+        check_issues(get_issues(client=second_ydb_client), "Lease expired")
+        kikimr.ydb_client.query(f"""
+            DROP STREAMING QUERY `{path}`;
+        """)
+
+    @pytest.mark.parametrize(
+        argnames="table_role,table_store,kikimr",
+        argvalues=[
+            ("join", "row", {}),
+            ("join", "column", {}),
+            ("native_join", "row", {"enable_kqp_constraints_transformer": False}),
+            ("output", "row", {}),
+            ("output", "column", {}),
+        ],
+        indirect=["kikimr"],
+        ids=[
+            "join-row",
+            "join-column",
+            "native_join-row",
+            "output-row",
+            "output-column",
+        ],
+    )
+    @pytest.mark.parametrize(argnames="table_change", argvalues=["alter", "recreate", "drop"])
+    def test_query_after_table_change(self, kikimr, entity_name, table_store, table_role, table_change):
+        """Table changes must preserve progress or restart execution on a table error."""
+        name = f"table_change_{table_store}_{table_role}_{table_change}"
+        inp, out, endpoint = self.get_io_names(kikimr, name=name, local_topics=True, entity_name=entity_name)
+        table_name = entity_name(name=f"{name}_table")
+        query_name = entity_name(name=f"{name}_query")
+        query_path = f"{kikimr.get_database_name()}/{query_name}"
+        timeout = plain_or_under_sanitizer(plain=180, sanitized=300)
+
+        def create_table():
+            storage = "WITH (STORE = COLUMN)" if table_store == "column" else ""
+            kikimr.ydb_client.query(statement=f"""
+                CREATE TABLE `{table_name}` (
+                    Key Int32 NOT NULL,
+                    Value String,
+                    PRIMARY KEY (Key)
+                ) {storage};
+            """)
+
+        def fill_join_table(value):
+            if table_role != "output":
+                kikimr.ydb_client.query(statement=f"""
+                    UPSERT INTO `{table_name}` (Key, Value)
+                    VALUES (1, "{value}"), (2, "{value}");
+                """)
+
+        def query_state():
+            rows = kikimr.ydb_client.query(statement=f"""
+                SELECT Status, Issues, RetryCount, LastExecutionId
+                FROM `.sys/streaming_queries`
+                WHERE Path = "{query_path}";
+            """)[0].rows
+            assert len(rows) == 1, rows
+            return rows[0]
+
+        def execution_generation(execution_id):
+            rows = kikimr.ydb_client.query(statement=f"""
+                SELECT lease_generation FROM `.metadata/script_executions`
+                WHERE execution_id = "{execution_id}";
+            """)[0].rows
+            assert len(rows) == 1, rows
+            return rows[0]["lease_generation"]
+
+        def write_input(key, value):
+            self.write_stream(data=[json.dumps(obj={"Key": key, "Value": value})], endpoint=endpoint)
+
+        def check_output(key, value):
+            if table_role != "output":
+                assert self.read_stream(messages_count=1, endpoint=endpoint, timeout=timeout) == [value]
+            else:
+                expected = {"Key": key}
+                if value is not None:
+                    expected["Value"] = value.encode()
+
+                def has_row():
+                    rows = kikimr.ydb_client.query(statement=f"""
+                        SELECT * FROM `{table_name}` WHERE Key = {key};
+                    """)[0].rows
+                    return rows == [expected]
+
+                assert wait_for(predicate=has_row, timeout_seconds=timeout, step_seconds=1), query_state()
+
+        create_table()
+        try:
+            fill_join_table(value="before")
+            pragma = ""
+            if table_role == "output":
+                statement = f"UPSERT INTO `{table_name}` SELECT Key, Value FROM $input;"
+            elif table_role == "native_join":
+                # Pin the native runtime lookup instead of materializing the table.
+                pragma = """
+                    PRAGMA ydb.OptValidateStreamingConstraints = "false";
+                    PRAGMA ydb.OptimizerHints = @@ JoinType(i t Lookup) @@;
+                """
+                statement = f"""
+                    INSERT INTO {out} SELECT t.Value ?? "missing" AS Data
+                    FROM $input AS i LEFT JOIN `{table_name}` AS t ON i.Key = t.Key;
+                """
+            else:
+                # Exercise the lookup source with its fullscan/cache disabled.
+                statement = f"""
+                    INSERT INTO {out} SELECT t.Value ?? "missing" AS Data
+                    FROM $input AS i
+                    LEFT JOIN /*+ streamlookup(FullscanLimit 0 MaxCachedRows 0) */
+                        ANY `{table_name}` AS t ON i.Key = t.Key;
+                """
+
+            kikimr.ydb_client.query(statement=f"""
+                CREATE STREAMING QUERY `{query_name}` AS DO BEGIN
+                    {pragma}
+                    $input = SELECT * FROM {inp} WITH (
+                        FORMAT = json_each_row,
+                        SCHEMA = (Key Int32 NOT NULL, Value String NOT NULL)
+                    );
+                    {statement}
+                END DO;
+            """)
+            try:
+                self.wait_completed_checkpoints(kikimr, query_name)
+                write_input(key=1, value="before")
+                check_output(key=1, value="before")
+                self.wait_completed_checkpoints(kikimr, query_name)
+
+                before = query_state()
+                assert before["Status"] == "RUNNING", before
+                assert before["Issues"] == "{}", before
+                if table_role != "output":
+                    lookup = "KqpCnStreamLookup" if table_role == "native_join" else "DqCnStreamLookup"
+                    ast = kikimr.ydb_client.query(statement=f"""
+                        SELECT Ast FROM `.sys/streaming_queries`
+                        WHERE Path = "{query_path}";
+                    """)[0].rows[0]["Ast"]
+                    assert lookup in ast, ast
+
+                generation_before = execution_generation(before["LastExecutionId"])
+                if table_change == "alter":
+                    # Remove a referenced column from the current schema.
+                    kikimr.ydb_client.query(statement=f"ALTER TABLE `{table_name}` DROP COLUMN Value;")
+                else:
+                    kikimr.ydb_client.query(statement=f"DROP TABLE `{table_name}`;")
+                    if table_change == "recreate":
+                        # Same path and schema, but a different physical table.
+                        create_table()
+                        fill_join_table(value="after")
+
+                # A new key forces a fresh lookup/write after the DDL has completed.
+                write_input(key=2, value="after")
+
+                # The lookup source queries by path and can read a recreated table.
+                # Column sinks can keep writing with a known older schema version;
+                # only Key remains visible after dropping Value.
+                lookup_recreated = table_role == "join" and table_change == "recreate"
+                column_sink_altered = table_role == "output" and table_store == "column" and table_change == "alter"
+                if lookup_recreated or column_sink_altered:
+                    check_output(key=2, value=None if column_sink_altered else "after")
+                    self.wait_completed_checkpoints(kikimr, query_name)
+                    after = query_state()
+                    assert after == before, (before, after)
+                    assert execution_generation(before["LastExecutionId"]) == generation_before
+                    return
+
+                last_state = before
+
+                def has_table_error_and_retry():
+                    nonlocal last_state
+                    last_state = query_state()
+                    issues = last_state["Issues"]
+                    descriptions = (
+                        "scheme changed",
+                        "schema changed",
+                        "schema was updated",
+                        "schema version",
+                        "wrong schemaversion",
+                        "unknown column",
+                        "column not found",
+                        "member not found",
+                        "too many table resolve attempts",
+                        "failed to get partitioning for table",
+                        "cannot find table",
+                        "path does not exist",
+                        "table does not exist",
+                        "table not found",
+                    )
+                    return (
+                        last_state["RetryCount"] > before["RetryCount"]
+                        and "Previous query retries" in issues
+                        and "will be restarted" in issues
+                        and any(description in issues.lower() for description in descriptions)
+                    )
+
+                # Shard-write retries followed by table-resolution retries can take
+                # over a minute. A bounded wait also catches infinite local retries.
+                assert wait_for(
+                    predicate=has_table_error_and_retry,
+                    timeout_seconds=timeout,
+                    step_seconds=1,
+                ), f"No table error and whole-query retry after {table_change}: {last_state}"
+
+                assert wait_for(
+                    predicate=lambda: execution_generation(before["LastExecutionId"]) > generation_before,
+                    timeout_seconds=timeout,
+                    step_seconds=1,
+                ), f"Retry was scheduled but execution did not restart: {query_state()}"
+
+            finally:
+                kikimr.ydb_client.query(statement=f"DROP STREAMING QUERY `{query_name}`;")
+        finally:
+            kikimr.ydb_client.query(statement=f"DROP TABLE IF EXISTS `{table_name}`;")
+
+    @pytest.mark.parametrize(
+        "local_topics, shared_reading",
+        [(True, False), (False, False), (False, True)],
+        ids=["local_pq_read_actor", "external_pq_read_actor", "topic_session"],
+    )
+    def test_restart_query_after_input_topic_recreation(
+        self: StreamingTestBase,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        local_topics: bool,
+        shared_reading: bool,
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(
+            kikimr,
+            f"test_restart_after_topic_recreation_{local_topics!s:.1}_{shared_reading!s:.1}",
+            local_topics,
+            entity_name,
+            shared=shared_reading,
+        )
+
+        query_name = f"test_restart_after_topic_recreation_{local_topics!s:.1}_{shared_reading!s:.1}"
+        kikimr.ydb_client.query(f'''
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                $input = SELECT Data FROM {inp};
+                INSERT INTO {out} SELECT Data FROM $input;
+            END DO;
+        ''')
+        try:
+            self.wait_completed_checkpoints(kikimr, query_name)
+
+            expected_data = ["first", "second"]
+            self.write_stream(expected_data, endpoint=endpoint)
+            assert (
+                self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint) == expected_data
+            )
+            self.wait_completed_checkpoints(kikimr, query_name)
+
+            kikimr.ydb_client.query(f"ALTER STREAMING QUERY `{query_name}` SET (RUN = FALSE);")
+            time.sleep(0.5)
+            delete_stream(self.input_topic, default_endpoint=endpoint)
+            create_stream(self.input_topic, default_endpoint=endpoint)
+
+            kikimr.ydb_client.query(f"ALTER STREAMING QUERY `{query_name}` SET (RUN = TRUE);")
+            query_path = f"{kikimr.get_database_name()}/{query_name}"
+
+            def get_query_issues() -> str:
+                result_sets = kikimr.ydb_client.query(f'''
+                    SELECT Issues
+                    FROM `.sys/streaming_queries`
+                    WHERE Path = "{query_path}"
+                ''')
+                assert len(result_sets) == 1
+                assert len(result_sets[0].rows) == 1
+                return result_sets[0].rows[0].Issues
+
+            def has_missing_offsets_issue() -> bool:
+                issues = get_query_issues().lower()
+                return (
+                    "offset" in issues
+                    and "do not exist in the topic" in issues
+                    and "recreat" in issues
+                    and "streaming query" in issues
+                )
+
+            assert wait_for(has_missing_offsets_issue, timeout_seconds=60, step_seconds=1), get_query_issues()
+        finally:
+            kikimr.ydb_client.query(f"DROP STREAMING QUERY `{query_name}`;")
+
+    @pytest.mark.parametrize(
+        "max_tasks_per_stage, expected_actor_count",
+        [(1, 1), (0, 6), (5, 5)],
+        ids=["max_tasks_1", "default", "max_tasks_50"],
+    )
+    def test_pq_source_actor_count(
+        self: StreamingTestBase,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        max_tasks_per_stage: int,
+        expected_actor_count: int,
+    ) -> None:
+
+        partitions_count = 100
+        test_name = f"test_pq_source_actor_count_{max_tasks_per_stage or 'default'}"
+        inp, out, _ = self.get_io_names(
+            kikimr,
+            test_name,
+            True,
+            entity_name,
+            partitions_count=partitions_count,
+        )
+        query_name = test_name
+        path = f"{kikimr.get_database_name()}/{query_name}"
+
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                {f'PRAGMA ydb.MaxTasksPerStage = "{max_tasks_per_stage}";' if max_tasks_per_stage else ''}
+                INSERT INTO {out} SELECT Data FROM {inp};
+            END DO;
+            """)
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        def streaming_query_tasks_count():
+            return sum(
+                get_sensors(kikimr.cluster, node_id, "kqp").find_sensor(
+                    {"path": path, "subsystem": "streaming_queries", "sensor": "streaming.query.tasks.count"}
+                )
+                or 0
+                for node_id in kikimr.cluster.slots
+            )
+
+        assert wait_for(
+            lambda: streaming_query_tasks_count() == expected_actor_count, timeout_seconds=60, step_seconds=1
+        ), f"Expected {expected_actor_count} streaming query tasks, got {streaming_query_tasks_count()}"
+
+        kikimr.ydb_client.query(f"DROP STREAMING QUERY `{query_name}`;")
+
+    @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize(
+        "max_tasks_per_stage, should_restart",
+        [(None, True), (2, False)],
+        ids=["default", "max_tasks_per_stage_2"],
+    )
+    def test_read_tasks_are_rebalanced_to_new_slots(
+        self: StreamingTestBase,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        local_topics: bool,
+        max_tasks_per_stage: int | None,
+        should_restart: bool,
+    ) -> None:
+        inp, out, _ = self.get_io_names(
+            kikimr,
+            "test_read_tasks_are_rebalanced_to_new_slots",
+            local_topics,
+            entity_name,
+            partitions_count=100,
+        )
+
+        query_name = (
+            f"test_read_tasks_are_rebalanced_to_new_slots" f"_{local_topics!s:.1}_{max_tasks_per_stage or 'default'}"
+        )
+
+        # Wait for resource exchange before creating the query.
+        original_node_count = len(counter_nodes(kikimr.cluster))
+        kikimr.wait_kqp_node_count(original_node_count)
+
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                {f'PRAGMA ydb.MaxTasksPerStage = "{max_tasks_per_stage}";' if max_tasks_per_stage else ''}
+                $in = SELECT Data FROM {inp};
+                INSERT INTO {out} SELECT Data FROM $in;
+            END DO;
+        """)
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        path = f"{kikimr.get_database_name()}/{query_name}"
+
+        def streaming_query_tasks_count():
+            return sum(
+                get_sensors(kikimr.cluster, node_id, "kqp").find_sensor(
+                    {"path": path, "subsystem": "streaming_queries", "sensor": "streaming.query.tasks.count"}
+                )
+                or 0
+                for node_id in kikimr.cluster.slots
+            )
+
+        assert wait_for(
+            lambda: streaming_query_tasks_count() > 0, timeout_seconds=60, step_seconds=1
+        ), "Streaming query tasks did not appear after creation"
+        tasks_before_scaling = streaming_query_tasks_count()
+        assert tasks_before_scaling > 0
+
+        def retry_count() -> int:
+            result_sets = kikimr.ydb_client.query(
+                f'SELECT RetryCount FROM `.sys/streaming_queries` WHERE Path = "{path}";'
+            )
+            assert len(result_sets) == 1
+            assert len(result_sets[0].rows) == 1
+            return result_sets[0].rows[0]["RetryCount"]
+
+        retry_count_before_scaling = retry_count()
+
+        added_slots = kikimr.cluster.register_and_start_slots(kikimr.get_database_name(), count=3)
+        try:
+            kikimr.cluster.wait_tenant_up(kikimr.get_database_name(), token="root@builtin")
+            assert len(kikimr.cluster.slots) == 5
+
+            retry_count_increased = wait_for(
+                lambda: retry_count() > retry_count_before_scaling,
+                timeout_seconds=60 if should_restart else 30,
+                step_seconds=1,
+            )
+            if should_restart:
+                assert retry_count_increased, "Streaming query RetryCount did not increase after adding slots"
+            else:
+                assert not retry_count_increased, "Streaming query restarted after adding slots"
+
+            # TODO
+            # assert wait_for(
+            #     lambda: streaming_query_tasks_count() > tasks_before_scaling,
+            #     timeout_seconds=60,
+            #     step_seconds=1
+            # ), "The total number of streaming query tasks did not increase after adding slots"
+
+            # def read_tasks_are_on_every_slot() -> bool:
+            #     for node_id in kikimr.cluster.slots:
+            #         sensor = get_sensors(kikimr.cluster, node_id, "kqp").find_sensor(
+            #             {"subsystem": "DqSourceTracker", "source": "PqRead", "sensor": "InFlyAsyncInputData"}
+            #         )
+            #         if sensor is None:
+            #             return False
+            #     return True
+
+            # assert wait_for(read_tasks_are_on_every_slot,
+            #     timeout_seconds=60,
+            #     step_seconds=1
+            # ), "Read tasks were not placed on every tenant slot"
+
+        finally:
+            try:
+                kikimr.ydb_client.query(f"DROP STREAMING QUERY `{query_name}`;")
+            finally:
+                kikimr.cluster.unregister_and_stop_slots(added_slots)
+
+                # The fixture is shared: stopping processes does not immediately remove them
+                # from KQP placement snapshots. Wait before the next case creates a query.
+                kikimr.wait_kqp_node_count(original_node_count)
+
+    @pytest.mark.parametrize("kikimr", [{"max_message_size": 136314880}], indirect=True)
+    @pytest.mark.parametrize("local_topics", [True, False], ids=["local", "external"])
+    def test_read_large_topic_message(
+        self: StreamingTestBase,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        local_topics: bool,
+    ) -> None:
+        max_message_size = 136314880
+        partition_write_speed = 50 * 1024 * 1024
+        timeout = plain_or_under_sanitizer(60, 300)
+        source_name = entity_name("large_topic_message")
+        self.init_topics(source_name, endpoint=kikimr.endpoint)
+        input_name = f"`{self.input_topic}`"
+        output_name = f"`{self.output_topic}`"
+        if not local_topics:
+            # Use the same cluster through gRPC to exercise the C++ SDK driver limits.
+            self.create_source(kikimr, source_name, endpoint=kikimr.endpoint)
+            input_name = f"`{source_name}`.{input_name}"
+            output_name = f"`{source_name}`.{output_name}"
+
+        driver_config = ydb.DriverConfig(
+            endpoint=kikimr.endpoint.endpoint,
+            database=kikimr.get_database_name(),
+            auth_token="root@builtin",
+            channel_options=[
+                ("grpc.max_receive_message_length", max_message_size),
+                ("grpc.max_send_message_length", max_message_size),
+            ],
+        )
+        with ydb.Driver(driver_config) as driver:
+            driver.wait(timeout=10, fail_fast=True)
+            topic_client = driver.topic_client
+            for topic in (self.input_topic, self.output_topic):
+                topic_client.alter_topic(
+                    topic,
+                    set_partition_write_speed_bytes_per_second=partition_write_speed,
+                    set_partition_write_burst_bytes=partition_write_speed,
+                )
+
+            future = kikimr.ydb_client.query_async(
+                f"""
+                    INSERT INTO {output_name}
+                    SELECT Data FROM {input_name} WITH (
+                        STREAMING = "TRUE",
+                        FORMAT = "raw",
+                        SCHEMA = (Data String NOT NULL)
+                    )
+                    LIMIT 1;
+                """,
+                timeout=timeout,
+            )
+            data = b"x" * 130000000
+            writer = topic_client.writer(self.input_topic, codec=ydb.TopicCodec.RAW)
+            try:
+                writer.write_with_ack(data, timeout=timeout)
+            finally:
+                writer.close(flush=False, timeout=timeout)
+
+            with topic_client.reader(self.output_topic, consumer=self.consumer_name) as reader:
+                message = reader.receive_message(timeout=timeout)
+                assert len(message.data) == len(data)
+                # Keep assertion diagnostics from printing the entire 130 MB payload.
+                contents_match = message.data == data
+                assert contents_match, "Large topic message contents differ"
+                reader.commit_with_ack(message, timeout=timeout)
+            future.result(timeout=timeout)
+>>>>>>> 3d51e0c6dee (shared reading: fix json dictionary key unescape (#58957))

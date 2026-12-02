@@ -18,9 +18,64 @@ namespace NFq::NRowDispatcher {
 
 namespace {
 
+<<<<<<< HEAD
 #define CHECK_JSON_ERROR(value)                 \
     const simdjson::error_code error = value;   \
     if (Y_UNLIKELY(error))                      \
+=======
+TStringBuf GetTypeName(const NKikimr::NMiniKQL::TType* type) {
+    if (type->GetKind() == NKikimr::NMiniKQL::TTypeBase::EKind::Data) {
+        if (auto maybeDataSlot = AS_TYPE(NKikimr::NMiniKQL::TDataType, type)->GetDataSlot()) {
+            return NYql::NUdf::GetDataTypeInfo(*maybeDataSlot).Name;
+        }
+    }
+    return type->GetKindAsStr();
+}
+
+static std::string JsonTypeToString(const simdjson::builtin::ondemand::json_type& json_type) {
+    std::stringstream ss;
+    ss << json_type;
+    return std::move(ss).str();
+}
+
+#define CHECK_JSON_ERROR(value)               \
+    const simdjson::error_code error = value; \
+    if (Y_UNLIKELY(error))
+
+// fragile:
+// on slow-path, `consume` key in terms of simdjson (and hence should not be called twice); and returned `name` points to temporary simdjson storage, and may be invalidated by following simdjson:: calls
+static simdjson::error_code ExtractJsonKey(simdjson::simdjson_result<simdjson::builtin::ondemand::field>& item, std::string_view& name) {
+    {
+        CHECK_JSON_ERROR(item.escaped_key().get(name)) {
+            return error;
+        }
+    }
+    if (name.find('\\') != std::string::npos) {
+        CHECK_JSON_ERROR(item.unescaped_key().get(name)) {
+            return error;
+        }
+    }
+    return simdjson::error_code::SUCCESS;
+}
+
+template <typename T>
+using TParserVector = TVector<T, NKikimr::NMiniKQL::TMKQLAllocator<T>>;
+using TParserString = std::basic_string<char, std::char_traits<char>, NKikimr::NMiniKQL::TMKQLAllocator<char>>;
+
+struct TJsonParserBuffer: public TNonCopyable {
+    explicit TJsonParserBuffer(NKikimr::NMiniKQL::TScopedAlloc& alloc)
+        : Alloc(alloc)
+    {
+    }
+
+    ~TJsonParserBuffer() {
+        with_lock(Alloc) {
+            decltype(Values)().swap(Values);
+            decltype(MessageOffsets)().swap(MessageOffsets);
+            decltype(Offsets)().swap(Offsets);
+        }
+    }
+>>>>>>> 3d51e0c6dee (shared reading: fix json dictionary key unescape (#58957))
 
 struct TJsonParserBuffer {
     ui16 NumberValues = 0;
@@ -112,7 +167,228 @@ public:
         return Status;
     }
 
+<<<<<<< HEAD
     bool ParseJsonValue(ui64 offset, ui16 rowId, simdjson::builtin::ondemand::value jsonValue, NYql::NUdf::TUnboxedValue& resultValue) {
+=======
+    bool ParseNestedValue(simdjson::builtin::ondemand::value jsonValue, NYql::NUdf::TUnboxedValue& resultValue, TStatus& status,
+        const NKikimr::NMiniKQL::TType* type, bool isOptional) const {
+        Y_ENSURE(HolderFactory);   // should be already verified by ParseNestedType
+        simdjson::builtin::ondemand::json_type cellType;
+        CHECK_JSON_ERROR(jsonValue.type().get(cellType)) {
+            SetParsingError(error, jsonValue, "determine json value type", status);
+            return false;
+        }
+
+        if (cellType == simdjson::builtin::ondemand::json_type::null) {
+            if (isOptional || type->GetKind() == NKikimr::NMiniKQL::TTypeBase::EKind::Optional) {
+                resultValue = NYql::NUdf::TUnboxedValuePod();
+                return true;
+            }
+            status = TStatus::Fail(EStatusId::PRECONDITION_FAILED,
+                TStringBuilder() << "Found unexpected null value, expected non optional type " << GetTypeName(type));
+            return false;
+        }
+
+        switch (type->GetKind()) {
+            case NKikimr::NMiniKQL::TTypeBase::EKind::Data: {
+                auto maybeDataSlot = AS_TYPE(NKikimr::NMiniKQL::TDataType, type)->GetDataSlot();
+                Y_ENSURE(maybeDataSlot);
+                auto dataSlot = *maybeDataSlot;
+                if (dataSlot != NYql::NUdf::EDataSlot::Json) {
+                    return ParseDataType(
+                        std::move(jsonValue), resultValue, status, dataSlot, isOptional, NYql::NUdf::GetDataTypeInfo(dataSlot).Name);
+                } else {
+                    return ParseJsonType(std::move(jsonValue), resultValue, status);
+                }
+            }
+
+            case NKikimr::NMiniKQL::TTypeBase::EKind::Optional: {
+                Y_ENSURE(!isOptional);
+                return ParseNestedValue(
+                    std::move(jsonValue), resultValue, status, AS_TYPE(NKikimr::NMiniKQL::TOptionalType, type)->GetItemType(), true);
+            }
+
+            case NKikimr::NMiniKQL::TTypeBase::EKind::List: {
+                if (cellType != simdjson::builtin::ondemand::json_type::array) {
+                    status = TStatus::Fail(EStatusId::PRECONDITION_FAILED,
+                        TStringBuilder() << "Failed to parse nested json value (List), expected array, but got " << JsonTypeToString(cellType));
+                    return false;
+                }
+                auto listType = AS_TYPE(NKikimr::NMiniKQL::TListType, type);
+                auto itemType = listType->GetItemType();
+                auto listBuilder = HolderFactory->NewList();
+                for (auto elt : jsonValue.get_array()) {
+                    simdjson::builtin::ondemand::value eltValue;
+                    CHECK_JSON_ERROR(elt.get(eltValue)) {
+                        SetParsingError(error, jsonValue, "parse as array", status);
+                        return false;
+                    }
+                    NYql::NUdf::TUnboxedValue value;
+                    if (!ParseNestedValue(std::move(eltValue), value, status, itemType, false)) {
+                        return false;
+                    }
+                    listBuilder->Add(std::move(value));
+                }
+                resultValue = listBuilder->Build();
+                break;
+            }
+
+            case NKikimr::NMiniKQL::TTypeBase::EKind::Tuple: {
+                if (cellType != simdjson::builtin::ondemand::json_type::array) {
+                    status = TStatus::Fail(EStatusId::PRECONDITION_FAILED,
+                        TStringBuilder() << "Failed to parse nested json value (Tuple), expected array, but got " << JsonTypeToString(cellType));
+                    return false;
+                }
+                auto tupleType = AS_TYPE(NKikimr::NMiniKQL::TTupleType, type);
+                auto elementsCount = tupleType->GetElementsCount();
+                NYql::NUdf::TUnboxedValue* resultValues;
+                resultValue = HolderFactory->CreateDirectArrayHolder(elementsCount, resultValues);
+                size_t idx = 0;
+                for (auto elt : jsonValue.get_array()) {
+                    if (idx == elementsCount) {
+                        break;
+                    }
+                    simdjson::builtin::ondemand::value eltValue;
+                    CHECK_JSON_ERROR(elt.get(eltValue)) {
+                        SetParsingError(error, jsonValue, "parse as array (tuple)", status);
+                        return false;
+                    }
+                    if (!ParseNestedValue(std::move(eltValue), resultValues[idx], status, tupleType->GetElementType(idx), false)) {
+                        return false;
+                    }
+                    ++idx;
+                }
+                for (; idx != elementsCount; ++idx) {
+                    // tail must be optional
+                    if (tupleType->GetElementType(idx)->GetKind() != NKikimr::NMiniKQL::TTypeBase::EKind::Optional) {
+                        status = TStatus::Fail(EStatusId::PRECONDITION_FAILED,
+                            TStringBuilder() << "Failed to parse nested json value (Tuple), short json array at index " << idx
+                                             << ", expected non optional type " << GetTypeName(tupleType->GetElementType(idx)));
+                        return false;
+                    }
+                }
+                break;
+            }
+
+            case NKikimr::NMiniKQL::TTypeBase::EKind::Struct: {
+                if (cellType != simdjson::builtin::ondemand::json_type::object) {
+                    status = TStatus::Fail(EStatusId::PRECONDITION_FAILED,
+                        TStringBuilder() << "Failed to parse nested json value (Struct), expected object, but got "
+                                         << JsonTypeToString(cellType));
+                    return false;
+                }
+                auto structType = AS_TYPE(NKikimr::NMiniKQL::TStructType, type);
+                auto membersCount = structType->GetMembersCount();
+
+                auto it = StructMembers.find(structType);
+                Y_ENSURE(it != StructMembers.end());
+                const auto& memberNames = it->second;
+                Y_ENSURE(memberNames.size() == membersCount);
+
+                NYql::NUdf::TUnboxedValue* resultValues;
+                resultValue = HolderFactory->CreateDirectArrayHolder(membersCount, resultValues);
+                for (auto elt : jsonValue.get_object()) {
+                    std::string_view name;   // fragile; don't use after any other simdjson call
+                    {
+                        CHECK_JSON_ERROR(ExtractJsonKey(elt, name)) {
+                            SetParsingError(error, jsonValue, "parse as object", status);
+                            return false;
+                        }
+                    }
+                    auto itName = memberNames.find(name);
+                    if (itName == memberNames.end()) {
+                        continue;
+                    }
+                    auto idx = itName->second;
+
+                    simdjson::builtin::ondemand::value eltValue;
+                    CHECK_JSON_ERROR(elt.value().get(eltValue)) {
+                        SetParsingError(error, jsonValue, "parse as object", status);
+                        return false;
+                    }
+
+                    if (!ParseNestedValue(std::move(eltValue), resultValues[idx], status, structType->GetMemberType(idx), false)) {
+                        return false;
+                    }
+                }
+
+                for (ui32 idx = 0; idx != membersCount; ++idx) {
+                    if (!resultValues[idx] && structType->GetMemberType(idx)->GetKind() != NKikimr::NMiniKQL::TTypeBase::EKind::Optional) {
+                        status = TStatus::Fail(EStatusId::PRECONDITION_FAILED,
+                            TStringBuilder() << "Failed to parse nested json value (Struct), expected non-optional field "
+                                             << structType->GetMemberName(idx));
+                        return false;
+                    }
+                }
+                break;
+            }
+
+            case NKikimr::NMiniKQL::TTypeBase::EKind::Dict: {
+                if (cellType != simdjson::builtin::ondemand::json_type::object) {
+                    status = TStatus::Fail(EStatusId::PRECONDITION_FAILED,
+                        TStringBuilder() << "Failed to parse nested json value (Dict), expected object, but got " << JsonTypeToString(cellType));
+                    return false;
+                }
+                auto jsonObject = jsonValue.get_object();
+                {
+                    bool isEmpty;
+                    CHECK_JSON_ERROR(jsonObject.is_empty().get(isEmpty)) {
+                        SetParsingError(error, jsonValue, "parse as object", status);
+                        return false;
+                    }
+                    if (isEmpty) {
+                        resultValue = HolderFactory->GetEmptyContainerLazy();
+                        return true;
+                    }
+                }
+                auto dictType = AS_TYPE(NKikimr::NMiniKQL::TDictType, type);
+                auto keyType = dictType->GetKeyType();
+                Y_ENSURE(keyType->GetKind() == NKikimr::NMiniKQL::TTypeBase::EKind::Data);   // should be already verified, not user-data-error
+                auto keyDataSlot = AS_TYPE(NKikimr::NMiniKQL::TDataType, keyType)->GetDataSlot();
+                Y_ENSURE(keyDataSlot);   // should be already verified, not user-data-error
+                auto payloadType = dictType->GetPayloadType();
+                NKikimr::NMiniKQL::TKeyTypes keyTypes;
+                bool isTuple;
+                bool encoded;
+                bool useIHash;
+                GetDictionaryKeyTypes(keyType, keyTypes, isTuple, encoded, useIHash);
+                Y_ENSURE(!(isTuple || encoded || useIHash));
+                status = TStatus::Success();
+                resultValue = HolderFactory->CreateDirectHashedDictHolder([&, this](auto& map) {
+                    for (auto elt : jsonObject) {
+                        std::string_view name;   // fragile; don't use after any other simdjson call
+                        {
+                            CHECK_JSON_ERROR(ExtractJsonKey(elt, name)) {
+                                SetParsingError(error, jsonValue, "parse as object", status);
+                                return;
+                            }
+                        }
+                        NYql::NUdf::TUnboxedValue key = NKikimr::NMiniKQL::ValueFromString(*keyDataSlot, name);   // returns non-owning TUVPod
+                        simdjson::builtin::ondemand::value eltValue;
+                        CHECK_JSON_ERROR(elt.value().get(eltValue)) {
+                            SetParsingError(error, jsonValue, "parse as object", status);
+                            return;
+                        }
+                        NYql::NUdf::TUnboxedValue payload;
+                        if (!ParseNestedValue(std::move(eltValue), payload, status, payloadType, false)) {
+                            return;
+                        }
+                        map.emplace(std::move(key), std::move(payload));
+                    }
+                }, keyTypes, false, true, nullptr, nullptr, nullptr);
+                return status.IsSuccess();
+            }
+
+            default:
+                // should've been handled in ParseNestedType
+                status = TStatus::Fail(EStatusId::UNSUPPORTED, TStringBuilder() << "Unsupported type kind: " << type->GetKindAsStr());
+                return false;
+        }
+        return true;
+    }
+
+    bool ParseJsonValue(ui64 offset, size_t rowId, simdjson::builtin::ondemand::value jsonValue, NYql::NUdf::TUnboxedValue& resultValue) {
+>>>>>>> 3d51e0c6dee (shared reading: fix json dictionary key unescape (#58957))
         if (Y_UNLIKELY(!SkipErrors && Status.IsFail())) {
             return false;
         }
@@ -648,6 +924,100 @@ private:
                 auto status = TStatus::Fail(EStatusId::BAD_REQUEST, TStringBuilder() << "Failed to parse json message for offset " << offset << ", json document was corrupted: " << simdjson::error_message(error) << " Current data batch: " << TruncateString(std::string_view(state.CurrentBufferPtr, state.Size)) << ", buffered offsets: " << JoinSeq(' ', GetOffsets()));
                 return TryToParseOneJson(state, status);
             }
+<<<<<<< HEAD
+=======
+            simdjson::ondemand::json_type type;
+            {
+                CHECK_JSON_ERROR(document.type().get(type)) {
+                    return handleError(parsingError(simdjson::error_message(error)));
+                }
+            }
+            if (batch && type != simdjson::ondemand::json_type::object && type != simdjson::ondemand::json_type::array) {
+                return parsingError("expected json object or array");
+            }
+            if (batch) {
+                const char* location = nullptr;
+                {
+                    CHECK_JSON_ERROR(document.current_location().get(location)) {
+                        return parsingError(simdjson::error_message(error));
+                    }
+                }
+                const size_t start = location - values;
+                while (messageId + 1 < Buffer.NumberValues && start >= Buffer.MessageOffsets[messageId + 1]) {
+                    ++messageId;
+                }
+                offset = Buffer.Offsets[messageId];
+                const size_t end = Buffer.MessageOffsets[messageId + 1];
+                // source() includes the closing brace/bracket; inspect it before
+                // consuming any fields. current_index() alone is insufficient:
+                // the first document's index may include leading whitespace.
+                const auto source = it.source();
+                const size_t sourceBegin = source.data() - values;
+                if (start < Buffer.MessageOffsets[messageId] || start >= end || sourceBegin > end || source.size() > end - sourceBegin) {
+                    return parsingError("json document crosses message boundary");
+                }
+                if (lastMessageId != messageId) {
+                    ++numberMessages;
+                    lastMessageId = messageId;
+                }
+            }
+            ++numberDocuments;
+            bool stopMessage = false;
+            auto parseObject = [&](simdjson::simdjson_result<simdjson::ondemand::object> object) -> TStatus {
+                CHECK_JSON_ERROR(object.error()) {
+                    stopMessage = true;
+                    return handleError(parsingError(simdjson::error_message(error)));
+                }
+                const size_t rowId = OutputOffsets.size();
+                EnsureRowCapacity(rowId + 1);
+                size_t parsedNonOptional = 0;
+                bool skipRow = false;
+                bool unrecoverableColumnError = false;
+                for (auto item : object) {
+                    std::string_view name;   // fragile; don't use after any other simdjson call
+                    CHECK_JSON_ERROR(ExtractJsonKey(item, name)) {
+                        ClearRowBuffer(rowId);
+                        stopMessage = true;
+                        return handleError(parsingError(TStringBuilder() << "json item was corrupted: " << simdjson::error_message(error)));
+                    }
+                    const auto it = ColumnsIndex.find(name);
+                    if (it == ColumnsIndex.end()) {
+                        continue;
+                    }
+                    const size_t columnId = it->second;
+                    auto& column = Columns[columnId];
+                    auto& value = ParsedValues[columnId][rowId];
+                    const bool valueWasSet = bool(value);
+                    const bool success = column.ParseJsonValue(offset, rowId, item.value(), value);
+                    if (!column.GetIsOptional() && !valueWasSet) {
+                        ++parsedNonOptional;
+                    }
+                    skipRow |= Config.SkipErrors && !success;
+                    simdjson::ondemand::document& parsedDocument = document.value_unsafe();
+                    if (!success && !parsedDocument.is_alive()) {
+                        // Preserve the column diagnostic, but never continue an
+                        // ondemand stream after its iterator has been abandoned.
+                        unrecoverableColumnError = true;
+                        break;
+                    }
+                }
+                if (Config.SkipErrors && (skipRow || parsedNonOptional != NonOptionalColumnsCount)) {
+                    ClearRowBuffer(rowId);
+                    ++ParsingFailedRowCount;
+                    if (unrecoverableColumnError) {
+                        stopMessage = true;
+                        return TStatus::Success();
+                    }
+                    return TStatus::Success();
+                }
+                OutputOffsets.push_back(offset);
+                if (unrecoverableColumnError) {
+                    stopMessage = true;
+                    return TStatus::Success();
+                }
+                return TStatus::Success();
+            };
+>>>>>>> 3d51e0c6dee (shared reading: fix json dictionary key unescape (#58957))
 
             ui16 parsedNonOptional = 0;
             for (auto item : document.get_object()) {

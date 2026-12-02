@@ -331,6 +331,15 @@ class TController::TTxIndexBuild: public TTxBase {
                 continue;
             }
 
+            if (!replication->GetConfig().GetConsistencySettings().HasGlobal()) {
+                // ROW: every partition is past its first heartbeat, so the scan is applied.
+                if (build.GetPhase() == TBuild::FILLING) {
+                    build.SetPhase(TBuild::MAKING_READY);
+                    Self->SaveIndexBuild(db, key, build);
+                }
+                continue;
+            }
+
             if (build.GetPhase() == TBuild::FILLING && heartbeat > maxVersion && Self->AllocatedTxIds->Count() > 0) {
                 const auto interval = GetCommitInterval(*replication);
                 // Every already issued interval ends before or at C. Taking
@@ -472,7 +481,6 @@ void TController::StartIndexReady(const std::pair<ui64, ui64>& key, const TActor
 
     const TSchemaChangeDstAlterSettings settings{
         .TxId = build.GetReadyTxId(),
-        .GlobalConsistency = true,
         .IndexName = SplitPath(target->GetSrcIndexPath()).back(),
         .SnapshotTxId = build.GetSnapshotTxId(),
         .CancelIndex = cancelling,

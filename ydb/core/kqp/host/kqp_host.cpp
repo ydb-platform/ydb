@@ -79,6 +79,98 @@ void AddQueryStats(NKqpProto::TKqpStatsQuery& total, NKqpProto::TKqpStatsQuery&&
     total.SetWorkerCpuTimeUs(total.GetWorkerCpuTimeUs() + stats.GetWorkerCpuTimeUs());
 }
 
+// A write can wrap its input in SELECT * FROM (subquery). The inner SELECT
+// owns the base-table alias; this wrapper only forwards its projected columns.
+bool IsSelectStarFromSubquery(const TExprNode& settings) {
+    if (settings.ChildrenSize() != 3 || !GetSetting(settings, "join_ops")) {
+        return false;
+    }
+    const auto from = GetSetting(settings, "from");
+    if (!from || from->ChildrenSize() != 2 || from->Tail().ChildrenSize() != 1) {
+        return false;
+    }
+    const auto& source = from->Tail().Head();
+    if (source.ChildrenSize() != 3 || !source.Head().IsCallable("YqlSelect")) {
+        return false;
+    }
+    const auto result = GetSetting(settings, "result");
+    if (!result || result->ChildrenSize() != 2 || result->Tail().ChildrenSize() != 1) {
+        return false;
+    }
+    const auto& column = result->Tail().Head();
+    return column.IsCallable("YqlResultItem") && column.ChildrenSize() == 3
+        && column.Tail().IsLambda() && column.Tail().Tail().IsCallable("YqlStar");
+}
+
+// NewRBO qualifies columns with the FROM alias during type annotation. For a
+// plain projection the implicit table-path alias is private to the single source.
+TExprNode::TPtr NormalizeFdwProjectionAlias(TExprNode::TPtr program, TExprContext& ctx) {
+    const auto items = FindNodes(program, [](const auto& node) {
+        return node->IsCallable("YqlSetItem")
+            && !(node->ChildrenSize() == 1 && IsSelectStarFromSubquery(node->Head()));
+    });
+    if (items.size() != 1 || items.front()->ChildrenSize() != 1) {
+        return program;
+    }
+
+    const auto& settings = items.front()->Head();
+    const auto from = GetSetting(settings, "from");
+    if (!from || from->ChildrenSize() != 2 || from->Tail().ChildrenSize() != 1) {
+        return program;
+    }
+    const auto& source = from->Tail().Head();
+    if (source.ChildrenSize() != 3 || !source.Child(1)->IsAtom() || source.Tail().ChildrenSize()) {
+        return program;
+    }
+    const auto alias = source.Child(1)->Content();
+    auto read = TMaybeNode<TCoRight>(source.HeadPtr()).Input().Maybe<TCoRead>();
+    if (!IsFdwTablePath(alias) || !read || read.Ref().ChildrenSize() < 3 || !TKiDataSource::Match(read.Cast().DataSource().Raw())) {
+        return program;
+    }
+    const auto& key = *read.Cast().Ref().Child(2);
+    if (!key.IsCallable("Key") || !key.ChildrenSize() || key.Head().ChildrenSize() != 2
+        || !key.Head().Head().IsAtom("table") || !key.Head().Tail().IsCallable("String")
+        || key.Head().Tail().ChildrenSize() != 1 || !key.Head().Tail().Head().IsAtom()) {
+        return program;
+    }
+    const auto path = key.Head().Tail().Head().Content();
+    if (path != alias && !(path.EndsWith(alias) && path.size() > alias.size()
+            && !alias.StartsWith('/') && path[path.size() - alias.size() - 1] == '/')) {
+        return program;
+    }
+
+    constexpr TStringBuf stableAlias = "_fdw_source";
+    for (const auto& option : settings.Children()) {
+        if (option->ChildrenSize() != 2 || !option->Head().IsAtom() || !option->Tail().IsList()) {
+            return program;
+        }
+        const auto name = option->Head().Content();
+        if (name == "from" || name == "join_ops") {
+            continue;
+        }
+        if (name != "result" && name != "sort") {
+            return program;
+        }
+        for (const auto& term : option->Tail().Children()) {
+            const bool projection = name == "result";
+            if (!(projection ? term->IsCallable("YqlResultItem") : term->IsCallable("YqlSort"))
+                || term->ChildrenSize() < 3) {
+                return program;
+            }
+            const auto& lambda = projection ? term->Tail() : *term->Child(1);
+            if (!lambda.IsLambda() || !lambda.Tail().IsCallable("YqlColumnRef")
+                || lambda.Tail().ChildrenSize() != 1 || !lambda.Tail().Head().IsAtom()
+                || lambda.Tail().Head().Content() == alias || lambda.Tail().Head().Content() == stableAlias) {
+                return program;
+            }
+        }
+    }
+
+    // Replace the source tuple, since the alias atom can also occur in a literal or in the table key.
+    auto normalized = ctx.ChangeChild(source, 1, ctx.NewAtom(source.Child(1)->Pos(), stableAlias));
+    return ctx.ReplaceNode(std::move(program), source, std::move(normalized));
+}
+
 bool CheckIsBatch(const TExprNode::TPtr& root, TExprContext& exprCtx) {
     ui64 writeCount = 0;
     ui64 readCount = 0;
@@ -1771,6 +1863,9 @@ private:
                 }
                 if (queryType == EKikimrQueryType::Query && settings.FdwPlan) {
                     SessionCtx->Query().FdwPlan = settings.FdwPlan;
+                    if (SessionCtx->Config().GetEnableNewRBO()) {
+                        compileResult.QueryExpr = NormalizeFdwProjectionAlias(std::move(compileResult.QueryExpr), ctx);
+                    }
                     SessionCtx->Query().FdwPlanProgram = compileResult.QueryExpr;
                 }
                 auto& yqlTransformer = SessionCtx->Config().GetEnableNewRBO() ? *YqlTransformerNewRBO : *YqlTransformer;

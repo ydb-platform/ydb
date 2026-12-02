@@ -750,12 +750,13 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkQuery(readIndex("_pool_104"), std::nullopt, "[[1u;25u]]", {"_pool_104/by_v/indexImplTable"});
         checkQuery(single("_pool_105") + " WHERE t.id = 1ul AND t.g = 1ul", std::nullopt, "[[35u]]", {"_pool_105"});
 
-        const auto beforeWrite = hits->Val();
         ddl("CREATE TABLE `/Root/_temp/copy` (v Uint64 NOT NULL, PRIMARY KEY (v))");
+        const auto beforeWrite = hits->Val();
         write("UPSERT INTO `/Root/_temp/copy` SELECT v FROM `/Root/_temp/_pool_1`");
+        UNIT_ASSERT_VALUES_EQUAL(hits->Val(), beforeWrite);
         write(TStringBuilder() << "UPSERT INTO `/Root/_temp/copy` SELECT v FROM `/Root/_temp/" << poolC << "`");
-        checkQuery("SELECT v FROM `/Root/_temp/copy` ORDER BY v", EHit::Miss, "[[11u];[33u]]");
         UNIT_ASSERT_VALUES_EQUAL(hits->Val() - beforeWrite, 1);
+        checkQuery("SELECT v FROM `/Root/_temp/copy` ORDER BY v", EHit::Miss, "[[11u];[33u]]");
         // Reuse the same pair of physical tables after updating the rows.
         write(R"(
             UPSERT INTO `/Root/_temp/_pool_1` (id, v) VALUES (1ul, 55ul);
@@ -797,6 +798,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         select("_pool_1", 1);
         // An escaped name resolves to the same table and takes the ordinary compilation path.
         select(R"(_\x70ool_2)", 0);
+
+        // The internal alias must never make an unresolved SQL qualifier valid.
+        const auto invalid = session.ExecuteQuery("SELECT _fdw_source.id FROM `/Root/_temp/_pool_1`", tx).GetValueSync();
+        UNIT_ASSERT(!invalid.IsSuccess());
     }
 
     Y_UNIT_TEST(QueryCacheTtl) {

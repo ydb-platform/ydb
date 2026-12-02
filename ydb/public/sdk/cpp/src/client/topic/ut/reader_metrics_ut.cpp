@@ -7,8 +7,6 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <chrono>
-#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -22,7 +20,34 @@ using NYdb::NTests::TFakeMetricRegistry;
 
 constexpr std::string_view ReaderName = "test-reader";
 
-class TRecordingMetricRegistry : public TFakeMetricRegistry {
+constexpr auto PartitionSessionCountName = "ydb.topic.reader.partition_session.count";
+constexpr auto CommitOffsetLagMaxName = "ydb.topic.reader.commit_offset.lag.max";
+
+class TRecordingMetricRegistry : public TFakeMetricRegistry, public NMetrics::IObservableGaugeRegistry {
+    using TKey = std::pair<std::string, NMetrics::TLabels>;
+    using TGauges = std::multimap<TKey, TObservableGaugeCallback>;
+
+    struct TState {
+        std::mutex Lock;
+        TGauges Gauges;
+    };
+
+    struct TRegistration : NMetrics::IObservableGauge {
+        explicit TRegistration(std::shared_ptr<TState> state)
+            : State(std::move(state))
+        {}
+
+        ~TRegistration() override {
+            if (Entry) {
+                std::lock_guard guard(State->Lock);
+                State->Gauges.erase(*Entry);
+            }
+        }
+
+        std::shared_ptr<TState> State;
+        std::optional<TGauges::iterator> Entry;
+    };
+
 public:
     std::shared_ptr<NMetrics::ICounter> Counter(const std::string& name, const NMetrics::TLabels& labels,
         const std::string& description, const std::string& unit) override
@@ -35,32 +60,41 @@ public:
     }
 
     std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
-        const std::string& name, TObservableGaugeCallback callback, const NMetrics::TLabels&,
+        const std::string& name, TObservableGaugeCallback callback, const NMetrics::TLabels& labels,
         const std::string&, const std::string&) override
     {
-        std::lock_guard guard(GaugeLock);
-        Gauges.emplace(name, std::move(callback));
-        GaugeRegistered.notify_all();
-        return std::make_shared<NMetrics::IObservableGauge>();
+        auto registration = std::make_shared<TRegistration>(State);
+        {
+            std::lock_guard guard(State->Lock);
+            registration->Entry = State->Gauges.emplace(TKey{name, labels}, std::move(callback));
+        }
+        if (OnGauge) {
+            OnGauge(name);
+        }
+        return registration;
     }
 
-    bool WaitForGauge(const std::string& name) {
-        std::unique_lock guard(GaugeLock);
-        return GaugeRegistered.wait_for(guard, std::chrono::seconds(5), [&] { return Gauges.contains(name); });
+    bool HasGauge(const std::string& name, const NMetrics::TLabels& labels) {
+        std::lock_guard guard(State->Lock);
+        return State->Gauges.contains(TKey{name, labels});
     }
 
-    std::optional<double> Observe(const std::string& name) {
-        std::lock_guard guard(GaugeLock);
-        const auto it = Gauges.find(name);
-        return it == Gauges.end() ? std::nullopt : std::optional{it->second()};
+    std::optional<double> Observe(const std::string& name, const NMetrics::TLabels& labels) {
+        std::lock_guard guard(State->Lock);
+        auto [begin, end] = State->Gauges.equal_range(TKey{name, labels});
+        for (; begin != end; ++begin) {
+            if (auto value = begin->second()) {
+                return value;
+            }
+        }
+        return std::nullopt;
     }
 
     std::function<std::shared_ptr<NMetrics::ICounter>(const std::string&, std::shared_ptr<NMetrics::ICounter>)> OnCounter;
+    std::function<void(const std::string&)> OnGauge;
 
 private:
-    std::mutex GaugeLock;
-    std::condition_variable GaugeRegistered;
-    std::map<std::string, TObservableGaugeCallback> Gauges;
+    const std::shared_ptr<TState> State = std::make_shared<TState>();
 };
 
 class TCallbackCounter : public NMetrics::ICounter {
@@ -192,41 +226,117 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         reader->Close(TDuration::Zero());
     }
 
-    Y_UNIT_TEST(PartitionGaugesObserveAnAssignmentUntilClose) {
-        const std::string count = "ydb.topic.reader.partition_session.count";
-        const std::string lag = "ydb.topic.reader.commit_offset.lag.max";
+    Y_UNIT_TEST(InlineGetEventDefersGaugeRegistrationAndCloseOmitsPoints) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
         setup.Write("message");
 
+        auto readerReady = NThreading::NewPromise<IReadSession*>();
+        auto handled = NThreading::NewPromise<std::string>();
+        auto registered = NThreading::NewPromise<bool>();
+        auto handlerReturned = std::make_shared<std::atomic<bool>>(false);
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        UNIT_ASSERT(!registry->Observe(count));
-        UNIT_ASSERT(!registry->Observe(lag));
+        auto lagRegistered = NThreading::NewPromise();
+        registry->OnGauge = [registered, lagRegistered, handlerReturned](const std::string& name) mutable {
+            if (name == PartitionSessionCountName) {
+                registered.TrySetValue(handlerReturned->load());
+            } else if (name == CommitOffsetLagMaxName) {
+                lagRegistered.TrySetValue();
+            }
+        };
+        TReadSessionSettings::TEventHandlers handlers;
+        handlers.HandlersExecutor(CreateSyncExecutor()).StartPartitionSessionHandler(
+            [ready = readerReady.GetFuture(), handled, handlerReturned](auto& start) mutable {
+                if (ready.Wait(TDuration::Seconds(10))) {
+                    ready.GetValue()->GetEvent(false);
+                    handlerReturned->store(true);
+                    handled.TrySetValue(start.GetPartitionSession()->GetTopicPath());
+                }
+            });
+        auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        settings.EventHandlers(std::move(handlers));
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
-        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        auto reader = TTopicClient(driver).CreateReadSession(settings);
+        readerReady.SetValue(reader.get());
+        const auto topicPath = handled.GetFuture();
+        UNIT_ASSERT(topicPath.Wait(TDuration::Seconds(10)));
+        const NMetrics::TLabels labels{
+            {"endpoint", setup.GetEndpoint()},
+            {"database", setup.GetDatabase()},
+            {"consumer", setup.GetConsumerName()},
+            {"reader.name", std::string(ReaderName)},
+            {"topic", topicPath.GetValue()},
+        };
+        const auto countReady = registered.GetFuture();
+        UNIT_ASSERT(countReady.Wait(TDuration::Seconds(10)));
+        UNIT_ASSERT(countReady.GetValue());
+        UNIT_ASSERT(lagRegistered.GetFuture().Wait(TDuration::Seconds(10)));
+        UNIT_ASSERT(registry->Observe(PartitionSessionCountName, labels) == 1.0);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 0.0);
 
-        auto event = reader->GetEvent(true);
-        UNIT_ASSERT(event);
-        auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event);
-        UNIT_ASSERT(start);
-        UNIT_ASSERT(registry->WaitForGauge(count));
-        UNIT_ASSERT(registry->WaitForGauge(lag));
-        UNIT_ASSERT(registry->Observe(count) == 1.0);
-        UNIT_ASSERT(registry->Observe(lag) == 0.0);
+        reader->Close(TDuration::Seconds(1));
+        UNIT_ASSERT(!registry->Observe(PartitionSessionCountName, labels));
+        UNIT_ASSERT(!registry->Observe(CommitOffsetLagMaxName, labels));
+    }
 
-        start->Confirm();
-        auto data = reader->GetEvent(true);
-        UNIT_ASSERT(data);
-        auto* received = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*data);
-        UNIT_ASSERT(received);
-        received->Commit();
-        auto ack = reader->GetEvent(true);
-        UNIT_ASSERT(ack);
-        UNIT_ASSERT(std::holds_alternative<TReadSessionEvent::TCommitOffsetAcknowledgementEvent>(*ack));
-        UNIT_ASSERT(registry->Observe(lag) == 0.0);
+    Y_UNIT_TEST(PartitionGaugesRetireAndReappearWithoutConsumer) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        const auto settings = TReadSessionSettings().ReaderName("reader").WithoutConsumer();
+        auto reader = TReaderMetrics::Create(registry, "endpoint", "/Root", settings);
+        UNIT_ASSERT(reader);
+        auto topic = reader->GetTopic("orders");
+        const NMetrics::TLabels labels{
+            {"endpoint", "endpoint"}, {"database", "/Root"}, {"reader.name", "reader"}, {"topic", "orders"},
+        };
+        const auto expectAbsent = [&] {
+            UNIT_ASSERT(!registry->Observe(PartitionSessionCountName, labels));
+            UNIT_ASSERT(!registry->Observe(CommitOffsetLagMaxName, labels));
+        };
 
-        reader->Close(TDuration::Zero());
-        UNIT_ASSERT(registry->Observe(count) == 0.0);
-        UNIT_ASSERT(registry->Observe(lag) == 0.0);
+        topic->StartPartitionAssignment(1, 0);
+        topic->RemovePartitionAssignment(1);
+        reader->Flush(true);
+        expectAbsent();
+        UNIT_ASSERT(!registry->HasGauge(PartitionSessionCountName, labels));
+        UNIT_ASSERT(!registry->HasGauge(CommitOffsetLagMaxName, labels));
+
+        topic->StartPartitionAssignment(2, 10);
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(2, 17);
+        topic->StartPartitionAssignment(3, -1);
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(3, 100);
+        reader->Flush();
+        expectAbsent();
+        reader->Flush(true);
+        UNIT_ASSERT(registry->Observe(PartitionSessionCountName, labels) == 2.0);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 7.0);
+        topic->UpdateCommitOffsetLagMaxAcknowledged(3, 90);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 7.0);
+        reader->Flush();
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 10.0);
+
+        topic->RemovePartitionAssignment(2);
+        topic->RemovePartitionAssignment(3);
+        expectAbsent();
+        reader->Flush(true);
+        UNIT_ASSERT(!registry->HasGauge(PartitionSessionCountName, labels));
+        UNIT_ASSERT(!registry->HasGauge(CommitOffsetLagMaxName, labels));
+        topic->StartPartitionAssignment(4, 20);
+        reader->Flush(true);
+        UNIT_ASSERT(registry->Observe(PartitionSessionCountName, labels) == 1.0);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 0.0);
+
+        reader->ResetPartitionAssignments();
+        expectAbsent();
+        topic->StartPartitionAssignment(5, 25);
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(4, 999);
+        reader->Flush(true);
+        UNIT_ASSERT(registry->Observe(PartitionSessionCountName, labels) == 1.0);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 0.0);
+    }
+
+    Y_UNIT_TEST(NoPartitionGaugesWithoutRegistryOrReaderName) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        UNIT_ASSERT(!TReaderMetrics::Create({}, "endpoint", "/Root", TReadSessionSettings().ReaderName("reader")));
+        UNIT_ASSERT(!TReaderMetrics::Create(registry, "endpoint", "/Root", TReadSessionSettings()));
     }
 
     Y_UNIT_TEST(NoMetricsWithoutReaderName) {

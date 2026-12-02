@@ -2,7 +2,7 @@
 
 * Added opt-in long polling for endpoint discovery via `SetDiscoveryLongPolling(true)`.
 
-* Added Topic Reader observable gauges `ydb.topic.reader.partition_session.count` and `ydb.topic.reader.commit_offset.lag.max` per topic. Points appear on the first assignment and remain at zero after the last assignment ends for the lifetime of the OpenTelemetry provider.
+* Added Topic Reader observable gauges `ydb.topic.reader.partition_session.count` and `ydb.topic.reader.commit_offset.lag.max` per topic. The SDK observes points only for topics with active partition assignments.
 
 * Added three reader-wide gauges for named Topic readers: `ydb.topic.reader.local_buffer.messages`, `ydb.topic.reader.local_buffer.message_age.max` and `ydb.topic.reader.credit_balance_bytes`.
 

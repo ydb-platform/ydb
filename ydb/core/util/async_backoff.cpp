@@ -109,6 +109,12 @@ void TAsyncBackoff::WakeFirst() {
     waiter->Ready.NotifyOne();
 }
 
+void TAsyncBackoff::WakeThrough(NActors::TMonotonic deadline) {
+    while (!Waiters.empty() && Waiters.begin()->first <= deadline) {
+        WakeFirst();
+    }
+}
+
 NActors::async<void> TAsyncBackoff::WaitForChange(NActors::TMonotonic deadline) {
     if (TimerAt) {
         TWaiter waiter;
@@ -123,10 +129,7 @@ NActors::async<void> TAsyncBackoff::WaitForChange(NActors::TMonotonic deadline) 
         }
         co_await waiter.Ready.Wait();
     } else {
-        const auto now = NActors::TActivationContext::Monotonic();
-        while (!Waiters.empty() && Waiters.begin()->first <= now) {
-            WakeFirst();
-        }
+        WakeThrough(NActors::TActivationContext::Monotonic());
         auto wakeAt = Min(deadline, Backoff.GetNextAllowedAt());
         if (!Waiters.empty()) {
             wakeAt = Min(wakeAt, Waiters.begin()->first);
@@ -137,10 +140,7 @@ NActors::async<void> TAsyncBackoff::WaitForChange(NActors::TMonotonic deadline) 
             co_await TimerChanged.Wait();
         });
         // Expire parked callers even when the timer owner is itself admitted.
-        const auto wokeAt = NActors::TActivationContext::Monotonic();
-        while (!Waiters.empty() && Waiters.begin()->first <= wokeAt) {
-            WakeFirst();
-        }
+        WakeThrough(NActors::TActivationContext::Monotonic());
     }
 }
 
@@ -151,27 +151,21 @@ void TAsyncBackoff::ReleaseUnused(const TAdmission& admission) {
 }
 
 TAsyncBackoff::EUpdate TAsyncBackoff::OnFailure(const TAdmission& admission) {
-    if (admission.Version != Backoff.GetVersion()) {
-        return EUpdate::Stale;
+    const auto update = Backoff.OnFailure(admission.Version, NActors::TActivationContext::Monotonic());
+    if (update == EUpdate::Applied) {
+        TimerChanged.NotifyOne();
     }
-    Backoff.OnFailure(admission.Version, NActors::TActivationContext::Monotonic());
-    TimerChanged.NotifyOne();
-    return EUpdate::Applied;
+    return update;
 }
 
 TAsyncBackoff::EUpdate TAsyncBackoff::OnSuccess(const TAdmission& admission) {
-    if (admission.Version != Backoff.GetVersion()) {
-        return EUpdate::Stale;
-    }
     const auto previousVersion = Backoff.GetVersion();
-    Backoff.OnSuccess(admission.Version);
+    const auto update = Backoff.OnSuccess(admission.Version);
     if (Backoff.GetVersion() != previousVersion) {
         TimerChanged.NotifyOne();
-        while (!Waiters.empty()) {
-            WakeFirst();
-        }
+        WakeThrough(NActors::TMonotonic::Max());
     }
-    return EUpdate::Applied;
+    return update;
 }
 
 ui64 TAsyncBackoff::GetVersion() const {

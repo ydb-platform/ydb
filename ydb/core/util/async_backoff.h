@@ -39,17 +39,13 @@ private:
 
 } // namespace NPrivate
 
-
 // One dependency's shared standard TBackoff, accessed only from its owning actor.
 // The owner must outlive all Wait() coroutines. This is volatile state;
 // callers remain responsible for durable recovery and RPC timeouts.
 // Delays have millisecond precision; initialDelay must be at least 1 ms.
 class TAsyncBackoff {
 public:
-    enum class EUpdate {
-        Applied,
-        Stale,
-    };
+    using EUpdate = NPrivate::TSharedBackoff::EUpdate;
 
     explicit TAsyncBackoff(TDuration initialDelay = TBackoff::DefaultInitialDelay,
                            TDuration maxDelay = TBackoff::DefaultMaxDelay);
@@ -77,6 +73,7 @@ private:
     using TWaiters = std::multimap<NActors::TMonotonic, TWaiter*>;
 
     void WakeFirst();
+    void WakeThrough(NActors::TMonotonic deadline);
     NActors::async<void> WaitForChange(NActors::TMonotonic deadline);
 
     NPrivate::TSharedBackoff Backoff;

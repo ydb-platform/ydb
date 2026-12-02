@@ -161,6 +161,15 @@ def find_resources(workload: str, count: int) -> list[dict]:
     return [resources[part] for part in range(count)]
 
 
+def _cli_token_env():
+    # The CLI checks IAM_TOKEN before YDB_TOKEN.
+    for name in ('IAM_TOKEN', 'YDB_TOKEN'):
+        value = os.getenv(name)
+        if value:
+            return {name: value}
+    return {}
+
+
 class TableFiller:
     def __init__(self, cli: str, *, static_nodes=None, key_file='', token_file='', resource_parts=16, attempts=3):
         self.cli = os.path.abspath(cli)
@@ -415,13 +424,13 @@ class TableFiller:
             data_path = self._download_resource(worker, index, resource) if resource else None
             prepared = self._prepare_part(dataset, worker, index, part, count, data_path)
         command, directory, _ = prepared
-        token = os.getenv('YDB_TOKEN') if worker.remote and not worker.auth else None
+        token_env = _cli_token_env() if worker.remote and not worker.auth else {}
         for attempt in range(1, self.attempts + 1):
             LOGGER.info('Import %s, part %s/%s on %s (attempt %s)',
                         dataset.path, part + 1, count, worker.host, attempt)
             if worker.remote:
                 try:
-                    with LongRemoteExecution(host, *command, env={'YDB_TOKEN': token} if token else None) as execution:
+                    with LongRemoteExecution(host, *command, env=token_env or None) as execution:
                         return_code = execution.wait()
                         if return_code != 0:
                             LOGGER.warning('Import command failed on %s (exit %s): %s', host, return_code, execution.stderr)
@@ -496,11 +505,11 @@ class TableFiller:
                 if not YdbCluster.ydb_mon_port:
                     raise ValueError('Legacy DataShard compaction requires a monitoring port')
                 force_datashard_compact_legacy(row_tables, compaction_time_left(deadline), token_file=self.token_file, deadline=deadline)
-            elif self.auth or os.getenv('YDB_TOKEN'):
+            elif self.auth or (token_env := _cli_token_env()):
                 option, credentials_path = self.auth or ('', '')
                 oauth = Path(credentials_path).read_text().strip() if option == '--token-file' else None
                 if not self.auth:
-                    oauth = os.getenv('YDB_TOKEN')
+                    oauth = next(iter(token_env.values()))
                 iam_file = credentials_path if option == '--sa-key-file' else None
                 driver = YdbCluster._create_ydb_driver(YdbCluster.ydb_endpoint, self.database, oauth=oauth, iam_file=iam_file)
                 try:

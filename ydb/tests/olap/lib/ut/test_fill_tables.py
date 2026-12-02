@@ -536,11 +536,15 @@ def test_query_replacement_is_validated_before_init(monkeypatch, tmp_path):
         filler.fill([fill_tables.Dataset('query', 'data', suite_path=str(suite), tables='first,second', clear=True)])
 
 
-def test_sdk_compaction_uses_cli_environment_token(monkeypatch):
+@pytest.mark.parametrize(('iam_token', 'expected_token'), [(None, 'ydb-token'), ('iam-token', 'iam-token')])
+def test_sdk_compaction_uses_cli_environment_token(monkeypatch, iam_token, expected_token):
     from unittest.mock import Mock
     from ydb.tests.olap.lib import fill_tables
 
-    monkeypatch.setenv('YDB_TOKEN', 'cli-env-token')
+    monkeypatch.setenv('YDB_TOKEN', 'ydb-token')
+    monkeypatch.delenv('IAM_TOKEN', raising=False)
+    if iam_token:
+        monkeypatch.setenv('IAM_TOKEN', iam_token)
     driver = Mock()
     connect = Mock(return_value=driver)
     compact = Mock()
@@ -551,7 +555,7 @@ def test_sdk_compaction_uses_cli_environment_token(monkeypatch):
 
     filler._wait_compaction(fill_tables.Dataset('clickbench', 'hits'), 60, 'sdk')
 
-    connect.assert_called_once_with(YdbCluster.ydb_endpoint, filler.database, oauth='cli-env-token', iam_file=None)
+    connect.assert_called_once_with(YdbCluster.ydb_endpoint, filler.database, oauth=expected_token, iam_file=None)
     assert compact.call_args.args[0] is driver
     driver.stop.assert_called_once_with()
 
@@ -590,6 +594,7 @@ def test_import_passes_environment_token_only_to_remote_cli_without_auth_file(mo
     from ydb.tests.olap.lib import fill_tables
 
     monkeypatch.setenv('YDB_TOKEN', 'test-token')
+    monkeypatch.delenv('IAM_TOKEN', raising=False)
     calls = []
 
     class RemoteImport:

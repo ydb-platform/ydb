@@ -526,6 +526,20 @@ class TBuildColumnsScan final: public TBuildScanUpload<NKikimrServices::TActivit
 
     static constexpr ui32 SequenceBatchTarget = 256;
 
+    static bool ShouldDisableChangeCollection(const NKikimrIndexBuilder::TColumnBuildSettings& settings,
+                                              const TUserTable& tableInfo)
+    {
+        const bool isRowIdBackfill = settings.columnSize() == 1
+            && settings.column(0).GetColumnName() == NTableIndex::NFulltext::RowIdColumn;
+        if (!isRowIdBackfill) {
+            return true;
+        }
+
+        // Replication needs the row IDs assigned by the backfill.
+        return tableInfo.GetSchemaChangesCdcStreams().empty()
+            && !AppData()->FeatureFlags.GetEnableChangeFeedDrivenIndexBuilds();
+    }
+
 public:
     TBuildColumnsScan(ui64 buildIndexId,
                       const TString& databaseName,
@@ -538,10 +552,8 @@ public:
                       const TUserTable& tableInfo,
                       const TIndexBuildScanSettings& scanSettings)
         : TBuildScanUpload(buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, tableInfo, scanSettings,
-            !(columnBuildSettings.columnSize() == 1
-                && columnBuildSettings.column(0).GetColumnName() == NTableIndex::NFulltext::RowIdColumn
-                && (!tableInfo.GetSchemaChangesCdcStreams().empty()
-                    || AppData()->FeatureFlags.GetEnableChangeFeedDrivenIndexBuilds()))) {
+            ShouldDisableChangeCollection(columnBuildSettings, tableInfo))
+    {
         Y_ENSURE(columnBuildSettings.columnSize() > 0);
         UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
         UploadMode = NTxProxy::EUploadRowsMode::UpsertIfExists;

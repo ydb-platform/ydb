@@ -5,7 +5,9 @@ import string
 import pytest
 from hamcrest import assert_that, equal_to, has_item, has_properties
 
+from ydb.core.protos import msgbus_pb2
 from ydb.tests.library.common.local_db_scheme import get_scheme
+from ydb.tests.library.common.wait_for import retry_assertions
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.harness.util import LogLevels
@@ -13,10 +15,52 @@ from ydb.tests.library.predicates.executor import external_blobs_is_present
 from ydb.tests.library.common.protobuf_ss import CreateTableRequest
 
 import ydb.tests.library.matchers.scheme_ops as scheme_operations
-from ydb.tests.library.common.types import PType
+from ydb.tests.library.common.types import Erasure, PType
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 logger = logging.getLogger(__name__)
+
+
+def test_resize_preserves_target_datacenters():
+    config = KikimrConfigGenerator(erasure=Erasure.NONE, nodes=2)
+    for node in config.yaml_config['nameservice_config']['node']:
+        node['walle_location']['data_center'] = str(node['node_id'])
+    pool_types = config.yaml_config['domains_config']['domain'][0]['storage_pool_types']
+    template = next(pool_type['pool_config'] for pool_type in pool_types if pool_type['kind'] == 'hdd')
+    template['target_data_centers'] = {'name': ['1']}
+
+    database = '/Root/placement'
+    cluster = KiKiMR(config).start()
+    try:
+        def read_pool():
+            return next(pool for pool in cluster.client.read_storage_pools() if pool.Name == database + ':hdd')
+
+        cluster.create_database(database, storage_pool_units_count={'hdd': 1})
+        pool = read_pool()
+        assert list(pool.TargetDataCenters.Name) == ['1']
+
+        request = msgbus_pb2.TBlobStorageConfigRequest(Domain=1)
+        change = request.Request.Command.add().DefineStoragePoolTargetDataCenters
+        change.BoxId = pool.BoxId
+        change.StoragePoolId = pool.StoragePoolId
+        change.ItemConfigGeneration = pool.ItemConfigGeneration
+        change.TargetDataCenters.Name.append('2')
+        response = cluster.client.send(request, 'BlobStorageConfig').BlobStorageConfigResponse
+        assert response.Success, response
+
+        cluster.alter_database(database, storage_units_to_add={'hdd': 1})
+
+        def check_resized_pool():
+            resized = read_pool()
+            assert resized.NumGroups == 2
+            assert list(resized.TargetDataCenters.Name) == ['2']
+
+        retry_assertions(check_resized_pool)
+        groups = cluster.client.query_base_config().BaseConfig.Group
+        assert sorted(slot.NodeId for group in groups if group.StoragePoolId == pool.StoragePoolId
+                      for slot in group.VSlotId) == [1, 2]
+    finally:
+        cluster.stop()
 
 
 class TBaseTenant(object):

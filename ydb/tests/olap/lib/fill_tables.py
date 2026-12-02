@@ -135,7 +135,7 @@ def find_resources(workload: str, count: int) -> list[dict]:
         headers['Authorization'] = f"OAuth {os.environ['SANDBOX_TOKEN']}"
     resources = []
     for part in range(count):
-        response = requests.get(SANDBOX_RESOURCE_API, headers=headers, timeout=30, params={
+        response = requests.get(SANDBOX_RESOURCE_API, headers=headers, timeout=(5, 90), params={
             'type': 'OTHER_RESOURCE', 'state': 'READY', 'limit': 1, 'order': '-id',
             'attrs': json.dumps({'benchmark_type': workload, 'part': str(part)}),
         })

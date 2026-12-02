@@ -102,6 +102,7 @@ public:
     }
 
     void OnSplitByShards(const ui64 shardsCount) const {
+        RequestsCount->Inc();
         ShardsCountDistribution->Collect(shardsCount);
     }
 

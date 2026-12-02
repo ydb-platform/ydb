@@ -130,6 +130,7 @@ extern TExecFunc arrow_binary_encode();
 extern TExecFunc arrow_binary_upgrade_create_empty_extension();
 extern TExecFunc arrow_binary_upgrade_set_missing_value();
 extern TExecFunc arrow_binary_upgrade_set_next_array_pg_type_oid();
+extern TExecFunc arrow_binary_upgrade_set_next_attribute_versions();
 extern TExecFunc arrow_binary_upgrade_set_next_heap_pg_class_oid();
 extern TExecFunc arrow_binary_upgrade_set_next_heap_relfilenode();
 extern TExecFunc arrow_binary_upgrade_set_next_index_pg_class_oid();

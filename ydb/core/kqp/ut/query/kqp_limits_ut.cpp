@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/core/kqp/common/events/events.h>
@@ -102,8 +103,7 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetEnableStreamWrite(Allowed);
         config->SetEnableNewRBO(NewRbo);
-        config->SetEnableFallbackToYqlOptimizer(false);
-        config->SetEnableFallbackOnDML(false);
+        DisableRowTableDmlFallbacks(*config);
 
         TKikimrRunner kikimr(settings);
         CreateLargeTable(kikimr, 1000, 1_KB, 64_KB);

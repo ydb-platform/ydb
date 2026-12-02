@@ -20,6 +20,7 @@
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
@@ -688,8 +689,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         NKikimrConfig::TAppConfig config;
         auto& tableService = *config.MutableTableServiceConfig();
         tableService.SetEnableNewRBO(true);
-        tableService.SetEnableFallbackToYqlOptimizer(false);
-        tableService.SetEnableFallbackOnDML(false);
+        DisableRowTableDmlFallbacks(tableService);
         tableService.SetEnableStreamWrite(Enabled);
         TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();

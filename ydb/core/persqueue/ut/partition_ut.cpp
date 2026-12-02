@@ -3700,6 +3700,7 @@ Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
     const TConfigParams initialConfig{.Version = 1, .Consumers = {{.Consumer = "reader"}}};
     auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
         .Config = initialConfig, .FillHead = true}, initialConfig);
+    const auto mirrorer = StartMirrorer();
 
     size_t schemaRequests = 0;
     size_t writes = 0;
@@ -3721,7 +3722,7 @@ Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
         auto event = MakeHolder<TEvPQ::TEvReplicationData>();
         event->TabletConfig = Config;
         event->TabletConfig->SetVersion(2);
-        SendEvent(event.Release());
+        SendEvent(event.Release(), mirrorer, ActorId);
         Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT_VALUES_EQUAL(schemaRequests, i + 1);
         UNIT_ASSERT_VALUES_EQUAL(writes, 0);
@@ -3733,7 +3734,7 @@ Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
     event->TabletConfig = Config;
     event->TabletConfig->SetVersion(2);
     event->OffsetsByConsumers = {{"reader", 4}};
-    SendEvent(event.Release());
+    SendEvent(event.Release(), mirrorer, ActorId);
     WaitCmdWrite({.UserInfos = {{0, {.Consumer = "reader", .Offset = 4}}}});
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
     WaitForReplicationDataPersisted(*partition);

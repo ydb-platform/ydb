@@ -12,7 +12,9 @@ import shlex
 import allure
 import tempfile
 import sys
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, field
+from threading import BoundedSemaphore, Lock
 from time import monotonic, sleep, time
 from typing import Union, Optional, Tuple, List, Dict, Any, NamedTuple
 
@@ -26,6 +28,65 @@ def _ssh_options() -> list[str]:
     if key_file:
         options += ['-i', key_file]
     return options
+
+
+@dataclass
+class _SshMaster:
+    directory: tempfile.TemporaryDirectory
+    command: list[str]
+    socket: str
+    channels: BoundedSemaphore = field(default_factory=lambda: BoundedSemaphore(8))
+    users: int = 0
+
+
+_ssh_masters: dict[str, _SshMaster] = {}
+_ssh_master_lock = Lock()
+
+
+@contextmanager
+def shared_ssh_connection(host):
+    """Authenticate once and reuse the SSH connection for concurrent commands and copies."""
+    with _ssh_master_lock:
+        master = _ssh_masters.get(host)
+        if master is None:
+            directory = tempfile.TemporaryDirectory(prefix='olap-ssh-', dir='/tmp')
+            socket = os.path.join(directory.name, 'control')
+            user = os.getenv('SSH_USER')
+            command = ['ssh', *_ssh_options(), *(['-l', user] if user else []), '-S', socket]
+            try:
+                subprocess.run([*command, '-MNf', '--', host], check=True, timeout=30)
+            except BaseException:
+                directory.cleanup()
+                raise
+            # Reserve room below OpenSSH's default MaxSessions of 10.
+            master = _SshMaster(directory, command, socket)
+            _ssh_masters[host] = master
+        master.users += 1
+    try:
+        yield
+    finally:
+        with _ssh_master_lock:
+            master.users -= 1
+            if master.users == 0:
+                del _ssh_masters[host]
+                try:
+                    subprocess.run([*master.command, '-O', 'exit', '--', host], capture_output=True, timeout=15)
+                except (OSError, subprocess.TimeoutExpired):
+                    LOGGER.warning('Failed to close shared SSH connection on %s', host, exc_info=True)
+                finally:
+                    master.directory.cleanup()
+
+
+@contextmanager
+def _ssh_channel(host):
+    with _ssh_master_lock:
+        master = _ssh_masters.get(host)
+    if master is None:
+        yield []
+    else:
+        with master.channels:
+            # If the master disappears, fail instead of authenticating in every queued client.
+            yield ['-o', f'ControlPath={master.socket}', '-o', 'ControlMaster=no', '-o', 'ProxyCommand=false']
 
 
 class ExecutionResult(NamedTuple):
@@ -323,13 +384,16 @@ class RemoteExecutor:
             full_cmd = ssh_cmd + ['--', host, shlex.join(cmd) if isinstance(cmd, list) else cmd]
 
             try:
-                stdout, stderr, exit_code = _run_command(full_cmd)
+                with _ssh_channel(host) as channel_options:
+                    full_cmd[1:1] = channel_options
+                    stdout, stderr, exit_code = _run_command(full_cmd)
                 stderr = cls._filter_ssh_warnings(stderr)
                 # Если команда завершилась с ошибкой, но stderr пустой, добавляем синтетическое сообщение
                 if exit_code != 0 and not stderr.strip():
                     stderr = f"Command failed with exit code {exit_code}, but stderr is empty"
                     LOGGER.warning(f"SSH command failed with exit code {exit_code} but produced no stderr output on {host}")
                 if exit_code != 0 and raise_on_error:
+                    LOGGER.error("SSH command failed on %s (exit %s): %s", host, exit_code, stderr)
                     raise subprocess.CalledProcessError(exit_code, full_cmd, stdout, stderr)
 
                 return ExecutionResult(
@@ -519,7 +583,8 @@ def _scp(local_path: str, host: str, remote_path: str) -> None:
     user = os.getenv('SSH_USER')
     target = f'{user}@{target_host}' if user else target_host
     recursive = ['-r'] if os.path.isdir(local_path) else []
-    _execute_process(['scp', *_ssh_options(), *recursive, '--', local_path, f'{target}:{remote_path}'])
+    with _ssh_channel(host) as channel_options:
+        _execute_process(['scp', *channel_options, *_ssh_options(), *recursive, '--', local_path, f'{target}:{remote_path}'])
 
 
 def deploy_binary(local_path: str, host: str, target_dir: str, make_executable: bool = True) -> dict:

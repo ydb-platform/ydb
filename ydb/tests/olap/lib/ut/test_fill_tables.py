@@ -1,3 +1,4 @@
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -90,7 +91,10 @@ def test_query_import_uses_selected_data(monkeypatch, tmp_path, remote, input_ki
         imports.append(staged)
 
     def execute(host, command, **kwargs):
-        if command[0] == 'ya':
+        if command[:2] == ['sh', '-c']:
+            mkdir, download = command[2].split(' && exec ', 1)
+            subprocess.run(shlex.split(mkdir), check=True)
+            command = shlex.split(download)
             options = ['--untar'] if input_kind == 'sandbox-archive' else []
             assert command[:-2] == ['ya', 'download', *options, '--output']
             assert command[-1] == 'sbr:42'
@@ -819,11 +823,15 @@ def test_query_table_selection_spans_resource_parts(monkeypatch, tmp_path, missi
     initialized = []
 
     def execute(host, command, **options):
-        if command[:2] == ['ya', 'download']:
-            if command[-1] != '--help':
-                table = Path(command[-2]) / part_tables[int(command[-1].split(':')[1])]
-                table.mkdir(parents=True)
-                (table / 'rows.csv').write_text('1')
+        if command[:2] == ['sh', '-c']:
+            mkdir, download = command[2].split(' && exec ', 1)
+            subprocess.run(shlex.split(mkdir), check=True)
+            download = shlex.split(download)
+            table = Path(download[-2]) / part_tables[int(download[-1].split(':')[1])]
+            table.mkdir(parents=True)
+            (table / 'rows.csv').write_text('1')
+            return ExecutionResult('', '', False, 0)
+        if command == ['ya', 'download', '--help']:
             return ExecutionResult('', '', False, 0)
         if command[0] == 'ydb':
             imports.append(command[command.index('--tables') + 1])
@@ -896,13 +904,23 @@ def test_preparation_runs_concurrently_and_preserves_part_order(monkeypatch, hos
     filler.workers = [Worker(host, '', '', 'ydb', (), True) for host in hosts]
     barrier = Barrier(4)
 
-    def prepare(dataset, worker, index, part, count, resource):
-        barrier.wait(timeout=5)
-        return part, worker.host
+    downloads = []
 
+    def download(worker, run_id, resource):
+        downloads.append((worker.host, resource['id']))
+        barrier.wait(timeout=5)
+        return str(resource['id'])
+
+    def prepare(dataset, worker, index, part, count, data_path):
+        return part, worker.host, data_path
+
+    monkeypatch.setattr(filler, '_download_resource', download)
     monkeypatch.setattr(filler, '_prepare_part', prepare)
-    result = filler._prepare_inputs([Dataset('external_a1', 'data')], {'external_a1': [1, 2, 3, 4]}, 'test')
-    assert result == {0: [(part, hosts[part % len(hosts)]) for part in range(4)]}
+    datasets = [Dataset('external_a1', 'first'), Dataset('external_a1', 'second')]
+    result = filler._prepare_inputs(datasets, {'external_a1': [{'id': part} for part in range(4)]}, 'test')
+    expected = [(part, hosts[part % len(hosts)], str(part)) for part in range(4)]
+    assert result == {0: expected, 1: expected}
+    assert sorted(downloads) == sorted((host, part) for part, host, _ in expected)
 
 
 @pytest.mark.parametrize('standalone', [True, False])
@@ -939,3 +957,32 @@ def test_yatest_sanitizer_failure_is_not_treated_as_success(monkeypatch):
     monkeypatch.setattr(remote_execution.yatest.common, 'execute', execute)
     with pytest.raises(remote_execution.yatest.common.ExecutionError):
         remote_execution.execute_command('localhost', ['ydb'], raise_on_error=False)
+
+
+def test_shared_ssh_connection_reuses_master_for_commands_and_copies(monkeypatch, tmp_path):
+    from ydb.tests.olap.lib import remote_execution
+
+    calls = []
+
+    def run(command, **options):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, b'', b'')
+
+    monkeypatch.setattr(remote_execution.subprocess, 'run', run)
+    monkeypatch.setattr(remote_execution, '_execute_process', run)
+    monkeypatch.setattr(remote_execution.RemoteExecutor, '_is_localhost', staticmethod(lambda host: False))
+    host = 'worker'
+    with remote_execution.shared_ssh_connection(host), remote_execution.shared_ssh_connection(host):
+        remote_execution.execute_command(host, ['true'])
+        remote_execution._scp(str(tmp_path / 'file'), host, '/tmp/file')
+
+    start, ssh, scp, stop = calls
+    assert start[-3:] == ['-MNf', '--', host]
+    socket = start[start.index('-S') + 1]
+    assert ssh[0] == 'ssh'
+    assert scp[0] == 'scp'
+    for command in (ssh, scp):
+        assert f'ControlPath={socket}' in command
+        assert 'ProxyCommand=false' in command
+    assert stop[-4:] == ['-O', 'exit', '--', host]
+    assert not Path(socket).parent.exists()

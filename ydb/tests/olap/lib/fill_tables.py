@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -21,7 +22,9 @@ from uuid import uuid4
 import requests
 
 from .compaction import compaction_time_left, force_datashard_compact_legacy, force_datashard_compact_sdk, wait_column_compaction
-from .remote_execution import LongRemoteExecution, RemoteProcessStatusError, copy_file, execute_command, is_localhost
+from .remote_execution import (
+    LongRemoteExecution, RemoteProcessStatusError, copy_file, execute_command, is_localhost, shared_ssh_connection,
+)
 from .ydb_cluster import YdbCluster
 
 
@@ -205,6 +208,8 @@ class TableFiller:
             for host, endpoint in endpoints.items():
                 remote = not is_localhost(host)
                 target = host if remote else 'localhost'
+                if remote:
+                    stack.enter_context(shared_ssh_connection(host))
                 directory = execute_command(
                     target, ['mktemp', '-d', '/tmp/ydb-fill-tables.XXXXXXXX'], timeout=30,
                 ).stdout.strip()
@@ -330,32 +335,38 @@ class TableFiller:
             raise ValueError(f'No table import data on {host} in {import_path}')
         return selected or available
 
-    def _prepare_part(self, dataset, worker, index, part, count, resource):
+    @staticmethod
+    def _download_resource(worker, run_id, resource):
+        host = worker.host if worker.remote else 'localhost'
+        resource_id = resource['id']
+        directory = f'{worker.directory}/resources-{run_id}/{resource_id}'
+        name = Path(resource.get('file_name') or '').name
+        data_path = f'{directory}/data'
+        options = []
+        if not resource.get('multifile'):
+            if name.endswith(('.tar', '.tar.gz', '.tgz', '.tar.zst')):
+                options.append('--untar')
+            else:
+                data_path += f'/{name or resource_id}'
+        mkdir = shlex.join(['mkdir', '-p', str(PurePosixPath(data_path).parent)])
+        download = shlex.join(['ya', 'download', *options, '--output', data_path, f'sbr:{resource_id}'])
+        execute_command(host, ['sh', '-c', f'{mkdir} && exec {download}'], timeout=7200)
+        return data_path
+
+    def _prepare_part(self, dataset, worker, index, part, count, data_path):
         host = worker.host if worker.remote else 'localhost'
         directory = f'{worker.directory}/dataset-{index}/part-{part}'
-        execute_command(host, ['mkdir', '-p', directory], timeout=30)
+        if dataset.input_path and worker.remote:
+            input_directory = f'{directory}/input'
+            data_path = f'{input_directory}/{Path(dataset.input_path).name}'
+            execute_command(host, ['mkdir', '-p', input_directory], timeout=30)
+            copy_file(dataset.input_path, host, data_path, prepare_destination=False)
+        else:
+            execute_command(host, ['mkdir', '-p', directory], timeout=30)
+            if not data_path:
+                data_path = os.path.abspath(dataset.input_path) if dataset.input_path else ''
         command = [worker.cli, '-e', worker.endpoint, '-d', self.database, *worker.auth,
                    *dataset.command, 'import', *dataset.import_options]
-        if resource:
-            resource_id = resource['id']
-            name = Path(resource.get('file_name') or '').name
-            data_path = f'{directory}/data/{name or resource_id}'
-            if resource.get('multifile'):
-                # ya download materializes multifile resources as directories.
-                data_path = f'{directory}/data'
-                output_options = ['--output', data_path]
-            elif name.endswith(('.tar', '.tar.gz', '.tgz', '.tar.zst')):
-                data_path = f'{directory}/data'
-                output_options = ['--untar', '--output', data_path]
-            else:
-                output_options = ['--output', data_path]
-            execute_command(host, ['ya', 'download', *output_options, f'sbr:{resource_id}'], timeout=7200)
-        else:
-            data_path = os.path.abspath(dataset.input_path) if dataset.input_path else ''
-            if data_path and worker.remote:
-                data_path = f'{directory}/input/{Path(dataset.input_path).name}'
-                execute_command(host, ['mkdir', '-p', f'{directory}/input'], timeout=30)
-                copy_file(dataset.input_path, host, data_path, prepare_destination=False)
 
         tables = set()
         if dataset.uses_generator:
@@ -389,7 +400,10 @@ class TableFiller:
 
     def _import_part(self, dataset, worker, index, part, count, resource, *, prepared=None):
         host = worker.host if worker.remote else 'localhost'
-        command, directory, _ = prepared or self._prepare_part(dataset, worker, index, part, count, resource)
+        if prepared is None:
+            data_path = self._download_resource(worker, index, resource) if resource else None
+            prepared = self._prepare_part(dataset, worker, index, part, count, data_path)
+        command, directory, _ = prepared
         token = os.getenv('YDB_TOKEN') if worker.remote and not worker.auth else None
         for attempt in range(1, self.attempts + 1):
             LOGGER.info('Import %s, part %s/%s on %s (attempt %s)',
@@ -561,17 +575,32 @@ class TableFiller:
 
     def _prepare_inputs(self, datasets, resources, run_id):
         with ThreadPoolExecutor() as executor:
-            preparation = {}
+            downloads = {}
+            parts = {}
             for index, dataset in enumerate(datasets):
                 if dataset.uses_generator:
                     continue
                 dataset_resources = resources.get(dataset.workload) if dataset.needs_resources else None
-                count = len(dataset_resources) if dataset_resources else 1
-                preparation[index] = [
-                    executor.submit(self._prepare_part, dataset, self.workers[part % len(self.workers)],
-                                    f'{run_id}-{index}', part, count, dataset_resources[part] if dataset_resources else None)
-                    for part in range(count)
-                ]
+                parts[index] = []
+                for part, resource in enumerate(dataset_resources or [None]):
+                    worker = self.workers[part % len(self.workers)]
+                    download = None
+                    if resource is not None:
+                        key = (worker.directory, worker.host, resource['id'])
+                        if key not in downloads:
+                            downloads[key] = executor.submit(self._download_resource, worker, run_id, resource)
+                        download = downloads[key]
+                    parts[index].append((worker, download))
+
+            def prepare(index, part, worker, download):
+                data_path = download.result() if download is not None else None
+                return self._prepare_part(datasets[index], worker, f'{run_id}-{index}', part, len(parts[index]), data_path)
+
+            preparation = {
+                index: [executor.submit(prepare, index, part, worker, download)
+                        for part, (worker, download) in enumerate(dataset_parts)]
+                for index, dataset_parts in parts.items()
+            }
             return {index: [job.result() for job in jobs] for index, jobs in preparation.items()}
 
     def fill(self, datasets: list[Dataset], *, initialize=True, compaction_timeout=3600, datashard_compaction='sdk'):

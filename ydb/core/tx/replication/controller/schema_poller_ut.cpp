@@ -637,6 +637,29 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         }
     }
 
+    Y_UNIT_TEST(VanishedTableKeepsTheNextRoundWalking) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 9), Entry("u", EType::Table, 1, 10)};
+        f.State->Tables["/Root/app/u"] = TableProto(false);
+
+        auto request = f.Request();
+        request.KnownVersion = 41;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT_VALUES_EQUAL(result->Tables.size(), 1);
+        UNIT_ASSERT(!result->Version);
+        UNIT_ASSERT(!result->VersionCoversScope);
+
+        f.State->Tables["/Root/app/t"] = TableProto(false);
+        auto complete = f.Run(f.Request());
+        UNIT_ASSERT_VALUES_EQUAL(complete->Tables.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(complete->Version.value_or(0), 42);
+        UNIT_ASSERT(complete->VersionCoversScope);
+    }
+
     Y_UNIT_TEST(OverlappingRootsUseLongestMatch) {
         TFixture f;
         f.State->Paths["/Root/app/b"] = EType::Directory;

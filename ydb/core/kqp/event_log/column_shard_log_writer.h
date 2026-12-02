@@ -36,9 +36,6 @@ public:
         ui8 MaxActiveWrites = 10;
         TDuration TryCreateTimeout;
         TDuration WriteRetryTimeout = TDuration::Seconds(1);
-
-        NKikimrSchemeOp::TColumnTableSharding::THashSharding::EHashFunction ShardingMethod =
-            NKikimrSchemeOp::TColumnTableSharding::THashSharding::HASH_FUNCTION_CONSISTENCY_64;
     };
 
     TBaseColumnShardLogWriter(

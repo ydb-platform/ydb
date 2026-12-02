@@ -65,29 +65,29 @@ namespace {
             return {};
         }
 
-        auto streamPart = it.ReadNext().GetValueSync();
-        if (!streamPart.IsSuccess()) {
-            if (unitAssert) {
-                UNIT_ASSERT_C(streamPart.EOS(), streamPart.GetIssues().ToString());
-            }
-            if (!streamPart.EOS()) {
-                return {};
-            }
-        }
-
         TQueryResult rows;
-        if (streamPart.HasResultSet()) {
-            auto resultSet = streamPart.ExtractResultSet();
-            auto columns = resultSet.GetColumnsMeta();
-            NYdb::TResultSetParser parser(resultSet);
-            while (parser.TryNextRow()) {
-                std::vector<std::string> row;
-                row.reserve(columns.size());
-                for (ui32 i = 0; i < columns.size(); ++i) {
-                    const TString value = FormatLogColumnValueYson(parser.GetValue(i));
-                    row.emplace_back(value.data(), value.size());
+        for (;;) {
+            auto streamPart = it.ReadNext().GetValueSync();
+            if (!streamPart.IsSuccess()) {
+                if (unitAssert) {
+                    UNIT_ASSERT_C(streamPart.EOS(), streamPart.GetIssues().ToString());
                 }
-                rows.push_back(std::move(row));
+                break;
+            }
+
+            if (streamPart.HasResultSet()) {
+                auto resultSet = streamPart.ExtractResultSet();
+                auto columns = resultSet.GetColumnsMeta();
+                NYdb::TResultSetParser parser(resultSet);
+                while (parser.TryNextRow()) {
+                    std::vector<std::string> row;
+                    row.reserve(columns.size());
+                    for (ui32 i = 0; i < columns.size(); ++i) {
+                        const TString value = FormatLogColumnValueYson(parser.GetValue(i));
+                        row.emplace_back(value.data(), value.size());
+                    }
+                    rows.push_back(std::move(row));
+                }
             }
         }
         return rows;

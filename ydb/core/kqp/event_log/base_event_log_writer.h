@@ -66,6 +66,8 @@ protected:
 
     std::shared_ptr<arrow::RecordBatch> CreateCurrentBatch();
 
+    void ResetColumns();
+
     const TVector<std::shared_ptr<TEventLogColumn>> Columns;
     const ui32 MaxBatchSize;
     const TDuration FlushInterval;
@@ -85,6 +87,7 @@ protected:
     bool CheckFlushActorCreate {true};
     TMutex BatchMutex;  // Lock access to current batch
 
+    std::atomic<ui64> DropRecordCount{0};
 };
 
 class TBaseEventLogAutoFlushActor : public NActors::TActorBootstrapped<TBaseEventLogAutoFlushActor> {

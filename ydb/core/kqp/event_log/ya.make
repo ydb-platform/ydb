@@ -6,6 +6,7 @@ SRCS(
 )
 
 PEERDIR(
+    util/charset
     ydb/core/formats/arrow
     ydb/core/grpc_services/local_rpc
     ydb/core/kqp

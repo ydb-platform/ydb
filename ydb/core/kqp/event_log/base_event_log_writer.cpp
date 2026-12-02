@@ -6,7 +6,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 
-#define YDB_LOG_THIS_FILE_COMPONENT KQP_SLOW_LOG
+#define YDB_LOG_THIS_FILE_COMPONENT KQP_COLUMNSHARD_LOG
 
 namespace NKikimr::NKqp::NEventLog {
 
@@ -52,6 +52,7 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
     TGuard<TMutex> guard(BatchMutex);
 
     if (CurrentBatchSize >= MaxBatchSize) {
+        DropRecordCount++;
         return;
     }
 
@@ -62,6 +63,7 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
         }
 
         const auto& column = Columns[i];
+        auto beforeCount = column->GetBuilderValueCount();
         auto result = column->Write(message);
         TStringBuilder errorText;
 
@@ -93,8 +95,30 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
                     errorText << "Null \"" << column->Name << "\" due to internal write error";
                 }
                 break;
+            case TEventLogColumn::TWriteResultKind::NotUtf8String:
+                if (!column->WriteDummyValue()) {
+                    YDB_LOG_ERROR("Not UTF-8 string write error occurs. Error writing dummy value too");
+                }
+                if (column->Settings.IsNotNull) {
+                    errorText << "Dummy \"" << column->Name << "\" due to not valid UTF-8 string";
+                } else {
+                    errorText << "Null \"" << column->Name << "\" due to not valid UTF-8 string";
+                }
+                break;
             case TEventLogColumn::TWriteResultKind::UnknownError:
                 break;
+        }
+
+        auto afterCount = column->GetBuilderValueCount();
+        if (beforeCount + 1 != afterCount) {
+            errorText << "Dummy \"" << column->Name << "\" due to unknown problem";
+
+            auto add = column->WriteDummyValue();
+            afterCount = column->GetBuilderValueCount();
+            if (!add || beforeCount + 1 != afterCount) {
+                YDB_LOG_ERROR("Unknown error on column write. Cancel whole batch");
+                ResetColumns();
+            }
         }
 
         if (!errorText.empty()) {
@@ -106,7 +130,13 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
     }
 
     if (ErrorColumn != nullptr) {
+        auto beforeCount = ErrorColumn->GetBuilderValueCount();
         ErrorColumn->Write(columnWriteErrors);
+        auto afterCount = ErrorColumn->GetBuilderValueCount();
+        if (beforeCount + 1 != afterCount) {
+            YDB_LOG_ERROR("Unknown error on error column write. Cancel whole batch");
+            ResetColumns();
+        }
     }
     CurrentBatchSize++;
 }
@@ -134,10 +164,27 @@ void TBaseEventLogWriter::Flush() {
         return;
     }
 
+    auto value = DropRecordCount.load();
+    while (value != 0) {
+        if (DropRecordCount.compare_exchange_strong(value, 0)) {
+            YDB_LOG_ERROR("Event writer drop records",
+                {"count", value});
+            break;
+        }
+    }
+
     auto batch = CreateCurrentBatch();
     if (batch != nullptr) {
         WriteBatch(batch);
     }
+}
+
+void TBaseEventLogWriter::ResetColumns() {
+    TGuard<TMutex> guard(BatchMutex);
+    for (auto& column : Columns) {
+        column->Reset();
+    }
+    CurrentBatchSize = 0;
 }
 
 std::shared_ptr<arrow::RecordBatch> TBaseEventLogWriter::CreateCurrentBatch() {

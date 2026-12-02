@@ -10,7 +10,6 @@ ELSE()
 ENDIF()
 
 PEERDIR(
-    ydb/core/persqueue/events
     ydb/core/persqueue/public/describer
     ydb/core/security/sasl
     ydb/core/tx/replication/ut_helpers

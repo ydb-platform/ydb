@@ -118,8 +118,6 @@ private:
         result.mutable_self()->CopyFrom(ev->Get()->SelfEntry);
         result.mutable_self()->set_name(TStringBuilder() << result.self().name() << "/" << consumerName);
 
-        google::protobuf::Duration maxCommittedLag;
-        int partitionsWithCommittedLag = 0;
         for (const auto& p : ev->Get()->TopicInfo.Info->Description.GetPartitions()) {
             auto& partition = *result.add_partitions();
             partition.set_partition_id(p.GetPartitionId());
@@ -148,29 +146,22 @@ private:
                 consumerStats->set_connection_node_id(partitionInfo.ReadSession.GetProxyNodeId());
                 consumerStats->set_reader_name(partitionInfo.ReadSession.GetClientNode());
 
-                if (consumerStats->has_max_committed_time_lag()) {
-                    UpdateProtoTime(maxCommittedLag, consumerStats->max_committed_time_lag(), false);
-                    ++partitionsWithCommittedLag;
-                }
-
                 auto* consumerProto = result.mutable_consumer();
                 if (!consumerProto->has_consumer_stats()) {
                     auto* stats = consumerProto->mutable_consumer_stats();
                     stats->mutable_min_partitions_last_read_time()->CopyFrom(consumerStats->last_read_time());
                     stats->mutable_max_read_time_lag()->CopyFrom(consumerStats->max_read_time_lag());
                     stats->mutable_max_write_time_lag()->CopyFrom(consumerStats->max_write_time_lag());
+                    stats->mutable_max_committed_time_lag()->CopyFrom(consumerStats->max_committed_time_lag());
                 } else {
                     auto* stats = consumerProto->mutable_consumer_stats();
 
                     UpdateProtoTime(*stats->mutable_min_partitions_last_read_time(), consumerStats->last_read_time(), true);
                     UpdateProtoTime(*stats->mutable_max_read_time_lag(), consumerStats->max_read_time_lag(), false);
                     UpdateProtoTime(*stats->mutable_max_write_time_lag(), consumerStats->max_write_time_lag(), false);
+                    UpdateProtoTime(*stats->mutable_max_committed_time_lag(), consumerStats->max_committed_time_lag(), false);
                 }
             }
-        }
-
-        if (partitionsWithCommittedLag > 0 && partitionsWithCommittedLag == result.partitions_size()) {
-            result.mutable_consumer()->mutable_consumer_stats()->mutable_max_committed_time_lag()->Swap(&maxCommittedLag);
         }
 
         ReplyWithResult(Ydb::StatusIds::SUCCESS, result);

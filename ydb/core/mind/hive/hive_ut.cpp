@@ -3634,6 +3634,11 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         // Both group flags used to be lost when Hive reloaded the groups.
         batch.AddFollowerGroups()->SetLocalNodeOnly(true);
         batch.AddFollowerGroups()->SetRequireDifferentNodes(true);
+        // Hive converts this older total-count representation to a per-DC count on reboot.
+        auto* allDataCenters = batch.AddFollowerGroups();
+        allDataCenters->SetRequireAllDataCenters(true);
+        allDataCenters->SetFollowerCount(1);
+        allDataCenters->SetFollowerCountPerDataCenter(false);
         ui32 bootNotifications = 0;
         auto notifications = runtime.AddObserver<TEvHive::TEvTabletCreationResult>([&](auto& ev) {
             if (ev->Recipient == sender) {
@@ -3700,6 +3705,18 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             UNIT_ASSERT_VALUES_EQUAL(result.GetTabletID(), created.at(result.GetOwnerIdx()));
         }
 
+        auto changedFollowers = batch;
+        changedFollowers.SetCount(1);
+        auto* changedGroup = changedFollowers.MutableFollowerGroups(2);
+        for (const bool perDataCenter : {true, false}) {
+            changedGroup->SetFollowerCountPerDataCenter(perDataCenter);
+            changedGroup->SetFollowerCount(perDataCenter ? 1 : 2);
+            const auto retry = send(changedFollowers);
+            UNIT_ASSERT_VALUES_EQUAL(retry.ResultsSize(), 1);
+            const auto& result = retry.GetResults(0);
+            UNIT_ASSERT_C(result.GetErrorReason() == NKikimrHive::ERROR_REASON_CREATE_PARAMETERS_MISMATCH, result.ShortDebugString());
+        }
+
         batch.ClearCount();
         batch.ClearOwnerIdx();
         batch.AddOwnerIdxs(first + 2);
@@ -3728,6 +3745,34 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(singleBatch.ResultsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(singleBatch.GetResults(0).GetStatus(), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(singleBatch.GetResults(0).GetTabletID(), created.at(first + 2));
+    }
+
+    Y_UNIT_TEST(TestCreateTabletBatchAfterLegacyFollowerUpdate) {
+        TTestBasicRuntime runtime;
+        Setup(runtime);
+        const auto sender = runtime.AllocateEdgeActor();
+        const ui64 hive = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hive, TTabletTypes::Hive), &CreateDefaultHive);
+
+        auto makeRequest = [&](bool localNodeOnly) {
+            auto request = MakeHolder<TEvHive::TEvCreateTablet>(owner, 1, TTabletTypes::Dummy, BINDED_CHANNELS);
+            request->Record.AddFollowerGroups()->SetLocalNodeOnly(localNodeOnly);
+            return request;
+        };
+        const ui64 tablet = SendCreateTestTablet(runtime, hive, owner, makeRequest(true), 0, true);
+        UNIT_ASSERT_VALUES_EQUAL(SendCreateTestTablet(runtime, hive, owner, makeRequest(false), 0, false), tablet);
+
+        RebootTablet(runtime, hive, sender);
+        runtime.GetAppData(0).FeatureFlags.SetEnablePacedBackupExport(true);
+        auto replay = makeRequest(false);
+        replay->Record.SetCount(1);
+        runtime.SendToPipe(hive, sender, replay.Release(), 0, GetPipeConfigWithRetries());
+        TAutoPtr<IEventHandle> handle;
+        const auto& reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(handle)->Record;
+        UNIT_ASSERT_VALUES_EQUAL(reply.ResultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(reply.GetResults(0).GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(reply.GetResults(0).GetTabletID(), tablet);
     }
 
     Y_UNIT_TEST(TestCreateTabletBatchValidation) {
@@ -3778,6 +3823,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         reject(request);
         request.ClearTabletID();
         request.MutableTabletCategory()->SetMaxDisconnectTimeout(5);
+        reject(request);
+        request.MutableTabletCategory()->SetTabletCategoryID(0);
+        reject(request);
+        request.MutableTabletCategory()->ClearMaxDisconnectTimeout();
         reject(request);
 
         for (ui64 index : {70, 71, 72}) {

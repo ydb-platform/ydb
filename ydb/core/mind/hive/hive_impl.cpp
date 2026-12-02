@@ -38,7 +38,7 @@ namespace {
 
 bool ValidCreateBatch(const NKikimrHive::TEvCreateTablet& request, ui32 limit) {
     if (request.HasTabletID() || request.BindedChannelsSize() > MAX_TABLET_CHANNELS
-            || (request.HasTabletCategory() && !request.GetTabletCategory().HasTabletCategoryID())) {
+            || (request.HasTabletCategory() && request.GetTabletCategory().GetTabletCategoryID() == 0)) {
         return false;
     }
     if (request.HasCount()) {

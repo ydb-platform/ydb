@@ -15,7 +15,7 @@ class TTxCreateTablet : public TTransactionBase<THive> {
     const ui64 OwnerId;
     ui64 OwnerIdx;
     TVector<ui64> BatchIndices;
-    THashSet<ui64> ConflictingBindings;
+    THashSet<ui64> ConflictingReplayParameters;
     THolder<TEvHive::TEvCreateTabletReply> BatchReply;
     TInstant ReceivedAt;
     const TTabletTypes::EType TabletType;
@@ -244,10 +244,10 @@ public:
         return BatchIndices.empty() ? NHive::TXTYPE_CREATE_TABLET : NHive::TXTYPE_CREATE_TABLET_BATCH;
     }
 
-    // BoundChannels in memory includes the current Hive defaults. The database
-    // retains the original binding, including which resources the owner specified.
-    bool ReadReplayBindings(NIceDb::TNiceDb& db) {
-        ConflictingBindings.clear();
+    // Compare the stored inputs: in memory, channel bindings include Hive defaults
+    // and Hive can convert a total follower count to a per-DC count on reload.
+    bool ReadReplayParameters(NIceDb::TNiceDb& db) {
+        ConflictingReplayParameters.clear();
         for (const ui64 index : BatchIndices) {
             const auto existing = Self->OwnerToTablet.find({OwnerId, index});
             if (existing == Self->OwnerToTablet.end()) {
@@ -273,10 +273,47 @@ public:
                 }
             }
             if (!rows.EndOfSet() || channel != BoundChannels.size()) {
-                ConflictingBindings.insert(existing->second);
+                ConflictingReplayParameters.insert(existing->second);
+                continue;
+            }
+
+            if (!FollowerGroups.empty()) {
+                using TGroups = Schema::TabletFollowerGroup;
+                auto groups = db.Table<TGroups>().Range(existing->second).Select<TGroups::FollowerCount, TGroups::FollowerCountPerDataCenter>();
+                if (!groups.IsReady()) {
+                    return false;
+                }
+                size_t groupIndex = 0;
+                while (!groups.EndOfSet() && groupIndex < FollowerGroups.size()) {
+                    const auto& group = FollowerGroups[groupIndex];
+                    if (groups.GetValue<TGroups::FollowerCount>() != group.GetFollowerCount()
+                            || groups.GetValueOrDefault<TGroups::FollowerCountPerDataCenter>() != group.GetFollowerCountPerDataCenter()) {
+                        break;
+                    }
+                    ++groupIndex;
+                    if (!groups.Next()) {
+                        return false;
+                    }
+                }
+                if (!groups.EndOfSet() || groupIndex != FollowerGroups.size()) {
+                    ConflictingReplayParameters.insert(existing->second);
+                }
             }
         }
         return true;
+    }
+
+    void StoreFollowerGroup(NIceDb::TNiceDb& db, const TFollowerGroup& followerGroup) const {
+        db.Table<Schema::TabletFollowerGroup>().Key(TabletId, followerGroup.Id).Update(
+            NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCount>(followerGroup.GetRawFollowerCount()),
+            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowLeaderPromotion>(followerGroup.AllowLeaderPromotion),
+            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowClientRead>(followerGroup.AllowClientRead),
+            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowedNodes>(followerGroup.NodeFilter.AllowedNodes),
+            NIceDb::TUpdate<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>(followerGroup.NodeFilter.AllowedDataCenters),
+            NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireAllDataCenters>(followerGroup.RequireAllDataCenters),
+            NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>(followerGroup.FollowerCountPerDataCenter),
+            NIceDb::TUpdate<Schema::TabletFollowerGroup::LocalNodeOnly>(followerGroup.LocalNodeOnly),
+            NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireDifferentNodes>(followerGroup.RequireDifferentNodes));
     }
 
     bool MatchesCategoryOptions(const TTabletCategoryInfo& category) const {
@@ -296,7 +333,7 @@ public:
                 || tablet.NodeFilter.AllowedNodes != AllowedNodeIds
                 || tablet.NodeFilter.AllowedDataCenters.SerializeAsString() != AllowedDataCenterIds.SerializeAsString()
                 || tablet.DataCentersPreference.SerializeAsString() != DataCentersPreference.SerializeAsString()
-                || ConflictingBindings.contains(tablet.Id) || tablet.FollowerGroups.size() != FollowerGroups.size()) {
+                || ConflictingReplayParameters.contains(tablet.Id) || tablet.FollowerGroups.size() != FollowerGroups.size()) {
             return false;
         }
 
@@ -310,12 +347,10 @@ public:
         auto existing = tablet.FollowerGroups.begin();
         for (const auto& group : FollowerGroups) {
             const auto& current = *existing++;
-            if (current.GetRawFollowerCount() != group.GetFollowerCount()
-                    || current.AllowLeaderPromotion != group.GetAllowLeaderPromotion()
+            if (current.AllowLeaderPromotion != group.GetAllowLeaderPromotion()
                     || current.AllowClientRead != group.GetAllowClientRead()
                     || current.RequireAllDataCenters != group.GetRequireAllDataCenters()
                     || current.RequireDifferentNodes != group.GetRequireDifferentNodes()
-                    || current.FollowerCountPerDataCenter != group.GetFollowerCountPerDataCenter()
                     || current.LocalNodeOnly != group.GetLocalNodeOnly()
                     || !std::ranges::equal(current.NodeFilter.AllowedNodes, group.GetAllowedNodeIDs())
                     || !std::ranges::equal(current.NodeFilter.AllowedDataCenters.GetDataCenter(), group.GetAllowedDataCenters())) {
@@ -344,7 +379,7 @@ public:
             }
         }
         NIceDb::TNiceDb db(txc.DB);
-        if (!BatchIndices.empty() && !ReadReplayBindings(db)) {
+        if (!BatchIndices.empty() && !ReadReplayParameters(db)) {
             return false;
         }
         for (const auto& domain : AllowedDomains) {
@@ -495,15 +530,7 @@ public:
                         }
                         *followerGroup = srcFollowerGroup;
 
-                        db.Table<Schema::TabletFollowerGroup>().Key(TabletId, followerGroup->Id).Update(
-                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCount>(followerGroup->GetRawFollowerCount()),
-                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowLeaderPromotion>(followerGroup->AllowLeaderPromotion),
-                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowClientRead>(followerGroup->AllowClientRead),
-                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowedNodes>(followerGroup->NodeFilter.AllowedNodes),
-                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>(followerGroup->NodeFilter.AllowedDataCenters),
-                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireAllDataCenters>(followerGroup->RequireAllDataCenters),
-                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>(followerGroup->FollowerCountPerDataCenter),
-                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireDifferentNodes>(followerGroup->RequireDifferentNodes));
+                        StoreFollowerGroup(db, *followerGroup);
                     }
 
                     auto followerGroupsEnd = itFollowerGroup;
@@ -708,16 +735,7 @@ public:
             TFollowerGroup& followerGroup = tablet.AddFollowerGroup();
             followerGroup = srcFollowerGroup;
 
-            db.Table<Schema::TabletFollowerGroup>().Key(TabletId, followerGroup.Id).Update(
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCount>(followerGroup.GetRawFollowerCount()),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowLeaderPromotion>(followerGroup.AllowLeaderPromotion),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowClientRead>(followerGroup.AllowClientRead),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowedNodes>(followerGroup.NodeFilter.AllowedNodes),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>(followerGroup.NodeFilter.AllowedDataCenters),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireAllDataCenters>(followerGroup.RequireAllDataCenters),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>(followerGroup.FollowerCountPerDataCenter),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::LocalNodeOnly>(followerGroup.LocalNodeOnly),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireDifferentNodes>(followerGroup.RequireDifferentNodes));
+            StoreFollowerGroup(db, followerGroup);
         }
 
         Self->CreateTabletFollowers(tablet, db, SideEffects);

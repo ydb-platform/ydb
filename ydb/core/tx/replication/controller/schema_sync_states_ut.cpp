@@ -67,6 +67,44 @@ void DoneDuringRemoval(bool keep, bool reboot) {
     }
 }
 
+
+size_t DstColumns(TSchemaSyncEnv& env, const TString& path) {
+    return env.Destination.GetDescription(path).GetPathDescription().GetTable().ColumnsSize();
+}
+
+// A schema barrier on t stays active: its release to the worker is held at the service.
+void StartBarrierOnT(TSchemaSyncEnv& env) {
+    env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "target");
+    env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
+    env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t") == R"([[[1u];["a"]]])"; }, "replicated");
+    env.HoldSchemaChangeResult(true);
+    env.Exec(env.Source, "ALTER TABLE `/Root/src/t` ADD COLUMN extra Uint32;");
+    env.WaitFor([&] { return DstColumns(env, "/Root/dst/t") == 3; }, "destination altered by the barrier");
+}
+
+ui64 MissingCount(TSchemaSyncEnv& env) {
+    const auto rid = env.GetReplicationId();
+    const auto rows = env.LocalQuery(Sprintf(R"((
+        (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+        (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('MissingCount) '()))))
+    ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+    UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+    const auto& count = rows.GetList(0).GetStruct(0);
+    return count.HasOptional() ? count.GetOptional().GetUint32() : 0;
+}
+
+// The deferred DONE must end in DONE or in a reported error, never wait for a round that does not come.
+void WaitDoneOrError(TSchemaSyncEnv& env) {
+    NKikimrReplication::TEvDescribeReplicationResult desc;
+    env.WaitFor([&] {
+        desc = env.Describe();
+        return desc.GetState().HasDone() || desc.GetState().HasError();
+    }, "done or error", TDuration::Seconds(30));
+    if (desc.GetState().HasError()) {
+        UNIT_ASSERT_STRING_CONTAINS(desc.GetState().GetError().ShortDebugString(), "Error in target");
+    }
+}
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncStates) {
@@ -113,6 +151,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t") == R"([[[1u];["a"]]])"; }, "replicated");
 
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
         env.WaitFor([&] {
             const auto desc = env.Describe();
             for (const auto& object : desc.GetSchemaSync().GetObjects()) {
@@ -163,6 +202,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
 
         env.SetDropStreamLimit(0);
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
         env.WaitFor([&] { return IsDropping(env); }, "drop path started");
 
         // PAUSE puts keep into Alter; its worker stop is held, so keep stays there.
@@ -182,6 +222,36 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
         UNIT_ASSERT(DstExists(env, "/Root/dst/keep"));
+    }
+
+    // A worker failing while DONE waits for its barrier is not held for a round: rounds stop under DONE.
+    Y_UNIT_TEST(WorkerErrorAfterDeferredDoneIsNotHeld) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        StartBarrierOnT(env);
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        Sleep(TDuration::Seconds(2));
+        UNIT_ASSERT_C(!env.Describe().GetState().HasDone(), env.Describe().ShortDebugString());
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
+        WaitDoneOrError(env);
+        env.RebootController();
+        WaitDoneOrError(env);
+    }
+
+    // A hold taken before DONE is failed by DONE: no round would ever release it.
+    Y_UNIT_TEST(DoneFailsHeldTarget) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        StartBarrierOnT(env);
+        // Only the hold requests a round now, and its recheck comes 5s later.
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
+        env.WaitRound();
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
+        env.WaitFor([&] { return MissingCount(env) == 1; }, "worker error held and one round without t");
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        WaitDoneOrError(env);
     }
 
     Y_UNIT_TEST(CredentialsChangeRestartsPoller) {

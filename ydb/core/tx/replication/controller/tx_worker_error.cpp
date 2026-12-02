@@ -92,7 +92,8 @@ public:
         }
 
         if (auto* object = Self->FindSchemaObject(*replication, *target);
-            object && object->State == ESchemaObjectState::Active)
+            object && object->State == ESchemaObjectState::Active
+            && replication->GetDesiredState() != TReplication::EState::Done)
         {
             // The source table may be gone: a round decides before anything fails.
             YDB_LOG_NOTICE_CTX(ctx, "Worker error held for a schema sync round",

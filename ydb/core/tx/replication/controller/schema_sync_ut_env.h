@@ -25,28 +25,39 @@
 
 namespace NKikimr::NReplication::NController {
 
-// Forwards everything to the replication service; holds TEvStopWorker while closed.
+// Forwards everything to the replication service; holds TEvStopWorker and TEvSchemaChangeResult while closed.
 class TServiceGate: public TActor<TServiceGate> {
 public:
     static constexpr ui64 ReleaseTag = 0x6a7e;
+    static constexpr ui64 ReleaseSchemaResultsTag = 0x6a7f;
 
-    TServiceGate(const TActorId& service, std::shared_ptr<std::atomic<bool>> closed)
+    TServiceGate(const TActorId& service, std::shared_ptr<std::atomic<bool>> closed,
+            std::shared_ptr<std::atomic<bool>> schemaResultsClosed)
         : TActor(&TThis::StateWork)
         , Service(service)
         , Closed(std::move(closed))
+        , SchemaResultsClosed(std::move(schemaResultsClosed))
     {
     }
 
     STATEFN(StateWork) {
-        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
-            for (auto& held : Held) {
-                TActivationContext::Forward(held, Service);
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup) {
+            const auto tag = ev->Get<TEvents::TEvWakeup>()->Tag;
+            if (tag == ReleaseTag || tag == ReleaseSchemaResultsTag) {
+                auto& held = tag == ReleaseTag ? Held : HeldSchemaResults;
+                for (auto& event : held) {
+                    TActivationContext::Forward(event, Service);
+                }
+                held.clear();
+                return;
             }
-            Held.clear();
-            return;
         }
         if (ev->GetTypeRewrite() == TEvService::EvStopWorker && Closed->load()) {
             Held.push_back(ev);
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvService::EvSchemaChangeResult && SchemaResultsClosed->load()) {
+            HeldSchemaResults.push_back(ev);
             return;
         }
         TActivationContext::Forward(ev, Service);
@@ -55,7 +66,9 @@ public:
 private:
     const TActorId Service;
     std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<bool>> SchemaResultsClosed;
     TVector<TAutoPtr<IEventHandle>> Held;
+    TVector<TAutoPtr<IEventHandle>> HeldSchemaResults;
 };
 
 // Two clusters; replication /Root/src -> /Root/dst created by ModifyScheme with SchemaSync in the config.
@@ -90,7 +103,7 @@ public:
         auto& runtime = Destination.GetRuntime();
         runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(1);
         const auto service = runtime.Register(CreateReplicationService());
-        ServiceGate = runtime.Register(new TServiceGate(service, StopWorkerHeld));
+        ServiceGate = runtime.Register(new TServiceGate(service, StopWorkerHeld, SchemaChangeResultHeld));
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), ServiceGate);
         CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : Source.GetEndpoint());
         ControllerId = Destination.GetDescription(ReplicationPath)
@@ -248,6 +261,25 @@ public:
         ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelCreateStream());
     }
 
+    // Schema barrier replies to workers wait at the service while held.
+    void HoldSchemaChangeResult(bool hold) {
+        SchemaChangeResultHeld->store(hold);
+        if (!hold) {
+            Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(),
+                new TEvents::TEvWakeup(TServiceGate::ReleaseSchemaResultsTag)));
+        }
+    }
+
+    // Stops a worker behind the controller's back, as a node restart would; the controller boots it again.
+    void RestartWorker(const TWorkerId& id) {
+        auto ev = MakeHolder<TEvService::TEvStopWorker>();
+        auto& controller = *ev->Record.MutableController();
+        controller.SetTabletId(ControllerId);
+        controller.SetGeneration(Generation(ControllerId));
+        id.Serialize(*ev->Record.MutableWorker());
+        Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(), ev.Release()));
+    }
+
     void HoldStopWorker(bool hold) {
         StopWorkerHeld->store(hold);
         if (!hold) {
@@ -313,6 +345,7 @@ public:
     TPathId ReplicationPathId;
     ui64 NextTxId = 281474976716000;
     std::shared_ptr<std::atomic<bool>> StopWorkerHeld = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> SchemaChangeResultHeld = std::make_shared<std::atomic<bool>>(false);
     TActorId ServiceGate;
 };
 

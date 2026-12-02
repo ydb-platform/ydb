@@ -22,6 +22,7 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/yson/json2yson.h>
+#include <library/cpp/protobuf/json/proto2json.h>
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/streams/zstd/zstd.h>
 
@@ -558,7 +559,10 @@ protected:
                 // Only publish settings for an index whose document IDs follow
                 // the primary-key convention understood by online replication.
                 if (fulltext.GetUseRowIdAsDocId() == needsRowId) {
-                    value["fulltextSettings"] = Base64Encode(fulltext.GetSettings().SerializeAsString());
+                    NProtobufJson::Proto2Json(fulltext.GetSettings(), value["fulltextSettings"],
+                        NProtobufJson::TProto2JsonConfig()
+                            .SetEnumMode(NProtobufJson::TProto2JsonConfig::EnumName)
+                            .SetUseJsonName(true));
                 }
             }
             auto& indexColumns = value["indexColumns"];

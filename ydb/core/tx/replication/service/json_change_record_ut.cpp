@@ -623,29 +623,52 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
     }
 
     Y_UNIT_TEST(SchemaChangeFulltextMetadata) {
-        for (const auto* type : {"GlobalFulltextPlain", "GlobalFulltextRelevance", "GlobalJson",
-                "GlobalFulltextCompact", "GlobalFulltextCompactRelevance", "GlobalJsonCompact"})
-        {
-            auto record = MakeIndexSchemaChangeRecord(TStringBuilder()
+        const auto makeRecord = [](TStringBuf type, TStringBuf settings) {
+            return MakeIndexSchemaChangeRecord(TStringBuilder()
                 << "{\"idx\":{\"type\":\"" << type << "\",\"indexColumns\":[\"value\"],"
-                << "\"dataColumns\":[],\"fulltextSettings\":\"\"}}");
+                << "\"dataColumns\":[],\"fulltextSettings\":" << settings << "}}");
+        };
+        const auto parse = [&](TStringBuf type, TStringBuf settings) {
+            auto record = makeRecord(type, settings);
             NKikimrReplication::TSchemaChange schema;
             TString error;
             UNIT_ASSERT_C(record->TryGetSchemaChange(schema, error), error);
-            const auto& index = schema.GetIndexes().GetItems(0);
+            return schema.GetIndexes().GetItems(0);
+        };
+
+        for (const auto* type : {"GlobalFulltextPlain", "GlobalFulltextRelevance", "GlobalJson",
+                "GlobalFulltextCompact", "GlobalFulltextCompactRelevance", "GlobalJsonCompact"})
+        {
+            const auto index = parse(type, "{}");
             UNIT_ASSERT(index.HasFulltextSettings());
             UNIT_ASSERT_VALUES_EQUAL(index.GetType(), type);
         }
+
+        Ydb::Table::FulltextIndexSettings expected;
+        auto* column = expected.add_columns();
+        column->set_column("value");
+        column->mutable_analyzers()->set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+        column->mutable_analyzers()->set_use_filter_lowercase(false);
+
+        const auto json = parse("GlobalFulltextCompact", R"json({
+            "columns": [{"column": "value", "analyzers": {"tokenizer": "WHITESPACE", "useFilterLowercase": false}}]
+        })json");
+        UNIT_ASSERT_VALUES_EQUAL(json.GetFulltextSettings().SerializeAsString(), expected.SerializeAsString());
+        const auto legacy = parse("GlobalFulltextCompact",
+            TStringBuilder() << '"' << Base64Encode(expected.SerializeAsString()) << '"');
+        UNIT_ASSERT_VALUES_EQUAL(legacy.GetFulltextSettings().SerializeAsString(), expected.SerializeAsString());
+        UNIT_ASSERT(parse("GlobalJsonCompact", R"("")").HasFulltextSettings());
+
         for (const auto* settings : {
-                R"("fulltextSettings":42)",
-                R"("fulltextSettings":"!")"})
+                "42", "null", "[]", R"("!")", R"({"columns": 42})", R"({"columns": {}})", R"({"columns": [null]})",
+                R"({"columns": [{"analyzers": {"tokenizer": "UNKNOWN"}}]})",
+                R"({"columns": [{"analyzers": {"filterNgramMinLength": 4294967297}}]})",
+                R"({"columns": [{"analyzers": {"unknownFilter": true}}]})"})
         {
-            auto record = MakeIndexSchemaChangeRecord(TStringBuilder()
-                << "{\"idx\":{\"type\":\"GlobalFulltextPlain\",\"indexColumns\":[\"value\"],"
-                << "\"dataColumns\":[]," << settings << "}}");
+            auto record = makeRecord("GlobalFulltextCompact", settings);
             NKikimrReplication::TSchemaChange schema;
             TString error;
-            UNIT_ASSERT(!record->TryGetSchemaChange(schema, error));
+            UNIT_ASSERT_C(!record->TryGetSchemaChange(schema, error), settings);
             UNIT_ASSERT(!error.empty());
         }
     }

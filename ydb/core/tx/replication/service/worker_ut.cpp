@@ -450,7 +450,7 @@ Y_UNIT_TEST_SUITE(ServiceSchemaProtocol) {
                     "schemaVersion": 2,
                     "indexes": {
                         "by_value": {"type": "GlobalJson", "indexColumns": ["value"], "dataColumns": [],
-                            "fulltextSettings": ""}
+                            "fulltextSettings": {}}
                     },
                     "columns": {"key": {"type": "Uint32"}, "value": {"type": "Utf8"}},
                     "primaryKeyColumnNames": ["key"]

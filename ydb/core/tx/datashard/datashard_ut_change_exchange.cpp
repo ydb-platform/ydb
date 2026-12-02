@@ -8297,13 +8297,13 @@ Y_UNIT_TEST_SUITE(Cdc) {
                     UNIT_ASSERT(added.IsMap());
                     UNIT_ASSERT(!added.Has("useRowIdAsDocId"));
                     if (Compact) {
-                        UNIT_ASSERT(added["fulltextSettings"].IsString());
-                        Ydb::Table::FulltextIndexSettings settings;
-                        UNIT_ASSERT(settings.ParseFromString(Base64Decode(added["fulltextSettings"].GetString())));
+                        const auto& settings = added["fulltextSettings"];
+                        UNIT_ASSERT(settings.IsMap());
                         if (kind != "json") {
-                            UNIT_ASSERT_VALUES_EQUAL(settings.columns_size(), 1);
-                            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(settings.columns(0).analyzers().tokenizer()),
-                                static_cast<int>(Ydb::Table::FulltextIndexSettings::WHITESPACE));
+                            UNIT_ASSERT_VALUES_EQUAL(settings["columns"].GetArray().size(), 1);
+                            UNIT_ASSERT_VALUES_EQUAL(settings["columns"][0]["column"].GetString(), "value");
+                            UNIT_ASSERT_VALUES_EQUAL(
+                                settings["columns"][0]["analyzers"]["tokenizer"].GetString(), "WHITESPACE");
                         }
                     } else {
                         UNIT_ASSERT(!added.Has("fulltextSettings"));

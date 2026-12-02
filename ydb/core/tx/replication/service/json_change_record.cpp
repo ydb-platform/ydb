@@ -10,6 +10,8 @@
 #include <contrib/libs/rapidjson/include/rapidjson/reader.h>
 #include <contrib/libs/zstd/include/zstd.h>
 
+#include <google/protobuf/json/json.h>
+
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/rapidjson_helpers.h>
 #include <library/cpp/string_utils/base64/base64.h>
@@ -27,6 +29,27 @@ bool IsSupportedSetting(TStringBuf setting) {
         || setting == "compression"
         || setting == "compressionLevel"
         || setting == "cacheMode";
+}
+
+bool TryParseFulltextSettings(const NJson::TJsonValue& value, Ydb::Table::FulltextIndexSettings& settings) {
+    try {
+        if (value.IsString()) {
+            // Existing CDC records may still contain Base64-encoded settings.
+            return settings.ParseFromString(Base64StrictDecode(value.GetString()));
+        }
+        if (!value.IsMap()) {
+            return false;
+        }
+        if (value.Has("columns")) {
+            const auto& columns = value["columns"];
+            if (!columns.IsArray() || !AllOf(columns.GetArray(), [](const auto& column) { return column.IsMap(); })) {
+                return false;
+            }
+        }
+        return google::protobuf::json::JsonStringToMessage(NJson::WriteJson(value, false), &settings).ok();
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 // NJson::ReadJson does not expose kParseFullPrecisionFlag, and its RapidJSON
@@ -635,21 +658,11 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
             auto* index = indexes->AddItems();
             index->SetName(name);
             index->SetType(definition["type"].GetString());
-            if (definition.Has("fulltextSettings")) {
-                if (!definition["fulltextSettings"].IsString()) {
-                    error = TStringBuilder() << "schema record index '" << name << "' has invalid fulltext settings";
-                    return false;
-                }
-                try {
-                    const auto settings = Base64StrictDecode(definition["fulltextSettings"].GetString());
-                    if (!index->MutableFulltextSettings()->ParseFromString(settings)) {
-                        error = TStringBuilder() << "schema record index '" << name << "' has malformed fulltext settings";
-                        return false;
-                    }
-                } catch (const std::exception&) {
-                    error = TStringBuilder() << "schema record index '" << name << "' has invalid fulltext settings encoding";
-                    return false;
-                }
+            if (definition.Has("fulltextSettings")
+                && !TryParseFulltextSettings(definition["fulltextSettings"], *index->MutableFulltextSettings()))
+            {
+                error = TStringBuilder() << "schema record index '" << name << "' has invalid fulltext settings";
+                return false;
             }
             for (const auto& column : definition["indexColumns"].GetArray()) {
                 index->AddIndexColumns(column.GetString());

@@ -30,7 +30,7 @@ TPartitionKeyRange GetPartitionKeyRange(const NKikimrPQ::TPQTabletConfig& config
 
 class TKeyRangeAutopartitioningManager : public IAutopartitioningManager, public TLogPrefix {
     static constexpr size_t Precision = 100;
-    static constexpr size_t MaxSketchCount = 3;
+    static constexpr size_t MaxSketchCount = 10;
     static constexpr TDuration SplitBoundaryTtl = TDuration::Seconds(1);
 
 public:

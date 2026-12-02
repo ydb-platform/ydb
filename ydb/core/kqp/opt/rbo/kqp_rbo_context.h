@@ -7,6 +7,7 @@
 
 #include <library/cpp/json/writer/json_value.h>
 
+#include <functional>
 #include <optional>
 #include <utility>
 #include <util/generic/hash.h>
@@ -68,4 +69,11 @@ public:
     TRBOTraceLog TraceLog;
 };
 
+namespace NTesting {
+
+// Single-threaded runtime tests supply the optimizer side of the snapshot contract.
+using TRboCacheHook = std::function<void(TRBOContext&)>;
+inline thread_local const TRboCacheHook* RboCacheHook = nullptr;
+
+} // namespace NTesting
 } // namespace NKikimr::NKqp

@@ -85,6 +85,9 @@ public:
         TPBufferKey pBufferKey,
         THostMask hostsWithSuccessfulWrites,
         THostMask hostsWithAllWritesAnswered);
+    // Stops waiting for writes still in flight at the request timeout. The
+    // restore barrier finishes those hosts.
+    void AbandonWrites(TPBufferKey pBufferKey, THostMask hosts);
 
     // Sets the readable prefix of one DDisk for tests.
     void SetReadablePrefixDebugOnly(THostIndex host, ui64 bytesOffset);

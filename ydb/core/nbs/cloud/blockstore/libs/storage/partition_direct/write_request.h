@@ -59,6 +59,8 @@ private:
     void Reply(NProto::TError error);
     // Reports hosts whose last write request answered in this response.
     void NotifyBelated(THostMask answeredOnCurrentResponse);
+    // Reports hosts whose writes are still in flight at the request timeout.
+    void NotifyAbandoned();
 
     void ScheduleHedging(TDuration hedgingDelay);
     void ScheduleRequestTimeout();

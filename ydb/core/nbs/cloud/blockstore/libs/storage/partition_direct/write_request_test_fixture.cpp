@@ -28,6 +28,14 @@ void TWriteClientMock::OnBelatedWriteBlocksResponse(
         BelatedHostsWithAllWritesAnswered.Union(hostsWithAllWritesAnswered);
 }
 
+void TWriteClientMock::OnWritesAbandoned(
+    std::shared_ptr<TWriteRequestBundle> bundle,
+    THostMask hosts)
+{
+    Y_UNUSED(bundle);
+    AbandonedWrites = AbandonedWrites.Union(hosts);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void TWriteRequestTestFixture::Init()

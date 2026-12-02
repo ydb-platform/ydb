@@ -465,6 +465,64 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT(!dirtyMap->MakeFlushHint(1).Empty());
     }
 
+    // A confirmed host whose other write never answers holds the record until
+    // the request timeout abandons that write; then the restore barrier
+    // finishes it.
+    Y_UNIT_TEST(ShouldCoverAbandonedWriteByRestoreBarrier)
+    {
+        auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+        const auto key = MakeKey(5);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto pending = THostMask::MakeOne(THostIndex{0});
+
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            MakePrimaryHosts(),
+            MakePrimaryHosts(),
+            MakePrimaryHosts().Exclude(pending));
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT(dirtyMap->GetTargetRestoreBarrier() < key);
+
+        dirtyMap->AbandonWrites(key, pending);
+        UNIT_ASSERT(dirtyMap->MakeEraseHint(1).GetAllHints().empty());
+        UNIT_ASSERT(key <= dirtyMap->GetTargetRestoreBarrier());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    // A late answer after the timeout resumes the address erase.
+    Y_UNIT_TEST(ShouldEraseAbandonedHostAfterLateAnswer)
+    {
+        auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+        const auto key = MakeKey(5);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto pending = THostMask::MakeOne(THostIndex{0});
+
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            MakePrimaryHosts(),
+            MakePrimaryHosts(),
+            MakePrimaryHosts().Exclude(pending));
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        dirtyMap->AbandonWrites(key, pending);
+
+        dirtyMap->OnBelatedWrite(key, pending, pending);
+        auto eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
+        EraseAll(eraseHints, *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
     Y_UNIT_TEST(ShouldCoverDisabledHostWithHedgedWriteByRestoreBarrier)
     {
         auto config = MakeTestVChunkConfig();

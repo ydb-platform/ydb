@@ -99,6 +99,42 @@ Y_UNIT_TEST_SUITE(TWriteRequestTest)
             response.Error.GetMessage());
     }
 
+    // At the request timeout, writes still in flight are no longer waited for.
+    Y_UNIT_TEST_F(
+        ShouldAbandonWritesInFlightAtTimeout,
+        TWriteRequestTestFixture)
+    {
+        Init();
+
+        auto writeRequest = CreateRequestExecutor(
+            MakeWriteTestRequestHeaders(Range, BlockSize),
+            EWriteMode::DirectWrite);
+        writeRequest->Run();
+
+        // The hedge adds both handoffs: H0, H1, H2, H3, H4.
+        RunScheduledHedge();
+        UNIT_ASSERT_VALUES_EQUAL(5, DirectWritePromises.size());
+
+        DirectWritePromises[0].SetValue(CreateOkDirectResponse());
+        DirectWritePromises[1].SetValue(CreateOkDirectResponse());
+        DirectWritePromises[3].SetValue(CreateOkDirectResponse());
+        UNIT_ASSERT_VALUES_EQUAL(true, WriteClient->Response.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, WriteClient->Response->Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL("[]", WriteClient->AbandonedWrites.Print());
+
+        // Run timeout callback: H2 and H4 have not answered.
+        Scheduled[0].second();
+        UNIT_ASSERT_VALUES_EQUAL(
+            "[H2,H4]",
+            WriteClient->AbandonedWrites.Print());
+
+        // A late answer still arrives as a belated notification.
+        DirectWritePromises[2].SetValue(CreateOkDirectResponse());
+        UNIT_ASSERT_VALUES_EQUAL(
+            "[H2]",
+            WriteClient->BelatedHostsWithAllWritesAnswered.Print());
+    }
+
     Y_UNIT_TEST_F(
         ShouldNotifyBelatedWriteWithoutQuorum,
         TWriteRequestTestFixture)

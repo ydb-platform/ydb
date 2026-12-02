@@ -325,9 +325,9 @@ public:
             return result;
         }
 
-        if (newStreamDesc.HasHeartbeatMode() || newStreamDesc.HasAggregatorTabletId()) {
+        if (newStreamDesc.HasPartitioningMode() || newStreamDesc.HasAggregatorTabletId()) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "HeartbeatMode and AggregatorTabletId are assigned by SchemeShard and cannot be set in a request");
+                "PartitioningMode and AggregatorTabletId are assigned by SchemeShard and cannot be set in a request");
             return result;
         }
 
@@ -391,18 +391,10 @@ public:
             return result;
         }
 
-        const auto [heartbeatMode, heartbeatModeError] = ChooseHeartbeatMode(newStreamOp, AppData()->FeatureFlags);
-        if (!heartbeatMode) {
-            result->SetError(NKikimrScheme::StatusInvalidParameter, heartbeatModeError);
+        const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(newStreamOp, AppData()->FeatureFlags);
+        if (!partitioningMode) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, partitioningModeError);
             return result;
-        }
-
-        TMaybe<TChannelsBindings> aggregatorChannels;
-        if (ShouldAggregateHeartbeats(newStreamDesc)) {
-            aggregatorChannels = CheckCdcAggregatorCanBeCreated(newStreamOp, newStreamPath, context, result);
-            if (!aggregatorChannels) {
-                return result;
-            }
         }
 
         auto guard = context.DbGuard();
@@ -454,11 +446,7 @@ public:
 
         context.SS->CdcStreams.Set(pathId, newStream);
 
-        newStream->AlterData->HeartbeatMode = *heartbeatMode;
-
-        if (aggregatorChannels) {
-            PlanCdcAggregatorCreation(OperationId, newStreamPath, *aggregatorChannels, context);
-        }
+        newStream->AlterData->PartitioningMode = *partitioningMode;
 
         newStreamPath.DomainInfo()->IncPathsInside(context.SS);
         IncAliveChildrenSafeWithUndo(OperationId, tablePath, context); // for correct discard of ChildrenExist prop

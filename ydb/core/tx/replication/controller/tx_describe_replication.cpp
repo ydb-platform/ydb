@@ -232,10 +232,10 @@ public:
             auto* transactions = Result->Record.MutableTransactions();
             // CommittingTxId is already included in AssignedTxIds. Entries are
             // removed by TTxCommitChanges and restored from Schema::TxIds on restart.
-            for (const auto& [version, txId] : Self->AssignedTxIds) {
+            for (const auto& [range, txId] : Self->GlobalWriteTxs.GetAssignedTxIds()) {
                 auto* item = transactions->add_assigned();
-                item->mutable_upper_bound_barrier()->set_plan_step(version.Step);
-                item->mutable_upper_bound_barrier()->set_tx_id(version.TxId);
+                item->mutable_upper_bound_barrier()->set_plan_step(range.To.Step);
+                item->mutable_upper_bound_barrier()->set_tx_id(range.To.TxId);
                 item->set_write_tx_id(txId);
             }
             for (const auto& [version, _] : Self->PendingTxId) {

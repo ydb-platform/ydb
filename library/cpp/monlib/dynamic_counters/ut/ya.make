@@ -8,6 +8,8 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/http/simple
+    library/cpp/monlib/consumers
     library/cpp/monlib/encode/protobuf
     library/cpp/monlib/encode/json
 )

@@ -328,6 +328,19 @@ public:
     void SetConfig(NKikimrReplication::TReplicationConfig&& config) {
         KeepResourceId(Config, config);
         config.SetInitialScan(Config.GetInitialScan());
+<<<<<<< HEAD
+=======
+        if (Config.HasSchemaSync()) {
+            config.MutableSchemaSync()->CopyFrom(Config.GetSchemaSync());
+        } else {
+            config.ClearSchemaSync();
+        }
+        if (Config.HasConsumerName()) {
+            config.SetConsumerName(Config.GetConsumerName());
+        } else {
+            config.ClearConsumerName();
+        }
+>>>>>>> 6de15717e68 (add consumer name option to async replication)
         if (Config.GetSrcConnectionParams().SerializeAsString() != config.GetSrcConnectionParams().SerializeAsString()) {
             // A deferred ALTER installs the config before ResetCredentials.
             // Invalidate the old callbacks immediately, including A -> B -> A.

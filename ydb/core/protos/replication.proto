@@ -183,6 +183,23 @@ message TReplicationConfig {
     }
     optional EBootstrapMode Bootstrap = 13;
 
+<<<<<<< HEAD
+=======
+    // The set of row tables under the directory roots follows the source. Decided at CREATE.
+    message TSchemaSync {
+        optional bool Enabled = 1;
+        // Topics under the roots follow too. Set with Enabled when EnableTopicReplication is on.
+        optional bool FollowTopics = 2;
+    }
+    // 15 is claimed by the link plan.
+    optional TSchemaSync SchemaSync = 16;
+
+    // Replication creates and owns this source consumer (in the source topic
+    // or a table's CDC stream). If omitted, use the target's default name.
+    // Immutable after CREATE.
+    optional string ConsumerName = 14;
+
+>>>>>>> 6de15717e68 (add consumer name option to async replication)
     reserved 6; // InitialSync
 }
 

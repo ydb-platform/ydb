@@ -13,7 +13,7 @@ using TAggsRewriter = std::function<TExprNode::TPtr(TExprNode::TPtr arg, TExprNo
 TExprNode::TPtr ExpandYqlTraitsFactory(
     const TExprNode::TPtr& factory,
     TExprNode::TPtr listType,
-    TExprNode::TPtr extractor,
+    TExprNode::TListType extractors,
     TExprContext& ctxExpr,
     TTypeAnnotationContext& ctxTypes);
 

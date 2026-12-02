@@ -165,6 +165,7 @@ class FieldDescriptor:
     is_packed: bool
     is_repeated: bool
     is_required: bool
+    label: int
     json_name: str
     message_type: Descriptor | None
     name: str

@@ -1,6 +1,8 @@
 
 * Added `TAlterDatabaseSettings::DataReadOnly(bool)` to enable data-read-only mode, wait for outstanding row-table updates and CDC delivery to topics, or resume writes. `OperationTimeout` limits the wait without cancelling the accepted operation.
 
+* Added `TOperationRequestSettings::Labels`/`AddLabel()`, sent as `operation_params.labels`; the server treats the `uid` label as an idempotency key for long-running operations.
+
 * Added opt-in long polling for endpoint discovery via `SetDiscoveryLongPolling(true)`.
 
 ## v3.28.0

@@ -61,7 +61,7 @@ TVector<ui64> MakeIntersectingPartitionIds(const TVector<TKeyDesc::TPartitionInf
         if (partition.Range && !partition.Range->EndKeyPrefix.GetCells().empty()) {
             partitionRange.ToBound = partition.Range->EndKeyPrefix;
         }
-        if (KeyRangesIntersect(partitionRange, shardRange, keyTypes)) {
+        if (NPQ::Intersects(partitionRange, shardRange, keyTypes)) {
             partitionIds.push_back(partition.ShardId);
         }
         partitionRange.FromBound = partitionRange.ToBound;

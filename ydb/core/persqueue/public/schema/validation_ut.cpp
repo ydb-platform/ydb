@@ -6,7 +6,7 @@
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
-#include <ydb/services/lib/actors/consumers_advanced_monitoring_settings.h>
+#include <ydb/core/persqueue/public/schema/consumers_advanced_monitoring_settings.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/size_literals.h>

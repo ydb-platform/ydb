@@ -63,6 +63,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         static_assert(EvEnd < EventSpaceEnd(TEvents::ES_PRIVATE), "expect EvEnd < EventSpaceEnd(TEvents::ES_PRIVATE)");
     };
 
+    using EProblemReason = TEvTabletResolver::TEvTabletProblem::EReason;
+
     enum class ETabletRole { Leader, Follower };
 
     struct TTabletStateWatch {
@@ -725,17 +727,27 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         entry.MaybePruneFollowers(now);
     }
 
-    void OnTabletProblem(ui64 tabletId, const TActorId& actorId, bool permanent = false) {
-        auto it = Tablets.find(tabletId);
-        if (it == Tablets.end()) {
-            return;
-        }
-
-        TEntry& entry = it->second;
+    void OnTabletProblem(TEntry& entry, const TActorId& actorId, EProblemReason reason, bool fromFollowerWatch = false) {
         YDB_LOG_TRACE("Processing tablet problem",
-            {"tabletId", tabletId},
+            {"tabletId", entry.TabletId},
             {"actorId", actorId},
             {"entryState", TEntry::StateToString(entry.State)});
+
+        // A pipe can report ActorGone after a lookup has already replaced the leader.
+        const bool actorGone = reason == EProblemReason::ActorGone;
+        if (actorGone && actorId) {
+            entry.RememberDeadActor(actorId);
+        }
+
+        if (fromFollowerWatch || reason == EProblemReason::FollowerPromoted) {
+            // Defer a lookup until a caller needs followers.
+            if (reason == EProblemReason::Unavailable) {
+                entry.KnownFollowers.at(actorId).MarkUnreachable(entry.RoutesChanged);
+            } else {
+                InvalidateFollower(entry, actorId, /*permanent=*/true);
+            }
+            return;
+        }
 
         if (!actorId) {
             // TEvTabletProblem without actorId is used for forced eviction
@@ -746,23 +758,19 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             return;
         }
 
-        // A pipe can report ActorGone after a lookup has already replaced the leader.
         const bool watchedLeader = entry.WatchedLeader == actorId;
-        if (permanent) {
-            entry.RememberDeadActor(actorId);
-        }
-        if (watchedLeader && permanent) {
+        if (watchedLeader && actorGone) {
             entry.WatchedLeaderTablet = {};
             entry.LeaderWatch.Scope.Cancel();
         }
 
         if (entry.KnownLeader == actorId || entry.KnownLeaderTablet == actorId) {
             YDB_LOG_TRACE("Marking leader with a problem",
-                {"tabletId", tabletId},
+                {"tabletId", entry.TabletId},
                 {"knownLeaderNodeId", entry.KnownLeader},
-                {"permanent", permanent});
+                {"permanent", actorGone});
             entry.CurrentLeaderProblem = true;
-            if (permanent) {
+            if (actorGone) {
                 entry.CurrentLeaderProblemPermanent = true;
                 entry.LeaderNeedsConfirmation = false;
                 entry.UnconfirmedLeaderWatch.reset();
@@ -773,7 +781,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         }
 
         // Preserve the eager lookup after an explicit pipe failure.
-        if (!watchedLeader && InvalidateFollower(entry, actorId, permanent) && entry.State == TEntry::StNormal) {
+        if (!watchedLeader && InvalidateFollower(entry, actorId, actorGone) && entry.State == TEntry::StNormal) {
             entry.State = TEntry::StResolve;
             entry.Wakeup.NotifyOne();
         }
@@ -811,19 +819,9 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         // The cache owns cancellation. It may move or erase the watch while we are suspended.
         *scope = co_await TAsyncCancellationScope::WithCurrentHandler();
 
-        auto onProblem = [&](bool permanent) {
-            if (role == ETabletRole::Follower) {
-                // Defer a lookup until a caller needs followers.
-                auto& entry = Tablets.at(tabletId);
-                if (permanent) {
-                    entry.RememberDeadActor(actorId);
-                    InvalidateFollower(entry, actorId, true);
-                } else {
-                    auto& follower = entry.KnownFollowers.at(actorId);
-                    follower.MarkUnreachable(entry.RoutesChanged);
-                }
-            } else {
-                OnTabletProblem(tabletId, actorId, permanent);
+        auto onProblem = [&](EProblemReason reason) {
+            if (auto* entry = Tablets.FindPtr(tabletId)) {
+                OnTabletProblem(*entry, actorId, reason, role == ETabletRole::Follower);
             }
         };
 
@@ -888,7 +886,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                         {"actorId", actorId},
                         {"connectionStatus", (stream.HadConnect() ? "disconnected" : "failed to connect")});
                     if (role == ETabletRole::Follower || !stream.HadConnect()) {
-                        onProblem(/*permanent=*/false);
+                        onProblem(EProblemReason::Unavailable);
                     }
                     break;
                 }
@@ -896,18 +894,18 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 if (ev->GetTypeRewrite() == TEvents::TEvUndelivered::EventType) {
                     // A failed role probe can still have a live state subscription to clean up.
                     subscribed = ev->Get<TEvents::TEvUndelivered>()->SourceType == TEvTabletPipe::EvConnect;
-                    const bool permanent = IsTabletActorGone(*ev, SelfId().NodeId());
-                    onProblem(permanent);
-                    if (permanent) {
+                    if (IsTabletActorGone(*ev, SelfId().NodeId())) {
+                        onProblem(EProblemReason::ActorGone);
                         co_return;
                     }
+                    onProblem(EProblemReason::Unavailable);
                     break;
                 }
 
                 switch (ev->GetTypeRewrite()) {
                     case TEvTabletPipe::EvConnectResult: {
                         if (ev->Get<TEvTabletPipe::TEvConnectResult>()->Record.GetLeader()) {
-                            InvalidateFollower(Tablets.at(tabletId), actorId, /*permanent=*/true);
+                            onProblem(EProblemReason::FollowerPromoted);
                             co_return;
                         }
                         auto& entry = Tablets.at(tabletId);
@@ -925,12 +923,12 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                         using TState = NKikimrTabletBase::TEvTabletStateUpdate;
                         const auto state = msg->Record.GetState();
                         if (state == TState::StateTerminating || state == TState::StateDead) {
-                            onProblem(/*permanent=*/true);
+                            onProblem(EProblemReason::ActorGone);
                             co_return;
                         }
                         // A ready follower boots again on promotion. A late subscription may only see the new role.
                         if (role == ETabletRole::Follower && (state == TState::StateBooting || msg->Record.GetLeader())) {
-                            InvalidateFollower(Tablets.at(tabletId), actorId, /*permanent=*/true);
+                            onProblem(EProblemReason::FollowerPromoted);
                             co_return;
                         }
                         if (state == TState::StateActive) {
@@ -1468,11 +1466,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             {"actorId", msg->Actor},
             {"entryState", TEntry::StateToString(entry.State)});
 
-        if (msg->Reason == TEvTabletResolver::TEvTabletProblem::EReason::FollowerPromoted) {
-            InvalidateFollower(entry, msg->Actor, /*permanent=*/true);
-        } else {
-            OnTabletProblem(tabletId, msg->Actor, msg->Reason == TEvTabletResolver::TEvTabletProblem::EReason::ActorGone);
-        }
+        OnTabletProblem(entry, msg->Actor, msg->Reason);
     }
 
     void Handle(TEvTabletResolver::TEvNodeProblem::TPtr& ev) {

@@ -280,6 +280,9 @@ TVDiskID SimulateStaticVDiskRelocation(ui32 groupId, ui32 source, ui32 target) {
             UNIT_ASSERT(!donorSlot);
             donorSlot = slot;
             donorSlot->SetGroupGeneration(oldId.GroupGeneration);
+            auto *donor = slot.AddDonors();
+            VDiskIDFromVDiskID(oldId, donor->MutableVDiskId());
+            donor->MutableVSlotId()->CopyFrom(donorSlot->GetVSlotId());
             whiteboard.at(oldId).SetDonorMode(true);
             slot.MutableVSlotId()->SetNodeId(target);
             slot.MutableVSlotId()->SetPDiskId(targetPDisk);
@@ -4251,7 +4254,8 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         CheckWalleHttpTask(waitingResponse, "in-process", source);
         UNIT_ASSERT_C(ParseHttpOkJson(waitingResponse)["message"].GetString().Contains("Waiting for VDisk status from host"), waitingResponse);
 
-        // Complete information confirms the VDisk is no longer a donor; physical removal is not required.
+        // Whiteboard may report the state from before relocation, while BSC already reports the new placement.
+        // BSC still reports the donor, so DonorMode=false does not confirm donor release.
         {
             TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
             donorState.SetDonorMode(false);
@@ -4259,6 +4263,17 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             TFakeNodeWhiteboardService::Info.at(source).VDiskStateInfo.emplace(donorId, donorState);
             UNIT_ASSERT(!TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo.at(relocatedId).GetReplicated());
         }
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "in-process", source);
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            for (auto& slot : *config.MutableVSlot()) {
+                if (slot.GetGroupId() == relocatedId.GroupID.GetRawId()) {
+                    slot.ClearDonors();
+                }
+            }
+        }
+        // BSC confirms release; the old slot can remain without being needed for replication.
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "ok", source);
         env.CheckWalleRemoveTask("eviction");
     }

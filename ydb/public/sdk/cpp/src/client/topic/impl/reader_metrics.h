@@ -47,7 +47,7 @@ public:
         TCounter CommitAcknowledged;
 
         ~TTopic();
-        void Flush(bool allowGaugeRegistryCalls = false);
+        void Flush(bool allowGaugeRegistryCalls = false, bool flushReaderBuffer = false);
         void StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset,
             std::optional<std::uint64_t> replaced = std::nullopt) noexcept;
         void RemovePartitionAssignment(std::uint64_t incarnationId) noexcept;
@@ -78,7 +78,8 @@ public:
         TTopic* NextAssignmentContributor = nullptr;
 
         TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels,
-            std::shared_ptr<const std::atomic<std::uint64_t>> assignmentsEpoch);
+            std::shared_ptr<const std::atomic<std::uint64_t>> assignmentsEpoch,
+            std::weak_ptr<TReaderBufferMetrics> buffer);
         void RegisterCounters();
         void FlushPartitionAssignments(bool allowGaugeRegistryCalls) noexcept;
         void RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept;
@@ -87,6 +88,7 @@ public:
 
         std::shared_ptr<NMetrics::IMetricRegistry> Registry;
         NMetrics::TLabels Labels;
+        std::weak_ptr<TReaderBufferMetrics> Buffer;
         enum class ERegistration : std::uint8_t { New, Registering, Ready };
         std::atomic<ERegistration> Registration{ERegistration::New};
     };
@@ -107,13 +109,13 @@ public:
     void MarkPartitionAssignmentsTerminal() noexcept;
 
     TReaderBufferMetrics& GetBufferMetrics() noexcept {
-        return Buffer;
+        return *Buffer;
     }
 
 private:
     std::shared_ptr<NMetrics::IMetricRegistry> Registry;
     NMetrics::TLabels Labels;
-    TReaderBufferMetrics Buffer;
+    std::shared_ptr<TReaderBufferMetrics> Buffer;
 
     const std::shared_ptr<std::atomic<std::uint64_t>> AssignmentsEpoch =
         std::make_shared<std::atomic<std::uint64_t>>(0);

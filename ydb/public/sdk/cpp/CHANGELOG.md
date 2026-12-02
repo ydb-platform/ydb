@@ -4,7 +4,7 @@
 
 * Added Topic Reader observable gauges `ydb.topic.reader.partition_session.count` and `ydb.topic.reader.commit_offset.lag.max` per topic. The SDK observes points only for topics with active partition assignments.
 
-* Added three reader-wide gauges for named Topic readers: `ydb.topic.reader.local_buffer.messages`, `ydb.topic.reader.local_buffer.message_age.max` and `ydb.topic.reader.credit_balance_bytes`.
+* Added two UpDownCounters and one ObservableGauge for named Topic readers: `ydb.topic.reader.local_buffer.messages`, `ydb.topic.reader.credit_balance_bytes` and `ydb.topic.reader.local_buffer.message_age.max`.
 
 ## v3.28.0
 

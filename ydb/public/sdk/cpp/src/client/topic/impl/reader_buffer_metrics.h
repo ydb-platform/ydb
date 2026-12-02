@@ -6,130 +6,91 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <mutex>
 #include <optional>
-#include <unordered_map>
-#include <vector>
+#include <utility>
 
 namespace NYdb::inline Dev::NTopic {
 
+using TReadReceipt = std::chrono::steady_clock::time_point;
+
 class TLocalBufferLedger;
 
-class TLocalBufferLease final {
+class TLocalBufferLease {
 public:
     TLocalBufferLease() = default;
-    TLocalBufferLease(const TLocalBufferLease&) = delete;
-    TLocalBufferLease& operator=(const TLocalBufferLease&) = delete;
     TLocalBufferLease(TLocalBufferLease&& other) noexcept;
     TLocalBufferLease& operator=(TLocalBufferLease&& other) noexcept;
     ~TLocalBufferLease();
 
-    void Deliver() noexcept;
-    void Discard() noexcept;
-    void Reconcile(std::uint64_t logicalMessageCount) noexcept;
-    void MarkUnavailable() noexcept;
-    explicit operator bool() const noexcept {
-        return Ledger_ && Count_;
-    }
+    explicit operator bool() const noexcept { return Count_ != 0; }
+    TLocalBufferLease Split(std::uint64_t count) noexcept;
+    void Resize(std::uint64_t count) noexcept;
 
 private:
     friend class TLocalBufferLedger;
-    TLocalBufferLease(std::shared_ptr<TLocalBufferLedger> ledger, std::uint64_t id, std::uint64_t count) noexcept;
+    TLocalBufferLease(std::shared_ptr<TLocalBufferLedger> ledger, TReadReceipt receivedAt, std::uint64_t count) noexcept;
 
     std::shared_ptr<TLocalBufferLedger> Ledger_;
-    std::uint64_t Id_ = 0;
+    TReadReceipt ReceivedAt_;
     std::uint64_t Count_ = 0;
 };
 
-// A direct producer builds this before the response waits in its queue. The
-// control reader later moves its exact per-source leases into the normal
-// decompression ownership path without resolving metadata under a direct lock.
-class TDirectReadLocalBufferData final {
+class TLocalBufferLedger : public std::enable_shared_from_this<TLocalBufferLedger> {
 public:
-    std::vector<std::vector<TLocalBufferLease>> SourceLeases;
-    // Calculated beside SourceLeases on the direct producer. Reusing these
-    // values in the control reader avoids parsing the same Kafka blob twice.
-    std::vector<std::vector<std::uint64_t>> SourceMessageCounts;
-};
-
-class TLocalBufferDelivery final {
-public:
-    TLocalBufferDelivery() = default;
-    TLocalBufferDelivery(const TLocalBufferDelivery&) = delete;
-    TLocalBufferDelivery& operator=(const TLocalBufferDelivery&) = delete;
-    TLocalBufferDelivery(TLocalBufferDelivery&&) noexcept = default;
-    TLocalBufferDelivery& operator=(TLocalBufferDelivery&&) noexcept = default;
-
-    void Add(TLocalBufferLease&& lease) noexcept;
-    void Add(std::vector<TLocalBufferLease>&& leases) noexcept;
-    void Deliver() noexcept;
-
-private:
-    std::vector<TLocalBufferLease> Leases_;
-};
-
-class TLocalBufferLedger final: public std::enable_shared_from_this<TLocalBufferLedger> {
-public:
-    struct TSnapshot {
-        std::uint64_t Count = 0;
-        std::optional<std::chrono::steady_clock::time_point> Oldest;
-        bool Available = true;
-    };
-
-
-    static std::chrono::steady_clock::time_point Now() noexcept;
-    TLocalBufferLease Acquire(std::uint64_t count, std::chrono::steady_clock::time_point receivedAt) noexcept;
-    TSnapshot Snapshot() const noexcept;
-    void Reset(bool terminal) noexcept;
-    void MarkUnavailable() noexcept;
+    TLocalBufferLease Acquire(std::uint64_t count, TReadReceipt receivedAt) noexcept;
+    std::int64_t Publish() noexcept;
+    TReadReceipt PublishedOldest() const noexcept;
 
 private:
     friend class TLocalBufferLease;
-    void Release(std::uint64_t id, std::uint64_t count) noexcept;
-    void Reconcile(std::uint64_t id, std::uint64_t count) noexcept;
-    void MarkUnavailable(std::uint64_t id) noexcept;
+    void Resize(TReadReceipt receivedAt, std::uint64_t from, std::uint64_t to) noexcept;
 
-    using TEntries = std::map<std::pair<std::chrono::steady_clock::time_point, std::uint64_t>, std::uint64_t>;
     mutable std::mutex Lock_;
-    // Keep the internal aggregate wider than the exported uint64 value so a
-    // saturated scrape never loses the excess needed by later releases.
-    unsigned __int128 Count_ = 0;
-    bool Available_ = true;
-    bool Terminal_ = false;
-    // Never reuse an ID on reconnect: older queues can still own leases.
-    std::uint64_t NextId_ = 0;
-    TEntries Entries_;
-    std::unordered_map<std::uint64_t, TEntries::iterator> ById_;
+    std::map<TReadReceipt, std::int64_t> Entries_;
+    std::int64_t Count_ = 0;
+    TReadReceipt PublishedOldest_ = TReadReceipt::max();
 };
 
-
-class TLocalBufferSeries;
-class TCreditBalanceContributor;
-class TCreditBalanceSeries;
-
-// One contributor per named reader. Gauges with identical labels share a registration.
-class TReaderBufferMetrics {
+class TDirectReadBuffer {
 public:
-    TReaderBufferMetrics(const std::shared_ptr<NMetrics::IMetricRegistry>& registry, const NMetrics::TLabels& labels);
-    ~TReaderBufferMetrics();
-    const std::shared_ptr<TLocalBufferLedger>& GetLocalBufferLedger() const noexcept;
-    void ResetLocalBufferMetrics() noexcept;
-    void MarkLocalBufferMetricsTerminal() noexcept;
-    bool HasCreditBalanceBytes() const noexcept;
-    void StartCreditStream(size_t generation) noexcept;
-    void FinishCreditStream(size_t generation) noexcept;
-    void RecordCreditSent(size_t generation, std::int64_t bytes) noexcept;
-    void RecordCreditReceived(size_t generation, std::int64_t bytes) noexcept;
-    void MarkCreditBalanceBytesTerminal() noexcept;
+    void Put(std::uint64_t partition, std::int64_t readId, TLocalBufferLease lease) noexcept;
+    TLocalBufferLease Take(std::uint64_t partition, std::int64_t readId) noexcept;
 
 private:
-    std::shared_ptr<TLocalBufferSeries> LocalBufferSeries_;
-    std::shared_ptr<TLocalBufferLedger> LocalBufferLedger_;
-    std::atomic<bool> LocalBufferContributorUnavailable_{false};
-    std::shared_ptr<TCreditBalanceContributor> CreditBalanceContributor;
-    std::shared_ptr<TCreditBalanceSeries> CreditBalanceSeries;
-    std::atomic<bool> CreditBalanceContributorUnavailable_{false};
+    std::mutex Lock_;
+    std::map<std::pair<std::uint64_t, std::int64_t>, TLocalBufferLease> Pending_;
+};
+
+class TLocalBufferAgeSeries;
+
+class TReaderBufferMetrics {
+public:
+    TReaderBufferMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
+    ~TReaderBufferMetrics();
+
+    const std::shared_ptr<TLocalBufferLedger>& GetLocalBufferLedger() const noexcept { return Ledger_; }
+    void StartCreditStream(size_t generation) noexcept;
+    void FinishCreditStream(size_t generation) noexcept;
+    void AdjustCredit(size_t generation, std::int64_t delta) noexcept;
+    void Flush(bool allowGaugeRegistryCalls) noexcept;
+
+private:
+    std::shared_ptr<NMetrics::IMetricRegistry> Registry_;
+    NMetrics::TLabels Labels_;
+    std::shared_ptr<TLocalBufferLedger> Ledger_ = std::make_shared<TLocalBufferLedger>();
+
+    std::mutex CreditLock_;
+    std::optional<size_t> Generation_;
+    std::int64_t Credit_ = 0;
+
+    std::atomic_flag Flushing_{};
+    bool Registered_ = false;
+    std::shared_ptr<NMetrics::IGauge> CountGauge_;
+    std::shared_ptr<NMetrics::IGauge> CreditGauge_;
+    std::shared_ptr<TLocalBufferAgeSeries> AgeSeries_;
+    std::int64_t PublishedCount_ = 0;
+    std::int64_t PublishedCredit_ = 0;
 };
 
 } // namespace NYdb::NTopic

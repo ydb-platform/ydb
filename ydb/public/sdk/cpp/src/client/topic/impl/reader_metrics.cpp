@@ -173,14 +173,21 @@ TReaderMetrics::TTopic::~TTopic() {
 
 TReaderMetrics::TTopic::TTopic(
     std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels,
-    std::shared_ptr<const std::atomic<std::uint64_t>> assignmentsEpoch)
+    std::shared_ptr<const std::atomic<std::uint64_t>> assignmentsEpoch,
+    std::weak_ptr<TReaderBufferMetrics> buffer)
     : AssignmentsEpoch(std::move(assignmentsEpoch))
     , Registry(std::move(registry))
     , Labels(std::move(labels))
+    , Buffer(std::move(buffer))
 {
 }
 
-void TReaderMetrics::TTopic::Flush(bool allowGaugeRegistryCalls) {
+void TReaderMetrics::TTopic::Flush(bool allowGaugeRegistryCalls, bool flushReaderBuffer) {
+    if (flushReaderBuffer) {
+        if (auto buffer = Buffer.lock()) {
+            buffer->Flush(false);
+        }
+    }
     FlushPartitionAssignments(allowGaugeRegistryCalls);
     if (Registration.load(std::memory_order_acquire) != ERegistration::Ready) {
         auto expected = ERegistration::New;
@@ -393,7 +400,7 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
 TReaderMetrics::TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
     : Registry(std::move(registry))
     , Labels(std::move(labels))
-    , Buffer(Registry, Labels)
+    , Buffer(std::make_shared<TReaderBufferMetrics>(Registry, Labels))
 {
 }
 
@@ -403,12 +410,13 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
     if (!topic) {
         auto labels = Labels;
         labels.emplace(std::string(NObs::MetricLabel::kTopic), path);
-        topic.reset(new TTopic(Registry, std::move(labels), AssignmentsEpoch));
+        topic.reset(new TTopic(Registry, std::move(labels), AssignmentsEpoch, Buffer));
     }
     return topic;
 }
 
 void TReaderMetrics::Flush(bool allowGaugeRegistryCalls) {
+    Buffer->Flush(allowGaugeRegistryCalls);
     std::vector<std::shared_ptr<TTopic>> topics;
     {
         std::lock_guard guard(Lock);

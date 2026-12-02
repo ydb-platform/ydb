@@ -150,16 +150,7 @@ NThreading::TFuture<void> TReadSession::WaitEvent() {
 }
 
 std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(bool block, std::optional<size_t> maxEventsCount, size_t maxByteSize) {
-    TLocalBufferDelivery delivery;
-    auto res = GetEventsImpl(block, maxEventsCount, maxByteSize, delivery);
-    delivery.Deliver();
-    return res;
-}
-
-std::vector<TReadSessionEvent::TEvent> TReadSession::GetEventsImpl(
-    bool block, std::optional<size_t> maxEventsCount, size_t maxByteSize, TLocalBufferDelivery& delivery)
-{
-    auto res = EventsQueue->GetEvents(block, maxEventsCount, maxByteSize, &delivery);
+    auto res = EventsQueue->GetEvents(block, maxEventsCount, maxByteSize);
     if (EventsQueue->IsClosed()) {
         Abort(EStatus::ABORTED, "Aborted");
     }
@@ -176,8 +167,7 @@ std::vector<TReadSessionEvent::TEvent> TReadSession::GetEventsImpl(
 
 std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(const TReadSessionGetEventSettings& settings)
 {
-    TLocalBufferDelivery delivery;
-    auto events = GetEventsImpl(settings.Block_, settings.MaxEventsCount_, settings.MaxByteSize_, delivery);
+    auto events = GetEvents(settings.Block_, settings.MaxEventsCount_, settings.MaxByteSize_);
     if (!events.empty() && settings.Tx_) {
         auto& tx = settings.Tx_->get();
         CbContext->TryGet()->CollectOffsets(tx, events, Client);
@@ -185,21 +175,11 @@ std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(const TReadSessio
             SetReadInTransaction(event);
         }
     }
-    delivery.Deliver();
     return events;
 }
 
 std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(bool block, size_t maxByteSize) {
-    TLocalBufferDelivery delivery;
-    auto res = GetEventImpl(block, maxByteSize, delivery);
-    delivery.Deliver();
-    return res;
-}
-
-std::optional<TReadSessionEvent::TEvent> TReadSession::GetEventImpl(
-    bool block, size_t maxByteSize, TLocalBufferDelivery& delivery)
-{
-    auto res = EventsQueue->GetEvent(block, maxByteSize, &delivery);
+    auto res = EventsQueue->GetEvent(block, maxByteSize);
     if (EventsQueue->IsClosed()) {
         Abort(EStatus::ABORTED, "Aborted");
     }
@@ -214,14 +194,12 @@ std::optional<TReadSessionEvent::TEvent> TReadSession::GetEventImpl(
 
 std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(const TReadSessionGetEventSettings& settings)
 {
-    TLocalBufferDelivery delivery;
-    auto event = GetEventImpl(settings.Block_, settings.MaxByteSize_, delivery);
+    auto event = GetEvent(settings.Block_, settings.MaxByteSize_);
     if (event && settings.Tx_) {
         auto& tx = settings.Tx_->get();
         CbContext->TryGet()->CollectOffsets(tx, *event, Client);
         SetReadInTransaction(*event);
     }
-    delivery.Deliver();
     return event;
 }
 

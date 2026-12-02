@@ -1218,14 +1218,13 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
 
     const auto& config = ReplicationSchemaChangedQueue.rbegin()->second;
     const auto maxPartitionCount = config.GetPartitionStrategy().GetMaxPartitionCount();
-    if (maxPartitionCount > TabletConfig.GetPartitionStrategy().GetMaxPartitionCount()) {
+    if (maxPartitionCount > TabletConfig.GetPartitionStrategy().GetMaxPartitionCount() ||
+        config.GetPartitionStrategy().GetPartitionStrategyType() != TabletConfig.GetPartitionStrategy().GetPartitionStrategyType()) {
         // Allow pending mirrored splits without applying the source minimum or advancing its version.
         auto limitConfig = TabletConfig;
         auto* strategy = limitConfig.MutablePartitionStrategy();
-        if (!strategy->HasPartitionStrategyType()) {
-            strategy->SetPartitionStrategyType(strategy->GetPartitionStrategyType());
-        }
-        strategy->SetMaxPartitionCount(maxPartitionCount);
+        strategy->SetPartitionStrategyType(config.GetPartitionStrategy().GetPartitionStrategyType());
+        strategy->SetMaxPartitionCount(Max(strategy->GetMaxPartitionCount(), maxPartitionCount));
         ApplyReplicationConfig(std::move(limitConfig), ctx);
     }
 }

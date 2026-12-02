@@ -14,6 +14,7 @@
 #include <util/string/join.h>
 #include <util/string/strip.h>
 
+#include <cstdlib>
 #include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PQ_READ_PROXY
@@ -1254,12 +1255,7 @@ bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& c
         NumPartitionsFromTopic[topic->FullConverter->GetInternalName()] = 0;
     }
 
-    YDB_LOG_INFO_CTX(ctx, "Read session initialized",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
-        {"database", Request->GetDatabaseName().GetOrElse(TString())},
-        {"consumerName", ReadWithoutConsumer ? "-" : NPersQueue::ConvertOldConsumerName(ClientId, ctx)},
-        {"ipaddress", PeerName},
-        {"nodeId", ctx.SelfID.NodeId()});
+    LogSession(ctx);
 
     ctx.Schedule(TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()), new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
 
@@ -2531,10 +2527,30 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvents::TEvWakeup::TPtr& e
 }
 
 template <bool UseMigrationProtocol>
+void TReadSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& ctx) {
+    YDB_LOG_INFO_CTX(ctx, "Read session",
+        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        {"userAgent", UserAgent},
+        {"proto", UseMigrationProtocol ? "v1" : "topic"},
+        {"user", Token ? Token->GetUserSID() : "-"},
+        {"database", Request->GetDatabaseName().GetOrElse(TString())},
+        {"consumerName", ReadWithoutConsumer ? "-" : NPersQueue::ConvertOldConsumerName(ClientId, ctx)},
+        {"ipaddress", PeerName},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"durationSec", (ctx.Now() - StartTime).Seconds()});
+
+    LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);
+}
+
+template <bool UseMigrationProtocol>
 void TReadSessionActor<UseMigrationProtocol>::RecheckACL(const TActorContext& ctx) {
     const auto timeout = TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec());
 
     ctx.Schedule(timeout, new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
+
+    if (ctx.Now() >= LogSessionDeadline) {
+        LogSession(ctx);
+    }
 
     const bool authTimedOut = (ctx.Now() - LastACLCheckTimestamp) > timeout;
 

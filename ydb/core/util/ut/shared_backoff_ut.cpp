@@ -1,8 +1,9 @@
-#include <ydb/core/util/shared_backoff.h>
+#include <ydb/core/util/async_backoff.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr {
 using NActors::TMonotonic;
+using NPrivate::TSharedBackoff;
 
 Y_UNIT_TEST_SUITE(SharedBackoff) {
     Y_UNIT_TEST(HealthyCallsRemainConcurrent) {

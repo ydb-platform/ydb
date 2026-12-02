@@ -2,7 +2,6 @@ LIBRARY()
 
 SRCS(
     move.cpp
-    portion_queue.cpp
 )
 
 PEERDIR(

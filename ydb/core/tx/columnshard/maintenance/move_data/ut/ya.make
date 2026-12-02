@@ -6,6 +6,7 @@ SIZE(MEDIUM)
 
 PEERDIR(
     library/cpp/testing/unittest
+    ydb/core/tx/columnshard/maintenance/move_data
     ydb/core/base
     ydb/core/testlib/default
     ydb/core/tx/columnshard/data_sharing/manager

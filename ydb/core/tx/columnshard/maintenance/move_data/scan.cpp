@@ -50,23 +50,39 @@ class TMoveDataScan: public TActorBootstrapped<TMoveDataScan> {
     std::vector<TMoveDataScanPortion> Retry;
     const std::shared_ptr<TAtomicCounter> Aborted = std::make_shared<TAtomicCounter>(0);
 
+    size_t Expired = 0;
+
     void RequestBatch() {
         THashSet<TAddress> addresses;
         ui64 memory = 0;
-        while (!Portions.empty() && Batch.size() < 1024 && (Batch.empty() || memory < MemoryLimit)) {
+        while (!Portions.empty() && Batch.size() + Expired < 1024 && (Batch.empty() || memory < MemoryLimit)) {
             const auto portion = Portions.back();
             Portions.pop_back();
+            if (portion.Portion.expired()) {
+                ++Expired;
+                continue;
+            }
             addresses.emplace(Owner, NOlap::TPortionAddress(portion.PathId, portion.PortionId));
             Batch.push_back(portion);
             memory += portion.AccessorMemory;
         }
-        AFL_VERIFY(!addresses.empty());
+        if (addresses.empty()) {
+            auto result = std::make_unique<TEvMoveData::TEvBatch>();
+            result->Expired = std::exchange(Expired, 0);
+            Send(Owner, result.release());
+            return;
+        }
         TCache::AskObjects(TCachePolicy::EConsumer::MOVE_DATA, std::move(addresses), std::make_shared<TMetadataCallback>(SelfId(), Aborted));
     }
 
     void Handle(TEvAccessorsReady::TPtr& ev) {
         auto result = std::make_unique<TEvMoveData::TEvBatch>();
+        result->Expired = std::exchange(Expired, 0);
         for (const auto& portion : Batch) {
+            if (portion.Portion.expired()) {
+                ++result->Expired;
+                continue;
+            }
             const TAddress key(Owner, NOlap::TPortionAddress(portion.PathId, portion.PortionId));
             const auto* accessor = ev->Get()->Accessors.FindPtr(key);
             if (!accessor) {

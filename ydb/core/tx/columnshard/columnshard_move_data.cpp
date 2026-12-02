@@ -42,24 +42,16 @@ void TColumnShard::Handle(TEvTablet::TEvMoveData::TPtr& ev, const TActorContext&
         TTabletExecutedFlat::Handle(ev);
         return;
     }
-    const auto groups = GetRequestedGroups(ev->Get()->Record);
+    auto groups = GetRequestedGroups(ev->Get()->Record);
     if (const auto activeGroup = FindActiveGroup(*Info(), groups)) {
         RefuseMoveData(ev->Sender, TabletID(), *activeGroup, ctx);
         return;
     }
-    if (!MoveDataCoordinator) {
-        MoveDataCoordinator = std::make_unique<TMoveDataCoordinator>(this);
-    }
-    const bool startVacuum = !MoveDataCoordinator->IsActive();
-    MoveDataCoordinator->AcceptRequest(ev->Sender, groups, ctx);
-    if (startVacuum) {
-        Counters.GetCSCounters().OnMoveDataStarted();
-        Executor()->StartMoveDataVacuumFromOwner();
-    }
+    MoveDataCoordinator->AcceptRequest(ev->Sender, std::move(groups), ctx);
 }
 
 void TColumnShard::MoveDataCompleted(const TActorContext& ctx) {
-    if (MoveDataCoordinator && MoveDataCoordinator->IsActive()) {
+    if (MoveDataCoordinator->IsActive()) {
         MoveDataCoordinator->OnVacuumCompleted(ctx);
     }
 }
@@ -68,8 +60,12 @@ void TColumnShard::Handle(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& 
     MoveDataCoordinator->OnBatch(ev, ctx);
 }
 
-void TColumnShard::Handle(TEvMoveData::TEvWakeup::TPtr&, const TActorContext& ctx) {
-    MoveDataCoordinator->OnWakeup(ctx);
+void TColumnShard::OnPortionCommitted(ui64 id, bool removed) {
+    MoveDataCoordinator->OnPortionCommitted(id, removed);
+}
+
+void TColumnShard::RequestMoveDataStep() {
+    MoveDataCoordinator->RequestStep(ActorContext());
 }
 
 void TColumnShard::Handle(TEvMoveData::TEvPoke::TPtr&, const TActorContext& ctx) {

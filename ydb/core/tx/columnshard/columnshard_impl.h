@@ -650,14 +650,12 @@ private:
         const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard);
 
     void Handle(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& ctx);
-    void Handle(TEvMoveData::TEvWakeup::TPtr&, const TActorContext& ctx);
+    void RequestMoveDataStep();
+    void OnPortionCommitted(ui64 id, bool removed);
     void Handle(TEvMoveData::TEvPoke::TPtr&, const TActorContext& ctx);
     void Handle(TEvFindEmptyHistoryIntervals::TEvScanFinished::TPtr& ev, const TActorContext& ctx);
     void SubmitMetadataRequest(const NOlap::TCSMetadataRequest& request);
     void SetupMetadata();
-    void StartMetadataRequests(std::vector<NOlap::TCSMetadataRequest>&& requests,
-        const NOlap::NResourceBroker::NSubscribe::TTaskContext& taskContext, const std::shared_ptr<TAtomicCounter>& subscribersInFlight,
-        const TActorId& recipient);
     bool SetupTtl();
     void StartTtlChanges(std::vector<std::shared_ptr<NOlap::TTTLColumnEngineChanges>>&& indexChanges);
     void SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotHolders);

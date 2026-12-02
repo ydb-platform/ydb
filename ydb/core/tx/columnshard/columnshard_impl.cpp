@@ -128,6 +128,7 @@ TColumnShard::TColumnShard(TTabletStorageInfo* info, const TActorId& tablet)
     , NormalizerController(StoragesManager, Counters.GetSubscribeCounters())
     , SysLocks(this)
     , SpaceWatcher(std::unique_ptr<TSpaceWatcher>(new TSpaceWatcher(this), std::default_delete<TSpaceWatcher>()))
+    , MoveDataCoordinator(std::make_unique<TMoveDataCoordinator>(this))
 {
     YDB_LOG_VERIFY(TabletActivityImpl->Inc() == 1);
     RegisterProbes();
@@ -921,30 +922,22 @@ public:
     }
 };
 
-void TColumnShard::StartMetadataRequests(std::vector<NOlap::TCSMetadataRequest>&& requests,
-    const NOlap::NResourceBroker::NSubscribe::TTaskContext& taskContext, const std::shared_ptr<TAtomicCounter>& subscribersInFlight,
-    const TActorId& recipient) {
-    for (auto&& request : requests) {
-        const ui64 accessorsMemory =
-            request.GetRequest()->PredictAccessorsMemory(TablesManager.GetPrimaryIndex()->GetVersionedIndex().GetLastSchema());
-        NOlap::NResourceBroker::NSubscribe::ITask::StartResourceSubscription(ResourceSubscribeActor,
-            std::make_shared<TAccessorsMemorySubscriber>(accessorsMemory, request.GetRequest()->GetTaskId(), taskContext,
-                std::shared_ptr<NOlap::TDataAccessorsRequest>(request.GetRequest()),
-                std::make_shared<TCSMetadataSubscriber>(recipient, request.GetProcessor(), Generation(), subscribersInFlight),
-                DataAccessorsManager.GetObjectPtrVerified(), nullptr));
-    }
-}
-
 void TColumnShard::SetupMetadata() {
     if (MetadataSubscribersInFlight->Val()) {
         return;
     }
-    StartMetadataRequests(
-        TablesManager.MutablePrimaryIndex().CollectMetadataRequests(), TTLTaskSubscription, MetadataSubscribersInFlight, SelfId());
+    for (const auto& request : TablesManager.MutablePrimaryIndex().CollectMetadataRequests()) {
+        SubmitMetadataRequest(request);
+    }
 }
 
 void TColumnShard::SubmitMetadataRequest(const NOlap::TCSMetadataRequest& request) {
-    StartMetadataRequests({ request }, TTLTaskSubscription, MetadataSubscribersInFlight, SelfId());
+    const ui64 memory = request.GetRequest()->PredictAccessorsMemory(TablesManager.GetPrimaryIndex()->GetVersionedIndex().GetLastSchema());
+    auto task = std::make_shared<TAccessorsMemorySubscriber>(memory, request.GetRequest()->GetTaskId(), TTLTaskSubscription,
+        std::shared_ptr<NOlap::TDataAccessorsRequest>(request.GetRequest()),
+        std::make_shared<TCSMetadataSubscriber>(SelfId(), request.GetProcessor(), Generation(), MetadataSubscribersInFlight),
+        DataAccessorsManager.GetObjectPtrVerified(), nullptr);
+    NOlap::NResourceBroker::NSubscribe::ITask::StartResourceSubscription(ResourceSubscribeActor, task);
 }
 
 bool TColumnShard::SetupTtl() {
@@ -2050,7 +2043,6 @@ STFUNC(TColumnShard::StateWork) {
         HFunc(TEvPrivate::TEvStartCompaction, Handle);
         HFunc(TEvPrivate::TEvMetadataAccessorsInfo, Handle);
         HFunc(TEvMoveData::TEvBatch, Handle);
-        HFunc(TEvMoveData::TEvWakeup, Handle);
         HFunc(TEvMoveData::TEvPoke, Handle);
         HFunc(TEvFindEmptyHistoryIntervals::TEvScanFinished, Handle);
         HFunc(NPrivateEvents::NWrite::TEvWritePortionResult, Handle);

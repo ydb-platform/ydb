@@ -2,6 +2,7 @@ LIBRARY()
 
 SRCS(
     coordinator.cpp
+    portion_queue.cpp
     scan.cpp
 )
 

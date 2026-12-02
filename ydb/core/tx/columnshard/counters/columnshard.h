@@ -2,7 +2,6 @@
 #include "initialization.h"
 #include "tx_progress.h"
 
-#include <ydb/core/tx/columnshard/engines/storage/actualizer/common/queue_sizes.h>
 #include <ydb/core/tx/data_events/common/signals_flow.h>
 
 #include <ydb/library/signals/owner.h>
@@ -195,11 +194,11 @@ public:
         MoveDataActive->SetValue(1);
     }
 
-    void OnMoveDataQueues(const NOlap::NActualizer::TMoveDataQueueSizes& queues) const {
-        MoveDataPortionsPending->SetValue(queues.Pending);
-        MoveDataPortionsConfirmedToMove->SetValue(queues.ConfirmedToMove);
-        MoveDataPortionsRewriteStarted->SetValue(queues.RewriteStarted);
-        MoveDataPortionsUncommitted->SetValue(queues.Uncommitted);
+    void OnMoveDataQueues(ui64 pending, ui64 confirmedToMove, ui64 rewriteStarted, ui64 uncommitted) const {
+        MoveDataPortionsPending->SetValue(pending);
+        MoveDataPortionsConfirmedToMove->SetValue(confirmedToMove);
+        MoveDataPortionsRewriteStarted->SetValue(rewriteStarted);
+        MoveDataPortionsUncommitted->SetValue(uncommitted);
     }
 
     void OnMoveDataGateChecked() const {

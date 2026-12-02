@@ -66,16 +66,6 @@ const TEvPrivate::TEvWriteIndex* AsWriteIndex(IEventHandle::TPtr& ev) {
     return dynamic_cast<const TEvPrivate::TEvWriteIndex*>(ev->GetBase());
 }
 
-// The runtime drops scheduled events unless the recipient opted in, and the driver's cadence is a Schedule: without this it never ticks.
-static void DeliverMoveDataWakeups(TTestBasicRuntime& runtime) {
-    runtime.SetScheduledEventFilter([](TTestActorRuntimeBase& r, TAutoPtr<IEventHandle>& event, TDuration delay, TInstant& deadline) {
-        if (event->HasEvent() && dynamic_cast<const TEvMoveData::TEvWakeup*>(event->GetBase())) {
-            return false;
-        }
-        return TTestActorRuntime::DefaultScheduledFilterFunc(r, event, delay, deadline);
-    });
-}
-
 class TGCTrackingController: public NYDBTest::NColumnShard::TController {
 public:
     ui64 CompletedGCCount = 0;
@@ -106,7 +96,6 @@ public:
     {
         // Without a real mediator the rewrite plan-step never ages, so set staleness to zero.
         Controller->SetOverrideMaxReadStaleness(TDuration::Zero());
-        DeliverMoveDataWakeups(Runtime);
         Launcher = Runtime.AllocateEdgeActor();
         TabletActorId = BootTablet(Runtime, MakeTabletInfo(TabletId, { { 0, OldGroup } }), Launcher);
         Sender = Runtime.AllocateEdgeActor();
@@ -213,7 +202,7 @@ public:
 
     // Each step is a wakeup, which reruns the background work and the MoveData gate.
     TEvTablet::TEvMoveDataResponse::TPtr DriveGate(
-        const ui32 steps, const std::function<void(ui32)>& onStep = {}, const std::function<bool()>& stopWhen = {}) {
+        const ui32 steps, const std::function<void(ui32)>& onStep = {}, const std::function<bool()>& stopWhen = {}, TActorId recipient = {}) {
         TEvTablet::TEvMoveDataResponse::TPtr response;
         for (ui32 i = 0; i < steps && !response && !(stopWhen && stopWhen()); ++i) {
             Wakeup(Runtime, Sender, TabletId);
@@ -221,9 +210,10 @@ public:
             if (onStep) {
                 onStep(i);
             }
-            response = Runtime.GrabEdgeEventIf<TEvTablet::TEvMoveDataResponse>(Sender, [](const TEvTablet::TEvMoveDataResponse::TPtr&) {
-                return true;
-            }, TDuration::MilliSeconds(100));
+            response = Runtime.GrabEdgeEventIf<TEvTablet::TEvMoveDataResponse>(
+                recipient ? recipient : Sender, [](const TEvTablet::TEvMoveDataResponse::TPtr&) {
+                    return true;
+                }, TDuration::MilliSeconds(100));
         }
         return response;
     }
@@ -406,7 +396,7 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
     }
 
     // A second request naming a further historical group is merged on receipt, so the answer covers both groups.
-    Y_UNIT_TEST(ExpandedRequestIsAnsweredOnlyAfterEveryNamedGroupIsRewritten) {
+    Y_UNIT_TEST(OverlappingRequestsFinishInArrivalOrder) {
         TMoveDataFixture f;
         f.Controller->DisableBackground(EBackground::TTL);
         f.Write(1, 0, 1000);
@@ -420,13 +410,15 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
 
         TAutoPtr<IEventHandle> firstBatch;
         TActorId firstWorker;
-        bool replacementScanned = false;
+        TAutoPtr<IEventHandle> secondBatch;
+        TActorId secondWorker;
         auto observer = f.Runtime.AddObserver<TEvMoveData::TEvBatch>([&](TEvMoveData::TEvBatch::TPtr& ev) {
             if (!firstWorker) {
                 firstWorker = ev->Sender;
                 firstBatch.Reset(ev.Release());
-            } else if (ev->Sender != firstWorker) {
-                replacementScanned = true;
+            } else if (ev->Sender != firstWorker && !secondWorker) {
+                secondWorker = ev->Sender;
+                secondBatch.Reset(ev.Release());
             }
         });
         f.StartMove({ OldGroup });
@@ -437,19 +429,18 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         f.Write(3, 2000, 2001);
 
         const auto secondSender = f.Runtime.AllocateEdgeActor();
-        f.Controller->DisableBackground(EBackground::MoveData);
-        f.StartMove(secondSender, { OldGroup, MidGroup });
-        UNIT_ASSERT(!f.DriveGate(60, {}, [&] {
-            return replacementScanned;
-        }));
-        UNIT_ASSERT(replacementScanned);
+        f.StartMove(secondSender, { MidGroup });
+        UNIT_ASSERT(!f.DriveGate(10, {}, {}, secondSender));
+        UNIT_ASSERT(!secondWorker);
         f.Runtime.Send(firstBatch.Release());
-        f.Controller->EnableBackground(EBackground::MoveData);
-        const auto response = f.DriveGate(200);
-        UNIT_ASSERT_C(response, "no TEvMoveDataResponse after the expanded request");
-        f.AssertSuccess(response);
-        auto secondResponse = f.Runtime.GrabEdgeEvent<TEvTablet::TEvMoveDataResponse>(secondSender, TDuration::Seconds(1));
-        f.AssertSuccess(secondResponse);
+        f.AssertSuccess(f.DriveGate(200));
+
+        UNIT_ASSERT(!f.DriveGate(60, {}, [&] {
+            return !!secondBatch;
+        }, secondSender));
+        UNIT_ASSERT(secondBatch);
+        f.Runtime.Send(secondBatch.Release());
+        f.AssertSuccess(f.DriveGate(200, {}, {}, secondSender));
         // Advance the read watermark past both rewrites so cleanup can run.
         f.Write(4, 3000, 3001);
         f.DriveGate(150, {}, [&] {

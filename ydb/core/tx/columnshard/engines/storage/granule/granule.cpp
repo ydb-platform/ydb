@@ -213,21 +213,16 @@ std::vector<std::shared_ptr<TPortionInfo>> TGranuleMeta::GetActivePortions() con
     return result;
 }
 
-void TGranuleMeta::BuildActualizationTasks(
-    NActualizer::TTieringProcessContext& context, const TDuration tieringDelay, NActualizer::EActualizationScope scope) const {
-    // Only tiering uses the delay; MoveData runs on the driver's cadence.
-    const bool isTieringPass = (scope != NActualizer::EActualizationScope::MoveDataOnly);
-    if (isTieringPass && context.GetActualInstant() < NextActualizations) {
+void TGranuleMeta::BuildActualizationTasks(NActualizer::TTieringProcessContext& context, const TDuration actualizationLag) const {
+    if (context.GetActualInstant() < NextActualizations) {
         YDB_LOG_DEBUG("",
             {"event", "skip_actualization"},
             {"waiting", NextActualizations - context.GetActualInstant()});
         return;
     }
     NActualizer::TExternalTasksContext extTasks(Portions);
-    ActualizationIndex->ExtractActualizationTasks(context, extTasks, scope);
-    if (isTieringPass) {
-        NextActualizations = context.GetActualInstant() + tieringDelay;
-    }
+    ActualizationIndex->ExtractActualizationTasks(context, extTasks);
+    NextActualizations = context.GetActualInstant() + actualizationLag;
 }
 
 void TGranuleMeta::ResetAccessorsManager(const std::shared_ptr<NDataAccessorControl::IManagerConstructor>& constructor,

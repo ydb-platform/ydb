@@ -10,6 +10,7 @@
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/ro_controller.h>
+#include <ydb/core/tx/columnshard/maintenance/move_data/portion_queue.h>
 #include <ydb/core/tx/columnshard/test_helper/portion_test_helper.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -47,6 +48,38 @@ struct TActualizerSchema {
 
     const NOlap::TIndexInfo& GetIndexInfo() const {
         return Index.GetLastSchema()->GetIndexInfo();
+    }
+};
+
+struct TRewriteFixture {
+    TActualizerSchema Schema{ NOlap::NTest::MakePortionTestIndexInfo() };
+    NColumnShard::TPortionQueue Queue;
+    std::shared_ptr<NOlap::NDataLocks::TManager> Locks = std::make_shared<NOlap::NDataLocks::TManager>();
+    THashMap<ui64, NOlap::TPortionInfo::TPtr> Portions;
+    NColumnShard::TEngineLogsCounters Counters;
+    std::shared_ptr<NOlap::NActualizer::TController> Controller = std::make_shared<NOlap::NActualizer::TController>();
+
+    NOlap::TPortionInfo::TPtr AddPortion(ui64 id) {
+        auto portion = MakeDefaultTierPortion(id);
+        Portions.emplace(id, portion);
+        Queue.Add(portion, true);
+        return portion;
+    }
+
+    std::vector<ui64> ExtractPortionIds() {
+        NOlap::NActualizer::TTieringProcessContext tasks(
+            512_MB, NOlap::TSaverContext(NOlap::TTestStoragesManager::GetInstance()), Locks, Schema.Index, Counters, Controller);
+        NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, Queue.NextBatch(1024), Schema.Index);
+        std::vector<ui64> ids;
+        for (const auto& [_, addressTasks] : tasks.GetTasks()) {
+            for (const auto& task : addressTasks) {
+                for (const auto& portion : task.GetTask()->GetPortionsToAccess()) {
+                    Queue.MarkStarted(portion->GetPortionId());
+                    ids.push_back(portion->GetPortionId());
+                }
+            }
+        }
+        return ids;
     }
 };
 
@@ -90,64 +123,25 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
             !TActualizer::HasBlobInGroups({ outsideTarget, thirdParty }, targets), "no blob in a target group means the portion stays put");
     }
 
-    Y_UNIT_TEST(CandidateReconciliationIsBoundedWhileErasingTerminalEntries) {
-        TActualizerSchema schema(NOlap::NTest::MakePortionTestIndexInfo());
-        NOlap::NActualizer::TMoveDataActualizer actualizer(schema.Index);
-        THashMap<ui64, NOlap::TPortionInfo::TPtr> portions;
-        constexpr size_t PortionCount = 4096;
-        for (ui64 id = 1; id <= PortionCount; ++id) {
-            actualizer.AddCandidate(id, true);
-        }
-        const auto selected = actualizer.GetMoveDataQueueSizes().ConfirmedToMove;
-        UNIT_ASSERT_VALUES_EQUAL(selected, PortionCount);
-        actualizer.UpdatePortionStates(portions, {});
-        UNIT_ASSERT_VALUES_EQUAL_C(selected - actualizer.GetMoveDataQueueSizes().GetTotal(), 1024,
-            "one pass must erase exactly its candidate budget without revisiting entries");
-        for (ui32 pass = 1; pass < 5; ++pass) {
-            actualizer.UpdatePortionStates(portions, {});
-        }
-        UNIT_ASSERT_VALUES_EQUAL(actualizer.GetMoveDataQueueSizes().GetTotal(), 0);
-        actualizer.UpdatePortionStates(portions, {});   // Re-enter after erasing the last candidate.
-        UNIT_ASSERT_VALUES_EQUAL(actualizer.GetMoveDataQueueSizes().GetTotal(), 0);
-    }
+    Y_UNIT_TEST(RewriteRetriesOnlyRemainingPortionsAfterLockRelease) {
+        TRewriteFixture f;
+        f.AddPortion(1);
+        auto blocked = f.AddPortion(2);
+        auto lock = f.Locks->RegisterLock<NOlap::NDataLocks::TListPortionsLock>(
+            "move", std::vector<NOlap::TPortionInfo::TConstPtr>{ blocked }, NOlap::NDataLocks::ELockCategory::Actualization);
+        const std::vector<ui64> first{ 1 };
+        UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), first);
+        f.Queue.OnPortionCommitted(1, true);
+        UNIT_ASSERT_VALUES_EQUAL(f.Queue.ReadyCount(), 1);
+        UNIT_ASSERT(f.ExtractPortionIds().empty());
 
-    Y_UNIT_TEST(RewriteRetriesAfterLockReleaseWithoutAddPortion) {
-        TActualizerSchema schema(NOlap::NTest::MakePortionTestIndexInfo());
-        NOlap::NActualizer::TMoveDataActualizer actualizer(schema.Index);
-        auto portion = MakeDefaultTierPortion(1);
-        THashMap<ui64, NOlap::TPortionInfo::TPtr> portions{ { 1, portion } };
-        actualizer.AddCandidate(1, true);
-        auto locks = std::make_shared<NOlap::NDataLocks::TManager>();
-        NColumnShard::TEngineLogsCounters counters;
-        auto controller = std::make_shared<NOlap::NActualizer::TController>();
-        const auto extract = [&] {
-            NOlap::NActualizer::TTieringProcessContext tasks(
-                512_MB, NOlap::TSaverContext(NOlap::TTestStoragesManager::GetInstance()), locks, schema.Index, counters, controller);
-            NOlap::NActualizer::TInternalTasksContext internal;
-            actualizer.ExtractTasks(tasks, NOlap::NActualizer::TExternalTasksContext(portions), internal);
-            size_t result = 0;
-            for (const auto& [_, addressTasks] : tasks.GetTasks()) {
-                result += addressTasks.size();
-            }
-            return result;
-        };
-        UNIT_ASSERT_VALUES_EQUAL(extract(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(actualizer.GetMoveDataQueueSizes().RewriteStarted, 1);
-        auto lock = locks->RegisterLock<NOlap::NDataLocks::TListPortionsLock>(
-            "move", std::vector<NOlap::TPortionInfo::TConstPtr>{ portion }, NOlap::NDataLocks::ELockCategory::Actualization);
-        UNIT_ASSERT_VALUES_EQUAL(extract(), 0);
-        // An aborted rewrite releases its lock. Deliberately omit ReturnToIndexes/AddPortion.
-        lock->Release(*locks);
-        UNIT_ASSERT_VALUES_EQUAL(extract(), 1);
-        portion->SetRemoveSnapshot(NOlap::TSnapshot(2, 1));
-        // Even before reconciliation, retirement must prevent another rewrite.
-        UNIT_ASSERT_VALUES_EQUAL(extract(), 0);
-        actualizer.UpdatePortionStates(portions, {});
-        UNIT_ASSERT_VALUES_EQUAL(actualizer.GetMoveDataQueueSizes().RewriteStarted, 0);
-        UNIT_ASSERT_VALUES_EQUAL(actualizer.GetMoveDataQueueSizes().GetTotal(), 0);
-        portions.clear();
-        actualizer.UpdatePortionStates(portions, {});
-        UNIT_ASSERT_VALUES_EQUAL(extract(), 0);   // The rewrite cursor survives erasure of its last candidate.
+        lock->Release(*f.Locks);
+        const std::vector<ui64> second{ 2 };
+        UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), second);
+        // An aborted attempt reports no retirement.
+        UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), second);
+        f.Queue.OnPortionCommitted(2, true);
+        UNIT_ASSERT_VALUES_EQUAL(f.Queue.ReadyCount(), 0);
     }
 
     // DoIsLocked ignores the category, so Actualization-vs-Compaction separation rests on LockCategoriesInteraction; assert both ways.

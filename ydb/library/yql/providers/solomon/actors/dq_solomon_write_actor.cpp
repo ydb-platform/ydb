@@ -16,6 +16,7 @@
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
 #include <library/cpp/json/easy_parse/json_easy_parser.h>
+#include <library/cpp/json/json_reader.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/system/compiler.h>
@@ -360,13 +361,14 @@ private:
     TMetricsToSend BuildMetricsBatch() {
         auto guard = Guard(*Alloc);
         TMetricsToSend result;
+        ui64 pointsCount = 0;
         const auto sensorsPerRow = WriteParams.Shard.GetScheme().SensorsSize();
         YQL_ENSURE(sensorsPerRow > 0 && sensorsPerRow <= NSo::NConstants::MaxSensorsPerRow, "Invalid Solomon sensor count");
         while (!SendingBuffer.empty() && std::holds_alternative<TPendingBatch>(SendingBuffer.front()) &&
-               result.MetricsCount + sensorsPerRow <= MaxPointsPerRequest) {
+               pointsCount + sensorsPerRow <= MaxPointsPerRequest) {
             auto& pending = std::get<TPendingBatch>(SendingBuffer.front());
             auto value = std::move(*pending.Rows.Head());
-            result.MetricsCount += UserMetricsEncoder.Append(value);
+            pointsCount += UserMetricsEncoder.Append(value);
             pending.Rows.Pop();
             if (pending.Rows.empty()) {
                 // Keep the whole input reservation until its last row is consumed:
@@ -376,6 +378,13 @@ private:
             }
         }
         result.Data = UserMetricsEncoder.Encode();
+        result.MetricsCount = pointsCount;
+        if (WriteParams.Shard.GetClusterType() == NSo::NProto::CT_MONIUM
+            || WriteParams.Shard.GetClusterType() == NSo::NProto::CT_SOLOMON) {
+            NJson::TJsonValue payload;
+            YQL_ENSURE(NJson::ReadJsonTree(result.Data, &payload, true), "Invalid encoded Monium request");
+            result.MetricsCount = payload.Has("sensors") ? payload["sensors"].GetArraySafe().size() : 0;
+        }
         FreeSpace -= result.Data.size();
         return result;
     }
@@ -567,10 +576,21 @@ private:
         }
         *Metrics.ConfirmedMetrics += writtenMetricsCount;
         if (writtenMetricsCount != ptr->second.MetricsCount) {
-            // TODO: YQ-340
-            // TIssues issues { TIssue(TStringBuilder() << ToString(ptr->second.MetricsCount - writtenMetricsCount) << " metrics were not written: " << res[1]) };
-            // Callbacks->OnAsyncOutputError(OutputIndex, issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
-            // return;
+            if ((WriteParams.Shard.GetClusterType() == NSo::NProto::CT_MONIUM
+                    || WriteParams.Shard.GetClusterType() == NSo::NProto::CT_SOLOMON)
+                && writtenMetricsCount < ptr->second.MetricsCount) {
+                TStringBuilder message;
+                message << "Monium accepted " << writtenMetricsCount << " of " << ptr->second.MetricsCount
+                        << " metrics for " << WriteParams.Shard.GetProject() << "/" << WriteParams.Shard.GetCluster()
+                        << "/" << WriteParams.Shard.GetService() << ". ";
+                if (res[1].empty()) {
+                    message << "The receiver did not provide an errorMessage. Check the metric name label and receiver diagnostics.";
+                } else {
+                    message << "Receiver error: " << res[1];
+                }
+                reportError(TIssues{TIssue(message)}, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
+                return;
+            }
             SINK_LOG_W("Some metrics were not written. MetricsCount=" << ptr->second.MetricsCount
                                                                       << " writtenMetricsCount=" << writtenMetricsCount
                                                                       << " Solomon response: " << response.Response->GetObfuscatedData());

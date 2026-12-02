@@ -790,7 +790,9 @@ void TMirrorer::TryUpdateWriteTimetsamp(const TActorContext &ctx) {
     ctx.Send(TabletActorId, request.Release());
 }
 
-void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage>&& messages) {
+bool TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage>&& messages,
+    const TActorContext& ctx)
+{
     for (auto& msg : messages) {
         ui64 offset = msg.GetOffset();
         if (NYdb::NTopic::IsReplicationServiceMessage(offset, msg.GetMessageMeta()->Fields)) {
@@ -808,6 +810,11 @@ void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceive
             continue;
         }
 
+        if (Config.GetRequireContiguousOffsets() && OffsetToRead != offset) {
+            ProcessError(ctx, TStringBuilder() << "Topic switchover expected offset " << OffsetToRead
+                << " but received " << offset);
+            return false;
+        }
         PQ_ENSURE(OffsetToRead <= offset);
         LastReadOffset = offset;
         ui64 messageSize = msg.GetData().size();
@@ -818,6 +825,7 @@ void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceive
         OffsetToRead = offset + GetLogicalMessageCount(msg);
         Queue.emplace_back(std::move(msg));
     }
+    return true;
 }
 
 void TMirrorer::ScheduleConsumerCreation(const TActorContext& ctx) {
@@ -909,7 +917,10 @@ void TMirrorer::DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup) 
     LastReadEventTime = ctx.Now();
 
     if (auto* dataEvent = std::get_if<TPersQueueReadEvent::TDataReceivedEvent>(&event.value())) {
-        AddMessagesToQueue(std::move(dataEvent->GetCompressedMessages()));
+        if (!AddMessagesToQueue(std::move(dataEvent->GetCompressedMessages()), ctx)) {
+            ScheduleConsumerCreation(ctx);
+            return;
+        }
     } else if (auto* createStream = std::get_if<TPersQueueReadEvent::TStartPartitionSessionEvent>(&event.value())) {
         LOG_I(
             "Got create stream event for and will set",
@@ -931,7 +942,21 @@ void TMirrorer::DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup) 
             ScheduleConsumerCreation(ctx);
             return;
         }
-        if (OffsetToRead < createStream->GetCommittedOffset()) {
+        ui64 commitOffset = createStream->GetCommittedOffset();
+        if (Config.GetRequireContiguousOffsets()) {
+            const auto start = createStream->GetRetainedStartOffset();
+            if (!start || OffsetToRead < *start || OffsetToRead < commitOffset
+                || OffsetToRead > createStream->GetEndOffset())
+            {
+                ProcessError(ctx, TStringBuilder() << "Cannot resume topic switchover at offset " << OffsetToRead
+                    << ": " << createStream->DebugString());
+                ScheduleConsumerCreation(ctx);
+                return;
+            }
+
+            // The old primary already contains this prefix. Never commit a write still in flight.
+            commitOffset = Max(commitOffset, Min(EndOffset, OffsetToRead));
+        } else if (OffsetToRead < commitOffset) {
             ProcessError(ctx, TStringBuilder() << "stream has commit offset more then partition end offset,"
                 << "gap will be created [" << OffsetToRead << ";" << createStream->GetCommittedOffset() << ")"
            );
@@ -939,7 +964,7 @@ void TMirrorer::DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup) 
            OffsetToRead = createStream->GetCommittedOffset();
         }
         LastReadOffset = Nothing();
-        createStream->Confirm(OffsetToRead, createStream->GetCommittedOffset());
+        createStream->Confirm(OffsetToRead, commitOffset);
         RequestSourcePartitionStatus();
     } else if (auto* destroyStream = std::get_if<TPersQueueReadEvent::TStopPartitionSessionEvent>(&event.value())) {
         destroyStream->Confirm();
@@ -1000,6 +1025,10 @@ void TMirrorer::DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup) 
 }
 
 bool TMirrorer::TryRewindCommittedOffset(const TActorContext& ctx) {
+    if (Config.GetRequireContiguousOffsets()) {
+        return false;
+    }
+
     LOG_T(
         "TryRewindCommittedOffset",
         {"offsetToRead", OffsetToRead},

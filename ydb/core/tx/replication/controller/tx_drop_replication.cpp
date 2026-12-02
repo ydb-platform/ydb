@@ -129,8 +129,11 @@ public:
                 NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
             );
 
-            if (record.GetCascade() || target->GetKind() == TReplication::ETargetKind::Topic) {
-                if (!record.GetCascade() && target->GetKind() == TReplication::ETargetKind::Topic) {
+            const bool topic = target->GetKind() == TReplication::ETargetKind::Topic;
+            // A switchover attaches a pre-existing topic whose data belongs to the user.
+            const bool cascade = record.GetCascade() && !(topic && IsSwitchover(Replication->GetConfig()));
+            if (cascade || topic) {
+                if (!cascade) {
                     target->SetDstState(TReplication::EDstState::Alter);
                 } else {
                     target->SetDstState(TReplication::EDstState::Removing);

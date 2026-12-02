@@ -429,6 +429,47 @@ public:
         ReadBack(Destination, DestinationTopic, payloads, firstOffset, Consumer, partitionId);
     }
 
+    void CheckReverseSwitchover() {
+        const auto pathId = Source.GetPathId(SourceTopic);
+        Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
+        Done();
+        Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+
+        WriteDestination({"after-switchover"});
+        const auto commit = CommitDestinationConsumerOffset(1);
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+
+        Source.GetRuntime().GetAppData().AdministrationAllowedSIDs.emplace_back("root@builtin");
+        NYdb::TDriver driver(NYdb::TDriverConfig()
+            .SetEndpoint(Source.GetEndpoint())
+            .SetDatabase("/Root")
+            .SetAuthToken("root@builtin"));
+        NYdb::NTable::TTableClient client(driver);
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        const auto exec = [&](const TString& query) {
+            const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        const auto endpoint = "[::1]" + Destination.GetEndpoint().substr(Destination.GetEndpoint().rfind(':'));
+        exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/reverse` FOR `/Root/topic` AS `/Root/src/topic`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", endpoint.c_str()));
+        Wait([&] {
+            const auto offsets = GetOffsets(Source, SourceTopic, Consumer);
+            return offsets.End == 2 && offsets.Committed == 1;
+        }, "reverse topic replication and consumer offset");
+        ReadBack(Source, SourceTopic, {"first", "after-switchover"}, 0, nullptr);
+
+        exec("DROP ASYNC REPLICATION `/Root/reverse` CASCADE;");
+        UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(SourceTopic), pathId);
+        auto desc = Source.GetDescription(SourceTopic);
+        const auto& config = desc.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
+        UNIT_ASSERT(config.GetReplicationSourceConsumer().empty());
+        ReadBack(Source, SourceTopic, {"first", "after-switchover"}, 0, nullptr);
+    }
+
     void WriteAndReadBack(const TString& payload, ui64 offset) {
         Write({payload});
         ReadBack({payload}, offset);
@@ -737,6 +778,12 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_C(destinationCommit.IsSuccess(), destinationCommit.GetIssues().ToString());
         test.WriteDestination({"after-failover"});
         test.ReadDestinationAsConsumer({"after-failover"}, end);
+    }
+
+    Y_UNIT_TEST(ReverseSwitchoverPreservesTopicAndOffsets) {
+        TTopicMirroringFixture test("[::1]");
+        test.ReplicateFirstMessage();
+        test.CheckReverseSwitchover();
     }
 
     Y_UNIT_TEST(TopicFailoverAcrossPartitions) {

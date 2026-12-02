@@ -275,6 +275,7 @@ message TMirrorPartitionConfig {
     reserved 10; // was SyncWriteTime; mirrored topics always sync source write time (PQv1 API)
     optional bool MirrorConsumerOffsets = 11 [default = false];
     optional bool MirrorProducerId = 12 [default = true];
+    optional bool RequireContiguousOffsets = 13 [default = false];
 }
 
 message TPartitionConfig {

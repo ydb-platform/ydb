@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -42,13 +43,7 @@ public:
     }
 };
 
-// Keeps one asynchronous gauge callback registered for as long as this object
-// is alive. A registry implementation defines the provider-specific terminal
-// value and callback-lifetime semantics. The underlying provider may hold its
-// callback-registry lock while invoking a callback, so callbacks must not
-// synchronously add/remove any async registration on that provider (including
-// their own handle). The interface does not aggregate duplicate observations:
-// callers that share a name and labels must aggregate before registering.
+// Keeps an asynchronous gauge callback registered for the lifetime of the handle.
 class IObservableGauge {
 public:
     virtual ~IObservableGauge() = default;
@@ -56,8 +51,6 @@ public:
 
 class IMetricRegistry {
 public:
-    using TObservableGaugeCallback = std::function<double()>;
-
     virtual ~IMetricRegistry() = default;
 
     virtual std::shared_ptr<ICounter> Counter(
@@ -79,24 +72,22 @@ public:
         const std::string& description = {},
         const std::string& unit = {}
     ) = 0;
+};
 
-    // Additive source-compatible extension for registries that are rebuilt
-    // against this header; an already compiled implementation must be rebuilt.
-    // The callback is evaluated only by a collection/scrape. Implementations
-    // may serialize invocation of one callback internally; callbacks must not
-    // synchronously destroy or add/remove any async registration on the same
-    // provider. The bundled OTel implementation writes a final zero after
-    // the last registration with the same name and labels in that registry;
-    // it does not retain a terminal callback after the handle is destroyed.
+class IObservableGaugeRegistry {
+public:
+    using TObservableGaugeCallback = std::function<std::optional<double>()>;
+
+    virtual ~IObservableGaugeRegistry() = default;
+
+    // An empty result omits the point. Callbacks must not add or remove
+    // registrations on the same provider during collection.
     virtual std::shared_ptr<IObservableGauge> ObservableGauge(
-        const std::string& /*name*/,
-        TObservableGaugeCallback /*callback*/,
-        const TLabels& /*labels*/ = {},
-        const std::string& /*description*/ = {},
-        const std::string& /*unit*/ = {})
-    {
-        return {};
-    }
+        const std::string& name,
+        TObservableGaugeCallback callback,
+        const TLabels& labels = {},
+        const std::string& description = {},
+        const std::string& unit = {}) = 0;
 };
 
 } // namespace NYdb::NMetrics

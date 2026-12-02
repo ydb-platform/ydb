@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 
@@ -17,9 +19,7 @@ class TPartitionAssignmentSeries;
 
 // Topic reader metrics of the SDK metrics contract.
 //
-// The reader accumulates values in atomics, often under its own locks. Flush exports
-// them to the external registry and must be called only after the reader has released
-// its locks and the callback context, so registry code never runs inside the reader.
+// Gauge registration is enabled only at the Flush after releasing LockShared.
 class TReaderMetrics {
 public:
     class TTopic;
@@ -45,37 +45,43 @@ public:
         TCounter CommitAcknowledged;
 
         ~TTopic();
-        void Flush();
-        void StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset) noexcept;
+        void Flush(bool allowGaugeRegistryCalls = false);
+        void StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset,
+            std::optional<std::uint64_t> replaced = std::nullopt) noexcept;
         void RemovePartitionAssignment(std::uint64_t incarnationId) noexcept;
         void UpdateCommitOffsetLagMaxRequestedEnd(std::uint64_t incarnationId, std::uint64_t requestedEnd) noexcept;
         void UpdateCommitOffsetLagMaxAcknowledged(std::uint64_t incarnationId, std::int64_t committedOffset) noexcept;
-        void MarkPartitionAssignmentsTerminal() noexcept;
 
     private:
         friend class TReaderMetrics;
         friend class TPartitionAssignmentSeriesSnapshot;
 
         struct TPartitionOffsets {
-            std::uint64_t RequestedEnd;
-            std::uint64_t Acknowledged;
+            std::uint64_t RequestedEnd = 0;
+            std::optional<std::uint64_t> Acknowledged;
+
+            std::uint64_t Lag() const noexcept;
         };
 
         std::mutex AssignmentLock;
+        const std::shared_ptr<const std::atomic<std::uint64_t>> AssignmentsEpoch;
+        std::uint64_t AssignmentEpoch = 0;
         std::unordered_map<std::uint64_t, TPartitionOffsets> PartitionOffsets;
-        std::uint64_t AssignmentCount = 0;
-        bool HadAssignment = false;
-        bool AssignmentRegistrationStarted = false;
-        bool AssignmentTerminal = false;
-        bool LagAvailable = true;
-        // Linked only while this owner holds its series alive.
+        std::multiset<std::uint64_t> PartitionLags;
+        std::uint64_t PublishedCount = 0;
+        std::uint64_t PublishedLag = 0;
+        std::atomic_flag AssignmentFlushing{};
         std::shared_ptr<TPartitionAssignmentSeries> AssignmentSeries;
         TTopic* PreviousAssignmentContributor = nullptr;
         TTopic* NextAssignmentContributor = nullptr;
 
-        TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
+        TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels,
+            std::shared_ptr<const std::atomic<std::uint64_t>> assignmentsEpoch);
         void RegisterCounters();
-        void RegisterPartitionAssignment() noexcept;
+        void FlushPartitionAssignments(bool allowGaugeRegistryCalls) noexcept;
+        void RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept;
+        void UpdatePartitionOffsets(std::uint64_t incarnationId, std::optional<std::uint64_t> requested,
+            std::optional<std::uint64_t> acknowledged) noexcept;
 
         std::shared_ptr<NMetrics::IMetricRegistry> Registry;
         NMetrics::TLabels Labels;
@@ -94,13 +100,16 @@ public:
 
     std::shared_ptr<TTopic> GetTopic(const std::string& path);
 
-    void Flush();
+    void Flush(bool allowGaugeRegistryCalls = false);
+    void ResetPartitionAssignments() noexcept;
     void MarkPartitionAssignmentsTerminal() noexcept;
 
 private:
     std::shared_ptr<NMetrics::IMetricRegistry> Registry;
     NMetrics::TLabels Labels;
 
+    const std::shared_ptr<std::atomic<std::uint64_t>> AssignmentsEpoch =
+        std::make_shared<std::atomic<std::uint64_t>>(0);
     std::mutex Lock;
     std::unordered_map<std::string, std::shared_ptr<TTopic>> Topics;
 };

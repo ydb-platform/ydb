@@ -78,7 +78,7 @@ TString TBaseColumnShardLogWriter::GetCreateStoreQuery() {
         } else {
             first = false;
         }
-        sb << column->Name;
+        sb << "`" << column->Name << "`";
     }
     sb << ") ) WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = " << Settings.StoreShardsCount << ");";
     return sb;
@@ -144,7 +144,7 @@ void TBaseColumnShardLogWriter::CreateSession() {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Can't create session",
                 {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName});
-            pThis->SetCreateErrorState();
+            pThis->SetTryCreateAgainState();
             return;
         }
 
@@ -153,7 +153,7 @@ void TBaseColumnShardLogWriter::CreateSession() {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Can't unpack session description",
                 {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName});
-            pThis->SetCreateErrorState();
+            pThis->SetTryCreateAgainState();
             return;
         }
 
@@ -162,7 +162,7 @@ void TBaseColumnShardLogWriter::CreateSession() {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Received empty session id",
                 {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName});
-            pThis->SetCreateErrorState();
+            pThis->SetTryCreateAgainState();
             return;
         }
 
@@ -290,8 +290,12 @@ void TBaseColumnShardLogWriter::CreateTable(const TString& sessionId) {
                 {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName});
             pThis->CloseSession(sessionId);
-            pThis->State.store(TState{TStateKind::Working});
-            pThis->Flush();
+
+            auto oldState = pThis->State.load();
+            oldState.Kind = TStateKind::StorageCreating;
+            if (pThis->State.compare_exchange_weak(oldState, TState{TStateKind::Working})) {
+                pThis->Flush();
+            }
         });
 }
 
@@ -360,7 +364,7 @@ void TBaseColumnShardLogWriter::CreateOrUpdateStorage() {
 
             auto expected = pThis->State.load();
             expected.Kind = TStateKind::StorageCreating;
-            pThis->State.compare_exchange_weak(expected, TState{TStateKind::Working});
+            pThis->State.compare_exchange_strong(expected, TState{TStateKind::Working});
             pThis->Flush();
         }
     });
@@ -399,14 +403,16 @@ void TBaseColumnShardLogWriter::WriteBatch(std::shared_ptr<arrow::RecordBatch> b
 
 void TBaseColumnShardLogWriter::ProcessWriteBatch(const TWriteBatch& writeBatch) {
     unsigned activeCount;
-    do {
-        activeCount = ActiveWriteCount.load();
-        if (activeCount >= Settings.MaxActiveWrites) {
-            YDB_LOG_ERROR("TBaseColumnShardLogWriter: Max active writes reached, chunk cancelled",
-                {"maxActiveWriteCount", Settings.MaxActiveWrites});
-            return ;
-        }
-    } while (!ActiveWriteCount.compare_exchange_strong(activeCount, activeCount + 1));
+    if (writeBatch.AttemptNum == 0) {
+        do {
+            activeCount = ActiveWriteCount.load();
+            if (activeCount >= Settings.MaxActiveWrites) {
+                YDB_LOG_ERROR("TBaseColumnShardLogWriter: Max active writes reached, chunk cancelled",
+                    {"maxActiveWriteCount", Settings.MaxActiveWrites});
+                return ;
+            }
+        } while (!ActiveWriteCount.compare_exchange_strong(activeCount, activeCount + 1));
+    }
 
     auto data = NKikimr::NArrow::SerializeBatchNoCompression(writeBatch.Data);
     TString serializedSchema = NKikimr::NArrow::SerializeSchema(*(writeBatch.Data->schema()));

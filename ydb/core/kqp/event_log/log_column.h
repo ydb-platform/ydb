@@ -88,6 +88,7 @@ public:
         NullInsteadOfCastError,
         IncompleteWrite,
         ArrowError,
+        NotUtf8String,
         UnknownError
     };
     struct TWriteResult {
@@ -137,6 +138,8 @@ public:
                 return TWriteResultKind::IncompleteWrite;
             case TAppendValueResult::TKind::ErrorNoChanges:
                 return TWriteResultKind::ArrowError;
+            case TAppendValueResult::TKind::ErrorNotUtf8String:
+                return TWriteResultKind::NotUtf8String;
         }
         return TWriteResultKind::UnknownError;
     }
@@ -273,6 +276,7 @@ public:
     using TBase = TTypedDBLogColumn<TString>;
 
     std::vector<TKeyName> KeyName;
+    TStringValueExtractor Extractor;
 
     TDBLogMessageStringValueColumn(const TString& columnName, const std::vector<TKeyName>& keyName, const TBase::TDatabaseSettings& settings = {}) :
         TBase(columnName, settings),
@@ -289,8 +293,7 @@ public:
     }
 
     TWriteResult Write(const NActors::NStructuredLog::TLogMessage& message) override {
-        TStringValueExtractor extractor;
-        auto value = extractor.ExtractValue(message.StructuredMessage, KeyName);
+        auto value = Extractor.ExtractValue(message.StructuredMessage, KeyName);
         if (value.has_value()) {
             return FromAppendResult(AppendValue(value.value()));
         }
@@ -313,6 +316,9 @@ public:
 
     std::vector<TKeyName> KeyName;
 
+    using TExtractor = TNativeValueExtractor<T>;
+    TExtractor extractor;
+
     TDBLogMessageTypedValueColumn(const TString& columnName, const std::vector<TKeyName>& keyName, const TBase::TDatabaseSettings& settings = {}) :
         TBase(columnName, settings),
         KeyName(keyName) {
@@ -331,8 +337,6 @@ public:
         using TThisWriteResult = TBase::TWriteResult;
         using TThisWriteResultKind = TBase::TWriteResultKind;
 
-        using TExtractor = TNativeValueExtractor<T>;
-        TExtractor extractor;
         auto value = extractor.ExtractValue(message.StructuredMessage, KeyName);
         switch (value.first) {
             case TExtractor::TResultKind::Ok:

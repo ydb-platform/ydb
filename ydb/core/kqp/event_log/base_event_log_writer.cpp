@@ -93,6 +93,16 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
                     errorText << "Null \"" << column->Name << "\" due to internal write error";
                 }
                 break;
+            case TEventLogColumn::TWriteResultKind::NotUtf8String:
+                if (!column->WriteDummyValue()) {
+                    YDB_LOG_ERROR("Not UTF-8 string write error occurs. Error writing dummy value too");
+                }
+                if (column->Settings.IsNotNull) {
+                    errorText << "Dummy \"" << column->Name << "\" due to not valid UTF-8 string";
+                } else {
+                    errorText << "Null \"" << column->Name << "\" due to not valid UTF-8 string";
+                }
+                break;
             case TEventLogColumn::TWriteResultKind::UnknownError:
                 break;
         }

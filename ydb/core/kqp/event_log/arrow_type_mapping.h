@@ -4,6 +4,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 
+#include <util/charset/utf8.h>
 #include <util/datetime/base.h>
 #include <util/generic/string.h>
 #include <util/system/types.h>
@@ -14,7 +15,8 @@ struct TAppendValueResult {
     enum class TKind {
         Ok,
         ErrorNoChanges,
-        ErrorSomethingAdded
+        ErrorSomethingAdded,
+        ErrorNotUtf8String,
     };
     const TKind Kind;
 
@@ -328,6 +330,9 @@ template <> struct TArrowTypeMapper<TString> {
     }
 
     static TAppendValueResult AppendValue(arrow::StringBuilder& builder, const TString& value) {
+        if (!IsUtf(value)) {
+            return TAppendValueResult(TAppendValueResult::TKind::ErrorNotUtf8String);
+        }
         const auto count = builder.length();
         const auto status = builder.Append(value.data(), static_cast<int32_t>(value.size()));
         if (status.ok()) {

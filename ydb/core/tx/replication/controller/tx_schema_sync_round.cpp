@@ -407,6 +407,21 @@ void TController::StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& re
     }
 }
 
+bool TController::IsSchemaSyncRemoval(const TReplication& replication, const TReplication::ITarget& target) {
+    return IsSchemaSync(replication.GetConfig())
+        && (target.GetDstState() == TReplication::EDstState::Removing
+            || target.GetStreamState() == TReplication::EStreamState::Removing
+            || target.GetStreamState() == TReplication::EStreamState::Removed);
+}
+
+void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& replication) {
+    if (replication.GetState() != TReplication::EState::Done || !IsSchemaSync(replication.GetConfig())) {
+        return;
+    }
+    EraseSchemaSync(db, replication.GetId(), replication.GetSchemaSync());
+    replication.GetSchemaSync() = {};
+}
+
 void TController::RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxSchemaSyncRoundResult(this, ev), ctx);
 }

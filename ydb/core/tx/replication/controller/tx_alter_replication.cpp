@@ -362,7 +362,8 @@ public:
         Replication->ResetCredentials(ctx);
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
-            if (!target) {
+            if (!target || Self->IsSchemaSyncRemoval(*Replication, *target)) {
+                // A state change must not bring back a target that schema sync is removing (H11).
                 continue;
             }
 
@@ -399,6 +400,7 @@ public:
             db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
                 NIceDb::TUpdate<Schema::Replications::State>(desiredState)
             );
+            Self->EraseSchemaSyncOnDone(db, *Replication);
         }
 
         if (alter) {
@@ -486,7 +488,7 @@ public:
 
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
-            if (!target) {
+            if (!target || Self->IsSchemaSyncRemoval(*Replication, *target)) {
                 continue;
             }
             target->Shutdown(ctx);

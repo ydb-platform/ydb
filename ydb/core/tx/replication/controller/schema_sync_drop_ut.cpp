@@ -102,6 +102,48 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
     }
 
+    Y_UNIT_TEST(RestartDuringDstCreateThenSourceDropDropsDestination) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
+        WaitReplicated(env, R"([[[1u];["a"]]])");
+        auto& config = env.Destination.GetRuntime().GetAppData().ReplicationConfig;
+        config.SetSchemaSyncPollIntervalSeconds(3600);
+
+        // The state a restart leaves when CreateTable committed but its result was not persisted.
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL(desc.TargetsSize(), 1);
+        const auto rid = env.GetReplicationId();
+        const auto tid = desc.GetTargets(0).GetId();
+        const auto workers = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('TargetId (Uint64 '%lu) (Uint64 '%lu)) '('WorkerId (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'Workers range '('WorkerId) '()))))
+        ))", rid, rid, tid, tid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        for (ui32 i = 0; i < workers.ListSize(); ++i) {
+            env.LocalQuery(Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
+                (return (AsList (EraseRow 'Workers key)))
+            ))", rid, tid, workers.GetList(i).GetStruct(0).GetOptional().GetUint64()));
+        }
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Targets key '(
+                '('DstState (Uint8 '0))
+                '('DstPathOwnerId (Uint64 '%lu))
+                '('DstPathLocalId (Uint64 '%lu))))))
+        ))", rid, tid, InvalidOwnerId, InvalidLocalPathId));
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RebootController();
+
+        env.WaitFor([&] { return !DstExists(env, "/Root/dst/t"); }, "destination of the failed resumed create dropped");
+        config.SetSchemaSyncPollIntervalSeconds(1);
+        env.RebootController(); // the next round was scheduled with the long interval
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 0 && desc.GetSchemaSync().GetObjectCount() == 0;
+        }, "target and catalog row gone");
+        UNIT_ASSERT_C(!env.Describe().GetState().HasError(), env.Describe().ShortDebugString());
+    }
+
     Y_UNIT_TEST(ChangefeedDroppedByHandIsAnError) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");

@@ -468,6 +468,7 @@ PEERDIR(
     library/cpp/lwtrace
     library/cpp/lwtrace/mon
     library/cpp/monlib/service/pages
+    library/cpp/protobuf/json
     library/cpp/streams/zstd
     library/cpp/string_utils/base64
     library/cpp/string_utils/quote

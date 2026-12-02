@@ -300,7 +300,7 @@ public:
     }
 
     void Invalidate(const TKqpCompileResult::TConstPtr& plan) {
-        Send(Edge, new TEvKqp::TEvCompileInvalidateRequest(plan, nullptr));
+        Send(Edge, new TEvKqp::TEvCompileInvalidateRequest(plan->Uid, plan, nullptr));
     }
 
     TEvKqp::TEvCompileResponse::TPtr Receive(const TActorId& recipient, Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS) {

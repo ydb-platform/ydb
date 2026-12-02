@@ -1,10 +1,14 @@
 #pragma once
 
 #include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/compile_cache/types.h>
+
+#include <variant>
 #include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 
+#include <util/generic/function_ref.h>
 #include <util/system/spinlock.h>
 
 #include <optional>
@@ -31,39 +35,153 @@ enum class EWarmupAttributionMode {
     Warmup,  // mark uid on hit (validation), nothing else
 };
 
-class TKqpQueryCacheSnapshot {
+// Metadata retained for a resumable query, independently of its optimizer graph.
+struct TPreCboCacheEntryInfo {
+    TString Uid;
+    TKqpQueryId Query;
+    TInstant CompiledAt;
+    TDuration Duration;
+    NYql::TIssues Issues;
+    TMaybe<NJson::TJsonValue> CompileMeta;
+    TVector<TString> TablePaths = {};
+};
+
+struct TPreCboCacheEntry {
+    std::shared_ptr<const TPreCboCacheEntryInfo> Info;
+    TPreCboSnapshotPtr Snapshot;
+};
+
+class TQueryCacheRecord {
+public:
+    TQueryCacheRecord() = default;
+    TQueryCacheRecord(TKqpCompileResult::TConstPtr plan) : Body(std::move(plan)) {}
+    TQueryCacheRecord(TPreCboCacheEntry snapshot) : Body(std::move(snapshot)) {}
+
+    TKqpCompileResult::TConstPtr GetPlan() const {
+        auto* plan = std::get_if<TKqpCompileResult::TConstPtr>(&Body);
+        return plan ? *plan : nullptr;
+    }
+
+    const TPreCboCacheEntry* GetPreCboEntry() const {
+        return std::get_if<TPreCboCacheEntry>(&Body);
+    }
+
+    bool MatchesSnapshot(const TQueryCacheEntryToken& token) const {
+        const auto* snapshot = GetPreCboEntry();
+        return snapshot && snapshot->Info == token.lock();
+    }
+
+    bool HasTempTablesNameClashes(const TKqpTempTablesState::TConstPtr& tables) const;
+
+    explicit operator bool() const { return GetPreCboEntry() || GetPlan(); }
+    const TKqpQueryId& GetQuery() const {
+        if (auto* snapshot = GetPreCboEntry()) {
+            return snapshot->Info->Query;
+        }
+        return *std::get<TKqpCompileResult::TConstPtr>(Body)->Query;
+    }
+
+private:
+    std::variant<TKqpCompileResult::TConstPtr, TPreCboCacheEntry> Body;
+};
+
+// A UID selects a prepared query. Otherwise the normalized query is the lookup key.
+struct TQueryCacheLookupKey {
+    const TString* Uid;
+    const TKqpQueryId* Query;
+    bool DisablePgCompatibility;
+};
+
+struct TQueryCacheReadOptions {
+    bool Promote;
+    EWarmupAttributionMode Warmup;
+    bool HasExpensiveFilter;
+    TFunctionRef<bool(const TQueryCacheRecord&)> Accept;
+};
+
+struct TQueryCacheRead {
+    TQueryCacheRecord Record;
+    size_t Entries;
+    ui64 Bytes;
+    bool CountWarmup = false;
+};
+
+struct TQueryCacheLookupContext {
+    bool DisablePgCompatibility;
+    bool Promote;
+    const NACLib::TSID& UserSid;
+    const TKqpTempTablesState::TConstPtr& TempTables;
+    const TIntrusivePtr<TKqpCounters>& Counters;
+    const TIntrusivePtr<TKqpDbCounters>& DbCounters;
+    const TActorId& Sender;
+    const TActorContext& ActorContext;
+    EWarmupAttributionMode Warmup;
+};
+
+enum class ECacheMissPolicy {
+    Skip,
+    Insert,
+    InsertPrepared,
+};
+
+struct TPlanDeliveries {
+    ui64 Count = 0;
+    bool RefreshTtl = false;
+};
+
+struct TQueryCacheWrite {
+    TPreCboSnapshotPtr Snapshot = {};
+    ui64 ClientDeliveries = 0;
+    ECacheMissPolicy OnMiss = ECacheMissPolicy::Skip;
+    // An expired expected token also rejects publication.
+    std::optional<TQueryCacheEntryToken> ExpectedSnapshot = {};
+};
+
+struct TQueryCachePublication {
+    TQueryCacheRecord Record;
+    bool Inserted = false;
+    bool Evicted = false;
+};
+
+class TQueryCacheView {
 public:
     struct TEntry {
-        TKqpCompileResult::TConstPtr CompileResult;
+        std::variant<TKqpCompileResult::TConstPtr, std::shared_ptr<const TPreCboCacheEntryInfo>> Info;
         TInstant LastTouched;
+        std::optional<ui64> AccessCount = {};
+
+        const TString& GetUid() const {
+            return std::visit([](const auto& info) -> const TString& { return info->Uid; }, Info);
+        }
+        void SerializeTo(NKikimrKqp::TCompileCacheQueryInfo* to) const;
     };
 
     struct TUidComparator {
         bool operator()(const TEntry& a, const TEntry& b) const {
-            return a.CompileResult->Uid < b.CompileResult->Uid;
+            return a.GetUid() < b.GetUid();
         }
     };
 
     struct TUidLowerBoundComparator {
         bool operator()(const TEntry& entry, const TString& uid) const {
-            return entry.CompileResult->Uid < uid;
+            return entry.GetUid() < uid;
         }
     };
 
     struct TUidUpperBoundComparator {
         bool operator()(const TString& uid, const TEntry& entry) const {
-            return uid < entry.CompileResult->Uid;
+            return uid < entry.GetUid();
         }
     };
 
 public:
-    TKqpQueryCacheSnapshot() = default;
+    TQueryCacheView() = default;
     void Clear();
     void Insert(const TString& uid, const TKqpCompileResult::TConstPtr& compileResult, TInstant now);
     void Erase(const TString& uid);
     void Replace(const TString& uid, const TKqpCompileResult::TConstPtr& newResult);
     void Touch(const TString& uid, TInstant now);
-    TVector<TEntry> GetSnapshot() const;
+    TVector<TEntry> ListEntries() const;
     size_t Size() const noexcept { return Entries_.size(); }
     bool Contains(const TString& uid) const { return Index_.contains(uid); }
 private:
@@ -71,73 +189,104 @@ private:
     THashMap<TString, ui32> Index_;
 };
 
-// Cache is shared between query sessions, compile service and kqp proxy.
-// Currently we don't use RW lock, because of cache promotions during lookup:
-// in benchmark both versions (RW spinlock and adaptive W spinlock) show same
-// performance. Might consider RW lock again in future.
+// Node-wide cache of compiled queries, shared by the session actors, the compile service and the
+// KQP proxy. Thread-safe. Two implementations live behind this interface, selected once at node
+// start by the EnableCompileCacheV2 feature flag: TKqpQueryCacheV1 below and the one built on
+// TKqpCache (kqp_query_cache.cpp). The interface exists only for the rollout: once V2 is the
+// default everywhere, V1 and the interface go away and V2 becomes the concrete TKqpQueryCache.
 class TKqpQueryCache: public TThrRefBase {
 public:
     // Opens lazily on first non-warmup access with non-empty pending set,
     // closes once after the duration (no timer, checked on access).
     static constexpr TDuration WarmupObservationWindow = TDuration::Minutes(5);
 
-    TKqpQueryCache(size_t size, TDuration ttl)
+    virtual bool SupportsSnapshots() const { return false; }
+
+    // V2 counts AccessCount itself; for V1 the session counts, as before.
+    virtual bool CountsAccesses() const { return false; }
+
+    virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write = {}) = 0;
+
+    virtual void CountSnapshotAccesses(const TString&, const TQueryCacheEntryToken&, TPlanDeliveries) {}
+
+    // Idempotent; no-op once the window is closed.
+    virtual void MarkWarmupInsert(const TString& uid) = 0;
+
+    virtual void AttachReplayMessage(const TString uid, TString replayMessage) = 0;
+
+    virtual TString ReplayMessageByUid(const TString uid, TDuration timeout) = 0;
+
+    TKqpCompileResult::TConstPtr FindByUid(const TString& uid, bool promote) { return LookupByUid(uid, promote).GetPlan(); }
+    virtual TQueryCacheRecord LookupByUid(const TString& uid, bool promote) = 0;
+
+    TKqpCompileResult::TConstPtr FindByQuery(const TKqpQueryId& query, bool promote) { return LookupByQuery(query, promote).GetPlan(); }
+    virtual TQueryCacheRecord LookupByQuery(const TKqpQueryId& query, bool promote) = 0;
+
+    virtual TQueryCacheRead Lookup(const TQueryCacheLookupKey& key, const TQueryCacheReadOptions& options) = 0;
+
+    virtual bool EraseByUid(const TString& uid) = 0;
+
+    virtual bool EraseIfCurrent(const TString& uid, const TQueryCacheEntryToken& entry) = 0;
+
+    virtual size_t Size() const = 0;
+
+    virtual ui64 Bytes() const = 0;
+
+    virtual TVector<TQueryCacheView::TEntry> ListEntries() const = 0;
+
+    virtual size_t EraseExpiredQueries() = 0;
+
+    virtual void Clear() = 0;
+};
+
+// Cache is shared between query sessions, compile service and kqp proxy.
+// Currently we don't use RW lock, because of cache promotions during lookup:
+// in benchmark both versions (RW spinlock and adaptive W spinlock) show same
+// performance. Might consider RW lock again in future.
+class TKqpQueryCacheV1: public TKqpQueryCache {
+public:
+    TKqpQueryCacheV1(size_t size, TDuration ttl)
         : List(size)
         , Ttl(ttl) {}
 
-    bool Insert(const TKqpCompileResult::TConstPtr& compileResult);
+    TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override;
 
     // Idempotent; no-op once the window is closed.
-    void MarkWarmupInsert(const TString& uid);
+    void MarkWarmupInsert(const TString& uid) override;
 
-    void AttachReplayMessage(const TString uid, TString replayMessage);
+    void AttachReplayMessage(const TString uid, TString replayMessage) override;
 
-    TString ReplayMessageByUid(const TString uid, TDuration timeout);
+    TString ReplayMessageByUid(const TString uid, TDuration timeout) override;
 
-    TKqpCompileResult::TConstPtr FindByUid(const TString& uid, bool promote) {
+    TQueryCacheRecord LookupByUid(const TString& uid, bool promote) override {
         TGuard<TAdaptiveLock> guard(Lock);
         return FindByUidImpl(uid, promote);
     }
 
-    bool Replace(const TKqpCompileResult::TConstPtr& compileResult);
-
-    TKqpCompileResult::TConstPtr FindByQuery(const TKqpQueryId& query, bool promote) {
+    TQueryCacheRecord LookupByQuery(const TKqpQueryId& query, bool promote) override {
         TGuard<TAdaptiveLock> guard(Lock);
         return FindByQueryImpl(query, promote);
     }
 
-    // find by either uid or query.
-    // warmupAttribution defaults to None so new callers don't pollute counters.
-    TKqpCompileResult::TConstPtr Find(
-        const TMaybe<TString>& uid,
-        TMaybe<TKqpQueryId>& query,
-        bool disablePgCompatibility,
-        TKqpTempTablesState::TConstPtr tempTablesState,
-        bool promote,
-        const NACLib::TSID& userSid,
-        TIntrusivePtr<TKqpCounters> counters,
-        TIntrusivePtr<TKqpDbCounters>& dbCounters,
-        const TActorId& sender,
-        const TActorContext& ctx,
-        EWarmupAttributionMode warmupAttribution = EWarmupAttributionMode::None);
+    TQueryCacheRead Lookup(const TQueryCacheLookupKey& key, const TQueryCacheReadOptions& options) override;
 
-    bool EraseByUid(const TString& uid) {
+    bool EraseByUid(const TString& uid) override {
         TGuard<TAdaptiveLock> guard(Lock);
         return EraseByUidImpl(uid);
     }
 
-    bool EraseIfCurrent(const TKqpCompileResult::TConstPtr& compileResult) {
+    bool EraseIfCurrent(const TString& uid, const TQueryCacheEntryToken& entry) override {
         TGuard<TAdaptiveLock> guard(Lock);
-        const auto& uid = compileResult->Uid;
-        return FindByUidImpl(uid, false) == compileResult && EraseByUidImpl(uid);
+        const auto current = FindByUidImpl(uid, false);
+        return current && current == entry.lock() && EraseByUidImpl(uid);
     }
 
-    size_t Size() const {
+    size_t Size() const override {
         TGuard<TAdaptiveLock> guard(Lock);
         return SizeImpl();
     }
 
-    ui64 Bytes() const {
+    ui64 Bytes() const override {
         TGuard<TAdaptiveLock> guard(Lock);
         return BytesImpl();
     }
@@ -146,10 +295,10 @@ public:
         return ByteSize;
     }
 
-    TVector<TKqpQueryCacheSnapshot::TEntry> GetSnapshot() const;
-    size_t EraseExpiredQueries();
+    TVector<TQueryCacheView::TEntry> ListEntries() const override;
+    size_t EraseExpiredQueries() override;
 
-    void Clear();
+    void Clear() override;
 
 private:
     TKqpCompileResult::TConstPtr FindByUidImpl(const TString& uid, bool promote, std::optional<bool> disablePgCompatibility = std::nullopt);
@@ -161,6 +310,7 @@ private:
     }
 
     void EraseQueryIndex(const TKqpCompileResult& compileResult);
+    bool InsertLocked(const TKqpCompileResult::TConstPtr& compileResult);
     void InsertQuery(const TKqpCompileResult::TConstPtr& compileResult);
 
     void DecBytes(ui64 bytes) {
@@ -186,6 +336,8 @@ private:
     using TList = TLRUList<TString, TCacheEntry>;
     using TItem = TList::TItem;
 
+    void ReplaceLocked(TItem& item, const TKqpCompileResult::TConstPtr& compileResult);
+
 private:
     TList List;
     THashSet<TItem, TItem::THash> Index;
@@ -193,7 +345,7 @@ private:
     ui64 ByteSize = 0;
     TDuration Ttl;
 
-    TKqpQueryCacheSnapshot Snapshot;
+    TQueryCacheView CacheView;
     TAdaptiveLock Lock;
 
     // Guarded by Lock (except the two atomics below).
@@ -208,6 +360,7 @@ private:
 
     // Must be called under Lock. May transition open -> closed on expiry.
     bool RefreshWarmupWindowStateImpl();
+    void MarkWarmupInsertLocked(const TString& uid);
 
     bool WarmupAccountingIsNoopFast() const {
         return AtomicGet(WarmupWindowClosedAtomic) || !AtomicGet(WarmupHasPendingAtomic);
@@ -223,17 +376,16 @@ private:
         return RefreshWarmupWindowStateImpl();
     }
 
-    void AccountWarmupHitImpl(
-        const TKqpCompileResult::TConstPtr& compileResult,
-        EWarmupAttributionMode mode,
-        const TIntrusivePtr<TKqpCounters>& counters);
-
-    void AccountWarmupMissImpl(
-        EWarmupAttributionMode mode,
-        const TIntrusivePtr<TKqpCounters>& counters);
 };
 
 using TKqpQueryCachePtr = TIntrusivePtr<TKqpQueryCache>;
+
+TQueryCacheRecord LookupCachedQuery(TKqpQueryCache& cache, const TMaybe<TString>& uid,
+    TMaybe<TKqpQueryId>& query, const TQueryCacheLookupContext& request);
+
+// `compileCacheV2` selects the implementation (the EnableCompileCacheV2 feature flag, read once at
+// node start); `size` is a number of entries, `ttl == Zero` disables expiry.
+TKqpQueryCachePtr CreateKqpQueryCache(bool compileCacheV2, size_t size, TDuration ttl);
 
 bool HasTempTablesNameClashes(
     TKqpCompileResult::TConstPtr compileResult,
@@ -241,7 +393,7 @@ bool HasTempTablesNameClashes(
     bool withSessionId = false);
 
 IActor* CreateKqpCompileService(
-    TKqpQueryCachePtr queryCache,
+    TKqpQueryCachePtr queryCache, bool compileCacheV2,
     const NKikimrConfig::TTableServiceConfig& tableServiceConfig,
     const NKikimrConfig::TQueryServiceConfig& queryServiceConfig,
     const TKqpSettings::TConstPtr& kqpSettings, TIntrusivePtr<TModuleResolverState> moduleResolverState,
@@ -267,7 +419,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     bool collectFullDiagnostics = false,
     std::shared_ptr<NYql::TExprContext> ctx = nullptr,
     NYql::TExprNode::TPtr expr = nullptr,
-    bool usePessimisticLocks = false);
+    bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {});
 
 IActor* CreateKqpCompileRequestActor(const TActorId& owner, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TMaybe<TString>& uid,
     TMaybe<TKqpQueryId>&& query, bool keepInCache, const TInstant& deadline, TKqpDbCountersPtr dbCounters,

@@ -22,7 +22,7 @@ struct TIdTestContext {
         , Tables(MakeIntrusive<TKikimrTablesData>())
         , UserRequestContext(MakeIntrusive<TUserRequestContext>())
         , KqpCtx("ut", Config, QueryCtx, Tables, UserRequestContext)
-        , RboCtx(KqpCtx, ExprCtx, TypeCtx, TypeAnnTransformer, *FuncRegistry)
+        , RboCtx(KqpCtx, ExprCtx, TypeCtx, TypeAnnTransformer, *FuncRegistry, CacheOutput)
     {}
 
     TInfoUnitId Id(TString name = "column") {
@@ -91,6 +91,7 @@ struct TIdTestContext {
     TIntrusivePtr<TKikimrTablesData> Tables;
     TIntrusivePtr<TUserRequestContext> UserRequestContext;
     NOpt::TKqpOptimizeContext KqpCtx;
+    TOptimizerCacheOutput CacheOutput;
     TRBOContext RboCtx;
     TPlanProps Props;
 };

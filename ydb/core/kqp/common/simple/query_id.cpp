@@ -146,6 +146,16 @@ TStringBuf TKqpQueryId::Field(EField field) const {
     return TStringBuf(Key_.data() + begin, ends[field] - begin);
 }
 
+std::optional<TKqpQueryId> TKqpQueryId::WithChangedExecutionSettings(bool usePessimisticLocks, const TKqpEncodedGUC& gucSettings) const {
+    if (Settings_.UsePessimisticLocks == usePessimisticLocks && Field(FieldGUCSettings) == gucSettings.Bytes()) {
+        return std::nullopt;
+    }
+    auto key = *this;
+    key.Settings_.UsePessimisticLocks = usePessimisticLocks;
+    key.BuildKey(Cluster(), Database(), DatabaseId(), UserSid(), gucSettings.Bytes());
+    return key;
+}
+
 void TKqpQueryId::SetUserSid(TStringBuf userSid) {
     if (userSid != UserSid()) {
         BuildKey(Cluster(), Database(), DatabaseId(), userSid, Field(FieldGUCSettings));

@@ -208,14 +208,35 @@ void TDiagnosticStore::Log(TString level, TString message, TInstant at) {
     }
 }
 
-void TDiagnosticStore::Operation(TString id, NJson::TJsonValue value, bool inFlight) {
-    std::lock_guard lock(Mutex);
+void TDiagnosticStore::ReleaseImpact(TOperation& operation) {
+    if (operation.Impact) {
+        const auto it = *operation.Impact;
+        if (--it->second == 0) {
+            ImpactUses.erase(it);
+        }
+        operation.Impact.reset();
+    }
+}
+
+void TDiagnosticStore::Operation(TString id, NJson::TJsonValue value, bool inFlight, const NJson::TJsonValue* impact) {
+    auto serialized = impact ? NJson::WriteJson(*impact, false, true) : TString();
     value["operation_id"] = id;
-    Operations[id] = std::move(value);
-    if (!inFlight) {
+    std::lock_guard lock(Mutex);
+    auto& operation = Operations[id];
+    operation.Details = std::move(value);
+    if (impact) {
+        ReleaseImpact(operation);
+        auto it = ImpactUses.try_emplace(std::move(serialized), 0).first;
+        ++it->second;
+        operation.Impact = it;
+    }
+    if (!inFlight && !operation.Completed) {
+        operation.Completed = true;
         Completed.push_back(std::move(id));
         if (Completed.size() > 1000) {
-            Operations.erase(Completed.front());
+            auto oldest = Operations.find(Completed.front());
+            ReleaseImpact(oldest->second);
+            Operations.erase(oldest);
             Completed.pop_front();
         }
     }
@@ -298,10 +319,24 @@ NJson::TJsonValue TDiagnosticStore::ReadLogs(
     return result;
 }
 
-std::optional<NJson::TJsonValue> TDiagnosticStore::ReadOperation(const TString& id) const {
-    std::lock_guard lock(Mutex);
-    const auto it = Operations.find(id);
-    return it == Operations.end() ? std::nullopt : std::optional(it->second);
+std::optional<NJson::TJsonValue> TDiagnosticStore::ReadOperation(const TString& id, bool includeImpact) const {
+    NJson::TJsonValue details;
+    TString report;
+    {
+        std::lock_guard lock(Mutex);
+        const auto it = Operations.find(id);
+        if (it == Operations.end()) {
+            return {};
+        }
+        details = it->second.Details;
+        if (includeImpact && it->second.Impact) {
+            report = (*it->second.Impact)->first;
+        }
+    }
+    if (!report.empty()) {
+        NJson::ReadJsonTree(report, &details["database_impact"], true);
+    }
+    return details;
 }
 
 const TString& TDiagnosticStore::CaptureLevel() const {

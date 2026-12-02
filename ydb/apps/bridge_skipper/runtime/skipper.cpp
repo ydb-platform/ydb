@@ -50,6 +50,10 @@ NJson::TJsonValue PlanJson(const TPlan& plan) {
 
 namespace {
 
+constexpr auto ControllerTickInterval = TDuration::MilliSeconds(250);
+constexpr auto DatabaseDirectoryPollInterval = TDuration::Seconds(20);
+constexpr auto MaxStorageRetryDelay = TDuration::Minutes(5);
+
 using TSlot = std::pair<TString, EYdbMethod>;
 
 struct TEndpointData {
@@ -204,7 +208,7 @@ private:
         Evaluate(now);
         Publish(now);
         if (!IsStopping() && Options.ScheduleTicks) {
-            Schedule(TDuration::MilliSeconds(250), new TEvSkipper::TEvTick());
+            Schedule(ControllerTickInterval, new TEvSkipper::TEvTick());
         }
     }
 
@@ -536,13 +540,15 @@ private:
         });
     }
 
-    void ScheduleDatabaseRead(EYdbMethod method, TMonotonic now, TDuration interval, TString path = {}) {
+    bool ScheduleDatabaseRead(EYdbMethod method, TMonotonic now, TDuration interval, TString path = {},
+        const TString& afterEndpoint = {})
+    {
         if (now < NextDatabasePoll[method] || DatabaseCalls.contains(method) || !Selection.View
             || now >= Selection.ValidUntil) {
-            return;
+            return false;
         }
         auto& cursor = DatabaseSource[method];
-        auto it = Endpoints.upper_bound(cursor);
+        auto it = Endpoints.upper_bound(afterEndpoint.empty() ? cursor : afterEndpoint);
         for (size_t i = 0; i < Endpoints.size(); ++i, ++it) {
             if (it == Endpoints.end()) {
                 it = Endpoints.begin();
@@ -552,22 +558,27 @@ private:
             }
             TRpcRequest request{it->first, it->second.Snapshot.Pile, ++NextSequence};
             if (!Begin(request, method)) {
-                return;
+                return false;
             }
             DatabaseCalls.insert(method);
             cursor = it->first;
             NextDatabasePoll[method] = now + interval;
             ReadDatabases(std::move(request), method, std::move(path));
-            return;
+            return true;
         }
+        return false;
+    }
+
+    TDuration DatabaseStoragePollInterval() const {
+        return std::min(TDuration::Seconds(5), Options.Config.Timing.EvidenceTtl / 2);
     }
 
     void ScheduleDatabases(TMonotonic now) {
         // The execution-time read owns the next storage observation until it settles.
         if (!DatabaseRecheck) {
-            ScheduleDatabaseRead(EYdbMethod::DatabaseStorage, now, std::min(TDuration::Seconds(5), Options.Config.Timing.EvidenceTtl / 2));
+            ScheduleDatabaseRead(EYdbMethod::DatabaseStorage, now, DatabaseStoragePollInterval());
         }
-        ScheduleDatabaseRead(EYdbMethod::DatabaseList, now, TDuration::Seconds(20));
+        ScheduleDatabaseRead(EYdbMethod::DatabaseList, now, DatabaseDirectoryPollInterval);
         if (OwnerCatalog.empty() || DatabaseCalls.contains(EYdbMethod::DatabaseOwner)) {
             return;
         }
@@ -576,7 +587,9 @@ private:
             it = OwnerCatalog.begin();
         }
         if (!it->second.CheckedAt || now >= it->second.CheckedAt + TDuration::Seconds(30)) {
-            ScheduleDatabaseRead(EYdbMethod::DatabaseOwner, now, TDuration::MilliSeconds(250), it->first);
+            if (!ScheduleDatabaseRead(EYdbMethod::DatabaseOwner, now, ControllerTickInterval, it->first, it->second.FailedEndpoint)) {
+                return;
+            }
         }
         LastDatabasePath = it->first;
     }
@@ -584,8 +597,8 @@ private:
     TDuration DatabaseOwnerTtl() const {
         // Allow one complete sweep, even at the SDK read deadline, plus the
         // interval until the next publication. Small directories retain the one-minute TTL.
-        const auto perOwner = Options.Config.Timing.ReadTimeout + TDuration::MilliSeconds(2500);
-        return std::max(TDuration::Minutes(1), perOwner * OwnerCatalog.size() + TDuration::Seconds(20));
+        const auto perOwner = Options.Config.Timing.ReadTimeout + DatabaseRpcDeadlineSlack + ControllerTickInterval * 2;
+        return std::max(DatabaseDirectoryTtl, perOwner * OwnerCatalog.size() + DatabaseDirectoryPollInterval);
     }
 
     TDatabaseImpact AssessDatabases(const TPlan& plan, EOperationKind kind, TMonotonic now) const {
@@ -614,6 +627,15 @@ private:
                 LastStorageSequence = rpc.Request.Sequence;
                 ++Databases.Revision;
                 Databases.StorageError = error;
+                // An unchanged unfiltered request cannot satisfy a server-side size or scan limit.
+                // Manual execution still makes its own immediate read.
+                if (current && rpc.SdkStatus == NYdb::EStatus::PRECONDITION_FAILED) {
+                    StorageRetryDelay = std::min(MaxStorageRetryDelay, std::max(TDuration::Seconds(10), StorageRetryDelay * 2));
+                    NextDatabasePoll[EYdbMethod::DatabaseStorage] = now + StorageRetryDelay;
+                } else if (StorageRetryDelay) {
+                    StorageRetryDelay = {};
+                    NextDatabasePoll[EYdbMethod::DatabaseStorage] = now + DatabaseStoragePollInterval();
+                }
                 if (error.empty() && result.Storage) {
                     Databases.Storage = std::move(result.Storage);
                 }
@@ -645,6 +667,9 @@ private:
             if (error.empty() && !result.Owner.empty()) {
                 owner->second.ValidUntil = rpc.SentAt + DatabaseOwnerTtl();
                 owner->second.Path = result.Owner;
+            } else {
+                // Start this path's next lookup after its failed endpoint, independently of other paths.
+                owner->second.FailedEndpoint = rpc.Request.Endpoint;
             }
             // Publish a batch on completing a sweep. A list refresh above also
             // publishes progress during long sweeps.
@@ -1139,10 +1164,8 @@ private:
         const auto id = BootId + ":operation:" + ::ToString(sequence);
         operation["affected_databases"] = static_cast<ui64>(affected);
         operation["database_coverage_issue"] = coverage;
-        operation["database_impact"] = std::move(impact);
         operation["operation_id"] = id;
-        Options.Diagnostics->Operation(id, operation, true);
-        operation.EraseValue("database_impact");
+        Options.Diagnostics->Operation(id, operation, true, &impact);
         Options.Diagnostics->History("operation_sent", std::move(operation), LastMutation->SentUtc);
         YDB_LOG_INFO_CTX_COMP(*NActors::TlsActivationContext, SkipperLogComponent, "Mutation sent",
             {"event", "mutation_sent"}, {"invocation_id", sequence},
@@ -1172,14 +1195,13 @@ private:
             {"expected_generation", plan.ExpectedGeneration}, {"endpoint", plan.Endpoint},
             {"status", result.Rpc.Status}, {"outcome", ToString(outcome)}, {"issues", result.Rpc.Issues});
         const auto id = BootId + ":operation:" + ::ToString(sequence);
-        auto operation = Options.Diagnostics->ReadOperation(id).value_or(PlanJson(plan));
+        auto operation = Options.Diagnostics->ReadOperation(id, false).value_or(PlanJson(plan));
         operation["status"] = result.Rpc.Status;
         operation["outcome"] = ToString(outcome);
         operation["issues"] = result.Rpc.Issues;
         operation["finished_at"] = NActors::TActivationContext::Now().ToString();
         operation["may_still_complete"] = outcome == EMutationOutcome::Ambiguous;
         Options.Diagnostics->Operation(id, operation, false);
-        operation.EraseValue("database_impact");
         Options.Diagnostics->History("operation_outcome", std::move(operation), NActors::TActivationContext::Now());
         // An older invocation, or one whose record was resolved, only reports.
         if (!InFlight || InFlight->first != sequence || !Desired.PendingMutation
@@ -1669,6 +1691,7 @@ private:
     };
     std::optional<TDeferredCommand> DatabaseRecheck;
     ui64 LastStorageSequence = 0;
+    TDuration StorageRetryDelay;
     TDatabaseStatus Databases;
     std::map<EYdbMethod, TMonotonic> NextDatabasePoll;
     std::map<EYdbMethod, TString> DatabaseSource;

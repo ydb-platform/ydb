@@ -233,6 +233,28 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "SKIPPER · ready")["rows"].GetArray().size(), 2);
     }
 
+    Y_UNIT_TEST(DatabaseImpactSurvivesCompletionAndEvictionOfAnotherAttempt) {
+        TDiagnosticStore store("boot");
+        NJson::TJsonValue details(NJson::JSON_MAP);
+        NJson::TJsonValue impact(NJson::JSON_MAP);
+        impact["warnings"].AppendValue("/Root/shared");
+        impact["coverage_issue"] = "first diagnostic";
+        store.Operation("first", details, true, &impact);
+        store.Operation("first", details, false);
+        store.Operation("first", details, false);
+        store.Operation("retry", details, true, &impact);
+        impact["coverage_issue"] = "second diagnostic";
+        store.Operation("different", details, true, &impact);
+        for (ui64 n = 0; n < 1000; ++n) {
+            store.Operation(::ToString(n), details, false);
+        }
+        UNIT_ASSERT(!store.ReadOperation("first"));
+        store.Operation("retry", details, false);
+        UNIT_ASSERT(!store.ReadOperation("retry", false)->Has("database_impact"));
+        UNIT_ASSERT_VALUES_EQUAL((*store.ReadOperation("retry"))["database_impact"]["coverage_issue"].GetString(), "first diagnostic");
+        UNIT_ASSERT_VALUES_EQUAL((*store.ReadOperation("different"))["database_impact"]["coverage_issue"].GetString(), "second diagnostic");
+    }
+
     Y_UNIT_TEST(CompletedCapacityNeverEvictsAnInFlightOperation) {
         TDiagnosticStore store("boot");
         store.Operation("inflight", NJson::TJsonValue(NJson::JSON_MAP), true);

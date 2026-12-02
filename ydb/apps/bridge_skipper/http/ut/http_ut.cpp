@@ -202,8 +202,8 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         auto storage = std::make_shared<TDatabaseStorage>();
         storage->Generation = snapshot.Selection.View->Generation;
         storage->SentAt = now;
-        storage->Owners["/Root/shared"][TString("a")] = {"ORDINARY", "NOT_REQUIRED"};
-        storage->Owners["/Root/shared"][TString("b")] = {"BRIDGED", "SYNCED"};
+        storage->Owners["/Root/shared"][TString("a")] = {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired};
+        storage->Owners["/Root/shared"][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
         snapshot.Databases.Storage = storage;
         TDatabaseCatalog catalog;
         catalog["/Root/tenant"] = {TString("/Root/shared"), now, now + TDuration::Minutes(1)};
@@ -223,7 +223,8 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         UNIT_ASSERT_STRING_CONTAINS(page, "data-status=\"BRIDGED\">Bridge</span></td><td>b</td>");
         UNIT_ASSERT_STRING_CONTAINS(page, "data-status=\"SYNCED\">Synchronised</span>");
         UNIT_ASSERT_STRING_CONTAINS(page, "data-status=\"NOT_REQUIRED\">Not required</span>");
-        UNIT_ASSERT_STRING_CONTAINS(page, "<p id=\"database-summary\">2 databases · 2 without full bridge protection");
+        UNIT_ASSERT_STRING_CONTAINS(page, "<span id=\"database-summary\">2 databases · 2 without full bridge protection");
+        UNIT_ASSERT_STRING_CONTAINS(page, "<span id=\"database-observed\"> · Observed <time datetime=\"" + storage->ObservedAt.ToString() + "\">");
         UNIT_ASSERT_VALUES_EQUAL(status["without_full_bridge_protection"].GetUInteger(), 2);
         const auto& tenant = status["databases"].GetArray().back();
         UNIT_ASSERT_VALUES_EQUAL(tenant["path"].GetString(), "/Root/tenant");

@@ -7,6 +7,29 @@
 
 namespace NBridgeSkipper {
 
+namespace {
+
+TString StorageModeName(EStorageMode mode) {
+    switch (mode) {
+        case EStorageMode::Ordinary: return "ORDINARY";
+        case EStorageMode::Bridged: return "BRIDGED";
+        case EStorageMode::Mixed: return "MIXED";
+        default: return "UNKNOWN";
+    }
+}
+
+TString SyncName(ESynchronizationStatus sync) {
+    switch (sync) {
+        case ESynchronizationStatus::Synced: return "SYNCED";
+        case ESynchronizationStatus::Syncing: return "SYNCING";
+        case ESynchronizationStatus::NotRequired: return "NOT_REQUIRED";
+        case ESynchronizationStatus::Pending: return "PENDING";
+        default: return "UNKNOWN";
+    }
+}
+
+} // namespace
+
 TDatabaseDirectory::TDatabaseDirectory(const TDatabaseCatalog& owners)
     : Owners(owners) {
     for (const auto& [path, owner] : Owners) {
@@ -23,7 +46,7 @@ TMonotonic TDatabaseStatus::NextReportExpiry(TMonotonic now, TDuration ttl) cons
         next = Storage->SentAt + ttl;
     }
     if (Catalog) {
-        const auto expires = CatalogSentAt + TDuration::Minutes(1);
+        const auto expires = CatalogSentAt + DatabaseDirectoryTtl;
         if (CatalogError.empty() && now < expires) {
             next = std::min(next, expires);
         }
@@ -64,7 +87,7 @@ std::pair<TString, TString> TDatabaseStatus::CoverageState(
     }
     if (!CatalogError.empty()) {
         gap("DIRECTORY_UNAVAILABLE", CatalogError);
-    } else if (!Catalog || now >= CatalogSentAt + TDuration::Minutes(1)) {
+    } else if (!Catalog || now >= CatalogSentAt + DatabaseDirectoryTtl) {
         gap("DIRECTORY_STALE", "Database directory unavailable or stale");
     }
     if (Storage && Storage->Unattributed) {
@@ -124,10 +147,10 @@ NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonot
                 TJsonValue row(JSON_MAP);
                 row["owner"] = owner;
                 row["pile"] = pile ? TJsonValue(*pile) : TJsonValue(JSON_NULL);
-                row["mode"] = copy.Mode;
-                row["sync"] = copy.Sync;
+                row["mode"] = StorageModeName(copy.Mode);
+                row["sync"] = SyncName(copy.Sync);
                 database["copies"].AppendValue(std::move(row));
-                hasOrdinary |= copy.Mode == "ORDINARY" || copy.Mode == "MIXED";
+                hasOrdinary |= copy.HasOrdinaryPools();
             }
         }
         unprotected += hasOrdinary;
@@ -137,9 +160,6 @@ NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonot
     result["without_full_bridge_protection"] = unprotected;
     TString summary = ::ToString(result["databases"].GetArray().size()) + " databases · "
         + ::ToString(unprotected) + " without full bridge protection";
-    if (Storage) {
-        summary += " · Observed " + Storage->ObservedAt.ToString();
-    }
     const auto& issue = result["coverage_issue"].GetString();
     if (!issue.empty()) {
         summary += " · " + issue;
@@ -192,9 +212,9 @@ TDatabaseImpact TDatabaseStatus::Assess(const TDatabaseCatalog& owners, const TC
         for (const auto& [owner, copies] : entry.Owners) {
             bool bridged = false;
             for (const auto& [pile, copy] : *copies) {
-                if (copy.Mode == "MIXED") {
+                if (copy.Mode == EStorageMode::Mixed) {
                     warn(owner + " has ordinary pools whose availability is not covered by bridge synchronization");
-                } else if (copy.Mode == "ORDINARY") {
+                } else if (copy.Mode == EStorageMode::Ordinary) {
                     if (!pile) {
                         warn(owner + " has ordinary storage with unknown placement");
                     } else if (removed.contains(*pile)) {
@@ -202,15 +222,15 @@ TDatabaseImpact TDatabaseStatus::Assess(const TDatabaseCatalog& owners, const TC
                     } else if (kind == EOperationKind::Switchover || primaryMoves || (target && plan.Update.contains(*target))) {
                         warn(owner + " has ordinary storage on pile [" + *pile + "]; availability after promotion is unverified");
                     }
-                } else if (copy.Mode != "BRIDGED") {
+                } else if (copy.Mode != EStorageMode::Bridged) {
                     warn(owner + " has unknown storage mode");
                 }
-                bridged |= copy.Mode == "BRIDGED" || copy.Mode == "MIXED";
+                bridged |= copy.HasBridgedPools();
             }
             if (bridged) {
                 const auto it = copies->find(target);
-                if (!target || it == copies->end() || it->second.Sync != "SYNCED") {
-                    const TString state = it == copies->end() ? TString("no copy reported") : it->second.Sync;
+                if (!target || it == copies->end() || it->second.Sync != ESynchronizationStatus::Synced) {
+                    const TString state = it == copies->end() ? TString("no copy reported") : SyncName(it->second.Sync);
                     warn(owner + " on the effective primary [" + target.value_or("?") + "]: " + state);
                 }
             }

@@ -617,10 +617,10 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
 
     Y_UNIT_TEST(DatabaseSynchronizationMatchesViewerPrecedence) {
         using namespace NYdb::NBridge;
-        const std::vector<std::pair<TGroupSyncCounts, TString>> cases = {
-            {{}, "NOT_REQUIRED"}, {{.Required = 2, .Synced = 2}, "SYNCED"},
-            {{.Required = 3, .Syncing = 1, .Pending = 1, .Unknown = 1}, "SYNCING"},
-            {{.Required = 2, .Pending = 1, .Unknown = 1}, "UNKNOWN"}, {{.Required = 1, .Pending = 1}, "PENDING"}
+        const std::vector<std::pair<TGroupSyncCounts, ESynchronizationStatus>> cases = {
+            {{}, ESynchronizationStatus::NotRequired}, {{.Required = 2, .Synced = 2}, ESynchronizationStatus::Synced},
+            {{.Required = 3, .Syncing = 1, .Pending = 1, .Unknown = 1}, ESynchronizationStatus::Syncing},
+            {{.Required = 2, .Pending = 1, .Unknown = 1}, ESynchronizationStatus::Unknown}, {{.Required = 1, .Pending = 1}, ESynchronizationStatus::Pending}
         };
         for (const auto& [counts, expected] : cases) {
             TDatabaseSynchronization row;
@@ -631,7 +631,7 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
             const auto result = DecodeDatabaseStorage(TListDatabaseSynchronizationResult(Status(), {row}),
                 Rpc(EYdbMethod::DatabaseStorage), TRedactor(TLoadedCredentials{}));
             UNIT_ASSERT(result.Storage);
-            UNIT_ASSERT_VALUES_EQUAL(result.Storage->Owners.at("/Root/db").at(TString("a")).Sync, expected);
+            UNIT_ASSERT(result.Storage->Owners.at("/Root/db").at(TString("a")).Sync == expected);
         }
     }
 
@@ -661,10 +661,10 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         // Unknown placement and the unnamed pile are distinct copies.
         const auto& ordinary = owners.at("/Root/ordinary");
         UNIT_ASSERT_VALUES_EQUAL(ordinary.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(ordinary.at(std::nullopt).Mode, "ORDINARY");
-        UNIT_ASSERT_VALUES_EQUAL(ordinary.at(TString()).Mode, "ORDINARY");
-        UNIT_ASSERT_VALUES_EQUAL(owners.at("/Root/mixed").at(TString("a")).Mode, "MIXED");
-        UNIT_ASSERT_VALUES_EQUAL(owners.at("/Root/unspecified").at(TString("a")).Mode, "UNKNOWN");
+        UNIT_ASSERT(ordinary.at(std::nullopt).Mode == EStorageMode::Ordinary);
+        UNIT_ASSERT(ordinary.at(TString()).Mode == EStorageMode::Ordinary);
+        UNIT_ASSERT(owners.at("/Root/mixed").at(TString("a")).Mode == EStorageMode::Mixed);
+        UNIT_ASSERT(owners.at("/Root/unspecified").at(TString("a")).Mode == EStorageMode::Unspecified);
 
         const auto duplicate = DecodeDatabaseStorage(TListDatabaseSynchronizationResult(Status(), {
             row("/Root/db", "a", EStorageMode::Bridged),

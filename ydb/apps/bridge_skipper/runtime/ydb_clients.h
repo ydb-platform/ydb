@@ -22,6 +22,8 @@
 
 namespace NBridgeSkipper {
 
+inline constexpr auto DatabaseRpcDeadlineSlack = TDuration::Seconds(2);
+
 // The two GetClusterState variants have independent outstanding-call slots.
 enum class EYdbMethod { PlainState, ConnectivityState, SelfCheck, Update, Inventory, DatabaseStorage, DatabaseRecheck, DatabaseList, DatabaseOwner };
 

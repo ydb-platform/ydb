@@ -1774,6 +1774,8 @@ async function time(browser) {
   const original = await (await fetch(url + '/api/state')).json();
   for (const timezoneId of ['Europe/Belgrade', 'America/New_York', 'UTC']) {
     const data = fixtures(original, 2, true);
+    data.database_revision = 'timezone-fixture';
+    data.database_status.observed_at = '2026-11-01T05:30:00Z';
     const { context, page } = await fixturePage(browser, data, { timezoneId, locale: 'en-GB', viewport: { width: 1280, height: 800 } });
     assert.match(await page.locator('body').innerText(), /expired 10 min ago/i);
     assert.match(await page.locator('body').innerText(), new RegExp(timezoneId.replace('/', '\\/')));
@@ -1781,6 +1783,9 @@ async function time(browser) {
     assert.ok(raw.every(value => /Z$/.test(value)), 'UTC remains canonical in datetime attributes');
     const first = await page.locator('time[datetime="2026-11-01T05:30:00Z"]').first().innerText();
     const second = await page.locator('time[datetime="2026-11-01T06:30:00Z"]').first().innerText();
+    const observed = page.locator('#database-observed time');
+    assert.equal(await observed.getAttribute('datetime'), data.database_status.observed_at);
+    assert.equal(await observed.textContent(), first);
     if (timezoneId === 'America/New_York') {
       assert.match(first, /01:30:00.*GMT-4/);
       assert.match(second, /01:30:00.*GMT-5/);

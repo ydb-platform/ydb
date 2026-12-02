@@ -198,12 +198,12 @@ public:
         if (method == EYdbMethod::DatabaseStorage || method == EYdbMethod::DatabaseRecheck) {
             Launch(std::move(base), std::move(completed), [client, timeout] {
                 return client->Bridge.ListDatabaseSynchronization(NYdb::NBridge::TListDatabaseSynchronizationSettings()
-                    .OperationTimeout(timeout).ClientTimeout(timeout + TDuration::Seconds(2)));
+                    .OperationTimeout(timeout).ClientTimeout(timeout + DatabaseRpcDeadlineSlack));
             }, DecodeDatabaseStorage);
         } else if (method == EYdbMethod::DatabaseList) {
             Launch(std::move(base), std::move(completed), [client, timeout] {
                 return client->Cms.ListDatabases(NYdb::NCms::TListDatabasesSettings()
-                    .OperationTimeout(timeout).ClientTimeout(timeout + TDuration::Seconds(2)));
+                    .OperationTimeout(timeout).ClientTimeout(timeout + DatabaseRpcDeadlineSlack));
             }, [](const auto& reply, TRpcResult rpc, const TRedactor& redactor) {
                 TDatabaseResult result;
                 result.Rpc = std::move(rpc);
@@ -216,7 +216,7 @@ public:
         } else {
             Launch(std::move(base), std::move(completed), [client, timeout, database] {
                 return client->Cms.GetDatabaseStatus(Std(database), NYdb::NCms::TGetDatabaseStatusSettings()
-                    .OperationTimeout(timeout).ClientTimeout(timeout + TDuration::Seconds(2)));
+                    .OperationTimeout(timeout).ClientTimeout(timeout + DatabaseRpcDeadlineSlack));
             }, [database](const auto& reply, TRpcResult rpc, const TRedactor& redactor) {
                 return DecodeDatabaseOwner(reply, std::move(rpc), redactor, database);
             });
@@ -718,23 +718,17 @@ TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchron
             continue;
         }
         TDatabaseCopy copy;
-        using EMode = NYdb::NBridge::EStorageMode;
-        switch (row.StorageMode) {
-            case EMode::Ordinary: copy.Mode = "ORDINARY"; break;
-            case EMode::Bridged: copy.Mode = "BRIDGED"; break;
-            case EMode::Mixed: copy.Mode = "MIXED"; break;
-            default: copy.Mode = "UNKNOWN"; break;
-        }
+        copy.Mode = row.StorageMode;
         const auto& counts = row.Groups;
         // Match the storage controller and Viewer aggregate precedence.
         if (!counts.Required) {
-            copy.Sync = "NOT_REQUIRED";
+            copy.Sync = ESynchronizationStatus::NotRequired;
         } else if (counts.Synced == counts.Required) {
-            copy.Sync = "SYNCED";
+            copy.Sync = ESynchronizationStatus::Synced;
         } else if (counts.Syncing) {
-            copy.Sync = "SYNCING";
+            copy.Sync = ESynchronizationStatus::Syncing;
         } else {
-            copy.Sync = counts.Unknown ? "UNKNOWN" : "PENDING";
+            copy.Sync = counts.Unknown ? ESynchronizationStatus::Unknown : ESynchronizationStatus::Pending;
         }
         auto& copies = storage->Owners[TString(*row.DatabasePath)];
         if (!copies.emplace(row.PileName, std::move(copy)).second) {

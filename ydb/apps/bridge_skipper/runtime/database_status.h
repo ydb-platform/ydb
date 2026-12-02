@@ -1,16 +1,24 @@
 #pragma once
 
 #include <ydb/apps/bridge_skipper/domain/types.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_bridge.h>
 #include <library/cpp/json/json_value.h>
 #include <memory>
 #include <utility>
 
 namespace NBridgeSkipper {
 
+using NYdb::NBridge::EStorageMode;
+using NYdb::NBridge::ESynchronizationStatus;
+
+inline constexpr auto DatabaseDirectoryTtl = TDuration::Minutes(1);
+
 // A missing pile name denotes unknown placement. The empty name is a real pile.
 struct TDatabaseCopy {
-    TString Mode;
-    TString Sync;
+    EStorageMode Mode = EStorageMode::Unspecified;
+    ESynchronizationStatus Sync = ESynchronizationStatus::Unknown;
+    bool HasOrdinaryPools() const { return Mode == EStorageMode::Ordinary || Mode == EStorageMode::Mixed; }
+    bool HasBridgedPools() const { return Mode == EStorageMode::Bridged || Mode == EStorageMode::Mixed; }
     bool operator==(const TDatabaseCopy&) const = default;
 };
 
@@ -29,6 +37,7 @@ struct TDatabaseOwner {
     std::optional<TString> Path;
     TMonotonic CheckedAt;
     TMonotonic ValidUntil;
+    TString FailedEndpoint = {};
 };
 using TDatabaseCatalog = std::map<TString, TDatabaseOwner>;
 

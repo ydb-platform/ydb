@@ -226,7 +226,9 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
     }
 
     Y_UNIT_TEST(NoSectionWithoutMode) {
-        TSchemaSyncEnv env(false);
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(false);
+        TSchemaSyncEnv env(false, flags);
         const auto record = env.Describe();
         UNIT_ASSERT_C(!record.HasSchemaSync(), record.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(CountRows(env, "SchemaSync", "ReplicationId"), 0);

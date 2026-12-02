@@ -53,6 +53,10 @@ private:
     void MakeCountersIfNeeded();
     void SetupCountersLogger();
 
+    std::vector<TReadSessionEvent::TEvent> GetEventsImpl(bool block, std::optional<size_t> maxEventsCount, size_t maxByteSize);
+    std::optional<TReadSessionEvent::TEvent> GetEventImpl(bool block, size_t maxByteSize);
+    void FlushMetrics();
+
     // Shutdown.
     void Abort(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void Abort(EStatus statusCode, const std::string& message);

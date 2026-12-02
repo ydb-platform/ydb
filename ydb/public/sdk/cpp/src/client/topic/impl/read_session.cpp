@@ -150,6 +150,44 @@ NThreading::TFuture<void> TReadSession::WaitEvent() {
 }
 
 std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(bool block, std::optional<size_t> maxEventsCount, size_t maxByteSize) {
+    auto res = GetEventsImpl(block, maxEventsCount, maxByteSize);
+    FlushMetrics();
+    return res;
+}
+
+std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(const TReadSessionGetEventSettings& settings)
+{
+    auto events = GetEventsImpl(settings.Block_, settings.MaxEventsCount_, settings.MaxByteSize_);
+    if (!events.empty() && settings.Tx_) {
+        auto& tx = settings.Tx_->get();
+        CbContext->TryGet()->CollectOffsets(tx, events, Client);
+        for (auto& event : events) {
+            SetReadInTransaction(event);
+        }
+    }
+    FlushMetrics();
+    return events;
+}
+
+std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(bool block, size_t maxByteSize) {
+    auto res = GetEventImpl(block, maxByteSize);
+    FlushMetrics();
+    return res;
+}
+
+std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(const TReadSessionGetEventSettings& settings)
+{
+    auto event = GetEventImpl(settings.Block_, settings.MaxByteSize_);
+    if (event && settings.Tx_) {
+        auto& tx = settings.Tx_->get();
+        CbContext->TryGet()->CollectOffsets(tx, *event, Client);
+        SetReadInTransaction(*event);
+    }
+    FlushMetrics();
+    return event;
+}
+
+std::vector<TReadSessionEvent::TEvent> TReadSession::GetEventsImpl(bool block, std::optional<size_t> maxEventsCount, size_t maxByteSize) {
     auto res = EventsQueue->GetEvents(block, maxEventsCount, maxByteSize);
     if (EventsQueue->IsClosed()) {
         Abort(EStatus::ABORTED, "Aborted");
@@ -160,47 +198,28 @@ std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(bool block, std::
                 CountDeliveredMessages(*data);
             }
         }
-        ReaderMetrics->Flush();
     }
     return res;
 }
 
-std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(const TReadSessionGetEventSettings& settings)
-{
-    auto events = GetEvents(settings.Block_, settings.MaxEventsCount_, settings.MaxByteSize_);
-    if (!events.empty() && settings.Tx_) {
-        auto& tx = settings.Tx_->get();
-        CbContext->TryGet()->CollectOffsets(tx, events, Client);
-        for (auto& event : events) {
-            SetReadInTransaction(event);
-        }
-    }
-    return events;
-}
-
-std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(bool block, size_t maxByteSize) {
+std::optional<TReadSessionEvent::TEvent> TReadSession::GetEventImpl(bool block, size_t maxByteSize) {
     auto res = EventsQueue->GetEvent(block, maxByteSize);
     if (EventsQueue->IsClosed()) {
         Abort(EStatus::ABORTED, "Aborted");
     }
-    if (ReaderMetrics) {
-        if (const auto* data = res ? std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*res) : nullptr) {
+    if (ReaderMetrics && res) {
+        if (const auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*res)) {
             CountDeliveredMessages(*data);
         }
-        ReaderMetrics->Flush();
     }
     return res;
 }
 
-std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(const TReadSessionGetEventSettings& settings)
-{
-    auto event = GetEvent(settings.Block_, settings.MaxByteSize_);
-    if (event && settings.Tx_) {
-        auto& tx = settings.Tx_->get();
-        CbContext->TryGet()->CollectOffsets(tx, *event, Client);
-        SetReadInTransaction(*event);
+// Runs last: a metric backend may close the session from Add.
+void TReadSession::FlushMetrics() {
+    if (ReaderMetrics) {
+        ReaderMetrics->Flush();
     }
-    return event;
 }
 
 bool TReadSession::Close(TDuration timeout) {

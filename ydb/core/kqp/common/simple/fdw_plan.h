@@ -14,8 +14,9 @@ namespace NKikimr::NKqp {
 
 class TFdwGenericPlanKey {
 public:
-    TFdwGenericPlanKey(const TString& queryContext, bool disablePgCompatibility, TString normalizedPlan)
-        : Hash_(MultiHash(queryContext, disablePgCompatibility, normalizedPlan))
+    TFdwGenericPlanKey(const TString& queryContext, bool disablePgCompatibility, ui64 configGeneration, TString normalizedPlan)
+        : Hash_(MultiHash(queryContext, disablePgCompatibility, configGeneration, normalizedPlan))
+        , ConfigGeneration_(configGeneration)
         , QueryContext_(queryContext)
         , DisablePgCompatibility_(disablePgCompatibility)
         , NormalizedPlan_(std::move(normalizedPlan))
@@ -24,12 +25,11 @@ public:
     bool operator==(const TFdwGenericPlanKey&) const = default;
     size_t ByteSize() const { return QueryContext_.size() + NormalizedPlan_.size(); }
 
-    struct THasher {
-        size_t operator()(const TFdwGenericPlanKey& key) const { return key.Hash_; }
-    };
+    size_t GetHash() const noexcept { return Hash_; }
 
 private:
     size_t Hash_;
+    ui64 ConfigGeneration_;
     TString QueryContext_;
     bool DisablePgCompatibility_;
     TString NormalizedPlan_;
@@ -41,6 +41,10 @@ struct TFdwTableSize {
     ui64 Shards = 0;
     TVector<double> ColumnEstimates = {};
 
+    // Called after schema and statistic kinds match. CBO levels 0-2 skip this check.
+    // At higher levels, row count, byte size, shard count and each corresponding column
+    // estimate must be within a factor of two, inclusive. Zero matches only zero.
+    // Column estimates must be finite and non-negative.
     bool Fits(const TFdwTableSize& other) const {
         const auto withinFactorTwo = [](ui64 a, ui64 b) {
             return a < b ? b - a <= a : a - b <= b;
@@ -80,6 +84,7 @@ struct TFdwPlanRequest {
     std::function<void(const TFdwGenericPlan&)> Reject;
     TString QueryContext;
     bool DisablePgCompatibility = false;
+    ui64 ConfigGeneration = 0;
     TString Key;
     TVector<TString> Paths;
     TVector<NYql::TPositionHandle> SourcePositions;
@@ -88,6 +93,11 @@ struct TFdwPlanRequest {
     bool Reused = false;
 };
 
-using TGetFdwPlanRequest = std::function<std::shared_ptr<TFdwPlanRequest>()>;
-
 } // namespace NKikimr::NKqp
+
+template <>
+struct THash<NKikimr::NKqp::TFdwGenericPlanKey> {
+    size_t operator()(const NKikimr::NKqp::TFdwGenericPlanKey& key) const noexcept {
+        return key.GetHash();
+    }
+};

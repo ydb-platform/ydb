@@ -357,9 +357,8 @@ private:
                 auto mode = settings.Mode.Cast();
 
                 auto& query = SessionCtx->Query();
-                if (query.FdwPlanProgram && !key.GetView() && mode.Ref().IsAtom({
-                        "insert_abort", "insert_revert", "upsert", "update", "update_on", "delete", "delete_on"})) {
-                    query.FdwTableKeys.emplace(node.Ref().Child(2)->UniqueId(), key.GetTablePath());
+                if (query.FdwPlanProgram && !key.GetView()) {
+                    RecordFdwTableKey(query, *node.Ref().Child(2), key.GetTablePath());
                 }
 
                 if (mode == "drop" || mode == "drop_if_exists") {

@@ -51,7 +51,7 @@ public:
     };
 
     struct TPrepareSettings: public TExecSettings {
-        TGetFdwPlanRequest GetFdwPlanRequest;
+        std::shared_ptr<TFdwPlanRequest> FdwPlan;
         TMaybe<bool> IsInternalCall;
         TMaybe<bool> ConcurrentResults;
         bool UsePessimisticLocks = false;

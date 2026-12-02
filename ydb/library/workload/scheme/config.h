@@ -7,6 +7,8 @@
 namespace NYdbWorkload::NScheme {
 
 inline constexpr ui32 MAX_IN_FLIGHT_OPERATIONS = 256;
+// Bound per-object preflight state and scheduling queues in the CLI.
+inline constexpr ui32 MAX_WORKLOAD_OBJECTS = 1'000'000;
 
 enum class EObjectType { Table, Topic };
 

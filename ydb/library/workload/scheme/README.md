@@ -82,6 +82,7 @@ Different partition counts per type, `initial_count` and ALTER batch sizes are c
 `path` is relative to the database. Either object group can be omitted.
 `count` and `partitions` are required positive integers in YAML. Batch sizes default to 1.
 `initial_count` ranges from 0 to `count` and defaults to `count`; zero initial counts prepare only the directory.
+The combined table and topic target count cannot exceed 1,000,000 to bound client-side scheduling memory.
 `count` includes existing objects; `run` discovers the actual set independently of `initial_count`.
 Objects are named `<path>/table_<i>` and `<path>/topic_<i>`.
 `init` rejects existing objects it is asked to create.
@@ -98,7 +99,8 @@ A complete existing ALTER batch is dropped first; an absent batch is added first
 Partial batches, indexed tables and incompatible schemas fail validation before mutations start.
 Preparation and validation requests are excluded from load operation counters and `--seconds`.
 
-At the deadline new work is no longer scheduled; outstanding work is allowed to finish.
+At the deadline, interruption or first error, queued calls that have not started are skipped.
+SDK requests already started are allowed to finish; skipped calls are not counted as successful.
 The deadline can leave objects uncreated. A later run with CREATE enabled fills the remaining gaps.
 Each SDK request has a two-minute client timeout. Errors stop new work; uncertain DDL outcomes are not retried.
 Completed changes remain, and timed-out requests can still complete on the server.

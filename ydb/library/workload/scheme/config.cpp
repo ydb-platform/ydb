@@ -10,7 +10,7 @@
 
 #include <algorithm>
 #include <limits>
-#include <utility>
+#include <tuple>
 
 namespace NYdbWorkload::NScheme {
 namespace {
@@ -38,13 +38,14 @@ ui32 Integer(const YAML::Node& node, const TString& name, ui32 minimum = 1) {
     return result;
 }
 
-TGroupConfig ParseGroup(const YAML::Node& node, const TString& name) {
+TGroupConfig ParseGroup(const YAML::Node& node, const TString& name,
+        const std::optional<TString>& count, const std::optional<TString>& partitions) {
     CheckKeys(node, {"count", "initial_count", "partitions", "alter_batch_size"}, name);
     TGroupConfig result;
-    result.Count = Integer(node["count"], name + ".count");
+    result.Count = Integer(count ? YAML::Node(std::string(*count)) : node["count"], name + ".count");
     result.InitialCount = node["initial_count"] ? Integer(node["initial_count"], name + ".initial_count", 0) : result.Count;
     Y_ENSURE(result.InitialCount <= result.Count, name << ".initial_count must not exceed count");
-    result.Partitions = Integer(node["partitions"], name + ".partitions");
+    result.Partitions = Integer(partitions ? YAML::Node(std::string(*partitions)) : node["partitions"], name + ".partitions");
     if (node["alter_batch_size"]) {
         result.AlterBatchSize = Integer(node["alter_batch_size"], name + ".alter_batch_size");
     }
@@ -63,25 +64,10 @@ TConfig ParseConfig(const TString& yaml, const TConfigOverrides& overrides) {
     if (root["operations"]) {
         CheckKeys(root["operations"], {"create", "alter", "describe", "list"}, "operations");
     }
-    for (const auto& [name, count] : {std::pair{"tables", overrides.Tables}, std::pair{"topics", overrides.Topics}}) {
-        if (root[name]) {
-            CheckKeys(root[name], {"count", "initial_count", "partitions", "alter_batch_size"}, name);
-        }
-        if (count) {
-            if (!root[name]) {
-                root[name]["partitions"] = 1;
-            }
-            root[name]["count"] = std::string(*count);
-        }
-        if (overrides.Partitions && root[name]) {
-            root[name]["partitions"] = std::string(*overrides.Partitions);
-        }
-    }
-    if (overrides.Path) {
-        root["path"] = std::string(*overrides.Path);
-    }
+    // Read overrides separately: mutating YAML nodes would also modify their aliases.
+    YAML::Node operations = root["operations"];
     if (overrides.Operations) {
-        YAML::Node operations(YAML::NodeType::Map);
+        operations.reset(YAML::Node(YAML::NodeType::Map));
         for (const auto& part : StringSplitter(*overrides.Operations).Split(',')) {
             const TStringBuf item = part.Token();
             const auto separator = item.find('=');
@@ -91,13 +77,11 @@ TConfig ParseConfig(const TString& yaml, const TConfigOverrides& overrides) {
             Y_ENSURE(!operations[name], "Duplicate operation: " << name);
             operations[name] = std::string(item.substr(separator + 1));
         }
-        root.remove("create_concurrency");
-        root.remove("alter_concurrency");
-        root["operations"] = operations;
     }
     TConfig result;
-    Y_ENSURE(root["path"].IsScalar(), "path must be a relative database path");
-    result.Path = root["path"].Scalar();
+    const auto path = overrides.Path ? YAML::Node(std::string(*overrides.Path)) : root["path"];
+    Y_ENSURE(path.IsScalar(), "path must be a relative database path");
+    result.Path = path.Scalar();
     Y_ENSURE(!result.Path.empty(), "path must not be empty");
     for (const auto& part : StringSplitter(result.Path).Split('/')) {
         const TStringBuf component = part.Token();
@@ -107,8 +91,7 @@ TConfig ParseConfig(const TString& yaml, const TConfigOverrides& overrides) {
                 || c == '_' || c == '-' || c == '.', "Unsupported character in path");
         }
     }
-    if (root["operations"]) {
-        const auto operations = root["operations"];
+    if (operations) {
         CheckKeys(operations, {"create", "alter", "describe", "list"}, "operations");
         result.CreateConcurrency = operations["create"] ? Integer(operations["create"], "operations.create") : 0;
         result.AlterConcurrency = operations["alter"] ? Integer(operations["alter"], "operations.alter") : 0;
@@ -127,12 +110,16 @@ TConfig ParseConfig(const TString& yaml, const TConfigOverrides& overrides) {
         Y_ENSURE(result.TotalConcurrency() <= MAX_IN_FLIGHT_OPERATIONS,
             "create_concurrency + alter_concurrency must not exceed " << MAX_IN_FLIGHT_OPERATIONS);
     }
-    if (root["tables"]) {
-        result.Tables = ParseGroup(root["tables"], "tables");
+    for (const auto& [name, count, group] : {
+            std::tuple{"tables", overrides.Tables, &result.Tables},
+            std::tuple{"topics", overrides.Topics, &result.Topics}}) {
+        if (root[name] || count) {
+            const auto node = root[name] ? root[name] : YAML::Load("{partitions: 1}");
+            *group = ParseGroup(node, name, count, overrides.Partitions);
+        }
     }
-    if (root["topics"]) {
-        result.Topics = ParseGroup(root["topics"], "topics");
-    }
+    Y_ENSURE(result.ObjectCount() <= MAX_WORKLOAD_OBJECTS,
+        "Total table and topic count must not exceed " << MAX_WORKLOAD_OBJECTS);
     Y_ENSURE(result.Tables || result.Topics ||
         (result.ListConcurrency && !result.CreateConcurrency && !result.AlterConcurrency && !result.DescribeConcurrency),
         "At least one of tables or topics is required unless only list is enabled");

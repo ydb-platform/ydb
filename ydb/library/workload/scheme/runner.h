@@ -35,6 +35,7 @@ const char* OperationName(EOperation operation);
 
 class TRunner {
 public:
+    // Called by both the coordinator and worker threads; must be thread-safe.
     using TCancelled = std::function<bool()>;
     TRunner(const TConfig& config, IClient& client, TCancelled cancelled = [] { return false; },
         ui32 threads = DEFAULT_WORKLOAD_THREADS);

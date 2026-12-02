@@ -8,8 +8,10 @@
 #include <util/thread/pool.h>
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <vector>
 
 namespace NYdbWorkload::NScheme {
@@ -18,13 +20,16 @@ namespace {
 
 class TPendingOperations {
 public:
-    explicit TPendingOperations(IThreadPool& pool)
+    TPendingOperations(IThreadPool& pool, const TRunner::TCancelled& cancelled, TMonotonic deadline)
         : Pool_(pool)
+        , Cancelled_(cancelled)
+        , Deadline_(deadline)
     {
         Pending_.reserve(MAX_IN_FLIGHT_OPERATIONS);
     }
 
     ~TPendingOperations() {
+        Stop();
         // The operation may still refer to the caller's client or state.
         for (const auto& operation : Pending_) {
             operation.Future.Wait();
@@ -33,7 +38,28 @@ public:
 
     template <typename TStart>
     void Start(TStart&& start, std::function<void()> complete) {
-        auto future = NThreading::Async(std::forward<TStart>(start), Pool_);
+        auto future = NThreading::Async([this, start = std::forward<TStart>(start)]() mutable {
+            try {
+                // Pool admission is not an SDK request: recheck when a worker starts it.
+                if (Stopped_->load() || Cancelled_() || TMonotonic::Now() >= Deadline_) {
+                    Stop();
+                    return NThreading::MakeFuture(false);
+                }
+                return start().Apply([stopped = Stopped_](const auto& result) {
+                    try {
+                        result.GetValue();
+                    } catch (...) {
+                        // Stop queued calls before the coordinator collects this failure.
+                        stopped->store(true);
+                        throw;
+                    }
+                    return true;
+                });
+            } catch (...) {
+                Stop();
+                throw;
+            }
+        }, Pool_);
         Pending_.push_back({std::move(future), std::move(complete)});
         Pending_.back().Future.Subscribe([changed = Changed_](const auto&) mutable {
             changed.Signal();
@@ -50,8 +76,9 @@ public:
                 return false;
             }
             try {
-                operation.Future.GetValue();
-                operation.Complete();
+                if (operation.Future.GetValue()) {
+                    operation.Complete();
+                }
             } catch (...) {
                 Fail(std::current_exception());
             }
@@ -59,14 +86,19 @@ public:
         });
     }
 
+    void Stop() {
+        Stopped_->store(true);
+    }
+
     void Fail(std::exception_ptr error) {
+        Stop();
         if (!Error_) {
             Error_ = std::move(error);
         }
     }
 
-    bool Failed() const {
-        return bool(Error_);
+    bool Stopped() const {
+        return Stopped_->load();
     }
 
     void Rethrow() const {
@@ -81,11 +113,14 @@ public:
 
 private:
     struct TOperation {
-        NThreading::TFuture<void> Future;
+        NThreading::TFuture<bool> Future;
         std::function<void()> Complete;
     };
 
     IThreadPool& Pool_;
+    const TRunner::TCancelled& Cancelled_;
+    const TMonotonic Deadline_;
+    const std::shared_ptr<std::atomic<bool>> Stopped_ = std::make_shared<std::atomic<bool>>(false);
     TAutoEvent Changed_;
     std::vector<TOperation> Pending_;
     std::exception_ptr Error_;
@@ -94,11 +129,14 @@ private:
 template <typename TSchedule>
 void Execute(IThreadPool& pool, const TRunner::TCancelled& cancelled, TSchedule&& schedule,
         TMonotonic deadline = TMonotonic::Max()) {
-    TPendingOperations pending(pool);
+    TPendingOperations pending(pool, cancelled, deadline);
     for (;;) {
         pending.Collect();
         const auto now = TMonotonic::Now();
-        const bool issuing = !pending.Failed() && !cancelled() && now < deadline;
+        const bool issuing = !pending.Stopped() && !cancelled() && now < deadline;
+        if (!issuing) {
+            pending.Stop();
+        }
         if (issuing) {
             try {
                 if (schedule(pending)) {
@@ -136,6 +174,8 @@ TRunner::TRunner(const TConfig& config, IClient& client, TCancelled cancelled, u
         "--threads must be in [1, " << MAX_WORKLOAD_THREADS << "]");
     Y_ENSURE(Config_.TotalConcurrency() > 0 && Config_.TotalConcurrency() <= MAX_IN_FLIGHT_OPERATIONS,
         "Invalid scheme workload concurrency");
+    Y_ENSURE(Config_.ObjectCount() <= MAX_WORKLOAD_OBJECTS,
+        "Total table and topic count must not exceed " << MAX_WORKLOAD_OBJECTS);
 }
 
 void TRunner::Count(EOperation operation) {

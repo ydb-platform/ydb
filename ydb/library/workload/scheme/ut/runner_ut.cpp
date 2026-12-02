@@ -28,6 +28,11 @@ public:
             BeforeCreate(object);
         }
         std::lock_guard guard(Mutex);
+        if (FailCreateAsync) {
+            auto promise = NThreading::NewPromise<void>();
+            promise.SetException(std::make_exception_ptr(yexception() << "Uncertain CREATE outcome"));
+            return promise.GetFuture();
+        }
         Y_ENSURE(!FailCreate, "Uncertain CREATE outcome");
         Y_ENSURE(!Present.contains(object.Path), "Duplicate create");
         Present[object.Path] = false;
@@ -142,6 +147,7 @@ public:
     ui64 Lists = 0;
     bool FailAlter = false;
     bool FailCreate = false;
+    bool FailCreateAsync = false;
     TString InvalidPath;
     std::function<void(const TObject&)> BeforeCreate;
     std::function<void(const TObject&)> BeforeAlter;
@@ -193,10 +199,14 @@ public:
     ui32 Creates = 0;
     ui32 Alters = 0;
     TManualEvent AllStarted;
+    std::function<void()> BeforeStart;
     NThreading::TPromise<void> Completion = NThreading::NewPromise<void>();
 
 private:
     NThreading::TFuture<void> Start() {
+        if (BeforeStart) {
+            BeforeStart();
+        }
         if (Creates + Alters + Describes + Lists == Expected) {
             AllStarted.Signal();
         }
@@ -496,10 +506,12 @@ Y_UNIT_TEST_SUITE(SchemeWorkloadRunner) {
 
     Y_UNIT_TEST(DeadlineStopsNewWorkAndDrainsCreates) {
         auto config = Config();
-        config.CreateConcurrency = 1;
         TClient client;
+        client.Present[config.Object(0).Path] = false;
         client.BeforeCreate = [](const TObject&) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); };
-        TRunner(config, client).Run(TDuration::MilliSeconds(100));
+        TRunner runner(config, client, [] { return false; }, 1);
+        runner.Run(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(runner.Statistics()[static_cast<size_t>(EOperation::CreateTable)], 1);
         UNIT_ASSERT_VALUES_EQUAL(client.Creates, 1);
         UNIT_ASSERT_VALUES_EQUAL(client.Alters, 0);
         UNIT_ASSERT(client.Busy.empty());
@@ -557,6 +569,71 @@ Y_UNIT_TEST_SUITE(SchemeWorkloadRunner) {
         UNIT_ASSERT_VALUES_EQUAL(client.Creates, 1);
         UNIT_ASSERT_VALUES_EQUAL(client.Alters, 0);
         UNIT_ASSERT(client.Busy.empty());
+    }
+
+    Y_UNIT_TEST(QueuedCreatesAreSkippedAfterFailure) {
+        for (bool init : {false, true}) {
+            for (bool async : {false, true}) {
+                const auto config = Config();
+                TClient client;
+                client.FailCreate = !async;
+                client.FailCreateAsync = async;
+                TRunner runner(config, client, [] { return false; }, 1);
+                UNIT_ASSERT_EXCEPTION_CONTAINS(init ? runner.Init() : runner.Run(TDuration::Seconds(5)),
+                    yexception, "Uncertain CREATE outcome");
+                UNIT_ASSERT_VALUES_EQUAL(client.CreateAttempts, 1);
+                UNIT_ASSERT_VALUES_EQUAL(client.Creates + client.Alters, 0);
+                for (auto counter : runner.Statistics()) {
+                    UNIT_ASSERT_VALUES_EQUAL(counter, 0);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(AsyncFailureStopsQueuedCallsAndDrainsStartedOnes) {
+        const auto config = Config();
+        TDeferredClient client;
+        client.BeforeStart = [&] {
+            if (client.Creates + client.Alters == 2) {
+                client.Completion.SetException(std::make_exception_ptr(yexception() << "Async failure"));
+            }
+        };
+        TRunner runner(config, client, [] { return false; }, 1);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(runner.Run(TDuration::Seconds(5)), yexception, "Async failure");
+        UNIT_ASSERT_VALUES_EQUAL(client.Creates, 1);
+        UNIT_ASSERT_VALUES_EQUAL(client.Alters, 1);
+        for (auto counter : runner.Statistics()) {
+            UNIT_ASSERT_VALUES_EQUAL(counter, 0);
+        }
+    }
+
+    Y_UNIT_TEST(QueuedCreatesAndAltersAreSkippedAfterCancellation) {
+        for (bool init : {false, true}) {
+            const auto config = Config();
+            TClient client;
+            if (!init) {
+                client.Present[config.Object(0).Path] = false;
+            }
+            std::atomic<bool> cancelled = false;
+            client.BeforeCreate = [&](const TObject&) { cancelled = true; };
+            TRunner runner(config, client, [&] { return cancelled.load(); }, 1);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(init ? runner.Init() : runner.Run(TDuration::Seconds(5)),
+                yexception, "interrupted");
+            UNIT_ASSERT_VALUES_EQUAL(client.CreateAttempts, 1);
+            UNIT_ASSERT_VALUES_EQUAL(client.Creates, 1);
+            UNIT_ASSERT_VALUES_EQUAL(client.Alters, 0);
+            UNIT_ASSERT_VALUES_EQUAL(runner.Statistics()[static_cast<size_t>(EOperation::CreateTable)], 1);
+            UNIT_ASSERT_VALUES_EQUAL(runner.Statistics()[static_cast<size_t>(EOperation::AddColumns)], 0);
+        }
+    }
+
+    Y_UNIT_TEST(RejectsExcessiveObjectCountBeforePreparingDirectory) {
+        auto config = Config();
+        config.Tables->Count = MAX_WORKLOAD_OBJECTS;
+        TClient client;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TRunner(config, client), yexception,
+            "Total table and topic count must not exceed 1000000");
+        UNIT_ASSERT_VALUES_EQUAL(client.Directories + client.Inspects + client.Creates, 0);
     }
 
     Y_UNIT_TEST(SingleNewObjectWithLargeConcurrency) {

@@ -166,6 +166,46 @@ topics: {count: 3, partitions: 16, alter_batch_size: 4}
         UNIT_ASSERT_VALUES_EQUAL(config.DescribeConcurrency, 0);
     }
 
+    Y_UNIT_TEST(OptionsDoNotModifyAliasedGroupsOrFields) {
+        const TString yaml = "path: load\ntables: &group {count: &n 5, partitions: *n, initial_count: *n}\ntopics: *group";
+        TConfigOverrides options;
+        options.Tables = "7";
+        auto config = ParseConfig(yaml, options);
+        UNIT_ASSERT_VALUES_EQUAL(config.Tables->Count, 7);
+        UNIT_ASSERT_VALUES_EQUAL(config.Tables->InitialCount, 5);
+        UNIT_ASSERT_VALUES_EQUAL(config.Tables->Partitions, 5);
+        UNIT_ASSERT_VALUES_EQUAL(config.Topics->Count, 5);
+        options.Topics = "9";
+        config = ParseConfig(yaml, options);
+        UNIT_ASSERT_VALUES_EQUAL(config.Tables->Count, 7);
+        UNIT_ASSERT_VALUES_EQUAL(config.Topics->Count, 9);
+        options.Tables.reset();
+        options.Partitions = "2";
+        config = ParseConfig(yaml, options);
+        UNIT_ASSERT_VALUES_EQUAL(config.Tables->Count, 5);
+        UNIT_ASSERT_VALUES_EQUAL(config.Topics->Count, 9);
+        UNIT_ASSERT_VALUES_EQUAL(config.Tables->InitialCount, 5);
+        UNIT_ASSERT_VALUES_EQUAL(config.Topics->InitialCount, 5);
+        UNIT_ASSERT_VALUES_EQUAL(config.Tables->Partitions, 2);
+        UNIT_ASSERT_VALUES_EQUAL(config.Topics->Partitions, 2);
+    }
+
+    Y_UNIT_TEST(RejectsExcessiveTotalObjectCountAfterOverrides) {
+        const TString yaml = "path: load\ntables: {count: 999999, partitions: 1}\ntopics: {count: 1, partitions: 1}";
+        UNIT_ASSERT_VALUES_EQUAL(ParseConfig(yaml).ObjectCount(), MAX_WORKLOAD_OBJECTS);
+        TConfigOverrides options;
+        for (const TString& count : {"2", "1000001", "4294967295"}) {
+            options.Topics = count;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(ParseConfig(yaml, options), yexception,
+                "Total table and topic count must not exceed 1000000");
+        }
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseConfig("path: load\ntables: {count: 4294967295, partitions: 1}"),
+            yexception, "Total table and topic count must not exceed 1000000");
+        options.Tables = "1";
+        options.Topics = "1";
+        UNIT_ASSERT_VALUES_EQUAL(ParseConfig(yaml, options).ObjectCount(), 2);
+    }
+
     Y_UNIT_TEST(RejectsInvalidOptions) {
         TConfigOverrides options;
         for (const TString& operations : {"", "list", "list=", "=1", "list=1,", "list=1,list=2", "drop=1", "list=0", "list=1=2", "list=-1"}) {
@@ -182,7 +222,10 @@ topics: {count: 3, partitions: 16, alter_batch_size: 4}
     }
 
     Y_UNIT_TEST(ObjectCountDoesNotOverflow) {
-        const auto config = ParseConfig("path: load\ntables: {count: 4294967295, partitions: 1}\ntopics: {count: 1, partitions: 1}");
+        TConfig config;
+        config.Path = "load";
+        config.Tables = TGroupConfig{4294967295u, 4294967295u, 1, 1};
+        config.Topics = TGroupConfig{1, 1, 1, 1};
         UNIT_ASSERT_VALUES_EQUAL(config.ObjectCount(), 4294967296ULL);
         UNIT_ASSERT_VALUES_EQUAL(config.InitialObjectCount(), 4294967296ULL);
         UNIT_ASSERT_VALUES_EQUAL(config.Object(4294967295ULL).Path, "load/topic_0");

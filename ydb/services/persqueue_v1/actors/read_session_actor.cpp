@@ -1257,6 +1257,7 @@ bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& c
 
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
     LogSession(ctx);
 =======
     for (const auto& [_, topic] : Topics) {
@@ -1274,6 +1275,9 @@ bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& c
         {"ipaddress", PeerName},
         {"nodeId", ctx.SelfID.NodeId()});
 >>>>>>> a4d01f52ac0 (fix after review)
+=======
+    LogSession(ctx);
+>>>>>>> 9fbf0a793b2 (fix)
 
     ctx.Schedule(TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()), new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
 
@@ -2544,6 +2548,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvents::TEvWakeup::TPtr& e
     }
 }
 
+<<<<<<< HEAD
 template <bool UseMigrationProtocol>
 void TReadSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& ctx) {
     YDB_LOG_INFO_CTX(ctx, "Read session",
@@ -2553,6 +2558,16 @@ void TReadSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& ct
         {"user", Token ? Token->GetUserSID() : "-"},
         {"database", Request->GetDatabaseName().GetOrElse(TString())},
         {"consumerName", ReadWithoutConsumer ? "-" : NPersQueue::ConvertOldConsumerName(ClientId, ctx)},
+=======
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::LogSession(const TActorContext& ctx) {
+    LOG_I("Read session",
+        {"userAgent", UserAgent},
+        {"proto", Protocol == EProtocol::PQv1 ? "v1" : "topic"},
+        {"user", Token ? Token->GetUserSID() : "-"},
+        {"database", Request->GetDatabaseName().GetOrElse(TString())},
+        {"consumerName", ReadWithoutConsumer ? "-" : NPQ::MetricsConsumerName(ClientId)},
+>>>>>>> 9fbf0a793b2 (fix)
         {"ipaddress", PeerName},
         {"nodeId", ctx.SelfID.NodeId()},
         {"durationSec", (ctx.Now() - StartTime).Seconds()});
@@ -2560,8 +2575,13 @@ void TReadSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& ct
     LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);
 }
 
+<<<<<<< HEAD
 template <bool UseMigrationProtocol>
 void TReadSessionActor<UseMigrationProtocol>::RecheckACL(const TActorContext& ctx) {
+=======
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::RecheckACL(const TActorContext& ctx) {
+>>>>>>> 9fbf0a793b2 (fix)
     const auto timeout = TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec());
 
     ctx.Schedule(timeout, new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));

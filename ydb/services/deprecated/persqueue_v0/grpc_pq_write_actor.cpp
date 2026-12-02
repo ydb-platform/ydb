@@ -620,6 +620,7 @@ void TWriteSessionActor::Handle(NPQ::TEvPartitionWriter::TEvInitResult::TPtr& ev
     init->SetTopic(FullConverter->GetClientsideName());
 
 <<<<<<< HEAD
+<<<<<<< HEAD
     LogSession(ctx);
 =======
     YDB_LOG_INFO_CTX(ctx, "Write session initialized",
@@ -632,6 +633,9 @@ void TWriteSessionActor::Handle(NPQ::TEvPartitionWriter::TEvInitResult::TPtr& ev
         {"maxSeqNo", maxSeqNo},
         {"sessionId", OwnerCookie});
 >>>>>>> abc65730fe1 (split clients by balancers)
+=======
+    LogSession(ctx);
+>>>>>>> 9fbf0a793b2 (fix)
 
     Handler->Reply(std::move(response));
 

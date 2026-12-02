@@ -8,6 +8,7 @@
 
 #include <util/stream/str.h>
 #include <util/string/join.h>
+#include <util/generic/algorithm.h>
 
 namespace NKikimr::NMiniKQL {
 
@@ -826,10 +827,16 @@ ui32 TStructType::GetMemberIndex(const TStringBuf& name) const {
 }
 
 TMaybe<ui32> TStructType::FindMemberIndex(const TStringBuf& name) const {
-    for (ui32 i = 0; i < MembersCount_; ++i) {
-        if (Members_[i].first == name) {
-            return i;
-        }
+    if (!MembersCount_) {
+        return {};
+    }
+    const auto* begin = Members_;
+    const auto* end = begin + MembersCount_;
+    const auto* member = LowerBound(begin, end, name, [](const auto& member, TStringBuf name) {
+        return member.first.Str() < name;
+    });
+    if (member != end && member->first == name) {
+        return static_cast<ui32>(member - Members_);
     }
 
     return {};

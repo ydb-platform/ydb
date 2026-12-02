@@ -269,7 +269,9 @@ namespace NKikimr {
         TInstant now = TActivationContext::Now();
 
         if (Controls.EnablePutBatching.Update(now) && partSize < MinHugeBlobInBytes && partSize <= MaxBatchedPutSize &&
-                !BatchedPutIds.contains(ev->Get()->Id)) {
+                !BatchedPutIds.contains(ev->Get()->Id) &&
+                // A restarted cancellable put needs its own watcher when it sends requests to BSQueue.
+                !(ev->Get()->RestartCounter && ev->Get()->ExternalRelevanceWatcher)) {
             NKikimrBlobStorage::EPutHandleClass handleClass = ev->Get()->HandleClass;
             TEvBlobStorage::TEvPut::ETactic tactic = ev->Get()->Tactic;
             const bool reduceInterpileTraffic = ev->Get()->ReduceInterpileTraffic;
@@ -312,7 +314,6 @@ namespace NKikimr {
                         .RestartCounter = ev->Get()->RestartCounter,
                         .TraceId = std::move(ev->TraceId),
                         .Event = ev->Get(),
-                        .ExecutionRelay = ev->Get()->ExecutionRelay,
                         .LatencyQueueKind = kind,
                         .ForceGroupGeneration = ev->Get()->ForceGroupGeneration,
                         .EnableStorageRetroTraceGeneration = static_cast<bool>(Controls.EnableStorageRetroTraceGeneration.Update(now)),
@@ -658,7 +659,6 @@ namespace NKikimr {
                                     .RestartCounter = ev->Get()->RestartCounter,
                                     .TraceId = std::move(ev->TraceId),
                                     .Event = ev->Get(),
-                                    .ExecutionRelay = ev->Get()->ExecutionRelay,
                                     .LatencyQueueKind = kind,
                                     .ForceGroupGeneration = forceGroupGeneration,
                                     .EnableStorageRetroTraceGeneration = static_cast<bool>(Controls.EnableStorageRetroTraceGeneration.Update(now)),
@@ -883,6 +883,9 @@ namespace NKikimr {
                 << " Type# " << type);
             return done(NKikimrProto::RACE, "forced group generation mismatch");
         } else {
+            if (CancelIfIrrelevant()) {
+                return true;
+            }
             Y_DEBUG_ABORT_UNLESS(RestartCounter < 100);
             auto q = RestartQuery(RestartCounter + 1);
             if (q->Type() != TEvBlobStorage::EvBunchOfEvents) {
@@ -895,6 +898,7 @@ namespace NKikimr {
                 Y_DEBUG_ABORT_UNLESS(common);
                 if (common) {
                     common->DataKind = DataKind;
+                    common->IsProxySubrequest = IsProxySubrequest;
                 }
             }
             ++*Mon->NodeMon->RestartHisto[Min<size_t>(Mon->NodeMon->RestartHisto.size() - 1, RestartCounter)];
@@ -1005,16 +1009,6 @@ namespace NKikimr {
     TLogoBlobID TBlobStorageGroupRequestActor::GetBlobId(TEvBlobStorage::TEvVPatchDiff &ev) {
         Y_ABORT_UNLESS(ev.Record.HasPatchedPartBlobId());
         return LogoBlobIDFromLogoBlobID(ev.Record.GetPatchedPartBlobId());
-    }
-
-    void TBlobStorageGroupRequestActor::SendToProxy(std::unique_ptr<IEventBase> event, ui64 cookie, NWilson::TTraceId traceId) {
-        if (ForceGroupGeneration || DataKind != NKikimrBlobStorage::TDataKind::USER) {
-            if (auto *common = dynamic_cast<TEvBlobStorage::TEvRequestCommon*>(event.get())) {
-                common->ForceGroupGeneration = ForceGroupGeneration;
-                common->DataKind = DataKind;
-            }
-        }
-        Send(ProxyActorId, event.release(), 0, cookie, std::move(traceId));
     }
 
     void TBlobStorageGroupRequestActor::SendResponseAndDie(std::unique_ptr<IEventBase>&& ev,

@@ -4,6 +4,8 @@
 #include <ydb/core/kqp/opt/rbo/kqp_olap_expr_inspection.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 
+#include <util/generic/algorithm.h>
+
 #include <algorithm>
 #include <limits>
 
@@ -250,8 +252,15 @@ TIntrusivePtr<TOpRead> TOpRead::FromExpr(TExprNode::TPtr node, TInfoUnitRegistry
     TUnorderedIUs columns;
     columns.Assign(ids);
     const auto storageType = opSource.SourceType().StringValue() == "Row" ? NYql::EStorageType::RowStorage : NYql::EStorageType::ColumnStorage;
-    return MakeIntrusive<TOpRead>(alias, std::move(columns), storageType, opSource.Table().Ptr(),
+    auto read = MakeIntrusive<TOpRead>(alias, std::move(columns), storageType, opSource.Table().Ptr(),
         nullptr, nullptr, std::nullopt, std::nullopt, ESortDir::None, TPhysicalOpProps{}, node->Pos());
+    if (const auto settings = opSource.Settings()) {
+        read->ForcePrimary = TKqpReadTableSettings::Parse(settings.Cast()).ForcePrimary;
+    }
+    if (const auto index = opSource.Index()) {
+        read->ForceIndex = index.Cast().StringValue();
+    }
+    return read;
 }
 
 TOpRead::TOpRead(const TString& alias, TUnorderedIUs columns, const NYql::EStorageType storageType,
@@ -296,6 +305,22 @@ TUnorderedIUs TOpRead::GetRequiredColumns(TExprContext& ctx) const {
         }
     }
     return required;
+}
+
+TUnorderedIUs TOpRead::GetComputedColumns() const {
+    TUnorderedIUs computed;
+    if (!OlapFilterLambda) {
+        return computed;
+    }
+    // A projection which overwrites a stored column reads it too.
+    const auto inspection = NOpt::InspectOlapProcessLambda(OlapFilterLambda);
+    for (const auto id : Columns_) {
+        const auto name = ::ToString(id);
+        if (!inspection.Columns.contains(name) && IsIn(inspection.ProjectionColumns, name)) {
+            computed.Add(id);
+        }
+    }
+    return computed;
 }
 
 TInfoUnitId TMapElement::GetColumnAccess() const {

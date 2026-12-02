@@ -45,6 +45,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
 
     bool IsTopicMutateDisabled(const TActorContext& ctx) const;
     bool IsConsumerOffsetCommitDisabled(const TString& consumerName, const TActorContext& ctx) const;
+    bool IsReplicationOffsetCommitTransaction(const NKikimrPQ::TDataTransaction& txBody) const;
 
     void ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, bool closeSession = false);
 

@@ -78,6 +78,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         }
     };
 
+    enum class EFollowerState : ui8 { Reachable, Unreachable, CheckingRole };
+
     struct TCachedFollower {
         TActorId UserActorId;
         using TFollowerId = TEvStateStorage::TEvInfo::TFollowerIdHolder;
@@ -85,13 +87,12 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         TFollowerId AnnouncedId;
         ui64 CacheEpoch = 0;
         bool InStateStorage = false;
-        bool Unreachable = false;
-        bool CheckingRole = false;
+        EFollowerState State = EFollowerState::Reachable;
         TMonotonic AnnouncedUntil = TMonotonic::Zero();
         TTabletStateWatch Watch;
 
-        void FinishRoleCheck(TAsyncEvent& changed) {
-            if (std::exchange(CheckingRole, false)) {
+        void MarkUnreachable(TAsyncEvent& changed) {
+            if (std::exchange(State, EFollowerState::Unreachable) == EFollowerState::CheckingRole) {
                 changed.NotifyAll();
             }
         }
@@ -106,7 +107,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         }
 
         bool IsSelectable(TMonotonic now) const {
-            return !Unreachable && IsRegistered(now);
+            return State == EFollowerState::Reachable && IsRegistered(now);
         }
     };
 
@@ -197,6 +198,19 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         bool CurrentLeaderProblem : 1 = false;
         bool CurrentLeaderProblemPermanent : 1 = false;
 
+        size_t VerifyingBatches = 0;
+
+        bool CanEvict() const {
+            return !InCache && !VerifyingBatches;
+        }
+
+        void RemoveIfUnused() {
+            if (State == StNormal && CanEvict()) {
+                State = StRemove;
+                Wakeup.NotifyOne();
+            }
+        }
+
         std::unique_ptr<TPendingRequests> Queue;
         TActorId KnownLeader;
         TActorId KnownLeaderTablet;
@@ -205,8 +219,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         TActorId WatchedLeaderTablet;
         // A minority may still name any terminated system actor. When the history
         // fills up, require direct confirmation of every newly reported leader.
-        static constexpr size_t MaxDeadLeaders = 64;
-        TVector<TActorId> DeadLeaders;
+        static constexpr size_t MaxDeadActors = 64;
+        TVector<TActorId> DeadActors;
         bool LeaderNeedsConfirmation = false;
         bool LookupAllowsLeader = false;
         TAsyncEvent RoutesChanged;
@@ -244,10 +258,10 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                     return false;
                 }
                 // The watch disappears along with this route.
-                if (follower.CheckingRole) {
+                if (follower.State == EFollowerState::CheckingRole) {
                     RoutesChanged.NotifyAll();
                 }
-                if (follower.Unreachable && actor != WatchedLeader) {
+                if (follower.State != EFollowerState::Reachable && actor != WatchedLeader) {
                     RememberUnreachable(actor);
                 }
                 return true;
@@ -292,13 +306,12 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 return nullptr;
             }
             auto [route, inserted] = KnownFollowers.try_emplace(actorId);
-            if (inserted) {
-                route->second.Unreachable = !MissingUnreachable || MissingUnreachable->erase(actorId);
+            if (inserted && (!MissingUnreachable || MissingUnreachable->erase(actorId))) {
+                route->second.State = EFollowerState::Unreachable;
             }
             if (userActorId && MissingUnreachable && MissingUnreachable->erase(userActorId)) {
-                route->second.Unreachable = true;
+                route->second.MarkUnreachable(RoutesChanged);
                 route->second.Watch.Scope.Cancel();
-                route->second.FinishRoleCheck(RoutesChanged);
             }
             return &route->second;
         }
@@ -525,8 +538,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 ApplyEntryInfo(entry, *msg);
             }
 
-            if (!entry.InCache) {
-                // This entry was evicted while resolving, stop processing
+            if (entry.CanEvict()) {
+                // All requests for this evicted entry have finished.
                 YDB_LOG_TRACE("Stopped processing evicted entry",
                     {"tabletId", tabletId});
                 break;
@@ -549,7 +562,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             // Wait until the next iteration
             co_await entry.Wakeup.Wait();
 
-            if (!entry.InCache || entry.State == TEntry::StRemove) {
+            if (entry.State == TEntry::StRemove) {
                 YDB_LOG_TRACE("Stopped processing evicted entry",
                     {"tabletId", tabletId});
                 break;
@@ -568,6 +581,13 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 retryNumber = 0;
                 retryDelay = {};
             }
+        }
+
+        // Forced removal and an unavailable State Storage proxy also finish outstanding batches.
+        if (entry.VerifyingBatches) {
+            entry.State = TEntry::StRemove;
+            entry.RoutesChanged.NotifyAll();
+            co_await entry.Wakeup.Wait();
         }
     }
 
@@ -631,8 +651,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             }
             if (!update.Record.HasLeader()) {
                 // Both initial discovery and recovery can miss promotion on an older tablet.
-                follower.Unreachable = true;
-                follower.CheckingRole = true;
+                follower.State = EFollowerState::CheckingRole;
                 Send(actorId, new TEvTabletPipe::TEvConnect(tabletId, SelfId()),
                     IEventHandle::FlagTrackDelivery, watchCookie);
             } else {
@@ -642,8 +661,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
     }
 
     void OnFollowerReachable(TEntry& entry, const TActorId& actorId, TCachedFollower& follower) {
-        follower.CheckingRole = false;
-        if (std::exchange(follower.Unreachable, false)) {
+        if (std::exchange(follower.State, EFollowerState::Reachable) != EFollowerState::Reachable) {
             entry.RoutesChanged.NotifyAll();
             follower.CacheEpoch = ++LastCacheEpoch;
             if (entry.Queue) {
@@ -659,7 +677,9 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         // Eviction during a lookup leaves the entry alive and able to serve requests.
         // Keep watching its routes until the owning entry is destroyed.
         if (!follower.Watch.Scope.HasSinks()) {
-            follower.FinishRoleCheck(entry.RoutesChanged);
+            if (follower.State == EFollowerState::CheckingRole) {
+                follower.MarkUnreachable(entry.RoutesChanged);
+            }
             TabletStateSubscriptionLoop(entry.TabletId, actorId, &follower.Watch.Scope, ETabletRole::Follower);
         }
     }
@@ -720,10 +740,11 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             return;
         }
 
+        // A pipe can report ActorGone after a lookup has already replaced the leader.
         const bool watchedLeader = entry.WatchedLeader == actorId;
-        if (permanent && (watchedLeader || entry.KnownLeader == actorId) && entry.DeadLeaders.size() < TEntry::MaxDeadLeaders &&
-                !IsIn(entry.DeadLeaders, actorId)) {
-            entry.DeadLeaders.push_back(actorId);
+        if (permanent && entry.DeadActors.size() < TEntry::MaxDeadActors &&
+                !IsIn(entry.DeadActors, actorId)) {
+            entry.DeadActors.push_back(actorId);
         }
         if (watchedLeader && permanent) {
             entry.WatchedLeaderTablet = {};
@@ -762,9 +783,11 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         const bool removed = it != entry.KnownFollowers.end();
         if (removed) {
             actorId = it->first;
-            it->second.FinishRoleCheck(entry.RoutesChanged);
+            if (it->second.State == EFollowerState::CheckingRole) {
+                entry.RoutesChanged.NotifyAll();
+            }
             entry.RefreshFollowersOnDemand = true;
-            if (!permanent && it->second.Unreachable) {
+            if (!permanent && it->second.State != EFollowerState::Reachable) {
                 entry.RememberUnreachable(actorId);
             }
             entry.KnownFollowers.erase(it);
@@ -791,8 +814,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                     InvalidateFollower(entry, actorId, true);
                 } else {
                     auto& follower = entry.KnownFollowers.at(actorId);
-                    follower.Unreachable = true;
-                    follower.FinishRoleCheck(entry.RoutesChanged);
+                    follower.MarkUnreachable(entry.RoutesChanged);
                 }
             } else {
                 OnTabletProblem(tabletId, actorId, permanent);
@@ -817,7 +839,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 const auto now = TActivationContext::Monotonic();
                 // Bound background retries by the last positive discovery, even on an idle tablet.
                 if (now >= follower.AnnouncedUntil && (!follower.InStateStorage ||
-                        (follower.Unreachable && now >= entry.LastResolved + TabletResolverFollowerRefreshPeriod))) {
+                        (follower.State != EFollowerState::Reachable && now >= entry.LastResolved + TabletResolverFollowerRefreshPeriod))) {
                     // Stop probing, but retain Unreachable if discovery reports this actor again.
                     // A renewed watch must confirm StateActive before we select it.
                     entry.RefreshFollowersOnDemand = true;
@@ -1007,7 +1029,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         const bool allowFollowers = CanSelectFollower(info.ResFlags);
         if (allowFollowers) {
             for (const auto& [actorId, followerInfo] : entry.KnownFollowers) {
-                if (!followerInfo.IsRegistered(info.Now) || (followerInfo.Unreachable && !followerInfo.CheckingRole)) {
+                if (!followerInfo.IsRegistered(info.Now) || followerInfo.State == EFollowerState::Unreachable) {
                     continue;
                 }
 
@@ -1028,7 +1050,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
                 const auto [isLocal, isLocalDc] = GetFollowerLocality(actorId.NodeId(), selfDc);
                 considerCandidate({actorId, followerInfo.UserActorId, isLocal, isLocalDc, false},
-                    followerInfo.CheckingRole);
+                    followerInfo.State == EFollowerState::CheckingRole);
             }
         }
 
@@ -1092,15 +1114,16 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         return std::make_pair(TActorId(), TActorId());
     }
 
-    bool SendForward(const TActorId& sender, ui64 cookie, const TEntry& entry, TEvTabletResolver::TEvForward* msg,
+    bool SendForward(const TEntry& entry, const TEvTabletResolver::TEvForward::TPtr& ev,
                      bool* needFollowerUpdate = nullptr, bool considerLeader = true, bool* pendingVerification = nullptr) {
+        auto* msg = ev->Get();
         TResolveInfo info(*msg, entry.LastResolved, needFollowerUpdate); // fills needFollowerUpdate in dtor
         const std::pair<TActorId, TActorId> endpoint = SelectForward(entry, info, msg->TabletID, considerLeader);
         if (pendingVerification) {
             *pendingVerification = info.PendingVerification;
         }
         if (endpoint.first) {
-            Send(sender, new TEvTabletResolver::TEvForwardResult(msg->TabletID, endpoint.second, endpoint.first, LastCacheEpoch), 0, cookie);
+            Send(ev->Sender, new TEvTabletResolver::TEvForwardResult(msg->TabletID, endpoint.second, endpoint.first, LastCacheEpoch), 0, ev->Cookie);
             if (!!msg->Ev) {
                 Send(IEventHandle::Forward(std::move(msg->Ev), msg->SelectActor(endpoint.second, endpoint.first)));
             }
@@ -1131,7 +1154,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
     void RetryRequest(TEntry& entry, TPendingRequests::TIterator it) {
         auto& ev = it->Ev;
-        if (SendForward(ev->Sender, ev->Cookie, entry, ev->Get())) {
+        if (SendForward(entry, ev)) {
             entry.Queue->Requests.erase(it);
         } else {
             entry.Queue->Index(it);
@@ -1163,10 +1186,10 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         requests.remove_if([&](auto& request) {
             const auto& ev = request.Ev;
             bool pending = false;
-            if (SendForward(ev->Sender, ev->Cookie, entry, ev->Get(), nullptr, entry.LookupAllowsLeader, &pending)) {
+            if (SendForward(entry, ev, nullptr, entry.LookupAllowsLeader, &pending)) {
                 return true;
             }
-            if (pending && entry.InCache) {
+            if (pending) {
                 return false;
             }
             SendResolveError(ev);
@@ -1175,29 +1198,29 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
     }
 
     void WaitForLookupRoutes(ui64 tabletId, std::list<TPendingRequests::TRequest> requests) {
-        // New requests can start their own lookup. Follow the routes from the latest
-        // reply until this batch's original timeout, or until its entry is destroyed.
+        // A batch keeps the entry and its watches alive even if the cache evicts it.
+        auto& entry = Tablets.at(tabletId);
+        ++entry.VerifyingBatches;
         const bool finished = co_await WithTimeout(RouteVerificationTimeout, [&]() -> async<void> {
-            auto* current = &Tablets.at(tabletId);
-            while (co_await current->RoutesChanged.Wait()) {
-                auto it = Tablets.find(tabletId);
-                if (it == Tablets.end()) {
-                    break;
-                }
-                current = &it->second;
-                DispatchLookupRequests(*current, requests);
+            while (co_await entry.RoutesChanged.Wait() && entry.State != TEntry::StRemove) {
+                DispatchLookupRequests(entry, requests);
                 if (requests.empty()) {
                     break;
                 }
             }
         });
-        if (!finished) {
-            if (auto it = Tablets.find(tabletId); it != Tablets.end()) {
-                DispatchLookupRequests(it->second, requests);
-            }
+        if (!finished && entry.State != TEntry::StRemove) {
+            DispatchLookupRequests(entry, requests);
         }
         for (auto& request : requests) {
             SendResolveError(request.Ev);
+        }
+        if (--entry.VerifyingBatches == 0) {
+            if (entry.State == TEntry::StRemove) {
+                entry.Wakeup.NotifyOne();
+            } else {
+                entry.RemoveIfUnused();
+            }
         }
     }
 
@@ -1227,7 +1250,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         }
 
         // A delayed replica may report a system actor after its watch observed termination.
-        const TActorId leader = IsIn(entry.DeadLeaders, msg.CurrentLeader)
+        const TActorId leader = IsIn(entry.DeadActors, msg.CurrentLeader)
             ? TActorId{} : msg.CurrentLeader;
         const bool allowLeader = msg.Status == NKikimrProto::OK || !msg.Followers.empty();
         if (std::exchange(entry.LookupAllowsLeader, allowLeader) != allowLeader || entry.KnownLeader != leader) {
@@ -1238,7 +1261,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         }
 
         if (!leader || entry.KnownLeader != leader) {
-            entry.LeaderNeedsConfirmation = leader && entry.DeadLeaders.size() == TEntry::MaxDeadLeaders;
+            entry.LeaderNeedsConfirmation = leader && entry.DeadActors.size() == TEntry::MaxDeadActors;
             if (entry.LeaderNeedsConfirmation && leader == entry.WatchedLeader) {
                 entry.LeaderWatch.Scope.Cancel();
             }
@@ -1312,11 +1335,11 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             {"leaderNodeId", entry.KnownLeader},
             {"followerCount", entry.KnownFollowers.size()});
 
-        if (entry.WatchedLeader && !IsIn(entry.DeadLeaders, entry.WatchedLeader) && entry.InCache && !entry.LeaderWatch.Scope.HasSinks()) {
+        if (entry.WatchedLeader && !IsIn(entry.DeadActors, entry.WatchedLeader) && !entry.LeaderWatch.Scope.HasSinks()) {
             TabletStateSubscriptionLoop(entry.TabletId, entry.WatchedLeader, &entry.LeaderWatch.Scope,
                 ETabletRole::Leader, /*watchFollowers=*/true);
         }
-        if (entry.KnownLeader && entry.InCache && entry.KnownLeader != entry.WatchedLeader) {
+        if (entry.KnownLeader && entry.KnownLeader != entry.WatchedLeader) {
             if (!entry.UnconfirmedLeaderWatch) {
                 entry.UnconfirmedLeaderWatch = std::make_unique<TTabletStateWatch>();
             }
@@ -1379,11 +1402,11 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
             for (auto& [actorId, follower] : entry.KnownFollowers) {
                 auto* problemEpoch = NodeProblems.FindPtr(actorId.NodeId());
-                if (problemEpoch && follower.CacheEpoch <= *problemEpoch && !follower.Unreachable) {
+                if (problemEpoch && follower.CacheEpoch <= *problemEpoch && follower.State == EFollowerState::Reachable) {
                     YDB_LOG_DEBUG("Rechecking unreachable follower",
                         {"tabletId", entry.TabletId},
                         {"followerNodeId", actorId});
-                    follower.Unreachable = true;
+                    follower.State = EFollowerState::Unreachable;
                     follower.Watch.Scope.Cancel();
                     WatchFollower(entry, actorId, follower);
                 }
@@ -1408,7 +1431,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         switch (entry.State) {
             case TEntry::StNormal: {
                 bool needUpdate = false;
-                if (!SendForward(ev->Sender, ev->Cookie, entry, msg, &needUpdate)) {
+                if (!SendForward(entry, ev, &needUpdate)) {
                     PushQueue(entry, ev);
                     needUpdate = true;
                 }
@@ -1420,7 +1443,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
             }
             case TEntry::StResolve: {
                 // Try to handle requests even while resolving
-                if (entry.CacheEpoch == 0 || !SendForward(ev->Sender, ev->Cookie, entry, msg)) {
+                if (entry.CacheEpoch == 0 || !SendForward(entry, ev)) {
                     PushQueue(entry, ev);
                 }
                 break;
@@ -1570,10 +1593,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
     void OnEvictEntry(TEntry& entry) {
         entry.InCache = false;
-        if (entry.State == TEntry::StNormal) {
-            entry.State = TEntry::StRemove;
-            entry.Wakeup.NotifyOne();
-        }
+        entry.RemoveIfUnused();
     }
 
 public:

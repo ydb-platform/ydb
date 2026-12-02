@@ -51,7 +51,9 @@ void DoneDuringRemoval(bool keep, bool reboot) {
     if (reboot) {
         env.RebootController();
     }
-    Sleep(TDuration::Seconds(2));
+    Sleep(TDuration::Seconds(3));
+    // The held source stream drop must hold the removal after a reboot too.
+    UNIT_ASSERT(DstExists(env, "/Root/dst/t"));
     env.SetDropStreamLimit(1);
     env.PokeDropStreamQueue();
 

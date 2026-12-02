@@ -304,7 +304,11 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
             && replication->GetDesiredState() == TReplication::EState::Done
             && replication->GetState() != TReplication::EState::Removing)
         {
-            // DONE has no source connection after a restart: leave the source stream behind.
+            YDB_LOG_WARN_CTX(ctx, "Source stream left behind: DONE has no source connection",
+                {"rid", replication->GetId()},
+                {"tid", GetId()},
+                {"srcPath", GetSrcPath()},
+                {"stream", GetStreamName()});
             ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropStreamResult(
                 replication->GetId(), GetId(), NYdb::TStatus(NYdb::EStatus::CLIENT_CANCELLED, {})));
         } else if (!StreamRemover) {

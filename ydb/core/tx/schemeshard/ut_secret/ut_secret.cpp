@@ -186,8 +186,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
             }
             return false;
         }, TDuration::Seconds(5));
-        UNIT_ASSERT(completionLog.Contains("value:"));
-        UNIT_ASSERT(completionLog.Contains("***"));
+        UNIT_ASSERT_C(completionLog.Contains(R"(Value: \"***\")"), completionLog);
         UNIT_ASSERT(!completionLog.Contains("private-test-value"));
     }
 

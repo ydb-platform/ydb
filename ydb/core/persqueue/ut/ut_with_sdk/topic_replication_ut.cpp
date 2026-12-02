@@ -422,10 +422,6 @@ private:
 } // namespace
 
 Y_UNIT_TEST_SUITE(TTopicReplication) {
-<<<<<<< HEAD
-    Y_UNIT_TEST(ReplicaConsumerOffsetCommits) {
-        TTopicReplicationEnv env;
-=======
     Y_UNIT_TEST(ReplicateSchemaWhileWritingReadingAndCommitting) {
         using NYdb::NTopic::ECodec;
         using NYdb::NTopic::TAlterTopicSettings;
@@ -692,12 +688,8 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
         }
     }
 
-    Y_UNIT_TEST(WriteAndCommitAfterDisablingActiveReplicationWithConsumerOffsets) {
-        auto settings = NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings();
-        settings.FeatureFlags.SetEnableDstTopicReplicationDisabled(false);
-        auto factory = std::make_shared<TObservedMirrorReaderFactory>();
-        TTopicReplicationEnv env(false, settings, factory);
->>>>>>> e31c7589d1b (add tests)
+    Y_UNIT_TEST(ReplicaConsumerOffsetCommits) {
+        TTopicReplicationEnv env;
         const TString source = "/Root/active_replication_source";
         const TString destination = "/Root/active_replication_destination";
         env.Create(source, true);

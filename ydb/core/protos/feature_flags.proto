@@ -465,23 +465,6 @@ message TFeatureFlags {
     optional bool EnableTopicReplication = 396 [default = false];
     optional bool ShareShardedMkqlProgram = 399 [default = false];
     optional bool EnableChecksumTable = 402 [default = false];
-<<<<<<< HEAD
-=======
-    // Enable after all nodes support packed S3 mappings and the rollback window has closed.
-    optional bool EnableBlobDepotDataCooling = 403 [default = false];
-    optional bool EnableAsyncReplicationSnapshotProvenance = 404 [default = false];
-    optional bool EnableConsistentVectorIndexBuild = 405 [default = true];
-    optional bool EnableReadSecretRpcHandler = 406 [default = false];
-    optional bool EnableCdcKeyRangePartitioning = 407 [default = false];
-    optional bool EnableDiscoveryLongPolling = 408 [default = false];
-    // Preparation only: unused until the lock-free page cache is integrated.
-    optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
-    optional bool EnableVectorIndexTtl = 410 [default = true];
     // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
-<<<<<<< HEAD
-    optional bool EnableTopicSchemaReplication = 411 [default = false];
->>>>>>> e31c7589d1b (add tests)
-=======
     optional bool EnableTopicSchemaReplication = 412 [default = false];
->>>>>>> 00e38fe3159 (LOGBROKER-10854 Better)
 }

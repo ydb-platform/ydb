@@ -94,15 +94,10 @@ Ydb::Topic::CreateTopicRequest BuildTopicMirrorRequest(const NYdb::NTopic::TTopi
     request.set_partition_read_without_consumer_speed_messages_per_second(source.partition_read_without_consumer_speed_messages_per_second());
 
     request.mutable_attributes()->erase("_ydb_replication_consumer");
-<<<<<<< HEAD
-=======
-    // Source write restrictions must not block writes by the destination mirrorer.
-    request.mutable_attributes()->erase("_write_mode");
     // DescribeTopic exposes federation consumer names as shared/<uuid>, while
     // the controller stores <uuid>. The attribute uses the same public name
     // as the consumer list, so no federation-specific normalization is needed.
     const auto replicationConsumer = source.attributes().find("_ydb_replication_consumer");
->>>>>>> 99c4985ed44 (LOGBROKER-10854 Fix)
     EraseIf(*request.mutable_consumers(), [&](const auto& item) {
         return item.name() == consumer
             || (replicationConsumer != source.attributes().end() && item.name() == replicationConsumer->second);

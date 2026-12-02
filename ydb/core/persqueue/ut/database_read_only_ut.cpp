@@ -1,3 +1,4 @@
+#include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/persqueue/ut/common/pq_ut_common.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/persqueue/common/key.h>
@@ -27,7 +28,8 @@ void Prepare(TTestContext& context, const TTabletPreparationParameters& paramete
             identity->SetAsyncReplication(asyncReplication);
         }
     });
-    PQTabletPrepare(parameters, consumers, context);
+    PQTabletPrepare(parameters, consumers, *context.Runtime, context.TabletId, context.Edge,
+        context.NextPqConfigTxId++, context.NextPqConfigPlanStep++);
 }
 
 NKikimrPQ::TDatabaseReadOnlyResult SetReadOnly(TTestContext& context, ui64 epoch,

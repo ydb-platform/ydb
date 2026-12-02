@@ -4,6 +4,8 @@
 #include <ydb/library/actors/async/timeout.h>
 #include <util/generic/scope.h>
 
+#include <utility>
+
 namespace NKikimr {
 
 namespace NPrivate {
@@ -73,12 +75,31 @@ TAsyncBackoff::TAsyncBackoff(TDuration initialDelay, TDuration maxDelay)
 {
 }
 
-NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestTimeout) {
-    co_return (co_await WaitUntil(NActors::TMonotonic::Max(), requestTimeout)).value();
+TAsyncBackoff::TAdmission::TAdmission(TAsyncBackoff& owner, ui64 version, NActors::TMonotonic deadline) noexcept
+    : Owner(&owner)
+    , Version(version)
+    , Deadline(deadline)
+{}
+
+TAsyncBackoff::TAdmission::TAdmission(TAdmission&& other) noexcept
+    : Owner(std::exchange(other.Owner, nullptr))
+    , Version(other.Version)
+    , Deadline(other.Deadline)
+{}
+
+TAsyncBackoff::TAdmission::~TAdmission() {
+    Y_ABORT_UNLESS(!Owner, "Backoff admission destroyed without reporting an outcome");
 }
 
-NActors::async<std::optional<TAsyncBackoff::TAdmission>> TAsyncBackoff::WaitUntil(
-        NActors::TMonotonic deadline, TDuration requestTimeout) {
+TAsyncBackoff* TAsyncBackoff::TAdmission::Finish() noexcept {
+    auto* owner = std::exchange(Owner, nullptr);
+    Y_ABORT_UNLESS(owner, "Backoff admission already consumed or moved");
+    // On hard mailbox teardown, coroutine scope guards run without an actor
+    // context. Discharge the obligation without accessing the retiring actor.
+    return NActors::TlsActivationContext ? owner : nullptr;
+}
+
+NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestTimeout, NActors::TMonotonic deadline) {
     Y_ABORT_UNLESS(requestTimeout > TDuration::Zero() && requestTimeout != TDuration::Max());
     Y_DEFER {
         // A notified caller may expire or be cancelled before it takes over the timer.
@@ -92,11 +113,11 @@ NActors::async<std::optional<TAsyncBackoff::TAdmission>> TAsyncBackoff::WaitUnti
         co_await NActors::WithAsyncContinuation<void>([](auto resume) { resume.Resume(); });
         const auto now = NActors::TActivationContext::Monotonic();
         if (now >= deadline) {
-            co_return std::nullopt;
+            ythrow TWaitTimeout() << "Backoff admission deadline exceeded";
         }
         const auto budget = Min(requestTimeout, deadline - now);
         if (const auto version = Backoff.TryAcquire(now, budget)) {
-            co_return TAdmission{*version, now + budget};
+            co_return TAdmission(*this, *version, now + budget);
         }
         co_await WaitForChange(deadline);
     }
@@ -144,32 +165,29 @@ NActors::async<void> TAsyncBackoff::WaitForChange(NActors::TMonotonic deadline) 
     }
 }
 
-void TAsyncBackoff::ReleaseUnused(const TAdmission& admission) {
-    if (Backoff.ReleaseUnused(admission.Version)) {
-        TimerChanged.NotifyOne();
+void TAsyncBackoff::TAdmission::ReleaseUnused() noexcept {
+    if (auto* owner = Finish(); owner && owner->Backoff.ReleaseUnused(Version)) {
+        owner->TimerChanged.NotifyOne();
     }
 }
 
-TAsyncBackoff::EUpdate TAsyncBackoff::OnFailure(const TAdmission& admission) {
-    const auto update = Backoff.OnFailure(admission.Version, NActors::TActivationContext::Monotonic());
-    if (update == EUpdate::Applied) {
-        TimerChanged.NotifyOne();
+void TAsyncBackoff::TAdmission::OnError() noexcept {
+    if (auto* owner = Finish()) {
+        const auto update = owner->Backoff.OnFailure(Version, NActors::TActivationContext::Monotonic());
+        if (update == NPrivate::TSharedBackoff::EUpdate::Applied) {
+            owner->TimerChanged.NotifyOne();
+        }
     }
-    return update;
 }
 
-TAsyncBackoff::EUpdate TAsyncBackoff::OnSuccess(const TAdmission& admission) {
-    const auto previousVersion = Backoff.GetVersion();
-    const auto update = Backoff.OnSuccess(admission.Version);
-    if (Backoff.GetVersion() != previousVersion) {
-        TimerChanged.NotifyOne();
-        WakeThrough(NActors::TMonotonic::Max());
+void TAsyncBackoff::TAdmission::OnSuccess() noexcept {
+    if (auto* owner = Finish()) {
+        const auto update = owner->Backoff.OnSuccess(Version);
+        if (update == NPrivate::TSharedBackoff::EUpdate::Applied && owner->Backoff.GetVersion() != Version) {
+            owner->TimerChanged.NotifyOne();
+            owner->WakeThrough(NActors::TMonotonic::Max());
+        }
     }
-    return update;
-}
-
-ui64 TAsyncBackoff::GetVersion() const {
-    return Backoff.GetVersion();
 }
 
 NActors::TMonotonic TAsyncBackoff::GetNextAllowedAt() const {

@@ -30,8 +30,12 @@ std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuratio
     return Version;
 }
 
-bool TSharedBackoff::ReleaseUnused(ui64 version) {
-    if (version != Version || State != EState::ProbeInFlight) {
+bool TSharedBackoff::AcceptsOutcome(ui64 version, NActors::TMonotonic now) const {
+    return version == Version && (State != EState::ProbeInFlight || now < NextAllowedAt);
+}
+
+bool TSharedBackoff::ReleaseUnused(ui64 version, NActors::TMonotonic now) {
+    if (State != EState::ProbeInFlight || !AcceptsOutcome(version, now)) {
         return false;
     }
     State = EState::Cooldown;
@@ -41,7 +45,7 @@ bool TSharedBackoff::ReleaseUnused(ui64 version) {
 }
 
 TSharedBackoff::EUpdate TSharedBackoff::OnFailure(ui64 version, NActors::TMonotonic now) {
-    if (version != Version) {
+    if (!AcceptsOutcome(version, now)) {
         return EUpdate::Stale;
     }
     State = EState::Cooldown;
@@ -50,8 +54,8 @@ TSharedBackoff::EUpdate TSharedBackoff::OnFailure(ui64 version, NActors::TMonoto
     return EUpdate::Applied;
 }
 
-TSharedBackoff::EUpdate TSharedBackoff::OnSuccess(ui64 version) {
-    if (version != Version) {
+TSharedBackoff::EUpdate TSharedBackoff::OnSuccess(ui64 version, NActors::TMonotonic now) {
+    if (!AcceptsOutcome(version, now)) {
         return EUpdate::Stale;
     }
     if (State != EState::Healthy) {
@@ -166,7 +170,7 @@ NActors::async<void> TAsyncBackoff::WaitForChange(NActors::TMonotonic deadline) 
 }
 
 void TAsyncBackoff::TAdmission::ReleaseUnused() noexcept {
-    if (auto* owner = Finish(); owner && owner->Backoff.ReleaseUnused(Version)) {
+    if (auto* owner = Finish(); owner && owner->Backoff.ReleaseUnused(Version, NActors::TActivationContext::Monotonic())) {
         owner->TimerChanged.NotifyOne();
     }
 }
@@ -182,7 +186,7 @@ void TAsyncBackoff::TAdmission::OnError() noexcept {
 
 void TAsyncBackoff::TAdmission::OnSuccess() noexcept {
     if (auto* owner = Finish()) {
-        const auto update = owner->Backoff.OnSuccess(Version);
+        const auto update = owner->Backoff.OnSuccess(Version, NActors::TActivationContext::Monotonic());
         if (update == NPrivate::TSharedBackoff::EUpdate::Applied && owner->Backoff.GetVersion() != Version) {
             owner->TimerChanged.NotifyOne();
             owner->WakeThrough(NActors::TMonotonic::Max());

@@ -24,14 +24,16 @@ public:
                             TDuration maxDelay = TBackoff::DefaultMaxDelay);
     std::optional<ui64> TryAcquire(NActors::TMonotonic now, TDuration reservation);
     // Return an undispatched recovery probe without changing the retry delay sequence.
-    bool ReleaseUnused(ui64 version);
+    bool ReleaseUnused(ui64 version, NActors::TMonotonic now);
     EUpdate OnFailure(ui64 version, NActors::TMonotonic now);
-    EUpdate OnSuccess(ui64 version);
+    EUpdate OnSuccess(ui64 version, NActors::TMonotonic now);
     ui64 GetVersion() const { return Version; }
     NActors::TMonotonic GetNextAllowedAt() const { return NextAllowedAt; }
 
 private:
     enum class EState { Healthy, Cooldown, ProbeInFlight };
+
+    bool AcceptsOutcome(ui64 version, NActors::TMonotonic now) const;
 
     TBackoff Backoff;
     EState State = EState::Healthy;
@@ -79,9 +81,10 @@ public:
     explicit TAsyncBackoff(TDuration initialDelay = TBackoff::DefaultInitialDelay,
                            TDuration maxDelay = TBackoff::DefaultMaxDelay);
 
-    // Healthy requests proceed concurrently. During recovery a single probe
-    // can run until its absolute dispatch deadline. Carry GetDeadline() to the
-    // transport. If the caller's deadline expires before admission, throw TWaitTimeout.
+    // requestTimeout starts at admission. The optional caller deadline caps both
+    // waiting and the RPC. Wait throws TWaitTimeout if that deadline expires first.
+    // Carry GetDeadline() to the transport. A recovery probe loses its reservation
+    // at this instant even if its completion runs before the next waiter.
     NActors::async<TAdmission> Wait(TDuration requestTimeout,
                                     NActors::TMonotonic deadline = NActors::TMonotonic::Max());
     NActors::TMonotonic GetNextAllowedAt() const;

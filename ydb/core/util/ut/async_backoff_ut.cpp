@@ -88,6 +88,28 @@ struct TFixture {
     }
 };
 
+void CheckReplacementAtProbeExpiry(void (TAsyncBackoff::TAdmission::*report)() noexcept) {
+    TFixture f;
+    f.FailNewCall();
+    f.Wait();
+    f.Wait();
+    f.Wait();
+    f.AdvanceTo(f.Backoff.GetNextAllowedAt());
+    UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+    const auto expiry = f.Pending.front().GetDeadline();
+
+    // Deliver the outcome at expiry before dispatching the queued replacement's timer.
+    f.Runtime.AdvanceCurrentTime(expiry - f.Runtime.GetCurrentMonotonicTime());
+    f.Actor.RunSync([&] {
+        UNIT_ASSERT_VALUES_EQUAL(TActivationContext::Monotonic(), expiry);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        (f.Take().*report)();
+    });
+    f.AdvanceTo(expiry);
+    UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
+    UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), expiry + TFixture::RequestTimeout);
+}
+
 #ifdef _unix_
 void AssertAdmissionAborts(void (*use)(TAsyncBackoff::TAdmission&)) {
     const pid_t pid = fork();
@@ -255,6 +277,29 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         f.AdvanceTo(f.Backoff.GetNextAllowedAt());
         UNIT_ASSERT_VALUES_EQUAL(expired, 20);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2);
+    }
+
+    Y_UNIT_TEST(ExpiredProbeErrorCannotDelayItsReplacement) {
+        CheckReplacementAtProbeExpiry(&TAsyncBackoff::TAdmission::OnError);
+    }
+
+    Y_UNIT_TEST(ExpiredProbeSuccessCannotAdmitMultipleReplacements) {
+        CheckReplacementAtProbeExpiry(&TAsyncBackoff::TAdmission::OnSuccess);
+    }
+
+    Y_UNIT_TEST(TimedOutHealthyCallStillStartsCooldown) {
+        TFixture f;
+        f.Wait();
+        const auto expiry = f.Pending.front().GetDeadline();
+        f.AdvanceTo(expiry);
+        f.Actor.RunSync([&] { f.Take().OnError(); });
+
+        const auto due = f.Backoff.GetNextAllowedAt();
+        UNIT_ASSERT_GT(due, expiry);
+        f.Wait();
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        f.AdvanceTo(due);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
     }
 
     Y_UNIT_TEST(ExpiredProbeOutcomesCannotAffectTheNextProbe) {

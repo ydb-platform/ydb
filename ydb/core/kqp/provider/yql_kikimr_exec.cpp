@@ -3227,6 +3227,38 @@ public:
                                             TStringBuilder() << "Unknown changefeed format: " << format));
                                         return SyncError();
                                     }
+                                } else if (name == "compression") {
+                                    auto compression = to_lower(TString(
+                                        setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                                    ));
+
+                                    if (compression == "none") {
+                                        add_changefeed->mutable_compression()->mutable_none();
+                                    } else if (compression == "zstd") {
+                                        add_changefeed->mutable_compression()->mutable_zstd();
+                                    } else {
+                                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                                            TStringBuilder() << "Unknown changefeed compression codec: " << compression));
+                                        return SyncError();
+                                    }
+                                } else if (name == "compression_level") {
+                                    if (!add_changefeed->has_compression()
+                                            || !add_changefeed->compression().has_zstd()) {
+                                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                                            "Changefeed compression level requires ZSTD compression"));
+                                        return SyncError();
+                                    }
+
+                                    auto value = TString(
+                                        setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                                    );
+                                    i32 level;
+                                    if (!TryFromString(value, level)) {
+                                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                                            "Changefeed compression level must be a 32-bit integer"));
+                                        return SyncError();
+                                    }
+                                    add_changefeed->mutable_compression()->mutable_zstd()->set_level(level);
                                 } else if (name == "initial_scan") {
                                     auto value = TString(
                                         setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()

@@ -371,5 +371,5 @@ message TFeatureFlags {
     optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
     // ChooseProxy and ListEndpoints route PQConfig.GoodBalancers clients to even node IDs,
     // and all other clients to odd node IDs.
-    optional bool EnableBalancerNodeSplit = 410 [default = false];
+    optional bool EnableBalancerNodeSplit = 412 [default = false];
 }

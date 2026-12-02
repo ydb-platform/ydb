@@ -26,6 +26,7 @@
 #include <util/charset/utf8.h>
 
 #include <algorithm>
+#include <cstdlib>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PQ_READ_PROXY
 
@@ -891,12 +892,7 @@ void TReadSessionActor::RegisterSession(const TActorId& pipe, const TString& top
 void TReadSessionActor::RegisterSessions(const TActorContext& ctx) {
     InitDone = true;
 
-    YDB_LOG_INFO_CTX(ctx, "Read session initialized",
-        {PQ_LOG_PREFIX},
-        {"database", Database},
-        {"ipaddress", PeerName},
-        {"consumerName", ClientPath},
-        {"nodeId", ctx.SelfID.NodeId()});
+    LogSession(ctx);
 
     for (auto& t : Topics) {
         auto& topic = t.first;
@@ -1918,8 +1914,26 @@ void TReadSessionActor::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const 
 }
 
 
+void TReadSessionActor::LogSession(const TActorContext& ctx) {
+    YDB_LOG_INFO_CTX(ctx, "Read session",
+        {PQ_LOG_PREFIX},
+        {"userAgent", UserAgent},
+        {"proto", "v0"},
+        {"user", Token ? Token->GetUserSID() : "-"},
+        {"database", Database},
+        {"ipaddress", PeerName},
+        {"consumerName", ClientPath},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"durationSec", (ctx.Now() - StartTime).Seconds()});
+
+    LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);
+}
+
 void TReadSessionActor::HandleWakeup(const TActorContext& ctx) {
     ctx.Schedule(Min(CommitInterval, CHECK_ACL_DELAY), new TEvents::TEvWakeup());
+    if (ctx.Now() >= LogSessionDeadline) {
+        LogSession(ctx);
+    }
     MakeCommit(ctx);
     if (!AuthInflight && (ForceACLCheck || (ctx.Now() - LastACLCheckTimestamp > TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()) && RequestNotChecked))) {
         ForceACLCheck = false;

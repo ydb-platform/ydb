@@ -22,6 +22,8 @@ public:
 
     bool IsParentRemovalRequested(const TWorkerId& parent) const;
     bool IsTransitionCompleted(const TWorkerId& parent) const;
+    bool IsSplitParent(const TWorkerId& worker) const;
+    TVector<TWorkerId> GetChildren(const TWorkerId& parent) const;
 
     TVector<TWorkerId> ClearTarget(ui64 replicationId, ui64 targetId);
     void ForgetTransitions(const TVector<TWorkerId>& parents);

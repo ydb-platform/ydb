@@ -154,27 +154,8 @@ ESchemaReportStage GetSchemaReportStage(const NKikimrReplication::TEvSchemaChang
     return ESchemaReportStage::Observed;
 }
 
-} // anonymous namespace
-
-void TController::AddSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& id, NIceDb::TNiceDb& db) const {
-    if (SplitMergeTransitions.IsParentRemovalRequested(id) || SplitMergeTransitions.IsTransitionCompleted(id)) {
-        return;
-    }
-
-    if (const auto worker = Workers.find(id); worker != Workers.end() && worker->second.IsDataEnded()) {
-        const auto& waitingParents = SplitMergeTransitions.GetWaitingParents();
-        if (const auto children = waitingParents.find(id); children != waitingParents.end()) {
-            for (const auto& child : children->second) {
-                AddSchemaBarrierWorker(barrier, child, db);
-            }
-        }
-        return;
-    }
-
-    if (!barrier.ExpectedWorkers.insert(id).second) {
-        return;
-    }
-
+void SaveSchemaBarrierWorker(NIceDb::TNiceDb& db, const TWorkerId& id) {
+    using Schema = TControllerSchema;
     db.Table<Schema::SchemaBarrierWorkers>()
         .Key(id.ReplicationId(), id.TargetId(), id.WorkerId())
         .Update(
@@ -185,8 +166,43 @@ void TController::AddSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerI
             NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(false));
 }
 
-bool TController::CompleteSchemaBarrierCollection(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier,
-        NIceDb::TNiceDb& db, const TActorContext& ctx)
+void DeleteSchemaBarrierWorker(NIceDb::TNiceDb& db, const TWorkerId& id) {
+    using Schema = TControllerSchema;
+    db.Table<Schema::SchemaBarrierWorkers>().Key(id.ReplicationId(), id.TargetId(), id.WorkerId()).Delete();
+}
+
+} // anonymous namespace
+
+bool TController::IsReadingWorker(const TWorkerId& id) const {
+    if (SplitMergeTransitions.IsSplitParent(id)) {
+        return false;
+    }
+
+    const auto worker = Workers.find(id);
+    return worker == Workers.end() || !worker->second.IsDataEnded();
+}
+
+void TController::AddSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& id, NIceDb::TNiceDb& db) const {
+    if (barrier.ExpectedWorkers.insert(id).second) {
+        SaveSchemaBarrierWorker(db, id);
+    }
+}
+
+void TController::ReplaceSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& parent, NIceDb::TNiceDb& db) const {
+    barrier.EraseWorker(parent);
+    DeleteSchemaBarrierWorker(db, parent);
+    for (const auto& child : SplitMergeTransitions.GetChildren(parent)) {
+        if (IsReadingWorker(child)) {
+            AddSchemaBarrierWorker(barrier, child, db);
+        }
+    }
+}
+
+bool TController::CompleteSchemaBarrierCollection(
+        const std::pair<ui64, ui64>& key,
+        TSchemaBarrier& barrier,
+        NIceDb::TNiceDb& db,
+        const TActorContext& ctx)
 {
     if (barrier.Phase != ESchemaBarrierPhase::Collecting || barrier.ExpectedWorkers.empty()
         || barrier.ReportedWorkers.size() != barrier.ExpectedWorkers.size())
@@ -342,6 +358,12 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 }
 
                 Self->AddSchemaBarrierWorker(barrier, workerId, db);
+            }
+
+            for (const auto& workerId : TVector<TWorkerId>(barrier.ExpectedWorkers.begin(), barrier.ExpectedWorkers.end())) {
+                if (!Self->IsReadingWorker(workerId)) {
+                    Self->ReplaceSchemaBarrierWorker(barrier, workerId, db);
+                }
             }
 
             if (barrier.ExpectedWorkers.empty() || !barrier.ExpectedWorkers.contains(id)) {
@@ -1008,14 +1030,12 @@ void TController::RunTxSchemaChangeReport(TEvService::TEvSchemaChangeReport::TPt
 
 class TController::TTxSchemaChangeWorkerDataEnd: public TTxBase {
     const TWorkerId Id;
-    const TVector<TWorkerId> Children;
     bool Collected = false;
 
 public:
-    TTxSchemaChangeWorkerDataEnd(TController* self, const TWorkerId& id, const TVector<TWorkerId>& children)
+    TTxSchemaChangeWorkerDataEnd(TController* self, const TWorkerId& id)
         : TTxBase("TxSchemaChangeWorkerDataEnd", self)
         , Id(id)
-        , Children(children)
     {
     }
 
@@ -1037,14 +1057,9 @@ public:
         }
 
         YDB_LOG_NOTICE_CTX(ctx, "Replace ended worker with its children in schema barrier",
-            {"worker", Id},
-            {"children", Children.size()});
+            {"worker", Id});
         NIceDb::TNiceDb db(txc.DB);
-        for (const auto& child : Children) {
-            Self->AddSchemaBarrierWorker(barrier, child, db);
-        }
-        barrier.EraseWorker(Id);
-        db.Table<Schema::SchemaBarrierWorkers>().Key(Id.ReplicationId(), Id.TargetId(), Id.WorkerId()).Delete();
+        Self->ReplaceSchemaBarrierWorker(barrier, Id, db);
         Collected = Self->CompleteSchemaBarrierCollection(key, barrier, db, ctx);
         return true;
     }
@@ -1056,8 +1071,8 @@ public:
     }
 };
 
-void TController::RunTxSchemaChangeWorkerDataEnd(const TWorkerId& id, const TVector<TWorkerId>& children, const TActorContext& ctx) {
-    Execute(new TTxSchemaChangeWorkerDataEnd(this, id, children), ctx);
+void TController::RunTxSchemaChangeWorkerDataEnd(const TWorkerId& id, const TActorContext& ctx) {
+    Execute(new TTxSchemaChangeWorkerDataEnd(this, id), ctx);
 }
 
 class TController::TTxSchemaChangeDstAlterResult : public TTxBase {

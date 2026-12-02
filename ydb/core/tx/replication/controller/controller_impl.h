@@ -293,7 +293,7 @@ private:
     void RunTxRemoveWorker(const TWorkerId& id, const TActorContext& ctx);
     void RunTxCompleteWorkerSet(TEvPrivate::TEvCompleteWorkerSet::TPtr& ev, const TActorContext& ctx);
     void RunTxSchemaChangeReport(TEvService::TEvSchemaChangeReport::TPtr& ev, const TActorContext& ctx);
-    void RunTxSchemaChangeWorkerDataEnd(const TWorkerId& id, const TVector<TWorkerId>& children, const TActorContext& ctx);
+    void RunTxSchemaChangeWorkerDataEnd(const TWorkerId& id, const TActorContext& ctx);
     void RunTxSchemaChangeDstAlterTxId(TEvPrivate::TEvSchemaChangeDstAlterTxId::TPtr& ev, const TActorContext& ctx);
     void RunTxSchemaChangeDstAlterResult(TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev, const TActorContext& ctx);
     void RunTxResumeDeferredAlter(TEvPrivate::TEvResumeDeferredAlter::TPtr& ev, const TActorContext& ctx);
@@ -304,9 +304,10 @@ private:
     void StopSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key);
     bool HasActiveSchemaBarrier(ui64 replicationId) const;
     bool HasPendingAlter(ui64 replicationId) const;
+    bool IsReadingWorker(const TWorkerId& id) const;
     void AddSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& id, NIceDb::TNiceDb& db) const;
-    bool CompleteSchemaBarrierCollection(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier,
-        NIceDb::TNiceDb& db, const TActorContext& ctx);
+    void ReplaceSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& parent, NIceDb::TNiceDb& db) const;
+    bool CompleteSchemaBarrierCollection(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier, NIceDb::TNiceDb& db, const TActorContext& ctx);
     void StartCollectedSchemaBarrier(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     bool HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const;
     bool HasPendingTargetFlushTxId(const TSchemaBarrier& barrier) const;

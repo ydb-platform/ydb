@@ -112,8 +112,7 @@ public:
             const auto key = std::make_pair(Id.ReplicationId(), Id.TargetId());
             const auto barrier = Self->SchemaBarriers.find(key);
             if (barrier != Self->SchemaBarriers.end() && barrier->second.ExpectedWorkers.contains(Id)) {
-                barrier->second.EraseWorker(Id);
-                db.Table<Schema::SchemaBarrierWorkers>().Key(Id.ReplicationId(), Id.TargetId(), Id.WorkerId()).Delete();
+                Self->ReplaceSchemaBarrierWorker(barrier->second, Id, db);
                 Collected = Self->CompleteSchemaBarrierCollection(key, barrier->second, db, ctx);
             }
         } else {

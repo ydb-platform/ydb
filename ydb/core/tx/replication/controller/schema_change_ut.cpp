@@ -408,6 +408,44 @@ private:
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
 
+class TRunWorkerGate: public TDecorator {
+public:
+    static constexpr ui64 Blocked = 26;
+    static constexpr ui64 Release = 27;
+
+    TRunWorkerGate(THolder<IActor> actor, THashSet<TWorkerId> workers, TActorId notify)
+        : TDecorator(std::move(actor))
+        , Workers(std::move(workers))
+        , Notify(notify)
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+        const bool runningWorker = Blocking && ev->GetTypeRewrite() == TEvService::TEvRunWorker::EventType;
+        if (runningWorker && Workers.contains(TWorkerId::Parse(ev->Get<TEvService::TEvRunWorker>()->Record.GetWorker()))) {
+            Pending.push_back(std::move(ev));
+            ctx.Send(Notify, new TEvents::TEvWakeup(Blocked));
+            return false;
+        }
+
+        if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType && ev->Get<TEvents::TEvWakeup>()->Tag == Release) {
+            Blocking = false;
+            for (auto& pending : Pending) {
+                ctx.Send(pending.Release());
+            }
+            Pending.clear();
+            return false;
+        }
+
+        return true;
+    }
+
+private:
+    const THashSet<TWorkerId> Workers;
+    const TActorId Notify;
+    bool Blocking = true;
+    TVector<TAutoPtr<IEventHandle>> Pending;
+};
+
 class TCompleteWorkerSetGate: public TDecorator {
 public:
     static constexpr ui64 Blocked = 32;
@@ -563,6 +601,15 @@ TActorId InstallWorkerRemovalGate(TTestEnv& env, ui64 controllerId, const TWorke
         controllerId,
         [worker](THolder<IActor> actor, TActorId notify) {
             return new TWorkerRemovalGate(std::move(actor), worker, notify);
+        });
+}
+
+TActorId InstallRunWorkerGate(TTestEnv& env, ui64 controllerId, const THashSet<TWorkerId>& workers) {
+    return InstallControllerGate(
+        env,
+        controllerId,
+        [workers](THolder<IActor> actor, TActorId notify) {
+            return new TRunWorkerGate(std::move(actor), workers, notify);
         });
 }
 
@@ -1001,6 +1048,16 @@ std::optional<bool> ReadStreamSchemaChanges(TTestEnv& env, ui64 controllerId, co
     UNIT_ASSERT_C(row.HasOptional(), result.DebugString());
     const auto& capability = row.GetOptional().GetStruct(0);
     return capability.HasOptional() ? std::make_optional(capability.GetOptional().GetBool()) : std::nullopt;
+}
+
+bool HasSchemaBarrierWorker(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
+    NKikimrMiniKQL::TResult result;
+    const auto status = LocalQuery(env.GetRuntime(), controllerId, Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
+        (return (AsList (SetResult 'Worker (SelectRow 'SchemaBarrierWorkers key '('Reported)))))
+    ))", worker.ReplicationId(), worker.TargetId(), worker.WorkerId()), result);
+    UNIT_ASSERT_VALUES_EQUAL(status, NKikimrProto::OK);
+    return result.GetValue().GetStruct(0).GetOptional().HasOptional();
 }
 
 bool SourceStreamsReady(TTestEnv& env, const TReplicationTestInfo& info, ui32 expectedTargets) {
@@ -5235,9 +5292,9 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         WaitForPaused(env, info);
     }
 
-    Y_UNIT_TEST(GlobalBarrierSnapshotReplacesEndedSplitParentWithChildren) {
+    Y_UNIT_TEST_TWIN(BarrierSnapshotReplacesEndedSplitParentWithChildren, Global) {
         TEnv env;
-        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto info = StartReplication(env, 1, "root@builtin", Global);
         const auto controllerId = info.ControllerId;
 
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
@@ -5253,6 +5310,76 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         }
 
         UNIT_ASSERT(GrabReleasedWorkers(env, 2) == THashSet<TWorkerId>(children.begin(), children.end()));
+        WaitForColumnCount(env, "/Root/replica1", 3);
+    }
+
+    Y_UNIT_TEST_TWIN(BarrierSnapshotIncludesChildrenBeforeTheyRegister, Global) {
+        TEnv env;
+        const auto info = StartReplication(env, 1, "root@builtin", Global);
+        const auto controllerId = info.ControllerId;
+        auto& runtime = env.GetRuntime();
+
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {parent});
+        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, controllerId, parent);
+
+        const TVector<TWorkerId> children{
+            TWorkerId(parent.ReplicationId(), parent.TargetId(), parent.WorkerId() + 10),
+            TWorkerId(parent.ReplicationId(), parent.TargetId(), parent.WorkerId() + 11),
+        };
+        const auto gate = InstallRunWorkerGate(env, controllerId, {children[0], children[1]});
+        SendDataEnd(env, controllerId, parent, children);
+        for (ui32 i = 0; i < children.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
+                TRunWorkerGate::Blocked);
+        }
+
+        const auto schema = MakeSchemaChange();
+        env.SendAsync(controllerId, MakeSchemaChangeReport(sibling, schema));
+        DescribeReplication(env, info);
+        UNIT_ASSERT(!HasSchemaBarrierWorker(env, controllerId, parent));
+        for (const auto& child : children) {
+            UNIT_ASSERT(HasSchemaBarrierWorker(env, controllerId, child));
+        }
+
+        env.SendAsync(gate, new TEvents::TEvWakeup(TRunWorkerGate::Release));
+        THashSet<TWorkerId> pending(children.begin(), children.end());
+        while (!pending.empty()) {
+            const auto started = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+            pending.erase(TWorkerId::Parse(started->Get()->Record.GetWorker()));
+        }
+
+        AttachWorkers(env, controllerId, {children[0], children[1]});
+        for (const auto& child : children) {
+            env.SendAsync(controllerId, MakeSchemaChangeReport(child, schema));
+        }
+
+        UNIT_ASSERT(GrabReleasedWorkers(env, 3) == THashSet<TWorkerId>({sibling, children[0], children[1]}));
+        WaitForColumnCount(env, "/Root/replica1", 3);
+    }
+
+    Y_UNIT_TEST(GlobalBarrierSnapshotReplacesSplitChildWithGrandchildren) {
+        TEnv env;
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto controllerId = info.ControllerId;
+
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {parent});
+
+        const auto children = EndWithChildren(env, controllerId, parent);
+        AttachWorkers(env, controllerId, {children[0], children[1]});
+        const auto grandchildren = EndWithChildren(env, controllerId, children[0]);
+        AttachWorkers(env, controllerId, {grandchildren[0], grandchildren[1]});
+
+        const THashSet<TWorkerId> reading{children[1], grandchildren[0], grandchildren[1]};
+        const auto schema = MakeSchemaChange();
+        for (const auto& worker : reading) {
+            env.SendAsync(controllerId, MakeSchemaChangeReport(worker, schema));
+        }
+
+        UNIT_ASSERT(GrabReleasedWorkers(env, 3) == reading);
         WaitForColumnCount(env, "/Root/replica1", 3);
     }
 

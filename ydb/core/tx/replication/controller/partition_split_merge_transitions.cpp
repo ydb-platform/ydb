@@ -34,6 +34,15 @@ bool TPartitionSplitMergeTransitions::IsTransitionCompleted(const TWorkerId& par
     return HasStatus(parent, EStatus::Completed);
 }
 
+bool TPartitionSplitMergeTransitions::IsSplitParent(const TWorkerId& worker) const {
+    return Statuses.contains(worker);
+}
+
+TVector<TWorkerId> TPartitionSplitMergeTransitions::GetChildren(const TWorkerId& parent) const {
+    const auto it = WaitingParents.find(parent);
+    return it != WaitingParents.end() ? it->second : TVector<TWorkerId>();
+}
+
 TVector<TWorkerId> TPartitionSplitMergeTransitions::ClearTarget(ui64 replicationId, ui64 targetId) {
     TVector<TWorkerId> removedParents;
     EraseNodesIf(Statuses, [&](const auto& item) {

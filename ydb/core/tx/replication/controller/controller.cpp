@@ -795,11 +795,11 @@ void TController::Handle(TEvService::TEvWorkerDataEnd::TPtr& ev, const TActorCon
     for (auto partitionId : record.GetChildPartitionsIds()) {
         children.emplace_back(id.ReplicationId(), id.TargetId(), partitionId);
     }
-    if (!children.empty() && Replications.at(id.ReplicationId())->GetConfig().GetConsistencySettings().HasGlobal()) {
+    if (!children.empty()) {
         SplitMergeTransitions.StartTransition(id, children);
     }
     if (!children.empty() && SchemaBarriers.contains(std::make_pair(id.ReplicationId(), id.TargetId()))) {
-        RunTxSchemaChangeWorkerDataEnd(id, children, ctx);
+        RunTxSchemaChangeWorkerDataEnd(id, ctx);
     }
 
     auto allParentsEnded = AllOf(record.GetAdjacentPartitionsIds(), [&](auto partitionId) {
@@ -838,6 +838,10 @@ void TController::RemoveParentsWithReadyChildren(const TActorContext& ctx) {
 
     TVector<TWorkerId> ready;
     for (const auto& [parent, children] : SplitMergeTransitions.GetWaitingParents()) {
+        const auto replication = Find(parent.ReplicationId());
+        if (!replication || !replication->GetConfig().GetConsistencySettings().HasGlobal()) {
+            continue;
+        }
         if (IsValidWorker(parent) && !RemoveQueue.contains(parent) && AllOf(children, isChildReady)) {
             ready.push_back(parent);
         }

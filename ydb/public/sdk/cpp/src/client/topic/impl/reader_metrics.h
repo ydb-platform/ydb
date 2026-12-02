@@ -41,16 +41,17 @@ public:
         TCounter CommitQueued;
         TCounter CommitAcknowledged;
 
-        void Flush();
-
     private:
         friend class TReaderMetrics;
 
         TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
 
+        void Flush();
+
         std::shared_ptr<NMetrics::IMetricRegistry> Registry;
         NMetrics::TLabels Labels;
-        std::once_flag Registered;
+        std::atomic<bool> Registering = false;
+        std::atomic<bool> Registered = false;
     };
 
     // Returns nullptr unless the driver has a metric registry and the reader has a name.

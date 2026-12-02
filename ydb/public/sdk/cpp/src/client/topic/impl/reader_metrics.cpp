@@ -15,7 +15,12 @@ TReaderMetrics::TTopic::TTopic(std::shared_ptr<NMetrics::IMetricRegistry> regist
 }
 
 void TReaderMetrics::TTopic::Flush() {
-    std::call_once(Registered, [this] {
+    if (!Registered.load(std::memory_order_acquire)) {
+        // Registry code may call back into the reader and flush again: such a flush,
+        // like a concurrent one, keeps its values pending instead of waiting.
+        if (Registering.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
         const auto makeCounter = [this](std::string_view name, std::string_view description) {
             return Registry->Counter(
                 std::string(name), Labels, std::string(description), std::string(NObs::MetricUnit::kMessage));
@@ -28,7 +33,8 @@ void TReaderMetrics::TTopic::Flush() {
             NObs::MetricName::kTopicReaderCommitQueued, NObs::MetricDescription::kTopicReaderCommitQueued);
         CommitAcknowledged.Counter = makeCounter(
             NObs::MetricName::kTopicReaderCommitAcknowledged, NObs::MetricDescription::kTopicReaderCommitAcknowledged);
-    });
+        Registered.store(true, std::memory_order_release);
+    }
 
     for (auto* counter : {&ReceivedMessages, &DeliveredMessages, &CommitQueued, &CommitAcknowledged}) {
         if (const auto count = counter->Pending.exchange(0, std::memory_order_relaxed)) {

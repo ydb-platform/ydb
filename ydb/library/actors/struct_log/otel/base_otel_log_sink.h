@@ -102,6 +102,10 @@ protected:
     const NLog::TSettings* const LogSettings;
 
 private:
+    static ui64 GetLogRecordsCount(const otel_collector_logs_v1::ExportLogsServiceRequest& request);
+    static std::vector<otel_collector_logs_v1::ExportLogsServiceRequest> SplitExportLogsServiceRequest(
+        const otel_collector_logs_v1::ExportLogsServiceRequest& request);
+
     void FillLogRequest(
         const std::vector<TLogMessage>& messages,
         otel_collector_logs_v1::ExportLogsServiceRequest& request,
@@ -118,11 +122,10 @@ private:
         TState State{TState::Sent};
         grpc::ClientContext Context;
         unsigned RequestNum{0};
-        otel_collector_logs_v1::ExportLogsServiceRequest Request;
+        std::vector<otel_collector_logs_v1::ExportLogsServiceRequest> Requests;
         otel_collector_logs_v1::ExportLogsServiceResponse Response;
         std::shared_ptr<grpc::Alarm> RetryAlarm;
         std::optional<TDuration> LastRetryBackoff;
-        ui64 RecordCount{0};
     };
     using TRequestSPtr = std::shared_ptr<TRequest>;
 
@@ -148,6 +151,10 @@ private:
     void ScheduleRetryRequest(TRequestSPtr request, TRetryReason reason);
     void RetryRequest(TRequestSPtr request, bool alarmExpired);
     void RemoveActiveRequest(ui64 requestId);
+    void AdvanceToNextExportRequest(TRequestSPtr request);
+    void SplitCurrentExportRequest(TRequestSPtr request, ui64 partSize);
+    void ResetExportAttempt(TRequestSPtr request);
+    bool CheckRetryCount(TRequestSPtr request, bool advanceToNextOnLimit = true);
     void ScheduleFlush();
     void ProcessLogResponse(TRequestSPtr request, const grpc::Status& status);
 

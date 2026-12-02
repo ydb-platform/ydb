@@ -6,6 +6,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash_set.h>
 #include <util/system/event.h>
 
@@ -183,7 +184,7 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
         TKqpComputeTaskQueue queue([&](const TActorId& worker) {
             wakeups.fetch_add(1);
             events[worker.LocalId() - 1]->Signal();
-        });
+        }, {}, 32);
 
         std::atomic<bool> stop = false;
         TVector<std::thread> workers;
@@ -263,6 +264,31 @@ Y_UNIT_TEST_SUITE(KqpComputeTaskQueue) {
         for (auto& t : workers) {
             t.join();
         }
+    }
+
+    Y_UNIT_TEST(OverflowBeyondRingCapacity) {
+        constexpr size_t RingSize = 8;
+        constexpr ui32 Runs = 64;
+        TKqpComputeTaskQueue queue([](const TActorId&) {}, {}, RingSize);
+
+        TVector<int> order;
+        for (ui32 i = 0; i < Runs; ++i) {
+            queue.Enqueue(MakeRun([&order, i] { order.push_back(i); }));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(queue.Size(), Runs);
+
+        while (auto run = queue.Take(Worker(1))) {
+            run->Execute();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(order.size(), Runs);
+        Sort(order);
+        TVector<int> expected;
+        for (ui32 i = 0; i < Runs; ++i) {
+            expected.push_back(i);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(order, expected);
+        UNIT_ASSERT_VALUES_EQUAL(queue.Size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(queue.ParkedCount(), 1);
     }
 
     Y_UNIT_TEST(OneWorkerRunsManyTasks) {

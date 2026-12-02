@@ -29,9 +29,10 @@ TKqpComputeTaskQueue::TCounters::TCounters(const ::NMonitoring::TDynamicCounterP
     ParkedWorkers = counters->GetCounter("AnonymousCompute/ParkedWorkers", false);
 }
 
-TKqpComputeTaskQueue::TKqpComputeTaskQueue(TWakeupFunc wakeup, TCounters counters)
+TKqpComputeTaskQueue::TKqpComputeTaskQueue(TWakeupFunc wakeup, TCounters counters, size_t ringSize)
     : Wakeup(std::move(wakeup))
     , Counters(std::move(counters))
+    , Items(ringSize)
 {
     Y_ABORT_UNLESS(Wakeup);
 }
@@ -45,7 +46,10 @@ void TKqpComputeTaskQueue::Enqueue(IKqpComputeRunPtr run) {
     Inc(Counters.Enqueued);
     Inc(Counters.QueueSize);
 
-    Items.Enqueue(TItem{std::move(run), TMonotonic::Now()});
+    TItem item{std::move(run), TMonotonic::Now()};
+    if (!Items.Enqueue(std::move(item))) {
+        Overflow.Enqueue(std::move(item));
+    }
     if (Tokens.fetch_add(1) >= 0) {
         return;
     }
@@ -75,10 +79,14 @@ bool TKqpComputeTaskQueue::ClaimToken(const NActors::TActorId& worker) {
     return false;
 }
 
+bool TKqpComputeTaskQueue::TryPop(TItem& item) {
+    return Items.Dequeue(item) || Overflow.Dequeue(&item);
+}
+
 IKqpComputeRunPtr TKqpComputeTaskQueue::Take(const NActors::TActorId& worker) {
     while (ClaimToken(worker)) {
         TItem item;
-        while (!Items.Dequeue(&item)) {
+        while (!TryPop(item)) {
             SpinLockPause();
         }
 

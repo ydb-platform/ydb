@@ -2,6 +2,7 @@
 
 #include <ydb/library/actors/core/actorid.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
+#include <library/cpp/threading/bounded_queue/bounded_queue.h>
 #include <library/cpp/time_provider/monotonic.h>
 
 #include <util/thread/lfqueue.h>
@@ -35,6 +36,8 @@ using IKqpComputeRunPtr = std::shared_ptr<IKqpComputeRun>;
 
 class TKqpComputeTaskQueue {
 public:
+    static constexpr size_t DefaultRingSize = 4096;
+
     using TWakeupFunc = std::function<void(const NActors::TActorId& worker)>;
 
     struct TCounters {
@@ -49,7 +52,7 @@ public:
         explicit TCounters(const ::NMonitoring::TDynamicCounterPtr& counters);
     };
 
-    explicit TKqpComputeTaskQueue(TWakeupFunc wakeup, TCounters counters = {});
+    explicit TKqpComputeTaskQueue(TWakeupFunc wakeup, TCounters counters = {}, size_t ringSize = DefaultRingSize);
 
     void Enqueue(IKqpComputeRunPtr run);
 
@@ -67,11 +70,13 @@ private:
     };
 
     bool ClaimToken(const NActors::TActorId& worker);
+    bool TryPop(TItem& item);
 
     const TWakeupFunc Wakeup;
     const TCounters Counters;
 
-    TLockFreeQueue<TItem> Items;
+    NThreading::TBoundedQueue<TItem> Items;
+    TLockFreeQueue<TItem> Overflow;
     TLockFreeQueue<NActors::TActorId> Waiters;
     std::atomic<i64> Tokens = 0;
     std::atomic<i64> HandedOff = 0;

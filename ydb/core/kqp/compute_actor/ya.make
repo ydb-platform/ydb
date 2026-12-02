@@ -21,6 +21,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/threading/bounded_queue
     ydb/core/actorlib_impl
     ydb/core/base
     ydb/core/kqp/common/events

@@ -48,6 +48,6 @@ message TSchemeShardConfig {
     // maximum recent index build operations to maintain (older ones are removed)
     optional uint32 MaxStoredIndexBuilds = 11 [default = 1000];
 
-    // Maximum wait for initial HNSW graph construction. On expiry, use scan fallback.
+    // Maximum wait for each HNSW readiness phase. On expiry, use scan fallback.
     optional uint32 HnswIndexBuildWaitTimeoutSeconds = 12 [default = 7200];
 }

@@ -3109,6 +3109,11 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
         State->NextRequestId++;
         resp->Record.SetRequestId(reqId);
 
+        // Only pending actions or a granted permission need the eviction marker.
+        if (!scheduled.Request.ActionsSize() && !resp->Record.PermissionsSize()) {
+            scheduled.Request.ClearEvictVDisks();
+        }
+
         TAutoPtr<TRequestInfo> copy;
         if (scheduled.Request.ActionsSize() || scheduled.Request.GetEvictVDisks()) {
             scheduled.Owner = user;

@@ -19,7 +19,6 @@
 
 #include <algorithm>
 #include <array>
-#include <numeric>
 #include <type_traits>
 
 namespace NKikimr::NTableDigest {
@@ -93,13 +92,17 @@ struct TAccumulator::TImpl {
       : Alloc(__LOCATION__), Env(Alloc), MemInfo("TableDigest"),
         HolderFactory(Alloc.Ref(), MemInfo)
   {
-    ColumnOrder.resize(columns.size());
-    std::iota(ColumnOrder.begin(), ColumnOrder.end(), size_t(0));
+    ColumnOrder.reserve(columns.size());
+    for (size_t i = 0; i < columns.size(); ++i) {
+      if (!columns[i].Excluded) {
+        ColumnOrder.push_back(i);
+      }
+    }
     std::sort(ColumnOrder.begin(), ColumnOrder.end(), [&](size_t a, size_t b) {
       return columns[a].Name < columns[b].Name;
     });
     TVector<std::pair<TString, NMiniKQL::TType *>> members;
-    members.reserve(columns.size());
+    members.reserve(ColumnOrder.size());
     for (const size_t index : ColumnOrder) {
       const auto &column = columns[index];
       Y_ENSURE(
@@ -135,7 +138,7 @@ struct TAccumulator::TImpl {
     TGuard<NMiniKQL::TScopedAlloc> guard(Alloc);
     NUdf::TUnboxedValue *items = nullptr;
     NUdf::TUnboxedValue row =
-        HolderFactory.CreateDirectArrayHolder(columns.size(), items);
+        HolderFactory.CreateDirectArrayHolder(ColumnOrder.size(), items);
     for (size_t i = 0; i < ColumnOrder.size(); ++i) {
       const size_t index = ColumnOrder[i];
       const auto &column = columns[index];
@@ -188,6 +191,10 @@ void TAccumulator::AddRow(TConstArrayRef<TCell> cells) {
 
 void TAccumulator::Merge(const NYql::NDigest::TState &other) {
   State_.Merge(other);
+}
+
+void TAccumulator::Reset() {
+  State_ = NYql::NDigest::TState(State_.GetAlgorithm());
 }
 
 } // namespace NKikimr::NTableDigest

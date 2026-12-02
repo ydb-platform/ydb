@@ -34,14 +34,6 @@ struct TTopicToDescribe {
 
 using TTargetToDescribe = std::variant<TTableToDescribe, TTopicToDescribe>;
 
-bool CanDescribeMirror(const TReplication& replication, const TReplication::ITarget& target) {
-    return target.GetKind() == TReplication::ETargetKind::Topic
-        && replication.GetState() == TReplication::EState::Ready
-        && replication.GetDesiredState() == TReplication::EState::Ready
-        && target.GetDstState() == TReplication::EDstState::Ready
-        && target.GetStreamState() == TReplication::EStreamState::Ready;
-}
-
 class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
     void Reply() {
         Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, std::move(Result)));
@@ -187,6 +179,14 @@ class TController::TTxDescribeReplication: public TTxBase {
     TReplication::TPtr Replication;
     THolder<TEvController::TEvDescribeReplicationResult> Result;
     THashMap<ui64, TTargetToDescribe> TargetsToDescribe;
+
+    static bool CanDescribeMirror(const TReplication& replication, const TReplication::ITarget& target) {
+        return target.GetKind() == TReplication::ETargetKind::Topic
+            && replication.GetState() == TReplication::EState::Ready
+            && replication.GetDesiredState() == TReplication::EState::Ready
+            && target.GetDstState() == TReplication::EDstState::Ready
+            && target.GetStreamState() == TReplication::EStreamState::Ready;
+    }
 
     static bool NeedsTableDescribe(TReplication::ETargetKind kind) {
         return EqualToOneOf(kind, TReplication::ETargetKind::Table, TReplication::ETargetKind::IndexTable);

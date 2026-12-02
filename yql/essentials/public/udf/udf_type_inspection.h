@@ -207,12 +207,9 @@ public:
         return MembersCount_;
     }
     ui32 GetMemberIndex(TStringRef name) const {
-        ui32 index = 0;
-        for (TStringRef memberName : MembersNames_) {
-            if (memberName == name) {
-                return index;
-            }
-            index++;
+        const auto member = LowerBound(MembersNames_.begin(), MembersNames_.end(), name);
+        if (member != MembersNames_.end() && *member == name) {
+            return static_cast<ui32>(member - MembersNames_.begin());
         }
         return Max<ui32>();
     }

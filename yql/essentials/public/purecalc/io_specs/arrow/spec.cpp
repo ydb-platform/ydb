@@ -1,19 +1,15 @@
 #include "spec.h"
 
-#include <yql/essentials/public/purecalc/common/names.h>
+#include <yql/essentials/public/purecalc/interface/arrow.h>
 
-#include <yql/essentials/minikql/arrow/arrow_util.h>
-#include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
-#include <yql/essentials/minikql/computation/mkql_custom_list.h>
-#include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/public/udf/arrow/udf_arrow_helpers.h>
 #include <yql/essentials/utils/yql_panic.h>
 
 #include <utility>
+#include <type_traits>
 
 using namespace NYql::NPureCalc;
 using namespace NKikimr::NUdf;
-using namespace NKikimr::NMiniKQL;
 
 using IArrowIStream = typename TInputSpecTraits<TArrowInputSpec>::IInputStream;
 using InputItemType = typename TInputSpecTraits<TArrowInputSpec>::TInputItemType;
@@ -66,7 +62,7 @@ public:
  */
 class TArrowInputConverter {
 protected:
-    const THolderFactory& Factory_;
+    IWorker* Worker_;
     TVector<ui32> DatumToMemberIDMap_;
     size_t BatchLengthID_;
 
@@ -75,18 +71,18 @@ public:
         const TArrowInputSpec& inputSpec,
         ui32 index,
         IWorker* worker)
-        : Factory_(worker->GetGraph().GetHolderFactory())
+        : Worker_(worker)
     {
         const NYT::TNode& inputSchema = inputSpec.GetSchema(index);
-        // Deduce the schema from the input MKQL type, if no is
-        // provided by <inputSpec>.
+        // Infer omitted schemas from the worker.
         const NYT::TNode& schema = inputSchema.IsEntity()
                                        ? worker->MakeInputSchema(index)
                                        : inputSchema;
 
-        const auto* type = worker->GetRawInputType(index);
+        const auto& helper = worker->GetTypeInfoHelper();
+        const TStructTypeInspector type(*helper, worker->GetUdfRawInputType(index));
 
-        Y_ENSURE(type->IsStruct());
+        Y_ENSURE(type);
         Y_ENSURE(schema.ChildAsString(0) == "StructType");
 
         const auto& members = schema.ChildAsList(1);
@@ -94,13 +90,13 @@ public:
 
         for (size_t i = 0; i < DatumToMemberIDMap_.size(); i++) {
             const auto& name = members[i].ChildAsString(0);
-            const auto& memberIndex = type->FindMemberIndex(name);
-            Y_ENSURE(memberIndex);
-            DatumToMemberIDMap_[i] = *memberIndex;
+            const auto& memberIndex = type.GetMemberIndex(TStringRef(name.data(), name.size()));
+            Y_ENSURE(memberIndex != Max<ui32>());
+            DatumToMemberIDMap_[i] = memberIndex;
         }
-        const auto& batchLengthID = type->FindMemberIndex(PurecalcBlockColumnLength);
-        Y_ENSURE(batchLengthID);
-        BatchLengthID_ = *batchLengthID;
+        const auto& batchLengthID = type.GetMemberIndex(TStringRef(PurecalcBlockColumnLength.data(), PurecalcBlockColumnLength.size()));
+        Y_ENSURE(batchLengthID != Max<ui32>());
+        BatchLengthID_ = batchLengthID;
     }
 
     void DoConvert(arrow::compute::ExecBatch* batch, TUnboxedValue& result) {
@@ -108,13 +104,13 @@ public:
         Y_ENSURE(nvalues == static_cast<size_t>(batch->num_values()));
 
         TUnboxedValue* datums = nullptr;
-        result = Factory_.CreateDirectArrayHolder(nvalues + 1, datums);
+        result = Worker_->GetValueBuilder()->NewArray(static_cast<ui32>(nvalues + 1), datums);
         for (size_t i = 0; i < nvalues; i++) {
             const ui32 id = DatumToMemberIDMap_[i];
-            datums[id] = Factory_.CreateArrowBlock(std::move(batch->values[i]), NYql::DefaultDatumValidationMode);
+            datums[id] = MakeArrowBlock(*Worker_, std::move(batch->values[i]));
         }
         arrow::Datum length(std::make_shared<arrow::UInt64Scalar>(batch->length));
-        datums[BatchLengthID_] = Factory_.CreateArrowBlock(std::move(length), NYql::DefaultDatumValidationMode);
+        datums[BatchLengthID_] = MakeArrowBlock(*Worker_, std::move(length));
     }
 };
 
@@ -123,54 +119,43 @@ public:
  */
 class TArrowOutputConverter {
 protected:
-    const THolderFactory& Factory_;
     TVector<ui32> DatumToMemberIDMap_;
     THolder<arrow::compute::ExecBatch> Batch_;
     size_t BatchLengthID_;
     bool UntrackBatch_;
 
-    arrow::Datum& PrepareDatum(arrow::Datum& datum) {
-        if (UntrackBatch_) {
-            UntrackDatum(datum);
-        }
-        return datum;
-    }
-
 public:
     explicit TArrowOutputConverter(
         const TArrowOutputSpec& outputSpec,
         IWorker* worker)
-        : Factory_(worker->GetGraph().GetHolderFactory())
-        , UntrackBatch_(outputSpec.UntrackBatches())
+        : UntrackBatch_(outputSpec.UntrackBatches())
     {
         Batch_.Reset(new arrow::compute::ExecBatch);
 
         const NYT::TNode& outputSchema = outputSpec.GetSchema();
-        // Deduce the schema from the output MKQL type, if no is
-        // provided by <outputSpec>.
+        // Infer omitted schemas from the worker.
         const NYT::TNode& schema = outputSchema.IsEntity()
                                        ? worker->MakeOutputSchema()
                                        : outputSchema;
 
-        const auto* type = worker->GetRawOutputType();
+        const auto& helper = worker->GetTypeInfoHelper();
+        const TStructTypeInspector type(*helper, worker->GetUdfRawOutputType());
 
-        Y_ENSURE(type->IsStruct());
+        Y_ENSURE(type);
         Y_ENSURE(schema.ChildAsString(0) == "StructType");
-
-        const auto* stype = AS_TYPE(NKikimr::NMiniKQL::TStructType, type);
 
         const auto& members = schema.ChildAsList(1);
         DatumToMemberIDMap_.resize(members.size());
 
         for (size_t i = 0; i < DatumToMemberIDMap_.size(); i++) {
             const auto& name = members[i].ChildAsString(0);
-            const auto& memberIndex = stype->FindMemberIndex(name);
-            Y_ENSURE(memberIndex);
-            DatumToMemberIDMap_[i] = *memberIndex;
+            const auto& memberIndex = type.GetMemberIndex(TStringRef(name.data(), name.size()));
+            Y_ENSURE(memberIndex != Max<ui32>());
+            DatumToMemberIDMap_[i] = memberIndex;
         }
-        const auto& batchLengthID = stype->FindMemberIndex(PurecalcBlockColumnLength);
-        Y_ENSURE(batchLengthID);
-        BatchLengthID_ = *batchLengthID;
+        const auto& batchLengthID = type.GetMemberIndex(TStringRef(PurecalcBlockColumnLength.data(), PurecalcBlockColumnLength.size()));
+        Y_ENSURE(batchLengthID != Max<ui32>());
+        BatchLengthID_ = batchLengthID;
     }
 
     OutputItemType DoConvert(TUnboxedValue value) {
@@ -178,7 +163,7 @@ public:
         size_t nvalues = DatumToMemberIDMap_.size();
 
         const auto& sizeValue = value.GetElement(BatchLengthID_);
-        const auto& sizeDatum = TArrowBlock::From(sizeValue).GetDatum();
+        const auto& sizeDatum = ExportArrowBlock(sizeValue);
         Y_ENSURE(sizeDatum.is_scalar());
         const auto& sizeScalar = sizeDatum.scalar();
         const auto& sizeData = arrow::internal::checked_cast<const arrow::UInt64Scalar&>(*sizeScalar);
@@ -188,8 +173,8 @@ public:
         for (size_t i = 0; i < nvalues; i++) {
             const ui32 id = DatumToMemberIDMap_[i];
             const auto& datumValue = value.GetElement(id);
-            auto datum = TArrowBlock::From(datumValue).GetDatum();
-            datums[i] = PrepareDatum(datum);
+            auto datum = ExportArrowBlock(datumValue, UntrackBatch_);
+            datums[i] = datum;
             if (datum.is_scalar()) {
                 continue;
             }
@@ -206,63 +191,43 @@ public:
 };
 
 /**
- * List (or, better, stream) of unboxed values.
+ * Stream of unboxed values.
  * Used as an input value in pull workers.
  */
-class TArrowListValue final: public TCustomListValue {
+class TArrowStreamValue final: public TBoxedValue {
 private:
-    mutable bool HasIterator_ = false;
     THolder<IArrowIStream> Underlying_;
-    IWorker* Worker_;
     TArrowInputConverter Converter_;
-    TScopedAlloc& ScopedAlloc_;
+    TWorkerAllocatorHandle Allocator_;
 
 public:
-    TArrowListValue(
-        TMemoryUsageInfo* memInfo,
+    TArrowStreamValue(
         const TArrowInputSpec& inputSpec,
         ui32 index,
         THolder<IArrowIStream> underlying,
         IWorker* worker)
-        : TCustomListValue(memInfo)
-        , Underlying_(std::move(underlying))
-        , Worker_(worker)
-        , Converter_(inputSpec, index, Worker_)
-        , ScopedAlloc_(Worker_->GetScopedAlloc())
+        : Underlying_(std::move(underlying))
+        , Converter_(inputSpec, index, worker)
+        , Allocator_(worker->GetAllocatorHandle())
     {
     }
 
-    ~TArrowListValue() override {
+    ~TArrowStreamValue() override {
         {
-            // This list value stored in the worker's computation graph and
-            // destroyed upon the computation graph's destruction. This brings
-            // us to an interesting situation: scoped alloc is acquired, worker
-            // and computation graph are half-way destroyed, and now it's our
-            // turn to die. The problem is, the underlying stream may own
-            // another worker. This happens when chaining programs. Now, to
-            // destroy that worker correctly, we need to release our scoped
-            // alloc (because that worker has its own computation graph and
-            // scoped alloc).
-            // By the way, note that we shouldn't interact with the worker here
-            // because worker is in the middle of its own destruction. So we're
-            // using our own reference to the scoped alloc. That reference is
-            // alive because scoped alloc destroyed after computation graph.
-            auto unguard = Unguard(ScopedAlloc_);
+            // The handle remains valid during graph teardown, when the worker cannot be called.
+            // Release this allocator before destroying a stream that may own another worker.
+            auto unguard = Allocator_.Unbind();
             Underlying_.reset();
         }
-    }
-
-    TUnboxedValue GetListIterator() const override {
-        YQL_ENSURE(!HasIterator_, "Only one pass over input is supported");
-        HasIterator_ = true;
-        return TUnboxedValuePod(const_cast<TArrowListValue*>(this));
     }
 
     bool Next(TUnboxedValue& result) override {
         arrow::compute::ExecBatch* batch;
         {
-            auto unguard = Unguard(ScopedAlloc_);
-            batch = Underlying_->Fetch();
+            auto unguard = Allocator_.Unbind();
+            do {
+                batch = Underlying_->Fetch();
+            } while (batch && batch->length == 0);
         }
 
         if (!batch) {
@@ -300,19 +265,18 @@ public:
     }
 
     OutputItemType Fetch() override {
-        TBindTerminator bind(WorkerHolder_->GetGraph().GetTerminator());
+        auto bind = WorkerHolder_->BindTerminator();
 
-        with_lock (WorkerHolder_->GetScopedAlloc()) {
-            TUnboxedValue value;
+        auto allocatorGuard = WorkerHolder_->BindAllocator();
+        TUnboxedValue value;
 
-            if (!WorkerHolder_->GetOutputIterator().Next(value)) {
-                Converter_.Finish();
-                WorkerHolder_->CheckState(true);
-                return TOutputSpecTraits<TArrowOutputSpec>::StreamSentinel;
-            }
-
-            return Converter_.DoConvert(value);
+        if (!WorkerHolder_->GetOutputIterator().Next(value)) {
+            Converter_.Finish();
+            WorkerHolder_->CheckState(true);
+            return TOutputSpecTraits<TArrowOutputSpec>::StreamSentinel;
         }
+
+        return Converter_.DoConvert(value);
     }
 };
 
@@ -332,22 +296,21 @@ public:
     }
 
     OutputItemType Fetch() override {
-        TBindTerminator bind(WorkerHolder_->GetGraph().GetTerminator());
+        auto bind = WorkerHolder_->BindTerminator();
 
-        with_lock (WorkerHolder_->GetScopedAlloc()) {
-            TUnboxedValue value;
+        auto allocatorGuard = WorkerHolder_->BindAllocator();
+        TUnboxedValue value;
 
-            auto status = WorkerHolder_->GetOutput().Fetch(value);
-            YQL_ENSURE(status != EFetchStatus::Yield, "Yield is not supported in pull mode");
+        auto status = WorkerHolder_->GetOutput().Fetch(value);
+        YQL_ENSURE(status != EFetchStatus::Yield, "Yield is not supported in pull mode");
 
-            if (status == EFetchStatus::Finish) {
-                Converter_.Finish();
-                WorkerHolder_->CheckState(true);
-                return TOutputSpecTraits<TArrowOutputSpec>::StreamSentinel;
-            }
-
-            return Converter_.DoConvert(value);
+        if (status == EFetchStatus::Finish) {
+            Converter_.Finish();
+            WorkerHolder_->CheckState(true);
+            return TOutputSpecTraits<TArrowOutputSpec>::StreamSentinel;
         }
+
+        return Converter_.DoConvert(value);
     }
 };
 
@@ -378,21 +341,22 @@ public:
     }
 
     void OnObject(arrow::compute::ExecBatch* batch) override {
-        TBindTerminator bind(WorkerHolder_->GetGraph().GetTerminator());
-
-        with_lock (WorkerHolder_->GetScopedAlloc()) {
-            TUnboxedValue result;
-            Converter_.DoConvert(batch, result);
-            WorkerHolder_->Push(std::move(result));
+        if (batch->length == 0) {
+            return;
         }
+        auto bind = WorkerHolder_->BindTerminator();
+
+        auto allocatorGuard = WorkerHolder_->BindAllocator();
+        TUnboxedValue result;
+        Converter_.DoConvert(batch, result);
+        WorkerHolder_->Push(std::move(result));
     }
 
     void OnFinish() override {
-        TBindTerminator bind(WorkerHolder_->GetGraph().GetTerminator());
+        auto bind = WorkerHolder_->BindTerminator();
 
-        with_lock (WorkerHolder_->GetScopedAlloc()) {
-            WorkerHolder_->OnFinish();
-        }
+        auto allocatorGuard = WorkerHolder_->BindAllocator();
+        WorkerHolder_->OnFinish();
     }
 };
 
@@ -417,19 +381,16 @@ public:
     {
     }
 
-    // XXX: If you've read a comment in the TArrowListValue's destructor, you
-    // may be wondering why don't we do the same trick here. Well, that's
-    // because in push mode, consumer is destroyed before acquiring scoped alloc
-    // and destroying computation graph.
+    // Push consumers are destroyed before the worker attaches its allocator for graph teardown.
 
     void OnObject(const TUnboxedValue* value) override {
         OutputItemType message = Converter_.DoConvert(*value);
-        auto unguard = Unguard(Worker_->GetScopedAlloc());
+        auto unguard = Worker_->GetAllocatorHandle().Unbind();
         Underlying_->OnObject(message);
     }
 
     void OnFinish() override {
-        auto unguard = Unguard(Worker_->GetScopedAlloc());
+        auto unguard = Worker_->GetAllocatorHandle().Unbind();
         Underlying_->OnFinish();
     }
 };
@@ -440,13 +401,13 @@ void PrepareWorkerImpl(const TArrowInputSpec& inputSpec, TWorker* worker,
     YQL_ENSURE(worker->GetInputsCount() == streams.size(),
                "number of input streams should match number of inputs provided by spec");
 
-    with_lock (worker->GetScopedAlloc()) {
-        auto& holderFactory = worker->GetGraph().GetHolderFactory();
-        for (ui32 i = 0; i < streams.size(); i++) {
-            auto input = holderFactory.template Create<TArrowListValue>(
-                inputSpec, i, std::move(streams[i]), worker);
-            worker->SetInput(std::move(input), i);
+    auto allocatorGuard = worker->BindAllocator();
+    for (ui32 i = 0; i < streams.size(); i++) {
+        TUnboxedValue input = TUnboxedValuePod(new TArrowStreamValue(inputSpec, i, std::move(streams[i]), worker));
+        if constexpr (std::is_same_v<TWorker, IPullListWorker>) {
+            input = worker->MakeForwardList(std::move(input));
         }
+        worker->SetInput(std::move(input), i);
     }
 }
 

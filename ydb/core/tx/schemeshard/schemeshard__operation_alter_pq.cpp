@@ -2,6 +2,7 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_pq_helpers.h"  // for PQGroupReserve
+#include "common/validation.h"
 
 #include <library/cpp/containers/absl/flat_hash_set.h>
 #include <library/cpp/containers/top_keeper/top_keeper.h>
@@ -13,8 +14,11 @@
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range_sequence.h>
 #include <ydb/core/persqueue/public/partition_index_generator/partition_index_generator.h>
 #include <ydb/core/persqueue/public/utils.h>
+#include <ydb/core/scheme/scheme_types_defs.h>
 
 #include <ydb/services/lib/sharding/sharding.h>
+
+#include <google/protobuf/util/message_differencer.h>
 
 #include <format>
 
@@ -24,6 +28,25 @@ namespace {
 
 using namespace NKikimr;
 using namespace NSchemeShard;
+using google::protobuf::util::MessageDifferencer;
+
+bool IsTableKeyStrictlyInsidePartition(const TString& key, const TMaybe<TTopicTabletInfo::TKeyRange>& partition,
+        const TTopicTabletInfo::TKeySchema& keyTypes)
+{
+    TSerializedCellVec cells;
+    if (!TSerializedCellVec::TryParse(key, cells) || !NValidation::IsValidTableKey(cells.GetCells(), keyTypes)) {
+        return false;
+    }
+
+    auto compareWith = [&](const TString& bound) {
+        const TSerializedCellVec boundCells(bound);
+        return CompareTypedCellVectors(cells.GetCells().data(), boundCells.GetCells().data(), keyTypes.data(), keyTypes.size());
+    };
+    const TString minKey = TSerializedCellVec::Serialize(TVector<TCell>(keyTypes.size()));
+    const bool afterStart = compareWith(partition && partition->FromBound ? *partition->FromBound : minKey) > 0;
+    const bool beforeEnd = !partition || !partition->ToBound || compareWith(*partition->ToBound) < 0;
+    return afterStart && beforeEnd;
+}
 
 bool ShouldCreateSiblingAtRootLevel(const ::NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionSplit& split, const TTopicInfo::TPtr& topic) {
     // return if we should create one child at the root level in the case when another child already exists
@@ -152,6 +175,7 @@ public:
             NKikimrPQ::TPQTabletConfig* tabletConfig,
             TTopicInfo::TPtr topic,
             const NKikimrSchemeOp::TPersQueueGroupDescription& alter,
+            bool managedCdcTopic,
             TString& errStr)
     {
         bool splitMergeEnabled = NPQ::SplitMergeEnabled(*tabletConfig)
@@ -159,9 +183,19 @@ public:
 
         TTopicInfo::TPtr params = new TTopicInfo();
         const bool hasKeySchema = tabletConfig->PartitionKeySchemaSize();
+        const bool splitByPartitionKey = tabletConfig->GetSplitByPartitionKey();
 
         if (!splitMergeEnabled && (alter.MergeSize() || alter.SplitSize() || alter.RootPartitionBoundariesSize())) {
             errStr = "Split and merge operations disabled";
+            return nullptr;
+        }
+
+        const bool changesRootBounds = alter.RootPartitionBoundariesSize() > 0;
+        const auto& alterStrategy = alter.GetPQTabletConfig().GetPartitionStrategy();
+        const bool changesStrategy = alterStrategy.HasPartitionStrategyType()
+            && alterStrategy.GetPartitionStrategyType() != tabletConfig->GetPartitionStrategy().GetPartitionStrategyType();
+        if (splitByPartitionKey && (changesRootBounds || changesStrategy)) {
+            errStr = "Root partition bounds and the strategy of a topic split by partition key cannot change";
             return nullptr;
         }
 
@@ -190,6 +224,10 @@ public:
                 }
                 if (!split.HasSplitBoundary()) {
                     errStr = "SplitBoundary must be specified for split operation";
+                    return nullptr;
+                }
+                if (splitByPartitionKey && split.GetCreateRootLevelSibling()) {
+                    errStr = "Root level siblings are not supported for topics split by partition key";
                     return nullptr;
                 }
             }
@@ -229,7 +267,7 @@ public:
                 errStr = Sprintf("Invalid min and max partition count specified: %u > %u", strategy.GetMinPartitionCount(), strategy.GetMaxPartitionCount());
                 return nullptr;
             }
-            if (strategy.GetMinPartitionCount() > topic->ActivePartitionCount) { // request will increase active partitions
+            if (!tabletConfig->GetSplitByPartitionKey() && strategy.GetMinPartitionCount() > topic->ActivePartitionCount) { // request will increase active partitions
                 if (alter.MergeSize() || alter.SplitSize() || alter.RootPartitionBoundariesSize()) {
                     errStr = Sprintf("Can't increase active partitions and Split/Merge or change root boundaries at the same time");
                     return nullptr;
@@ -241,8 +279,14 @@ public:
             }
         }
         if (alter.HasPartitionPerTablet()) {
-            ui32 maxPartsPerTablet = alter.GetPartitionPerTablet();
-            if (!maxPartsPerTablet) {
+            const ui32 maxPartsPerTablet = alter.GetPartitionPerTablet();
+            // A value inherited unchanged from the stored config may predate
+            // the cap (older versions had no upper bound); reject only a
+            // genuine change above the cap.
+            const bool isZero = maxPartsPerTablet == 0;
+            const bool isStoredValue = maxPartsPerTablet == topic->MaxPartsPerTablet;
+            const bool aboveCap = maxPartsPerTablet > TSchemeShard::MaxPQTabletPartitionsCount;
+            if (isZero || (aboveCap && !isStoredValue)) {
                 errStr = Sprintf("Invalid partition per tablet count specified: %u", maxPartsPerTablet);
                 return nullptr;
             }
@@ -331,6 +375,15 @@ public:
                 TPath::Resolve(alterConfig.GetOffloadConfig().GetIncrementalBackup().GetDstPath(), context.SS).Base()->PathId.ToProto(pathId);
             }
 
+            if (managedCdcTopic) {
+                const auto& consumer = tabletConfig->GetReplicationSourceConsumer();
+                if (alterConfig.HasReplicationSourceConsumer() && alterConfig.GetReplicationSourceConsumer() != consumer) {
+                    errStr = "Cannot change the replication source consumer of a managed CDC topic";
+                    return nullptr;
+                }
+                alterConfig.SetReplicationSourceConsumer(consumer);
+            }
+
             if (tabletConfig->HasId()) {
                 // Never change an existing topic Id; preserve it together with its fill step.
                 alterConfig.MutableId()->CopyFrom(tabletConfig->GetId());
@@ -345,6 +398,10 @@ public:
             }
 
             alterConfig.MutablePartitionKeySchema()->Swap(tabletConfig->MutablePartitionKeySchema());
+            alterConfig.ClearSplitByPartitionKey();
+            if (splitByPartitionKey) {
+                alterConfig.SetSplitByPartitionKey(true);
+            }
             Y_PROTOBUF_SUPPRESS_NODISCARD alterConfig.SerializeToString(&params->TabletConfig);
             alterConfig.Swap(tabletConfig);
         }
@@ -695,10 +752,66 @@ public:
         NKikimrPQ::TPQTabletConfig tabletConfig = topic->GetTabletConfig();
         NKikimrPQ::TPQTabletConfig newTabletConfig = tabletConfig;
 
-        TTopicInfo::TPtr alterData = ParseParams(context, &newTabletConfig, topic, alter, errStr);
+        const auto streamPath = path.Parent();
+        const bool cdcTopic = streamPath.IsCdcStream();
+        const bool managedCdcTopic = cdcTopic && !tabletConfig.GetReplicationSourceConsumer().empty();
+        const bool attachCdcTopic = cdcTopic && !managedCdcTopic
+            && !alter.GetPQTabletConfig().GetReplicationSourceConsumer().empty();
+        TTopicInfo::TPtr alterData = ParseParams(context, &newTabletConfig, topic, alter, managedCdcTopic, errStr);
 
         if (!alterData) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+            return result;
+        }
+
+        const auto& oldPartition = tabletConfig.GetPartitionConfig();
+        const auto& newPartition = newTabletConfig.GetPartitionConfig();
+        const bool stopped = !oldPartition.HasMirrorFrom() && !newPartition.HasMirrorFrom();
+        const bool configureManagedMirror = managedCdcTopic && !stopped
+            && (Transaction.HasExpectedReplicationOwnerPathId()
+                || oldPartition.HasMirrorFrom() != newPartition.HasMirrorFrom()
+                || !MessageDifferencer::Equals(oldPartition.GetMirrorFrom(), newPartition.GetMirrorFrom()));
+
+        if (attachCdcTopic || configureManagedMirror) {
+            const auto tablePath = streamPath.Parent();
+            const auto checks = tablePath.Check();
+            checks
+                .NotEmpty()
+                .IsResolved()
+                .IsAtLocalSchemeShard()
+                .NotDeleted()
+                .IsTable()
+                .NotUnderOperation();
+            if (!checks) {
+                result->SetError(checks.GetStatus(), checks.GetError());
+                return result;
+            }
+
+            const auto table = context.SS->Tables.at(tablePath.Base()->PathId);
+            const auto& config = table->ReplicationConfig();
+            const auto stream = context.SS->CdcStreams.at(streamPath.Base()->PathId);
+            const auto expectedOwner = TPathId::FromProto(Transaction.GetExpectedReplicationOwnerPathId());
+            if (!Transaction.GetInternal() || !expectedOwner.OwnerId || !expectedOwner.LocalPathId
+                || !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) != expectedOwner
+                || config.GetMode() != NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
+                || stream->State != NKikimrSchemeOp::ECdcStreamStateDisabled)
+            {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Managed CDC attachment and mirroring require a Disabled stream and the current replica table owner");
+                return result;
+            }
+
+            const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero();
+            if (attachCdcTopic && (partitionHeartbeats || stream->SchemaChanges)) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Managed CDC attachment does not support partition heartbeats or schema changes");
+                return result;
+            }
+        }
+
+        if (attachCdcTopic && !stopped) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "Managed CDC attachment requires a stopped topic");
             return result;
         }
 
@@ -847,7 +960,13 @@ public:
                     return result;
                 }
                 const auto keyRange = splittedPartition->KeyRange;
-                if (keyRange) {
+                if (tabletConfig.GetSplitByPartitionKey()) {
+                    if (!IsTableKeyStrictlyInsidePartition(splitBoundary, keyRange, topic->KeySchema)) {
+                        result->SetError(NKikimrScheme::StatusInvalidParameter,
+                            "Split boundary must be a table key strictly inside the partition");
+                        return result;
+                    }
+                } else if (keyRange) {
                     if (keyRange->FromBound && splitBoundary <= *keyRange->FromBound) {
                         errStr = TStringBuilder()
                                  << "Split boundary less or equals FromBound of partition: '" << Hex(splitBoundary)
@@ -951,6 +1070,12 @@ public:
                     return result;
                 }
 
+                if (!partition->KeyRange || !adjacentPartition->KeyRange) {
+                    errStr = TStringBuilder() << "You cannot merge non-contiguous partitions";
+                    result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+                    return result;
+                }
+
                 NKikimr::NSchemeShard::TTopicTabletInfo::TTopicPartitionInfo *left, *right;
                 if (partition->KeyRange->FromBound && adjacentPartition->KeyRange->ToBound &&
                     *partition->KeyRange->FromBound == *adjacentPartition->KeyRange->ToBound) {
@@ -991,7 +1116,13 @@ public:
             if (alter.HasPQTabletConfig() && alter.GetPQTabletConfig().HasPartitionStrategy()) {
                 size_t activePartitionCount = CountTopicActivePartitions(topic);
                 auto requestedMinPartitionCount = alter.GetPQTabletConfig().GetPartitionStrategy().GetMinPartitionCount();
-                if (requestedMinPartitionCount > activePartitionCount) {
+                const bool splitByPartitionKey = tabletConfig.GetSplitByPartitionKey();
+                if (splitByPartitionKey && requestedMinPartitionCount > tabletConfig.GetPartitionStrategy().GetMinPartitionCount()) {
+                    errStr = "Increasing the minimum partition count is not supported for topics split by partition key";
+                    result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+                    return result;
+                }
+                if (!splitByPartitionKey && requestedMinPartitionCount > activePartitionCount) {
                     // select exisisting active partitions for split
                     auto numPartitionsToSplit = requestedMinPartitionCount - activePartitionCount;
                     struct TPartitionsComparer {
@@ -1173,9 +1304,16 @@ public:
 
         const auto& partConfig = newTabletConfig.GetPartitionConfig();
 
-        if ((ui32)partConfig.GetWriteSpeedInBytesPerSecond() > TSchemeShard::MaxPQWriteSpeedPerPartition) {
+        // The config may carry a value inherited unchanged from the stored
+        // topic config (e.g. internal split/merge requests carry no
+        // PQTabletConfig at all). Such a value may predate the cap (older
+        // versions truncated the field to ui32); enforce the cap only when
+        // the alter changes it.
+        const ui64 writeSpeed = partConfig.GetWriteSpeedInBytesPerSecond();
+        const bool writeSpeedChanged = writeSpeed != tabletConfig.GetPartitionConfig().GetWriteSpeedInBytesPerSecond();
+        if (writeSpeedChanged && writeSpeed > TSchemeShard::MaxPQWriteSpeedPerPartition) {
             errStr = TStringBuilder() << "Invalid write speed"
-                << ": specified: " << partConfig.GetWriteSpeedInBytesPerSecond() << "bps"
+                << ": specified: " << writeSpeed << "bps"
                 << ", max: " << TSchemeShard::MaxPQWriteSpeedPerPartition << "bps";
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;

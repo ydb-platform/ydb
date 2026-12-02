@@ -41,9 +41,19 @@ struct TChangefeedMetadata {
     TString Name;
 };
 
+// One changefeed instance: a recreated feed keeps its name but not its creation version.
+struct TAsyncReplicationFeedMetadata {
+    TString Name;
+    ui64 CreateStep = 0;
+    ui64 CreateTxId = 0;
+};
+
+using TAsyncReplicationFeeds = std::optional<std::vector<TAsyncReplicationFeedMetadata>>;
+
 struct TIndexMetadata {
     TString ExportPrefix;
     TString ImplTablePrefix;
+    TAsyncReplicationFeeds AsyncReplicationFeeds;
 };
 
 struct TRateLimiterResourceMetadata {
@@ -77,6 +87,10 @@ public:
     void AddChangefeed(const TChangefeedMetadata& changefeed);
     const std::optional<std::vector<TChangefeedMetadata>>& GetChangefeeds() const;
 
+    void MarkAsyncReplicationFeedsKnown();
+    void AddAsyncReplicationFeed(const TAsyncReplicationFeedMetadata& feed);
+    const TAsyncReplicationFeeds& GetAsyncReplicationFeeds() const;
+
     void AddIndex(const TIndexMetadata& index);
     const std::optional<std::vector<TIndexMetadata>>& GetIndexes() const;
 
@@ -107,6 +121,7 @@ private:
     // []: The export has no changefeeds
     // [...]: The export must have all changefeeds listed here
     std::optional<std::vector<TChangefeedMetadata>> Changefeeds;
+    TAsyncReplicationFeeds AsyncReplicationFeeds;
 
     // Indexes:
     // Undefined (previous versions): we don't know if we see the export with _materialized_ indexes or without them, so list suitable S3 files to find out all materialized indexes

@@ -93,6 +93,29 @@ TString DefaultItemPrefix(const TSettings& settings, ui32 index, const TString& 
     return settings.has_encryption_settings() ? Sprintf("%03u", index + 1) : relativePath;
 }
 
+template <typename TSettings>
+bool ValidateExportSourcePaths(const TSettings& settings, const TString& databaseRoot, TString& issues, TSchemeShard* ss) {
+    if (GetCommonDestination(settings).empty()) {
+        return true;
+    }
+    const TString sourceRoot = settings.source_path().empty()
+        ? databaseRoot
+        : CanonizePath(settings.source_path());
+    for (const auto& item : settings.items()) {
+        if (CanonizePath(item.source_path()) == sourceRoot) {
+            const TPath path = TPath::Resolve(item.source_path(), ss);
+            if (path.IsResolved() && path.IsDirectory() && path.IsSupportedInExports()) {
+                continue;
+            }
+            issues = TStringBuilder() << "Cannot export object " << sourceRoot.Quote()
+                << " because its path equals the export source_path. "
+                << "Set source_path to the object's parent directory and select the object in items.";
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 // Erases encryption key from settings, if settings type supports it
@@ -248,6 +271,12 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                             "Encryption is not supported for Parquet export"
                         );
                     }
+                }
+            }
+            if constexpr (!std::is_same_v<TSettings, Ydb::Export::ExportToYtSettings>) {
+                TString issues;
+                if (!ValidateExportSourcePaths(settings, CanonizePath(Self->RootPathElements), issues, Self)) {
+                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, issues);
                 }
             }
             exportInfo = new TExportInfo(id, uid, kind, settings, domainPath.Base()->PathId, request.GetPeerName());
@@ -693,6 +722,11 @@ private:
         const TString& destination = GetCommonDestination(exportSettings);
         if (destination.empty()) { // No place to save backup metadata
             return true;
+        }
+
+        // Also validate operations persisted before this check was introduced.
+        if (!ValidateExportSourcePaths(exportSettings, CanonizePath(Self->RootPathElements), issues, Self)) {
+            return false;
         }
 
         TString commonDestinationPrefix;

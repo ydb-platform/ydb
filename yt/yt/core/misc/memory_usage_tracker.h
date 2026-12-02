@@ -73,7 +73,7 @@ struct IScopedMemoryUsageTracker
 
 DEFINE_REFCOUNTED_TYPE(IScopedMemoryUsageTracker)
 
-IScopedMemoryUsageTrackerPtr CreateScopedMemoryTracker(IMemoryUsageTrackerPtr underlying);
+IScopedMemoryUsageTrackerPtr CreateScopedMemoryUsageTracker(IMemoryUsageTrackerPtr underlying);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -30,6 +30,62 @@ Y_UNIT_TEST_SUITE(BackupMetadataTest) {
         metadata.SetSourceDatabase("/Root/tenant/database");
         UNIT_ASSERT_VALUES_EQUAL(TMetadata::Deserialize(metadata.Serialize()).GetSourceDatabase(), "/Root/tenant/database");
     }
+
+    Y_UNIT_TEST(AsyncReplicationFeeds) {
+        {
+            TMetadata metadata;
+            UNIT_ASSERT(!TMetadata::Deserialize(metadata.Serialize()).GetAsyncReplicationFeeds());
+            UNIT_ASSERT(!TMetadata::Deserialize(R"({"version": 1})").GetAsyncReplicationFeeds());
+        }
+        {
+            TMetadata metadata;
+            metadata.MarkAsyncReplicationFeedsKnown();
+            const auto feeds = TMetadata::Deserialize(metadata.Serialize()).GetAsyncReplicationFeeds();
+            UNIT_ASSERT(feeds);
+            UNIT_ASSERT(feeds->empty());
+        }
+        {
+            TMetadata metadata;
+            metadata.AddAsyncReplicationFeed({.Name = "stream-0cf0a4b1", .CreateStep = 100, .CreateTxId = 7});
+            metadata.AddAsyncReplicationFeed({.Name = "stream-7f3ad200", .CreateStep = 200, .CreateTxId = 9});
+            const auto feeds = TMetadata::Deserialize(metadata.Serialize()).GetAsyncReplicationFeeds();
+            UNIT_ASSERT(feeds);
+            UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].Name, "stream-0cf0a4b1");
+            UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].CreateStep, 100);
+            UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].CreateTxId, 7);
+            UNIT_ASSERT_VALUES_EQUAL((*feeds)[1].Name, "stream-7f3ad200");
+        }
+        UNIT_ASSERT(TMetadata::Deserialize(
+            R"({"version": 1, "async_replication_feeds": [{"name": "s", "created_at": [1, 2]}], "future_key": 7})")
+            .GetAsyncReplicationFeeds());
+        UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(R"({"version": 1, "async_replication_feeds": null})"), yexception);
+        UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(R"({"version": 1, "async_replication_feeds": ["s"]})"), yexception);
+    }
+
+    Y_UNIT_TEST(IndexAsyncReplicationFeeds) {
+        TMetadata metadata;
+        metadata.AddIndex({.ExportPrefix = "a/indexImplTable", .ImplTablePrefix = "a/indexImplTable", .AsyncReplicationFeeds = {}});
+        metadata.AddIndex({
+            .ExportPrefix = "b/indexImplTable",
+            .ImplTablePrefix = "b/indexImplTable",
+            .AsyncReplicationFeeds = std::vector<TAsyncReplicationFeedMetadata>{},
+        });
+        metadata.AddIndex({
+            .ExportPrefix = "c/indexImplTable",
+            .ImplTablePrefix = "c/indexImplTable",
+            .AsyncReplicationFeeds = std::vector<TAsyncReplicationFeedMetadata>{{.Name = "f", .CreateStep = 3, .CreateTxId = 4}},
+        });
+        const auto indexes = TMetadata::Deserialize(metadata.Serialize()).GetIndexes();
+        UNIT_ASSERT(indexes);
+        UNIT_ASSERT_VALUES_EQUAL(indexes->size(), 3);
+        UNIT_ASSERT(!(*indexes)[0].AsyncReplicationFeeds);
+        UNIT_ASSERT((*indexes)[1].AsyncReplicationFeeds);
+        UNIT_ASSERT((*indexes)[1].AsyncReplicationFeeds->empty());
+        UNIT_ASSERT_VALUES_EQUAL((*indexes)[2].AsyncReplicationFeeds->size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL((*indexes)[2].AsyncReplicationFeeds->at(0).Name, "f");
+        UNIT_ASSERT_VALUES_EQUAL((*indexes)[2].AsyncReplicationFeeds->at(0).CreateTxId, 4);
+    }
 }
 
 Y_UNIT_TEST_SUITE(PathsNormalizationTest) {
@@ -88,7 +144,7 @@ Y_UNIT_TEST_SUITE(RateLimiterMetadataTest) {
         metadata.SetVersion(1);
         metadata.SetEnablePermissions();
         metadata.AddChangefeed({.ExportPrefix = "changefeed", .Name = "feed"});
-        metadata.AddIndex({.ExportPrefix = "index", .ImplTablePrefix = "indexImplTable"});
+        metadata.AddIndex({.ExportPrefix = "index", .ImplTablePrefix = "indexImplTable", .AsyncReplicationFeeds = {}});
         metadata.SetRateLimiterResources({
             {.ExportPrefix = "rate_limiter_resources/001", .ResourcePath = "parent"},
             {.ExportPrefix = "rate_limiter_resources/002", .ResourcePath = "parent/child"},

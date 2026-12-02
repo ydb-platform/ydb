@@ -7,6 +7,39 @@
 
 namespace NKikimr::NBackup {
 
+namespace {
+
+NJson::TJsonArray SerializeAsyncReplicationFeeds(const std::vector<TAsyncReplicationFeedMetadata>& feeds) {
+    NJson::TJsonArray out;
+    for (const auto& feed : feeds) {
+        NJson::TJsonMap feedMap;
+        feedMap["name"] = feed.Name;
+        NJson::TJsonArray createdAt;
+        createdAt.AppendValue(feed.CreateStep);
+        createdAt.AppendValue(feed.CreateTxId);
+        feedMap["created_at"] = std::move(createdAt);
+        out.AppendValue(std::move(feedMap));
+    }
+    return out;
+}
+
+// Safe accessors: a malformed value must throw rather than read as known-and-empty.
+std::vector<TAsyncReplicationFeedMetadata> DeserializeAsyncReplicationFeeds(const NJson::TJsonValue& json) {
+    std::vector<TAsyncReplicationFeedMetadata> out;
+    for (const auto& feed : json.GetArraySafe()) {
+        const auto& createdAt = feed["created_at"].GetArraySafe();
+        Y_ENSURE(createdAt.size() == 2, "async_replication_feeds: created_at must be [step, tx_id]");
+        out.push_back({
+            .Name = feed["name"].GetStringSafe(),
+            .CreateStep = createdAt[0].GetUIntegerSafe(),
+            .CreateTxId = createdAt[1].GetUIntegerSafe(),
+        });
+    }
+    return out;
+}
+
+} // namespace
+
 void TMetadata::AddFullBackup(TFullBackupMetadata::TPtr fb) {
     FullBackups.emplace(fb->SnapshotVts, fb);
 }
@@ -44,6 +77,21 @@ void TMetadata::AddChangefeed(const TChangefeedMetadata& changefeed) {
         Changefeeds.emplace();
     }
     Changefeeds->push_back(changefeed);
+}
+
+void TMetadata::MarkAsyncReplicationFeedsKnown() {
+    if (!AsyncReplicationFeeds) {
+        AsyncReplicationFeeds.emplace();
+    }
+}
+
+void TMetadata::AddAsyncReplicationFeed(const TAsyncReplicationFeedMetadata& feed) {
+    MarkAsyncReplicationFeedsKnown();
+    AsyncReplicationFeeds->push_back(feed);
+}
+
+const TAsyncReplicationFeeds& TMetadata::GetAsyncReplicationFeeds() const {
+    return AsyncReplicationFeeds;
 }
 
 const std::optional<std::vector<TChangefeedMetadata>>& TMetadata::GetChangefeeds() const {
@@ -129,12 +177,19 @@ TString TMetadata::Serialize() const {
     }
     m["changefeeds"] = changefeeds;
 
+    if (AsyncReplicationFeeds) {
+        m["async_replication_feeds"] = SerializeAsyncReplicationFeeds(*AsyncReplicationFeeds);
+    }
+
     NJson::TJsonArray indexes;
     if (Indexes) {
         for (const auto& index : *Indexes) {
             NJson::TJsonMap indexMap;
             indexMap["export_prefix"] = index.ExportPrefix;
             indexMap["impl_table_prefix"] = index.ImplTablePrefix;
+            if (index.AsyncReplicationFeeds) {
+                indexMap["async_replication_feeds"] = SerializeAsyncReplicationFeeds(*index.AsyncReplicationFeeds);
+            }
             indexes.AppendValue(std::move(indexMap));
         }
     }
@@ -205,6 +260,10 @@ TMetadata TMetadata::Deserialize(const TString& metadata) {
         }
     }
 
+    if (json.Has("async_replication_feeds")) {
+        result.AsyncReplicationFeeds = DeserializeAsyncReplicationFeeds(json["async_replication_feeds"]);
+    }
+
     if (json.Has("indexes")) {
         result.Indexes.emplace();
         const NJson::TJsonValue& indexes = json["indexes"];
@@ -212,6 +271,9 @@ TMetadata TMetadata::Deserialize(const TString& metadata) {
             result.AddIndex({
                 .ExportPrefix = index["export_prefix"].GetString(),
                 .ImplTablePrefix = index["impl_table_prefix"].GetString(),
+                .AsyncReplicationFeeds = index.Has("async_replication_feeds")
+                    ? DeserializeAsyncReplicationFeeds(index["async_replication_feeds"])
+                    : TAsyncReplicationFeeds{},
             });
         }
     }

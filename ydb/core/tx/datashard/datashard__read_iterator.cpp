@@ -2198,10 +2198,11 @@ class TDataShard::TReadOperation : public TOperation, public IReadOperation {
     static constexpr ui32 Flags = NTxDataShard::TTxFlags::ReadOnly | NTxDataShard::TTxFlags::Immediate;
 
 public:
-    TReadOperation(TDataShard* ds, TInstant receivedAt, ui64 localReadId)
-        : TOperation(TBasicOpInfo(EOperationKind::ReadTx, Flags, 0, receivedAt, localReadId))
+    TReadOperation(TDataShard* ds, TInstant receivedAt, const TReadIteratorState& state)
+        : TOperation(TBasicOpInfo(EOperationKind::ReadTx, Flags, 0, receivedAt, state.LocalReadId),
+                     state.PathId.OwnerId != ds->TabletID())
         , Self(ds)
-        , LocalReadId(localReadId)
+        , LocalReadId(state.LocalReadId)
     {}
 
     void BuildExecutionPlan(bool loaded) override
@@ -2216,6 +2217,10 @@ public:
         plan.push_back(EExecutionUnitKind::CompletedOperations);
 
         RewriteExecutionPlan(plan);
+    }
+
+    bool HasKeysInfo() const override {
+        return ValidationInfo.Loaded;
     }
 
     const NMiniKQL::IEngineFlat::TValidationInfo& GetKeysInfo() const override {
@@ -2446,8 +2451,15 @@ public:
                 return EExecutionStatus::DelayComplete;
             }
 
+            const bool readBackup = request->Record.GetHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY;
+            const bool useBatchScan = (request->Record.GetHints() & TEvDataShard::TEvRead::HINT_BATCH) && scanPossible();
+            if (readBackup && !useBatchScan) {
+                SetStatusError(Result->Record, Ydb::StatusIds::UNSUPPORTED, "Cannot use a batch scan for this backup table read");
+                return EExecutionStatus::DelayComplete;
+            }
+
             // User may want us to start a batch scan, do so when possible
-            if ((request->Record.GetHints() & TEvDataShard::TEvRead::HINT_BATCH) && scanPossible()) {
+            if (useBatchScan) {
                 if (state.IsHeadRead) {
                     if (auto status = upgradeToRepeatableRead()) {
                         return *status;
@@ -2748,7 +2760,8 @@ public:
             auto& userTableInfo = it->second;
             TableInfo = TShortTableInfo(userTableInfo, record.HasVectorTopK());
 
-            Y_ENSURE(!userTableInfo->IsBackup);
+            Y_ENSURE(!userTableInfo->IsBackup ||
+                (record.GetHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY));
 
             state.SchemaVersion = userTableInfo->GetTableSchemaVersion();
             if (record.GetTableId().HasSchemaVersion()) {
@@ -3539,6 +3552,7 @@ class TDataShard::TTxReadViaPipeline : public NTabletFlatExecutor::TTransactionB
 
     TOperation::TPtr Op;
     TVector<EExecutionUnitKind> CompleteList;
+    bool KeyedOperation = false;
     bool WaitComplete = false;
 
 public:
@@ -3548,6 +3562,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_READ; }
+    bool IsKeyedOperation() const override { return KeyedOperation; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         YDB_LOG_TRACE_CTX(ctx, "TTxReadViaPipeline execute",
@@ -3648,15 +3663,24 @@ public:
                 }
 
                 auto& userTableInfo = it->second;
-                if (userTableInfo->IsBackup) {
-                    ReplyError(
-                        Ydb::StatusIds::BAD_REQUEST,
-                        TStringBuilder() << "Can't read from a backup table"
-                            << " (shard# " << Self->TabletID() << " node# " << ctx.SelfID.NodeId() << " state# " << DatashardStateName(Self->State) << ")",
-                        ctx.SelfID.NodeId(),
-                        state);
+                const bool readBackup = record.GetHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY;
+                if (readBackup != userTableInfo->IsBackup) {
+                    if (readBackup) {
+                        ReplyError(Ydb::StatusIds::PRECONDITION_FAILED, "Export checksum requires a private backup table",
+                            ctx.SelfID.NodeId(), state);
+                    } else {
+                        ReplyError(
+                            Ydb::StatusIds::BAD_REQUEST,
+                            TStringBuilder() << "Can't read from a backup table"
+                                << " (shard# " << Self->TabletID() << " node# " << ctx.SelfID.NodeId() << " state# " << DatashardStateName(Self->State) << ")",
+                            ctx.SelfID.NodeId(),
+                            state);
+                    }
                     return true;
                 }
+
+                // An immutable backup copy doesn't need pipeline dependencies
+                setUsingSnapshotFlag = readBackup;
 
                 if (state.IsHeadRead) {
                     // We want to try and choose a more specific non-repeatable snapshot
@@ -3795,7 +3819,7 @@ public:
                 state.SnapshotAcquired = Self->GetSnapshotManager().IsSnapshotRetentionEnabled();
             }
 
-            Op = new TReadOperation(Self, ctx.Now(), LocalReadId);
+            Op = new TReadOperation(Self, ctx.Now(), state);
 
             Op->BuildExecutionPlan(false);
             Self->Pipeline.GetExecutionUnit(Op->GetCurrentUnit()).AddOperation(Op);
@@ -3815,6 +3839,7 @@ public:
         Y_ENSURE(Op && Op->IsInProgress() && !Op->GetExecutionPlan().empty());
 
         auto status = Self->Pipeline.RunExecutionPlan(Op, CompleteList, txc, ctx);
+        KeyedOperation = Op->HasUserTableKeys();
 
         YDB_LOG_TRACE_CTX(ctx, "TTxReadViaPipeline Execute",
             {"txType", GetTxType()},
@@ -3913,6 +3938,7 @@ class TDataShard::TTxReadContinue : public NTabletFlatExecutor::TTransactionBase
     TShortTableInfo TableInfo;
     std::unique_ptr<TReader> Reader;
     bool DelayedResult = false;
+    bool KeyedOperation = false;
 
 public:
     TTxReadContinue(TDataShard* ds, ui64 localReadId, NWilson::TTraceId &&traceId)
@@ -3922,6 +3948,8 @@ public:
 
     // note that intentionally the same as TEvRead
     TTxType GetTxType() const override { return TXTYPE_READ; }
+
+    bool IsKeyedOperation() const override { return KeyedOperation; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         // note that we don't need to check shard state here:
@@ -3949,6 +3977,9 @@ public:
         }
 
         auto& state = *it->second;
+
+        // Same as in TReadOperation: reads of system tables have no keys
+        KeyedOperation = state.PathId.OwnerId != Self->TabletID();
 
         if (state.IsExhausted()) {
             // iterator quota reduced and exhausted while ReadContinue was inflight

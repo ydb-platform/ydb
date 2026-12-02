@@ -1,7 +1,9 @@
+* Include external data sources when expanding objects for `export s3`, `export nfs`, and `import s3`.
 
 ## 2.36.0 ##
 
 * `ydb export s3` and `ydb export nfs` include empty directories on servers with directory export enabled.
+* Added support for relative database paths in CLI commands. Workload and backup commands still require an absolute database path.
 * `ydb tools dump` now prefetches the next result part while writing the current part of a column-oriented table to CSV.
 * On servers that support `PRAGMA kikimr.OptEnableOlapSortedRead`, `ydb tools dump` uses it to reduce server memory used to sort large column-oriented tables during a dump.
 * Added support for exporting table data in Apache Parquet format with the `ydb export s3` command. Added the `--file-format` option to select the data file format and `--parquet-row-group-size` to set the number of rows per Parquet row group.

@@ -2,33 +2,56 @@
 #include "encode.h"
 
 #include <library/cpp/html/escape/escape.h>
+#include <library/cpp/monlib/encode/spack/spack_v1.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <library/cpp/string_utils/quote/quote.h>
 
+#include <util/generic/overloaded.h>
 #include <util/string/builder.h>
 #include <util/string/split.h>
 #include <util/system/tls.h>
+
+#include <variant>
 
 using namespace NMonitoring;
 
 namespace {
     Y_POD_STATIC_THREAD(TDynamicCounters*)
     currentCounters(nullptr);
-}
 
-TMaybe<EFormat> ParseFormat(TStringBuf str) {
-    if (str == TStringBuf("json")) {
-        return EFormat::JSON;
-    } else if (str == TStringBuf("spack")) {
-        return EFormat::SPACK;
-    } else if (str == TStringBuf("prometheus")) {
-        return EFormat::PROMETHEUS;
-    } else {
-        return Nothing();
+struct TJson {};
+struct TPrometheus {};
+enum class ESpackVersion { V1_1, V1_2, V1_3, V1_4 };
+using TPageFormat = std::variant<TJson, TPrometheus, ESpackVersion>;
+
+ESpackVersion ParseSpackVersion(TStringBuf version) {
+    if (!version.SkipPrefix("SPACK_")) {
+        version.SkipPrefix("v");
     }
+    if (version == "1.2" || version == "1_2") {
+        return ESpackVersion::V1_2;
+    }
+    if (version == "1.3" || version == "1_3") {
+        return ESpackVersion::V1_3;
+    }
+    if (version == "1.4" || version == "1_4") {
+        return ESpackVersion::V1_4;
+    }
+    return ESpackVersion::V1_1;
 }
 
-namespace {
+TMaybe<TPageFormat> ParseFormat(TStringBuf token, const IMonHttpRequest& request) {
+    if (token == "json") {
+        return TJson{};
+    }
+    if (token == "prometheus") {
+        return TPrometheus{};
+    }
+    if (token == "spack") {
+        return ParseSpackVersion(request.GetParams().Get("spackVersion"));
+    }
+    return Nothing();
+}
 
 TStringBuf GetParams(NMonitoring::IMonHttpRequest& request) {
     TStringBuf uri = request.GetUri();
@@ -51,8 +74,8 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
         TCountableBase::EVisibility::Public
     };
 
-    TVector<TStringBuf> parts;
-    TMaybe<EFormat> format;
+    TVector<TStringBuf> queryLabels;
+    TMaybe<TPageFormat> format;
     TString set;
     TStringBuf params = GetParams(request);
 
@@ -63,7 +86,7 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
             part.Split('=', name, value);
             if (name.StartsWith("@")) {
                 if (name == "@format") {
-                    format = ParseFormat(value);
+                    format = ParseFormat(value, request);
                 } else if (name == "@name_label") {
                     nameLabel = value;
                 } else if (name == "@private") {
@@ -72,40 +95,41 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
                     set = value;
                 }
             } else if (name == "labels") {
-                StringSplitter(value).Split(',').SkipEmpty().AddTo(&parts);
+                StringSplitter(value).Split(',').SkipEmpty().AddTo(&queryLabels);
             }
             return true;
         });
     }
+    TVector<TStringBuf> pathParts;
     if (!request.GetPathInfo().empty()) {
         StringSplitter(request.GetPathInfo())
             .Split('/')
             .SkipEmpty()
-            .Collect(&parts);
+            .Collect(&pathParts);
 
-        format = !parts.empty() ? ParseFormat(parts.back()) : Nothing();
-        if (format) {
-            parts.pop_back();
+        if (const auto suffix = !pathParts.empty() ? ParseFormat(pathParts.back(), request) : Nothing()) {
+            format = suffix;
+            pathParts.pop_back();
         }
 
-        if (!parts.empty() && parts.back().StartsWith(TStringBuf("name_label="))) {
+        if (!pathParts.empty() && pathParts.back().StartsWith(TStringBuf("name_label="))) {
             TVector<TString> labels;
-            StringSplitter(parts.back()).Split('=').SkipEmpty().Collect(&labels);
+            StringSplitter(pathParts.back()).Split('=').SkipEmpty().Collect(&labels);
             if (labels.size() == 2U) {
                 nameLabel = labels.back();
             }
-            parts.pop_back();
+            pathParts.pop_back();
         }
 
-        if (!parts.empty() && parts.back() == TStringBuf("private")) {
+        if (!pathParts.empty() && pathParts.back() == TStringBuf("private")) {
             visibility = TCountableBase::EVisibility::Private;
-            parts.pop_back();
+            pathParts.pop_back();
         }
     }
 
     auto counters = Counters;
 
-    for (const auto& escaped : parts) {
+    for (const auto& escaped : pathParts.empty() ? queryLabels : pathParts) {
         const auto part = CGIUnescapeRet(escaped);
 
         TVector<TString> labels;
@@ -132,17 +156,35 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
     }
 
     IOutputStream& out = request.Output();
-    if (*format == EFormat::JSON) {
-        out << HTTPOKJSON;
-    } else if (*format == EFormat::SPACK) {
-        out << HTTPOKSPACK;
-    } else if (*format == EFormat::PROMETHEUS) {
-        out << HTTPOKPROMETHEUS;
-    } else {
-        ythrow yexception() << "unsupported metric encoding format: " << *format;
-    }
-
-    auto encoder = CreateEncoder(&out, *format, nameLabel, visibility);
+    auto encoder = std::visit(TOverloaded{
+        [&](TJson) {
+            out << HTTPOKJSON;
+            return CreateEncoder(&out, EFormat::JSON, nameLabel, visibility);
+        },
+        [&](TPrometheus) {
+            out << HTTPOKPROMETHEUS;
+            return CreateEncoder(&out, EFormat::PROMETHEUS, nameLabel, visibility);
+        },
+        [&](ESpackVersion version) {
+            out << HTTPOKSPACK;
+            switch (version) {
+                case ESpackVersion::V1_1:
+                    return CreateEncoder(&out, EFormat::SPACK, nameLabel, visibility);
+                case ESpackVersion::V1_2:
+                    return AsCountableConsumer(EncoderSpackV12(&out, ETimePrecision::SECONDS, ECompression::ZSTD,
+                        EMetricsMergingMode::DEFAULT, nameLabel), visibility);
+                case ESpackVersion::V1_3:
+                    return AsCountableConsumer(EncoderSpackV13(&out, ETimePrecision::SECONDS, ECompression::ZSTD), visibility);
+                case ESpackVersion::V1_4: {
+                    auto writer = EncoderSpackV14(&out, ETimePrecision::SECONDS, ECompression::ZSTD);
+                    // Eager and restored counters have no known generation start.
+                    writer->OnCommonStartTimeSeconds(0);
+                    return AsCountableConsumer(std::move(writer), visibility);
+                }
+            }
+            Y_UNREACHABLE();
+        },
+    }, *format);
     if (FilterCallback) {
         encoder = FilterCallback(set, std::move(encoder));
     }

@@ -178,7 +178,8 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
     static bool IsCliLeaf(NSchemeCache::TSchemeCacheNavigate::EKind kind) {
         using TNavigate = NSchemeCache::TSchemeCacheNavigate;
         return kind == TNavigate::KindTable || kind == TNavigate::KindColumnTable
-            || kind == TNavigate::KindView || kind == TNavigate::KindTopic;
+            || kind == TNavigate::KindView || kind == TNavigate::KindTopic
+            || kind == TNavigate::KindExternalDataSource;
     }
 
     bool IsItemSupportedInExport(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry) const {
@@ -213,7 +214,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             case NSchemeCache::TSchemeCacheNavigate::KindExternalTable:
                 return AppData()->Icb->BackupControls.S3Controls.EnableExternalTableExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindSysView:
-                return AppData()->FeatureFlags.GetEnableSysViewPermissionsExport();
+                return AppData()->Icb->BackupControls.S3Controls.EnableSysViewPermissionsExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindColumnTable:
                 return AppData()->FeatureFlags.GetEnableColumnTablesBackup();
             case NSchemeCache::TSchemeCacheNavigate::KindView:
@@ -290,7 +291,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 && !HasCommonSourcePathPrefix(fullPath) && fullPath != CommonSourcePath) {
                 fullPath = CommonSourcePath + fullPath;
             }
-            if (!CliDirectorySelection && IsExcludedFromExport(fullPath)) {
+            if (!CliDirectorySelection && fullPath != CommonSourcePath && IsExcludedFromExport(fullPath)) {
                 continue;
             }
             paths.emplace_back(fullPath);
@@ -456,6 +457,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 }
                 if (IsLikeDirectory(kind)) {
                     DirectoryItems[path] = it->second;
+                } else if (!CliDirectorySelection && path == CommonSourcePath && IsExcludedFromExport(path)) {
+                    ExportItems.erase(it);
+                    continue;
                 }
                 if (CliDirectorySelection && IsExcludedFromExport(it->second.CliPath)) {
                     ExportItems.erase(it);
@@ -542,6 +546,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     if (i == 0) { // database
                         access = NACLib::GenericRead | NACLib::GenericWrite;
                     } else if (i == 1) { // common source path => don't check, it is only a prefix
+                        access = 0;
+                    } else if (!IsLikeDirectory(entry.Kind) && !ExportItems.contains(CanonizePath(entry.Path))) {
+                        // Objects omitted during resolution are not exported. Directories still need access checks.
                         access = 0;
                     }
                 }
@@ -630,7 +637,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
     bool IsExcludedFromExport(const TString& exportPath) const {
         const char* path = exportPath.c_str();
-        if (!CliDirectorySelection && HasCommonSourcePathPrefix(exportPath)) {
+        if (!CliDirectorySelection && exportPath == CommonSourcePath) {
+            path += CommonSourcePath.size(); // The source root has an empty relative path.
+        } else if (!CliDirectorySelection && HasCommonSourcePathPrefix(exportPath)) {
             path += CommonSourcePath.size() + 1; // prefix + /
         }
         for (const auto& regexp : ExcludeRegexps) {

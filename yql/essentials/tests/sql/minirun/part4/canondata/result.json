@@ -1323,6 +1323,20 @@
             "uri": "https://{canondata_backend}/1781765/ebc2c9ced00acf4b92a198c3c88c4101d1edb251/resource.tar.gz#test.test_select-two_select_without_semi-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[select_yql-aggregate_if_checked--Debug]": [
+        {
+            "checksum": "0ae617a7f5fa7f4af49106a9fa28a186",
+            "size": 4499,
+            "uri": "https://{canondata_backend}/1942525/503aeeb18df8734ea47e7f8ee83f29a529a9c293/resource.tar.gz#test.test_select_yql-aggregate_if_checked--Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-aggregate_if_checked--Results]": [
+        {
+            "checksum": "94415b7870cf09be88bb0f7697715a98",
+            "size": 5430,
+            "uri": "https://{canondata_backend}/1942525/503aeeb18df8734ea47e7f8ee83f29a529a9c293/resource.tar.gz#test.test_select_yql-aggregate_if_checked--Results_/results.txt"
+        }
+    ],
     "test.test[select_yql-correlated_where_in_group_by--Debug]": [
         {
             "checksum": "9bd267154b0658c82c9f29692b958289",

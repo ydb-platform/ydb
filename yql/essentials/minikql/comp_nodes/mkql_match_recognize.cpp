@@ -413,7 +413,7 @@ public:
         TMatchRecognizeProcessorParameters&& parameters,
         IRowsFormatter::TState&& rowsFormatterState,
         TType* rowType)
-        : TBaseComputation(mutables, inputFlow, kind, EValueRepresentation::Embedded)
+        : TBaseComputation(mutables, inputFlow, kind, EValueRepresentation::Boxed)
         , InputFlow_(inputFlow)
         , InputRowArg_(inputRowArg)
         , PartitionKey_(partitionKey)

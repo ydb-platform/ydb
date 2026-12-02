@@ -117,11 +117,9 @@ one destination twice. The request timeout bounds the client operation.
 Late responses still matter after the client reply, even when the quorum was
 never reached. A success while the record is still in the dirty map confirms
 the host, and the erase is sent then. A failure leaves the host unconfirmed,
-and the restore barrier finishes the record, the same way as a host that
-never answers.
-`MaybeReplyOrNotifyBelated`, `TVChunk::OnBelatedWriteBlocksResponse`,
-`TBlocksDirtyMap::OnBelatedWrite` and `TInflightInfo::OnBelatedWrite` implement
-that path. Changes to timeout handling must preserve it.
+and the restore barrier finishes the record. `MaybeReplyOrNotifyBelated`,
+`TVChunk::OnBelatedWriteBlocksResponse`, and `TBlocksDirtyMap::OnBelatedWrite`
+implement that path. Changes to timeout handling must preserve it.
 
 The proto enum's zero value is `IndirectWrite`; the C++ fallback for an absent
 configuration field is `DirectWrite`. Inspect the effective config rather

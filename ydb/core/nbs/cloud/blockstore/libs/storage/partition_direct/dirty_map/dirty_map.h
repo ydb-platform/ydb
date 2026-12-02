@@ -51,10 +51,6 @@ public:
         TBlockRange16 range,
         THostIndex host);
 
-    // After a complete restore list. A record still below quorum becomes
-    // discarded: found copies are erased, and the restore barrier finishes it.
-    void FinishPBufferRestore();
-
     // MakeReadHint can work with multiple locations and returns multiple
     // RangeHints
     [[nodiscard]] TReadHint MakeReadHint(TBlockRange16 range);
@@ -235,15 +231,9 @@ private:
         TInflightInfo& inflightInfo);
 
     void RemovePBuffer(TPBufferKey pBufferKey);
-    // Drops the record once it is erased, or once the persisted restore
-    // barrier covers it.
-    [[nodiscard]] bool RemoveIfErased(
-        TPBufferKey pBufferKey,
-        TInflightInfo& inflight);
     // Raises the restore barrier target, keeping it below unflushed records.
     void MaybeAdvanceRestoreBarrier();
-    // True when the persisted barrier is already at or above this key and
-    // no confirmed copy still needs an address erase. Marks the record erased.
+    // Returns whether the persisted restore barrier covers the record.
     [[nodiscard]] bool MaybeCoverByRestoreBarrier(
         TPBufferKey pBufferKey,
         TInflightInfo& inflight);

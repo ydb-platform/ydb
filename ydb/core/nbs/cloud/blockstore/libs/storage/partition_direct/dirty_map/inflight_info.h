@@ -99,28 +99,6 @@ struct TReadSource
 class TInflightInfo: public TDisableCopy
 {
 public:
-    /*
-     * PBufferPendingWrite -- OnWriteWithoutQuorum --> PBufferDiscarded -----+
-     *                                                      erase or barrier |
-     * PBufferPendingWrite -- RestorePBuffer --> PBufferIncompleteWrite      |
-     *                        below quorum         |                         |
-     *                                             | RestorePBuffer          |
-     *                                             | confirms the third copy |
-     *                                             v                         |
-     * PBufferPendingWrite -- OnWritten --> PBufferWritten                   |
-     *                                             |                         |
-     *                                             | RequestFlush            |
-     *                                             v                         |
-     *                                      PBufferFlushing                  |
-     *                                             |                         |
-     *                                             | MaybeAdvanceToFlushed   |
-     *                                             v                         |
-     *                                      PBufferFlushed                   |
-     *                                             |                         |
-     *                                             | erase or barrier        |
-     *                                             v                         |
-     *                                       PBufferErased <-----------------+
-     */
     enum class EState: ui8
     {
         // The lsn is generated but the write has not been acknowledged yet.
@@ -128,8 +106,9 @@ public:
         // concurrent read sees the pre-write data on DDisk, as before).
         PBufferPendingWrite,
 
-        // Below quorum while the restore list is still being applied. A read
-        // waits. FinishPBufferRestore discards whatever is still below quorum.
+        // During the recovery, an item without quorum was detected. It must be
+        // copied to other PBuffers.
+        // Reading will be possible only after receiving a quorum.
         PBufferIncompleteWrite,
 
         // Data written to PBuffers with quorum.
@@ -171,11 +150,6 @@ public:
     // Instance of PBuffer record found on host during recovery.
     void RestorePBuffer(THostIndex host);
 
-    // The restore list is finished and this record is still below quorum.
-    // Copies that were found are erased by address. Every other host stays
-    // unconfirmed, so the restore barrier finishes the record.
-    void DiscardBelowQuorum(THostMask allHosts);
-
     // Transitions a pending write (see the byteCount-only constructor) to the
     // written state once a quorum of PBuffers confirmed it.
     void OnWritten(
@@ -191,8 +165,8 @@ public:
         THostMask writeConfirmed,
         THostMask hostsWithAllWritesAnswered);
 
-    // Answers that came after the client had been replied to. A belated
-    // success confirms the host, and only then is it erased.
+    // Answers that came after the client reply. A belated success confirms
+    // the host, and only then is it erased.
     void OnBelatedWrite(
         THostMask hostsWithSuccessfulWrites,
         THostMask hostsWithAllWritesAnswered);
@@ -217,7 +191,7 @@ public:
     void RequestErase(THostIndex host);
     void ConfirmErase(THostIndex host);
     void EraseFailed(THostIndex host);
-    // Confirmed copies with no writes in flight on enabled hosts.
+    // Confirmed hosts with all writes answered and no erase in flight or done.
     [[nodiscard]] THostMask GetEraseNeeded() const;
     [[nodiscard]] bool IsDataOnlyInPBuffers() const;
     [[nodiscard]] bool CanBeCoveredByRestoreBarrier() const;

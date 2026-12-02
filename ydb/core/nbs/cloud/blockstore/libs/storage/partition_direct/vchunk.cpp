@@ -577,11 +577,6 @@ void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
             meta.Range,
             meta.HostIndex);
     }
-    // A failed list is partial: do not discard a write that may still have
-    // quorum on a host that did not answer.
-    if (!HasError(response.Error)) {
-        BlocksDirtyMap->FinishPBufferRestore();
-    }
     if (!DirtyMapReady.HasValue()) {
         DirtyMapReady.SetValue();
     }

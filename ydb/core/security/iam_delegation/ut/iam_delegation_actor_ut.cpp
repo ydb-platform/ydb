@@ -1109,8 +1109,7 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         UNIT_ASSERT(f.Results.empty());
     }
 
-    Y_UNIT_TEST(ObsoleteReplyCannotStealRecoveryFromQueuedSuccess) {
-        TFixture f;
+    static void ProcessQueuedRecoverySuccess(TFixture& f, TDuration mailboxDelay) {
         QueueToken(f);
         f.Setup();
         auto failed = f.Take(f.Setups);
@@ -1130,7 +1129,7 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         // An obsolete RPC reply cannot wake callers still waiting on the gate.
         QueueReply<TControl::TEvSetupDelegationResponse>(f, *failed);
         QueueReply<TControl::TEvSetupDelegationResponse>(f, *probe);
-        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(6));
+        f.Runtime.AdvanceCurrentTime(mailboxDelay);
         const auto now = TInstant::MicroSeconds(f.Now().GetValue());
         for (const auto& item : scheduled) {
             if (item.Deadline <= now) {
@@ -1141,8 +1140,31 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         UNIT_ASSERT_VALUES_EQUAL_C(f.Results.front().Result.Status, Ydb::StatusIds::SUCCESS,
             f.Results.front().Result.Issues.ToOneLineString());
         f.Runtime.SimulateSleep(TDuration::MicroSeconds(1));
+    }
+
+    Y_UNIT_TEST(ObsoleteReplyCannotStealRecoveryFromQueuedSuccess) {
+        TFixture f;
+        // The reply is processed after the RPC timeout is due but within the recovery reservation.
+        ProcessQueuedRecoverySuccess(f, TDuration::Seconds(3));
         UNIT_ASSERT_VALUES_EQUAL_C(f.Setups.size(), 2,
             "Queued successful recovery must release both remaining callers");
+    }
+
+    Y_UNIT_TEST(QueuedSuccessAfterProbeExpiryRequiresAnotherRecoveryCall) {
+        TFixture f;
+        // The same reply still succeeds for its caller when processed after the reservation expires.
+        ProcessQueuedRecoverySuccess(f, TDuration::Seconds(6));
+        UNIT_ASSERT_VALUES_EQUAL(f.Setups.size(), 1);
+        auto replacement = f.Take(f.Setups);
+        const auto recoveredAt = f.Now();
+        QueueReply<TControl::TEvSetupDelegationResponse>(f, *replacement);
+        auto remaining = f.Take(f.Setups);
+        UNIT_ASSERT_VALUES_EQUAL(f.Now(), recoveredAt);
+        QueueReply<TControl::TEvSetupDelegationResponse>(f, *remaining);
+        f.Until([&] { return f.Results.size() == 3; });
+        for (const auto& result : f.Results) {
+            UNIT_ASSERT_VALUES_EQUAL(result.Result.Status, Ydb::StatusIds::SUCCESS);
+        }
     }
 
     Y_UNIT_TEST(GateAndAttemptTimeoutKeepEventOrder) {

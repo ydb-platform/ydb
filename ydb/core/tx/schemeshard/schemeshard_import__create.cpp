@@ -736,19 +736,17 @@ private:
         Send(Self->SelfId(), std::move(propose));
     }
 
-    // An index of such a type built from the restored data may differ from the source one
-    // (clustering, fulltext segment compaction), so its impl table stays importing and the
-    // replication refuses to attach it.
+    // An index of such a type built from the restored data may differ from the source one,
+    // so its impl table stays importing and the replication refuses to attach it.
+    //
+    // Vector indexes differ physically and logically - clustering is only computed during initial build.
+    //
+    // Fulltext indexes differ physically but not logically - compaction may merge segments at different
+    // times, but each segment carries a generation number so it's easy to disambiguate duplicate segments.
     static bool IsBuiltIndexType(NKikimrSchemeOp::EIndexType type) {
         switch (type) {
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
         case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
-        case NKikimrSchemeOp::EIndexTypeGlobalJson:
-        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
             return true;
         default:
             return false;

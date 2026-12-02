@@ -42,6 +42,7 @@ namespace NKikimr::NFulltext {
         };
 
         struct TGeneration {
+            ui64 Gen;
             bool Added;
             TVector<TDeltaItem> Items;
         };
@@ -63,7 +64,7 @@ namespace NKikimr::NFulltext {
             reader.Reset(withFreq, false);
             for (const auto& generation : generations) {
                 encoded.push_back(Encode(generation.Items, withFreq));
-                reader.Add(generation.Added, encoded.back());
+                reader.Add(generation.Added, generation.Gen, encoded.back());
             }
             reader.Start();
 
@@ -183,8 +184,8 @@ namespace NKikimr::NFulltext {
             }
             TMultiDeltaReader rdr;
             rdr.Reset(false, false);
-            rdr.Add(true, wr.GetBuf());
-            rdr.Add(false, wr2.GetBuf());
+            rdr.Add(true, 0, wr.GetBuf());
+            rdr.Add(false, 0, wr2.GetBuf());
             rdr.Start();
             ui64 docId;
             i64 freq;
@@ -305,9 +306,9 @@ namespace NKikimr::NFulltext {
 
             TMultiDeltaReader reader;
             reader.Reset(true, false);
-            reader.Add(true, base);
-            reader.Add(false, deleted);
-            reader.Add(true, added);
+            reader.Add(true, 0, base);
+            reader.Add(false, 0, deleted);
+            reader.Add(true, 0, added);
             reader.Start();
 
             TVector<TDeltaItem> actual;
@@ -320,6 +321,38 @@ namespace NKikimr::NFulltext {
             // Frequencies from add generations are summed, deletes are subtracted, and non-positive
             // totals disappear. A delete of an absent id is canceled if a later generation adds it.
             const TVector<TDeltaItem> expected = {{1, 4}, {3, 1}, {6, 1}, {8, 1}};
+            AssertDeltaItemsEqual(actual, expected);
+        }
+
+        Y_UNIT_TEST(MultiDeltaReaderIdempotent) {
+            auto encode = [](std::initializer_list<TDeltaItem> items) {
+                TDeltaWriter writer;
+                writer.Reset(true, false);
+                for (const auto& item : items) {
+                    writer.Add(item.DocId, item.Freq);
+                }
+                return TVector<ui8>(writer.GetBuf().begin(), writer.GetBuf().end());
+            };
+
+            // Like in replication:
+            // Base includes already compacted added1, then receives the same segment from CDC
+            const auto base = encode({{1, 2}, {2, 1}, {3, 1}, {4, 5}});
+            const auto added1 = encode({{1, 2}, {3, 1}, {4, 5}});
+
+            TMultiDeltaReader reader;
+            reader.Reset(true, false);
+            reader.Add(true, UINT64_MAX, base);
+            reader.Add(true, UINT64_MAX-1, added1);
+            reader.Start();
+
+            TVector<TDeltaItem> actual;
+            ui64 docId = 0;
+            i64 freq = 0;
+            while (reader.Read(docId, freq)) {
+                actual.push_back({docId, freq});
+            }
+
+            const TVector<TDeltaItem> expected = {{1, 2}, {2, 1}, {3, 1}, {4, 5}};
             AssertDeltaItemsEqual(actual, expected);
         }
 
@@ -483,10 +516,10 @@ namespace NKikimr::NFulltext {
             r1.SetMaxId(203);
             TMultiDeltaReader rdr;
             rdr.Reset(false, false);
-            rdr.Add(true, &r1);
-            rdr.Add(false, TConstArrayRef<ui8>((const ui8*)"dd", 2));
-            rdr.Add(true, TConstArrayRef<ui8>((const ui8*)"\x0A\x0A\x0A", 3));
-            rdr.Add(true, TConstArrayRef<ui8>((const ui8*)"dd\x01\x02", 4));
+            rdr.Add(true, 0, &r1);
+            rdr.Add(false, 0, TConstArrayRef<ui8>((const ui8*)"dd", 2));
+            rdr.Add(true, 0, TConstArrayRef<ui8>((const ui8*)"\x0A\x0A\x0A", 3));
+            rdr.Add(true, 0, TConstArrayRef<ui8>((const ui8*)"dd\x01\x02", 4));
             rdr.Start();
             ui64 docId;
             i64 freq;
@@ -523,8 +556,8 @@ namespace NKikimr::NFulltext {
             }
             TMultiDeltaReader rdr;
             rdr.Reset(true, true);
-            rdr.Add(true, wr.GetBuf());
-            rdr.Add(false, wr2.GetBuf());
+            rdr.Add(true, 0, wr.GetBuf());
+            rdr.Add(false, 0, wr2.GetBuf());
             rdr.Start();
             ui64 docId;
             i64 freq;

@@ -1460,18 +1460,18 @@ void TMultiDeltaReader::Reset(bool withFreq, bool sign) {
     Started = false;
 }
 
-void TMultiDeltaReader::Add(bool added, TDeltaReader* rdr) {
+void TMultiDeltaReader::Add(bool added, ui64 gen, TDeltaReader* rdr) {
     Y_ENSURE(!Started);
-    Readers.push_back({ rdr, added, false });
+    Readers.push_back({ gen, rdr, added, false });
 }
 
-void TMultiDeltaReader::Add(bool added, TConstArrayRef<ui8> buf) {
+void TMultiDeltaReader::Add(bool added, ui64 gen, TConstArrayRef<ui8> buf) {
     Y_ENSURE(!Started);
     if (!buf.size()) {
         return;
     }
     auto rdr = std::make_unique<TDeltaReader>(buf, WithFreq, Sign);
-    Readers.push_back({ rdr.get(), added, true });
+    Readers.push_back({ gen, rdr.get(), added, true });
     OwnedReaders.push_back(std::move(rdr));
 }
 
@@ -1532,7 +1532,7 @@ void TMultiDeltaReader::Consume(ui32 rdrId, TReaderRef& rdr) {
     ui32 freq = 1;
     if (rdr.Reader->Read(docId, freq)) {
         const i64 signedFreq = static_cast<i64>(freq);
-        Items.push_back(TItem{docId, rdr.Added ? signedFreq : -signedFreq, rdrId});
+        Items.push_back(TItem{rdr.Gen, docId, rdr.Added ? signedFreq : -signedFreq, rdrId});
         std::push_heap(Items.begin(), Items.end(), Sign ? CompareSigned : CompareItems);
     }
 }
@@ -1549,8 +1549,12 @@ bool TMultiDeltaReader::Read(ui64& docId, i64& freq) {
     while (Items.size() > 0) {
         SelectNext();
         if (cur.DocId == NextItem.DocId) {
-            // Add frequencies
-            cur.Freq += NextItem.Freq;
+            // Newer (smaller) generation override older generations
+            // Same generation stands for duplicated segments
+            if (cur.Gen >= NextItem.Gen) {
+                cur.Freq = NextItem.Freq;
+                cur.Gen = NextItem.Gen;
+            }
         } else {
             if (cur.Freq != 0) {
                 // Finished, item has non-zero frequency (not self-canceled by updates)

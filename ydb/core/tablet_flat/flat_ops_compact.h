@@ -281,7 +281,7 @@ namespace NTabletFlatExecutor {
                 } else {
                     StartFulltextMerge();
                     const auto& ver = FtCurKey.Versions[0];
-                    FtMerger.Add(ver.Added, TConstArrayRef<ui8>((const ui8*)ver.Segment.data(), ver.Segment.size()));
+                    FtMerger.Add(ver.Added, std::numeric_limits<NTableIndex::NFulltext::TGen>::max(), TConstArrayRef<ui8>((const ui8*)ver.Segment.data(), ver.Segment.size()));
                     // Try to merge up to MaxId
                     FtMerger.SetMaxId(FtCurKey.MaxId);
                     FtMerger.Start();
@@ -383,7 +383,7 @@ namespace NTabletFlatExecutor {
                         // Skip erased keys
                         continue;
                     }
-                    FtMerger.Add(ver.Added, TConstArrayRef<ui8>((const ui8*)ver.Segment.data(), ver.Segment.size()));
+                    FtMerger.Add(ver.Added, key.Gen, TConstArrayRef<ui8>((const ui8*)ver.Segment.data(), ver.Segment.size()));
                     if (Conf->Params->IsFinal || ver.Added) {
                         if (!Conf->Params->IsFinal && AddedGen > key.Gen) {
                             AddedGen = key.Gen;

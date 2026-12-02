@@ -617,6 +617,34 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         UNIT_ASSERT_EQUAL(strategy.GetPartitionStrategyType(), NKikimrPQ::TPQTabletConfig::DISABLED);
     }
 
+    Y_UNIT_TEST(SchemaChangesKeepKeyRangeAutopartitioning) {
+        TEnv env;
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}},
+            .ReplicationConfig = Nothing(),
+        }));
+
+        env.GetRuntime().Register(CreateStreamCreator(
+            env.GetSender(), env.GetYdbProxy(), 1, 1,
+            std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), TDuration::Seconds(1),
+            false, true, true, false, false, TDuration::Seconds(1), TDuration::Days(1), false, false, true));
+        auto request = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
+        env.GetRuntime().Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
+        UNIT_ASSERT(result->Get()->IsSuccess());
+        UNIT_ASSERT(result->Get()->SchemaChanges);
+
+        const auto streamDesc = env.GetDescription("/Root/Table/Stream");
+        const auto& attributes = streamDesc.GetPathDescription().GetUserAttributes();
+        UNIT_ASSERT_VALUES_EQUAL(attributes.Get(0).GetKey(), "__async_replication");
+        NJson::TJsonValue replication;
+        UNIT_ASSERT(NJson::ReadJsonTree(attributes.Get(0).GetValue(), &replication));
+        UNIT_ASSERT(replication["supports_key_range_autopartitioning"].GetBoolean());
+    }
+
     Y_UNIT_TEST(ExistingStreamKeepsActualSchemaChangeCapability) {
         TEnv env;
         env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{

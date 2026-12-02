@@ -983,6 +983,14 @@ public:
         return HasDDiskPools;
     }
 
+    void SetSupportsStaticGroupDonorReporting(bool value) {
+        SupportsStaticGroupDonorReporting = value;
+    }
+
+    bool GetSupportsStaticGroupDonorReporting() const {
+        return SupportsStaticGroupDonorReporting;
+    }
+
     void AddDDiskSlot(const NKikimrBlobStorage::TVSlotId& slot) {
         DDiskSlots.push_back(slot);
     }
@@ -1180,6 +1188,7 @@ private:
     THashMap<ui32, THashMap<ui64, TString>> DDiskPoolNames;
     TVector<NKikimrBlobStorage::TVSlotId> DDiskSlots;
     std::optional<bool> HasDDiskPools;
+    bool SupportsStaticGroupDonorReporting = false;
     TInstant Timestamp;
     ui64 RollbackPoint = 0;
     bool HasTenantsInfo = false;

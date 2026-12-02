@@ -306,6 +306,7 @@ void TInfoCollector::Handle(TEvBlobStorage::TEvControllerConfigResponse::TPtr& e
         }
 
         const auto& config = record.GetStatus(0).GetBaseConfig();
+        Info->SetSupportsStaticGroupDonorReporting(config.GetSupportsStaticGroupDonorReporting());
         if (config.HasHasDDiskPools()) {
             Info->SetHasDDiskPools(config.GetHasDDiskPools());
         }

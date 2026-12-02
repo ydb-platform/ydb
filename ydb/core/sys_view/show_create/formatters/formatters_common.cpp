@@ -1,6 +1,6 @@
 #include "formatters_common.h"
 
-#include <ydb/library/sql_identifier/yql/sql_identifier.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
 

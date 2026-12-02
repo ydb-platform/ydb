@@ -16,7 +16,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/mkql_proto/mkql_proto.h>
-#include <ydb/library/sql_identifier/yql/sql_identifier.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>
 #include <ydb/library/yql/dq/actors/dq.h>
 #include <ydb/library/yql/dq/runtime/dq_arrow_helpers.h>

@@ -39,7 +39,7 @@ PEERDIR(
     yql/essentials/types/uuid
     yql/essentials/core
     yql/essentials/core/type_ann
-    ydb/library/sql_identifier/yql
+    ydb/library/sql_identifier
     ydb/library/yql/dq/expr_nodes
     yql/essentials/core/dq_integration
     yql/essentials/minikql/comp_nodes

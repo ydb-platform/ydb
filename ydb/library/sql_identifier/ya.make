@@ -1,14 +1,14 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     sql_identifier.cpp
 )
 
-END()
-
-RECURSE(
-    yql
+PEERDIR(
+    yql/essentials/ast
 )
+
+END()
 
 RECURSE_FOR_TESTS(
     ut

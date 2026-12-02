@@ -5,7 +5,6 @@ SRCS(
 )
 
 PEERDIR(
-    ydb/library/sql_identifier/yql
     yql/essentials/ast
     yql/essentials/parser/lexer_common
     yql/essentials/public/issue

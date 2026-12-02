@@ -4,7 +4,6 @@
 
 namespace NKikimr {
 
-// Preserves the legacy EscapeC spelling, including one-digit octal escapes for low control bytes.
-TString QuoteYqlIdentifierEscapeC(TStringBuf name);
+TString QuoteYqlIdentifier(TStringBuf name);
 
 }   // namespace NKikimr

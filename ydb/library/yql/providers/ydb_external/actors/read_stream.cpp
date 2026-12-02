@@ -1,6 +1,6 @@
 #include "read_stream.h"
 
-#include <ydb/library/sql_identifier/yql/sql_identifier.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/arrow/accessor.h>
 
 #include <arrow/api.h>

@@ -1,6 +1,6 @@
 #include "table_query.h"
 
-#include <ydb/library/sql_identifier/yql/sql_identifier.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/services/udf_store/metadata_subscription/wasm_artifact.h>
 
 #include <util/string/builder.h>

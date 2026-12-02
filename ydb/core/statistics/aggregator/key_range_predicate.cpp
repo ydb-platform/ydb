@@ -233,7 +233,7 @@ bool BuildBoundExpr(
             error = TStringBuilder() << "missing name for key column at position " << i;
             return false;
         }
-        columns.push_back(QuoteYqlIdentifierEscapeC(keyColumnNames[i]));
+        columns.push_back(QuoteYqlIdentifier(keyColumnNames[i]));
         if (bound[i].IsNull()) {
             anyNull = true;
             rhs.emplace_back();

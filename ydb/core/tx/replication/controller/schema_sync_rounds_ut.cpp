@@ -128,6 +128,36 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT(!desc.HasSchemaSync());
         UNIT_ASSERT_VALUES_EQUAL(desc.TargetsSize(), 1);
     }
+
+    Y_UNIT_TEST(FallbackAllowsSourceChange) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1}, "/Root/src/t1");
+        const auto storedSchemaSync = [&] {
+            return env.Destination.GetDescription(TSchemaSyncEnv::ReplicationPath)
+                .GetPathDescription().GetReplicationDescription().GetConfig().GetSchemaSync().GetEnabled();
+        };
+        UNIT_ASSERT(storedSchemaSync());
+        env.WaitFor([&] { return !env.Describe().HasSchemaSync(); }, "fallback to the plain mode");
+
+        // The controller decided before both restarts; SchemeShard learns it from the next ALTER.
+        env.RebootController();
+        env.RebootDestinationTablet(env.DestinationSchemeShard());
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        UNIT_ASSERT(!storedSchemaSync());
+
+        env.RebootDestinationTablet(env.DestinationSchemeShard());
+        UNIT_ASSERT(!storedSchemaSync());
+
+        NKikimrSchemeOp::TReplicationDescription source;
+        source.MutableConfig()->MutableSrcConnectionParams()->SetEndpoint(TSchemaSyncEnv::UnreachableEndpoint);
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(source), NKikimrScheme::StatusAccepted);
+        const auto config = env.Destination.GetDescription(TSchemaSyncEnv::ReplicationPath)
+            .GetPathDescription().GetReplicationDescription().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), TSchemaSyncEnv::UnreachableEndpoint);
+        UNIT_ASSERT(!env.Describe().HasSchemaSync());
+    }
 }
 
 }

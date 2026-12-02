@@ -685,13 +685,14 @@ void TICStorageTransportActor::HandleWriteToManyPersistentBuffersUndelivery(
         auto& requestInfo = *r;
         auto& request = *requestInfo.Request;
 
-        // No disk was written: the request missed the coordinator.
+        // Undelivery completes every pending indirect target.
+        TVector<NKikimrBlobStorage::NDDisk::TDDiskId> remaining(
+            requestInfo.WaitingReplies.begin(),
+            requestInfo.WaitingReplies.end());
         auto response = MakeWritePersistentBuffersResult(
             NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
             UndeliveryErrorMessage,
-            std::span(
-                request.PersistentBufferIds.data(),
-                request.PersistentBufferIds.size()));
+            remaining);
         request.Reply(response->Record);
         WriteToManyPBuffersRequests.erase(requestId);
     } else {

@@ -248,15 +248,10 @@ void TStorageTransportMock::WriteToManyPBuffers(
         r.MutablePersistentBufferId()->SetDDiskSlotId(ddiskId.GetDDiskSlotId());
     };
 
-    if (WriteToManyPBuffersUndeliveredStatus) {
-        for (const auto& ddiskId: persistentBufferIds) {
-            addResult(
-                ddiskId,
-                *WriteToManyPBuffersUndeliveredStatus,
-                UndeliveryErrorMessage);
-        }
-    } else {
-        for (const auto& ddiskId: persistentBufferIds) {
+    for (const auto& ddiskId: persistentBufferIds) {
+        if (WriteToManyPBuffersUndelivered) {
+            addResult(ddiskId, TReplyStatus::ERROR, UndeliveryErrorMessage);
+        } else {
             addResult(ddiskId, WriteToManyPBufferStatus, {});
         }
     }
@@ -334,7 +329,13 @@ TStorageTransportMock::BarrierEraseFromPBuffer(
 NThreading::TFuture<TEvListPersistentBufferResult>
 TStorageTransportMock::ListPBufferEntries(const THostConnection& connection)
 {
-    Y_UNUSED(connection);
+    RequestedPBufferIds.push_back(connection.DDiskId);
+
+    if (const auto it = ListResponsesByPBufferId.find(connection.DDiskId);
+        it != ListResponsesByPBufferId.end())
+    {
+        return it->second;
+    }
 
     if (ListPBufferEntriesResult.Initialized()) {
         return ListPBufferEntriesResult;

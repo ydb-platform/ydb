@@ -97,6 +97,15 @@ static std::optional<NKikimrSchemeOp::TModifyScheme> CreateIndexTask(NKikimr::NS
             *operation->MutableVectorIndexKmeansTreeDescription() =
                 std::get<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(indexInfo->SpecializedIndexDescription);
             break;
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
+            const auto* description = std::get_if<NKikimrSchemeOp::THnswIndexDescription>(
+                &indexInfo->SpecializedIndexDescription);
+            if (!description) {
+                return {}; // Reject inconsistent index metadata.
+            }
+            *operation->MutableHnswIndexDescription() = *description;
+            break;
+        }
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
@@ -194,7 +203,10 @@ bool CreateConsistentCopyTables(
             TPath::TChecker checks = srcPath.Check();
             checks.IsResolved()
                   .NotDeleted()
-                  .Or(&TPath::TChecker::IsColumnTable, &TPath::TChecker::IsTable);
+                  .NotUnderDeleting()
+                  .Or(&TPath::TChecker::IsColumnTable, &TPath::TChecker::IsTable)
+                  // Never allow copying a backup table as a source
+                  .NotBackupTable();
 
             // Allow copying index impl tables when feature flag is enabled
             if (!srcPath.ShouldSkipCommonPathCheckForIndexImplTable()) {
@@ -202,6 +214,13 @@ bool CreateConsistentCopyTables(
             }
 
             checks.IsTheSameDomain(firstPath);
+
+            // Fail the whole operation before any part is proposed when the source
+            // is locked by another in-flight operation (mirrors the check in
+            // TCopyTable::Propose, but at parts-building time)
+            if (!descr.GetAllowUnderSameOperation()) {
+                checks.NotUnderOperation();
+            }
 
             if (!checks) {
                 result = {CreateReject(nextId, checks.GetStatus(), checks.GetError())};

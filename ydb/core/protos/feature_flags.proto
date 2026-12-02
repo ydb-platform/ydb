@@ -255,7 +255,7 @@ message TFeatureFlags {
     optional bool EnableResourcePoolsScheduler = 224 [default = true]; // works only with EnableResourcePools = true
     reserved 225; // EnableTruncateTable
     optional bool EnableTopicsSqlIoOperations = 226 [default = true];
-    optional bool EnableSysViewPermissionsExport = 227 [default = false];
+    reserved 227; // EnableSysViewPermissionsExport
     optional bool EnableCmsSmartAvailabilityMode = 228 [default = true];
     optional bool EnableConditionalEraseResponseBatching = 229 [default = true];
     optional bool EnablePDiskDataEncryption = 230 [default = true];
@@ -507,8 +507,9 @@ message TFeatureFlags {
     optional bool EnableAsyncReplicationSnapshotProvenance = 404 [default = false];
     optional bool EnableConsistentVectorIndexBuild = 405 [default = true];
     optional bool EnableReadSecretRpcHandler = 406 [default = false];
-    optional bool EnableCdcKeyRangeHeartbeats = 407 [default = false];
+    optional bool EnableCdcKeyRangePartitioning = 407 [default = false];
     optional bool EnableDiscoveryLongPolling = 408 [default = false];
     // Preparation only: unused until the lock-free page cache is integrated.
     optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
+    optional bool EnableVectorIndexTtl = 410 [default = true];
 }

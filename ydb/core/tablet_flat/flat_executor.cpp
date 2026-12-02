@@ -2632,6 +2632,7 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
     TAutoPtr<NTable::TChange> change, THPTimer& bookkeepingTimer) {
     const bool isReadOnly = !(change->HasAny() || txEnv.HasChanges());
     const TTxType txType = seat->TxType;
+    const bool isKeyedOperation = seat->Self->IsKeyedOperation();
 
     // Note: previously counted count (not size), but it requires an additional counter
     size_t touchedBlocks = pages.GetStats().NewlyPinnedBytes + seat->MemoryTouched;
@@ -3268,7 +3269,9 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
     }
 
     if (ResourceMetrics) {
-        ResourceMetrics->CPU.Increment(bookkeepingTimeuS + execTimeuS, Time->Now());
+        const ui64 cpuTimeuS = bookkeepingTimeuS + execTimeuS;
+        const TInstant now = Time->Now();
+        ResourceMetrics->CPU.Increment(cpuTimeuS, isKeyedOperation, now);
         ResourceMetrics->TryUpdate(SelfCtx());
     }
 
@@ -4056,7 +4059,8 @@ void TExecutor::Handle(NOps::TEvScanStat::TPtr &ev, const TActorContext &ctx) {
     auto *msg = ev->Get();
 
     if (ResourceMetrics) {
-        ResourceMetrics->CPU.Increment(msg->ElapsedUs, Time->Now());
+        const TInstant now = Time->Now();
+        ResourceMetrics->CPU.Increment(msg->ElapsedUs, now);
         ResourceMetrics->TryUpdate(ctx);
     }
 }

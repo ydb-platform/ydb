@@ -331,6 +331,7 @@ private:
 
     void RunAuthActor(const TActorContext& ctx);
     void RecheckACL(const TActorContext& ctx);
+    void LogSession(const TActorContext& ctx);
     [[nodiscard]] bool InitSession(const TActorContext& ctx);
     void RegisterSession(const TString& topic, const TActorId& pipe, const TVector<ui32>& groups, const TActorContext& ctx);
     void CloseSession(PersQueue::ErrorCode::ErrorCode code, const TString& reason, const TActorContext& ctx);
@@ -473,6 +474,7 @@ private:
     NPQ::TMultiCounter SLITotal;
     NPQ::TMultiCounter SLIErrors;
     TInstant StartTime;
+    TInstant LogSessionDeadline = TInstant::Zero();
     NPQ::TPercentileCounter InitLatency;
     NPQ::TPercentileCounter ReadLatency;
     NPQ::TPercentileCounter ReadLatencyFromDisk;

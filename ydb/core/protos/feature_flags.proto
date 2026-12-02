@@ -369,4 +369,7 @@ message TFeatureFlags {
     // the legacy zeroing behaviour that undercounted the consumed
     // write quota.
     optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
+    // ChooseProxy and ListEndpoints route PQConfig.GoodBalancers clients to even node IDs,
+    // and all other clients to odd node IDs.
+    optional bool EnableBalancerNodeSplit = 411 [default = false];
 }

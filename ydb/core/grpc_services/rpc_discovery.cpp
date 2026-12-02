@@ -3,6 +3,7 @@
 #include "rpc_calls.h"
 #include "rpc_kqp_base.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/location.h>
 #include <ydb/core/discovery/discovery.h>
 
@@ -16,6 +17,8 @@
 
 #include <util/random/shuffle.h>
 
+#include <algorithm>
+
 namespace NKikimr::NGRpcService {
 
 using namespace NActors;
@@ -26,6 +29,8 @@ class TListEndpointsRPC : public TActorBootstrapped<TListEndpointsRPC> {
     THolder<TEvListEndpointsRequest> Request;
     const TActorId CacheId;
     TActorId Discoverer;
+    bool SplitClientsByBalancer = false;
+    bool UsedGoodBalancer = false;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvInterconnect::TEvNodeInfo> NameserviceResponse;
@@ -57,9 +62,19 @@ public:
             {"client_instance_id", Request->GetPeerMetaValues("x-client-instance-id").GetOrElse("undef")});
 
         // request endpoints
+        SplitClientsByBalancer = AppData()->FeatureFlags.GetEnableBalancerNodeSplit();
+        if (SplitClientsByBalancer) {
+            const auto& goodBalancers = AppData()->PQConfig.GetGoodBalancers();
+            const TString authority = Request->GetAuthority();
+            UsedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [&authority](const auto& balancer) {
+                return balancer == authority;
+            });
+        }
+        // Request-specific filtering needs raw entries instead of the shared serialized response.
+        const bool unfiltered = Request->GetEndpointId().empty()
+            && Request->GetProtoRequest()->Getservice().empty() && !SplitClientsByBalancer;
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
-            database, Request->GetEndpointId().empty() && Request->GetProtoRequest()->Getservice().empty(),
-            SelfId(), CacheId));
+            database, unfiltered, SelfId(), CacheId));
 
         // request self node info
         Send(GetNameserviceActorId(), new TEvInterconnect::TEvGetNode(SelfId().NodeId()));
@@ -152,6 +167,18 @@ public:
             cachedMessage = LookupResponse->CachedMessage;
             cachedMessageSsl = LookupResponse->CachedMessageSsl;
         } else {
+            if (SplitClientsByBalancer) {
+                const ui32 nodeIdParity = UsedGoodBalancer ? 0 : 1;
+                auto& entries = LookupResponse->InfoEntries;
+                for (auto it = entries.begin(); it != entries.end();) {
+                    NKikimrStateStorage::TEndpointBoardEntry entry;
+                    if (!entry.ParseFromString(it->second.Payload) || entry.GetNodeId() % 2 != nodeIdParity) {
+                        it = entries.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
             NDiscovery::TCachedMessageData cachedMessageData(
                 LookupResponse->InfoEntries,
                 NameserviceResponse, LookupResponse->BridgeInfo,

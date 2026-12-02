@@ -227,56 +227,31 @@ void TLogSettingsConfigurator::ApplyComponentSettings(const TVector<NLog::TCompo
     }
 }
 
-#define SET_PROPERTY_FROM(P, FROM)                                          \
-    if (sink.Has##FROM()) {                                                 \
-        settings.P = sink.Get##FROM();                                      \
-    } else if (defaultSink != nullptr && defaultSink->Has##FROM()) {        \
-        settings.P = defaultSink->Get##FROM();                              \
-    } else {                                                                \
-        settings.P = sink.Get##FROM();                                      \
-    }
-
-#define SET_MS_PROPERTY_FROM(P, FROM)                                       \
-    if (sink.Has##FROM()) {                                                 \
-        settings.P = TDuration::MilliSeconds(sink.Get##FROM());             \
-    } else if (defaultSink != nullptr && defaultSink->Has##FROM()) {        \
-        settings.P = TDuration::MilliSeconds(defaultSink->Get##FROM());     \
-    } else {                                                                \
-        settings.P = TDuration::MilliSeconds(sink.Get##FROM());             \
-    }
-
-#define SET_PROPERTY(P) SET_PROPERTY_FROM(P, P)
-#define SET_MS_PROPERTY(P) SET_MS_PROPERTY_FROM(P, P)
-
 NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
 TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
     const NKikimrConfig::TLogConfig_TSink* defaultSink) {
 
+    NKikimrConfig::TLogConfig_TSink effective;
+    if (defaultSink != nullptr) {
+        effective.CopyFrom(*defaultSink);
+    }
+    effective.MergeFrom(sink);
+
     NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings;
-
-    SET_PROPERTY(CollectorUri);
-    SET_PROPERTY(ScopeName);
-
-    SET_MS_PROPERTY(RpcTimeout);
-
-    SET_PROPERTY_FROM(MaxFlushBatchSize, MaxBatchSize);
-    SET_PROPERTY_FROM(AutoFlushBatchSize, FlushBatchSize);
-    SET_MS_PROPERTY_FROM(AutoFlushInterval, FlushBatchTimeout);
-    SET_PROPERTY_FROM(MaxActiveRequests, MaxActiveWrites);
-    SET_PROPERTY_FROM(MaxQueuedMessages, MaxQueueSize);
-
-    SET_MS_PROPERTY_FROM(FirstRetryBackoff, FirstRetryTimeout);
-    SET_MS_PROPERTY_FROM(LastRetryBackoff, MaxRetryTimeout);
-
-    SET_PROPERTY_FROM(MaxRetryCount, MaxWriteAttempts);
+    settings.CollectorUri = effective.GetCollectorUri();
+    settings.ScopeName = effective.GetScopeName();
+    settings.RpcTimeout = TDuration::MilliSeconds(effective.GetRpcTimeout());
+    settings.MaxFlushBatchSize = effective.GetMaxBatchSize();
+    settings.AutoFlushBatchSize = effective.GetFlushBatchSize();
+    settings.AutoFlushInterval = TDuration::MilliSeconds(effective.GetFlushBatchTimeout());
+    settings.MaxActiveRequests = effective.GetMaxActiveWrites();
+    settings.MaxQueuedMessages = effective.GetMaxQueueSize();
+    settings.FirstRetryBackoff = TDuration::MilliSeconds(effective.GetFirstRetryTimeout());
+    settings.LastRetryBackoff = TDuration::MilliSeconds(effective.GetMaxRetryTimeout());
+    settings.MaxRetryCount = effective.GetMaxWriteAttempts();
 
     return settings;
 }
-
-#undef SET_PROPERTY_FROM
-#undef SET_PROPERTY
-#undef SET_MS_PROPERTY_FROM
-#undef SET_MS_PROPERTY
 
 std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink,
     const NKikimrConfig::TLogConfig_TSink* defaultSink) {
@@ -290,13 +265,14 @@ std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::Cre
         destination = defaultSink->GetDestination();
     }
 
-#define TRY_CREATE_SINK(EventSource, Dest, Class, GetSettings) if (eventSource == EventSource && destination == Dest) {   \
-        auto settings = GetSettings(sink, defaultSink);                                                                   \
-        return std::make_shared<Class>(settings);                                                                         \
+#define TRY_CREATE_SINK(Class, GetSettings) if (eventSource == Class :: GetSinkSourceName()    \
+             && destination == Class :: GetSinkDestinationName()) {                            \
+        auto settings = GetSettings(sink, defaultSink);                                        \
+        return std::make_shared<Class>(settings);                                              \
     }
 
     // Common logs to otel
-    TRY_CREATE_SINK("full", "full-otel", NActors::NStructuredLog::TFullOtelLogSink, GetBaseOtelSettings);
+    TRY_CREATE_SINK(NActors::NStructuredLog::TFullOtelLogSink, GetBaseOtelSettings);
 
 #undef TRY_CREATE_SINK
     return nullptr;

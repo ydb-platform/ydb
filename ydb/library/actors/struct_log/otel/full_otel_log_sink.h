@@ -9,6 +9,10 @@ class TFullOtelLogSink : public TBaseOtelLogSink {
 public:
     explicit TFullOtelLogSink(TBaseOtelLogSink::TOtelSettings settings, TString logType = "debug");
 
+    static TStringBuf GetSinkSourceName() {
+        return "full";
+    }
+
     static TStringBuf GetSinkDestinationName() {
         return "full-otel";
     }

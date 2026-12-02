@@ -32,30 +32,6 @@ otel_logs_v1::SeverityNumber TBaseOtelLogSink::GetOtelSeverity(NActors::NLog::EP
     return otel_logs_v1::SEVERITY_NUMBER_UNSPECIFIED;
 }
 
-const char* TBaseOtelLogSink::GetOtelSeverityText(NActors::NLog::EPrio priority) {
-    switch (priority) {
-        case NActors::NLog::EPrio::Emerg:
-            return "EMERG";
-        case NActors::NLog::EPrio::Alert:
-            return "ALERT";
-        case NActors::NLog::EPrio::Crit:
-            return "CRIT";
-        case NActors::NLog::EPrio::Error:
-            return "ERROR";
-        case NActors::NLog::EPrio::Warn:
-            return "WARN";
-        case NActors::NLog::EPrio::Notice:
-            return "NOTICE";
-        case NActors::NLog::EPrio::Info:
-            return "INFO";
-        case NActors::NLog::EPrio::Debug:
-            return "DEBUG";
-        case NActors::NLog::EPrio::Trace:
-            return "TRACE";
-    }
-    return "UNSPECIFIED";
-}
-
 TString TBaseOtelLogSink::GetComponentName(NActors::NLog::EComponent component) const {
     if (LogSettings) {
         return TString{LogSettings->ComponentName(component)};
@@ -68,7 +44,8 @@ void TBaseOtelLogSink::FillLogRecord(otel_logs_v1::LogRecord& record, const TLog
     record.set_time_unix_nano(timeNs);
     record.set_observed_time_unix_nano(timeNs);
     record.set_severity_number(GetOtelSeverity(message.Priority));
-    record.set_severity_text(GetOtelSeverityText(message.Priority));
+    record.set_severity_text(record.severity_number() == otel_logs_v1::SEVERITY_NUMBER_UNSPECIFIED
+        ? "UNSPECIFIED" : NLog::PriorityToString(message.Priority));
     *record.mutable_body() = CreateAnyValue(message.TextMessage);
 
     auto& attrs = *record.mutable_attributes();
@@ -309,16 +286,8 @@ void TBaseOtelLogSink::ProcessLogResponse(TRequestSPtr request, const grpc::Stat
     if (status.ok()) {
         if (request->Response.has_partial_success() &&
             request->Response.partial_success().rejected_log_records() != 0) {
-                auto count = GetLogRecordsCount(request->Requests.front());
-                if (count == 1) {
-                    SkipedRecords++;
-                } else {
-                    const auto splitRequests = SplitExportLogsServiceRequest(request->Requests.front());
-                    request->Requests.insert(
-                        request->Requests.end(),
-                        std::make_move_iterator(splitRequests.begin()),
-                        std::make_move_iterator(splitRequests.end()));
-                }
+            SkipedRecords += static_cast<ui64>(request->Response.partial_success().rejected_log_records());
+            ScheduleReportDropedRecords();
         }
         AdvanceToNextExportRequest(request);
     } else {

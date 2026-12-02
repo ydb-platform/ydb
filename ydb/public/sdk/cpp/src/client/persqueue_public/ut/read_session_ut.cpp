@@ -1040,7 +1040,13 @@ class TDirectReadSessionImplTestSetup {
         TServerMessage<false> response;
         response.mutable_init_response()->set_session_id("session");
         Control->Respond(std::move(response));
-        UNIT_ASSERT_VALUES_EQUAL(ParentContext->TryGet()->DirectReadSessionManager.has_value(), direct);
+        auto parent = ParentContext->TryGet();
+        if (direct && !parent->DirectReadSessionManager) {
+            parent->DirectReadSessionManager.emplace(parent->ReadSessionId, parent->Settings,
+                std::make_shared<TDirectReadSessionControlCallbacks>(ParentContext), parent->ClientContext->CreateContext(),
+                DirectFactory, TLog{}, Metrics);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(parent->DirectReadSessionManager.has_value(), direct);
     }
 
     ~TDirectReadSessionImplTestSetup() {

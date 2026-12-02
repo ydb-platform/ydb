@@ -100,6 +100,7 @@ public:
     std::vector<std::string> DatabasePaths;
     std::map<TString, TString> SharedOwners;
     bool HoldOwner = false;
+    std::function<void()> ReleaseOwner;
     bool FailOwner = false;
     ui64 OwnerLookups = 0;
     bool HoldRecheck = false;
@@ -129,8 +130,6 @@ public:
                 result.Storage->SentAt = Now();
             } else if (method == EYdbMethod::DatabaseList) {
                 result.Paths = DatabasePaths;
-            } else if (HoldOwner) {
-                return;
             } else if (FailOwner) {
                 result.Rpc.Success = false;
                 result.Rpc.Status = "UNAVAILABLE";
@@ -139,7 +138,11 @@ public:
                 result.Owner = shared == SharedOwners.end() ? result.Database : shared->second;
             }
         }
-        if (HoldRecheck && method == EYdbMethod::DatabaseRecheck) {
+        if (HoldOwner && method == EYdbMethod::DatabaseOwner) {
+            ReleaseOwner = [result = std::move(result), completed = std::move(completed)]() mutable {
+                completed(std::move(result));
+            };
+        } else if (HoldRecheck && method == EYdbMethod::DatabaseRecheck) {
             RecheckResult = std::move(result);
             RecheckReply = std::move(completed);
         } else {
@@ -740,7 +743,7 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         view.Generation = 7;
         view.Piles = {{"a", EPileState::Primary}, {"b", EPileState::Synchronized}};
         auto impact = [&](EOperationKind kind, TExactUpdate update) {
-            return status.Assess(view, {7, std::move(update), "endpoint"}, kind, now, TDuration::Seconds(8));
+            return status.Assess(status.Catalog->Owners, view, {7, std::move(update), "endpoint"}, kind, now, TDuration::Seconds(8));
         };
         UNIT_ASSERT(impact(EOperationKind::Switchover, {{"b", EPileState::Promoted}}).Warnings.contains("/Root/x"));
         UNIT_ASSERT(!impact(EOperationKind::TakeOffline, {{"b", EPileState::Suspended}}).RequiresAcknowledgement());
@@ -1676,6 +1679,63 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(warnings.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(warnings[0]["path"].GetString(), "/Root/serverless");
         UNIT_ASSERT_VALUES_EQUAL(warnings[1]["path"].GetString(), "/Root/shared");
+    }
+
+    Y_UNIT_TEST(ManualRecheckIncludesOwnerResolvedSincePreview) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/shared"][TString("a")] = {"ORDINARY", "NOT_REQUIRED"};
+        f.Clients->DatabasePaths = {"/Root/serverless", "/Root/shared"};
+        f.Clients->SharedOwners["/Root/serverless"] = "/Root/shared";
+        f.Clients->HoldOwner = true;
+        f.Run(22);
+        UNIT_ASSERT(f.Clients->ReleaseOwner);
+        const auto review = f.Review();
+        const auto& warnings = review.Body["database_impact"]["warnings"].GetArray();
+        UNIT_ASSERT_VALUES_EQUAL(warnings.at(0)["path"].GetString(), "/Root/serverless");
+        UNIT_ASSERT_STRING_CONTAINS(warnings.at(0)["reasons"][0].GetString(), "incomplete");
+
+        TControllerCommand execute;
+        execute.Kind = ECommandKind::Execute;
+        execute.RequestId = "owner-resolved";
+        execute.PlanId = review.Body["plan_id"].GetString();
+        execute.AcknowledgeDatabaseRisk = true;
+        f.Clients->HoldRecheck = true;
+        f.Runtime.SendAsync(new NActors::IEventHandle(f.Actor, f.Edge, new TEvSkipper::TEvCommand(execute)));
+        f.Tick();
+        UNIT_ASSERT(f.Clients->RecheckReply);
+        // Deliver the first owner before the storage recheck, without another directory publication.
+        f.Clients->ReleaseOwner();
+        f.Clients->RecheckReply(std::move(f.Clients->RecheckResult));
+        const auto result = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(f.Edge);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Status, 409);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+
+        const auto fresh = f.Review();
+        const auto& warning = fresh.Body["database_impact"]["warnings"][0];
+        UNIT_ASSERT_VALUES_EQUAL(warning["path"].GetString(), "/Root/serverless");
+        UNIT_ASSERT_STRING_CONTAINS(warning["reasons"][0].GetString(), "/Root/shared has ordinary storage");
+    }
+
+    Y_UNIT_TEST(DatabaseImpactExpiresWithTheLiveOwnerObservation) {
+        const auto now = TMonotonic::Seconds(10);
+        const auto ttl = TDuration::Minutes(1);
+        TDatabaseCatalog owners;
+        auto& owner = owners["/Root/serverless"];
+        owner.Path = "/Root/shared";
+        owner.ValidUntil = now + TDuration::Seconds(2);
+        TDatabaseStatus status;
+        status.Catalog = std::make_shared<TDatabaseDirectory>(owners);
+        status.CatalogSentAt = now;
+
+        // Only the dashboard still has the earlier observation.
+        owner.ValidUntil = now + TDuration::Seconds(5);
+        const auto assessment = status.Assess(owners, {}, {}, EOperationKind::Failover, now, ttl);
+        UNIT_ASSERT(assessment.ValidUntil == owner.ValidUntil);
+        UNIT_ASSERT(status.NextExpiry(now, ttl) == now + TDuration::Seconds(2));
     }
 
     Y_UNIT_TEST(ManualDatabaseOwnerExpiresWhilePersistingPending) {

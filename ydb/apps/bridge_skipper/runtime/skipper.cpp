@@ -149,9 +149,11 @@ TString Compact(const NJson::TJsonValue& value) {
 // Coverage text carries raw RPC statuses, which can differ between the preview
 // and the recheck endpoint. A review binds the kind of missing evidence and
 // every per-database warning.
-NOpenSsl::NSha256::TDigest ImpactDigest(NJson::TJsonValue impact) {
-    impact.EraseValue("coverage_issue");
-    return NOpenSsl::NSha256::Calc(Compact(impact));
+NOpenSsl::NSha256::TDigest ImpactDigest(const NJson::TJsonValue& impact) {
+    NOpenSsl::NSha256::TCalcer digest;
+    digest.Update(Compact(impact["coverage_kind"]));
+    digest.Update(Compact(impact["warnings"]));
+    return digest.Final();
 }
 
 class TSkipperActor final : public NActors::TActorBootstrapped<TSkipperActor> {
@@ -584,6 +586,10 @@ private:
         // interval until the next publication. Small directories retain the one-minute TTL.
         const auto perOwner = Options.Config.Timing.ReadTimeout + TDuration::MilliSeconds(2500);
         return std::max(TDuration::Minutes(1), perOwner * OwnerCatalog.size() + TDuration::Seconds(20));
+    }
+
+    TDatabaseImpact AssessDatabases(const TPlan& plan, EOperationKind kind, TMonotonic now) const {
+        return Databases.Assess(OwnerCatalog, *Selection.View, plan, kind, now, Options.Config.Timing.EvidenceTtl);
     }
 
     void PublishDatabaseDirectory() {
@@ -1116,7 +1122,7 @@ private:
         LastMutation->AmbiguousResends = AmbiguousResends;
         auto operation = PlanJson(plan);
         if (!impact.IsMap()) {
-            impact = Databases.Assess(*Selection.View, plan, kind, sentAt, Options.Config.Timing.EvidenceTtl).ToJson();
+            impact = AssessDatabases(plan, kind, sentAt).ToJson();
         }
         const auto affected = impact["warnings"].GetArray().size();
         const auto& coverage = impact["coverage_issue"].GetString();
@@ -1369,7 +1375,7 @@ private:
                 : decision.Blocker == EBlockerReason::PendingMutation ? TString("PENDING_MUTATION") : code, decision.Reason);
         }
         const TString id = BootId + ":plan:" + ::ToString(++NextPlan);
-        auto impactJson = Databases.Assess(*Selection.View, *decision.Plan, command.Action, now, Options.Config.Timing.EvidenceTtl).ToJson();
+        auto impactJson = AssessDatabases(*decision.Plan, command.Action, now).ToJson();
         // Keep only the reviewed assessment's digest for the lifetime of the plan.
         Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, now + TDuration::Seconds(120),
             ImpactDigest(impactJson)});
@@ -1451,16 +1457,15 @@ private:
     }
 
     TCommandResult DispatchReviewed(const TControllerCommand& command, const TReview& review, TMonotonic now) {
-        auto impact = Databases.Assess(*Selection.View, review.Plan, review.Command.Action, now, Options.Config.Timing.EvidenceTtl).ToJson();
+        const auto assessment = AssessDatabases(review.Plan, review.Command.Action, now);
+        auto impact = assessment.ToJson();
         if (ImpactDigest(impact) != review.ImpactDigest) {
             return Error(409, "DATABASE_IMPACT_CHANGED", "Refresh the plan to review the current database impact");
         }
-        if (impact["requires_acknowledgement"].GetBoolean() && !command.AcknowledgeDatabaseRisk) {
+        if (assessment.RequiresAcknowledgement() && !command.AcknowledgeDatabaseRisk) {
             return Error(409, "DATABASE_RISK_ACKNOWLEDGEMENT_REQUIRED");
         }
-        const auto validUntil = review.Command.Action == EOperationKind::Rejoin ? TMonotonic::Max()
-            : Databases.NextExpiry(now, Options.Config.Timing.EvidenceTtl);
-        if (!Dispatch(review.Plan, review.Command.Action, EDispatchOrigin::Manual, validUntil, std::move(impact))) {
+        if (!Dispatch(review.Plan, review.Command.Action, EDispatchOrigin::Manual, assessment.ValidUntil, std::move(impact))) {
             if (IsStopping()) {
                 return Error(503, "CONTROLLER_UNAVAILABLE");
             }

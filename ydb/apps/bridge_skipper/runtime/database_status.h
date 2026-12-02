@@ -41,6 +41,7 @@ struct TDatabaseDirectory {
 std::optional<TString> EffectivePrimaryAfter(const TClusterView& view, const TPlan& plan);
 
 struct TDatabaseImpact {
+    TMonotonic ValidUntil = TMonotonic::Max();
     TString CoverageIssue;
     // Identifies the missing evidence independently of raw RPC status text.
     TString CoverageKind;
@@ -50,7 +51,6 @@ struct TDatabaseImpact {
     }
 
     NJson::TJsonValue ToJson() const;
-    bool operator==(const TDatabaseImpact&) const = default;
 };
 
 struct TDatabaseStatus {
@@ -61,23 +61,23 @@ struct TDatabaseStatus {
     TString StorageError;
     TString CatalogError;
 
-    TDatabaseImpact Assess(const TClusterView& view, const TPlan& plan, EOperationKind kind,
+    TDatabaseImpact Assess(const TDatabaseCatalog& owners, const TClusterView& view, const TPlan& plan, EOperationKind kind,
         TMonotonic now, TDuration ttl) const;
     TMonotonic NextExpiry(TMonotonic now, TDuration ttl) const;
     TString Coverage(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
-    TString CoverageKind(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
     NJson::TJsonValue ToJson(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
 
 private:
+    TMonotonic NextReportExpiry(TMonotonic now, TDuration ttl) const;
     // {kinds, issues}: comma-separated kinds and "; "-separated issues, both empty when coverage is complete.
     std::pair<TString, TString> CoverageState(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
 
     struct TEntry {
-        std::optional<TString> StorageOwner;
+        const TDatabaseOwner* Owner = nullptr;
         std::map<TString, const TDatabaseCopies*> Owners;
         bool Incomplete = false;
     };
-    std::map<TString, TEntry> DatabaseEntries(TMonotonic now) const;
+    std::map<TString, TEntry> DatabaseEntries(const TDatabaseCatalog* catalog, TMonotonic now) const;
 };
 
 } // namespace NBridgeSkipper

@@ -17,7 +17,7 @@ TDatabaseDirectory::TDatabaseDirectory(const TDatabaseCatalog& owners)
     std::sort(OwnerExpirations.begin(), OwnerExpirations.end());
 }
 
-TMonotonic TDatabaseStatus::NextExpiry(TMonotonic now, TDuration ttl) const {
+TMonotonic TDatabaseStatus::NextReportExpiry(TMonotonic now, TDuration ttl) const {
     auto next = TMonotonic::Max();
     if (Storage && StorageError.empty() && now < Storage->SentAt + ttl) {
         next = Storage->SentAt + ttl;
@@ -27,6 +27,13 @@ TMonotonic TDatabaseStatus::NextExpiry(TMonotonic now, TDuration ttl) const {
         if (CatalogError.empty() && now < expires) {
             next = std::min(next, expires);
         }
+    }
+    return next;
+}
+
+TMonotonic TDatabaseStatus::NextExpiry(TMonotonic now, TDuration ttl) const {
+    auto next = NextReportExpiry(now, ttl);
+    if (Catalog) {
         const auto& owners = Catalog->OwnerExpirations;
         const auto it = std::upper_bound(owners.begin(), owners.end(), now);
         if (it != owners.end()) {
@@ -70,21 +77,19 @@ TString TDatabaseStatus::Coverage(std::optional<ui64> generation, TMonotonic now
     return CoverageState(generation, now, ttl).second;
 }
 
-TString TDatabaseStatus::CoverageKind(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const {
-    return CoverageState(generation, now, ttl).first;
-}
-
-std::map<TString, TDatabaseStatus::TEntry> TDatabaseStatus::DatabaseEntries(TMonotonic now) const {
+std::map<TString, TDatabaseStatus::TEntry> TDatabaseStatus::DatabaseEntries(
+    const TDatabaseCatalog* catalog, TMonotonic now) const
+{
     std::map<TString, TEntry> entries;
     if (Storage) {
         for (const auto& [path, copies] : Storage->Owners) {
             entries[path].Owners.emplace(path, &copies);
         }
     }
-    if (Catalog) {
-        for (const auto& [path, owner] : Catalog->Owners) {
+    if (catalog) {
+        for (const auto& [path, owner] : *catalog) {
             auto& entry = entries[path];
-            entry.StorageOwner = owner.Path;
+            entry.Owner = &owner;
             entry.Incomplete = now >= owner.ValidUntil;
             if (owner.Path && Storage && Storage->Owners.contains(*owner.Path)) {
                 entry.Owners.emplace(*owner.Path, &Storage->Owners.at(*owner.Path));
@@ -106,11 +111,11 @@ NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonot
         result["observed_at"] = Storage->ObservedAt.ToString();
     }
     ui64 unprotected = 0;
-    for (const auto& [path, entry] : DatabaseEntries(now)) {
+    for (const auto& [path, entry] : DatabaseEntries(Catalog ? &Catalog->Owners : nullptr, now)) {
         TJsonValue database(JSON_MAP);
         database["path"] = path;
-        if (entry.StorageOwner) {
-            database["storage_owner"] = *entry.StorageOwner;
+        if (entry.Owner && entry.Owner->Path) {
+            database["storage_owner"] = *entry.Owner->Path;
         }
         database["copies"] = TJsonValue(JSON_ARRAY);
         bool hasOrdinary = false;
@@ -158,13 +163,14 @@ std::optional<TString> EffectivePrimaryAfter(const TClusterView& view, const TPl
     return primary;
 }
 
-TDatabaseImpact TDatabaseStatus::Assess(const TClusterView& view, const TPlan& plan, EOperationKind kind,
-    TMonotonic now, TDuration ttl) const
+TDatabaseImpact TDatabaseStatus::Assess(const TDatabaseCatalog& owners, const TClusterView& view, const TPlan& plan,
+    EOperationKind kind, TMonotonic now, TDuration ttl) const
 {
     TDatabaseImpact impact;
     if (kind == EOperationKind::Rejoin) {
         return impact;
     }
+    impact.ValidUntil = NextReportExpiry(now, ttl);
     std::tie(impact.CoverageKind, impact.CoverageIssue) = CoverageState(plan.ExpectedGeneration, now, ttl);
     const auto target = EffectivePrimaryAfter(view, plan);
     // Losing a PROMOTED pile moves the effective primary without naming the new one in the update.
@@ -175,7 +181,10 @@ TDatabaseImpact TDatabaseStatus::Assess(const TClusterView& view, const TPlan& p
             removed.insert(pile);
         }
     }
-    for (const auto& [path, entry] : DatabaseEntries(now)) {
+    for (const auto& [path, entry] : DatabaseEntries(&owners, now)) {
+        if (entry.Owner && entry.Owner->Path && now < entry.Owner->ValidUntil) {
+            impact.ValidUntil = std::min(impact.ValidUntil, entry.Owner->ValidUntil);
+        }
         auto warn = [&](TString message) { impact.Warnings[path].insert(std::move(message)); };
         if (entry.Incomplete) {
             warn("Storage owner or pool information is incomplete");

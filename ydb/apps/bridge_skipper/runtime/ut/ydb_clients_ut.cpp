@@ -682,6 +682,8 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
             proto.set_path(path);
             if (serverless) {
                 proto.mutable_serverless_resources()->set_shared_database_path("/Root/shared");
+            } else {
+                proto.mutable_required_resources();
             }
             return DecodeDatabaseOwner(NYdb::NCms::TGetDatabaseStatusResult(Status(status), proto),
                 Rpc(EYdbMethod::DatabaseOwner), redactor, "/Root/db");

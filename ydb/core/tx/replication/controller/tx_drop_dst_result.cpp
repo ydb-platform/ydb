@@ -128,6 +128,8 @@ void TController::RunTxDropDstResult(TEvPrivate::TEvDropDstResult::TPtr& ev, con
 void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId) {
     const auto rid = replication.GetId();
     auto* removed = replication.FindTarget(targetId);
+    // Members are rows of this target only; nothing else erases them once it is gone.
+    EraseSchemaBarrier(db, {rid, targetId});
     const auto* removedObject = FindSchemaObject(replication, *removed);
     if (removedObject && removedObject->TargetId == targetId && replication.GetState() != TReplication::EState::Removing
         && HasIndexTargets(replication, *removed))

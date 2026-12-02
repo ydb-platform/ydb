@@ -18,6 +18,37 @@ void WaitReplicated(TSchemaSyncEnv& env, const TString& rows) {
     env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t") == rows; }, rows);
 }
 
+ui32 CountBarrierWorkers(TSchemaSyncEnv& env, ui64 rid) {
+    return env.LocalQuery(Sprintf(R"((
+        (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('TargetId (Null) (Void)) '('WorkerId (Null) (Void))))
+        (return (AsList (SetResult 'R (SelectRange 'SchemaBarrierWorkers range '('WorkerId) '()))))
+    ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0).ListSize();
+}
+
+TVector<ui64> TargetWorkers(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
+    const auto list = env.LocalQuery(Sprintf(R"((
+        (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('TargetId (Uint64 '%lu) (Uint64 '%lu)) '('WorkerId (Null) (Void))))
+        (return (AsList (SetResult 'R (SelectRange 'Workers range '('WorkerId) '()))))
+    ))", rid, rid, tid, tid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+    TVector<ui64> result;
+    for (ui32 i = 0; i < list.ListSize(); ++i) {
+        result.push_back(list.GetList(i).GetStruct(0).GetOptional().GetUint64());
+    }
+    return result;
+}
+
+ui64 TargetId(const NKikimrReplication::TEvDescribeReplicationResult& desc, const TString& dstPath) {
+    for (const auto& target : desc.GetTargets()) {
+        if (target.GetDstPath() == dstPath) {
+            return target.GetId();
+        }
+    }
+    UNIT_FAIL("no target for " << dstPath);
+    return 0;
+}
+
+const TString CreateKeep = "CREATE TABLE `/Root/src/keep` (key Uint32, value Utf8, PRIMARY KEY (key));";
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
@@ -156,6 +187,72 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         env.WaitFor([&] { return env.Describe().GetState().HasError(); }, "replication error");
         UNIT_ASSERT(DstExists(env, "/Root/dst/t"));
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t"), R"([[[1u];["a"]]])");
+    }
+
+    Y_UNIT_TEST(DropAfterSchemaChangeKeepsControllerBootable) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
+        WaitReplicated(env, R"([[[1u];["a"]]])");
+
+        env.Exec(env.Source, "ALTER TABLE `/Root/src/t` ADD COLUMN extra Uint64;");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value, extra) VALUES (2u, "b"u, 7ul);)");
+        env.WaitFor([&] {
+            return env.Destination.GetDescription("/Root/dst/t").GetPathDescription().GetTable().ColumnsSize() == 3;
+        }, "column added at the destination");
+        const auto rid = env.GetReplicationId();
+        UNIT_ASSERT_GT(CountBarrierWorkers(env, rid), 0);
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && !DstExists(env, "/Root/dst/t"); }, "target removed");
+        UNIT_ASSERT_VALUES_EQUAL(CountBarrierWorkers(env, rid), 0);
+
+        env.RebootController();
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasStandBy(), desc.ShortDebugString());
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/keep` (key, value) VALUES (1u, "k"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/keep") == R"([[[1u];["k"]]])"; }, "keep replicated");
+    }
+
+    Y_UNIT_TEST(DropDuringCollectingBarrierDoesNotDeferAlter) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
+            "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key)) WITH (UNIFORM_PARTITIONS = 2);",
+            CreateKeep});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
+        const auto rid = env.GetReplicationId();
+        const auto tid = TargetId(env.Describe(), "/Root/dst/t");
+        TVector<ui64> workers;
+        env.WaitFor([&] { workers = TargetWorkers(env, rid, tid); return workers.size() == 2; }, "two workers");
+
+        // Only one worker reports: the barrier stays Collecting.
+        NKikimrReplication::TSchemaChange schema;
+        schema.MutableVersion()->SetStep(Max<ui32>());
+        schema.MutableVersion()->SetTxId(1);
+        schema.SetSourceSchemaVersion(100);
+        for (const auto& [name, type] : TVector<std::pair<TString, TString>>{{"key", "Uint32"}, {"value", "Utf8"}, {"extra", "Uint64"}}) {
+            auto& column = *schema.AddColumns();
+            column.SetName(name);
+            column.SetType(type);
+        }
+        schema.AddPrimaryKeyColumnNames("key");
+        env.WaitFor([&] {
+            auto report = MakeHolder<TEvService::TEvSchemaChangeReport>();
+            TWorkerId(rid, tid, workers[0]).Serialize(*report->Record.MutableWorker());
+            report->Record.MutableSchema()->CopyFrom(schema);
+            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(), report.Release());
+            Sleep(TDuration::MilliSeconds(200));
+            return CountBarrierWorkers(env, rid) == 2;
+        }, "collecting barrier");
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && !DstExists(env, "/Root/dst/t"); }, "target removed");
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause, false), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+
+        env.RebootController();
+        UNIT_ASSERT_C(env.Describe().GetState().HasPaused(), env.Describe().ShortDebugString());
     }
 }
 

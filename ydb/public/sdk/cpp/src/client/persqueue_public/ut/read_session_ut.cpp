@@ -1025,14 +1025,13 @@ class TDirectReadSessionImplTestSetup {
     explicit TDirectReadSessionImplTestSetup(bool direct, bool enabled = true)
         : Metrics(enabled ? std::make_shared<TReaderMetrics>(Registry, Labels) : nullptr)
     {
-        TReadSessionSettings settings;
-        settings.DirectRead(direct)
+        Settings.DirectRead(direct)
             .Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()))
             .RetryPolicy(IRetryPolicy::GetNoRetryPolicy())
             .DecompressionExecutor(CreateSyncExecutor());
-        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
+        Settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
         ParentContext = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
-            settings, "", "", "", TLog{}, ControlFactory, std::make_shared<TReadSessionEventsQueue<false>>(settings),
+            Settings, "", "", "", TLog{}, ControlFactory, std::make_shared<TReadSessionEventsQueue<false>>(Settings),
             std::make_shared<TContext>(), 1, 1, nullptr, DirectFactory, Metrics);
         EXPECT_CALL(*ControlFactory, OnCreateProcessor(1));
         ParentContext->TryGet()->Start();
@@ -1068,6 +1067,7 @@ class TDirectReadSessionImplTestSetup {
     const std::shared_ptr<TControlFactory> ControlFactory = std::make_shared<TControlFactory>();
     const std::shared_ptr<TDirectFactory> DirectFactory = std::make_shared<TDirectFactory>();
     const TIntrusivePtr<TControlProcessor> Control = MakeIntrusive<TControlProcessor>();
+    TReadSessionSettings Settings;
     TCallbackContextPtr<false> ParentContext;
 
 public:

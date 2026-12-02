@@ -707,18 +707,9 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             UNIT_ASSERT_VALUES_EQUAL(schema.GetRetentionPeriod(), TDuration::Days(1));
         }
 
-        const auto local = env.GetRuntime().Register(CreateLocalYdbProxy("/Root"));
-        for (const auto& proxy : {env.GetYdbProxy(), local}) {
-            auto settings = NYdb::NTopic::TDescribeTopicSettings().IncludeStats(true).Deadline(NYdb::TDeadline::Now());
-            auto ev = env.Send<TEvYdbProxy::TEvDescribeTopicResponse>(proxy,
-                new TEvYdbProxy::TEvDescribeTopicRequest("/Root/topic", settings));
-            UNIT_ASSERT(ev);
-            const auto status = ev->Get()->Result.GetStatus();
-            UNIT_ASSERT_C(status == NYdb::EStatus::TIMEOUT || status == NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED, status);
-        }
     }
 
-    Y_UNIT_TEST(LocalDescribeTopicDeadlineWhileWaitingForSchema) {
+    Y_UNIT_TEST(LocalDescribeConsumerDeadlineWhileWaitingForSchema) {
         TEnv<> env(true, NTestHelpers::ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         const auto proxy = runtime.Register(CreateLocalYdbProxy("/Root"));
@@ -736,12 +727,12 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             waiting = true;
             ev.Reset();
         });
-        auto settings = NYdb::NTopic::TDescribeTopicSettings().IncludeStats(true)
+        auto settings = NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true)
             .Deadline(NYdb::TDeadline::AfterDuration(TDuration::Seconds(5)));
         runtime.Send(new IEventHandle(proxy, env.GetSender(),
-            new TEvYdbProxy::TEvDescribeTopicRequest("/Root/topic", settings)), 0, /* viaActorSystem */ true);
+            new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer", settings)), 0, /* viaActorSystem */ true);
 
-        const auto response = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicResponse>(
+        const auto response = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeConsumerResponse>(
             env.GetSender(), TDuration::Seconds(10));
         UNIT_ASSERT(waiting);
         UNIT_ASSERT(response);
@@ -770,12 +761,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
+        const auto local = env.GetRuntime().Register(CreateLocalYdbProxy("/Root"));
         // ok
-        {
-            auto ev = env.Send<TEvYdbProxy::TEvDescribeConsumerResponse>(
+        for (const auto& proxy : {env.GetYdbProxy(), local}) {
+            auto ev = env.Send<TEvYdbProxy::TEvDescribeConsumerResponse>(proxy,
                 new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer", {}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetConsumerDescription().GetConsumer().GetConsumerName(), "consumer");
         }
         // fail
         {
@@ -784,6 +777,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
+        }
+        for (const auto& proxy : {env.GetYdbProxy(), local}) {
+            auto settings = NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true).Deadline(NYdb::TDeadline::Now());
+            auto ev = env.Send<TEvYdbProxy::TEvDescribeConsumerResponse>(proxy,
+                new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer", settings));
+            UNIT_ASSERT(ev);
+            const auto status = ev->Get()->Result.GetStatus();
+            UNIT_ASSERT_C(status == NYdb::EStatus::TIMEOUT || status == NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED, status);
         }
     }
 

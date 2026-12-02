@@ -5790,11 +5790,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetName(), "archive");
         UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetId(), 42u);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetCodec(), NKikimrSchemeOp::ColumnCodecPlain);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(config.GetTiers(0).GetCodec()),
+            static_cast<int>(NKikimrSchemeOp::ColumnCodecPlain));
         UNIT_ASSERT(!config.GetTiers(0).GetGroupIndexesInDescriptor());
         UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetName(), "cold");
         UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetId(), 7u);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetCodec(), NKikimrSchemeOp::ColumnCodecLZ4);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(config.GetTiers(1).GetCodec()),
+            static_cast<int>(NKikimrSchemeOp::ColumnCodecLZ4));
         const auto* primary = FindIfPtr(families, [](const auto& family) { return family.GetId() == 0; });
         UNIT_ASSERT(primary);
         UNIT_ASSERT_EQUAL(primary->GetColumnCodec(), NKikimrSchemeOp::ColumnCodecZSTD);

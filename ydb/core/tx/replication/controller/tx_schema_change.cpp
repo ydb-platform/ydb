@@ -998,6 +998,17 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        THashSet<TWorkerId> removedWorkerRows;
+        for (const auto& id : Self->RemoveQueue) {
+            auto row = db.Table<Schema::Workers>().Key(id.ReplicationId(), id.TargetId(), id.WorkerId()).Select();
+            if (!row.IsReady()) {
+                return false;
+            }
+            if (!row.IsValid()) {
+                removedWorkerRows.insert(id);
+            }
+        }
+
         if (!Event->Get()->IsSuccess()) {
             auto replication = Self->Find(key.first);
             auto* target = replication ? replication->FindTarget(key.second) : nullptr;
@@ -1100,6 +1111,9 @@ public:
             Self->WorkersByHeartbeat.clear();
             for (auto& [workerId, worker] : Self->Workers) {
                 worker.ClearHeartbeat();
+                if (removedWorkerRows.contains(workerId)) {
+                    continue;
+                }
                 db.Table<Schema::Workers>()
                     .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId())
                     .Update(

@@ -995,6 +995,50 @@ void ClearStreamSchemaChanges(TTestEnv& env, ui64 controllerId, const TWorkerId&
     UNIT_ASSERT(!ReadStreamSchemaChanges(env, controllerId, worker).has_value());
 }
 
+std::optional<ui64> ReadWorkerHeartbeatStep(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
+    NKikimrMiniKQL::TResult result;
+    const auto status = LocalQuery(env.GetRuntime(), controllerId, Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
+        (return (AsList (SetResult 'Worker (SelectRow 'Workers key '('HeartbeatVersionStep)))))
+    ))", worker.ReplicationId(), worker.TargetId(), worker.WorkerId()), result);
+    UNIT_ASSERT_VALUES_EQUAL(status, NKikimrProto::OK);
+    const auto& row = result.GetValue().GetStruct(0).GetOptional();
+    if (!row.HasOptional()) {
+        return std::nullopt;
+    }
+    return row.GetOptional().GetStruct(0).GetOptional().GetUint64();
+}
+
+void EraseWorkerRow(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
+    NKikimrMiniKQL::TResult result;
+    const auto status = LocalQuery(env.GetRuntime(), controllerId, Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
+        (return (AsList (EraseRow 'Workers key)))
+    ))", worker.ReplicationId(), worker.TargetId(), worker.WorkerId()), result);
+    UNIT_ASSERT_VALUES_EQUAL(status, NKikimrProto::OK);
+}
+
+void QueueWorkerRemoval(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
+    env.SendAsync(controllerId, new TEvPrivate::TEvRemoveWorker(
+        worker.ReplicationId(), worker.TargetId(), worker.WorkerId()));
+    const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+    UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), worker);
+}
+
+std::pair<TWorkerId, TWorkerId> AttachWorkersOfTwoTargets(TTestEnv& env, const TReplicationTestInfo& info) {
+    auto& runtime = env.GetRuntime();
+    const auto firstRun = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+    const auto secondRun = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+    const auto first = TWorkerId::Parse(firstRun->Get()->Record.GetWorker());
+    const auto second = TWorkerId::Parse(secondRun->Get()->Record.GetWorker());
+    UNIT_ASSERT_VALUES_UNEQUAL(first.TargetId(), second.TargetId());
+
+    AttachWorkers(env, info.ControllerId, {first, second});
+    env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(first.ReplicationId(), first.TargetId()));
+    DescribeReplication(env, info);
+    return {first, second};
+}
+
 ui32 RestartController(TTestEnv& env, ui64 controllerId) {
     env.SendAsync(controllerId, new TEvents::TEvPoisonPill());
     const auto handshake = env.GetRuntime().GrabEdgeEvent<TEvService::TEvHandshake>(env.GetSender());
@@ -5315,6 +5359,40 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         }
 
         WaitForPaused(env, info);
+    }
+
+    Y_UNIT_TEST(ShouldNotRecreateRemovedWorkerRowWhenBarrierResetsHeartbeats) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto [barrierWorker, removedWorker] = AttachWorkersOfTwoTargets(env, info);
+        QueueWorkerRemoval(env, info.ControllerId, removedWorker);
+        EraseWorkerRow(env, info.ControllerId, removedWorker);
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(barrierWorker, MakeSchemaChange()));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+
+        // then
+        UNIT_ASSERT(!ReadWorkerHeartbeatStep(env, info.ControllerId, removedWorker));
+    }
+
+    Y_UNIT_TEST(ShouldResetHeartbeatOfQueuedWorkerWhenBarrierResetsHeartbeats) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto [barrierWorker, queuedWorker] = AttachWorkersOfTwoTargets(env, info);
+        SendHeartbeat(env, info.ControllerId, queuedWorker, TRowVersion(50, 0));
+        DescribeReplication(env, info);
+        UNIT_ASSERT(ReadWorkerHeartbeatStep(env, info.ControllerId, queuedWorker) == 50u);
+        QueueWorkerRemoval(env, info.ControllerId, queuedWorker);
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(barrierWorker, MakeSchemaChange()));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+
+        // then
+        UNIT_ASSERT(ReadWorkerHeartbeatStep(env, info.ControllerId, queuedWorker) == 0u);
     }
 
     Y_UNIT_TEST(PauseRecoversFailedSiblingWhileCollectingSchemaReports) {

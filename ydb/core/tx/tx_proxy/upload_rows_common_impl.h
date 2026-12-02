@@ -848,6 +848,9 @@ private:
     }
 
     bool StartWorkloadManagerAdmission(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry, const TActorContext& ctx) {
+        if (!AppData(ctx)->FeatureFlags.GetEnableResourcePoolsForBulkUpsert()) {
+            return false;
+        }
         auto context = GetBulkUpsertContext();
         if (!context || !AppData(ctx)->WorkloadManagerGateway) {
             return false;

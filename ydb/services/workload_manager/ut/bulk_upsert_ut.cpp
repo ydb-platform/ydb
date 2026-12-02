@@ -22,16 +22,25 @@ struct TShardPool {
     std::optional<TString> Pool;
 };
 
+struct TUploadOptions {
+    bool EnablePools = true;
+    bool EnableBulkUpsertPools = true;
+    bool FlowControl = false;
+};
+
 class TUploadFixture {
 public:
-    TUploadFixture(bool column, bool enablePools = true, bool flowControl = false)
+    TUploadFixture(bool column, TUploadOptions options = {})
         : Column(column)
     {
         Tests::TServerSettings settings(Ports.GetPort());
         settings.SetDomainName("Root").SetUseRealThreads(false);
-        settings.FeatureFlags.SetEnableResourcePools(enablePools);
+        settings.FeatureFlags.SetEnableResourcePools(options.EnablePools);
+        if (options.EnableBulkUpsertPools) {
+            settings.FeatureFlags.SetEnableResourcePoolsForBulkUpsert(true);
+        }
         settings.FeatureFlags.SetEnableResourcePoolsCounters(true);
-        settings.FeatureFlags.SetEnableCsFlowControl(flowControl);
+        settings.FeatureFlags.SetEnableCsFlowControl(options.FlowControl);
         *settings.AppConfig->MutableFeatureFlags() = settings.FeatureFlags;
         Server = new Tests::TServer(settings);
         NKqp::InitRoot(Server, Runtime().AllocateEdgeActor());
@@ -247,8 +256,16 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
         f.ExpectNoCleanup();
     }
 
+    Y_UNIT_TEST_TWIN(ShouldBypassMissingPoolWhenBulkUpsertResourcePoolsDisabled, Column) {
+        TUploadFixture f(Column, { .EnableBulkUpsertPools = false });
+        f.Expect(f.Upload(f.Request("missing")));
+        UNIT_ASSERT(f.Sessions.empty());
+        f.ExpectShardPool();
+        f.ExpectNoCleanup();
+    }
+
     Y_UNIT_TEST_TWIN(ShouldBypassWhenResourcePoolsDisabled, Column) {
-        TUploadFixture f(Column, false);
+        TUploadFixture f(Column, { .EnablePools = false });
         f.Expect(f.Upload(f.Request()));
         UNIT_ASSERT(f.Sessions.empty());
         f.ExpectShardPool();
@@ -445,7 +462,7 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
     }
 
     Y_UNIT_TEST_TWIN(ShouldPassAdmittedPoolToColumnShard, FlowControl) {
-        TUploadFixture f(true, true, FlowControl);
+        TUploadFixture f(true, { .FlowControl = FlowControl });
         f.CreatePool();
         f.Expect(f.Upload(f.Request()));
         UNIT_ASSERT_VALUES_EQUAL(f.Sessions.size(), 1);

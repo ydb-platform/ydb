@@ -18,6 +18,7 @@ Y_UNIT_TEST_SUITE(BulkUpsertRpc) {
                        .QueryCancelAfter(TDuration::Zero())
                        .Create([](Tests::TServerSettings& settings) {
                            settings.FeatureFlags.SetEnableColumnStore(true);
+                           settings.FeatureFlags.SetEnableResourcePoolsForBulkUpsert(true);
                            settings.AppConfig->MutableColumnShardConfig()->SetDisabledOnSchemeShard(false);
                        });
         ydb->ExecuteSchemeQuery(

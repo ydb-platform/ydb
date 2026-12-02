@@ -1,5 +1,5 @@
 #include "kqp_host_impl.h"
-#include "kqp_pool_plan.h"
+#include "kqp_fdw_plan.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace_transformer.h>
@@ -301,10 +301,9 @@ private:
         const TKiDataQueryBlocks& dataQueryBlocks, TExprContext& ctx,
         const IKikimrQueryExecutor::TExecuteSettings& settings)
     {
-        auto& pool = SessionCtx->Query().PoolPlan;
-        if (pool && (dataQueryBlocks.ArgCount() != 1 || dataQueryBlocks.Arg(0).Results().Size() != 1 ||
-            dataQueryBlocks.Arg(0).Effects().ArgCount() != 0)) {
-            pool.reset();
+        auto& fdwPlan = SessionCtx->Query().FdwPlan;
+        if (fdwPlan && (dataQueryBlocks.ArgCount() != 1 || !BuildFdwPlanKey(SessionCtx->Query(), ctx))) {
+            fdwPlan.reset();
         }
         CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry);
 
@@ -399,9 +398,9 @@ private:
             .Add(CreateKqpConstantFoldingTransformer(OptimizeCtx, *typesCtx, Config), "ConstantFolding")
             .Add(CreateKqpColumnStatisticsRequester(Config, *typesCtx, SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, getTrace), "ColumnStatisticsRequester")
             .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics");
-        auto poolOptimization = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()));
-        const bool usePool = queryCtx->PoolPlan && !Config->GetEnableNewRBO() && !OptimizeCtx->GetOverrideStatistics();
-        auto& suffix = usePool ? poolOptimization : physicalOptimizePipeline;
+        auto fdwOptimization = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()));
+        const bool useFdwPlan = queryCtx->FdwPlan && !Config->GetEnableNewRBO() && !OptimizeCtx->GetOverrideStatistics();
+        auto& suffix = useFdwPlan ? fdwOptimization : physicalOptimizePipeline;
         suffix.Add(CreateKqpLogOptTransformer(OptimizeCtx, *typesCtx, Config), "LogicalOptimize")
             .Add(CreateLogicalDataProposalsInspector(*typesCtx), "ProvidersLogicalOptimize")
             .Add(CreateKqpPhyOptTransformer(OptimizeCtx, *typesCtx), "KqpPhysicalOptimize");
@@ -417,11 +416,11 @@ private:
             .Add(CreateKqpQueryEffectsTransformer(OptimizeCtx), "QueryEffects")
             .Add(CreateKqpSinkPrecomputeTransformer(OptimizeCtx), "KqpSinkPrecompute")
             .Add(CreateKqpCheckPhysicalQueryTransformer(OptimizeCtx), "CheckKqlPhysicalQuery");
-        if (usePool) {
+        if (useFdwPlan) {
             auto annotateBoundPlan = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
                 .AddTypeAnnotationTransformer()
                 .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics");
-            physicalOptimizePipeline.Add(WrapPoolPlanOptimizer(poolOptimization.Build(false), annotateBoundPlan.Build(false),
+            physicalOptimizePipeline.Add(WrapFdwPlanOptimizer(fdwOptimization.Build(false), annotateBoundPlan.Build(false),
                 sessionCtx, Cluster, *typesCtx), "FdwPlanOptimizer");
         }
         auto physicalOptimizeTransformer = CreateKqpQueryBlocksTransformer(physicalOptimizePipeline.Build(false));

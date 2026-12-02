@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/kqp/common/simple/pool_plan.h>
+#include <ydb/core/kqp/common/simple/fdw_plan.h>
 
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>

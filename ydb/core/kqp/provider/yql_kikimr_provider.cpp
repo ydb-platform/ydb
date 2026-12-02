@@ -179,7 +179,9 @@ TKikimrQueryContext::TKikimrQueryContext(const NKikimr::NMiniKQL::IFunctionRegis
 TKikimrQueryContext::~TKikimrQueryContext() = default;
 
 void TKikimrQueryContext::Reset() {
-    PoolPlan.reset();
+    FdwPlan.reset();
+    FdwPlanProgram.Reset();
+    FdwTableKeys.clear();
     PrepareOnly = false;
     SuppressDdlChecks = false;
     StatsMode = EKikimrStatsMode::None;

@@ -4,7 +4,6 @@
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace_transformer.h>
 #include "kqp_statement_rewrite.h"
-#include "kqp_pool_plan.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/external_sources/external_source_factory.h>
@@ -1760,7 +1759,8 @@ private:
                     return nullptr;
                 }
                 if (queryType == EKikimrQueryType::Query && settings.GetFdwPlanRequest) {
-                    SessionCtx->Query().PoolPlan = PrepareFdwPlanRequest(compileResult.QueryExpr, ctx, settings.GetFdwPlanRequest);
+                    SessionCtx->Query().FdwPlan = settings.GetFdwPlanRequest();
+                    SessionCtx->Query().FdwPlanProgram = compileResult.QueryExpr;
                 }
                 auto& yqlTransformer = SessionCtx->Config().GetEnableNewRBO() ? *YqlTransformerNewRBO : *YqlTransformer;
                 return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx->QueryPtr(),

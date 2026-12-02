@@ -1,5 +1,7 @@
 #include "dq_solomon_actors_util.h"
 
+#include <ydb/library/yql/providers/solomon/common/util.h>
+
 #include <library/cpp/monlib/encode/json/json.h>
 #include <util/datetime/base.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
@@ -95,10 +97,17 @@ void EncodeSensorValue(const NMonitoring::IMetricEncoderPtr& encoder, const TIns
 
 namespace NYql::NDq {
 
-TMetricsEncoder::TMetricsEncoder(const NSo::NProto::TDqSolomonShardScheme& scheme, bool useCloudFormat)
+TMetricsEncoder::TMetricsEncoder(const NSo::NProto::TDqSolomonShardScheme& scheme, bool useCloudFormat, TString metricNameLabel)
     : Scheme(scheme)
     , UseCloudFormat(useCloudFormat)
+    , MetricNameLabel(useCloudFormat ? TString("name") : std::move(metricNameLabel))
 {
+    if (!UseCloudFormat) {
+        Y_ENSURE(NSo::IsValidMetricNameLabel(MetricNameLabel), "Invalid Monium metric name label key");
+        for (const auto& label : Scheme.GetLabels()) {
+            Y_ENSURE(label.GetKey() != MetricNameLabel, "Monium metric name label conflicts with input label '" << MetricNameLabel << "'");
+        }
+    }
     BeginNew();
 }
 
@@ -123,7 +132,7 @@ ui64 TMetricsEncoder::Append(const NUdf::TUnboxedValue& value)
         BeginMetric(SolomonEncoder, sensor);
 
         SolomonEncoder->OnLabelsBegin();
-        SolomonEncoder->OnLabel("name", sensor.GetKey());
+        SolomonEncoder->OnLabel(MetricNameLabel, sensor.GetKey());
         for (const auto& label : Scheme.GetLabels()) {
             const NUdf::TUnboxedValue& labelValue = value.GetElement(label.GetIndex());
             SolomonEncoder->OnLabel(label.GetKey(), TStringBuf(labelValue.AsStringRef()));

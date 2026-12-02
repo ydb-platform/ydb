@@ -106,7 +106,8 @@ public:
         , FreeSpace(freeSpace)
         , Alloc(std::move(alloc))
         ,
-        UserMetricsEncoder(WriteParams.Shard.GetScheme(), WriteParams.Shard.GetClusterType() == NSo::NProto::ESolomonClusterType::CT_MONITORING)
+        UserMetricsEncoder(WriteParams.Shard.GetScheme(), WriteParams.Shard.GetClusterType() == NSo::NProto::ESolomonClusterType::CT_MONITORING,
+            WriteParams.Shard.HasMetricNameLabel() ? WriteParams.Shard.GetMetricNameLabel() : TString("name"))
         , CredentialsProvider(credentialsProvider)
     {
         YQL_ENSURE(Alloc, "Solomon sink requires a MiniKQL allocator");

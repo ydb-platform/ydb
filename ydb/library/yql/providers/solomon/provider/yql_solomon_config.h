@@ -32,6 +32,7 @@ public:
     NCommon::TConfSetting<ui64, Static> LabelsListingLimit;
     NCommon::TConfSetting<ui64, Static> WriteMaxRequestsInflight;
     NCommon::TConfSetting<ui64, Static> WriteMaxPointsPerRequest;
+    NCommon::TConfSetting<TString, Static> WriteMetricNameLabel;
 };
 
 struct TSolomonConfiguration: public NCommon::TDispatcherAndSettings<TSolomonSettings> {

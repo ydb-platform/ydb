@@ -82,8 +82,8 @@ bool FamilySchemaChanged(const TUserTable& oldTable, const TUserTable& newTable)
 bool HasNewVisibleColumns(const TUserTable& oldTable, const TUserTable& newTable) {
     for (const auto& [tag, column] : newTable.Columns) {
         const auto it = oldTable.Columns.find(tag);
-        if (IsCdcSchemaColumnVisible(column)
-            && (it == oldTable.Columns.end() || !IsCdcSchemaColumnVisible(it->second)))
+        if (IsCdcSchemaColumnVisible(column, /*exposeBuildingRowId=*/true)
+            && (it == oldTable.Columns.end() || !IsCdcSchemaColumnVisible(it->second, /*exposeBuildingRowId=*/true)))
         {
             return true;
         }

@@ -10,6 +10,7 @@
 /.cursorindexingignore-personal @ydb-platform/ai-reviewers
 
 /.github/ @ydb-platform/ci
+/.github/config/nbs_sync_tags.json @ydb-platform/nbsreleaseapprovers
 /.github/workflows/docs_* @ydb-platform/docs
 /.github/workflows/ydbdoc-* @ydb-platform/docs
 /.github/config/cpp_format/.clang-format @ydb-platform/cs @ydb-platform/fq
@@ -113,6 +114,7 @@
 /ydb/core/kqp/common/events/script_executions.h @ydb-platform/fq
 /ydb/core/kqp/common/kqp_streaming_query_controller.h @ydb-platform/fq
 /ydb/core/kqp/common/ut/dynamic_function_registry_ut.cpp @ydb-platform/fq
+/ydb/core/kqp/executer_actor/kqp_streaming_helper.* @ydb-platform/fq
 /ydb/core/kqp/federated_query/ @ydb-platform/fq
 /ydb/core/kqp/gateway/behaviour/external_data_source/ @ydb-platform/fq
 /ydb/core/kqp/gateway/behaviour/streaming_query/ @ydb-platform/fq
@@ -133,6 +135,7 @@
 /ydb/core/sys_view/resource_pools/ @ydb-platform/fq
 /ydb/core/sys_view/show_create/create_external_table_formatter.* @ydb-platform/fq
 /ydb/core/sys_view/show_create/formatters/create_external_data_source_formatter.* @ydb-platform/fq
+/ydb/core/sys_view/show_create/formatters/create_streaming_query_formatter.* @ydb-platform/fq
 /ydb/core/sys_view/streaming_queries/ @ydb-platform/fq
 /ydb/core/sys_view/udf_modules/ @ydb-platform/fq
 /ydb/core/tx/schemeshard/ut_external_data_source/ @ydb-platform/fq

@@ -25,6 +25,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_INIT_SPLIT_MERGE_DESTINATION; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Y_UNUSED(ctx);
 
@@ -365,6 +367,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_TRANSFER_SNAPSHOT; }
+    bool IsKeyedOperation() const override { return false; }
 
     /**
      * Initialize schema based on the first received snapshot
@@ -604,6 +607,8 @@ public:
         , ReadyPersisted(readyPersisted)
     {}
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         if (ReadyPersisted || Self->State != TShardState::SplitDstReceivingSnapshot || !Self->ReceiveSnapshotsFrom.empty()) {
             return true;
@@ -673,6 +678,7 @@ NTabletFlatExecutor::ITransaction* TDataShard::CreateTxSplitLastSnapshotReceived
 class TDataShard::TTxSplitReplicationSourceOffsets : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
 private:
     TEvPrivate::TEvReplicationSourceOffsets::TPtr Ev;
+    bool ProcessesSplitKeys = false;
 
 public:
     TTxSplitReplicationSourceOffsets(TDataShard* ds, TEvPrivate::TEvReplicationSourceOffsets::TPtr& ev)
@@ -681,6 +687,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_REPLICATION_SOURCE_OFFSETS; }
+    bool IsKeyedOperation() const override { return ProcessesSplitKeys; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         auto* msg = Ev->Get();
@@ -818,6 +825,7 @@ public:
             return r < 0;
         };
 
+        ProcessesSplitKeys = !msg->SourceOffsets.empty();
         for (auto& kvSource : msg->SourceOffsets) {
             const TString& sourceName = kvSource.first;
             auto& source = replTable->EnsureSource(rdb, sourceName);

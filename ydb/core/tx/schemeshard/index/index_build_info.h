@@ -77,6 +77,25 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
     virtual ~TIndexBuildInfo() = default;
 
+    struct THnswBuildStatus {
+        bool ShardReady = false;
+        bool StatisticsReady = false;
+        bool Building = false;
+        bool Finished = false;
+        bool Released = false;
+        TString FallbackReason;
+    };
+    THashMap<ui64, THnswBuildStatus> HnswBuildStatuses;
+    TInstant HnswProbeSentAt;
+    enum class EHnswPhase : ui32 { Partitioning = 0, Building = 1, Releasing = 2 };
+    EHnswPhase HnswPhase = EHnswPhase::Partitioning;
+    TInstant HnswWaitStartedAt;
+    ui64 HnswProbeRound = 0;
+    TActorId HnswProbeReplyTo;
+    bool HnswProgressScheduled = false;
+    TPathId HnswPostingPathId;
+    THashSet<ui64> HnswProbeTablets;
+
     enum class EState: ui32 {
         Invalid = 0,
         AlterMainTable = 5,
@@ -97,6 +116,9 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
         AlterSequence = 61,
         PrepareValidation = 62,
         AlterIndexTable = 63,
+        // Vector index consistent build: take a main table snapshot and switch the
+        // index to WriteOnly.
+        PrepareVectorIndex = 64,
         Done = 200,
 
         Cancellation_Applying = 350,
@@ -303,6 +325,7 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
             RebuildCreate,  // creating new impl tables for rebuild
             Reshuffle,
             UploadClusters, // new version of Sample+Upload which runs after Reshuffle
+            Delta,
         };
         ui32 Level = 1;
         ui32 Round = 0;
@@ -416,6 +439,11 @@ public:
 
     TStepId SnapshotStep;
     TTxId SnapshotTxId;
+
+    // Vector index consistent build: main table snapshot taken after the levels are
+    // built. Delta scans apply main table changes in (SnapshotTxId, DeltaSnapshotTxId].
+    TTxId DeltaSnapshotTxId;
+    TStepId DeltaSnapshotStep;
 
     TDuration ReBillPeriod = TDuration::Seconds(10);
 
@@ -686,6 +714,10 @@ public:
         indexInfo->ApplyTxStatus =
             row.template GetValueOrDefault<Schema::IndexBuild::ApplyTxStatus>(
                 indexInfo->ApplyTxStatus);
+        indexInfo->HnswWaitStartedAt = TInstant::MicroSeconds(
+            row.template GetValueOrDefault<Schema::IndexBuild::HnswWaitStartedAt>(0));
+        indexInfo->HnswProbeRound = row.template GetValueOrDefault<Schema::IndexBuild::HnswProbeRound>(0);
+        indexInfo->HnswPhase = EHnswPhase(row.template GetValueOrDefault<Schema::IndexBuild::HnswPhase>());
         indexInfo->ApplyTxDone =
             row.template GetValueOrDefault<Schema::IndexBuild::ApplyTxDone>(
                 indexInfo->ApplyTxDone);
@@ -802,6 +834,7 @@ public:
             {"shardIdx", shardIdx},
         );
         if (BuildKind == TIndexBuildInfo::EBuildKind::BuildVectorIndex &&
+            KMeans.State != TIndexBuildInfo::TKMeans::Delta &&
             KMeans.State != TIndexBuildInfo::TKMeans::Filter &&
             KMeans.State != TIndexBuildInfo::TKMeans::FilterBorders)
         {

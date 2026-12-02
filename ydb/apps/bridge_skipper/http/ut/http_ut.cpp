@@ -259,6 +259,22 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         }
     }
 
+    Y_UNIT_TEST(QuorumIssueIsVisibleAlongsideAmbiguousOutcome) {
+        auto snapshot = Full();
+        snapshot.LastMutation->Status = "INTERNAL_ERROR";
+        snapshot.LastMutation->Outcome = EMutationOutcome::Ambiguous;
+        snapshot.LastMutation->Issues = "No quorum for pile <b>";
+        const auto now = TMonotonic::Seconds(100);
+        const auto wall = TInstant::Seconds(100);
+        const auto state = BuildPresentation(snapshot, now, wall);
+        UNIT_ASSERT(state["operation_error"].GetBoolean());
+        const auto& message = state["operation_message"].GetString();
+        UNIT_ASSERT_STRING_CONTAINS(message, "INTERNAL_ERROR: No quorum for pile <b>");
+        UNIT_ASSERT_STRING_CONTAINS(message, "may still complete");
+        const auto page = RenderPage(snapshot, now, wall);
+        UNIT_ASSERT_VALUES_EQUAL(ElementText(page, "id=\"operation-status\" role=\"status\" class=\"error\">"), message);
+    }
+
     Y_UNIT_TEST(CurrentBootUnsentPendingDoesNotInventARestartDispatch) {
         auto snapshot = Full();
         snapshot.LastMutation.reset();

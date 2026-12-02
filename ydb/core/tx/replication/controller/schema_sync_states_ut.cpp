@@ -141,6 +141,14 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         DoneDuringRemoval(true, true);
     }
 
+    Y_UNIT_TEST(DeferredDoneCompletesWhenLastTargetRemoved) {
+        DoneDuringRemoval(false, false);
+    }
+
+    Y_UNIT_TEST(DeferredDoneCompletesWhenLastTargetRemovedAcrossReboot) {
+        DoneDuringRemoval(false, true);
+    }
+
     Y_UNIT_TEST(CredentialsChangeRestartsPoller) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         env.WaitFor([&] { return HasObject(env.Describe(), 1); }, "initial round");

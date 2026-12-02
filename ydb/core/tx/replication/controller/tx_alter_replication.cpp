@@ -517,6 +517,13 @@ public:
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
         }
 
+        if (Replication->CheckAlterDone()) {
+            Replication->SetState(Replication->GetDesiredState());
+            db.Table<Schema::Replications>().Key(replicationId).Update(
+                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
+            Self->EraseSchemaSyncOnDone(db, *Replication);
+        }
+
         return true;
     }
 

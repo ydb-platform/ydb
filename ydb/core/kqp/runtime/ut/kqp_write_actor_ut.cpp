@@ -9,6 +9,8 @@
 #include <ydb/core/kqp/runtime/kqp_write_table.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
+#include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/data_events/payload_helper.h>

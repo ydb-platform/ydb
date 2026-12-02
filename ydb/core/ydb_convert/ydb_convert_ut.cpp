@@ -6,6 +6,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/core/protos/subdomains.pb.h>
 
 namespace NKikimr {
 
@@ -1248,6 +1249,27 @@ Y_UNIT_TEST_SUITE(ConvertDirectoryEntryTest) {
 
         UNIT_ASSERT(!to.interrupt_permission_inheritance());
         UNIT_ASSERT_EQUAL(to.permissions_size(), 0);
+    }
+
+    Y_UNIT_TEST(DatabaseRootVersion) {
+        NKikimrSchemeOp::TPathDescription from;
+        from.MutableSelf()->SetPathType(NKikimrSchemeOp::EPathTypeDir);
+        from.MutableDomainDescription()->SetDatabaseSchemaVersion(42);
+
+        Ydb::Scheme::Entry to;
+        ConvertDirectoryEntry(from, &to, false);
+        UNIT_ASSERT(to.has_version());
+        UNIT_ASSERT_VALUES_EQUAL(to.version(), 42);
+    }
+
+    Y_UNIT_TEST(NoVersionWithoutDatabaseSchemaVersion) {
+        NKikimrSchemeOp::TPathDescription from;
+        from.MutableSelf()->SetPathType(NKikimrSchemeOp::EPathTypeExtSubDomain);
+        from.MutableDomainDescription()->MutableDomainKey()->SetPathId(1);
+
+        Ydb::Scheme::Entry to;
+        ConvertDirectoryEntry(from, &to, false);
+        UNIT_ASSERT(!to.has_version());
     }
 }
 

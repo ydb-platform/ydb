@@ -1080,6 +1080,10 @@ void ConvertDirectoryEntry(const NKikimrSchemeOp::TPathDescription& from, Ydb::S
     default:
         break;
     }
+
+    if (from.GetDomainDescription().HasDatabaseSchemaVersion()) {
+        to->set_version(from.GetDomainDescription().GetDatabaseSchemaVersion());
+    }
 }
 
 void ConvertYdbResultToKqpResult(const Ydb::ResultSet& input, NKikimrMiniKQL::TResult& output) {

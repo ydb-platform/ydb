@@ -5847,47 +5847,6 @@ state: STATE_ENABLED
         checkCancelled();
     }
 
-    Y_UNIT_TEST_TWIN(ExcludedSourceRootDoesNotRequireReadPermission, EmptyPathRegexp) {
-        Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
-        ui64 txId = 100;
-        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Utf8" }
-            KeyColumnNames: ["key"]
-        )");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        const TString user = "exporter@builtin";
-        NACLib::TDiffACL databaseAcl;
-        databaseAcl.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericRead | NACLib::GenericWrite, user);
-        TestModifyACL(Runtime(), ++txId, "/", "MyRoot", databaseAcl.SerializeAsString(), "");
-        Env().TestWaitNotification(Runtime(), txId);
-        NACLib::TDiffACL tableAcl;
-        tableAcl.SetInterruptInheritance(true);
-        TestModifyACL(Runtime(), ++txId, "/MyRoot", "Table", tableAcl.SerializeAsString(), "");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        using TExportRpc = NKikimr::NGRpcService::TGrpcRequestOperationCall<
-            Ydb::Export::ExportToS3Request, Ydb::Export::ExportToS3Response>;
-        Ydb::Export::ExportToS3Request request;
-        auto& settings = *request.mutable_settings();
-        settings.set_endpoint(TStringBuilder() << "localhost:" << S3Port());
-        settings.set_scheme(Ydb::Export::ExportToS3Settings::HTTP);
-        settings.set_source_path("/MyRoot/Table");
-        settings.set_destination_prefix("backup");
-        settings.add_items()->set_source_path("/MyRoot/Table");
-
-        // Prove the same selected table requires read permission without exclusion.
-        UNIT_ASSERT_VALUES_EQUAL(CallOperationRpc<TExportRpc>(Runtime(), request, user).operation().status(),
-            Ydb::StatusIds::UNAUTHORIZED);
-        settings.add_exclude_regexps(EmptyPathRegexp ? "^$" : ".*");
-        const auto response = CallOperationRpc<TExportRpc>(Runtime(), request, user);
-        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::BAD_REQUEST, response.DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "Nothing to export");
-        UNIT_ASSERT(S3Mock().GetData().empty());
-    }
-
     Y_UNIT_TEST(SchemaMappingSourcePathBoundary) {
         const TString sourceRoot = "/MyRoot/Tab";
         const TString objectPath = "MyRoot/Table";

@@ -5,7 +5,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
-#include <ydb/core/backup/common/index_metadata.h>
+#include <ydb/core/backup/common/index_metadata_scheme.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
 #include <ydb/core/protos/data_format_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
@@ -89,15 +89,6 @@ static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const 
 }
 
 static TConclusion<TVector<NBackup::TIndexMetadata>> GetTableIndexesExportMetadata(const NKikimrSchemeOp::TTableDescription& table, bool encrypted) {
-    TString error;
-    if (!ValidateIndexImplTableDescriptions(table, error)) {
-        return TConclusionStatus::Fail(error);
-    }
-
-    // Must match the list that DataShard writes into the table metadata.json
-    // (see TS3Export::CreateUploader and GenRowTableScheme): DataShard numbers
-    // anonymized index prefixes after the exported changefeeds, lists only the
-    // indexes that appear in the converted scheme.
     Ydb::Table::CreateTableRequest scheme;
     NKikimrMiniKQL::TType mkqlKeyType;
     try {
@@ -110,7 +101,7 @@ static TConclusion<TVector<NBackup::TIndexMetadata>> GetTableIndexesExportMetada
 
     const auto& featureFlags = AppData()->FeatureFlags;
     const ui32 changefeedsCount = featureFlags.GetEnableChangefeedsExport() ? table.CdcStreamsSize() : 0;
-    return NBackup::MakeIndexesMetadata(scheme.indexes(), changefeedsCount + 1, encrypted);
+    return NBackup::MakeIndexesMetadata(NBackup::GetBackupIndexes(scheme), changefeedsCount + 1, encrypted);
 }
 
 TConclusion<TVector<NBackup::TIndexMetadata>> GetTableIndexesExportMetadata(TSchemeShard* ss, const TPathId& tablePathId, bool encrypted) {

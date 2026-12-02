@@ -13398,6 +13398,10 @@ public:
         return {TString(plain.Data(), plain.Size()), iv};
     }
 
+    TString ReadBackupFile(const TString& path) {
+        return Algorithm ? ReadEncrypted(path + ".enc").first : Read(path);
+    }
+
     void WriteEncrypted(const TString& path, const TString& plain, const NBackup::TEncryptionIV& iv) {
         const auto ciphertext = NBackup::TEncryptedFileSerializer::EncryptFullFile(
             Algorithm, NBackup::TEncryptionKey(Key), iv, plain);
@@ -13453,6 +13457,12 @@ void ConfigureIndexBackup(TTestActorRuntime& runtime, bool isFs, bool enableEncr
     flags.SetEnableFsBackups(isFs);
     flags.SetEnableEncryptedExport(enableEncryptedExport);
     flags.SetEnableExportFiltering(true);
+}
+
+auto ObserveIndexBuilds(TTestActorRuntime& runtime, TVector<TString>& builds) {
+    return runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&builds](const auto& ev) {
+        builds.push_back(ev->Get()->Record.GetSettings().index().name());
+    });
 }
 
 void CheckRestoredRows(TTestActorRuntime& runtime, const TString& restoredPath, const TString& suffix, ui32 rows) {
@@ -14097,9 +14107,7 @@ void ExportImportComplexIndex(bool isFs, NKikimrSchemeOp::EIndexType type, const
             return rec.TransactionSize() && rec.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateIndexedTable;
         });
         TVector<TString> rebuilt;
-        auto observer = runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&](const auto& ev) {
-            rebuilt.push_back(ev->Get()->Record.GetSettings().index().name());
-        });
+        auto observer = ObserveIndexBuilds(runtime, rebuilt);
         TestImport(runtime, ++txId, "/MyRoot", storage.ImportRequest(TSettings::INDEX_POPULATION_MODE_AUTO, {dst}));
         runtime.WaitFor("validated index layout, before table creation", [&] { return !create.empty(); });
         create.Stop().clear();
@@ -14176,9 +14184,7 @@ void ExportImportComplexIndex(bool isFs, NKikimrSchemeOp::EIndexType type, const
         storage.Write(NBackup::ChecksumKey(path), NBackup::ComputeChecksum(contents));
 
         TVector<TString> builds;
-        auto observer = runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&](const auto& ev) {
-            builds.push_back(ev->Get()->Record.GetSettings().index().name());
-        });
+        auto observer = ObserveIndexBuilds(runtime, builds);
         restore("/MyRoot/WithoutSequencePosition", TSettings::INDEX_POPULATION_MODE_AUTO);
         TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(builds, TVector<TString>{"index1"});
@@ -14187,11 +14193,11 @@ void ExportImportComplexIndex(bool isFs, NKikimrSchemeOp::EIndexType type, const
     if (options.ToggleCompactForExport) {
         runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(!compact);
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-        ui32 indexBuilds = 0;
-        auto observer = runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&](auto&) { ++indexBuilds; });
+        TVector<TString> builds;
+        auto observer = ObserveIndexBuilds(runtime, builds);
         restore("/MyRoot/OtherLayout", TSettings::INDEX_POPULATION_MODE_AUTO);
         TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
-        UNIT_ASSERT_VALUES_EQUAL(indexBuilds, 1);
+        UNIT_ASSERT_VALUES_EQUAL(builds, TVector<TString>{"index1"});
         UNIT_ASSERT_VALUES_EQUAL(ReadShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table"),
             ReadShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/OtherLayout"));
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/OtherLayout/index1"), {
@@ -14232,9 +14238,7 @@ void ExportImportComplexIndex(bool isFs, NKikimrSchemeOp::EIndexType type, const
         };
         const auto checkRestored = [&](const TString& dst, TSettings::IndexPopulationMode mode, const TVector<TString>& expectedBuilds) {
             TVector<TString> builds;
-            auto observer = runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&](const auto& ev) {
-                builds.push_back(ev->Get()->Record.GetSettings().index().name());
-            });
+            auto observer = ObserveIndexBuilds(runtime, builds);
             restore(dst, mode);
             TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
             Sort(builds);
@@ -14327,10 +14331,7 @@ void RestoreGlobalIndexWithLocalBloom(bool isFs, bool encrypted) {
     env.TestWaitNotification(runtime, txId);
     TestGetExport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
 
-    const auto read = [&](const TString& path) {
-        return encrypted ? storage.ReadEncrypted(path + ".enc").first : storage.Read(path);
-    };
-    const auto metadata = NBackup::TMetadata::Deserialize(read("backup/metadata.json"));
+    const auto metadata = NBackup::TMetadata::Deserialize(storage.ReadBackupFile("backup/metadata.json"));
     UNIT_ASSERT(metadata.GetIndexes());
     UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->size(), 1);
     const auto& index = metadata.GetIndexes()->front();
@@ -14347,9 +14348,7 @@ void RestoreGlobalIndexWithLocalBloom(bool isFs, bool encrypted) {
         runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(named);
         const TString path = TStringBuilder() << "/MyRoot/Restored" << static_cast<int>(mode) << (named ? "Named" : "Unnamed");
         TVector<TString> builds;
-        auto observer = runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&](const auto& ev) {
-            builds.push_back(ev->Get()->Record.GetSettings().index().name());
-        });
+        auto observer = ObserveIndexBuilds(runtime, builds);
         TestImport(runtime, ++txId, "/MyRoot", storage.ImportRequest(mode, {path}));
         env.TestWaitNotification(runtime, txId);
         TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
@@ -14497,11 +14496,8 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
         Sort(backedUpTables);
         UNIT_ASSERT_VALUES_EQUAL(backedUpTables, (TVector<TString>{"0", "indexImplTable"}));
 
-        const auto read = [&](const TString& path) {
-            return Encrypted ? storage.ReadEncrypted(path + ".enc").first : storage.Read(path);
-        };
         Ydb::Table::CreateTableRequest scheme;
-        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(read("backup/scheme.pb"), &scheme));
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(storage.ReadBackupFile("backup/scheme.pb"), &scheme));
         UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 2);
         const auto hnsw = FindIf(scheme.indexes(), [](const auto& index) { return index.has_global_hnsw_index(); });
         UNIT_ASSERT(hnsw != scheme.indexes().end());
@@ -14511,22 +14507,20 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
         UNIT_ASSERT_VALUES_EQUAL(hnsw->global_hnsw_index().vector_settings().settings().m(), 24);
         UNIT_ASSERT(hnsw->global_hnsw_index().has_prefix_table_settings());
 
-        const auto metadata = NBackup::TMetadata::Deserialize(read("backup/metadata.json"));
+        const auto metadata = NBackup::TMetadata::Deserialize(storage.ReadBackupFile("backup/metadata.json"));
         UNIT_ASSERT(metadata.GetIndexes());
         UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->size(), 1);
         const auto& index = metadata.GetIndexes()->front();
         UNIT_ASSERT_VALUES_EQUAL(index.ImplTablePrefix, "z_global/indexImplTable");
         UNIT_ASSERT_VALUES_EQUAL(index.ExportPrefix, Encrypted ? "001" : "z_global/indexImplTable");
-        UNIT_ASSERT_STRING_CONTAINS(read("backup/" + index.ExportPrefix + "/data_00.csv"), "42");
+        UNIT_ASSERT_STRING_CONTAINS(storage.ReadBackupFile("backup/" + index.ExportPrefix + "/data_00.csv"), "42");
 
         if (!Encrypted && IsFs) {
             // Older plaintext backups have no list of impl tables.
             storage.RemoveIndexListFromPlaintextMetadata();
         }
         TVector<TString> builds;
-        auto buildObserver = runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&](const auto& ev) {
-            builds.push_back(ev->Get()->Record.GetSettings().index().name());
-        });
+        auto buildObserver = ObserveIndexBuilds(runtime, builds);
         TestImport(runtime, ++txId, "/MyRoot", storage.ImportRequest(
             Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO, {"/MyRoot/Restored"}));
         env.TestWaitNotification(runtime, txId);
@@ -14592,7 +14586,7 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
         env.TestWaitNotification(runtime, exportId);
         TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
         Ydb::Table::CreateTableRequest scheme;
-        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(storage.ReadEncrypted("backup/scheme.pb.enc").first, &scheme));
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(storage.ReadBackupFile("backup/scheme.pb"), &scheme));
         UNIT_ASSERT(scheme.key_bloom_filter() == Ydb::FeatureFlag::DISABLED);
         UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 2);
         TestImport(runtime, ++txId, "/MyRoot", storage.ImportRequest(

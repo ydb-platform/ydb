@@ -1,8 +1,9 @@
-#include "index_metadata.h"
+#include "index_metadata_scheme.h"
 #include "metadata.h"
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 namespace NKikimr::NBackup {
 
@@ -98,9 +99,9 @@ Y_UNIT_TEST_SUITE(IndexMetadataTest) {
     }
 
     Y_UNIT_TEST(MakeIndexesMetadata) {
-        google::protobuf::RepeatedPtrField<Ydb::Table::TableIndex> indexes;
+        Ydb::Table::CreateTableRequest scheme;
         const auto addIndex = [&](const char* name, const char* column) -> Ydb::Table::TableIndex& {
-            auto& index = *indexes.Add();
+            auto& index = *scheme.add_indexes();
             index.set_name(name);
             index.add_index_columns(column);
             return index;
@@ -113,6 +114,12 @@ Y_UNIT_TEST_SUITE(IndexMetadataTest) {
         addIndex("bloom", "key").mutable_local_bloom_filter_index();
         addIndex("vector", "embedding").mutable_global_vector_kmeans_tree_index();
 
+        const auto indexes = GetBackupIndexes(scheme);
+        UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(indexes[0].Name, "async");
+        UNIT_ASSERT(indexes[0].ImplTables.empty());
+        UNIT_ASSERT_VALUES_EQUAL(indexes[1].Name, "hnsw");
+        UNIT_ASSERT(indexes[1].ImplTables.empty());
         const auto encrypted = NBackup::MakeIndexesMetadata(indexes, 3, true);
         UNIT_ASSERT_VALUES_EQUAL(encrypted.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(encrypted[0].ImplTablePrefix, "global/indexImplTable");
@@ -130,27 +137,28 @@ Y_UNIT_TEST_SUITE(IndexMetadataTest) {
     }
 
     Y_UNIT_TEST(FulltextDictionaryLayouts) {
-        google::protobuf::RepeatedPtrField<Ydb::Table::TableIndex> indexes;
-        auto& index = *indexes.Add();
+        Ydb::Table::CreateTableRequest scheme;
+        auto& index = *scheme.add_indexes();
         index.set_name("text");
         auto* relevance = index.mutable_global_fulltext_relevance_index();
 
         // Before per-table settings, the full layout was the only one available.
-        UNIT_ASSERT_VALUES_EQUAL(NBackup::MakeIndexesMetadata(indexes, 1, false).size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(NBackup::MakeIndexesMetadata(GetBackupIndexes(scheme), 1, false).size(), 4);
         relevance->mutable_docs_table_settings();
         relevance->mutable_stats_table_settings();
         // A legacy DataShard can list the compact layout for an existing non-compact index.
-        auto compact = NBackup::MakeIndexesMetadata(indexes, 1, true);
+        const auto compactIndexes = GetBackupIndexes(scheme);
+        const auto compact = NBackup::MakeIndexesMetadata(compactIndexes, 1, true);
         UNIT_ASSERT_VALUES_EQUAL(compact.size(), 3);
-        UNIT_ASSERT(!NBackup::GetIndexMetadataIssue(indexes, compact));
+        UNIT_ASSERT(!NBackup::GetIndexMetadataIssue(compactIndexes, compact));
 
         relevance->mutable_dict_table_settings();
-        UNIT_ASSERT_STRING_CONTAINS(NBackup::GetIndexMetadataIssue(indexes, compact), "missing from the backup: text/indexImplDictTable");
-        const auto full = NBackup::MakeIndexesMetadata(indexes, 1, true);
+        const auto fullIndexes = GetBackupIndexes(scheme);
+        UNIT_ASSERT_STRING_CONTAINS(NBackup::GetIndexMetadataIssue(fullIndexes, compact), "missing from the backup: text/indexImplDictTable");
+        const auto full = NBackup::MakeIndexesMetadata(fullIndexes, 1, true);
         UNIT_ASSERT_VALUES_EQUAL(full.size(), 4);
-        UNIT_ASSERT(!NBackup::GetIndexMetadataIssue(indexes, full));
-        relevance->clear_dict_table_settings();
-        UNIT_ASSERT_STRING_CONTAINS(NBackup::GetIndexMetadataIssue(indexes, full), "unexpected materialized index table in the backup: text/indexImplDictTable");
+        UNIT_ASSERT(!NBackup::GetIndexMetadataIssue(fullIndexes, full));
+        UNIT_ASSERT_STRING_CONTAINS(NBackup::GetIndexMetadataIssue(compactIndexes, full), "unexpected materialized index table in the backup: text/indexImplDictTable");
     }
 }
 

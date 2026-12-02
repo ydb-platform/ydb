@@ -200,10 +200,7 @@ THashMap<TStringBuf, TImplTableSchemes> GetMaterializedIndexSchemes(const TImpor
     return schemes;
 }
 
-// Returns true if the materialized impl tables of `indexDesc` from the backup can be restored into
-// the index as it would be created in this database. Returns false (and fills `error`) when they
-// cannot - for example when a backup of a compact fulltext index is restored with
-// EnableCompactFulltextIndex off. Such an index must not be materialized.
+// Check the backed-up implementation tables against the destination layout and restore their sequence positions.
 bool PrepareIndexMaterialization(
     const NKikimrSchemeOp::TTableDescription& baseTable,
     NKikimrSchemeOp::TIndexCreationConfig& indexDesc,
@@ -236,11 +233,10 @@ bool PrepareIndexMaterialization(
         google::protobuf::util::MessageDifferencer diff;
         // TypeId is redundant with Type, and the backup scheme is parsed without it.
         diff.IgnoreField(NKikimrSchemeOp::TColumnDescription::descriptor()->FindFieldByName("TypeId"));
-        if (!std::equal(backupDesc.GetColumns().begin(), backupDesc.GetColumns().end(),
-                expectedIt->second.GetColumns().begin(), expectedIt->second.GetColumns().end(),
-                [&](const auto& a, const auto& b) { return diff.Compare(a, b); }) ||
-            !std::equal(backupDesc.GetKeyColumnNames().begin(), backupDesc.GetKeyColumnNames().end(),
-                expectedIt->second.GetKeyColumnNames().begin(), expectedIt->second.GetKeyColumnNames().end())) {
+        const auto& expectedTable = expectedIt->second;
+        if (!std::ranges::equal(backupDesc.GetColumns(), expectedTable.GetColumns(),
+                [&](const auto& a, const auto& b) { return diff.Compare(a, b); })
+                || !std::ranges::equal(backupDesc.GetKeyColumnNames(), expectedTable.GetKeyColumnNames())) {
             error = TStringBuilder() << "materialized index '" << indexDesc.GetName()
                 << "' has a scheme incompatible with this database";
             return false;

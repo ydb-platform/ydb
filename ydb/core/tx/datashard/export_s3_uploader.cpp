@@ -12,7 +12,7 @@
 #include <ydb/library/services/services.pb.h>
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
-#include <ydb/core/backup/common/index_metadata.h>
+#include <ydb/core/backup/common/index_metadata_scheme.h>
 #include <ydb/core/backup/common/metadata.h>
 #include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/wrappers/retry_policy.h>
@@ -1176,7 +1176,7 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
         } else {
             // SchemeShard computes the same list (see ComputeIndexItemSuffix)
             const ui32 changefeedsCount = enableChangefeedsExport ? Task.GetTable().GetTable().CdcStreamsSize() : 0;
-            indexes = MakeIndexesMetadata(scheme->indexes(), changefeedsCount + 1, encrypted);
+            indexes = MakeIndexesMetadata(GetBackupIndexes(*scheme), changefeedsCount + 1, encrypted);
         }
     }
 

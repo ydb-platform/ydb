@@ -7,6 +7,7 @@
 #include "schemeshard_xxport__helpers.h"
 #include "schemeshard_xxport__tx_base.h"
 
+#include <ydb/core/backup/common/index_metadata_scheme.h>
 #include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/tx/datashard/export_data_format.h>
@@ -407,17 +408,11 @@ private:
                 }
 
                 for (const auto& [childName, childPathId] : path.Base()->GetChildren()) {
-                    TVector<TString> childParts;
-                    childParts.push_back(childName);
-
                     auto childPath = path.Child(childName);
                     if (childPath.IsDeleted() || !childPath.IsTableIndex()) {
                         continue;
                     }
-                    // Async indexes may lag behind the table. HNSW has no backup payload format.
-                    // Keep both definitions in scheme.pb so they can be rebuilt from table data.
-                    if (childPath.IsTableIndex(NKikimrSchemeOp::EIndexTypeGlobalAsync)
-                            || childPath.IsTableIndex(NKikimrSchemeOp::EIndexTypeGlobalHnsw)) {
+                    if (NBackup::RequiresIndexRebuild(Self->Indexes.at(childPathId)->Type)) {
                         continue;
                     }
                     for (const auto& [implTableName, implTablePathId] : childPath.Base()->GetChildren()) {
@@ -425,7 +420,7 @@ private:
                         if (implTablePath.IsDeleted() || NTableIndex::IsBuildImplTable(implTableName)) {
                             continue;
                         }
-                        const auto implTableRelPath = JoinPath(ChildPath(childParts, implTableName));
+                        const auto implTableRelPath = JoinPath({childName, implTableName});
                         if (encrypted && !listedImplTables.contains(implTableRelPath)) {
                             continue;
                         }

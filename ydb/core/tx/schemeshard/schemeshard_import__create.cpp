@@ -60,6 +60,13 @@ concept HasIndexPopulationMode = requires(const T& t) {
     { t.index_population_mode() } -> std::same_as<Ydb::Import::ImportFromS3Settings::IndexPopulationMode>;
 };
 
+bool IndexMatchesBackup(const TTableIndexInfo& existing, const Ydb::Table::TableIndex& index) {
+    const auto type = NTableIndex::TryConvertIndexType(index.type_case(), NTableIndex::IsCompactFulltextIndex(existing.Type));
+    return type == existing.Type
+        && std::ranges::equal(existing.IndexKeys, index.index_columns())
+        && std::ranges::equal(existing.IndexDataColumns, index.data_columns());
+}
+
 TConclusion<bool> PrepareNextBuildableIndex(TSchemeShard* ss, TItem& item) {
     if (!item.Table || !item.DstPathId) {
         return false;
@@ -80,10 +87,7 @@ TConclusion<bool> PrepareNextBuildableIndex(TSchemeShard* ss, TItem& item) {
         const auto indexPath = tablePath.Child(index.name());
         if (indexPath.IsResolved() && !indexPath.IsDeleted()) {
             const auto* existing = ss->Indexes.FindPtr(indexPath.Base()->PathId);
-            if (!existing || (*existing)->Type != NTableIndex::TryConvertIndexType(index.type_case(),
-                    NTableIndex::IsCompactFulltextIndex((*existing)->Type))
-                || !std::ranges::equal((*existing)->IndexKeys, index.index_columns())
-                || !std::ranges::equal((*existing)->IndexDataColumns, index.data_columns())) {
+            if (!existing || !IndexMatchesBackup(**existing, index)) {
                 return TConclusionStatus::Fail(TStringBuilder() << "Existing object '" << indexPath.PathString()
                     << "' does not match the index definition in the backup");
             }
@@ -1923,9 +1927,7 @@ private:
         // Reserve 1 MiB for the final state update and executor bookkeeping.
         const ui64 limitBytes = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
         const ui64 redoBytes = txc.DB.GetCommitRedoBytes();
-        if (redoBytes >= limitBytes && AnyOf(mapping.Items, [](const auto& item) {
-                return item.ExportIndexIVs.IVsSize() || item.ExportIndexIVs.ExportPrefixesSize();
-            })) {
+        if (redoBytes >= limitBytes && std::ranges::any_of(mapping.Items, &TItem::HasIndexMapping)) {
             txc.DB.RollbackChanges();
             return CancelAndPersist(db, importInfo, -1,
                 TStringBuilder() << "Index IVs in the import schema mapping exceed the maximum SchemeShard commit size: "

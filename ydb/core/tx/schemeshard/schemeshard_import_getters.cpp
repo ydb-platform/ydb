@@ -7,7 +7,7 @@
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
-#include <ydb/core/backup/common/index_metadata.h>
+#include <ydb/core/backup/common/index_metadata_scheme.h>
 #include <ydb/core/backup/common/metadata.h>
 #include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/backup/regexp/regexp.h>
@@ -1168,13 +1168,11 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         IndexCheckedMaterializedIndexImplTable = 0;
         item.MaterializedIndexes.clear();
 
-        // Async data may lag behind the table and HNSW has no supported payload format.
+        const auto backupIndexes = item.Table ? NBackup::GetBackupIndexes(*item.Table) : TVector<NBackup::TBackupIndex>{};
         IndexesToRebuild.clear();
-        if (item.Table) {
-            for (const auto& index : item.Table->indexes()) {
-                if (index.has_global_async_index() || index.has_global_hnsw_index()) {
-                    IndexesToRebuild.insert(index.name());
-                }
+        for (const auto& index : backupIndexes) {
+            if (index.ImplTables.empty()) {
+                IndexesToRebuild.insert(index.Name);
             }
         }
 
@@ -1188,7 +1186,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             for (const auto& [path, prefix] : prefixes) {
                 mappedIndexes.insert(TStringBuf(path).Before('/'));
             }
-            for (auto& index : NBackup::MakeIndexesMetadata(item.Table->indexes(), 0, false)) {
+            for (auto& index : NBackup::MakeIndexesMetadata(backupIndexes, 0, false)) {
                 const auto it = prefixes.find(index.ImplTablePrefix);
                 if (it != prefixes.end()) {
                     index.ExportPrefix = it->second;
@@ -1206,7 +1204,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         } else if (const auto& indexes = item.Metadata.GetIndexes()) {
             // Without a directory mapping, a layout mismatch can shift all encrypted prefixes.
             if (item.Table && (Key || strict)) {
-                if (const auto issue = NBackup::GetIndexMetadataIssue(item.Table->indexes(), *indexes)) {
+                if (const auto issue = NBackup::GetIndexMetadataIssue(backupIndexes, *indexes)) {
                     if (strict) {
                         return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": " << issue);
                     }
@@ -1215,9 +1213,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             }
             IndexImplTablePrefixes.assign(indexes->begin(), indexes->end());
         } else if (!Key) {
-            if (item.Table) {
-                IndexImplTablePrefixes = NBackup::MakeIndexesMetadata(item.Table->indexes(), 0, false);
-            }
+            IndexImplTablePrefixes = NBackup::MakeIndexesMetadata(backupIndexes, 0, false);
         } else {
             return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": no indexes described in table metadata");
         }

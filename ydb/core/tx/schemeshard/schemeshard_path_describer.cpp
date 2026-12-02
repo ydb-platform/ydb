@@ -1612,22 +1612,17 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
     const auto& indexPath = *indexPathPtr->Get();
 
     ui64 dataSize = 0;
-    for (const auto& indexImplTablePathId : indexPath.GetChildren()) {
-        const bool isBuildTable = NTableIndex::IsBuildImplTable(indexImplTablePathId.first);
-        const auto* tableInfoPtr = Tables.FindPtr(indexImplTablePathId.second);
+    for (const auto& [name, id] : indexPath.GetChildren()) {
+        const bool isBuildTable = NTableIndex::IsBuildImplTable(name);
+        const auto* tableInfoPtr = Tables.FindPtr(id);
         if (!tableInfoPtr) {
-            // The impl table info may be legitimately absent while the table itself is being dropped:
-            //  - build impl tables are dropped without dropping the index during index build;
-            //  - regular impl tables (level/posting/prefix) are temporarily dropped during index rebuild.
-            // In both cases the child path element is marked as (planned to be) dropped. Any other
-            // missing impl table indicates an inconsistency and must still trip the assertion below.
-            const auto* childPathPtr = PathsById.FindPtr(indexImplTablePathId.second);
-            if (isBuildTable
-                || (childPathPtr && ((*childPathPtr)->PlannedToDrop() || (*childPathPtr)->Dropped()))) {
-                continue;
+            if (!isBuildTable) {
+                // Rebuilding an index temporarily drops its regular implementation tables.
+                const auto* path = PathsById.FindPtr(id);
+                Y_ABORT_UNLESS(path && ((*path)->PlannedToDrop() || (*path)->Dropped()));
             }
+            continue;
         }
-        Y_ABORT_UNLESS(tableInfoPtr);
         const auto& tableInfo = *tableInfoPtr->Get();
 
         const auto& tableStats = tableInfo.GetStats().Aggregated;

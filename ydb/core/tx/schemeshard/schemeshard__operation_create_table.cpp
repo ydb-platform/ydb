@@ -634,9 +634,10 @@ public:
         std::optional<TString> defaultPoolKind = InferDefaultPoolKind(domainInfo->EffectiveStoragePools(), schema.GetPartitionConfig());
         auto initialConfig = TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind);
         const auto& config = schema.GetPartitionConfig();
-        if (Transaction.GetInternal() && schema.GetIsRestore() && config.HasEnableFilterByKey()
-                && !config.GetEnableFilterByKey() && config.ByKeyFilterPrefixesSize()) {
-            // A backup describes the final state. Prefixes can have been added after disabling the full-key filter.
+        const bool isRestore = Transaction.GetInternal() && schema.GetIsRestore();
+        const bool fullKeyFilterDisabled = config.HasEnableFilterByKey() && !config.GetEnableFilterByKey();
+        if (isRestore && fullKeyFilterDisabled && config.ByKeyFilterPrefixesSize()) {
+            // Apply the prefixes on top of the saved full-key filter setting.
             initialConfig.SetEnableFilterByKey(false);
             schema.MutablePartitionConfig()->ClearEnableFilterByKey();
         }

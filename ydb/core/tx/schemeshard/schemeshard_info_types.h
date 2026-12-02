@@ -4094,6 +4094,10 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TMaybe<NBackup::TEncryptionIV> ExportItemIV;
         NKikimrSchemeOp::TExportIndexIVs ExportIndexIVs;
 
+        bool HasIndexMapping() const {
+            return ExportIndexIVs.IVsSize() || ExportIndexIVs.ExportPrefixesSize();
+        }
+
         ui32 ParentIdx = Max<ui32>();
         TVector<ui32> ChildItems;
 

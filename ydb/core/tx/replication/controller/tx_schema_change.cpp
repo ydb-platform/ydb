@@ -970,6 +970,12 @@ class TController::TTxSchemaChangeDstAlterResult : public TTxBase {
     bool RestartAlter = false;
     bool Failed = false;
 
+    bool ResetsHeartbeats() const {
+        const auto replication = Self->Find(Event->Get()->ReplicationId);
+        return Event->Get()->IsSuccess() && !Event->Get()->RequiresTargetFlush
+            && replication && IsGlobalConsistency(*replication);
+    }
+
 public:
     TTxSchemaChangeDstAlterResult(TController* self, TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev)
         : TTxBase("TxSchemaChangeDstAlterResult", self)
@@ -999,13 +1005,18 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         THashSet<TWorkerId> removedWorkerRows;
-        for (const auto& id : Self->RemoveQueue) {
-            auto row = db.Table<Schema::Workers>().Key(id.ReplicationId(), id.TargetId(), id.WorkerId()).Select();
-            if (!row.IsReady()) {
-                return false;
+        if (ResetsHeartbeats()) {
+            bool ready = true;
+            for (const auto& id : Self->RemoveQueue) {
+                auto row = db.Table<Schema::Workers>().Key(id.ReplicationId(), id.TargetId(), id.WorkerId()).Select();
+                if (!row.IsReady()) {
+                    ready = false;
+                } else if (!row.IsValid()) {
+                    removedWorkerRows.insert(id);
+                }
             }
-            if (!row.IsValid()) {
-                removedWorkerRows.insert(id);
+            if (!ready) {
+                return false;
             }
         }
 

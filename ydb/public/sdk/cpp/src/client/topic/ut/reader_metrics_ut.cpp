@@ -4,45 +4,90 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <map>
+#include <mutex>
+
 namespace NYdb::inline Dev::NTopic::NTests {
 
 namespace {
 
 using NYdb::NTests::TFakeMetricRegistry;
+using NYdb::NTests::TMetricKey;
 
 constexpr std::string_view ReaderName = "test-reader";
 
-class TRecordingMetricRegistry : public TFakeMetricRegistry {
+// Reader counters reach the registry from driver threads, so tests wait for expected values.
+class TTestMetricRegistry : public TFakeMetricRegistry {
+    class TCounter : public NMetrics::ICounter {
+    public:
+        TCounter(TTestMetricRegistry& registry, TMetricKey key)
+            : Registry(registry)
+            , Key(std::move(key))
+        {}
+
+        void Inc() override {
+            Add(1);
+        }
+
+        void Add(std::uint64_t delta) override {
+            Registry.Add(Key, delta);
+        }
+
+    private:
+        TTestMetricRegistry& Registry;
+        TMetricKey Key;
+    };
+
 public:
     std::shared_ptr<NMetrics::ICounter> Counter(const std::string& name, const NMetrics::TLabels& labels,
         const std::string& description, const std::string& unit) override
     {
-        auto counter = TFakeMetricRegistry::Counter(name, labels, description, unit);
-        if (name.starts_with("ydb.topic.reader.") && OnCounter) {
-            return OnCounter(name, counter);
+        if (!name.starts_with("ydb.topic.reader.")) {
+            return TFakeMetricRegistry::Counter(name, labels, description, unit);
         }
-        return counter;
+        TMetricKey key{name, labels};
+        {
+            std::lock_guard guard(Lock);
+            Values.emplace(key, 0);
+        }
+        Changed.notify_all();
+        return std::make_shared<TCounter>(*this, std::move(key));
     }
 
-    std::function<std::shared_ptr<NMetrics::ICounter>(const std::string&, std::shared_ptr<NMetrics::ICounter>)> OnCounter;
-};
-
-class TCallbackCounter : public NMetrics::ICounter {
-public:
-    explicit TCallbackCounter(std::function<void()> onAdd)
-        : OnAdd(std::move(onAdd))
-    {}
-
-    void Inc() override {
-        Add(1);
+    bool WaitFor(const std::string& name, const NMetrics::TLabels& labels, std::uint64_t expected) {
+        std::unique_lock guard(Lock);
+        return Changed.wait_for(guard, std::chrono::seconds(60), [&] {
+            const auto it = Values.find(TMetricKey{name, labels});
+            return it != Values.end() && it->second == expected;
+        });
     }
 
-    void Add(std::uint64_t) override {
-        OnAdd();
+    bool HasReaderCounters() {
+        std::lock_guard guard(Lock);
+        return !Values.empty();
     }
+
+    std::function<void(const std::string& name)> OnAdd;
 
 private:
-    std::function<void()> OnAdd;
+    void Add(const TMetricKey& key, std::uint64_t delta) {
+        {
+            std::lock_guard guard(Lock);
+            Values[key] += delta;
+        }
+        Changed.notify_all();
+        if (OnAdd) {
+            OnAdd(key.Name);
+        }
+    }
+
+    std::mutex Lock;
+    std::condition_variable Changed;
+    std::map<TMetricKey, std::uint64_t> Values;
 };
 
 TReadSessionSettings MakeReadSettings(TTopicSdkTestSetup& setup, const std::string& readerName) {
@@ -84,7 +129,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
             setup.Write("message");
         }
 
-        auto registry = std::make_shared<TFakeMetricRegistry>();
+        auto registry = std::make_shared<TTestMetricRegistry>();
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
         auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
         const auto topicPath = ReadAndCommit(*reader, 3);
@@ -102,9 +147,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
             "ydb.topic.reader.commit.queued",
             "ydb.topic.reader.commit.acknowledged",
         }) {
-            auto counter = registry->GetCounter(name, labels);
-            UNIT_ASSERT_C(counter, name);
-            UNIT_ASSERT_VALUES_EQUAL_C(counter->Get(), 3, name);
+            UNIT_ASSERT_C(registry->WaitFor(name, labels, 3), name);
         }
         reader->Close(TDuration::Zero());
     }
@@ -113,17 +156,12 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
         setup.Write("message");
 
-        auto registry = std::make_shared<TRecordingMetricRegistry>();
-        std::atomic<bool> registered = false;
-        registry->OnCounter = [&](const std::string&, std::shared_ptr<NMetrics::ICounter> counter) {
-            registered = true;
-            return counter;
-        };
+        auto registry = std::make_shared<TTestMetricRegistry>();
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
         auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, ""));
         ReadAndCommit(*reader, 1);
 
-        UNIT_ASSERT(!registered);
+        UNIT_ASSERT(!registry->HasReaderCounters());
         reader->Close(TDuration::Zero());
     }
 
@@ -132,18 +170,14 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         setup.Write("message");
 
         std::shared_ptr<IReadSession> reader;
+        std::atomic<bool> closing = false;
         auto closed = NThreading::NewPromise();
-        auto registry = std::make_shared<TRecordingMetricRegistry>();
-        registry->OnCounter = [&](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
-            -> std::shared_ptr<NMetrics::ICounter>
-        {
-            if (name != "ydb.topic.reader.received.messages") {
-                return counter;
-            }
-            return std::make_shared<TCallbackCounter>([&] {
+        auto registry = std::make_shared<TTestMetricRegistry>();
+        registry->OnAdd = [&](const std::string& name) {
+            if (name == "ydb.topic.reader.received.messages" && !closing.exchange(true)) {
                 reader->Close(TDuration::Zero());
-                closed.TrySetValue();
-            });
+                closed.SetValue();
+            }
         };
 
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));

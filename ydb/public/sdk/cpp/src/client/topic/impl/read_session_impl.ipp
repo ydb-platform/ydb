@@ -74,6 +74,7 @@ inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& 
         }
     }
     metricsTopic->DeliveredMessages.Add(count);
+    metricsTopic->ScheduleFlush();
 }
 
 static const bool RangesMode = !std::string{std::getenv("PQ_OFFSET_RANGES_MODE") ? std::getenv("PQ_OFFSET_RANGES_MODE") : ""}.empty();
@@ -123,6 +124,9 @@ void TPartitionStreamImpl<UseMigrationProtocol>::Commit(uint64_t startOffset, ui
         for (auto range: toCommit) {
             sessionShared->Commit(this, range.first, Min(range.second, static_cast<ui64>(endOffset)));
         }
+    }
+    if (MetricsTopic) {
+        MetricsTopic->ScheduleFlush();
     }
 }
 

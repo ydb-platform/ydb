@@ -29,7 +29,10 @@ TReadSession::TReadSession(const TReadSessionSettings& settings,
     , Connections(std::move(connections))
     , DbDriverState(std::move(dbDriverState))
     , ReaderMetrics(TReaderMetrics::Create(
-        Connections->GetExternalMetricRegistry(), DbDriverState->DiscoveryEndpoint, DbDriverState->Database, Settings))
+        Connections->GetExternalMetricRegistry(), DbDriverState->DiscoveryEndpoint, DbDriverState->Database, Settings,
+        [connections = Connections](std::function<void(bool)> callback) {
+            connections->ScheduleCallback(TDuration::Zero(), std::move(callback));
+        }))
 {
     if (!Settings.RetryPolicy_) {
         Settings.RetryPolicy_ = IRetryPolicy::GetDefaultPolicy();
@@ -150,44 +153,6 @@ NThreading::TFuture<void> TReadSession::WaitEvent() {
 }
 
 std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(bool block, std::optional<size_t> maxEventsCount, size_t maxByteSize) {
-    auto res = GetEventsImpl(block, maxEventsCount, maxByteSize);
-    FlushMetrics();
-    return res;
-}
-
-std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(const TReadSessionGetEventSettings& settings)
-{
-    auto events = GetEventsImpl(settings.Block_, settings.MaxEventsCount_, settings.MaxByteSize_);
-    if (!events.empty() && settings.Tx_) {
-        auto& tx = settings.Tx_->get();
-        CbContext->TryGet()->CollectOffsets(tx, events, Client);
-        for (auto& event : events) {
-            SetReadInTransaction(event);
-        }
-    }
-    FlushMetrics();
-    return events;
-}
-
-std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(bool block, size_t maxByteSize) {
-    auto res = GetEventImpl(block, maxByteSize);
-    FlushMetrics();
-    return res;
-}
-
-std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(const TReadSessionGetEventSettings& settings)
-{
-    auto event = GetEventImpl(settings.Block_, settings.MaxByteSize_);
-    if (event && settings.Tx_) {
-        auto& tx = settings.Tx_->get();
-        CbContext->TryGet()->CollectOffsets(tx, *event, Client);
-        SetReadInTransaction(*event);
-    }
-    FlushMetrics();
-    return event;
-}
-
-std::vector<TReadSessionEvent::TEvent> TReadSession::GetEventsImpl(bool block, std::optional<size_t> maxEventsCount, size_t maxByteSize) {
     auto res = EventsQueue->GetEvents(block, maxEventsCount, maxByteSize);
     if (EventsQueue->IsClosed()) {
         Abort(EStatus::ABORTED, "Aborted");
@@ -202,7 +167,20 @@ std::vector<TReadSessionEvent::TEvent> TReadSession::GetEventsImpl(bool block, s
     return res;
 }
 
-std::optional<TReadSessionEvent::TEvent> TReadSession::GetEventImpl(bool block, size_t maxByteSize) {
+std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(const TReadSessionGetEventSettings& settings)
+{
+    auto events = GetEvents(settings.Block_, settings.MaxEventsCount_, settings.MaxByteSize_);
+    if (!events.empty() && settings.Tx_) {
+        auto& tx = settings.Tx_->get();
+        CbContext->TryGet()->CollectOffsets(tx, events, Client);
+        for (auto& event : events) {
+            SetReadInTransaction(event);
+        }
+    }
+    return events;
+}
+
+std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(bool block, size_t maxByteSize) {
     auto res = EventsQueue->GetEvent(block, maxByteSize);
     if (EventsQueue->IsClosed()) {
         Abort(EStatus::ABORTED, "Aborted");
@@ -215,11 +193,15 @@ std::optional<TReadSessionEvent::TEvent> TReadSession::GetEventImpl(bool block, 
     return res;
 }
 
-// Runs last: a metric backend may close the session from Add.
-void TReadSession::FlushMetrics() {
-    if (ReaderMetrics) {
-        ReaderMetrics->Flush();
+std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(const TReadSessionGetEventSettings& settings)
+{
+    auto event = GetEvent(settings.Block_, settings.MaxByteSize_);
+    if (event && settings.Tx_) {
+        auto& tx = settings.Tx_->get();
+        CbContext->TryGet()->CollectOffsets(tx, *event, Client);
+        SetReadInTransaction(*event);
     }
+    return event;
 }
 
 bool TReadSession::Close(TDuration timeout) {

@@ -238,6 +238,12 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
         LocalState = std::move(ev->Get()->State);
     }
 
+    void HandleReset(TEvVDiskLeaderPeerReset::TPtr& ev, const TActorContext& ctx) {
+        if (ev->Get()->ConnectionEpoch == ConnectionEpoch) {
+            ResetConnection(ctx);
+        }
+    }
+
     void HandleSend(TEvVDiskLeaderPeerSend::TPtr& ev, const TActorContext& ctx) {
         if (State != EState::Connected || !ev->Get()->Event) {
             return;
@@ -316,6 +322,7 @@ public:
         HFunc(TEvInterconnect::TEvNodeDisconnected, HandleDisconnected)
         HFunc(TEvVGenerationChange, HandleGenerationChange)
         hFunc(TEvVDiskLeaderPeerUpdateState, HandleUpdateState)
+        HFunc(TEvVDiskLeaderPeerReset, HandleReset)
         HFunc(TEvVDiskLeaderPeerSend, HandleSend)
         HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVoteResult, HandlePeerMessage)
         HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeatResult, HandlePeerMessage)

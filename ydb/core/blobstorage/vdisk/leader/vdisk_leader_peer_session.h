@@ -32,6 +32,15 @@ struct TEvVDiskLeaderPeerUpdateState : NActors::TEventLocal<TEvVDiskLeaderPeerUp
     {}
 };
 
+struct TEvVDiskLeaderPeerReset : NActors::TEventLocal<TEvVDiskLeaderPeerReset,
+        TEvBlobStorage::EvVDiskLeaderPeerReset> {
+    ui64 ConnectionEpoch;
+
+    explicit TEvVDiskLeaderPeerReset(ui64 connectionEpoch)
+        : ConnectionEpoch(connectionEpoch)
+    {}
+};
+
 struct TEvVDiskLeaderPeerMessage : NActors::TEventLocal<TEvVDiskLeaderPeerMessage,
         TEvBlobStorage::EvVDiskLeaderPeerMessage> {
     TVDiskID VDiskId;

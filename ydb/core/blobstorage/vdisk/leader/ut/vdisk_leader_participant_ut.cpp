@@ -19,11 +19,17 @@ using namespace NActors;
 using TElectionState = NKikimrVDiskData::TElectionState;
 using TRequestVote = TEvBlobStorage::TEvVDiskLeaderElectionRequestVote;
 using TRequestVoteResult = TEvBlobStorage::TEvVDiskLeaderElectionRequestVoteResult;
+using THeartbeat = TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat;
+using THeartbeatResult = TEvBlobStorage::TEvVDiskLeaderElectionHeartbeatResult;
+using TLeaderRemoved = TEvBlobStorage::TEvVDiskLeaderElectionLeaderRemoved;
+using TStateReport = TEvBlobStorage::TEvVDiskLeaderElectionStateReport;
 
 constexpr TGroupId GroupId = TGroupId::FromValue(42);
 constexpr ui64 InitialStateSeq = 7;
 const TDuration WaitTimeout = TDuration::Seconds(5);
 const TDuration ElectionTimeout = TDuration::MilliSeconds(20);
+const TDuration HeartbeatInterval = TDuration::MilliSeconds(20);
+const TDuration PeerLeaseTimeout = TDuration::MilliSeconds(60);
 
 google::protobuf::Any MakeState(NKikimrBlobStorage::EVDiskStatus status) {
     NKikimrBlobStorage::TVDiskOperatingState state;
@@ -37,6 +43,10 @@ void CheckState(const google::protobuf::Any& any, NKikimrBlobStorage::EVDiskStat
     NKikimrBlobStorage::TVDiskOperatingState state;
     UNIT_ASSERT(any.UnpackTo(&state));
     UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(state.GetStatus()), static_cast<int>(status));
+}
+
+void CheckRemovalReason(EVDiskLeaderRemovalReason actual, EVDiskLeaderRemovalReason expected) {
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(actual), static_cast<int>(expected));
 }
 
 TIntrusivePtr<TBlobStorageGroupInfo> MakeInfo(ui32 generation, const TVector<TActorId>& actors) {
@@ -99,6 +109,8 @@ struct TParticipantFixture {
             .ElectionTimeoutMin = ElectionTimeout,
             .ElectionTimeoutMax = ElectionTimeout,
             .PeerRetryTimeout = TDuration::Hours(1),
+            .HeartbeatInterval = HeartbeatInterval,
+            .PeerLeaseTimeout = PeerLeaseTimeout,
         };
     }
 
@@ -274,15 +286,199 @@ struct TParticipantFixture {
         Runtime.Send(new IEventHandle(Participant, PeerActors[voter], message.release()));
     }
 
-    void Disconnect(ui32 voter) {
-        Runtime.Send(new IEventHandle(Participant, PeerActors[voter],
-            new TEvVDiskLeaderVDiskDisconnected(Info->GetVDiskId(voter), RemoteRunGuid(voter), PeerEpochs[voter])));
+    THeartbeat::TPtr GrabHeartbeat(ui32 orderNumber) {
+        auto event = Runtime.GrabEdgeEventRethrow<THeartbeat>(ServiceIds[orderNumber], WaitTimeout);
+        UNIT_ASSERT(event);
+        return event;
+    }
+
+    std::unique_ptr<THeartbeatResult> MakeHeartbeatResult(const THeartbeat::TPtr& request, ui32 orderNumber,
+            ui64 stateSeq = 0, NKikimrBlobStorage::EVDiskStatus status = NKikimrBlobStorage::EVDiskStatus::READY) const {
+        auto result = std::make_unique<THeartbeatResult>();
+        auto& record = result->Record;
+        record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
+        record.MutableSourceVDiskID()->CopyFrom(request->Get()->Record.GetTargetVDiskID());
+        record.MutableTargetVDiskID()->CopyFrom(request->Get()->Record.GetSourceVDiskID());
+        record.SetRunGuid(RemoteRunGuid(orderNumber));
+        record.SetCookie(request->Get()->Record.GetCookie());
+        record.SetTerm(request->Get()->Record.GetTerm());
+        record.SetLeaderRunGuid(request->Get()->Record.GetLeaderRunGuid());
+        record.SetHeartbeatSeq(request->Get()->Record.GetHeartbeatSeq());
+        record.MutableState()->CopyFrom(MakeState(status));
+        record.SetStateSeq(stateSeq ? stateSeq : 90 + orderNumber);
+        return result;
+    }
+
+    void SendHeartbeatResult(const THeartbeat::TPtr& request, ui32 orderNumber, ui64 stateSeq = 0,
+            NKikimrBlobStorage::EVDiskStatus status = NKikimrBlobStorage::EVDiskStatus::READY,
+            const std::function<void(NKikimrBlobStorage::TEvVDiskLeaderElectionHeartbeatResult&)>& mutate = {}) {
+        auto result = MakeHeartbeatResult(request, orderNumber, stateSeq, status);
+        if (mutate) {
+            mutate(result->Record);
+        }
+        Runtime.Send(new IEventHandle(request->Sender, RemoteParticipants[orderNumber], result.release(),
+            0, request->Cookie));
+    }
+
+    void SendWrappedHeartbeatResult(const THeartbeat::TPtr& request, ui32 orderNumber, ui64 runGuid,
+            ui64 epoch, ui64 connectionCookie, ui64 requestCookie) {
+        auto result = MakeHeartbeatResult(request, orderNumber);
+        auto message = std::make_unique<TEvVDiskLeaderPeerMessage>(Info->GetVDiskId(orderNumber), runGuid, epoch,
+            connectionCookie, requestCookie, std::move(result));
+        Runtime.Send(new IEventHandle(Participant, PeerActors[orderNumber], message.release()));
     }
 
     TEvVDiskLeaderElected::TPtr GrabLeader(const TActorId& skeleton = {}) {
         auto event = Runtime.GrabEdgeEventRethrow<TEvVDiskLeaderElected>(skeleton ? skeleton : Skeleton, WaitTimeout);
         UNIT_ASSERT(event);
         return event;
+    }
+
+    TEvVDiskLeaderRemoved::TPtr GrabRemoved(const TActorId& skeleton = {}) {
+        auto event = Runtime.GrabEdgeEventRethrow<TEvVDiskLeaderRemoved>(skeleton ? skeleton : Skeleton, WaitTimeout);
+        UNIT_ASSERT(event);
+        return event;
+    }
+
+    TEvVDiskLeaderQuorumChanged::TPtr GrabQuorum(const TActorId& skeleton = {}) {
+        auto event = Runtime.GrabEdgeEventRethrow<TEvVDiskLeaderQuorumChanged>(
+            skeleton ? skeleton : Skeleton, WaitTimeout);
+        UNIT_ASSERT(event);
+        return event;
+    }
+
+    TEvVDiskLeaderVDiskConnected::TPtr GrabConnected(const TActorId& skeleton = {}) {
+        auto event = Runtime.GrabEdgeEventRethrow<TEvVDiskLeaderVDiskConnected>(
+            skeleton ? skeleton : Skeleton, WaitTimeout);
+        UNIT_ASSERT(event);
+        return event;
+    }
+
+    TEvVDiskLeaderVDiskDisconnected::TPtr GrabDisconnected(const TActorId& skeleton = {}) {
+        auto event = Runtime.GrabEdgeEventRethrow<TEvVDiskLeaderVDiskDisconnected>(
+            skeleton ? skeleton : Skeleton, WaitTimeout);
+        UNIT_ASSERT(event);
+        return event;
+    }
+
+    TEvVDiskLeaderVDiskStateChanged::TPtr GrabStateChanged(const TActorId& skeleton = {}) {
+        auto event = Runtime.GrabEdgeEventRethrow<TEvVDiskLeaderVDiskStateChanged>(
+            skeleton ? skeleton : Skeleton, WaitTimeout);
+        UNIT_ASSERT(event);
+        return event;
+    }
+
+    void CheckSelfElection(const TVector<ui32>& voters) {
+        auto elected = GrabLeader();
+        UNIT_ASSERT(elected->Get()->LeaderId == Info->GetVDiskId(0));
+        UNIT_ASSERT_VALUES_EQUAL(elected->Get()->Term, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(elected->Get()->LeaderRunGuid, ParticipantRunGuid);
+
+        auto connected = GrabConnected();
+        UNIT_ASSERT(connected->Get()->VDiskId == Info->GetVDiskId(0));
+        UNIT_ASSERT_VALUES_EQUAL(connected->Get()->RunGuid, ParticipantRunGuid);
+        UNIT_ASSERT_VALUES_EQUAL(connected->Get()->StateSeq, InitialStateSeq);
+        CheckState(connected->Get()->State, NKikimrBlobStorage::EVDiskStatus::READY);
+        for (ui32 voter : voters) {
+            connected = GrabConnected();
+            UNIT_ASSERT(connected->Get()->VDiskId == Info->GetVDiskId(voter));
+            UNIT_ASSERT_VALUES_EQUAL(connected->Get()->RunGuid, RemoteRunGuid(voter));
+            UNIT_ASSERT_VALUES_EQUAL(connected->Get()->ConnectionEpoch, PeerEpochs[voter]);
+            UNIT_ASSERT_VALUES_EQUAL(connected->Get()->StateSeq, 80 + voter);
+            CheckState(connected->Get()->State, NKikimrBlobStorage::EVDiskStatus::READY);
+        }
+        auto quorum = GrabQuorum();
+        UNIT_ASSERT_VALUES_EQUAL(quorum->Get()->QuorumEpoch, 1u);
+        UNIT_ASSERT(quorum->Get()->HasQuorum);
+        UNIT_ASSERT_VALUES_EQUAL(quorum->Get()->ConnectedVDisks.size(), voters.size() + 1);
+        for (ui32 voter : voters) {
+            GrabHeartbeat(voter);
+        }
+    }
+
+    void ElectSelf(const TVector<ui32>& voters = {1, 2, 3}) {
+        for (ui32 voter : voters) {
+            Connect(voter);
+        }
+        AdvanceElection();
+        auto commit = GrabMetadata();
+        CompleteMetadata(commit);
+        TVector<TRequestVote::TPtr> requests;
+        for (ui32 voter : voters) {
+            requests.push_back(GrabOutboundVote(voter));
+        }
+        for (ui32 i = 0; i < voters.size(); ++i) {
+            SendVoteResult(requests[i], voters[i]);
+        }
+        CheckSelfElection(voters);
+    }
+
+    std::unique_ptr<THeartbeat> MakeRemoteHeartbeat(ui32 source, ui32 target, ui64 term, ui64 leaderRunGuid,
+            ui64 cookie, ui64 heartbeatSeq, ui64 quorumEpoch, const TVector<ui32>& connected, bool hasQuorum) const {
+        auto request = std::make_unique<THeartbeat>();
+        auto& record = request->Record;
+        record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
+        VDiskIDFromVDiskID(Info->GetVDiskId(source), record.MutableSourceVDiskID());
+        VDiskIDFromVDiskID(Info->GetVDiskId(target), record.MutableTargetVDiskID());
+        record.SetRunGuid(leaderRunGuid);
+        record.SetCookie(cookie);
+        record.SetTerm(term);
+        record.SetLeaderRunGuid(leaderRunGuid);
+        record.SetHeartbeatSeq(heartbeatSeq);
+        auto* snapshot = record.MutableQuorumSnapshot();
+        snapshot->SetQuorumEpoch(quorumEpoch);
+        for (ui32 orderNumber : connected) {
+            VDiskIDFromVDiskID(Info->GetVDiskId(orderNumber), snapshot->AddConnectedVDisks());
+        }
+        snapshot->SetHasQuorum(hasQuorum);
+        return request;
+    }
+
+    void SendRemoteHeartbeat(std::unique_ptr<THeartbeat> request, ui32 source,
+            ui64 connectionEpoch, const TActorId& participant = {}) {
+        const auto recipient = participant ? participant : Participant;
+        Runtime.Send(new IEventHandle(recipient, RemoteParticipants[source], request.release(), 0, connectionEpoch));
+    }
+
+    THeartbeatResult::TPtr GrabHeartbeatResult(ui32 source) {
+        auto event = Runtime.GrabEdgeEventRethrow<THeartbeatResult>(RemoteParticipants[source], WaitTimeout);
+        UNIT_ASSERT(event);
+        return event;
+    }
+
+    void AcceptRemoteLeader(ui32 source, ui32 target, ui64 term, ui64 leaderRunGuid, ui64 quorumEpoch,
+            const TActorId& participant = {}, const TActorId& skeleton = {}, const TActorId& metadata = {},
+            ui64 connectionEpoch = 500) {
+        auto request = MakeRemoteHeartbeat(source, target, term, leaderRunGuid, 900 + quorumEpoch,
+            100 + quorumEpoch, quorumEpoch, {source, target}, true);
+        SendRemoteHeartbeat(std::move(request), source, connectionEpoch, participant);
+        auto commit = GrabMetadata(metadata);
+        UNIT_ASSERT_VALUES_EQUAL(commit->Get()->ElectionState->GetCurrentTerm(), term);
+        UNIT_ASSERT(!commit->Get()->ElectionState->HasVotedFor());
+        AssertNoEvents(RemoteParticipants[source]);
+        AssertNoEvents(skeleton ? skeleton : Skeleton);
+        Runtime.Send(new IEventHandle(participant ? participant : Participant, metadata ? metadata : Metadata,
+            new TEvCommitVDiskMetadataDone(NKikimrProto::OK), 0, commit->Cookie));
+        auto elected = GrabLeader(skeleton);
+        UNIT_ASSERT(elected->Get()->LeaderId == Info->GetVDiskId(source));
+        UNIT_ASSERT_VALUES_EQUAL(elected->Get()->Term, term);
+        UNIT_ASSERT_VALUES_EQUAL(elected->Get()->LeaderRunGuid, leaderRunGuid);
+        auto quorum = GrabQuorum(skeleton);
+        UNIT_ASSERT_VALUES_EQUAL(quorum->Get()->QuorumEpoch, quorumEpoch);
+        UNIT_ASSERT(quorum->Get()->HasQuorum);
+        auto result = GrabHeartbeatResult(source);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetTerm(), term);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetLeaderRunGuid(), leaderRunGuid);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStateSeq(), InitialStateSeq);
+    }
+
+    void Disconnect(ui32 voter) {
+        Runtime.Send(new IEventHandle(Participant, PeerActors[voter],
+            new TEvVDiskLeaderVDiskDisconnected(Info->GetVDiskId(voter), RemoteRunGuid(voter), PeerEpochs[voter])));
+    }
+
+    void AdvanceHeartbeat() {
+        Runtime.AdvanceCurrentTime(HeartbeatInterval);
     }
 
     void AssertNoEvents(const TActorId& actor) {
@@ -546,13 +742,341 @@ Y_UNIT_TEST(StaleDisconnectedAndIneligibleVotesDoNotCountAndQuorumElectsOnce) {
     fixture.SendVoteResult(thirdRequest, 3);
     fixture.AssertNoEvents(fixture.Skeleton);
     fixture.SendVoteResult(fourthRequest, 4);
-    auto elected = fixture.GrabLeader();
-    UNIT_ASSERT(elected->Get()->LeaderId == fixture.Info->GetVDiskId(0));
-    UNIT_ASSERT_VALUES_EQUAL(elected->Get()->Term, 1u);
-    UNIT_ASSERT_VALUES_EQUAL(elected->Get()->LeaderRunGuid, fixture.ParticipantRunGuid);
+    fixture.CheckSelfElection({2, 3, 4});
 
     fixture.SendVoteResult(fourthRequest, 4);
     fixture.AssertNoEvents(fixture.Skeleton);
+}
+
+Y_UNIT_TEST(VoteQuorumInitializesLeadershipConnectionsAndStates) {
+    TParticipantFixture fixture;
+    fixture.ElectSelf();
+    fixture.AssertNoEvents(fixture.Skeleton);
+}
+
+Y_UNIT_TEST(HeartbeatResultAddsPeerAndTrueToTrueChangesPreserveLeadership) {
+    TParticipantFixture fixture;
+    fixture.ElectSelf();
+    fixture.Connect(4);
+    fixture.AdvanceHeartbeat();
+    auto heartbeat = fixture.GrabHeartbeat(4);
+    fixture.GrabHeartbeat(1);
+    fixture.GrabHeartbeat(2);
+    fixture.GrabHeartbeat(3);
+    UNIT_ASSERT_VALUES_EQUAL(heartbeat->Get()->Record.GetQuorumSnapshot().GetQuorumEpoch(), 1u);
+    UNIT_ASSERT(heartbeat->Get()->Record.GetHeartbeatSeq());
+    UNIT_ASSERT(heartbeat->Get()->Record.GetCookie());
+
+    fixture.SendHeartbeatResult(heartbeat, 4);
+    auto connected = fixture.GrabConnected();
+    UNIT_ASSERT(connected->Get()->VDiskId == fixture.Info->GetVDiskId(4));
+    UNIT_ASSERT_VALUES_EQUAL(connected->Get()->StateSeq, 94u);
+    auto quorum = fixture.GrabQuorum();
+    UNIT_ASSERT_VALUES_EQUAL(quorum->Get()->QuorumEpoch, 2u);
+    UNIT_ASSERT(quorum->Get()->HasQuorum);
+    UNIT_ASSERT_VALUES_EQUAL(quorum->Get()->ConnectedVDisks.size(), 5u);
+    heartbeat = fixture.GrabHeartbeat(1);
+    UNIT_ASSERT_VALUES_EQUAL(heartbeat->Get()->Record.GetQuorumSnapshot().GetQuorumEpoch(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(heartbeat->Get()->Record.GetQuorumSnapshot().ConnectedVDisksSize(), 5);
+    fixture.GrabHeartbeat(2);
+    fixture.GrabHeartbeat(3);
+    fixture.GrabHeartbeat(4);
+
+    fixture.Disconnect(4);
+    auto disconnected = fixture.GrabDisconnected();
+    UNIT_ASSERT(disconnected->Get()->VDiskId == fixture.Info->GetVDiskId(4));
+    quorum = fixture.GrabQuorum();
+    UNIT_ASSERT_VALUES_EQUAL(quorum->Get()->QuorumEpoch, 3u);
+    UNIT_ASSERT(quorum->Get()->HasQuorum);
+    UNIT_ASSERT_VALUES_EQUAL(quorum->Get()->ConnectedVDisks.size(), 4u);
+    heartbeat = fixture.GrabHeartbeat(2);
+    UNIT_ASSERT_VALUES_EQUAL(heartbeat->Get()->Record.GetQuorumSnapshot().GetQuorumEpoch(), 3u);
+    UNIT_ASSERT(heartbeat->Get()->Record.GetQuorumSnapshot().GetHasQuorum());
+    fixture.AssertNoEvents(fixture.Skeleton);
+}
+
+Y_UNIT_TEST(RequiredPeerLossEmitsFinalSnapshotAndImmediateRemoval) {
+    TParticipantFixture fixture;
+    fixture.ElectSelf();
+    fixture.Disconnect(2);
+
+    auto disconnected = fixture.GrabDisconnected();
+    UNIT_ASSERT(disconnected->Get()->VDiskId == fixture.Info->GetVDiskId(2));
+    auto quorum = fixture.GrabQuorum();
+    UNIT_ASSERT_VALUES_EQUAL(quorum->Get()->QuorumEpoch, 2u);
+    UNIT_ASSERT(!quorum->Get()->HasQuorum);
+    auto removed = fixture.GrabRemoved();
+    UNIT_ASSERT(removed->Get()->LeaderId == fixture.Info->GetVDiskId(0));
+    CheckRemovalReason(removed->Get()->Reason,
+        NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::QUORUM_LOST);
+
+    for (ui32 orderNumber : {1, 3}) {
+        auto event = fixture.Runtime.GrabEdgeEventRethrow<TLeaderRemoved>(
+            fixture.ServiceIds[orderNumber], WaitTimeout);
+        UNIT_ASSERT(event);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->Record.GetTerm(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->Record.GetLeaderRunGuid(), fixture.ParticipantRunGuid);
+        UNIT_ASSERT(!event->Get()->Record.GetQuorumSnapshot().GetHasQuorum());
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->Record.GetQuorumSnapshot().GetQuorumEpoch(), 2u);
+        CheckRemovalReason(event->Get()->Record.GetReason(),
+            NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::QUORUM_LOST);
+    }
+    fixture.AssertNoEvents(fixture.Skeleton);
+}
+
+Y_UNIT_TEST(PeerLeaseExpiryResetsConnectionAndRemovesLeaderOnce) {
+    TParticipantFixture fixture;
+    fixture.ElectSelf();
+    for (ui32 round = 0; round < 2; ++round) {
+        fixture.AdvanceHeartbeat();
+        for (ui32 orderNumber : {1, 2, 3}) {
+            fixture.GrabHeartbeat(orderNumber);
+        }
+    }
+    fixture.AdvanceHeartbeat();
+    auto disconnected = fixture.GrabDisconnected();
+    UNIT_ASSERT(disconnected->Get()->VDiskId == fixture.Info->GetVDiskId(1));
+    auto quorum = fixture.GrabQuorum();
+    UNIT_ASSERT(!quorum->Get()->HasQuorum);
+    fixture.GrabRemoved();
+    fixture.Disconnect(1);
+    fixture.AssertNoEvents(fixture.Skeleton);
+}
+
+Y_UNIT_TEST(RemoteLeaderPropagatesNewerQuorumEpochs) {
+    TParticipantFixture fixture;
+    const auto skeleton = fixture.Runtime.AllocateEdgeActor();
+    const auto metadata = fixture.Runtime.AllocateEdgeActor();
+    const auto participant = fixture.RegisterParticipant(fixture.Info->GetVDiskId(5), Nothing(), skeleton,
+        metadata, MakeState(NKikimrBlobStorage::EVDiskStatus::READY));
+    fixture.AcceptRemoteLeader(1, 5, 3, 3001, 4, participant, skeleton, metadata, 700);
+
+    fixture.SendRemoteHeartbeat(fixture.MakeRemoteHeartbeat(1, 5, 2, 3001, 1000, 104, 5, {1, 5}, true),
+        1, 700, participant);
+    fixture.AssertNoEvents(skeleton);
+    fixture.AssertNoEvents(fixture.RemoteParticipants[1]);
+    auto request = fixture.MakeRemoteHeartbeat(1, 5, 3, 3001, 1001, 105, 5, {0, 1, 2, 5}, true);
+    fixture.SendRemoteHeartbeat(std::move(request), 1, 700, participant);
+    auto quorum = fixture.GrabQuorum(skeleton);
+    UNIT_ASSERT_VALUES_EQUAL(quorum->Get()->QuorumEpoch, 5u);
+    UNIT_ASSERT(quorum->Get()->HasQuorum);
+    UNIT_ASSERT_VALUES_EQUAL(quorum->Get()->ConnectedVDisks.size(), 4u);
+    auto result = fixture.GrabHeartbeatResult(1);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetHeartbeatSeq(), 105u);
+    fixture.AssertNoEvents(skeleton);
+    fixture.AssertNoEvents(metadata);
+}
+
+Y_UNIT_TEST(ExplicitRemovalTimeoutAndDelayedHeartbeatAreFenced) {
+    TParticipantFixture fixture;
+    fixture.AcceptRemoteLeader(1, 0, 3, 3001, 2);
+
+    auto removal = std::make_unique<TLeaderRemoved>();
+    auto& record = removal->Record;
+    record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
+    VDiskIDFromVDiskID(fixture.Info->GetVDiskId(1), record.MutableSourceVDiskID());
+    VDiskIDFromVDiskID(fixture.Info->GetVDiskId(0), record.MutableTargetVDiskID());
+    record.SetRunGuid(3001);
+    record.SetCookie(777);
+    record.SetTerm(3);
+    record.SetLeaderRunGuid(3001);
+    record.SetReason(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::QUORUM_LOST);
+    auto* snapshot = record.MutableQuorumSnapshot();
+    snapshot->SetQuorumEpoch(3);
+    snapshot->SetHasQuorum(false);
+    fixture.Runtime.Send(new IEventHandle(fixture.Participant, fixture.RemoteParticipants[1], removal.release(), 0, 500));
+    auto removed = fixture.GrabRemoved();
+    CheckRemovalReason(removed->Get()->Reason,
+        NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::QUORUM_LOST);
+
+    fixture.SendRemoteHeartbeat(fixture.MakeRemoteHeartbeat(1, 0, 3, 3001, 1002, 106, 4, {0, 1}, true),
+        1, 500);
+    fixture.AssertNoEvents(fixture.Skeleton);
+    fixture.AssertNoEvents(fixture.RemoteParticipants[1]);
+
+    fixture.SendRemoteHeartbeat(fixture.MakeRemoteHeartbeat(1, 0, 3, 3001, 1003, 107, 4, {0, 1}, true),
+        1, 501);
+    fixture.GrabLeader();
+    fixture.GrabQuorum();
+    fixture.GrabHeartbeatResult(1);
+    fixture.AdvanceElection();
+    removed = fixture.GrabRemoved();
+    CheckRemovalReason(removed->Get()->Reason,
+        NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::HEARTBEAT_TIMEOUT);
+    auto commit = fixture.GrabMetadata();
+    UNIT_ASSERT_VALUES_EQUAL(commit->Get()->ElectionState->GetCurrentTerm(), 4u);
+}
+
+Y_UNIT_TEST(RemoteReplacementRemovesOldLeaderBeforeDurableNewTermAcceptance) {
+    TParticipantFixture fixture;
+    fixture.AcceptRemoteLeader(1, 0, 3, 3001, 1);
+
+    fixture.SendRemoteHeartbeat(fixture.MakeRemoteHeartbeat(2, 0, 4, 3002, 1004, 108, 1, {0, 2}, true),
+        2, 600);
+    auto removed = fixture.GrabRemoved();
+    UNIT_ASSERT(removed->Get()->LeaderId == fixture.Info->GetVDiskId(1));
+    CheckRemovalReason(removed->Get()->Reason,
+        NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::LEADER_REPLACED);
+    auto commit = fixture.GrabMetadata();
+    UNIT_ASSERT_VALUES_EQUAL(commit->Get()->ElectionState->GetCurrentTerm(), 4u);
+    fixture.AssertNoEvents(fixture.RemoteParticipants[2]);
+    fixture.CompleteMetadata(commit);
+    auto elected = fixture.GrabLeader();
+    UNIT_ASSERT(elected->Get()->LeaderId == fixture.Info->GetVDiskId(2));
+    fixture.GrabQuorum();
+    fixture.GrabHeartbeatResult(2);
+}
+
+Y_UNIT_TEST(StaleHeartbeatResultsAndStateSequencesAreIgnored) {
+    TParticipantFixture fixture;
+    fixture.ElectSelf();
+    fixture.AdvanceHeartbeat();
+    auto request = fixture.GrabHeartbeat(1);
+    fixture.GrabHeartbeat(2);
+    fixture.GrabHeartbeat(3);
+
+    fixture.SendHeartbeatResult(request, 1, 100, NKikimrBlobStorage::EVDiskStatus::REPLICATING,
+        [](auto& record) { record.SetRunGuid(record.GetRunGuid() + 1); });
+    fixture.SendHeartbeatResult(request, 1, 100, NKikimrBlobStorage::EVDiskStatus::REPLICATING,
+        [](auto& record) { record.SetCookie(record.GetCookie() + 1); });
+    fixture.SendHeartbeatResult(request, 1, 100, NKikimrBlobStorage::EVDiskStatus::REPLICATING,
+        [](auto& record) { record.SetHeartbeatSeq(record.GetHeartbeatSeq() + 1); });
+    fixture.SendWrappedHeartbeatResult(request, 1, TParticipantFixture::RemoteRunGuid(1),
+        fixture.PeerEpochs[1] + 1, fixture.ConnectionCookies[1], request->Get()->Record.GetCookie());
+    fixture.SendWrappedHeartbeatResult(request, 1, TParticipantFixture::RemoteRunGuid(1),
+        fixture.PeerEpochs[1], fixture.ConnectionCookies[1] + 1, request->Get()->Record.GetCookie());
+    fixture.AssertNoEvents(fixture.Skeleton);
+
+    fixture.SendHeartbeatResult(request, 1, 100, NKikimrBlobStorage::EVDiskStatus::REPLICATING);
+    auto changed = fixture.GrabStateChanged();
+    UNIT_ASSERT(changed->Get()->VDiskId == fixture.Info->GetVDiskId(1));
+    UNIT_ASSERT_VALUES_EQUAL(changed->Get()->StateSeq, 100u);
+    CheckState(changed->Get()->State, NKikimrBlobStorage::EVDiskStatus::REPLICATING);
+    fixture.SendHeartbeatResult(request, 1, 101);
+    fixture.AssertNoEvents(fixture.Skeleton);
+
+    fixture.AdvanceHeartbeat();
+    request = fixture.GrabHeartbeat(1);
+    fixture.GrabHeartbeat(2);
+    fixture.GrabHeartbeat(3);
+    fixture.SendHeartbeatResult(request, 1, 99);
+    fixture.AssertNoEvents(fixture.Skeleton);
+    fixture.SendHeartbeatResult(request, 1, 101, NKikimrBlobStorage::EVDiskStatus::READY);
+    changed = fixture.GrabStateChanged();
+    UNIT_ASSERT_VALUES_EQUAL(changed->Get()->StateSeq, 101u);
+    CheckState(changed->Get()->State, NKikimrBlobStorage::EVDiskStatus::READY);
+}
+
+Y_UNIT_TEST(StateReportsAreFencedAndDoNotCreateConnections) {
+    TParticipantFixture fixture;
+    fixture.ElectSelf();
+    fixture.SendHello(fixture.MakeHello(1, TParticipantFixture::RemoteRunGuid(1), 777), 1, 901);
+    fixture.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVDiskLeaderElectionHelloResult>(
+        fixture.RemoteParticipants[1], WaitTimeout);
+
+    auto makeReport = [&](ui32 source, ui64 runGuid, ui64 cookie, ui64 stateSeq) {
+        auto report = std::make_unique<TStateReport>();
+        auto& record = report->Record;
+        record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
+        VDiskIDFromVDiskID(fixture.Info->GetVDiskId(source), record.MutableSourceVDiskID());
+        VDiskIDFromVDiskID(fixture.Info->GetVDiskId(0), record.MutableTargetVDiskID());
+        record.SetRunGuid(runGuid);
+        record.SetCookie(cookie);
+        record.SetTerm(1);
+        record.SetLeaderRunGuid(fixture.ParticipantRunGuid);
+        record.MutableState()->CopyFrom(MakeState(NKikimrBlobStorage::EVDiskStatus::REPLICATING));
+        record.SetStateSeq(stateSeq);
+        return report;
+    };
+    auto sendReport = [&](std::unique_ptr<TStateReport> report, ui32 source, ui64 epoch) {
+        fixture.Runtime.Send(new IEventHandle(fixture.Participant, fixture.RemoteParticipants[source],
+            report.release(), 0, epoch));
+    };
+
+    sendReport(makeReport(1, TParticipantFixture::RemoteRunGuid(1), 778, 100), 1, 901);
+    sendReport(makeReport(1, TParticipantFixture::RemoteRunGuid(1), 777, 100), 1, 902);
+    sendReport(makeReport(1, TParticipantFixture::RemoteRunGuid(1) + 1, 777, 100), 1, 901);
+    fixture.AssertNoEvents(fixture.Skeleton);
+    sendReport(makeReport(1, TParticipantFixture::RemoteRunGuid(1), 777, 100), 1, 901);
+    auto changed = fixture.GrabStateChanged();
+    UNIT_ASSERT_VALUES_EQUAL(changed->Get()->StateSeq, 100u);
+    CheckState(changed->Get()->State, NKikimrBlobStorage::EVDiskStatus::REPLICATING);
+    sendReport(makeReport(1, TParticipantFixture::RemoteRunGuid(1), 777, 100), 1, 901);
+    sendReport(makeReport(1, TParticipantFixture::RemoteRunGuid(1), 777, 99), 1, 901);
+    fixture.AssertNoEvents(fixture.Skeleton);
+
+    fixture.Connect(4);
+    fixture.SendHello(fixture.MakeHello(4, TParticipantFixture::RemoteRunGuid(4), 778), 4, 902);
+    fixture.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVDiskLeaderElectionHelloResult>(
+        fixture.RemoteParticipants[4], WaitTimeout);
+    sendReport(makeReport(4, TParticipantFixture::RemoteRunGuid(4), 778, 100), 4, 902);
+    fixture.AssertNoEvents(fixture.Skeleton);
+}
+
+Y_UNIT_TEST(FollowerReportsStateOnLeaderAcceptanceAndLocalChanges) {
+    TParticipantFixture fixture;
+    fixture.Connect(1);
+    TDispatchOptions options;
+    options.OnlyMailboxes.emplace_back(fixture.Participant.NodeId(), fixture.Participant.Hint());
+    options.FinalEvents.emplace_back(TEvBlobStorage::EvVDiskLeaderVDiskConnected);
+    UNIT_ASSERT(fixture.Runtime.DispatchEvents(options, WaitTimeout));
+    fixture.AcceptRemoteLeader(1, 0, 3, TParticipantFixture::RemoteRunGuid(1), 1);
+    auto report = fixture.Runtime.GrabEdgeEventRethrow<TStateReport>(fixture.ServiceIds[1], WaitTimeout);
+    UNIT_ASSERT(report);
+    UNIT_ASSERT_VALUES_EQUAL(report->Get()->Record.GetStateSeq(), InitialStateSeq);
+    UNIT_ASSERT_VALUES_EQUAL(report->Get()->Record.GetTerm(), 3u);
+    UNIT_ASSERT_VALUES_EQUAL(report->Get()->Record.GetLeaderRunGuid(), TParticipantFixture::RemoteRunGuid(1));
+    UNIT_ASSERT_VALUES_EQUAL(report->Get()->Record.GetCookie(), fixture.ConnectionCookies[1]);
+
+    fixture.Runtime.Send(new IEventHandle(fixture.Participant, fixture.Skeleton,
+        new TEvVDiskLeaderUpdateState(InitialStateSeq + 1,
+            MakeState(NKikimrBlobStorage::EVDiskStatus::REPLICATING))));
+    report = fixture.Runtime.GrabEdgeEventRethrow<TStateReport>(fixture.ServiceIds[1], WaitTimeout);
+    UNIT_ASSERT(report);
+    UNIT_ASSERT_VALUES_EQUAL(report->Get()->Record.GetStateSeq(), InitialStateSeq + 1);
+    CheckState(report->Get()->Record.GetState(), NKikimrBlobStorage::EVDiskStatus::REPLICATING);
+}
+
+Y_UNIT_TEST(HigherTermAndIneligibleStateRemoveSelfLeader) {
+    {
+        TParticipantFixture fixture;
+        fixture.ElectSelf();
+        fixture.SendRequest(fixture.MakeRequest(4, 2, TParticipantFixture::RemoteRunGuid(4), 2001), 4, 2002);
+        auto removed = fixture.GrabRemoved();
+        CheckRemovalReason(removed->Get()->Reason,
+            NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::HIGHER_TERM);
+        auto commit = fixture.GrabMetadata();
+        UNIT_ASSERT_VALUES_EQUAL(commit->Get()->ElectionState->GetCurrentTerm(), 2u);
+        fixture.AssertNoEvents(fixture.RemoteParticipants[4]);
+        fixture.CompleteMetadata(commit);
+        auto result = fixture.GrabVoteResult(4);
+        UNIT_ASSERT(result->Get()->Record.GetVoteGranted());
+    }
+    {
+        TParticipantFixture fixture;
+        fixture.ElectSelf();
+        fixture.Runtime.Send(new IEventHandle(fixture.Participant, fixture.Skeleton,
+            new TEvVDiskLeaderUpdateState(InitialStateSeq + 1,
+                MakeState(NKikimrBlobStorage::EVDiskStatus::ERROR))));
+        auto removed = fixture.GrabRemoved();
+        CheckRemovalReason(removed->Get()->Reason,
+            NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::STEP_DOWN);
+        fixture.AssertNoEvents(fixture.Skeleton);
+    }
+}
+
+Y_UNIT_TEST(GenerationChangeRemovesRemoteLeaderBeforeReset) {
+    TParticipantFixture fixture;
+    fixture.AcceptRemoteLeader(1, 0, 3, 3001, 1);
+    auto newInfo = MakeInfo(3, fixture.ServiceIds);
+    fixture.Runtime.Send(new IEventHandle(fixture.Participant, fixture.Skeleton,
+        new TEvVGenerationChange(newInfo->GetVDiskId(0), newInfo)));
+    auto removed = fixture.GrabRemoved();
+    CheckRemovalReason(removed->Get()->Reason,
+        NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::GENERATION_CHANGED);
+    auto reset = fixture.GrabMetadata();
+    UNIT_ASSERT_VALUES_EQUAL(reset->Get()->ElectionState->GetGroupGeneration(), 3u);
+    UNIT_ASSERT_VALUES_EQUAL(reset->Get()->ElectionState->GetCurrentTerm(), 0u);
 }
 
 Y_UNIT_TEST(IneligibleStateRejectsVotesAndDoesNotCampaign) {

@@ -393,6 +393,8 @@ struct TNodeFilter {
     TSubDomainKey ObjectDomain;
     TTabletTypes::EType TabletType = TTabletTypes::TypeInvalid;
     bool MustBePrimaryPile = true;
+    TBridgePileId BackupPileId;
+    ui64 BackupPileAddedGeneration = 0;
 
     const THive* Hive;
 
@@ -578,6 +580,11 @@ struct TReassignOperation {
 
     auto* ToEvent() const {
         return new TEvHive::TEvReassignTablet(TabletId, TabletChannels, ForcedGroups, Async);
+    }
+
+    auto ToRecord() const {
+        TEvHive::TEvReassignTablet event(TabletId, TabletChannels, ForcedGroups, Async);
+        return std::move(event.Record);
     }
 };
 

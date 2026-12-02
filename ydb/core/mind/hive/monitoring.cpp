@@ -5437,7 +5437,7 @@ public:
         out << "<h3>Storage pools being shrunk</h3>";
         bool anyPool = false;
         for (const auto& [name, pool] : Self->StoragePools) {
-            if (pool.RemainingHistory.empty() && pool.InactiveGroups.empty() && !pool.NeedShrinkFromTenant) {
+            if (pool.RemainingHistory.empty() && pool.GroupsToRemove.empty() && !pool.NeedShrinkFromTenant) {
                 continue;
             }
             anyPool = true;
@@ -5446,11 +5446,11 @@ public:
                 byTablet[entry.Tablet].push_back(&entry);
             }
             out << "<h4>" << name << "</h4>";
-            out << "<p>inactive groups: " << pool.InactiveGroups.size();
-            for (size_t i = 0; i < pool.InactiveGroups.size(); ++i) {
-                out << (i ? ", " : " (") << pool.InactiveGroups[i];
+            out << "<p>inactive groups: " << pool.GroupsToRemove.size();
+            for (size_t i = 0; i < pool.GroupsToRemove.size(); ++i) {
+                out << (i ? ", " : " (") << pool.GroupsToRemove[i];
             }
-            out << (pool.InactiveGroups.empty() ? "" : ")")
+            out << (pool.GroupsToRemove.empty() ? "" : ")")
                 << " &middot; remaining entries: " << pool.RemainingHistory.size()
                 << " &middot; tablets: " << byTablet.size() << " &middot; waiting for tenant: " << (pool.NeedShrinkFromTenant ? "yes" : "no")
                 << "</p>";

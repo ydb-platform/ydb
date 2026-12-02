@@ -69,53 +69,16 @@ inline size_t EstimateCachedDataBytes(const TEvKqp::TCachedLevelTableData& data)
 
 class TVectorIndexLevelsCache : public TEvKqp::IVectorIndexLevelsCache {
 public:
+    // Cached row format: [cluster id (Uint64), centroid (String)]
+    // Rows should be ordered by id, Put() sorts them automatically if they aren't
 
     // Try to get cached data - returns shared pointer (zero-copy)
-    TEvKqp::TCachedLevelTableDataPtr Get(const TPathId& tableId, const TString& serializedKeys) override {
-        TWriteGuard guard(Lock_);
-
-        TLevelTableCacheKey key{tableId, serializedKeys};
-        auto it = Cache_.Find(key);
-        if (it != Cache_.End()) {
-            Hits_->Inc();
-            return it.Value().Data;
-        }
-        Misses_->Inc();
-        return nullptr;
-    }
+    TEvKqp::TCachedLevelTableDataPtr Get(const TPathId& tableId, const TString& serializedKeys) override;
 
     // Store data in cache
-    void Put(const TPathId& tableId, const TString& serializedKeys, TEvKqp::TCachedLevelTableDataPtr data) override {
-        const size_t bytes = data ? EstimateCachedDataBytes(*data) : 0;
+    void Put(const TPathId& tableId, const TString& serializedKeys, TEvKqp::TCachedLevelTableDataPtr data) override;
 
-        TWriteGuard guard(Lock_);
-
-        TLevelTableCacheKey key{tableId, serializedKeys};
-
-        if (auto existing = Cache_.FindWithoutPromote(key); existing != Cache_.End()) {
-            return;
-        } else {
-            Evict(bytes);
-            Cache_.Insert(key, TLevelTableCacheEntry(std::move(data), bytes));
-            BytesTotal_ += bytes;
-            Inserts_->Inc();
-            RefreshGauges();
-        }
-    }
-
-    void Evict(ui64 bytesToAdd = 0) {
-        // Byte-cap eviction. The TLRUCache only caps by entry count; with
-        // multi-KB rows (embedding columns) one entry can be megabytes, so
-        // the entry-count cap alone can let total bytes balloon.
-        auto maxBytes = MaxCacheBytes_.load();
-        while (BytesTotal_ + bytesToAdd > maxBytes && Cache_.Size() >= 1) {
-            auto oldest = Cache_.FindOldest();
-            Y_ENSURE(oldest != Cache_.End());
-            BytesTotal_ -= oldest.Value().ByteSize;
-            Cache_.Erase(oldest);
-            Invalidations_->Inc();
-        }
-    }
+    void Evict(ui64 bytesToAdd = 0);
 
     // Number of cached entries. Cheap; primarily useful for tests.
     size_t Size() const override {

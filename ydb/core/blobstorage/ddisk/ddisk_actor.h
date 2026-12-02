@@ -290,7 +290,10 @@ namespace NKikimr::NDDisk {
                 EvRetryIODelayed,
                 EvProcessPersistentBufferRemoval,
                 EvExpirePersistentBufferRegistrationToken,
+                EvPublishHealth,
             };
+
+            struct TEvPublishHealth : TEventLocal<TEvPublishHealth, EvPublishHealth> {};
 
             struct TEvExpirePersistentBufferRegistrationToken
                 : TEventLocal<TEvExpirePersistentBufferRegistrationToken, EvExpirePersistentBufferRegistrationToken> {
@@ -431,6 +434,12 @@ namespace NKikimr::NDDisk {
         // through TEvPrivate callbacks, so Broken ordering is defined by the actor mailbox.
         bool Broken = false;
         TString BrokenReason;
+        TString HealthStoppingReason;
+        // An invalid PDisk owner session uses the stop path and reports Broken health.
+        bool PDiskOwnerLost = false;
+
+        void PublishHealth();
+        void PublishHealthAndSchedule();
 
         static constexpr TDuration StopIoTimeout = TDuration::Minutes(1);
         static constexpr TStringBuf StoppingReason = "DDisk is stopping";
@@ -443,7 +452,10 @@ namespace NKikimr::NDDisk {
         bool PersistentBufferGone = true;
         TActorId ParentDDiskId;
         static constexpr ui64 PBShutdownCookie = Max<ui64>();
-        void BeginStopping(TString reason);
+        static bool IsPDiskOwnerError(NKikimrProto::EReplyStatus status) {
+            return status == NKikimrProto::INVALID_OWNER || status == NKikimrProto::INVALID_ROUND;
+        }
+        void BeginStopping(TString reason, bool pdiskOwnerLost = false);
         void HandleBeginStopping();
         void TryCompleteStop();
         void HandleGone(TEvents::TEvGone::TPtr ev);
@@ -1229,6 +1241,18 @@ namespace NKikimr::NDDisk {
                 if constexpr (NPrivate::THasWriteInstructionField<TRecord>::value) {
                     const TWriteInstruction instruction(record.GetInstruction());
                     size_t size = 0;
+                    if (instruction.PayloadId && *instruction.PayloadId >= ev.Get()->GetPayloadCount()) {
+                        TStringStream ss;
+                        ss << "payload id is out of range: PayloadId=" << *instruction.PayloadId
+                            << ", payloadCount=" << ev.Get()->GetPayloadCount() << ", ";
+                        selector.Print(ss);
+                        logError(ss.Str());
+                        SendReply(ev, std::make_unique<typename TEvent::TResult>(
+                            NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST,
+                            ss.Str()));
+                        registerError();
+                        return false;
+                    }
                     if (instruction.PayloadId) {
                         const TRope& data = ev.Get()->GetPayload(*instruction.PayloadId);
                         size = data.size();

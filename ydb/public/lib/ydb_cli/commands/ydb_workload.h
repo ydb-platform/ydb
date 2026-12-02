@@ -18,6 +18,7 @@ namespace NConsoleClient {
 class TCommandWorkload : public TClientCommandTree {
 public:
     TCommandWorkload();
+    void Validate(TConfig& config) override;
 };
 
 class TWorkloadCommand : public TYdbCommand {

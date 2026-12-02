@@ -1,12 +1,16 @@
 #include "hive_impl.h"
 #include "hive_log.h"
 
+#include <util/generic/scope.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
 
 namespace NKikimr {
 namespace NHive {
 
 class TTxLoadEverything : public TTransactionBase<THive> {
+    THive::TLoadSideEffects SideEffects;
+
 public:
     TTxLoadEverything(THive *hive)
         : TBase(hive)
@@ -18,17 +22,31 @@ public:
         YDB_LOG_NOTICE("THive::TTxLoadEverything::Execute",
             {"logPrefix", GetLogPrefix()});
 
+        SideEffects.Reset(Self->SelfId());
+        SideEffects.WaitQueueRequested = false;
+        SideEffects.ResourceReactionRequested = false;
+        Y_ABORT_UNLESS(!Self->LoadSideEffects);
+        Self->LoadSideEffects = &SideEffects;
+        Y_DEFER { Self->LoadSideEffects = nullptr; };
+
         TAppData* appData = AppData();
         TDomainsInfo* domainsInfo = appData->DomainsInfo.Get();
         TTabletId rootHiveId = domainsInfo->GetHive();
         bool isRootHive = (rootHiveId == Self->TabletID());
+        const bool bridgeMode = IsBridgeMode(TActivationContext::AsActorContext());
 
         NIceDb::TNiceDb db(txc.DB);
 
+        Self->DataCenters.clear();
+        Self->PendingFollowerUpdates.Updates.clear();
+        Self->ProcessFollowerUpdatesScheduled = false;
+        Self->StopTenantTabletsQueue = {};
+        Self->ResumeTenantTabletsQueue = {};
         Self->Nodes.clear();
         Self->NodeSegments.clear();
         Self->TabletCategories.clear();
         Self->Tablets.clear();
+        Self->BootAttempts.clear();
         Self->OwnerToTablet.clear();
         Self->ObjectToTabletMetrics.clear();
         Self->TabletTypeToTabletMetrics.clear();
@@ -43,6 +61,14 @@ public:
         Self->RecentTabletEvents.Clear();
 
         Self->ResetTotalResourceValues();
+        Self->TabletCounters->Simple()[NHive::COUNTER_NODES_DOWN].Set(0);
+        Self->TabletCounters->Simple()[NHive::COUNTER_NODES_FROZEN].Set(0);
+
+        for (const auto& [_, node] : Self->NodesInfo) {
+            if (auto dcId = node.Location.GetDataCenterId()) {
+                Self->DataCenters.try_emplace(dcId);
+            }
+        }
 
         Self->Domains[Self->RootDomainKey].Path = Self->RootDomainName;
         Self->Domains[Self->RootDomainKey].HiveId = rootHiveId;
@@ -201,7 +227,7 @@ public:
         if (Self->CurrentConfig.HasWarmUpEnabled()) {
             Self->WarmUp = Self->CurrentConfig.GetWarmUpEnabled();
         } else {
-            if (IsBridgeMode(TActivationContext::AsActorContext())) {
+            if (bridgeMode) {
                 Self->WarmUp = false;
             } else {
                 Self->WarmUp = Self->CurrentConfig.GetWarmUpEnabled() && !Self->AreWeRootHive();
@@ -343,8 +369,16 @@ public:
                 return false;
             }
             while (!bridgePileRowset.EndOfSet()) {
-                ++numPiles;
                 TBridgePileId pileId = TBridgePileId::FromLocalDb(bridgePileRowset.GetValue<Schema::BridgePile::Id>());
+                if (!bridgeMode) {
+                    // left from the time the cluster was prepared for bridge mode, before it was rolled back
+                    db.Table<Schema::BridgePile>().Key(pileId.GetLocalDb()).Delete();
+                    if (!bridgePileRowset.Next()) {
+                        return false;
+                    }
+                    continue;
+                }
+                ++numPiles;
                 auto& pileInfo = Self->GetPile(pileId);
                 pileInfo.State = bridgePileRowset.GetValue<Schema::BridgePile::State>();
                 pileInfo.IsPrimary = bridgePileRowset.GetValue<Schema::BridgePile::IsPrimary>();
@@ -383,7 +417,12 @@ public:
                 }
                 node.LastSeenServicedDomains = node.ServicedDomains; // to keep Down and Freeze flags on restarts
                 node.BridgePileId = TBridgePileId::FromLocalDb(nodeRowset.GetValueOrDefault<Schema::Node::BridgePileId>());
-                if (const auto implicitPileId = NBridge::GetImplicitPileId(Self->BridgeInfo.get());
+                if (node.BridgePileId && !bridgeMode) {
+                    // the cluster has been prepared for bridge mode and rolled back; piles are not used without bridge
+                    // mode, and the ones nodes had then would split balancing segments with nodes registered later
+                    node.BridgePileId = {};
+                    db.Table<Schema::Node>().Key(nodeId).UpdateToNull<Schema::Node::BridgePileId>();
+                } else if (const auto implicitPileId = NBridge::GetImplicitPileId(Self->BridgeInfo.get());
                         !node.BridgePileId && implicitPileId) {
                     // node was registered before the cluster got its single-pile bridge config (it is being converted into
                     // bridged one), so it implicitly belongs to the only pile; its Local may survive Hive restart and
@@ -476,6 +515,10 @@ public:
                 Self->ObjectToTabletMetrics[tablet.ObjectId].IncreaseCount();
                 Self->TabletTypeToTabletMetrics[tablet.Type].IncreaseCount();
                 tablet.NodeFilter.AllowedNodes = tabletRowset.GetValue<Schema::Tablet::AllowedNodes>();
+                tablet.NodeFilter.BackupPileId = TBridgePileId::FromLocalDb(
+                    tabletRowset.GetValueOrDefault<Schema::Tablet::BackupPileId>());
+                tablet.NodeFilter.BackupPileAddedGeneration =
+                    tabletRowset.GetValueOrDefault<Schema::Tablet::BackupPileAddedGeneration>();
                 tablet.NodeFilter.AllowedDataCenters = tabletRowset.GetValueOrDefault<Schema::Tablet::NewAllowedDataCenterIds>();
                 tablet.DataCentersPreference = tabletRowset.GetValueOrDefault<Schema::Tablet::DataCentersPreference>();
                 TVector<TSubDomainKey> allowedDomains = tabletRowset.GetValueOrDefault<Schema::Tablet::AllowedDomains>();
@@ -876,10 +919,8 @@ public:
                 TStorageGroupId groupId = groupRowset.GetValue<Schema::Group::Id>();
                 TString storagePoolName = groupRowset.GetValue<Schema::Group::StoragePool>();
                 auto& storagePool = Self->GetStoragePool(storagePoolName);
-                auto& group = storagePool.GetStorageGroup(groupId);
-                group.Status = groupRowset.GetValue<Schema::Group::Status>();
-                if (!group.IsActive()) {
-                    storagePool.InactiveGroups.push_back(groupId);
+                if (groupRowset.GetValue<Schema::Group::Status>() == EGroupState::Inactive) {
+                    storagePool.InactiveGroups.insert(groupId);
                 }
                 if (!groupRowset.Next()) {
                     return false;
@@ -979,6 +1020,15 @@ public:
             }
         }
 
+        if (SideEffects.WaitQueueRequested) {
+            SideEffects.Callback([hive = Self] { hive->ProcessWaitQueue(); });
+        }
+        if (SideEffects.ResourceReactionRequested) {
+            SideEffects.Callback([hive = Self] { hive->ReactToResourceChange(); });
+        }
+        if (SideEffects.LocalSettingsChanged) {
+            SideEffects.Callback([hive = Self] { hive->UpdateLocalSettings(); });
+        }
         return true;
     }
 
@@ -1011,6 +1061,7 @@ public:
         Self->TabletCounters->Simple()[NHive::COUNTER_NODES_TOTAL].Set(Self->ExpectedNodes);
         Self->UpdateCounterTabletChannelHistorySize();
         Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_READY;
+        SideEffects.Complete(ctx, Self->Requests);
         ctx.Send(Self->SelfId(), new TEvPrivate::TEvBootTablets());
 
         if (!Self->PendingFollowerUpdates.Empty()) {
@@ -1018,9 +1069,10 @@ public:
             Self->ProcessFollowerUpdatesScheduled = true;
         }
 
-        for (const auto& [dcId, dcInfo] : Self->DataCenters) {
-            if (!dcInfo.IsRegistered()) {
-                Self->Schedule(TDuration::Seconds(1), new TEvPrivate::TEvUpdateDataCenterFollowers(dcId));
+        for (auto& [dcId, dcInfo] : Self->DataCenters) {
+            if (!dcInfo.IsRegistered() && !dcInfo.UpdateScheduled && !dcInfo.Followers.empty()) {
+                dcInfo.UpdateScheduled = true;
+                Self->Schedule(Self->GetDataCenterChangeReactionPeriod(), new TEvPrivate::TEvUpdateDataCenterFollowers(dcId));
             }
         }
 
@@ -1041,7 +1093,12 @@ public:
                 if (domainInfo.HiveId && Self->AreWeRootHive()) {
                     poolInfo.NeedShrinkFromTenant = true;
                 }
-                Self->StartShrinkPool(poolInfo);
+                if (poolInfo.InactiveGroups.empty()) {
+                    Self->StartShrinkPool(poolInfo);
+                } else {
+                    poolInfo.GroupsToRemove.assign(poolInfo.InactiveGroups.begin(), poolInfo.InactiveGroups.end());
+                    poolInfo.ResumeShrinkOnRefresh = true;
+                }
             }
         }
     }

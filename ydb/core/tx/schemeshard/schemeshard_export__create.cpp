@@ -7,6 +7,7 @@
 #include "schemeshard_xxport__helpers.h"
 #include "schemeshard_xxport__tx_base.h"
 
+#include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/tx/datashard/export_data_format.h>
 
 #include <ydb/public/api/protos/ydb_export.pb.h>
@@ -68,6 +69,29 @@ namespace NSchemeShard {
 
 using namespace NTabletFlatExecutor;
 using namespace NBackup::NFieldsWrappers;
+namespace {
+
+template <typename TSettings>
+bool ValidateExportSourcePaths(const TSettings& settings, const TString& databaseRoot, TString& issues) {
+    if (GetCommonDestination(settings).empty()) {
+        return true;
+    }
+    const TString sourceRoot = settings.source_path().empty()
+        ? databaseRoot
+        : CanonizePath(settings.source_path());
+    for (const auto& item : settings.items()) {
+        if (CanonizePath(item.source_path()) == sourceRoot) {
+            issues = TStringBuilder() << "Cannot export object " << sourceRoot.Quote()
+                << " because its path equals the export source_path. "
+                << "Set source_path to the object's parent directory and select the object in items.";
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 // Erases encryption key from settings, if settings type supports it
 // Returns true if settings changed
 template <class TSettings, class = decltype(std::declval<TSettings>().encryption_settings())> // Function for TSettings that have encryption_settings()
@@ -157,6 +181,9 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
         }
 
         const TPath domainPath = TPath::Resolve(request.GetDatabaseName(), Self);
+        if (domainPath.IsResolved() && Self->IsDatabaseFreezeBlocking(domainPath.Base()->PathId)) {
+            return Reply(std::move(response), Ydb::StatusIds::PRECONDITION_FAILED, "Database is frozen for exports");
+        }
         {
             TPath::TChecker checks = domainPath.Check();
             checks
@@ -218,6 +245,12 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                             "Encryption is not supported for Parquet export"
                         );
                     }
+                }
+            }
+            if constexpr (!std::is_same_v<TSettings, Ydb::Export::ExportToYtSettings>) {
+                TString issues;
+                if (!ValidateExportSourcePaths(settings, CanonizePath(Self->RootPathElements), issues)) {
+                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, issues);
                 }
             }
             exportInfo = new TExportInfo(id, uid, kind, settings, domainPath.Base()->PathId, request.GetPeerName());
@@ -353,6 +386,14 @@ private:
                     explain = checks.GetError();
                     return false;
                 }
+
+                // The gRPC layer drops omitted paths it expanded itself; an
+                // item that still arrives here was named explicitly.
+                if (::NKikimr::NBackup::IsOmittedFromBackup(path.Base()->UserAttrs->Attrs)) {
+                    explain = TStringBuilder() << "path '" << item.source_path()
+                        << "' is marked with " << ::NKikimr::NBackup::OMIT_BACKUP_ATTRIBUTE << " and cannot be exported";
+                    return false;
+                }
             }
 
             if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToYtSettings>) {
@@ -372,6 +413,11 @@ private:
 
                     auto childPath = path.Child(childName);
                     if (childPath.IsDeleted() || !childPath.IsTableIndex()) {
+                        continue;
+                    }
+                    // An async index may lag behind the base table snapshot. Restore it by building
+                    // from the exported table data instead of exporting its impl table.
+                    if (childPath.IsTableIndex(NKikimrSchemeOp::EIndexTypeGlobalAsync)) {
                         continue;
                     }
                     for (const auto& [implTableName, implTablePathId] : childPath.Base()->GetChildren()) {
@@ -613,6 +659,11 @@ private:
             return true;
         }
 
+        // Also validate operations persisted before this check was introduced.
+        if (!ValidateExportSourcePaths(exportSettings, CanonizePath(Self->RootPathElements), issues)) {
+            return false;
+        }
+
         TString commonDestinationPrefix;
 
         // For FS, the concatenation of the base_path and the item path occurs in the DataShard
@@ -639,7 +690,7 @@ private:
 
             // remove source path prefix
             TString exportPath = CanonizePath(exportItem.source_path());
-            if (exportPath.StartsWith(sourcePathRoot)) {
+            if (exportPath.StartsWith(sourcePathRoot + '/')) {
                 exportPath = exportPath.substr(sourcePathRoot.size() + 1); // cut all prefix + '/'
             }
             exportPath = NBackup::NormalizeItemPath(exportPath); // Path without leading slash
@@ -972,6 +1023,10 @@ private:
     void Cancel(TExportInfo& exportInfo, ui32 itemIdx, TStringBuf marker, NIceDb::TNiceDb& db) {
         Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
         const auto& item = exportInfo.Items.at(itemIdx);
+
+        if (exportInfo.Issue.empty()) {
+            exportInfo.Issue = item.Issue;
+        }
 
         YDB_LOG_NOTICE(TStringBuilder() << "TExport::TTxProgress: " << marker << ", cancelling",
             {"info", exportInfo.ToString()},

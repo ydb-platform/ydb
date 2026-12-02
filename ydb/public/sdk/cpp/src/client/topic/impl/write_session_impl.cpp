@@ -1,6 +1,7 @@
 #include "write_session_impl.h"
 
 #include "deferred_publication_ack_tracker.h"
+#include "topic_path.h"
 
 #include <ydb/public/sdk/cpp/src/client/topic/common/log_lazy.h>
 #include <ydb/public/sdk/cpp/src/client/topic/common/trace_lazy.h>
@@ -180,8 +181,10 @@ TWriteSessionImpl::TWriteSessionImpl(
         const TWriteSessionSettings& settings,
          std::shared_ptr<TTopicClient::TImpl> client,
          std::shared_ptr<TGRpcConnectionsImpl> connections,
-         TDbDriverStatePtr dbDriverState)
+         TDbDriverStatePtr dbDriverState,
+         bool closeOnInactivePartition)
     : Settings(settings)
+    , CloseOnInactivePartition(closeOnInactivePartition)
     , Client(std::move(client))
     , Connections(std::move(connections))
     , DbDriverState(std::move(dbDriverState))
@@ -253,6 +256,23 @@ void TWriteSessionImpl::Start(const TDuration& delay) {
     Connect(delay);
 }
 
+bool IsInactivePartitionError(EStatus status, const NIssue::TIssues& issues) {
+    if (status != EStatus::OVERLOADED) {
+        return false;
+    }
+
+    const std::function<bool(const NIssue::TIssue&, uint16_t)> keepLooking =
+        [](const NIssue::TIssue& issue, uint16_t) {
+            return issue.GetCode() != WRITE_ERROR_PARTITION_INACTIVE;
+        };
+    for (const auto& issue : issues) {
+        if (!NIssue::WalkThroughIssues(issue, false, keepLooking)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Returns true if we need to switch to another DirectWriteToPartitionId.
 bool NeedToSwitchPartition(const TPlainStatus& status) {
     switch (status.Status) {
@@ -299,6 +319,8 @@ TWriteSessionImpl::THandleResult TWriteSessionImpl::RestartImpl(const TPlainStat
         LOG_LAZY(DbDriverState->Log, TLOG_DEBUG, LogPrefixImpl() << "Write session is aborting and will not restart");
         return result;
     }
+    const bool writeOverloaded = CloseOnInactivePartition && status.Status == EStatus::OVERLOADED &&
+        SessionEstablished && !SentOriginalMessages.empty();
     SessionEstablished = false;
 
     // Keep DirectWriteToPartitionId value on temporary errors.
@@ -311,12 +333,17 @@ TWriteSessionImpl::THandleResult TWriteSessionImpl::RestartImpl(const TPlainStat
         PreferredPartitionLocation = {};
     }
 
-    if (!RetryState) {
-        RetryState = Settings.RetryPolicy_->CreateRetryState();
+    TMaybe<TDuration> nextDelay;
+    // Close a producer's direct session so the producer can refresh its partition routing.
+    if (!CloseOnInactivePartition || !IsInactivePartitionError(status.Status, status.Issues)) {
+        if (!RetryState) {
+            RetryState = Settings.RetryPolicy_->CreateRetryState();
+        }
+        nextDelay = RetryState->GetNextRetryDelay(status.Status);
     }
-    auto nextDelay = RetryState->GetNextRetryDelay(status.Status);
 
     if (nextDelay) {
+        KeepRetryStateUntilAck = KeepRetryStateUntilAck || writeOverloaded;
         result.StartDelay = *nextDelay;
         result.DoRestart = true;
         LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Got error. " << status.ToDebugString());
@@ -332,7 +359,7 @@ TWriteSessionImpl::THandleResult TWriteSessionImpl::RestartImpl(const TPlainStat
 }
 
 std::string FullTopicPath(const std::string& dbPath, std::string_view topic) {
-    if (topic.starts_with(dbPath)) {
+    if (!dbPath.starts_with('/') || topic.starts_with('/')) {
         return std::string(topic);
     }
     std::string full;
@@ -340,9 +367,6 @@ std::string FullTopicPath(const std::string& dbPath, std::string_view topic) {
     full.append(dbPath);
     if (!full.ends_with('/')) {
         full.push_back('/');
-    }
-    if (topic.starts_with('/')) {
-        topic = topic.substr(1);
     }
     full.append(topic);
     return full;
@@ -987,7 +1011,7 @@ void TWriteSessionImpl::Connect(const TDuration& delay) {
             std::move(connectCallback),
             reqSettings,
             std::move(connectContext),
-            TDuration::Seconds(30) /* connect timeout */, // TODO: make connect timeout setting.
+            Settings.ConnectTimeout_,
             std::move(connectTimeoutContext),
             std::move(connectTimeoutCallback),
             delay,
@@ -1375,7 +1399,9 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
                 InitSeqNo = newLastSeqNo;
             }
 
-            OnErrorResolved();
+            if (!KeepRetryStateUntilAck) {
+                OnErrorResolved();
+            }
 
             if (Settings.DirectWriteToPartition_ && DirectWriteToPartitionId.has_value() && !prevDirectWriteToPartitionId.has_value()) {
                 result.HandleResult.DoRestart = true;
@@ -1458,6 +1484,9 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
                 if (CleanupOnAcknowledgedImpl(firstMsgId)) {
                     result.Events.emplace_back(TWriteSessionEvent::TReadyToAcceptEvent{IssueContinuationToken()});
                 }
+            }
+            if (KeepRetryStateUntilAck && !acksEvent.Acks.empty()) {
+                OnErrorResolved();
             }
             //EventsQueue->PushEvent(std::move(acksEvent));
             result.Events.emplace_back(std::move(acksEvent));

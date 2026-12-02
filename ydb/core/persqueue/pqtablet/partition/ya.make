@@ -4,6 +4,8 @@ SRCS(
     autopartitioning_manager.cpp
     consumer_offset_tracker.cpp
     deduplication_write_queue.cpp
+    key_range_autopartitioning_manager.cpp
+    key_range_partition_key.cpp
     message_id_deduplicator.cpp
     offload_actor.cpp
     ownerinfo.cpp
@@ -22,6 +24,7 @@ SRCS(
     sourceid.cpp
     subscriber.cpp
     user_info.cpp
+    working_time_counter.cpp
 )
 
 
@@ -45,6 +48,7 @@ PEERDIR(
     ydb/core/persqueue/public/metrics
     ydb/core/persqueue/public/counters
     ydb/core/persqueue/public/write_meta
+    ydb/core/persqueue/public/write_sessions_quoter
     ydb/core/protos
     ydb/library/actors/core
     ydb/library/kll_median

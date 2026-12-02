@@ -44,15 +44,34 @@ bool TTypeAnnotationContext::Initialize(TExprContext& ctx) {
     return *InitializeResult;
 }
 
-bool TTypeAnnotationContext::DoInitialize(TExprContext& ctx) {
-    THashMap<TString, NLayers::ILayersIntegrationPtr> layersIntegrations;
+bool TTypeAnnotationContext::ValidateProjectSettings(TExprContext& ctx) const {
+    if (!StrictConfigValidation) {
+        return true;
+    }
+    bool valid = true;
+    for (const auto& pragma : ProjectSettings.Pragmas) {
+        bool accepted = AcceptedSqlProjectSettings.contains(pragma.Name);
+        for (const auto& [name, provider] : DataSourceMap) {
+            accepted = accepted || provider->AcceptsProjectSetting(pragma);
+        }
+        for (const auto& provider : DataSinks) {
+            accepted = accepted || provider->AcceptsProjectSetting(pragma);
+        }
+        if (!accepted) {
+            TIssue issue(TPosition(), TStringBuilder()
+                << "Unknown or disallowed project setting " << pragma.Name.Quote() << " (values: " << JoinSeq(", ", pragma.Value) << ")");
+            issue.SetCode(EYqlIssueCode::TIssuesIds_EIssueCode_DEFAULT_ERROR, TSeverityIds::S_ERROR);
+            ctx.AddError(issue);
+            valid = false;
+        }
+    }
+    return valid;
+}
 
+bool TTypeAnnotationContext::DoInitialize(TExprContext& ctx) {
     for (auto& [name, source] : DataSourceMap) {
         if (!source->Initialize(ctx)) {
             return false;
-        }
-        if (auto layersIntegration = source->GetLayersIntegration()) {
-            layersIntegrations[name] = layersIntegration;
         }
     }
 
@@ -62,13 +81,25 @@ bool TTypeAnnotationContext::DoInitialize(TExprContext& ctx) {
         }
     }
 
+    if (!ValidateProjectSettings(ctx)) {
+        return false;
+    }
+
     Y_ENSURE(UserDataStorage);
     UserDataStorage->FillUserDataUrls();
 
     DisableConstraintCheck.emplace(TUniqueConstraintNode::Name());
     DisableConstraintCheck.emplace(TDistinctConstraintNode::Name());
 
-    LayersRegistry = NLayers::MakeLayersRegistry(RemoteLayerProviderByName, layersIntegrations);
+    if (LayersRegistryFactory) {
+        THashMap<TString, NLayers::ILayersIntegrationPtr> layersIntegrations;
+        for (auto& [name, source] : DataSourceMap) {
+            if (auto layersIntegration = source->GetLayersIntegration()) {
+                layersIntegrations[name] = layersIntegration;
+            }
+        }
+        LayersRegistry = LayersRegistryFactory(RemoteLayerProviderByName, layersIntegrations);
+    }
     return true;
 }
 
@@ -84,7 +115,9 @@ void TTypeAnnotationContext::Reset() {
     StatisticsMap.clear();
     NoBlockRewriteCallableStats.clear();
     NoBlockRewriteTypeStats.clear();
-    LayersRegistry->ClearLayers();
+    if (LayersRegistry) {
+        LayersRegistry->ClearLayers();
+    }
 }
 
 void TTypeAnnotationContext::IncNoBlockCallable(TStringBuf callableName) {
@@ -558,6 +591,10 @@ bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& modu
     } else {
         NSQLTranslation::TTranslationSettings settings;
         settings.Mode = NSQLTranslation::ESqlMode::LIBRARY;
+        if (GetProjectSettings()) {
+            settings.ProjectSettings = *GetProjectSettings();
+            settings.LangVer = settings.ProjectSettings.LangVer.GetOrElse(settings.LangVer);
+        }
         settings.File = fullName;
         settings.ClusterMapping = ClusterMapping_;
         ParseTranslationSettings(SqlFlags_, settings);
@@ -694,7 +731,9 @@ IModuleResolver::TPtr TModuleResolver::CreateMutableChild() const {
         throw yexception() << "Module resolver should not contain user data and URL loader";
     }
 
-    return std::make_shared<TModuleResolver>(Translators_, &Modules_, LibsContext_.NextUniqueId, ClusterMapping_, SqlFlags_, OptimizeLibraries_, KnownPackages_, Libs_, FileAliasPrefix_, ModuleChecker_);
+    auto child = std::make_shared<TModuleResolver>(Translators_, &Modules_, LibsContext_.NextUniqueId, ClusterMapping_, SqlFlags_, OptimizeLibraries_, KnownPackages_, Libs_, FileAliasPrefix_, ModuleChecker_);
+    child->SetProjectSettings(GetProjectSettings());
+    return child;
 }
 
 void TModuleResolver::SetFileAliasPrefix(TString&& prefix) {

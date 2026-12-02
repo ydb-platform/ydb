@@ -8,11 +8,15 @@
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
+#include <contrib/libs/zstd/include/zstd.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
 
 namespace {
+
+using TFamily = NKikimrReplication::TSchemaChange::TFamily;
 
 bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
     if (!schema.HasVersion() || !schema.GetSourceSchemaVersion()) {
@@ -32,6 +36,15 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
 
             if (!IsValidCompression(family.GetCompression()) || !IsValidCacheMode(family.GetCacheMode())) {
                 return false;
+            }
+
+            if (family.HasCompressionLevel()) {
+                if (family.GetCompression() != TFamily::COMPRESSION_ZSTD) {
+                    return false;
+                }
+                if (family.GetCompressionLevel() > static_cast<ui32>(ZSTD_maxCLevel())) {
+                    return false;
+                }
             }
 
             if (family.HasMedia() && family.GetMedia().empty()) {
@@ -496,8 +509,8 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 continue;
             }
 
-            const auto sourcePath = CanonizePath(target->GetSrcPath());
-            const auto parentPath = CanonizePath(TString(ExtractParent(target->GetSrcPath())));
+            const auto sourcePath = target->GetSrcIndexPath();
+            const auto parentPath = CanonizePath(TString(ExtractParent(sourcePath)));
             if (parentPath != tablePath || retained.contains(sourcePath)) {
                 continue;
             }
@@ -585,14 +598,16 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 {"workers", barrier.ExpectedWorkers.size()});
             auto replication = Self->Find(key.first);
             NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-            const bool pendingWrites = replication && IsGlobalConsistency(*replication) && !Self->AssignedTxIds.empty();
+            const bool pendingWrites = replication
+                && IsGlobalConsistency(*replication)
+                && !Self->GlobalWriteTxs.GetAssignedTxIds().empty();
             if (pendingWrites && !barrier.Schema.HasIndexes()) {
                 // Commit the old-schema writes to this destination before its
                 // DDL. Keep the IDs globally assigned so the next ordinary
                 // commit remains an idempotent all-target operation.
                 barrier.Phase = ESchemaBarrierPhase::FlushingTarget;
-                barrier.TargetFlushTxIds.reserve(Self->AssignedTxIds.size());
-                for (const auto& [_, writeTxId] : Self->AssignedTxIds) {
+                barrier.TargetFlushTxIds.reserve(Self->GlobalWriteTxs.GetAssignedTxIds().size());
+                for (const auto& [_, writeTxId] : Self->GlobalWriteTxs.GetAssignedTxIds()) {
                     barrier.TargetFlushTxIds.push_back(writeTxId);
                     flushTxIds.AddWriteTxIds(writeTxId);
                 }
@@ -810,7 +825,9 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     const bool global = IsGlobalConsistency(*replication);
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
-        .RequireTargetFlush = global && !AssignedTxIds.empty() && it->second.TargetFlushTxIds.empty(),
+        .RequireTargetFlush = global
+            && !GlobalWriteTxs.GetAssignedTxIds().empty()
+            && it->second.TargetFlushTxIds.empty(),
         .GlobalConsistency = global,
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
@@ -1007,12 +1024,12 @@ public:
             auto& barrier = it->second;
             // The last global commit can complete while the alterer describes
             // the destination. Persist an alter restart if no writes remain.
-            barrier.Phase = Self->AssignedTxIds.empty()
+            barrier.Phase = Self->GlobalWriteTxs.GetAssignedTxIds().empty()
                 ? ESchemaBarrierPhase::Altering : ESchemaBarrierPhase::FlushingTarget;
             barrier.TargetFlushTxIds.clear();
             barrier.NextTargetFlushTxId = 0;
             NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-            for (const auto& [_, writeTxId] : Self->AssignedTxIds) {
+            for (const auto& [_, writeTxId] : Self->GlobalWriteTxs.GetAssignedTxIds()) {
                 barrier.TargetFlushTxIds.push_back(writeTxId);
                 flushTxIds.AddWriteTxIds(writeTxId);
             }
@@ -1020,7 +1037,7 @@ public:
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(flushTxIds.SerializeAsString())
             );
-            StartTargetFlush = !Self->AssignedTxIds.empty();
+            StartTargetFlush = !Self->GlobalWriteTxs.GetAssignedTxIds().empty();
             RestartAlter = !StartTargetFlush;
             return true;
         }
@@ -1037,7 +1054,9 @@ public:
                     const auto src = CanonizePath(ChildPath(SplitPath(base->GetSrcPath()), index.GetName()));
                     bool exists = false;
                     for (const auto* target : replication->GetTargets()) {
-                        exists |= CanonizePath(target->GetSrcPath()) == src;
+                        exists |= target->GetKind() == TReplication::ETargetKind::IndexTable
+                            && target->GetDstState() != TReplication::EDstState::Removing
+                            && target->GetSrcIndexPath() == src;
                     }
                     if (exists) {
                         continue;
@@ -1045,7 +1064,7 @@ public:
 
                     const auto dst = CanonizePath(ChildPath(SplitPath(base->GetDstPath()),
                         {index.GetName(), "indexImplTable"}));
-                    auto config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(src, dst);
+                    auto config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(src, dst, false);
                     const auto tid = replication->AddTarget(TReplication::ETargetKind::IndexTable, config);
                     replication->FindTarget(tid)->SetIndexBuild(true);
                     auto& build = Self->IndexBuilds[{key.first, tid}];

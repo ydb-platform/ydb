@@ -1,11 +1,15 @@
+#include <algorithm>
+#include <deque>
 #include <math.h>
 #include <ranges>
 #include <ydb/core/base/hive.h>
+#include <ydb/core/base/reassign_tablets.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/blobstorage/crypto/default.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/base/statestorage_impl.h>
+#include <ydb/core/blob_depot/blob_depot.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
@@ -19,6 +23,7 @@
 #include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tablet/tablet_impl.h>
+#include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/helpers.h>
@@ -41,6 +46,9 @@
 #include <util/string/printf.h>
 #include <util/string/subst.h>
 #include <util/system/sanitizers.h>
+#include <util/system/datetime.h>
+#include <util/stream/file.h>
+#include <util/system/env.h>
 
 #include <google/protobuf/text_format.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -886,6 +894,814 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
     void BalanceTablets(TTestBasicRuntime& runtime, ui64 hiveTabletId) {
         BalanceTablets(runtime, hiveTabletId, runtime.AllocateEdgeActor());
+    }
+
+    struct TLocalMetricsSnapshotTest {
+        class TMetricsTestHive : public NHive::TTestHive {
+        public:
+            using TTestHive::TTestHive;
+
+            void SetMetricsOverloaded(bool overloaded) {
+                UpdateTabletMetricsInProgress = overloaded ? MAX_UPDATE_TABLET_METRICS_IN_PROGRESS : 0;
+            }
+        };
+
+        static constexpr ui64 ControlledUpdate = 0x123456789;
+        struct TPacket {
+            NKikimrHive::TEvTabletMetrics Record;
+            ui64 Cookie;
+            TActorId Sender;
+            TActorId Hive;
+        };
+        TTestBasicRuntime Runtime{1, false};
+        const ui64 HiveTablet = MakeDefaultHiveID();
+        const bool Legacy;
+        const ui32 Groups;
+        const bool Quiet;
+        ui64 TabletId = 0;
+        TMetricsTestHive* LiveHive = nullptr;
+        TActorId Sender;
+        TActorId Registrar;
+        ui64 ReportedCpuMaximum = 0;
+        TVector<TPacket> Packets;
+        THashSet<IEventHandle*> InjectedAcks;
+        TBlockEvents<TEvLocal::TEvTabletMetricsAck> Acks;
+        TTestActorRuntime::TEventObserverHolder AutoMetrics;
+        TTestActorRuntime::TEventObserverHolder SystemUsage;
+        TTestActorRuntime::TEventObserverHolder Capture;
+
+        explicit TLocalMetricsSnapshotTest(bool legacy = false, ui32 groups = 0, bool quiet = true)
+            : Legacy(legacy)
+            , Groups(groups)
+            , Quiet(quiet)
+            , Acks(Runtime, [this](const auto& ev) { return InjectedAcks.erase(ev.Get()) == 0; })
+            , AutoMetrics(Runtime.AddObserver<TEvLocal::TEvTabletMetrics>([](auto& ev) {
+                // Drive tablet updates explicitly; periodic executor updates are out of this probe.
+                if (ev->Cookie != ControlledUpdate) {
+                    ev.Reset();
+                }
+            }))
+            , SystemUsage(Runtime.AddObserver<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateResponse>([this](auto& ev) {
+                if (Quiet) {
+                    ev.Reset();
+                } else {
+                    for (auto& info : *ev->Get()->Record.MutableSystemStateInfo()) {
+                        info.SetNumberOfCpus(16);
+                        info.SetMemoryUsedInAlloc(0);
+                        info.SetMemoryLimit(64ull << 30);
+                        for (auto& pool : *info.MutablePoolStats()) {
+                            pool.set_limit(16);
+                            pool.set_usage(0);
+                        }
+                    }
+                }
+            }))
+            , Capture(Runtime.AddObserver<TEvHive::TEvTabletMetrics>([this](auto& ev) {
+                if (ReportedCpuMaximum != 0) {
+                    ev->Get()->Record.MutableResourceMaximum()->SetCPU(ReportedCpuMaximum);
+                }
+                Packets.push_back({ev->Get()->Record, ev->Cookie, ev->Sender, ev->GetRecipientRewrite()});
+            }))
+        {
+            // Local's first timer may precede pipe connection; allow it before Bootstrap.
+            Runtime.SetRegistrationObserverFunc([](TTestActorRuntimeBase& runtime,
+                    const TActorId& parent, const TActorId& actor) {
+                TTestActorRuntimeBase::DefaultRegistrationObserver(runtime, parent, actor);
+                auto* registered = runtime.FindActor(actor);
+                if (registered && registered->GetActivityType() == NKikimrServices::TActivity::LOCAL_ACTOR) {
+                    runtime.EnableScheduleForActor(actor, true);
+                }
+            });
+            Setup(Runtime, true, 1, [](TAppPrepare& app) {
+                app.HiveConfig.SetResourceChangeReactionPeriod(TDuration::Max().Seconds());
+            });
+            CreateTestBootstrapper(Runtime, CreateTestTabletInfo(HiveTablet, TTabletTypes::Hive),
+                [this](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                    LiveHive = new TMetricsTestHive(info, tablet);
+                    return LiveHive;
+                });
+            MakeSureTabletIsUp(Runtime, HiveTablet, 0);
+            Registrar = Runtime.GetLocalServiceId(MakeLocalRegistrarID(Runtime.GetNodeId(0), HiveTablet), 0);
+            Runtime.EnableScheduleForActor(Registrar, true);
+            Sender = Runtime.AllocateEdgeActor();
+            const ui64 owner = MakeTabletID(false, 1);
+            TabletId = SendCreateTestTablet(Runtime, HiveTablet, owner,
+                MakeHolder<TEvHive::TEvCreateTablet>(owner, 0, TTabletTypes::Dummy, BINDED_CHANNELS), 0, true);
+            MakeSureTabletIsUp(Runtime, TabletId, 0);
+            Advance(TDuration::Seconds(12)); // Drain startup node-only metrics and ACKs.
+            Packets.clear();
+        }
+
+        void Update(ui64 cpu) {
+            NKikimrTabletBase::TMetrics values;
+            values.SetCPU(cpu);
+            values.SetMemory(cpu * 10);
+            for (ui32 i = 0; i < Groups; ++i) {
+                auto* read = values.AddGroupReadThroughput();
+                read->SetGroupID(i + 1);
+                read->SetChannel(i % 3);
+                read->SetThroughput(cpu);
+                auto* write = values.AddGroupWriteThroughput();
+                write->SetGroupID(i + 1);
+                write->SetChannel(i % 3);
+                write->SetThroughput(cpu);
+            }
+            Update(values);
+        }
+
+        void Update(const NKikimrTabletBase::TMetrics& values) {
+            Runtime.Send(new IEventHandle(Registrar, Sender,
+                new TEvLocal::TEvTabletMetrics(TabletId, 0, values), 0, ControlledUpdate));
+            Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        }
+
+        void InjectAck(const NKikimrLocal::TEvTabletMetricsAck& record, TActorId recipient, TActorId sender, ui64 cookie) {
+            auto* msg = new TEvLocal::TEvTabletMetricsAck;
+            msg->Record.CopyFrom(record);
+            auto* handle = new IEventHandle(recipient, sender, msg, 0, cookie);
+            InjectedAcks.insert(handle);
+            Runtime.Send(handle, 0, true);
+            Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        }
+
+        void AckOne() {
+            UNIT_ASSERT(!Acks.empty());
+            auto ack = std::move(Acks.front());
+            Acks.pop_front();
+            InjectAck(ack->Get()->Record, ack->GetRecipientRewrite(), ack->Sender, Legacy ? 0 : ack->Cookie);
+        }
+
+        void Advance(TDuration duration, bool ack = true) {
+            const auto until = Runtime.GetCurrentTime() + duration;
+            while (Runtime.GetCurrentTime() < until) {
+                Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+                if (ack) {
+                    while (!Acks.empty()) {
+                        AckOne();
+                    }
+                }
+            }
+        }
+
+        ui64 TabletRecords() const {
+            ui64 count = 0;
+            for (const auto& packet : Packets) {
+                for (const auto& record : packet.Record.GetTabletMetrics()) {
+                    count += record.GetTabletID() == TabletId && record.GetFollowerID() == 0;
+                }
+            }
+            return count;
+        }
+
+        ui64 TabletPackets() const {
+            ui64 count = 0;
+            for (const auto& packet : Packets) {
+                count += std::any_of(packet.Record.GetTabletMetrics().begin(), packet.Record.GetTabletMetrics().end(),
+                    [&](const auto& record) { return record.GetTabletID() == TabletId; });
+            }
+            return count;
+        }
+
+        ui64 PacketBytes() const {
+            ui64 count = 0;
+            for (const auto& packet : Packets) {
+                count += packet.Record.ByteSizeLong();
+            }
+            return count;
+        }
+
+        const TPacket& LastTabletPacket() const {
+            for (auto it = Packets.rbegin(); it != Packets.rend(); ++it) {
+                if (it->Record.TabletMetricsSize()) {
+                    return *it;
+                }
+            }
+            UNIT_FAIL("No tablet metrics packet");
+            Y_ABORT();
+        }
+
+        void WaitRecords(ui64 count) {
+            const auto until = Runtime.GetCurrentTime() + TDuration::Seconds(120);
+            while (TabletRecords() < count && Runtime.GetCurrentTime() < until) {
+                Advance(TDuration::MilliSeconds(100), false);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(TabletRecords(), count);
+            Runtime.WaitFor("the metrics ACK is blocked", [&] { return !Acks.empty(); });
+        }
+
+        void CheckCPU(ui64 cpu) {
+            UNIT_ASSERT_VALUES_EQUAL(GetSimpleCounter(Runtime, HiveTablet, NHive::COUNTER_METRICS_CPU), cpu);
+        }
+    };
+
+    Y_UNIT_TEST(TestLocalMetricsTrafficProbe) {
+        for (bool legacy : {false, true}) {
+            for (ui32 groups : {0, 32}) {
+                for (ui32 updates : {1, 2, 8}) {
+                    TLocalMetricsSnapshotTest test(legacy, groups);
+                    for (ui32 i = 0; i < updates; ++i) {
+                        test.Update(100 + i);
+                    }
+                    test.Advance(TDuration::Seconds(12));
+                    test.CheckCPU(100 + updates - 1);
+                    const bool versioned = !legacy && test.LastTabletPacket().Cookie != 0;
+                    const ui64 expected = versioned || updates == 1 ? 1 : 2;
+                    UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), expected);
+                    for (const auto& packet : test.Packets) {
+                        for (const auto& metric : packet.Record.GetTabletMetrics()) {
+                            if (metric.GetTabletID() == test.TabletId) {
+                                UNIT_ASSERT_VALUES_EQUAL(metric.GetResourceUsage().GetCPU(), 100 + updates - 1);
+                                UNIT_ASSERT_VALUES_EQUAL(metric.GetResourceUsage().GroupReadThroughputSize(), groups);
+                                UNIT_ASSERT_VALUES_EQUAL(metric.GetResourceUsage().GroupWriteThroughputSize(), groups);
+                            }
+                        }
+                    }
+                    Cerr << "LOCAL_METRICS_PROBE legacy=" << legacy << " groups=" << groups
+                         << " updates=" << updates << " versioned=" << versioned
+                         << " records=" << test.TabletRecords() << " tablet_packets=" << test.TabletPackets()
+                         << " all_packets=" << test.Packets.size() << " body_bytes=" << test.PacketBytes() << Endl;
+                }
+            }
+        }
+    }
+
+    NKikimrTabletBase::TMetrics MakeLocalIopsValues(ui32 groups, ui32 mode, ui64 value = 100) {
+        NKikimrTabletBase::TMetrics values;
+        if (mode != 1) {
+            values.SetCPU(value);
+            values.SetMemory(value * 10);
+            values.SetNetwork(value * 20);
+            values.SetStorage(value * 30);
+        }
+        for (ui32 i = 0; i < groups; ++i) {
+            if (mode != 1) {
+                auto* read = values.AddGroupReadThroughput();
+                read->SetGroupID(i + 1);
+                read->SetChannel(i % 3);
+                read->SetThroughput(value);
+                auto* write = values.AddGroupWriteThroughput();
+                write->CopyFrom(*read);
+            }
+            if (mode != 0) {
+                auto* read = values.AddGroupReadIops();
+                read->SetGroupID(i + 1);
+                read->SetChannel(i % 3);
+                read->SetIops(value);
+                auto* write = values.AddGroupWriteIops();
+                write->CopyFrom(*read);
+            }
+        }
+        return values;
+    }
+
+    void CheckGroupIopsValues(const NKikimrTabletBase::TMetrics& values, ui32 groups, ui64 value = 100) {
+        const auto expected = MakeLocalIopsValues(groups, 1, value);
+        UNIT_ASSERT_VALUES_EQUAL(values.GroupReadIopsSize(), groups);
+        UNIT_ASSERT_VALUES_EQUAL(values.GroupWriteIopsSize(), groups);
+        for (ui32 i = 0; i < groups; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(values.GetGroupReadIops(i).SerializeAsString(), expected.GetGroupReadIops(i).SerializeAsString());
+            UNIT_ASSERT_VALUES_EQUAL(values.GetGroupWriteIops(i).SerializeAsString(), expected.GetGroupWriteIops(i).SerializeAsString());
+        }
+    }
+
+    NKikimrHive::TTabletInfo GetLocalMetricsTabletInfo(TLocalMetricsSnapshotTest& test) {
+        auto request = MakeHolder<TEvHive::TEvRequestHiveInfo>();
+        request->Record.SetTabletID(test.TabletId);
+        request->Record.SetReturnMetrics(true);
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, request.Release());
+        TAutoPtr<IEventHandle> handle;
+        auto* response = test.Runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.TabletsSize(), 1);
+        return response->Record.GetTablets(0);
+    }
+
+    void RunLocalMetricsIopsTrafficProbe(ui32 selectedGroups) {
+        // Check IOPS forwarding with versioned and legacy acknowledgements.
+        for (bool legacy : {false, true}) {
+            for (ui32 groups : {selectedGroups}) {
+                for (ui32 mode : {0, 1, 2}) {
+                    if (groups == 0 && mode != 0) {
+                        continue;
+                    }
+                    for (ui32 updates : {1, 8}) {
+                        TLocalMetricsSnapshotTest test(legacy, groups);
+                        for (ui32 i = 0; i < updates; ++i) {
+                            test.Update(MakeLocalIopsValues(groups, mode, 100 + i));
+                        }
+                        test.Advance(TDuration::Seconds(12));
+                        const ui64 expected = legacy && updates > 1 ? 2 : 1;
+                        UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), expected);
+                        test.CheckCPU(mode == 1 ? 0 : 100 + updates - 1);
+                        ui64 iopsRecords = 0;
+                        ui64 normalizedBytes = 0;
+                        for (const auto& packet : test.Packets) {
+                            auto normalized = packet.Record;
+                            for (auto& metric : *normalized.MutableTabletMetrics()) {
+                                UNIT_ASSERT(metric.HasResourceUsage());
+                                const auto& values = metric.GetResourceUsage();
+                                UNIT_ASSERT_VALUES_EQUAL(values.GroupReadThroughputSize(), mode == 1 ? 0 : groups);
+                                UNIT_ASSERT_VALUES_EQUAL(values.GroupWriteThroughputSize(), mode == 1 ? 0 : groups);
+                                CheckGroupIopsValues(values, mode == 0 ? 0 : groups, 100 + updates - 1);
+                                iopsRecords += values.GroupReadIopsSize() + values.GroupWriteIopsSize();
+                                if (mode != 1) {
+                                    UNIT_ASSERT_VALUES_EQUAL(values.GetMemory(), (100 + updates - 1) * 10);
+                                    UNIT_ASSERT_VALUES_EQUAL(values.GetNetwork(), (100 + updates - 1) * 20);
+                                    UNIT_ASSERT_VALUES_EQUAL(values.GetStorage(), (100 + updates - 1) * 30);
+                                }
+                                metric.MutableResourceUsage()->ClearGroupReadIops();
+                                metric.MutableResourceUsage()->ClearGroupWriteIops();
+                            }
+                            normalizedBytes += normalized.ByteSizeLong();
+                        }
+                        const auto exportDir = GetEnv("HIVE_IOPS_PACKET_DIR");
+                        if (!exportDir.empty() && !legacy && updates == 1) {
+                            TOFStream file(exportDir + "/g" + ToString(groups) + "-m" + ToString(mode) + ".pb");
+                            file << test.LastTabletPacket().Record.SerializeAsString();
+                        }
+                        Cerr << "LOCAL_IOPS_PROBE legacy=" << legacy << " groups=" << groups
+                             << " mode=" << mode << " updates=" << updates
+                             << " records=" << test.TabletRecords() << " packets=" << test.Packets.size()
+                             << " body_bytes=" << test.PacketBytes() << " normalized_bytes=" << normalizedBytes
+                             << " iops_records=" << iopsRecords << Endl;
+                    }
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsIopsTrafficGroup0) {
+        RunLocalMetricsIopsTrafficProbe(0);
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsIopsTrafficGroup32) {
+        RunLocalMetricsIopsTrafficProbe(32);
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsIopsTrafficGroup128) {
+        RunLocalMetricsIopsTrafficProbe(128);
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsForwardsIopsKeepsUsefulMetrics) {
+        for (bool legacy : {false, true}) {
+            TLocalMetricsSnapshotTest test(legacy, 32);
+            const auto initial = GetLocalMetricsTabletInfo(test).GetMetrics();
+            test.Update(MakeLocalIopsValues(32, 2));
+            test.Advance(TDuration::Seconds(12));
+            UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 1);
+            const auto& values = test.LastTabletPacket().Record.GetTabletMetrics(0).GetResourceUsage();
+            CheckGroupIopsValues(values, 32);
+            const auto info = GetLocalMetricsTabletInfo(test);
+            const auto& effective = info.GetMetrics();
+            UNIT_ASSERT_VALUES_EQUAL(effective.GetCPU(), 100);
+            UNIT_ASSERT_VALUES_EQUAL(effective.GetMemory(), std::max<ui64>(initial.GetMemory(), 1000));
+            UNIT_ASSERT_VALUES_EQUAL(effective.GetNetwork(), std::max<ui64>(initial.GetNetwork(), 2000));
+            UNIT_ASSERT_VALUES_EQUAL(effective.GetStorage(), 3000);
+            UNIT_ASSERT_VALUES_EQUAL(effective.GroupReadThroughputSize(), 32);
+            UNIT_ASSERT_VALUES_EQUAL(effective.GroupWriteThroughputSize(), 32);
+        }
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsIopsOnlyKeepsTabletHeartbeat) {
+        for (bool legacy : {false, true}) {
+            TLocalMetricsSnapshotTest test(legacy, 32, false);
+            const auto before = test.LiveHive->GetTablet(test.TabletId).Statistics.GetLastAliveTimestamp();
+            NanoSleep(2'000'000);
+            test.Update(MakeLocalIopsValues(32, 1));
+            test.Advance(TDuration::Seconds(12));
+            UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 1);
+            const auto& metric = test.LastTabletPacket().Record.GetTabletMetrics(0);
+            UNIT_ASSERT(metric.HasResourceUsage());
+            UNIT_ASSERT_VALUES_EQUAL(metric.GetResourceUsage().SerializeAsString(), MakeLocalIopsValues(32, 1).SerializeAsString());
+            const auto after = test.LiveHive->GetTablet(test.TabletId).Statistics.GetLastAliveTimestamp();
+            UNIT_ASSERT_C(after > before, "IOPS-only record must still update tablet LastAlive");
+            UNIT_ASSERT(test.Packets.size() > test.TabletPackets());
+        }
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsIopsDuringAckKeepsPendingHeartbeat) {
+        for (bool legacy : {false, true}) {
+            TLocalMetricsSnapshotTest test(legacy, 32);
+            test.Update(MakeLocalIopsValues(32, 2));
+            test.WaitRecords(1);
+            test.Update(MakeLocalIopsValues(32, 1, 200));
+            test.AckOne();
+            test.Advance(TDuration::Seconds(12));
+            UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 2);
+            test.CheckCPU(100);
+            CheckGroupIopsValues(test.LastTabletPacket().Record.GetTabletMetrics(0).GetResourceUsage(), 32, 200);
+            test.Update(MakeLocalIopsValues(32, 1, 0)); // Explicit obsolete-group zeros.
+            test.Advance(TDuration::Seconds(12));
+            UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 3);
+            const auto& metric = test.LastTabletPacket().Record.GetTabletMetrics(0);
+            UNIT_ASSERT(metric.HasResourceUsage());
+            UNIT_ASSERT_VALUES_EQUAL(metric.GetResourceUsage().SerializeAsString(), MakeLocalIopsValues(32, 1, 0).SerializeAsString());
+        }
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsIopsPendingSurvivesEmptyUpdate) {
+        for (bool legacy : {false, true}) {
+            for (bool duringAck : {false, true}) {
+                TLocalMetricsSnapshotTest test(legacy, 32);
+                test.Update(MakeLocalIopsValues(32, 1));
+                if (duringAck) {
+                    test.WaitRecords(1);
+                }
+                test.Update(NKikimrTabletBase::TMetrics{});
+                if (duringAck) {
+                    test.AckOne();
+                }
+                test.Advance(TDuration::Seconds(12));
+                UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), duringAck || legacy ? 2 : 1);
+                for (const auto& packet : test.Packets) {
+                    for (const auto& metric : packet.Record.GetTabletMetrics()) {
+                        UNIT_ASSERT(metric.HasResourceUsage());
+                        UNIT_ASSERT_VALUES_EQUAL(metric.GetResourceUsage().SerializeAsString(), MakeLocalIopsValues(32, 1).SerializeAsString());
+                    }
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsSnapshotUpdatesDuringAck) {
+        TLocalMetricsSnapshotTest test;
+        test.Update(100);
+        test.WaitRecords(1);
+        test.Update(200);
+        test.Update(300);
+        test.AckOne();
+        test.Update(400);
+        test.Update(500); // Coalesce again before the second snapshot is sent.
+        test.Advance(TDuration::Seconds(12));
+        test.CheckCPU(500);
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(test.LastTabletPacket().Record.GetTabletMetrics(0).GetResourceUsage().GetCPU(), 500);
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsSnapshotIgnoresDuplicateAck) {
+        TLocalMetricsSnapshotTest test;
+        test.Update(100);
+        test.WaitRecords(1);
+        auto record = test.Acks.front()->Get()->Record;
+        const auto recipient = test.Acks.front()->GetRecipientRewrite();
+        const auto sender = test.Acks.front()->Sender;
+        const auto cookie = test.Acks.front()->Cookie;
+        UNIT_ASSERT(cookie != 0);
+        test.AckOne();
+        test.Update(200);
+        test.InjectAck(record, recipient, sender, cookie); // No snapshot is in flight yet.
+        test.WaitRecords(2);
+        test.InjectAck(record, recipient, sender, cookie); // A newer snapshot is now in flight.
+        test.InjectAck(record, recipient, sender, 0); // Reject a stale legacy ACK after capability detection.
+        test.AckOne();
+        test.Advance(TDuration::Seconds(12));
+        test.CheckCPU(200);
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 2);
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsSnapshotRetriesEmptyAck) {
+        TLocalMetricsSnapshotTest test;
+        test.Update(100);
+        test.WaitRecords(1);
+        auto ack = std::move(test.Acks.front());
+        test.Acks.pop_front();
+        auto record = ack->Get()->Record;
+        record.ClearTabletId();
+        record.ClearFollowerId();
+        test.InjectAck(record, ack->GetRecipientRewrite(), ack->Sender, ack->Cookie);
+        test.Advance(TDuration::Seconds(12));
+        test.CheckCPU(100);
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 2);
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsSnapshotRetriesHiveOverloadAck) {
+        TLocalMetricsSnapshotTest test;
+        test.Update(100);
+        test.WaitRecords(1);
+        test.AckOne(); // Learn that Hive echoes cookies before hitting the limit.
+
+        test.LiveHive->SetMetricsOverloaded(true);
+        test.Update(200);
+        test.WaitRecords(2);
+        UNIT_ASSERT_VALUES_EQUAL(test.Acks.front()->Get()->Record.TabletIdSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(test.Acks.front()->Cookie, test.LastTabletPacket().Cookie);
+        UNIT_ASSERT(test.Acks.front()->Cookie != 0);
+        test.CheckCPU(100); // The actual Hive handler rejected this batch.
+        test.AckOne();
+
+        test.LiveHive->SetMetricsOverloaded(false);
+        test.Advance(TDuration::Seconds(12));
+        test.CheckCPU(200);
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(test.LastTabletPacket().Record.GetTabletMetrics(0).GetResourceUsage().GetCPU(), 200);
+    }
+
+    Y_UNIT_TEST(TestLocalLegacyMetricsAckAfterReconnectAndRebootKeepsRetry) {
+        TLocalMetricsSnapshotTest test(true);
+        test.Update(100);
+        test.WaitRecords(1);
+        auto old = std::move(test.Acks.front());
+        test.Acks.pop_front();
+
+        test.Runtime.Send(new IEventHandle(test.Registrar, test.Sender,
+            new TEvLocal::TEvReconnect(test.HiveTablet, Max<ui32>())));
+        RebootTablet(test.Runtime, test.TabletId, test.Sender);
+        MakeSureTabletIsUp(test.Runtime, test.TabletId, 0);
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        test.LiveHive->SetMetricsOverloaded(true);
+        test.Update(200);
+        test.WaitRecords(2);
+        auto rejected = std::move(test.Acks.front());
+        test.Acks.pop_front();
+        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Record.TabletIdSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(old->Sender, rejected->Sender);
+        UNIT_ASSERT_VALUES_EQUAL(test.LastTabletPacket().Record.GetTabletMetrics(0).GetResourceUsage().GetCPU(), 200);
+
+        // Both ACKs come from the same Hive, as they do with a legacy peer.
+        // The old nonempty ACK must not clear the new incarnation's metrics.
+        test.InjectAck(old->Get()->Record, old->GetRecipientRewrite(), old->Sender, 0);
+        test.InjectAck(rejected->Get()->Record, rejected->GetRecipientRewrite(), rejected->Sender, 0);
+        test.LiveHive->SetMetricsOverloaded(false);
+        test.Advance(TDuration::Seconds(12));
+        test.CheckCPU(200);
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(test.LastTabletPacket().Record.GetTabletMetrics(0).GetResourceUsage().GetCPU(), 200);
+    }
+
+    Y_UNIT_TEST(TestLocalLegacyMetricsAckWhileOfflinePreservesRemainingAck) {
+        TLocalMetricsSnapshotTest test(true);
+        test.Update(100);
+        test.Update(101); // Legacy counter is 2 before the first batch.
+        test.WaitRecords(1);
+        auto first = std::move(test.Acks.front());
+        test.Acks.pop_front();
+
+        test.Runtime.Send(new IEventHandle(test.Registrar, test.Sender,
+            new TEvLocal::TEvReconnect(test.HiveTablet, Max<ui32>())));
+        test.WaitRecords(2);
+        auto second = std::move(test.Acks.front());
+        test.Acks.pop_front();
+        UNIT_ASSERT_VALUES_EQUAL(first->Sender, second->Sender);
+
+        TBlockEvents<TEvLocal::TEvBootTablet> boot(test.Runtime);
+        ForwardToTablet(test.Runtime, test.TabletId, test.Sender, new TEvents::TEvPoisonPill());
+        test.Runtime.WaitFor("replacement boot is blocked", [&] { return !boot.empty(); });
+        // Local has removed the old tablet, but another old batch is unacknowledged.
+        test.InjectAck(first->Get()->Record, first->GetRecipientRewrite(), first->Sender, 0);
+        boot.Stop().Unblock();
+        MakeSureTabletIsUp(test.Runtime, test.TabletId, 0);
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        test.LiveHive->SetMetricsOverloaded(true);
+        test.Update(200);
+        test.WaitRecords(3);
+        auto rejected = std::move(test.Acks.front());
+        test.Acks.pop_front();
+        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Record.TabletIdSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(second->Sender, rejected->Sender);
+        UNIT_ASSERT_VALUES_EQUAL(test.LastTabletPacket().Record.GetTabletMetrics(0).GetResourceUsage().GetCPU(), 200);
+
+        test.InjectAck(second->Get()->Record, second->GetRecipientRewrite(), second->Sender, 0);
+        test.InjectAck(rejected->Get()->Record, rejected->GetRecipientRewrite(), rejected->Sender, 0);
+        test.LiveHive->SetMetricsOverloaded(false);
+        test.Advance(TDuration::Seconds(12));
+        test.CheckCPU(200);
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(test.LastTabletPacket().Record.GetTabletMetrics(0).GetResourceUsage().GetCPU(), 200);
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsUseCpuMaximumFromSameBatch) {
+        TLocalMetricsSnapshotTest test;
+        const auto checkAccounting = [&](ui64 maximum, ui64 cpu) {
+            const auto& node = test.LiveHive->Node(test.Runtime.GetNodeId(0));
+            UNIT_ASSERT_VALUES_EQUAL(std::get<NMetrics::EResource::CPU>(node.GetResourceMaximumValues()), maximum);
+            UNIT_ASSERT_VALUES_EQUAL(std::get<NMetrics::EResource::CPU>(node.ResourceValues), cpu);
+            UNIT_ASSERT_VALUES_EQUAL(test.LiveHive->GetTablet(test.TabletId).GetResourceValues().CPU, cpu);
+            test.CheckCPU(cpu);
+        };
+
+        test.ReportedCpuMaximum = 100;
+        test.Update(50);
+        test.WaitRecords(1);
+        checkAccounting(100, 50);
+        test.AckOne();
+
+        test.ReportedCpuMaximum = 200;
+        test.Update(120);
+        test.Update(150); // Must be accepted in the first batch, despite the old limit.
+        test.WaitRecords(2);
+        checkAccounting(200, 150);
+        UNIT_ASSERT(test.Acks.front()->Cookie != 0);
+        test.AckOne();
+        test.Advance(TDuration::Seconds(12));
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 2); // No retry masks the result.
+
+        test.ReportedCpuMaximum = 100;
+        test.Update(180); // Below the old limit, but above the newly advertised one.
+        test.WaitRecords(3);
+        checkAccounting(100, 150); // Reject the sample and retain the previous window maximum.
+        test.AckOne();
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsSnapshotReconnectRetainsUpdates) {
+        TLocalMetricsSnapshotTest test;
+        test.Update(100);
+        test.WaitRecords(1);
+        auto old = std::move(test.Acks.front());
+        test.Acks.pop_front();
+        test.Runtime.Send(new IEventHandle(test.Registrar, test.Sender,
+            new TEvLocal::TEvReconnect(test.HiveTablet, Max<ui32>())));
+        test.WaitRecords(2);
+        test.Update(200);
+        test.InjectAck(old->Get()->Record, old->GetRecipientRewrite(), old->Sender, old->Cookie);
+        test.AckOne();
+        test.Advance(TDuration::Seconds(12));
+        test.CheckCPU(200);
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(test.LastTabletPacket().Record.GetTabletMetrics(0).GetResourceUsage().GetCPU(), 200);
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsSnapshotRebootRetainsNewUpdate) {
+        TLocalMetricsSnapshotTest test;
+        test.Update(100);
+        test.WaitRecords(1);
+        RebootTablet(test.Runtime, test.TabletId, test.Sender);
+        MakeSureTabletIsUp(test.Runtime, test.TabletId, 0);
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        test.Update(200);
+        test.AckOne();
+        test.Advance(TDuration::Seconds(12));
+        test.CheckCPU(200);
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 2);
+    }
+
+    Y_UNIT_TEST(TestLocalMetricsSnapshotKeepsNodeHeartbeat) {
+        TLocalMetricsSnapshotTest test(false, 0, false);
+        test.Update(100);
+        test.Update(200);
+        test.Advance(TDuration::Seconds(15));
+        test.CheckCPU(200);
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 1);
+        UNIT_ASSERT(test.Packets.size() > test.TabletPackets());
+        for (const auto& packet : test.Packets) {
+            UNIT_ASSERT(packet.Record.HasTotalNodeUsage());
+            UNIT_ASSERT(packet.Record.HasTotalNodeCpuUsage());
+            UNIT_ASSERT(packet.Record.HasResourceMaximum());
+        }
+    }
+
+    struct TLocalProtocolTest {
+        TTestBasicRuntime Runtime{1, false};
+        const ui64 HiveTablet = MakeDefaultHiveID();
+        NHive::TTestHive* LiveHive = nullptr;
+        TVector<NKikimrLocal::TEvPing> Pings;
+        ui32 Registrations = 0;
+        ui32 Syncs = 0;
+        ui32 Statuses = 0;
+        TTestActorRuntime::TEventObserverHolder RegistrationObserver;
+        TTestActorRuntime::TEventObserverHolder PingObserver;
+        TTestActorRuntime::TEventObserverHolder SyncObserver;
+        TTestActorRuntime::TEventObserverHolder StatusObserver;
+        TTestActorRuntime::TEventObserverHolder SystemUsageObserver;
+
+        explicit TLocalProtocolTest(bool legacyHive = false, bool legacyLocal = false)
+            : RegistrationObserver(Runtime.AddObserver<TEvLocal::TEvRegisterNode>([this, legacyLocal](auto& ev) {
+                UNIT_ASSERT(ev->Get()->Record.HasCapabilities());
+                if (legacyLocal) {
+                    ev->Get()->Record.ClearCapabilities();
+                }
+                ++Registrations;
+            }))
+            , PingObserver(Runtime.AddObserver<TEvLocal::TEvPing>([this, legacyHive](auto& ev) {
+                Pings.push_back(ev->Get()->Record);
+                if (legacyHive) {
+                    ev->Get()->Record.ClearHiveSettings();
+                    ev->Get()->Record.ClearCapabilities();
+                }
+            }))
+            , SyncObserver(Runtime.AddObserver<TEvLocal::TEvSyncTablets>([this](auto&) { ++Syncs; }))
+            , StatusObserver(Runtime.AddObserver<TEvLocal::TEvStatus>([this](auto& ev) {
+                if (ev->Get()->Record.GetStatus() == TEvLocal::TEvStatus::StatusOk) {
+                    ++Statuses;
+                }
+            }))
+            , SystemUsageObserver(Runtime.AddObserver<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateResponse>([](auto& ev) {
+                ev.Reset();
+            }))
+        {
+            Setup(Runtime, true, 1);
+            CreateTestBootstrapper(Runtime, CreateTestTabletInfo(HiveTablet, TTabletTypes::Hive),
+                [this](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                    LiveHive = new NHive::TTestHive(info, tablet);
+                    return LiveHive;
+                });
+            MakeSureTabletIsUp(Runtime, HiveTablet, 0);
+            WaitStatus(0);
+        }
+
+        void WaitStatus(ui32 previousStatuses) {
+            Runtime.WaitFor("Local protocol status", [&] {
+                return Statuses > previousStatuses && LiveHive->Node(Runtime.GetNodeId(0)).IsAlive();
+            }, TDuration::Seconds(30));
+        }
+
+        void Ping() {
+            const ui32 previousStatuses = Statuses;
+            Runtime.RunCall([&] {
+                LiveHive->Node(Runtime.GetNodeId(0)).Ping();
+                LiveHive->ProcessNodePingQueue();
+                return 0;
+            });
+            WaitStatus(previousStatuses);
+        }
+
+        void SendSettings() {
+            const ui32 previousStatuses = Statuses;
+            Runtime.RunCall([&] {
+                LiveHive->UpdateLocalSettings();
+                return 0;
+            });
+            WaitStatus(previousStatuses);
+        }
+
+        void Reconnect() {
+            const ui32 previousStatuses = Statuses;
+            const auto registrar = Runtime.GetLocalServiceId(MakeLocalRegistrarID(Runtime.GetNodeId(0), HiveTablet));
+            Runtime.Send(new IEventHandle(registrar, LiveHive->SelfId(),
+                new TEvLocal::TEvReconnect(HiveTablet, Pings.back().GetHiveGeneration())));
+            WaitStatus(previousStatuses);
+        }
+    };
+
+    Y_UNIT_TEST(TestLocalProtocolSettingsAndCapabilities) {
+        TLocalProtocolTest test;
+        UNIT_ASSERT(test.Pings.back().HasHiveSettings());
+        UNIT_ASSERT(test.Pings.back().HasCapabilities());
+        UNIT_ASSERT_VALUES_EQUAL(test.Registrations, 1);
+        UNIT_ASSERT_VALUES_EQUAL(test.Syncs, 1);
+
+        test.Ping();
+        UNIT_ASSERT(!test.Pings.back().HasHiveSettings());
+        UNIT_ASSERT(!test.Pings.back().HasCapabilities());
+
+        test.SendSettings();
+        UNIT_ASSERT(test.Pings.back().HasHiveSettings());
+        UNIT_ASSERT(!test.Pings.back().HasCapabilities());
+        UNIT_ASSERT_VALUES_EQUAL(test.Syncs, 1);
+        UNIT_ASSERT_VALUES_EQUAL(test.Registrations, 1);
+
+        test.Ping();
+        UNIT_ASSERT(!test.Pings.back().HasHiveSettings());
+        UNIT_ASSERT(!test.Pings.back().HasCapabilities());
+
+        test.Reconnect();
+        UNIT_ASSERT(test.Pings.back().HasHiveSettings());
+        UNIT_ASSERT(test.Pings.back().HasCapabilities());
+        UNIT_ASSERT_VALUES_EQUAL(test.Registrations, 2);
+        UNIT_ASSERT_VALUES_EQUAL(test.Syncs, 2);
+    }
+
+    Y_UNIT_TEST(TestLocalProtocolLegacyHive) {
+        TLocalProtocolTest test(true);
+        test.Ping();
+        test.Reconnect();
+        UNIT_ASSERT_VALUES_EQUAL(test.Registrations, 2);
+        UNIT_ASSERT_VALUES_EQUAL(test.Syncs, 2);
+    }
+
+    Y_UNIT_TEST(TestLocalProtocolLegacyLocal) {
+        TLocalProtocolTest test(false, true);
+        test.SendSettings();
+        test.Reconnect();
+        UNIT_ASSERT_VALUES_EQUAL(test.Registrations, 2);
+        UNIT_ASSERT_VALUES_EQUAL(test.Syncs, 2);
+    }
+
+    Y_UNIT_TEST(TestLocalProtocolQueuedSettings) {
+        TLocalProtocolTest test;
+        const size_t previousPings = test.Pings.size();
+        const ui32 previousStatuses = test.Statuses;
+        test.Runtime.RunCall([&] {
+            test.LiveHive->UpdateConfig([](auto& config) { config.SetMaxPingsInFlight(0); });
+            auto& node = test.LiveHive->Node(test.Runtime.GetNodeId(0));
+            node.BecomeConnecting();
+            node.Ping();
+            test.LiveHive->UpdateLocalSettings();
+            return 0;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(test.Pings.size(), previousPings);
+        test.Runtime.RunCall([&] {
+            test.LiveHive->UpdateConfig([](auto& config) { config.SetMaxPingsInFlight(1); });
+            test.LiveHive->ProcessNodePingQueue();
+            return 0;
+        });
+        test.WaitStatus(previousStatuses + 1);
+        UNIT_ASSERT_VALUES_EQUAL(test.Pings.size(), previousPings + 2);
+        UNIT_ASSERT(!test.Pings[previousPings].HasHiveSettings());
+        UNIT_ASSERT(!test.Pings[previousPings].HasCapabilities());
+        UNIT_ASSERT(test.Pings.back().HasHiveSettings());
+        UNIT_ASSERT(!test.Pings.back().HasCapabilities());
+        UNIT_ASSERT_VALUES_EQUAL(test.Syncs, 1);
     }
 
     Y_UNIT_TEST(TestCreateTablet) {
@@ -2956,6 +3772,354 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         // the most important check
         UNIT_ASSERT_VALUES_EQUAL(tabletInfo2.GetGeneration(), tabletInfo1.GetGeneration());
+    }
+
+    enum class ELocalNewHivePipeState {
+        Retrying,
+        Connecting,
+        Connected,
+    };
+
+    void TestLocalNewHiveGeneration(ELocalNewHivePipeState pipeState) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true);
+        auto waitFor = [&](const TString& description, auto&& condition, TDuration timeout) {
+            const TInstant deadline = runtime.GetCurrentTime() + timeout;
+            while (!condition() && runtime.GetCurrentTime() < deadline) {
+                runtime.SimulateSleep(Min(TDuration::MilliSeconds(10), deadline - runtime.GetCurrentTime()));
+            }
+            UNIT_ASSERT_C(condition(), description);
+        };
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        const TActorId sender = runtime.AllocateEdgeActor();
+
+        ui32 initialHiveGeneration = 0;
+        TActorId initialHive;
+        NKikimrLocal::TEvPing initialPing;
+        auto firstPing = runtime.AddObserver<TEvLocal::TEvPing>([&](auto& ev) {
+            if (ev->Get()->Record.GetHiveId() == hiveTablet) {
+                initialHiveGeneration = ev->Get()->Record.GetHiveGeneration();
+                initialHive = ev->Sender;
+                initialPing.CopyFrom(ev->Get()->Record);
+            }
+        });
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        const ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet,
+            MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 100500, TTabletTypes::Dummy, BINDED_CHANNELS), 0, true);
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+        UNIT_ASSERT(initialHiveGeneration > 0);
+        firstPing.Remove();
+        const TActorId registrar = runtime.GetLocalServiceId(
+            MakeLocalRegistrarID(runtime.GetNodeId(0), hiveTablet), 0);
+        auto runningGeneration = [&]() {
+            runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestHiveInfo(tabletId, false));
+            TAutoPtr<IEventHandle> handle;
+            const auto* info = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(info->Record.TabletsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(info->Record.GetTablets(0).GetVolatileState()),
+                static_cast<ui32>(NKikimrHive::TABLET_VOLATILE_STATE_RUNNING));
+            return info->Record.GetTablets(0).GetGeneration();
+        };
+        const auto originalTabletGeneration = runningGeneration();
+
+        // Capture the registrar's first new pipe after the old Hive is killed.
+        TActorId firstPipe;
+        auto capturePipe = runtime.AddObserver<IEventHandle>([&](auto& ev) {
+            if (!firstPipe && ev->Sender == registrar
+                    && ev->Type == TEvLocal::EvRegisterNode
+                    && ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                firstPipe = ev->GetRecipientRewrite();
+                runtime.EnableScheduleForActor(firstPipe, true);
+            }
+        });
+        // Retry timers have no sender, which the verbose TBlockEvents logger
+        // cannot name. Keep their original handles without changing the timer.
+        std::deque<TEvTabletPipe::TEvClientRetry::TPtr> oldRetry;
+        auto holdOldRetry = runtime.AddObserver<TEvTabletPipe::TEvClientRetry>([&](auto& ev) {
+            if (pipeState == ELocalNewHivePipeState::Retrying
+                    && firstPipe && ev->GetRecipientRewrite() == firstPipe) {
+                oldRetry.emplace_back(ev.Release());
+            }
+        });
+        auto rejectConnect = runtime.AddObserver<TEvTabletPipe::TEvConnect>([&](auto& ev) {
+            if (pipeState == ELocalNewHivePipeState::Retrying
+                    && firstPipe && ev->Sender == firstPipe
+                    && ev->Get()->Record.GetTabletId() == hiveTablet) {
+                runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                    new TEvTabletPipe::TEvConnectResult(NKikimrProto::TRYLATER,
+                        hiveTablet, ev->Sender, {}, true, 0, {}), 0, ev->Cookie));
+                ev.Reset();
+            }
+        });
+        TBlockEvents<TEvLocal::TEvPing> newPing(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == registrar
+                && ev->Get()->Record.GetHiveId() == hiveTablet
+                && ev->Get()->Record.GetHiveGeneration() > initialHiveGeneration;
+        });
+
+        TBlockEvents<TEvTabletPipe::TEvConnectResult> newConnectResult(runtime, [&](const auto& ev) {
+            return pipeState == ELocalNewHivePipeState::Connecting
+                && firstPipe && ev->GetRecipientRewrite() == firstPipe
+                && ev->Get()->Record.GetTabletId() == hiveTablet
+                && ev->Get()->Record.GetStatus() == NKikimrProto::OK
+                && ev->Get()->Record.GetGeneration() > initialHiveGeneration;
+        });
+        TBlockEvents<TEvTabletPipe::TEvClientConnected> newConnected(runtime, [&](const auto& ev) {
+            return pipeState == ELocalNewHivePipeState::Connected
+                && firstPipe && ev->GetRecipientRewrite() == registrar
+                && ev->Get()->ClientId == firstPipe && ev->Get()->Status == NKikimrProto::OK
+                && ev->Get()->Generation > initialHiveGeneration;
+        });
+
+        RebootTablet(runtime, hiveTablet, sender);
+        waitFor("new Hive Ping and the controlled pipe state", [&] {
+            if (newPing.empty()) {
+                return false;
+            }
+            switch (pipeState) {
+            case ELocalNewHivePipeState::Retrying:
+                return !oldRetry.empty();
+            case ELocalNewHivePipeState::Connecting:
+                return !newConnectResult.empty();
+            case ELocalNewHivePipeState::Connected:
+                return !newConnected.empty();
+            }
+            return false;
+        }, TDuration::Seconds(10));
+        const TActorId newHive = newPing.front()->Sender;
+        const auto currentPing = newPing.front()->Get()->Record;
+        UNIT_ASSERT_UNEQUAL(initialHive, newHive);
+        rejectConnect.Remove();
+        capturePipe.Remove();
+
+        ui32 closedFirstPipe = 0;
+        ui32 additionalRegistrations = 0;
+        TActorId synchronizingPipe;
+        auto preservePipe = runtime.AddObserver<IEventHandle>([&](auto& ev) {
+            if (ev->Sender != registrar) {
+                return;
+            }
+            if (ev->GetTypeRewrite() == TEvents::TEvPoisonPill::EventType
+                    && ev->GetRecipientRewrite() == firstPipe) {
+                ++closedFirstPipe;
+            }
+            if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                additionalRegistrations += ev->Type == TEvLocal::EvRegisterNode;
+                if (ev->Type == TEvLocal::EvSyncTablets) {
+                    synchronizingPipe = ev->GetRecipientRewrite();
+                }
+            }
+        });
+
+        ui32 readyStatuses = 0;
+        ui32 outdatedStatuses = 0;
+        auto status = runtime.AddObserver<TEvLocal::TEvStatus>([&](auto& ev) {
+            if (ev->Sender == registrar && ev->GetRecipientRewrite() == newHive
+                    && ev->Get()->Record.GetStatus() == TEvLocal::TEvStatus::StatusOk) {
+                ++readyStatuses;
+            }
+            if (ev->Sender == registrar && ev->GetRecipientRewrite() == initialHive
+                    && ev->Get()->Record.GetStatus() == TEvLocal::TEvStatus::StatusOutdated) {
+                ++outdatedStatuses;
+            }
+        });
+        newPing.Stop().Unblock();
+        if (pipeState != ELocalNewHivePipeState::Retrying) {
+            // The pipe has already reached the new Hive. Processing its Ping
+            // must preserve that handshake, even before the owner notification.
+            runtime.SimulateSleep(TDuration::MilliSeconds(10));
+            UNIT_ASSERT_VALUES_EQUAL_C(closedFirstPipe, 0, "new Hive Ping closed its in-progress pipe");
+            UNIT_ASSERT_VALUES_EQUAL_C(additionalRegistrations, 0, "new Hive Ping created a replacement pipe");
+            newConnectResult.Stop().Unblock();
+            newConnected.Stop().Unblock();
+        }
+        waitFor("registrar available to new Hive before releasing the old retry", [&] {
+            return readyStatuses > 0;
+        }, TDuration::Seconds(1));
+        if (pipeState == ELocalNewHivePipeState::Retrying) {
+            UNIT_ASSERT(!oldRetry.empty());
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(closedFirstPipe, 0);
+            UNIT_ASSERT_VALUES_EQUAL(additionalRegistrations, 0);
+            UNIT_ASSERT_VALUES_EQUAL(synchronizingPipe, firstPipe);
+        }
+        preservePipe.Remove();
+
+        // The new Hive must have reconciled the surviving tablet, preserving its
+        // running instance rather than requiring an unrelated retry to finish.
+        UNIT_ASSERT_VALUES_EQUAL(runningGeneration(), originalTabletGeneration);
+
+        ui32 registrations = 0;
+        ui32 synchronizations = 0;
+        auto protocol = runtime.AddObserver<IEventHandle>([&](auto& ev) {
+            if (ev->Sender == registrar && ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                registrations += ev->Type == TEvLocal::EvRegisterNode;
+                synchronizations += ev->Type == TEvLocal::EvSyncTablets;
+            }
+        });
+        auto replayPing = [&](const TActorId& hive, const NKikimrLocal::TEvPing& record) {
+            auto ping = MakeHolder<TEvLocal::TEvPing>();
+            ping->Record.CopyFrom(record);
+            runtime.Send(new IEventHandle(registrar, hive, ping.Release()));
+        };
+
+        // A genuine earlier Ping may arrive late. Its recorded sender and
+        // generation must be rejected without disturbing the new connection.
+        replayPing(initialHive, initialPing);
+        waitFor("outdated reply to the former Hive", [&] {
+            return outdatedStatuses == 1;
+        }, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(registrations, 0);
+        UNIT_ASSERT_VALUES_EQUAL(synchronizations, 0);
+        UNIT_ASSERT_VALUES_EQUAL(runningGeneration(), originalTabletGeneration);
+
+        // Repeating the actual new Hive's Ping remains a status refresh, not a
+        // reason to recreate a healthy pipe or replay the tablet synchronization.
+        const auto readyBeforeDuplicate = readyStatuses;
+        replayPing(newHive, currentPing);
+        waitFor("status refresh after the duplicate current Ping", [&] {
+            return readyStatuses > readyBeforeDuplicate;
+        }, TDuration::Seconds(1));
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(registrations, 0);
+        UNIT_ASSERT_VALUES_EQUAL(synchronizations, 0);
+        UNIT_ASSERT_VALUES_EQUAL(runningGeneration(), originalTabletGeneration);
+        holdOldRetry.Remove();
+        while (!oldRetry.empty()) {
+            runtime.Send(oldRetry.front().Release(), 0, true);
+            oldRetry.pop_front();
+        }
+    }
+
+    Y_UNIT_TEST(TestLocalReconnectsToNewHiveBeforeOldPipeRetry) {
+        TestLocalNewHiveGeneration(ELocalNewHivePipeState::Retrying);
+    }
+
+    Y_UNIT_TEST(TestLocalKeepsPipeConnectingToNewHive) {
+        TestLocalNewHiveGeneration(ELocalNewHivePipeState::Connecting);
+    }
+
+    Y_UNIT_TEST(TestLocalKeepsPipeConnectedToNewHiveBeforeNotification) {
+        TestLocalNewHiveGeneration(ELocalNewHivePipeState::Connected);
+    }
+
+    Y_UNIT_TEST(TestLocalNewHivePingInvalidatesOldBootBeforePipeNotification) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true);
+        auto waitFor = [&](const TString& description, auto&& condition) {
+            const TInstant deadline = runtime.GetCurrentTime() + TDuration::Seconds(10);
+            while (!condition() && runtime.GetCurrentTime() < deadline) {
+                runtime.SimulateSleep(Min(TDuration::MilliSeconds(10), deadline - runtime.GetCurrentTime()));
+            }
+            UNIT_ASSERT_C(condition(), description);
+        };
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        const TActorId sender = runtime.AllocateEdgeActor();
+        ui32 initialHiveGeneration = 0;
+        TActorId initialHive;
+        auto firstPing = runtime.AddObserver<TEvLocal::TEvPing>([&](auto& ev) {
+            if (ev->Get()->Record.GetHiveId() == hiveTablet) {
+                initialHiveGeneration = ev->Get()->Record.GetHiveGeneration();
+                initialHive = ev->Sender;
+            }
+        });
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        const ui64 onlineTabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet,
+            MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 100500, TTabletTypes::Dummy, BINDED_CHANNELS), 0, true);
+        MakeSureTabletIsUp(runtime, onlineTabletId, 0);
+        UNIT_ASSERT(initialHiveGeneration > 0);
+        firstPing.Remove();
+        const TActorId registrar = runtime.GetLocalServiceId(
+            MakeLocalRegistrarID(runtime.GetNodeId(0), hiveTablet), 0);
+        auto runningGeneration = [&]() {
+            runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestHiveInfo(onlineTabletId, false));
+            TAutoPtr<IEventHandle> handle;
+            const auto* info = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(info->Record.TabletsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(info->Record.GetTablets(0).GetVolatileState()),
+                static_cast<ui32>(NKikimrHive::TABLET_VOLATILE_STATE_RUNNING));
+            return info->Record.GetTablets(0).GetGeneration();
+        };
+        const auto originalGeneration = runningGeneration();
+
+        ui64 pendingTabletId = 0;
+        auto identifyPendingBoot = runtime.AddObserver<TEvLocal::TEvBootTablet>([&](auto& ev) {
+            if (ev->GetRecipientRewrite() == registrar && ev->Sender == initialHive
+                    && ev->Get()->Record.GetInfo().GetTabletID() != onlineTabletId) {
+                pendingTabletId = ev->Get()->Record.GetInfo().GetTabletID();
+            }
+        });
+        TBlockEvents<TEvTablet::TEvReady> oldReady(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == registrar && ev->Get()->TabletID == pendingTabletId;
+        });
+        const ui64 requestedTabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet,
+            MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 100501, TTabletTypes::Dummy, BINDED_CHANNELS), 0, false);
+        waitFor("the second tablet is booting with its real Ready held", [&] { return !oldReady.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(pendingTabletId, requestedTabletId);
+        const TActorId oldBootActor = oldReady.front()->Sender;
+        identifyPendingBoot.Remove();
+
+        // The pipe can die before Local sees its notification. Keep Local's
+        // previous connected state until after the new Hive's Ping is handled.
+        TBlockEvents<TEvTabletPipe::TEvClientDestroyed> oldDestroyed(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == registrar && ev->Get()->TabletId == hiveTablet;
+        });
+        TBlockEvents<TEvLocal::TEvPing> newPing(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == registrar && ev->Get()->Record.GetHiveId() == hiveTablet
+                && ev->Get()->Record.GetHiveGeneration() > initialHiveGeneration;
+        });
+        // A replacement boot must not independently remove the old attempt
+        // and mask whether Ping itself invalidates Local's in-boot state.
+        TBlockEvents<TEvLocal::TEvBootTablet> replacementBoot(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == registrar && ev->Sender != initialHive
+                && ev->Get()->Record.GetInfo().GetTabletID() == pendingTabletId;
+        });
+        ui32 poisonedOldBoot = 0;
+        auto poison = runtime.AddObserver<TEvents::TEvPoisonPill>([&](auto& ev) {
+            if (ev->Sender == registrar && ev->GetRecipientRewrite() == oldBootActor) {
+                ++poisonedOldBoot;
+            }
+        });
+
+        RebootTablet(runtime, hiveTablet, sender);
+        waitFor("new Hive Ping before the old pipe notification", [&] {
+            return !newPing.empty() && !oldDestroyed.empty();
+        });
+        const TActorId newHive = newPing.front()->Sender;
+        std::vector<NKikimrLocal::TEvSyncTablets> syncs;
+        auto sync = runtime.AddObserver<TEvLocal::TEvSyncTablets>([&](auto& ev) {
+            if (ev->Sender == registrar && ev->GetRecipientRewrite() == newHive) {
+                syncs.emplace_back(ev->Get()->Record);
+            }
+        });
+        ui32 readyStatuses = 0;
+        auto status = runtime.AddObserver<TEvLocal::TEvStatus>([&](auto& ev) {
+            if (ev->Sender == registrar && ev->GetRecipientRewrite() == newHive
+                    && ev->Get()->Record.GetStatus() == TEvLocal::TEvStatus::StatusOk) {
+                ++readyStatuses;
+            }
+        });
+
+        newPing.Stop().Unblock();
+        waitFor("new Hive Ping invalidates the old boot before pipe notification", [&] {
+            return poisonedOldBoot > 0;
+        });
+        UNIT_ASSERT(!oldDestroyed.empty());
+        oldDestroyed.Stop().Unblock();
+        waitFor("the new Hive receives Local's cleaned synchronization", [&] {
+            return !syncs.empty() && readyStatuses > 0;
+        });
+        for (const auto& record : syncs) {
+            for (const auto& tablet : record.GetInbootTablets()) {
+                UNIT_ASSERT_VALUES_UNEQUAL(tablet.GetTabletId(), pendingTabletId);
+            }
+            for (const auto& tablet : record.GetOnlineTablets()) {
+                UNIT_ASSERT_VALUES_UNEQUAL(tablet.GetTabletId(), pendingTabletId);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(runningGeneration(), originalGeneration);
     }
 
     Y_UNIT_TEST(TestLimitedNodeList) {
@@ -6085,6 +7249,812 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_LE(movedToFirstNode, TABLETS_PER_NODE / 2);
     }
 
+    using ENamedBalanceMode = NKikimrConfig::THiveConfig::TNamedResourceSettings::EBalanceMode;
+
+    struct TNamedUsage {
+        ui64 Value = 1;
+        bool Transferable = true;
+        ui64 CPU = 0;
+    };
+    static constexpr TNamedUsage NAMED_WAITING{.Value = 1, .Transferable = true};
+    static constexpr TNamedUsage NAMED_RUNNING{.Value = 1, .Transferable = false};
+
+    struct TNamedResourceBalancingResult {
+        std::vector<ui64> Transferable; // tablets of the first node with transferable usage
+        std::vector<ui64> NotTransferable; // tablets of the first node with usage which is not transferable
+        std::vector<ui64> Other; // tablets of the first node without usage
+        std::vector<ui64> MovedFromFirstNode;
+        std::vector<ui64> MovedFromSecondNode;
+    };
+
+    struct TNamedResourceBalancingOptions {
+        ENamedBalanceMode Mode = NKikimrConfig::THiveConfig::TNamedResourceSettings::SATURATION;
+        // usage of the named resource (capacity of 2 on each node) by the tablets of each node, the rest have none
+        std::vector<TNamedUsage> FirstNode;
+        std::vector<TNamedUsage> SecondNode;
+        // CPU of the tablets without the named resource
+        ui64 FirstNodeOtherCPU = 0;
+        ui64 SecondNodeOtherCPU = 0;
+        bool BalanceCPU = false;
+    };
+
+    TNamedResourceBalancingResult RunNamedResourceBalancing(const TNamedResourceBalancingOptions& opts) {
+        static constexpr ui64 TABLETS_PER_NODE = 4;
+        UNIT_ASSERT(opts.FirstNode.size() <= TABLETS_PER_NODE);
+        UNIT_ASSERT(opts.SecondNode.size() <= TABLETS_PER_NODE);
+        const TString resource = NResourceBroker::MakeQueueResourceName("queue_cdc_initial_scan");
+        TTestBasicRuntime runtime(2, false);
+        Setup(runtime, true, 1, [&](TAppPrepare& app) {
+            app.HiveConfig.SetTabletKickCooldownPeriod(0);
+            app.HiveConfig.SetResourceChangeReactionPeriod(0);
+            // only the named resource is balanced, unless asked otherwise
+            app.HiveConfig.SetMinCounterScatterToBalance(1);
+            app.HiveConfig.SetMinCPUScatterToBalance(opts.BalanceCPU ? 0.5 : 1);
+            app.HiveConfig.SetMinMemoryScatterToBalance(1);
+            app.HiveConfig.SetMinNetworkScatterToBalance(1);
+            auto* settings = app.HiveConfig.AddNamedResources();
+            settings->SetName(resource);
+            settings->SetBalanceMode(opts.Mode);
+            settings->SetMinScatterToBalance(0.4);
+            settings->SetDefaultMaximum(2);
+        });
+        const int nodeBase = runtime.GetNodeId(0);
+        TActorId sender = runtime.AllocateEdgeActor();
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+
+        auto getDistribution = [&]() -> std::array<std::vector<ui64>, 2> {
+            std::array<std::vector<ui64>, 2> nodeTablets = {};
+            runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestHiveInfo());
+            TAutoPtr<IEventHandle> handle;
+            TEvHive::TEvResponseHiveInfo* response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            for (const NKikimrHive::TTabletInfo& tablet : response->Record.GetTablets()) {
+                UNIT_ASSERT(((int)tablet.GetNodeID() - nodeBase >= 0) && (tablet.GetNodeID() - nodeBase < 2));
+                nodeTablets[tablet.GetNodeID() - nodeBase].push_back(tablet.GetTabletID());
+            }
+            return nodeTablets;
+        };
+
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvStatus, 2);
+            runtime.DispatchEvents(options);
+        }
+
+        for (size_t i = 0; i < 2 * TABLETS_PER_NODE; ++i) {
+            THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500 + i, TTabletTypes::Dummy, BINDED_CHANNELS));
+            ev->Record.SetObjectId(i);
+            ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true);
+            MakeSureTabletIsUp(runtime, tabletId, 0);
+        }
+
+        auto initialDistribution = getDistribution();
+        UNIT_ASSERT_VALUES_EQUAL(initialDistribution[0].size(), TABLETS_PER_NODE);
+        UNIT_ASSERT_VALUES_EQUAL(initialDistribution[1].size(), TABLETS_PER_NODE);
+
+        TNamedResourceBalancingResult result;
+        {
+            // hive accepts named resources only from the node of the tablet
+            std::array<THolder<TEvHive::TEvTabletMetrics>, 2> nodeMetrics = {
+                MakeHolder<TEvHive::TEvTabletMetrics>(), MakeHolder<TEvHive::TEvTabletMetrics>()};
+            auto addUsage = [&](size_t nodeIndex, ui64 tabletId, std::optional<TNamedUsage> usage, ui64 otherCPU) {
+                auto* tabletMetrics = nodeMetrics[nodeIndex]->Record.AddTabletMetrics();
+                tabletMetrics->SetTabletID(tabletId);
+                if (!usage) {
+                    if (otherCPU) {
+                        tabletMetrics->MutableResourceUsage()->SetCPU(otherCPU);
+                    }
+                    return;
+                }
+                if (usage->CPU) {
+                    tabletMetrics->MutableResourceUsage()->SetCPU(usage->CPU);
+                }
+                auto* named = tabletMetrics->MutableResourceUsage()->AddNamedResources();
+                named->SetName(resource);
+                named->SetValue(usage->Value);
+                if (!usage->Transferable) {
+                    named->SetTransferable(false);
+                }
+            };
+            for (size_t i = 0; i < TABLETS_PER_NODE; ++i) {
+                ui64 tabletId = initialDistribution[0][i];
+                if (i < opts.FirstNode.size()) {
+                    addUsage(0, tabletId, opts.FirstNode[i], 0);
+                    (opts.FirstNode[i].Transferable ? result.Transferable : result.NotTransferable).push_back(tabletId);
+                } else {
+                    addUsage(0, tabletId, std::nullopt, opts.FirstNodeOtherCPU);
+                    result.Other.push_back(tabletId);
+                }
+            }
+            for (size_t i = 0; i < TABLETS_PER_NODE; ++i) {
+                ui64 tabletId = initialDistribution[1][i];
+                if (i < opts.SecondNode.size()) {
+                    addUsage(1, tabletId, opts.SecondNode[i], 0);
+                } else {
+                    addUsage(1, tabletId, std::nullopt, opts.SecondNodeOtherCPU);
+                }
+            }
+            for (ui32 nodeIndex = 0; nodeIndex < 2; ++nodeIndex) {
+                TActorId nodeSender = runtime.AllocateEdgeActor(nodeIndex);
+                // the second time is a periodic resend by local, it must not change anything
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    auto ev = MakeHolder<TEvHive::TEvTabletMetrics>();
+                    ev->Record = nodeMetrics[nodeIndex]->Record;
+                    runtime.SendToPipe(hiveTablet, nodeSender, ev.Release(), nodeIndex, GetPipeConfigWithRetries());
+                    TAutoPtr<IEventHandle> handle;
+                    runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(handle);
+                }
+            }
+        }
+
+        for (int i = 0; i < 5; ++i) {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(NHive::TEvPrivate::EvBalancerOut);
+            runtime.DispatchEvents(options, TDuration::Seconds(10));
+        }
+
+        auto newDistribution = getDistribution();
+        for (auto tablet : initialDistribution[0]) {
+            if (std::find(newDistribution[0].begin(), newDistribution[0].end(), tablet) == newDistribution[0].end()) {
+                result.MovedFromFirstNode.push_back(tablet);
+            }
+        }
+        for (auto tablet : initialDistribution[1]) {
+            if (std::find(newDistribution[1].begin(), newDistribution[1].end(), tablet) == newDistribution[1].end()) {
+                result.MovedFromSecondNode.push_back(tablet);
+            }
+        }
+        return result;
+    }
+
+    static bool Contains(const std::vector<ui64>& tablets, ui64 tablet) {
+        return std::find(tablets.begin(), tablets.end(), tablet) != tablets.end();
+    }
+
+    Y_UNIT_TEST(TestHiveBalancerNamedResourceSaturation) {
+        // first node: 2 running + 2 waiting with capacity of 2, second node is idle
+        auto result = RunNamedResourceBalancing({
+            .FirstNode = {NAMED_RUNNING, NAMED_RUNNING, NAMED_WAITING, NAMED_WAITING},
+        });
+        // exactly the waiting tablets are moved, running ones stay
+        auto moved = result.MovedFromFirstNode;
+        auto waiting = result.Transferable;
+        std::sort(moved.begin(), moved.end());
+        std::sort(waiting.begin(), waiting.end());
+        UNIT_ASSERT_VALUES_EQUAL(moved, waiting);
+        UNIT_ASSERT(result.MovedFromSecondNode.empty());
+    }
+
+    Y_UNIT_TEST(TestHiveBalancerNamedResourceSaturationPartialCapacity) {
+        // second node has room for one more task only
+        auto result = RunNamedResourceBalancing({
+            .FirstNode = {NAMED_RUNNING, NAMED_RUNNING, NAMED_WAITING, NAMED_WAITING},
+            .SecondNode = {NAMED_RUNNING},
+        });
+        UNIT_ASSERT_VALUES_EQUAL(result.MovedFromFirstNode.size(), 1);
+        UNIT_ASSERT(Contains(result.Transferable, result.MovedFromFirstNode[0]));
+        UNIT_ASSERT(result.MovedFromSecondNode.empty());
+    }
+
+    Y_UNIT_TEST(TestHiveBalancerNamedResourceSaturationPartialOverflow) {
+        // 4 of 2 on the first node, 1 of 2 on the second: moving the tablet with 2 waiting tasks
+        // overfills the second node, but reduces the total amount of waiting work
+        auto result = RunNamedResourceBalancing({
+            .FirstNode = {NAMED_RUNNING, NAMED_RUNNING, TNamedUsage{.Value = 2, .Transferable = true}},
+            .SecondNode = {NAMED_RUNNING},
+        });
+        UNIT_ASSERT_VALUES_EQUAL(result.MovedFromFirstNode, result.Transferable);
+        UNIT_ASSERT(result.MovedFromSecondNode.empty());
+    }
+
+    Y_UNIT_TEST(TestHiveBalancerNamedResourceMixedNotMoved) {
+        // a tablet with both running and waiting work is not moved, it would interrupt the running one
+        auto result = RunNamedResourceBalancing({
+            .FirstNode = {TNamedUsage{.Value = 2, .Transferable = false}, TNamedUsage{.Value = 2, .Transferable = false}, NAMED_WAITING},
+        });
+        UNIT_ASSERT_VALUES_EQUAL(result.MovedFromFirstNode, result.Transferable);
+        UNIT_ASSERT(result.MovedFromSecondNode.empty());
+    }
+
+    Y_UNIT_TEST(TestHiveBalancerNamedResourceAllSaturated) {
+        // second node is fully busy as well: nowhere to move
+        auto result = RunNamedResourceBalancing({
+            .FirstNode = {NAMED_RUNNING, NAMED_RUNNING, NAMED_WAITING, NAMED_WAITING},
+            .SecondNode = {NAMED_RUNNING, NAMED_RUNNING},
+        });
+        UNIT_ASSERT(result.MovedFromFirstNode.empty());
+        UNIT_ASSERT(result.MovedFromSecondNode.empty());
+    }
+
+    Y_UNIT_TEST(TestHiveBalancerNamedResourceNoBalance) {
+        auto result = RunNamedResourceBalancing({
+            .Mode = NKikimrConfig::THiveConfig::TNamedResourceSettings::NO_BALANCE,
+            .FirstNode = {NAMED_RUNNING, NAMED_RUNNING, NAMED_WAITING, NAMED_WAITING},
+        });
+        UNIT_ASSERT(result.MovedFromFirstNode.empty());
+        UNIT_ASSERT(result.MovedFromSecondNode.empty());
+    }
+
+    Y_UNIT_TEST(TestHiveBalancerNamedResourceScatter) {
+        // first node: 1 running + 3 waiting, usage 2.0 vs 0.0 on the second node
+        auto result = RunNamedResourceBalancing({
+            .Mode = NKikimrConfig::THiveConfig::TNamedResourceSettings::SCATTER,
+            .FirstNode = {NAMED_RUNNING, NAMED_WAITING, NAMED_WAITING, NAMED_WAITING},
+        });
+        // moves stop once the usage is even: 1 + 3 -> 2 + 2
+        UNIT_ASSERT_VALUES_EQUAL(result.MovedFromFirstNode.size(), 2);
+        for (auto tablet : result.MovedFromFirstNode) {
+            UNIT_ASSERT(Contains(result.Transferable, tablet));
+        }
+        UNIT_ASSERT(result.MovedFromSecondNode.empty());
+    }
+
+    Y_UNIT_TEST(TestHiveBalancerNamedResourceKeepsCPUBalance) {
+        // the second node has free slots, but is busy with CPU: moving the waiting tablets there would worsen
+        // the CPU balance, which the named resource balancer must not do
+        auto result = RunNamedResourceBalancing({
+            .FirstNode = {NAMED_RUNNING, NAMED_RUNNING, TNamedUsage{.Value = 1, .Transferable = true, .CPU = 1'000'000}},
+            .SecondNodeOtherCPU = 2'000'000,
+        });
+        UNIT_ASSERT(result.MovedFromFirstNode.empty());
+        UNIT_ASSERT(result.MovedFromSecondNode.empty());
+    }
+
+    Y_UNIT_TEST(TestHiveBalancerCPUKeepsNamedResourceBalance) {
+        // CPU is unbalanced, but the only tablets with CPU on the first node wait in the queue
+        // which is full on the second node: moving them there would make them wait there as well
+        auto result = RunNamedResourceBalancing({
+            .FirstNode = {
+                TNamedUsage{.Value = 1, .Transferable = true, .CPU = 2'000'000},
+                TNamedUsage{.Value = 1, .Transferable = true, .CPU = 2'000'000},
+            },
+            .SecondNode = {NAMED_RUNNING, NAMED_RUNNING},
+            .BalanceCPU = true,
+        });
+        UNIT_ASSERT(result.MovedFromFirstNode.empty());
+        UNIT_ASSERT(result.MovedFromSecondNode.empty());
+    }
+
+    Y_UNIT_TEST(TestHiveBalancerCPUIgnoresUnrelatedNamedResource) {
+        // tablets without the named resource are balanced by CPU even if the queue on the target is full
+        auto result = RunNamedResourceBalancing({
+            .SecondNode = {NAMED_RUNNING, NAMED_RUNNING},
+            .FirstNodeOtherCPU = 2'000'000,
+            .BalanceCPU = true,
+        });
+        UNIT_ASSERT_GT(result.MovedFromFirstNode.size(), 0);
+    }
+
+    // Three nodes with capacity of 2 for the named resource: up to 2 tablets of the first node wait in the queue,
+    // the queue of the second node is full, the queue of the third one is full or idle.
+    // Drains the first node and returns the tablets which waited, with the indexes of the nodes they moved to.
+    std::vector<std::pair<ui64, int>> RunNamedResourceDrain(bool thirdNodeFull) {
+        static constexpr int NUM_NODES = 3;
+        static constexpr int NUM_TABLETS = 9;
+        const TString resource = NResourceBroker::MakeQueueResourceName("queue_cdc_initial_scan");
+        TTestBasicRuntime runtime(NUM_NODES, false);
+        Setup(runtime, true, 1, [&](TAppPrepare& app) {
+            app.HiveConfig.SetTabletKickCooldownPeriod(0);
+            app.HiveConfig.SetResourceChangeReactionPeriod(0);
+            app.HiveConfig.SetMinCounterScatterToBalance(1);
+            app.HiveConfig.SetMinCPUScatterToBalance(1);
+            app.HiveConfig.SetMinMemoryScatterToBalance(1);
+            app.HiveConfig.SetMinNetworkScatterToBalance(1);
+            auto* settings = app.HiveConfig.AddNamedResources();
+            settings->SetName(resource);
+            settings->SetBalanceMode(NKikimrConfig::THiveConfig::TNamedResourceSettings::SATURATION);
+            settings->SetDefaultMaximum(2);
+        });
+        const int nodeBase = runtime.GetNodeId(0);
+        TActorId sender = runtime.AllocateEdgeActor();
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+
+        auto getDistribution = [&]() -> std::array<std::vector<ui64>, NUM_NODES> {
+            std::array<std::vector<ui64>, NUM_NODES> nodeTablets = {};
+            runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestHiveInfo());
+            TAutoPtr<IEventHandle> handle;
+            TEvHive::TEvResponseHiveInfo* response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            for (const NKikimrHive::TTabletInfo& tablet : response->Record.GetTablets()) {
+                int index = (int)tablet.GetNodeID() - nodeBase;
+                UNIT_ASSERT(index >= 0 && index < NUM_NODES);
+                nodeTablets[index].push_back(tablet.GetTabletID());
+            }
+            return nodeTablets;
+        };
+
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvStatus, NUM_NODES);
+            runtime.DispatchEvents(options);
+        }
+        for (int i = 0; i < NUM_TABLETS; ++i) {
+            THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500 + i, TTabletTypes::Dummy, BINDED_CHANNELS));
+            ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true);
+            MakeSureTabletIsUp(runtime, tabletId, 0);
+        }
+
+        auto initialDistribution = getDistribution();
+        for (int i = 0; i < NUM_NODES; ++i) {
+            UNIT_ASSERT_GE(initialDistribution[i].size(), 2);
+        }
+        std::vector<ui64> waiting;
+        {
+            // hive accepts named resources only from the node of the tablet
+            std::array<THolder<TEvHive::TEvTabletMetrics>, NUM_NODES> nodeMetrics;
+            for (auto& metrics : nodeMetrics) {
+                metrics = MakeHolder<TEvHive::TEvTabletMetrics>();
+            }
+            auto addUsage = [&](size_t nodeIndex, ui64 tabletId, bool transferable) {
+                auto* tabletMetrics = nodeMetrics[nodeIndex]->Record.AddTabletMetrics();
+                tabletMetrics->SetTabletID(tabletId);
+                auto* named = tabletMetrics->MutableResourceUsage()->AddNamedResources();
+                named->SetName(resource);
+                named->SetValue(1);
+                if (!transferable) {
+                    named->SetTransferable(false);
+                }
+            };
+            for (int i = 0; i < 2; ++i) {
+                waiting.push_back(initialDistribution[0][i]);
+                addUsage(0, initialDistribution[0][i], true);
+                addUsage(1, initialDistribution[1][i], false);
+                if (thirdNodeFull) {
+                    addUsage(2, initialDistribution[2][i], false);
+                }
+            }
+            for (ui32 nodeIndex = 0; nodeIndex < NUM_NODES; ++nodeIndex) {
+                TActorId nodeSender = runtime.AllocateEdgeActor(nodeIndex);
+                runtime.SendToPipe(hiveTablet, nodeSender, nodeMetrics[nodeIndex].Release(), nodeIndex, GetPipeConfigWithRetries());
+                TAutoPtr<IEventHandle> handle;
+                runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(handle);
+            }
+        }
+
+        {
+            runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvDrainNode(runtime.GetNodeId(0)));
+            TAutoPtr<IEventHandle> handle;
+            auto drainResponse = runtime.GrabEdgeEventRethrow<TEvHive::TEvDrainNodeResult>(handle, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(drainResponse->Record.GetStatus(), NKikimrProto::EReplyStatus::OK);
+        }
+
+        auto newDistribution = getDistribution();
+        UNIT_ASSERT_VALUES_EQUAL(newDistribution[0].size(), 0);
+        std::vector<std::pair<ui64, int>> result;
+        for (ui64 tabletId : waiting) {
+            for (int i = 0; i < NUM_NODES; ++i) {
+                if (Contains(newDistribution[i], tabletId)) {
+                    result.emplace_back(tabletId, i);
+                }
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(result.size(), waiting.size());
+        return result;
+    }
+
+    Y_UNIT_TEST(TestDrainNamedResourcePrefersFreeQueue) {
+        // the waiting tablets go to the node with free slots in the queue
+        for (const auto& [tabletId, nodeIndex] : RunNamedResourceDrain(false)) {
+            UNIT_ASSERT_VALUES_EQUAL_C(nodeIndex, 2, "tablet " << tabletId);
+        }
+    }
+
+    Y_UNIT_TEST(TestDrainNamedResourceAllQueuesFull) {
+        // full queues do not prevent the drain, see RunNamedResourceDrain
+        RunNamedResourceDrain(true);
+    }
+
+    Y_UNIT_TEST(TestNamedResourcesPersistence) {
+        const TString resource = NResourceBroker::MakeQueueResourceName("queue_cdc_initial_scan");
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true);
+        TActorId sender = runtime.AllocateEdgeActor();
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvStatus, 1);
+            runtime.DispatchEvents(options);
+        }
+        THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500, TTabletTypes::Dummy, BINDED_CHANNELS));
+        ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true);
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+
+        auto reportUsage = [&](ui64 value, bool transferable) {
+            THolder<TEvHive::TEvTabletMetrics> metrics = MakeHolder<TEvHive::TEvTabletMetrics>();
+            auto* tabletMetrics = metrics->Record.AddTabletMetrics();
+            tabletMetrics->SetTabletID(tabletId);
+            auto* named = tabletMetrics->MutableResourceUsage()->AddNamedResources();
+            named->SetName(resource);
+            named->SetValue(value);
+            if (!transferable) {
+                named->SetTransferable(false);
+            }
+            runtime.SendToPipe(hiveTablet, sender, metrics.Release());
+            TAutoPtr<IEventHandle> handle;
+            runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(handle);
+            // let the metrics be persisted
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        };
+
+        auto getUsage = [&]() -> std::optional<NKikimrTabletBase::TNamedResource> {
+            THolder<TEvHive::TEvRequestHiveInfo> request = MakeHolder<TEvHive::TEvRequestHiveInfo>();
+            request->Record.SetTabletID(tabletId);
+            request->Record.SetReturnMetrics(true);
+            runtime.SendToPipe(hiveTablet, sender, request.Release());
+            TAutoPtr<IEventHandle> handle;
+            auto* response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(response->Record.TabletsSize(), 1);
+            for (const auto& named : response->Record.GetTablets(0).GetMetrics().GetNamedResources()) {
+                if (named.GetName() == resource) {
+                    return named;
+                }
+            }
+            return std::nullopt;
+        };
+
+        // the first report is persisted along with the rest of the new tablet metrics, the second one
+        // changes the named resource only
+        reportUsage(1, true);
+        reportUsage(3, false);
+        RebootTablet(runtime, hiveTablet, runtime.AllocateEdgeActor(0));
+        {
+            auto usage = getUsage();
+            UNIT_ASSERT(usage);
+            UNIT_ASSERT_VALUES_EQUAL(usage->GetValue(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(usage->GetTransferable(), false);
+            UNIT_ASSERT(!usage->HasEstimateDeadline());
+        }
+
+        // a restart carries the whole value over as an estimate, which survives a reboot of hive as well
+        RebootTablet(runtime, tabletId, runtime.AllocateEdgeActor(0));
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        RebootTablet(runtime, hiveTablet, runtime.AllocateEdgeActor(0));
+        {
+            auto usage = getUsage();
+            UNIT_ASSERT(usage);
+            UNIT_ASSERT_VALUES_EQUAL(usage->GetValue(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(usage->GetTransferable(), false);
+            UNIT_ASSERT(usage->HasEstimateDeadline());
+        }
+        // nobody reports it: the estimate expires
+        runtime.SimulateSleep(NHive::NAMED_RESOURCE_ESTIMATE_TIMEOUT + TDuration::Seconds(10));
+        UNIT_ASSERT(!getUsage());
+        RebootTablet(runtime, hiveTablet, runtime.AllocateEdgeActor(0));
+        UNIT_ASSERT(!getUsage());
+
+        reportUsage(3, true);
+        {
+            auto usage = getUsage();
+            UNIT_ASSERT(usage);
+            UNIT_ASSERT_VALUES_EQUAL(usage->GetTransferable(), true);
+        }
+        reportUsage(0, true);
+        RebootTablet(runtime, hiveTablet, runtime.AllocateEdgeActor(0));
+        UNIT_ASSERT(!getUsage());
+    }
+
+    Y_UNIT_TEST(TestNamedResourcesReportedByLocal) {
+        // resource broker -> local -> hive
+        const TString resource = NResourceBroker::MakeQueueResourceName("queue_cdc_initial_scan");
+        TTestBasicRuntime runtime(1, false);
+        // Local polls the broker and sends metrics on schedule, but schedules are enabled for Local only after
+        // it has registered its child actors: enable them for all actors registered by Local and its descendants
+        THashSet<TActorId> localActors;
+        auto prevObserver = runtime.SetRegistrationObserverFunc([&localActors](TTestActorRuntimeBase& rt, const TActorId& parentId, const TActorId& actorId) {
+            TTestActorRuntimeBase::DefaultRegistrationObserver(rt, parentId, actorId);
+            if (parentId == rt.GetLocalServiceId(MakeLocalID(rt.GetNodeId(0)), 0) || localActors.contains(parentId)) {
+                localActors.insert(actorId);
+                rt.EnableScheduleForActor(actorId, true);
+            }
+        });
+        Y_UNUSED(prevObserver);
+        Setup(runtime, true);
+        {
+            // hive tests do not set up a resource broker by default
+            TActorId brokerId = runtime.Register(NResourceBroker::CreateResourceBrokerActor(
+                NResourceBroker::MakeDefaultConfig(), runtime.GetDynamicCounters(0)), 0);
+            runtime.RegisterService(NResourceBroker::MakeResourceBrokerID(), brokerId, 0);
+        }
+        TActorId sender = runtime.AllocateEdgeActor();
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvStatus, 1);
+            runtime.DispatchEvents(options);
+        }
+        std::vector<ui64> tabletIds;
+        for (ui64 i = 0; i < 2; ++i) {
+            THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500 + i, TTabletTypes::Dummy, BINDED_CHANNELS));
+            ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true);
+            MakeSureTabletIsUp(runtime, tabletId, 0);
+            tabletIds.push_back(tabletId);
+        }
+
+        auto getUsage = [&](ui64 tabletId) -> std::optional<NKikimrTabletBase::TNamedResource> {
+            THolder<TEvHive::TEvRequestHiveInfo> request = MakeHolder<TEvHive::TEvRequestHiveInfo>();
+            request->Record.SetTabletID(tabletId);
+            request->Record.SetReturnMetrics(true);
+            runtime.SendToPipe(hiveTablet, sender, request.Release());
+            TAutoPtr<IEventHandle> handle;
+            auto* response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(response->Record.TabletsSize(), 1);
+            for (const auto& named : response->Record.GetTablets(0).GetMetrics().GetNamedResources()) {
+                if (named.GetName() == resource) {
+                    return named;
+                }
+            }
+            return std::nullopt;
+        };
+
+        // the queue runs 2 tasks at a time by default: the first tablet runs 2 tasks and has one more waiting,
+        // the task of the second tablet waits
+        TActorId taskOwner = runtime.AllocateEdgeActor(0);
+        const std::vector<ui64> taskTablets = {tabletIds[0], tabletIds[0], tabletIds[1], tabletIds[0]};
+        for (ui64 taskId = 1; taskId <= taskTablets.size(); ++taskId) {
+            auto submit = MakeHolder<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(
+                taskId, TStringBuilder() << "scan-" << taskId, NResourceBroker::TResourceValues{{1, 0}}, "cdc_initial_scan", 10, nullptr);
+            submit->SetOwner(taskTablets[taskId - 1]);
+            runtime.Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), taskOwner, submit.Release()), 0);
+        }
+
+        std::optional<NKikimrTabletBase::TNamedResource> usage;
+        std::optional<NKikimrTabletBase::TNamedResource> waitingUsage;
+        for (int i = 0; i < 30 && !(usage && waitingUsage); ++i) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            usage = getUsage(tabletIds[0]);
+            waitingUsage = getUsage(tabletIds[1]);
+        }
+        UNIT_ASSERT_C(usage && waitingUsage, "queue usage was not reported to hive");
+        // running work makes the tablet not transferable
+        UNIT_ASSERT_VALUES_EQUAL(usage->GetValue(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(usage->GetTransferable(), false);
+        UNIT_ASSERT_VALUES_EQUAL(waitingUsage->GetValue(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(waitingUsage->GetTransferable(), true);
+
+        // the work is gone: usage disappears
+        runtime.Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), taskOwner, new NResourceBroker::TEvResourceBroker::TEvNotifyActorDied), 0);
+        for (int i = 0; i < 30 && (usage || waitingUsage); ++i) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            usage = getUsage(tabletIds[0]);
+            waitingUsage = getUsage(tabletIds[1]);
+        }
+        UNIT_ASSERT_C(!usage && !waitingUsage, "queue usage was not removed in hive");
+
+        // a lost update, e.g. a zero acked by hive but not persisted before its restart: local resends
+        // the names it has reported, zeros included, and repairs it
+        {
+            THolder<TEvHive::TEvTabletMetrics> metrics = MakeHolder<TEvHive::TEvTabletMetrics>();
+            auto* tabletMetrics = metrics->Record.AddTabletMetrics();
+            tabletMetrics->SetTabletID(tabletIds[0]);
+            auto* named = tabletMetrics->MutableResourceUsage()->AddNamedResources();
+            named->SetName(resource);
+            named->SetValue(3);
+            runtime.SendToPipe(hiveTablet, sender, metrics.Release());
+            TAutoPtr<IEventHandle> handle;
+            runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(handle);
+        }
+        usage = getUsage(tabletIds[0]);
+        UNIT_ASSERT_C(usage, "stale value was not accepted by hive");
+        UNIT_ASSERT_VALUES_EQUAL(usage->GetValue(), 3);
+        for (int i = 0; i < 90 && usage; ++i) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            usage = getUsage(tabletIds[0]);
+        }
+        UNIT_ASSERT_C(!usage, "lost update was not repaired by local");
+    }
+
+    // resource broker -> local -> hive, with the tracking controlled by THiveConfig.TrackResourceBrokerUsage
+    struct TNamedResourcesTrackingTest {
+        const TString Resource = NResourceBroker::MakeQueueResourceName("queue_cdc_initial_scan");
+        const ui64 HiveTablet = MakeDefaultHiveID();
+        const ui64 TesterTablet = MakeTabletID(false, 1);
+        TTestBasicRuntime Runtime{1, false};
+        THashSet<TActorId> LocalActors;
+        NHive::TTestHive* LiveHive = nullptr;
+        TActorId Sender;
+        TActorId TaskOwner;
+        ui64 TabletId = 0;
+        ui32 QueueUsageRequests = 0;
+        TTestActorRuntime::TEventObserverHolder QueueUsageRequestObserver;
+
+        explicit TNamedResourcesTrackingTest(bool trackResourceBrokerUsage)
+            : QueueUsageRequestObserver(Runtime.AddObserver<NResourceBroker::TEvResourceBroker::TEvQueueUsageRequest>([this](auto&) {
+                ++QueueUsageRequests;
+            }))
+        {
+            // see TestNamedResourcesReportedByLocal
+            Runtime.SetRegistrationObserverFunc([this](TTestActorRuntimeBase& rt, const TActorId& parentId, const TActorId& actorId) {
+                TTestActorRuntimeBase::DefaultRegistrationObserver(rt, parentId, actorId);
+                if (parentId == rt.GetLocalServiceId(MakeLocalID(rt.GetNodeId(0)), 0) || LocalActors.contains(parentId)) {
+                    LocalActors.insert(actorId);
+                    rt.EnableScheduleForActor(actorId, true);
+                }
+            });
+            Setup(Runtime, true, 1, [trackResourceBrokerUsage](TAppPrepare& app) {
+                app.HiveConfig.SetTrackResourceBrokerUsage(trackResourceBrokerUsage);
+            });
+            TActorId brokerId = Runtime.Register(NResourceBroker::CreateResourceBrokerActor(
+                NResourceBroker::MakeDefaultConfig(), Runtime.GetDynamicCounters(0)), 0);
+            Runtime.RegisterService(NResourceBroker::MakeResourceBrokerID(), brokerId, 0);
+            Sender = Runtime.AllocateEdgeActor();
+            CreateTestBootstrapper(Runtime, CreateTestTabletInfo(HiveTablet, TTabletTypes::Hive),
+                [this](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                    LiveHive = new NHive::TTestHive(info, tablet);
+                    return LiveHive;
+                });
+            {
+                TDispatchOptions options;
+                options.FinalEvents.emplace_back(TEvLocal::EvStatus, 1);
+                Runtime.DispatchEvents(options);
+            }
+            THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(TesterTablet, 100500, TTabletTypes::Dummy, BINDED_CHANNELS));
+            TabletId = SendCreateTestTablet(Runtime, HiveTablet, TesterTablet, std::move(ev), 0, true);
+            MakeSureTabletIsUp(Runtime, TabletId, 0);
+
+            // more tasks than the queue runs at a time: some run, some wait
+            TaskOwner = Runtime.AllocateEdgeActor(0);
+            for (ui64 taskId = 1; taskId <= 3; ++taskId) {
+                auto submit = MakeHolder<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(
+                    taskId, TStringBuilder() << "scan-" << taskId, NResourceBroker::TResourceValues{{1, 0}}, "cdc_initial_scan", 10, nullptr);
+                submit->SetOwner(TabletId);
+                Runtime.Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), TaskOwner, submit.Release()), 0);
+            }
+        }
+
+        // non-zero usage of the queue by the tablet, as known to hive
+        ui64 GetUsage() {
+            THolder<TEvHive::TEvRequestHiveInfo> request = MakeHolder<TEvHive::TEvRequestHiveInfo>();
+            request->Record.SetTabletID(TabletId);
+            request->Record.SetReturnMetrics(true);
+            Runtime.SendToPipe(HiveTablet, Sender, request.Release());
+            TAutoPtr<IEventHandle> handle;
+            auto* response = Runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(response->Record.TabletsSize(), 1);
+            for (const auto& named : response->Record.GetTablets(0).GetMetrics().GetNamedResources()) {
+                if (named.GetName() == Resource) {
+                    return named.GetValue();
+                }
+            }
+            return 0;
+        }
+
+        bool HasMaximum() {
+            return Runtime.RunCall([&] {
+                return LiveHive->Node(Runtime.GetNodeId(0)).NamedResourceMaximum.contains(Resource);
+            });
+        }
+
+        void SetTracking(bool trackResourceBrokerUsage) {
+            // a restarted hive takes its config from AppData
+            Runtime.GetAppData(0).HiveConfig.SetTrackResourceBrokerUsage(trackResourceBrokerUsage);
+            Runtime.RunCall([&] {
+                LiveHive->UpdateConfig([&](auto& config) { config.SetTrackResourceBrokerUsage(trackResourceBrokerUsage); });
+                return 0;
+            });
+        }
+
+        void WaitFor(const TString& description, std::function<bool()> condition) {
+            for (int i = 0; i < 30 && !condition(); ++i) {
+                Runtime.SimulateSleep(TDuration::Seconds(1));
+            }
+            UNIT_ASSERT_C(condition(), description);
+        }
+    };
+
+    Y_UNIT_TEST(TestNamedResourcesTrackingDisabled) {
+        TNamedResourcesTrackingTest test(false);
+        // the poll made on startup, before the settings arrive from hive, is not reported: see below
+        const ui32 requests = test.QueueUsageRequests;
+        test.Runtime.SimulateSleep(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(test.GetUsage(), 0);
+        UNIT_ASSERT(!test.HasMaximum());
+        UNIT_ASSERT_VALUES_EQUAL(test.QueueUsageRequests, requests);
+    }
+
+    Y_UNIT_TEST(TestNamedResourcesTrackingToggled) {
+        TNamedResourcesTrackingTest test(true);
+        test.WaitFor("queue usage was not reported to hive", [&] { return test.GetUsage() == 3 && test.HasMaximum(); });
+        UNIT_ASSERT_GT(test.QueueUsageRequests, 0); // the observer sees the polls
+
+        // the tasks are still there, but the reported usage and maximum are reset and the broker is not polled
+        test.SetTracking(false);
+        test.WaitFor("queue usage was not reset in hive", [&] { return test.GetUsage() == 0 && !test.HasMaximum(); });
+        const ui32 requests = test.QueueUsageRequests;
+        test.Runtime.SimulateSleep(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(test.QueueUsageRequests, requests);
+        UNIT_ASSERT_VALUES_EQUAL(test.GetUsage(), 0);
+
+        // a zero acked by hive, but lost on its restart before persisted (TTxProcessTabletMetrics):
+        // nothing repairs the stale value while connected, local resends the zeros on reconnect
+        {
+            THolder<TEvHive::TEvTabletMetrics> metrics = MakeHolder<TEvHive::TEvTabletMetrics>();
+            auto* tabletMetrics = metrics->Record.AddTabletMetrics();
+            tabletMetrics->SetTabletID(test.TabletId);
+            auto* named = tabletMetrics->MutableResourceUsage()->AddNamedResources();
+            named->SetName(test.Resource);
+            named->SetValue(3);
+            test.Runtime.SendToPipe(test.HiveTablet, test.Sender, metrics.Release());
+            TAutoPtr<IEventHandle> handle;
+            test.Runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(handle);
+        }
+        test.Runtime.SimulateSleep(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(test.GetUsage(), 3);
+        RebootTablet(test.Runtime, test.HiveTablet, test.Sender);
+        test.WaitFor("stale queue usage was not reset after hive restart", [&] { return test.GetUsage() == 0; });
+        UNIT_ASSERT_VALUES_EQUAL(test.QueueUsageRequests, requests);
+
+        test.SetTracking(true);
+        test.WaitFor("queue usage was not reported to hive again", [&] { return test.GetUsage() == 3 && test.HasMaximum(); });
+    }
+
+    Y_UNIT_TEST(TestNamedResourcesIgnoredFromOtherNode) {
+        const TString resource = NResourceBroker::MakeQueueResourceName("queue_cdc_initial_scan");
+        TTestBasicRuntime runtime(2, false);
+        Setup(runtime, true);
+        TActorId sender = runtime.AllocateEdgeActor();
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvStatus, 2);
+            runtime.DispatchEvents(options);
+        }
+        THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500, TTabletTypes::Dummy, BINDED_CHANNELS));
+        ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true);
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+
+        ui32 tabletNodeIndex = 0;
+        {
+            runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestHiveInfo());
+            TAutoPtr<IEventHandle> handle;
+            auto* response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(response->Record.TabletsSize(), 1);
+            tabletNodeIndex = response->Record.GetTablets(0).GetNodeID() - runtime.GetNodeId(0);
+            UNIT_ASSERT(tabletNodeIndex < 2);
+        }
+
+        auto reportUsage = [&](ui32 nodeIndex) {
+            THolder<TEvHive::TEvTabletMetrics> metrics = MakeHolder<TEvHive::TEvTabletMetrics>();
+            auto* tabletMetrics = metrics->Record.AddTabletMetrics();
+            tabletMetrics->SetTabletID(tabletId);
+            auto* named = tabletMetrics->MutableResourceUsage()->AddNamedResources();
+            named->SetName(resource);
+            named->SetValue(3);
+            TActorId nodeSender = runtime.AllocateEdgeActor(nodeIndex);
+            runtime.SendToPipe(hiveTablet, nodeSender, metrics.Release(), nodeIndex, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(handle);
+        };
+        auto getValue = [&]() -> ui64 {
+            THolder<TEvHive::TEvRequestHiveInfo> request = MakeHolder<TEvHive::TEvRequestHiveInfo>();
+            request->Record.SetTabletID(tabletId);
+            request->Record.SetReturnMetrics(true);
+            runtime.SendToPipe(hiveTablet, sender, request.Release());
+            TAutoPtr<IEventHandle> handle;
+            auto* response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            for (const auto& named : response->Record.GetTablets(0).GetMetrics().GetNamedResources()) {
+                if (named.GetName() == resource) {
+                    return named.GetValue();
+                }
+            }
+            return 0;
+        };
+
+        // e.g. a late report from the previous node of a moved tablet
+        reportUsage(1 - tabletNodeIndex);
+        UNIT_ASSERT_VALUES_EQUAL(getValue(), 0);
+        reportUsage(tabletNodeIndex);
+        UNIT_ASSERT_VALUES_EQUAL(getValue(), 3);
+    }
+
     Y_UNIT_TEST(TestHiveBalancerDifferentResources2) {
         // Tablets on node 1 report high network usage but cannot be moved
         // other tablets have default low metrics
@@ -8310,13 +10280,17 @@ Y_UNIT_TEST_SUITE(THiveTest) {
     }
 
     NKikimrHive::TTabletInfo GetHiveTabletInfo(
-            TTestActorRuntime& runtime, ui64 hiveTablet, ui64 tabletId, const TActorId& sender) {
-        runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestHiveInfo(tabletId, false));
-        TAutoPtr<IEventHandle> handle;
-        auto* response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
-        UNIT_ASSERT_VALUES_EQUAL(response->Record.TabletsSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetTablets(0).GetTabletID(), tabletId);
-        return response->Record.GetTablets(0);
+            TTestActorRuntime& runtime, ui64 hiveTablet, ui64 tabletId, const TActorId& sender, bool returnChannelHistory = false) {
+        runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestHiveInfo({
+            .TabletId = tabletId,
+            .ReturnChannelHistory = returnChannelHistory,
+        }), 0, GetPipeConfigWithRetries());
+        const auto response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(sender);
+        UNIT_ASSERT(response);
+        const auto& record = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.TabletsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetTablets(0).GetTabletID(), tabletId);
+        return record.GetTablets(0);
     }
 
     void SendTabletCpuMetrics(TTestActorRuntime& runtime, ui64 hiveTablet, ui64 tabletId,
@@ -9194,6 +11168,44 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         MakeSureTabletIsUp(runtime, tablet2, 0);
     }
 
+    Y_UNIT_TEST(TestMonResumeTabletTxType) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true);
+
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        const TActorId hiveActor = CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        runtime.EnableScheduleForActor(hiveActor);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        TActorId sender = runtime.AllocateEdgeActor(0);
+
+        THolder<TEvHive::TEvCreateTablet> ev = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 1, TTabletTypes::Dummy, BINDED_CHANNELS);
+        ui64 tablet = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true);
+        MakeSureTabletIsUp(runtime, tablet, 0);
+
+        {
+            NActorsProto::TRemoteHttpInfo pb;
+            pb.SetMethod(HTTP_METHOD_POST);
+            pb.SetPath("/app");
+            auto* p1 = pb.AddQueryParams();
+            p1->SetKey("TabletID");
+            p1->SetValue(TStringBuilder() << hiveTablet);
+            auto* p2 = pb.AddQueryParams();
+            p2->SetKey("page");
+            p2->SetValue("ResumeTablet");
+            auto* p3 = pb.AddQueryParams();
+            p3->SetKey("tablet");
+            p3->SetValue(TStringBuilder() << tablet);
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(pb)), 0, GetPipeConfigWithRetries());
+
+            TAutoPtr<IEventHandle> handle;
+            runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(handle);
+        }
+
+        UNIT_ASSERT_GT(GetTabletTxCompleted(runtime, hiveTablet, "Hive/TxMonResumeTablet"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(GetTabletTxCompleted(runtime, hiveTablet, "Hive/TxMonStopTablet"), 0);
+    }
+
     Y_UNIT_TEST(TestTabletAvailability) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true);
@@ -9258,6 +11270,66 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(pb)), 0, GetPipeConfigWithRetries());
         }
 
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+    }
+
+    Y_UNIT_TEST(TestTabletAvailabilityExplicitAllowSurvivesNodeRestart) {
+        // Dummy is banned by default, then explicitly allowed on the node via the UI.
+        // The explicit allow must survive the node re-registering in hive.
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1, [](TAppPrepare& app) {
+            auto* limit = app.HiveConfig.AddDefaultTabletLimit();
+            limit->SetType(TTabletTypes::Dummy);
+            limit->SetMaxCount(0);
+        });
+
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        const TActorId hiveActor = CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        runtime.EnableScheduleForActor(hiveActor);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        TActorId sender = runtime.AllocateEdgeActor(0);
+
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvSyncTablets);
+            runtime.DispatchEvents(options);
+        }
+
+        THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500, TTabletTypes::Dummy, BINDED_CHANNELS));
+        auto tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, false);
+        MakeSureTabletIsDown(runtime, tabletId, 0);
+
+        {
+            NActorsProto::TRemoteHttpInfo pb;
+            pb.SetMethod(HTTP_METHOD_POST);
+            pb.SetPath("/app");
+            auto* p1 = pb.AddQueryParams();
+            p1->SetKey("TabletID");
+            p1->SetValue(TStringBuilder() << hiveTablet);
+            auto* p2 = pb.AddQueryParams();
+            p2->SetKey("page");
+            p2->SetValue("TabletAvailability");
+            auto* p3 = pb.AddQueryParams();
+            p3->SetKey("resettype");
+            p3->SetValue(TStringBuilder() << (ui32)TTabletTypes::Dummy);
+            auto* p4 = pb.AddQueryParams();
+            p4->SetKey("node");
+            p4->SetValue(TStringBuilder() << runtime.GetNodeId(0));
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(pb)), 0, GetPipeConfigWithRetries());
+        }
+
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+
+        // restart the node's local
+        SendKillLocal(runtime, 0);
+        WaitForEvServerDisconnected(runtime);
+        CreateLocal(runtime, 0);
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+
+        // restart hive
+        runtime.Register(CreateTabletKiller(hiveTablet));
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
         MakeSureTabletIsUp(runtime, tabletId, 0);
     }
 
@@ -9703,6 +11775,281 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         runtime.SimulateSleep(TDuration::Seconds(1));
 
         UNIT_ASSERT_VALUES_EQUAL(blockStorageRequests.size(), 1);
+    }
+
+    Y_UNIT_TEST(TestReassignTabletsByPool) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 3);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const TActorId sender = runtime.AllocateEdgeActor();
+
+        auto create = [&](ui64 index, const TVector<TChannelBind>& channels) {
+            auto request = MakeHolder<TEvHive::TEvCreateTablet>(owner, index, TTabletTypes::Dummy, channels);
+            const ui64 tablet = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(request), 0, true);
+            MakeSureTabletIsUp(runtime, tablet, 0);
+            return tablet;
+        };
+        const ui64 first = create(1, {GetChannelBind("def1"), GetChannelBind("def2"), GetChannelBind("def1")});
+        const ui64 second = create(2, {GetChannelBind("def2"), GetChannelBind("def1"), GetChannelBind("def2")});
+        const ui64 excluded = create(3, {GetChannelBind("def2"), GetChannelBind("def2"), GetChannelBind("def2")});
+
+        auto info = [&](ui64 tablet) {
+            runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestHiveInfo({
+                .TabletId = tablet,
+                .ReturnChannelHistory = true,
+            }));
+            TAutoPtr<IEventHandle> handle;
+            return runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle)->Record.GetTablets(0);
+        };
+        const auto excludedBefore = info(excluded);
+
+        TBlockEvents<TEvHive::TEvReassignTablet> blocked(runtime);
+        auto request = std::make_unique<NHive::TEvReassignTablets::TEvCreateRequest>();
+        request->Record.SetStoragePool("def1");
+        request->Record.SetMaxInFlight(1);
+        runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCreateResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetSelectedTablets(), 2);
+
+        const auto job = response->Record;
+
+        THashSet<ui64> seen;
+        for (ui32 i = 0; i < 2; ++i) {
+            runtime.WaitFor("next pool reassign", [&] { return !blocked.empty(); });
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            UNIT_ASSERT_VALUES_EQUAL(blocked.size(), 1); // max_in_flight applies to the whole job
+            const auto& reassign = blocked.front()->Get()->Record;
+            const ui64 tablet = reassign.GetTabletID();
+            UNIT_ASSERT(seen.insert(tablet).second);
+            const TVector<ui32> channels(reassign.GetChannels().begin(), reassign.GetChannels().end());
+            if (tablet == first) {
+                UNIT_ASSERT_VALUES_EQUAL(channels, (TVector<ui32>{0, 2}));
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(tablet, second);
+                UNIT_ASSERT_VALUES_EQUAL(channels, (TVector<ui32>{1}));
+            }
+            blocked.Unblock(1);
+        }
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT(blocked.empty());
+        for (ui32 channel = 0; channel < 3; ++channel) {
+            UNIT_ASSERT_VALUES_EQUAL(info(excluded).GetTabletChannels(channel).SerializeAsString(),
+                excludedBefore.GetTabletChannels(channel).SerializeAsString());
+        }
+
+        auto get = std::make_unique<NHive::TEvReassignTablets::TEvGetRequest>();
+        get->Record.SetReassignId(job.GetReassignId());
+        get->Record.SetHiveGeneration(job.GetHiveGeneration());
+        runtime.SendToPipe(hiveTablet, sender, get.release(), 0, GetPipeConfigWithRetries());
+        const auto completed = runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvGetResponse>(handle)->Record;
+        UNIT_ASSERT_VALUES_EQUAL(completed.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(completed.GetReady());
+        UNIT_ASSERT(!completed.GetCancelled());
+        UNIT_ASSERT_VALUES_EQUAL(completed.GetCompletedTablets(), 2);
+
+        // Pool and group filters are intersected, just as in the HTTP handler.
+        request = std::make_unique<NHive::TEvReassignTablets::TEvCreateRequest>();
+        request->Record.SetStoragePool("def1");
+        request->Record.SetGroupId(excludedBefore.GetTabletChannels(0).GetHistory().rbegin()->GetGroup());
+        runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+        response = runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCreateResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetSelectedTablets(), 0);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(blocked.empty());
+
+        const ui32 group = info(first).GetTabletChannels(0).GetHistory().rbegin()->GetGroup();
+        THashMap<ui64, TVector<ui32>> expected;
+        for (const ui64 tablet : {first, second}) {
+            const auto tabletInfo = info(tablet);
+            const TVector<ui32> poolChannels = tablet == first ? TVector<ui32>{0, 2} : TVector<ui32>{1};
+            for (const ui32 channel : poolChannels) {
+                const auto& channelInfo = tabletInfo.GetTabletChannels(channel);
+                if (channelInfo.GetHistory().rbegin()->GetGroup() == group) {
+                    expected[tablet].push_back(channel);
+                }
+            }
+        }
+        UNIT_ASSERT(!expected.empty());
+        request = std::make_unique<NHive::TEvReassignTablets::TEvCreateRequest>();
+        request->Record.SetStoragePool("def1");
+        request->Record.SetGroupId(group);
+        request->Record.SetMaxInFlight(2);
+        runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+        response = runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCreateResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetSelectedTablets(), expected.size());
+        runtime.WaitFor("pool and group reassign", [&] { return blocked.size() == expected.size(); });
+        for (const auto& event : blocked) {
+            const auto& reassign = event->Get()->Record;
+            const TVector<ui32> channels(reassign.GetChannels().begin(), reassign.GetChannels().end());
+            UNIT_ASSERT_VALUES_EQUAL(channels, expected.at(reassign.GetTabletID()));
+            expected.erase(reassign.GetTabletID());
+        }
+        UNIT_ASSERT(expected.empty());
+        blocked.Unblock();
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT(blocked.empty());
+
+        request = std::make_unique<NHive::TEvReassignTablets::TEvCreateRequest>();
+        request->Record.SetStoragePool("def1");
+        request->Record.SetPercent(50);
+        request->Record.SetAsync(true);
+        runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+        response = runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCreateResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetSelectedTablets(), 1);
+        runtime.WaitFor("partial pool reassign", [&] { return !blocked.empty(); });
+        UNIT_ASSERT(blocked.front()->Get()->Record.GetAsync());
+        blocked.Stop().Unblock();
+    }
+
+    Y_UNIT_TEST(TestStopReassignTablets) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 3);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto sender = runtime.AllocateEdgeActor();
+        THashSet<ui64> secondPool;
+        for (ui64 i = 0; i < 4; ++i) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, i, TTabletTypes::Dummy,
+                TVector<TChannelBind>(3, GetChannelBind(i < 2 ? "def1" : "def2")));
+            const ui64 tablet = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+            MakeSureTabletIsUp(runtime, tablet, 0);
+            if (i >= 2) {
+                secondPool.insert(tablet);
+            }
+        }
+
+        TBlockEvents<TEvHive::TEvReassignTablet> blocked(runtime);
+        auto start = [&](const TString& pool) {
+            auto request = std::make_unique<NHive::TEvReassignTablets::TEvCreateRequest>();
+            request->Record.SetStoragePool(pool);
+            request->Record.SetMaxInFlight(1);
+            runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            const auto reply = runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCreateResponse>(handle)->Record;
+            UNIT_ASSERT_VALUES_EQUAL(reply.GetStatus(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(reply.GetSelectedTablets(), 2);
+            UNIT_ASSERT(reply.GetReassignId());
+            return reply;
+        };
+        auto stop = [&](ui64 id, ui64 generation) {
+            auto request = std::make_unique<NHive::TEvReassignTablets::TEvCancelRequest>();
+            request->Record.SetReassignId(id);
+            request->Record.SetHiveGeneration(generation);
+            runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            return runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCancelResponse>(handle)->Record.GetStatus();
+        };
+        auto get = [&](const NKikimrReassignTablets::TEvCreateResponse& job) {
+            auto request = std::make_unique<NHive::TEvReassignTablets::TEvGetRequest>();
+            request->Record.SetReassignId(job.GetReassignId());
+            request->Record.SetHiveGeneration(job.GetHiveGeneration());
+            runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            return runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvGetResponse>(handle)->Record;
+        };
+
+        const auto first = start("def1");
+        runtime.WaitFor("first reassign dispatched", [&] { return blocked.size() == 1; });
+        const auto second = start("def2");
+        runtime.WaitFor("second reassign dispatched", [&] { return blocked.size() == 2; });
+        UNIT_ASSERT_VALUES_UNEQUAL(first.GetReassignId(), second.GetReassignId());
+        const ui64 secondStartedTablet = blocked.back()->Get()->Record.GetTabletID();
+        UNIT_ASSERT(secondPool.contains(secondStartedTablet));
+        const auto running = get(first);
+        UNIT_ASSERT_VALUES_EQUAL(running.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(!running.GetReady());
+        UNIT_ASSERT_VALUES_EQUAL(running.GetSelectedTablets(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(running.GetCompletedTablets(), 0);
+
+        UNIT_ASSERT_VALUES_EQUAL(stop(first.GetReassignId(), first.GetHiveGeneration() + 1), Ydb::StatusIds::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(stop(first.GetReassignId(), first.GetHiveGeneration()), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(stop(first.GetReassignId(), first.GetHiveGeneration()), Ydb::StatusIds::SUCCESS);
+        const auto cancelled = get(first);
+        UNIT_ASSERT(cancelled.GetReady());
+        UNIT_ASSERT(cancelled.GetCancelled());
+
+        // Both requests already dispatched are allowed to finish; only the second job continues.
+        blocked.Unblock();
+        runtime.WaitFor("second job continues", [&] { return !blocked.empty(); });
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(blocked.size(), 1);
+        const ui64 nextTablet = blocked.front()->Get()->Record.GetTabletID();
+        UNIT_ASSERT(secondPool.contains(nextTablet));
+        UNIT_ASSERT_VALUES_UNEQUAL(nextTablet, secondStartedTablet);
+        UNIT_ASSERT_VALUES_EQUAL(stop(second.GetReassignId(), second.GetHiveGeneration()), Ydb::StatusIds::SUCCESS);
+        blocked.Unblock();
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT(blocked.empty());
+
+        runtime.AdvanceCurrentTime(TDuration::Minutes(11));
+        UNIT_ASSERT_VALUES_EQUAL(get(first).GetStatus(), Ydb::StatusIds::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(stop(first.GetReassignId(), first.GetHiveGeneration()), Ydb::StatusIds::NOT_FOUND);
+
+        const auto beforeRestart = start("def1");
+        RebootTablet(runtime, hiveTablet, sender);
+        UNIT_ASSERT_VALUES_EQUAL(get(beforeRestart).GetStatus(), Ydb::StatusIds::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(stop(beforeRestart.GetReassignId(), beforeRestart.GetHiveGeneration()), Ydb::StatusIds::NOT_FOUND);
+        blocked.Stop().Unblock();
+    }
+
+    Y_UNIT_TEST(TestReassignTabletsWithoutCountConfirmation) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto sender = runtime.AllocateEdgeActor();
+        constexpr ui32 tabletCount = 1011; // Exceeds the HTTP threshold including its tolerance.
+        for (ui32 i = 0; i < tabletCount; ++i) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, i, TTabletTypes::Dummy,
+                TVector<TChannelBind>(3, GetChannelBind("def1")));
+            SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+        }
+        TBlockEvents<TEvHive::TEvReassignTablet> blocked(runtime);
+        auto sendHttp = [&](const TString& confirmedCount) {
+            NActorsProto::TRemoteHttpInfo request;
+            request.SetMethod(HTTP_METHOD_POST);
+            request.SetPath("/app");
+            for (const auto& [key, value] : TVector<std::pair<TString, TString>>{
+                    {"page", "ReassignTablet"}, {"tablet", "all"}, {"storagePool", "def1"},
+                    {"wait", "0"}, {"numTablets", confirmedCount}}) {
+                auto* param = request.AddQueryParams();
+                param->SetKey(key);
+                param->SetValue(value);
+            }
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(request)), 0, GetPipeConfigWithRetries());
+        };
+        TAutoPtr<IEventHandle> handle;
+        sendHttp({});
+        const auto* rejected = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(handle);
+        UNIT_ASSERT_STRING_CONTAINS(rejected->Blob, "400 Bad Request");
+        UNIT_ASSERT_STRING_CONTAINS(rejected->Blob, "must confirm number of tablets");
+
+        auto request = std::make_unique<NHive::TEvReassignTablets::TEvCreateRequest>();
+        request->Record.SetStoragePool("def1");
+        runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+        const auto response = runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCreateResponse>(handle)->Record;
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(response.GetSelectedTablets(), tabletCount);
+
+        auto stop = std::make_unique<NHive::TEvReassignTablets::TEvCancelRequest>();
+        stop->Record.SetReassignId(response.GetReassignId());
+        stop->Record.SetHiveGeneration(response.GetHiveGeneration());
+        runtime.SendToPipe(hiveTablet, sender, stop.release(), 0, GetPipeConfigWithRetries());
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCancelResponse>(handle)->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+
+        sendHttp(ToString(tabletCount));
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(handle)->Json, "{}");
     }
 
     Y_UNIT_TEST(TestMonReassignFilters) {
@@ -10172,21 +12519,27 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             }
         }
 
+        static void SetPilePointers(TBridgeInfo& info, ui32 localPile) {
+            info.SelfNodePile = &info.Piles[localPile];
+            for (const auto& pile : info.Piles) {
+                for (ui32 nodeId : pile.StaticNodeIds) {
+                    info.StaticNodeIdToPile.emplace(nodeId, &pile);
+                }
+                if (pile.IsPrimary) {
+                    info.PrimaryPile = &pile;
+                }
+                if (pile.IsBeingPromoted) {
+                    info.BeingPromotedPile = &pile;
+                }
+            }
+        }
+
         void UpdateBridgeInfo(std::invocable<std::shared_ptr<TBridgeInfo>> auto&& func) {
             for (ui32 pile = 0; pile < 2; ++pile) {
                 auto newInfo = std::make_shared<TBridgeInfo>();
                 newInfo->Piles = BridgeInfos[pile]->Piles;
                 func(newInfo);
-                newInfo->SelfNodePile = newInfo->Piles.data() + pile;
-                newInfo->BeingPromotedPile = nullptr;
-                for (const auto& pile : newInfo->Piles) {
-                    if (pile.IsPrimary) {
-                        newInfo->PrimaryPile = &pile;
-                    }
-                    if (pile.IsBeingPromoted) {
-                        newInfo->BeingPromotedPile = &pile;
-                    }
-                }
+                SetPilePointers(*newInfo, pile);
                 BridgeInfos[pile].swap(newInfo);
             }
             Notify();
@@ -10203,7 +12556,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
 
     public:
-        TDummyBridge(TTestBasicRuntime& runtime) : Runtime(runtime)
+        TDummyBridge(TTestBasicRuntime& runtime, NKikimrBridge::EPileType secondPileType = NKikimrBridge::REGULAR,
+                ui64 secondPileAddedGeneration = 0)
+            : Runtime(runtime)
         {
             std::vector<ui32> nodeIds(Runtime.GetNodeCount());
             for (ui32 i = 0; i < Runtime.GetNodeCount(); ++i) {
@@ -10219,6 +12574,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 });
                 BridgeInfos[pile]->Piles.push_back(TBridgeInfo::TPile{
                     .BridgePileId = TBridgePileId::FromPileIndex(1),
+                    .Type = secondPileType,
+                    .AddedGeneration = secondPileAddedGeneration,
                     .State = NKikimrBridge::TClusterState::SYNCHRONIZED,
                     .IsPrimary = false,
                     .IsBeingPromoted = false,
@@ -10226,11 +12583,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 for (size_t i = 0; i < 2; ++i) {
                     for (size_t j = i; j < nodeIds.size(); j += 2) {
                         BridgeInfos[pile]->Piles[i].StaticNodeIds.push_back(nodeIds[j]);
-                        BridgeInfos[pile]->StaticNodeIdToPile.emplace(nodeIds[j], BridgeInfos[pile]->Piles.data() + i);
                     }
                 }
-                BridgeInfos[pile]->PrimaryPile = BridgeInfos[pile]->Piles.data();
-                BridgeInfos[pile]->SelfNodePile = BridgeInfos[pile]->Piles.data() + pile;
+                SetPilePointers(*BridgeInfos[pile], pile);
             }
 
             BridgeConfig.AddPiles()->SetName("pile0");
@@ -10302,12 +12657,753 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             });
         }
 
+        // the switchover has finished: the pile is the primary one, and nothing is being promoted
+        void SetPrimary(ui32 pile) {
+            UpdateBridgeInfo([pile](std::shared_ptr<TBridgeInfo> newState) {
+                for (ui32 i = 0; i < newState->Piles.size(); ++i) {
+                    newState->Piles[i].IsPrimary = i == pile;
+                    newState->Piles[i].IsBeingPromoted = false;
+                }
+            });
+        }
+
         void SetPileState(ui32 pile, NKikimrBridge::TClusterState::EPileState state) {
             UpdateBridgeInfo([pile, state](std::shared_ptr<TBridgeInfo> newState) {
                 newState->Piles[pile].State = state;
             });
         }
+
+        void SetPileAddedGeneration(ui32 pile, ui64 addedGeneration) {
+            UpdateBridgeInfo([pile, addedGeneration](std::shared_ptr<TBridgeInfo> newState) {
+                newState->Piles[pile].AddedGeneration = addedGeneration;
+            });
+        }
+
+        void RegisterBackupPile() {
+            UpdateBridgeInfo([](std::shared_ptr<TBridgeInfo> newState) {
+                newState->Piles.push_back(TBridgeInfo::TPile{
+                    .BridgePileId = TBridgePileId::FromPileIndex(newState->Piles.size()),
+                    .Name = "backup",
+                    .Type = NKikimrBridge::BACKUP,
+                    .State = NKikimrBridge::TClusterState::INACTIVE,
+                });
+            });
+        }
     };
+
+    // Hive along with the tablets started in pile 0, the primary one; the nodes of even indexes belong to pile 0
+    struct TBridgeHiveTablets {
+        TTestBasicRuntime& Runtime;
+        const ui64 HiveTablet = MakeDefaultHiveID();
+        const TActorId Sender;
+        std::vector<ui64> Tablets;
+
+        TBridgeHiveTablets(TTestBasicRuntime& runtime, TDummyBridge& bridge, ui32 numTablets,
+                const TChannelsBindings& channels = BINDED_CHANNELS)
+            : Runtime(runtime)
+            , Sender(runtime.AllocateEdgeActor(0))
+        {
+            const ui64 testerTablet = MakeTabletID(false, 1);
+            CreateTestBootstrapper(runtime, CreateTestTabletInfo(HiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+            MakeSureTabletIsUp(runtime, HiveTablet, 0);
+            bridge.Subscribe(GetHiveActor(runtime, HiveTablet));
+            for (ui32 i = 0; i < numTablets; ++i) {
+                THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500 + i,
+                    TTabletTypes::Dummy, channels));
+                Tablets.push_back(SendCreateTestTablet(runtime, HiveTablet, testerTablet, std::move(ev), 0, true));
+                MakeSureTabletIsUp(runtime, Tablets.back(), 0);
+            }
+        }
+
+        NKikimrHive::TTabletInfo GetInfo(ui64 tabletId) {
+            return GetHiveTabletInfo(Runtime, HiveTablet, tabletId, Sender, true);
+        }
+
+        auto SelectGroups(const TString& pool) {
+            auto select = MakeHolder<TEvBlobStorage::TEvControllerSelectGroups>();
+            select->Record.SetReturnAllMatchingGroups(true);
+            select->Record.AddGroupParameters()->MutableStoragePoolSpecifier()->SetName(pool);
+            Runtime.SendToPipe(MakeBSControllerID(), Sender, select.Release());
+            auto selected = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerSelectGroupsResult>(Sender);
+            return selected->Get()->Record.GetMatchingGroups(0).GetGroups();
+        }
+
+        void SendMonitor(const TString& query, HTTP_METHOD method) {
+            Runtime.Send(new IEventHandle(GetHiveActor(Runtime, HiveTablet), Sender,
+                new NMon::TEvRemoteHttpInfo("/app?" + query, method)));
+        }
+
+        NJson::TJsonValue GrabMonitorResponse() {
+            auto response = Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(Sender, TDuration::Seconds(10));
+            UNIT_ASSERT(response);
+            NJson::TJsonValue result;
+            UNIT_ASSERT(ReadJsonTree(response->Get()->Json, &result, false));
+            return result;
+        }
+
+        NJson::TJsonValue Monitor(const TString& query, HTTP_METHOD method) {
+            SendMonitor(query, method);
+            return GrabMonitorResponse();
+        }
+
+        void SetGroupDown(ui32 groupId, bool down) {
+            Runtime.Send(new IEventHandle(GetBscActor(Runtime, MakeBSControllerID()), Sender,
+                new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?page=SetDown&group=" << groupId << "&down=" << int(down),
+                    HTTP_METHOD_GET)));
+            const auto result = GrabMonitorResponse();
+            UNIT_ASSERT_VALUES_EQUAL(result["GroupId"].GetIntegerSafe(), groupId);
+            UNIT_ASSERT_VALUES_EQUAL(result["Down"].GetBoolean(), down);
+        }
+
+        // the number of the tablets running in the pile, as Hive sees it
+        ui32 InPile(ui32 pile) {
+            Runtime.SendToPipe(HiveTablet, Sender, new TEvHive::TEvRequestHiveInfo(true), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            const auto *response = Runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            ui32 num = 0;
+            for (const auto& tablet : response->Record.GetTablets()) {
+                num += std::ranges::find(Tablets, tablet.GetTabletID()) != Tablets.end() && tablet.GetNodeID() &&
+                    (tablet.GetNodeID() - Runtime.GetNodeId(0)) % 2 == pile;
+            }
+            return num;
+        }
+    };
+
+    void CheckStoragePoolAccountingAfterGroupDown(ui32 numGroups, NKikimrBridge::EPileType secondPileType) {
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime, secondPileType);
+        Setup(runtime, true, numGroups, [](TAppPrepare& app) {
+            app.SetHiveStoragePoolFreshPeriod(TDuration::Hours(1).MilliSeconds());
+        }, 1);
+        auto channel = GetChannelBind("def1");
+        channel.SetSize(1000);
+        TBridgeHiveTablets cluster(runtime, bridge, 1, TChannelsBindings(3, channel));
+        const auto tabletId = cluster.Tablets.front();
+        const auto info = cluster.GetInfo(tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(info.TabletChannelsSize(), 3);
+        const auto groupId = info.GetTabletChannels(0).GetHistory(0).GetGroup();
+        const ui32 originalUnits = std::ranges::count_if(info.GetTabletChannels(), [&](const auto& channel) {
+            return channel.GetHistory(0).GetGroup() == groupId;
+        });
+        const auto hiveActor = GetHiveActor(runtime, cluster.HiveTablet);
+
+        auto checkAccounting = [&](ui32 expectedUnits) {
+            runtime.Send(new IEventHandle(hiveActor, cluster.Sender, new TEvHive::TEvRequestHiveStorageStats()));
+            const auto response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveStorageStats>(cluster.Sender);
+            for (const auto& pool : response->Get()->Record.GetPools()) {
+                if (pool.GetName() == "def1") {
+                    UNIT_ASSERT_VALUES_EQUAL(pool.GroupsSize(), numGroups);
+                    for (const auto& group : pool.GetGroups()) {
+                        if (group.GetGroupID() == groupId) {
+                            UNIT_ASSERT_VALUES_EQUAL(group.GetAcquiredUnits(), expectedUnits);
+                            UNIT_ASSERT_VALUES_EQUAL(group.GetAcquiredSize(), expectedUnits * channel.GetSize());
+                            return;
+                        }
+                    }
+                }
+            }
+            UNIT_FAIL("No accounting for def1");
+        };
+
+        auto setDownAndRefresh = [&](bool down) {
+            cluster.SetGroupDown(groupId, down);
+
+            bool refreshed = false;
+            auto observer = runtime.AddObserver<TEvBlobStorage::TEvControllerSelectGroupsResult>([&](const auto& ev) {
+                if (ev->Recipient == hiveActor && ev->Get()->Record.MatchingGroupsSize() == 1) {
+                    const auto& match = ev->Get()->Record.GetMatchingGroups(0);
+                    const bool reported = std::ranges::any_of(match.GetGroups(), [&](const auto& group) {
+                        return group.GetGroupID() == groupId;
+                    });
+                    refreshed |= match.GroupsSize() == (down ? numGroups - 1 : numGroups) && reported == !down;
+                }
+            });
+            runtime.Send(new IEventHandle(hiveActor, cluster.Sender, new NHive::TEvPrivate::TEvRefreshStorageInfo()));
+            runtime.WaitFor("Hive pool refresh", [&] { return refreshed; }, TDuration::Minutes(1));
+
+            // The lookup shares the refresh reply's priority in Hive's queue.
+            runtime.Send(new IEventHandle(hiveActor, cluster.Sender, new TEvHive::TEvLookupChannelInfo(tabletId)));
+            runtime.GrabEdgeEventRethrow<TEvHive::TEvChannelInfo>(cluster.Sender);
+        };
+
+        checkAccounting(originalUnits);
+        setDownAndRefresh(true);
+        checkAccounting(originalUnits);
+        const ui64 owner = MakeTabletID(false, 1);
+        const ui64 newTablet = SendCreateTestTablet(runtime, cluster.HiveTablet, owner, MakeHolder<TEvHive::TEvCreateTablet>(
+            owner, 100501, TTabletTypes::Dummy, TChannelsBindings(3, channel)), 0, numGroups > 1);
+        const auto beforeRecovery = cluster.GetInfo(newTablet);
+        if (numGroups == 1) {
+            UNIT_ASSERT_VALUES_EQUAL(beforeRecovery.GetState(), static_cast<ui32>(NHive::ETabletState::GroupAssignment));
+            for (const auto& channelInfo : beforeRecovery.GetTabletChannels()) {
+                UNIT_ASSERT_VALUES_EQUAL(channelInfo.HistorySize(), 0);
+            }
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(beforeRecovery.TabletChannelsSize(), 3);
+            for (const auto& channelInfo : beforeRecovery.GetTabletChannels()) {
+                UNIT_ASSERT_UNEQUAL(channelInfo.GetHistory(0).GetGroup(), groupId);
+            }
+        }
+        setDownAndRefresh(false);
+        MakeSureTabletIsUp(runtime, newTablet, 0);
+        checkAccounting(originalUnits + (numGroups == 1 ? 3 : 0));
+    }
+
+    Y_UNIT_TEST(TestBridgeStoragePoolAccountingAfterGroupDown) {
+        CheckStoragePoolAccountingAfterGroupDown(1, NKikimrBridge::BACKUP);
+    }
+
+    Y_UNIT_TEST(TestStoragePoolAccountingAfterLastGroupDown) {
+        CheckStoragePoolAccountingAfterGroupDown(1, NKikimrBridge::REGULAR);
+    }
+
+    Y_UNIT_TEST(TestStoragePoolAccountingAfterOneOfTwoGroupsDown) {
+        CheckStoragePoolAccountingAfterGroupDown(2, NKikimrBridge::BACKUP);
+    }
+
+    Y_UNIT_TEST(TestShrinkGroupStaysInactiveAfterGoingDown) {
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime, NKikimrBridge::BACKUP);
+        Setup(runtime, true, 5, nullptr, 1);
+        auto channel = GetChannelBind("def1");
+        channel.SetSize(1000);
+        TBridgeHiveTablets cluster(runtime, bridge, 1, TChannelsBindings(3, channel));
+        const auto tabletId = cluster.Tablets.front();
+        auto shrink = [&](ui32 newSize, ui64 version) {
+            auto request = std::make_unique<TEvHive::TEvShrinkStoragePool>();
+            request->Record.MutableSubDomain()->SetSchemeShard(TTestTxConfig::SchemeShard);
+            request->Record.MutableSubDomain()->SetPathId(1);
+            request->Record.SetStoragePool("def1");
+            request->Record.SetNewSize(newSize);
+            request->Record.SetVersion(version);
+            runtime.SendToPipe(cluster.HiveTablet, cluster.Sender, request.release(), 0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<TEvHive::TEvShrinkStoragePoolReply>(cluster.Sender);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), NKikimrProto::OK);
+            return response->Get()->Record.GetGroupsToRemove();
+        };
+        const auto selected = shrink(4, 1);
+        UNIT_ASSERT_VALUES_EQUAL(selected.size(), 1);
+        const auto groupId = selected[0];
+        const auto tablet = cluster.GetInfo(tabletId);
+        for (const auto& channelInfo : tablet.GetTabletChannels()) {
+            UNIT_ASSERT_UNEQUAL(channelInfo.GetHistory(0).GetGroup(), groupId);
+        }
+        cluster.SetGroupDown(groupId, true);
+        UNIT_ASSERT(shrink(4, 1).empty());
+        cluster.SetGroupDown(groupId, false);
+        auto forceGroup = [&] {
+            return cluster.Monitor(TStringBuilder() << "page=ReassignTablet&tablet=" << tabletId
+                << "&channel=1&forcedGroup=" << groupId, HTTP_METHOD_POST)["total"].GetIntegerSafe();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(forceGroup(), 0);
+        cluster.SetGroupDown(groupId, true);
+        RebootTablet(runtime, cluster.HiveTablet, cluster.Sender);
+        UNIT_ASSERT(shrink(4, 1).empty());
+        cluster.SetGroupDown(groupId, false);
+        UNIT_ASSERT_VALUES_EQUAL(forceGroup(), 0);
+        UNIT_ASSERT(shrink(5, 2).empty());
+        UNIT_ASSERT_VALUES_EQUAL(forceGroup(), 1);
+    }
+
+    void CheckBridgeForcedReassignAfterPoolMove(bool moveAllGroups) {
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime, NKikimrBridge::BACKUP);
+        Setup(runtime, true, 1, [](TAppPrepare& app) {
+            app.SetHiveStoragePoolFreshPeriod(TDuration::Hours(1).MilliSeconds());
+        });
+        TBridgeHiveTablets cluster(runtime, bridge, 2);
+        const auto tabletId = cluster.Tablets.front();
+        const auto sender = cluster.Sender;
+
+        const auto before = cluster.GetInfo(tabletId);
+        const auto oldGroup = static_cast<ui32>(before.GetTabletChannels(0).GetHistory(0).GetGroup());
+        const auto dataGroup = before.GetTabletChannels(2).GetHistory(0).GetGroup();
+
+        auto configure = [&](auto fill) {
+            auto request = MakeHolder<TEvBlobStorage::TEvControllerConfigRequest>();
+            fill(*request->Record.MutableRequest()->AddCommand());
+            runtime.SendToPipe(MakeBSControllerID(), sender, request.Release());
+            auto response = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerConfigResponse>(sender);
+            const auto& result = response->Get()->Record.GetResponse();
+            UNIT_ASSERT_C(result.GetSuccess(), result.ShortDebugString());
+            return result.GetStatus(0);
+        };
+        auto readPool = [&](const TString& name) {
+            return configure([&](auto& command) {
+                auto* read = command.MutableReadStoragePool();
+                read->SetBoxId(1);
+                read->AddName(name);
+            }).GetStoragePool(0);
+        };
+        auto pool = readPool("def1");
+        pool.SetNumGroups(2);
+        configure([&](auto& command) { command.MutableDefineStoragePool()->CopyFrom(pool); });
+        const auto groups = cluster.SelectGroups("def1");
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
+        const auto newGroup = groups[groups[0].GetGroupID() == oldGroup ? 1 : 0].GetGroupID();
+
+        const auto wrongPools = cluster.Monitor(TStringBuilder() << "page=ReassignTablet&tablet=" << tabletId
+            << "&channel=2,0&forcedGroup=" << dataGroup << "," << newGroup, HTTP_METHOD_POST);
+        UNIT_ASSERT_VALUES_EQUAL(wrongPools["total"].GetIntegerSafe(), 0);
+        const auto reassigned = cluster.Monitor(TStringBuilder() << "page=ReassignTablet&tablet=" << tabletId
+            << "&channel=0,2&forcedGroup=" << newGroup << "," << dataGroup, HTTP_METHOD_POST);
+        UNIT_ASSERT_VALUES_EQUAL(reassigned["total"].GetIntegerSafe(), 1);
+
+        RebootTablet(runtime, cluster.HiveTablet, sender);
+        const auto after = cluster.GetInfo(tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletChannels(0).GetHistory().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletChannels(0).GetHistory(1).GetGroup(), newGroup);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletChannels(2).GetHistory(1).GetGroup(), dataGroup);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletChannels(1).GetHistory().size(), 1);
+
+        const auto hiveActor = GetHiveActor(runtime, cluster.HiveTablet);
+        TBlockEvents<NHive::TEvPrivate::TEvRestartComplete> restart(runtime, [&](const auto& ev) {
+            return ev->Sender == hiveActor && ev->GetRecipientRewrite().Hint() == hiveActor.Hint()
+                && std::ranges::find(cluster.Tablets, ev->Get()->TabletId.first) != cluster.Tablets.end();
+        });
+        cluster.SendMonitor(TStringBuilder() << "page=ReassignTablet&tablet=all&type=" << ui32(TTabletTypes::Dummy)
+            << "&inflight=1&channel=0&forcedGroup=" << oldGroup, HTTP_METHOD_POST);
+        runtime.WaitFor("first tablet in forced batch", [&] { return !restart.empty(); });
+        restart.Stop();
+        const auto reassignActor = restart.front()->GetRecipientRewrite();
+        const auto pendingTablet = restart.front()->Get()->TabletId.first == tabletId ? cluster.Tablets.back() : tabletId;
+        const auto pendingChannel = cluster.GetInfo(pendingTablet).GetTabletChannels(0).SerializeAsString();
+        const auto origin = readPool("def1");
+        const auto target = readPool("def2");
+        configure([&](auto& command) {
+            auto* move = command.MutableMoveGroups();
+            move->SetBoxId(1);
+            move->SetOriginStoragePoolId(origin.GetStoragePoolId());
+            move->SetOriginStoragePoolGeneration(origin.GetItemConfigGeneration());
+            move->SetTargetStoragePoolId(target.GetStoragePoolId());
+            move->SetTargetStoragePoolGeneration(target.GetItemConfigGeneration());
+            if (!moveAllGroups) {
+                move->AddExplicitGroupId(oldGroup);
+            }
+        });
+        bool refreshReceived = false;
+        TBlockEvents<NHive::TEvPrivate::TEvProcessIncomingEvent> processIncoming(runtime, [&](const auto& ev) {
+            return refreshReceived && ev->Sender == hiveActor && ev->GetRecipientRewrite() == hiveActor;
+        });
+        auto refresh = runtime.AddObserver<TEvBlobStorage::TEvControllerSelectGroupsResult>([&](const auto& ev) {
+            if (ev->GetRecipientRewrite() == hiveActor && ev->Get()->Record.GetStatus() == NKikimrProto::OK) {
+                for (const auto& match : ev->Get()->Record.GetMatchingGroups()) {
+                    for (const auto& group : match.GetGroups()) {
+                        if (group.GetGroupID() == oldGroup && group.GetStoragePoolName() == "def2") {
+                            refreshReceived = true;
+                        }
+                    }
+                }
+            }
+        });
+        runtime.Send(new IEventHandle(hiveActor, sender, new NHive::TEvPrivate::TEvRefreshStorageInfo()));
+        runtime.WaitFor("Hive queues the pool refresh after the group move", [&] { return !processIncoming.empty(); },
+            TDuration::Minutes(1));
+
+        // Deliver the restart notification while Hive still has the refresh queued.
+        restart.Unblock();
+        TDispatchOptions restartDelivery;
+        restartDelivery.FinalEvents.emplace_back([&](const IEventHandle& ev) {
+            return ev.GetTypeRewrite() == NHive::TEvPrivate::EvRestartComplete && ev.Sender == hiveActor
+                && ev.GetRecipientRewrite() == reassignActor;
+        });
+        UNIT_ASSERT(runtime.DispatchEvents(restartDelivery, TDuration::Seconds(10)));
+        processIncoming.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(cluster.GrabMonitorResponse()["total"].GetIntegerSafe(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cluster.GetInfo(pendingTablet).GetTabletChannels(0).SerializeAsString(), pendingChannel);
+
+        runtime.Send(new IEventHandle(hiveActor, sender,
+            new TEvHive::TEvReassignTablet(tabletId, {0}, {oldGroup})));
+        const auto rejected = runtime.GrabEdgeEventRethrow<NHive::TEvPrivate::TEvRestartCancelled>(sender, TDuration::Seconds(10));
+        UNIT_ASSERT(rejected);
+        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->TabletId.first, tabletId);
+    }
+
+    Y_UNIT_TEST(TestBridgeForcedReassignAfterPoolExpansion) {
+        CheckBridgeForcedReassignAfterPoolMove(false);
+    }
+
+    Y_UNIT_TEST(TestBridgeForcedReassignAfterMovingAllGroups) {
+        CheckBridgeForcedReassignAfterPoolMove(true);
+    }
+
+    Y_UNIT_TEST(TestBridgeForcedReassignAfterStopAndAsyncReassign) {
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime, NKikimrBridge::BACKUP);
+        Setup(runtime, true, 2);
+        TBridgeHiveTablets cluster(runtime, bridge, 2);
+        const auto hiveActor = GetHiveActor(runtime, cluster.HiveTablet);
+        const auto stoppedId = cluster.Tablets.front();
+        const auto runningId = cluster.Tablets.back();
+        const auto group = cluster.GetInfo(runningId).GetTabletChannels(0).GetHistory(0).GetGroup();
+        TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> selection(runtime, [&](const auto& ev) {
+            return ev->Recipient != hiveActor;
+        });
+        cluster.SendMonitor(TStringBuilder() << "page=ReassignTablet&tablet=all&type=" << ui32(TTabletTypes::Dummy)
+            << "&channel=0&forcedGroup=" << group, HTTP_METHOD_POST);
+        runtime.WaitFor("forced group selection", [&] { return !selection.empty(); });
+
+        runtime.SendToPipe(cluster.HiveTablet, cluster.Sender, new TEvHive::TEvStopTablet(stoppedId, cluster.Sender));
+        auto stopped = runtime.GrabEdgeEventRethrow<TEvHive::TEvStopTabletResult>(cluster.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(stopped->Get()->Record.GetStatus(), NKikimrProto::OK);
+        const auto marked = cluster.Monitor(TStringBuilder() << "page=ReassignTablet&tablet=" << runningId
+            << "&channel=1&async=1", HTTP_METHOD_POST);
+        UNIT_ASSERT_VALUES_EQUAL(marked["total"].GetIntegerSafe(), 1);
+
+        selection.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(cluster.GrabMonitorResponse()["total"].GetIntegerSafe(), 1);
+        const auto stoppedInfo = cluster.GetInfo(stoppedId);
+        UNIT_ASSERT_VALUES_EQUAL(stoppedInfo.GetState(), static_cast<ui32>(NHive::ETabletState::Stopped));
+        UNIT_ASSERT_VALUES_EQUAL(stoppedInfo.GetTabletChannels(0).HistorySize(), 1);
+        const auto runningInfo = cluster.GetInfo(runningId);
+        UNIT_ASSERT_VALUES_EQUAL(runningInfo.GetTabletChannels(0).HistorySize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(runningInfo.GetTabletChannels(0).GetHistory(1).GetGroup(), group);
+        UNIT_ASSERT_VALUES_EQUAL(runningInfo.GetTabletChannels(1).HistorySize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(runningInfo.GetTabletChannels(2).HistorySize(), 1);
+    }
+
+    Y_UNIT_TEST(TestBridgeForcedReassignDuringBackupRegistration) {
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime);
+        Setup(runtime, true, 2);
+        TBridgeHiveTablets cluster(runtime, bridge, 3, TChannelsBindings(3, GetChannelBind("def1")));
+        const auto groups = cluster.SelectGroups("def1");
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
+        const auto hiveActor = GetHiveActor(runtime, cluster.HiveTablet);
+        ui32 selections = 0;
+        auto countSelections = runtime.AddObserver<TEvBlobStorage::TEvControllerSelectGroups>([&](const auto& ev) {
+            if (ev->Sender != hiveActor) {
+                ++selections;
+            }
+        });
+        TBlockEvents<NHive::TEvPrivate::TEvRestartComplete> restart(runtime);
+        cluster.SendMonitor(TStringBuilder() << "page=ReassignTablet&tablet=all&type=" << ui32(TTabletTypes::Dummy)
+            << "&inflight=1&channel=1,0&forcedGroup=" << groups[0].GetGroupID() << "," << groups[1].GetGroupID(), HTTP_METHOD_POST);
+        runtime.WaitFor("first ordinary reassignment", [&] { return !restart.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(selections, 0);
+        bridge.RegisterBackupPile();
+        restart.Stop().Unblock();
+
+        UNIT_ASSERT_VALUES_EQUAL(cluster.GrabMonitorResponse()["total"].GetIntegerSafe(), cluster.Tablets.size());
+        UNIT_ASSERT_VALUES_EQUAL(selections, 1);
+        for (const auto tabletId : cluster.Tablets) {
+            const auto info = cluster.GetInfo(tabletId);
+            UNIT_ASSERT_VALUES_EQUAL(info.GetTabletChannels(0).GetHistory(1).GetGroup(), groups[0].GetGroupID());
+            UNIT_ASSERT_VALUES_EQUAL(info.GetTabletChannels(1).GetHistory(1).GetGroup(), groups[1].GetGroupID());
+        }
+    }
+
+    Y_UNIT_TEST(TestBridgeForcedReassignQueuedBeforeBackupRegistration) {
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime);
+        Setup(runtime, true, 1);
+        TBridgeHiveTablets cluster(runtime, bridge, 2);
+        const auto hiveActor = GetHiveActor(runtime, cluster.HiveTablet);
+        const auto stoppedId = cluster.Tablets.front();
+        const auto runningId = cluster.Tablets.back();
+        const auto group = cluster.GetInfo(runningId).GetTabletChannels(0).GetHistory(0).GetGroup();
+        TBlockEvents<TEvHive::TEvReassignTablet> delivery(runtime, [&](const auto& ev) {
+            return ev->Recipient == hiveActor && ev->Get()->Record.ForcedGroupIDsSize();
+        });
+        cluster.SendMonitor(TStringBuilder() << "page=ReassignTablet&tablet=all&type=" << ui32(TTabletTypes::Dummy)
+            << "&inflight=2&channel=0&forcedGroup=" << group, HTTP_METHOD_POST);
+        runtime.WaitFor("two queued ordinary reassignments", [&] { return delivery.size() == 2; });
+
+        runtime.SendToPipe(cluster.HiveTablet, cluster.Sender, new TEvHive::TEvStopTablet(stoppedId, cluster.Sender));
+        auto stopped = runtime.GrabEdgeEventRethrow<TEvHive::TEvStopTabletResult>(cluster.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(stopped->Get()->Record.GetStatus(), NKikimrProto::OK);
+        bridge.RegisterBackupPile();
+        delivery.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(cluster.GrabMonitorResponse()["total"].GetIntegerSafe(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cluster.GetInfo(stoppedId).GetState(), static_cast<ui32>(NHive::ETabletState::Stopped));
+        UNIT_ASSERT_VALUES_EQUAL(cluster.GetInfo(runningId).GetTabletChannels(0).HistorySize(), 2);
+    }
+
+    Y_UNIT_TEST(TestBridgeForcedReassignDuringTabletHandoff) {
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime, NKikimrBridge::BACKUP);
+        Setup(runtime, true);
+        TBridgeHiveTablets cluster(runtime, bridge, 1);
+        const auto sender = cluster.Sender;
+        const auto tabletId = cluster.Tablets.front();
+        const auto dataGroup = cluster.GetInfo(tabletId).GetTabletChannels(2).GetHistory(0).GetGroup();
+        const auto owner = MakeTabletID(false, 1);
+        const TSubDomainKey tenantDomain(1'000'000, 52);
+        TVector<ui64> otherTablets;
+        for (ui64 index : {1, 2, 3}) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, index, TTabletTypes::Dummy,
+                TVector<TChannelBind>(3, GetChannelBind("def3")));
+            if (index == 3) {
+                create->Record.MutableObjectDomain()->CopyFrom(tenantDomain);
+                create->Record.AddAllowedDomains()->CopyFrom(TSubDomainKey(TTestTxConfig::SchemeShard, 1));
+            }
+            otherTablets.push_back(SendCreateTestTablet(runtime, cluster.HiveTablet, owner, std::move(create), 0, true));
+            MakeSureTabletIsUp(runtime, otherTablets.back(), 0);
+        }
+
+        auto balance = MakeHolder<TEvHive::TEvReassignTablet>(tabletId, TVector<ui32>{1}, TVector<ui32>{}, true);
+        balance->Record.SetReassignReason(NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_BALANCE);
+        runtime.SendToPipe(cluster.HiveTablet, sender, balance.Release(), 0, GetPipeConfigWithRetries());
+
+        const auto hiveActor = GetHiveActor(runtime, cluster.HiveTablet);
+        ui32 selections = 0;
+        auto countSelections = runtime.AddObserver<TEvBlobStorage::TEvControllerSelectGroups>([&](const auto& ev) {
+            if (ev->Sender != hiveActor) {
+                ++selections;
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GroupParametersSize(), 2);
+            }
+        });
+        TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> selection(runtime, [&](const auto& ev) {
+            return ev->Recipient != hiveActor;
+        });
+        cluster.SendMonitor(TStringBuilder() << "page=ReassignTablet&tablet=all&type=" << ui32(TTabletTypes::Dummy)
+            << "&inflight=1&channel=0&forcedGroup=" << dataGroup, HTTP_METHOD_POST);
+        runtime.WaitFor("forced group selection", [&] { return !selection.empty(); });
+        const auto reassignActor = selection.front()->Recipient;
+        TBlockEvents<NHive::TEvPrivate::TEvRestartComplete> restart(runtime, [&](const auto& ev) {
+            return ev->Recipient == reassignActor;
+        });
+        SendDeleteTestTablet(runtime, cluster.HiveTablet, MakeHolder<TEvHive::TEvDeleteTablet>(owner, 1, 0));
+        RebootTablet(runtime, otherTablets[1], runtime.AllocateEdgeActor());
+        MakeSureTabletIsUp(runtime, otherTablets[1], 0);
+
+        const auto migratingTablet = otherTablets[2];
+        const auto channelBefore = cluster.GetInfo(migratingTablet).GetTabletChannels(0).SerializeAsString();
+        const auto childHive = MakeTabletID(false, 2);
+        auto seize = MakeHolder<TEvHive::TEvSeizeTablets>();
+        seize->Record.SetNewOwnerID(childHive);
+        seize->Record.MutableFilterDomain()->CopyFrom(tenantDomain);
+        runtime.SendToPipe(cluster.HiveTablet, sender, seize.Release(), 0, GetPipeConfigWithRetries());
+        const auto seized = runtime.GrabEdgeEventRethrow<TEvHive::TEvSeizeTabletsReply>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(seized->Get()->Record.TabletsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(seized->Get()->Record.GetTablets(0).GetTabletID(), migratingTablet);
+
+        UNIT_ASSERT(restart.empty());
+        restart.Stop();
+        selection.Stop().Unblock();
+
+        const auto batch = cluster.GrabMonitorResponse();
+        UNIT_ASSERT_VALUES_EQUAL(selections, 1);
+        UNIT_ASSERT_VALUES_EQUAL(batch["total"].GetIntegerSafe(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cluster.GetInfo(migratingTablet).GetTabletChannels(0).SerializeAsString(), channelBefore);
+
+        const auto state = cluster.Monitor(TStringBuilder() << "page=TabletInfo&tablet=" << tabletId, HTTP_METHOD_GET);
+        UNIT_ASSERT_VALUES_EQUAL(state["ChannelProfileReassignReason"].GetStringSafe(), "HIVE_REASSIGN_REASON_BALANCE");
+        UNIT_ASSERT(state["ChannelProfileNewGroup"].GetStringSafe().EndsWith("010"));
+    }
+
+    Y_UNIT_TEST(TestBridgeForcedReassignWithoutBackupPile) {
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime);
+        Setup(runtime, true, 2);
+        const TChannelsBindings channels(3, GetChannelBind("def1"));
+        TBridgeHiveTablets cluster(runtime, bridge, 1, channels);
+        const auto tabletId = cluster.Tablets.front();
+        const auto groups = cluster.SelectGroups("def1");
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
+
+        const auto result = cluster.Monitor(TStringBuilder() << "page=ReassignTablet&tablet=" << tabletId
+            << "&channel=1,0&forcedGroup=" << groups[0].GetGroupID() << "," << groups[1].GetGroupID(), HTTP_METHOD_POST);
+        UNIT_ASSERT_VALUES_EQUAL(result["total"].GetIntegerSafe(), 1);
+        const auto after = cluster.GetInfo(tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletChannels(0).GetHistory(1).GetGroup(), groups[0].GetGroupID());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletChannels(1).GetHistory(1).GetGroup(), groups[1].GetGroupID());
+    }
+
+    void SetupBackupBlobDepotLocals(TTestBasicRuntime& runtime, const std::function<void(TAppPrepare&)>& configure = nullptr) {
+        Setup(runtime, false, 2, configure, 1);
+        for (ui32 nodeIndex = 0; nodeIndex < runtime.GetNodeCount(); ++nodeIndex) {
+            auto local = MakeDefaultLocalConfig();
+            local->TabletClassInfo[TTabletTypes::BlobDepot].SetupInfo = new TTabletSetupInfo(
+                &NBlobDepot::CreateBlobDepot, TMailboxType::Simple, 0, TMailboxType::Simple, 0);
+            CreateLocal(runtime, nodeIndex, std::move(local));
+        }
+    }
+
+    TTestActorRuntimeBase::TEventObserverHolder MarkBackupPileGroup(TTestBasicRuntime& runtime, const ui32& groupId) {
+        // Supply the backup-pile tag on the controller's physical group.
+        return runtime.AddObserver<TEvBlobStorage::TEvControllerSelectGroupsResult>([&groupId](const auto& ev) {
+            for (auto& match : *ev->Get()->Record.MutableMatchingGroups()) {
+                for (auto& group : *match.MutableGroups()) {
+                    if (group.GetGroupID() == groupId) {
+                        TBridgePileId::FromPileIndex(1).CopyToProto(
+                            &group, &NKikimrBlobStorage::TGroupMetrics::TGroupParameters::SetBackupPileId);
+                    }
+                }
+            }
+        });
+    }
+
+    ui64 CreateBackupBlobDepot(TBridgeHiveTablets& hive, ui64 ownerIdx, ui64 pileGeneration, bool waitForResult,
+            NKikimrProto::EReplyStatus expectedStatus = NKikimrProto::OK) {
+        const ui64 owner = MakeBSControllerID();
+        auto create = MakeHolder<TEvHive::TEvCreateTablet>(
+            owner, ownerIdx, TTabletTypes::BlobDepot, TChannelsBindings(3, GetChannelBind("def1")));
+        TBridgePileId::FromPileIndex(1).CopyToProto(&create->Record, &NKikimrHive::TEvCreateTablet::SetBackupPileId);
+        create->Record.SetBackupPileAddedGeneration(pileGeneration);
+        return SendCreateTestTablet(hive.Runtime, hive.HiveTablet, owner, std::move(create), 0, waitForResult, expectedStatus);
+    }
+
+    Y_UNIT_TEST(TestBridgeBackupBlobDepotPlacement) {
+        constexpr ui64 pileGeneration = 11;
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime, NKikimrBridge::BACKUP, pileGeneration);
+        SetupBackupBlobDepotLocals(runtime);
+        TBridgeHiveTablets hive(runtime, bridge, 0);
+        const auto groups = hive.SelectGroups("def1");
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
+        const ui32 primaryGroup = groups[0].GetGroupID();
+        const ui32 backupGroup = groups[1].GetGroupID();
+        auto markBackup = MarkBackupPileGroup(runtime, backupGroup);
+
+        CreateBackupBlobDepot(hive, 1, pileGeneration - 1, false, NKikimrProto::NOTREADY);
+        const ui64 backupTablet = CreateBackupBlobDepot(hive, 1, pileGeneration, true);
+
+        const ui64 owner = MakeTabletID(false, 1);
+        const ui64 primaryTablet = SendCreateTestTablet(runtime, hive.HiveTablet, owner,
+            MakeHolder<TEvHive::TEvCreateTablet>(
+                owner, 1, TTabletTypes::Dummy, TChannelsBindings(3, GetChannelBind("def1"))), 0, true);
+
+        auto checkPlacement = [&](ui64 tabletId, ui32 nodeIndex, ui32 groupId) {
+            MakeSureTabletIsUp(runtime, tabletId, 0);
+            UNIT_ASSERT_VALUES_EQUAL(ResolveTablet(runtime, tabletId, 0).NodeId(), runtime.GetNodeId(nodeIndex));
+            const auto info = hive.GetInfo(tabletId);
+            UNIT_ASSERT_VALUES_EQUAL(info.GetNodeID(), runtime.GetNodeId(nodeIndex));
+            UNIT_ASSERT_VALUES_EQUAL(info.TabletChannelsSize(), 3);
+            for (const auto& channel : info.GetTabletChannels()) {
+                UNIT_ASSERT_VALUES_EQUAL(channel.HistorySize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(channel.GetHistory(0).GetGroup(), groupId);
+            }
+            return info.GetGeneration();
+        };
+        auto forceGroup = [&](ui64 tabletId, ui32 groupId) {
+            const auto response = hive.Monitor(TStringBuilder() << "page=ReassignTablet&tablet=" << tabletId
+                << "&channel=1&forcedGroup=" << groupId, HTTP_METHOD_POST);
+            return response["total"].GetIntegerSafe();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(forceGroup(backupTablet, primaryGroup), 0);
+        UNIT_ASSERT_VALUES_EQUAL(forceGroup(primaryTablet, backupGroup), 0);
+        checkPlacement(primaryTablet, 0, primaryGroup);
+        const ui32 backupTabletGeneration = checkPlacement(backupTablet, 1, backupGroup);
+
+        RebootTablet(runtime, hive.HiveTablet, hive.Sender);
+        checkPlacement(primaryTablet, 0, primaryGroup);
+        RebootTablet(runtime, backupTablet, hive.Sender);
+        UNIT_ASSERT_GT(checkPlacement(backupTablet, 1, backupGroup), backupTabletGeneration);
+
+        UNIT_ASSERT_VALUES_EQUAL(forceGroup(backupTablet, backupGroup), 1);
+        const auto info = hive.GetInfo(backupTablet);
+        const auto& channel = info.GetTabletChannels(1);
+        UNIT_ASSERT(!channel.GetHistory().empty());
+        UNIT_ASSERT_VALUES_EQUAL(channel.GetHistory(channel.HistorySize() - 1).GetGroup(), backupGroup);
+    }
+
+    Y_UNIT_TEST(TestBridgeBackupBlobDepotReusesPoolAfterPileReprovisioning) {
+        constexpr ui64 initialPileGeneration = 11;
+        constexpr ui64 replacementPileGeneration = 15;
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime, NKikimrBridge::BACKUP, initialPileGeneration);
+        SetupBackupBlobDepotLocals(runtime, [](TAppPrepare& app) {
+            app.SetHiveStoragePoolFreshPeriod(TDuration::Hours(1).MilliSeconds());
+        });
+        TBridgeHiveTablets hive(runtime, bridge, 0);
+        const auto hiveActor = GetHiveActor(runtime, hive.HiveTablet);
+        const auto groups = hive.SelectGroups("def1");
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
+        const ui32 originalGroup = groups[0].GetGroupID();
+        const ui32 replacementGroup = groups[1].GetGroupID();
+
+        auto checkGroup = [&](ui64 tabletId, ui32 groupId) {
+            const auto info = hive.GetInfo(tabletId);
+            UNIT_ASSERT_VALUES_EQUAL(info.GetNodeID(), runtime.GetNodeId(1));
+            UNIT_ASSERT_VALUES_EQUAL(info.TabletChannelsSize(), 3);
+            for (const auto& channel : info.GetTabletChannels()) {
+                UNIT_ASSERT_VALUES_EQUAL(channel.HistorySize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(channel.GetHistory(0).GetGroup(), groupId);
+            }
+        };
+
+        auto markOriginal = MarkBackupPileGroup(runtime, originalGroup);
+        checkGroup(CreateBackupBlobDepot(hive, 1, initialPileGeneration, true), originalGroup);
+
+        bool capture = true;
+        TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> oldSelection(runtime, [&](const auto& ev) {
+            return capture && ev->Recipient == hiveActor;
+        });
+        runtime.Send(new IEventHandle(hiveActor, hive.Sender, new NHive::TEvPrivate::TEvRefreshStorageInfo()));
+        runtime.WaitFor("refresh from before the backup pile was reprovisioned", [&] { return !oldSelection.empty(); });
+        capture = false;
+        markOriginal.Remove();
+
+        auto markReplacement = MarkBackupPileGroup(runtime, replacementGroup);
+        bridge.SetPileAddedGeneration(1, replacementPileGeneration);
+        checkGroup(CreateBackupBlobDepot(hive, 2, replacementPileGeneration, true), replacementGroup);
+        markReplacement.Remove();
+
+        oldSelection.Stop().Unblock();
+        checkGroup(CreateBackupBlobDepot(hive, 3, replacementPileGeneration, true), replacementGroup);
+        UNIT_ASSERT_VALUES_EQUAL(GetHiveActor(runtime, hive.HiveTablet), hiveActor);
+    }
+
+    Y_UNIT_TEST(TestBridgeBackupBlobDepotPendingAssignmentAfterPileReuse) {
+        constexpr ui64 initialPileGeneration = 11;
+        constexpr ui64 replacementPileGeneration = 15;
+        TTestBasicRuntime runtime(2, false);
+        TDummyBridge bridge(runtime, NKikimrBridge::BACKUP, initialPileGeneration);
+        SetupBackupBlobDepotLocals(runtime);
+        TBridgeHiveTablets hive(runtime, bridge, 0);
+        const auto groups = hive.SelectGroups("def1");
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
+        ui32 backupGroup = groups[0].GetGroupID();
+        auto markBackup = MarkBackupPileGroup(runtime, backupGroup);
+
+        const auto originalHive = GetHiveActor(runtime, hive.HiveTablet);
+        TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> groupSelection(runtime);
+        const ui64 tabletId = CreateBackupBlobDepot(hive, 1, initialPileGeneration, false);
+        runtime.WaitFor("initial group selection", [&] { return !groupSelection.empty(); });
+        const auto pending = hive.GetInfo(tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(pending.GetState(), static_cast<ui32>(NHive::ETabletState::GroupAssignment));
+        UNIT_ASSERT_VALUES_EQUAL(pending.TabletChannelsSize(), 0);
+
+        TBlockEvents<TEvTablet::TEvBoot> boot(runtime, [&](const auto& ev) {
+            return ev->Get()->TabletID == hive.HiveTablet;
+        });
+        ForwardToTablet(runtime, hive.HiveTablet, hive.Sender, new TEvents::TEvPoisonPill(), 0);
+        runtime.WaitFor("replacement Hive boot", [&] { return !boot.empty(); });
+        groupSelection.clear();
+        bridge.Unsubscribe(originalHive);
+        bridge.SetPileAddedGeneration(1, replacementPileGeneration);
+        backupGroup = groups[1].GetGroupID();
+        boot.Stop().Unblock();
+        InvalidateTabletResolverCache(runtime, hive.HiveTablet, 0);
+        const auto replacementHive = GetHiveActor(runtime, hive.HiveTablet);
+        UNIT_ASSERT_UNEQUAL(replacementHive, originalHive);
+
+        runtime.WaitFor("group selection from the replacement Hive", [&] { return !groupSelection.empty(); });
+        TDispatchOptions assignment;
+        assignment.FinalEvents.emplace_back([&](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == NHive::TEvPrivate::TEvRestartCancelled::EventType
+                && ev.Sender == replacementHive && ev.Get<NHive::TEvPrivate::TEvRestartCancelled>()->TabletId.first == tabletId;
+        });
+        groupSelection.Stop().Unblock();
+        UNIT_ASSERT_C(runtime.DispatchEvents(assignment, TDuration::Seconds(10)), "Hive did not cancel the stale tablet's assignment");
+        const auto after = hive.GetInfo(tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(after.TabletChannelsSize(), 3);
+        for (const auto& channel : after.GetTabletChannels()) {
+            UNIT_ASSERT_VALUES_EQUAL(channel.HistorySize(), 0);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(after.GetNodeID(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetState(), static_cast<ui32>(NHive::ETabletState::GroupAssignment));
+
+        const ui64 replacement = CreateBackupBlobDepot(hive, 2, replacementPileGeneration, true);
+        const auto replacementInfo = hive.GetInfo(replacement);
+        UNIT_ASSERT_VALUES_EQUAL(replacementInfo.GetNodeID(), runtime.GetNodeId(1));
+        UNIT_ASSERT_VALUES_EQUAL(replacementInfo.TabletChannelsSize(), 3);
+        for (const auto& channel : replacementInfo.GetTabletChannels()) {
+            UNIT_ASSERT_VALUES_EQUAL(channel.HistorySize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(channel.GetHistory(0).GetGroup(), backupGroup);
+        }
+    }
 
     Y_UNIT_TEST(TestBridgeCreateTablet) {
         TTestBasicRuntime runtime(2, false);
@@ -10476,14 +13572,19 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         const ui64 HiveTablet = MakeDefaultHiveID();
         const ui64 OwnerTablet = MakeTabletID(false, 1);
         TActorId Sender;
+        NKikimrConfig::THiveConfig HiveConfig;
 
-        explicit TBridgeDrainTest(ui32 nodes = 2)
+        explicit TBridgeDrainTest(ui32 nodes = 2, std::function<void(NKikimrConfig::THiveConfig&)> configure = {})
             : Runtime(nodes, false)
             , Bridge(Runtime)
         {
-            Setup(Runtime, true, 2, [](TAppPrepare& app) {
+            Setup(Runtime, true, 2, [&](TAppPrepare& app) {
                 app.HiveConfig.SetDrainInflight(1);
                 app.HiveConfig.SetEnableFastTabletMove(true);
+                if (configure) {
+                    configure(app.HiveConfig);
+                }
+                HiveConfig = app.HiveConfig;
             });
             Sender = Runtime.AllocateEdgeActor(0);
             CreateTestBootstrapper(Runtime, CreateTestTabletInfo(HiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
@@ -10528,7 +13629,106 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return info.GetNodeID() && (info.GetNodeID() - Runtime.GetNodeId(0)) % 2 == pile &&
                 info.GetVolatileState() == NKikimrHive::TABLET_VOLATILE_STATE_RUNNING;
         }
+
+        // nodes with odd indexes are in pile 1: keeping pile 0 down makes hive use pile 1 when the placement allows it
+        ui64 CreateTabletInPile1(ui64 index = 0) {
+            SetDown(0, true);
+            const ui64 tabletId = CreateTablet(index);
+            SetDown(0, false);
+            UNIT_ASSERT(IsRunningInPile(tabletId, 1));
+            return tabletId;
+        }
     };
+
+    NActorsProto::TRemoteHttpInfo MakeMoveTabletRequest(ui64 tabletId, ui32 nodeId) {
+        NActorsProto::TRemoteHttpInfo request;
+        request.SetMethod(HTTP_METHOD_POST);
+        request.SetPath("/app");
+        const std::pair<TString, TString> params[] = {
+            {"page", "MoveTablet"}, {"tablet", ToString(tabletId)}, {"node", ToString(nodeId)}, {"wait", "0"},
+        };
+        for (const auto& [key, value] : params) {
+            auto* param = request.AddQueryParams();
+            param->SetKey(key);
+            param->SetValue(value);
+        }
+        return request;
+    }
+
+    void SetAllSynchronizedPiles(NKikimrConfig::THiveConfig& config) {
+        config.SetBridgeTabletPlacement(NKikimrConfig::THiveConfig::ALL_SYNCHRONIZED_PILES);
+    }
+
+    Y_UNIT_TEST(TestBridgeAllSynchronizedPilesPlacement) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tabletId = test.CreateTabletInPile1();
+        test.Runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT_C(test.IsRunningInPile(tabletId, 1), "tablet was moved away from a synchronized pile");
+        UNIT_ASSERT(!IsPileDrainPersisted(test.Runtime, test.HiveTablet, test.Sender, 1));
+    }
+
+    Y_UNIT_TEST(TestBridgePrimaryPileOnlyPlacement) {
+        TBridgeDrainTest test;
+        test.SetDown(0, true);
+        const ui64 tabletId = test.CreateTablet(0, false);
+        test.Runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT_C(!test.IsRunningInPile(tabletId, 1), "tablet started outside of the primary pile");
+        test.SetDown(0, false);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return test.IsRunningInPile(tabletId, 0); }),
+            "tablet did not start in the primary pile");
+    }
+
+    Y_UNIT_TEST(TestBridgeAllSynchronizedPilesLeavesNonSynchronizedPile) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tabletId = test.CreateTabletInPile1();
+        test.Bridge.SetPileState(1, NKikimrBridge::TClusterState::SUSPENDED);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] {
+            return test.IsRunningInPile(tabletId, 0) && !IsPileDrainPersisted(test.Runtime, test.HiveTablet, test.Sender, 1);
+        }), "tablet was not moved away from the pile that stopped being synchronized");
+    }
+
+    Y_UNIT_TEST(TestBridgeSwitchBackToPrimaryPileOnly) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tabletId = test.CreateTabletInPile1();
+        auto config = test.HiveConfig;
+        config.SetBridgeTabletPlacement(NKikimrConfig::THiveConfig::PRIMARY_PILE_ONLY);
+        ApplyHiveConfig(test.Runtime, test.HiveTablet, test.Sender, config);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] {
+            return test.IsRunningInPile(tabletId, 0) && !IsPileDrainPersisted(test.Runtime, test.HiveTablet, test.Sender, 1);
+        }), "tablet was not moved to the primary pile after switching back to PRIMARY_PILE_ONLY");
+    }
+
+    Y_UNIT_TEST(TestBridgeSwitchBackToPrimaryPileOnlyViaUi) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tabletId = test.CreateTabletInPile1();
+        NActorsProto::TRemoteHttpInfo request;
+        request.SetMethod(HTTP_METHOD_POST);
+        request.SetPath("/app");
+        auto addParam = [&](const TString& key, const TString& value) {
+            auto* param = request.AddQueryParams();
+            param->SetKey(key);
+            param->SetValue(value);
+        };
+        addParam("page", "Settings");
+        addParam("BridgeTabletPlacement", ToString(static_cast<int>(NKikimrConfig::THiveConfig::PRIMARY_PILE_ONLY)));
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, new NMon::TEvRemoteHttpInfo(std::move(request)), 0, GetPipeConfigWithRetries());
+        TAutoPtr<IEventHandle> handle;
+        test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(handle);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] {
+            return test.IsRunningInPile(tabletId, 0) && !IsPileDrainPersisted(test.Runtime, test.HiveTablet, test.Sender, 1);
+        }), "tablet was not moved to the primary pile after switching back to PRIMARY_PILE_ONLY in the UI");
+    }
+
+    Y_UNIT_TEST(TestBridgePromotionWithAllSynchronizedPiles) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tabletId = test.CreateTablet();
+        UNIT_ASSERT(test.IsRunningInPile(tabletId, 0) || test.IsRunningInPile(tabletId, 1));
+        const ui32 pile = test.IsRunningInPile(tabletId, 0) ? 0 : 1;
+        test.Bridge.Promote(1);
+        test.Runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT_C(test.IsRunningInPile(tabletId, pile), "tablet was moved although both piles are synchronized");
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return !test.DrainPending(); }), "old primary pile drain did not finish");
+    }
 
     Y_UNIT_TEST(TestMoveAfterLateStartingStatus) {
         TTestBasicRuntime runtime(2, false);
@@ -10570,22 +13770,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TBlockEvents<NHive::TEvPrivate::TEvProcessBootQueue> blockBootQueue(runtime, [&](const auto& ev) {
             return ev->GetRecipientRewrite() == hiveActor;
         });
-        NActorsProto::TRemoteHttpInfo request;
-        request.SetMethod(HTTP_METHOD_POST);
-        request.SetPath("/app");
-        auto* page = request.AddQueryParams();
-        page->SetKey("page");
-        page->SetValue("MoveTablet");
-        auto* tablet = request.AddQueryParams();
-        tablet->SetKey("tablet");
-        tablet->SetValue(ToString(tabletId));
-        auto* node = request.AddQueryParams();
-        node->SetKey("node");
-        node->SetValue(ToString(targetNodeId));
-        auto* wait = request.AddQueryParams();
-        wait->SetKey("wait");
-        wait->SetValue("0");
-        runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(request)), 0, GetPipeConfigWithRetries());
+        runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(MakeMoveTabletRequest(tabletId, targetNodeId)),
+            0, GetPipeConfigWithRetries());
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(handle);
         UNIT_ASSERT_C(WaitUntil(runtime, [&] {
@@ -10612,6 +13798,157 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 info.GetGeneration() == generation + 1;
         }), "the old boot success cancelled the move to the target node");
         UNIT_ASSERT_VALUES_EQUAL(GetSimpleCounter(runtime, hiveTablet, NHive::COUNTER_TABLETS_STARTING), 0);
+    }
+
+    struct TBootDeliveryTest {
+        TTestBasicRuntime Runtime{1, false};
+        const ui64 HiveTablet = MakeDefaultHiveID();
+        TBlockEvents<TEvLocal::TEvBootTablet> Boots;
+        TActorId HiveActor;
+        TActorId Sender;
+        ui64 TabletId;
+
+        explicit TBootDeliveryTest(bool withFollower = false)
+            : Boots(Runtime, [this](const auto& ev) {
+                return ev->Get()->Record.GetInfo().GetTabletID() != HiveTablet;
+            })
+        {
+            Setup(Runtime, true);
+            Sender = Runtime.AllocateEdgeActor(0);
+            CreateTestBootstrapper(Runtime, CreateTestTabletInfo(HiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+            MakeSureTabletIsUp(Runtime, HiveTablet, 0);
+            HiveActor = GetHiveActor(Runtime, HiveTablet);
+            Runtime.EnableScheduleForActor(HiveActor);
+
+            const ui64 ownerTablet = MakeTabletID(false, 1);
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(ownerTablet, 0, TTabletTypes::Dummy, BINDED_CHANNELS);
+            create->Record.SetBalancerPolicy(NKikimrHive::POLICY_IGNORE);
+            if (withFollower) {
+                auto* group = create->Record.AddFollowerGroups();
+                group->SetFollowerCount(1);
+                group->SetLocalNodeOnly(true);
+            }
+            TabletId = SendCreateTestTablet(Runtime, HiveTablet, ownerTablet, std::move(create), 0, false);
+        }
+
+        void WaitForBoot() {
+            Runtime.WaitFor("tablet boot", [&] { return !Boots.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(Boots.size(), 1);
+        }
+
+        TEvLocal::TEvBootTablet::TPtr TakeBoot() {
+            WaitForBoot();
+            auto boot = std::move(Boots.front());
+            Boots.pop_front();
+            return boot;
+        }
+
+        void SendUndelivered(TEvLocal::TEvBootTablet::TPtr boot) {
+            auto failure = IEventHandle::ForwardOnNondelivery(
+                std::unique_ptr<IEventHandle>(boot.Release()), TEvents::TEvUndelivered::ReasonActorUnknown);
+            UNIT_ASSERT(failure);
+            Runtime.Send(failure.release());
+        }
+
+        void SendMove(ui32 node) {
+            Runtime.Send(HiveActor, Sender, new NMon::TEvRemoteHttpInfo(MakeMoveTabletRequest(TabletId, node)));
+        }
+
+        void WaitForMove() {
+            UNIT_ASSERT(Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(Sender, TDuration::Seconds(30)));
+        }
+
+        void WaitForTransactions() {
+            Runtime.Send(HiveActor, Sender, new TEvHive::TEvSetDown(Max<ui32>(), false));
+            const auto reply = Runtime.GrabEdgeEventRethrow<TEvHive::TEvSetDownReply>(Sender, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrProto::OK);
+        }
+
+        auto TabletInfo() {
+            return GetHiveTabletInfo(Runtime, HiveTablet, TabletId, Sender);
+        }
+    };
+
+    Y_UNIT_TEST(TestStaleBootUndeliveredOnSameLocal) {
+        TBootDeliveryTest test;
+        auto firstBoot = test.TakeBoot();
+        const TActorId local = firstBoot->GetRecipientRewrite();
+        const ui32 firstGeneration = firstBoot->Get()->Record.GetSuggestedGeneration();
+
+        test.SendMove(local.NodeId());
+        test.WaitForMove();
+        test.WaitForBoot();
+        UNIT_ASSERT_VALUES_EQUAL(test.Boots.front()->GetRecipientRewrite(), local);
+        const ui32 secondGeneration = test.Boots.front()->Get()->Record.GetSuggestedGeneration();
+        UNIT_ASSERT_VALUES_EQUAL(secondGeneration, firstGeneration + 1);
+
+        test.SendUndelivered(std::move(firstBoot));
+        test.WaitForTransactions();
+        const auto current = test.TabletInfo();
+        UNIT_ASSERT_VALUES_EQUAL(ui32(current.GetVolatileState()), ui32(NKikimrHive::TABLET_VOLATILE_STATE_STARTING));
+        UNIT_ASSERT_VALUES_EQUAL(current.GetGeneration(), secondGeneration);
+
+        test.SendUndelivered(test.TakeBoot());
+        test.WaitForBoot();
+        UNIT_ASSERT_VALUES_EQUAL(test.Boots.front()->GetRecipientRewrite(), local);
+        UNIT_ASSERT_VALUES_EQUAL(test.Boots.front()->Get()->Record.GetSuggestedGeneration(), secondGeneration + 1);
+        test.Boots.Stop().Unblock();
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] {
+            return test.TabletInfo().GetVolatileState() == NKikimrHive::TABLET_VOLATILE_STATE_RUNNING;
+        }), "the retry did not complete");
+    }
+
+    Y_UNIT_TEST(TestQueuedBootRestartAfterMove) {
+        TBootDeliveryTest test;
+        auto boot = test.TakeBoot();
+        const ui32 node = boot->GetRecipientRewrite().NodeId();
+        test.WaitForTransactions();
+        TBlockEvents<NHive::TEvPrivate::TEvProcessBootQueue> bootQueue(test.Runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == test.HiveActor;
+        });
+
+        // Hive queues the delivery failure. The monitoring transaction runs directly and queues its move first.
+        test.SendUndelivered(std::move(boot));
+        test.SendMove(node);
+        test.WaitForMove();
+        test.WaitForTransactions();
+
+        UNIT_ASSERT_VALUES_EQUAL(ui32(test.TabletInfo().GetVolatileState()), ui32(NKikimrHive::TABLET_VOLATILE_STATE_BOOTING));
+        UNIT_ASSERT_VALUES_EQUAL(GetSimpleCounter(test.Runtime, test.HiveTablet, NHive::COUNTER_BOOTQUEUE_SIZE), 1);
+    }
+
+    Y_UNIT_TEST(TestFollowerBootUndelivered) {
+        TBootDeliveryTest test(/* withFollower */ true);
+        test.WaitForBoot();
+        const auto& leaderBoot = test.Boots.front()->Get()->Record;
+        UNIT_ASSERT_EQUAL(leaderBoot.GetBootMode(), NKikimrLocal::BOOT_MODE_LEADER);
+        const ui32 leaderGeneration = leaderBoot.GetSuggestedGeneration();
+        test.Boots.Unblock(1);
+
+        auto boot = test.TakeBoot();
+        UNIT_ASSERT_EQUAL(boot->Get()->Record.GetBootMode(), NKikimrLocal::BOOT_MODE_FOLLOWER);
+        const ui32 followerId = boot->Get()->Record.GetFollowerId();
+        UNIT_ASSERT(followerId != 0);
+
+        test.SendUndelivered(std::move(boot));
+        test.WaitForBoot();
+        const auto& retry = test.Boots.front()->Get()->Record;
+        UNIT_ASSERT_EQUAL(retry.GetBootMode(), NKikimrLocal::BOOT_MODE_FOLLOWER);
+        UNIT_ASSERT_VALUES_EQUAL(retry.GetFollowerId(), followerId);
+        test.Boots.Stop().Unblock();
+
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] {
+            test.Runtime.SendToPipe(test.HiveTablet, test.Sender, new TEvHive::TEvRequestHiveInfo(test.TabletId, true));
+            TAutoPtr<IEventHandle> handle;
+            const auto& info = test.Runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle)->Record;
+            UNIT_ASSERT_VALUES_EQUAL(info.TabletsSize(), 2);
+            const auto& leader = info.GetTablets(0);
+            UNIT_ASSERT_VALUES_EQUAL(leader.GetGeneration(), leaderGeneration);
+            UNIT_ASSERT_EQUAL(leader.GetVolatileState(), NKikimrHive::TABLET_VOLATILE_STATE_RUNNING);
+            const auto& follower = info.GetTablets(1);
+            UNIT_ASSERT_VALUES_EQUAL(follower.GetFollowerID(), followerId);
+            return follower.GetVolatileState() == NKikimrHive::TABLET_VOLATILE_STATE_RUNNING;
+        }), "the follower retry did not complete");
     }
 
     Y_UNIT_TEST(TestBridgeDrainAfterLateStartingStatus) {
@@ -10642,7 +13979,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(GetSimpleCounter(runtime, test.HiveTablet, NHive::COUNTER_TABLETS_STARTING), 0);
     }
 
-    Y_UNIT_TEST(TestBridgePileDrainResumesOnPileUpdateAfterNodeBecomesUp) {
+    Y_UNIT_TEST(TestBridgePileDrainResumesWhenNodeBecomesUp) {
         TBridgeDrainTest test;
         const ui64 tabletId = test.CreateTablet();
         TBlockEvents<TEvLocal::TEvStatus> blockNodeStatus(test.Runtime);
@@ -10653,14 +13990,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT(test.IsRunningInPile(tabletId, 0));
         UNIT_ASSERT(test.DrainPending());
 
+        // node statuses stay blocked: bringing the target Up is enough for the drain to resume
         test.SetDown(1, false);
-        test.Runtime.SimulateSleep(TDuration::Seconds(10));
-        UNIT_ASSERT_C(test.IsRunningInPile(tabletId, 0), "pile drain resumed without a new node status or pile update");
-        UNIT_ASSERT(test.DrainPending());
-
-        test.Bridge.SetPileState(1, NKikimrBridge::TClusterState::SYNCHRONIZED);
         UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return test.IsRunningInPile(tabletId, 1) && !test.DrainPending(); }),
-            "pile drain did not resume on a pile update after its target became Up");
+            "pile drain did not resume after its target became Up");
     }
 
     Y_UNIT_TEST(TestBridgePileDrainResumesOnPileUpdateAfterResourcesBecomeAvailable) {
@@ -10766,6 +14099,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         BeforeDisconnect,
         DisconnectBeforeResync,
         DisconnectWithDeadNodes,
+        DisconnectWithoutTransport,
+        PersistedDisconnectWithoutTransport,
         PromotionBeforeNodesAlive,
         PromotionNoUsableNode,
         DuringDrain,
@@ -10870,6 +14205,146 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         UNIT_ASSERT_VALUES_EQUAL(tabletsInPile(getDistribution(), 0), NUM_TABLETS);
 
+        if (scenario == EBridgeDrainScenario::DisconnectWithoutTransport ||
+            scenario == EBridgeDrainScenario::PersistedDisconnectWithoutTransport) {
+            auto oldPileNode = [&](ui32 nodeId) {
+                return nodeId >= ui32(nodeBase) && nodeId < nodeBase + numNodes && (nodeId - nodeBase) % 2 == 0;
+            };
+            auto fromOldPile = [&](const auto& ev) { return oldPileNode(ev->Sender.NodeId()); };
+
+            // Keep real reports of the old placement for a late resync after recovery.
+            std::vector<std::pair<TActorId, NKikimrLocal::TEvSyncTablets>> oldReports;
+            auto capture = runtime.AddObserver<TEvLocal::TEvSyncTablets>([&](auto& ev) {
+                if (fromOldPile(ev) && ev->Get()->Record.OnlineTabletsSize() > 0) {
+                    oldReports.emplace_back(ev->Sender, ev->Get()->Record);
+                }
+            });
+            restartHive(numNodes);
+            capture.Remove();
+            std::unordered_set<ui64> reportedTablets;
+            for (const auto& [_, report] : oldReports) {
+                for (const auto& tablet : report.GetOnlineTablets()) {
+                    if (std::find(tablets.begin(), tablets.end(), tablet.GetTabletId()) != tablets.end()) {
+                        reportedTablets.insert(tablet.GetTabletId());
+                    }
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(reportedTablets.size(), NUM_TABLETS);
+
+            // Suppress old-pile traffic through the end of this scenario;
+            // queued events are deliberately discarded. Only the captured
+            // oldReports are replayed explicitly as late resyncs below.
+            TBlockEvents<TEvLocal::TEvPing> oldPings(runtime, [&](const auto& ev) {
+                return oldPileNode(ev->GetRecipientRewrite().NodeId());
+            });
+            TBlockEvents<TEvLocal::TEvRegisterNode> oldRegistrations(runtime, fromOldPile);
+            TBlockEvents<TEvLocal::TEvSyncTablets> oldSync(runtime, fromOldPile);
+            TBlockEvents<TEvLocal::TEvStatus> oldStatus(runtime, fromOldPile);
+            TBlockEvents<TEvLocal::TEvTabletStatus> oldTabletStatus(runtime, fromOldPile);
+            TBlockEvents<TEvInterconnect::TEvNodeDisconnected> oldDisconnects(runtime, [&](const auto& ev) {
+                return oldPileNode(ev->Get()->NodeId);
+            });
+            TBlockEvents<TEvents::TEvUndelivered> oldUndelivered(runtime, [&](const auto& ev) {
+                return ev->Get()->SourceType == TEvLocal::EvPing && oldPileNode(ev->Sender.NodeId());
+            });
+
+            std::unique_ptr<TBlockEvents<NHive::TEvPrivate::TEvProcessBootQueue>> oldBootQueue;
+            if (scenario == EBridgeDrainScenario::PersistedDisconnectWithoutTransport) {
+                const TActorId previousHive = hiveActor;
+                oldBootQueue = std::make_unique<TBlockEvents<NHive::TEvPrivate::TEvProcessBootQueue>>(
+                    runtime, [previousHive](const auto& ev) { return ev->GetRecipientRewrite() == previousHive; });
+                bridge.Disconnect(0);
+                UNIT_ASSERT_C(waitUntil([&] {
+                    if (oldBootQueue->empty()) {
+                        return false;
+                    }
+                    for (ui64 tablet : tablets) {
+                        const auto info = GetHiveTabletInfo(runtime, hiveTablet, tablet, senderA);
+                        if (info.GetNodeID() != 0 || info.GetVolatileState() != NKikimrHive::TABLET_VOLATILE_STATE_BOOTING) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }), "disconnected pile did not queue its tablets for a new placement");
+                // Replies from these later committing transactions establish a durable
+                // boundary after the pile-state update, while the boot queue is held.
+                setDown(1, true);
+                setDown(1, false);
+                bridge.Unsubscribe(hiveActor);
+            } else {
+                bridge.Unsubscribe(hiveActor);
+                bridge.Disconnect(0);
+            }
+
+            RebootTablet(runtime, hiveTablet, senderA);
+            if (oldBootQueue) {
+                oldBootQueue->Stop(); // its saved messages target the former Hive
+            }
+            hiveActor = GetHiveActor(runtime, hiveTablet);
+            bridge.Subscribe(hiveActor);
+            runtime.EnableScheduleForActor(hiveActor);
+
+            auto runningInSurvivingPile = [&] {
+                for (ui64 tablet : tablets) {
+                    const auto info = GetHiveTabletInfo(runtime, hiveTablet, tablet, senderA);
+                    if (info.GetVolatileState() != NKikimrHive::TABLET_VOLATILE_STATE_RUNNING ||
+                        info.GetNodeID() < ui32(nodeBase) || (info.GetNodeID() - nodeBase) % 2 != 1) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            UNIT_ASSERT_C(waitUntil(runningInSurvivingPile),
+                "tablets waited for transport or resync from the disconnected pile after Hive restart");
+            UNIT_ASSERT_C(oldPings.empty(), "Hive tried to ping a node in the disconnected pile");
+
+            std::vector<ui32> generations;
+            for (ui64 tablet : tablets) {
+                generations.push_back(GetHiveTabletInfo(runtime, hiveTablet, tablet, senderA).GetGeneration());
+            }
+
+            // Reload the cleaned placement while all old-pile reports remain
+            // blocked. Surviving instances should resync without being restarted.
+            bridge.Unsubscribe(hiveActor);
+            RebootTablet(runtime, hiveTablet, senderA);
+            hiveActor = GetHiveActor(runtime, hiveTablet);
+            bridge.Subscribe(hiveActor);
+            runtime.EnableScheduleForActor(hiveActor);
+            UNIT_ASSERT_C(waitUntil(runningInSurvivingPile),
+                "surviving placement did not recover after a second Hive restart");
+            UNIT_ASSERT_C(oldPings.empty(), "Hive pinged the disconnected pile after reloading the cleaned placement");
+            for (size_t i = 0; i < tablets.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(GetHiveTabletInfo(runtime, hiveTablet, tablets[i], senderA).GetGeneration(), generations[i]);
+            }
+
+            // These Locals are still alive. A late report must reject their old
+            // instances, without reviving the old placement or restarting new ones.
+            TBlockEvents<TEvLocal::TEvStopTablet> rejected(runtime, [&](const auto& ev) {
+                return oldPileNode(ev->GetRecipientRewrite().NodeId());
+            });
+            oldSync.Stop();
+            for (const auto& [local, record] : oldReports) {
+                auto sync = MakeHolder<TEvLocal::TEvSyncTablets>();
+                sync->Record.CopyFrom(record);
+                runtime.Send(new IEventHandle(hiveActor, local, sync.Release()));
+            }
+            UNIT_ASSERT_C(waitUntil([&] {
+                std::unordered_set<ui64> stoppedTablets;
+                for (const auto& stop : rejected) {
+                    const ui64 tablet = stop->Get()->Record.GetTabletId();
+                    if (reportedTablets.contains(tablet)) {
+                        stoppedTablets.insert(tablet);
+                    }
+                }
+                return stoppedTablets.size() == NUM_TABLETS;
+            }), "late resync did not stop all old instances in the disconnected pile");
+            UNIT_ASSERT(runningInSurvivingPile());
+            for (size_t i = 0; i < tablets.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(GetHiveTabletInfo(runtime, hiveTablet, tablets[i], senderA).GetGeneration(), generations[i]);
+            }
+            return;
+        }
+
         if (scenario == EBridgeDrainScenario::DisconnectWithDeadNodes) {
             // pile 0 dies unseen by the old Hive: the new one loads its tablets as Unknown, and no Local resyncs them
             bridge.Unsubscribe(hiveActor);
@@ -10954,10 +14429,16 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
                 // Preserve Sync -> Status order from each Local while replaying a report for the old placement.
                 blockSync->Stop().Unblock();
+                // A disconnected pile loses all its tablets. A pile that is only not allowed anymore keeps the
+                // instances Hive knows about, for its drain to move them gradually; the stale one is not revived.
+                const size_t keptInPile0 = scenario == EBridgeDrainScenario::ResyncOnDisconnectedPile ? 0 : NUM_TABLETS - 1;
                 UNIT_ASSERT_C(waitUntil([&] {
                     auto distribution = getDistribution();
-                    return tabletsInPile(distribution, 0) == 0 && tabletsInPile(distribution, 1) == 0;
+                    return tabletsInPile(distribution, 0) == keptInPile0 && tabletsInPile(distribution, 1) == 0;
                 }), "resync revived tablets in a pile that no longer allows their leaders");
+                runtime.SimulateSleep(TDuration::MilliSeconds(100));
+                UNIT_ASSERT_VALUES_EQUAL(tabletsInPile(getDistribution(), 0), keptInPile0);
+                UNIT_ASSERT_VALUES_EQUAL(GetHiveTabletInfo(runtime, hiveTablet, tablets.front(), senderA).GetNodeID(), 0);
                 blockSourceStatus->Stop().Unblock();
             }
             blockStatus.Stop().Unblock();
@@ -11019,6 +14500,14 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
     Y_UNIT_TEST(TestBridgeDisconnectAfterHiveRestart) {
         TestBridgeDemotion(EBridgeDrainScenario::BeforeDisconnect);
+    }
+
+    Y_UNIT_TEST(TestBridgeDisconnectBeforeResyncWithoutTransport) {
+        TestBridgeDemotion(EBridgeDrainScenario::DisconnectWithoutTransport);
+    }
+
+    Y_UNIT_TEST(TestBridgePersistedDisconnectBeforeResyncWithoutTransport) {
+        TestBridgeDemotion(EBridgeDrainScenario::PersistedDisconnectWithoutTransport);
     }
 
     Y_UNIT_TEST(TestBridgeDisconnectBeforeResync) {
@@ -11208,6 +14697,83 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(blockComplete.size(), DRAIN_INFLIGHT, "a second drain of the pile started");
     }
 
+    Y_UNIT_TEST(TestBridgeResyncAfterSwitchoverKeepsDrainGradual) {
+        static constexpr ui32 NUM_NODES = 4;
+        static constexpr ui32 NUM_TABLETS = 8;
+        static constexpr ui32 DRAIN_INFLIGHT = 1;
+        TTestBasicRuntime runtime(NUM_NODES, false);
+        TDummyBridge bridge(runtime);
+        Setup(runtime, true, 2, [](TAppPrepare& app) {
+            app.HiveConfig.SetDrainInflight(DRAIN_INFLIGHT);
+        });
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        const TActorId sender = runtime.AllocateEdgeActor(0);
+        const ui32 nodeBase = runtime.GetNodeId(0);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        TActorId hiveActor = GetHiveActor(runtime, hiveTablet);
+        bridge.Subscribe(hiveActor);
+        runtime.EnableScheduleForActor(hiveActor);
+        std::vector<ui64> tablets;
+        for (ui32 i = 0; i < NUM_TABLETS; ++i) {
+            THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500 + i, TTabletTypes::Dummy, BINDED_CHANNELS));
+            tablets.push_back(SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true));
+            MakeSureTabletIsUp(runtime, tablets.back(), 0);
+        }
+        auto inPile = [&](ui32 pile) {
+            ui32 count = 0;
+            for (ui64 tablet : tablets) {
+                const auto info = GetHiveTabletInfo(runtime, hiveTablet, tablet, sender);
+                if (info.GetNodeID() != 0 && (info.GetNodeID() - nodeBase) % 2 == pile) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(inPile(0), NUM_TABLETS);
+
+        // switchover: the drain of pile 0 starts and is held
+        std::optional<TBlockEvents<NHive::TEvPrivate::TEvRestartComplete>> blockComplete(std::in_place, runtime);
+        bridge.Promote(1);
+        UNIT_ASSERT_C(WaitUntil(runtime, [&] { return blockComplete->size() >= DRAIN_INFLIGHT; }), "pile drain did not start");
+        UNIT_ASSERT(IsPileDrainPersisted(runtime, hiveTablet, sender, 0));
+
+        // Hive restarts mid-drain: the pile 0 Locals resync tablets that are not allowed in their pile anymore
+        blockComplete.reset();
+        blockComplete.emplace(runtime);
+        ui32 stopsInPile0 = 0;
+        auto countStops = runtime.AddObserver<TEvLocal::TEvStopTablet>([&](auto&& ev) {
+            stopsInPile0 += (ev->GetRecipientRewrite().NodeId() - nodeBase) % 2 == 0;
+        });
+        bridge.Unsubscribe(hiveActor);
+        RebootTablet(runtime, hiveTablet, sender);
+        hiveActor = GetHiveActor(runtime, hiveTablet);
+        bridge.Subscribe(hiveActor);
+        runtime.EnableScheduleForActor(hiveActor);
+        UNIT_ASSERT_C(WaitUntil(runtime, [&] {
+            for (ui64 tablet : tablets) {
+                const auto info = GetHiveTabletInfo(runtime, hiveTablet, tablet, sender);
+                if (info.GetVolatileState() == NKikimrHive::TABLET_VOLATILE_STATE_UNKNOWN) {
+                    return false;
+                }
+            }
+            return true;
+        }), "pile 0 Locals did not resync");
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        // only the drain moves tablets out of pile 0, at most DrainInflight at a time
+        UNIT_ASSERT_C(stopsInPile0 <= DRAIN_INFLIGHT + 1, "resync stopped " << stopsInPile0 << " tablets in pile 0 at once");
+        UNIT_ASSERT_C(inPile(0) >= NUM_TABLETS - 2 * DRAIN_INFLIGHT - 1, "resync moved " << inPile(1) << " tablets out of pile 0 at once");
+        UNIT_ASSERT(IsPileDrainPersisted(runtime, hiveTablet, sender, 0));
+
+        blockComplete->Stop().Unblock();
+        countStops.Remove();
+        UNIT_ASSERT_C(WaitUntil(runtime, [&] {
+            return inPile(1) == NUM_TABLETS && !IsPileDrainPersisted(runtime, hiveTablet, sender, 0);
+        }), "pile drain did not finish after Hive restart");
+    }
+
     Y_UNIT_TEST(TestBridgePileDrainInterruptedByRestart) {
         static constexpr ui32 NUM_NODES = 4;
         static constexpr ui32 NUM_TABLETS = 4;
@@ -11254,6 +14820,24 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         blockComplete.Stop().Unblock();
         UNIT_ASSERT_C(WaitUntil(runtime, [&] { return tabletsInPile(1) == NUM_TABLETS; }),
             "tablets are left in the drained pile");
+    }
+
+    // the pile turning HOT_STANDBY stays connected, so its tablets are not restarted, but they are moved out of it
+    Y_UNIT_TEST(TestBridgeHotStandbyDrainsPile) {
+        static constexpr ui32 NUM_NODES = 4;
+        static constexpr ui32 NUM_TABLETS = 4;
+        TTestBasicRuntime runtime(NUM_NODES, false);
+        TDummyBridge bridge(runtime);
+        Setup(runtime, true, 2);
+        TBridgeHiveTablets hive(runtime, bridge, NUM_TABLETS);
+        auto tabletsInPile = [&](ui32 pile) { return hive.InPile(pile); };
+        UNIT_ASSERT_VALUES_EQUAL(tabletsInPile(0), NUM_TABLETS);
+
+        // pile 1 has become the primary one, and the former primary pile goes standby with the tablets left in it
+        bridge.SetPrimary(1);
+        bridge.SetPileState(0, NKikimrBridge::TClusterState::HOT_STANDBY);
+        UNIT_ASSERT_C(WaitUntil(runtime, [&] { return tabletsInPile(1) == NUM_TABLETS; }),
+            "tablets are left in the HOT_STANDBY pile");
     }
 
     Y_UNIT_TEST(TestBridgeInactivePileForgotten) {
@@ -11658,6 +15242,16 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         makeRequest(10, NKikimrProto::ERROR, ++version);
         makeRequest(0, NKikimrProto::ERROR, ++version);
         makeRequest(5, NKikimrProto::OK, ++version);
+
+        // A reply from a tenant hive is forwarded to the initiator by TTxShrinkPoolReply
+        {
+            auto reply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
+            reply->Record.SetStatus(NKikimrProto::ERROR);
+            runtime.SendToPipe(hiveTablet, senderA, reply.release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            runtime.GrabEdgeEventRethrow<TEvHive::TEvShrinkStoragePoolReply>(handle);
+        }
+        UNIT_ASSERT_GT(GetTabletTxCompleted(runtime, hiveTablet, "Hive/TxShrinkPoolReply"), 0);
     }
 
     void TestShrinkStoragePool(TTestBasicRuntime& runtime, bool& activeZone) {
@@ -13194,7 +16788,7 @@ Y_UNIT_TEST_SUITE(TStorageBalanceTest) {
                         const auto& record = ev->Get<TEvBlobStorage::TEvControllerSelectGroups>()->Record;
                         auto response = std::make_unique<TEvBlobStorage::TEvControllerSelectGroupsResult>();
                         response->Record.CopyFrom(SelectGroups(record));
-                        runtime.Send(new IEventHandle(ev->Sender, edgeActor, response.release()));
+                        runtime.Send(new IEventHandle(ev->Sender, edgeActor, response.release(), 0, ev->Cookie));
                         return TTestActorRuntime::EEventAction::DROP;
                     }
                     case TEvLocal::EvBootTablet: {

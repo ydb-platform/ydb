@@ -15,6 +15,7 @@ PEERDIR(
     yql/essentials/core/sql_types
     yql/essentials/parser/lexer_common
     yql/essentials/parser/proto_ast/collect_issues
+    yql/essentials/parser/proto_ast/gen/v1_proto_fwd_antlr4
     yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4
     yql/essentials/parser/pg_catalog
     yql/essentials/sql/v1/lexer
@@ -26,6 +27,7 @@ PEERDIR(
 SRCS(
     aggregation.cpp
     builtin.cpp
+    checksum.cpp
     context.cpp
     ddl_backup.cpp
     ddl_identity.cpp
@@ -50,6 +52,7 @@ SRCS(
     source.cpp
     sql.cpp
     sql_call_expr.cpp
+    sql_checksum.cpp
     sql_ddl_backup.cpp
     sql_ddl_identity.cpp
     sql_ddl_resource_pool.cpp
@@ -71,6 +74,8 @@ SRCS(
     sql_values.cpp
     query.cpp
     object_processing.cpp
+    antlr_token.cpp
+    sql_call_param.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(match_recognize.h)
@@ -78,6 +83,13 @@ GENERATE_ENUM_SERIALIZATION(match_recognize.h)
 GENERATE_ENUM_SERIALIZATION(node.h)
 
 GENERATE_ENUM_SERIALIZATION(sql_call_param.h)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    classifieds/vsdwh/tools/ci/jobs/yql_udf/parser
+    logos/projects/ads/mldwh/querygen
+    toloka/analytics/programs/yql_parser
+)
 
 END()
 

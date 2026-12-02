@@ -58,16 +58,13 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
 
         cancel.SetStatus(Ydb::StatusIds::SUCCESS);
 
-        if (exportInfo->IsAutoDropping() || exportInfo->IsCancelling()) {
-            Send(Request->Sender, std::move(response), 0, Request->Cookie);
-            return true;
-        }
-
         const bool allItemsDone = AllOf(exportInfo->Items, &TExportInfo::TItem::IsDone);
-        const bool publishingCompletion = exportInfo->IsWorking() && allItemsDone;
-        const bool committingS3Export = exportInfo->Kind == TExportInfo::EKind::S3
-            && (exportInfo->IsAutoDropping() || publishingCompletion);
-        if (exportInfo->IsFinished() || exportInfo->IsDropping() || committingS3Export) {
+        const bool publishingS3Completion = exportInfo->Kind == TExportInfo::EKind::S3
+            && exportInfo->IsWorking() && allItemsDone;
+        // An existing cancellation may have been initiated by another caller or
+        // an internal failure. Preserve its attribution and original issue.
+        if (exportInfo->IsFinished() || exportInfo->IsCancelling() || exportInfo->IsDropping()
+            || exportInfo->IsAutoDropping() || publishingS3Completion) {
             Send(Request->Sender, std::move(response), 0, Request->Cookie);
             return true;
         }
@@ -77,6 +74,9 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
         );
 
         exportInfo->Issue = "Cancelled manually";
+        if (request.HasUserSID()) {
+            exportInfo->CancelRequestedBy = request.GetUserSID();
+        }
 
         NIceDb::TNiceDb db(txc.DB);
         if (auto uploader = std::exchange(exportInfo->ExportMetadataUploader, {})) {

@@ -240,6 +240,159 @@ namespace {
 
 } // namespace <anonymous>
 
+TEST(TableTest, ColumnFamilyCompressionRoundTrip) {
+    using NTable::EColumnFamilyCompression;
+    const std::pair<EColumnFamilyCompression, Ydb::Table::ColumnFamily::Compression> codecs[] = {
+        {EColumnFamilyCompression::None, Ydb::Table::ColumnFamily::COMPRESSION_NONE},
+        {EColumnFamilyCompression::LZ4, Ydb::Table::ColumnFamily::COMPRESSION_LZ4},
+        {EColumnFamilyCompression::ZSTD, Ydb::Table::ColumnFamily::COMPRESSION_ZSTD},
+    };
+    for (const auto& [codec, protoCodec] : codecs) {
+        const auto family = NTable::TColumnFamilyBuilder("compressed")
+                                .SetCompression(codec)
+                                .Build();
+        EXPECT_EQ(family.GetProto().compression(), protoCodec);
+        EXPECT_EQ(family.GetCompression(), codec);
+        EXPECT_FALSE(family.GetCompressionLevel().has_value());
+
+        Ydb::Table::ColumnFamily proto;
+        proto.set_compression(protoCodec);
+        EXPECT_EQ(NTable::TColumnFamilyDescription(proto).GetCompression(), codec);
+    }
+
+    Ydb::Table::ColumnFamily proto;
+    EXPECT_FALSE(NTable::TColumnFamilyDescription(proto).GetCompression().has_value());
+    proto.set_compression(static_cast<Ydb::Table::ColumnFamily::Compression>(999));
+    EXPECT_FALSE(NTable::TColumnFamilyDescription(proto).GetCompression().has_value());
+}
+
+TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
+    for (const std::int32_t level : {0, 1, 7, 22}) {
+        const auto family = NTable::TColumnFamilyBuilder("compressed")
+                                .SetCompression(NTable::EColumnFamilyCompression::ZSTD)
+                                .SetCompressionLevel(level)
+                                .Build();
+        ASSERT_TRUE(family.GetProto().has_compression_level());
+        EXPECT_EQ(family.GetProto().compression_level(), level);
+        EXPECT_EQ(family.GetCompressionLevel(), level);
+    }
+}
+
+TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {
+    using namespace NTable;
+
+    Ydb::Table::Changefeed proto;
+    proto.mutable_compression()->mutable_zstd()->set_level(22);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{7})
+        .SerializeTo(proto);
+    ASSERT_TRUE(proto.has_compression());
+    ASSERT_TRUE(proto.compression().has_zstd());
+    ASSERT_TRUE(proto.compression().zstd().has_level());
+    EXPECT_EQ(proto.compression().zstd().level(), 7);
+
+    auto roundTrip = TProtoAccessor::FromProto(proto);
+    const auto* roundTripZstd = std::get_if<TChangefeedCompressionZstd>(&roundTrip.GetCompression());
+    ASSERT_NE(roundTripZstd, nullptr);
+    ASSERT_TRUE(roundTripZstd->Level);
+    EXPECT_EQ(*roundTripZstd->Level, 7);
+    EXPECT_NE(ToString(roundTrip).find("compression: zstd, compression_level: 7"), std::string::npos);
+
+    const auto sameCompression = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{7});
+    const auto differentCompression = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{8});
+    EXPECT_EQ(roundTrip, sameCompression);
+    EXPECT_NE(roundTrip, differentCompression);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{})
+        .SerializeTo(proto);
+    ASSERT_TRUE(proto.compression().has_zstd());
+    EXPECT_FALSE(proto.compression().zstd().has_level());
+    roundTrip = TProtoAccessor::FromProto(proto);
+    roundTripZstd = std::get_if<TChangefeedCompressionZstd>(&roundTrip.GetCompression());
+    ASSERT_NE(roundTripZstd, nullptr);
+    EXPECT_FALSE(roundTripZstd->Level);
+    EXPECT_NE(ToString(roundTrip).find("compression: zstd"), std::string::npos);
+    EXPECT_EQ(ToString(roundTrip).find("compression_level"), std::string::npos);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionNone{})
+        .SerializeTo(proto);
+    EXPECT_FALSE(proto.has_compression());
+
+    proto.mutable_compression()->mutable_none();
+    roundTrip = TProtoAccessor::FromProto(proto);
+    EXPECT_TRUE(std::holds_alternative<TChangefeedCompressionNone>(roundTrip.GetCompression()));
+    Ydb::Table::Changefeed uncompressedProto;
+    roundTrip.SerializeTo(uncompressedProto);
+    EXPECT_FALSE(uncompressedProto.has_compression());
+
+    proto.mutable_compression()->clear_codec();
+    roundTrip = TProtoAccessor::FromProto(proto);
+    Ydb::Table::Changefeed invalidProto;
+    roundTrip.SerializeTo(invalidProto);
+    ASSERT_TRUE(invalidProto.has_compression());
+    EXPECT_EQ(invalidProto.compression().codec_case(), Ydb::Table::ChangefeedCompression::CODEC_NOT_SET);
+
+    proto.clear_compression();
+    const auto uncompressed = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json);
+    EXPECT_NE(roundTrip, uncompressed);
+    EXPECT_EQ(TProtoAccessor::FromProto(proto), uncompressed);
+}
+
+TEST(TableTest, ZstdColumnFamilyRequests) {
+    TMockTableService tableService;
+    std::unique_ptr<grpc::Server> grpcServer;
+    std::unique_ptr<TDriver> driver;
+    std::unique_ptr<NTable::TTableClient> tableClient;
+    std::unique_ptr<NTable::TSession> tableSession;
+    StartServerWithTableService(tableService, grpcServer, driver, tableClient, tableSession);
+
+    auto createFuture = tableSession->CreateTable(
+        "/Root/My/DB/test_table",
+        NTable::TTableBuilder()
+            .AddNullableColumn("Key", EPrimitiveType::Uint64)
+            .SetPrimaryKeyColumn("Key")
+            .BeginColumnFamily("default")
+            .SetCompression(NTable::EColumnFamilyCompression::ZSTD)
+            .SetCompressionLevel(7)
+            .EndColumnFamily()
+            .Build());
+    ASSERT_TRUE(createFuture.Wait(TDuration::Seconds(10)));
+    ASSERT_TRUE(createFuture.ExtractValueSync().IsSuccess());
+    ASSERT_TRUE(tableService.LastCreateTableRequest.has_value());
+    ASSERT_EQ(tableService.LastCreateTableRequest->column_families_size(), 1);
+    const auto& createdFamily = tableService.LastCreateTableRequest->column_families(0);
+    EXPECT_EQ(createdFamily.compression(), Ydb::Table::ColumnFamily::COMPRESSION_ZSTD);
+    EXPECT_EQ(createdFamily.compression_level(), 7);
+
+    auto alterFuture = tableSession->AlterTable(
+        "/Root/My/DB/test_table",
+        NTable::TAlterTableSettings()
+            .BeginAddColumnFamily("cold")
+            .SetCompression(NTable::EColumnFamilyCompression::ZSTD)
+            .SetCompressionLevel(22)
+            .EndAddColumnFamily()
+            .BeginAlterColumnFamily("default")
+            .SetCompressionLevel(0)
+            .EndAlterColumnFamily());
+    ASSERT_TRUE(alterFuture.Wait(TDuration::Seconds(10)));
+    ASSERT_TRUE(alterFuture.ExtractValueSync().IsSuccess());
+    ASSERT_TRUE(tableService.LastAlterTableRequest.has_value());
+    ASSERT_EQ(tableService.LastAlterTableRequest->add_column_families_size(), 1);
+    const auto& addedFamily = tableService.LastAlterTableRequest->add_column_families(0);
+    EXPECT_EQ(addedFamily.compression(), Ydb::Table::ColumnFamily::COMPRESSION_ZSTD);
+    EXPECT_EQ(addedFamily.compression_level(), 22);
+    ASSERT_EQ(tableService.LastAlterTableRequest->alter_column_families_size(), 1);
+    const auto& alteredFamily = tableService.LastAlterTableRequest->alter_column_families(0);
+    EXPECT_EQ(alteredFamily.compression(), Ydb::Table::ColumnFamily::COMPRESSION_UNSPECIFIED);
+    ASSERT_TRUE(alteredFamily.has_compression_level());
+    EXPECT_EQ(alteredFamily.compression_level(), 0);
+}
+
 TEST(TableTest, FulltextSuperLemmerAnalyzerRoundTrip) {
     NTable::TFulltextIndexSettings settings;
     NTable::TFulltextIndexSettings::TColumnAnalyzers column;

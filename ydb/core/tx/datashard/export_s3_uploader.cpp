@@ -13,6 +13,7 @@
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
 #include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/wrappers/retry_policy.h>
 #include <ydb/core/wrappers/s3_storage_config.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
@@ -1141,7 +1142,24 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
     metadata.SetSourceDatabase(Task.GetSourceDatabase());
 
     TVector<TChangefeedExportDescriptions> changefeeds;
-    if (AppData()->FeatureFlags.GetEnableChangefeedsExport()) {
+    // Computed by the SchemeShard against the snapshot the export copied, and recorded whether
+    // or not changefeed definitions are exported.
+    const auto toFeedMetadata = [](const NKikimrSchemeOp::TAsyncReplicationFeed& feed) {
+        return TAsyncReplicationFeedMetadata{
+            .Name = feed.GetName(),
+            .CreateStep = feed.GetCreateStep(),
+            .CreateTxId = feed.GetCreateTxId(),
+        };
+    };
+    if (Task.GetAsyncReplicationFeedsKnown()) {
+        metadata.MarkAsyncReplicationFeedsKnown();
+        for (const auto& feed : Task.GetAsyncReplicationFeeds()) {
+            metadata.AddAsyncReplicationFeed(toFeedMetadata(feed));
+        }
+    }
+
+    const bool exportChangefeeds = AppData()->FeatureFlags.GetEnableChangefeedsExport();
+    if (exportChangefeeds) {
         const auto& persQueues = Task.GetChangefeedUnderlyingTopics();
         const auto& cdcStreams = Task.GetTable().GetTable().GetCdcStreams();
         Y_ASSERT(persQueues.size() == cdcStreams.size());
@@ -1153,6 +1171,9 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
             Ydb::Table::ChangefeedDescription changefeed;
             const auto& cdcStream = cdcStreams.at(i);
             FillChangefeedDescription(changefeed, cdcStream);
+            if (NBackup::IsChangefeedOmittedFromBackup(changefeed)) {
+                continue;
+            }
 
             Ydb::Topic::DescribeTopicResult topic;
             const auto& pq = persQueues.at(i);
@@ -1168,7 +1189,7 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
             if (encrypted) {
                 // Anonymize changefeed name in export
                 std::stringstream prefix;
-                prefix << std::setfill('0') << std::setw(3) << std::right << (i + 1);
+                prefix << std::setfill('0') << std::setw(3) << std::right << changefeeds.size();
                 descr.Prefix = prefix.str();
             } else {
                 descr.Prefix = descr.Name;
@@ -1182,8 +1203,13 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
     }
 
     if (scheme) {
-        int idx = changefeeds.size() + 1;
+        // Omitted feeds still reserve their slots before the indexes. This must
+        // match ComputeIndexItemSuffix in the SchemeShard export path.
+        int idx = exportChangefeeds ? Task.GetTable().GetTable().CdcStreamsSize() + 1 : 1;
         for (const auto& index : scheme->indexes()) {
+            if (index.has_global_async_index()) {
+                continue;
+            }
             const auto indexType = NTableIndex::TryConvertIndexType(index.type_case(), AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
             if (!indexType) {
                 continue;
@@ -1202,9 +1228,21 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
                     exportPrefix = implTablePrefix;
                 }
 
+                TAsyncReplicationFeeds feeds;
+                if (Task.GetAsyncReplicationFeedsKnown()) {
+                    feeds.emplace();
+                    for (const auto& entry : Task.GetIndexAsyncReplicationFeeds()) {
+                        if (entry.GetImplTablePrefix() == implTablePrefix) {
+                            for (const auto& feed : entry.GetFeeds()) {
+                                feeds->push_back(toFeedMetadata(feed));
+                            }
+                        }
+                    }
+                }
                 metadata.AddIndex(TIndexMetadata{
                     .ExportPrefix = exportPrefix,
                     .ImplTablePrefix = implTablePrefix,
+                    .AsyncReplicationFeeds = std::move(feeds),
                 });
             }
         }

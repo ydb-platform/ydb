@@ -1,5 +1,4 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
-#include <ydb/core/kqp/ut/indexes/common/kqp_indexes_ttl_ut_common.h>
 
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
@@ -11,6 +10,7 @@
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
 #include <ydb/public/sdk/cpp/adapters/issue/issue.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
@@ -301,7 +301,7 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
 
     Y_UNIT_TEST_QUAD(VectorIndexAutoupdate, Prefixed, EnableIndexStreamWrite) {
         for (const auto autoupdate : {std::optional<bool>(), std::make_optional(true), std::make_optional(false)}) {
-            auto settings = TKikimrSettings();
+            auto settings = TKikimrSettings().SetEnableRebuildIndex(true);
             settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(EnableIndexStreamWrite);
             TKikimrRunner kikimr(settings);
             auto db = kikimr.GetTableClient();
@@ -1902,10 +1902,11 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         return std::move(ev->Get()->Followers);
     }
 
-    Y_UNIT_TEST_QUAD(VectorSearchPushdown, Covered, Followers) {
+    void TestVectorSearchPushdown(bool Covered, bool Followers, bool omitIndexOwner = false, bool enableVectorSearchActor = true) {
         auto setting = NKikimrKqp::TKqpSetting();
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->MutableResourceManager()->SetKqpLevelCacheMaxSizeBytes(300_MB);
+        appConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(enableVectorSearchActor);
 
         auto serverSettings = TKikimrSettings(appConfig)
             // SetUseRealThreads(false) is required to capture events (!) but then you have to do kikimr.RunCall() for everything
@@ -1958,14 +1959,38 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         resolveActors("/Root/TestTable/index1/indexImplPostingTable", postingType);
         resolveActors("/Root/TestTable", mainType);
 
+        ui32 ownersCleared = 0;
+        auto legacyMetadata = runtime->AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(
+            [&](TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+                if (!omitIndexOwner) { return; }
+                for (auto& entry : ev->Get()->Request->ResultSet) {
+                    for (auto& index : entry.Indexes) {
+                        if (index.GetName() == "index1") {
+                            index.ClearPathOwnerId();
+                            ++ownersCleared;
+                        }
+                    }
+                }
+            });
+        ui32 vectorReads = 0;
         auto captureEvents = [&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
                 ui32 shardType = actorTypes[ev->GetRecipientRewrite()];
                 bool isFollower = (shardType & followerTypeFlag);
                 shardType = shardType & ~followerTypeFlag;
+                auto & read = ev->Get<TEvDataShard::TEvRead>()->Record;
+                if (!enableVectorSearchActor) {
+                    if (read.HasVectorTopK()) {
+                        ++vectorReads;
+                        const auto& topK = read.GetVectorTopK();
+                        UNIT_ASSERT_VALUES_EQUAL(topK.GetHnswIndexId().GetOwnerId(), read.GetTableId().GetOwnerId());
+                        UNIT_ASSERT_GT(topK.GetHnswIndexId().GetLocalId(), 0u);
+                        UNIT_ASSERT_VALUES_EQUAL(topK.GetTargetVector(), "\x67\x71\x02");
+                    }
+                    return false;
+                }
                 // Check that level & posting are read from followers
                 UNIT_ASSERT(isFollower == (Followers && (shardType == levelType || shardType == postingType)));
-                auto & read = ev->Get<TEvDataShard::TEvRead>()->Record;
                 if (shardType == levelType) {
                     // Level table reads do full scan for caching (VectorTopK cleared by cache layer)
                     UNIT_ASSERT(!read.HasVectorTopK());
@@ -1976,6 +2001,13 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
                     UNIT_ASSERT(shardType != 0);
                     UNIT_ASSERT(read.HasVectorTopK());
                     auto & topK = read.GetVectorTopK();
+                    ++vectorReads;
+                    if (shardType == postingType) {
+                        UNIT_ASSERT_VALUES_EQUAL(topK.GetHnswIndexId().GetOwnerId(), read.GetTableId().GetOwnerId());
+                        UNIT_ASSERT_GT(topK.GetHnswIndexId().GetLocalId(), 0u);
+                    } else {
+                        UNIT_ASSERT(!topK.HasHnswIndexId());
+                    }
                     // Check that target and limit are pushed down
                     UNIT_ASSERT(topK.GetTargetVector() == "\x67\x71\x02");
                     if (shardType == (Covered ? postingType : mainType)) {
@@ -2006,6 +2038,16 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
             });
             UNIT_ASSERT(result.IsSuccess());
         }
+        UNIT_ASSERT_GT(vectorReads, 0u);
+        if (omitIndexOwner) { UNIT_ASSERT_GT(ownersCleared, 0u); }
+    }
+
+    Y_UNIT_TEST_QUAD(VectorSearchPushdown, Covered, Followers) {
+        TestVectorSearchPushdown(Covered, Followers);
+    }
+
+    Y_UNIT_TEST_TWIN(VectorSearchPushdownWithoutIndexOwner, EnableVectorSearchActor) {
+        TestVectorSearchPushdown(true, false, true, EnableVectorSearchActor);
     }
 
     Y_UNIT_TEST_QUAD(VectorIndexTruncateTable, Covered, Overlap) {
@@ -2092,6 +2134,7 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
 
     Y_UNIT_TEST_TWIN(VectorIndexRebuildCustomParallel, EnableIndexStreamWrite) {
         auto serverSettings = TKikimrSettings()
+            .SetEnableRebuildIndex(true)
             .SetUseRealThreads(false);
         if (EnableIndexStreamWrite) {
             serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
@@ -2135,7 +2178,9 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
     }
 
     Y_UNIT_TEST_QUAD(VectorIndexRebuildAllowsQueries, EnableIndexStreamWrite, Covering) {
-        auto settings = TKikimrSettings().SetUseRealThreads(false);
+        auto settings = TKikimrSettings()
+            .SetEnableRebuildIndex(true)
+            .SetUseRealThreads(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(EnableIndexStreamWrite);
         TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
@@ -2640,40 +2685,37 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         }
     }
 
-    const TTtlNotAllowedIndexTestConfig VectorTtlNotAllowedConfig{
-        .IndexInCreateTable = R"(INDEX vector_idx GLOBAL USING vector_kmeans_tree ON (Text)
-            WITH (similarity=cosine, vector_type="uint8", vector_dimension=2, levels=2, clusters=2),)",
-        .AlterAddIndex = R"(
-            ALTER TABLE TestTable ADD INDEX vector_idx
+    Y_UNIT_TEST(TtlWithVectorIndex) {
+        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
+        auto db = kikimr.GetQueryClient();
+
+        auto expectSuccess = [&](const std::string& query) {
+            auto result = db.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        expectSuccess(R"(
+            CREATE TABLE TestTable (
+                Key Uint64,
+                Text String,
+                Stamp Timestamp,
+                INDEX vector_idx GLOBAL USING vector_kmeans_tree ON (Text)
+                    WITH (similarity=cosine, vector_type="uint8", vector_dimension=2, levels=2, clusters=2),
+                PRIMARY KEY (Key)
+            ) WITH (TTL = Interval("PT1H") ON Stamp);
+        )");
+
+        expectSuccess(R"(ALTER TABLE TestTable SET (TTL = Interval("PT2H") ON Stamp);)");
+
+        expectSuccess(R"(ALTER TABLE TestTable DROP INDEX vector_idx;)");
+
+        expectSuccess(R"(
+            ALTER TABLE TestTable ADD INDEX vector_idx2
                 GLOBAL USING vector_kmeans_tree ON (Text)
                     WITH (similarity=cosine, vector_type="uint8", vector_dimension=2, levels=2, clusters=2);
-        )",
-        .ExpectedError = "Table with EIndexTypeGlobalVectorKmeansTree index doesn't support TTL",
-    };
+        )");
 
-    Y_UNIT_TEST(TtlNotAllowed_Both) {
-        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
-        TestTtlNotAllowedBoth(kikimr.GetQueryClient(), VectorTtlNotAllowedConfig);
-    }
-
-    Y_UNIT_TEST(TtlNotAllowed_AlterTtl) {
-        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
-        TestTtlNotAllowedAlterTtl(kikimr.GetQueryClient(), VectorTtlNotAllowedConfig);
-    }
-
-    Y_UNIT_TEST(TtlNotAllowed_AlterIndex) {
-        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
-        TestTtlNotAllowedAlterIndex(kikimr.GetQueryClient(), VectorTtlNotAllowedConfig);
-    }
-
-    Y_UNIT_TEST(TtlNotAllowed_AlterTtlIndex) {
-        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
-        TestTtlNotAllowedAlterTtlIndex(kikimr.GetQueryClient(), VectorTtlNotAllowedConfig);
-    }
-
-    Y_UNIT_TEST(TtlNotAllowed_AlterIndexTtl) {
-        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
-        TestTtlNotAllowedAlterIndexTtl(kikimr.GetQueryClient(), VectorTtlNotAllowedConfig);
+        expectSuccess(R"(ALTER TABLE TestTable DROP INDEX vector_idx2;)");
     }
 
     Y_UNIT_TEST_TWIN(RoundingNoEmptyClusters, Partitioned) {

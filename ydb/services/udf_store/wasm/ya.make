@@ -31,21 +31,25 @@ CFLAGS(
 )
 
 PEERDIR(
-    ydb/public/lib/udf/manifest
-    ydb/services/udf_store/wasm/abi
+    contrib/restricted/wavm_llvm16/Lib
+    library/cpp/json
+    library/cpp/yt/assert
     ydb/library/wasm/api
     ydb/library/wasm/engine
-    ydb/library/yql/dq/proto
-    yql/essentials/public/udf
+    ydb/public/lib/udf/manifest
+    ydb/public/lib/udf/service_manifest
+    ydb/services/udf_store/wasm/abi
     yql/essentials/ast
     yql/essentials/minikql
-    library/cpp/json
-    contrib/restricted/wavm_llvm16/Lib
+    yql/essentials/public/decimal
+    yql/essentials/public/issue
+    yql/essentials/public/udf
 )
 
 END()
 
 RECURSE(
     abi
+    async_runtime/fixture
     object_framework
 )

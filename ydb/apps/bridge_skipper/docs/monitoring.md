@@ -31,6 +31,7 @@ the browser's IANA zone with date-specific DST offsets.
 | `cards[]` | Canonical JSON/HTML projection in exact-name alphabetical order: state, compact current/last-known assessments, incident, evidence TTL/expiry, endpoint URI references and per-action availability/reasons. |
 | `mode_text`, `decision_text`, `state_age_text`, `loop_age_text` | Shared initial HTML/live-page wording. Policy consumers use the typed mode, decision and numeric ages. |
 | `dispatch_refusal`, `auto_activation_text` | A refusal message (or null) when rejected failover blocks sends at the current or last observed generation, and the canonical Auto activation explanation. Observation expiry does not clear the refusal. The headline and Auto dialog explain that enabling Auto cannot bypass this latch; lifecycle-only rejection does not set this global warning. |
+| `operation_message`, `operation_error` | Operator-facing attempt summary and error highlighting. A non-successful RPC shows its status and available issue text alongside the outcome. |
 | `operation_details` | Shared pending record, latest attempt and next-retry object displayed by both initial HTML and the enhanced page. |
 | `endpoints[]` | Exact URI/pile identity, state/evidence ages, per-reply SelfCheck mode, truncation, redacted notes/errors. |
 | `piles[]` | Controller assessments/reasons, confirmation and per-reporter connectivity. A missing assessment does not imply health or non-participation. |
@@ -38,7 +39,7 @@ the browser's IANA zone with date-specific DST offsets.
 | `decision` | Kind/reason/blocker and nullable exact guarded failover plan/CLI command. |
 | `pending_mutation` | Durable expected generation/update/kind/origin plus current-boot uncertainty. Requested states never replace observed card roles. |
 | `state_write_error`, `save_warning` | Persistence failure and explicit save/restart warning; dispatch stays blocked until persistence succeeds. |
-| `last_mutation`, `retry_at`, `retry_message` | Latest current-boot send/outcome and guarded Auto retry scheduling. Manual never automatically retries. |
+| `last_mutation`, `retry_at`, `retry_message` | Latest current-boot send/outcome, redacted SDK issues and guarded Auto retry scheduling. Manual never automatically retries. |
 | `history`, `logs` | Bounded excerpts with cursor, coverage and whole-stream retention metadata; full retained reads are available through their respective routes. The default state/HTML log excerpt is Info+. |
 
 Pending attempt counts and first/last send times remain available until the
@@ -53,7 +54,11 @@ Card `health_text`, `evidence_age_text` and `context_action` supply the same
 presentation to HTML and JavaScript; elapsed browser time advances ages and
 expiry between reads. Card `current_assessment` and `last_known_assessment`
 contain verdict, reasons, fallback/self-quorum flags, evidence, assessment
-availability and confirmation metadata. The evidence drawer resolves raw pile
+availability and confirmation metadata. `fallback_red` is a candidate veto
+for any attributed RED/GREY or incomplete fallback part, not sufficient proof
+of failure. A fallback Failed verdict has a reason naming decisive RED static
+group parts; the generation, role warm-up, no-BSC and no-self-quorum checks
+still apply. The evidence drawer resolves raw pile
 records by exact name and `endpoint_uris` through root `endpoints[]`, keeping
 current and historical evidence distinct. Captured log rows provide a canonical `summary` alongside
 their original redacted `message`.
@@ -193,7 +198,10 @@ SUSPENDED_PILE_LOST NO_MUTATION_ENDPOINT STATE_WRITE_FAILED
 [alerts.yaml](alerts.yaml) provides example Prometheus rules for a scrape job
 named `bridge_skipper`. Adapt the job selector and time thresholds to the
 deployed timing configuration and measured workload. The examples use the
-30 s evidence TTL and do not establish production timing qualification.
+8 s evidence TTL and do not establish production timing qualification.
+The stale-view rule warns above 4 s before the selected-view series disappears
+at expiry. Use 1 s scrape and rule-evaluation intervals for that short window;
+slower monitoring requires coordinated threshold and TTL adjustments.
 Missing evidence is never zero-age healthy evidence.
 
 Investigate persistent Unknown, Failed/Lost, blocked decisions, pending records,
@@ -221,10 +229,11 @@ plans and updates are native JSON objects and an absent plan is JSON null.
 | `plaintext_token` | Warning at startup: a token is configured with `grpc://` endpoints |
 | `token_reloaded` | Info with `category` `credentials`, written to stderr as a raw JSON line: a re-read token file changed; no token bytes or path |
 | `view_change` | `generation`, `states`, `explanation`: Initial for the first selected view (not counted), otherwise Explained or Unexplained; Unexplained warns |
-| `configured_endpoint_ignored` | Warning: `endpoint`, `pile`; the configured pile is absent from the selected view |
+| `endpoint_discovered` | Info: `endpoint`, `pile`; learned address awaiting its own SelfCheck identity verification |
+| `configured_endpoint_ignored` | Warning: `endpoint`, `pile`; the configured pile is absent, inactive or disconnected in the selected view |
 | `decision` | `kind`, `reason`, `plan`; one info record per change of any of them |
 | `mutation_sent` | `invocation_id`, `expected_generation`, `endpoint`, `update` |
-| `mutation_outcome` | `invocation_id`, `expected_generation`, `endpoint`, exact `status`, `outcome`, redacted `issues` |
+| `mutation_outcome` | Info on success, Error otherwise. `invocation_id`, `expected_generation`, `endpoint`, exact `status`, `outcome`, redacted `issues` |
 | `pending_mutation` | `action` (set/cleared), `expected_generation`, `update` |
 | `rpc_result` | Debug only: `category=sdk`, `method`, `endpoint`, `sequence`, exact `status`, redacted `issues` |
 | `state_write_failed`, `mutation_rejected` | Errors with `category` `state_write` and `sdk` |
@@ -264,3 +273,12 @@ plans, receipts and process-local rejection latches, while mode/high-water/pendi
 restore from schema 3. Operation lookup retains 1000 completed attempts plus
 endpoint-bounded in-flight attempts; 404 means unavailable, never cancelled or
 proven unsent. Retain service logs externally for a complete incident record.
+
+Endpoint discovery uses RPC metric method `endpoint_inventory` for the complete
+FetchConfig/ListEndpoints refresh. Discovery errors are exposed in the source
+endpoint's `last_error`; `INVALID_DISCOVERY_CONFIG`,
+`DISCOVERY_CONFIG_UNAVAILABLE`, `DISCOVERY_INVENTORY_TOO_LARGE` and
+`INVALID_DISCOVERY_ENDPOINT` reject the refresh without changing pile states.
+`ENDPOINT_NODE_MISMATCH` excludes a learned endpoint whose SelfCheck node ID does
+not match its advertisement. Inactive, disconnected and absent piles are hidden
+from `endpoints`; their lifecycle remains visible in `view.piles` until removed.

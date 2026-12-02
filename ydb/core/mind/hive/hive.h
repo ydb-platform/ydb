@@ -35,6 +35,7 @@
 
 #include <util/stream/format.h>
 
+#include "named_resources.h"
 #include "outgoing_requests.h"
 
 namespace NKikimr {
@@ -95,8 +96,9 @@ enum class EBalancerType {
     Emergency,
     SpreadNeighbours,
     Storage,
+    ScatterNamed, // balancing of a named resource, see TBalancerSettings::NamedResource
 
-    Last = Storage,
+    Last = ScatterNamed,
 };
 
 constexpr std::size_t EBalancerTypeSize = static_cast<std::size_t>(EBalancerType::Last) + 1;
@@ -391,6 +393,9 @@ struct TBalancerSettings {
     const std::vector<TNodeId> FilterNodeIds = {};
     EResourceToBalance ResourceToBalance = EResourceToBalance::ComputeResources;
     std::optional<TFullObjectId> FilterObjectId;
+    // When set, the balancer moves tablets to even out usage of this named resource
+    // (FilterNodeIds are the source nodes), ResourceToBalance is ignored
+    TString NamedResource;
     // why this balancer was started, for the log: a short constant kind and the numbers behind the decision
     TString Trigger = "manual";
     TString TriggerDetails;
@@ -477,6 +482,8 @@ struct TNodeFilter {
     TSubDomainKey ObjectDomain;
     TTabletTypes::EType TabletType = TTabletTypes::TypeInvalid;
     bool MustBePrimaryPile = true;
+    TBridgePileId BackupPileId;
+    ui64 BackupPileAddedGeneration = 0;
 
     const THive* Hive;
 
@@ -543,6 +550,7 @@ struct TMetrics {
     TVector<NKikimrTabletBase::TIopsRecord> GroupWriteIops;
     ui64 ReadIops = 0;
     ui64 WriteIops = 0;
+    TNamedResourceValues NamedResources;
 
     TMetrics& operator+=(const TMetrics& other);
 
@@ -567,6 +575,11 @@ struct TReassignOperation {
 
     auto* ToEvent() const {
         return new TEvHive::TEvReassignTablet(TabletId, TabletChannels, ForcedGroups, Async);
+    }
+
+    auto ToRecord() const {
+        TEvHive::TEvReassignTablet event(TabletId, TabletChannels, ForcedGroups, Async);
+        return std::move(event.Record);
     }
 };
 

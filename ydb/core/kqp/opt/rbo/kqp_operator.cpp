@@ -2,7 +2,10 @@
 #include "kqp_expression.h"
 #include "kqp_rbo_utils.h"
 #include <ydb/core/kqp/opt/rbo/kqp_olap_expr_inspection.h>
+#include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
+
+#include <util/generic/algorithm.h>
 
 #include <algorithm>
 #include <limits>
@@ -250,13 +253,21 @@ TIntrusivePtr<TOpRead> TOpRead::FromExpr(TExprNode::TPtr node, TInfoUnitRegistry
     TUnorderedIUs columns;
     columns.Assign(ids);
     const auto storageType = opSource.SourceType().StringValue() == "Row" ? NYql::EStorageType::RowStorage : NYql::EStorageType::ColumnStorage;
-    return MakeIntrusive<TOpRead>(alias, std::move(columns), storageType, opSource.Table().Ptr(),
+    auto read = MakeIntrusive<TOpRead>(alias, std::move(columns), storageType, opSource.Table().Ptr(),
         nullptr, nullptr, std::nullopt, std::nullopt, ESortDir::None, TPhysicalOpProps{}, node->Pos());
+    if (const auto settings = opSource.Settings()) {
+        read->ForcePrimary = TKqpReadTableSettings::Parse(settings.Cast()).ForcePrimary;
+    }
+    if (const auto index = opSource.Index()) {
+        read->ForceIndex = index.Cast().StringValue();
+    }
+    return read;
 }
 
 TOpRead::TOpRead(const TString& alias, TUnorderedIUs columns, const NYql::EStorageType storageType,
                  const TExprNode::TPtr& tableCallable, const TExprNode::TPtr& olapFilterLambda, const TExprNode::TPtr& limit, std::optional<TRangeInfo> ranges,
-                 const std::optional<TExpression>& originalPredicate, const ESortDir sortDir, const TPhysicalOpProps& props, TPositionHandle pos)
+                 const std::optional<TExpression>& originalPredicate, const ESortDir sortDir, const TPhysicalOpProps& props, TPositionHandle pos,
+                 bool requireSortedRead)
     : IOperator(EOperator::Source, pos, props)
     , Alias(alias)
     , StorageType(storageType)
@@ -265,6 +276,7 @@ TOpRead::TOpRead(const TString& alias, TUnorderedIUs columns, const NYql::EStora
     , Limit(limit)
     , OriginalPredicate(originalPredicate)
     , SortDir(sortDir)
+    , RequireSortedRead(requireSortedRead)
     , RangeInfo(std::move(ranges))
     , Columns_(std::move(columns)) {
 }
@@ -294,6 +306,22 @@ TUnorderedIUs TOpRead::GetRequiredColumns(TExprContext& ctx) const {
         }
     }
     return required;
+}
+
+TUnorderedIUs TOpRead::GetComputedColumns() const {
+    TUnorderedIUs computed;
+    if (!OlapFilterLambda) {
+        return computed;
+    }
+    // A projection which overwrites a stored column reads it too.
+    const auto inspection = NOpt::InspectOlapProcessLambda(OlapFilterLambda);
+    for (const auto id : Columns_) {
+        const auto name = ::ToString(id);
+        if (!inspection.Columns.contains(name) && IsIn(inspection.ProjectionColumns, name)) {
+            computed.Add(id);
+        }
+    }
+    return computed;
 }
 
 TInfoUnitId TMapElement::GetColumnAccess() const {
@@ -1020,7 +1048,34 @@ TUnorderedIUs TOpTableEffect::GetUsedIUs(TPlanProps& props) {
     return used;
 }
 
-TExprNode::TPtr TOpTableEffect::BuildSettings(TExprContext& ctx, ui64 priority) {
+namespace {
+
+bool ReadsWriteTarget(const TOpTableEffect& effect, TPlanProps& props, const NOpt::TKqpOptimizeContext& kqpCtx,
+    const TKikimrTableDescription& target) {
+    const auto targetId = TKqpTable(effect.Table).PathId().Value();
+    for (const auto& item : IterateSubtreeWithSubplans(effect.GetInput().Get(), props)) {
+        TExprNode::TPtr table;
+        if (item.Current->Kind == EOperator::Source) {
+            table = CastOperator<TOpRead>(*item.Current).GetTable();
+        } else if (item.Current->Kind == EOperator::TableLookup) {
+            table = CastOperator<TOpTableLookup>(*item.Current).Table;
+        } else {
+            continue;
+        }
+        // A covering index can supply all input columns without a read of the main table.
+        const TKqpTable read(table);
+        if (read.PathId().Value() == targetId ||
+            kqpCtx.Tables->GetMainTableIfTableIsImplTableOfIndex(kqpCtx.Cluster, read.Path().Value()) == &target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // anonymous namespace
+
+TExprNode::TPtr TOpTableEffect::BuildSettings(TRBOContext& rboCtx, TPlanProps& props, ui64 priority) {
+    auto& ctx = rboCtx.ExprCtx;
     TString mode;
     
     switch(EffectType) {
@@ -1048,14 +1103,24 @@ TExprNode::TPtr TOpTableEffect::BuildSettings(TExprContext& ctx, ui64 priority) 
 
     // KqlUpsertRows also represents REPLACE and predicate UPDATE. The
     // frontend's mode determines both main-table and index maintenance.
+    bool isConditionalWrite = false;
     if (Options.Settings) {
         for (const auto& setting : *Options.Settings) {
-            if (setting->Head().IsAtom("Mode")) {
+            if (setting->Head().IsAtom(TKqpUpsertRowsSettings::ModeSettingName)) {
                 Y_ENSURE(setting->ChildrenSize() == 2 && setting->Child(1)->IsAtom());
                 mode = setting->Child(1)->Content();
+            } else if (setting->Head().IsAtom({TKqpUpsertRowsSettings::IsConditionalUpdateSettingName,
+                                               TKqpDeleteRowsSettings::IsConditionalDeleteSettingName})) {
+                isConditionalWrite = true;
             }
         }
     }
+    const auto& kqpCtx = rboCtx.KqpCtx;
+    const auto& target = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TKqpTable(Table).Path());
+    // Keep an ordinary self-read buffered until its input is consumed. Predicate
+    // UPDATE/DELETE carry the same explicit exception as in the YQL optimizer.
+    const bool streamWrite = NOpt::CanEnableStreamWrite(target, kqpCtx)
+        && (isConditionalWrite || !ReadsWriteTarget(*this, props, kqpCtx, target));
 
     TString isBatch = "false";
     if (Options.IsBatch.has_value() && Options.IsBatch.value()){
@@ -1090,7 +1155,7 @@ TExprNode::TPtr TOpTableEffect::BuildSettings(TExprContext& ctx, ui64 priority) 
             .InconsistentWrite().Build("false")
             .Mode().Build(mode)
             .Priority().Build(::ToString(priority))
-            .StreamWrite().Build("false")
+            .StreamWrite().Build(streamWrite ? "true" : "false")
             .IsBatch().Build(isBatch)
             .IsIndexImplTable().Build("false")
             .DefaultColumns()

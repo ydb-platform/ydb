@@ -427,6 +427,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         check(topics.AlterTopic("/Root/Topic", NYdb::NTopic::TAlterTopicSettings()
             .AlterPartitioningSettings(2, 2)).GetValueSync(), false);
         NYdb::NTopic::TAlterTopicSettings promote;
+        promote.AppendDropConsumers("replication");
         promote.BeginAlterAttributes().Add("_ydb_replication_consumer", "application");
         check(topics.AlterTopic("/Root/Topic", promote).GetValueSync(), false);
 

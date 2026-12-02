@@ -111,7 +111,7 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
 
     NYDBTest::TControllers::GetColumnShardController()->OnSwitchToWork(TabletID());
     ui64 portionsCount = 0;
-    if (TablesManager.HasPrimaryIndex()) {
+    if (!DeferredPortionLoader.IsEnabled() && TablesManager.HasPrimaryIndex()) {
         for (auto&& [_, granule] : TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().GetTables()) {
             portionsCount += granule->GetPortions().size();
         }
@@ -410,11 +410,11 @@ void TColumnShard::Handle(TEvMediatorTimecast::TEvNotifyPlanStep::TPtr& ev, cons
     EnqueueBackgroundActivities(true);
 }
 
-void TColumnShard::UpdateIndexCounters() {
-    if (!TablesManager.HasPrimaryIndex()) {
+void TColumnShard::PublishShardCounters() {
+    if (!TablesManager.HasPrimaryIndex() || !TablesManager.GetPrimaryIndexSafe().AreAllPortionsLoaded(std::nullopt)) {
         return;
     }
-    DataStats->UpdateTabletCounters(*Counters.GetTabletCounters());
+    DataStats->PublishShardCounters(*Counters.GetTabletCounters());
 }
 
 ui64 TColumnShard::MemoryUsage() const {
@@ -424,25 +424,17 @@ ui64 TColumnShard::MemoryUsage() const {
     return memory;
 }
 
-void TColumnShard::UpdateResourceMetrics(const TActorContext& ctx, const TUsage& usage) {
+void TColumnShard::PublishTabletResourceUsage(const TActorContext& ctx) {
     auto* metrics = Executor()->GetResourceMetrics();
     if (!metrics) {
         return;
     }
 
-    ui64 blobStorageBytes = DataStats->GetBlobStorageBytes();
-
-    ui64 memory = MemoryUsage();
-
-    TInstant now = TAppData::TimeProvider->Now();
-    metrics->CPU.Increment(usage.CPUExecTime, now);
-    metrics->Network.Increment(usage.Network, now);
-    //metrics->StorageSystem
-    metrics->StorageUser.Set(blobStorageBytes);
-    metrics->Memory.Set(memory);
-    //metrics->ReadThroughput
-    //metrics->WriteThroughput
-
+    const TInstant now = TAppData::TimeProvider->Now();
+    metrics->CPU.Increment(0, now);
+    metrics->Network.Increment(0, now);
+    metrics->StorageUser.Set(DataStats->GetBlobStorageBytes());
+    metrics->Memory.Set(MemoryUsage());
     metrics->TryUpdate(ctx);
 }
 
@@ -469,7 +461,7 @@ void TColumnShard::FillOlapStats(const TActorContext& ctx, std::unique_ptr<TEvDa
         tableStats->SetInFlightTxCount(executor->GetStats().TxInFly);
         tableStats->SetHasLoanedParts(executor->HasLoanedParts());
     }
-    DataStats->FillTotalTableStats(*tableStats);
+    DataStats->FillTotalEssentials(*tableStats);
 }
 
 void TColumnShard::FillColumnTableStats(
@@ -501,7 +493,7 @@ void TColumnShard::FillColumnTableStats(
             }
 
             Counters.FillTableStats(internalPathId, *periodicTableStats->MutableTableStats());
-            DataStats->FillTableStats(internalPathId, *periodicTableStats->MutableTableStats());
+            DataStats->FillTableEssentials(internalPathId, *periodicTableStats->MutableTableStats());
             YDB_LOG_DEBUG("",
                 {"event", "Add stats for table"},
                 {"tableLocalID", schemeShardLocalPathId});

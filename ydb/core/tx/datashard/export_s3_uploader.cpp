@@ -1185,6 +1185,22 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
         indexPrefixes.insert(index.ExportPrefix);
     }
 
+    // Computed by the SchemeShard against the snapshot the export copied, and recorded whether
+    // or not changefeed definitions are exported.
+    const auto toFeedMetadata = [](const NKikimrSchemeOp::TAsyncReplicationFeed& feed) {
+        return TAsyncReplicationFeedMetadata{
+            .Name = feed.GetName(),
+            .CreateStep = feed.GetCreateStep(),
+            .CreateTxId = feed.GetCreateTxId(),
+        };
+    };
+    if (Task.GetAsyncReplicationFeedsKnown()) {
+        metadata.MarkAsyncReplicationFeedsKnown();
+        for (const auto& feed : Task.GetAsyncReplicationFeeds()) {
+            metadata.AddAsyncReplicationFeed(toFeedMetadata(feed));
+        }
+    }
+
     TVector<TChangefeedExportDescriptions> changefeeds;
     if (enableChangefeedsExport) {
         const auto& persQueues = Task.GetChangefeedUnderlyingTopics();
@@ -1231,7 +1247,17 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
         }
     }
 
-    for (const auto& index : indexes) {
+    for (auto& index : indexes) {
+        if (Task.GetAsyncReplicationFeedsKnown()) {
+            auto& feeds = index.AsyncReplicationFeeds.emplace();
+            for (const auto& entry : Task.GetIndexAsyncReplicationFeeds()) {
+                if (entry.GetImplTablePrefix() == index.ImplTablePrefix) {
+                    for (const auto& feed : entry.GetFeeds()) {
+                        feeds.push_back(toFeedMetadata(feed));
+                    }
+                }
+            }
+        }
         metadata.AddIndex(index);
     }
 

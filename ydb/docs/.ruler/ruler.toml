@@ -14,17 +14,18 @@ default_agents = [
 
 # --- Agent Specific Configurations ---
 # All agents will receive instructions from concatenated .ruler/*.md files
+# Keep ydb/docs/AGENTS.md as a tracked entry point for documentation reviews.
 
 [skills]
 enabled = true
 
 [agents.claude]
 enabled = true
-output_path = "AGENTS.md"
+output_path = ".ruler-generated/AGENTS.md"
 
 [agents.codex]
 enabled = true
-output_path = "AGENTS.md"
+output_path = ".ruler-generated/AGENTS.md"
 output_path_config = ".codex/config.toml"
 
 [agents.cursor]
@@ -49,5 +50,5 @@ output_path = ".windsurf/rules"
 
 [agents.aider]
 enabled = true
-output_path_instructions = "AGENTS.md"
+output_path_instructions = ".ruler-generated/AGENTS.md"
 output_path_config = ".aider.conf.yml"

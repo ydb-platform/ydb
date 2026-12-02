@@ -99,7 +99,7 @@ void TMemoryLimitBounds::ValidateMemoryLimits(const TMemoryLimitsPtr& memoryLimi
                 *limit);
         }
         if (range.Max && *limit > *range.Max) {
-            THROW_ERROR_EXCEPTION("Memory limit for category %Qv must be below %v, got %v",
+            THROW_ERROR_EXCEPTION("Memory limit for category %Qv must be at most %v, got %v",
                 category,
                 *range.Max,
                 *limit);

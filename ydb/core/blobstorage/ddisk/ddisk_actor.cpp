@@ -75,6 +75,24 @@ namespace NKikimr::NDDisk {
             SendReply(*ev, std::move(result));
             return;
         }
+        if constexpr (requires { record.GetInstruction(); }) {
+            // The fan-out actor reads the payload before forwarding; reject a PayloadId that does not
+            // refer to an attached payload instead of throwing from TEventPB::GetPayload().
+            const TWriteInstruction instr(record.GetInstruction());
+            if (instr.PayloadId && *instr.PayloadId >= ev->Get()->GetPayloadCount()) {
+                const TString errorReason = TStringBuilder() << "payload id is out of range: PayloadId="
+                    << *instr.PayloadId << ", payloadCount=" << ev->Get()->GetPayloadCount();
+                YDB_LOG_DEBUG("TDDiskActor::HandlePersistentBufferWriteRequest validation failed",
+                    {"reason", errorReason},
+                    {"DDiskId", DDiskId},
+                    {"evType", ev->GetTypeRewrite()},
+                    {"sender", ev->Sender},
+                    {"cookie", ev->Cookie},
+                    {"ICSession", ev->InterconnectSession});
+                RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST, errorReason);
+                return;
+            }
+        }
         if constexpr (requires { record.ChecksumsSize(); record.GetSelector(); }) {
             if (!Config.EnableChecksums) {
                 // Do not forward sender-supplied checksums into the checksum-less PB v0 format.
@@ -373,10 +391,10 @@ namespace {
         using TStatus = NKikimrWhiteboard::TDDiskStateInfo;
         auto status = TStatus::Initializing;
         TString reason;
-        // Preserve the failure reason while a broken actor drains during shutdown.
-        if (Broken) {
+        // Keep the owner rejection reason if another failure occurs while draining.
+        if (Broken || PDiskOwnerLost) {
             status = TStatus::Broken;
-            reason = BrokenReason;
+            reason = PDiskOwnerLost ? HealthStoppingReason : BrokenReason;
         } else if (Stopping) {
             status = TStatus::Stopping;
             reason = HealthStoppingReason;
@@ -639,7 +657,7 @@ namespace {
                 {"source", source},
                 {"status", NKikimrProto::EReplyStatus_Name(status)},
                 {"errorReason", errorReason});
-            BeginStopping(errorReason);
+            BeginStopping(errorReason, IsPDiskOwnerError(status));
             return false;
         default:
             Y_ABORT("Unexpected PDisk status %s in %.*s: %s",
@@ -821,11 +839,12 @@ namespace {
         BeginStopping("io_uring router rejected submission");
     }
 
-    void TDDiskActor::BeginStopping(TString reason) {
+    void TDDiskActor::BeginStopping(TString reason, bool pdiskOwnerLost) {
         if (Stopping) {
             return;
         }
         Stopping = true;
+        PDiskOwnerLost = pdiskOwnerLost;
         HealthStoppingReason = reason;
         PublishHealth();
         MemoryMetric.Close();

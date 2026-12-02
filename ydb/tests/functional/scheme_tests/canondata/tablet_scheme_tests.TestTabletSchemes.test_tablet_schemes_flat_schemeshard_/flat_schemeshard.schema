@@ -5496,6 +5496,21 @@
                 "ColumnId": 60,
                 "ColumnName": "RebuildIndexName",
                 "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 61,
+                "ColumnName": "HnswWaitStartedAt",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 62,
+                "ColumnName": "HnswPhase",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 63,
+                "ColumnName": "HnswProbeRound",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -5561,7 +5576,10 @@
                     57,
                     58,
                     59,
-                    60
+                    60,
+                    61,
+                    62,
+                    63
                 ],
                 "RoomID": 0,
                 "Codec": 0,

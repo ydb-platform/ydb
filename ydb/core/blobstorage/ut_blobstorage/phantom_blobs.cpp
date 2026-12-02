@@ -1,5 +1,10 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
+#include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
+#include <ydb/core/blobstorage/vdisk/syncer/syncer_job_actor.h>
+#include <ydb/core/blobstorage/vdisk/syncer/syncer_job_task.h>
+#include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
 
 #include <util/random/random.h>
 
@@ -13,6 +18,83 @@ using namespace NKikimr;
 #define Ctest Cnull
 
 Y_UNIT_TEST_SUITE(PhantomBlobs) {
+
+    Y_UNIT_TEST(UnorderedFullSyncTakesNewHullSnapshotForEachRequest) {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .VDiskConfigPreprocessor = [](TVDiskConfig& config) {
+                config.MaxResponseSize = 1_KB;
+            },
+            .EnablePhantomFlagStorage = true,
+        }};
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Minutes(1));
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const TVDiskID target = info->GetVDiskId(0);
+        const TVDiskID source = info->GetVDiskId(1);
+        const TActorId targetActor = info->GetActorId(0);
+        const TActorId edge = env.Runtime->AllocateEdgeActor(targetActor.NodeId());
+        constexpr ui64 initialBlocks = 100;
+        constexpr ui64 addedTablet = 1000;
+
+        env.WithQueueId(target, NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
+            auto writeBlock = [&](ui64 tabletId) {
+                env.Runtime->Send(new IEventHandle(queueId, edge, new TEvBlobStorage::TEvVBlock(
+                    tabletId, 1, target, TInstant::Max(), TWriteSource::Unknown, 0)), edge.NodeId());
+                auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVBlockResult>(edge, false);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
+            };
+            for (ui64 tabletId = 1; tabletId <= initialBlocks; ++tabletId) {
+                writeBlock(tabletId);
+            }
+
+            auto request = [&](const TSyncState& state, ui64 cookie) {
+                env.Runtime->Send(new IEventHandle(targetActor, edge, new TEvBlobStorage::TEvVSyncFull(
+                    state, source, target, cookie, NKikimrBlobStorage::LogoBlobs, {}, 0, TKeyBarrier::First(),
+                    NKikimrBlobStorage::EFullSyncProtocol::UnorderedData)), edge.NodeId());
+                auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVSyncFullResult>(edge, false);
+                const auto& record = result->Get()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetCookie(), cookie);
+                UNIT_ASSERT_C(record.GetProtocol() == NKikimrBlobStorage::EFullSyncProtocol::UnorderedData,
+                        record.ShortDebugString());
+                return record;
+            };
+            auto record = request({}, 0);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::NODATA);
+            record = request(SyncStateFromSyncState(record.GetSyncState()), 0);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT(!record.GetFinished());
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStage(), NKikimrBlobStorage::Blocks);
+            UNIT_ASSERT(record.GetBlockTabletFrom() < addedTablet);
+            const TSyncState syncState = SyncStateFromSyncState(record.GetSyncState());
+
+            // This block was absent from the first request's snapshot, but lies ahead of its cursor.
+            writeBlock(addedTablet);
+            std::unordered_set<ui64> received;
+            auto rememberBlock = [&](const auto* block) {
+                if ((block->TabletId >= 1 && block->TabletId <= initialBlocks) || block->TabletId == addedTablet) {
+                    UNIT_ASSERT_VALUES_EQUAL(block->Generation, 1);
+                    received.insert(block->TabletId);
+                }
+            };
+            auto ignore = [](const auto*) {};
+            for (ui64 cookie = 0; cookie < 10; ++cookie) {
+                if (cookie) {
+                    record = request(syncState, cookie);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT(SyncStateFromSyncState(record.GetSyncState()) == syncState);
+                NSyncLog::TFragmentReader(record.GetData()).ForEach(ignore, rememberBlock, ignore, rememberBlock);
+                if (record.GetFinished()) {
+                    break;
+                }
+            }
+            UNIT_ASSERT(record.GetFinished());
+            UNIT_ASSERT(received.contains(addedTablet));
+            UNIT_ASSERT_VALUES_EQUAL(received.size(), initialBlocks + 1);
+        });
+    }
 
     enum class EOnline {
         Alive = 0,
@@ -359,7 +441,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
     std::vector<TNodeState> GetStates(TBlobStorageGroupType erasure, EOnline online,
             bool phantomFlagStorageEnabled, bool isPersistent, ui64 memoryLimit) {
-        return std::vector<TNodeState>(erasure.BlobSubgroupSize(), 
+        return std::vector<TNodeState>(erasure.BlobSubgroupSize(),
                 TNodeState{
                     .Online = online,
                     .PhantomFlagStorageEnabled = phantomFlagStorageEnabled,
@@ -497,6 +579,42 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         states2[0].Online = EOnline::Dead;
         Test(erasure, states1, states2, true);
     }
+
+    Y_UNIT_TEST(FailedFullSyncDoesNotAdvanceSyncState) {
+        const TBlobStorageGroupType erasure = TBlobStorageGroupType::ErasureMirror3dc;
+        const auto states = GetStatesOneDead(erasure, 10_KB);
+        TTestCtx ctx({
+            .NodeCount = erasure.BlobSubgroupSize(),
+            .Erasure = erasure,
+            .VDiskConfigPreprocessor = [](TVDiskConfig& config) { config.MaxResponseSize = 1_KB; },
+            .ControllerNodeId = 2,
+            .PDiskChunkSize = 32_MB,
+            .EnablePhantomFlagStorage = true,
+            .TinySyncLog = true,
+        }, 300, 10000, states, /*expectPhantoms=*/false);
+
+        TActorId failedJob;
+        bool checked = false;
+        ctx.Env->Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (!failedJob && ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncFullResult) {
+                auto& record = ev->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+                if (record.GetCookie() > 0) {
+                    record.SetStatus(NKikimrProto::ERROR);
+                    failedJob = ev->GetRecipientRewrite();
+                }
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvSyncJobDone && ev->Sender == failedJob) {
+                const auto& task = *ev->Get<TEvSyncerJobDone>()->Task;
+                UNIT_ASSERT_VALUES_EQUAL(task.GetCurrent().LastSyncStatus, NKikimrVDiskData::TSyncerVDiskEntry::Error);
+                UNIT_ASSERT(!task.NeedCommit());
+                checked = true;
+            }
+            return true;
+        };
+        ctx.RunTestWithUpdate(states);
+        UNIT_ASSERT(checked);
+    }
+
     Y_UNIT_TEST(TestLoweringMemoryLimit) {
         auto erasure = TBlobStorageGroupType::ErasureMirror3dc;
         auto states1 = GetStates(erasure, EOnline::Alive, true, false, 10_KB);

@@ -16,6 +16,8 @@ SRCS(
     board_lookup.cpp
     board_publish.cpp
     board_replica.cpp
+    board_reset.cpp
+    board_reset.h
     boot_type.cpp
     boot_type.h
     bridge.cpp
@@ -132,6 +134,7 @@ PEERDIR(
     ydb/core/scheme
     ydb/library/accessor
     ydb/library/aclib
+    ydb/library/actors/async
     ydb/library/actors/core
     ydb/library/actors/helpers
     ydb/library/actors/interconnect

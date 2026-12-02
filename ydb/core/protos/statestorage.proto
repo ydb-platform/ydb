@@ -173,6 +173,7 @@ message TEvReplicaBoardLookup {
     optional bool Subscribe = 3;
     optional uint64 ClusterStateGeneration = 4;
     optional fixed64 ClusterStateGuid = 5;
+    optional bool ResetWatch = 6;
 };
 
 message TEvReplicaBoardCleanup {
@@ -183,6 +184,18 @@ message TEvReplicaBoardCleanup {
 message TEvReplicaBoardUnsubscribe {
     optional uint64 ClusterStateGeneration = 1;
     optional fixed64 ClusterStateGuid = 2;
+    optional bool ResetWatch = 3;
+};
+
+message TEvReplicaBoardReset {
+    optional string Path = 1;
+    optional uint64 ClusterStateGeneration = 2;
+    optional fixed64 ClusterStateGuid = 3;
+};
+
+message TEvReplicaBoardResetAck {
+    optional NActorsProto.TActorId Replica = 5;
+    optional bool Applied = 6;
 };
 
 message TBoardEntryInfo {

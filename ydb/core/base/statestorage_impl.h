@@ -219,6 +219,11 @@ struct TEvStateStorage::TEvListStateStorageResult : public TEventLocal<TEvListSt
 };
 
 struct TEvStateStorage::TEvListBoard : public TEventLocal<TEvListBoard, EvListBoard> {
+    bool Subscribe;
+
+    explicit TEvListBoard(bool subscribe = false)
+        : Subscribe(subscribe)
+    {}
 };
 
 struct TEvStateStorage::TEvListBoardResult : public TEventLocal<TEvListBoardResult, EvListBoardResult> {
@@ -401,6 +406,19 @@ struct TEvStateStorage::TEvReplicaBoardUnsubscribe : public TEventPB<TEvStateSto
 struct TEvStateStorage::TEvReplicaBoardPublishAck : public TEventPB<TEvStateStorage::TEvReplicaBoardPublishAck, NKikimrStateStorage::TEvReplicaBoardPublishAck, TEvStateStorage::EvReplicaBoardPublishAck> {
     TEvReplicaBoardPublishAck()
     {}
+};
+
+struct TEvStateStorage::TEvReplicaBoardReset : public TEventPB<TEvReplicaBoardReset, NKikimrStateStorage::TEvReplicaBoardReset, EvReplicaBoardReset> {
+    TEvReplicaBoardReset() = default;
+
+    TEvReplicaBoardReset(const TString& path, ui64 generation, ui64 guid) {
+        Record.SetPath(path);
+        Record.SetClusterStateGeneration(generation);
+        Record.SetClusterStateGuid(guid);
+    }
+};
+
+struct TEvStateStorage::TEvReplicaBoardResetAck : public TEventPB<TEvReplicaBoardResetAck, NKikimrStateStorage::TEvReplicaBoardResetAck, EvReplicaBoardResetAck> {
 };
 
 struct TEvStateStorage::TEvReplicaBoardInfo : public TEventPB<TEvStateStorage::TEvReplicaBoardInfo, NKikimrStateStorage::TEvReplicaBoardInfo, TEvStateStorage::EvReplicaBoardInfo> {

@@ -28,6 +28,7 @@ void RegisterStateStorageEventScopes(const std::shared_ptr<TEventFilter>& filter
         TEvStateStorage::EvReplicaBoardPublishAck,
         TEvStateStorage::EvReplicaBoardInfo,
         TEvStateStorage::EvReplicaBoardInfoUpdate,
+        TEvStateStorage::EvReplicaBoardResetAck,
     };
 
     for (ui32 e : eventsFromPeerToSystem) {
@@ -43,6 +44,9 @@ void RegisterStateStorageEventScopes(const std::shared_ptr<TEventFilter>& filter
                 {ENodeClass::SYSTEM, ENodeClass::SYSTEM}
             }));
     }
+
+    filter->RegisterEvent(TEvStateStorage::EvReplicaBoardReset,
+        TEventFilter::MakeRouteMask({{ENodeClass::SYSTEM, ENodeClass::SYSTEM}}));
 }
 
 }

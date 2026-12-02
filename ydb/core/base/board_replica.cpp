@@ -1,3 +1,4 @@
+#include "board_reset.h"
 #include "statestorage_impl.h"
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/library/services/services.pb.h>
@@ -12,6 +13,14 @@
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BOARD_REPLICA
 
 namespace NKikimr {
+
+void SendBoardResetOnSession(TActorId recipient, TActorId session, IEventBase* msg, ui32 flags, ui64 cookie) {
+    auto ev = std::make_unique<IEventHandle>(recipient, TActivationContext::AsActorContext().SelfID, msg, flags, cookie);
+    if (session) {
+        ev->Rewrite(TEvInterconnect::EvForward, session);
+    }
+    TActivationContext::Send(std::move(ev));
+}
 
 class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
 
@@ -28,11 +37,17 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
 
     struct TPathSubscribeData {
         THashMap<TActorId, ui64> Subscribers; // Subcriber -> Cookie
+        THashSet<TActorId> ResetWatches;
     };
 
     struct TSubscriber {
+        std::optional<ui64> ResetCookie;
         TString Path;
         TActorId Session = TActorId();
+
+        bool Matches(const IEventHandle& ev, bool watch) const {
+            return Session == ev.InterconnectSession && ResetCookie == (watch ? std::optional{ev.Cookie} : std::nullopt);
+        }
     };
 
     TIntrusivePtr<TStateStorageInfo> Info;
@@ -178,7 +193,8 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
 
         auto& pathSubscribeData = PathToSubscribers[subscriberIt->second.Path];
         pathSubscribeData.Subscribers.erase(subscriberIt->first);
-        if (pathSubscribeData.Subscribers.empty()) {
+        pathSubscribeData.ResetWatches.erase(subscriberIt->first);
+        if (pathSubscribeData.Subscribers.empty() && pathSubscribeData.ResetWatches.empty()) {
             PathToSubscribers.erase(subscriberIt->second.Path);
         }
         Subscribers.erase(subscriberIt);
@@ -214,6 +230,7 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
     }
 
     void PassAway() override {
+        RevokeResetWatches(std::pair{PathToSubscribers.begin(), PathToSubscribers.end()});
 
         for (const auto& [session, sessionSubscribers] : Sessions) {
             Send(session, new TEvents::TEvUnsubscribe());
@@ -265,6 +282,46 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
         CleanupEntry(ownerIt->second, ev->InterconnectSession);
     }
 
+    bool IsEligible(const TActorId& recipient, const auto& record, EBoardResetSelection selection) const {
+        if (!record.HasPath() || !record.HasClusterStateGeneration() || record.GetClusterStateGeneration() != Info->ClusterStateGeneration
+                || !record.HasClusterStateGuid() || record.GetClusterStateGuid() != Info->ClusterStateGuid) {
+            return false;
+        }
+        const auto eligible = SelectBoardResetReplicas(*Info, record.GetPath(), selection);
+        return BinarySearch(eligible.begin(), eligible.end(), recipient);
+    }
+
+    void RevokeResetWatch(TActorId actor, const TSubscriber& subscriber) {
+        SendBoardResetOnSession(actor, subscriber.Session, new TEvStateStorage::TEvReplicaShutdown(), 0, *subscriber.ResetCookie);
+        CleanupSubscriber(actor, subscriber.Session);
+    }
+
+    void RevokeResetWatches(auto paths) {
+        for (auto it = paths.first; it != paths.second;) {
+            const auto watches = (it++)->second.ResetWatches;
+            for (TActorId actor : watches) {
+                RevokeResetWatch(actor, Subscribers.at(actor));
+            }
+        }
+    }
+
+    void ReplyReset(const auto& ev, bool applied, ui32 flags = 0) {
+        auto reply = MakeHolder<TEvStateStorage::TEvReplicaBoardResetAck>();
+        ActorIdToProto(ev->Recipient, reply->Record.MutableReplica());
+        reply->Record.SetApplied(applied);
+        SendBoardResetOnSession(ev->Sender, ev->InterconnectSession, reply.Release(), flags, ev->Cookie);
+    }
+
+    void Handle(TEvStateStorage::TEvReplicaBoardReset::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        CheckConfigVersion(ev->Sender, ev->Get());
+        const bool applied = IsEligible(ev->Recipient, record, EBoardResetSelection::Reset);
+        if (applied) {
+            RevokeResetWatches(PathToSubscribers.equal_range(record.GetPath()));
+        }
+        ReplyReset(ev, applied);
+    }
+
     void Handle(TEvStateStorage::TEvReplicaBoardLookup::TPtr &ev) {
         auto &record = ev->Get()->Record;
         const auto &path = record.GetPath();
@@ -272,9 +329,23 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
         CheckConfigVersion(ev->Sender, ev->Get());
 
         ui32 flags = 0;
-        if (record.GetSubscribe()) {
-            auto& pathSubscribeData  = PathToSubscribers[path];
-            pathSubscribeData.Subscribers[ev->Sender] = ev->Cookie;
+        const bool watch = record.GetResetWatch();
+        if (watch && (record.GetSubscribe() || !IsEligible(ev->Recipient, record, EBoardResetSelection::Watch))) {
+            return ReplyReset(ev, false);
+        }
+        if (watch || record.GetSubscribe()) {
+            const auto* existing = Subscribers.FindPtr(ev->Sender);
+            if (watch && existing) {
+                const bool same = existing->Matches(*ev, true) && existing->Path == path;
+                return ReplyReset(ev, same, same ? IEventHandle::FlagTrackDelivery : 0);
+            }
+            if (existing && existing->ResetCookie) {
+                if (existing->Session != ev->InterconnectSession) {
+                    return;
+                }
+                RevokeResetWatch(ev->Sender, *existing);
+            }
+            auto& pathSubscribeData = PathToSubscribers[path];
             auto& subscriber = Subscribers[ev->Sender];
             subscriber.Path = path;
             if (ev->InterconnectSession) {
@@ -288,6 +359,12 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
                 }
             }
             flags = IEventHandle::FlagTrackDelivery;
+            if (watch) {
+                pathSubscribeData.ResetWatches.insert(ev->Sender);
+                subscriber.ResetCookie = ev->Cookie;
+                return ReplyReset(ev, true, flags);
+            }
+            pathSubscribeData.Subscribers[ev->Sender] = ev->Cookie;
         }
 
         Y_ABORT_UNLESS(Info);
@@ -320,12 +397,13 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
                 DisconnectSession(ev->Sender);
                 return;
             }
+            case TEvStateStorage::TEvReplicaBoardResetAck::EventType:
             case TEvStateStorage::TEvReplicaBoardInfo::EventType: {
                 auto subscribersIt = Subscribers.find(ev->Sender);
                 if (subscribersIt == Subscribers.end()) {
                     return;
                 }
-                if (subscribersIt->second.Session != ev->InterconnectSession) {
+                if (!subscribersIt->second.Matches(*ev, msg->SourceType == TEvStateStorage::EvReplicaBoardResetAck)) {
                     return;
                 }
                 CleanupSubscriber(ev->Sender, ev->InterconnectSession);
@@ -385,7 +463,10 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
     void Handle(TEvStateStorage::TEvReplicaBoardUnsubscribe::TPtr& ev) {
         const auto& sender = ev->Sender;
         CheckConfigVersion(sender, ev->Get());
-        CleanupSubscriber(sender, ev->InterconnectSession);
+        const auto* subscriber = Subscribers.FindPtr(sender);
+        if (subscriber && subscriber->Matches(*ev, ev->Get()->Record.GetResetWatch())) {
+            CleanupSubscriber(sender, ev->InterconnectSession);
+        }
     }
 
     void DisconnectSession(const TActorId& session) {
@@ -428,6 +509,7 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
     }
 
     void Handle(TEvStateStorage::TEvUpdateGroupConfig::TPtr ev) {
+        RevokeResetWatches(std::pair{PathToSubscribers.begin(), PathToSubscribers.end()});
         Info = ev->Get()->BoardConfig;
         Y_ABORT_UNLESS(!ev->Get()->GroupConfig);
         Y_ABORT_UNLESS(!ev->Get()->SchemeBoardConfig);
@@ -454,6 +536,7 @@ public:
             hFunc(TEvStateStorage::TEvReplicaBoardPublish, Handle);
             hFunc(TEvStateStorage::TEvReplicaBoardCleanup, Handle);
             hFunc(TEvStateStorage::TEvReplicaBoardLookup, Handle);
+            hFunc(TEvStateStorage::TEvReplicaBoardReset, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
             cFunc(TEvents::TEvPoison::EventType, PassAway);
             hFunc(TEvInterconnect::TEvNodeDisconnected, Handle);

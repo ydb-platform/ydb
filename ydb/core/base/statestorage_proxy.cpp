@@ -1253,7 +1253,7 @@ class TStateStorageProxy : public TActor<TStateStorageProxy> {
     TIntrusivePtr<TStateStorageInfo> SchemeBoardInfo;
 
     THashMap<std::tuple<TActorId, ui64>, std::tuple<ui64, TIntrusivePtr<TStateStorageInfo> TThis::*>> Subscriptions;
-    THashSet<std::tuple<TActorId, ui64>> SchemeBoardSubscriptions;
+    THashSet<std::tuple<TActorId, ui64>> SchemeBoardSubscriptions, BoardSubscriptions;
 
     void Handle(TEvStateStorage::TEvRequestReplicasDumps::TPtr &ev) {
         TActivationContext::Register(new TStateStorageDumpRequest(ev->Sender, ev->Cookie, Info));
@@ -1288,6 +1288,7 @@ class TStateStorageProxy : public TActor<TStateStorageProxy> {
         const auto key = std::make_tuple(ev->Sender, ev->Cookie);
         Subscriptions.erase(key);
         SchemeBoardSubscriptions.erase(key);
+        BoardSubscriptions.erase(key);
     }
 
     void Handle(TEvStateStorage::TEvResolveBoard::TPtr &ev) {
@@ -1347,6 +1348,9 @@ class TStateStorageProxy : public TActor<TStateStorageProxy> {
     }
 
     void Handle(TEvStateStorage::TEvListBoard::TPtr &ev) {
+        if (ev->Get()->Subscribe) {
+            BoardSubscriptions.emplace(std::make_tuple(ev->Sender, ev->Cookie));
+        }
         Send(ev->Sender, new TEvStateStorage::TEvListBoardResult(BoardInfo), 0, ev->Cookie);
     }
 
@@ -1361,6 +1365,9 @@ class TStateStorageProxy : public TActor<TStateStorageProxy> {
             const auto& [tabletId, ptr] = value;
             struct { TActorId Sender; ui64 Cookie; } ev{sender, cookie};
             ResolveReplicas(&ev, tabletId, this->*ptr);
+        }
+        for (const auto& [sender, cookie] : BoardSubscriptions) {
+            Send(sender, new TEvStateStorage::TEvListBoardResult(BoardInfo), 0, cookie);
         }
         for (const auto& [sender, cookie] : SchemeBoardSubscriptions) {
             Send(sender, new TEvStateStorage::TEvListSchemeBoardResult(SchemeBoardInfo), 0, cookie);

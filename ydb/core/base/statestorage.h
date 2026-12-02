@@ -49,6 +49,7 @@ struct TEvStateStorage {
         EvListSchemeBoardResult,
         EvListStateStorageResult,
         EvListBoardResult,
+        EvBoardResetResult,
 
         // replicas interface
         EvReplicaLookup = EvLock + 2 * 512,
@@ -70,10 +71,12 @@ struct TEvStateStorage {
         EvReplicaBoardLookup,
         EvReplicaBoardCleanup,
         EvReplicaBoardUnsubscribe,
+        EvReplicaBoardReset,
 
         EvReplicaBoardPublishAck = EvLock + 5 * 512,
         EvReplicaBoardInfo,
         EvReplicaBoardInfoUpdate,
+        EvReplicaBoardResetAck,
 
         EvEnd
     };
@@ -444,9 +447,11 @@ struct TEvStateStorage {
     struct TEvReplicaBoardLookup;
     struct TEvReplicaBoardCleanup;
     struct TEvReplicaBoardUnsubscribe;
+    struct TEvReplicaBoardReset;
     struct TEvReplicaBoardPublishAck;
     struct TEvReplicaBoardInfo;
     struct TEvReplicaBoardInfoUpdate;
+    struct TEvReplicaBoardResetAck;
     struct TEvListSchemeBoard;
     struct TEvListSchemeBoardResult;
     struct TEvListStateStorage;

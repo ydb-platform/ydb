@@ -928,7 +928,8 @@ async function databaseRefresh(page, data) {
     'remaining copy retains its cells and displays its new status');
 
   data.database_expires_in_ms = 1000;
-  const conditional = await page.waitForResponse(response => response.url().endsWith('/api/state'));
+  const conditional = await page.waitForResponse(async response => response.url().endsWith('/api/state') &&
+    (await response.json()).database_expires_in_ms === 1000);
   assert.equal(conditional.request().headers()['x-skipper-database-revision'], 'removed-copy');
   assert.equal(Object.hasOwn(await conditional.json(), 'database_status'), false);
   const failStatePoll = route => route.abort('failed');

@@ -62,6 +62,8 @@ SRCS(
     ut_index_key_order.cpp
     ut_index_portions_by_last_key.cpp
     ut_insert_write_id.cpp
+    ut_shard_data_stats.cpp
+    ut_blob_manager_deletion.cpp
     helper.cpp
 )
 

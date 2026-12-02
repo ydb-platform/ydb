@@ -363,7 +363,7 @@ class TestAsyncReplicationSerial(TestAsyncReplicationBase):
 class TestAsyncReplicationFulltextRowId(TestAsyncReplicationBase):
     @classmethod
     def get_extra_feature_flags(cls):
-        return super().get_extra_feature_flags() + ["enable_index_materialization"]
+        return super().get_extra_feature_flags() + ["enable_index_materialization", "enable_fulltext_idempotent_compaction"]
 
     @classmethod
     def get_extra_grpc_services(cls):
@@ -433,9 +433,15 @@ class TestAsyncReplicationFulltextRowId(TestAsyncReplicationBase):
         assert wait_for(lambda: len(destination.query(match_query)) == 3, timeout_seconds=100), \
             "The destination did not index the new row"
 
+    def test_fulltext_relevance_seeded_from_dump(self):
+        self._test_fulltext_relevance_seeded_from_dump(False)
+
+    def test_fulltext_relevance_seeded_from_dump_materialized(self):
+        self._test_fulltext_relevance_seeded_from_dump(True)
+
     # The destination is seeded with a dump of the source: the restored fulltext index and its impl
     # tables are kept and attached instead of being dropped, and new changes keep being replicated.
-    def test_fulltext_relevance_seeded_from_dump(self):
+    def _test_fulltext_relevance_seeded_from_dump(self, materialized):
         table_name = f"fulltext_dump_{self.hash_short}"
         table_path = f"{self.get_database()}/{table_name}"
 
@@ -479,8 +485,8 @@ class TestAsyncReplicationFulltextRowId(TestAsyncReplicationBase):
         # restored rows and the replication continues on top of it.
         self.seed_destination_from_dump(
             table_name, table_path, source, destination,
-            export_args=["--include-index-data", "true"],
-            import_args=["--index-population-mode", "Import"])
+            export_args=["--include-index-data", "true" if materialized else "false"],
+            import_args=["--index-population-mode", "Import" if materialized else "Build"])
 
         assert wait_for(lambda: sorted(row.pk for row in destination.query(
             f"SELECT `pk` FROM `{table_name}`")) == [b"a", b"b"], timeout_seconds=100), "Data was not restored"

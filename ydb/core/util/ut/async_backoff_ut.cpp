@@ -3,6 +3,14 @@
 #include <ydb/library/actors/async/timeout.h>
 #include <ydb/library/actors/async/ut/common.h>
 
+#include <util/system/platform.h>
+
+#ifdef _unix_
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 namespace NKikimr {
 namespace {
 
@@ -60,6 +68,25 @@ struct TFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(AsyncBackoff) {
+#ifdef _unix_
+    Y_UNIT_TEST(ForgettingAnAdmissionAborts) {
+        TFixture f;
+        const pid_t pid = fork();
+        if (pid == 0) {
+            f.Actor.RunAsync([&]() -> async<void> {
+                auto admission = co_await f.Backoff.Wait(TFixture::RequestTimeout);
+                Y_UNUSED(admission);
+            });
+            _exit(0);
+        }
+        UNIT_ASSERT_C(pid >= 0, "fork failed");
+        int status = 0;
+        UNIT_ASSERT_VALUES_EQUAL(waitpid(pid, &status, 0), pid);
+        UNIT_ASSERT_C(WIFSIGNALED(status), status);
+        UNIT_ASSERT_VALUES_EQUAL(WTERMSIG(status), SIGABRT);
+    }
+#endif
+
     Y_UNIT_TEST(HealthyCallsRemainConcurrent) {
         TFixture f;
         for (size_t i = 0; i < 20; ++i) {

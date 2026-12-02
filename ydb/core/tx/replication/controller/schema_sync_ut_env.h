@@ -239,6 +239,15 @@ public:
         ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelDropStream());
     }
 
+    // Source stream creates wait for permission while the limit is zero; Poke re-runs the queue.
+    void SetCreateStreamLimit(ui32 limit) {
+        Destination.GetRuntime().GetAppData().ReplicationConfig.MutableSchemeOperationLimits()->SetInflightCreateStreamLimit(limit);
+    }
+
+    void PokeCreateStreamQueue() {
+        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelCreateStream());
+    }
+
     void HoldStopWorker(bool hold) {
         StopWorkerHeld->store(hold);
         if (!hold) {

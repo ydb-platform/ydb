@@ -278,6 +278,50 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         FreePathAndRejoin(env, false);
     }
 
+    // A parked table defers DONE until its index target leaves; that target's stream create result arrives after DONE.
+    void DoneWaitsForIndexStreamCreate(bool reboot) {
+        TSchemaSyncEnv env;
+        BlockJoin(env);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Done, TReplication::EStreamState::Removed},
+            {TReplication::ETargetKind::IndexTable, "/Root/src/late/by_value", "/Root/dst/late/by_value/indexImplTable",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Creating},
+        });
+        env.SetCreateStreamLimit(0);
+        env.RebootController();
+        env.WaitRound();
+
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        if (reboot) {
+            env.RebootController();
+        }
+        Sleep(TDuration::Seconds(3));
+        auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasDone(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 2, desc.ShortDebugString());
+
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
+    }
+
+    Y_UNIT_TEST(DoneWaitsForIndexStreamCreateOfParkedTable) {
+        DoneWaitsForIndexStreamCreate(false);
+    }
+
+    Y_UNIT_TEST(DoneWaitsForIndexStreamCreateOfParkedTableAcrossReboot) {
+        DoneWaitsForIndexStreamCreate(true);
+    }
+
     Y_UNIT_TEST(ForeignTableAtDestinationBlocksJoin) {
         TSchemaSyncEnv env;
         env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");

@@ -54,6 +54,23 @@ public:
         }
 
         if (Replication->GetDesiredState() == TReplication::EState::Done) {
+            const auto* object = Self->FindSchemaObject(*Replication, *target);
+            if (object && object->TargetId && object->State != ESchemaObjectState::Active
+                && target->GetStreamState() == TReplication::EStreamState::Creating)
+            {
+                // A schema-sync removal skipped this create and a deferred DONE waits for it.
+                target->SetStreamState(Ev->Get()->IsSuccess()
+                    ? TReplication::EStreamState::Ready
+                    : TReplication::EStreamState::Error);
+                NIceDb::TNiceDb db(txc.DB);
+                db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
+                Self->ResumeSchemaObjectRemoval(db, *Replication, *target);
+                YDB_LOG_NOTICE_CTX(ctx, "Stream creation result after DONE request resumes a removal",
+                    {"rid", rid},
+                    {"tid", tid},
+                    {"state", target->GetStreamState()});
+                return true;
+            }
             // The source request may have committed before its creator stopped.
             // Preserve its cleanup metadata without reviving setup or failing DONE.
             YDB_LOG_DEBUG_CTX(ctx, "Ignore stream creation result after DONE request",
@@ -138,6 +155,7 @@ public:
         if (Replication) {
             Replication->Progress(ctx);
         }
+        Self->MaybeResumeDeferredAlter(Ev->Get()->ReplicationId, ctx);
     }
 
 }; // TTxCreateStreamResult

@@ -95,6 +95,15 @@ public:
                         << ", expected " << request.KeyColumnsSize()
                     );
                 }
+
+                if (dependency.MainRowIndexesSize()
+                    && dependency.MainRowIndexesSize() != request.KeyColumnsSize())
+                {
+                    return buildUnsuccessfulResult(TStringBuilder() << "Key row indexes count mismatch"
+                        << ": got " << dependency.MainRowIndexesSize()
+                        << ", expected " << request.KeyColumnsSize()
+                    );
+                }
             }
 
             for (const auto columnId : eraseTx->GetIndexColumnIds()) {

@@ -433,6 +433,7 @@ public:
     bool EnableShred = false;
     bool EnableExternalSourceSchemaInference = false;
     bool EnableMoveColumnTable = false;
+    bool EnableVectorIndexTtl = false;
 
     TShardDeleter ShardDeleter;
 

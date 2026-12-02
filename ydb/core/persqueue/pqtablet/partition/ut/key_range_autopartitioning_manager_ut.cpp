@@ -275,6 +275,43 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldResetSplitBoundaryWhenLoadDro
     EXPECT_EQ(manager->SplitBoundary(), std::nullopt);
 }
 
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldFindSplitBoundaryWhenLoadReturnsWithinOneSecond) {
+    // given
+    auto manager = CreateManager();
+    WriteKeys(*manager, 1, 101, 16);
+    TimeProvider->Value += TDuration::MilliSeconds(9800);
+    manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+    TimeProvider->Value += TDuration::MilliSeconds(400);
+    WriteKeys(*manager, 1001, 1002, 16);
+    manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    TimeProvider->Value += TDuration::MilliSeconds(200);
+    WriteKeys(*manager, 1002, 1101, 16);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(1050).GetBuffer());
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldFindSplitBoundaryWhenSplitIsResumedWithinOneSecond) {
+    // given
+    auto manager = CreateManager();
+    WriteKeys(*manager, 1, 101, 16);
+    manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+    Config.MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::PAUSED);
+    manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    Config.MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(50).GetBuffer());
+}
+
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenMedianEqualsPrefixLowerBound) {
     // given
     SetPartition(MakeRange(5, std::nullopt), 2);

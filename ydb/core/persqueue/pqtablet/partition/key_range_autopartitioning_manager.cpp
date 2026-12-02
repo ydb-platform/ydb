@@ -67,7 +67,7 @@ public:
 
     NKikimrPQ::EScaleStatus GetScaleStatus(NKikimrPQ::EScaleStatus) override {
         if (!CanSplit()) {
-            Boundary.reset();
+            ResetSplitBoundary();
             return NKikimrPQ::EScaleStatus::NORMAL;
         }
         const double writeLoadPercent = GetWriteLoadPercent();
@@ -76,7 +76,7 @@ public:
             {"writeLoadPercent", writeLoadPercent},
             {"overloaded", overloaded});
         if (!overloaded) {
-            Boundary.reset();
+            ResetSplitBoundary();
             return NKikimrPQ::EScaleStatus::NORMAL;
         }
         const auto now = TAppData::TimeProvider->Now();
@@ -135,6 +135,11 @@ private:
         }
         LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split at the median key");
         return median.GetBuffer();
+    }
+
+    void ResetSplitBoundary() {
+        Boundary.reset();
+        BoundaryTime = TInstant::Zero();
     }
 
     void RecreateWindows() {

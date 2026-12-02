@@ -146,6 +146,21 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAfterPartitionLowerBound
     EXPECT_EQ(manager->SplitBoundary(), MakeKey(200).GetBuffer());
 }
 
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenLowerBoundKeyAloneExceedsThreshold) {
+    // given
+    SetPartition(MakeRange(100, 300), 1);
+    auto manager = CreateManager();
+    WriteKeys(*manager, 100, 101, 960);
+    WriteKeys(*manager, 200, 201, 16);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
+    EXPECT_FALSE(manager->SplitBoundary());
+}
+
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitFirstPartitionAfterAllNullKey) {
     // given
     SetPartition(MakeRange(std::nullopt, std::nullopt), 2);
@@ -166,6 +181,36 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtLastKeyWhenItCarriesMo
     auto manager = CreateManager();
     WriteKeys(*manager, 100, 101, 16);
     WriteKeys(*manager, 200, 201, 1024);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(200).GetBuffer());
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAfterHotMiddleKeyWhenThatCutIsMoreBalanced) {
+    // given
+    auto manager = CreateManager();
+    WriteKeys(*manager, 100, 101, 176);
+    WriteKeys(*manager, 200, 201, 512);
+    WriteKeys(*manager, 300, 301, 272);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(300).GetBuffer());
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtHotMiddleKeyWhenThatCutIsMoreBalanced) {
+    // given
+    auto manager = CreateManager();
+    WriteKeys(*manager, 100, 101, 272);
+    WriteKeys(*manager, 200, 201, 512);
+    WriteKeys(*manager, 300, 301, 176);
 
     // when
     const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);

@@ -26,10 +26,25 @@ TPartitionKeyRange GetPartitionKeyRange(const NKikimrPQ::TPQTabletConfig& config
     return TPartitionKeyRange::Parse(partition->GetKeyRange());
 }
 
-std::optional<TKeyRangePartitionKey> FindBalancedSplitKey(const std::map<TKeyRangePartitionKey, ui64>& keyToWeight) {
+std::optional<TKeyRangePartitionKey> FindBalancedSplitKey(
+    const std::map<TKeyRangePartitionKey, ui64>& keyToWeight,
+    const TPartitionKeyRange& range,
+    double writeLoadPercent,
+    double scaleUpThresholdPercent)
+{
     ui64 weightAfter = 0;
     for (const auto& [key, weight] : keyToWeight) {
         weightAfter += weight;
+    }
+
+    if (!keyToWeight.empty()) {
+        const auto& [firstKey, firstWeight] = *keyToWeight.begin();
+        if (firstWeight >= weightAfter - firstWeight
+            && firstWeight * writeLoadPercent >= weightAfter * scaleUpThresholdPercent
+            && !firstKey.IsStrictlyInside(range))
+        {
+            return std::nullopt;
+        }
     }
 
     ui64 weightBefore = 0;
@@ -74,12 +89,17 @@ public:
     }
 
     NKikimrPQ::EScaleStatus GetScaleStatus(NKikimrPQ::EScaleStatus) override {
-        if (!CanSplit() || !IsOverloaded()) {
+        if (!CanSplit()) {
+            return NKikimrPQ::EScaleStatus::NORMAL;
+        }
+        const double writeLoadPercent = GetWriteLoadPercent();
+        const auto scaleUpThresholdPercent = Config.GetPartitionStrategy().GetScaleUpPartitionWriteSpeedThresholdPercent();
+        if (writeLoadPercent < scaleUpThresholdPercent) {
             return NKikimrPQ::EScaleStatus::NORMAL;
         }
         const auto now = TAppData::TimeProvider->Now();
         if (BoundaryTime + SplitBoundaryTtl <= now) {
-            Boundary = FindSplitBoundary(now);
+            Boundary = FindSplitBoundary(now, writeLoadPercent, scaleUpThresholdPercent);
             BoundaryTime = now;
         }
         return Boundary ? NKikimrPQ::EScaleStatus::NEED_SPLIT : NKikimrPQ::EScaleStatus::NORMAL;
@@ -112,18 +132,17 @@ private:
             && strategy.GetScaleThresholdSeconds();
     }
 
-    bool IsOverloaded() const {
-        const auto& strategy = Config.GetPartitionStrategy();
-        const double writeLoadPercent = WrittenBytes->GetValue() * 100.0 / strategy.GetScaleThresholdSeconds()
+    double GetWriteLoadPercent() const {
+        return WrittenBytes->GetValue() * 100.0 / Config.GetPartitionStrategy().GetScaleThresholdSeconds()
             / Config.GetPartitionConfig().GetWriteSpeedInBytesPerSecond();
-        return writeLoadPercent >= strategy.GetScaleUpPartitionWriteSpeedThresholdPercent();
     }
 
-    std::optional<TString> FindSplitBoundary(TInstant now) {
+    std::optional<TString> FindSplitBoundary(TInstant now, double writeLoadPercent, double scaleUpThresholdPercent) {
         if (!WrittenKeys->MoreThanOneKey(now - GetWindow(Config))) {
             return std::nullopt;
         }
-        const auto splitKey = FindBalancedSplitKey(WrittenKeys->SumWeightsByKey(now));
+        const auto splitKey = FindBalancedSplitKey(
+            WrittenKeys->SumWeightsByKey(now), Range, writeLoadPercent, scaleUpThresholdPercent);
         if (!splitKey || !splitKey->IsStrictlyInside(Range)) {
             return std::nullopt;
         }

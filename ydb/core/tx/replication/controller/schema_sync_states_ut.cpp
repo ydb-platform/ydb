@@ -20,6 +20,49 @@ bool HasObject(const NKikimrReplication::TEvDescribeReplicationResult& desc, ui3
     return desc.GetSchemaSync().GetObjectCount() == count;
 }
 
+bool DstExists(TSchemaSyncEnv& env, const TString& path) {
+    return env.Destination.GetDescription(path).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
+}
+
+// DONE arrives while a source drop is removing t: its source stream drop waits for permission.
+void DoneDuringRemoval(bool keep, bool reboot) {
+    TVector<TString> setup = {CreateT};
+    if (keep) {
+        setup.push_back("CREATE TABLE `/Root/src/keep` (key Uint32, value Utf8, PRIMARY KEY (key));");
+    }
+    TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), setup);
+    env.WaitFor([&] { return env.Describe().TargetsSize() == setup.size() && DstExists(env, "/Root/dst/t"); }, "targets");
+
+    env.SetDropStreamLimit(0);
+    env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+    env.WaitFor([&] {
+        const auto desc = env.Describe();
+        for (const auto& object : desc.GetSchemaSync().GetObjects()) {
+            if (object.GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_DROPPING) {
+                return true;
+            }
+        }
+        return false;
+    }, "drop path started");
+
+    SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+    if (reboot) {
+        env.RebootController();
+    }
+    Sleep(TDuration::Seconds(2));
+    env.SetDropStreamLimit(1);
+    env.PokeDropStreamQueue();
+
+    env.WaitFor([&] { return !DstExists(env, "/Root/dst/t"); }, "destination of the dropped table dropped");
+    env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+    const auto desc = env.Describe();
+    UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), keep ? 1 : 0, desc.ShortDebugString());
+    UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+    if (keep) {
+        UNIT_ASSERT(DstExists(env, "/Root/dst/keep"));
+    }
+}
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncStates) {
@@ -88,6 +131,14 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         const auto desc = env.Describe();
         UNIT_ASSERT_C(desc.GetState().HasStandBy(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(desc.TargetsSize(), 0);
+    }
+
+    Y_UNIT_TEST(DoneWaitsForRemoval) {
+        DoneDuringRemoval(true, false);
+    }
+
+    Y_UNIT_TEST(DoneWaitsForRemovalAcrossReboot) {
+        DoneDuringRemoval(true, true);
     }
 
     Y_UNIT_TEST(CredentialsChangeRestartsPoller) {

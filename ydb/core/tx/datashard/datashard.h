@@ -1474,6 +1474,7 @@ namespace TEvDataShard {
         std::shared_ptr<NKikimrTxDataShard::TEvUploadRowsRequest> RecordHolder;
         const NKikimrTxDataShard::TEvUploadRowsRequest& Record;
         NDataShard::TS3Download Info;
+        bool QuotaRetry = false;
 
         explicit TEvS3UploadRowsRequest(
                 ui64 txId,

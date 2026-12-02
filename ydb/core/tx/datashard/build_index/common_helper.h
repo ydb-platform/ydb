@@ -420,7 +420,8 @@ private:
                 Owner, Database, Uploading.Table, Uploading.Types, Uploading.Buffer.GetRowsData(),
                 NTxProxy::EUploadRowsMode::WriteToTableShadow,
                 true /*writeToPrivateTable*/,
-                true /*writeToIndexImplTable*/);
+                true /*writeToIndexImplTable*/,
+                false /*disableChangeCollection*/, 0, TBackoff(0), true /*indexBuild*/);
             UploaderId = TlsActivationContext->Register(actor, Owner, TMailboxType::HTSwap, AppData()->BatchPoolId);
         }
     }

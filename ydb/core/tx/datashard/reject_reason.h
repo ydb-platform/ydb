@@ -13,6 +13,7 @@ namespace NKikimr::NDataShard {
         YellowChannels = 5,
         DiskSpace = 6,
         ChangesQueueOverflow = 7,
+        BackgroundWrite = 8,
     };
 
     // Note: must be synchronized with ERejectReason above
@@ -26,10 +27,11 @@ namespace NKikimr::NDataShard {
         YellowChannels = 1 << 5,
         DiskSpace = 1 << 6,
         ChangesQueueOverflow = 1 << 7,
+        BackgroundWrite = 1 << 8,
     };
 
     // Note: must be synchronized with both enums above
-    static constexpr int RejectReasonCount = 8;
+    static constexpr int RejectReasonCount = 9;
 
     inline ERejectReasons operator|(ERejectReasons a, ERejectReasons b) { return ERejectReasons(ui32(a) | ui32(b)); }
     inline ERejectReasons operator&(ERejectReasons a, ERejectReasons b) { return ERejectReasons(ui32(a) & ui32(b)); }

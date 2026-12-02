@@ -192,6 +192,7 @@ protected:
     bool AllowWriteToPrivateTable = false;
     bool AllowWriteToIndexImplTable = false;
     bool DisableChangeCollection = false;
+    bool IndexBuild = false;
     bool DiskQuotaExceeded = false;
     bool UpsertIfExists = false;
 
@@ -1291,6 +1292,9 @@ private:
                     ev->Record.SetDisableChangeCollection(true);
                 }
                 // Copy protobuf settings without rows
+                if (IndexBuild) {
+                    ev->Record.SetSource(NKikimrTxDataShard::TEvUploadRowsRequest::SOURCE_INDEX_BUILD);
+                }
                 retryState->Headers = ev->Record;
             }
 

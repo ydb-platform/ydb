@@ -91,6 +91,16 @@ NHdrf::NStatic::TRootPtr TComputeScheduler::GetStaticTree() const {
     return Root->GetStaticTree();
 }
 
+std::optional<ui64> TComputeScheduler::GetPoolReadLimitMs(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) {
+    TReadGuard lock(Mutex);
+    const auto tree = GetStaticTree();
+    const auto pool = NHdrf::NStatic::GetPool(NHdrf::NStatic::GetDatabase(tree, databaseId), poolId);
+    if (!pool || !pool->ReadLimit) {
+        return std::nullopt;
+    }
+    return pool->ReadLimit->MilliSeconds();
+}
+
 ui64 TComputeScheduler::GetTotalCpuLimit() const {
     return GetStaticTree()->TotalCpuLimit;
 }

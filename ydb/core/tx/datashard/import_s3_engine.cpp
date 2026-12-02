@@ -1630,6 +1630,12 @@ std::expected<IImportS3Engine::TPtr, TString> CreateImportS3Engine(
 
     switch (settings.DataFormat) {
     case NBackupRestoreTraits::EDataFormat::YdbDump:
+        if (settings.ReadBatchSize >= settings.BufferSizeLimit) {
+            return std::unexpected(TStringBuilder()
+                << "S3 import read batch size (" << settings.ReadBatchSize
+                << " bytes) must be smaller than RestoreReadBufferSizeLimit ("
+                << settings.BufferSizeLimit << " bytes)");
+        }
         break;
 
     case NBackupRestoreTraits::EDataFormat::Parquet: {

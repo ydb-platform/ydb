@@ -12,6 +12,8 @@
 
 namespace NKikimr::NKqp::NScheduler {
 
+inline constexpr char BackgroundWritePoolName[] = "background_write";
+
 class TCpuGuaranteeError : public yexception {};
 
 class TComputeScheduler : public std::enable_shared_from_this<TComputeScheduler> {
@@ -35,6 +37,7 @@ public:
     bool UpdateConfiguration(std::unique_ptr<NHdrf::NStatic::TRoot> tree);
     NHdrf::NStatic::TRootPtr GetStaticTree() const;
 
+    std::optional<ui64> GetPoolReadLimitMs(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId);
     ui64 GetTotalCpuLimit() const;
 
     // The memory of all the queries on the node never exceeds it

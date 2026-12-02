@@ -292,12 +292,14 @@ class TDataShard::TTxS3UploadRows
     , public TCommonUploadOps<TEvDataShard::TEvS3UploadRowsRequest, TEvDataShard::TEvS3UploadRowsResponse>
 {
 public:
-    TTxS3UploadRows(TDataShard* ds, TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev);
+    TTxS3UploadRows(TDataShard* ds, TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev, TBackgroundWriteThrottler::TGo admission);
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext& ctx) override;
     TTxType GetTxType() const override { return TXTYPE_S3_UPLOAD_ROWS; }
 
 private:
+    bool Started = false;
+    TBackgroundWriteThrottler::TResult Admission = TBackgroundWriteThrottler::TGo{};
     TRowVersion MvccVersion = TRowVersion::Min();
 };
 

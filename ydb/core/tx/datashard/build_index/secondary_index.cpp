@@ -451,7 +451,8 @@ protected:
             UploadMode,
             true /*writeToPrivateTable*/,
             true /*writeToIndexImplTable*/,
-            DisableChangeCollection);
+            DisableChangeCollection, 0, TBackoff(0),
+            Activity == NKikimrServices::TActivity::BUILD_INDEX_SCAN_ACTOR);
 
         Uploader = this->Register(actor, TMailboxType::HTSwap, AppData()->BatchPoolId);
     }

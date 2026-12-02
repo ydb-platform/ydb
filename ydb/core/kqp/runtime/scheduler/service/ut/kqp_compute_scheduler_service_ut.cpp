@@ -15,10 +15,10 @@
 #include <ydb/library/actors/core/subsystems/stats.h>
 
 #include <ydb/core/base/memory_controller_iface.h>
+#include <ydb/core/base/feature_flags.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
-#include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/library/testlib/helpers.h>
 
@@ -249,6 +249,69 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         f.Tick(8);
         UNIT_ASSERT(!a->GetConfiguredAttributes().CpuLimit);
         UNIT_ASSERT(!a->GetConfiguredAttributes().CpuGuarantee);
+    }
+
+    Y_UNIT_TEST(BackgroundWriteGuardResubscribesAfterPoolRemoval) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        auto& app = runtime.GetAppData();
+        app.TenantName = "/Root";
+        auto scheduler = std::make_shared<NScheduler::TComputeScheduler>(
+            MakeIntrusive<NMonitoring::TDynamicCounters>(), NScheduler::TOptions{.MemoryEnabled = false});
+        app.KqpComputeScheduler = scheduler;
+        const auto wm = runtime.AllocateEdgeActor();
+        runtime.RegisterService(NWorkloadManager::MakeServiceId(runtime.GetNodeId()), wm);
+        const auto service = runtime.Register(CreateKqpComputeSchedulerService(TDuration::Hours(1)));
+        runtime.RegisterService(MakeKqpSchedulerServiceId(runtime.GetNodeId()), service);
+        const auto guard = runtime.Register(CreateBackgroundWritePoolGuard());
+        const auto pool = NScheduler::BackgroundWritePoolName;
+        auto tick = [&] {
+            runtime.Send(new IEventHandle(guard, wm, new NActors::TEvents::TEvWakeup()), 0, true);
+        };
+        auto expectSubscription = [&] {
+            auto ev = runtime.GrabEdgeEvent<NWorkloadManager::TEvSubscribeOnPoolChanges>(wm);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DatabaseId, "/Root");
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->PoolId, pool);
+        };
+        auto update = [&](std::optional<NResourcePool::TPoolSettings> settings) {
+            runtime.Send(new IEventHandle(service, wm,
+                new NWorkloadManager::TEvUpdatePoolInfo("/Root", pool, settings, std::nullopt)));
+        };
+        auto limit = [&] { return scheduler->GetPoolReadLimitMs("/Root", pool); };
+        app.FeatureFlags.SetEnableDataShardBackgroundWriteThrottling(true);
+        tick();
+        expectSubscription();
+        UNIT_ASSERT(!limit());
+        NResourcePool::TPoolSettings settings;
+        settings.TotalCpuLimitPercentPerNode = 10;
+        update(settings);
+        UNIT_ASSERT_VALUES_EQUAL(limit().value(), 100);
+        settings.TotalCpuLimitPercentPerNode = 20;
+        update(settings);
+        UNIT_ASSERT_VALUES_EQUAL(limit().value(), 200);
+        update(std::nullopt);
+        expectSubscription();
+        update(std::nullopt);
+        UNIT_ASSERT(!limit());
+        tick();
+        expectSubscription();
+        settings.TotalCpuLimitPercentPerNode = 0;
+        update(settings);
+        UNIT_ASSERT_VALUES_EQUAL(limit().value(), 0);
+
+        ui32 adds = 0;
+        auto registrations = runtime.AddObserver<NScheduler::TEvAddPool>([&](auto&) { ++adds; });
+        ui32 subscriptions = 0;
+        auto requests = runtime.AddObserver<NWorkloadManager::TEvSubscribeOnPoolChanges>([&](auto&) { ++subscriptions; });
+        tick();
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(adds, 1);
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 0);
+        app.FeatureFlags.SetEnableDataShardBackgroundWriteThrottling(false);
+        tick();
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(adds, 1);
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 0);
     }
 
     Y_UNIT_TEST(InvalidPolicyEventsDoNotPoisonLaterUpdates) {

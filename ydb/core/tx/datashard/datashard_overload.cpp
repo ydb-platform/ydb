@@ -1,6 +1,62 @@
 #include "datashard_impl.h"
+#include "datashard_active_transaction.h"
 
 namespace NKikimr::NDataShard {
+
+void TDataShard::DeferBackgroundWrite(TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev,
+        const TBackgroundWriteThrottler::TResult& result, const TActorContext& ctx) {
+    if (auto* delay = std::get_if<TBackgroundWriteThrottler::TDelay>(&result)) {
+        auto op = Pipeline.FindOp(ev->Get()->TxId);
+        auto* tx = dynamic_cast<TActiveTransaction*>(op.Get());
+        if (!tx || tx->GetAsyncJobActor() != ev->Sender) {
+            return;
+        }
+        tx->RestoreRetryQuota = delay->Quota;
+        ev->Get()->QuotaRetry = true;
+        TActivationContext::Schedule(delay->Delay, TAutoPtr<IEventHandle>(ev.Release()));
+        return;
+    }
+    auto response = MakeHolder<TEvDataShard::TEvS3UploadRowsResponse>(TabletID(), NKikimrTxDataShard::TError::PROGRAM_ERROR);
+    response->Record.SetErrorDescription("Zero CPU quota for background_write");
+    ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+}
+
+void TDataShard::DeferBackgroundWrite(TEvDataShard::TEvUploadRowsRequest::TPtr& ev,
+        const TBackgroundWriteThrottler::TResult& result, const TActorContext& ctx) {
+    auto response = MakeHolder<TEvDataShard::TEvUploadRowsResponse>();
+    auto& record = response->Record;
+    record.SetTabletID(TabletID());
+    if (auto* delay = std::get_if<TBackgroundWriteThrottler::TDelay>(&result)) {
+        record.SetStatus(NKikimrTxDataShard::TError::SHARD_IS_BLOCKED);
+        record.SetErrorDescription("Waiting for background_write CPU quota");
+        const auto& request = ev->Get()->Record;
+        if (request.HasOverloadSubscribe()) {
+            SetOverloadSubscribed(request.GetOverloadSubscribe(), ev->Recipient, ev->Sender, ERejectReasons::BackgroundWrite, record);
+        }
+        if (record.HasOverloadSubscribed() && !BackgroundWriteWaitQuota &&
+            OverloadSubscribersByReason[RejectReasonIndex(ERejectReason::BackgroundWrite)]) {
+            BackgroundWriteWaitQuota = delay->Quota;
+            ctx.Schedule(delay->Delay, new TEvPrivate::TEvBackgroundWriteWakeup(++BackgroundWriteWakeupGeneration));
+        }
+    } else {
+        record.SetStatus(NKikimrTxDataShard::TError::PROGRAM_ERROR);
+        record.SetErrorDescription("Zero CPU quota for background_write");
+    }
+    ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+}
+
+void TDataShard::Handle(TEvPrivate::TEvBackgroundWriteWakeup::TPtr& ev, const TActorContext& ctx) {
+    if (!BackgroundWriteWaitQuota || ev->Get()->Generation != BackgroundWriteWakeupGeneration) {
+        return;
+    }
+    auto result = BackgroundWriteThrottler->Check();
+    if (auto* delay = std::get_if<TBackgroundWriteThrottler::TDelay>(&result)) {
+        BackgroundWriteWaitQuota = delay->Quota;
+        ctx.Schedule(delay->Delay, new TEvPrivate::TEvBackgroundWriteWakeup(BackgroundWriteWakeupGeneration));
+        return;
+    }
+    NotifyOverloadSubscribers(ERejectReason::BackgroundWrite);
+}
 
 void TDataShard::OnYellowChannelsChanged() {
     if (!IsAnyChannelYellowStop()) {
@@ -47,6 +103,12 @@ bool TDataShard::AddOverloadSubscriber(const TActorId& pipeServerId, const TActo
     return false;
 }
 
+void TDataShard::DecrementOverloadSubscribers(ERejectReason reason) {
+    if (--OverloadSubscribersByReason[RejectReasonIndex(reason)] == 0 && reason == ERejectReason::BackgroundWrite) {
+        BackgroundWriteWaitQuota = {};
+    }
+}
+
 void TDataShard::NotifyOverloadSubscribers(ERejectReason reason) {
     if (OverloadSubscribersByReason[RejectReasonIndex(reason)] == 0) {
         // Avoid spending time when we know it is pointless
@@ -66,7 +128,7 @@ void TDataShard::NotifyOverloadSubscribers(ERejectReason reason) {
                 continue;
             }
             entry.Reasons -= reasons;
-            OverloadSubscribersByReason[RejectReasonIndex(reason)]--;
+            DecrementOverloadSubscribers(reason);
             if (entry.Reasons == ERejectReasons::None) {
                 SendViaSession(
                     pipeServer->InterconnectSession,
@@ -101,6 +163,7 @@ void TDataShard::NotifyAllOverloadSubscribers() {
     }
 
     if (clearedSubscribers) {
+        BackgroundWriteWaitQuota = {};
         for (int i = 0; i < RejectReasonCount; ++i) {
             OverloadSubscribersByReason[i] = 0;
         }
@@ -111,7 +174,7 @@ void TDataShard::DiscardOverloadSubscribers(TPipeServerInfo& pipeServer) {
     for (auto it = pipeServer.OverloadSubscribers.begin(); it != pipeServer.OverloadSubscribers.end(); ++it) {
         TOverloadSubscriber& entry = it->second;
         EnumerateRejectReasons(entry.Reasons, [&](ERejectReason reason) {
-            OverloadSubscribersByReason[RejectReasonIndex(reason)]--;
+            DecrementOverloadSubscribers(reason);
         });
     }
     pipeServer.OverloadSubscribers.clear();
@@ -126,7 +189,7 @@ void TDataShard::Handle(TEvDataShard::TEvOverloadUnsubscribe::TPtr& ev, const TA
         if (it != pipeServer->OverloadSubscribers.end()) {
             if (it->second.SeqNo == msg->Record.GetSeqNo()) {
                 EnumerateRejectReasons(it->second.Reasons, [&](ERejectReason reason) {
-                    OverloadSubscribersByReason[RejectReasonIndex(reason)]--;
+                    DecrementOverloadSubscribers(reason);
                 });
                 pipeServer->OverloadSubscribers.erase(it);
                 if (pipeServer->OverloadSubscribers.empty()) {

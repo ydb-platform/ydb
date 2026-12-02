@@ -50,4 +50,7 @@ message TSchemeShardConfig {
 
     // Maximum wait for initial HNSW graph construction. On expiry, use scan fallback.
     optional uint32 HnswIndexBuildWaitTimeoutSeconds = 12 [default = 7200];
+
+    // S3 read range in bytes for new import restore tasks. Zero uses the restore task default.
+    optional uint32 S3ImportReadBatchSizeBytes = 13;
 }

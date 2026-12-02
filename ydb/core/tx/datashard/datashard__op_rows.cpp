@@ -1,6 +1,8 @@
 #include "datashard_impl.h"
 #include "datashard_direct_transaction.h"
 #include "datashard_txs.h"
+#include "datashard_active_transaction.h"
+#include <util/generic/scope.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
@@ -11,8 +13,10 @@ using namespace NTabletFlatExecutor;
 
 template <typename TEvRequest>
 class TTxDirectBase : public TTransactionBase<TDataShard> {
+protected:
     TEvRequest Ev;
 
+private:
     TOperation::TPtr Op;
     TVector<EExecutionUnitKind> CompleteList;
     bool WaitComplete = false;
@@ -107,8 +111,42 @@ public:
 
 class TDataShard::TTxUploadRows : public TTxDirectBase<TEvDataShard::TEvUploadRowsRequest::TPtr> {
 public:
-    using TTxDirectBase::TTxDirectBase;
+    TTxUploadRows(TDataShard* self, TEvDataShard::TEvUploadRowsRequest::TPtr& ev, TBackgroundWriteThrottler::TGo admission)
+        : TTxDirectBase(self, ev)
+        , IndexBuild(Ev->Get()->Record.GetSource() == NKikimrTxDataShard::TEvUploadRowsRequest::SOURCE_INDEX_BUILD)
+        , Admission(std::move(admission))
+    {}
+
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        auto& throttler = Self->BackgroundWriteThrottler;
+        if (!IndexBuild || !throttler) {
+            return TTxDirectBase::Execute(txc, ctx);
+        }
+        if (Ev) {
+            Admission = throttler->TryBegin();
+            if (!std::holds_alternative<TBackgroundWriteThrottler::TGo>(Admission)) {
+                return true;
+            }
+        } else {
+            Admission = throttler->ForceBegin();
+        }
+        const auto start = GetCycleCountFast();
+        Y_DEFER { std::get<TBackgroundWriteThrottler::TGo>(Admission).Quota.ReturnQuota(GetCycleCountFast() - start); };
+        return TTxDirectBase::Execute(txc, ctx);
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        if (!std::holds_alternative<TBackgroundWriteThrottler::TGo>(Admission)) {
+            Self->DeferBackgroundWrite(Ev, Admission, ctx);
+            return;
+        }
+        TTxDirectBase::Complete(ctx);
+    }
+
     TTxType GetTxType() const override { return TXTYPE_UPLOAD_ROWS; }
+private:
+    const bool IndexBuild;
+    TBackgroundWriteThrottler::TResult Admission = TBackgroundWriteThrottler::TGo{};
 };
 
 class TDataShard::TTxEraseRows : public TTxDirectBase<TEvDataShard::TEvEraseRowsRequest::TPtr> {
@@ -299,7 +337,16 @@ void TDataShard::Handle(TEvDataShard::TEvUploadRowsRequest::TPtr& ev, const TAct
     }
 
     if (!MaybeReject<TEvDataShard::TEvUploadRowsResponse, true>(this, ev, ctx, "bulk upsert", TDataShard::ELogThrottlerType::UploadRows_Reject)) {
-        Executor()->Execute(new TTxUploadRows(this, ev), ctx);
+        TBackgroundWriteThrottler::TGo admission;
+        if (BackgroundWriteThrottler && ev->Get()->Record.GetSource() == NKikimrTxDataShard::TEvUploadRowsRequest::SOURCE_INDEX_BUILD) {
+            auto result = BackgroundWriteThrottler->Check();
+            if (!std::holds_alternative<TBackgroundWriteThrottler::TGo>(result)) {
+                DeferBackgroundWrite(ev, result, ctx);
+                return;
+            }
+            admission = std::get<TBackgroundWriteThrottler::TGo>(std::move(result));
+        }
+        Executor()->Execute(new TTxUploadRows(this, ev, std::move(admission)), ctx);
     }
 }
 
@@ -308,8 +355,26 @@ void TDataShard::Handle(TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev, const TA
         return;
     }
 
+    TBackgroundWriteThrottler::TQuota retryQuota;
+    if (ev->Get()->QuotaRetry) {
+        auto op = Pipeline.FindOp(ev->Get()->TxId);
+        auto* tx = dynamic_cast<TActiveTransaction*>(op.Get());
+        if (!tx || tx->GetAsyncJobActor() != ev->Sender) {
+            return;
+        }
+        retryQuota = std::move(tx->RestoreRetryQuota);
+    }
     if (!MaybeReject<TEvDataShard::TEvS3UploadRowsResponse, true>(this, ev, ctx, "s3 bulk upsert", TDataShard::ELogThrottlerType::S3UploadRows_Reject)) {
-        Executor()->Execute(new TTxS3UploadRows(this, ev), ctx);
+        TBackgroundWriteThrottler::TGo admission;
+        if (BackgroundWriteThrottler) {
+            auto result = BackgroundWriteThrottler->Check();
+            if (!std::holds_alternative<TBackgroundWriteThrottler::TGo>(result)) {
+                DeferBackgroundWrite(ev, result, ctx);
+                return;
+            }
+            admission = std::get<TBackgroundWriteThrottler::TGo>(std::move(result));
+        }
+        Executor()->Execute(new TTxS3UploadRows(this, ev, std::move(admission)), ctx);
     }
 }
 

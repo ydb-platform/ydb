@@ -1305,6 +1305,26 @@ void CheckLargeParquetRoundTrip(const TLargeParquetData& source) {
 }
 
 Y_UNIT_TEST_SUITE(TImportS3EngineTest) {
+    Y_UNIT_TEST(CsvReadBatchMustFitRestoreBuffer) {
+        TEngineFixture fixture;
+        TImportS3EngineSettings settings;
+        settings.DataFormat = EDataFormat::YdbDump;
+        settings.ContentLength = 100;
+        settings.BufferSizeLimit = 1024;
+        settings.ZstdBlockSize = 128;
+        for (auto codec : {ECompressionCodec::None, ECompressionCodec::Zstd}) {
+            settings.CompressionCodec = codec;
+            settings.ReadBatchSize = 1023;
+            UNIT_ASSERT(CreateImportS3Engine(settings, fixture.TableInfo, fixture.Scheme));
+            for (ui32 range : {1024u, 1025u}) {
+                settings.ReadBatchSize = range;
+                auto result = CreateImportS3Engine(settings, fixture.TableInfo, fixture.Scheme);
+                UNIT_ASSERT(!result);
+                UNIT_ASSERT_STRING_CONTAINS(result.error(), "RestoreReadBufferSizeLimit");
+            }
+        }
+    }
+
     Y_UNIT_TEST(CsvSplitsRangesAndWaitsForCommit) {
         const TString source = "\"k1\",\"v1\"\n\"k2\",\"v2\"\n";
         TEngineFixture fixture;

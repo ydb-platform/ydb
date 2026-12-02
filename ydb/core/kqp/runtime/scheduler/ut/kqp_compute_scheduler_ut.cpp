@@ -81,6 +81,45 @@ Y_UNIT_TEST_SUITE(KqpReadQuotaRegression) {
         }
     };
 
+    Y_UNIT_TEST(BackgroundWritePoolLimitDistinguishesUnsetAndZero) {
+        TFixture f;
+        UNIT_ASSERT(!f.Scheduler->GetPoolReadLimitMs("other", "pool"));
+        f.Scheduler->AddOrUpdatePool("db", "pool", {});
+        UNIT_ASSERT(!f.Scheduler->GetPoolReadLimitMs("db", "pool"));
+        for (ui64 milliseconds : {0u, 1u, 1000u}) {
+            f.Scheduler->AddOrUpdatePool("db", "pool", {.ReadLimit = TDuration::MilliSeconds(milliseconds)});
+            UNIT_ASSERT_VALUES_EQUAL(f.Scheduler->GetPoolReadLimitMs("db", "pool").value(), milliseconds);
+        }
+    }
+
+    Y_UNIT_TEST(AdmittedBackgroundWriteCanReserveOverSmallBucket) {
+        TFixture f(TDuration::MilliSeconds(1));
+        auto quota = std::make_shared<TSchedulableRead::TQuotaState>();
+        auto read = std::make_shared<TSchedulableRead>(f.Scheduler->GetReadQuery("db", "pool"), quota);
+        UNIT_ASSERT(read->ForceConsumeQuota(TDuration::MilliSeconds(10)));
+        UNIT_ASSERT_VALUES_EQUAL(quota->AvailableQuotaMs, -9);
+        UNIT_ASSERT_VALUES_EQUAL(read->Query->CpuUsage.load(), 1u);
+        read->ReturnQuota(TFixture::Cycles(TDuration::MilliSeconds(100)));
+        UNIT_ASSERT_VALUES_EQUAL(read->Query->CpuUsage.load(), 0u);
+        UNIT_ASSERT(!read->HasAvailableQuota());
+        UNIT_ASSERT(read->ForceConsumeQuota(TDuration::MilliSeconds(10)));
+        read->ReturnQuota();
+        UNIT_ASSERT(!read->HasAvailableQuota());
+    }
+
+    Y_UNIT_TEST(ShortWriteAttemptsAccumulateCpuDebt) {
+        TFixture f(TDuration::MilliSeconds(10));
+        auto quota = std::make_shared<TSchedulableRead::TQuotaState>();
+        auto read = std::make_shared<TSchedulableRead>(f.Scheduler->GetReadQuery("db", "pool"), quota);
+        quota->LastRefill = TMonotonic::Max();
+        // The samples total 10.4 ms, safely between integer millisecond thresholds.
+        for (size_t i = 0; i < 20; ++i) {
+            UNIT_ASSERT(read->ForceConsumeQuota(TDuration::MilliSeconds(10)));
+            read->ReturnWriteQuota(TFixture::Cycles(TDuration::MicroSeconds(520)));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(quota->AvailableQuotaMs, 0);
+    }
+
     Y_UNIT_TEST(FrequentPollingDoesNotLoseRefill) {
         TFixture f;
         auto read = f.Read();

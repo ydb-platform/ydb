@@ -772,9 +772,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
                 if (read->Limit) {
                     continue;
                 }
-                const bool evaluable = std::all_of(filterPhysical.begin(), filterPhysical.end(),
-                                                   [&](const TString& col) { return indexMeta->Columns.contains(col); });
-                if (!evaluable) {
+                if (!costBasedSelection && !HoldsColumns(*indexMeta, filterPhysical)) {
                     continue;
                 }
             }
@@ -847,10 +845,49 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         // The ranges account for the selectivity of the predicate in the statistics of the read, the residual does not add it.
         const bool partiallyPushedDown = lookupResult.ComputeNode != nullptr;
 
-        // A chosen index holds the filter columns, so the filter is applied before the lookup. The index named by VIEW may
-        // not hold them, then the filter is applied to the rows the lookup fetches.
-        const bool filterOnIndex = HoldsColumns(*lookupIndexMeta, filterPhysical);
-        const auto lookupReadColumns = BuildIndexReadColumns(mainMeta.KeyColumnNames, filterOnIndex ? filterPhysical : TVector<TString>());
+        // Cost-based selection splits the residual: its conjuncts on the columns of the index filter the index rows
+        // before the lookup, the others filter the rows the lookup fetches. Rule-based selection applies the whole
+        // residual before the lookup when the index holds the filter columns, else after it.
+        TVector<TExpression> indexConjuncts;
+        TVector<TExpression> lookupConjuncts;
+        TVector<TString> indexFilterColumns;
+        if (!costBasedSelection) {
+            if (HoldsColumns(*lookupIndexMeta, filterPhysical)) {
+                indexFilterColumns = filterPhysical;
+                if (!residualIsTrue) {
+                    indexConjuncts.push_back(residual);
+                }
+            } else if (!residualIsTrue) {
+                lookupConjuncts.push_back(residual);
+            }
+        } else if (!residualIsTrue) {
+            THashSet<TString> seen;
+            for (auto& conjunct : residual.SplitConjunct()) {
+                TVector<TString> columns;
+                bool onIndex = true;
+                for (const auto id : conjunct.GetInputIUs(true, true)) {
+                    auto column = props.InfoUnitRegistry.Get(id).GetColumnName();
+                    if (!read->GetColumns().Contains(id) || !lookupIndexMeta->Columns.contains(column)) {
+                        onIndex = false;
+                        break;
+                    }
+                    columns.push_back(std::move(column));
+                }
+                if (onIndex && !columns.empty()) {
+                    for (auto& column : columns) {
+                        if (seen.insert(column).second) {
+                            indexFilterColumns.push_back(std::move(column));
+                        }
+                    }
+                    indexConjuncts.push_back(std::move(conjunct));
+                } else {
+                    lookupConjuncts.push_back(std::move(conjunct));
+                }
+            }
+        }
+
+        const auto lookupReadColumns = BuildIndexReadColumns(mainMeta.KeyColumnNames, indexFilterColumns);
+
         TUnorderedIUs indexColumns;
         THashMap<TString, TInfoUnitId> indexIds;
         for (const auto& col : lookupReadColumns) {
@@ -864,13 +901,15 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
                                                 std::move(rangeInfo), std::nullopt, ESortDir::None, read->Props, read->Pos);
 
         TIntrusivePtr<IOperator> indexFilter = std::move(indexRead);
-        if (filterOnIndex && !residualIsTrue) {
+        if (!indexConjuncts.empty()) {
             TSubstitutions substitutions;
             for (const auto id : filter->GetFilterIUs(props)) {
-                substitutions.Add(id, indexIds.at(props.InfoUnitRegistry.Get(id).GetColumnName()));
+                if (const auto it = indexIds.find(props.InfoUnitRegistry.Get(id).GetColumnName()); it != indexIds.end()) {
+                    substitutions.Add(id, it->second);
+                }
             }
-            indexFilter = MakeIntrusive<TOpFilter>(std::move(indexFilter), filter->Pos, filter->Props, residual.ApplyRenames(substitutions),
-                                                   partiallyPushedDown);
+            const auto indexPredicate = MakeConjunction(indexConjuncts).ApplyRenames(substitutions);
+            indexFilter = MakeIntrusive<TOpFilter>(std::move(indexFilter), filter->Pos, filter->Props, indexPredicate, partiallyPushedDown);
         }
 
         TOpTableLookup::TLookupKeys lookupKeys;
@@ -891,11 +930,12 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             };
         }
 
-        if (filterOnIndex || residualIsTrue) {
+        if (lookupConjuncts.empty()) {
             return lookup;
         }
 
-        return MakeIntrusive<TOpFilter>(std::move(lookup), filter->Pos, filter->Props, residual, partiallyPushedDown);
+        return MakeIntrusive<TOpFilter>(std::move(lookup), filter->Pos, filter->Props, MakeConjunction(lookupConjuncts),
+                                        partiallyPushedDown);
     }
 
     if (!chosen.ComputeNode) {

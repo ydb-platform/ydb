@@ -289,6 +289,7 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
         && read.RangeInfo->MainTable != table.Path().Value();
     const auto& mainTableDesc = redirected ? kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, read.RangeInfo->MainTable) : tableDesc;
     Y_ENSURE(mainTableDesc.Metadata);
+
     // As in the old optimizer, a lookup join probes only the index named by VIEW: the read is either redirected to it
     // already or still on the main table.
     auto readTable = tableDesc.Metadata;
@@ -296,6 +297,7 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
         readTable = tableDesc.Metadata->GetIndexMetadata(read.ForceIndex).first;
         Y_ENSURE(readTable, "No metadata of the index " << read.ForceIndex);
     }
+
     const bool autoIndexSelection = read.ForceIndex.empty() && kqpCtx.Config->IsAutoIndexSelectionForIndexLookupJoinEnabled();
     const bool allPointPrefixes = kqpCtx.Config->GetEnableLookupJoinPointPrefixes();
     const bool costBased = IsCostBasedIndexSelectionEnabled(kqpCtx);
@@ -375,6 +377,7 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
         }
     }
     consider(readTable, nullptr);
+
     // A read redirected to an index can be probed in the main table instead, which covers every column. It gets
     // no point prefix above unless the predicate pins its key.
     if (redirected && autoIndexSelection && (allPointPrefixes || costBased)) {

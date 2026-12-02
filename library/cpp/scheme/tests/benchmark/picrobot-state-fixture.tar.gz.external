@@ -1,0 +1,13 @@
+{
+    "download_link": "https://proxy.sandbox.yandex-team.ru/14384604715",
+    "file_name": "picrobot-state-fixture.tar.gz",
+    "md5": "4d3857fd3396c30671ad154d4d94fbe6",
+    "resource_id": 14384604715,
+    "resource_link": "https://sandbox.yandex-team.ru/resource/14384604715/view",
+    "skynet_id": "rbtorrent:4a7fc21b1ea971616eb39f01aa115abbcbf245c0",
+    "storage": "SANDBOX",
+    "task": {
+        "id": 4897145857,
+        "url": "https://sandbox.yandex-team.ru/api/v1.0/task/4897145857"
+    }
+}

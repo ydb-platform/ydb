@@ -3369,7 +3369,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     }),
     TableElemExt({
         .CanonicalName = "CheckedOps",
-        .IsYqlSelectCompatible = false,
+        .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();

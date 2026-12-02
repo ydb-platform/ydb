@@ -3,16 +3,97 @@
 #include <ydb/core/kqp/sql/translator.h>
 
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
+#include <yql/essentials/core/sql_types/normalize_name.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/sql/settings/translation_settings.h>
 #include <yql/essentials/sql/sql.h>
+#include <yql/essentials/sql/v1/proto_parser/parse_tree.h>
+#include <yql/essentials/sql/v1/translation/sql_query.h>
+
+#include <google/protobuf/arena.h>
 
 #include <util/generic/hash_set.h>
 #include <util/string/builder.h>
 
 namespace NYql {
 
+namespace {
+
+constexpr TStringBuf GeneratedSourceClause = " FROM `__yql_generated_column_source`";
+
+TString AssembleBatchQuery(TConstArrayRef<TString> exprBodies, TStringBuf sourceClause) {
+    YQL_ENSURE(!exprBodies.empty(), "Column expression batch must not be empty");
+
+    TStringBuilder query;
+    query << "SELECT AsTuple(\n";
+
+    for (size_t i = 0; i < exprBodies.size(); ++i) {
+        if (i) {
+            query << ",\n";
+        }
+
+        query << "(\n" << exprBodies[i] << "\n)";
+    }
+
+    return query << "\n)" << sourceClause << ";";
+}
+
+}   // namespace
+
 TString AssembleGeneratedQuery(const TString& exprBody) {
     return TStringBuilder() << "SELECT " << exprBody << " FROM `__yql_generated_column_source`;";
+}
+
+TString AssembleGeneratedQuery(TConstArrayRef<TString> exprBodies) {
+    YQL_ENSURE(!exprBodies.empty(), "Column expression batch must not be empty");
+    if (exprBodies.size() == 1) {
+        return AssembleGeneratedQuery(exprBodies.front());
+    }
+
+    return AssembleBatchQuery(exprBodies, GeneratedSourceClause);
+}
+
+TString AssembleDefaultQuery(const TString& exprBody) {
+    return TStringBuilder() << "SELECT " << exprBody << ";";
+}
+
+TString AssembleDefaultQuery(TConstArrayRef<TString> exprBodies) {
+    YQL_ENSURE(!exprBodies.empty(), "Column expression batch must not be empty");
+    if (exprBodies.size() == 1) {
+        return AssembleDefaultQuery(exprBodies.front());
+    }
+
+    return AssembleBatchQuery(exprBodies, {});
+}
+
+bool CanEvaluateDefaultAtCompileTime(const TExprNode& expression) {
+    if (expression.HasSideEffects() || !IsPureIsolatedLambda(expression)) {
+        return false;
+    }
+
+    TNodeSet boundArguments;
+    bool hasRuntimeInput = false;
+    VisitExpr(expression, [&](const TExprNode& node) {
+        if (node.IsLambda()) {
+            for (const auto& argument : node.Head().Children()) {
+                boundArguments.insert(argument.Get());
+            }
+        }
+        hasRuntimeInput |= node.HasSideEffects() || NNodes::TCoNonDeterministicBase::Match(&node)
+            || node.IsCallable({"Parameter", "CurrentActorId", "HostRuntimeSetting", "UdfRuntimeSetting"});
+        return true;
+    });
+    if (hasRuntimeInput) {
+        return false;
+    }
+
+    bool hasFreeArgument = false;
+    VisitExpr(expression, [&](const TExprNode& node) {
+        hasFreeArgument |= node.IsArgument() && !boundArguments.contains(&node);
+        return true;
+    });
+    return !hasFreeArgument;
 }
 
 namespace {
@@ -157,7 +238,7 @@ struct TGeneratedFindings {
     TExprNode::TPtr ProjectionLambda;
 };
 
-TGeneratedFindings CollectFindings(const TExprNode::TPtr& root) {
+TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool treatHasItemsAsRead) {
     TGeneratedFindings findings;
 
     VisitExpr(root, [&](const TExprNode::TPtr& node) {
@@ -181,7 +262,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root) {
             ++findings.Reads;
         }
 
-        if (IsReadsDataNode(*node)) {
+        if (IsReadsDataNode(*node) && (treatHasItemsAsRead || !TCoHasItems::Match(node.Get()))) {
             findings.ReadsData = true;
         } else if (IsAggregationNode(*node)) {
             findings.HasAggregation = true;
@@ -226,13 +307,67 @@ bool UsesWholeRow(const TExprNode& node, const TExprNode* rowArg, TNodeSet& visi
     return false;
 }
 
+struct TDiagnostics {
+    TString Subject;
+    TString CompileFailure;
+    TStringBuf Scope;
+};
+
+enum class EColumnExpressionKind {
+    Default,
+    Generated,
+};
+
+bool IsGenerated(EColumnExpressionKind kind) {
+    return kind == EColumnExpressionKind::Generated;
+}
+
+TDiagnostics GeneratedDiagnostics(const TString& columnName) {
+    return {
+        .Subject = TStringBuilder() << "Generated column " << columnName << " expression",
+        .CompileFailure = TStringBuilder() << "Failed to compile the expression of generated column " << columnName,
+        .Scope = "must depend only on the row being written",
+    };
+}
+
+TDiagnostics DefaultDiagnostics(const TString& columnName) {
+    return {
+        .Subject = TStringBuilder() << "DEFAULT expression of column " << columnName,
+        .CompileFailure = TStringBuilder() << "Failed to compile the DEFAULT expression of column " << columnName,
+        .Scope = "must not depend on table data",
+    };
+}
+
+TDiagnostics BatchDiagnostics(EColumnExpressionKind kind) {
+    if (IsGenerated(kind)) {
+        return {
+            .Subject = "Generated column expression batch",
+            .CompileFailure = "Failed to compile generated column expressions",
+            .Scope = "must depend only on the row being written",
+        };
+    }
+
+    return {
+        .Subject = "DEFAULT expression batch",
+        .CompileFailure = "Failed to compile DEFAULT expressions",
+        .Scope = "must not depend on table data",
+    };
+}
+
+TDiagnostics CompilationDiagnostics(EColumnExpressionKind kind, TConstArrayRef<TString> columnNames) {
+    if (columnNames.size() != 1) {
+        return BatchDiagnostics(kind);
+    }
+
+    return IsGenerated(kind) ? GeneratedDiagnostics(columnNames.front()) : DefaultDiagnostics(columnNames.front());
+}
+
 bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubquery,
-    const TString& columnName, TExprContext& ctx, TPositionHandle pos)
+    const TDiagnostics& diagnostics, TExprContext& ctx, TPositionHandle pos)
 {
     const auto rejectDependency = [&](const TStringBuf dependency) {
         ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
-            << "Generated column " << columnName << " expression must depend only on the row being written,"
-            << " but it uses " << dependency));
+            << diagnostics.Subject << " " << diagnostics.Scope << ", but it uses " << dependency));
     };
 
     if (readsDataIsSubquery && findings.ReadsData) {
@@ -263,38 +398,41 @@ bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubqu
     return false;
 }
 
-}   // namespace
-
-TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
+// Compiles `SELECT <expr> [FROM <source>];` down to the projection lambda and rejects
+// everything that is not a scalar expression over the row
+TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& diagnostics, EColumnExpressionKind kind,
+    TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
+    const IModuleResolver::TPtr& moduleResolver)
 {
     auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver);
     if (!queryGraph) {
-        ctx.AddError(TIssue(TStringBuilder() << "Failed to compile the expression of generated column " << columnName));
+        ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
     }
 
-    auto checks = CollectFindings(queryGraph);
+    const bool isGenerated = IsGenerated(kind);
+    const ui32 expectedReads = isGenerated ? 1 : 0;
+    auto checks = CollectFindings(queryGraph, isGenerated);
 
-    if (checks.HasStar || checks.Reads > 1 || checks.ProjectionItems > 1) {
+    if (checks.HasStar || checks.Reads > expectedReads || checks.ProjectionItems > 1) {
         ctx.AddError(TIssue(ctx.GetPosition(queryGraph->Pos()), TStringBuilder()
-            << "Generated column " << columnName << " expression must depend only on the row being written,"
-            << " but it uses a subquery"));
+            << diagnostics.Subject << " " << diagnostics.Scope << ", but it uses a subquery"));
         return nullptr;
     }
 
     if (checks.ProjectionItems != 1 || !checks.ProjectionLambda || checks.ProjectionLambda->Type() != TExprNode::Lambda) {
         ctx.AddError(TIssue(ctx.GetPosition(queryGraph->Pos()), TStringBuilder()
-            << "Generated column " << columnName << " must be defined by a single scalar expression"));
+            << diagnostics.Subject << " must be a single scalar expression"));
         return nullptr;
     }
 
-    if (EmitOutOfRowError(checks, /* readsDataIsSubquery */ false, columnName, ctx, queryGraph->Pos())) {
+    if (EmitOutOfRowError(checks, /* readsDataIsSubquery */ false, diagnostics, ctx, queryGraph->Pos())) {
         return nullptr;
     }
 
-    const TGeneratedFindings body = CollectFindings(checks.ProjectionLambda->TailPtr());
-    if (EmitOutOfRowError(body, /* readsDataIsSubquery */ true, columnName, ctx, checks.ProjectionLambda->Pos())) {
+    // DEFAULT allows HasItems on local collections. Reads inside its argument are still checked.
+    const TGeneratedFindings body = CollectFindings(checks.ProjectionLambda->TailPtr(), isGenerated);
+    if (EmitOutOfRowError(body, /* readsDataIsSubquery */ true, diagnostics, ctx, checks.ProjectionLambda->Pos())) {
         return nullptr;
     }
 
@@ -303,12 +441,199 @@ TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& colu
         || UsesWholeRow(checks.ProjectionLambda->Tail(), &checks.ProjectionLambda->Head().Head(), visited))
     {
         ctx.AddError(TIssue(ctx.GetPosition(checks.ProjectionLambda->Pos()), TStringBuilder()
-            << "Generated column " << columnName << " expression must reference columns by name,"
+            << diagnostics.Subject << " must reference columns by name,"
             << " but it uses the whole row (for example TableRow() or JoinTableRow())"));
         return nullptr;
     }
 
     return checks.ProjectionLambda;
+}
+
+TMaybe<TVector<TExprNode::TPtr>> SplitBatchProjection(const TExprNode::TPtr& batchLambda, size_t columnCount, TExprContext& ctx) {
+    const auto& body = batchLambda->Tail();
+    const size_t projectionCount = body.IsList() ? body.ChildrenSize() : 1;
+
+    if (!body.IsList() || projectionCount != columnCount) {
+        ctx.AddError(TIssue(ctx.GetPosition(body.Pos()), TStringBuilder()
+            << "Column expression batch expected " << columnCount << " projection, but got " << projectionCount));
+        return Nothing();
+    }
+
+    TVector<TExprNode::TPtr> lambdas;
+    lambdas.reserve(projectionCount);
+    for (size_t i = 0; i < projectionCount; ++i) {
+        lambdas.push_back(ctx.DeepCopyLambda(*batchLambda, body.ChildPtr(i)));
+    }
+    return lambdas;
+}
+
+TMaybe<TVector<TExprNode::TPtr>> CompileExpressionBatch(const TString& sqlText, TConstArrayRef<TString> columnNames,
+    EColumnExpressionKind kind, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
+    const IModuleResolver::TPtr& moduleResolver)
+{
+    if (columnNames.empty()) {
+        ctx.AddError(TIssue("Column expression batch must not be empty"));
+        return Nothing();
+    }
+
+    auto batchLambda = CompileScalarExpr(sqlText, CompilationDiagnostics(kind, columnNames), kind, ctx, settingsBuilder, moduleResolver);
+    if (!batchLambda) {
+        return Nothing();
+    }
+
+    if (columnNames.size() == 1 && !batchLambda->Tail().IsList()) {
+        return TVector<TExprNode::TPtr>{std::move(batchLambda)};
+    }
+
+    return SplitBatchProjection(batchLambda, columnNames.size(), ctx);
+}
+
+}   // namespace
+
+// Names of the columns the lambda body reads off its row argument
+void CollectColumnRefs(const TExprNode& body, const TExprNode* rowArg, THashSet<TString>& refs) {
+    VisitExpr(body, [&](const TExprNode& node) {
+        if (node.IsCallable("Member") && node.ChildrenSize() == 2 && node.Child(0) == rowArg && node.Child(1)->IsAtom()) {
+            refs.insert(TString(node.Child(1)->Content()));
+        }
+        return true;
+    });
+}
+
+bool IsNonRowColumnNode(const TExprNode& node) {
+    return node.IsCallable() && IsNonRowNode(node);
+}
+
+namespace {
+
+bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& columnName, TExprContext& ctx) {
+    THashSet<TString> refs;
+    CollectColumnRefs(lambda.Tail(), &lambda.Head().Head(), refs);
+    if (refs.empty()) {
+        return true;
+    }
+
+    ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder()
+        << DefaultDiagnostics(columnName).Subject << " cannot reference table columns: " << *refs.begin()));
+    return false;
+}
+
+}   // namespace
+
+TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
+{
+    // The generated envelope reads the table the column belongs to
+    return CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated, ctx, settingsBuilder, moduleResolver);
+}
+
+TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, TConstArrayRef<TString> columnNames,
+    TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
+{
+    return CompileExpressionBatch(sqlText, columnNames, EColumnExpressionKind::Generated, ctx, settingsBuilder, moduleResolver);
+}
+
+bool CheckDefaultExpressionPragmas(const TStringBuf prefix, const NSQLTranslation::TTranslationSettings& settings,
+    TPositionHandle pos, TExprContext& ctx)
+{
+    if (prefix.empty()) {
+        return true;
+    }
+
+    TIssues issues;
+    google::protobuf::Arena arena;
+    auto parseSettings = settings;
+    parseSettings.Arena = &arena;
+    const auto translator = NKikimr::NKqp::MakeKqpSqlV1Translator(/*isAmbiguityError=*/false, /*enableRemoteEmbedderAlias=*/false);
+    const auto* ast = translator->TextToMessage(
+        TString(prefix), settings.File, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS, parseSettings);
+    if (!ast) {
+        ctx.AddError(TIssue(ctx.GetPosition(pos), "Cannot parse the SQL context of the DEFAULT expression"));
+        return false;
+    }
+
+    // Pragma replay only consumes the parsed AST.
+    const NSQLTranslation::TParsedTokenList tokens;
+    NSQLTranslationV1::TContext sqlContext({}, {}, settings, {}, tokens, issues);
+    NSQLTranslationV1::TSqlQuery sqlQuery(sqlContext, settings.Mode, /*topLevel=*/true);
+    const auto& query = static_cast<const NSQLv1Generated::TSQLv1ParserAST&>(*ast).GetRule_sql_query();
+    static const THashSet<TStringBuf> checkedPragmas = {
+        "ansiinforemptyornullableitemscollections",
+        "disableansiinforemptyornullableitemscollections",
+        "checkedops",
+        "classicdivision",
+        "unicodeliterals",
+        "disableunicodeliterals",
+    };
+
+    // Use the translator to resolve pragma arguments and resets in statement order.
+    NSQLTranslationV1::TBlocks blocks;
+    for (const auto* statement : NSQLTranslationV1::Statements(query)) {
+        if (!statement->HasAlt_sql_stmt_core1()) {
+            continue;
+        }
+        const auto& pragma = statement->GetAlt_sql_stmt_core1().GetRule_pragma_stmt1();
+        if (!NSQLTranslationV1::OptIdPrefixAsStr(pragma.GetRule_opt_id_prefix_or_type2(), sqlQuery).empty()) {
+            continue;
+        }
+        auto name = NSQLTranslationV1::Id(pragma.GetRule_an_id3(), sqlQuery);
+        if (!NormalizeName(sqlContext.Pos(), name) && checkedPragmas.contains(name) && !sqlQuery.Statement(blocks, *statement, {})) {
+            ctx.IssueManager.AddIssues(issues);
+            return false;
+        }
+    }
+
+    TStringBuf unsupportedPragma;
+    if (!sqlContext.AnsiInForEmptyOrNullableItemsCollections.GetOrElse(true)) {
+        unsupportedPragma = "DisableAnsiInForEmptyOrNullableItemsCollections";
+    } else if (sqlContext.Scoped->PragmaCheckedOps) {
+        unsupportedPragma = "CheckedOps = 'true'";
+    } else if (!sqlContext.Scoped->PragmaClassicDivision) {
+        unsupportedPragma = "ClassicDivision = 'false'";
+    } else if (sqlContext.Scoped->UnicodeLiterals) {
+        unsupportedPragma = "UnicodeLiterals";
+    } else {
+        return true;
+    }
+
+    ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder() << "DEFAULT expressions do not support PRAGMA " << unsupportedPragma));
+    return false;
+}
+
+TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
+{
+    const TDiagnostics diagnostics = DefaultDiagnostics(columnName);
+
+    // The DEFAULT envelope has no FROM, so any read at all is a subquery
+    auto lambda = CompileScalarExpr(sqlText, diagnostics, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver);
+    if (!lambda) {
+        return nullptr;
+    }
+
+    // A FROM-less SELECT already rejects column references while parsing; this is the backstop
+    if (!ValidateDefaultColumnReferences(*lambda, columnName, ctx)) {
+        return nullptr;
+    }
+
+    return lambda;
+}
+
+TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> columnNames,
+    TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
+{
+    auto lambdas = CompileExpressionBatch(sqlText, columnNames, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver);
+    if (!lambdas) {
+        return Nothing();
+    }
+
+    for (size_t i = 0; i < lambdas->size(); ++i) {
+        if (!ValidateDefaultColumnReferences(*lambdas->at(i), columnNames[i], ctx)) {
+            return Nothing();
+        }
+    }
+
+    return lambdas;
 }
 
 }   // namespace NYql

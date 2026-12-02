@@ -144,6 +144,82 @@ private:
 
 } // anonymous namespace
 
+TEvKqp::TCachedLevelTableDataPtr TVectorIndexLevelsCache::Get(const TPathId& tableId, const TString& serializedKeys) {
+    TWriteGuard guard(Lock_);
+
+    TLevelTableCacheKey key{tableId, serializedKeys};
+    auto it = Cache_.Find(key);
+    if (it != Cache_.End()) {
+        Hits_->Inc();
+        return it.Value().Data;
+    }
+    Misses_->Inc();
+    return nullptr;
+}
+
+void TVectorIndexLevelsCache::Put(const TPathId& tableId, const TString& serializedKeys, TEvKqp::TCachedLevelTableDataPtr data) {
+    if (!data) {
+        return;
+    }
+
+    // Check if centroids are sorted by ID (most of the time they are)
+    bool sorted = true;
+    ui64 lastClusterId = 0;
+    for (TConstArrayRef<TCell> row : data->BatchRows) {
+        ui64 clusterId = row[0].AsValue<ui64>();
+        if (clusterId < lastClusterId) {
+            sorted = false;
+            break;
+        }
+        lastClusterId = clusterId;
+    }
+    if (!sorted) {
+        // Sort them
+        TVector<size_t> indexes;
+        indexes.reserve(data->BatchRows.Size());
+        for (size_t i = 0; i < data->BatchRows.Size(); i++) {
+            indexes.push_back(i);
+        }
+        std::sort(indexes.begin(), indexes.end(), [&](size_t a, size_t b) -> bool {
+            return data->BatchRows[a][0].AsValue<ui64>() < data->BatchRows[b][0].AsValue<ui64>();
+        });
+        TOwnedCellVecBatch sorted;
+        for (size_t i: indexes) {
+            sorted.Append(data->BatchRows[i]);
+        }
+        data->BatchRows = std::move(sorted);
+    }
+
+    TWriteGuard guard(Lock_);
+
+    TLevelTableCacheKey key{tableId, serializedKeys};
+
+    if (auto existing = Cache_.FindWithoutPromote(key); existing != Cache_.End()) {
+        return;
+    }
+
+    const size_t bytes = EstimateCachedDataBytes(*data);
+    Evict(bytes);
+    Cache_.Insert(key, TLevelTableCacheEntry(std::move(data), bytes));
+    BytesTotal_ += bytes;
+    Inserts_->Inc();
+    RefreshGauges();
+}
+
+void TVectorIndexLevelsCache::Evict(ui64 bytesToAdd) {
+    // Byte-cap eviction. The TLRUCache only caps by entry count; with
+    // multi-KB rows (embedding columns) one entry can be megabytes, so
+    // the entry-count cap alone can let total bytes balloon.
+    auto maxBytes = MaxCacheBytes_.load();
+    while (BytesTotal_ + bytesToAdd > maxBytes && Cache_.Size() >= 1) {
+        auto oldest = Cache_.FindOldest();
+        Y_ENSURE(oldest != Cache_.End());
+        BytesTotal_ -= oldest.Value().ByteSize;
+        Cache_.Erase(oldest);
+        Invalidations_->Inc();
+    }
+}
+
 IActor* CreateVectorIndexLevelsCacheMaintainer(
     TIntrusivePtr<TVectorIndexLevelsCache> cache,
     std::shared_ptr<NRm::IKqpResourceManager> rm,
@@ -151,6 +227,5 @@ IActor* CreateVectorIndexLevelsCacheMaintainer(
 {
     return new TVectorIndexLevelsCacheMaintainer(std::move(cache), std::move(rm), initialConfig);
 }
-
 
 } // namespace NKikimr::NKqp

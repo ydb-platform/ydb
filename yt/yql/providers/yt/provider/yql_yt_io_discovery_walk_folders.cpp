@@ -1,6 +1,5 @@
 #include "yql_yt_io_discovery_walk_folders.h"
 
-#include <yt/yql/providers/yt/gateway/native/yql_yt_native_folders.h>
 #include <yt/yql/providers/yt/provider/yql_yt_gateway.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
 #include <yql/essentials/utils/log/log.h>

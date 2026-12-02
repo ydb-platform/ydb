@@ -2798,6 +2798,51 @@ partitioning_settings {
             Ydb::StatusIds::CANCELLED);
     }
 
+    Y_UNIT_TEST(ShouldRejectExportOfTableWithDefaultExpression) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        ui64 txId = 100;
+
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"pb(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns {
+              Name: "ts"
+              Type: "Timestamp"
+              DefaultFromExpression {
+                ExprText: "CurrentUtcTimestamp()"
+                Stored: true Writable: true
+              }
+            }
+            KeyColumnNames: ["key"]
+        )pb");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestExport(Runtime(), ++txId, "/MyRoot",
+            Sprintf(R"pb(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )pb",
+                S3Port()));
+        const ui64 exportId = txId;
+        Env().TestWaitNotification(Runtime(), exportId);
+        const auto response = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        const auto& entry = response.GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(),
+            "Cannot backup table with DEFAULT expression column 'ts'");
+
+        TestForgetExport(Runtime(), ++txId, "/MyRoot", exportId);
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+    }
+
     Y_UNIT_TEST(ShouldPreserveIncrBackupFlag) {
         const TTablesWithAttrs tables{
             {
@@ -6413,8 +6458,6 @@ state: STATE_ENABLED
         Env();
         ui64 txId = 100;
 
-        Runtime().GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
-
         TestLs(Runtime(), "/MyRoot/.sys/partition_stats", false, NLs::PathExist);
 
         NACLib::TDiffACL diffACL;
@@ -6462,6 +6505,36 @@ state: STATE_ENABLED
             }
             %s
         )", InterruptInheritance ? "interrupt_inheritance: true" : "")));
+    }
+
+    Y_UNIT_TEST(SystemViewExportIcb) {
+        Env();
+        ui64 txId = 100;
+
+        auto& controls = Runtime().GetAppData().Icb->BackupControls.S3Controls;
+        UNIT_ASSERT_VALUES_EQUAL(controls.EnableSysViewPermissionsExport.AtomicLoad()->Get(), 1);
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsImport);
+
+        const auto request = NDescUT::TExportRequest(S3Port(), {
+            R"(
+                items {
+                    source_path: "/MyRoot/.sys/partition_stats"
+                    destination_prefix: "/partition_stats"
+                }
+            )",
+        });
+
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest(), "", "", Ydb::StatusIds::BAD_REQUEST);
+
+        TControlBoard::SetValue(1, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest());
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot");
+        UNIT_ASSERT(HasS3File("/partition_stats/system_view.pb"));
+
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest(), "", "", Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(ExportTableWithUniqueIndex) {

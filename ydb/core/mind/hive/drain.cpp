@@ -351,6 +351,10 @@ bool THive::HasTabletsToDrain(TBridgePileId pileId) const {
 }
 
 void THive::ProcessPileDrains() {
+    if (LoadSideEffects) {
+        LoadSideEffects->Callback([this] { ProcessPileDrains(); });
+        return;
+    }
     if (ProcessPileDrainsScheduled || !BridgeInfo) {
         return;
     }

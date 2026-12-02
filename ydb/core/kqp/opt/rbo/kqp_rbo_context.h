@@ -33,7 +33,7 @@ class TCompileTrace;
 class TRBOContext {
 public:
     TRBOContext(NOpt::TKqpOptimizeContext& kqpCtx, NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& typeCtx,
-        NYql::IGraphTransformer& typeAnnTransformer, const NMiniKQL::IFunctionRegistry& funcRegistry);
+        NYql::IGraphTransformer& typeAnnTransformer, const NMiniKQL::IFunctionRegistry& funcRegistry, TOptimizerCacheOutput& cacheOutput);
 
     bool NeedToLog() const {
         return TraceLog.NeedToLog();
@@ -60,6 +60,7 @@ public:
     NYql::TTypeAnnotationContext& TypeCtx;
     NYql::IGraphTransformer& TypeAnnTransformer;
     const NMiniKQL::IFunctionRegistry& FuncRegistry;
+    TOptimizerCacheOutput& CacheOutput;
     NOpt::TKqpProviderContext CBOCtx;
     std::optional<NJson::TJsonValue> ExecutionJson;
     std::optional<NJson::TJsonValue> ExplainJson;

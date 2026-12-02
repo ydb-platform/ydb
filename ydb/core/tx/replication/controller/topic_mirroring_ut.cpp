@@ -269,6 +269,10 @@ public:
 
     void Done() {
         Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        WaitForDone();
+    }
+
+    void WaitForDone() {
         Wait([&] { return Destination.GetDescription("/Root/replication")
             .GetPathDescription().GetReplicationDescription().GetState().HasDone(); });
     }
@@ -432,7 +436,8 @@ public:
     void CheckReverseSwitchover() {
         const auto pathId = Source.GetPathId(SourceTopic);
         Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
-        Done();
+        Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");
+        WaitForDone();
         Exec("DROP ASYNC REPLICATION `/Root/replication`;");
 
         WriteDestination({"after-switchover"});

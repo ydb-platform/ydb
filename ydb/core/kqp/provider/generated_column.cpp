@@ -103,15 +103,24 @@ using namespace NNodes;
 
 enum class ECompileIssueMode {
     Standalone,
-    Scoped,
+    ScopedErrors,
 };
 
 void ReportTranslationIssues(TExprContext& ctx, const TIssues& issues, ECompileIssueMode issueMode) {
-    if (issueMode == ECompileIssueMode::Scoped) {
-        ctx.IssueManager.RaiseIssues(issues);
-    } else {
+    if (issueMode == ECompileIssueMode::Standalone) {
         ctx.IssueManager.AddIssues(issues);
+        return;
     }
+
+    TIssues unscopedIssues;
+    for (const auto& issue : issues) {
+        if (issue.GetSeverity() <= TSeverityIds::S_ERROR) {
+            ctx.IssueManager.RaiseIssue(issue);
+        } else {
+            unscopedIssues.AddIssue(issue);
+        }
+    }
+    ctx.IssueManager.AddIssues(unscopedIssues);
 }
 
 TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
@@ -664,6 +673,10 @@ TIssuePtr MakeIssueScopePlaceholder() {
     return issue;
 }
 
+bool HasError(const TIssuePtr& issue) {
+    return issue && issue->GetSeverity() <= TSeverityIds::S_ERROR;
+}
+
 TVector<TString> FindFailedDefaultColumns(TConstArrayRef<TString> expressions, TConstArrayRef<TString> columnNames,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
@@ -701,14 +714,12 @@ TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExpressionBatch(const TString& sq
     });
 
     auto lambdas = CompileExpressionBatch(sqlText, columnNames, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver,
-        ECompileIssueMode::Scoped);
+        ECompileIssueMode::ScopedErrors);
     if (!lambdas) {
-        if (batchIssue) {
+        if (HasError(batchIssue)) {
             DescribeDefaultBatchCompileFailure(*batchIssue, expressions, columnNames, settingsBuilder, moduleResolver);
         } else {
-            TIssue issue;
-            DescribeDefaultBatchCompileFailure(issue, expressions, columnNames, settingsBuilder, moduleResolver);
-            ctx.AddError(issue);
+            ctx.AddError(TIssue(BatchDiagnostics(EColumnExpressionKind::Default).CompileFailure));
         }
     }
     return lambdas;

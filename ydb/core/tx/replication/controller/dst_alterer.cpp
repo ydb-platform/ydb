@@ -105,11 +105,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             }
 
             updated.SetReplicationSourceConsumer(consumer);
-            auto& mirror = *partition.MutableMirrorFrom();
-            mirror.CopyFrom(*TopicMirror.Config);
-            if (Switchover) {
-                mirror.SetRequireContiguousOffsets(true);
-            }
+            partition.MutableMirrorFrom()->CopyFrom(*TopicMirror.Config);
         } else {
             partition.ClearMirrorFrom();
             if (ReleaseTopic) {

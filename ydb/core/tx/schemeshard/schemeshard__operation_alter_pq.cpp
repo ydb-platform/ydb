@@ -766,17 +766,6 @@ public:
 
         const auto& oldPartition = tabletConfig.GetPartitionConfig();
         const auto& newPartition = newTabletConfig.GetPartitionConfig();
-        const bool startSwitchover = newPartition.GetMirrorFrom().GetRequireContiguousOffsets()
-            && !oldPartition.GetMirrorFrom().GetRequireContiguousOffsets();
-        if (startSwitchover &&
-            (!Transaction.GetInternal() || cdcTopic || oldPartition.HasMirrorFrom()
-                || AppData()->FeatureFlags.GetEnableClientModifications()))
-        {
-            result->SetError(NKikimrScheme::StatusInvalidParameter,
-                "Topic switchover requires an unmirrored standalone topic with client modifications disabled");
-            return result;
-        }
-
         const bool stopped = !oldPartition.HasMirrorFrom() && !newPartition.HasMirrorFrom();
         const bool configureManagedMirror = managedCdcTopic && !stopped
             && (Transaction.HasExpectedReplicationOwnerPathId()

@@ -2051,10 +2051,9 @@ void TDirectBlockGroup::OnPBuffersListed(
     LOG_WARN(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
-        "%s PBuffer list failed on %s: %s",
+        "%s PBuffer list failed on %s",
         LogTitle.GetWithTime().c_str(),
-        response.FailedHosts.Print().c_str(),
-        FormatError(response.Error).Quote().c_str());
+        response.FailedHosts.Print().c_str());
 
     if (BlockedGenerationDetected) {
         return;   // the tablet generation is stale, suicide in progress

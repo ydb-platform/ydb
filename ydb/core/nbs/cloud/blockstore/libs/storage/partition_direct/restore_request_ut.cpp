@@ -58,7 +58,7 @@ Y_UNIT_TEST_SUITE(TRestoreRequestTest)
         }
 
         const auto& response = future.GetValue();
-        UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(true, response.FailedHosts.Empty());
         UNIT_ASSERT_VALUES_EQUAL(6, response.Meta.size());
         for (const auto& [host, entries]: response.Meta) {
             for (const auto& entry: entries) {
@@ -90,7 +90,7 @@ Y_UNIT_TEST_SUITE(TRestoreRequestTest)
 
         UNIT_ASSERT_VALUES_EQUAL(hosts.Print(), requested.Print());
         UNIT_ASSERT_VALUES_EQUAL(true, future.HasValue());
-        UNIT_ASSERT_VALUES_EQUAL(S_OK, future.GetValue().Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(true, future.GetValue().FailedHosts.Empty());
         UNIT_ASSERT_VALUES_EQUAL(hosts.Count(), future.GetValue().Meta.size());
     }
 
@@ -120,7 +120,6 @@ Y_UNIT_TEST_SUITE(TRestoreRequestTest)
             promises.at(host).SetValue({});
         }
         UNIT_ASSERT_VALUES_EQUAL(true, future.HasValue());
-        UNIT_ASSERT_VALUES_EQUAL(E_FAIL, future.GetValue().Error.GetCode());
         UNIT_ASSERT_VALUES_EQUAL("[H0]", future.GetValue().FailedHosts.Print());
         UNIT_ASSERT_VALUES_EQUAL(5, future.GetValue().Meta.size());
     }

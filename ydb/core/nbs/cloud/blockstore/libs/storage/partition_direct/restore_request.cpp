@@ -75,7 +75,6 @@ void TRestoreRequestExecutor::OnResponse(
             FormatError(response.Error).Quote().c_str());
 
         Response->FailedHosts.Set(hostIndex);
-        Response->Error = std::move(response.Error);
     } else {
         Response->Meta[hostIndex] = std::move(response.Meta);
     }

@@ -3912,6 +3912,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
             AllocateTxId = 0,
             Proposed,
             Subscribed,
+            DropFailed, // Retry after a reboot while sibling table drops are draining.
         };
 
         TString SourcePathName;

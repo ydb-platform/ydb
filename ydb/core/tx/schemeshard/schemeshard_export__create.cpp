@@ -1285,6 +1285,29 @@ private:
         }
     }
 
+    void FinishDropTable(const TExportInfo::TPtr& exportInfo, ui32 itemIdx, bool success, NIceDb::TNiceDb& db) {
+        auto& item = exportInfo->Items.at(itemIdx);
+        if (success) {
+            item.State = EState::Dropped;
+            item.WaitTxId = InvalidTxId;
+            Self->PersistExportItemState(db, *exportInfo, itemIdx);
+        } else {
+            // Keep the durable state Dropping. Recovery retries the rejected proposal.
+            item.SubState = ESubState::DropFailed;
+        }
+
+        if (AnyOf(exportInfo->Items, [](const auto& other) {
+            return other.State == EState::Dropping && other.SubState != ESubState::DropFailed;
+        })) {
+            return;
+        }
+        if (exportInfo->AllItemsAreDropped()) {
+            AllocateTxId(*exportInfo);
+        } else {
+            EndExport(exportInfo, EState::Cancelled, db);
+        }
+    }
+
     void OnAllocateResult() {
         Y_ABORT_UNLESS(AllocateResult);
 
@@ -1456,6 +1479,9 @@ private:
                     );
                     if (exportInfo->Issue.empty()) {
                         exportInfo->Issue = record.GetReason();
+                    }
+                    if (itemIdx < exportInfo->Items.size()) {
+                        return FinishDropTable(exportInfo, itemIdx, false, db);
                     }
                     return EndExport(exportInfo, EState::Cancelled, db);
                 }
@@ -1893,27 +1919,15 @@ private:
         case EState::AutoDroppingCancelled:
         case EState::AutoDropping:
         case EState::Dropping:
-            if (!exportInfo->AllItemsAreDropped()) {
-                Y_ABORT_UNLESS(itemIdx < exportInfo->Items.size());
-                auto& item = exportInfo->Items.at(itemIdx);
-
-                item.State = EState::Dropped;
-                item.WaitTxId = InvalidTxId;
-                Self->PersistExportItemState(db, *exportInfo, itemIdx);
-
-                if (exportInfo->AllItemsAreDropped()) {
-                    AllocateTxId(*exportInfo);
-                }
-            } else {
-                SendNotificationsIfFinished(exportInfo, true); // for tests
-
-                if (exportInfo->IsAutoDropping()) {
-                    return EndExport(exportInfo, exportInfo->State == EState::AutoDroppingCancelled
-                        ? EState::Cancelled : EState::Done, db);
-                }
-
-                Self->PersistRemoveExport(db, *exportInfo);
+            if (itemIdx < exportInfo->Items.size()) {
+                return FinishDropTable(exportInfo, itemIdx, true, db);
             }
+            SendNotificationsIfFinished(exportInfo, true); // for tests
+            if (exportInfo->IsAutoDropping()) {
+                return EndExport(exportInfo, exportInfo->State == EState::AutoDroppingCancelled
+                    ? EState::Cancelled : EState::Done, db);
+            }
+            Self->PersistRemoveExport(db, *exportInfo);
             return;
 
         default:

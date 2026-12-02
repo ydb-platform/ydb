@@ -137,6 +137,54 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
     }
 
+    Y_UNIT_TEST(FailedTableDropWaitsForSiblingBeforeForget) {
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+        ui64 txId = 100;
+        for (const auto* name : {"Table1", "Table2"}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "%s"
+                Columns { Name: "key" Type: "Uint32" }
+                KeyColumnNames: ["key"]
+            )", name));
+            env.TestWaitNotification(runtime, txId);
+        }
+
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(runtime, [](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable;
+        });
+        const ui64 exportId = ++txId;
+        TestExport(runtime, exportId, "/MyRoot", Sprintf(R"(
+            ExportToFsSettings {
+                base_path: "%s"
+                items { source_path: "/MyRoot/Table1" destination_path: "backup/Table1" }
+                items { source_path: "/MyRoot/Table2" destination_path: "backup/Table2" }
+            }
+        )", tempDir.Path().c_str()));
+        runtime.WaitFor("two outstanding table drops", [&] { return drops.size() == 2; });
+        auto rejected = std::move(drops.front());
+        drops.pop_front();
+        auto reply = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>();
+        reply->Record.SetTxId(rejected->Get()->Record.GetTxId());
+        reply->Record.SetStatus(NKikimrScheme::StatusNameConflict);
+        reply->Record.SetReason("table drop rejected");
+        runtime.Send(new IEventHandle(rejected->Sender, rejected->Recipient, reply.Release()), 0, true);
+
+        TestForgetExport(runtime, ++txId, "/MyRoot", exportId, Ydb::StatusIds::PRECONDITION_FAILED);
+        drops.Stop().Unblock();
+        env.TestWaitNotification(runtime, exportId);
+        const auto result = TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResponse().GetEntry().GetIssues(0).message(), "table drop rejected");
+
+        TestForgetExport(runtime, ++txId, "/MyRoot", exportId);
+        env.TestWaitNotification(runtime, exportId);
+        TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/export-" + ToString(exportId)), {NLs::PathNotExist});
+    }
+
     Y_UNIT_TEST(ShouldSucceedCreateExportToFs) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

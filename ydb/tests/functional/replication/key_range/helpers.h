@@ -43,28 +43,19 @@ inline size_t CountActivePartitions(MainTestCase& testCase, const TString& topic
     });
 }
 
-inline size_t CountTablePartitions(MainTestCase& testCase) {
-    return DescribeTable(testCase, testCase.SourceTableName,
-        NYdb::NTable::TDescribeTableSettings().WithKeyShardBoundary(true)).GetKeyRanges().size();
-}
+inline constexpr char KeyChecksumExpression[] = "Key % 1000003ul";
 
-inline size_t CountColumns(MainTestCase& testCase, const std::string& table) {
-    return DescribeTable(testCase, table).GetColumns().size();
-}
-
-inline std::pair<ui64, ui64> ReadCountAndSum(MainTestCase& testCase, const std::string& table, const TString& expression) {
+inline std::pair<ui64, ui64> ReadCountAndSum(
+    MainTestCase& testCase, const std::string& table, const char* expression = KeyChecksumExpression)
+{
     auto result = testCase.ExecuteQuery(Sprintf(
-        "SELECT COUNT(*) AS count, SUM(%s) AS sum FROM `%s`;", expression.data(), table.data()), false);
+        "SELECT COUNT(*) AS count, SUM(%s) AS sum FROM `%s`;", expression, table.data()), false);
     if (!result.IsSuccess()) {
         return {Max<ui64>(), Max<ui64>()};
     }
     auto parser = result.GetResultSetParser(0);
     UNIT_ASSERT(parser.TryNextRow());
     return {parser.ColumnParser("count").GetUint64(), parser.ColumnParser("sum").GetOptionalUint64().value_or(0)};
-}
-
-inline std::pair<ui64, ui64> ReadCountAndChecksum(MainTestCase& testCase, const std::string& table) {
-    return ReadCountAndSum(testCase, table, "Key % 1000003ul");
 }
 
 inline void UpsertTransaction(MainTestCase& testCase, size_t rows, bool withExtra = false) {
@@ -99,8 +90,7 @@ inline size_t LoadUntilTopicSplits(MainTestCase& testCase, const TString& topicP
     size_t transactions = 0;
     for (; transactions < 240 && CountActivePartitions(testCase, topicPath) < 2; ++transactions) {
         UpsertTransaction(testCase, rowsPerTransaction);
-        const auto [count, checksum] = ReadCountAndChecksum(testCase, testCase.TableName);
-        Y_UNUSED(checksum);
+        const auto count = ReadCountAndSum(testCase, testCase.TableName).first;
         UNIT_ASSERT_C(count == Max<ui64>() || count % rowsPerTransaction == 0,
             "Replica shows a partial transaction before split: " << count);
     }
@@ -108,12 +98,13 @@ inline size_t LoadUntilTopicSplits(MainTestCase& testCase, const TString& topicP
     return transactions;
 }
 
-template <typename TRead>
-void WaitReplicaMatches(MainTestCase& testCase, size_t rowsPerTransaction, TRead read) {
-    const auto expected = read(testCase.SourceTableName);
+inline void WaitReplicaMatches(
+    MainTestCase& testCase, size_t rowsPerTransaction, const char* expression = KeyChecksumExpression)
+{
+    const auto expected = ReadCountAndSum(testCase, testCase.SourceTableName, expression);
     std::pair<ui64, ui64> actual;
     for (size_t wait = 0; wait < 300 && actual != expected; ++wait) {
-        actual = read(testCase.TableName);
+        actual = ReadCountAndSum(testCase, testCase.TableName, expression);
         UNIT_ASSERT_C(actual.first == Max<ui64>() || actual.first % rowsPerTransaction == 0,
             "Replica shows a partial transaction: " << actual.first);
         if (actual != expected) {
@@ -127,7 +118,7 @@ void WaitReplicaMatches(MainTestCase& testCase, size_t rowsPerTransaction, TRead
 inline void DropReplicationAndTables(MainTestCase& testCase) {
     testCase.DropReplication();
     testCase.DropSourceTable();
-    testCase.ExecuteDDL(Sprintf("DROP TABLE `%s`;", testCase.TableName.data()));
+    testCase.DropTable();
 }
 
 }

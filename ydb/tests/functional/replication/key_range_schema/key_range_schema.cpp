@@ -22,10 +22,8 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRangeSchemaChanges)
         }
 
         // then
-        WaitReplicaMatches(testCase, rowsPerTransaction, [&](const std::string& table) {
-            return ReadCountAndSum(testCase, table, "Extra");
-        });
-        UNIT_ASSERT_VALUES_EQUAL(CountColumns(testCase, testCase.TableName), 3);
+        WaitReplicaMatches(testCase, rowsPerTransaction, "Extra");
+        UNIT_ASSERT_VALUES_EQUAL(DescribeTable(testCase, testCase.TableName).GetColumns().size(), 3);
 
         // when
         testCase.ExecuteDDL(Sprintf("ALTER TABLE `%s` DROP COLUMN Extra;", testCase.SourceTableName.data()));
@@ -34,12 +32,10 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRangeSchemaChanges)
         }
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(ReadCountAndChecksum(testCase, testCase.SourceTableName).first,
+        UNIT_ASSERT_VALUES_EQUAL(ReadCountAndSum(testCase, testCase.SourceTableName).first,
             transactions * rowsPerTransaction);
-        WaitReplicaMatches(testCase, rowsPerTransaction, [&](const std::string& table) {
-            return ReadCountAndChecksum(testCase, table);
-        });
-        UNIT_ASSERT_VALUES_EQUAL(CountColumns(testCase, testCase.TableName), 2);
+        WaitReplicaMatches(testCase, rowsPerTransaction);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeTable(testCase, testCase.TableName).GetColumns().size(), 2);
         testCase.CheckReplicationState(TReplicationDescription::EState::Running);
         DropReplicationAndTables(testCase);
     }

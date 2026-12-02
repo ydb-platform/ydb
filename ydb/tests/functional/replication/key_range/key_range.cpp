@@ -18,18 +18,18 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRange)
         // when
         size_t transactions = LoadUntilTopicSplits(testCase, topicPath, rowsPerTransaction);
         if (singleTableShard) {
-            UNIT_ASSERT_VALUES_EQUAL(CountTablePartitions(testCase), 1);
+            const auto table = DescribeTable(testCase, testCase.SourceTableName,
+                NYdb::NTable::TDescribeTableSettings().WithKeyShardBoundary(true));
+            UNIT_ASSERT_VALUES_EQUAL(table.GetKeyRanges().size(), 1);
         }
         for (size_t i = 0; i < transactionsAfterSplit; ++i, ++transactions) {
             UpsertTransaction(testCase, rowsPerTransaction);
         }
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(ReadCountAndChecksum(testCase, testCase.SourceTableName).first,
+        UNIT_ASSERT_VALUES_EQUAL(ReadCountAndSum(testCase, testCase.SourceTableName).first,
             transactions * rowsPerTransaction);
-        WaitReplicaMatches(testCase, rowsPerTransaction, [&](const std::string& table) {
-            return ReadCountAndChecksum(testCase, table);
-        });
+        WaitReplicaMatches(testCase, rowsPerTransaction);
         testCase.CheckReplicationState(TReplicationDescription::EState::Running);
         DropReplicationAndTables(testCase);
     }

@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 SRCS(
+    kqp_fdw_plan.cpp
     kqp_opt.cpp
     kqp_opt_build_phy_query.cpp
     kqp_opt_build_txs.cpp
@@ -43,6 +44,7 @@ PEERDIR(
     ydb/library/yql/providers/s3/expr_nodes
     ydb/library/yql/providers/s3/statistics
     ydb/library/yql/utils/plan
+    yql/essentials/ast/serialize
     yql/essentials/providers/common/mkql
 )
 

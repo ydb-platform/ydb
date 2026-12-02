@@ -1,11 +1,13 @@
 #pragma once
 
 #include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/simple/fdw_plan.h>
 #include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 
 #include <util/system/spinlock.h>
+#include <util/generic/variant.h>
 
 #include <optional>
 
@@ -100,9 +102,9 @@ public:
     }
 
     bool Replace(const TKqpCompileResult::TConstPtr& compileResult);
-    std::shared_ptr<const TFdwGenericPlan> FindFdwGenericPlan(const TFdwGenericPlanKey& key,
-        const TVector<TFdwTableSize>& sizes, ui64 generation);
-    void RejectFdwGenericPlan(const TFdwGenericPlan& candidate);
+    bool Insert(const std::shared_ptr<const TFdwGenericPlan>& plan);
+    std::shared_ptr<const TFdwGenericPlan> Find(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes);
+    void EraseIfCurrent(const TFdwGenericPlan& candidate);
 
     TKqpCompileResult::TConstPtr FindByQuery(const TKqpQueryId& query, bool promote) {
         TGuard<TAdaptiveLock> guard(Lock);
@@ -152,7 +154,7 @@ public:
     TVector<TKqpQueryCacheSnapshot::TEntry> GetSnapshot() const;
     size_t EraseExpiredQueries();
 
-    ui64 Clear();
+    void Clear();
 
 private:
     TKqpCompileResult::TConstPtr FindByUidImpl(const TString& uid, bool promote, std::optional<bool> disablePgCompatibility = std::nullopt);
@@ -163,8 +165,6 @@ private:
         return Index.size();
     }
 
-    void EraseFdwGenericPlan(const TKqpCompileResult& compileResult);
-    void InsertFdwGenericPlan(const TKqpCompileResult& compileResult);
     void EraseQueryIndex(const TKqpCompileResult& compileResult);
     void InsertQuery(const TKqpCompileResult::TConstPtr& compileResult);
 
@@ -186,17 +186,20 @@ private:
         TInstant ExpiredAt;
         TString ReplayMessage = "";
         TInstant LastReplayTime = TInstant::Zero();
+        std::shared_ptr<const TFdwGenericPlan> GenericPlan = {};
     };
 
-    using TList = TLRUList<TString, TCacheEntry>;
+    // Bound queries and generic graphs share capacity, TTL and eviction order.
+    using TList = TLRUList<std::variant<TString, TFdwGenericPlanKey>, TCacheEntry>;
     using TItem = TList::TItem;
+
+    bool AddToLru(TItem& item);
+    void Forget(const TItem& unlinked);
 
 private:
     TList List;
     THashSet<TItem, TItem::THash> Index;
     THashMap<TKqpQueryId, TString, THash<TKqpQueryId>> QueryIndex;
-    THashMap<TFdwGenericPlanKey, TString, TFdwGenericPlanKey::THasher> FdwGenericPlanUids;
-    ui64 FdwGeneration = 0;
     ui64 ByteSize = 0;
     TDuration Ttl;
 
@@ -275,7 +278,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     std::shared_ptr<NYql::TExprContext> ctx = nullptr,
     NYql::TExprNode::TPtr expr = nullptr,
     bool usePessimisticLocks = false,
-    TKqpQueryCachePtr queryCache = {}, ui64 configGeneration = 0);
+    std::shared_ptr<TFdwPlanRequest> fdwPlan = {});
 
 IActor* CreateKqpCompileRequestActor(const TActorId& owner, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TMaybe<TString>& uid,
     TMaybe<TKqpQueryId>&& query, bool keepInCache, const TInstant& deadline, TKqpDbCountersPtr dbCounters,

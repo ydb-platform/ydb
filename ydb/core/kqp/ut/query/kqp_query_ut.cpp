@@ -572,6 +572,9 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkQuery(padding + single(poolD), EHit::GenericPlan, "[[44u]]", {poolD});
         checkQuery(single(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
         checkQuery(single(poolC), EHit::Exact, "[[33u]]", {poolC});
+        auto otherPragma = single("_pool_2");
+        SubstGlobal(otherPragma, "Peephole = \"false\"", "Peephole = \"true\"");
+        checkQuery(otherPragma, EHit::Miss, "[[22u]]", {"_pool_2"});
         if (!NewRbo) {
             // EXPLAIN after a generic plan hit must still have estimates for the current table.
             const auto explained = session.ExecuteQuery(single(poolC), NQuery::TTxControl::NoTx(),
@@ -736,6 +739,43 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UPSERT INTO `/Root/_temp/_pool_2` (id, v) VALUES (1ul, 66ul);
         )");
         checkJoin("_pool_1", "_pool_2", EHit::Exact, "[[55u;66u]]");
+    }
+
+    Y_UNIT_TEST(QueryCacheGenericPlanOutlivesFirstQuery) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetCompileQueryCacheSize(2);
+        config.MutableTableServiceConfig()->SetEnableNewRBO(false);
+#if defined(_darwin_) && defined(_arm64_)
+        config.MutableTableServiceConfig()->SetEnableAsyncComputationPatternCompilation(false);
+#endif
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+        auto scheme = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto tx = NQuery::TTxControl::BeginTx().CommitTx();
+        const auto directory = kikimr.GetSchemeClient().MakeDirectory("/Root/_temp").GetValueSync();
+        UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
+        for (const auto* name : {"_pool_1", "_pool_2"}) {
+            const auto create = scheme.ExecuteSchemeQuery(TStringBuilder() << "CREATE TABLE `/Root/_temp/"
+                << name << "` (id Uint64 NOT NULL, PRIMARY KEY (id))").GetValueSync();
+            UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        }
+        const auto ydbCounters = kikimr.GetTestServer().GetRuntime()->GetAppData().Counters->FindSubgroup("counters", "ydb");
+        const auto hits = ydbCounters->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits");
+        UNIT_ASSERT(hits);
+        auto select = [&](TStringBuf name, ui64 expectedHits) {
+            const auto before = hits->Val();
+            const auto result = session.ExecuteQuery(TStringBuilder() << "SELECT id FROM `/Root/_temp/" << name << "`", tx,
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(!TProtoAccessor::GetProto(*result.GetStats()).compilation().from_cache());
+            UNIT_ASSERT_VALUES_EQUAL(hits->Val() - before, expectedHits);
+        };
+        select("_pool_1", 0);
+        select("_pool_2", 1);
+        // The second bound plan evicted the first UID from the two-entry LRU.
+        select("_pool_1", 1);
+        // An escaped name resolves to the same table and takes the ordinary compilation path.
+        select(R"(_\x70ool_2)", 0);
     }
 
     Y_UNIT_TEST(QueryCacheTtl) {

@@ -2,14 +2,13 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
+#include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <yql/essentials/ast/serialize/yql_expr_serialize.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/utils/log/log.h>
 #include <util/generic/algorithm.h>
-#include <util/generic/guid.h>
 #include <util/stream/str.h>
-#include <util/string/ascii.h>
 #include <util/string/cast.h>
 #include <util/ysaveload.h>
 
@@ -26,6 +25,7 @@ struct TTableBindings {
         const TKikimrTableMetadata* Metadata;
         size_t Owner;
         TString IndexName;
+        bool Fixed;
     };
 
     TVector<TIntrusivePtr<TKikimrTableMetadata>> Roots;
@@ -42,22 +42,6 @@ TString SerializeFdwGraph(const TExprNode& node, TExprContext& ctx, TStringBuf p
     YQL_CLOG(DEBUG, ProviderKqp) << "FDW plan serialization " << phase
         << " bytes=" << bytes.size() << " us=" << std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
     return bytes;
-}
-
-// PostgreSQL FDW uses _temp/_pool_<number> for local pools and _temp/_pool_<UUIDv4> for shared pools.
-// A matching name only admits a table access to generic plan lookup. DescribeSlots checks the actual table metadata.
-bool IsFdwTablePath(TStringBuf path) {
-    const auto name = path.RNextTok('/');
-    if (path.RNextTok('/') != "_temp" || !name.StartsWith("_pool_")) {
-        return false;
-    }
-    const auto id = name.SubStr(6);
-    if (!id.empty() && AllOf(id, [](char c) { return IsAsciiDigit(c); })) {
-        return true;
-    }
-    TGUID uuid;
-    return id.size() == 36 && id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-' &&
-        id[14] == '4' && TStringBuf("89abAB").Contains(id[19]) && GetUuid(id, uuid);
 }
 
 bool DescribeTable(const TKikimrTableMetadata& meta, bool fixed, bool immutable, bool compareStatistics,
@@ -132,7 +116,7 @@ bool DescribeSlots(const TFdwPlanRequest& request, TKikimrSessionContext& sessio
         tables.Roots.push_back(it->second.Metadata);
         const bool fixed = !IsFdwTablePath(path);
         auto add = [&](const TKikimrTableMetadata& meta, const TString& indexName, const TString& loadedPath) {
-            return tables.ByPath.emplace(meta.Name, TTableBindings::TPhysicalTable{&meta, slot, indexName}).second
+            return tables.ByPath.emplace(meta.Name, TTableBindings::TPhysicalTable{&meta, slot, indexName, fixed}).second
                 && DescribeTable(meta, fixed, session.Tables().IsTableImmutable(cluster, loadedPath),
                     compareStatistics, out, sizes, types);
         };
@@ -178,7 +162,7 @@ TExprNode::TPtr NormalizeTables(TExprNode::TPtr graph, const TTableBindings& tab
             if (binding && table.SysView().Value().empty()
                 && table.PathId().Value() == binding->Metadata->PathId.ToString()
                 && table.Version().Value() == ToString(binding->Metadata->SchemaVersion)) {
-                if (IsFdwTablePath(tables.Roots[binding->Owner]->Name)) {
+                if (!binding->Fixed) {
                     replace[node.Get()] = ctx.NewCallable(node->Pos(), "FdwTableSlot", {
                         ctx.NewAtom(node->Pos(), ToString(binding->Owner)), ctx.NewAtom(node->Pos(), binding->IndexName)});
                 }
@@ -190,7 +174,7 @@ TExprNode::TPtr NormalizeTables(TExprNode::TPtr graph, const TTableBindings& tab
         }
         if (node->IsAtom()) {
             for (const auto& [path, binding] : tables.ByPath) {
-                if (IsFdwTablePath(tables.Roots[binding.Owner]->Name) && (node->Content().Contains(path)
+                if (!binding.Fixed && (node->Content().Contains(path)
                     || node->Content() == binding.Metadata->PathId.ToString())) {
                     valid = false;
                 }
@@ -232,59 +216,11 @@ TExprNode::TPtr BindFdwGenericPlan(const TFdwGenericPlan& plan, const TTableBind
 
 } // namespace
 
-bool BuildFdwPlanKey(TKikimrQueryContext& query, TExprContext& ctx) {
-    auto root = std::move(query.FdwPlanProgram);
-    auto tableKeys = std::move(query.FdwTableKeys);
-    if (!root || tableKeys.empty()) {
+bool BuildFdwPlanKey(TKikimrQueryContext& query, const TKiDataQueryBlocks& blocks, TExprContext& ctx) {
+    auto normalized = NormalizeFdwProgram(query, blocks, ctx);
+    if (!normalized) {
         return false;
     }
-    TVector<TString> paths;
-    TNodeOnNodeOwnedMap keys;
-    THashMap<TString, size_t> tableIndexes;
-    size_t results = 0;
-    size_t writes = 0;
-    bool eligible = true;
-    VisitExpr(root, [&](const TExprNode::TPtr&) { return eligible; }, [&](const TExprNode::TPtr& node) {
-        if (!eligible) {
-            return false;
-        }
-        if (node->IsCallable("Write!") && node->ChildrenSize() == 5 && node->Child(1)->IsCallable("DataSink")
-            && node->Child(1)->ChildrenSize() == 1 && node->Child(1)->Head().IsAtom("result")) {
-            eligible = ++results == 1;
-        } else if (node->IsCallable({"Read!", "Write!"})) {
-            if (node->IsCallable("Write!") && ++writes > 1) {
-                eligible = false;
-                return false;
-            }
-            // The YQL provider records keys after resolving the corresponding table access.
-            const auto* key = node->Child(2);
-            const auto* resolvedPath = tableKeys.FindPtr(key->UniqueId());
-            if (!resolvedPath) {
-                eligible = false;
-                return false;
-            }
-            auto path = CanonizePath(*resolvedPath);
-            const auto [it, inserted] = tableIndexes.emplace(path, paths.size());
-            if (inserted) {
-                paths.push_back(path);
-            }
-            if (IsFdwTablePath(path)) {
-                // Keep the remaining provider key tags, including VIEW and PRIMARY VIEW.
-                auto slot = ctx.NewCallable(key->Pos(), "FdwTableSlot",
-                    {ctx.NewAtom(key->Pos(), ExtractParent(path)), ctx.NewAtom(key->Pos(), ToString(it->second))});
-                keys[key] = ctx.ChangeChild(*key, 0, std::move(slot));
-            }
-        } else if (node->IsCallable({"EvaluateExpr", "EvaluateAtom", "EvaluateType"})) {
-            eligible = false;
-        }
-        return eligible;
-    });
-    if (!eligible || keys.empty() || results + writes != 1) {
-        YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: expected static table references and a single result or DML statement";
-        return false;
-    }
-    // The full translated program keeps predicates, literals, parameters and Configure! settings in the key.
-    auto normalized = ctx.ReplaceNodes(TExprNode::TPtr(root), keys);
     auto key = SerializeFdwGraph(*normalized, ctx, "program");
     if (key.size() > 65536) {
         YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: YQL key exceeds 64 KiB";
@@ -298,7 +234,6 @@ bool BuildFdwPlanKey(TKikimrQueryContext& query, TExprContext& ctx) {
         return true;
     });
     request->Key = std::move(key);
-    request->Paths = std::move(paths);
     return true;
 }
 
@@ -342,7 +277,7 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPlanOptimizer(TAutoPtr<NYql::IGraphTran
         TString key;
         TStringOutput out(key);
         ::SaveMany(&out, request->Key, inputGraph, schemas);
-        state->Key.emplace(request->QueryContext, request->DisablePgCompatibility, std::move(key));
+        state->Key.emplace(request->QueryContext, request->DisablePgCompatibility, request->ConfigGeneration, std::move(key));
         if (!request->Lookup) {
             return false;
         }

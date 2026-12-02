@@ -244,7 +244,7 @@ private:
     TStatus HandleKey(const TStringBuf& cluster, const TKikimrKey& key, const TExprNode& keyNode, bool sysViewRewritten) {
         auto& query = SessionCtx->Query();
         if (query.FdwPlanProgram && key.GetKeyType() == TKikimrKey::Type::Table && !sysViewRewritten) {
-            query.FdwTableKeys.emplace(keyNode.UniqueId(), key.GetTablePath());
+            RecordFdwTableKey(query, keyNode, key.GetTablePath());
         }
         switch (key.GetKeyType()) {
             case TKikimrKey::Type::Database:

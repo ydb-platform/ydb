@@ -1,6 +1,11 @@
 #include "yql_kikimr_provider_impl.h"
 
+#include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_opt_utils.h>
+
+#include <util/generic/algorithm.h>
+#include <util/generic/guid.h>
+#include <util/string/ascii.h>
 
 #include <array>
 #include <ydb/core/base/path.h>
@@ -177,6 +182,86 @@ TKikimrQueryContext::TKikimrQueryContext(const NKikimr::NMiniKQL::IFunctionRegis
 {}
 
 TKikimrQueryContext::~TKikimrQueryContext() = default;
+
+// PostgreSQL FDW uses _temp/_pool_<number> for local pools and _temp/_pool_<UUIDv4> for shared pools.
+// A matching path admits a table to generic plan lookup. The optimizer checks its schema.
+bool IsFdwTablePath(TStringBuf path) {
+    const auto name = path.RNextTok('/');
+    if (path.RNextTok('/') != "_temp" || !name.StartsWith("_pool_")) {
+        return false;
+    }
+    const auto id = name.SubStr(6);
+    if (!id.empty() && AllOf(id, [](char c) { return IsAsciiDigit(c); })) {
+        return true;
+    }
+    TGUID uuid;
+    return id.size() == 36 && id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-' &&
+        id[14] == '4' && TStringBuf("89abAB").Contains(id[19]) && GetUuid(id, uuid);
+}
+
+void RecordFdwTableKey(TKikimrQueryContext& query, const TExprNode& key, TString path) {
+    path = NKikimr::CanonizePath(path);
+    if (IsFdwTablePath(path)) {
+        query.FdwTableKeys.emplace(key.UniqueId(), std::move(path));
+    }
+}
+
+TExprNode::TPtr NormalizeFdwProgram(TKikimrQueryContext& query, const TKiDataQueryBlocks& blocks, TExprContext& ctx) {
+    auto program = std::move(query.FdwPlanProgram);
+    auto tableKeys = std::move(query.FdwTableKeys);
+    if (!program || tableKeys.empty() || blocks.ArgCount() != 1) {
+        return {};
+    }
+    const auto block = blocks.Arg(0);
+    if (block.Results().Size() + block.Effects().ArgCount() != 1
+        || (block.Effects().ArgCount() && !block.Effects().Arg(0).Maybe<TKiWriteTable>()
+            && !block.Effects().Arg(0).Maybe<TKiUpdateTable>() && !block.Effects().Arg(0).Maybe<TKiDeleteTable>())) {
+        return {};
+    }
+
+    // The provider already resolved each table operation and its table key. Use those
+    // identities to replace only table tags, preserving VIEW, literals and PRAGMAs.
+    THashMap<TString, size_t> slots;
+    TVector<TString> paths;
+    for (const auto& operation : block.Operations()) {
+        if (!operation.Operation().Ref().IsAtom({"Select", "Upsert", "Update", "Delete", "InsertRevert",
+                                                 "InsertAbort", "UpdateOn", "DeleteOn"})) {
+            return {};
+        }
+        auto path = NKikimr::CanonizePath(operation.Table().StringValue());
+        if (slots.emplace(path, paths.size()).second) {
+            paths.push_back(std::move(path));
+        }
+    }
+
+    TNodeOnNodeOwnedMap substitutions;
+    bool supported = true;
+    VisitExpr(program, [&](const TExprNode::TPtr& node) {
+        if (const auto* resolved = tableKeys.FindPtr(node->UniqueId())) {
+            const auto& path = *resolved;
+            if (const auto* slot = slots.FindPtr(path)) {
+                auto tableTag = ctx.NewCallable(node->Pos(), "FdwTableSlot", {
+                    ctx.NewAtom(node->Pos(), NKikimr::ExtractParent(path)), ctx.NewAtom(node->Pos(), ToString(*slot))});
+                substitutions[node.Get()] = ctx.ChangeChild(*node, 0, std::move(tableTag));
+            }
+            return false;
+        }
+        // External providers have their own schema dependencies.
+        if (auto source = TMaybeNode<TCoDataSource>(node)) {
+            supported &= source.Cast().Category().Ref().IsAtom({"kikimr", "config", "ydb"});
+        } else if (auto sink = TMaybeNode<TCoDataSink>(node)) {
+            supported &= sink.Cast().Category().Ref().IsAtom({"kikimr", "result"});
+        } else if (node->IsCallable({"EvaluateExpr", "EvaluateAtom", "EvaluateType"})) {
+            supported = false;
+        }
+        return supported;
+    });
+    if (!supported || substitutions.empty()) {
+        return {};
+    }
+    query.FdwPlan->Paths = std::move(paths);
+    return ctx.ReplaceNodes(std::move(program), substitutions);
+}
 
 void TKikimrQueryContext::Reset() {
     FdwPlan.reset();

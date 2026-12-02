@@ -1758,8 +1758,8 @@ private:
                 if (!compileResult.QueryExpr) {
                     return nullptr;
                 }
-                if (queryType == EKikimrQueryType::Query && settings.GetFdwPlanRequest) {
-                    SessionCtx->Query().FdwPlan = settings.GetFdwPlanRequest();
+                if (queryType == EKikimrQueryType::Query && settings.FdwPlan) {
+                    SessionCtx->Query().FdwPlan = settings.FdwPlan;
                     SessionCtx->Query().FdwPlanProgram = compileResult.QueryExpr;
                 }
                 auto& yqlTransformer = SessionCtx->Config().GetEnableNewRBO() ? *YqlTransformerNewRBO : *YqlTransformer;

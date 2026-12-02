@@ -43,6 +43,9 @@ message TReplicationDefaults {
     // Enable only after all source servers preserve read-response/status ordering.
     // Requires EnableDataLossDetection; read when a worker is created.
     optional bool EnableStatusBasedDataLossDetection = 10 [default = false];
+    // Schema sync: how often the source scope is polled, and how often it is walked regardless of its version.
+    optional uint32 SchemaSyncPollIntervalSeconds = 11 [default = 60];
+    optional uint32 SchemaSyncWalkIntervalSeconds = 12 [default = 600];
 }
 
 message TStaticCredentials {
@@ -343,6 +346,39 @@ message TEvDescribeReplicationResult {
     optional TReplicationStats Stats = 7;
     optional TAvailabilityPeriod AvailabilityPeriod = 8;
     optional Ydb.Replication.DescribeReplicationResult.Transactions Transactions = 9;
+    // 10 and 11 are claimed by the seeded-bootstrap and link plans.
+    optional TSchemaSyncState SchemaSync = 12;
+}
+
+message TSchemaSyncState {
+    enum EObjectState {
+        OBJECT_STATE_UNSPECIFIED = 0;
+        // Waiting for a target: a join or a destination path still held by another row.
+        OBJECT_STATE_PENDING = 1;
+        OBJECT_STATE_ACTIVE = 2;
+        OBJECT_STATE_BLOCKED = 3;
+        OBJECT_STATE_DROPPING = 4;
+    }
+
+    message TObject {
+        optional string SrcPath = 1;
+        optional string DstPath = 2;
+        optional EObjectState State = 3;
+        optional uint64 TargetId = 4;
+        optional string Issue = 5;
+    }
+
+    optional bool Enabled = 1;
+    optional bool InitialRoundDone = 2;
+    optional google.protobuf.Timestamp LastRoundTime = 3;
+    optional google.protobuf.Timestamp LastWalkTime = 4;
+    optional uint64 Version = 5;
+    optional string RoundIssue = 6;
+    optional uint32 ObjectCount = 7;
+    // Objects that are not active, with their reasons.
+    repeated TObject Objects = 8;
+    // Paths seen in scope and not replicated: other kinds, nested databases, indexes of kinds not followed.
+    repeated string NotReplicated = 9;
 }
 
 message TControllerIdentity {

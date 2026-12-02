@@ -1,5 +1,9 @@
 LIBRARY()
 
+IF (OS_LINUX)
+    LINKER_SCRIPT(${ARCADIA_ROOT}/ydb/apps/ydbd/strip_debug.ld)
+ENDIF()
+
 SRCS(
     arrow_builders.cpp
     kqp_ut_common.cpp

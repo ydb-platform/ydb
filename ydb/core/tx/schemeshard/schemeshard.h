@@ -352,6 +352,12 @@ namespace TEvSchemeShard {
             Record.SetSchemeshardId(pathId.OwnerId);
             Record.SetPathId(pathId.LocalPathId);
         }
+
+        TString ToString() const override {
+            auto record = Record;
+            record.ClearUserToken();
+            return NActors::EventPBBaseToString(ToStringHeader(), record.ShortDebugString());
+        }
     };
 
     struct TEvDescribeSchemeResult : public TEventPreSerializedPB<TEvDescribeSchemeResult,

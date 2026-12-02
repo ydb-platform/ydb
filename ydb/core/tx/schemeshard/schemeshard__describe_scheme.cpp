@@ -5,6 +5,7 @@
 #include <ydb/library/actors/core/log.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/vector.h>
 #include <util/stream/format.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -16,17 +17,45 @@ using namespace NTabletFlatExecutor;
 
 namespace {
 
+struct TSequenceReadInfo {
+    TString Database;
+    TVector<int> DescriptionIndexes;
+};
+
+struct TDescribeRequestContext {
+    bool UseLiveSequenceState = false;
+    TIntrusivePtr<NACLib::TUserToken> UserToken;
+};
+
+TDescribeRequestContext ExtractRequestContext(NKikimrSchemeOp::TDescribePath& record) {
+    TDescribeRequestContext result;
+    result.UseLiveSequenceState = record.GetUseLiveSequenceState();
+    record.ClearUseLiveSequenceState();
+
+    if (record.HasUserToken()) {
+        TString serializedToken = record.GetUserToken();
+        record.ClearUserToken();
+        if (!serializedToken.empty()) {
+            result.UserToken = new NACLib::TUserToken(serializedToken);
+        }
+    }
+
+    return result;
+}
+
 class TDescribeSequenceValuesActor : public TActorBootstrapped<TDescribeSequenceValuesActor> {
 public:
     TDescribeSequenceValuesActor(
             const TActorId& sender,
             ui64 cookie,
-            THashMap<TPathId, TString>&& paths,
+            THashMap<TPathId, TSequenceReadInfo>&& paths,
+            TIntrusivePtr<NACLib::TUserToken> userToken,
             THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>&& result)
         : Sender(sender)
         , Cookie(cookie)
         , Result(std::move(result))
         , PendingPaths(std::move(paths))
+        , UserToken(std::move(userToken))
     {
     }
 
@@ -37,9 +66,12 @@ public:
 
         Become(&TThis::StateWork);
         Schedule(TDuration::Minutes(1), new TEvents::TEvWakeup());
-        for (const auto& [pathId, database] : PendingPaths) {
+        for (const auto& [pathId, info] : PendingPaths) {
+            auto request = MakeHolder<NSequenceProxy::TEvSequenceProxy::TEvGetSequence>(
+                info.Database, pathId);
+            request->UserToken = UserToken;
             Send(NSequenceProxy::MakeSequenceProxyServiceID(),
-                new NSequenceProxy::TEvSequenceProxy::TEvGetSequence(database, pathId),
+                request.Release(),
                 IEventHandle::FlagTrackDelivery);
         }
     }
@@ -82,44 +114,47 @@ private:
     {
         const auto* state = ev->Get();
         if (state->Status != Ydb::StatusIds::SUCCESS) {
-            return FailAndDie(state->Issues.ToString());
+            const auto status = state->Status == Ydb::StatusIds::UNAUTHORIZED
+                ? NKikimrScheme::StatusAccessDenied
+                : NKikimrScheme::StatusNotAvailable;
+            return FailAndDie(state->Issues.ToString(), status);
         }
 
-        if (!PendingPaths.erase(state->PathId)) {
+        auto pathIt = PendingPaths.find(state->PathId);
+        if (pathIt == PendingPaths.end()) {
             return FailAndDie(TStringBuilder()
                 << "Unexpected sequence result for path id " << state->PathId);
         }
 
-        bool found = false;
         auto& table = *Result->Record.MutablePathDescription()->MutableTable();
-        for (auto& sequence : *table.MutableSequences()) {
-            if (TPathId::FromProto(sequence.GetPathId()) != state->PathId) {
-                continue;
-            }
-
-            if (!Matches(sequence, *state)) {
+        for (int index : pathIt->second.DescriptionIndexes) {
+            const auto& sequence = table.GetSequences(index);
+            if (TPathId::FromProto(sequence.GetPathId()) != state->PathId
+                    || !Matches(sequence, *state))
+            {
                 return FailAndDie(TStringBuilder()
                     << "Sequence changed during describe: " << state->PathId);
             }
+        }
 
-            auto* setVal = sequence.MutableSetVal();
+        for (int index : pathIt->second.DescriptionIndexes) {
+            auto* setVal = table.MutableSequences(index)->MutableSetVal();
             setVal->SetNextValue(state->NextValue);
             setVal->SetNextUsed(state->NextUsed);
-            found = true;
         }
 
-        if (!found) {
-            return FailAndDie(TStringBuilder()
-                << "Sequence description not found for path id " << state->PathId);
-        }
+        PendingPaths.erase(pathIt);
 
         if (PendingPaths.empty()) {
             ReplyAndDie();
         }
     }
 
-    void FailAndDie(const TString& reason) {
-        Result->Record.SetStatus(NKikimrScheme::StatusNotAvailable);
+    void FailAndDie(
+            const TString& reason,
+            NKikimrScheme::EStatus status = NKikimrScheme::StatusNotAvailable)
+    {
+        Result->Record.SetStatus(status);
         Result->Record.SetReason(reason);
         ReplyAndDie();
     }
@@ -133,7 +168,8 @@ private:
     const TActorId Sender;
     const ui64 Cookie;
     THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> Result;
-    THashMap<TPathId, TString> PendingPaths;
+    THashMap<TPathId, TSequenceReadInfo> PendingPaths;
+    TIntrusivePtr<NACLib::TUserToken> UserToken;
 };
 
 } // anonymous namespace
@@ -141,15 +177,17 @@ private:
 struct TSchemeShard::TTxDescribeScheme : public TSchemeShard::TRwTxBase {
     const TActorId Sender;
     const ui64 Cookie;
+    TDescribeRequestContext RequestContext;
     TPathDescriber PathDescriber;
 
     THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> Result;
-    THashMap<TPathId, TString> SequencePaths;
+    THashMap<TPathId, TSequenceReadInfo> SequencePaths;
 
     TTxDescribeScheme(TSelf *self, TEvSchemeShard::TEvDescribeScheme::TPtr &ev)
         : TRwTxBase(self)
         , Sender(ev->Sender)
         , Cookie(ev->Cookie)
+        , RequestContext(ExtractRequestContext(ev->Get()->Record))
         , PathDescriber(self, std::move(ev->Get()->Record))
     {}
 
@@ -168,14 +206,19 @@ struct TSchemeShard::TTxDescribeScheme : public TSchemeShard::TRwTxBase {
         const auto& record = Result->Record;
         if (record.GetStatus() != NKikimrScheme::StatusSuccess
                 || !params.GetOptions().GetReturnSetVal()
+                || !RequestContext.UseLiveSequenceState
                 || !record.GetPathDescription().HasTable())
         {
             return;
         }
 
-        for (const auto& sequence : record.GetPathDescription().GetTable().GetSequences()) {
+        const auto& sequences = record.GetPathDescription().GetTable().GetSequences();
+        for (int index = 0; index < sequences.size(); ++index) {
+            const auto& sequence = sequences.Get(index);
             const TPathId sequencePathId = TPathId::FromProto(sequence.GetPathId());
-            if (SequencePaths.contains(sequencePathId)) {
+            auto [it, inserted] = SequencePaths.emplace(sequencePathId, TSequenceReadInfo{});
+            it->second.DescriptionIndexes.push_back(index);
+            if (!inserted) {
                 continue;
             }
 
@@ -188,7 +231,7 @@ struct TSchemeShard::TTxDescribeScheme : public TSchemeShard::TRwTxBase {
                 return;
             }
 
-            SequencePaths.emplace(sequencePathId, sequencePath.GetDomainPathString());
+            it->second.Database = sequencePath.GetDomainPathString();
         }
     }
 
@@ -226,6 +269,7 @@ struct TSchemeShard::TTxDescribeScheme : public TSchemeShard::TRwTxBase {
                 Sender,
                 Cookie,
                 std::move(SequencePaths),
+                std::move(RequestContext.UserToken),
                 std::move(Result)));
             return;
         }

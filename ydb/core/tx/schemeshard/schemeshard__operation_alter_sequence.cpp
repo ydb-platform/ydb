@@ -179,7 +179,9 @@ public:
         NIceDb::TNiceDb db(context.GetDB());
 
         alterData->Description.ClearRestart();
-        alterData->Description.ClearSetVal();
+        if (!alterData->Description.HasSetVal() && sequenceInfo->Description.HasSetVal()) {
+            alterData->Description.MutableSetVal()->CopyFrom(sequenceInfo->Description.GetSetVal());
+        }
         context.SS->Sequences.Set(pathId, alterData);
         context.SS->PersistSequenceAlterRemove(db, pathId);
         context.SS->PersistSequence(db, pathId, *alterData);

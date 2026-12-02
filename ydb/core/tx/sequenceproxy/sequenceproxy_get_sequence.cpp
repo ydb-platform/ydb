@@ -121,11 +121,13 @@ namespace NSequenceProxy {
         NYql::TIssueManager IssueManager;
     };
 
-    ui64 TSequenceProxy::StartGetSequence(ui64 tabletId, const TString& database, const TPathId& pathId) {
+    ui64 TSequenceProxy::StartGetSequence(ui64 tabletId, const TString& database, const TPathId& pathId,
+            TList<TGetSequenceRequestInfo>&& requests) {
         ui64 cookie = ++LastCookie;
         auto& info = GetSequenceInFlight[cookie];
         info.Database = database;
         info.PathId = pathId;
+        info.Requests = std::move(requests);
         Register(new TGetSequenceActor(SelfId(), cookie, tabletId, pathId));
         return cookie;
     }

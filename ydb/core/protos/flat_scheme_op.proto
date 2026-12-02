@@ -2323,6 +2323,8 @@ message TDescribePath {
     optional bool BackupInfo = 6 [default = false];           //  deprecated
 
     optional TDescribeOptions Options = 7;
+    optional string UserToken = 8 [(Ydb.sensitive) = true];
+    optional bool UseLiveSequenceState = 9 [default = false];
 }
 
 // Must be sync with Ydb::EntryType

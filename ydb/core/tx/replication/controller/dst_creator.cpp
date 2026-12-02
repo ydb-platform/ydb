@@ -691,14 +691,6 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
         const auto& topic = desc.GetPersQueueGroup();
         const auto& config = topic.GetPQTabletConfig();
-        if (const auto& owner = config.GetReplicationSourceConsumer();
-                (!owner.empty() && owner != TopicMirror.Config->GetConsumer())
-                || (owner.empty() && config.GetPartitionConfig().HasMirrorFrom()))
-        {
-            error = "Switchover destination topic is owned by another mirror";
-            return false;
-        }
-
         if (TopicPartitionCount == 0 || topic.GetTotalGroupCount() != TopicPartitionCount
             || NPQ::SplitMergeEnabled(config))
         {

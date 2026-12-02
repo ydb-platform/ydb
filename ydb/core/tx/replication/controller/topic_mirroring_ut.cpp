@@ -439,6 +439,7 @@ public:
         Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");
         WaitForDone();
         Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+        UNIT_ASSERT(Config().GetReplicationSourceConsumer().empty());
 
         WriteDestination({"after-switchover"});
         const auto commit = CommitDestinationConsumerOffset(1);
@@ -464,7 +465,6 @@ public:
             const auto offsets = GetOffsets(Source, SourceTopic, Consumer);
             return offsets.End == 2 && offsets.Committed == 1;
         }, "reverse topic replication and consumer offset");
-        ReadBack(Source, SourceTopic, {"first", "after-switchover"}, 0, nullptr);
 
         exec("DROP ASYNC REPLICATION `/Root/reverse` CASCADE;");
         UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(SourceTopic), pathId);

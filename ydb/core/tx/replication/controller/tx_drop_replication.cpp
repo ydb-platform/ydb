@@ -130,18 +130,16 @@ public:
             );
 
             const bool topic = target->GetKind() == TReplication::ETargetKind::Topic;
-            // A switchover attaches a pre-existing topic whose data belongs to the user.
-            const bool cascade = record.GetCascade() && !(topic && IsSwitchover(Replication->GetConfig()));
-            if (cascade || topic) {
-                if (!cascade) {
-                    target->SetDstState(TReplication::EDstState::Alter);
-                } else {
-                    target->SetDstState(TReplication::EDstState::Removing);
-                }
-                db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
-                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
-                );
+            if (!record.GetCascade() && !topic) {
+                continue;
             }
+
+            // Preserve a topic that existed before switchover attached it.
+            const bool detachTopic = topic && (!record.GetCascade() || IsSwitchover(Replication->GetConfig()));
+            target->SetDstState(detachTopic ? TReplication::EDstState::Alter : TReplication::EDstState::Removing);
+            db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
+            );
         }
 
         YDB_LOG_NOTICE_CTX(ctx, "Drop replication",

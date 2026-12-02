@@ -89,6 +89,10 @@ PEERDIR(
 
 END()
 
+RECURSE(
+    s3_uri
+)
+
 RECURSE_FOR_TESTS(
     btree_benchmark
     ut

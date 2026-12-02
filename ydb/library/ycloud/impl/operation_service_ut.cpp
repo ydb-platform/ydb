@@ -1,8 +1,10 @@
 #include <ydb/library/actors/core/event.h>
 #include <ydb/library/actors/core/event_local.h>
 #include <ydb/core/testlib/test_client.h>
+#include <ydb/core/security/certificate_check/test_utils/test_cert_auth_utils.h>
 #include <ydb/library/testlib/service_mocks/operation_service_mock.h>
 #include <ydb/library/grpc/server/grpc_server.h>
+#include <ydb/library/grpc/actor_client/grpc_service_client.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <util/string/builder.h>
@@ -66,12 +68,117 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         const auto now = f.Runtime->GetActorSystem(0)->Monotonic();
         UNIT_ASSERT_VALUES_EQUAL(get(now), grpc::StatusCode::DEADLINE_EXCEEDED);
         UNIT_ASSERT_VALUES_EQUAL(mock.GetCalls.load(), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(get(now + TDuration::Minutes(1)), grpc::StatusCode::OK);
+        auto checkBudget = [&](TDuration callerBudget, TDuration expectedBudget) {
+            const auto start = TMonotonic::Now();
+            UNIT_ASSERT_VALUES_EQUAL(get(start + callerBudget), grpc::StatusCode::OK);
+            const auto elapsed = TMonotonic::Now() - start;
+            const auto remaining = mock.RemainingSeconds.load();
+            // The wire timeout is rounded and RemainingSeconds truncates fractional seconds.
+            UNIT_ASSERT_GE(remaining, i64((expectedBudget - elapsed).Seconds()) - 1);
+            UNIT_ASSERT_LE(remaining, i64(expectedBudget.Seconds()) + 1);
+        };
+        checkBudget(TDuration::Minutes(1), TDuration::Minutes(1));
+        checkBudget(TDuration::Hours(1), TDuration::Minutes(2));
+        UNIT_ASSERT_VALUES_EQUAL(mock.GetCalls.load(), 2u);
+    }
+
+    // Keep the native gRPC deadline live while the caller's clock expires.
+    struct TQueuedOperationService {
+        using TService = yandex::cloud::priv::iam::v1::OperationService;
+        struct Stub {
+            std::unique_ptr<TService::Stub> Inner;
+
+            auto AsyncGet(grpc::ClientContext* context,
+                    const yandex::cloud::priv::iam::v1::GetOperationRequest& request,
+                    grpc::CompletionQueue* queue) {
+                context->set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
+                context->set_wait_for_ready(true);
+                return Inner->AsyncGet(context, request, queue);
+            }
+        };
+
+        static auto NewStub(const std::shared_ptr<grpc::ChannelInterface>& channel) {
+            return std::make_unique<Stub>(TService::NewStub(channel));
+        }
+    };
+
+    class TQueuedGetActor : public NActors::TActor<TQueuedGetActor> {
+        using TEvents = NCloud::TEvOperationService;
+        using TClient = NGrpcActorClient::TGrpcServiceClient<TQueuedOperationService>;
+        struct TGet : TClient::TGrpcRequest {
+            static constexpr auto Request = &TQueuedOperationService::Stub::AsyncGet;
+            using TRequestEventType = TEvents::TEvGetOperationRequest;
+            using TResponseEventType = TEvents::TEvGetOperationResponse;
+        };
+
+        TClient Client;
+
+        void Handle(TEvents::TEvGetOperationRequest::TPtr& ev) {
+            const auto sender = ev->Sender;
+            const auto deadline = TMonotonic::Now() + TDuration::Seconds(1);
+            Client.MakeCall<TGet>(std::move(ev), deadline);
+            Send(sender, new NActors::TEvents::TEvWakeup(deadline.GetValue()));
+        }
+
+        STFUNC(Receive) {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(TEvents::TEvGetOperationRequest, Handle);
+            }
+        }
+
+    public:
+        explicit TQueuedGetActor(const NCloud::TOperationServiceSettings& settings)
+            : TActor(&TQueuedGetActor::Receive)
+            , Client(settings)
+        {}
+    };
+
+    Y_UNIT_TEST(CallerDeadlineIsCheckedBeforeSendingInitialMetadata) {
+        class TUnavailableService : public TOperationServiceMock {
+            grpc::Status Get(grpc::ServerContext*, const yandex::cloud::priv::iam::v1::GetOperationRequest*,
+                    ydb::yc::priv::operation::Operation*) override {
+                ++GetCalls;
+                return {grpc::StatusCode::UNAVAILABLE, "server unavailable"};
+            }
+        } mock;
+        TFixture f;
+        const TString endpoint = "127.0.0.1:" + ToString(f.PortManager.GetPort());
+        using namespace NKikimr::NCertTestUtils;
+        const auto ca = GenerateCA(TProps::AsCA());
+        const auto cert = GenerateSignedCert(ca, TProps::AsServer());
+        grpc::SslServerCredentialsOptions ssl;
+        auto& keyPair = ssl.pem_key_cert_pairs.emplace_back();
+        keyPair.private_key = cert.PrivateKey;
+        keyPair.cert_chain = cert.Certificate;
+        auto credentials = grpc::SslServerCredentials(ssl);
+        NCloud::TOperationServiceSettings settings(endpoint, "ydb-test");
+        settings.EnableSsl = true;
+        settings.CertificateRootCA = ca.Certificate;
+        const auto queued = f.Runtime->Register(new TQueuedGetActor(settings));
+        using TEvents = NCloud::TEvOperationService;
+        f.Runtime->Send(new IEventHandle(queued, f.Sender, new TEvents::TEvGetOperationRequest()));
+        auto admission = f.Runtime->GrabEdgeEvent<NActors::TEvents::TEvWakeup>(f.Sender);
+        const auto callerDeadline = TMonotonic::FromValue(admission->Get()->Tag);
+        Sleep(callerDeadline - TMonotonic::Now());
+
+        grpc::ServerBuilder builder;
+        builder.AddListeningPort(endpoint, credentials);
+        builder.RegisterService(&mock);
+        auto server = builder.BuildAndStart();
+        UNIT_ASSERT(server);
+        auto expired = f.Runtime->GrabEdgeEvent<TEvents::TEvGetOperationResponse>(f.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(mock.GetCalls.load(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(expired->Get()->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
+        UNIT_ASSERT_STRING_CONTAINS(expired->Get()->Status.Msg, "before sending gRPC metadata");
+
+        const auto client = f.Runtime->Register(NCloud::CreateOperationService(settings));
+        auto request = MakeHolder<TEvents::TEvGetOperationRequest>();
+        request->Deadline = TMonotonic::Now() + TDuration::Minutes(1);
+        f.Runtime->Send(new IEventHandle(client, f.Sender, request.Release()));
+        auto live = f.Runtime->GrabEdgeEvent<TEvents::TEvGetOperationResponse>(f.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(live->Get()->Status.GRpcStatusCode, grpc::StatusCode::UNAVAILABLE);
+        UNIT_ASSERT_STRING_CONTAINS(live->Get()->Status.Msg, "server unavailable");
         UNIT_ASSERT_VALUES_EQUAL(mock.GetCalls.load(), 1u);
-        // gRPC rounds the timeout for transmission.
-        UNIT_ASSERT_LE(mock.RemainingSeconds.load(), 61);
-        UNIT_ASSERT_VALUES_EQUAL(get(now + TDuration::Hours(1)), grpc::StatusCode::OK);
-        UNIT_ASSERT_LE(mock.RemainingSeconds.load(), 121);
     }
 
     Y_UNIT_TEST(GetOperation) {

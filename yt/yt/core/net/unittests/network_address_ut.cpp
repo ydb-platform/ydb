@@ -8,6 +8,7 @@
 #ifdef _unix_
     #include <sys/types.h>
     #include <sys/socket.h>
+    #include <sys/un.h>
 #endif
 
 namespace NYT::NNet {
@@ -94,6 +95,23 @@ TEST(TNetworkAddressTest, FormatParseGoodIPv6NoTcpNoPort)
     auto address = TNetworkAddress::Parse("2001:db8:8714:3a90::12");
     EXPECT_EQ("2001:db8:8714:3a90::12", ToString(address, options));
 }
+
+#if defined(_linux_) || defined(_darwin_)
+TEST(TNetworkAddressTest, FilesystemUnixSocketAddress)
+{
+    auto address = TNetworkAddress::CreateUnixDomainSocketAddress("abc");
+    EXPECT_TRUE(address.IsUnix());
+    EXPECT_EQ(Format("unix://%v/abc", NFs::CurrentWorkingDirectory()), ToString(address));
+    EXPECT_ANY_THROW(TNetworkAddress::CreateUnixDomainSocketAddress(std::string(sizeof(sockaddr_un), 'x')));
+}
+#endif
+
+#ifdef _darwin_
+TEST(TNetworkAddressTest, AbstractUnixSocketUnsupported)
+{
+    EXPECT_ANY_THROW(TNetworkAddress::CreateAbstractUnixDomainSocketAddress("abc"));
+}
+#endif
 
 #ifdef _linux_
 

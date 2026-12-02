@@ -106,8 +106,9 @@ public:
         // concurrent read sees the pre-write data on DDisk, as before).
         PBufferPendingWrite,
 
-        // Below quorum while the restore list is still being applied. A read
-        // waits. FinishPBufferRestore discards whatever is still below quorum.
+        // During the recovery, an item without quorum was detected. It must be
+        // copied to other PBuffers.
+        // Reading will be possible only after receiving a quorum.
         PBufferIncompleteWrite,
 
         // Data written to PBuffers with quorum.
@@ -148,11 +149,6 @@ public:
 
     // Instance of PBuffer record found on host during recovery.
     void RestorePBuffer(THostIndex host);
-
-    // The restore list is finished and this record is still below quorum.
-    // Copies that were found are erased by address. Every other host stays
-    // unconfirmed, so the restore barrier finishes the record.
-    void DiscardBelowQuorum(THostMask allHosts);
 
     // Transitions a pending write (see the byteCount-only constructor) to the
     // written state once a quorum of PBuffers confirmed it.

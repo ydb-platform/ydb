@@ -152,29 +152,6 @@ void TBlocksDirtyMap::RestorePBuffer(
     inflight.RestorePBuffer(host);
 }
 
-void TBlocksDirtyMap::FinishPBufferRestore()
-{
-    TVector<TPBufferKey> belowQuorum;
-    Inflight.Enumerate(
-        [&](TInflightMap::TFindItem& item)
-        {
-            if (item.Value.GetState() ==
-                TInflightInfo::EState::PBufferIncompleteWrite)
-            {
-                belowQuorum.push_back(item.Key);
-            }
-            return TInflightMap::EEnumerateContinuation::Continue;
-        });
-
-    const auto allHosts = THostMask::MakeAll(GetHostCount());
-    for (const auto pBufferKey: belowQuorum) {
-        auto item = Inflight.GetValue(pBufferKey);
-        Y_ABORT_UNLESS(item);
-        item->Value.DiscardBelowQuorum(allHosts);
-    }
-    MaybeAdvanceRestoreBarrier();
-}
-
 // Create multiple readRangeHints for specified range with possible overlapping
 // with inflight requests
 TReadHint TBlocksDirtyMap::MakeReadHint(TBlockRange16 range)

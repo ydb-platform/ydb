@@ -327,6 +327,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             }
         }
         if (VanishedTables) {
+            // A scheme cache behind the listing reads as vanished: this round must not count as a full walk.
+            Result->Version.reset();
+            Result->VersionCoversScope = false;
             TVector<TResult::TSeenTable> tables;
             for (size_t i = 0; i < Result->Tables.size(); ++i) {
                 if (!VanishedTables.contains(i)) {

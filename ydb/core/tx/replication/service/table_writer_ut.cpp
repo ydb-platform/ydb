@@ -283,7 +283,7 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
 
     Y_UNIT_TEST_TWIN(IndexBuildConsumesChecksumControls, AfterSwitch) {
         TEnv env;
-        CreateIndexBuildTable(env);
+        CreateConsistentTable(env);
         NKikimrReplication::TLocalTableWriterSettings settings;
         settings.SetIndexBuild(true);
         if (AfterSwitch) {

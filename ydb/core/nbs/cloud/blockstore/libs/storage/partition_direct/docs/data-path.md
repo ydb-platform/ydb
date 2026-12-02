@@ -137,7 +137,7 @@ from [TInflightInfo::ReadMask](../dirty_map/inflight_info.cpp):
 | `PBufferPendingWrite` | Does not introduce a PB source; the unacknowledged write is invisible |
 | `PBufferIncompleteWrite` | Wait for its quorum-ready future and recompute hints |
 | `PBufferWritten`, `PBufferFlushing` | A PB that confirmed the record, using its original key |
-| `PBufferFlushed`, `PBufferErasing`, `PBufferErased` | DDisk |
+| `PBufferFlushed`, `PBufferErased` | DDisk |
 | No visible PB overlap | DDisk |
 
 Pending writes preserve the pre-write view: an older visible PB record can

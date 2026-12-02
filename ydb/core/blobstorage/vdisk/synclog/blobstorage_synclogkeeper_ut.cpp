@@ -56,7 +56,7 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     class TSyncLogKeeperTest {
     public:
-        void CreateState(TEntryPointPair ep);
+        void CreateState(TEntryPointPair ep, ui64 recoveredLsn = 0);
         void Run();
 
         void PrintStatus(const TString &str = {}) {
@@ -64,16 +64,28 @@ namespace NKikimr {
         }
         void RunDisposeTest();
         void RunRecoveryBaseTest();
+        void RunPeerReadRangeTest(ui64 snapshotLast);
+        void RunUnseenPeerAfterRestartTest();
+        void RunFullSyncReservationTest(bool previousCursorStillUsable);
+        void RunRecoveredFullSyncCursorTest();
+        void RunDoNotKeepSpillTest();
 
     private:
         std::unique_ptr<TSyncLogKeeperState> State;
         TPayloadWriter PayloadWriter;
 
+        void WriteThrough(ui64& lsn, ui64 end) {
+            while (lsn < end) {
+                PayloadWriter.WriteToLog(State.get(), &lsn);
+            }
+        }
+
         bool Trim(ui64 lsn);
         bool CutLog(ui64 lsn);
+        TEntryPointPair SpillThrough(ui64 lsn);
     };
 
-    void TSyncLogKeeperTest::CreateState(TEntryPointPair ep) {
+    void TSyncLogKeeperTest::CreateState(TEntryPointPair ep, ui64 recoveredLsn) {
         TBlobStorageGroupInfo groupInfo(TBlobStorageGroupType::Erasure4Plus2Block, 2, 4);
         TIntrusivePtr<TVDiskContext> vctx = new TVDiskContext(
                 TActorId(),
@@ -110,7 +122,7 @@ namespace NKikimr {
 
         auto slCtx = MakeIntrusive<NSyncLog::TSyncLogCtx>(
             vctx,
-            nullptr,
+            MakeIntrusive<TLsnMngr>(Max(recoveredLsn, ep.EntryPointLsn), lastLsnOfIndexRecord, false),
             nullptr,
             TActorId{},
             TActorId{},
@@ -208,7 +220,7 @@ namespace NKikimr {
             return CommitData->ChunksToDelete;
         }
 
-        void Finish(TSyncLogKeeperState *state, ui64 commitLsn, ui32 firstChunkIdx, TVector<ui32> *writtenChunks) {
+        TEntryPointPair Finish(TSyncLogKeeperState *state, ui64 commitLsn, ui32 firstChunkIdx, TVector<ui32> *writtenChunks) {
             auto snap = CommitData->SyncLogSnap;
             const ui32 indexBulk = snap->DiskSnapPtr->IndexBulk;
             const ui32 pagesInChunk = snap->DiskSnapPtr->PagesInChunk;
@@ -241,11 +253,20 @@ namespace NKikimr {
                 std::move(delta), std::move(CommitData->ChunksToDelete));
             state->ApplyCommitResult(&commitDone);
             STR << "Swap commit finished lsn# " << commitLsn << "\n";
+            return {entryPointSerializer.GetSerializedData(), commitLsn};
         }
 
     private:
         std::unique_ptr<TSyncLogKeeperCommitData> CommitData;
     };
+
+    TEntryPointPair TSyncLogKeeperTest::SpillThrough(ui64 lsn) {
+        UNIT_ASSERT(CutLog(lsn + 1));
+        TCommitWithSwap commit;
+        commit.Start(State.get(), lsn);
+        UNIT_ASSERT(commit.HasSwap());
+        return commit.Finish(State.get(), lsn + 1, 1000, nullptr);
+    }
 
     static bool Contains(const TVector<ui32> &v, ui32 x) {
         return std::find(v.begin(), v.end(), x) != v.end();
@@ -393,7 +414,138 @@ namespace NKikimr {
         UNIT_ASSERT(!State->PerformInitialCommit());
     }
 
+    void TSyncLogKeeperTest::RunPeerReadRangeTest(ui64 snapshotLast) {
+        CreateState({});
+        ui64 lsn = 0;
+        WriteThrough(lsn, Min<ui64>(10, snapshotLast));
+        if (snapshotLast <= 10) {
+            State->NotePeerReadSnapshot(1, 1);
+        }
+        WriteThrough(lsn, 10);
+        SpillThrough(10);
+        lsn = 11;
+        if (snapshotLast > 10) {
+            WriteThrough(lsn, snapshotLast);
+            State->NotePeerReadSnapshot(1, 1);
+        }
+
+        State->BaldLogEvent(true); // Drop the chunk ending at 10.
+        UNIT_ASSERT_VALUES_EQUAL(State->GetSyncLogSnapshot()->LogStartLsn, 11);
+        WriteThrough(lsn, 20);
+        State->NotePeerReadSnapshot(2, 20);
+        UNIT_ASSERT(CutLog(21));
+        const auto data = State->PrepareCommitData(20);
+        // A reply ending exactly at 10 can resume. So can a partial reply from a
+        // snapshot that extends beyond the cut, even though its request started at 1.
+        UNIT_ASSERT_VALUES_EQUAL_C(data.SyncLogSnap->LogStartLsn, snapshotLast < 10 ? 21u : 11u,
+            "snapshotLast# " << snapshotLast);
+    }
+
+    void TSyncLogKeeperTest::RunUnseenPeerAfterRestartTest() {
+        CreateState({});
+        ui64 lsn = 0;
+        WriteThrough(lsn, 10);
+        Trim(5);
+        CreateState(SpillThrough(10));
+
+        lsn = 11;
+        WriteThrough(lsn, 20);
+        State->NotePeerReadSnapshot(1, 20);
+        UNIT_ASSERT(CutLog(21));
+        const auto data = State->PrepareCommitData(20);
+        // An unseen neighbor could have received a cursor through 10 before restart.
+        UNIT_ASSERT_VALUES_EQUAL(data.SyncLogSnap->LogStartLsn, 6u);
+    }
+
+    void TSyncLogKeeperTest::RunRecoveredFullSyncCursorTest() {
+        // The birth LSN can be durable before its SyncLog entry point is written.
+        CreateState({}, 10);
+        State->AdvanceRecoveryBase(10);
+        State->PerformTrimTailAction();
+        ui64 lsn = 10;
+        WriteThrough(lsn, 20);
+        State->NotePeerReadSnapshot(1, 20);
+        UNIT_ASSERT(CutLog(21));
+        UNIT_ASSERT_VALUES_EQUAL(State->PrepareCommitData(20).SyncLogSnap->LogStartLsn, 11u);
+    }
+
+    void TSyncLogKeeperTest::RunFullSyncReservationTest(bool previousCursorStillUsable) {
+        CreateState({});
+        State->AdvanceRecoveryBase(10);
+        State->PerformTrimTailAction();
+        ui64 lsn = 10;
+        WriteThrough(lsn, 30);
+        if (previousCursorStillUsable) {
+            State->NotePeerReadSnapshot(1, 15);
+        }
+        UNIT_ASSERT(!State->ReserveFullSync(1, 9));
+        UNIT_ASSERT(State->ReserveFullSync(1, 20));
+        UNIT_ASSERT(State->ReserveFullSync(1, 25));
+        State->NotePeerReadSnapshot(2, 30);
+        UNIT_ASSERT(CutLog(31));
+        const auto data = State->PrepareCommitData(30);
+        // Neither the first scan nor its retry acknowledges completion.
+        UNIT_ASSERT_VALUES_EQUAL(data.SyncLogSnap->LogStartLsn, previousCursorStillUsable ? 16u : 21u);
+    }
+
+    void TSyncLogKeeperTest::RunDoNotKeepSpillTest() {
+        CreateState({});
+        ui64 lsn = 0;
+        WriteThrough(lsn, 10);
+        SpillThrough(10);
+        State->BaldLogEvent(true);
+        UNIT_ASSERT_VALUES_EQUAL(State->GetSyncLogSnapshot()->LogStartLsn, 11u);
+
+        const TBlobStorageGroupType groupType(TBlobStorageGroupType::Erasure4Plus2Block);
+        const TLogoBlobID id(42, 1, 1, 0, 1, 0);
+        const ui64 flagLsn = 12;
+        lsn = flagLsn;
+        char buf[MaxRecFullSize];
+        const ui32 size = TSerializeRoutines::SetGC(groupType, buf, flagLsn, TDeque<TLogoBlobID>{id});
+        State->PutMany(buf, size);
+        WriteThrough(lsn, 20);
+        State->NotePeerReadSnapshot(2, 20);
+        UNIT_ASSERT(CutLog(21));
+        const auto data = State->PrepareCommitData(20);
+        UNIT_ASSERT(data.SyncLogSnap->LogStartLsn < flagLsn);
+        UNIT_ASSERT(data.SwapSnap);
+        TMemRecLogSnapshot::TIterator it(data.SwapSnap.Get());
+        it.Seek(flagLsn);
+        UNIT_ASSERT(it.Valid());
+        UNIT_ASSERT(it.Get()->Lsn == flagLsn && it.Get()->RecType == TRecordHdr::RecLogoBlob);
+        UNIT_ASSERT_VALUES_EQUAL(it.Get()->GetLogoBlob()->LogoBlobID(), id);
+        UNIT_ASSERT(it.Get()->GetLogoBlob()->Ingress.IsDoNotKeep(groupType));
+    }
+
     Y_UNIT_TEST_SUITE(TBlobStorageSyncLogKeeper) {
+        Y_UNIT_TEST(SpillRetainsMemoryOnlyDoNotKeepForStalePeer) {
+            TSyncLogKeeperTest test;
+            test.RunDoNotKeepSpillTest();
+        }
+
+        Y_UNIT_TEST(SpillPreservesPossiblePeerReadCursors) {
+            TSyncLogKeeperTest test;
+            for (ui64 snapshotLast : {9u, 10u, 12u}) {
+                test.RunPeerReadRangeTest(snapshotLast);
+            }
+        }
+
+        Y_UNIT_TEST(SpillPreservesUnseenPeerAfterRestart) {
+            TSyncLogKeeperTest test;
+            test.RunUnseenPeerAfterRestartTest();
+        }
+
+        Y_UNIT_TEST(SpillPreservesBirthLsnOfferedBeforeRestart) {
+            TSyncLogKeeperTest test;
+            test.RunRecoveredFullSyncCursorTest();
+        }
+
+        Y_UNIT_TEST(FullSyncRetryPreservesResumeCursors) {
+            TSyncLogKeeperTest test;
+            test.RunFullSyncReservationTest(false);
+            test.RunFullSyncReservationTest(true);
+        }
+
         Y_UNIT_TEST(RecoveryBaseSurvivesEntryPointReload) {
             TSyncLogKeeperTest test;
             test.RunRecoveryBaseTest();

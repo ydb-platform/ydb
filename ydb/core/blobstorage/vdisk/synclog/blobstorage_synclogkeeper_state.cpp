@@ -44,6 +44,8 @@ namespace NKikimr {
             , MaxDiskChunks(CalcMaxDiskChunks(syncLogMaxDiskAmount, SyncLogPtr->GetChunkSize()))
             , SyncLogMaxEntryPointSize(syncLogMaxEntryPointSize)
             , NeedsInitialCommit(repaired->NeedsInitialCommit)
+            // The recovered log may already contain DoNotKeep records anywhere in its prefix.
+            , PossibleDoNotKeepLsns(0, SyncLogPtr->GetLastLsn())
             , PhantomFlagStorageState(SlCtx)
             , EnablePhantomFlagStorage(SlCtx->EnablePhantomFlagStorage)
             , EnablePersistentPhantomFlagStorage(SlCtx->EnablePersistentPhantomFlagStorage)
@@ -55,6 +57,10 @@ namespace NKikimr {
                     "Bad erasure# " << TBlobStorageGroupType::ErasureSpeciesName(SlCtx->VCtx->Top->GType.GetErasure()));
             SyncedLsns.resize(SlCtx->VCtx->Top->GetTotalVDisksNum());
             SyncedLsns[SelfOrderNumber] = Max<ui64>();
+            // A pre-restart full sync can advertise a recovered DB birth LSN even
+            // before the SyncLog entry point storing that base has been committed.
+            const ui64 recoveredLsn = SlCtx->LsnMngr->GetOriginallyRecoveredLsn();
+            PeerResumeRanges.resize(SyncedLsns.size(), {0, Max(recoveredLsn, SyncLogPtr->GetLastLsn())});
             SyncedMask.reset();
             SyncedMask.set(SelfOrderNumber, true);
         }
@@ -109,42 +115,42 @@ namespace NKikimr {
         }
 
         void TSyncLogKeeperState::PutOne(const TRecordHdr *rec, ui32 size) {
-            SyncLogPtr->PutOne(rec, size);
-            // TODO: put blobs and hard barriers in phantom flag storage thresholds
-            // Check for memory overflow
-            if (SyncLogPtr->GetNumberOfPagesInMemory() > MaxMemPages)
-                DelayedActions.MemOverflow = true;
-
-            // Put blob record to PhantomFlagStorage (non-persistent mode only;
-            // persistent mode populates flags via the chunk extractor flow).
-            if (PhantomFlagStorageState.IsActive() && !PhantomFlagStorageState.IsPersistent()
-                    && rec->RecType == TRecordHdr::RecLogoBlob) {
-                PhantomFlagStorageState.ProcessBlobRecordFromSyncLog(rec->GetLogoBlob(),
-                        PhantomFlagStorageLimit, VolatilePhantomFlagStorageBlobSizeLimit);
-            }
+            PutMany(rec, size);
         }
 
         void TSyncLogKeeperState::PutMany(const void *buf, ui32 size) {
-            SyncLogPtr->PutMany(buf, size);
-            // Check for memory overflow
-            if (SyncLogPtr->GetNumberOfPagesInMemory() > MaxMemPages)
-                DelayedActions.MemOverflow = true;
-
-            // Put all blob records to PhantomFlagStorage (non-persistent mode only).
-            if (PhantomFlagStorageState.IsActive() && !PhantomFlagStorageState.IsPersistent()) {
-                ui64 blobSizeLimit = VolatilePhantomFlagStorageBlobSizeLimit;
-                TRecordHdr* rec = (TRecordHdr*)buf;
-                ui32 recSize = 0;
-                do {
-                    recSize = rec->GetSize();
+            Y_DEBUG_ABORT_UNLESS(size);
+            if (EnablePersistentPhantomFlagStorage) {
+                // Persistent mode extracts flags from the disk chunks when they are evicted.
+                SyncLogPtr->PutMany(buf, size);
+            } else {
+                const bool captureFlags = PhantomFlagStorageState.IsActive();
+                const auto& groupType = SlCtx->VCtx->Top->GType;
+                const auto* rec = static_cast<const TRecordHdr*>(buf);
+                while (size) {
+                    const ui32 recSize = rec->GetSize();
                     Y_DEBUG_ABORT_UNLESS(recSize <= size);
+                    SyncLogPtr->PutOne(rec, recSize);
                     if (rec->RecType == TRecordHdr::RecLogoBlob) {
-                        PhantomFlagStorageState.ProcessBlobRecordFromSyncLog(rec->GetLogoBlob(),
-                                PhantomFlagStorageLimit, blobSizeLimit);
+                        const auto* blob = rec->GetLogoBlob();
+                        if (blob->Ingress.IsDoNotKeep(groupType)) {
+                            if (!PossibleDoNotKeepLsns.Last || PossibleDoNotKeepLsns.Last < SyncLogPtr->GetFirstLsn()) {
+                                PossibleDoNotKeepLsns.First = rec->Lsn;
+                            }
+                            PossibleDoNotKeepLsns.Last = rec->Lsn;
+                        }
+                        if (captureFlags) {
+                            PhantomFlagStorageState.ProcessBlobRecordFromSyncLog(blob,
+                                    PhantomFlagStorageLimit, VolatilePhantomFlagStorageBlobSizeLimit);
+                        }
                     }
                     rec = rec->Next();
                     size -= recSize;
-                } while (size);
+                }
+            }
+
+            if (SyncLogPtr->GetNumberOfPagesInMemory() > MaxMemPages) {
+                DelayedActions.MemOverflow = true;
             }
         }
 
@@ -161,14 +167,11 @@ namespace NKikimr {
                         it.GetCurKey().LogoBlobID(),
                         it.GetMemRec().GetIngress());
                 Y_DEBUG_ABORT_UNLESS(len <= sizeof(buffer));
-                SyncLogPtr->PutOne(reinterpret_cast<const TRecordHdr *>(buffer), len);
+                PutOne(reinterpret_cast<const TRecordHdr *>(buffer), len);
                 it.Next();
                 ++lsn;
             }
             Y_VERIFY_S(lsn <= seg->Info.LastLsn + 1, SlCtx->VCtx->VDiskLogPrefix);
-            // Check for memory overflow
-            if (SyncLogPtr->GetNumberOfPagesInMemory() > MaxMemPages)
-                DelayedActions.MemOverflow = true;
         }
 
         void TSyncLogKeeperState::AdvanceRecoveryBase(ui64 lsn) {
@@ -279,18 +282,18 @@ namespace NKikimr {
 
             YDB_LOG_DEBUG_CTX_COMP(*LoggerCtx, BS_SYNCLOG, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "KEEPER: cut log: TrimTailLsn# %" PRIu64 " ChunksToDelete# %s", TrimTailLsn, FormatList(ChunksToDelete).data()));
 
-            // If TrimTailLsn is outdated, we just ignore it and log it,
-            // SynclogKeeper can decide to cut log by some other reason.
-            // Currently the only one reason for now is log was truncated
-            // as being too large.
+            TrimLog(Max(TrimTailLsn, RecoveryBaseLsn));
+            return !ChunksToDelete.empty();
+        }
+
+        void TSyncLogKeeperState::TrimLog(ui64 lsn) {
             auto logger = [this] (const TString &msg) {
                 YDB_LOG_INFO_CTX_COMP(*LoggerCtx, BS_SYNCLOG, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "KEEPER: %s", msg.data()));
             };
 
-            TVector<ui32> scheduledChunks = SyncLogPtr->TrimLogByConfirmedLsn(Max(TrimTailLsn, RecoveryBaseLsn), Notifier, logger);
+            TVector<ui32> scheduledChunks = SyncLogPtr->TrimLogByConfirmedLsn(lsn, Notifier, logger);
             ChunksToDelete.insert(ChunksToDelete.end(), scheduledChunks.begin(), scheduledChunks.end());
             DeletedChunksPending.insert(scheduledChunks.begin(), scheduledChunks.end());
-            return !ChunksToDelete.empty();
         }
 
         bool TSyncLogKeeperState::PerformMemOverflowAction() {
@@ -317,6 +320,10 @@ namespace NKikimr {
         }
 
         TSyncLogKeeperCommitData TSyncLogKeeperState::PrepareCommitData(ui64 recoveryLogConfirmedLsn) {
+            if (!SuppressSwapToDisk && (SyncLogPtr->GetNumberOfPagesInMemory() > MaxMemPages ||
+                    !FreeUpToLsnSatisfied())) {
+                TrimBeforeSwap(recoveryLogConfirmedLsn);
+            }
             // take snap
             TSyncLogSnapshotPtr syncLogSnapshot = SyncLogPtr->GetSnapshot();
             // fix mem and disk overflow
@@ -506,6 +513,62 @@ namespace NKikimr {
             process(temp);
         }
 
+
+        void TSyncLogKeeperState::NotePeerReadSnapshot(ui32 orderNumber, ui64 syncedLsn) {
+            const ui64 first = SyncLogPtr->GetFirstLsn();
+            const ui64 last = SyncLogPtr->GetLastLsn();
+            if ((first == 0 || syncedLsn >= first - 1) && syncedLsn >= RecoveryBaseLsn && syncedLsn <= last) {
+                // The next request confirms progress. Until then the peer might
+                // have received any prefix of this snapshot, including no reply.
+                PeerResumeRanges[orderNumber] = {syncedLsn, last};
+            }
+        }
+
+        bool TSyncLogKeeperState::ReserveFullSync(ui32 orderNumber, ui64 lsn) {
+            const ui64 first = SyncLogPtr->GetFirstLsn();
+            const ui64 discarded = first ? first - 1 : 0;
+            if (lsn < Max(discarded, TrimTailLsn, RecoveryBaseLsn)) {
+                return false;
+            }
+            auto& range = PeerResumeRanges[orderNumber];
+            // If the scan fails, the peer can return with its previous cursor.
+            range.First = range.Last < discarded ? lsn : Min(range.First, lsn);
+            range.Last = Max(range.Last, lsn);
+            return true;
+        }
+
+        void TSyncLogKeeperState::TrimBeforeSwap(ui64 confirmedLsn) {
+            const ui64 first = SyncLogPtr->GetFirstLsn();
+            if (first <= 1 || SlCtx->IsReadOnlyVDisk || EnablePersistentPhantomFlagStorage ||
+                    (EnablePhantomFlagStorage && !PhantomFlagStorageState.IsActive())) {
+                return;
+            }
+
+            std::optional<ui64> trimThrough;
+            for (ui32 i = 0; i < PeerResumeRanges.size(); ++i) {
+                const auto& range = PeerResumeRanges[i];
+                if (i != SelfOrderNumber && range.Last >= first - 1) {
+                    if (range.First < first) {
+                        return;
+                    }
+                    trimThrough = trimThrough ? Min(*trimThrough, range.First) : range.First;
+                }
+            }
+            if (trimThrough) {
+                ui64 cut = Min(*trimThrough, confirmedLsn, SyncLogPtr->GetLastLsn());
+                if (first <= PossibleDoNotKeepLsns.Last) {
+                    // The phantom flag builder scans records strictly after LogStartLsn.
+                    // Keep the new start strictly before the first potentially needed flag.
+                    if (PossibleDoNotKeepLsns.First <= first + 1) {
+                        return;
+                    }
+                    cut = Min(cut, PossibleDoNotKeepLsns.First - 2);
+                }
+                if (cut >= first) {
+                    TrimLog(cut);
+                }
+            }
+        }
 
         void TSyncLogKeeperState::UpdateNeighbourSyncedLsn(ui32 orderNumber, ui64 syncedLsn) {
             SyncedLsns[orderNumber] = std::max(SyncedLsns[orderNumber], syncedLsn);

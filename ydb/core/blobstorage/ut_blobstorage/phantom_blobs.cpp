@@ -694,6 +694,81 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, requestCookie);
     }
 
+    Y_UNIT_TEST(PagedFullSyncRetainsIncrementalSuffix) {
+        TTestCtxBase ctx({
+            .NodeCount = 9,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .VDiskConfigPreprocessor = [](TVDiskConfig& config) { config.MaxResponseSize = 1_KB; },
+            .ControllerNodeId = 2,
+            .PDiskChunkSize = 32_MB,
+            .TinySyncLog = true,
+        });
+        ctx.Initialize();
+        const auto info = ctx.Env->GetGroupInfo(ctx.GroupId);
+        const ui32 returningNode = 1;
+        const ui32 sourceOrder = info->GetActorId(0).NodeId() == returningNode ? 1 : 0;
+        const TActorId source = info->GetActorId(sourceOrder);
+        const TVDiskID sourceVDisk = info->GetVDiskId(sourceOrder);
+        auto writeBlobs = [&](ui32 count) {
+            ctx.WriteCompressedData({
+                .GroupId = ctx.GroupId,
+                .TotalBlobs = count,
+                .BlobSize = 16,
+                .BatchSize = 200,
+            });
+        };
+
+        ctx.Env->StopNode(returningNode);
+        writeBlobs(1000);
+        const TActorId edge = ctx.Env->Runtime->AllocateEdgeActor(source.NodeId());
+        ctx.Env->Runtime->Send(new IEventHandle(source, edge,
+            new TEvBlobStorage::TEvVBaldSyncLog(sourceVDisk, false)), source.NodeId());
+        ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvVBaldSyncLogResult>(edge);
+
+        std::unique_ptr<IEventHandle> page;
+        std::optional<ui64> fullSyncLsn;
+        bool spilled = false;
+        bool resumed = false;
+        ctx.Env->Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (page && nodeId == source.NodeId() && ev->GetTypeRewrite() == TEvBlobStorage::EvChunkWrite
+                    && ev->Get<NPDisk::TEvChunkWrite>()->WriteSource == TWriteSource::SyncLogCommitterWrite) {
+                spilled = true;
+            }
+            if (nodeId == returningNode && ev->Sender.NodeId() == source.NodeId()) {
+                if (!fullSyncLsn && ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncFullResult) {
+                    const auto& record = ev->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+                    if (record.GetStatus() == NKikimrProto::OK && !record.GetFinished()) {
+                        fullSyncLsn = record.GetSyncState().GetSyncedLsn();
+                        page = std::move(ev);
+                        return false;
+                    }
+                } else if (fullSyncLsn && !page && !resumed && ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
+                    const auto& record = ev->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                    UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+                    UNIT_ASSERT(record.GetNewSyncState().GetSyncedLsn() > *fullSyncLsn);
+                    UNIT_ASSERT(!record.GetData().empty());
+                    resumed = true;
+                }
+            }
+            return true;
+        };
+
+        ctx.Env->StartNode(returningNode);
+        ctx.Env->Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(page);
+
+        // Let healthy peers acknowledge post-snapshot writes, then force a memory spill.
+        writeBlobs(300);
+        ctx.Env->Sim(TDuration::Seconds(30));
+        writeBlobs(3000);
+        ctx.Env->Sim(TDuration::Seconds(5));
+        UNIT_ASSERT(spilled);
+        ctx.Env->Runtime->Send(page.release(), returningNode);
+        ctx.Env->Sim(TDuration::Minutes(1));
+        ctx.Env->Runtime->FilterFunction = {};
+        UNIT_ASSERT(resumed);
+    }
+
     Y_UNIT_TEST(TestLoweringMemoryLimit) {
         auto erasure = TBlobStorageGroupType::ErasureMirror3dc;
         auto states1 = GetStates(erasure, EOnline::Alive, true, false, 10_KB);

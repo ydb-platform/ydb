@@ -233,6 +233,9 @@ namespace NKikimr {
 
             void Handle(TEvSyncLogSnapshot::TPtr &ev, const TActorContext &ctx) {
                 ++SlCtx->IFaceMonGroup.SyncLogGetSnapshot();
+                if (const auto& peer = ev->Get()->PeerRead) {
+                    KeepState.NotePeerReadSnapshot(peer->OrderNumber, peer->SyncedLsn);
+                }
                 auto snap = KeepState.GetSyncLogSnapshot();
                 TString sublogContent;
                 if (ev->Get()->IntrospectionInfo)
@@ -305,6 +308,12 @@ namespace NKikimr {
                 KeepState.ProcessLocalSyncData(orderNumber, ev->Get()->Data);
             }
 
+            void Handle(const TEvSyncLogReserveFullSync::TPtr& ev) {
+                const auto* msg = ev->Get();
+                const bool reserved = KeepState.ReserveFullSync(msg->OrderNumber, msg->Lsn);
+                Send(ev->Sender, new TEvSyncLogReserveFullSyncResult(reserved), 0, ev->Cookie);
+            }
+
             void Handle(const TEvSyncLogUpdateNeighbourSyncedLsn::TPtr& ev) {
                 KeepState.UpdateNeighbourSyncedLsn(ev->Get()->OrderNumber, ev->Get()->SyncedLsn);
             }
@@ -338,6 +347,7 @@ namespace NKikimr {
                 hFunc(TEvPhantomFlagStorageGetSnapshot, Handle)
                 hFunc(TEvPhantomFlagStorageCommitData, Handle)
                 hFunc(TEvLocalSyncData, Handle)
+                hFunc(TEvSyncLogReserveFullSync, Handle)
                 hFunc(TEvSyncLogUpdateNeighbourSyncedLsn, Handle)
                 cFunc(TEvents::TEvWakeup::EventType, UpdateCounters)
                 hFunc(NPDisk::TEvChunkForgetResult, [&](auto&) {});

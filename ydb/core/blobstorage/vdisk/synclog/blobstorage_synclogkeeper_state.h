@@ -98,6 +98,8 @@ namespace NKikimr {
 
             void ListChunks(const THashSet<TChunkIdx>& chunksOfInterest, THashSet<TChunkIdx>& chunks);
 
+            void NotePeerReadSnapshot(ui32 orderNumber, ui64 syncedLsn);
+            bool ReserveFullSync(ui32 orderNumber, ui64 lsn);
             void UpdateNeighbourSyncedLsn(ui32 orderNumber, ui64 syncedLsn);
 
             // Add flags from cut sync log snapshot
@@ -158,6 +160,13 @@ namespace NKikimr {
             std::vector<ui64> SyncedLsns;
             TSyncedMask SyncedMask;
 
+            // A peer can resume anywhere between its request and the last record in its
+            // read snapshot. Full sync can also supply a cursor before the next request.
+            std::vector<TLsnSeg> PeerResumeRanges;
+
+            // A builder may need these records again after restart or enabling phantom flag storage.
+            TLsnSeg PossibleDoNotKeepLsns;
+
             // phantom flag storage
             TPhantomFlagStorageState PhantomFlagStorageState;
             TMemorizableControlWrapper EnablePhantomFlagStorage;
@@ -175,6 +184,8 @@ namespace NKikimr {
             std::unordered_map<ui32, ui32> ChunksToExtract;
 
         private:
+            void TrimLog(ui64 lsn);
+            void TrimBeforeSwap(ui64 confirmedLsn);
             // Fix Disk overflow, i.e. remove some chunks from SyncLog
             TVector<TDeletedChunk> FixDiskOverflow(ui32 numChunksToAdd);
             // Build Snapshot of memory pages for swapping to disk

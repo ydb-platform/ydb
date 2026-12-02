@@ -262,17 +262,18 @@ std::vector<TQueryOutcome> RunQueries(bool newRbo, const std::function<void(TKik
 // The new optimizer gives the column shard the same program as the old one, the read fetches and returns the same
 // columns, an aggregate is pushed to column shards when the old one pushes it, and the query returns the same rows.
 // The projections are compared only with `withProjections`: the new optimizer pushes some projections the old one does
-// not.
-void CheckSameAsOldOptimizer(const std::function<void(TKikimrRunner&)>& prepare, const std::vector<TString>& queries,
-                             bool withProjections = false) {
+// not. Returns the outcomes of the new optimizer, so that a test can check what both push.
+std::vector<TQueryOutcome> CheckSameAsOldOptimizer(const std::function<void(TKikimrRunner&)>& prepare,
+                                                   const std::vector<TString>& queries, bool withProjections = false) {
     const auto oldOutcomes = RunQueries(false, prepare, queries, withProjections);
-    const auto newOutcomes = RunQueries(true, prepare, queries, withProjections);
+    auto newOutcomes = RunQueries(true, prepare, queries, withProjections);
     for (size_t i = 0; i < queries.size(); ++i) {
         UNIT_ASSERT_VALUES_EQUAL_C(newOutcomes[i].Program, oldOutcomes[i].Program, queries[i]);
         UNIT_ASSERT_VALUES_EQUAL_C(newOutcomes[i].ReadColumns, oldOutcomes[i].ReadColumns, queries[i]);
         UNIT_ASSERT_VALUES_EQUAL_C(newOutcomes[i].OlapAggregate, oldOutcomes[i].OlapAggregate, queries[i]);
         UNIT_ASSERT_VALUES_EQUAL_C(JoinSeq("\n", newOutcomes[i].Rows), JoinSeq("\n", oldOutcomes[i].Rows), queries[i]);
     }
+    return newOutcomes;
 }
 
 void ExecuteSchemeQueries(TKikimrRunner& kikimr, const std::vector<TString>& queries) {
@@ -682,6 +683,122 @@ Y_UNIT_TEST_SUITE(KqpRboOlapCompat) {
             UNIT_ASSERT_VALUES_EQUAL_C(outcomes[i].Program, "", queries[i]);
             UNIT_ASSERT_VALUES_EQUAL_C(JoinSeq("\n", outcomes[i].Rows), JoinSeq("\n", cases[i].second), queries[i]);
         }
+    }
+
+    // Several JSON_VALUE of one column: the first projection overwrites the column, each other one adds a column to the
+    // read.
+    Y_UNIT_TEST(SeveralJsonValuesOfColumnSameAsOldOptimizer) {
+        CheckSameAsOldOptimizer([](TKikimrRunner& kikimr) {
+            ExecuteSchemeQueries(kikimr, {CreateColumnTable, UseSubColumns});
+            BulkUpsertJson(kikimr, {{1, R"({"a":"a1","b":"b1","c":"c1"})"}, {2, R"({"a":"a2"})"}, {3, R"({"b":"b3"})"},
+                                    {4, std::nullopt}});
+        }, {
+            R"q(SELECT JSON_VALUE(Col2, "$.a") AS a, JSON_VALUE(Col2, "$.b") AS b FROM `/Root/ColumnTable`)q",
+            R"q(SELECT Col1, JSON_VALUE(Col2, "$.a") AS a, JSON_VALUE(Col2, "$.b") AS b, JSON_VALUE(Col2, "$.c") AS c
+                FROM `/Root/ColumnTable`)q",
+            R"q(SELECT Col1, JSON_VALUE(Col2, "$.a") AS a, JSON_VALUE(Col2, "$.a") AS b FROM `/Root/ColumnTable`)q",
+            R"q(SELECT Col1, JSON_VALUE(Col2, "$.a") AS a, JSON_VALUE(Col2, "$.b") AS b FROM `/Root/ColumnTable` WHERE Col1 > 1)q",
+            R"q(SELECT Col1, Col2, JSON_VALUE(Col2, "$.a") AS a, JSON_VALUE(Col2, "$.b") AS b FROM `/Root/ColumnTable`)q",
+            R"q(SELECT Col1, JSON_VALUE(Col2, "$.a") AS a, JSON_VALUE(Col2, "$.b") AS b FROM `/Root/ColumnTable` ORDER BY b, Col1)q",
+            R"q(SELECT a, b, COUNT(*) AS n
+                FROM (SELECT JSON_VALUE(Col2, "$.a") AS a, JSON_VALUE(Col2, "$.b") AS b FROM `/Root/ColumnTable`)
+                GROUP BY a, b)q",
+        }, /*withProjections=*/true);
+    }
+
+    // An expression reads the column beside its JSON_VALUE, while another JSON_VALUE of the column comes first. The
+    // first projection may not overwrite the column then, the second one adds a column to the read.
+    Y_UNIT_TEST(JsonProjectionAddsColumnWhenSameExpressionReadsColumn) {
+        const auto prepare = [](TKikimrRunner& kikimr) {
+            ExecuteSchemeQueries(kikimr, {CreateColumnTable, UseSubColumns});
+            BulkUpsertJson(
+                kikimr, {{1, R"({"a":"a1","b":"b1"})"}, {2, R"({"a":"a2"})"}, {3, R"({"b":"b3"})"}, {4, std::nullopt}});
+        };
+        const auto outcomes = RunQueries(true, prepare, {
+            R"q(SELECT Col1, JSON_VALUE(Col2, "$.a") AS a, IF(Col2 IS NULL, CAST("none" AS Utf8), JSON_VALUE(Col2, "$.b")) AS b
+                FROM `/Root/ColumnTable`)q",
+        }, /*withProjections=*/true);
+        const auto& program = outcomes.front().Program;
+        UNIT_ASSERT_C(program.Contains("__kqp_olap_projection_Col20"), program);
+        UNIT_ASSERT_C(!program.Contains("$.a"), program);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq("\n", outcomes.front().Rows),
+                                 JoinSeq("\n", std::vector<TString>{R"(Col1=1u;a=["a1"];b=["b1"])", R"(Col1=2u;a=["a2"];b=#)",
+                                                                    R"(Col1=3u;a=#;b=["b3"])", R"(Col1=4u;a=#;b=["none"])"}));
+    }
+
+    // The events of the last hour of one class, with several JSON_VALUE of the column the filter reads too. Column
+    // shards run the whole filter and compute every JSON_VALUE.
+    Y_UNIT_TEST(JsonValuesOfFilteredColumnSameAsOldOptimizer) {
+        // Both optimizers read the same rows, all but one written in the last hour.
+        const auto now = TInstant::Seconds(TInstant::Now().Seconds());
+        const auto prepare = [now](TKikimrRunner& kikimr) {
+            ExecuteSchemeQueries(kikimr, {R"(
+                CREATE TABLE `/Root/t1` (
+                    a Timestamp NOT NULL,
+                    b Utf8,
+                    c JsonDocument,
+                    d Uint64 NOT NULL,
+                    PRIMARY KEY (a, d)
+                )
+                PARTITION BY HASH(d)
+                WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2);
+            )"});
+            const std::vector<std::tuple<TDuration, std::optional<std::string>, std::optional<std::string>>> rows = {
+                {TDuration::Minutes(0), "x1",
+                 R"({"k1":"y1","k2":{"k3":{"k4":"u1"}},"k5":{"k6":"10.0.0.1"},"k7":{"k8":"e1"}})"},
+                {TDuration::Minutes(1), "x1", R"({"k1":"y2","k2":{"k3":{"k4":"u2"}}})"},
+                {TDuration::Minutes(2), "x2", R"({"k1":"y1"})"},
+                {TDuration::Hours(2), "x1", R"({"k1":"y1","k2":{"k3":{"k4":"u4"}}})"},
+                {TDuration::Minutes(3), "x1", R"({"k1":"y1","k5":{"k6":"10.0.0.5"}})"},
+                {TDuration::Minutes(4), "x1", std::nullopt},
+                {TDuration::Minutes(5), std::nullopt, R"({"k1":"y1"})"},
+                {TDuration::Minutes(6), "x1",
+                 R"({"k1":"y1","k2":{"k3":{"k4":"u8"}},"k5":{"k6":"10.0.0.8"},"k7":{"k8":"e8"}})"},
+            };
+            TValueBuilder builder;
+            builder.BeginList();
+            ui64 d = 0;
+            for (const auto& [age, b, c] : rows) {
+                // clang-format off
+                builder.AddListItem()
+                    .BeginStruct()
+                    .AddMember("a").Timestamp(now - age)
+                    .AddMember("b").OptionalUtf8(b)
+                    .AddMember("c").OptionalJsonDocument(c)
+                    .AddMember("d").Uint64(++d)
+                    .EndStruct();
+                // clang-format on
+            }
+            builder.EndList();
+            const auto result = kikimr.GetTableClient().BulkUpsert("/Root/t1", builder.Build()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        const auto outcomes = CheckSameAsOldOptimizer(prepare, {
+            R"q($filter_query = SELECT
+                    a,
+                    b,
+                    JSON_VALUE(c, "$.\"k1\"") AS e,
+                    JSON_VALUE(c, "$.k2.k3.k4") AS f,
+                    JSON_VALUE(c, "$.k5.k6") AS g,
+                    JSON_VALUE(c, "$.k7.k8") AS h
+                FROM `/Root/t1`
+                WHERE
+                    a >= CurrentUtcDatetime() - Interval("PT1H")
+                    AND b = 'x1'
+                    AND JSON_VALUE(c, "$.\"k1\"") = 'y1'
+                LIMIT 100;
+
+                SELECT * FROM $filter_query;)q",
+        }, /*withProjections=*/true);
+        const auto& outcome = outcomes.front();
+        UNIT_ASSERT_C(outcome.Program.Contains("KqpOlapFilter"), outcome.Program);
+        size_t projections = 0;
+        for (size_t pos = outcome.Program.find("(KqpOlapProjection "); pos != TString::npos;
+             pos = outcome.Program.find("(KqpOlapProjection ", pos + 1)) {
+            ++projections;
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(projections, 4, outcome.Program);
+        UNIT_ASSERT_VALUES_EQUAL_C(outcome.Rows.size(), 3, JoinSeq("\n", outcome.Rows));
     }
 }
 

@@ -29,7 +29,7 @@ using TSnapshotPtr = TTrueAtomicSharedPtr<TSnapshot>;
 ///
 /// Server-side implementation of IGateway. Created in the initializer and
 /// stored in `AppData()->WorkloadManagerGateway`. State actor writes
-/// snapshots via `PublishSnapshot`; consumers call `TryCreateQueryClassifier`.
+/// snapshots via `PublishSnapshot`; consumers create a classifier per request.
 /// All state, including the state actor id, is read from the published snapshot.
 ///
 class TWorkloadManagerGateway: public IGateway {
@@ -43,12 +43,15 @@ public:
     }
 
     std::shared_ptr<IQueryClassifier> TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context) override;
+    std::shared_ptr<IClassifier> TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context) override;
 
     TSnapshotPtr GetSnapshot() const {
         return Snapshot_;
     }
 
 private:
+    TSnapshotPtr GetSnapshotForClassifier(const TString& databaseId, const TString& poolId) const;
+
     TSnapshotPtr Snapshot_;
 };
 

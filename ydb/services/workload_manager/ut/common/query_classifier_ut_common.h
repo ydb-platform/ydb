@@ -214,9 +214,9 @@ struct TClassifyTestCase {
 };
 
 inline TString GetPoolId(const NWorkloadManager::IQueryClassifier::TPreCompileClassifyResult& result) {
-    UNIT_ASSERT_C(std::holds_alternative<NWorkloadManager::IQueryClassifier::TResolvedPoolId>(result),
+    UNIT_ASSERT_C(std::holds_alternative<NWorkloadManager::TResolvedPoolId>(result),
         TStringBuilder() << "Expected TResolvedPoolId, got variant with index: " << result.index());
-    return std::get<NWorkloadManager::IQueryClassifier::TResolvedPoolId>(result).PoolId;
+    return std::get<NWorkloadManager::TResolvedPoolId>(result).PoolId;
 }
 
 }   // namespace NKikimr::NWorkloadManager

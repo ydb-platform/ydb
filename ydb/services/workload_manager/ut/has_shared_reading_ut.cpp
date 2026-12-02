@@ -65,15 +65,14 @@ NKqp::TPreparedQueryHolder MakePreparedQueryWithSharedReading(bool sharedReading
 }
 
 TString GetPostPoolId(const IQueryClassifier::TPostCompileClassifyResult& result) {
-    UNIT_ASSERT_C(std::holds_alternative<IQueryClassifier::TResolvedPoolId>(result),
-        TStringBuilder() << "Expected TResolvedPoolId, got variant index: " << result.index());
-    return std::get<IQueryClassifier::TResolvedPoolId>(result).PoolId;
+    UNIT_ASSERT_C(
+        std::holds_alternative<TResolvedPoolId>(result), TStringBuilder() << "Expected TResolvedPoolId, got variant index: " << result.index());
+    return std::get<TResolvedPoolId>(result).PoolId;
 }
 
-IQueryClassifier::TReject GetPostReject(const IQueryClassifier::TPostCompileClassifyResult& result) {
-    UNIT_ASSERT_C(std::holds_alternative<IQueryClassifier::TReject>(result), TStringBuilder()
-                                                                                 << "Expected TReject, got variant index: " << result.index());
-    return std::get<IQueryClassifier::TReject>(result);
+TReject GetPostReject(const IQueryClassifier::TPostCompileClassifyResult& result) {
+    UNIT_ASSERT_C(std::holds_alternative<TReject>(result), TStringBuilder() << "Expected TReject, got variant index: " << result.index());
+    return std::get<TReject>(result);
 }
 
 }   // anonymous namespace
@@ -234,9 +233,9 @@ Y_UNIT_TEST_SUITE(TQueryClassifierSharedReadingPool) {
 
         auto prepared = MakePreparedQueryWithSharedReading(true);
         auto result = classifier->PostCompileClassify(prepared, userCtx);
-        UNIT_ASSERT_C(std::holds_alternative<IQueryClassifier::TResolvedPoolId>(result),
-            TStringBuilder() << "Expected TResolvedPoolId, got variant index: " << result.index());
-        const auto& resolved = std::get<IQueryClassifier::TResolvedPoolId>(result);
+        UNIT_ASSERT_C(std::holds_alternative<TResolvedPoolId>(result), TStringBuilder()
+                                                                           << "Expected TResolvedPoolId, got variant index: " << result.index());
+        const auto& resolved = std::get<TResolvedPoolId>(result);
         UNIT_ASSERT_VALUES_EQUAL(resolved.PoolId, SHARED_READING_POOL);
         UNIT_ASSERT(resolved.SkipAdmission);
     }

@@ -53,9 +53,13 @@ public:
         return std::make_shared<TestQueryClassifier>(PreResult, PostResult);
     }
 
+    std::shared_ptr<IClassifier> TryCreateBulkUpsertClassifier(const TString&, TBulkUpsertContext) override {
+        return nullptr;
+    }
+
     ui64 Calls = 0;
-    IQueryClassifier::TPreCompileClassifyResult PreResult = IQueryClassifier::TBypass{};
-    IQueryClassifier::TPostCompileClassifyResult PostResult = IQueryClassifier::TBypass{};
+    IQueryClassifier::TPreCompileClassifyResult PreResult = TBypass{};
+    IQueryClassifier::TPostCompileClassifyResult PostResult = TBypass{};
 };
 
 TString GetErrorMessageFromResponse(NKqp::TEvKqp::TEvQueryResponse::TPtr r) {
@@ -115,7 +119,7 @@ struct TQueryClassifierFixture: public NUnitTest::TBaseFixture {
     }
 
     NKqp::TEvKqp::TEvQueryResponse::TPtr RunQueryWithPreClassify(IQueryClassifier::TPreCompileClassifyResult preResult) {
-        return RunQueryWith(std::move(preResult), IQueryClassifier::TBypass{});
+        return RunQueryWith(std::move(preResult), TBypass{});
     }
 
     NKqp::TEvKqp::TEvQueryResponse::TPtr RunQueryWithPostClassify(IQueryClassifier::TPostCompileClassifyResult postResult) {
@@ -156,21 +160,20 @@ struct TQueryClassifierFixture: public NUnitTest::TBaseFixture {
 
 Y_UNIT_TEST_SUITE(KqpQueryPreClassifier) {
     Y_UNIT_TEST_F(ShouldBypassOnPreClassify, TQueryClassifierFixture) {
-        auto reply = RunQueryWithPreClassify(NWorkloadManager::IQueryClassifier::TBypass());
+        auto reply = RunQueryWithPreClassify(NWorkloadManager::TBypass());
         auto status = reply->Get()->Record.GetYdbStatus();
 
         UNIT_ASSERT_EQUAL(status, Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST_F(ShouldResolveDefaultOnPreClassify, TQueryClassifierFixture) {
-        auto resolve = NWorkloadManager::IQueryClassifier::TResolvedPoolId{ .PoolId = NResourcePool::DEFAULT_POOL_ID };
+        auto resolve = NWorkloadManager::TResolvedPoolId{ .PoolId = NResourcePool::DEFAULT_POOL_ID };
         auto reply = RunQueryWithPreClassify(resolve);
         UNIT_ASSERT_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST_F(ShouldRejectOnPreClassify, TQueryClassifierFixture) {
-        auto reject =
-            NWorkloadManager::IQueryClassifier::TReject{ .Code = Ydb::StatusIds::ABORTED, .Message = "Reject by ShouldRejectOnPreClassify" };
+        auto reject = NWorkloadManager::TReject{ .Code = Ydb::StatusIds::ABORTED, .Message = "Reject by ShouldRejectOnPreClassify" };
         auto reply = RunQueryWithPreClassify(reject);
 
         UNIT_ASSERT(reply->Get()->Record.GetYdbStatus() == Ydb::StatusIds::GENERIC_ERROR);
@@ -180,21 +183,20 @@ Y_UNIT_TEST_SUITE(KqpQueryPreClassifier) {
 
 Y_UNIT_TEST_SUITE(KqpQueryPostClassifier) {
     Y_UNIT_TEST_F(ShouldBypassOnPostClassify, TQueryClassifierFixture) {
-        auto reply = RunQueryWithPostClassify(NWorkloadManager::IQueryClassifier::TBypass());
+        auto reply = RunQueryWithPostClassify(NWorkloadManager::TBypass());
         auto status = reply->Get()->Record.GetYdbStatus();
 
         UNIT_ASSERT_EQUAL(status, Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST_F(ShouldResolveDefaultOnPostClassify, TQueryClassifierFixture) {
-        auto resolve = NWorkloadManager::IQueryClassifier::TResolvedPoolId{ .PoolId = NResourcePool::DEFAULT_POOL_ID };
+        auto resolve = NWorkloadManager::TResolvedPoolId{ .PoolId = NResourcePool::DEFAULT_POOL_ID };
         auto reply = RunQueryWithPostClassify(resolve);
         UNIT_ASSERT_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST_F(ShouldRejectOnPostClassify, TQueryClassifierFixture) {
-        auto reject =
-            NWorkloadManager::IQueryClassifier::TReject{ .Code = Ydb::StatusIds::ABORTED, .Message = "Rejected by ShouldRejectOnPostClassify" };
+        auto reject = NWorkloadManager::TReject{ .Code = Ydb::StatusIds::ABORTED, .Message = "Rejected by ShouldRejectOnPostClassify" };
         auto reply = RunQueryWithPostClassify(reject);
 
         UNIT_ASSERT_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::GENERIC_ERROR);

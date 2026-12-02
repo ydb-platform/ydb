@@ -9,6 +9,9 @@
 #include <ydb/core/protos/table_stats.pb.h>
 #include <util/string/split.h>
 
+#include <unordered_map>
+#include <unordered_set>
+
 namespace NKikimr::NViewer {
 
 using namespace NActors;
@@ -48,6 +51,7 @@ class TJsonStorageStats : public TViewerPipeClient {
         TRequestResponse<TEvGetLogoBlobIndexStatResponse> VDiskRequest;
         TGroupId GroupId;
         TNodeId NodeId;
+        bool LastForRequester;
         TActorId StreamActor = {};
         ui64 LastSequence = 0;
     };
@@ -72,7 +76,6 @@ class TJsonStorageStats : public TViewerPipeClient {
     std::unordered_map<TTabletId, TRequestResponse<TEvHive::TEvResponseHiveInfo>> HiveInfoResponse;
     std::unordered_map<TString, TRequestResponse<TEvSchemeShard::TEvDescribeSchemeResult>> SchemeShardResult;
     std::unordered_map<ui64, TVDiskRequestInfo> ActiveVDiskRequests;
-    size_t RemainingVDisks = 0;
     bool VDisksQueued = false;
     ui64 NextVDiskCookie = 0;
     std::unordered_map<TTabletId, TTabletStorageInfo> TabletStorageInfo;
@@ -585,6 +588,11 @@ public:
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         static const TString error = "Undelivered";
         switch (ev->Get()->SourceType) {
+            case TEvViewer::EvQueueStorageStats: {
+                AddProblem("data-incomplete");
+                RequestDone();
+                break;
+            }
             case TEvBlobStorage::EvGetLogoBlobIndexStatRequest:
             case TEvBlobStorage::EvGetLogoBlobIndexStatResponseAck: {
                 FailVDiskRequest(ev->Cookie, error);
@@ -614,10 +622,6 @@ public:
     }
 
     void ReplyAndPassAway() override {
-        // The shared scheduler may still own queued work when there are no outstanding actor requests.
-        if (RemainingVDisks != 0) {
-            return;
-        }
         bool returnEverything = FromStringWithDefault<bool>(Params.Get("everything"), false);
         bool returnGroups = FromStringWithDefault<bool>(Params.Get("groups"), returnEverything);
         bool returnTablets = FromStringWithDefault<bool>(Params.Get("tablets"), returnEverything);

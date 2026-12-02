@@ -4136,7 +4136,23 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
     }
 
-    void CheckStorageStatsStream(bool skipBatch) {
+    enum class EStorageStatsScenario : ui8 {
+        Complete = 0,
+        MissingBatch,
+        TimeoutBeforeBatch,
+        TimeoutAfterBatch,
+        BlockedPipe,
+    };
+
+    TActorId GetStorageStatsScheduler(TTestActorRuntime& runtime) {
+        const TActorId viewerId = runtime.GetLocalServiceId(MakeViewerID(0), 0);
+        const IViewer* viewer = dynamic_cast<const IViewer*>(runtime.FindActor(viewerId));
+        UNIT_ASSERT(viewer);
+        runtime.WaitFor("viewer storage stats scheduler", [&] { return static_cast<bool>(viewer->StorageStatsScheduler); }, TDuration::Seconds(1));
+        return viewer->StorageStatsScheduler;
+    }
+
+    void CheckStorageStatsStream(EStorageStatsScenario scenario) {
         TPortManager ports;
         const TServerSettings settings = TServerSettings(ports.GetPort())
             .SetNodeCount(1).SetUseRealThreads(false).SetDomainName("Root").SetUseSectorMap(true).InitKikimrRunConfig();
@@ -4188,14 +4204,52 @@ Y_UNIT_TEST_SUITE(Viewer) {
             }
         });
 
+        const bool timeOut = scenario == EStorageStatsScenario::TimeoutBeforeBatch || scenario == EStorageStatsScenario::TimeoutAfterBatch;
+        const bool blockedPipe = scenario == EStorageStatsScenario::BlockedPipe;
+        const TActorId scheduler = GetStorageStatsScheduler(runtime);
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ViewerControls.StorageStatsMaxStreamsInFlight);
+        const TActorId otherClient = runtime.AllocateEdgeActor();
+        const TActorId otherVDisk = runtime.AllocateEdgeActor();
+        using TGrant = TEvViewer::TEvStartStorageStatsVDisk;
+        const auto queueOtherGroup = [&] {
+            std::unique_ptr<TEvViewer::TEvQueueStorageStats> queue = std::make_unique<TEvViewer::TEvQueueStorageStats>();
+            queue->VDisks.push_back(otherVDisk);
+            runtime.Send(new IEventHandle(scheduler, otherClient, queue.release(), 0, 18), 0, true);
+        };
+        TActorId describeClient;
+        const TTestActorRuntime::TEventObserverHolder describe = runtime.AddObserver<TEvTxUserProxy::TEvNavigate>([&](auto& ev) {
+            const auto& path = ev->Get()->Record.GetDescribePath();
+            if (path.GetPath() == "/Root" && path.GetOptions().GetReturnPartitionStats()) {
+                describeClient = ev->Sender;
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvDescribeSchemeResult> heldDescribe(runtime, [&](const auto& ev) {
+            return blockedPipe && ev->GetRecipientRewrite() == describeClient;
+        });
         THttpRequest http(HTTP_METHOD_GET);
         http.CgiParameters.emplace("database", "/Root");
         http.CgiParameters.emplace("direct", "true");
         http.CgiParameters.emplace("path", "/Root");
+        if (timeOut) {
+            http.CgiParameters.emplace("timeout", "1000");
+        }
+        if (blockedPipe) {
+            http.CgiParameters.emplace("max_requests_in_flight", "1");
+        }
         TMonPage page("viewer", "viewer");
         TMonService2HttpRequest request(nullptr, &http, nullptr, &page, "/storage_stats", nullptr);
         runtime.Send(new IEventHandle(MakeViewerID(0), client, new NMon::TEvHttpInfo(request)));
         const TDuration timeout = TDuration::Seconds(5);
+        if (blockedPipe) {
+            runtime.WaitFor("scheme describe occupying the only HTTP slot", [&] { return !heldDescribe.empty(); }, timeout);
+            queueOtherGroup();
+            const TGrant::TPtr independent = runtime.GrabEdgeEventRethrow<TGrant>(otherClient, timeout);
+            UNIT_ASSERT(independent);
+            UNIT_ASSERT_VALUES_EQUAL(independent->Get()->VDisk, otherVDisk);
+            UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatRequest>(vdisks, TDuration::Zero()));
+            runtime.Send(new IEventHandle(scheduler, otherClient, new TEvViewer::TEvStorageStatsVDiskFinished, 0, independent->Cookie), 0, true);
+            heldDescribe.Stop().Unblock();
+        }
         const TEvGetLogoBlobIndexStatRequest::TPtr streamed = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatRequest>(vdisks, timeout);
         UNIT_ASSERT(streamed);
         UNIT_ASSERT(streamed->Get()->Record.stream());
@@ -4213,6 +4267,31 @@ Y_UNIT_TEST_SUITE(Viewer) {
             channel->set_count(1);
             runtime.Send(new IEventHandle(disk->Sender, scan, response.release(), 0, disk->Cookie));
         };
+        if (timeOut) {
+            if (scenario == EStorageStatsScenario::TimeoutAfterBatch) {
+                sendBatch(streamed, 1, true, 10);
+                const TEvGetLogoBlobIndexStatResponseAck::TPtr ack = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatResponseAck>(scan, timeout);
+                UNIT_ASSERT(ack);
+                UNIT_ASSERT(!ack->Get()->Record.cancel());
+            }
+            queueOtherGroup();
+            UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TGrant>(otherClient, TDuration::Zero()));
+            TAutoPtr<IEventHandle> handle;
+            const NMon::TEvHttpInfoRes* expired = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle, timeout);
+            UNIT_ASSERT(expired);
+            UNIT_ASSERT_C(expired->Answer.StartsWith("HTTP/1.1 504"), expired->Answer);
+            const TGrant::TPtr next = runtime.GrabEdgeEventRethrow<TGrant>(otherClient, timeout);
+            UNIT_ASSERT(next);
+            UNIT_ASSERT_VALUES_EQUAL(next->Get()->VDisk, otherVDisk);
+            if (scenario == EStorageStatsScenario::TimeoutAfterBatch) {
+                const TEvGetLogoBlobIndexStatResponseAck::TPtr cancel = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatResponseAck>(scan, timeout);
+                UNIT_ASSERT(cancel);
+                UNIT_ASSERT(cancel->Get()->Record.cancel());
+                UNIT_ASSERT_VALUES_EQUAL(cancel->Cookie, streamed->Cookie);
+            }
+            UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatRequest>(vdisks, TDuration::Zero()));
+            return;
+        }
         sendBatch(streamed, 1, true, 10);
         const TEvGetLogoBlobIndexStatResponseAck::TPtr ack = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatResponseAck>(scan, timeout);
         UNIT_ASSERT(ack);
@@ -4222,7 +4301,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT(!ack->Get()->Record.cancel());
         UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatRequest>(vdisks, TDuration::Zero()));
         sendBatch(streamed, 1, true, 10); // Duplicate delivery must not inflate totals.
-        if (skipBatch) {
+        if (scenario == EStorageStatsScenario::MissingBatch) {
             sendBatch(streamed, 3, true, 30);
             const TEvGetLogoBlobIndexStatResponseAck::TPtr cancel = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatResponseAck>(scan, timeout);
             UNIT_ASSERT(cancel);
@@ -4245,7 +4324,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_C(bodyPos != TString::npos, answer);
         NJson::TJsonValue json;
         UNIT_ASSERT_C(NJson::ReadJsonTree(answer.substr(bodyPos + 4), &json), answer);
-        if (skipBatch) {
+        if (scenario == EStorageStatsScenario::MissingBatch) {
             UNIT_ASSERT_VALUES_EQUAL_C(json["Problems"][0].GetString(), "data-incomplete", answer);
             UNIT_ASSERT_VALUES_EQUAL_C(json["Paths"][0]["StorageSize"].GetUInteger(), 30, answer);
             UNIT_ASSERT_VALUES_EQUAL_C(json["Paths"][0]["StorageCount"].GetUInteger(), 2, answer);
@@ -4257,11 +4336,23 @@ Y_UNIT_TEST_SUITE(Viewer) {
     }
 
     Y_UNIT_TEST(StorageStatsStreamsVDiskBatches) {
-        CheckStorageStatsStream(false);
+        CheckStorageStatsStream(EStorageStatsScenario::Complete);
     }
 
     Y_UNIT_TEST(StorageStatsStreamMissingBatch) {
-        CheckStorageStatsStream(true);
+        CheckStorageStatsStream(EStorageStatsScenario::MissingBatch);
+    }
+
+    Y_UNIT_TEST(StorageStatsStreamTimeoutBeforeFirstBatch) {
+        CheckStorageStatsStream(EStorageStatsScenario::TimeoutBeforeBatch);
+    }
+
+    Y_UNIT_TEST(StorageStatsStreamTimeoutCancelsKnownProducer) {
+        CheckStorageStatsStream(EStorageStatsScenario::TimeoutAfterBatch);
+    }
+
+    Y_UNIT_TEST(StorageStatsStreamBlockedPipeLeavesPermitAvailable) {
+        CheckStorageStatsStream(EStorageStatsScenario::BlockedPipe);
     }
 
     Y_UNIT_TEST(StorageStatsStreamLimitSharedAcrossRequests) {
@@ -4269,11 +4360,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         TServer server(TServerSettings(ports.GetPort())
             .SetNodeCount(1).SetUseRealThreads(false).SetDomainName("Root").SetUseSectorMap(true).InitKikimrRunConfig());
         TTestActorRuntime& runtime = *server.GetRuntime();
-        const TActorId viewerId = runtime.GetLocalServiceId(MakeViewerID(0), 0);
-        const IViewer* viewer = dynamic_cast<const IViewer*>(runtime.FindActor(viewerId));
-        UNIT_ASSERT(viewer);
-        runtime.WaitFor("viewer storage stats scheduler", [&] { return static_cast<bool>(viewer->StorageStatsScheduler); }, TDuration::Seconds(1));
-        const TActorId scheduler = viewer->StorageStatsScheduler;
+        const TActorId scheduler = GetStorageStatsScheduler(runtime);
         const TActorId first = runtime.AllocateEdgeActor();
         const TActorId second = runtime.AllocateEdgeActor();
         const TActorId third = runtime.AllocateEdgeActor();
@@ -4281,8 +4368,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
         TControlBoard::SetValue(2, limit);
         const auto enqueue = [&](TActorId client, ui32 group) {
             std::unique_ptr<TEvViewer::TEvQueueStorageStats> queue = std::make_unique<TEvViewer::TEvQueueStorageStats>();
-            queue->Groups[group].push_back(MakeBlobStorageVDiskID(runtime.GetNodeId(), group, 1));
-            runtime.Send(new IEventHandle(scheduler, client, queue.release()), 0, true);
+            queue->VDisks.push_back(MakeBlobStorageVDiskID(runtime.GetNodeId(), group, 1));
+            runtime.Send(new IEventHandle(scheduler, client, queue.release(), 0, group), 0, true);
         };
         using TGrant = TEvViewer::TEvStartStorageStatsVDisk;
         const auto expectGrant = [&](TActorId client, ui32 group) {

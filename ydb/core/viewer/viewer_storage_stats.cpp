@@ -5,7 +5,7 @@ namespace NKikimr::NViewer {
 void TJsonStorageStats::QueueVDisks() {
     VDisksQueued = true;
     std::unordered_set<TActorId> seen;
-    std::unique_ptr<TEvViewer::TEvQueueStorageStats> queue = std::make_unique<TEvViewer::TEvQueueStorageStats>();
+    std::unordered_map<TGroupId, std::vector<TActorId>> groups;
     for (const auto& vslot : VSlotsResponse->Record.GetEntries()) {
         const TGroupId groupId = vslot.GetInfo().GetGroupId();
         if (!StorageGroups.contains(groupId)) {
@@ -14,12 +14,15 @@ void TJsonStorageStats::QueueVDisks() {
         const auto& key = vslot.GetKey();
         const TActorId vdisk = MakeBlobStorageVDiskID(key.GetNodeId(), key.GetPDiskId(), key.GetVSlotId());
         if (seen.insert(vdisk).second) {
-            queue->Groups[groupId].push_back(vdisk);
+            groups[groupId].push_back(vdisk);
         }
     }
-    RemainingVDisks = seen.size();
-    if (RemainingVDisks) {
-        Send(Viewer->StorageStatsScheduler, queue.release());
+    // Reserve one pipe-client slot per group before asking for a shared permit.
+    // The group's VDisks run sequentially and share that slot until the last reply.
+    for (auto& [groupId, vdisks] : groups) {
+        std::unique_ptr<TEvViewer::TEvQueueStorageStats> queue = std::make_unique<TEvViewer::TEvQueueStorageStats>();
+        queue->VDisks = std::move(vdisks);
+        SendRequest(Viewer->StorageStatsScheduler, queue.release(), IEventHandle::FlagTrackDelivery, groupId);
     }
 }
 
@@ -28,11 +31,15 @@ void TJsonStorageStats::Handle(TEvViewer::TEvStartStorageStatsVDisk::TPtr& ev) {
     const ui64 cookie = ++NextVDiskCookie;
     std::unique_ptr<TEvGetLogoBlobIndexStatRequest> request = std::make_unique<TEvGetLogoBlobIndexStatRequest>();
     request->Record.set_stream(true);
+    TRequestResponse<TEvGetLogoBlobIndexStatResponse> response(
+        Span.CreateChild(TComponentTracingLevels::THttp::Detailed, TypeName(*request)));
+    Send(vdisk, request.release(), IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession, cookie, response.Span.GetTraceId());
+    SubscriptionNodeIds.push_back(vdisk.NodeId());
     ActiveVDiskRequests.emplace(cookie, TVDiskRequestInfo{
-        .VDiskRequest = MakeRequest<TEvGetLogoBlobIndexStatResponse>(vdisk, request.release(),
-            IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession, cookie),
+        .VDiskRequest = std::move(response),
         .GroupId = static_cast<TGroupId>(ev->Cookie),
         .NodeId = vdisk.NodeId(),
+        .LastForRequester = ev->Get()->LastForRequester,
     });
 }
 
@@ -87,11 +94,13 @@ void TJsonStorageStats::Handle(TEvGetLogoBlobIndexStatResponse::TPtr& ev) {
 }
 
 void TJsonStorageStats::FinishVDiskRequest(ui64 cookie) {
-    const TGroupId groupId = ActiveVDiskRequests.at(cookie).GroupId;
-    ActiveVDiskRequests.erase(cookie);
-    --RemainingVDisks;
-    Send(Viewer->StorageStatsScheduler, new TEvViewer::TEvStorageStatsVDiskFinished, 0, groupId);
-    RequestDone();
+    auto it = ActiveVDiskRequests.find(cookie);
+    Send(Viewer->StorageStatsScheduler, new TEvViewer::TEvStorageStatsVDiskFinished, 0, it->second.GroupId);
+    const bool lastForRequester = it->second.LastForRequester;
+    ActiveVDiskRequests.erase(it);
+    if (lastForRequester) {
+        RequestDone();
+    }
 }
 
 void TJsonStorageStats::FailVDiskRequest(ui64 cookie, const TString& error) {
@@ -108,16 +117,10 @@ void TJsonStorageStats::FailVDiskRequest(ui64 cookie, const TString& error) {
 }
 
 void TJsonStorageStats::HandleNodeError(TNodeId nodeId, const TString& error) {
-    std::unordered_set<ui64> disconnected;
+    std::vector<ui64> disconnected;
     for (const auto& [cookie, request] : ActiveVDiskRequests) {
         if (request.NodeId == nodeId) {
-            disconnected.insert(cookie);
-        }
-    }
-    // Requests held by the pipe client's throttle have not used the disconnected session.
-    for (const TDelayedRequest& delayed : DelayedRequests) {
-        if (delayed.Event->Type == TEvGetLogoBlobIndexStatRequest::EventType) {
-            disconnected.erase(delayed.Event->Cookie);
+            disconnected.push_back(cookie);
         }
     }
     for (const ui64 cookie : disconnected) {
@@ -130,7 +133,7 @@ void TJsonStorageStats::HandleNodeError(TNodeId nodeId, const TString& error) {
 }
 
 void TJsonStorageStats::PassAway() {
-    if (RemainingVDisks) {
+    if (VDisksQueued && DataRequests > 0) {
         for (const auto& [cookie, request] : ActiveVDiskRequests) {
             if (request.StreamActor) {
                 Send(request.StreamActor, new TEvGetLogoBlobIndexStatResponseAck(request.LastSequence, true), 0, cookie);

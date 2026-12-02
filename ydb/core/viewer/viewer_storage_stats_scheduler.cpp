@@ -5,6 +5,7 @@
 
 #include <deque>
 #include <list>
+#include <unordered_map>
 
 namespace NKikimr::NViewer {
 namespace {
@@ -44,24 +45,24 @@ class TStorageStatsScheduler : public TActorBootstrapped<TStorageStatsScheduler>
             const TActorId vdisk = job.VDisks.back();
             job.VDisks.pop_back();
             group.ActiveRequester = job.Requester;
-            if (job.VDisks.empty()) {
+            const bool lastForRequester = job.VDisks.empty();
+            if (lastForRequester) {
                 group.Jobs.pop_front();
             } else {
                 group.Jobs.splice(group.Jobs.end(), group.Jobs, group.Jobs.begin());
             }
             ++StreamsInFlight;
-            Send(group.ActiveRequester, new TEvViewer::TEvStartStorageStatsVDisk(vdisk), 0, groupId);
+            Send(group.ActiveRequester, new TEvViewer::TEvStartStorageStatsVDisk(vdisk, lastForRequester), 0, groupId);
         }
     }
 
     void Handle(TEvViewer::TEvQueueStorageStats::TPtr& ev) {
-        for (auto& [groupId, vdisks] : ev->Get()->Groups) {
-            auto [it, inserted] = Groups.try_emplace(groupId);
-            if (inserted) {
-                ReadyGroups.push_back(groupId);
-            }
-            it->second.Jobs.push_back({ev->Sender, std::move(vdisks)});
+        const ui32 groupId = static_cast<ui32>(ev->Cookie);
+        auto [it, inserted] = Groups.try_emplace(groupId);
+        if (inserted) {
+            ReadyGroups.push_back(groupId);
         }
+        it->second.Jobs.push_back({ev->Sender, std::move(ev->Get()->VDisks)});
         Dispatch();
     }
 
@@ -109,8 +110,9 @@ public:
 
 } // namespace
 
-TEvViewer::TEvStartStorageStatsVDisk::TEvStartStorageStatsVDisk(TActorId vdisk)
+TEvViewer::TEvStartStorageStatsVDisk::TEvStartStorageStatsVDisk(TActorId vdisk, bool lastForRequester)
     : VDisk(vdisk)
+    , LastForRequester(lastForRequester)
 {}
 
 IActor* CreateStorageStatsScheduler() {

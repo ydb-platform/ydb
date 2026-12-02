@@ -12,7 +12,7 @@
 #include <util/generic/hash_set.h>
 #include <util/string/strip.h>
 
-#include <unordered_map>
+#include <vector>
 
 namespace NKikimr::NViewer {
 
@@ -70,15 +70,16 @@ struct TEvViewer {
     };
 
     struct TEvQueueStorageStats : TEventLocal<TEvQueueStorageStats, EvQueueStorageStats> {
-        std::unordered_map<ui32, std::vector<TActorId>> Groups;
+        std::vector<TActorId> VDisks;
     };
 
     struct TEvStartStorageStatsVDisk : TEventLocal<TEvStartStorageStatsVDisk, EvStartStorageStatsVDisk> {
         TActorId VDisk;
-        explicit TEvStartStorageStatsVDisk(TActorId vdisk);
+        bool LastForRequester;
+        TEvStartStorageStatsVDisk(TActorId vdisk, bool lastForRequester);
     };
 
-    // Both the grant and its completion carry the storage group ID in the cookie.
+    // The queue request, grant and completion carry the storage group ID in the cookie.
     struct TEvStorageStatsVDiskFinished : TEventLocal<TEvStorageStatsVDiskFinished, EvStorageStatsVDiskFinished> {};
     struct TEvCancelStorageStats : TEventLocal<TEvCancelStorageStats, EvCancelStorageStats> {};
 

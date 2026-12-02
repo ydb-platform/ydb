@@ -1255,7 +1255,17 @@ bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& c
         NumPartitionsFromTopic[topic->FullConverter->GetInternalName()] = 0;
     }
 
+<<<<<<< HEAD
     LogSession(ctx);
+=======
+    for (const auto& [_, topic] : Topics) {
+        LOG_I("Read session initialized",
+            {"accountName", topic->FullConverter->GetAccount()},
+            {"database", Request->GetDatabaseName().GetOrElse(TString())},
+            {"topicPath", topic->FullConverter->GetPrimaryPath()},
+            {"nodeId", ctx.SelfID.NodeId()});
+    }
+>>>>>>> abc65730fe1 (split clients by balancers)
 
     ctx.Schedule(TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()), new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
 

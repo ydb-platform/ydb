@@ -1028,7 +1028,17 @@ void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
         return;
     }
 
+<<<<<<< HEAD
     LogSession(ctx);
+=======
+    LOG_I("Write session initialized",
+        {"accountName", FullConverter->GetAccount()},
+        {"database", Request->GetDatabaseName().GetOrElse("/Root")},
+        {"topicPath", FullConverter->GetPrimaryPath()},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"partition", Partition},
+        {"maxSeqNo", maxSeqNo});
+>>>>>>> abc65730fe1 (split clients by balancers)
 }
 
 template<bool UseMigrationProtocol>

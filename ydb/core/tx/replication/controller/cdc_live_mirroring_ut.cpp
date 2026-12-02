@@ -1,6 +1,8 @@
 #include "private_events.h"
 #include "public_events.h"
 
+#include <ydb/core/testlib/tablet_helpers.h>
+
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
@@ -107,6 +109,46 @@ public:
         const auto added = client.AlterTopic(SourceFeed, consumers).GetValueSync();
         UNIT_ASSERT_C(added.IsSuccess(), added.GetIssues().ToString());
         Execute(Source, "UPSERT INTO `/Root/source` (key, value) VALUES (1u, 10u);");
+    }
+
+    static void RediscoverAfterRegisteredFeedDisappears() {
+        auto flags = TopicReplicationFlags();
+        flags.FeatureFlags.SetEnableCdcReplication(true);
+        TEnv<> env(flags, true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
+        env.RunCall([&] {
+            Scheme(env, "CREATE TABLE `/Root/source` (key Uint32, PRIMARY KEY (key));");
+            Scheme(env, "ALTER TABLE `/Root/source` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');");
+        });
+
+        bool blocked = false;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (!blocked && ev->GetTypeRewrite() == TEvPrivate::EvDiscoveryTargetsResult && ev->HasEvent()
+                && dynamic_cast<TEvPrivate::TEvDiscoveryTargetsResult*>(ev->GetBase()))
+            {
+                blocked = true;
+                ev.Reset();
+            }
+        });
+        env.RunCall([&] { CreateReplication(env, env.GetEndpoint(), true); });
+        WaitForReplication(env, [&] { return blocked; }, "first discovery before controller commit");
+        observer.Remove();
+        auto describe = [&] {
+            return env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription();
+        };
+        UNIT_ASSERT(describe().GetManagesChangefeeds());
+        env.RunCall([&] { Scheme(env, "ALTER TABLE `/Root/source` DROP CHANGEFEED feed;"); });
+        RebootTablet(runtime, describe().GetControllerId(), env.GetSender());
+        WaitForReplication(env, [&] {
+            return env.GetDescription("/Root/replica").GetSchemeStatus() == NKikimrScheme::StatusSuccess;
+        }, "destination table after discovery replay");
+
+        const auto result = env.RunCall([&] {
+            return Session(env).ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');").GetValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(!describe().GetManagesChangefeeds());
     }
 
     static void ResumeBeforeParentAttachment() {
@@ -289,6 +331,10 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
+    Y_UNIT_TEST(RediscoverAfterRegisteredFeedDisappears) {
+        TLiveCdcMirror::RediscoverAfterRegisteredFeedDisappears();
+    }
+
     Y_UNIT_TEST(ResumeBeforeParentAttachment) {
         TLiveCdcMirror::ResumeBeforeParentAttachment();
     }

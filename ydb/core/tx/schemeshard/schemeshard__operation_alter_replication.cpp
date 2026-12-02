@@ -424,7 +424,7 @@ public:
 
         const bool registerChangefeeds = op.HasManagesChangefeeds();
         if (registerChangefeeds) {
-            if (!Transaction.GetInternal() || !path.Base()->IsReplication() || !op.GetManagesChangefeeds()
+            if (!Transaction.GetInternal() || !path.Base()->IsReplication() || !op.HasChangefeedDiscoveryRevision()
                 || op.HasConfig() || op.HasState() || op.HasAlterTransfer())
             {
                 result->SetError(NKikimrScheme::StatusInvalidParameter, "Invalid changefeed registration");
@@ -434,7 +434,14 @@ public:
                 result->SetError(NKikimrScheme::StatusPreconditionFailed, "Replication is already DONE");
                 return result;
             }
-            if (replication->Description.GetManagesChangefeeds()) {
+            const auto& current = replication->Description;
+            if (op.GetChangefeedDiscoveryRevision() < current.GetChangefeedDiscoveryRevision()) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Obsolete changefeed discovery");
+                return result;
+            }
+            if (op.GetChangefeedDiscoveryRevision() == current.GetChangefeedDiscoveryRevision()
+                && op.GetManagesChangefeeds() == current.GetManagesChangefeeds())
+            {
                 result->SetStatus(NKikimrScheme::StatusSuccess);
                 return result;
             }
@@ -479,7 +486,8 @@ public:
 
         auto alterData = replication->CreateNextVersion();
         if (registerChangefeeds) {
-            alterData->Description.SetManagesChangefeeds(true);
+            alterData->Description.SetManagesChangefeeds(op.GetManagesChangefeeds());
+            alterData->Description.SetChangefeedDiscoveryRevision(op.GetChangefeedDiscoveryRevision());
         }
 
         if (op.HasState()) {

@@ -342,7 +342,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             return;
         }
 
-        if (Failed.empty() && AnyOf(ToAdd, [](const auto& target) { return !target.CdcStreams.empty(); })) {
+        if (Failed.empty() && !Paths.empty() && CdcOwner && AllowsTopicMirroring()) {
             Become(&TThis::StateRegisterChangefeeds);
             return AllocateRegistrationTx();
         }
@@ -371,7 +371,8 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         tx.SetInternal(true);
         auto& alter = *tx.MutableAlterReplication();
         CdcOwner.ToProto(alter.MutablePathId());
-        alter.SetManagesChangefeeds(true);
+        alter.SetManagesChangefeeds(AnyOf(ToAdd, [](const auto& target) { return !target.CdcStreams.empty(); }));
+        alter.SetChangefeedDiscoveryRevision(DiscoveryRevision);
 
         PipeCache = ev->Get()->Services.LeaderPipeCache;
         Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), CdcOwner.OwnerId));
@@ -396,7 +397,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         default:
             NYdb::NIssue::TIssues issues;
             issues.AddIssue(record.GetReason());
-            Failed.emplace_back(ToAdd.front().Config->GetDstPath(), NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, std::move(issues)));
+            Failed.emplace_back(Paths.front().second, NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, std::move(issues)));
             return Reply();
         }
     }
@@ -542,12 +543,13 @@ public:
     }
 
     explicit TTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-        const NKikimrReplication::TReplicationConfig& config, TPathId cdcOwner)
+        const NKikimrReplication::TReplicationConfig& config, TPathId cdcOwner, ui64 discoveryRevision)
         : Parent(parent)
         , ReplicationId(rid)
         , YdbProxy(proxy)
         , Config(config)
         , CdcOwner(cdcOwner)
+        , DiscoveryRevision(discoveryRevision)
         , LogPrefix(CreateActorLogPrefix("TargetDiscoverer", ReplicationId))
         , Backoff(5)
     {
@@ -591,6 +593,7 @@ private:
     const TActorId YdbProxy;
     const NKikimrReplication::TReplicationConfig Config;
     const TPathId CdcOwner;
+    const ui64 DiscoveryRevision;
     TActorId PipeCache;
     ui64 RegistrationTxId = 0;
     TVector<std::pair<TString, TString>> Paths;
@@ -611,9 +614,9 @@ private:
 }; // TTargetDiscoverer
 
 IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-    const NKikimrReplication::TReplicationConfig& config, TPathId cdcOwner)
+    const NKikimrReplication::TReplicationConfig& config, TPathId cdcOwner, ui64 discoveryRevision)
 {
-    return new TTargetDiscoverer(parent, rid, proxy, config, cdcOwner);
+    return new TTargetDiscoverer(parent, rid, proxy, config, cdcOwner, discoveryRevision);
 }
 
 }

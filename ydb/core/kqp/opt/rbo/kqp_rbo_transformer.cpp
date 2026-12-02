@@ -547,7 +547,7 @@ std::optional<TVector<TString>> TKqpNewRBOTransformer::FindEqHeightHistogramTupl
 }
 
 void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(TExprContext& ctx) {
-    TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
+    TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry, TransformCtx->CacheOutput);
     for (auto & root : Roots) {
         root->ComputePlanMetadata(rboCtx);
         for (const auto& it : *root) {
@@ -647,14 +647,13 @@ bool TKqpNewRBOTransformer::IsSuitableToRequestStatistics() {
 
 IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) try {
     Y_ENSURE(!Roots.empty(), "NEW RBO OpRoot is not initialized.");
-    TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
+    TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry, TransformCtx->CacheOutput);
     TRBOTraceOutput traceOutput(rboCtx);
     // This is the logical-to-physical query boundary. Replace the whole query,
     // rather than replacing differently shaped result/effect tuples in place.
     output = RBO.Optimize(Roots, rboCtx);
     traceOutput.Flush();
     AddPlans(rboCtx.ExecutionJson, rboCtx.ExplainJson);
-    TransformCtx->CacheOutput = std::move(KqpCtx.CacheOutput);
     return TStatus::Ok;
 } catch (const std::exception& e) {
     ctx.AddError(ExceptionToIssue(e, ctx.GetPosition(input->Pos())));

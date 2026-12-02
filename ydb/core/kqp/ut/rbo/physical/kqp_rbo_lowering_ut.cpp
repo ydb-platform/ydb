@@ -106,7 +106,7 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
             ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Original YQL leaf diagnostic"));
             return IGraphTransformer::TStatus::Error;
         });
-        TRBOContext ctx(f.KqpCtx, f.ExprCtx, f.TypeCtx, *transformer, *f.FuncRegistry);
+        TRBOContext ctx(f.KqpCtx, f.ExprCtx, f.TypeCtx, *transformer, *f.FuncRegistry, f.CacheOutput);
         UNIT_ASSERT_EXCEPTION_CONTAINS(root->ComputeTypes(ctx), yexception, "Cannot type annotate lambda");
         const auto issues = f.ExprCtx.IssueManager.GetIssues().ToString();
         UNIT_ASSERT_C(issues.Contains("Original YQL leaf diagnostic"), issues);

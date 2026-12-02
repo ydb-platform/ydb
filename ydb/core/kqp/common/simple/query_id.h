@@ -91,6 +91,8 @@ public:
         DisablePgCompatibility_ = value;
     }
 
+    // Returns a new execution key only if the settings differ from this prepared key.
+    [[nodiscard]] std::optional<TKqpQueryId> WithChangedExecutionSettings(bool usePessimisticLocks, const TKqpEncodedGUC& gucSettings) const;
     void SetUserSid(TStringBuf userSid);
     void SetQueryParameterTypes(std::shared_ptr<const TParameterTypes> queryParameterTypes);
 

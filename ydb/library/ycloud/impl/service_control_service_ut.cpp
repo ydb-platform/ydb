@@ -165,6 +165,7 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
             // authorization header is checked by the mock
             auto request = MakeHolder<NCloud::TEvServiceControlService::TEvRevokeDelegationRequest>();
             request->Token = "wrong-token";
+            request->Deadline = TMonotonic::Now() + TDuration::Minutes(1);
             request->Request.set_service_id("ydb");
             f.Runtime->Send(new IEventHandle(serviceControlId, f.Sender, request.Release()));
             auto result = f.Runtime->GrabEdgeEvent<NCloud::TEvServiceControlService::TEvRevokeDelegationResponse>(handle);

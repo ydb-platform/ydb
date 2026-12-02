@@ -6,6 +6,8 @@
 
 namespace NKikimr::NReplication::NController {
 
+// Topic autopartitioning is used only for streams without resolved timestamps.
+std::optional<TDuration> GetStreamResolvedTimestamps(const TReplication& replication, const TReplication::ITarget& target);
 IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool describeOnly = false);
 IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
     const TReplication::ITarget::IConfig::TPtr& config,

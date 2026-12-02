@@ -326,6 +326,52 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(content), "key = 1, value = after");
     }
 
+    Y_UNIT_TEST(RowIndexBuildFirstHeartbeatEndsFill) {
+        TEnv env;
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}, {.Name = "value", .Type = "Utf8"}},
+            .ReplicationConfig = TTestTableDescription::TReplicationConfig{
+                .Mode = TTestTableDescription::TReplicationConfig::MODE_READ_ONLY,
+                .ConsistencyLevel = TTestTableDescription::TReplicationConfig::CONSISTENCY_LEVEL_ROW,
+            },
+        }));
+
+        NKikimrReplication::TLocalTableWriterSettings settings;
+        settings.SetIndexBuild(true);
+        const auto writer = env.GetRuntime().Register(CreateLocalTableWriter(
+            "/Root", env.GetPathId("/Root/Table"), EWriteMode::Simple, &settings));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+
+        const auto scanned = env.Send<TEvService::TEvIndexBuildProgress>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"scanned"}})"),
+            TRecord(2, R"({"resolved":[200,0]})"),
+            TRecord(3, R"({"key":[2],"update":{"value":"streamed"},"ts":[206,0]})"),
+        }));
+        const auto progress = scanned->Get()->Record.GetProgress();
+        UNIT_ASSERT_VALUES_EQUAL(progress.GetOffset(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(progress.GetSwitchOffset(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(progress.GetHeartbeat()), TRowVersion(200, 0));
+        auto fill = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(fill), "key = 1, value = scanned");
+
+        auto result = MakeHolder<TEvService::TEvIndexBuildProgressResult>();
+        result->Record.MutableProgress()->CopyFrom(progress);
+        env.SendAsync(writer, result.Release());
+        // After the switch rows are written at once, without transaction ids.
+        const auto streamed = env.Send<TEvService::TEvIndexBuildProgress>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(3, R"({"key":[2],"update":{"value":"streamed"},"ts":[206,0]})"),
+            TRecord(4, R"({"resolved":[210,0]})"),
+        }));
+        const auto& next = streamed->Get()->Record.GetProgress();
+        UNIT_ASSERT_VALUES_EQUAL(next.GetOffset(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(next.GetSwitchOffset(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(next.GetHeartbeat()), TRowVersion(210, 0));
+        auto all = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(all), "key = 1, value = scanned\nkey = 2, value = streamed");
+    }
+
     Y_UNIT_TEST(IndexBuildSeparatesLocalAndGlobalAssignmentsInFlight) {
         TEnv env;
         CreateConsistentTable(env);

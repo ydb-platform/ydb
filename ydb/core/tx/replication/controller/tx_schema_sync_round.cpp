@@ -360,7 +360,7 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
         const auto stream = target->GetStreamState();
         const auto dst = target->GetDstState();
         if (target->GetKind() == TReplication::ETargetKind::IndexTable && stream != TReplication::EStreamState::Creating
-            && !target->GetDstPathId() && dst == TReplication::EDstState::Creating)
+            && !target->GetDstPathId() && (dst == TReplication::EDstState::Creating || dst == TReplication::EDstState::Alter))
         {
             // An index creator never creates anything, it only waits for the table: stop it.
             target->SetDstState(TReplication::EDstState::Error);

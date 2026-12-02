@@ -46,7 +46,7 @@ static THolder<IChangeRecordSerializer> CreateCdcStreamSerializer(const TUserTab
         .TraceIds = stream.TraceIds,
         .Compression = stream.Compression,
         .CompressionLevel = stream.CompressionLevel,
-        .WriteRowKeys = stream.HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange,
+        .WriteRowKeys = stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
     }));
 }
 
@@ -632,8 +632,8 @@ class TCdcChangeSenderMain
             return;
         }
 
-        if (Stream.HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange && !entry.PQGroupInfo->Schema) {
-            return LogCritAndRetry("Empty schema for key range heartbeats");
+        if (Stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange && !entry.PQGroupInfo->Schema) {
+            return LogCritAndRetry("Empty schema for key range partitioning");
         }
 
         const auto topicVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
@@ -663,8 +663,8 @@ class TCdcChangeSenderMain
         Y_ENSURE(entry.PQGroupInfo->Partitioning);
         KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
 
-        const bool shouldUseKeyRangeHeartbeats = ShouldUseKeyRangeHeartbeats(Stream.HeartbeatMode, entry.PQGroupInfo->Schema);
-        if (shouldUseKeyRangeHeartbeats) {
+        const bool shouldUseKeyRangePartitioning = ShouldUseKeyRangePartitioning(Stream.PartitioningMode, entry.PQGroupInfo->Schema);
+        if (shouldUseKeyRangePartitioning) {
             SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
         } else if (topicAutoPartitioning) {
             Y_ENSURE(entry.PQGroupInfo->PartitionChooser);
@@ -675,7 +675,7 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
-        CreateSenders(shouldUseKeyRangeHeartbeats
+        CreateSenders(shouldUseKeyRangePartitioning
             ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
             : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
         Become(&TThis::StateMain);
@@ -770,7 +770,7 @@ public:
     explicit TCdcChangeSenderMain(
             const TDataShardId& dataShard,
             const TPathId& streamPathId,
-            const TUserTable::TCdcStream& stream,
+            const TUserTable::TCdcStream&,
             const TSerializedTableRange& shardKeyRange)
 >>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
         : TActorBootstrapped()

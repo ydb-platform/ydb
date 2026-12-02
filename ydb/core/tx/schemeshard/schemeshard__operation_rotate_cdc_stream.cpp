@@ -291,6 +291,42 @@ public:
             return result;
         }
 
+<<<<<<< HEAD
+=======
+        switch (newStreamDesc.GetCompression()) {
+        case NKikimrSchemeOp::ECdcStreamCompressionNone:
+            if (newStreamDesc.HasCompressionLevel()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "COMPRESSION_LEVEL requires ZSTD compression");
+                return result;
+            }
+            break;
+        case NKikimrSchemeOp::ECdcStreamCompressionZstd:
+            if (newStreamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "ZSTD compression is supported only for JSON changefeed formats");
+                return result;
+            }
+            if (newStreamDesc.HasCompressionLevel()
+                    && (newStreamDesc.GetCompressionLevel() < 1 || newStreamDesc.GetCompressionLevel() > 22)) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "ZSTD compression level must be in range [1, 22]");
+                return result;
+            }
+            break;
+        default:
+            result->SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
+                << "Invalid compression codec: " << static_cast<ui32>(newStreamDesc.GetCompression()));
+            return result;
+        }
+
+        if (newStreamDesc.HasPartitioningMode() || newStreamDesc.HasAggregatorTabletId()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "PartitioningMode and AggregatorTabletId are assigned by SchemeShard and cannot be set in a request");
+            return result;
+        }
+
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
         if (!newStreamDesc.GetAwsRegion().empty()) {
             switch (newStreamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
@@ -352,10 +388,16 @@ public:
         }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
         const auto [heartbeatMode, heartbeatModeError] = ChooseHeartbeatMode(newStreamOp, AppData()->FeatureFlags);
         if (!heartbeatMode) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, heartbeatModeError);
+=======
+        const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(newStreamOp, AppData()->FeatureFlags);
+        if (!partitioningMode) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, partitioningModeError);
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
             return result;
         }
 
@@ -418,8 +460,12 @@ public:
         context.SS->CdcStreams.Set(pathId, newStream);
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
         newStream->AlterData->HeartbeatMode = *heartbeatMode;
+=======
+        newStream->AlterData->PartitioningMode = *partitioningMode;
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 
         if (aggregatorChannels) {
             PlanCdcAggregatorCreation(OperationId, newStreamPath, *aggregatorChannels, context);

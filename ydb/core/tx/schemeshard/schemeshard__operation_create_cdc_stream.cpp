@@ -36,8 +36,8 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
     return false;
 }
 
-bool ShouldUseKeyRangeHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TFeatureFlags& featureFlags) {
-    return featureFlags.GetEnableCdcKeyRangeHeartbeats()
+bool ShouldUseKeyRangePartitioning(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TFeatureFlags& featureFlags) {
+    return featureFlags.GetEnableCdcKeyRangePartitioning()
         && streamDesc.GetResolvedTimestampsIntervalMs() > 0
         && !streamDesc.GetSchemaChanges()
         && IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning");
@@ -261,6 +261,42 @@ public:
             return result;
         }
 
+<<<<<<< HEAD
+=======
+        switch (streamDesc.GetCompression()) {
+        case NKikimrSchemeOp::ECdcStreamCompressionNone:
+            if (streamDesc.HasCompressionLevel()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "COMPRESSION_LEVEL requires ZSTD compression");
+                return result;
+            }
+            break;
+        case NKikimrSchemeOp::ECdcStreamCompressionZstd:
+            if (streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "ZSTD compression is supported only for JSON changefeed formats");
+                return result;
+            }
+            if (streamDesc.HasCompressionLevel()
+                    && (streamDesc.GetCompressionLevel() < 1 || streamDesc.GetCompressionLevel() > 22)) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "ZSTD compression level must be in range [1, 22]");
+                return result;
+            }
+            break;
+        default:
+            result->SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
+                << "Invalid compression codec: " << static_cast<ui32>(streamDesc.GetCompression()));
+            return result;
+        }
+
+        if (streamDesc.HasPartitioningMode() || streamDesc.HasAggregatorTabletId()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "PartitioningMode and AggregatorTabletId are assigned by SchemeShard and cannot be set in a request");
+            return result;
+        }
+
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
         if (!streamDesc.GetAwsRegion().empty()) {
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
@@ -332,10 +368,16 @@ public:
         }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
         const auto [heartbeatMode, heartbeatModeError] = ChooseHeartbeatMode(op, AppData()->FeatureFlags);
         if (!heartbeatMode) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, heartbeatModeError);
+=======
+        const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(op, AppData()->FeatureFlags);
+        if (!partitioningMode) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, partitioningModeError);
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
             return result;
         }
 
@@ -386,8 +428,12 @@ public:
         context.SS->CdcStreams.Set(pathId, stream);
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
         stream->AlterData->HeartbeatMode = *heartbeatMode;
+=======
+        stream->AlterData->PartitioningMode = *partitioningMode;
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 
         if (aggregatorChannels) {
             PlanCdcAggregatorCreation(OperationId, streamPath, *aggregatorChannels, context);
@@ -713,20 +759,20 @@ void DoCreateLock(
 
 } // anonymous
 
-std::pair<std::optional<NKikimrSchemeOp::ECdcStreamHeartbeatMode>, TString> ChooseHeartbeatMode(
+std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
     const NKikimrSchemeOp::TCreateCdcStream& op,
     const TFeatureFlags& featureFlags)
 {
-    if (!ShouldUseKeyRangeHeartbeats(op.GetStreamDescription(), featureFlags)) {
-        return {NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect, TString()};
+    if (!ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
+        return {NKikimrSchemeOp::ECdcStreamPartitioningModeDirect, TString()};
     }
 
     if (op.HasTopicPartitions() || op.GetTopicAutoPartitioning()) {
         return {std::nullopt,
-            "TopicPartitions and TopicAutoPartitioning are not supported for CDC streams with key range heartbeats"};
+            "TopicPartitions and TopicAutoPartitioning are not supported for CDC streams with key range partitioning"};
     }
 
-    return {NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange, TString()};
+    return {NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange, TString()};
 }
 
 TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op, ui64 tablePartitionCount,
@@ -737,7 +783,7 @@ TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op
     const ui64 minPartitionCountLimit = maxPartitionCountLimit / 4;
 
     // Start a key range CDC topic with one partition per table shard and let it split up to the path shard limit
-    if (ShouldUseKeyRangeHeartbeats(op.GetStreamDescription(), featureFlags)) {
+    if (ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
         const auto totalGroupCount = static_cast<ui32>(tablePartitionCount);
         return TCdcPqPartParams{
             .TotalGroupCount = totalGroupCount,
@@ -1021,6 +1067,7 @@ bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcSt
 } // anonymous
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
 bool ShouldAggregateHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc) {
     return AppData()->FeatureFlags.GetEnableCdcAggregator()
@@ -1085,6 +1132,8 @@ void PlanCdcAggregatorCreation(
     streamPath.DomainInfo()->AddInternalShards(*txState, context.SS);
 }
 
+=======
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 TConfigureParts::TConfigureParts(TOperationId id)
     : OperationId(id)
 {

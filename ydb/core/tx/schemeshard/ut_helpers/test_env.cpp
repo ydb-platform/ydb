@@ -673,10 +673,14 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     app.SetEnableMoveIndex(opts.EnableMoveIndex_);
     app.SetEnableChangefeedInitialScan(opts.EnableChangefeedInitialScan_);
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
     app.SetEnableCdcAggregator(opts.EnableCdcAggregator_);
     app.SetEnableCdcKeyRangeHeartbeats(opts.EnableCdcKeyRangeHeartbeats_);
 >>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
+=======
+    app.SetEnableCdcKeyRangePartitioning(opts.EnableCdcKeyRangePartitioning_);
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
     app.SetEnableNotNullDataColumns(opts.EnableNotNullDataColumns_);
     app.SetEnableAlterDatabaseCreateHiveFirst(opts.EnableAlterDatabaseCreateHiveFirst_);
     app.SetEnableTopicDiskSubDomainQuota(opts.EnableTopicDiskSubDomainQuota_);

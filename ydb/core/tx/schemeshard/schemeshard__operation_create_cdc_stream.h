@@ -45,25 +45,16 @@ void DoCreateStream(
     const bool internal = false);
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
 bool ShouldAggregateHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc);
 
 std::pair<std::optional<NKikimrSchemeOp::ECdcStreamHeartbeatMode>, TString> ChooseHeartbeatMode(
+=======
+std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
     const NKikimrSchemeOp::TCreateCdcStream& op,
     const TFeatureFlags& featureFlags);
-
-TMaybe<TChannelsBindings> CheckCdcAggregatorCanBeCreated(
-    const NKikimrSchemeOp::TCreateCdcStream& op,
-    const TPath& streamPath,
-    TOperationContext& context,
-    const THolder<TProposeResponse>& result);
-
-// Registers the stream's CdcAggregator shard, sets Aggregated mode and makes the stream creation begin with CreateParts.
-void PlanCdcAggregatorCreation(
-    const TOperationId& opId,
-    const TPath& streamPath,
-    const TChannelsBindings& channelsBindings,
-    TProposeContext& context);
 
 class TConfigureParts: public TSubOperationState {
 public:

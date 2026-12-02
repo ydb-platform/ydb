@@ -210,6 +210,11 @@ namespace NLs {
     TCheckFunc StreamSchemaChanges(bool value);
     TCheckFunc StreamAwsRegion(const TString& value);
     TCheckFunc StreamInitialScanProgress(ui32 total, ui32 completed);
+<<<<<<< HEAD
+=======
+    TCheckFunc StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningMode mode);
+    TCheckFunc StreamHasAggregatorTabletId(bool value);
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
     TCheckFunc RetentionPeriod(const TDuration& value);
     TCheckFunc ConsumerExist(const TString& name);
     TCheckFunc ConsumersSize(ui64 size);

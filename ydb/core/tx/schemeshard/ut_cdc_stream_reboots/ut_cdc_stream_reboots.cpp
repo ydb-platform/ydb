@@ -189,6 +189,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
     }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateStreamWithCdcAggregator, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
         // Reboots hit CreateParts and ConfigureParts of the aggregator creation as well
@@ -229,6 +230,10 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
 
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateStreamWithKeyRangeHeartbeats, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
         t.GetTestEnvOptions().EnableCdcKeyRangeHeartbeats(true);
+=======
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateStreamWithKeyRangePartitioning, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
+        t.GetTestEnvOptions().EnableCdcKeyRangePartitioning(true);
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 
         RunWithoutDefaultDirectory(t, [&](TTestActorRuntime& runtime, bool& activeZone) {
             {
@@ -261,7 +266,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
             {
                 TInactiveZone inactive(activeZone);
                 TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-                    NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
+                    NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
                 });
             }
         });

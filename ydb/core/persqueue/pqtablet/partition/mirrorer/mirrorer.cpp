@@ -329,6 +329,8 @@ void TMirrorer::Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorContext&
 
 void TMirrorer::Handle(TEvPQ::TEvUpdateCounters::TPtr& /*ev*/, const TActorContext& ctx) {
     ctx.Schedule(UPDATE_COUNTERS_INTERVAL, new TEvPQ::TEvUpdateCounters);
+    // Observe runtime flag changes even when the source sends no new messages.
+    TryToSendReplicationData(ctx);
     ctx.Send(PartitionActor, new TEvPQ::TEvMirrorerCounters(Counters));
     Counters.Cumulative().ResetCounters();
     Counters.Percentile().ResetCounters();
@@ -534,7 +536,12 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
 }
 
 void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
-    const bool sendConfig = NewTabletConfig
+    const bool schemaReplicationEnabled = AppData(ctx)->FeatureFlags.GetEnableTopicSchemaReplication();
+    if (!schemaReplicationEnabled) {
+        // The receiver may have dropped the last sent config while the flag was disabled.
+        LastSentConfigVersion = Nothing();
+    }
+    const bool sendConfig = schemaReplicationEnabled && NewTabletConfig
         && (!LastSentConfigVersion || *LastSentConfigVersion != NewTabletConfig->GetVersion());
     if (OffsetsByConsumers.empty() && !MirroredOffsetToSend && !sendConfig) {
         return;

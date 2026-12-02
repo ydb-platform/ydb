@@ -2153,7 +2153,7 @@ public:
         TPathId FulltextDictTableId;
         TPathId FulltextStatsTableId;
         TString GenSequencePath;
-        std::vector<i64> AllocatedGenValues;
+        std::vector<ui64> AllocatedGenValues;
         size_t RequestedGenValues = 0;
     };
 
@@ -2380,8 +2380,18 @@ public:
         return Database;
     }
 
-    void OnGenSequenceAllocated(TPathId pathId, i64 value) {
-        PathWriteInfo.at(pathId).AllocatedGenValues.push_back(value);
+    void OnGenSequenceAllocated(TPathId pathId, i64 svalue) {
+        ui64 value = (ui64)svalue;
+        auto& genValues = PathWriteInfo.at(pathId).AllocatedGenValues;
+        if (genValues.size() && genValues.back() < value) {
+            // Newer (smaller uint) generations should come last
+            auto it = std::lower_bound(genValues.begin(), genValues.end(), value, [](ui64 a, ui64 b) {
+                return a > b;
+            });
+            genValues.insert(it, value);
+        } else {
+            genValues.push_back(value);
+        }
         PathWriteInfo.at(pathId).RequestedGenValues--;
     }
 
@@ -2955,8 +2965,8 @@ private:
                 Alloc);
             auto ft = static_cast<IFulltextTokenizeProjection*>(projection.Get());
             YDB_LOG_ENSURE(info.AllocatedGenValues.size());
-            ft->SetGen(static_cast<NTableIndex::NFulltext::TGen>(info.AllocatedGenValues.back()));
-            info.AllocatedGenValues.pop_back();
+            ft->SetGen(static_cast<NTableIndex::NFulltext::TGen>(info.AllocatedGenValues.front()));
+            info.AllocatedGenValues.erase(info.AllocatedGenValues.begin());
             return projection;
         }
         return CreateDataBatchProjection(indexes, Alloc);

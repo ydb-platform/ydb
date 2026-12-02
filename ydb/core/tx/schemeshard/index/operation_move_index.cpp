@@ -483,6 +483,10 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
         }
     }
 
+    if (!tx.GetInternal() && NCdcStreamAtTable::HasCdcStreamOnImplTables(srcIndexPath)) {
+        return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot move index with cdc streams")};
+    }
+
     TString errStr;
     if (!context.SS->CheckApplyIf(tx, errStr)) {
         return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, errStr)};
@@ -519,6 +523,9 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
                     << "Index " << dstIndex
                     << "exists, but overwrite flag has not been set";
                 return {CreateReject(nextId, NKikimrScheme::StatusSchemeError, errStr)};
+            }
+            if (!tx.GetInternal() && NCdcStreamAtTable::HasCdcStreamOnImplTables(dstIndexPath)) {
+                return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot replace index with cdc streams")};
             }
             AddDropIndex(result, nextId, dstIndexPath);
         }

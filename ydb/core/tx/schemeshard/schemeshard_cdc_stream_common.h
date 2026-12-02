@@ -30,6 +30,8 @@ void FillNotice(const TPathId& pathId, TOperationContext& context, NKikimrTxData
 
 bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type);
 
+bool HasCdcStreamOnImplTables(const TPath& indexPath);
+
 // Only for the Ready -> Ready index metadata update accompanying a CDC operation.
 void MaybeGuardIndexWithBaseCdcScanLock(
     NKikimrSchemeOp::TModifyScheme& tx,

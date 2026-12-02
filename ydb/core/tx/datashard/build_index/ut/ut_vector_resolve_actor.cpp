@@ -91,12 +91,13 @@ struct TResolveTestEnv {
     }
 
     THolder<TEvVectorResolveResponse> Resolve(const TActorId& resolver, ui64 requestId,
-        TVector<TString> vectors, TVector<TSerializedCellVec> prefixes = {})
+        TVector<TString> vectors, TVector<TSerializedCellVec> prefixes = {}, bool noNewPrefixes = false)
     {
         auto request = MakeHolder<TEvVectorResolveRequest>();
         request->RequestId = requestId;
         request->Vectors = std::move(vectors);
         request->Prefixes = std::move(prefixes);
+        request->NoNewPrefixes = noNewPrefixes;
         Runtime.Send(new IEventHandle(resolver, Sender, request.Release()));
 
         auto response = Runtime.GrabEdgeEventRethrow<TEvVectorResolveResponse>(Sender);
@@ -252,6 +253,51 @@ Y_UNIT_TEST_SUITE(TVectorResolveActor) {
         UNIT_ASSERT_VALUES_EQUAL(response->Clusters.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(response->Clusters[0].size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(response->Clusters[0][0], SetPostingParentFlag(31));
+    }
+
+    // NoNewPrefixes must not allocate ids for prefixes that are absent from the
+    // prefix table. Resolved rows keep their clusters, everything else is
+    // simply skipped (no error, no sequence call, no NewPrefixes).
+    Y_UNIT_TEST(PrefixedNoNewPrefixes) {
+        TResolveTestEnv env;
+        env.CreateTables(true);
+        env.CreatePrefixSequence();
+
+        env.Upsert(LevelUpsertSql({
+            {10, SetPostingParentFlag(31), CentroidA()},
+            {10, SetPostingParentFlag(32), CentroidB()},
+        }));
+        env.Upsert(TStringBuilder()
+            << "UPSERT INTO `" << kPrefixTable << "` (`user`, `" << IdColumn << "`) VALUES "
+            << "(\"a\", " << ClusterLiteral(10) << ");");
+
+        auto resolver = env.CreateResolver(MakeSettings(true));
+
+        TVector<TSerializedCellVec> prefixes;
+        auto addPrefix = [&](const TString& value) {
+            TString storage;
+            prefixes.emplace_back(StringCells(value, storage));
+        };
+
+        addPrefix("a");       // existing prefix, resolves normally
+        addPrefix("missing"); // missing prefix with a non-empty vector
+        addPrefix("missing"); // missing prefix with an empty vector
+        addPrefix("other");   // missing prefix used only by an empty vector
+
+        auto response = env.Resolve(resolver, 5, {
+            "\x18\x01\x02", // prefix a, close to A
+            "\x18\x01\x02", // missing prefix, must be skipped
+            "",             // missing prefix, empty vector
+            "",             // another missing prefix, empty vector
+        }, prefixes, /*noNewPrefixes=*/true);
+
+        UNIT_ASSERT_VALUES_EQUAL(response->Clusters.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(response->Clusters[0].size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response->Clusters[0][0], SetPostingParentFlag(31));
+        UNIT_ASSERT_VALUES_EQUAL(response->Clusters[1].size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(response->Clusters[2].size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(response->Clusters[3].size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(response->NewPrefixes.size(), 0);
     }
 
     // An empty (NULL) vector has no clusters even when its prefix already points

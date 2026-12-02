@@ -20,11 +20,7 @@ LIMIT 10;
 
 A hybrid query reads through the base table and does **not** use `VIEW IndexName`: each branch's index is resolved from the corresponding `HybridRank` argument.
 
-<<<<<<< HEAD
-The query requires both a [fulltext_relevance](../../../../dev/fulltext-indexes.md#relevance) index over the column passed to `FullTextScore` and a (non-prefixed) [vector_kmeans_tree](../../../../dev/vector-indexes.md) index over the column passed to `Knn`. The recall of the vector branch is controlled by [KMeansTreeSearchTopSize](vector_index.md#KMeansTreeSearchTopSize).
-=======
-Each `FullTextScore` branch requires a ready [fulltext_relevance](../../../../dev/fulltext-indexes.md#relevance) index. Each `Knn` branch requires a ready [vector_kmeans_tree](../../../../dev/vector-indexes.md) index with a compatible metric. Both index types can have prefixes; see [index selection and filters](#indexes-and-filters). The recall of the vector branch is controlled by [KMeansTreeSearchTopSize](vector_index.md#kmeanstreesearchtopsize).
->>>>>>> 262256f09ee ([YDBDOCS-3201] Fix KMeansTreeSearchTopSize anchors (#61357))
+The query requires both a [fulltext_relevance](../../../../dev/fulltext-indexes.md#relevance) index over the column passed to `FullTextScore` and a (non-prefixed) [vector_kmeans_tree](../../../../dev/vector-indexes.md) index over the column passed to `Knn`. The recall of the vector branch is controlled by [KMeansTreeSearchTopSize](vector_index.md#kmeanstreesearchtopsize).
 
 {% endnote %}
 
@@ -101,46 +97,6 @@ All optional parameters are passed as named arguments. The `Weights`, `Limits`, 
 | `RankLambda` | Lambda | Custom fusion over per-branch ranks. The lambda receives a `Dict<Int64, Int64>` (branch index → 1-based rank; absent branches have no entry) and returns a numeric score. Replaces the built-in `Mode`; cannot be combined with `Mode`, `Weights`, `K`, or `Normalize`. |
 | `ScoreLambda` | Lambda | Custom fusion over per-branch raw scores. The lambda receives a `Dict<Int64, Double>` (branch index → raw branch score; absent branches have no entry) and returns a numeric score. Replaces the built-in `Mode`; cannot be combined with `Mode`, `Weights`, `K`, or `Normalize`. |
 
-<<<<<<< HEAD
-=======
-### Index selection and filters {#indexes-and-filters}
-
-Automatic selection considers ready indexes whose final indexed column is the column used by the scoring expression. A prefixed index is eligible only when `WHERE` fixes every prefix column to a value using equality predicates joined by `AND`.
-
-* For a fulltext branch, exactly one eligible relevance index must remain. Both legacy and compact relevance indexes are supported.
-* For a vector branch, the metric must also match the `Knn` function. Among compatible indexes, the index with the longest fully bound prefix is preferred. Indexes with an unbound or partially bound prefix are skipped. If several indexes have the same longest prefix length, selection is ambiguous.
-
-Use `AS Indexes` to resolve ambiguity. Explicit index names still undergo column, metric, readiness, and prefix checks.
-
-For example, with indexes on `(category, text)` and `(category, embedding)`, select one category before ranking:
-
-```yql
-DECLARE $category AS Utf8;
-DECLARE $queryText AS Utf8;
-DECLARE $queryVector AS String;
-
-SELECT id, title
-FROM documents
-WHERE category = $category
-ORDER BY HybridRank(
-    FullTextScore(text, $queryText),
-    Knn::CosineDistance(embedding, $queryVector),
-    ("ft_by_category", "vec_by_category") AS Indexes,
-    (100, 100) AS Limits)
-LIMIT 10;
-```
-
-Prefix values can be literals, parameters, or scalar fields of non-optional struct parameters. Nullable table columns can be prefixes when compared with non-optional values. Every prefix column must be bound, including columns that also belong to the primary key. A leading subset of a prefix, equality under `OR`, or a field taken from an optional struct parameter does not satisfy this requirement in the current implementation.
-
-Prefix predicates restrict the corresponding index branch. Other `WHERE` predicates are applied after candidate fusion and the lookup of base-table rows, before the final `LIMIT`. They can reduce the result below the requested size; increase the candidate pools if necessary. A fulltext-scored column itself cannot be fixed by an equality predicate in `WHERE`, because all surviving documents would have the same text value for that branch.
-
-### Candidate pools and pagination {#candidate-pools}
-
-Set `PRAGMA ydb.HybridSearchFactor = "20";` to retrieve up to twenty times the final limit from each branch, or use `AS Limits` to set each pool explicitly. These settings control how many candidates are fused; [KMeansTreeSearchTopSize](vector_index.md#kmeanstreesearchtopsize) separately controls exploration of the vector index.
-
-Changing the final `LIMIT` also changes the default candidate pools and can change the ranking. For pagination, use fixed explicit pools large enough for the requested page. `OFFSET` is applied to the fused ranking. Vector search is approximate, and tied scores have no guaranteed order, so a stable total order across separate queries is not guaranteed.
-
->>>>>>> 262256f09ee ([YDBDOCS-3201] Fix KMeansTreeSearchTopSize anchors (#61357))
 ### Examples {#examples}
 
 Weighted RRF — bias the ranking toward the vector branch:

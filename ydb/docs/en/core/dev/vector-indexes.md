@@ -42,13 +42,8 @@ Note that:
 - It is more efficient to pass the parameter from the SDK as a string by serializing the numbers on the application side ([examples](../recipes/ydb-sdk/vector-search.md#search-by-vector)). Alternatively, the value can be passed from the SDK as a vector of numbers and converted from a list using `Knn::ToBinaryString*` functions, but this is slower.
 - The `COVER (embedding, data)` clause is optional and is used to create a [covering index](#covering). This helps further speed up the search.
 - Vector index search is always approximate — its results differ from a full-scan search.
-<<<<<<< HEAD
-- Increasing the [`PRAGMA KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#KMeansTreeSearchTopSize) parameter improves search quality (recall) at the cost of speed. The parameter sets the number of index clusters nearest to the query that are scanned. The default value is 1 (minimum quality, maximum speed).
+- Increasing the [`PRAGMA KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize) parameter improves search quality (recall) at the cost of speed. The parameter sets the number of index clusters nearest to the query that are scanned. The default value is 1 (minimum quality, maximum speed).
 - The `overlap_clusters=3` parameter significantly improves future search quality during indexing by specifying the number of clusters each vector is added to, but increases the index size.
-=======
-- Increasing the [`PRAGMA KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize) parameter improves search quality (recall) at the cost of speed. The parameter sets the number of index clusters nearest to the query that are scanned. The default value is 4 with overlapping clusters (`overlap_clusters > 1`) and 10 without overlap.
-- The `overlap_clusters=3` parameter significantly improves future search quality during indexing by specifying the maximum number of leaf clusters each vector is added to, but increases the index size.
->>>>>>> 262256f09ee ([YDBDOCS-3201] Fix KMeansTreeSearchTopSize anchors (#61357))
 - The `vector_type` and `vector_dimension` parameters can be omitted if the table is not empty — they will be autodetected from existing rows.
 
 ### Filtered Vector Index {#filtered}
@@ -233,15 +228,9 @@ To prevent degradation:
 
 To determine when an index replacement is required:
 
-<<<<<<< HEAD
 1. Select a representative set of query vectors. Measure recall by comparing the index search results with the exact results of a full scan of the same table. An example of such a comparison with the `--recall` option is available in the [vector workload command](../reference/ydb-cli/workload-vector.md#run-select).
-1. Measure the search time for the same queries. Repeat the measurements with the same distance function and search settings, including [KMeansTreeSearchTopSize](../yql/reference/syntax/select/vector_index.md#KMeansTreeSearchTopSize).
+1. Measure the search time for the same queries. Repeat the measurements with the same distance function and search settings, including [KMeansTreeSearchTopSize](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize).
 1. Build a new index and atomically replace the old one if recall has consistently decreased or search time has increased after the data distribution changed. A growing row count alone is a reason to measure, not a replacement threshold.
-=======
-1. Choose a representative set of query vectors. Measure search recall by comparing indexed results with exact results from a full scan of the same table. The [vector workload command](../reference/ydb-cli/workload-vector.md#run-select) demonstrates this with `--recall`.
-2. Record search latency for the same queries. Repeat the measurements with the same distance function and search settings, including [`KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize).
-3. Rebuild if recall falls or latency rises consistently after the data distribution changes. Row growth alone is a reason to measure, not a fixed rebuild threshold.
->>>>>>> 262256f09ee ([YDBDOCS-3201] Fix KMeansTreeSearchTopSize anchors (#61357))
 
 ### Update inconsistency during index build
 

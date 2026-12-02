@@ -1,7 +1,8 @@
 YQL_LIBRARY()
 
 PEERDIR(
-    yql/essentials/public/purecalc/common
+    yql/essentials/public/udf/arrow
+    yql/essentials/public/purecalc/interface
 )
 
 INCLUDE(ya.make.inc)

@@ -563,6 +563,9 @@ private:
 
         auto userSid = request.UserToken->GetUserSID();
         auto dbCounters = request.DbCounters;
+        if (!dbCounters && request.Query) {
+            dbCounters = Counters->GetDbCounters(TString(request.Query->Database()));
+        }
 
         const bool disablePgCompatibility = request.DisablePgCompatibility
             ? *request.DisablePgCompatibility

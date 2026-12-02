@@ -175,7 +175,9 @@ namespace {
                 loaded.emplace_back(location.Offset, location.Size,
                     NSharedCache::TSharedPageRef::MakePrivate(*data));
             }
-            loader.Save(std::move(loaded));
+            NSharedCache::TEvResult reply(std::move(fetch.PageCollection), NKikimrProto::OK, 0);
+            reply.Pages = std::move(loaded);
+            loader.Save(reply);
         }
         return loader.Result();
     }
@@ -205,7 +207,7 @@ namespace {
         { }
 
         void Add(const TPart* part) {
-            const auto* store = dynamic_cast<const NTable::TPartStore*>(part);
+            const auto* store = dynamic_cast<const NTable::TPrivatePartStore*>(part);
             UNIT_ASSERT(store);
             auto& slots = Pages[part];
             slots.resize(store->PageCollections.size());
@@ -269,7 +271,7 @@ namespace {
             if (slots.empty()) {
                 const auto* store = dynamic_cast<const TPartStore*>(part);
                 UNIT_ASSERT(store);
-                slots.resize(store->PageCollections.size());
+                slots.resize(store->GetPageCollectionCount());
             }
             auto& pages = slots.at(slot);
             if (const auto it = pages.find(location.Offset); it != pages.end()) {

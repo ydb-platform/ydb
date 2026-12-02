@@ -598,14 +598,16 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 {"workers", barrier.ExpectedWorkers.size()});
             auto replication = Self->Find(key.first);
             NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-            const bool pendingWrites = replication && IsGlobalConsistency(*replication) && !Self->AssignedTxIds.empty();
+            const bool pendingWrites = replication
+                && IsGlobalConsistency(*replication)
+                && !Self->GlobalWriteTxs.GetAssignedTxIds().empty();
             if (pendingWrites && !barrier.Schema.HasIndexes()) {
                 // Commit the old-schema writes to this destination before its
                 // DDL. Keep the IDs globally assigned so the next ordinary
                 // commit remains an idempotent all-target operation.
                 barrier.Phase = ESchemaBarrierPhase::FlushingTarget;
-                barrier.TargetFlushTxIds.reserve(Self->AssignedTxIds.size());
-                for (const auto& [_, writeTxId] : Self->AssignedTxIds) {
+                barrier.TargetFlushTxIds.reserve(Self->GlobalWriteTxs.GetAssignedTxIds().size());
+                for (const auto& [_, writeTxId] : Self->GlobalWriteTxs.GetAssignedTxIds()) {
                     barrier.TargetFlushTxIds.push_back(writeTxId);
                     flushTxIds.AddWriteTxIds(writeTxId);
                 }
@@ -823,7 +825,9 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     const bool global = IsGlobalConsistency(*replication);
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
-        .RequireTargetFlush = global && !AssignedTxIds.empty() && it->second.TargetFlushTxIds.empty(),
+        .RequireTargetFlush = global
+            && !GlobalWriteTxs.GetAssignedTxIds().empty()
+            && it->second.TargetFlushTxIds.empty(),
         .GlobalConsistency = global,
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
@@ -1020,12 +1024,12 @@ public:
             auto& barrier = it->second;
             // The last global commit can complete while the alterer describes
             // the destination. Persist an alter restart if no writes remain.
-            barrier.Phase = Self->AssignedTxIds.empty()
+            barrier.Phase = Self->GlobalWriteTxs.GetAssignedTxIds().empty()
                 ? ESchemaBarrierPhase::Altering : ESchemaBarrierPhase::FlushingTarget;
             barrier.TargetFlushTxIds.clear();
             barrier.NextTargetFlushTxId = 0;
             NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-            for (const auto& [_, writeTxId] : Self->AssignedTxIds) {
+            for (const auto& [_, writeTxId] : Self->GlobalWriteTxs.GetAssignedTxIds()) {
                 barrier.TargetFlushTxIds.push_back(writeTxId);
                 flushTxIds.AddWriteTxIds(writeTxId);
             }
@@ -1033,7 +1037,7 @@ public:
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(flushTxIds.SerializeAsString())
             );
-            StartTargetFlush = !Self->AssignedTxIds.empty();
+            StartTargetFlush = !Self->GlobalWriteTxs.GetAssignedTxIds().empty();
             RestartAlter = !StartTargetFlush;
             return true;
         }

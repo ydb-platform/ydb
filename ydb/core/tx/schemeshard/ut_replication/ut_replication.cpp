@@ -1,3 +1,5 @@
+#include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -702,6 +704,142 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             NLs::ReplicationMode(mode),
             NLs::UserAttrsEqual(attrs),
         });
+    }
+
+    struct TCdcAttachmentFixture {
+        TTestBasicRuntime Runtime;
+        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true).EnableCdcKeyRangePartitioning(true)};
+        const ui64 SchemeShard = TTestTxConfig::SchemeShard;
+        ui64 TxId = 100;
+        NKikimr::TPathId Owner;
+        NKikimrSchemeOp::TPathDescription Topic;
+        const TString Consumer = "source-consumer";
+
+        explicit TCdcAttachmentFixture(const char* streamSettings = "") {
+            using NKikimr::TPathId;
+            using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+            TestCreateReplication(Runtime, ++TxId, "/MyRoot", DefaultScheme("Owner"));
+            Env.TestWaitNotification(Runtime, TxId);
+            Owner = TPathId(SchemeShard, DescribePath(Runtime, "/MyRoot/Owner").GetPathDescription().GetSelf().GetPathId());
+            auto* create = InternalTransaction(CreateTableRequest(++TxId, "/MyRoot", R"(
+                Name: "Table" Columns { Name: "key" Type: "Uint64" } KeyColumnNames: ["key"]
+            )"));
+            auto& replica = *create->Record.MutableTransaction(0)->MutableCreateTable()->MutableReplicationConfig();
+            replica.SetMode(TConfig::REPLICATION_MODE_READ_ONLY);
+            replica.SetConsistencyLevel(TConfig::CONSISTENCY_LEVEL_ROW);
+            replica.SetImportState(TConfig::IMPORTING);
+            Owner.ToProto(replica.MutableOwnerPathId());
+            AsyncSend(Runtime, SchemeShard, create);
+            TestModificationResult(Runtime, TxId);
+            Env.TestWaitNotification(Runtime, TxId);
+
+            AsyncSend(Runtime, SchemeShard, InternalTransaction(CreateCdcStreamRequest(++TxId, "/MyRoot", Sprintf(R"(
+                TableName: "Table"
+                StreamDescription {
+                    Name: "Feed" Mode: ECdcStreamModeKeysOnly Format: ECdcStreamFormatJson State: ECdcStreamStateDisabled
+                    %s
+                }
+            )", streamSettings))));
+            TestModificationResult(Runtime, TxId);
+            Env.TestWaitNotification(Runtime, TxId);
+
+            Topic = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl").GetPathDescription();
+        }
+
+        void AlterTopic(const auto& edit, const NKikimr::TPathId* owner, NKikimrScheme::EStatus expected) {
+            const auto desc = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl").GetPathDescription();
+            auto* request = AlterPQGroupRequest(++TxId, "/MyRoot/Table/Feed", R"(Name: "streamImpl")");
+            auto& tx = *request->Record.MutableTransaction(0);
+            tx.SetAllowAccessToPrivatePaths(true);
+            if (owner) {
+                InternalTransaction(request);
+                owner->ToProto(tx.MutableExpectedReplicationOwnerPathId());
+            }
+
+            auto& config = *tx.MutableAlterPersQueueGroup()->MutablePQTabletConfig();
+            config = desc.GetPersQueueGroup().GetPQTabletConfig();
+            config.ClearPartitionKeySchema();
+            edit(config);
+
+            AsyncSend(Runtime, SchemeShard, request);
+            TestModificationResult(Runtime, TxId, expected);
+        }
+
+        void Attach(NKikimrScheme::EStatus expected) {
+            AlterTopic([&](auto& config) { config.SetReplicationSourceConsumer(Consumer); }, &Owner, expected);
+        }
+
+        void StartMirroring() {
+            Attach(NKikimrScheme::StatusAccepted);
+            Env.TestWaitNotification(Runtime, TxId);
+
+            AlterTopic([&](auto& config) {
+                auto* mirror = config.MutablePartitionConfig()->MutableMirrorFrom();
+                mirror->SetEndpoint("localhost");
+                mirror->SetEndpointPort(2135);
+                mirror->SetDatabase("/MyRoot");
+                mirror->SetTopic("/MyRoot/source");
+                mirror->SetConsumer(Consumer);
+            }, &Owner, NKikimrScheme::StatusAccepted);
+            Env.TestWaitNotification(Runtime, TxId);
+        }
+
+        void Split(ui64 boundary) {
+            const auto shard = GetTableShards(Runtime, SchemeShard, "/MyRoot/Table").front();
+            TestSplitTable(Runtime, ++TxId, "/MyRoot/Table", Sprintf(R"(
+                SourceTabletId: %lu SplitBoundary { KeyPrefix { Tuple { Optional { Uint64: %lu } } } }
+            )", shard, boundary), {NKikimrScheme::StatusAccepted});
+        }
+
+    };
+
+    Y_UNIT_TEST(CdcTopicAttachmentDuringTableSplit) {
+        TCdcAttachmentFixture test;
+        NActors::TBlockEvents<NKikimr::TEvDataShard::TEvSplit> splitting(test.Runtime);
+        test.Split(100);
+        const ui64 splitId = test.TxId;
+        test.Runtime.WaitFor("split source", [&] { return !splitting.empty(); });
+
+        test.Attach(NKikimrScheme::StatusAccepted);
+        splitting.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        test.Env.TestWaitNotification(test.Runtime, splitId);
+    }
+
+    Y_UNIT_TEST_TWIN(CdcTopicAttachmentRejectsPartitionQuorum, SchemaChanges) {
+        TCdcAttachmentFixture test(SchemaChanges ? "SchemaChanges: true" : "ResolvedTimestampsIntervalMs: 1000");
+        test.Attach(NKikimrScheme::StatusPreconditionFailed);
+    }
+
+    Y_UNIT_TEST(CdcTopicAttachmentRejectsKeyRangeHeartbeats) {
+        TCdcAttachmentFixture test(R"(
+            ResolvedTimestampsIntervalMs: 1000
+            UserAttributes {
+                Key: "__async_replication"
+                Value: '{"id":"1","path":"/MyRoot/Owner","supports_key_range_autopartitioning":true}'
+            }
+        )");
+        TestDescribeResult(DescribePrivatePath(test.Runtime, "/MyRoot/Table/Feed"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
+        });
+        test.Attach(NKikimrScheme::StatusPreconditionFailed);
+    }
+
+    Y_UNIT_TEST(ConsumerAlterOnRunningCdcMirror) {
+        TCdcAttachmentFixture test;
+        // Exercise SchemeShard while the topic is configured to mirror, without connecting to a source.
+        NActors::TBlockEvents<NKikimr::TEvPQ::TEvInitCredentials> blockMirrorReader(test.Runtime);
+        test.StartMirroring();
+
+        test.AlterTopic([](auto& config) { config.AddConsumers()->SetName("reader"); }, nullptr, NKikimrScheme::StatusAccepted);
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        const NKikimr::TPathId staleOwner(test.Owner.OwnerId, test.Owner.LocalPathId + 1);
+        test.AlterTopic([](auto&) {}, &staleOwner, NKikimrScheme::StatusPreconditionFailed);
+        test.AlterTopic([](auto& config) { config.MutablePartitionConfig()->MutableMirrorFrom()->SetConsumer("other"); },
+            nullptr, NKikimrScheme::StatusPreconditionFailed);
+        test.AlterTopic([](auto& config) { config.MutablePartitionConfig()->ClearMirrorFrom(); },
+            nullptr, NKikimrScheme::StatusPreconditionFailed);
     }
 
     Y_UNIT_TEST(CreateReplicatedTable) {

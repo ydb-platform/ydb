@@ -432,6 +432,7 @@ struct TMirrorerEnv {
             app.PQConfig.MutableMirrorConfig()->SetRewindCommitDelaySeconds(*options.RewindCommitDelaySeconds);
         }
         app.FeatureFlags.SetEnableMirroredTopicSplitMerge(options.EnableSplitMerge);
+        app.FeatureFlags.SetEnableTopicSchemaReplication(true);
         if (!app.Counters) {
             app.Counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
         }
@@ -932,6 +933,71 @@ Y_UNIT_TEST(ReplicationConfigIsSentOncePerVersion) {
         UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
         UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), version + 1);
     }
+}
+
+Y_UNIT_TEST(EnablingSchemaReplicationSendsRetainedConfig) {
+    for (const ui64 version : {0, 10}) {
+        TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+        auto& flags = env.Runtime.GetAppData(0).FeatureFlags;
+        flags.SetEnableTopicSchemaReplication(false);
+        env.Advance(TDuration::Seconds(1));
+        env.StartSession(0, 10, 10);
+
+        NKikimrPQ::TPQTabletConfig config;
+        config.SetVersion(version);
+        env.PushReplicationData(5, &config);
+        // Offsets keep flowing while schema replication is disabled.
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+        UNIT_ASSERT(!env.CapturedReplicationData.back()->TabletConfig);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("consumer"), 5u);
+        env.Advance(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+
+        flags.SetEnableTopicSchemaReplication(true);
+        // No new source message or read-balancer restart is needed.
+        env.Advance(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+        const auto& resent = env.CapturedReplicationData.back();
+        UNIT_ASSERT(resent->TabletConfig);
+        UNIT_ASSERT_VALUES_EQUAL(resent->TabletConfig->SerializeAsString(), config.SerializeAsString());
+        UNIT_ASSERT(resent->OffsetsByConsumers.empty());
+
+        env.Advance(TDuration::Seconds(5));
+        env.PushReplicationData(5, &config);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    }
+}
+
+Y_UNIT_TEST(ReenablingSchemaReplicationResendsOnlyUnappliedConfig) {
+    TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+    env.Advance(TDuration::Seconds(1));
+    env.StartSession(0, 10, 10);
+
+    NKikimrPQ::TPQTabletConfig config;
+    config.SetVersion(10);
+    env.PushReplicationData(5, &config);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+    UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+
+    auto& flags = env.Runtime.GetAppData(0).FeatureFlags;
+    flags.SetEnableTopicSchemaReplication(false);
+    env.Advance(TDuration::Seconds(5));
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+    flags.SetEnableTopicSchemaReplication(true);
+    env.Advance(TDuration::Seconds(5));
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), 10);
+
+    auto mirrorFrom = MakeMirrorConfig();
+    mirrorFrom.SetMirrorConsumerOffsets(true);
+    env.SendChangeConfig(mirrorFrom, 10);
+    const auto countAfterApply = env.CapturedReplicationData.size();
+    flags.SetEnableTopicSchemaReplication(false);
+    env.Advance(TDuration::Seconds(5));
+    flags.SetEnableTopicSchemaReplication(true);
+    env.Advance(TDuration::Seconds(5));
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), countAfterApply);
 }
 
 Y_UNIT_TEST(ReadBalancerChangedResendsLatestConfig) {

@@ -50,7 +50,7 @@ struct TTestServerSettings {
     TString AuthRefreshTime;
     ui32 ACLRetryTimeoutSec = 0;
     bool EnableMtls = false;
-    std::optional<ui32> MaxMessageSize;
+    std::optional<ui32> MaxMessageSize = std::nullopt;
 };
 
 template <class TKikimr, bool secure>

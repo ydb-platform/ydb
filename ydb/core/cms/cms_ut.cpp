@@ -4272,8 +4272,17 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
                     slot.ClearDonors();
                 }
             }
+            TFakeNodeWhiteboardService::Info.at(source).VDiskStateInfo.at(
+                VDiskIDFromVDiskID(donorState.GetVDiskId())).SetDonorMode(true);
         }
-        // BSC confirms release; the old slot can remain without being needed for replication.
+        // Whiteboard alone is enough to keep waiting for the donor.
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "in-process", source);
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            TFakeNodeWhiteboardService::Info.at(source).VDiskStateInfo.at(
+                VDiskIDFromVDiskID(donorState.GetVDiskId())).SetDonorMode(false);
+        }
+        // Neither source reports a donor; physical removal of the old slot is not required.
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "ok", source);
         env.CheckWalleRemoveTask("eviction");
     }

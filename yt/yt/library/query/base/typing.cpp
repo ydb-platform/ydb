@@ -300,9 +300,13 @@ std::vector<TTypeId> TTypingCtx::InferFunctionType(
             }
 
             auto argumentWireType = GetWireType(argumentType);
-            auto memberIt = std::find_if(constraints.begin(), constraints.end(), [&] (TTypeId constraintType) {
-                return GetWireType(constraintType) == argumentWireType;
-            });
+            auto memberIt = std::find_if(
+                constraints.begin(),
+                constraints.end(),
+                [&] (TTypeId constraintType) {
+                    return GetWireType(constraintType) == argumentWireType;
+                });
+
             if (memberIt != constraints.end()) {
                 return *memberIt;
             }

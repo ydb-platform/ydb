@@ -1,3 +1,5 @@
+#pragma once
+
 #include <ydb/core/protos/s3_settings.pb.h>
 
 #include <ydb/library/accessor/accessor.h>
@@ -6,7 +8,7 @@
 #include <library/cpp/uri/uri.h>
 #include <util/string/builder.h>
 
-namespace NKikimr::NColumnShard::NTiers {
+namespace NKikimr::NS3 {
 
 class TS3Uri {
 private:
@@ -183,4 +185,4 @@ public:
     }
 };
 
-}   // namespace NKikimr::NColumnShard::NTiers
+}   // namespace NKikimr::NS3

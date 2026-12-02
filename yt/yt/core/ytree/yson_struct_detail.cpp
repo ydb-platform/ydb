@@ -143,15 +143,18 @@ void TYsonStructMeta::LoadStruct(
     const auto& pathGetter = options.PathGetter;
     auto mapNode = node->AsMap();
     auto unrecognizedStrategy = target->InstanceUnrecognizedStrategy_.template value_or(MetaUnrecognizedStrategy_);
+
     auto isExternallyConsumed = [&] (const std::string& key) {
         return options.ExternallyConsumedKey && *options.ExternallyConsumedKey == key;
     };
+
     auto findUnconsumedChild = [&] (const std::string& key) {
         return isExternallyConsumed(key) ? INodePtr{} : mapNode->FindChild(key);
     };
+
     for (const auto& [name, parameter] : SortedParameters_) {
         std::string key = name;
-        auto child = findUnconsumedChild(name); // can be NULL
+        auto child = findUnconsumedChild(name);
         for (const auto& alias : parameter->GetAliases()) {
             auto otherChild = findUnconsumedChild(alias);
             if (child && otherChild && !AreNodesEqual(child, otherChild)) {
@@ -213,6 +216,7 @@ void TYsonStructMeta::LoadStruct(
 
     const auto& pathGetter = options.PathGetter;
     auto unrecognizedStrategy = target->InstanceUnrecognizedStrategy_.template value_or(MetaUnrecognizedStrategy_);
+
     auto isExternallyConsumed = [&] (const std::string& key) {
         return options.ExternallyConsumedKey && *options.ExternallyConsumedKey == key;
     };

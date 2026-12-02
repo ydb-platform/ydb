@@ -2,6 +2,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/core/facade/yql_facade.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
 #include <yql/essentials/core/qplayer/storage/memory/yql_qstorage_memory.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>

@@ -9,6 +9,7 @@ RECURSE(
 
 RECURSE_FOR_TESTS(
     mem_alloc
+    parser_ut
     plans
     restarts
     s3

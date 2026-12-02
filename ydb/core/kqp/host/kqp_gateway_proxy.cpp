@@ -3222,6 +3222,9 @@ public:
             if (const auto& initialScan = settings.Settings.InitialScan) {
                 config.SetInitialScan(*initialScan);
             }
+            if (const auto& consumerName = settings.Settings.ConsumerName) {
+                config.SetConsumerName(*consumerName);
+            }
             if (const auto& availabilityPeriod = settings.Settings.AvailabilityPeriod) {
                 config.MutableAvailabilityPeriod()->CopyFrom(*availabilityPeriod);
             }

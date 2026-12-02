@@ -288,6 +288,13 @@ public:
 
         ReadStateByReadId.erase(it);
 
+        // The read has to be retried, so its rows will be read again and the batch
+        // cannot be completed from the rows already collected. Do not cache the key
+        // in this case instead of tracking partially read keys.
+        if (state.CacheKey) {
+            DropCacheBatch(*state.CacheKey);
+        }
+
         ui32 firstUnprocessedQuery = state.FirstUnprocessedQuery;
         const auto& lastProcessedKey = state.LastProcessedKey;
 
@@ -500,20 +507,19 @@ public:
                 ProcessResultRow(batch, resultRow, resultStats, result.ShardId, result.ReadResult->Get()->Record.HasStats());
             }
 
-            if (result.UnprocessedResultRow == result.ReadResult->Get()->GetRowsCount()) {
-                if (result.ReadResult->Get()->Record.GetFinished()) {
-                    // delete finished read
-                    auto it = ReadStateByReadId.find(result.ReadResult->Get()->Record.GetReadId());
-                    if (it->second.CacheKey.has_value()) {
-                        auto entryIt = CacheKeysMap.find(it->second.CacheKey.value());
-                        YQL_ENSURE(entryIt != CacheKeysMap.end());
-                        auto& entry = entryIt->second;
+            auto it = ReadStateByReadId.find(result.ReadResult->Get()->Record.GetReadId());
+            if (it != ReadStateByReadId.end()) {
+                if (it->second.CacheKey.has_value()) {
+                    auto entryIt = CacheKeysMap.find(it->second.CacheKey.value());
+                    YQL_ENSURE(entryIt != CacheKeysMap.end());
+                    auto& entry = entryIt->second;
+                    for (ui32 idx = 0; idx < result.ReadResult->Get()->GetRowsCount(); idx++) {
+                        const auto row = result.ReadResult->Get()->GetCells(idx);
+                        const TCell cacheRow[2] = {row[VectorCacheIdColumn], row[VectorCacheCentroidColumn]};
+                        entry.Batch.Append(TConstArrayRef<TCell>(cacheRow, 2));
+                    }
+                    if (result.ReadResult->Get()->Record.GetFinished()) {
                         entry.PendingReads--;
-                        for(ui32 idx = 0; idx < result.ReadResult->Get()->GetRowsCount(); idx++) {
-                            const auto row = result.ReadResult->Get()->GetCells(idx);
-                            const TCell cacheRow[2] = {row[VectorCacheIdColumn], row[VectorCacheCentroidColumn]};
-                            entry.Batch.Append(TConstArrayRef<TCell>(cacheRow, 2));
-                        }
                         if (entry.PendingReads == 0) {
                             auto ptr = MakeIntrusive<TEvKqp::TCachedLevelTableData>();
                             ptr->BatchRows = std::move(entry.Batch);
@@ -521,13 +527,14 @@ public:
                             CacheKeysMap.erase(entryIt);
                         }
                     }
-
+                }
+                if (result.ReadResult->Get()->Record.GetFinished()) {
+                    // delete finished read
                     ReadStateByReadId.erase(it);
                 }
-
-                ReadResults.front().Untrack(&TypeEnv.GetAllocator().Ref());
-                ReadResults.pop_front();
             }
+            ReadResults.front().Untrack(&TypeEnv.GetAllocator().Ref());
+            ReadResults.pop_front();
         }
 
         return resultStats;
@@ -586,6 +593,12 @@ public:
         }
         auto& keys = it->second.PendingKeys;
 
+        if (it->second.CacheKey) {
+            TString key;
+            std::swap(key, it->second.CacheKey.value());
+            DropCacheBatch(key);
+        }
+
         ui32 firstUnprocessedQuery = it->second.FirstUnprocessedQuery;
         const auto& lastProcessedKey = it->second.LastProcessedKey;
 
@@ -607,6 +620,18 @@ public:
     }
 
 private:
+    // Drops a partially collected level table batch. Used when a read of the key is
+    // going to be retried: the batch cannot be completed from the rows already
+    // collected, so the key is simply not cached this time.
+    void DropCacheBatch(const TString& cacheKey) {
+        CacheKeysMap.erase(cacheKey);
+        for (auto& [readId, readState] : ReadStateByReadId) {
+            if (readState.CacheKey && readState.CacheKey.value() == cacheKey) {
+                readState.CacheKey.reset();
+            }
+        }
+    }
+
     void FillReadRequest(ui64 readId, THolder<TEvDataShard::TEvRead>& request, const std::vector<TOwnedTableRange>& ranges) {
         auto& record = request->Record;
 

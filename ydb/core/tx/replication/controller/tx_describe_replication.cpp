@@ -23,8 +23,6 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
-using TDescribeResult = TEvPrivate::TEvDescribeTargetsResult;
-
 struct TTableToDescribe {
     TString SrcPath;
 };
@@ -64,7 +62,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
         const auto id = ev->Cookie;
         const auto& path = table->SrcPath;
 
-        if (Result.contains(id)) {
+        if (Result.Tables.contains(id)) {
             YDB_LOG_WARN("Duplicate describe response",
                 {"id", id},
                 {"path", path});
@@ -76,14 +74,14 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
             YDB_LOG_DEBUG("Describe succeeded",
                 {"id", id},
                 {"path", path});
-            Result.emplace(id, std::move(result));
+            Result.Tables.emplace(id, std::move(result));
         } else {
             YDB_LOG_ERROR("Describe failed",
                 {"id", id},
                 {"path", path},
                 {"status", result.GetStatus()},
                 {"issues", result.GetIssues().ToOneLineString()});
-            Result.emplace(id, TDescribeResult::TTableResult{});
+            Result.Tables.emplace(id, std::nullopt);
         }
 
         CheckDone();
@@ -92,7 +90,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
     void Handle(TEvYdbProxy::TEvDescribeConsumerResponse::TPtr& ev) {
         const auto id = ev->Cookie;
         const auto* target = std::get_if<TTopicToDescribe>(Targets.FindPtr(id));
-        if (!target || Result.contains(id)) {
+        if (!target || Result.TopicLagMs.contains(id)) {
             return;
         }
 
@@ -106,12 +104,12 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
             }
         }
 
-        Result.emplace(id, lagMs);
+        Result.TopicLagMs.emplace(id, lagMs);
         CheckDone();
     }
 
     void CheckDone() {
-        if (Result.size() == Targets.size()) {
+        if (Result.Tables.size() + Result.TopicLagMs.size() == Targets.size()) {
             Reply();
         }
     }
@@ -313,9 +311,7 @@ public:
         using TInitialScanProgress = NYdb::NTable::TChangefeedDescription::TInitialScanProgress;
         std::optional<TInitialScanProgress> totalScanProgress;
 
-        if (PrivEv && AnyOf(PrivEv->Get()->Result, [](const auto& item) {
-            return std::holds_alternative<TDescribeResult::TTableResult>(item.second);
-        })) {
+        if (PrivEv && !PrivEv->Get()->Result.Tables.empty()) {
             totalScanProgress.emplace();
         }
 
@@ -367,22 +363,23 @@ public:
                 issue.set_message(target->GetIssue());
             }
 
-            const auto* stats = PrivEv ? PrivEv->Get()->Result.FindPtr(tid) : nullptr;
-            if (stats && CanDescribeMirror(*replication, *target)) {
-                const auto* lag = std::get_if<TDescribeResult::TTopicLagMs>(stats);
+            if (PrivEv && CanDescribeMirror(*replication, *target)) {
+                const auto* lag = PrivEv->Get()->Result.TopicLagMs.FindPtr(tid);
                 if (lag && *lag) {
                     item.SetLagMilliSeconds(**lag);
                 }
             }
 
             if (PrivEv && NeedsTableDescribe(target->GetKind())) {
-                const auto* table = std::get_if<TDescribeResult::TTableResult>(stats);
-                if (!table || !*table) {
+                const auto& result = PrivEv->Get()->Result.Tables;
+
+                auto it = result.find(tid);
+                if (it == result.end() || !it->second) {
                     totalScanProgress.reset();
                     continue;
                 }
 
-                const auto& changefeeds = (*table)->GetTableDescription().GetChangefeedDescriptions();
+                const auto& changefeeds = it->second->GetTableDescription().GetChangefeedDescriptions();
                 auto* cfPtr = FindIfPtr(changefeeds, [target](const NYdb::NTable::TChangefeedDescription& cf) {
                     return cf.GetName() == target->GetStreamName();
                 });

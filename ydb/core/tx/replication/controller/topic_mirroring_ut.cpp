@@ -688,9 +688,9 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         });
         env.SendAsync(controller, std::move(request));
         runtime.WaitFor("consumer lag result", [&] { return !pending.empty(); });
-        const auto& stats = pending.front()->Get()->Result;
+        const auto& stats = pending.front()->Get()->Result.TopicLagMs;
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
-        UNIT_ASSERT(std::get<TEvPrivate::TEvDescribeTargetsResult::TTopicLagMs>(stats.begin()->second).has_value());
+        UNIT_ASSERT(stats.begin()->second.has_value());
 
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
         test.WaitMirror(false);

@@ -68,7 +68,7 @@ namespace NKikimr {
         void PrintStatus(const TString &str = {}) {
             ::NKikimr::PrintStatus(State.get(), str);
         }
-        void RunDisposeTest();
+        void RunDisposeTest(bool trimDuringWrite);
         void RunRecoveryBaseTest();
         void RunPeerReadRangeTest(ui64 snapshotLast);
         void RunUnseenPeerAfterRestartTest();
@@ -278,7 +278,7 @@ namespace NKikimr {
         return std::find(v.begin(), v.end(), x) != v.end();
     }
 
-    void TSyncLogKeeperTest::RunDisposeTest() {
+    void TSyncLogKeeperTest::RunDisposeTest(bool trimDuringWrite) {
         CreateState(TEntryPointPair{TString(), 0});
 
         // write sample payload
@@ -301,10 +301,14 @@ namespace NKikimr {
         // disk sync log must be non-empty now
         UNIT_ASSERT(!State->GetSyncLogSnapshot()->DiskSnapPtr->Empty());
 
-        // Simulate OUT_OF_SPACE disposal. Report one orphan chunk (allocated during
-        // the aborted commit but not part of the disk log).
+        // The committer appended to the last disk chunk and allocated one new chunk
+        // before the next allocation failed.
+        const ui32 appendedChunk = writtenChunks.back();
         const ui32 orphanChunk = 2000;
-        State->DisposeDiskSyncLog({orphanChunk});
+        if (trimDuringWrite) {
+            State->BaldLogEvent(true);
+        }
+        State->DisposeDiskSyncLog({{appendedChunk, orphanChunk}, {}});
 
         // disk log must be dropped immediately
         UNIT_ASSERT(State->GetSyncLogSnapshot()->DiskSnapPtr->Empty());
@@ -316,6 +320,7 @@ namespace NKikimr {
         UNIT_ASSERT(!disposalCommit.HasSwap());
 
         TVector<ui32> chunksToDelete = disposalCommit.GetChunksToDelete();
+        UNIT_ASSERT_VALUES_EQUAL(chunksToDelete.size(), writtenChunks.size() + 1);
         for (ui32 c : writtenChunks) {
             UNIT_ASSERT_C(Contains(chunksToDelete, c), "disk chunk# " << c << " not scheduled for deletion");
         }
@@ -328,9 +333,9 @@ namespace NKikimr {
         // disk log stays empty after the disposal commit
         UNIT_ASSERT(State->GetSyncLogSnapshot()->DiskSnapPtr->Empty());
 
-        // the orphan chunk must be ready to be forgotten
-        TVector<ui32> toForget = State->GetChunksToForget();
-        UNIT_ASSERT_C(Contains(toForget, orphanChunk), "orphan chunk not ready to forget");
+        UNIT_ASSERT_VALUES_EQUAL(State->GetChunksToForget(), TVector<ui32>{orphanChunk});
+        State->FreeChunkEvent(appendedChunk);
+        UNIT_ASSERT_VALUES_EQUAL(State->GetChunksToForget(), TVector<ui32>{appendedChunk});
     }
 
     void TSyncLogKeeperTest::Run() {
@@ -604,7 +609,12 @@ namespace NKikimr {
 
         Y_UNIT_TEST(DisposeDiskSyncLogOnOutOfSpace) {
             TSyncLogKeeperTest test;
-            test.RunDisposeTest();
+            test.RunDisposeTest(false);
+        }
+
+        Y_UNIT_TEST(DisposeWaitsForReadersOfConcurrentlyTrimmedChunk) {
+            TSyncLogKeeperTest test;
+            test.RunDisposeTest(true);
         }
 
         Y_UNIT_TEST(WhatsNextReadsMemoryWhenCacheStartsBeforeDisk) {

@@ -218,14 +218,14 @@ namespace NKikimr {
 
             void Handle(TEvSyncLogDiskOutOfSpace::TPtr &ev, const TActorContext &ctx) {
                 auto *msg = ev->Get();
-                YDB_LOG_NOTICE_CTX_COMP(ctx, BS_SYNCLOG, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "KEEPER: TEvSyncLogDiskOutOfSpace: disposing disk sync log;" " allocatedChunks# %s", FormatList(msg->AllocatedChunks).data()));
+                YDB_LOG_NOTICE_CTX_COMP(ctx, BS_SYNCLOG, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "KEEPER: TEvSyncLogDiskOutOfSpace: disposing disk sync log; writtenChunks# %s chunksToDelete# %s", FormatList(msg->WrittenChunks).data(), FormatList(msg->ChunksToDelete).data()));
 
                 Sublog.Log() << ToStringLocalTimeUpToSeconds(ctx.Now())
                     << " Disk sync log disposed due to OUT_OF_SPACE\n";
 
                 // committer aborted the commit
                 CommitterId = TActorId();
-                KeepState.DisposeDiskSyncLog(std::move(msg->AllocatedChunks));
+                KeepState.DisposeDiskSyncLog(*msg);
 
                 // start the disposal commit (and any other delayed actions)
                 PerformActions(ctx);

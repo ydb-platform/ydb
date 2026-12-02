@@ -92,10 +92,7 @@ namespace NKikimr {
             // Dispose the whole on-disk sync log after a chunk write returned
             // OUT_OF_SPACE. Drops all disk chunks (scheduling them for deletion) and
             // suppresses swapping memory to disk for the next (disposal) commit.
-            // allocatedChunks are the chunks the committer managed to write during the
-            // aborted commit; the ones not already owned by the disk log are orphans
-            // that have to be deleted and forgotten as well.
-            void DisposeDiskSyncLog(TVector<ui32> allocatedChunks);
+            void DisposeDiskSyncLog(const TEvSyncLogDiskOutOfSpace& failedCommit);
 
             void ListChunks(const THashSet<TChunkIdx>& chunksOfInterest, THashSet<TChunkIdx>& chunks);
 

@@ -35,7 +35,7 @@ namespace NKikimr {
         friend class TActorBootstrapped<TVSyncFullHandler>;
 
         struct TEventInfo {
-            TEventInfo(TEvBlobStorage::TEvVSyncFull::TPtr& ev, bool enablePhantomFlagStorage)
+            TEventInfo(TEvBlobStorage::TEvVSyncFull::TPtr&& ev, bool enablePhantomFlagStorage)
                 : Event(std::move(ev))
                 , Record(Event->Get()->Record)
                 , SourceVDisk(VDiskIDFromVDiskID(Record.GetSourceVDiskID()))
@@ -215,7 +215,7 @@ namespace NKikimr {
         }
 
         void Handle(TEvBlobStorage::TEvVSyncFull::TPtr& ev) {
-            TEventInfo evInfo(ev, HullCtx->VCfg->EnablePhantomFlagStorage);
+            TEventInfo evInfo(std::move(ev), HullCtx->VCfg->EnablePhantomFlagStorage);
             YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "TVSyncFullHandler: Handle TEvVSyncFull, From",
                 {"VDiskLogPrefix", Db->VCtx->VDiskLogPrefix},
                 {"ev", evInfo.Event->ToString()},

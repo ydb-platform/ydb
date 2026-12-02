@@ -374,40 +374,32 @@ namespace NKikimr {
             return firstLsnToKeep;
         }
 
-        void TSyncLogKeeperState::DisposeDiskSyncLog(TVector<ui32> allocatedChunks) {
+        void TSyncLogKeeperState::DisposeDiskSyncLog(const TEvSyncLogDiskOutOfSpace& failedCommit) {
+            // Retry the aborted deletions with their existing reader-release state.
+            ChunksToDelete.insert(ChunksToDelete.end(), failedCommit.ChunksToDelete.begin(), failedCommit.ChunksToDelete.end());
             // Drop every chunk currently in the disk sync log. These chunks may still
             // be referenced by outstanding snapshots, so TrimLogByRemovingChunks attaches
             // a notifier to each of them; the chunk is actually forgotten (TEvChunkForget)
             // only once the last snapshot referencing it is released (see FreeChunkEvent).
-            THashSet<ui32> existing;
             const ui32 numChunks = SyncLogPtr->GetSizeInChunks();
             if (numChunks > 0) {
                 for (const TDeletedChunk& chunk : SyncLogPtr->TrimLogByRemovingChunks(numChunks, Notifier)) {
-                    existing.insert(chunk.ChunkIdx);
+                    ChunksToDelete.push_back(chunk.ChunkIdx);
+                    DeletedChunksPending.insert(chunk.ChunkIdx);
                 }
                 ForgetTrimmedDoNotKeepLsns(SyncLogPtr->GetFirstLsn());
             }
 
-            YDB_LOG_NOTICE_CTX_COMP(*LoggerCtx, BS_SYNCLOG, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "KEEPER: DisposeDiskSyncLog: droppedChunks# %s allocatedChunks# %s", FormatList(existing).data(), FormatList(allocatedChunks).data()));
-
-            // Existing chunks: schedule them for deletion through the regular machinery.
-            ChunksToDelete.insert(ChunksToDelete.end(), existing.begin(), existing.end());
-            DeletedChunksPending.insert(existing.begin(), existing.end());
-
-            // Orphan chunks: written by the aborted commit but never part of the disk log
-            // (and not referenced by any snapshot). Pre-seed them into ChunksToForgetPending
-            // so that ApplyCommitResult routes them straight to ChunksToForget once the
-            // disposal commit confirms their deletion. No TEvSyncLogFreeChunk will arrive
-            // for these chunks since the keeper holds no TOneChunk object for them.
-            for (ui32 chunkIdx : allocatedChunks) {
-                if (!existing.contains(chunkIdx)) {
+            // An append to an existing chunk follows its snapshot's release notification,
+            // even if the chunk was trimmed during the failed commit. Fresh allocations
+            // have no readers and can be forgotten as soon as the deletion commits.
+            for (ui32 chunkIdx : failedCommit.WrittenChunks) {
+                if (!DeletedChunksPending.contains(chunkIdx) && ChunksToForgetPending.insert(chunkIdx).second) {
                     ChunksToDelete.push_back(chunkIdx);
-                    const auto [it, inserted] = ChunksToForgetPending.insert(chunkIdx);
-                    Y_ABORT_UNLESS(inserted, "%s chunkIdx# %" PRIu32,
-                            SlCtx->VCtx->VDiskLogPrefix.data(), chunkIdx);
                 }
             }
 
+            YDB_LOG_NOTICE_CTX_COMP(*LoggerCtx, BS_SYNCLOG, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "KEEPER: DisposeDiskSyncLog: chunksToDelete# %s", FormatList(ChunksToDelete).data()));
             if (!ChunksToDelete.empty()) {
                 DelayedActions.DeleteChunk = true;
             }

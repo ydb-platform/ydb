@@ -576,6 +576,10 @@ void TNodeWarden::Handle(TEvNodeWardenQueryBaseConfig::TPtr ev) {
     const ui64 cookie = NextConfigCookie++;
     SendToController(std::move(request), cookie);
 
+    auto timeout = std::make_unique<TEvBlobStorage::TEvControllerConfigResponse>();
+    timeout->Record.MutableResponse()->SetErrorDescription("query timed out");
+    TActivationContext::Schedule(TDuration::Seconds(30), new IEventHandle(SelfId(), SelfId(), timeout.release(), 0, cookie));
+
     ConfigInFlight.emplace(cookie, [this, sender = ev->Sender, cookie = ev->Cookie](TEvBlobStorage::TEvControllerConfigResponse *ev) {
         auto response = std::make_unique<TEvNodeWardenBaseConfig>();
         if (!ev) {

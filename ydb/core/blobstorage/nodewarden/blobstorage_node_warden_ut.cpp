@@ -347,6 +347,34 @@ void Setup(TTestActorRuntime &runtime, TString extraPath, TIntrusivePtr<NPDisk::
 }
 
 Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
+    Y_UNIT_TEST(BaseConfigQueryTimeoutIgnoresLateReply) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, "", nullptr);
+        const auto warden = runtime.GetLocalServiceId(MakeBlobStorageNodeWardenID(runtime.GetNodeId(0)), 0);
+        const auto edge = runtime.AllocateEdgeActor();
+        TBlockEvents<TEvBlobStorage::TEvControllerConfigResponse> replies(runtime, [&](const auto& ev) {
+            const auto& response = ev->Get()->Record.GetResponse();
+            return ev->GetRecipientRewrite() == warden && response.StatusSize() == 1 && response.GetStatus(0).HasBaseConfig();
+        });
+
+        const auto start = runtime.GetCurrentTime();
+        runtime.Send(new IEventHandle(warden, edge, new NStorage::TEvNodeWardenQueryBaseConfig, 0, 1));
+        auto timeout = runtime.GrabEdgeEventRethrow<NStorage::TEvNodeWardenBaseConfig>(edge, TDuration::Seconds(35));
+        UNIT_ASSERT(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(timeout->Cookie, 1);
+        UNIT_ASSERT(timeout->Get()->ErrorReason && timeout->Get()->ErrorReason->Contains("timed out"));
+        UNIT_ASSERT(runtime.GetCurrentTime() - start >= TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+
+        replies.Stop().Unblock();
+        runtime.Send(new IEventHandle(warden, edge, new NStorage::TEvNodeWardenQueryBaseConfig, 0, 2));
+        auto success = runtime.GrabEdgeEventRethrow<NStorage::TEvNodeWardenBaseConfig>(edge, TDuration::Seconds(5));
+        UNIT_ASSERT(success);
+        UNIT_ASSERT_VALUES_EQUAL(success->Cookie, 2);
+        UNIT_ASSERT(!success->Get()->ErrorReason);
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<NStorage::TEvNodeWardenBaseConfig>(edge, TDuration::Seconds(35)));
+    }
+
     ui64 GetBsc(TTestActorRuntime& /*runtime*/) {
         return MakeBSControllerID();
     }

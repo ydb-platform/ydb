@@ -1278,13 +1278,11 @@ bool TReadSessionActor<Protocol>::InitSession(const TActorContext& ctx) {
         NumPartitionsFromTopic[topic->FullConverter->GetInternalName()] = 0;
     }
 
-    for (const auto& [_, topic] : Topics) {
-        LOG_I("Read session initialized",
-            {"accountName", topic->FullConverter->GetAccount()},
-            {"database", Request->GetDatabaseName().GetOrElse(TString())},
-            {"topicPath", topic->FullConverter->GetPrimaryPath()},
-            {"nodeId", ctx.SelfID.NodeId()});
-    }
+    LOG_I("Read session initialized",
+        {"database", Request->GetDatabaseName().GetOrElse(TString())},
+        {"consumerName", ReadWithoutConsumer ? "-" : NPQ::MetricsConsumerName(ClientId)},
+        {"ipaddress", PeerName},
+        {"nodeId", ctx.SelfID.NodeId()});
 
     ctx.Schedule(TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()), new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
 

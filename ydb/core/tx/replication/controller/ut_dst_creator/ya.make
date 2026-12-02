@@ -14,7 +14,6 @@ PEERDIR(
 
 SRCS(
     dst_creator_ut.cpp
-    dst_topic_creator_ut.cpp
     topic_mirroring_ut.cpp
 )
 

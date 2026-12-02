@@ -8,6 +8,6 @@ import "ydb/public/api/protos/annotations/sensitive.proto";
 
 message TDqSourceKikimrLookupSource {
     string Path = 1;
-    string Token = 2 [(Ydb.sensitive) = true];
+    bytes Token = 2 [(Ydb.sensitive) = true];
     string Database = 3;
 }

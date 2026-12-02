@@ -455,7 +455,23 @@ class TController::TTxInit: public TTxBase {
             && LoadSchemaBarrierWorkers(db)
             && LoadIndexBuildWorkers(db)
             && LoadProcessedSourceOffsets(db)
-            && ForgetTransitionsOfLoadedWorkers(db);
+            && ForgetTransitionsOfLoadedWorkers(db)
+            && MarkCatalogTargetsLate();
+    }
+
+    // Whether a catalog target joined late is not persisted: after a restart none of them hides the lag until it reports.
+    bool MarkCatalogTargetsLate() {
+        for (const auto& [_, replication] : Self->Replications) {
+            if (!IsSchemaSync(replication->GetConfig())) {
+                continue;
+            }
+            for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
+                for (const auto tid : Self->CollectSchemaObjectTargets(*replication, object)) {
+                    replication->MarkLateTarget(tid);
+                }
+            }
+        }
+        return true;
     }
 
     inline bool Load(NTable::TDatabase& toughDb) {

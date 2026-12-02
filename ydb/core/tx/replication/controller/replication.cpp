@@ -200,6 +200,7 @@ public:
         if (it != Targets.end()) {
             TLagProvider::RemoveLag(it->second, id);
             LateTargets.erase(id);
+            HeldTargets.erase(id);
             Targets.erase(it);
             NotifyLagChanged(previousLag);
         }
@@ -447,6 +448,11 @@ private:
     THashMap<ui64, TTarget> Targets;
     THashSet<ui64> PendingAlterTargets;
     THashSet<ui64> LateTargets;
+    struct THold {
+        TString Error;
+        ui64 RoundId = 0;
+    };
+    THashMap<ui64, THold> HeldTargets;
     TActorId SecretResolver;
     ui64 SecretResolverCookie = 0;
     ui64 CredentialsRevision = 0;
@@ -755,6 +761,29 @@ void TReplication::OnSchemaRoundTimer() {
 
 void TReplication::MarkLateTarget(ui64 id) {
     Impl->MarkLateTarget(id);
+}
+
+void TReplication::HoldTarget(ui64 id, const TString& error) {
+    Impl->HeldTargets.emplace(id, TImpl::THold{error, Impl->SchemaRoundId});
+}
+
+bool TReplication::CanConfirmHold(ui64 id, ui64 roundId) const {
+    const auto* hold = Impl->HeldTargets.FindPtr(id);
+    return hold && roundId > hold->RoundId;
+}
+
+bool TReplication::IsTargetHeld(ui64 id) const {
+    return Impl->HeldTargets.contains(id);
+}
+
+std::optional<TString> TReplication::ReleaseHeldTarget(ui64 id) {
+    auto it = Impl->HeldTargets.find(id);
+    if (it == Impl->HeldTargets.end()) {
+        return std::nullopt;
+    }
+    auto error = std::move(it->second.Error);
+    Impl->HeldTargets.erase(it);
+    return error;
 }
 
 void TReplication::DisableSchemaSync() {

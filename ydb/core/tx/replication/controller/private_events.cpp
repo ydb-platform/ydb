@@ -199,14 +199,16 @@ TString TEvPrivate::TEvResumeDeferredAlter::ToString() const {
     << " }";
 }
 
-TEvPrivate::TEvRunSchemaSyncRound::TEvRunSchemaSyncRound(ui64 rid)
+TEvPrivate::TEvRunSchemaSyncRound::TEvRunSchemaSyncRound(ui64 rid, bool request)
     : ReplicationId(rid)
+    , Request(request)
 {
 }
 
 TString TEvPrivate::TEvRunSchemaSyncRound::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {"
        << " ReplicationId: " << ReplicationId
+       << " Request: " << Request
     << " }";
 }
 

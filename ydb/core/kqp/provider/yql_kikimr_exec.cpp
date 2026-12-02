@@ -1193,10 +1193,10 @@ namespace {
             } else if (name == "initial_scan") {
                 YQL_ENSURE(setting.Value().Maybe<TCoBool>());
                 dstSettings.InitialScan = FromString<bool>(setting.Value().Cast<TCoBool>().Literal().Value());
-            } else if (name == "consumer_name") {
+            } else if (name == "consumer") {
                 dstSettings.ConsumerName = setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().StringValue();
                 if (dstSettings.ConsumerName->empty()) {
-                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "CONSUMER_NAME must not be empty"));
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "CONSUMER must not be empty"));
                     return false;
                 }
 

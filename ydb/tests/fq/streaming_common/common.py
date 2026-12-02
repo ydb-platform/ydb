@@ -64,6 +64,11 @@ def get_ydb_config(request, enable_fq_connector=None):
     enable_user_attributes_in_topic_query = param.get("enable_user_attributes_in_topic_query", True)
     is_compatibility_tests = param.get("is_compatibility_tests", False)
 
+    available_external_data_sources = ["ObjectStorage", "Ydb"]
+    # Stable binaries used during rolling upgrades do not recognize Kafka yet.
+    if not is_compatibility_tests:
+        available_external_data_sources.append("Kafka")
+
     enable_external_data_sources = param.get("enable_external_data_sources", True)
     enable_dq_source_stream_lookup_join = param.get("enable_dq_source_stream_lookup_join", True)
     enable_kqp_constraints_transformer = param.get("enable_kqp_constraints_transformer", True)
@@ -165,7 +170,7 @@ def get_ydb_config(request, enable_fq_connector=None):
         extra_feature_flags=extra_feature_flags,
         disabled_feature_flags=disabled_feature_flags,
         query_service_config={
-            "available_external_data_sources": ["ObjectStorage", "Ydb", "Kafka"],
+            "available_external_data_sources": available_external_data_sources,
             "enable_match_recognize": True,
         },
         table_service_config={

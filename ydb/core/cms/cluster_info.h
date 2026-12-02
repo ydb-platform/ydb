@@ -366,6 +366,9 @@ public:
     }
 
     bool HasCompleteVDiskState() const {
+        if (VDisks.empty()) {
+            return true;
+        }
         if (!WhiteboardVDisks) {
             return false;
         }

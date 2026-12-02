@@ -4265,7 +4265,8 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(WalleHostDrainWaitsForWhiteboard)
     {
-        TCmsTestEnv env(MakeWalleStaticGroupTestOptions(false));
+        const auto opts = MakeWalleStaticGroupTestOptions(false);
+        TCmsTestEnv env(opts);
         const auto source = env.GetNodeId(0);
         const auto spare = env.GetNodeId(8);
         auto config = env.GetCmsConfig();
@@ -4293,6 +4294,14 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "ok", source);
         env.CheckWalleRemoveTask("eviction");
         env.SetObserverFunc(prev);
+
+        // An evacuated host can be rebooted without a Whiteboard reply, even when it is down.
+        config.SetHostDrainAllowStaticToRemain(false);
+        env.SetCmsConfig(config);
+        SetVDisksMoved(env, opts, source, true);
+        TFakeNodeWhiteboardService::Info.at(source).Connected = false;
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            MakeWalleDrainDataJson(source, "true", "reboot")), "ok", source);
     }
 
     Y_UNIT_TEST(WalleHostDrainPreservesStaticGroupAvailabilityBlock42)

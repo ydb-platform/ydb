@@ -214,6 +214,54 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 1);
     }
 
+    Y_UNIT_TEST(CancelAfterNotificationHandsReservationToSurvivor) {
+        TFixture f;
+        f.Fail();
+        f.Wait();
+        f.AdvanceTo(f.Backoff.GetNextAllowedAt());
+        const auto first = f.Admitted.front();
+
+        TAsyncCancellationScope scope;
+        bool cancelled = false;
+        bool admitted = false;
+        f.Actor.RunAsync([&]() -> async<void> {
+            cancelled = !(co_await scope.Wrap([&]() -> async<void> {
+                co_await f.Backoff.Wait(TFixture::RequestTimeout);
+                admitted = true;
+            }));
+        });
+        f.Wait();
+        f.Actor.RunSync([&] {
+            f.Backoff.ReleaseUnused(first);
+            scope.Cancel();
+        });
+
+        UNIT_ASSERT(!admitted);
+        UNIT_ASSERT(cancelled);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 2u);
+        UNIT_ASSERT_GT(f.Admitted.back(), first);
+    }
+
+    Y_UNIT_TEST(RecoveryDoesNotLeaveOneTimerPerFiniteWaiter) {
+        TFixture f;
+        f.Fail();
+        f.Wait();
+        const auto recovery = f.Backoff.GetNextAllowedAt();
+        const auto longDeadline = recovery + TDuration::Minutes(5);
+        size_t completed = 0;
+        for (size_t i = 0; i < 128; ++i) {
+            f.Actor.RunAsync([&]() -> async<void> {
+                UNIT_ASSERT(co_await f.Backoff.WaitUntil(longDeadline, TFixture::RequestTimeout));
+                ++completed;
+            });
+        }
+        f.AdvanceTo(recovery);
+        f.Actor.RunSync([&] { f.Backoff.OnSuccess(f.Admitted.front()); });
+        UNIT_ASSERT_VALUES_EQUAL(completed, 128u);
+        // Only the cooldown and the first probe's expiry need a scheduled wakeup.
+        UNIT_ASSERT_LE(f.ScheduledWakeups, 2u);
+    }
+
     Y_UNIT_TEST(CallerDeadlineDoesNotAdmitOrStrandOtherWaiters) {
         TFixture f;
         f.Fail();

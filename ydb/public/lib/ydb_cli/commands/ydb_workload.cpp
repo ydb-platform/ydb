@@ -456,8 +456,15 @@ void TWorkloadCommandBase::CleanTables(NYdbWorkload::IWorkloadQueryGenerator& wo
     settings.NotExistsIsOk(true);
     settings.CreateProgressBar(true);
     for (const auto& path : pathsToDelete) {
-        if (NormalizePath("/" + TString(path)).empty() || TStringBuf(path).EndsWith("/.")) {
+        if (NormalizePath("/" + TString(path)).empty()) {
             throw TMisuseException() << "Cannot remove the database root";
+        }
+        TStringBuf target(path);
+        while (target.ChopSuffix("/")) {
+        }
+        // The server can resolve a final dot to the parent directory, even with trailing slashes.
+        if (target.EndsWith("/.")) {
+            throw TMisuseException() << "Cannot remove workload path ending in a dot component: " << path;
         }
         Cout << "Remove path " << path << "..."  << Endl;
         auto fullPath = config.Database + "/" + path.c_str();

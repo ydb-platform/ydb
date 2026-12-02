@@ -2029,7 +2029,7 @@ void TDirectBlockGroup::OnPBuffersListed(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    for (const auto& [hostIndex, metaVector]: response.Meta) {
+    for (const auto& [hostIndex, metaVector]: response.ListOk) {
         for (const auto& meta: metaVector) {
             RestoredPBuffers[meta.VChunkIndex].Meta.push_back(
                 {.PBufferKey = meta.PBufferKey,
@@ -2038,7 +2038,7 @@ void TDirectBlockGroup::OnPBuffersListed(
         }
     }
 
-    if (response.FailedHosts.Empty()) {
+    if (response.ListFailed.Empty()) {
         RestoredPBuffersPromise.SetValue();
         return;
     }
@@ -2048,7 +2048,7 @@ void TDirectBlockGroup::OnPBuffersListed(
         NKikimrServices::NBS_PARTITION,
         "%s PBuffer list failed on %s",
         LogTitle.GetWithTime().c_str(),
-        response.FailedHosts.Print().c_str());
+        response.ListFailed.Print().c_str());
 
     if (BlockedGenerationDetected) {
         return;   // the tablet generation is stale, suicide in progress
@@ -2058,7 +2058,7 @@ void TDirectBlockGroup::OnPBuffersListed(
     // failed hosts answer.
     Schedule(
         ListRetryDelay.GetDelayAndIncrease(),
-        [weakSelf = weak_from_this(), hosts = response.FailedHosts]()
+        [weakSelf = weak_from_this(), hosts = response.ListFailed]()
         {
             if (auto self = weakSelf.lock()) {
                 self->DoListPBuffers(hosts);

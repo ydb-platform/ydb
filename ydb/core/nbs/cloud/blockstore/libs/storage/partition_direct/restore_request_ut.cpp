@@ -58,9 +58,9 @@ Y_UNIT_TEST_SUITE(TRestoreRequestTest)
         }
 
         const auto& response = future.GetValue();
-        UNIT_ASSERT_VALUES_EQUAL(true, response.FailedHosts.Empty());
-        UNIT_ASSERT_VALUES_EQUAL(6, response.Meta.size());
-        for (const auto& [host, entries]: response.Meta) {
+        UNIT_ASSERT_VALUES_EQUAL(true, response.ListFailed.Empty());
+        UNIT_ASSERT_VALUES_EQUAL(6, response.ListOk.size());
+        for (const auto& [host, entries]: response.ListOk) {
             for (const auto& entry: entries) {
                 DirtyMap->RestorePBuffer(entry.PBufferKey, entry.Range, host);
             }
@@ -90,8 +90,10 @@ Y_UNIT_TEST_SUITE(TRestoreRequestTest)
 
         UNIT_ASSERT_VALUES_EQUAL(hosts.Print(), requested.Print());
         UNIT_ASSERT_VALUES_EQUAL(true, future.HasValue());
-        UNIT_ASSERT_VALUES_EQUAL(true, future.GetValue().FailedHosts.Empty());
-        UNIT_ASSERT_VALUES_EQUAL(hosts.Count(), future.GetValue().Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(true, future.GetValue().ListFailed.Empty());
+        UNIT_ASSERT_VALUES_EQUAL(
+            hosts.Count(),
+            future.GetValue().ListOk.size());
     }
 
     Y_UNIT_TEST_F(ShouldReportFailedHostAfterAllHostsAnswer, TBaseFixture)
@@ -120,8 +122,8 @@ Y_UNIT_TEST_SUITE(TRestoreRequestTest)
             promises.at(host).SetValue({});
         }
         UNIT_ASSERT_VALUES_EQUAL(true, future.HasValue());
-        UNIT_ASSERT_VALUES_EQUAL("[H0]", future.GetValue().FailedHosts.Print());
-        UNIT_ASSERT_VALUES_EQUAL(5, future.GetValue().Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL("[H0]", future.GetValue().ListFailed.Print());
+        UNIT_ASSERT_VALUES_EQUAL(5, future.GetValue().ListOk.size());
     }
 }
 

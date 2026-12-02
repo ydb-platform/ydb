@@ -88,9 +88,8 @@ struct TListPBufferResponse
 
 struct TAggregatedListPBufferResponse
 {
-    TMap<THostIndex, TListPBufferMetaVector> Meta;
-    // Hosts whose list failed. Meta has no records of them.
-    THostMask FailedHosts;
+    TMap<THostIndex, TListPBufferMetaVector> ListOk;
+    THostMask ListFailed;
 };
 
 struct TDBGDumpResponse

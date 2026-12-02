@@ -74,14 +74,14 @@ void TRestoreRequestExecutor::OnResponse(
             static_cast<ui32>(hostIndex),
             FormatError(response.Error).Quote().c_str());
 
-        Response->FailedHosts.Set(hostIndex);
+        Response->ListFailed.Set(hostIndex);
     } else {
-        Response->Meta[hostIndex] = std::move(response.Meta);
+        Response->ListOk[hostIndex] = std::move(response.Meta);
     }
 
     // A failed host does not end the list, the other hosts still answer.
     const size_t answered =
-        Response->Meta.size() + Response->FailedHosts.Count();
+        Response->ListOk.size() + Response->ListFailed.Count();
     if (answered == HostsToList.Count()) {
         Reply();
     }

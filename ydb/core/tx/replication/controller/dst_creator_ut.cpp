@@ -1520,7 +1520,6 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         TTestActorRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());
         runtime.GetAppData().PQConfig.SetTopicsAreFirstClassCitizen(!federated);
-        runtime.GetAppData().FeatureFlags.SetEnableRelativePaths(true);
 
         const auto parent = runtime.AllocateEdgeActor();
         const auto schemeCache = runtime.AllocateEdgeActor();

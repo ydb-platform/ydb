@@ -60,20 +60,29 @@ public:
         THolder<IDataShardChangeCollector> changeCollector{CreateChangeCollector(DataShard, userDb, groupProvider, txc.DB, request.GetTableId())};
 
         if (!eraseTx->HasDependencies()) {
-            // The main table still erases confirmed rows when no index keys are produced.
+            // Main table transaction. It may have no dependents at all when the
+            // expired rows don't map to any index table keys (e.g. rows with
+            // NULL vectors for a vector index), in which case it still erases
+            // all confirmed rows. It never writes rows itself.
             TDynBitMap presentRows;
             presentRows.Set(0, request.KeyColumnsSize());
 
-            if (!ExecuteErase(txc, request, presentRows, eraseTx->GetConfirmedRows(),
+            if (!ExecuteErase(txc, request, presentRows, eraseTx->GetConfirmedRows(), nullptr,
                     mvccVersion, op->GetGlobalTxId(), &userDb, &groupProvider, changeCollector.Get()))
             {
                 return EExecutionStatus::Restart;
             }
         } else {
             THashMap<ui64, TDynBitMap> presentRows;
+            THashMap<ui64, TVector<ui32>> mainRowIndexes;
             for (const auto& dependency : eraseTx->GetDependencies()) {
                 Y_ENSURE(!presentRows.contains(dependency.GetShardId()));
                 presentRows.emplace(dependency.GetShardId(), DeserializeBitMap<TDynBitMap>(dependency.GetPresentRows()));
+
+                if (dependency.MainRowIndexesSize()) {
+                    const auto& indexes = dependency.GetMainRowIndexes();
+                    mainRowIndexes.emplace(dependency.GetShardId(), TVector<ui32>(indexes.begin(), indexes.end()));
+                }
             }
 
             for (const auto& [_, readSets] : op->InReadSets()) {
@@ -83,8 +92,9 @@ public:
                     Y_ENSURE(presentRows.contains(rs.Origin));
 
                     auto confirmedRows = DeserializeBitMap<TDynBitMap>(body.GetConfirmedRows());
+                    const TVector<ui32>* rowIndexes = mainRowIndexes.FindPtr(rs.Origin);
                     if (!Execute(txc, request, eraseTx->GetWrites(), eraseTx->GetWriteColumnIds(),
-                            presentRows.at(rs.Origin), confirmedRows, mvccVersion,
+                            presentRows.at(rs.Origin), confirmedRows, rowIndexes, mvccVersion,
                             op->GetGlobalTxId(), &userDb, &groupProvider, changeCollector.Get()))
                     {
                         return EExecutionStatus::Restart;
@@ -130,14 +140,14 @@ public:
             const google::protobuf::RepeatedPtrField<NKikimrTxDataShard::TDistributedWriteRow>& writes,
             const google::protobuf::RepeatedField<ui32>& writeColumnIds,
             const TDynBitMap& presentRows, const TDynBitMap& confirmedRows,
-            const TRowVersion& mvccVersion,
+            const TVector<ui32>* mainRowIndexes, const TRowVersion& mvccVersion,
             ui64 globalTxId,
             TDataShardUserDb* userDb,
             TDataShardChangeGroupProvider* groupProvider,
             IDataShardChangeCollector* changeCollector)
     {
         if (request.KeyColumnsSize() &&
-            !ExecuteErase(txc, request, presentRows, confirmedRows, mvccVersion,
+            !ExecuteErase(txc, request, presentRows, confirmedRows, mainRowIndexes, mvccVersion,
                 globalTxId, userDb, groupProvider, changeCollector)) {
             return false;
         }
@@ -154,7 +164,7 @@ public:
 
     bool ExecuteErase(TTransactionContext& txc, const NKikimrTxDataShard::TEvEraseRowsRequest& request,
             const TDynBitMap& presentRows, const TDynBitMap& confirmedRows,
-            const TRowVersion& mvccVersion,
+            const TVector<ui32>* mainRowIndexes, const TRowVersion& mvccVersion,
             ui64 globalTxId,
             TDataShardUserDb* userDb,
             TDataShardChangeGroupProvider* groupProvider,
@@ -176,7 +186,10 @@ public:
         bool pageFault = false;
         bool commitAdded = false;
         Y_FOR_EACH_BIT(i, presentRows) {
-            if (!confirmedRows.Test(i)) {
+            const ui32 mainRow = mainRowIndexes
+                ? mainRowIndexes->at(row)
+                : static_cast<ui32>(i);
+            if (!confirmedRows.Test(mainRow)) {
                 ++row;
                 continue;
             }

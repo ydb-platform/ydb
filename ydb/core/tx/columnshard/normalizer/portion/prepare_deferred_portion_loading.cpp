@@ -1,5 +1,6 @@
 #include "prepare_deferred_portion_loading.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/tx_columnshard.pb.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
@@ -9,6 +10,8 @@
 #include <ydb/core/tx/columnshard/engines/portions/written.h>
 #include <ydb/core/tx/columnshard/engines/storage/data_stats/shard_data_stats.h>
 #include <ydb/core/tx/columnshard/tables_manager.h>
+
+#include <util/generic/size_literals.h>
 
 namespace NKikimr::NOlap::NPrepareDeferredPortionLoading {
 
@@ -157,9 +160,26 @@ void AddTasks(std::vector<INormalizerTask::TPtr>& tasks, const std::vector<TRow>
 
 std::vector<INormalizerTask::TPtr> BuildIndexTableTasks(
     const std::vector<TNameTypeInfo>& pkColumns, const std::vector<TPortionInfo::TPtr>& portions) {
+    const ui64 maxRedoBytes = AppData()->Icb->TabletControls.MaxCommitRedoMB.AtomicLoad()->Get() * 1_MB;
+    const ui64 maxBytesPerTask = maxRedoBytes * 80 / 100;
     std::vector<INormalizerTask::TPtr> tasks;
     tasks.emplace_back(std::make_shared<TTrivialNormalizerTask>(std::make_shared<TResetIndexTable>(pkColumns)));
-    AddTasks<TFillIndexTable>(tasks, portions);
+    for (size_t begin = 0; begin < portions.size();) {
+        const size_t maxCount = std::min<size_t>(RowsPerTask, portions.size() - begin);
+        size_t count = 1;
+        // The index stores only the last key, so using the full portion metadata size gives a conservative estimate.
+        ui64 estimatedBytes = portions[begin]->GetMeta().GetMetadataMemorySize();
+        for (; count < maxCount; ++count) {
+            const ui64 nextPortionBytes = portions[begin + count]->GetMeta().GetMetadataMemorySize();
+            if (estimatedBytes + nextPortionBytes > maxBytesPerTask) {
+                break;
+            }
+            estimatedBytes += nextPortionBytes;
+        }
+        std::vector<TPortionInfo::TPtr> batch(portions.begin() + begin, portions.begin() + begin + count);
+        tasks.emplace_back(std::make_shared<TTrivialNormalizerTask>(std::make_shared<TFillIndexTable>(std::move(batch))));
+        begin += count;
+    }
     return tasks;
 }
 

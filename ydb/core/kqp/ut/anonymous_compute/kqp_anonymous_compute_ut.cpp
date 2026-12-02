@@ -83,7 +83,7 @@ TString ExecuteFailing(const TRunSettings& run) {
     auto db = kikimr.GetQueryClient();
 
     auto result = db.ExecuteQuery(R"(
-            SELECT Ensure(K, K < 5, "anonymous compute failure") AS K FROM (
+            SELECT Ensure(K, K < 2, "anonymous compute failure") AS K FROM (
                 SELECT K FROM `/Root/EightShard` GROUP BY Key % 10 AS K
             );
         )", TTxControl::NoTx(), TExecuteQuerySettings().ClientTimeout(TDuration::Seconds(60))).ExtractValueSync();

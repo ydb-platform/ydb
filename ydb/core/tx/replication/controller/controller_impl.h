@@ -232,6 +232,9 @@ private:
     ui64 PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replication,
         const TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& entry);
     void StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object);
+    TSchemaObject* FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const;
+    void RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object);
+    void BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object, const TString& issue);
 
     // local transactions
     class TTxInitSchema;

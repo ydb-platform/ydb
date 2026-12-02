@@ -108,16 +108,19 @@ private:
         return false;
     }
 
-    // Initial set: as discovery. Later rounds: a late join (M11).
-    bool CanJoin(const TSchemaSyncState& state) const {
-        return !state.InitialRoundDone;
+    bool CanJoin(const TSchemaSyncState&) const {
+        return Replication->GetDesiredState() != TReplication::EState::Done;
     }
 
     void Join(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenTable& seen, const TActorContext& ctx) {
         const auto rid = Replication->GetId();
         ui64 tableTid = 0;
+        const bool late = Replication->GetSchemaSync().InitialRoundDone;
         for (const auto& entry : seen.Targets) {
             const auto tid = Self->PersistNewTarget(db, *Replication, entry);
+            if (late) {
+                Replication->MarkLateTarget(tid);
+            }
             if (entry.Kind == TReplication::ETargetKind::Table) {
                 tableTid = tid;
             }
@@ -244,6 +247,73 @@ private:
     }
 
 }; // TTxSchemaSyncRoundResult
+
+TSchemaObject* TController::FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const {
+    if (!IsSchemaSync(replication.GetConfig())) {
+        return nullptr;
+    }
+    const auto* table = target.GetKind() == TReplication::ETargetKind::IndexTable
+        ? replication.FindBaseTableTarget(target)
+        : &target;
+    return table ? replication.GetSchemaSync().FindByTargetId(table->GetId()) : nullptr;
+}
+
+void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object) {
+    const auto rid = replication.GetId();
+    auto* table = replication.FindTarget(object.TargetId);
+    if (!table) {
+        return;
+    }
+
+    TVector<ui64> targets;
+    for (auto* target : replication.GetTargets()) {
+        if (target == table || (target->GetKind() == TReplication::ETargetKind::IndexTable
+            && replication.FindBaseTableTarget(*target) == table))
+        {
+            targets.push_back(target->GetId());
+        }
+    }
+
+    for (const auto tid : targets) {
+        auto* target = replication.FindTarget(tid);
+        if (target->GetDstState() == TReplication::EDstState::Removing) {
+            continue;
+        }
+
+        const bool hasStream = target->GetStreamName() && target->GetStreamState() != TReplication::EStreamState::Removed;
+        if (target->GetDstPathId()) {
+            // Created by this replication: drop it once the stream is gone.
+            target->SetDstState(TReplication::EDstState::Removing);
+            target->SetStreamState(hasStream ? TReplication::EStreamState::Removing : TReplication::EStreamState::Removed);
+        } else if (hasStream) {
+            // No destination of ours: never drop what is at the path, only the stream.
+            target->SetStreamState(TReplication::EStreamState::Removing);
+        } else {
+            RemoveTarget(db, replication, tid);
+            continue;
+        }
+
+        db.Table<Schema::Targets>().Key(rid, tid).Update(
+            NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
+        db.Table<Schema::SrcStreams>().Key(rid, tid).Update(
+            NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()));
+    }
+}
+
+void TController::BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object, const TString& issue) {
+    object.State = ESchemaObjectState::Blocked;
+    object.Issue = issue;
+    RemoveSchemaObjectTargets(db, replication, object);
+    PersistSchemaObject(db, replication.GetId(), object);
+}
+
+void TController::StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object) {
+    RemoveSchemaObjectTargets(db, replication, object);
+    if (!object.TargetId) {
+        EraseSchemaObject(db, replication.GetId(), object.Id);
+        replication.GetSchemaSync().Objects.erase(object.Id);
+    }
+}
 
 void TController::RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxSchemaSyncRoundResult(this, ev), ctx);

@@ -147,14 +147,46 @@ public:
 
     // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
     void RebootController() {
+        RebootDestinationTablet(ControllerId);
+    }
+
+    void RebootDestinationTablet(ui64 tabletId) {
         auto& runtime = Destination.GetRuntime();
-        const auto generation = Generation();
-        ForwardToTablet(runtime, ControllerId, Destination.GetSender(), new TEvents::TEvPoisonPill());
-        for (int i = 0; i < 300 && Generation() <= generation; ++i) {
+        const auto generation = Generation(tabletId);
+        ForwardToTablet(runtime, tabletId, Destination.GetSender(), new TEvents::TEvPoisonPill());
+        for (int i = 0; i < 300 && Generation(tabletId) <= generation; ++i) {
             Sleep(TDuration::MilliSeconds(100));
         }
-        UNIT_ASSERT_GT(Generation(), generation);
-        InvalidateTabletResolverCache(runtime, ControllerId);
+        UNIT_ASSERT_GT(Generation(tabletId), generation);
+        InvalidateTabletResolverCache(runtime, tabletId);
+    }
+
+    ui64 DestinationSchemeShard() {
+        return Destination.GetPathId("/Root").OwnerId;
+    }
+
+    // Proposes an ALTER of the replication and waits for it when accepted.
+    NKikimrScheme::EStatus AlterReplication(const NKikimrSchemeOp::TReplicationDescription& alter) {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        const ui64 schemeShard = DestinationSchemeShard();
+        const ui64 txId = ++NextTxId;
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterReplication);
+        tx.SetWorkingDir("/Root");
+        *tx.MutableAlterReplication() = alter;
+        tx.MutableAlterReplication()->SetName("replication");
+
+        auto& runtime = Destination.GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, schemeShard, edge, request.Release());
+        auto result = runtime.GrabEdgeEvent<TEvSchemeShard::TEvModifySchemeTransactionResult>(edge);
+        const auto status = result->Get()->Record.GetStatus();
+        if (status == NKikimrScheme::StatusAccepted) {
+            ForwardToTablet(runtime, schemeShard, edge, new TEvSchemeShard::TEvNotifyTxCompletion(txId));
+            runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionResult>(edge);
+        }
+        return status;
     }
 
     // Runs a MiniKQL program against the controller's local database.
@@ -199,10 +231,10 @@ private:
         runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionResult>(edge);
     }
 
-    ui32 Generation() {
+    ui32 Generation(ui64 tabletId) {
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvLookup(ControllerId, 0)));
+        runtime.Send(new IEventHandle(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvLookup(tabletId, 0)));
         const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge);
         return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
     }
@@ -212,6 +244,7 @@ public:
     TEnv Destination;
     ui64 ControllerId = 0;
     TPathId ReplicationPathId;
+    ui64 NextTxId = 281474976716000;
 };
 
 }

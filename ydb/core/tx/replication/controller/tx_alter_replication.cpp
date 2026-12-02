@@ -296,6 +296,9 @@ public:
         }
 
         Replication->SetConfig(std::move(newConfig));
+        if (Replication->GetConfig().HasSchemaSync()) {
+            Result->Record.SetSchemaSyncEnabled(IsSchemaSync(Replication->GetConfig()));
+        }
 
         if (record.HasLocation()) {
             Replication->SetLocation(record.GetLocation());

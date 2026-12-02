@@ -148,6 +148,11 @@ protected:
                 schemeOp->Error = std::move(result->Error);
                 schemeOp->BytesProcessed = result->BytesRead;
                 schemeOp->RowsProcessed = result->RowsRead;
+                if (schemeOp->Success) {
+                    schemeOp->TableShardDigest = std::move(result->TableShardDigest);
+                } else {
+                    schemeOp->TableShardDigest.clear();
+                }
             } else {
                 Y_ENSURE(false, "Cannot find schema tx: " << op->GetTxId());
             }

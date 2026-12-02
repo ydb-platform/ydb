@@ -786,10 +786,21 @@ class TDataShard
             struct Error :          Column<10, NScheme::NTypeIds::String> { using Type = TString; };
             struct DataSize :       Column<11, NScheme::NTypeIds::Uint64> {}; // Bytes
             struct Rows :           Column<12, NScheme::NTypeIds::Uint64> {};
+            struct TableShardDigest : Column<13, NScheme::NTypeIds::String> {
+                using Type = TString;
+            };
 
             using TKey = TableKey<TxId>;
             using TColumns = TableColumns<TxId, Operation, Source, SourceTablet,
-                MinStep, MaxStep, PlanStep, ReadOnly, Success, Error, DataSize, Rows>;
+                MinStep,
+                MaxStep,
+                PlanStep,
+                ReadOnly,
+                Success,
+                Error,
+                DataSize,
+                Rows,
+                TableShardDigest>;
         };
 
         // Here we persist snapshots metadata to preserve it across Src datashard restarts
@@ -1728,6 +1739,10 @@ public:
     ~TDataShard();
 
     void CancelS3DirectWrite(ui64 txId);
+
+    const TS3Download* FindS3Download(ui64 txId) const {
+        return S3Downloads.Find(txId);
+    }
 
     void PrepareAndSaveOutReadSets(ui64 step,
                                    ui64 txId,

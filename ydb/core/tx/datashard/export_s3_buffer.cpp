@@ -3,6 +3,7 @@
 #include "export_data_format.h"
 #include "export_s3_buffer.h"
 #include "backup_restore_traits.h"
+#include "backup_table_digest.h"
 #include "export_s3.h"
 #include "type_serialization.h"
 
@@ -112,6 +113,8 @@ private:
     const ui64 RowsLimit;
     const ui64 MinBytes;
     const ui64 MaxBytes;
+    const bool ComputeTableShardDigest;
+    std::unique_ptr<NTableDigest::TAccumulator> TableShardDigest;
     std::unique_ptr<IExportDataFormat> DataFormat;
 
 protected:
@@ -134,6 +137,7 @@ TS3Buffer::TS3Buffer(TS3ExportBufferSettings&& settings, std::unique_ptr<IExport
     , RowsLimit(settings.MaxRows)
     , MinBytes(settings.MinBytes)
     , MaxBytes(settings.MaxBytes)
+    , ComputeTableShardDigest(settings.ComputeTableShardDigest)
     , DataFormat(std::move(dataFormat))
     , ChecksumCreator(GenChecksumCreator(settings.ChecksumSettings))
     , Checksum(ChecksumCreator())
@@ -176,10 +180,24 @@ TZStdCompressionProcessor* TS3Buffer::CreateCompression(const TMaybe<TS3ExportBu
 
 void TS3Buffer::ColumnsOrder(const TVector<ui32>& tags) {
     Y_ENSURE(DataFormat->ColumnsOrder(tags), DataFormat->GetError());
+    if (ComputeTableShardDigest) {
+        TVector<NTableDigest::TColumn> columns;
+        columns.reserve(tags.size());
+        for (ui32 tag : tags) {
+            const auto& column = Columns.at(tag);
+            columns.push_back({ column.Name, column.Type, !column.NotNull,
+                  IsExcludedFromBackupDigest(column.Name) });
+        }
+        TableShardDigest = std::make_unique<NTableDigest::TAccumulator>(std::move(columns));
+    }
 }
 
 bool TS3Buffer::Collect(const NTable::IScan::TRow& row) {
     ErrorString.clear();
+
+    if (TableShardDigest) {
+        TableShardDigest->AddRow(*row);
+    }
 
     const size_t beforeSize = Buffer.Size();
     TBufferOutput out(Buffer);
@@ -258,11 +276,14 @@ IEventBase* TS3Buffer::PrepareEvent(bool last, NExportScan::IBuffer::TStats& sta
 
     stats.BytesSent = buffer->Size();
 
-    if (Checksum && last) {
-        return new TEvExportScan::TEvBuffer<TBuffer>(std::move(*buffer), last, Checksum->Finalize());
-    } else {
-        return new TEvExportScan::TEvBuffer<TBuffer>(std::move(*buffer), last);
+    auto event = MakeHolder<TEvExportScan::TEvBuffer<TBuffer>>(std::move(*buffer), last);
+    if (last && Checksum) {
+        event->Checksum = Checksum->Finalize();
     }
+    if (last && TableShardDigest) {
+        event->TableShardDigest = TableShardDigest->GetState().Serialize();
+    }
+    return event.Release();
 }
 
 void TS3Buffer::Clear() {
@@ -436,6 +457,7 @@ IExport::IBuffer* TS3Export::CreateBuffer() const {
         : Task.GetFSSettings().GetLimits().GetMinWriteBatchSize();
 
     TS3ExportBufferSettings bufferSettings;
+    bufferSettings.ComputeTableShardDigest = Task.GetComputeTableChecksum();
     bufferSettings
         .WithColumns(Columns)
         .WithMaxRows(maxRows)

@@ -144,6 +144,7 @@ class TExportScan: private NActors::TActorWithExceptionHandler<NActors::IActorCa
 
         Success = ev->Get()->Success;
         Error = ev->Get()->Error;
+        TableShardDigest = std::move(ev->Get()->TableShardDigest);
         Driver->Touch(EScan::Final);
     }
 
@@ -231,7 +232,9 @@ public:
         }
 
         PassAway();
-        return new TExportScanProduct(outcome, Error, Stats->BytesRead, Stats->Rows);
+        auto result = MakeHolder<TExportScanProduct>(outcome, Error, Stats->BytesRead, Stats->Rows);
+        result->TableShardDigest = std::move(TableShardDigest);
+        return result.Release();
     }
 
     bool OnUnhandledException(const std::exception& exc) override {
@@ -273,6 +276,7 @@ private:
     TBitMap<EStateBits::ES_COUNT> State;
     bool Success;
     TString Error;
+    TString TableShardDigest;
 
 }; // TExportScan
 

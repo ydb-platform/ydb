@@ -480,6 +480,9 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         MultiPart = MultiPart || !Last;
         ev->Get()->Buffer.AsString(Buffer);
         DataChecksum = std::move(ev->Get()->Checksum);
+        if (Last) {
+            TableShardDigest = std::move(ev->Get()->TableShardDigest);
+        }
 
         UploadData();
     }
@@ -567,6 +570,11 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
                     return UploadData();
 
                 case TS3Upload::EStatus::Complete: {
+                    TableShardDigest = std::move(ev->Get()->TableShardDigest);
+                    if (ComputeTableShardDigest && TableShardDigest.empty()) {
+                        Error = "Completed multipart upload has no table digest";
+                        return PassAway();
+                    }
                     CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
                     Parts = std::move(upload->Parts);
 
@@ -843,8 +851,10 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             PassAway();
         } else {
             if (success) {
-                this->Send(DataShard, new TEvDataShard::TEvChangeS3UploadStatus(this->SelfId(), TxId,
-                    TS3Upload::EStatus::Complete, std::move(Parts)));
+                auto event = MakeHolder<TEvDataShard::TEvChangeS3UploadStatus>(
+                    this->SelfId(), TxId, TS3Upload::EStatus::Complete, std::move(Parts));
+                event->TableShardDigest = TableShardDigest;
+                this->Send(DataShard, std::move(event));
             } else {
                 this->Send(DataShard, new TEvDataShard::TEvChangeS3UploadStatus(this->SelfId(), TxId,
                     TS3Upload::EStatus::Abort, *Error));
@@ -859,7 +869,12 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         }
 
         if (Scanner) {
-            this->Send(Scanner, new TEvExportScan::TEvFinish(Error.Empty(), Error.GetOrElse(TString())));
+            auto event =
+                MakeHolder<TEvExportScan::TEvFinish>(Error.Empty(), Error.GetOrElse(TString()));
+            if (ComputeTableShardDigest && Error.Empty()) {
+                event->TableShardDigest = std::move(TableShardDigest);
+            }
+            this->Send(Scanner, std::move(event));
         }
 
         this->Send(Client, new TEvents::TEvPoisonPill());
@@ -910,6 +925,7 @@ public:
         , Scheme(std::move(scheme))
         , Changefeeds(std::move(changefeeds))
         , Metadata(std::move(metadata))
+        , ComputeTableShardDigest(task.GetComputeTableChecksum())
         , Permissions(std::move(permissions))
         , Retries(task.GetNumberOfRetries())
         , Attempt(0)
@@ -1065,6 +1081,8 @@ private:
     const TMaybe<Ydb::Table::CreateTableRequest> Scheme;
     const TVector<TChangefeedExportDescriptions> Changefeeds;
     const TString Metadata;
+    const bool ComputeTableShardDigest;
+    TString TableShardDigest;
     const TMaybe<Ydb::Scheme::ModifyPermissionsRequest> Permissions;
 
     const ui32 Retries;
@@ -1140,6 +1158,7 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
     metadata.SetVersion(Task.GetEnableChecksums() ? 1 : 0);
     metadata.SetEnablePermissions(Task.GetEnablePermissions());
     metadata.SetSourceDatabase(Task.GetSourceDatabase());
+    metadata.SetTableChecksumEnabled(Task.GetComputeTableChecksum());
 
     TVector<TChangefeedExportDescriptions> changefeeds;
     // Computed by the SchemeShard against the snapshot the export copied, and recorded whether

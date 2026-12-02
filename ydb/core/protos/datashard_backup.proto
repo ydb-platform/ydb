@@ -31,6 +31,9 @@ message TS3DownloadState {
         optional bool ChecksumComplete = 3;
     }
     optional TParquet Parquet = 2;
+
+    // Digest of the rows covered by this committed resume position.
+    optional bytes TableShardDigest = 4;
 }
 
 message TChangeMetadata {

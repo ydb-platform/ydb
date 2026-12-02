@@ -1,4 +1,5 @@
 #include "datashard_txs.h"
+#include "datashard_active_transaction.h"
 
 namespace NKikimr {
 namespace NDataShard {
@@ -18,6 +19,11 @@ bool TDataShard::TTxGetS3Upload::Execute(TTransactionContext& txc, const TActorC
 
     if (const auto* upload = Self->S3Uploads.Find(Ev->Get()->TxId)) {
         Reply.Reset(new TEvDataShard::TEvS3Upload(*upload));
+        if (upload->Status == TS3Upload::EStatus::Complete) {
+            if (const auto* op = Self->FindSchemaTx(Ev->Get()->TxId)) {
+                Reply->TableShardDigest = op->TableShardDigest;
+            }
+        }
     } else {
         Reply.Reset(new TEvDataShard::TEvS3Upload);
     }
@@ -67,6 +73,19 @@ bool TDataShard::TTxChangeS3UploadStatus::Execute(TTransactionContext& txc, cons
     auto& msg = *Ev->Get();
     const auto& upload = Self->S3Uploads.ChangeStatus(txc.DB, msg.TxId, msg.Status, std::move(msg.Error), std::move(msg.Parts));
     Reply.Reset(new TEvDataShard::TEvS3Upload(upload));
+    if (auto* op = Self->FindSchemaTx(msg.TxId); op && !op->Done) {
+        NIceDb::TNiceDb db(txc.DB);
+        auto row = db.Table<Schema::SchemaOperations>().Key(msg.TxId);
+        if (msg.Status == TS3Upload::EStatus::Complete && msg.TableShardDigest) {
+            op->TableShardDigest = std::move(msg.TableShardDigest);
+            row.Update<Schema::SchemaOperations::TableShardDigest>(op->TableShardDigest);
+            Reply->TableShardDigest = op->TableShardDigest;
+        } else if (op->TableShardDigest) {
+            // An abandoned upload must not leave a digest for its replacement
+            op->TableShardDigest.clear();
+            row.UpdateToNull<Schema::SchemaOperations::TableShardDigest>();
+        }
+    }
 
     return true;
 }

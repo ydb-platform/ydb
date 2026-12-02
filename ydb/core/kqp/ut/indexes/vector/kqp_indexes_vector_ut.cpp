@@ -2156,6 +2156,41 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         TestTtlNotAllowedAlterIndexTtl(kikimr.GetQueryClient(), VectorTtlNotAllowedConfig);
     }
 
+    Y_UNIT_TEST(TtlWithVectorIndex) {
+        NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableVectorIndexTtl(true);
+        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false).SetFeatureFlags(featureFlags)};
+        auto db = kikimr.GetQueryClient();
+
+        auto expectSuccess = [&](const std::string& query) {
+            auto result = db.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        expectSuccess(R"(
+            CREATE TABLE TestTable (
+                Key Uint64,
+                Text String,
+                Stamp Timestamp,
+                INDEX vector_idx GLOBAL USING vector_kmeans_tree ON (Text)
+                    WITH (similarity=cosine, vector_type="uint8", vector_dimension=2, levels=2, clusters=2),
+                PRIMARY KEY (Key)
+            ) WITH (TTL = Interval("PT1H") ON Stamp);
+        )");
+
+        expectSuccess(R"(ALTER TABLE TestTable SET (TTL = Interval("PT2H") ON Stamp);)");
+
+        expectSuccess(R"(ALTER TABLE TestTable DROP INDEX vector_idx;)");
+
+        expectSuccess(R"(
+            ALTER TABLE TestTable ADD INDEX vector_idx2
+                GLOBAL USING vector_kmeans_tree ON (Text)
+                    WITH (similarity=cosine, vector_type="uint8", vector_dimension=2, levels=2, clusters=2);
+        )");
+
+        expectSuccess(R"(ALTER TABLE TestTable DROP INDEX vector_idx2;)");
+    }
+
     Y_UNIT_TEST_TWIN(RoundingNoEmptyClusters, Partitioned) {
         NSchemeShard::gVectorIndexSeed = 1337;
         NKikimrConfig::TFeatureFlags featureFlags;

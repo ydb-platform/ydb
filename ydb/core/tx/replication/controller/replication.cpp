@@ -768,6 +768,17 @@ bool TReplication::IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId)
         && Impl->SchemaPollerRevision == Impl->CredentialsRevision;
 }
 
+bool TReplication::DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId) {
+    if (!actorId || actorId != Impl->SchemaPoller || roundId != Impl->SchemaRoundId
+        || Impl->SchemaPollerRevision == Impl->CredentialsRevision)
+    {
+        return false;
+    }
+    Impl->SchemaPoller = {};
+    Impl->SchemaRoundRequested = true;
+    return true;
+}
+
 void TReplication::FinishSchemaRound(TInstant now, bool success) {
     Impl->SchemaPoller = {};
     const auto interval = Impl->SchemaPollInterval();

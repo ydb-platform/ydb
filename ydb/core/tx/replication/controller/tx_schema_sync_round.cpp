@@ -36,7 +36,9 @@ public:
 
         if (!Replication->IsExpectedSchemaPoller(Ev->Sender, result.RoundId)) {
             YDB_LOG_DEBUG_CTX(ctx, "Ignore obsolete schema poller", {"rid", rid}, {"round", result.RoundId});
-            Replication.Reset();
+            if (!Replication->DropStaleSchemaPoller(Ev->Sender, result.RoundId)) {
+                Replication.Reset();
+            }
             return true;
         }
 

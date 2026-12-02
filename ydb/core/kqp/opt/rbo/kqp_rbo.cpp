@@ -236,6 +236,10 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
 }
 
 TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& rboCtx) {
+    // TODO(anely-d): remove the test hook once RBO builds and restores real pre-CBO snapshots.
+    if (NTesting::RboCacheHook && rboCtx.KqpCtx.OptimizerInput.EnableSnapshots) {
+        (*NTesting::RboCacheHook)(rboCtx);
+    }
     bool needToLog = NYql::NLog::YqlLogger().NeedToLog(NYql::NLog::EComponent::CoreDq, NYql::NLog::ELevel::TRACE);
     auto& ctx = rboCtx.ExprCtx;
     auto* trace = rboCtx.GetCompileTrace();

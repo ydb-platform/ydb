@@ -981,16 +981,16 @@ public:
         parent->PartitionStreams[1] = stream;
         EXPECT_CALL(*factory, OnCreateProcessor(1));
         manager.StartPartitionSession({.PartitionSessionId = 1, .Location = {0, 1}});
-        auto responses = std::make_shared<TLockFreeQueue<TDirectReadResponseEnvelope>>();
+        auto responses = std::make_shared<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>();
         callbacks->OnDirectReadDone(responses);
         Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
         response.set_partition_session_id(1);
         response.mutable_partition_data()->set_partition_session_id(1);
         response.set_direct_read_id(1);
-        responses->Enqueue(TDirectReadResponseEnvelope{response, std::nullopt});
+        responses->Enqueue(response);
         callbacks->OnDirectReadDone(responses);
         response.set_direct_read_id(2);
-        responses->Enqueue(TDirectReadResponseEnvelope{std::move(response), std::nullopt});
+        responses->Enqueue(std::move(response));
         if (failure == EFailure::Connect) {
             factory->FailCreation(EStatus::UNAVAILABLE, {}, true);
         } else {

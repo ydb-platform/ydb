@@ -26,28 +26,30 @@ public:
         Ok, LookupError, DecompressionError, Count,
     };
 
-    TReaderDecompressionMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels topicLabels);
+    TReaderDecompressionMetrics(NMetrics::IMetricRegistry& registry, const NMetrics::TLabels& topicLabels);
     using TClock = std::chrono::steady_clock;
 
-    class TWorkerScope {
+    class TNoPublishScope {
     public:
-        TWorkerScope() noexcept { ++ActiveWorkers; }
-        ~TWorkerScope() { --ActiveWorkers; }
-        TWorkerScope(const TWorkerScope&) = delete;
-        TWorkerScope& operator=(const TWorkerScope&) = delete;
+        TNoPublishScope() noexcept { ++ActiveScopes; }
+        ~TNoPublishScope() { --ActiveScopes; }
+        TNoPublishScope(const TNoPublishScope&) = delete;
+        TNoPublishScope& operator=(const TNoPublishScope&) = delete;
 
     private:
         friend class TReaderDecompressionMetrics;
-        inline static thread_local unsigned ActiveWorkers = 0;
+        inline static thread_local unsigned ActiveScopes = 0;
     };
     static std::optional<ECodecKind> ClassifyCodec(int codec) noexcept;
 
     // Queue observations under Reader locks and publish them after leaving the Reader.
     void QueueCompression(ECodecKind codec, EOutcome outcome, double elapsed) noexcept;
     void QueueProcessing(ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept;
-    void Flush() noexcept;
 
 private:
+    friend class TReaderMetrics;
+    void Flush() noexcept;
+
     enum class EHistogram : std::uint8_t { Compression, Processing };
     struct TSample {
         double Elapsed;
@@ -73,8 +75,8 @@ private:
     void Record(EHistogram type, ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept;
     static void RecordSample(NMetrics::IHistogram& instrument, TSample sample) noexcept;
 
-    const std::shared_ptr<NMetrics::IMetricRegistry> Registry_;
-    const NMetrics::TLabels TopicLabels_;
+    NMetrics::IMetricRegistry& Registry_;
+    const NMetrics::TLabels& TopicLabels_;
     std::mutex Lock_;
     std::map<TKey, TSeries> Series_;
 };
@@ -102,6 +104,9 @@ public:
     };
 
     class TTopic {
+        const std::shared_ptr<NMetrics::IMetricRegistry> Registry;
+        const NMetrics::TLabels Labels;
+
     public:
         TCounter ReceivedMessages;
         TCounter DeliveredMessages;
@@ -117,8 +122,6 @@ public:
         TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
         void RegisterCounters();
 
-        std::shared_ptr<NMetrics::IMetricRegistry> Registry;
-        NMetrics::TLabels Labels;
         enum class ERegistration : std::uint8_t { New, Registering, Ready };
         std::atomic<ERegistration> Registration{ERegistration::New};
     };
@@ -134,7 +137,7 @@ public:
 
     std::shared_ptr<TTopic> GetTopic(const std::string& path);
 
-    void Flush(bool publishDurations = false);
+    void Flush();
 
 private:
     std::shared_ptr<NMetrics::IMetricRegistry> Registry;

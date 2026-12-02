@@ -10,6 +10,8 @@
 #include <util/thread/lfqueue.h>
 
 #include <chrono>
+#include <optional>
+#include <variant>
 
 
 namespace NYdb::inline Dev::NTopic {
@@ -31,6 +33,7 @@ using TDirectReadId = std::int64_t;
 
 using TDirectReadServerMessage = Ydb::Topic::StreamDirectReadMessage::FromServer;
 using TDirectReadClientMessage = Ydb::Topic::StreamDirectReadMessage::FromClient;
+using TDirectReadResponse = Ydb::Topic::StreamDirectReadMessage::DirectReadResponse;
 using IDirectReadProcessorFactory = ISessionConnectionProcessorFactory<TDirectReadClientMessage, TDirectReadServerMessage>;
 using IDirectReadProcessorFactoryPtr = std::shared_ptr<IDirectReadProcessorFactory>;
 using IDirectReadProcessor = IDirectReadProcessorFactory::IProcessor;
@@ -39,16 +42,22 @@ class TDirectReadSession;
 using TDirectReadSessionContextPtr = std::shared_ptr<TCallbackContext<TDirectReadSession>>;
 
 struct TDirectReadResponseEnvelope {
-    Ydb::Topic::StreamDirectReadMessage::DirectReadResponse Response;
+    TDirectReadResponse Response;
     std::optional<std::chrono::steady_clock::time_point> ReceivedAt;
 };
+
+using TDirectReadResponses = std::variant<
+    std::shared_ptr<TLockFreeQueue<TDirectReadResponse>>,
+    std::shared_ptr<TLockFreeQueue<TDirectReadResponseEnvelope>>>;
+
+bool DequeueDirectReadResponse(const TDirectReadResponses& responses, TDirectReadResponse& response,
+                               std::optional<std::chrono::steady_clock::time_point>& receivedAt);
 
 struct IDirectReadSessionControlCallbacks {
     using TPtr = std::shared_ptr<IDirectReadSessionControlCallbacks>;
 
     virtual ~IDirectReadSessionControlCallbacks() {}
-    // virtual void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&) {}
-    virtual void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<TDirectReadResponseEnvelope>>) {}
+    virtual void OnDirectReadDone(const TDirectReadResponses&) {}
     virtual void AbortSession(TSessionClosedEvent&&) {}
     virtual void ScheduleCallback(TDuration, std::function<void()>) {}
     virtual void ScheduleCallback(TDuration, std::function<void()>, TDeferredActions<false>&) {}
@@ -60,8 +69,7 @@ class TDirectReadSessionControlCallbacks : public IDirectReadSessionControlCallb
 public:
 
     TDirectReadSessionControlCallbacks(TSingleClusterReadSessionContextPtr contextPtr);
-    // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response, TDeferredActions<false>&) override;
-    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<TDirectReadResponseEnvelope>>) override;
+    void OnDirectReadDone(const TDirectReadResponses&) override;
     void AbortSession(TSessionClosedEvent&& closeEvent) override;
     void ScheduleCallback(TDuration delay, std::function<void()> callback) override;
     void ScheduleCallback(TDuration delay, std::function<void()> callback, TDeferredActions<false>&) override;
@@ -117,7 +125,8 @@ public:
         IDirectReadSessionControlCallbacks::TPtr,
         NYdbGrpc::IQueueClientContextPtr,
         const IDirectReadProcessorFactoryPtr,
-        TLog
+        TLog,
+        bool measureProcessing = false
     );
 
     void Start();
@@ -209,7 +218,8 @@ private:
     const IDirectReadProcessorFactoryPtr ProcessorFactory;
     const TNodeId NodeId;
 
-    std::shared_ptr<TLockFreeQueue<TDirectReadResponseEnvelope>> IncomingMessagesForControlSession;
+    const bool MeasureProcessing;
+    const TDirectReadResponses IncomingMessagesForControlSession;
 
     IDirectReadSessionControlCallbacks::TPtr ControlCallbacks;
     IDirectReadProcessor::TPtr Processor;
@@ -236,7 +246,8 @@ public:
         IDirectReadSessionControlCallbacks::TPtr,
         NYdbGrpc::IQueueClientContextPtr,
         IDirectReadProcessorFactoryPtr,
-        TLog
+        TLog,
+        bool measureProcessing = false
     );
 
     ~TDirectReadSessionManager();
@@ -265,6 +276,7 @@ private:
     const TReadSessionId ServerSessionId;
     const NYdbGrpc::IQueueClientContextPtr ClientContext;
     const IDirectReadProcessorFactoryPtr ProcessorFactory;
+    const bool MeasureProcessing;
 
     IDirectReadSessionControlCallbacks::TPtr ControlCallbacks;
     TNodeSessionsMap NodeSessions;

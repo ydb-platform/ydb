@@ -100,18 +100,33 @@ TDirectReadSessionControlCallbacks::TDirectReadSessionControlCallbacks(TSingleCl
     : SingleClusterReadSessionContextPtr(contextPtr)
     {}
 
-void TDirectReadSessionControlCallbacks::OnDirectReadDone(
-    std::shared_ptr<TLockFreeQueue<TDirectReadResponseEnvelope>> responses
-    // Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
-    // TDeferredActions<false>& deferred
-) {
+bool DequeueDirectReadResponse(const TDirectReadResponses& responses, TDirectReadResponse& response,
+                               std::optional<std::chrono::steady_clock::time_point>& receivedAt)
+{
+    if (const auto* measured = std::get_if<1>(&responses)) {
+        TDirectReadResponseEnvelope envelope;
+        if (!(*measured)->Dequeue(&envelope)) {
+            return false;
+        }
+        response = std::move(envelope.Response);
+        receivedAt = envelope.ReceivedAt;
+        return true;
+    }
+    return std::get<0>(responses)->Dequeue(&response);
+}
+
+void TDirectReadSessionControlCallbacks::OnDirectReadDone(const TDirectReadResponses& responses) {
     std::shared_ptr<TReaderMetrics> readerMetrics;
     if (auto s = SingleClusterReadSessionContextPtr->LockShared()) {
+        std::optional<TReaderDecompressionMetrics::TNoPublishScope> noPublish;
+        if (s->GetReaderMetrics()) {
+            noPublish.emplace();
+        }
         s->OnDirectReadDone(responses);
         readerMetrics = s->GetReaderMetrics();
     }
     if (readerMetrics) {
-        readerMetrics->Flush(!SingleClusterReadSessionContextPtr->IsBorrowedByCurrentThread());
+        readerMetrics->Flush();
     }
 }
 
@@ -161,12 +176,14 @@ TDirectReadSessionManager::TDirectReadSessionManager(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log
+    TLog log,
+    bool measureProcessing
 )
     : ReadSessionSettings(settings)
     , ServerSessionId(std::move(serverSessionId))
     , ClientContext(clientContext)
     , ProcessorFactory(processorFactory)
+    , MeasureProcessing(measureProcessing)
     , ControlCallbacks(controlCallbacks)
     , Log(log)
     {}
@@ -187,7 +204,8 @@ TDirectReadSessionContextPtr TDirectReadSessionManager::CreateDirectReadSession(
         ControlCallbacks,
         ClientContext->CreateContext(),
         ProcessorFactory,
-        Log);
+        Log,
+        MeasureProcessing);
 }
 
 void TDirectReadSessionManager::Close() {
@@ -334,14 +352,18 @@ TDirectReadSession::TDirectReadSession(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log
+    TLog log,
+    bool measureProcessing
 )
     : ClientContext(clientContext)
     , ReadSessionSettings(settings)
     , ServerSessionId(std::move(serverSessionId))
     , ProcessorFactory(processorFactory)
     , NodeId(nodeId)
-    , IncomingMessagesForControlSession(std::make_shared<TLockFreeQueue<TDirectReadResponseEnvelope>>())
+    , MeasureProcessing(measureProcessing)
+    , IncomingMessagesForControlSession(measureProcessing
+        ? TDirectReadResponses(std::make_shared<TLockFreeQueue<TDirectReadResponseEnvelope>>())
+        : TDirectReadResponses(std::make_shared<TLockFreeQueue<TDirectReadResponse>>()))
     , ControlCallbacks(controlCallbacks)
     , State(EState::CREATED)
     , Log(log)
@@ -787,9 +809,11 @@ void TDirectReadSession::OnReadDoneImpl(
 
     ++partitionSession.NextDirectReadId;
 
-    IncomingMessagesForControlSession->Enqueue(TDirectReadResponseEnvelope{std::move(response), receivedAt});
-
-    // ControlCallbacks->OnDirectReadDone(std::move(response), deferred);
+    if (MeasureProcessing) {
+        std::get<1>(IncomingMessagesForControlSession)->Enqueue(TDirectReadResponseEnvelope{std::move(response), receivedAt});
+    } else {
+        std::get<0>(IncomingMessagesForControlSession)->Enqueue(std::move(response));
+    }
 
     // If here we get a DirectReadResponse(direct_read_id) and after that the control session receives
     // a StopPartitionSession command with the same direct_read_id, we need to stop it from the control session.
@@ -827,7 +851,7 @@ void TDirectReadSession::ReadFromProcessorImpl(TDeferredActions<false>& deferred
                          serverMessage = ServerMessage,
                          connectionGeneration = ConnectionGeneration,
                          processor = Processor,
-                         measureProcessing = ReadSessionSettings.Decompress_ && !ReadSessionSettings.ReaderName_.empty()](
+                         measureProcessing = MeasureProcessing](
                             NYdbGrpc::TGrpcStatus&& grpcStatus) {
             std::optional<std::chrono::steady_clock::time_point> receivedAt;
             if (measureProcessing && grpcStatus.Ok() && serverMessage->has_direct_read_response()) {

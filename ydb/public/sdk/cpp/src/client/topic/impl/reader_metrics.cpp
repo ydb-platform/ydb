@@ -13,9 +13,9 @@ namespace NYdb::inline Dev::NTopic {
 namespace NObs = NObservability;
 
 TReaderDecompressionMetrics::TReaderDecompressionMetrics(
-    std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels topicLabels)
-    : Registry_(std::move(registry))
-    , TopicLabels_(std::move(topicLabels))
+    NMetrics::IMetricRegistry& registry, const NMetrics::TLabels& topicLabels)
+    : Registry_(registry)
+    , TopicLabels_(topicLabels)
 {
 }
 
@@ -56,7 +56,7 @@ std::shared_ptr<NMetrics::IHistogram> TReaderDecompressionMetrics::MakeHistogram
         const bool compression = type == EHistogram::Compression;
         // Use the provider's configured buckets. Registration may happen after
         // the meter provider has been shared with other threads.
-        return Registry_->Histogram(
+        return Registry_.Histogram(
             std::string(compression ? NObservability::MetricName::kTopicReaderCompressionDuration
                                     : NObservability::MetricName::kTopicReaderMessageProcessingDuration),
             {},
@@ -107,6 +107,10 @@ void TReaderDecompressionMetrics::Record(
         if (registerSeries) {
             histogram = MakeHistogram(type, codec, outcome);
             std::lock_guard guard(Lock_);
+            if (!histogram) {
+                Series_.erase(key);
+                return;
+            }
             auto& series = Series_.at(key);
             series.Instrument = histogram;
             series.Registering = false;
@@ -146,9 +150,7 @@ void TReaderDecompressionMetrics::Queue(TObservation observation) noexcept {
 }
 
 void TReaderDecompressionMetrics::Flush() noexcept {
-    // Inline executors can complete work recursively, including inside the
-    // accounting of another worker. A reentrant backend can close the Reader.
-    if (TWorkerScope::ActiveWorkers) {
+    if (TNoPublishScope::ActiveScopes) {
         return;
     }
     std::vector<TObservation> observations;
@@ -163,9 +165,9 @@ void TReaderDecompressionMetrics::Flush() noexcept {
 }
 
 TReaderMetrics::TTopic::TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
-    : Durations(registry, labels)
-    , Registry(std::move(registry))
+    : Registry(std::move(registry))
     , Labels(std::move(labels))
+    , Durations(*Registry, Labels)
 {
 }
 
@@ -193,6 +195,7 @@ void TReaderMetrics::TTopic::Flush() {
             }
         }
     }
+    Durations.Flush();
 }
 
 void TReaderMetrics::TTopic::RegisterCounters() {
@@ -252,7 +255,7 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
     return topic;
 }
 
-void TReaderMetrics::Flush(bool publishDurations) {
+void TReaderMetrics::Flush() {
     std::vector<std::shared_ptr<TTopic>> topics;
     {
         std::lock_guard guard(Lock);
@@ -263,9 +266,6 @@ void TReaderMetrics::Flush(bool publishDurations) {
     }
     for (const auto& topic : topics) {
         topic->Flush();
-        if (publishDurations) {
-            topic->Durations.Flush();
-        }
     }
 }
 

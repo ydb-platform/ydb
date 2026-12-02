@@ -400,7 +400,8 @@ public:
     void SetTabletInfo(TTabletStorageInfo* tabletInfo);
     void Clear();
     void PersistState(ISimpleDb& db);
-    bool DiskQuotaExceeded = false;
+    bool GetDiskQuotaExceeded() const { return StoredState.DiskQuotaExceeded; }
+    void SetDiskQuotaExceeded(bool exceeded) { StoredState.DiskQuotaExceeded = exceeded; }
 
     void FillStorageUsageReport(NKikimrKeyValue::StorageUsageReport& report, const THashMap<TString, TString>& poolKindsByName);
     void SetupTabletCounters(TAutoPtr<TTabletCountersBase> counters);

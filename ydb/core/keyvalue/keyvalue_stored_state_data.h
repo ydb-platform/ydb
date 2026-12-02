@@ -1,6 +1,7 @@
 #pragma once
 #include "defs.h"
 #include "keyvalue_data_header.h"
+#include <util/generic/strbuf.h>
 #include <util/system/unaligned_mem.h>
 
 namespace NKikimr {
@@ -16,6 +17,7 @@ struct TKeyValueStoredStateData {
     ui64 CollectStep;
     ui64 ChannelGeneration;
     ui64 ChannelStep;
+    ui8 DiskQuotaExceeded;
 
     ui64 GetVersion() const {
         return ReadUnaligned<ui64>(&Version);
@@ -56,6 +58,7 @@ struct TKeyValueStoredStateData {
 
     TKeyValueStoredStateData();
     void Clear();
+    void Load(TStringBuf value);
     void UpdateChecksum();
     bool CheckChecksum() const;
 };

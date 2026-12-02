@@ -182,7 +182,6 @@ void TKeyValueState::Clear() {
     IsCollectEventSent = false;
     ChannelDataUsage.fill(0);
     StorageUsageRound = 0;
-    DiskQuotaExceeded = false;
     UsedChannels.reset();
 
     TabletId = 0;
@@ -205,7 +204,7 @@ void TKeyValueState::Clear() {
 }
 
 void TKeyValueState::PersistState(ISimpleDb& db) {
-    THelpers::DbUpdateState(StoredState, DiskQuotaExceeded, db);
+    THelpers::DbUpdateState(StoredState, db);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -625,17 +624,7 @@ void TKeyValueState::Load(const TString &key, const TString& value) {
             Y_ABORT_UNLESS(!IsStatePresent);
             IsStatePresent = true;
             Y_ABORT_UNLESS(arbitraryPart.size() == 0);
-            Y_ABORT_UNLESS(value.size() >= sizeof(TKeyValueStoredStateData));
-            const TKeyValueStoredStateData *data = (const TKeyValueStoredStateData *) value.data();
-            Y_ABORT_UNLESS(data->CheckChecksum());
-            Y_ABORT_UNLESS(data->DataHeader.ItemType == EIT_STATE);
-            StoredState = *data;
-            if (value.size() > sizeof(TKeyValueStoredStateData)) {
-                const ui8 exceeded = value[sizeof(TKeyValueStoredStateData)];
-                Y_ABORT_UNLESS(exceeded <= 1);
-                DiskQuotaExceeded = exceeded != 0;
-            }
-
+            StoredState.Load(value);
             break;
         }
         case EIT_VACUUM_GENERATION: {
@@ -3612,7 +3601,7 @@ bool TKeyValueState::PrepareExecuteTransactionRequest(const TActorContext &ctx,
         return false;
     }
 
-    if (DiskQuotaExceeded && AnyOf(request.commands(), [](const auto& cmd) { return !cmd.has_delete_range(); })) {
+    if (GetDiskQuotaExceeded() && AnyOf(request.commands(), [](const auto& cmd) { return !cmd.has_delete_range(); })) {
         const TString message = "Database disk quota exceeded";
         const auto issue = NYql::YqlIssue({}, NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED, message);
         NYql::IssueToMessage(issue, intermediate->ExecuteTransactionResponse.add_issues());
@@ -4080,7 +4069,7 @@ bool TKeyValueState::PrepareIntermediate(TEvKeyValue::TEvRequest::TPtr &ev, THol
         return false;
     }
 
-    if (DiskQuotaExceeded && (request.CmdWriteSize() || request.CmdPatchSize() || request.CmdRenameSize()
+    if (GetDiskQuotaExceeded() && (request.CmdWriteSize() || request.CmdPatchSize() || request.CmdRenameSize()
             || request.CmdCopyRangeSize() || request.CmdConcatSize())) {
         ReplyError(ctx, "Database disk quota exceeded", NMsgBusProxy::MSTATUS_REJECTED,
             NKikimrKeyValue::Statuses::RSTATUS_DISK_QUOTA_EXCEEDED, intermediate);

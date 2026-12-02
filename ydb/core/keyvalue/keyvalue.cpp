@@ -55,8 +55,8 @@ void TKeyValueFlat::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& e
     }
 
     const bool exceeded = domain.GetDomainState().GetDiskQuotaExceeded();
-    if (State.DiskQuotaExceeded != exceeded) {
-        State.DiskQuotaExceeded = exceeded;
+    if (State.GetDiskQuotaExceeded() != exceeded) {
+        State.SetDiskQuotaExceeded(exceeded);
         Execute(new TTxPersistDiskQuota(this), ActorContext());
     }
 

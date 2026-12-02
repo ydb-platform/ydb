@@ -2542,28 +2542,34 @@ Y_UNIT_TEST(TestDiskQuotaStateSerialization) {
         }
     } db;
 
+    // Legacy EIT_STATE: type 5, XOR checksum 0xb6, followed by six native-endian ui64s.
+    const ui64 legacyFields[] = {1, 123, 456, 0, 0, 0};
+    TString legacyValue("\x05\xb6", 2);
+    legacyValue.append(reinterpret_cast<const char*>(legacyFields), sizeof(legacyFields));
+    UNIT_ASSERT_VALUES_EQUAL(legacyValue.size(), 50);
+
+    const TString key = THelpers::GenerateKeyFor(EIT_STATE, {});
+    TKeyValueState oldState;
+    oldState.Load(key, legacyValue);
+    UNIT_ASSERT(!oldState.GetDiskQuotaExceeded());
+    oldState.PersistState(db);
+    UNIT_ASSERT_VALUES_EQUAL(db.Key, key);
+    UNIT_ASSERT_VALUES_EQUAL(db.Value, legacyValue + '\0');
+
     TKeyValueStoredStateData stored;
     stored.SetUserGeneration(123);
     stored.SetCollectGeneration(456);
     for (bool exceeded : {false, true}) {
-        THelpers::DbUpdateState(stored, exceeded, db);
-        UNIT_ASSERT_VALUES_EQUAL(db.Value.size(), sizeof(stored) + 1);
-        const auto* legacy = reinterpret_cast<const TKeyValueStoredStateData*>(db.Value.data());
-        UNIT_ASSERT(legacy->CheckChecksum());
-        UNIT_ASSERT_VALUES_EQUAL(legacy->GetUserGeneration(), 123);
-        UNIT_ASSERT_VALUES_EQUAL(legacy->GetCollectGeneration(), 456);
+        stored.DiskQuotaExceeded = exceeded;
+        THelpers::DbUpdateState(stored, db);
+        const TString expected = legacyValue + static_cast<char>(exceeded);
+        UNIT_ASSERT_VALUES_EQUAL(db.Value, expected);
 
         TKeyValueState loaded;
         loaded.Load(db.Key, db.Value);
-        UNIT_ASSERT_VALUES_EQUAL(loaded.DiskQuotaExceeded, exceeded);
+        UNIT_ASSERT_VALUES_EQUAL(loaded.GetDiskQuotaExceeded(), exceeded);
         loaded.PersistState(db);
-        TKeyValueState reloaded;
-        reloaded.Load(db.Key, db.Value);
-        UNIT_ASSERT_VALUES_EQUAL(reloaded.DiskQuotaExceeded, exceeded);
-
-        TKeyValueState oldState;
-        oldState.Load(db.Key, TString(db.Value.data(), sizeof(stored)));
-        UNIT_ASSERT(!oldState.DiskQuotaExceeded);
+        UNIT_ASSERT_VALUES_EQUAL(db.Value, expected);
     }
 }
 

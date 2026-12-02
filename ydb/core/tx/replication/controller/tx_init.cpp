@@ -87,10 +87,6 @@ class TController::TTxInit: public TTxBase {
                 Self->DeferredAlters.insert(rid);
             }
 
-            if (!database) {
-                Self->UnresolvedDatabaseReplications.emplace(replication->GetId(), ResolveDatabaseAttemptsLimit);
-            }
-
             if (!rowset.Next()) {
                 return false;
             }
@@ -425,17 +421,7 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
-        if (Self->UnresolvedDatabaseReplications.empty()) {
-            Self->SwitchToWork(ctx);
-        } else {
-            for (auto& [rid, resolveAttempts] : Self->UnresolvedDatabaseReplications) {
-                auto replication = Self->Find(rid);
-                replication->ResolveDatabase(ctx);
-                --resolveAttempts;
-            }
-
-            Self->SwitchToDatabaseResolve(ctx);
-        }
+        Self->SwitchToWork(ctx);
     }
 
 }; // TTxInit

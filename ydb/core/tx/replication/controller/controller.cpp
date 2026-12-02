@@ -60,16 +60,6 @@ STFUNC(TController::StateInit) {
     StateInitImpl(ev, SelfId());
 }
 
-STFUNC(TController::StateDatabaseResolve) {
-    YDB_LOG_CREATE_CONTEXT(LogPrefix,
-        {"actorState", "StateDatabaseResolve"});
-    switch (ev->GetTypeRewrite()) {
-        HFunc(TEvPrivate::TEvResolveTenantResult, HandleDatabaseResolve);
-    default:
-        HandleDefaultEvents(ev, SelfId());
-    }
-}
-
 STFUNC(TController::StateWork) {
     YDB_LOG_CREATE_CONTEXT(LogPrefix,
         {"actorState", "StateWork"});
@@ -92,7 +82,6 @@ STFUNC(TController::StateWork) {
         HFunc(TEvPrivate::TEvDropDstResult, Handle);
         HFunc(TEvPrivate::TEvResolveSecretResult, Handle);
         HFunc(TEvPrivate::TEvResolveResourceIdResult, Handle);
-        HFunc(TEvPrivate::TEvResolveTenantResult, Handle);
         HFunc(TEvPrivate::TEvUpdateTenantNodes, Handle);
         HFunc(TEvPrivate::TEvProcessQueues, Handle);
         HFunc(TEvPrivate::TEvExpireWorkerLag, Handle);
@@ -153,12 +142,6 @@ void TController::Cleanup(const TActorContext& ctx) {
     NodesManager.Shutdown(ctx);
 }
 
-void TController::SwitchToDatabaseResolve(const TActorContext& ctx) {
-    YDB_LOG_TRACE_CTX(ctx, "SwitchToDatabaseResolve");
-
-    Become(&TThis::StateDatabaseResolve);
-}
-
 void TController::SwitchToWork(const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "SwitchToWork");
 
@@ -173,17 +156,13 @@ void TController::SwitchToWork(const TActorContext& ctx) {
         TxAllocatorClient = ctx.RegisterWithSameMailbox(CreateTxAllocatorClient(AppData(ctx)));
     }
 
-    uint64_t unresolvedDatabaseReplications = 0;
     for (auto& [_, replication] : Replications) {
         const auto& tenant = replication->GetDatabase();
-        if (tenant) {
-            if (!NodesManager.HasTenant(tenant)) {
-                YDB_LOG_INFO_CTX(ctx, "Discover tenant nodes",
-                    {"tenant", tenant});
-                NodesManager.DiscoverNodes(tenant, DiscoveryCache, ctx);
-            }
-        } else {
-            ++unresolvedDatabaseReplications;
+        Y_ABORT_UNLESS(tenant);
+        if (!NodesManager.HasTenant(tenant)) {
+            YDB_LOG_INFO_CTX(ctx, "Discover tenant nodes",
+                {"tenant", tenant});
+            NodesManager.DiscoverNodes(tenant, DiscoveryCache, ctx);
         }
 
         replication->Progress(ctx);
@@ -211,8 +190,6 @@ void TController::SwitchToWork(const TActorContext& ctx) {
             ctx.Send(SelfId(), new TEvPrivate::TEvResumeDeferredAlter(replicationId));
         }
     }
-
-    TabletCounters->Simple()[COUNTER_UNRESOLVED_DATABASE_REPLICATIONS] = unresolvedDatabaseReplications;
 }
 
 void TController::Reset() {
@@ -225,7 +202,6 @@ void TController::Reset() {
     Replications.clear();
     ReplicationsByPathId.clear();
     UpdateLagCounters();
-    UnresolvedDatabaseReplications.clear();
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
     Workers.clear();
@@ -415,46 +391,6 @@ void TController::Handle(TEvPrivate::TEvResolveResourceIdResult::TPtr& ev, const
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
     RunTxResolveResourceIdResult(ev, ctx);
-}
-
-void TController::HandleDatabaseResolve(TEvPrivate::TEvResolveTenantResult::TPtr& ev, const TActorContext& ctx) {
-    YDB_LOG_TRACE_CTX(ctx, "Handle",
-        {"ev", ev->Get()->ToString()});
-    RunTxResolveDatabaseResult(ev, ctx);
-}
-
-void TController::Handle(TEvPrivate::TEvResolveTenantResult::TPtr& ev, const TActorContext& ctx) {
-    YDB_LOG_TRACE_CTX(ctx, "Handle",
-        {"ev", ev->Get()->ToString()});
-
-    const auto rid = ev->Get()->ReplicationId;
-    const auto& tenant = ev->Get()->Tenant;
-
-    auto replication = Find(rid);
-    if (!replication) {
-        YDB_LOG_WARN_CTX(ctx, "Unknown replication",
-            {"rid", rid});
-        return;
-    }
-
-    if (ev->Get()->IsSuccess()) {
-        YDB_LOG_NOTICE_CTX(ctx, "Database resolved",
-            {"rid", rid},
-            {"database", tenant});
-
-        if (!NodesManager.HasTenant(tenant)) {
-            YDB_LOG_INFO_CTX(ctx, "Discover tenant nodes",
-                {"tenant", tenant});
-            NodesManager.DiscoverNodes(tenant, DiscoveryCache, ctx);
-        }
-    } else {
-        YDB_LOG_ERROR_CTX(ctx, "Resolve database error",
-            {"rid", rid});
-        Y_ABORT_UNLESS(!tenant);
-    }
-
-    replication->SetDatabase(tenant);
-    replication->Progress(ctx);
 }
 
 void TController::Handle(TEvPrivate::TEvUpdateTenantNodes::TPtr& ev, const TActorContext& ctx) {

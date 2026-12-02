@@ -3,13 +3,24 @@
 #include <ydb/core/base/appdata_fwd.h>
 
 #include <ydb/services/workload_manager/bulk_upsert_classifier.h>
+#include <ydb/services/workload_manager/common/service_id.h>
 #include <ydb/services/workload_manager/query_classifier.h>
 
+#include <util/datetime/base.h>
 #include <util/generic/string.h>
+#include <util/string/builder.h>
 
+#include <atomic>
 #include <memory>
 
 namespace NKikimr::NWorkloadManager {
+
+inline TString CreateRequestId(TStringBuf kind) {
+    // Leased pool records can outlive the process that allocated their IDs.
+    static const ui64 processEpoch = TInstant::Now().MicroSeconds();
+    static std::atomic<ui64> sequence{ 0 };
+    return TStringBuilder() << kind << '/' << processEpoch << '/' << sequence.fetch_add(1, std::memory_order_relaxed);
+}
 
 ///
 /// Client-side interface for the Workload Manager gateway.

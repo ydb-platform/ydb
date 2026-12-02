@@ -10,6 +10,7 @@
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -224,7 +225,7 @@ public:
         });
         const auto endpoint = sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'));
         const TString consumerOption = consumerName.empty()
-            ? TString() : Sprintf(", CONSUMER_NAME = '%s'", consumerName.c_str());
+            ? TString() : Sprintf(", CONSUMER = '%s'", consumerName.c_str());
         Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
                 CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE%s);)", endpoint.c_str(), consumerOption.c_str()));
@@ -591,8 +592,8 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(TopicMirroring) {
-    Y_UNIT_TEST_TWIN(NamedConsumerLifecycle, qualifiedName) {
-        const TString name = qualifiedName ? "account/replication-reader" : "replication-reader";
+    Y_UNIT_TEST_TWIN(NamedConsumerLifecycle, dashedName) {
+        const TString name = dashedName ? "replication-reader" : "replication_reader";
         TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
         test.Start("localhost", false, name);
 
@@ -630,13 +631,22 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
         test.Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
             WITH (ENDPOINT = '%s', DATABASE = '/Root', TOKEN = 'root@builtin',
-                CONSISTENCY_LEVEL = 'ROW', CONSUMER_NAME = 'application');)", test.Source.GetEndpoint().c_str()));
+                CONSISTENCY_LEVEL = 'ROW', CONSUMER = 'application');)", test.Source.GetEndpoint().c_str()));
+        NYdb::NReplication::TReplicationClient client(test.Destination.GetDriver());
+        TString error;
         test.Wait([&] {
-            return test.Destination.GetDescription("/Root/replication")
-                .GetPathDescription().GetReplicationDescription().GetState().HasError();
+            const auto result = test.Destination.RunCall([&] {
+                return client.DescribeReplication("/Root/replication").GetValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto& description = result.GetReplicationDescription();
+            if (description.GetState() != NYdb::NReplication::TReplicationDescription::EState::Error) {
+                return false;
+            }
+            error = description.GetErrorState().GetIssues().ToString();
+            return true;
         }, "consumer name conflict");
-        UNIT_ASSERT_STRING_CONTAINS(test.Destination.GetDescription("/Root/replication")
-            .GetPathDescription().GetReplicationDescription().DebugString(), "already exists in the source topic");
+        UNIT_ASSERT_STRING_CONTAINS(error, "already exists in the source topic");
         test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
         const auto source = test.Source.GetDescription("/Root/src/topic")
             .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();

@@ -168,7 +168,6 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         "consistency_level",
         "commit_interval",
         "initial_scan",
-        "consumer_name",
         "bootstrap",
         "bootstrap_storage",
         "bootstrap_prefix",
@@ -222,11 +221,6 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
             ctx.Context().Error() << "Literal of String type is expected for " << key.Name;
             return false;
         }
-    }
-
-    if (keyName == "consumer_name" && value->GetLiteralValue().empty()) {
-        ctx.Context().Error() << "CONSUMER_NAME must not be empty";
-        return false;
     }
 
     if (!out.emplace(keyName, value).second) {

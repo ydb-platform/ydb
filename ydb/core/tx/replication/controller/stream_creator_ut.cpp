@@ -387,7 +387,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         }
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
-            UNIT_ASSERT(ev->Get()->IsSuccess());
+            UNIT_ASSERT_C(ev->Get()->IsSuccess(), ev->Get()->Status.GetIssues().ToString());
             UNIT_ASSERT(!ev->Get()->SchemaChanges);
         }
 
@@ -437,7 +437,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
     }
 
     Y_UNIT_TEST(NamedTableConsumer) {
-        Basic({}, false, false, "account/replication-reader");
+        Basic({}, false, false, "table-replication-reader");
     }
 
     Y_UNIT_TEST(OmitBackupAttributeEnabled) {

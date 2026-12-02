@@ -488,12 +488,12 @@ public:
         const auto& connectionParams = desc.GetConfig().GetSrcConnectionParams();
         if (desc.GetConfig().HasConsumerName()) {
             if (desc.GetConfig().GetConsumerName().empty()) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter, "CONSUMER_NAME must not be empty");
+                result->SetError(NKikimrScheme::StatusInvalidParameter, "CONSUMER must not be empty");
                 return result;
             }
             if (desc.GetConfig().HasTransferSpecific()) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "CONSUMER_NAME is not supported for transfers; use the transfer's CONSUMER option");
+                    "CONSUMER is not supported for transfers; use the transfer's CONSUMER option");
                 return result;
             }
         }

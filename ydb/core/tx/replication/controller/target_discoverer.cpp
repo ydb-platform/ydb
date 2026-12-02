@@ -289,7 +289,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 : Config.GetConsumerName();
             for (const auto& consumer : description.GetConsumers()) {
                 if (consumer.GetConsumerName() == name) {
-                    error = TStringBuilder() << "CONSUMER_NAME '" << Config.GetConsumerName()
+                    error = TStringBuilder() << "CONSUMER '" << Config.GetConsumerName()
                         << "' already exists in the source topic; replication must create its own consumer";
                     return false;
                 }

@@ -2695,10 +2695,12 @@ namespace NKikimr {
     {
         TEvVCheckReadinessResult() = default;
 
-        TEvVCheckReadinessResult(NKikimrProto::EReplyStatus status, bool checksumming) {
+        TEvVCheckReadinessResult(NKikimrProto::EReplyStatus status, bool checksumming,
+                ui32 leaderElectionProtocolVersion = 0) {
             Record.SetStatus(status);
             Record.SetExtraBlockChecksSupport(true);
             Record.SetChecksumming(checksumming);
+            Record.SetLeaderElectionProtocolVersion(leaderElectionProtocolVersion);
         }
     };
 

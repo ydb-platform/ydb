@@ -48,14 +48,14 @@ class TDatabaseReadOnlyChecker : public TBaseActor<TDatabaseReadOnlyChecker> {
             return Reply(Ydb::StatusIds::UNAVAILABLE, false, "Cannot resolve database read-only state");
         }
         const auto& entry = entries.front();
-        if (entry.Status == NSchemeCache::TSchemeCacheNavigate::PathErrorUnknown
-            || entry.Status == NSchemeCache::TSchemeCacheNavigate::RootUnknown
-            || entry.Status == NSchemeCache::TSchemeCacheNavigate::AccessDenied)
+        if (entry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown
+            || entry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::RootUnknown
+            || entry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied)
         {
             // Let the existing request handler report its normal path/ACL error.
             return Next();
         }
-        if (entry.Status != NSchemeCache::TSchemeCacheNavigate::Ok || !entry.DomainInfo) {
+        if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok || !entry.DomainInfo) {
             return Reply(Ydb::StatusIds::UNAVAILABLE, false, "Cannot resolve database read-only state");
         }
         const auto& domain = *entries.front().DomainInfo;

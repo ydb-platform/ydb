@@ -3,7 +3,6 @@
 #include <ydb/public/api/protos/ydb_monitoring.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/config/config.h>
 #include <yaml-cpp/yaml.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <util/generic/yexception.h>
@@ -184,7 +183,8 @@ public:
     }
 
     void ReadDatabases(TRpcRequest request, EYdbMethod method, TString database,
-        std::function<void(TDatabaseResult)> completed) override {
+        std::function<void(TDatabaseResult)> completed) override
+    {
         TDatabaseResult base;
         base.Rpc.Request = std::move(request);
         base.Rpc.Method = method;
@@ -218,15 +218,7 @@ public:
                 return client->Cms.GetDatabaseStatus(Std(database), NYdb::NCms::TGetDatabaseStatusSettings()
                     .OperationTimeout(timeout).ClientTimeout(timeout + TDuration::Seconds(2)));
             }, [database](const auto& reply, TRpcResult rpc, const TRedactor& redactor) {
-                TDatabaseResult result;
-                result.Rpc = std::move(rpc);
-                result.Database = database;
-                FillStatus(result.Rpc, reply, redactor);
-                if (result.Rpc.Success && reply.GetPath() == Std(database)) {
-                    const auto* shared = std::get_if<NYdb::NCms::TServerlessResources>(&reply.GetResourcesKind());
-                    result.Owner = shared ? TString(shared->SharedDatabasePath) : database;
-                }
-                return result;
+                return DecodeDatabaseOwner(reply, std::move(rpc), redactor, database);
             });
         }
     }
@@ -665,9 +657,12 @@ TString ToString(EYdbMethod method) {
         case EYdbMethod::SelfCheck:
             return "self_check";
         case EYdbMethod::DatabaseRecheck:
-        case EYdbMethod::DatabaseStorage: return "ListDatabaseSynchronization";
-        case EYdbMethod::DatabaseList: return "ListDatabases";
-        case EYdbMethod::DatabaseOwner: return "GetDatabaseStatus";
+        case EYdbMethod::DatabaseStorage:
+            return "list_database_synchronization";
+        case EYdbMethod::DatabaseList:
+            return "list_databases";
+        case EYdbMethod::DatabaseOwner:
+            return "get_database_status";
         case EYdbMethod::Inventory:
             return "endpoint_inventory";
         case EYdbMethod::Update:
@@ -705,7 +700,8 @@ EMutationOutcome ClassifyUpdateOutcome(NYdb::EStatus status) {
 }
 
 TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchronizationResult& result,
-    TRpcResult rpc, const TRedactor& redactor) {
+    TRpcResult rpc, const TRedactor& redactor)
+{
     TDatabaseResult decoded;
     decoded.Rpc = std::move(rpc);
     FillStatus(decoded.Rpc, result, redactor);
@@ -747,6 +743,20 @@ TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchron
         }
     }
     decoded.Storage = std::move(storage);
+    return decoded;
+}
+
+TDatabaseResult DecodeDatabaseOwner(const NYdb::NCms::TGetDatabaseStatusResult& result,
+    TRpcResult rpc, const TRedactor& redactor, const TString& database)
+{
+    TDatabaseResult decoded;
+    decoded.Rpc = std::move(rpc);
+    decoded.Database = database;
+    FillStatus(decoded.Rpc, result, redactor);
+    if (decoded.Rpc.Success && result.GetPath() == Std(database)) {
+        const auto* shared = std::get_if<NYdb::NCms::TServerlessResources>(&result.GetResourcesKind());
+        decoded.Owner = shared ? TString(shared->SharedDatabasePath) : database;
+    }
     return decoded;
 }
 

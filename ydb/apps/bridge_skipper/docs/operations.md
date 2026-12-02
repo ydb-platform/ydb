@@ -169,15 +169,20 @@ application availability after the observed transition.
 
 The plan response supplies `alternate_synchronized_pile_names` and the matching
 `alternate_synchronized_piles` count. These exclude the effective primary after
-the action. For switchover that is the proposed target, so the old primary can
-remain an alternate. Other actions exclude the PRIMARY in the after vector.
+the action: a PROMOTED pile in the after vector, otherwise its PRIMARY. For
+switchover that is the proposed target, so the old primary can remain an
+alternate.
 A two-pile takedown leaves no alternate; rejoining a pile does not count it as
 synchronized before YDB observes that transition.
 
-A review expires after 120 seconds. Execute freshly evaluates the inputs in the
-controller turn, consumes the plan even on refusal, persists pending and then
-hands off. `202` acknowledges handoff only. Supporting evidence must meet TTL
-rules at evaluation and immediately before SDK launch. The actor rechecks after
+A review expires after 120 seconds. Execute freshly evaluates the inputs,
+consumes the plan even on refusal, persists pending and then hands off. Manual
+failover, switchover and take-offline first reread storage status and evaluate
+again when it settles. A concurrent execute refused with
+`409 DATABASE_RECHECK_IN_PROGRESS` neither consumes its plan nor records a
+receipt, so the same `request_id` can be retried. `202` acknowledges handoff
+only. Supporting evidence must meet TTL rules at evaluation and immediately
+before SDK launch. The actor rechecks after
 persistence, and the SDK adapter rechecks after token reload. Local expiry
 returns `409 EVIDENCE_EXPIRED`, keeps pending and records no invocation. A pause
 after the final launch check or network delay can still outlast the evidence TTL.
@@ -413,8 +418,8 @@ control have been established.
 
 ## Database availability during pile operations
 
-The **Databases** table shows storage mode and synchronization per pile. Serverless databases list their shared storage owner and any pools of their own. An ordinary pool has no bridge synchronization requirement. A synchronized pile can still contain no usable copy of an ordinary database. The report uses the Bridge storage RPC and the CMS database directory. Missing permissions, unavailable services, and stale observations are visible in the report. The directory listing expires after one minute. Owner lookups run serially. Their freshness window is at least one minute and allows one complete directory sweep at the configured read deadline plus the directory publication interval. Storage observations use the shorter configured evidence TTL.
+The **Databases** table shows storage mode and synchronization per pile. Serverless databases list their shared storage owner and any pools of their own. An ordinary pool has no bridge synchronization requirement. A synchronized pile can still contain no usable copy of an ordinary database. The report uses the Bridge storage RPC and the CMS database directory. Missing permissions, unavailable services, and stale observations are visible in the report. The directory listing expires after one minute. Owner lookups run serially; a failed lookup keeps the previous result until it expires. Their freshness window is at least one minute and allows one complete directory sweep at the configured read deadline plus the directory publication interval. Storage observations use the shorter configured evidence TTL.
 
-Review the database impact before a manual switchover, failover, or take-offline. When the review lists risks or incomplete coverage, the operator must acknowledge them. API clients read `database_impact` from `POST /api/plans` and send `acknowledge_database_risk: true` with that plan ID after confirmation. Execution reads storage state again. A changed assessment requires a new plan. Storage mode can change concurrently after this read because the server's generation guard applies to the pile update.
+Review the database impact before a manual switchover, failover, or take-offline. When the review lists risks or incomplete coverage, the operator must acknowledge them. API clients read `database_impact` from `POST /api/plans` and send `acknowledge_database_risk: true` with that plan ID after confirmation. Execution reads storage state again. A changed assessment returns `409 DATABASE_IMPACT_CHANGED` and requires a new plan; a different status text for the same kind of missing evidence (`coverage_kind`) does not. A missing acknowledgement returns `409 DATABASE_RISK_ACKNOWLEDGEMENT_REQUIRED`. Storage mode can change concurrently after this read because the server's generation guard applies to the pile update.
 
 An emergency Auto failover proceeds as soon as the existing pile failure and routing checks authorize it, including when database diagnostics are unavailable. Inspect the operation's `database_impact` and the `database_availability_risk` log entry to identify recovery work after failover. Rejoining a pile does not require this acknowledgement.

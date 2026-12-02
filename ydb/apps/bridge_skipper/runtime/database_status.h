@@ -3,6 +3,7 @@
 #include <ydb/apps/bridge_skipper/domain/types.h>
 #include <library/cpp/json/json_value.h>
 #include <memory>
+#include <utility>
 
 namespace NBridgeSkipper {
 
@@ -41,8 +42,13 @@ std::optional<TString> EffectivePrimaryAfter(const TClusterView& view, const TPl
 
 struct TDatabaseImpact {
     TString CoverageIssue;
+    // Identifies the missing evidence independently of raw RPC status text.
+    TString CoverageKind;
     std::map<TString, std::set<TString>> Warnings;
-    bool RequiresAcknowledgement() const { return !CoverageIssue.empty() || !Warnings.empty(); }
+    bool RequiresAcknowledgement() const {
+        return !CoverageIssue.empty() || !Warnings.empty();
+    }
+
     NJson::TJsonValue ToJson() const;
     bool operator==(const TDatabaseImpact&) const = default;
 };
@@ -59,9 +65,13 @@ struct TDatabaseStatus {
         TMonotonic now, TDuration ttl) const;
     TMonotonic NextExpiry(TMonotonic now, TDuration ttl) const;
     TString Coverage(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
+    TString CoverageKind(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
     NJson::TJsonValue ToJson(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
 
 private:
+    // {kinds, issues}: comma-separated kinds and "; "-separated issues, both empty when coverage is complete.
+    std::pair<TString, TString> CoverageState(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const;
+
     struct TEntry {
         std::optional<TString> StorageOwner;
         std::map<TString, const TDatabaseCopies*> Owners;

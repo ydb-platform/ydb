@@ -3,6 +3,7 @@
 #include <util/string/cast.h>
 
 #include <algorithm>
+#include <tuple>
 
 namespace NBridgeSkipper {
 
@@ -35,26 +36,42 @@ TMonotonic TDatabaseStatus::NextExpiry(TMonotonic now, TDuration ttl) const {
     return next;
 }
 
-TString TDatabaseStatus::Coverage(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const {
+std::pair<TString, TString> TDatabaseStatus::CoverageState(
+    std::optional<ui64> generation,
+    TMonotonic now,
+    TDuration ttl) const
+{
+    // Every independent gap is reported, so a new one cannot hide behind an existing one.
+    TString kinds;
+    TString issues;
+    auto gap = [&](TStringBuf kind, const TString& issue) {
+        kinds += (kinds.empty() ? "" : ",") + TString(kind);
+        issues += (issues.empty() ? "" : "; ") + issue;
+    };
     if (!StorageError.empty()) {
-        return StorageError;
-    }
-    if (!Storage) {
-        return "Awaiting storage report";
-    }
-    if (Storage->Generation != generation || now >= Storage->SentAt + ttl) {
-        return "Stale storage report";
+        gap("STORAGE_UNAVAILABLE", StorageError);
+    } else if (!Storage) {
+        gap("STORAGE_AWAITING", "Awaiting storage report");
+    } else if (Storage->Generation != generation || now >= Storage->SentAt + ttl) {
+        gap("STORAGE_STALE", "Stale storage report");
     }
     if (!CatalogError.empty()) {
-        return CatalogError;
+        gap("DIRECTORY_UNAVAILABLE", CatalogError);
+    } else if (!Catalog || now >= CatalogSentAt + TDuration::Minutes(1)) {
+        gap("DIRECTORY_STALE", "Database directory unavailable or stale");
     }
-    if (!Catalog || now >= CatalogSentAt + TDuration::Minutes(1)) {
-        return "Database directory unavailable or stale";
+    if (Storage && Storage->Unattributed) {
+        gap("UNATTRIBUTED_POOLS", "Some storage pools have no known database");
     }
-    if (Storage->Unattributed) {
-        return "Some storage pools have no known database";
-    }
-    return {};
+    return {kinds, issues};
+}
+
+TString TDatabaseStatus::Coverage(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const {
+    return CoverageState(generation, now, ttl).second;
+}
+
+TString TDatabaseStatus::CoverageKind(std::optional<ui64> generation, TMonotonic now, TDuration ttl) const {
+    return CoverageState(generation, now, ttl).first;
 }
 
 std::map<TString, TDatabaseStatus::TEntry> TDatabaseStatus::DatabaseEntries(TMonotonic now) const {
@@ -142,13 +159,16 @@ std::optional<TString> EffectivePrimaryAfter(const TClusterView& view, const TPl
 }
 
 TDatabaseImpact TDatabaseStatus::Assess(const TClusterView& view, const TPlan& plan, EOperationKind kind,
-    TMonotonic now, TDuration ttl) const {
+    TMonotonic now, TDuration ttl) const
+{
     TDatabaseImpact impact;
     if (kind == EOperationKind::Rejoin) {
         return impact;
     }
-    impact.CoverageIssue = Coverage(plan.ExpectedGeneration, now, ttl);
+    std::tie(impact.CoverageKind, impact.CoverageIssue) = CoverageState(plan.ExpectedGeneration, now, ttl);
     const auto target = EffectivePrimaryAfter(view, plan);
+    // Losing a PROMOTED pile moves the effective primary without naming the new one in the update.
+    const bool primaryMoves = target != EffectivePrimaryAfter(view, TPlan{});
     std::set<TString> removed;
     for (const auto& [pile, after] : plan.Update) {
         if (after == EPileState::Disconnected || after == EPileState::Suspended) {
@@ -170,7 +190,7 @@ TDatabaseImpact TDatabaseStatus::Assess(const TClusterView& view, const TPlan& p
                         warn(owner + " has ordinary storage with unknown placement");
                     } else if (removed.contains(*pile)) {
                         warn(owner + " has ordinary storage on the pile being taken out of service (" + *pile + ")");
-                    } else if (kind == EOperationKind::Switchover || (target && plan.Update.contains(*target))) {
+                    } else if (kind == EOperationKind::Switchover || primaryMoves || (target && plan.Update.contains(*target))) {
                         warn(owner + " has ordinary storage on pile [" + *pile + "]; availability after promotion is unverified");
                     }
                 } else if (copy.Mode != "BRIDGED") {
@@ -193,6 +213,7 @@ TDatabaseImpact TDatabaseStatus::Assess(const TClusterView& view, const TPlan& p
 NJson::TJsonValue TDatabaseImpact::ToJson() const {
     NJson::TJsonValue result(NJson::JSON_MAP);
     result["coverage_issue"] = CoverageIssue;
+    result["coverage_kind"] = CoverageKind;
     result["requires_acknowledgement"] = RequiresAcknowledgement();
     result["warnings"] = NJson::TJsonValue(NJson::JSON_ARRAY);
     for (const auto& [path, reasons] : Warnings) {

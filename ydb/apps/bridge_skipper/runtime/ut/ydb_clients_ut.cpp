@@ -6,6 +6,7 @@
 #include <ydb/public/api/grpc/ydb_config_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 #include <ydb/public/api/protos/draft/ydb_bridge.pb.h>
+#include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_monitoring.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -632,6 +633,67 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
             UNIT_ASSERT(result.Storage);
             UNIT_ASSERT_VALUES_EQUAL(result.Storage->Owners.at("/Root/db").at(TString("a")).Sync, expected);
         }
+    }
+
+    Y_UNIT_TEST(DatabaseStorageDecodeKeepsPlacementAndAttribution) {
+        using namespace NYdb::NBridge;
+        auto row = [](std::optional<std::string> path, std::optional<std::string> pile, EStorageMode mode) {
+            TDatabaseSynchronization result;
+            result.DatabasePath = std::move(path);
+            result.PileName = std::move(pile);
+            result.StorageMode = mode;
+            return result;
+        };
+        const TRedactor redactor(TLoadedCredentials{});
+        const auto decoded = DecodeDatabaseStorage(TListDatabaseSynchronizationResult(Status(), {
+            row("/Root/ordinary", std::nullopt, EStorageMode::Ordinary),
+            row("/Root/ordinary", "", EStorageMode::Ordinary),
+            row("/Root/mixed", "a", EStorageMode::Mixed),
+            row("/Root/unspecified", "a", EStorageMode::Unspecified),
+            row(std::nullopt, "a", EStorageMode::Bridged),
+            row("", "a", EStorageMode::Bridged),
+        }), Rpc(EYdbMethod::DatabaseStorage), redactor);
+        UNIT_ASSERT(decoded.Rpc.Success);
+        UNIT_ASSERT(decoded.Storage);
+        UNIT_ASSERT(decoded.Storage->Unattributed);
+        const auto& owners = decoded.Storage->Owners;
+        UNIT_ASSERT_VALUES_EQUAL(owners.size(), 3);
+        // Unknown placement and the unnamed pile are distinct copies.
+        const auto& ordinary = owners.at("/Root/ordinary");
+        UNIT_ASSERT_VALUES_EQUAL(ordinary.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(ordinary.at(std::nullopt).Mode, "ORDINARY");
+        UNIT_ASSERT_VALUES_EQUAL(ordinary.at(TString()).Mode, "ORDINARY");
+        UNIT_ASSERT_VALUES_EQUAL(owners.at("/Root/mixed").at(TString("a")).Mode, "MIXED");
+        UNIT_ASSERT_VALUES_EQUAL(owners.at("/Root/unspecified").at(TString("a")).Mode, "UNKNOWN");
+
+        const auto duplicate = DecodeDatabaseStorage(TListDatabaseSynchronizationResult(Status(), {
+            row("/Root/db", "a", EStorageMode::Bridged),
+            row("/Root/db", "a", EStorageMode::Bridged),
+        }), Rpc(EYdbMethod::DatabaseStorage), redactor);
+        UNIT_ASSERT(!duplicate.Rpc.Success);
+        UNIT_ASSERT_VALUES_EQUAL(duplicate.Rpc.Status, "AMBIGUOUS_DATABASE_STORAGE");
+        UNIT_ASSERT(!duplicate.Storage);
+    }
+
+    Y_UNIT_TEST(DatabaseOwnerResolvesServerlessSharedDatabase) {
+        const TRedactor redactor(TLoadedCredentials{});
+        auto decode = [&](const TString& path, bool serverless, NYdb::EStatus status = NYdb::EStatus::SUCCESS) {
+            Ydb::Cms::GetDatabaseStatusResult proto;
+            proto.set_path(path);
+            if (serverless) {
+                proto.mutable_serverless_resources()->set_shared_database_path("/Root/shared");
+            }
+            return DecodeDatabaseOwner(NYdb::NCms::TGetDatabaseStatusResult(Status(status), proto),
+                Rpc(EYdbMethod::DatabaseOwner), redactor, "/Root/db");
+        };
+        UNIT_ASSERT_VALUES_EQUAL(decode("/Root/db", false).Owner, "/Root/db");
+        UNIT_ASSERT_VALUES_EQUAL(decode("/Root/db", true).Owner, "/Root/shared");
+        // A reply for another path cannot attribute storage to the requested database.
+        UNIT_ASSERT_VALUES_EQUAL(decode("/Root/other", true).Owner, "");
+        const auto failed = decode("/Root/db", false, NYdb::EStatus::UNAUTHORIZED);
+        UNIT_ASSERT(!failed.Rpc.Success);
+        UNIT_ASSERT_VALUES_EQUAL(failed.Owner, "");
+        UNIT_ASSERT_VALUES_EQUAL(failed.Database, "/Root/db");
     }
 
     Y_UNIT_TEST(DecodeStatePreservesMetadataTimesAndAbsentConnectivity) {

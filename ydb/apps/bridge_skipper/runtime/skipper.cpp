@@ -146,6 +146,14 @@ TString Compact(const NJson::TJsonValue& value) {
     return NJson::WriteJson(value, false, true);
 }
 
+// Coverage text carries raw RPC statuses, which can differ between the preview
+// and the recheck endpoint. A review binds the kind of missing evidence and
+// every per-database warning.
+NOpenSsl::NSha256::TDigest ImpactDigest(NJson::TJsonValue impact) {
+    impact.EraseValue("coverage_issue");
+    return NOpenSsl::NSha256::Calc(Compact(impact));
+}
+
 class TSkipperActor final : public NActors::TActorBootstrapped<TSkipperActor> {
 public:
     static constexpr char ActorName[] = "BridgeSkipper";
@@ -626,8 +634,12 @@ private:
             }
         } else if (auto owner = OwnerCatalog.find(result.Database); owner != OwnerCatalog.end()) {
             owner->second.CheckedAt = rpc.SentAt;
-            owner->second.ValidUntil = rpc.SentAt + DatabaseOwnerTtl();
-            owner->second.Path = error.empty() && !result.Owner.empty() ? std::optional(result.Owner) : std::nullopt;
+            // A failed refresh is not evidence of another owner. Like other
+            // evidence, the previous observation lasts until its ValidUntil.
+            if (error.empty() && !result.Owner.empty()) {
+                owner->second.ValidUntil = rpc.SentAt + DatabaseOwnerTtl();
+                owner->second.Path = result.Owner;
+            }
             // Publish a batch on completing a sweep. A list refresh above also
             // publishes progress during long sweeps.
             if (std::next(owner) == OwnerCatalog.end()) {
@@ -1019,7 +1031,8 @@ private:
     }
 
     bool Dispatch(TPlan plan, EOperationKind kind, EDispatchOrigin origin, TMonotonic validUntil = TMonotonic::Max(),
-        NJson::TJsonValue impact = {}) {
+        NJson::TJsonValue impact = {})
+    {
         if (IsStopping() || Dirty || Outstanding.contains({plan.Endpoint, EYdbMethod::Update})) {
             return false;
         }
@@ -1359,7 +1372,7 @@ private:
         auto impactJson = Databases.Assess(*Selection.View, *decision.Plan, command.Action, now, Options.Config.Timing.EvidenceTtl).ToJson();
         // Keep only the reviewed assessment's digest for the lifetime of the plan.
         Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, now + TDuration::Seconds(120),
-            NOpenSsl::NSha256::Calc(Compact(impactJson))});
+            ImpactDigest(impactJson)});
         ReviewOrder.push_back(id);
         while (ReviewOrder.size() > 256) {
             Reviews.erase(ReviewOrder.front());
@@ -1439,7 +1452,7 @@ private:
 
     TCommandResult DispatchReviewed(const TControllerCommand& command, const TReview& review, TMonotonic now) {
         auto impact = Databases.Assess(*Selection.View, review.Plan, review.Command.Action, now, Options.Config.Timing.EvidenceTtl).ToJson();
-        if (NOpenSsl::NSha256::Calc(Compact(impact)) != review.ImpactDigest) {
+        if (ImpactDigest(impact) != review.ImpactDigest) {
             return Error(409, "DATABASE_IMPACT_CHANGED", "Refresh the plan to review the current database impact");
         }
         if (impact["requires_acknowledgement"].GetBoolean() && !command.AcknowledgeDatabaseRisk) {

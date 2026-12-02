@@ -4,6 +4,7 @@
 
 #include <ydb/apps/bridge_skipper/config/config.h>
 #include <ydb/apps/bridge_skipper/domain/health.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/common_client/settings.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_bridge.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/monitoring/monitoring.h>
@@ -153,6 +154,9 @@ EMutationOutcome ClassifyUpdateOutcome(NYdb::EStatus status);
 // Decode before constructing name-keyed maps; an invalid response retains Error.
 TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchronizationResult& result,
     TRpcResult rpc, const TRedactor& redactor);
+// A serverless database is owned by its shared database. A reply for another path leaves Owner empty.
+TDatabaseResult DecodeDatabaseOwner(const NYdb::NCms::TGetDatabaseStatusResult& result,
+    TRpcResult rpc, const TRedactor& redactor, const TString& database);
 TStateResult DecodeStateResult(
     const NYdb::NBridge::TGetClusterStateResult& result,
     TRpcResult rpc,

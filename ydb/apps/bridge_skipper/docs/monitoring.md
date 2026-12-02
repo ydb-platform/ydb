@@ -182,8 +182,10 @@ metric labels.
 | `skipper_unexplained_state_change_total` | Observed transitions not explained by the controller's own update or by YDB follow-ups; investigate external changes |
 
 The `method` labels are `get_cluster_state`, `get_cluster_state_connectivity`,
-`self_check`, `update_cluster_state`, `endpoint_inventory`, `ListDatabaseSynchronization`,
-`ListDatabases` and `GetDatabaseStatus`. Manual rechecks and periodic storage reads both count as `ListDatabaseSynchronization`.
+`self_check`, `update_cluster_state`, `endpoint_inventory`,
+`list_database_synchronization`, `list_databases` and `get_database_status`.
+Manual rechecks and periodic storage reads both count as
+`list_database_synchronization`.
 `status` is the SDK's own status name, `SDK_START_ERROR`, `SDK_RESULT_ERROR`,
 `INVALID_RPC_REQUEST` or `OTHER` for a value the SDK does not name; JSON and
 logs use the same names.

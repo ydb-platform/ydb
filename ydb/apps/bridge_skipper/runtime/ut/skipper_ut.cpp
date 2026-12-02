@@ -98,7 +98,10 @@ public:
     ui64 DatabaseRechecks = 0;
     ui64 DatabasePolls = 0;
     std::vector<std::string> DatabasePaths;
+    std::map<TString, TString> SharedOwners;
     bool HoldOwner = false;
+    bool FailOwner = false;
+    ui64 OwnerLookups = 0;
     bool HoldRecheck = false;
     std::function<void(TDatabaseResult)> RecheckReply;
     TDatabaseResult RecheckResult;
@@ -115,6 +118,8 @@ public:
             ++DatabaseRechecks;
         } else if (method == EYdbMethod::DatabaseStorage) {
             ++DatabasePolls;
+        } else if (method == EYdbMethod::DatabaseOwner) {
+            ++OwnerLookups;
         }
         if (DatabaseStorage) {
             result.Rpc.Success = true;
@@ -126,8 +131,12 @@ public:
                 result.Paths = DatabasePaths;
             } else if (HoldOwner) {
                 return;
+            } else if (FailOwner) {
+                result.Rpc.Success = false;
+                result.Rpc.Status = "UNAVAILABLE";
             } else {
-                result.Owner = result.Database;
+                const auto shared = SharedOwners.find(result.Database);
+                result.Owner = shared == SharedOwners.end() ? result.Database : shared->second;
             }
         }
         if (HoldRecheck && method == EYdbMethod::DatabaseRecheck) {
@@ -743,6 +752,17 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT(!impact(EOperationKind::Failover, failover).RequiresAcknowledgement());
         storage->Owners["/Root/x"][TString("b")].Mode = "MIXED";
         UNIT_ASSERT(impact(EOperationKind::Failover, failover).RequiresAcknowledgement());
+        // Losing a PROMOTED pile moves the effective primary back to the PRIMARY.
+        storage->Owners["/Root/x"] = {{TString("a"), {"ORDINARY", "NOT_REQUIRED"}}};
+        view.Piles["b"] = EPileState::Promoted;
+        UNIT_ASSERT(!impact(EOperationKind::TakeOffline, {}).RequiresAcknowledgement());
+        UNIT_ASSERT(impact(EOperationKind::Failover, {{"b", EPileState::Disconnected}}).Warnings.contains("/Root/x"));
+        // Every independent coverage gap is part of the impact.
+        status.CatalogError = "list_databases UNAVAILABLE";
+        const auto directoryOnly = impact(EOperationKind::Failover, failover).CoverageKind;
+        UNIT_ASSERT_VALUES_EQUAL(directoryOnly, "DIRECTORY_UNAVAILABLE");
+        storage->Unattributed = true;
+        UNIT_ASSERT_VALUES_EQUAL(impact(EOperationKind::Failover, failover).CoverageKind, "DIRECTORY_UNAVAILABLE,UNATTRIBUTED_POOLS");
         status.StorageError = "UNAVAILABLE";
         UNIT_ASSERT(!impact(EOperationKind::Rejoin, {}).RequiresAcknowledgement());
     }
@@ -1505,6 +1525,157 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         const auto result = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(f.Edge);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
         UNIT_ASSERT(f.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(ConcurrentExecuteDuringDatabaseRecheckKeepsItsPlan) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/db"][TString("b")] = {"BRIDGED", "SYNCED"};
+        f.Run(22);
+        const auto review = f.Review();
+        const auto plan = review.Body["plan_id"].GetString();
+
+        f.Clients->HoldRecheck = true;
+        TControllerCommand execute;
+        execute.Kind = ECommandKind::Execute;
+        execute.RequestId = "first";
+        execute.PlanId = plan;
+        f.Runtime.SendAsync(new NActors::IEventHandle(f.Actor, f.Edge, new TEvSkipper::TEvCommand(execute)));
+        f.Tick();
+        UNIT_ASSERT(f.Clients->RecheckReply);
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "first", false).Body["error"].GetString(), "DATABASE_RECHECK_IN_PROGRESS");
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "first", true).Body["error"].GetString(), "REQUEST_ID_CONFLICT");
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "second", false).Body["error"].GetString(), "DATABASE_RECHECK_IN_PROGRESS");
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 1);
+
+        f.Clients->RecheckReply(std::move(f.Clients->RecheckResult));
+        const auto result = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(f.Edge);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Status, 202);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
+        // The refused concurrent request recorded no receipt, so its retry sees the consumed plan.
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "second", false).Body["error"].GetString(), "PLAN_CONSUMED");
+    }
+
+    Y_UNIT_TEST(AcknowledgedCoverageIssueSurvivesADifferentRecheckStatus) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        f.Run(22);
+        const auto review = f.Review();
+        const auto& impact = review.Body["database_impact"];
+        UNIT_ASSERT(impact["requires_acknowledgement"].GetBoolean());
+        UNIT_ASSERT_STRING_CONTAINS(impact["coverage_issue"].GetString(), "UNSUPPORTED");
+
+        f.Clients->HoldRecheck = true;
+        TControllerCommand execute;
+        execute.Kind = ECommandKind::Execute;
+        execute.RequestId = "acknowledged";
+        execute.PlanId = review.Body["plan_id"].GetString();
+        execute.AcknowledgeDatabaseRisk = true;
+        f.Runtime.SendAsync(new NActors::IEventHandle(f.Actor, f.Edge, new TEvSkipper::TEvCommand(execute)));
+        f.Tick();
+        UNIT_ASSERT(f.Clients->RecheckReply);
+        // The plan endpoint fails differently from the preview's source.
+        auto reply = std::move(f.Clients->RecheckResult);
+        reply.Rpc.Status = "CLIENT_DEADLINE_EXCEEDED";
+        f.Clients->RecheckReply(std::move(reply));
+        const auto result = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(f.Edge);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Status, 202);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
+        const auto operation = f.Store->Read()->Diagnostics->ReadOperation(result->Get()->Result.Body["operation_id"].GetString());
+        UNIT_ASSERT(operation);
+        UNIT_ASSERT_STRING_CONTAINS((*operation)["database_impact"]["coverage_issue"].GetString(), "CLIENT_DEADLINE_EXCEEDED");
+    }
+
+    Y_UNIT_TEST(RecheckLosingAllStorageEvidenceChangesTheImpact) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Unattributed = true;
+        storage.Owners["/Root/db"][TString("b")] = {"BRIDGED", "SYNCED"};
+        f.Run(22);
+        const auto review = f.Review();
+        UNIT_ASSERT_VALUES_EQUAL(review.Body["database_impact"]["coverage_kind"].GetString(), "UNATTRIBUTED_POOLS");
+
+        f.Clients->HoldRecheck = true;
+        TControllerCommand execute;
+        execute.Kind = ECommandKind::Execute;
+        execute.RequestId = "unverified";
+        execute.PlanId = review.Body["plan_id"].GetString();
+        execute.AcknowledgeDatabaseRisk = true;
+        f.Runtime.SendAsync(new NActors::IEventHandle(f.Actor, f.Edge, new TEvSkipper::TEvCommand(execute)));
+        f.Tick();
+        UNIT_ASSERT(f.Clients->RecheckReply);
+        // The retained rows keep the same warnings, but no storage was revalidated.
+        auto reply = std::move(f.Clients->RecheckResult);
+        reply.Rpc.Success = false;
+        reply.Rpc.Status = "UNAVAILABLE";
+        reply.Storage.reset();
+        f.Clients->RecheckReply(std::move(reply));
+        const auto result = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(f.Edge);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(FailedOwnerRefreshKeepsTheObservationUntilItExpires) {
+        THarness f(EMode::Manual);
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/db"][TString("b")] = {"BRIDGED", "SYNCED"};
+        f.Clients->DatabasePaths = {"/Root/db"};
+        f.Run(22);
+        const auto expires = f.Store->Read()->Databases.Catalog->OwnerExpirations.at(0);
+        f.Clients->FailOwner = true;
+        const auto lookups = f.Clients->OwnerLookups;
+        while (f.Clients->Now() + TDuration::Seconds(2) < expires) {
+            f.Step();
+        }
+        UNIT_ASSERT(f.Clients->OwnerLookups > lookups);
+        auto incomplete = [&] {
+            const auto snapshot = f.Store->Read();
+            const auto report = snapshot->Databases.ToJson(f.Generation, f.Clients->Now(), snapshot->EvidenceTtl);
+            return report["databases"][0]["incomplete"].GetBoolean();
+        };
+        UNIT_ASSERT(!incomplete());
+        f.Run(3);
+        UNIT_ASSERT(incomplete());
+    }
+
+    Y_UNIT_TEST(ServerlessDatabaseUsesItsSharedStorageOwner) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/shared"][TString("a")] = {"ORDINARY", "NOT_REQUIRED"};
+        f.Clients->DatabasePaths = {"/Root/shared", "/Root/serverless"};
+        f.Clients->SharedOwners["/Root/serverless"] = "/Root/shared";
+        f.Run(22);
+
+        const auto snapshot = f.Store->Read();
+        const auto report = snapshot->Databases.ToJson(f.Generation, f.Clients->Now(), snapshot->EvidenceTtl);
+        UNIT_ASSERT_VALUES_EQUAL(report["coverage_issue"].GetString(), "");
+        bool found = false;
+        for (const auto& database : report["databases"].GetArray()) {
+            if (database["path"].GetString() != "/Root/serverless") {
+                continue;
+            }
+            found = true;
+            UNIT_ASSERT_VALUES_EQUAL(database["storage_owner"].GetString(), "/Root/shared");
+            UNIT_ASSERT(!database["incomplete"].GetBoolean());
+            UNIT_ASSERT_VALUES_EQUAL(database["copies"].GetArray().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(database["copies"][0]["owner"].GetString(), "/Root/shared");
+            UNIT_ASSERT_VALUES_EQUAL(database["copies"][0]["pile"].GetString(), "a");
+        }
+        UNIT_ASSERT(found);
+
+        // Disconnecting the pile with the shared ordinary storage affects both databases.
+        const auto review = f.Review();
+        const auto& warnings = review.Body["database_impact"]["warnings"].GetArray();
+        UNIT_ASSERT_VALUES_EQUAL(warnings.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(warnings[0]["path"].GetString(), "/Root/serverless");
+        UNIT_ASSERT_VALUES_EQUAL(warnings[1]["path"].GetString(), "/Root/shared");
     }
 
     Y_UNIT_TEST(ManualDatabaseOwnerExpiresWhilePersistingPending) {

@@ -4211,6 +4211,7 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
     // the shard. Stop active direct imports on the next periodic check as well.
     AbortDirectImportsForSpace();
     PruneHnswIndexes();
+    CheckHnswBuildGates(ctx);
     UpdateLagCounters(ctx);
     UpdateChangeExchangeLag(ctx.Now());
     UpdateTableStats(ctx);

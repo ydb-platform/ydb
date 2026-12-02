@@ -351,6 +351,10 @@ bool THive::HasTabletsToDrain(TBridgePileId pileId) const {
 }
 
 void THive::ProcessPileDrains() {
+    if (LoadSideEffects) {
+        LoadSideEffects->Callback([this] { ProcessPileDrains(); });
+        return;
+    }
     if (ProcessPileDrainsScheduled || !BridgeInfo) {
         return;
     }
@@ -390,8 +394,7 @@ void THive::Handle(TEvHive::TEvRequestDrainInfo::TPtr& ev) {
     auto* node = FindNode(nodeId);
     auto tenantHive = GetPipeToTenantHive(node);
     if (tenantHive) {
-        auto sender = ev->Sender;
-        NTabletPipe::SendData(sender, *tenantHive, std::move(ev)->Get());
+        NTabletPipe::SendData(ev->Sender, *tenantHive, ev->Release().Release(), ev->Cookie);
         return;
     }
     auto response = std::make_unique<TEvHive::TEvResponseDrainInfo>();

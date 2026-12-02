@@ -236,6 +236,38 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         UNIT_ASSERT_VALUES_EQUAL(PrintBinaryJsons(restored->GetChunkedArray()), original);
     }
 
+    // A header read shorter than the proto must ask for the rest instead of parsing bytes past the buffer.
+    Y_UNIT_TEST(FullHeaderSizeNeedsWholeProto) {
+        using namespace NKikimr::NArrow::NAccessor::NSubColumns;
+
+        NSubColumns::TSettings settings(4, 1024, 0, 0, TDataAdapterContainer::GetDefault());
+        TTrivialArray::TPlainBuilder<arrow::BinaryType> arrBuilder;
+        const std::vector<TString> jsons = {R"({"a":"1","b":"x"})", R"({"a":"2","c":"y"})"};
+        ui32 idx = 0;
+        for (auto&& i : jsons) {
+            auto v = NBinaryJson::SerializeToBinaryJson(i);
+            NBinaryJson::TBinaryJson* bJson = std::get_if<NBinaryJson::TBinaryJson>(&v);
+            UNIT_ASSERT(bJson);
+            arrBuilder.AddRecord(idx++, std::string_view(bJson->data(), bJson->size()));
+        }
+        auto bJsonArr = arrBuilder.Finish(jsons.size());
+        auto arrData = TSubColumnsArray::Make(bJsonArr, settings, bJsonArr->GetDataType()).DetachResult();
+        auto serializer = NSerialization::TSerializerContainer::GetDefaultSerializer();
+        TChunkConstructionData cData(arrData->GetRecordsCount(), nullptr, arrow::binary(), serializer);
+        const TString blob = arrData->SerializeToString(cData);
+
+        const ui32 protoEnd = TConstructor::GetHeaderSize(blob).DetachResult();
+        const ui32 fullHeader = TConstructor::GetFullHeaderSize(blob).DetachResult();
+        UNIT_ASSERT(protoEnd > sizeof(ui32));
+        UNIT_ASSERT(fullHeader >= protoEnd);
+        for (ui32 size = sizeof(ui32); size < protoEnd; ++size) {
+            const TString prefix = blob.substr(0, size);
+            UNIT_ASSERT_VALUES_EQUAL(TConstructor::GetHeaderSize(prefix).DetachResult(), protoEnd);
+            UNIT_ASSERT_C(TConstructor::GetFullHeaderSize(prefix).IsFail(), size);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(TConstructor::GetFullHeaderSize(blob.substr(0, protoEnd)).DetachResult(), fullHeader);
+    }
+
     Y_UNIT_TEST(DictionaryInCompositeDoesNotMaterializeOnIteration) {
         using namespace NKikimr::NArrow::NAccessor::NSubColumns;
 

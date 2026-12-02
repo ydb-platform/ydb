@@ -1,5 +1,5 @@
 #include "object.h"
-#include "s3_uri.h"
+#include <ydb/core/util/s3_uri/s3_uri.h>
 
 #include <library/cpp/json/writer/json_value.h>
 #include <library/cpp/protobuf/json/proto2json.h>
@@ -54,7 +54,7 @@ TConclusionStatus TTierConfig::DeserializeFromProto(const NKikimrSchemeOp::TExte
         }
     }
 
-    auto parsedUri = TS3Uri::ParseUri(proto.GetLocation());
+    auto parsedUri = NS3::TS3Uri::ParseUri(proto.GetLocation());
     if (parsedUri.IsFail()) {
         return parsedUri;
     }

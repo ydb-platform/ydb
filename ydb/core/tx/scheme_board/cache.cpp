@@ -20,6 +20,8 @@
 #include <ydb/core/sys_view/common/path.h>
 #include <ydb/core/sys_view/common/resolver.h>
 #include <ydb/core/tx/locks/sys_tables.h>
+#include <ydb/core/formats/arrow/arrow_helpers.h>
+#include <ydb/core/tx/columnshard/engines/scheme/defaults/common/scalar.h>
 #include <ydb/core/tx/schemeshard/schemeshard_types.h>
 #include <ydb/core/tx/sharding/sharding.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -816,6 +818,8 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                     column.DefaultExpression->Dependencies.assign(
                         generated.GetDependencyColumnNames().begin(),
                         generated.GetDependencyColumnNames().end());
+
+                    column.DefaultExpression->Writable = generated.GetWritable();
                 }
 
                 if (columnDesc.GetNotNull()) {
@@ -902,6 +906,20 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                 nameToId[column.Name] = column.Id;
                 if (columnDesc.GetNotNull()) {
                     NotNullColumns.insert(columnDesc.GetName());
+                }
+                if (columnDesc.HasDefaultValue() && columnDesc.GetDefaultValue().HasScalar()) {
+                    NOlap::TColumnDefaultScalarValue scalar;
+                    if (scalar.DeserializeFromProto(columnDesc.GetDefaultValue()).IsSuccess()) {
+                        const auto arrowType = NArrow::GetArrowType(column.PType);
+                        if (arrowType.ok()) {
+                            scalar.AlignToColumnType(*arrowType);
+                        }
+                        auto typed = scalar.SerializeToTypedValue(column.PType);
+                        if (typed.IsSuccess()) {
+                            column.SetDefaultFromLiteral();
+                            column.DefaultFromLiteral = typed.GetResult();
+                        }
+                    }
                 }
             }
 
@@ -1068,7 +1086,8 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
         {
             const auto& pqConfig = pqDesc.GetPQTabletConfig();
 
-            if (::NKikimrPQ::TPQTabletConfig::TPartitionStrategyType::TPQTabletConfig_TPartitionStrategyType_DISABLED != pqConfig.GetPartitionStrategy().GetPartitionStrategyType()) {
+            if (::NKikimrPQ::TPQTabletConfig::TPartitionStrategyType::TPQTabletConfig_TPartitionStrategyType_DISABLED != pqConfig.GetPartitionStrategy().GetPartitionStrategyType()
+                && !pqConfig.GetSplitByPartitionKey()) {
                 partitioning.reserve(pqDesc.GetPartitions().size());
                 for (const auto& partition : pqDesc.GetPartitions()) {
                     if (NKikimrPQ::ETopicPartitionStatus::Active == partition.GetStatus()) {
@@ -1083,15 +1102,14 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                 return;
             }
 
-            schema.reserve(pqConfig.PartitionKeySchemaSize());
-            for (const auto& keySchema : pqConfig.GetPartitionKeySchema()) {
-                auto typeInfoMod = NScheme::TypeInfoModFromProtoColumnType(keySchema.GetTypeId(),
-                    keySchema.HasTypeInfo() ? &keySchema.GetTypeInfo() : nullptr);
-                schema.push_back(NScheme::TTypeInfo(typeInfoMod.TypeInfo));
-            }
+            schema = NPQ::MakePartitionKeyTypes(pqConfig);
 
             partitioning.reserve(pqDesc.PartitionsSize());
             for (const auto& partition : pqDesc.GetPartitions()) {
+                if (NKikimrPQ::ETopicPartitionStatus::Active != partition.GetStatus()) {
+                    continue;
+                }
+
                 auto keyRange = NPQ::TPartitionKeyRange::Parse(partition.GetKeyRange());
                 Y_ABORT_UNLESS(!keyRange.FromBound || keyRange.FromBound->GetCells().size() == schema.size());
                 Y_ABORT_UNLESS(!keyRange.ToBound || keyRange.ToBound->GetCells().size() == schema.size());

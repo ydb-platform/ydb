@@ -53,8 +53,6 @@ SRCS(
     simple_cache.h
     source_location.cpp
     spsc_circular_queue.h
-    stlog.cpp
-    stlog.h
     text.cpp
     text.h
     token_bucket.h
@@ -88,6 +86,10 @@ PEERDIR(
 )
 
 END()
+
+RECURSE(
+    s3_uri
+)
 
 RECURSE_FOR_TESTS(
     btree_benchmark

@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package Ydb.DatabaseManagement.V1;
+option java_package = "com.yandex.ydb.database_management.v1";
+
+import "ydb/public/api/protos/draft/ydb_database_management.proto";
+
+service DatabaseManagementService {
+    // The database owner or a configured cluster administrator can reset x-ydb-database on a static node.
+    // Requires discovery long polling, a fixed Board layout and the database_management gRPC service.
+    // Pending ListEndpoints calls return ABORTED. Clients retry without a snapshot hash.
+    rpc TriggerRediscovery(TriggerRediscoveryRequest) returns (TriggerRediscoveryResponse);
+}

@@ -8,8 +8,11 @@ import grpc
 import pytest
 from hamcrest import assert_that, is_, not_
 
+from ydb.public.api.grpc.draft.ydb_database_management_v1_pb2_grpc import DatabaseManagementServiceStub
 from ydb.public.api.grpc.ydb_discovery_v1_pb2_grpc import DiscoveryServiceStub
 from ydb.public.api.protos import ydb_discovery_pb2 as discovery
+from ydb.public.api.protos.draft.ydb_database_management_pb2 import TriggerRediscoveryRequest
+from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.common import types
@@ -308,6 +311,7 @@ class TestMirror3DCDiscovery(object):
         cls.cluster = KiKiMR(KikimrConfigGenerator(
             erasure=types.Erasure.MIRROR_3_DC, use_in_memory_pdisks=False,
             use_self_management=True, use_config_store=True, separate_node_configs=True, simple_config=True,
+            extra_grpc_services=["database_management"],
         ))
         # Distconf generates the Board at bootstrap on this cluster.
         cls.cluster.config.yaml_config["feature_flags"] = {"enable_discovery_long_polling": True}
@@ -398,6 +402,7 @@ class TestMirror3DCDiscovery(object):
             discover = DiscoveryServiceStub(remote).ListEndpoints
             first = retry_assertions(lambda: snapshot(first_rpc(query, timeout=5), ports))
             peer = retry_assertions(lambda: snapshot(discover(query, timeout=5), ports))
+            assert trigger_rediscovery(local, "/Root", "root@builtin") == StatusIds.UNSUPPORTED
             assert first.self_location != peer.self_location
             assert first.snapshot_hash == peer.snapshot_hash
             query.snapshot_hash = first.snapshot_hash
@@ -412,3 +417,56 @@ class TestMirror3DCDiscovery(object):
             nodes[3].stop()
             changed = snapshot(pending.result(), ports - {nodes[3].grpc_port})
             assert changed.snapshot_hash != first.snapshot_hash
+
+
+def trigger_rediscovery(channel, database, user):
+    metadata = [("x-ydb-database", database)]
+    if user:
+        metadata.append(("x-ydb-auth-ticket", user))
+    return DatabaseManagementServiceStub(channel).TriggerRediscovery(
+        TriggerRediscoveryRequest(), metadata=metadata, timeout=10).operation.status
+
+
+def test_serverless_rediscovery(request):
+    admin, owner = "root@builtin", "owner@builtin"
+    cluster = KiKiMR(KikimrConfigGenerator(
+        nodes=3, extra_feature_flags=["enable_discovery_long_polling"],
+        extra_grpc_services=["database_management"], default_clusteradmin=admin,
+    ))
+    request.addfinalizer(cluster.stop)
+    cluster.start()
+    hostel = cluster.create_hostel_database("/Root/shared", {"hdd": 1}, token=admin)
+    slots = cluster.register_and_start_slots(hostel)
+    target = cluster.create_serverless_database("/Root/first", hostel, token=admin)
+    sibling = cluster.create_serverless_database("/Root/second", hostel, token=admin)
+    endpoint = cluster.nodes[1].endpoint
+    with ydb.Driver(endpoint=endpoint, database=target, credentials=ydb.AuthTokenCredentials(admin)) as driver:
+        driver.wait(timeout=30)
+        driver.scheme_client.modify_permissions(target, ydb.ModifyPermissionsSettings().change_owner(owner))
+
+    def park(channel, database):
+        rpc = DiscoveryServiceStub(channel).ListEndpoints
+        query = discovery.ListEndpointsRequest(database=database)
+        result = discovery.ListEndpointsResult()
+        assert rpc(query, timeout=5).operation.result.Unpack(result)
+        assert result.snapshot_hash and {ep.port for ep in result.endpoints} == {s.grpc_port for s in slots}
+        query.snapshot_hash = result.snapshot_hash
+        poll = rpc.future(query, timeout=180)
+        # A cold watch can request a fresh snapshot until it establishes quorum.
+        time.sleep(0.25)
+        assert not poll.done(), poll.result().operation
+        return poll
+
+    with grpc.insecure_channel(endpoint) as static, grpc.insecure_channel(slots[0].endpoint) as dynamic:
+        polls = [retry_assertions(lambda ch=channel: park(ch, target)) for channel in (static, dynamic)]
+        other = retry_assertions(lambda: park(dynamic, sibling))
+        for user in (None, owner):
+            assert trigger_rediscovery(static, sibling, user) == StatusIds.UNAUTHORIZED
+        assert trigger_rediscovery(dynamic, target, admin) == StatusIds.UNSUPPORTED
+        assert all(not poll.done() for poll in polls)
+        assert trigger_rediscovery(static, target, owner) == StatusIds.SUCCESS
+        assert all(poll.result(timeout=10).operation.status == StatusIds.ABORTED for poll in polls)
+        assert retry_assertions(lambda: park(dynamic, target)).cancel()
+        assert not other.done()
+        assert trigger_rediscovery(static, sibling, admin) == StatusIds.SUCCESS
+        assert other.result(timeout=10).operation.status == StatusIds.ABORTED

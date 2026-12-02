@@ -3,9 +3,13 @@
 
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/auth.h>
+#include <ydb/core/base/board_reset.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/discovery/discovery.h>
+#include <ydb/public/api/protos/draft/ydb_database_management.pb.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 
 namespace NKikimr {
@@ -162,6 +166,111 @@ private:
         NTabletPipe::SendData(ctx, CmsPipe, request.Release());
     }
 };
+
+using TEvTriggerRediscoveryRequest = TGrpcRequestOperationCall<DatabaseManagement::TriggerRediscoveryRequest,
+    DatabaseManagement::TriggerRediscoveryResponse>;
+
+class TTriggerRediscoveryRPC : public TRpcOperationRequestActor<TTriggerRediscoveryRPC, TEvTriggerRediscoveryRequest> {
+    TActorId Resetter;
+    TInstant Deadline;
+    StatusIds::StatusCode ExpiryStatus;
+
+public:
+    using TRpcOperationRequestActor::TRpcOperationRequestActor;
+
+    void Bootstrap(const TActorContext& ctx) {
+        const auto now = ctx.Now();
+        const auto limit = Min(Request_->GetDeadline(), now + TDuration::Minutes(1));
+        const auto timeout = OperationTimeout_ ? Min(limit, now + OperationTimeout_) : limit;
+        Deadline = CancelAfter_ ? Min(timeout, now + CancelAfter_) : timeout;
+        ExpiryStatus = Deadline < timeout ? StatusIds::CANCELLED : StatusIds::TIMEOUT;
+        if (Deadline <= now) {
+            return Reply(ExpiryStatus);
+        }
+        OperationTimeout_ = Deadline - now;
+        TRpcOperationRequestActor::Bootstrap(ctx);
+
+        const auto& nameservice = AppData()->DynamicNameserviceConfig;
+        if (!IsDiscoveryLongPollingEnabled() || !HasBoardResetQuorum() ||
+                (nameservice && SelfId().NodeId() > nameservice->MaxStaticNodeId)) {
+            return Reply(StatusIds::UNSUPPORTED);
+        }
+        // DefaultUserSIDs may supply a token even when no credential was presented.
+        const auto& token = Request_->GetInternalToken();
+        if (!token || token->GetOriginalUserToken().empty() || token->GetUserSID().empty()) {
+            return Reply(StatusIds::UNAUTHORIZED);
+        }
+        const auto name = Request_->GetDatabaseName();
+        const auto database = name ? CanonizePath(*name) : TString{};
+        if (!name || !name->StartsWith('/') || database.empty()) {
+            return Reply(StatusIds::BAD_REQUEST);
+        }
+        Request_->AddAuditLogPart("target_database", database);
+
+        // Fetch the current owner and logical domain key from the same SchemeShard leader response.
+        auto describe = MakeHolder<TEvTxUserProxy::TEvNavigate>();
+        describe->Record.SetDatabaseName(database);
+        auto* path = describe->Record.MutableDescribePath();
+        path->SetPath(database);
+        path->MutableOptions()->SetReturnChildren(false);
+        Send(MakeTxProxyID(), describe.Release());
+        Become(&TThis::StateWork);
+    }
+
+private:
+    STFUNC(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, Handle);
+            case TEvBoardReset::TEvResult::EventType:
+                if (Resetter && ev->Sender == Resetter) {
+                    Reply(ev->Get<TEvBoardReset::TEvResult>()->Success ? StatusIds::SUCCESS : StatusIds::UNDETERMINED);
+                }
+                break;
+            case TEvents::TSystem::Wakeup:
+            case TRpcServices::EvForgetOperation:
+                if (Resetter) {
+                    Send(Resetter, new TEvents::TEvPoisonPill);
+                    return Reply(StatusIds::UNDETERMINED);
+                }
+                return Reply(ev->GetTypeRewrite() == TRpcServices::EvForgetOperation ? StatusIds::CANCELLED : ExpiryStatus);
+            default: StateFuncBase(ev);
+        }
+    }
+
+    void Handle(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        if (Resetter) {
+            return;
+        }
+        const auto& record = ev->Get()->GetRecord();
+        if (record.GetStatus() != NKikimrScheme::StatusSuccess) {
+            return Reply(record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist ? StatusIds::NOT_FOUND : StatusIds::UNAVAILABLE);
+        }
+        const auto& desc = record.GetPathDescription();
+        const auto& self = desc.GetSelf();
+        if (self.GetPathId() != NSchemeShard::RootPathId && self.GetPathType() != NKikimrSchemeOp::EPathTypeSubDomain &&
+                self.GetPathType() != NKikimrSchemeOp::EPathTypeExtSubDomain) {
+            return Reply(StatusIds::BAD_REQUEST);
+        }
+        const auto* token = Request_->GetInternalToken().Get();
+        const bool clusterAdmin = !AppData()->AdministrationAllowedSIDs.empty() && IsAdministrator(AppData(), token);
+        if (!clusterAdmin && !IsDatabaseAdministrator(token, self.GetOwner())) {
+            return Reply(StatusIds::UNAUTHORIZED);
+        }
+        const auto& key = desc.GetDomainDescription().GetDomainKey();
+        if (!key.GetSchemeShard() || !key.GetPathId()) {
+            return Reply(StatusIds::UNAVAILABLE);
+        }
+        const auto now = TActivationContext::Now();
+        if (const bool lost = Request_->IsClientLost(); lost || Deadline <= now) {
+            return Reply(lost ? StatusIds::CANCELLED : ExpiryStatus);
+        }
+        Resetter = Register(CreateBoardReset(MakeRediscoveryBoardPath(TPathId::FromDomainKey(key)), SelfId(), Deadline - now));
+    }
+};
+
+void DoTriggerRediscovery(std::unique_ptr<IRequestOpCtx> request, const IFacilityProvider& facility) {
+    facility.RegisterActor(new TTriggerRediscoveryRPC(request.release()));
+}
 
 void DoCreateTenantRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
     f.RegisterActor(

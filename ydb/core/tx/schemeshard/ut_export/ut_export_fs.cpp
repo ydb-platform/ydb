@@ -170,7 +170,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
             UNIT_ASSERT_VALUES_EQUAL(after.GetProgress(), before.GetProgress());
             UNIT_ASSERT_VALUES_EQUAL(after.GetEndTime().SerializeAsString(), before.GetEndTime().SerializeAsString());
             UNIT_ASSERT_VALUES_EQUAL(after.IssuesSize(), before.IssuesSize());
-            for (int i = 0; i < before.IssuesSize(); ++i) {
+            for (size_t i = 0; i < before.IssuesSize(); ++i) {
                 UNIT_ASSERT_VALUES_EQUAL(after.GetIssues(i).SerializeAsString(), before.GetIssues(i).SerializeAsString());
             }
         };

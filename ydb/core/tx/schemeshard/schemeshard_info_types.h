@@ -3957,7 +3957,6 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
     TVector<TItem> Items;
 
     TPathId ExportPathId = InvalidPathId;
-    EState StateBeforeForget = EState::Invalid;
     EState State = EState::Invalid;
     TTxId WaitTxId = InvalidTxId;
     THashSet<TTxId> DependencyTxIds; // volatile set of concurrent tx(s)
@@ -3974,6 +3973,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TInstant StartTime = TInstant::Zero();
     TInstant EndTime = TInstant::Zero();
+    EState StateBeforeForget = EState::Invalid;
 
     TMaybe<TString> CancelRequestedBy;
 

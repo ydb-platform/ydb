@@ -626,6 +626,22 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         UNIT_ASSERT(f.Results.empty());
     }
 
+    Y_UNIT_TEST(UnexpectedReplyDelaysTheNextIamCall) {
+        TFixture f;
+        f.Update();
+        f.Setup();
+        auto setup = f.Take(f.Setups);
+        f.Runtime.Send(new IEventHandle(f.Service, setup->Recipient, new TEvents::TEvPing(), 0, setup->Cookie));
+        const auto failure = f.Result(Ydb::StatusIds::INTERNAL_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(failure.Result.Issues.ToOneLineString(), "Unexpected IAM response");
+
+        f.Revoke();
+        auto recovery = f.Take(f.Revokes);
+        UNIT_ASSERT(f.Now() >= failure.Time + TDuration::Seconds(1));
+        f.Reply<TControl::TEvRevokeDelegationResponse>(*recovery);
+        f.Result(Ydb::StatusIds::SUCCESS, 43);
+    }
+
     Y_UNIT_TEST(TransientPollFailureRetriesOnlyTheKnownOperation) {
         TFixture f;
         f.BeginPolling();

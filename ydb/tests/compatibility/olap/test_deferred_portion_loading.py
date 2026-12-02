@@ -21,22 +21,22 @@ class TestDeferredPortionLoading(RestartToAnotherVersionFixture):
                     continue  # the same binary with the same flag: plain restarts
                 self.steps += [(FIRST, first_flag), (SECOND, second_flag), (FIRST, first_flag)]
         self.flag = self.steps[0][1]
-        yield from self.setup_cluster(nodes=1, erasure=Erasure.NONE, column_shard_config=self._column_shard_config())
+        yield from self.setup_cluster(nodes=1, erasure=Erasure.NONE, column_shard_config=self._column_shard_config(FIRST))
 
     def _flags(self, binary):
         return [False, True] if self.versions[binary] >= FLAG_SINCE else [False]
 
-    def _column_shard_config(self):
+    def _column_shard_config(self, binary):
         config = {"disabled_on_scheme_shard": False}
-        if self.flag:
-            config["deferred_portion_loading_settings"] = {"enabled": True, "portions_per_batch": 1}
+        if self.versions[binary] >= FLAG_SINCE:
+            config["deferred_portion_loading_settings"] = {"enabled": self.flag, "portions_per_batch": 1}
         return config
 
     def _start(self, binary, flag):
         if (binary, flag) == (self.current_binary_paths_index, self.flag):
             return
         self.flag = flag
-        self.config.yaml_config["column_shard_config"] = self._column_shard_config()
+        self.config.yaml_config["column_shard_config"] = self._column_shard_config(binary)
         if binary != self.current_binary_paths_index:
             self.change_cluster_version()
         else:

@@ -633,6 +633,92 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
     }
 
+    Y_UNIT_TEST(ShouldWaitForBothWritesToTheSameHost)
+    {
+        for (const bool directFirst: {false, true}) {
+            for (const bool lateSuccess: {false, true}) {
+                TWriteRequestTestFixture fixture;
+                fixture.Init();
+                TVector<THostIndex> directHosts;
+                auto handler =
+                    fixture.DirectBlockGroup->WriteBlocksToPBufferHandler;
+                fixture.DirectBlockGroup->WriteBlocksToPBufferHandler =
+                    [&directHosts,
+                     handler](ui32 vChunkIndex, THostIndex host, auto&&... args)
+                {
+                    directHosts.push_back(host);
+                    return handler(
+                        vChunkIndex,
+                        host,
+                        std::forward<decltype(args)>(args)...);
+                };
+
+                auto request = fixture.CreateRequestExecutor(
+                    MakeWriteTestRequestHeaders(
+                        fixture.Range,
+                        fixture.BlockSize),
+                    EWriteMode::IndirectWrite);
+                request->Run();
+                fixture.RunScheduledHedge();
+                UNIT_ASSERT_VALUES_EQUAL(3, directHosts.size());
+
+                THostIndex duplicatedHost = InvalidHostIndex;
+                for (auto host: directHosts) {
+                    if (fixture.VChunkConfig.GetDesiredPBuffers().Get(host)) {
+                        duplicatedHost = host;
+                    }
+                }
+                UNIT_ASSERT_VALUES_UNEQUAL(InvalidHostIndex, duplicatedHost);
+
+                if (directFirst) {
+                    for (auto& promise: fixture.DirectWritePromises) {
+                        promise.SetValue(fixture.CreateOkDirectResponse());
+                    }
+                } else {
+                    fixture.ManyPBufferCallback(fixture.CreateOkResponse());
+                }
+
+                UNIT_ASSERT(fixture.WriteClient->Response.has_value());
+                const auto& response = *fixture.WriteClient->Response;
+                UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
+                UNIT_ASSERT(response.CompletedWrites.Get(duplicatedHost));
+                UNIT_ASSERT(
+                    !response.HostsWithAllWritesAnswered.Get(duplicatedHost));
+                UNIT_ASSERT(fixture.WriteClient
+                                ->BelatedHostsWithAllWritesAnswered.Empty());
+
+                if (directFirst) {
+                    auto lateResponse = fixture.CreateOkResponse();
+                    if (!lateSuccess) {
+                        for (auto& hostResponse: lateResponse.Responses) {
+                            hostResponse.Error = MakeError(E_FAIL);
+                        }
+                    }
+                    fixture.ManyPBufferCallback(std::move(lateResponse));
+                } else {
+                    for (auto& promise: fixture.DirectWritePromises) {
+                        promise.SetValue(
+                            lateSuccess ? fixture.CreateOkDirectResponse()
+                                        : fixture.CreateFailDirectResponse());
+                    }
+                }
+
+                UNIT_ASSERT(
+                    fixture.WriteClient->BelatedHostsWithAllWritesAnswered.Get(
+                        duplicatedHost));
+                UNIT_ASSERT(
+                    fixture.WriteClient->BelatedHostsWithSuccessfulWrites.Get(
+                        duplicatedHost));
+                UNIT_ASSERT_EQUAL(
+                    MakeAllHostsMask(),
+                    response.HostsWithAllWritesAnswered.Union(
+                        fixture.WriteClient
+                            ->BelatedHostsWithAllWritesAnswered));
+                UNIT_ASSERT_VALUES_EQUAL(3, directHosts.size());
+            }
+        }
+    }
+
     Y_UNIT_TEST_F(
         ShouldReplaceUndeliveredIndirectWithDirect,
         TWriteRequestTestFixture)
@@ -714,6 +800,9 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT_VALUES_EQUAL(S_OK, reply.Error.GetCode());
         UNIT_ASSERT(!reply.CompletedWrites.Get(coordinator));
         UNIT_ASSERT_VALUES_EQUAL(3, reply.CompletedWrites.Count());
+        for (auto host: desired) {
+            UNIT_ASSERT(reply.HostsWithAllWritesAnswered.Get(host));
+        }
     }
 
     Y_UNIT_TEST_F(ShouldWorkWithMultipleResponses, TWriteRequestTestFixture)

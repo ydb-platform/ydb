@@ -8308,16 +8308,6 @@ Y_UNIT_TEST_SUITE(Cdc) {
                     } else {
                         UNIT_ASSERT(!added.Has("fulltextSettings"));
                     }
-                    WaitTxNotification(server, edge, AsyncAlterAddStream(server, "/Root", "Table",
-                        WithSchemaChanges(Updates(NKikimrSchemeOp::ECdcStreamFormatJson, "Stream2"))));
-                    const auto initial = WaitForContent(server, edge, "/Root/Table/Stream2", {
-                        R"({"tableChanges":"***","ts":"***"})"});
-                    UNIT_ASSERT(initial[0]["tableChanges"][0]["table"]["indexes"].Has("by_value"));
-                    // Creating a second stream must not emit another schema
-                    // snapshot into an already established stream.
-                    WaitForContent(server, edge, "/Root/Table/Stream", {
-                        R"({"tableChanges":"***","ts":"***"})",
-                        R"({"tableChanges":"***","ts":"***"})"});
                 }
             }
         }

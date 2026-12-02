@@ -185,7 +185,7 @@ class TController::TTxDescribeReplication: public TTxBase {
     THashMap<ui64, TTargetToDescribe> TargetsToDescribe;
 
     static bool CanDescribeMirror(const TReplication& replication, const TReplication::ITarget& target) {
-        return target.GetKind() == TReplication::ETargetKind::Topic
+        return IsTopicTarget(target.GetKind())
             && replication.GetState() == TReplication::EState::Ready
             && replication.GetDesiredState() == TReplication::EState::Ready
             && target.GetDstState() == TReplication::EDstState::Ready

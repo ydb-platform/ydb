@@ -112,7 +112,7 @@ public:
                 db.Table<Schema::Targets>().Key(rid, tid).Update(
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                     NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
-                Self->BlockSchemaObject(db, *Replication, *object, target->GetIssue());
+                Self->BlockSchemaObject(db, *Replication, object->Id, target->GetIssue(), ctx.Now());
                 YDB_LOG_ERROR_CTX(ctx, "Create dst error, schema object blocked",
                     {"rid", rid}, {"tid", tid}, {"srcPath", object->SrcPath}, {"error", Ev->Get()->Error});
                 return true;
@@ -138,6 +138,7 @@ public:
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
         );
+        Self->ResumeSchemaObjectRemoval(db, *Replication, *target);
 
         return true;
     }

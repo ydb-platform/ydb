@@ -68,7 +68,16 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), R"([[[7u];["mine"]]])");
-        env.WaitFor([&] { return env.Describe().TargetsSize() == 0; }, "blocked target removed");
+        env.WaitFor([&] {
+            return env.Describe().TargetsSize() == 0
+                && env.Source.GetDescription("/Root/src/late").GetPathDescription().GetTable().CdcStreamsSize() == 0;
+        }, "blocked target and its changefeed removed");
+
+        // A blocked join backs off: no changefeed is created again for the next rounds.
+        env.WaitRound();
+        env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/late").GetPathDescription().GetTable().CdcStreamsSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), R"([[[7u];["mine"]]])");
     }
 }

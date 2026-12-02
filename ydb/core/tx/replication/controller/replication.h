@@ -215,6 +215,12 @@ public:
     void DisableSchemaSync();
     // A target that joined late stays out of the replication's lag until it reports one.
     void MarkLateTarget(ui64 id);
+    // A catalog target whose worker failed waits, workers stopped, for a round to decide.
+    void HoldTarget(ui64 id, const TString& error);
+    bool IsTargetHeld(ui64 id) const;
+    // A round can confirm a hold only if its poller started after the hold.
+    bool CanConfirmHold(ui64 id, ui64 roundId) const;
+    std::optional<TString> ReleaseHeldTarget(ui64 id);
 
     void SetDropOp(const TActorId& sender, const std::pair<ui64, ui32>& opId);
     const std::optional<TDropOp>& GetDropOp() const;

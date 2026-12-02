@@ -101,7 +101,7 @@ public:
                 NIceDb::TNiceDb db(txc.DB);
                 db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
                 db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::Issue>(target->GetIssue());
-                Self->BlockSchemaObject(db, *Replication, *object, target->GetIssue());
+                Self->BlockSchemaObject(db, *Replication, object->Id, target->GetIssue(), ctx.Now());
                 YDB_LOG_ERROR_CTX(ctx, "Create stream error, schema object blocked",
                     {"rid", rid}, {"tid", tid}, {"srcPath", object->SrcPath});
                 return true;
@@ -126,6 +126,7 @@ public:
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
         );
+        Self->ResumeSchemaObjectRemoval(db, *Replication, *target);
 
         return true;
     }

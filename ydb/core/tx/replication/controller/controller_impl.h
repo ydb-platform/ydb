@@ -230,10 +230,12 @@ private:
     void RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId);
     ui64 PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replication,
         const TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& entry);
-    void StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object);
+    void StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
     TSchemaObject* FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const;
-    void RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object);
-    void BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object, const TString& issue);
+    TVector<ui64> CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const;
+    void RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
+    void BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId, const TString& issue, TInstant now);
+    void ResumeSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, const TReplication::ITarget& target);
 
     // local transactions
     class TTxInitSchema;

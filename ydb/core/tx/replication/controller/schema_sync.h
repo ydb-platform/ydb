@@ -35,6 +35,9 @@ struct TSchemaObject {
     ui64 TargetId = 0;
     ui32 MissingCount = 0;
     TString Issue;
+    // Not persisted: a blocked join is retried with a growing delay.
+    TInstant RetryAfter;
+    TDuration RetryDelay;
 };
 
 struct TSchemaSyncState {

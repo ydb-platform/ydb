@@ -299,7 +299,11 @@ void TController::Handle(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActo
 
 void TController::Handle(TEvPrivate::TEvRunSchemaSyncRound::TPtr& ev, const TActorContext& ctx) {
     if (auto replication = Find(ev->Get()->ReplicationId)) {
-        replication->OnSchemaRoundTimer();
+        if (ev->Get()->Request) {
+            replication->RequestSchemaRound();
+        } else {
+            replication->OnSchemaRoundTimer();
+        }
         replication->Progress(ctx);
     }
 }
@@ -814,7 +818,7 @@ bool TController::IsValidWorker(const TWorkerId& id) const {
     }
 
     auto* target = replication->FindTarget(id.TargetId());
-    if (!target) {
+    if (!target || replication->IsTargetHeld(id.TargetId())) {
         return false;
     }
 

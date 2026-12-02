@@ -10,6 +10,7 @@ namespace NKikimr::NReplication::NController {
 class TController::TTxSchemaSyncRoundResult: public TTxBase {
     TEvPrivate::TEvSchemaRoundResult::TPtr Ev;
     TReplication::TPtr Replication;
+    TInstant Now;
 
 public:
     explicit TTxSchemaSyncRoundResult(TController* self, TEvPrivate::TEvSchemaRoundResult::TPtr& ev)
@@ -40,6 +41,7 @@ public:
         }
 
         const auto now = ctx.Now();
+        Now = now;
         Replication->FinishSchemaRound(now, result.Success);
 
         if (Replication->GetState() != TReplication::EState::Ready
@@ -132,6 +134,31 @@ private:
         YDB_LOG_NOTICE_CTX(ctx, "Schema object joined", {"rid", rid}, {"srcPath", object.SrcPath}, {"tid", tableTid});
     }
 
+    // The table is still the one we replicate: the held worker error was real.
+    void FailHeldTargets(NIceDb::TNiceDb& db, const TSchemaObject& object, ui64 roundId, const TActorContext& ctx) {
+        const auto rid = Replication->GetId();
+        for (const auto tid : Self->CollectSchemaObjectTargets(*Replication, object)) {
+            if (!Replication->CanConfirmHold(tid, roundId)) {
+                continue;
+            }
+            auto error = Replication->ReleaseHeldTarget(tid);
+            auto* target = Replication->FindTarget(tid);
+            if (target->GetDstState() == TReplication::EDstState::Removing) {
+                continue;
+            }
+            target->SetDstState(TReplication::EDstState::Error);
+            target->SetIssue(*error);
+            Self->SetReplicationError(*Replication, *target);
+            db.Table<Schema::Targets>().Key(rid, tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+            db.Table<Schema::Replications>().Key(rid).Update(
+                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+            YDB_LOG_ERROR_CTX(ctx, "Held worker error confirmed", {"rid", rid}, {"tid", tid}, {"error", *error});
+        }
+    }
+
     static bool HasLiveRow(const TSchemaSyncState& state, const TString& srcPath) {
         for (const auto& [_, object] : state.Objects) {
             if (object.SrcPath == srcPath && object.State != ESchemaObjectState::Dropping) {
@@ -146,17 +173,21 @@ private:
     {
         if (IsDstPathHeld(state, row.DstPath, row.Id)) {
             row.Issue = "Destination path is held by an earlier object";
+        } else if (row.State == ESchemaObjectState::Blocked && Now < row.RetryAfter) {
+            return;
         } else if (CanJoin(state) && table.Targets) {
             Join(db, row, table, ctx);
         }
     }
 
-    void StartDropPath(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
+    void StartDropPath(NIceDb::TNiceDb& db, ui64 objectId, const TString& reason, const TActorContext& ctx) {
+        auto& object = Replication->GetSchemaSync().Objects.at(objectId);
         YDB_LOG_NOTICE_CTX(ctx, "Schema object drop path", {"rid", Replication->GetId()},
             {"srcPath", object.SrcPath}, {"reason", reason});
         object.State = ESchemaObjectState::Dropping;
         object.Issue = reason;
-        Self->StartSchemaObjectRemoval(db, *Replication, object);
+        PersistSchemaObject(db, Replication->GetId(), object);
+        Self->StartSchemaObjectRemoval(db, *Replication, objectId);
     }
 
     void ApplyRound(NIceDb::TNiceDb& db, const TEvPrivate::TEvSchemaRoundResult& result,
@@ -173,17 +204,34 @@ private:
             gone[check.SrcPath] = check.Gone;
         }
 
+        // Rows leaving: erase the finished ones, push the others on (a create may have finished meanwhile).
+        TVector<ui64> leaving;
+        for (const auto& [id, object] : state.Objects) {
+            if (object.State == ESchemaObjectState::Dropping || (object.State == ESchemaObjectState::Blocked && object.TargetId)) {
+                leaving.push_back(id);
+            }
+        }
+        for (const auto id : leaving) {
+            if (state.Objects.at(id).State == ESchemaObjectState::Dropping) {
+                Self->StartSchemaObjectRemoval(db, *Replication, id);
+            } else {
+                Self->RemoveSchemaObjectTargets(db, *Replication, id);
+            }
+        }
+
         // Known rows first: their decisions free destination paths for new rows.
         THashSet<TString> matched;
         TVector<ui64> toErase;
         TVector<ui64> retry;
+        TVector<std::pair<ui64, TString>> toDrop;
         for (auto& [id, object] : state.Objects) {
-            if (object.State == ESchemaObjectState::Dropping) {
+            if (object.State == ESchemaObjectState::Dropping || (object.State == ESchemaObjectState::Blocked && object.TargetId)) {
                 continue;
             }
 
             const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
             if (seen && seen->Identity == object.SrcIdentity) {
+                FailHeldTargets(db, object, result.RoundId, ctx);
                 matched.insert(object.SrcPath);
                 if (object.MissingCount) {
                     object.MissingCount = 0;
@@ -205,16 +253,19 @@ private:
                 if (!seen->Finished) {
                     continue;
                 }
-                StartDropPath(db, object, "Source table was re-created", ctx);
-                PersistSchemaObject(db, rid, object);
+                toDrop.emplace_back(id, "Source table was re-created");
                 continue;
             }
 
             ++object.MissingCount;
-            if (object.MissingCount >= 2 && gone.Value(object.SrcPath, false)) {
-                StartDropPath(db, object, "Source table was dropped", ctx);
-            }
             PersistSchemaObject(db, rid, object);
+            if (object.MissingCount >= 2 && gone.Value(object.SrcPath, false)) {
+                toDrop.emplace_back(id, "Source table was dropped");
+            }
+        }
+
+        for (const auto& [id, reason] : toDrop) {
+            StartDropPath(db, id, reason, ctx);
         }
 
         for (const auto id : toErase) {
@@ -223,6 +274,9 @@ private:
         }
 
         for (const auto id : retry) {
+            if (!state.Objects.contains(id)) {
+                continue;
+            }
             auto& row = state.Objects.at(id);
             TryJoin(db, state, row, *seenByPath.at(row.SrcPath), ctx);
             PersistSchemaObject(db, rid, row);
@@ -258,14 +312,12 @@ TSchemaObject* TController::FindSchemaObject(TReplication& replication, const TR
     return table ? replication.GetSchemaSync().FindByTargetId(table->GetId()) : nullptr;
 }
 
-void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object) {
-    const auto rid = replication.GetId();
+TVector<ui64> TController::CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const {
+    TVector<ui64> targets;
     auto* table = replication.FindTarget(object.TargetId);
     if (!table) {
-        return;
+        return targets;
     }
-
-    TVector<ui64> targets;
     for (auto* target : replication.GetTargets()) {
         if (target == table || (target->GetKind() == TReplication::ETargetKind::IndexTable
             && replication.FindBaseTableTarget(*target) == table))
@@ -273,16 +325,38 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
             targets.push_back(target->GetId());
         }
     }
+    return targets;
+}
+
+// Starts the removal of every target of the object that is not in the middle of a create; idempotent, retried.
+void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId) {
+    const auto rid = replication.GetId();
+    auto* object = replication.GetSchemaSync().Objects.FindPtr(objectId);
+    if (!object) {
+        return;
+    }
+    const auto targets = CollectSchemaObjectTargets(replication, *object);
+    for (const auto tid : targets) {
+        replication.ReleaseHeldTarget(tid);
+    }
 
     for (const auto tid : targets) {
         auto* target = replication.FindTarget(tid);
-        if (target->GetDstState() == TReplication::EDstState::Removing) {
+        if (!target || target->GetDstState() == TReplication::EDstState::Removing) {
             continue;
         }
 
-        const bool hasStream = target->GetStreamName() && target->GetStreamState() != TReplication::EStreamState::Removed;
+        const auto stream = target->GetStreamState();
+        const auto dst = target->GetDstState();
+        if (stream == TReplication::EStreamState::Creating
+            || (!target->GetDstPathId() && (dst == TReplication::EDstState::Creating || dst == TReplication::EDstState::Alter)))
+        {
+            // A create is in flight: its result resumes the removal, so nothing it makes is left behind.
+            continue;
+        }
+
+        const bool hasStream = target->GetStreamName() && stream != TReplication::EStreamState::Removed;
         if (target->GetDstPathId()) {
-            // Created by this replication: drop it once the stream is gone.
             target->SetDstState(TReplication::EDstState::Removing);
             target->SetStreamState(hasStream ? TReplication::EStreamState::Removing : TReplication::EStreamState::Removed);
         } else if (hasStream) {
@@ -300,18 +374,36 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
     }
 }
 
-void TController::BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object, const TString& issue) {
-    object.State = ESchemaObjectState::Blocked;
-    object.Issue = issue;
-    RemoveSchemaObjectTargets(db, replication, object);
-    PersistSchemaObject(db, replication.GetId(), object);
+void TController::ResumeSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, const TReplication::ITarget& target) {
+    auto* object = FindSchemaObject(replication, target);
+    if (object && object->TargetId && object->State != ESchemaObjectState::Active) {
+        RemoveSchemaObjectTargets(db, replication, object->Id);
+    }
 }
 
-void TController::StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object) {
-    RemoveSchemaObjectTargets(db, replication, object);
-    if (!object.TargetId) {
-        EraseSchemaObject(db, replication.GetId(), object.Id);
-        replication.GetSchemaSync().Objects.erase(object.Id);
+void TController::BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId, const TString& issue,
+        TInstant now)
+{
+    auto* object = replication.GetSchemaSync().Objects.FindPtr(objectId);
+    if (!object) {
+        return;
+    }
+    if (object->State != ESchemaObjectState::Dropping) {
+        object->State = ESchemaObjectState::Blocked;
+        object->RetryDelay = Min(Max(object->RetryDelay * 2, TDuration::Seconds(30)), TDuration::Hours(1));
+        object->RetryAfter = now + object->RetryDelay;
+    }
+    object->Issue = issue;
+    PersistSchemaObject(db, replication.GetId(), *object);
+    RemoveSchemaObjectTargets(db, replication, objectId);
+}
+
+void TController::StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId) {
+    RemoveSchemaObjectTargets(db, replication, objectId);
+    auto* object = replication.GetSchemaSync().Objects.FindPtr(objectId);
+    if (object && !object->TargetId) {
+        EraseSchemaObject(db, replication.GetId(), objectId);
+        replication.GetSchemaSync().Objects.erase(objectId);
     }
 }
 

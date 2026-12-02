@@ -74,6 +74,16 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        if (!Ev->Get()->IsSuccess() && Self->FindSchemaObject(*Replication, *target)) {
+            // The destination may still be there: keep the target, and with it the path, for a later round to retry.
+            target->SetDstState(TReplication::EDstState::Error);
+            target->SetIssue(TStringBuilder() << "Drop dst error: "
+                << NKikimrScheme::EStatus_Name(Ev->Get()->Status) << ", " << Ev->Get()->Error);
+            db.Table<Schema::Targets>().Key(rid, tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+            return true;
+        }
         if (target->GetKind() == TReplication::ETargetKind::Topic && !Ev->Get()->IsSuccess()) {
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(TStringBuilder() << "Drop dst error: "
@@ -137,6 +147,8 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         if (object->State == ESchemaObjectState::Dropping) {
             EraseSchemaObject(db, rid, object->Id);
             replication.GetSchemaSync().Objects.erase(object->Id);
+            // A re-created table waits for this destination path.
+            replication.RequestSchemaRound();
         } else {
             PersistSchemaObject(db, rid, *object);
         }

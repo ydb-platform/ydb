@@ -3414,7 +3414,7 @@ private:
                 "consistency_level",
                 "commit_interval",
                 "initial_scan",
-                "consumer_name",
+                "consumer",
                 "bootstrap",
                 "availability_period",
             };

@@ -1056,6 +1056,7 @@ void TWriteSessionActor<Protocol>::MakeAndSendInitResponse(
         {"topicPath", FullConverter->GetPrimaryPath()},
         {"nodeId", ctx.SelfID.NodeId()},
         {"partition", Partition},
+        {"ipaddress", PeerName},
         {"maxSeqNo", maxSeqNo});
 }
 

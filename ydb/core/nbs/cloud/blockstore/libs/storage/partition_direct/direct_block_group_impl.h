@@ -227,7 +227,6 @@ private:
         return InitialReadyPromise.HasValue();
     }
 
-    void DoListPBuffers();
     void DoListPBuffers(THostMask hosts);
     void OnPBuffersListed(const TAggregatedListPBufferResponse& response);
 

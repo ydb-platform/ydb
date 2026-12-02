@@ -251,6 +251,65 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         UNIT_ASSERT_VALUES_EQUAL(key.Lsn, response.Meta[0].PBufferKey.Lsn);
     }
 
+    Y_UNIT_TEST_F(ShouldNotListRemovedFailedHostAgainOnStartup, TDBGFixture)
+    {
+        constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto ddisks = MakeDDiskIds(100, hostCount);
+        const auto pbuffers = MakeDDiskIds(200, hostCount);
+
+        auto firstListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers[4]] =
+            firstListPromise.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        WaitReady(
+            executor,
+            RunAndGetInitialReady(dbg, false /* dropScheduledCallbacks */));
+
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+
+        // Arm the second list of the host before the first one fails.
+        auto secondListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers[4]] =
+            secondListPromise.GetFuture();
+
+        TListPersistentBufferResult failedList;
+        failedList.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
+        firstListPromise.SetValue(failedList);
+
+        // Drain the failed list (queues the retry), then the retry itself.
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(false, restored.HasValue());
+
+        // The host is removed while its second list is in flight.
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->OnRemoveHostSucceeded(4, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        secondListPromise.SetValue(failedList);
+
+        // Nobody is left to ask, so the list is published without the host.
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(0, response.Meta.size());
+        const auto requested =
+            RunOnExecutor(
+                executor,
+                [transport] { return transport->RequestedPBufferIds; })
+                .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(pbuffers.size() + 1, requested.size());
+    }
+
     Y_UNIT_TEST_F(ShouldSkipRemovedSlotWhenRestoringPBuffers, TDBGFixture)
     {
         constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;

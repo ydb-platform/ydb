@@ -1683,7 +1683,7 @@ void TDirectBlockGroup::DoEstablishConnections()
         DoEstablishConnection(i, EConnectionType::PBuffer);
     }
 
-    DoListPBuffers();
+    DoListPBuffers(THostMask::MakeAll(Connections.GetSlotCount()));
 }
 
 void TDirectBlockGroup::DoEstablishConnection(
@@ -1987,11 +1987,6 @@ TString TDirectBlockGroup::ValidateRemoveHost(THostIndex hostIndex) const
     }
 
     return {};
-}
-
-void TDirectBlockGroup::DoListPBuffers()
-{
-    DoListPBuffers(THostMask::MakeAll(Connections.GetSlotCount()));
 }
 
 void TDirectBlockGroup::DoListPBuffers(THostMask hosts)

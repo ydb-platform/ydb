@@ -157,7 +157,7 @@ void TDBGFixture::CompleteConnectionsAndListPBuffers(
                 MakeError(S_OK));
         }
     }
-    dbg->DoListPBuffers();
+    dbg->DoListPBuffers(THostMask::MakeAll(dbg->Connections.GetSlotCount()));
 }
 
 void TDBGFixture::WaitDirtyMapReady(

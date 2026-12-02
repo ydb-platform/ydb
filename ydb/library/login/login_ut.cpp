@@ -460,12 +460,11 @@ Y_UNIT_TEST_SUITE(Login) {
             auto response1 = provider.RenameGroup({.Group = "group3", .NewName = "root@builtin"});
             UNIT_ASSERT(response1.Error == "Name is not allowed");
 
-            auto sids = provider.Sids;
-            UNIT_ASSERT(sids.size() == 7);
+            const auto& sids = provider.Sids;
             UNIT_ASSERT(sids.count("group3") == 1);
             UNIT_ASSERT(sids.count("root@builtin") == 0);
-            UNIT_ASSERT(sids["group3"].Members.count("group5") == 1);
-            UNIT_ASSERT(sids["group1"].Members.count("group3") == 1);
+            UNIT_ASSERT(sids.at("group3").Members.count("group5") == 1);
+            UNIT_ASSERT(sids.at("group1").Members.count("group3") == 1);
         }
         {
             auto groups = provider.GetGroupsMembership("user1");

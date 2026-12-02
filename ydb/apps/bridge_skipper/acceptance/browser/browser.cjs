@@ -866,14 +866,30 @@ async function canonicalLabels(browser) {
   const detail = JSON.parse(await canonicalRow.locator('pre').textContent());
   assert.equal(detail.message, data.logs.rows[0].message,
     'expanded log detail retains the original structured message');
+  await databaseRefresh(page, data);
+  await context.close();
+  await canonicalHistoryCoverage(browser);
+  await compactDrawerReferences(browser);
+}
+
+async function databaseRefresh(page, data) {
   data.database_revision = 'updated-copies';
-  data.database_expires_in_ms = 2500;
+  data.database_expires_in_ms = 60000;
   data.database_status = { summary: 'Updated database copies', databases: [{
     path: '/Root/test', storage_owner: '/Root/shared', copies: [
       { owner: '/Root/shared', pile: 'a', mode: 'BRIDGED', sync: 'SYNCED' },
       { owner: '/Root/shared', pile: 'b', mode: 'BRIDGED', sync: 'PENDING' }
     ]
   }] };
+  const stateUrl = '**/api/state';
+  const serveReport = route => {
+    const { database_status, ...response } = data;
+    if (route.request().headers()['x-skipper-database-revision'] !== data.database_revision) {
+      response.database_status = database_status;
+    }
+    return route.fulfill({ json: response });
+  };
+  await page.route(stateUrl, serveReport);
   const table = page.getByRole('table', { name: 'Databases' });
   const database = table.getByRole('rowheader', { name: '/Root/test', exact: true });
   await database.waitFor();
@@ -885,16 +901,39 @@ async function canonicalLabels(browser) {
   ]);
   const stale = page.locator('#database-stale');
   assert.equal(await stale.isVisible(), false);
-  delete data.database_status; // Same revision: the server only updates the remaining lifetime.
+  await database.evaluate(cell => {
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  const stamp = '2026-11-01T05:30:00Z';
+  data.database_status.observed_at = stamp;
+  data.database_revision = 'new-observation';
+  await page.locator('#database-observed time[datetime="' + stamp + '"]').waitFor();
+  assert.equal(await page.evaluate(() => getSelection().toString()), '/Root/test',
+    'a healthy refresh preserves the selected path');
+
+  const kept = await table.getByRole('cell', { name: 'b', exact: true }).elementHandle();
+  const db = data.database_status.databases[0];
+  db.copies.shift();
+  db.copies[0].sync = 'SYNCED';
+  db.incomplete = true;
+  data.database_revision = 'removed-copy';
+  await table.getByText('/Root/test · Incomplete storage information').waitFor();
+  assert.equal(await database.getAttribute('rowspan'), '1');
+  assert.equal(await table.getByRole('cell', { name: 'a', exact: true }).count(), 0);
+  assert.equal(await kept.evaluate(cell => cell.isConnected && cell.nextElementSibling.textContent === 'Synchronised'), true,
+    'remaining copy retains its cells and displays its new status');
+
   data.database_expires_in_ms = 1000;
-  await Promise.all([
-    page.waitForResponse(response => response.url().endsWith('/api/state')),
-    page.locator('#refresh').click()
-  ]);
-  assert.equal(await database.isVisible(), true);
+  const conditional = await page.waitForResponse(response => response.url().endsWith('/api/state'));
+  assert.equal(conditional.request().headers()['x-skipper-database-revision'], 'removed-copy');
+  assert.equal(Object.hasOwn(await conditional.json(), 'database_status'), false);
   const failStatePoll = route => route.abort('failed');
   await page.route('**/api/state', failStatePoll);
-  await stale.waitFor({ state: 'visible' });
+  await stale.waitFor({ state: 'visible', timeout: 5000 });
   assert.equal(await database.isVisible(), true, 'last known rows remain visible after expiry');
   data.database_revision = 'empty-directory';
   data.database_expires_in_ms = null;
@@ -902,9 +941,7 @@ async function canonicalLabels(browser) {
   await page.unroute('**/api/state', failStatePoll);
   await until(async () => await table.locator('tbody tr').count() === 0, 'old database copies disappear on refresh');
   assert.equal(await stale.isVisible(), false, 'a current response clears the local warning');
-  await context.close();
-  await canonicalHistoryCoverage(browser);
-  await compactDrawerReferences(browser);
+  await page.unroute(stateUrl, serveReport);
 }
 
 async function compactDrawerReferences(browser) {

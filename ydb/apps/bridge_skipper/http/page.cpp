@@ -107,7 +107,11 @@ void DatabaseRows(TStringStream& html, const TJson& report) {
             const auto& copy = copies.empty() ? missingCopy : copies[i];
             const auto& owner = copy["owner"].IsString() ? copy["owner"] : database["storage_owner"];
             const auto& pile = copy["pile"];
-            html << "<tr>";
+            html << "<tr";
+            if (pile.IsString()) {
+                html << " data-pile=\"" << Escape(pile.GetString()) << "\"";
+            }
+            html << ">";
             if (i == 0) {
                 html << "<th scope=\"rowgroup\" rowspan=\"" << count << "\">" << path << "</th>";
             }
@@ -592,41 +596,89 @@ constexpr TStringBuf Javascript = R"js(
         return !blocked;
     }
     const databaseLabels=JSON.parse($('#database-labels').textContent);
-    function databaseLabel(value){
+    function setDatabaseLabel(cell,value){
         const code=Object.hasOwn(databaseLabels,value)?value:'UNKNOWN';
-        const label=node('span','db-label',databaseLabels[code]);
-        label.dataset.status=code;
-        return label;
+        let label=cell.firstElementChild;
+        if(!label){
+            label=node('span','db-label');
+            cell.append(label);
+        }
+        if(label.dataset.status!==code){
+            label.dataset.status=code;
+            text(label,databaseLabels[code]);
+        }
     }
-    function renderDatabases(report){
-        const table=$('#database-rows');
-        for(const group of Array.from(table.tBodies))group.remove();
-        text($('#database-summary'),report.summary);
-        const observed=$('#database-observed');
-        observed.replaceChildren();
-        if(report.observed_at)observed.append(' · Observed ',time(report.observed_at));
-        for(const db of report.databases){
-            const body=table.createTBody();
-            const copies=db.copies.length?db.copies:[{}];
-            for(const [index,copy] of copies.entries()){
-                const row=body.insertRow();
-                if(index===0){
-                    const path=node('th',null,db.path);
-                    path.scope='rowgroup';
-                    path.rowSpan=copies.length;
-                    row.append(path);
-                }
-                row.insertCell().textContent=copy.owner||db.storage_owner||'Unknown';
-                row.insertCell().append(databaseLabel(copy.mode));
-                row.insertCell().textContent=copy.pile==null?'Unknown':copy.pile||'(unnamed)';
-                row.insertCell().append(databaseLabel(copy.sync));
-            }
-            if(db.incomplete){
-                const cell=body.insertRow().insertCell();
-                cell.colSpan=5;
-                cell.textContent=db.path+' · Incomplete storage information';
+    function renderDatabaseCopies(body,db){
+        let path=body.querySelector('th');
+        if(!path){
+            path=node('th',null,db.path);
+            path.scope='rowgroup';
+        }
+        const copies=db.copies.length?db.copies:[{}];
+        if(path.rowSpan!==copies.length)path.rowSpan=copies.length;
+        const rows=new Map();
+        let incomplete;
+        for(const row of body.rows){
+            if(row.cells.length===1){
+                incomplete=row;
+            }else{
+                const owner=row.querySelector('td').textContent;
+                rows.set(JSON.stringify([owner,row.getAttribute('data-pile')]),row);
             }
         }
+        // The API orders copies by owner and pile. Only new keys need inserting.
+        let previous=null;
+        for(const copy of copies){
+            const owner=copy.owner??db.storage_owner??'Unknown', pile=copy.pile??null;
+            const key=JSON.stringify([owner,pile]);
+            let row=rows.get(key);
+            if(row){
+                rows.delete(key);
+            }else{
+                row=node('tr');
+                if(pile!==null)row.dataset.pile=pile;
+                for(let i=0;i<4;i++)row.insertCell();
+                body.insertBefore(row,previous?previous.nextElementSibling:body.firstElementChild);
+            }
+            if(!previous&&path.parentElement!==row)row.prepend(path);
+            const first=row.cells.length-4;
+            text(row.cells[first],owner);
+            setDatabaseLabel(row.cells[first+1],copy.mode);
+            text(row.cells[first+2],pile==null?'Unknown':pile||'(unnamed)');
+            setDatabaseLabel(row.cells[first+3],copy.sync);
+            previous=row;
+        }
+        for(const row of rows.values())row.remove();
+        if(db.incomplete&&!incomplete){
+            const cell=body.insertRow().insertCell();
+            cell.colSpan=5;
+            cell.textContent=db.path+' · Incomplete storage information';
+        }else if(!db.incomplete&&incomplete){
+            incomplete.remove();
+        }
+    }
+    function renderDatabases(report){
+        text($('#database-summary'),report.summary);
+        const observed=$('#database-observed');
+        if(observed.querySelector('time')?.dateTime!==report.observed_at){
+            observed.replaceChildren();
+            if(report.observed_at)observed.append(' · Observed ',time(report.observed_at));
+        }
+        const table=$('#database-rows');
+        const groups=new Map(Array.from(table.tBodies,body=>[body.querySelector('th').textContent,body]));
+        let previous=table.tHead;
+        for(const db of report.databases){
+            let body=groups.get(db.path);
+            if(body){
+                groups.delete(db.path);
+            }else{
+                body=node('tbody');
+                table.insertBefore(body,previous.nextElementSibling);
+            }
+            renderDatabaseCopies(body,db);
+            previous=body;
+        }
+        for(const body of groups.values())body.remove();
     }
 
     function apply(next,sequence,requestStarted){

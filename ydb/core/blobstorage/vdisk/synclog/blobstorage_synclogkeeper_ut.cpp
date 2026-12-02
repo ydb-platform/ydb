@@ -45,6 +45,12 @@ namespace NKikimr {
             STR << "Put lsn# " << *lsn << "\n";
         }
 
+        void WriteDoNotKeep(TSyncLogKeeperState* state, ui64 lsn, const TLogoBlobID& id) {
+            const TBlobStorageGroupType groupType(TBlobStorageGroupType::Erasure4Plus2Block);
+            const ui32 size = TSerializeRoutines::SetGC(groupType, Buf, lsn, TDeque<TLogoBlobID>{id});
+            state->PutMany(Buf, size);
+        }
+
     private:
         const ui64 TabletId = 1;
         ui64 Gen = 1;
@@ -56,7 +62,7 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     class TSyncLogKeeperTest {
     public:
-        void CreateState(TEntryPointPair ep, ui64 recoveredLsn = 0);
+        void CreateState(TEntryPointPair ep, ui64 recoveredLsn = 0, ui32 chunkSize = 512u << 10u);
         void Run();
 
         void PrintStatus(const TString &str = {}) {
@@ -69,6 +75,7 @@ namespace NKikimr {
         void RunFullSyncReservationTest(bool previousCursorStillUsable);
         void RunRecoveredFullSyncCursorTest();
         void RunDoNotKeepSpillTest();
+        void RunEvictedDoNotKeepTest();
 
     private:
         std::unique_ptr<TSyncLogKeeperState> State;
@@ -85,7 +92,7 @@ namespace NKikimr {
         TEntryPointPair SpillThrough(ui64 lsn);
     };
 
-    void TSyncLogKeeperTest::CreateState(TEntryPointPair ep, ui64 recoveredLsn) {
+    void TSyncLogKeeperTest::CreateState(TEntryPointPair ep, ui64 recoveredLsn, ui32 chunkSize) {
         TBlobStorageGroupInfo groupInfo(TBlobStorageGroupType::Erasure4Plus2Block, 2, 4);
         TIntrusivePtr<TVDiskContext> vctx = new TVDiskContext(
                 TActorId(),
@@ -96,7 +103,6 @@ namespace NKikimr {
                 NPDisk::DEVICE_TYPE_UNKNOWN);
 
         const ui64 pdiskGuid = 19283489374;
-        const ui32 chunkSize = 512u << 10u;
         const ui32 appendBlockSize = 4064;
         const ui32 syncLogAdvisedIndexedBlockSize = ui32(1) << ui32(20);
         const ui64 syncLogMaxEntryPointSize = ui64(128) << ui64(10);
@@ -500,9 +506,7 @@ namespace NKikimr {
         const TLogoBlobID id(42, 1, 1, 0, 1, 0);
         const ui64 flagLsn = 12;
         lsn = flagLsn;
-        char buf[MaxRecFullSize];
-        const ui32 size = TSerializeRoutines::SetGC(groupType, buf, flagLsn, TDeque<TLogoBlobID>{id});
-        State->PutMany(buf, size);
+        PayloadWriter.WriteDoNotKeep(State.get(), flagLsn, id);
         WriteThrough(lsn, 20);
         State->NotePeerReadSnapshot(2, 20);
         UNIT_ASSERT(CutLog(21));
@@ -517,7 +521,48 @@ namespace NKikimr {
         UNIT_ASSERT(it.Get()->GetLogoBlob()->Ingress.IsDoNotKeep(groupType));
     }
 
+    void TSyncLogKeeperTest::RunEvictedDoNotKeepTest() {
+        CreateState({}, 0, 4096); // One page per chunk, two chunks allowed.
+        ui64 lsn = 1;
+        PayloadWriter.WriteDoNotKeep(State.get(), lsn, TLogoBlobID(42, 1, 1, 0, 1, 0));
+        SpillThrough(lsn);
+        ++lsn; // Entry point.
+        WriteThrough(lsn, 999);
+        const ui64 secondFlagLsn = ++lsn;
+        const TLogoBlobID secondId(42, 1, 2, 0, 1, 0);
+        PayloadWriter.WriteDoNotKeep(State.get(), secondFlagLsn, secondId);
+        WriteThrough(lsn, 1020);
+
+        // Spilling two pages evicts the chunk with the first flag.
+        constexpr ui64 firstCut = 350;
+        UNIT_ASSERT(CutLog(firstCut));
+        TCommitWithSwap eviction;
+        eviction.Start(State.get(), lsn);
+        UNIT_ASSERT_VALUES_EQUAL(eviction.GetChunksToDelete().size(), 1u);
+        eviction.Finish(State.get(), lsn + 1, 2000, nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(State->GetSyncLogSnapshot()->LogStartLsn, 2u);
+
+        State->NotePeerReadSnapshot(2, lsn);
+        UNIT_ASSERT(CutLog(lsn + 1));
+        const auto data = State->PrepareCommitData(lsn);
+        UNIT_ASSERT_GT(data.SyncLogSnap->LogStartLsn, firstCut);
+        UNIT_ASSERT(data.SyncLogSnap->LogStartLsn < secondFlagLsn);
+        UNIT_ASSERT(data.SwapSnap && !data.SwapSnap->Empty());
+        // Drop all complete pages before the cursor from which the builder can read the flag.
+        UNIT_ASSERT((*data.SwapSnap)[0].GetLastLsn() >= secondFlagLsn - 1);
+        TMemRecLogSnapshot::TIterator it(data.SwapSnap.Get());
+        it.Seek(secondFlagLsn);
+        UNIT_ASSERT(it.Valid() && it.Get()->Lsn == secondFlagLsn && it.Get()->RecType == TRecordHdr::RecLogoBlob);
+        UNIT_ASSERT_VALUES_EQUAL(it.Get()->GetLogoBlob()->LogoBlobID(), secondId);
+        UNIT_ASSERT(it.Get()->GetLogoBlob()->Ingress.IsDoNotKeep(TBlobStorageGroupType::Erasure4Plus2Block));
+    }
+
     Y_UNIT_TEST_SUITE(TBlobStorageSyncLogKeeper) {
+        Y_UNIT_TEST(SpillSkipsFlagFreePagesAfterDoNotKeepChunkEviction) {
+            TSyncLogKeeperTest test;
+            test.RunEvictedDoNotKeepTest();
+        }
+
         Y_UNIT_TEST(SpillRetainsMemoryOnlyDoNotKeepForStalePeer) {
             TSyncLogKeeperTest test;
             test.RunDoNotKeepSpillTest();

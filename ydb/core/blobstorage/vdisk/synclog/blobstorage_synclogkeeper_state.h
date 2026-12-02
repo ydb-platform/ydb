@@ -11,6 +11,7 @@
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flag_storage_state.h>
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flag_storage_snapshot.h>
 
+#include <deque>
 #include <vector>
 
 namespace NKikimr {
@@ -164,8 +165,8 @@ namespace NKikimr {
             // read snapshot. Full sync can also supply a cursor before the next request.
             std::vector<TLsnSeg> PeerResumeRanges;
 
-            // A builder may need these records again after restart or enabling phantom flag storage.
-            TLsnSeg PossibleDoNotKeepLsns;
+            // First and last DoNotKeep LSN per flagged page. Flag positions in the recovered prefix are unknown.
+            std::deque<TLsnSeg> PossibleDoNotKeepLsns;
 
             // phantom flag storage
             TPhantomFlagStorageState PhantomFlagStorageState;
@@ -185,6 +186,7 @@ namespace NKikimr {
 
         private:
             void TrimLog(ui64 lsn);
+            void ForgetTrimmedDoNotKeepLsns(ui64 firstLsn);
             void TrimBeforeSwap(ui64 confirmedLsn);
             // Fix Disk overflow, i.e. remove some chunks from SyncLog
             TVector<TDeletedChunk> FixDiskOverflow(ui32 numChunksToAdd);

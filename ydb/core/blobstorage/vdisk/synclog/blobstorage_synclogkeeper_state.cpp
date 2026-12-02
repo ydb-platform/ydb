@@ -44,8 +44,6 @@ namespace NKikimr {
             , MaxDiskChunks(CalcMaxDiskChunks(syncLogMaxDiskAmount, SyncLogPtr->GetChunkSize()))
             , SyncLogMaxEntryPointSize(syncLogMaxEntryPointSize)
             , NeedsInitialCommit(repaired->NeedsInitialCommit)
-            // The recovered log may already contain DoNotKeep records anywhere in its prefix.
-            , PossibleDoNotKeepLsns(0, SyncLogPtr->GetLastLsn())
             , PhantomFlagStorageState(SlCtx)
             , EnablePhantomFlagStorage(SlCtx->EnablePhantomFlagStorage)
             , EnablePersistentPhantomFlagStorage(SlCtx->EnablePersistentPhantomFlagStorage)
@@ -60,7 +58,11 @@ namespace NKikimr {
             // A pre-restart full sync can advertise a recovered DB birth LSN even
             // before the SyncLog entry point storing that base has been committed.
             const ui64 recoveredLsn = SlCtx->LsnMngr->GetOriginallyRecoveredLsn();
-            PeerResumeRanges.resize(SyncedLsns.size(), {0, Max(recoveredLsn, SyncLogPtr->GetLastLsn())});
+            const ui64 lastLsn = SyncLogPtr->GetLastLsn();
+            PeerResumeRanges.resize(SyncedLsns.size(), {0, Max(recoveredLsn, lastLsn)});
+            if (lastLsn && lastLsn >= SyncLogPtr->GetFirstLsn()) {
+                PossibleDoNotKeepLsns.emplace_back(0, lastLsn);
+            }
             SyncedMask.reset();
             SyncedMask.set(SelfOrderNumber, true);
         }
@@ -134,10 +136,12 @@ namespace NKikimr {
                     if (rec->RecType == TRecordHdr::RecLogoBlob) {
                         const auto* blob = rec->GetLogoBlob();
                         if (blob->Ingress.IsDoNotKeep(groupType)) {
-                            if (!PossibleDoNotKeepLsns.Last || PossibleDoNotKeepLsns.Last < SyncLogPtr->GetFirstLsn()) {
-                                PossibleDoNotKeepLsns.First = rec->Lsn;
+                            if (PossibleDoNotKeepLsns.empty() ||
+                                    PossibleDoNotKeepLsns.back().Last < SyncLogPtr->GetLastMemPageFirstLsn()) {
+                                PossibleDoNotKeepLsns.emplace_back(rec->Lsn, rec->Lsn);
+                            } else {
+                                PossibleDoNotKeepLsns.back().Last = rec->Lsn;
                             }
-                            PossibleDoNotKeepLsns.Last = rec->Lsn;
                         }
                         if (captureFlags) {
                             PhantomFlagStorageState.ProcessBlobRecordFromSyncLog(blob,
@@ -292,6 +296,7 @@ namespace NKikimr {
             };
 
             TVector<ui32> scheduledChunks = SyncLogPtr->TrimLogByConfirmedLsn(lsn, Notifier, logger);
+            ForgetTrimmedDoNotKeepLsns(SyncLogPtr->GetFirstLsn());
             ChunksToDelete.insert(ChunksToDelete.end(), scheduledChunks.begin(), scheduledChunks.end());
             DeletedChunksPending.insert(scheduledChunks.begin(), scheduledChunks.end());
         }
@@ -380,6 +385,7 @@ namespace NKikimr {
                 for (const TDeletedChunk& chunk : SyncLogPtr->TrimLogByRemovingChunks(numChunks, Notifier)) {
                     existing.insert(chunk.ChunkIdx);
                 }
+                ForgetTrimmedDoNotKeepLsns(SyncLogPtr->GetFirstLsn());
             }
 
             YDB_LOG_NOTICE_CTX_COMP(*LoggerCtx, BS_SYNCLOG, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "KEEPER: DisposeDiskSyncLog: droppedChunks# %s allocatedChunks# %s", FormatList(existing).data(), FormatList(allocatedChunks).data()));
@@ -537,6 +543,12 @@ namespace NKikimr {
             return true;
         }
 
+        void TSyncLogKeeperState::ForgetTrimmedDoNotKeepLsns(ui64 firstLsn) {
+            while (!PossibleDoNotKeepLsns.empty() && PossibleDoNotKeepLsns.front().Last < firstLsn) {
+                PossibleDoNotKeepLsns.pop_front();
+            }
+        }
+
         void TSyncLogKeeperState::TrimBeforeSwap(ui64 confirmedLsn) {
             const ui64 first = SyncLogPtr->GetFirstLsn();
             if (first <= 1 || SlCtx->IsReadOnlyVDisk || EnablePersistentPhantomFlagStorage ||
@@ -556,13 +568,14 @@ namespace NKikimr {
             }
             if (trimThrough) {
                 ui64 cut = Min(*trimThrough, confirmedLsn, SyncLogPtr->GetLastLsn());
-                if (first <= PossibleDoNotKeepLsns.Last) {
+                if (!PossibleDoNotKeepLsns.empty()) {
                     // The phantom flag builder scans records strictly after LogStartLsn.
                     // Keep the new start strictly before the first potentially needed flag.
-                    if (PossibleDoNotKeepLsns.First <= first + 1) {
+                    const ui64 firstFlag = PossibleDoNotKeepLsns.front().First;
+                    if (firstFlag <= first + 1) {
                         return;
                     }
-                    cut = Min(cut, PossibleDoNotKeepLsns.First - 2);
+                    cut = Min(cut, firstFlag - 2);
                 }
                 if (cut >= first) {
                     TrimLog(cut);
@@ -616,6 +629,7 @@ namespace NKikimr {
 
         void TSyncLogKeeperState::DropUnsyncedChunks(const TVector<TDeletedChunk>& chunks, const TSyncLogSnapshotPtr& snapshot) {
             ui64 firstStoredLsn = SyncLogPtr->GetFirstLsn();
+            ForgetTrimmedDoNotKeepLsns(firstStoredLsn);
             for (ui32 orderNumber = 0; orderNumber < SlCtx->VCtx->Top->GType.BlobSubgroupSize(); ++orderNumber) {
                 bool synced = (orderNumber == SelfOrderNumber) || (SyncedLsns[orderNumber] + 1 >= firstStoredLsn);
                 SyncedMask.set(orderNumber, synced);

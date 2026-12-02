@@ -706,6 +706,12 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         ctx.Initialize();
         const auto info = ctx.Env->GetGroupInfo(ctx.GroupId);
         const ui32 returningNode = 1;
+        const auto& groupActors = info->GetDynamicInfo().ServiceIdForOrderNumber;
+        const auto returningDisk = std::find_if(groupActors.begin(), groupActors.end(), [&](const TActorId& actor) {
+            return actor.NodeId() == returningNode;
+        });
+        UNIT_ASSERT(returningDisk != groupActors.end());
+        const TVDiskID returningVDisk = info->GetVDiskId(returningDisk - groupActors.begin());
         const ui32 sourceOrder = info->GetActorId(0).NodeId() == returningNode ? 1 : 0;
         const TActorId source = info->GetActorId(sourceOrder);
         const TVDiskID sourceVDisk = info->GetVDiskId(sourceOrder);
@@ -726,29 +732,60 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvVBaldSyncLogResult>(edge);
 
         std::unique_ptr<IEventHandle> page;
-        std::optional<ui64> fullSyncLsn;
+        std::optional<TSyncState> fullSyncState;
+        TActorId fullSyncJob, incrementalJob;
+        ui64 nextPageCookie = 0, incrementalCookie = 0;
+        bool fullSyncFinished = false;
         bool spilled = false;
         bool resumed = false;
         ctx.Env->Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (resumed) {
+                return true;
+            }
             if (page && nodeId == source.NodeId() && ev->GetTypeRewrite() == TEvBlobStorage::EvChunkWrite
                     && ev->Get<NPDisk::TEvChunkWrite>()->WriteSource == TWriteSource::SyncLogCommitterWrite) {
                 spilled = true;
             }
-            if (nodeId == returningNode && ev->Sender.NodeId() == source.NodeId()) {
-                if (!fullSyncLsn && ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncFullResult) {
-                    const auto& record = ev->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+            if (nodeId == returningNode && ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncFullResult) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+                if (VDiskIDFromVDiskID(record.GetVDiskID()) != sourceVDisk) {
+                    return true;
+                }
+                if (!fullSyncState) {
                     if (record.GetStatus() == NKikimrProto::OK && !record.GetFinished()) {
-                        fullSyncLsn = record.GetSyncState().GetSyncedLsn();
+                        fullSyncState = SyncStateFromSyncState(record.GetSyncState());
+                        fullSyncJob = ev->GetRecipientRewrite();
                         page = std::move(ev);
                         return false;
                     }
-                } else if (fullSyncLsn && !page && !resumed && ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
-                    const auto& record = ev->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(ev->GetRecipientRewrite(), fullSyncJob);
                     UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
-                    UNIT_ASSERT(record.GetNewSyncState().GetSyncedLsn() > *fullSyncLsn);
-                    UNIT_ASSERT(!record.GetData().empty());
-                    resumed = true;
+                    UNIT_ASSERT(SyncStateFromSyncState(record.GetSyncState()) == *fullSyncState);
+                    UNIT_ASSERT_VALUES_EQUAL(record.GetCookie(), nextPageCookie++);
+                    fullSyncFinished = record.GetFinished();
                 }
+            } else if (fullSyncState && nodeId == source.NodeId() && ev->Recipient == source &&
+                    ev->GetTypeRewrite() == TEvBlobStorage::EvVSync) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvVSync>()->Record;
+                if (VDiskIDFromVDiskID(record.GetSourceVDiskID()) == returningVDisk &&
+                        VDiskIDFromVDiskID(record.GetTargetVDiskID()) == sourceVDisk) {
+                    UNIT_ASSERT(fullSyncFinished);
+                    UNIT_ASSERT(!incrementalJob);
+                    UNIT_ASSERT(SyncStateFromSyncState(record.GetSyncState()) == *fullSyncState);
+                    incrementalJob = ev->Sender;
+                    incrementalCookie = ev->Cookie;
+                }
+            } else if (incrementalJob && nodeId == returningNode && ev->GetRecipientRewrite() == incrementalJob &&
+                    ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, incrementalCookie);
+                UNIT_ASSERT(VDiskIDFromVDiskID(record.GetVDiskID()) == sourceVDisk);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+                const auto next = SyncStateFromSyncState(record.GetNewSyncState());
+                UNIT_ASSERT(next.Guid == fullSyncState->Guid && next.SyncedLsn > fullSyncState->SyncedLsn);
+                UNIT_ASSERT(!record.GetData().empty());
+                resumed = true;
             }
             return true;
         };

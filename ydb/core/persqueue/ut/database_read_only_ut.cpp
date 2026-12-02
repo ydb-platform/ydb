@@ -99,15 +99,15 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         CmdWrite(0, "source", {{1, "before"}}, context);
         WaitReadOnly(context, 1, true);
         for (ui32 partition : {0u, 1u}) {
-            UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, partition).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+            UNIT_ASSERT_EQUAL(WriteRejected(context, partition).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         }
         // A trusted-writer marker alone cannot bypass a fence on an ordinary topic.
-        UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0, true).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0, true).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         PQTabletRestart(context);
         WaitReadOnly(context, 1, true);
-        UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         Prepare(context, {.deleteTime = 10000, .partitions = 2});
-        UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         WaitReadOnly(context, 2, false);
         UNIT_ASSERT_VALUES_EQUAL(SetReadOnly(context, 1, true).GetStatus(), ui32(Ydb::StatusIds::ABORTED));
         CmdWrite(0, "source", {{2, "after"}}, context);
@@ -175,7 +175,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         UNIT_ASSERT(!SetReadOnly(context, 1, true).GetReady());
         context.Runtime->WaitFor("fence KV write", [&] { return !state.empty(); });
         UNIT_ASSERT(!SetReadOnly(context, 1, true).GetReady());
-        UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         state.Stop().Unblock();
         WaitReadOnly(context, 1, true);
     }
@@ -246,7 +246,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         PQTabletRestart(context);
         UNIT_ASSERT_VALUES_EQUAL(SetReadOnly(context, 1, true).GetStatus(), ui32(Ydb::StatusIds::ABORTED));
         WaitReadOnly(context, 3, true);
-        UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
     }
 
     Y_UNIT_TEST(AnEarlyClientErrorDoesNotHideAnUncommittedWrite) {
@@ -275,7 +275,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         context.Runtime->Send(new IEventHandle(tablet, context.Edge,
             new TEvPQ::TEvError(NPersQueue::NErrorCode::ERROR, "earlier batch part failed", cookie)));
         const auto failed = context.Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvResponse>(context.Edge);
-        UNIT_ASSERT_VALUES_EQUAL(failed->Get()->Record.GetErrorCode(), NPersQueue::NErrorCode::ERROR);
+        UNIT_ASSERT_EQUAL(failed->Get()->Record.GetErrorCode(), NPersQueue::NErrorCode::ERROR);
         bool partitionPending = false;
         auto probes = context.Runtime->AddObserver<TEvPQ::TEvDatabaseReadOnlyDrainResult>([&](auto& ev) {
             partitionPending |= !ev->Get()->Ready;
@@ -463,10 +463,10 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         CmdWrite(0, "source", {{1, "data"}}, context);
         WaitReadOnly(context, 1, true, true, asyncReplication);
         const auto ordinary = Commit(context, "reader");
-        UNIT_ASSERT_VALUES_EQUAL_C(ordinary.GetErrorCode(), asyncReplication
+        UNIT_ASSERT_EQUAL_C(ordinary.GetErrorCode(), asyncReplication
             ? NPersQueue::NErrorCode::OK : NPersQueue::NErrorCode::PRECONDITION_FAILED, ordinary.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(Commit(context, "replicator").GetErrorCode(), NPersQueue::NErrorCode::OK);
-        UNIT_ASSERT_VALUES_EQUAL(Commit(context, "replicator", true).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(Commit(context, "replicator").GetErrorCode(), NPersQueue::NErrorCode::OK);
+        UNIT_ASSERT_EQUAL(Commit(context, "replicator", true).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         // CDC delivery continues after PQ has fenced its client API.
         auto markCdc = context.Runtime->AddObserver<TEvPersQueue::TEvRequest>([](auto& ev) {
             if (ev->Get()->Record.GetPartitionRequest().CmdWriteSize()) {

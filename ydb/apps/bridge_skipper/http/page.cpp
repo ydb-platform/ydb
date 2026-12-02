@@ -530,6 +530,7 @@ constexpr TStringBuf Javascript = R"js(
         text($('#decision-reason'),state.decision.reason);
         text($('#pending-status'),state.pending_mutation?state.pending_mutation.message+' '+(state.retry_message||''):'');
         text($('#operation-status'),state.operation_message||'');
+        $('#operation-status').className=state.operation_error?'error':'metadata';
         $('#operation-details').hidden=!state.last_mutation&&!state.pending_mutation;
         text($('#operation-json'),jsonText(state.operation_details));
         text($('#save-warning'),state.save_warning||'');
@@ -767,7 +768,7 @@ constexpr TStringBuf Javascript = R"js(
                 const data=await post('/api/operations',{
                     plan_id:executing.plan.plan_id,request_id:requestId()
                 });
-                status('Request handed off as '+data.operation_id+'. It may still complete.');
+                status('Submitted request '+data.operation_id+'.');
                 if(stillCurrent()){
                     text($('#review-status'),'Handed off as '+data.operation_id+'. This is not RPC success or observed completion.');
                     ++reviewGeneration;
@@ -1069,7 +1070,7 @@ TString RenderPage(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wa
     html << "</p><p class=\"metadata\" id=\"decision-reason\">" << Escape(snapshot.Decision.Reason)
         << "</p><p id=\"pending-status\" class=\"metadata\">" << (state["pending_mutation"].IsNull() ? TString()
             : Escape(state["pending_mutation"]["message"].GetString() + " " + state["retry_message"].GetString()))
-        << "</p><p id=\"operation-status\" class=\"metadata\">" << Escape(state["operation_message"].GetString())
+        << "</p><p id=\"operation-status\" role=\"status\" class=\"" << (state["operation_error"].GetBoolean() ? "error" : "metadata") << "\">" << Escape(state["operation_message"].GetString())
         << "</p><details id=\"operation-details\"" << (state["last_mutation"].IsNull() && state["pending_mutation"].IsNull() ? " hidden" : "")
         << "><summary>Exact request and attempt status</summary><pre id=\"operation-json\" class=\"exact-update\">"
         << Escape(NJson::WriteJson(state["operation_details"], true, true)) << "</pre></details><div class=\"strip-actions\"><span class=\"action-wrap\" id=\"review-failover-action\""

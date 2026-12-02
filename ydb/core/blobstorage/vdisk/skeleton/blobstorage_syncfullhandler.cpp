@@ -64,7 +64,7 @@ namespace NKikimr {
             auto result = std::make_unique<TEvBlobStorage::TEvVSyncFullResult>(status, SelfVDiskId,
                     syncState, evInfo.Record.GetCookie(), evInfo.Now,
                     IFaceMonGroup->SyncFullResMsgsPtr(), nullptr, evInfo.Event->GetChannel(),
-                    evInfo.Protocol);
+                    evInfo.Protocol, HullCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags());
             SendVDiskResponse(TActivationContext::AsActorContext(), evInfo.Event->Sender, result.release(),
                     evInfo.Event->Cookie, HullCtx->VCtx, {});
         }
@@ -182,7 +182,7 @@ namespace NKikimr {
                 // either protocol violation, or race on generation change
                 RespondWithErroneousStatus(evInfo, {}, NKikimrProto::ERROR);
             } else {
-                Send(evInfo.Event->Forward(it->second));
+                Send(it->second, new TEvUnorderedFullSyncRequest(evInfo.Event, Hull->GetIndexSnapshot()));
             }
         }
 

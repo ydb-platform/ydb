@@ -432,6 +432,7 @@ struct TEvBlobStorage {
         EvHugeSpaceStat,
         EvSyncLogSpaceStat,
         EvChunkKeeperSpaceStat,
+        EvUnorderedFullSyncRequest,
 
         EvYardInitResult = EvPut + 9 * 512,                     /// 268 636 672
         EvLogResult,
@@ -655,6 +656,7 @@ struct TEvBlobStorage {
         EvNodeWardenStandbySeal,
         EvNodeWardenStandbySealed,
         EvNodeWardenBlobDepotS3RouterReady,
+        EvBridgeProxyReadLayouts,
 
         // Other
         EvRunActor = EvPut + 15 * 512,

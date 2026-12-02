@@ -30,6 +30,7 @@
 
 #include <yql/essentials/core/yql_opt_proposed_by_data.h>
 #include <yql/essentials/core/yql_opt_utils.h>
+#include <yql/essentials/core/layers/impl/layers.h>
 #include <yql/essentials/core/services/yql_plan.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
@@ -1258,6 +1259,7 @@ public:
         SessionCtx = MakeIntrusive<TKikimrSessionContext>(FuncRegistry, config, TAppData::TimeProvider, TAppData::RandomProvider, userToken, nullptr, userRequestContext);
 
         TypesCtx->LangVer = config->GetDefaultLangVer();
+        TypesCtx->LayersRegistryFactory = NLayers::MakeLayersRegistry;
         TypesCtx->BackportMode = config->GetYqlBackportMode();
         SessionCtx->SetDatabase(database);
         SessionCtx->SetDatabaseId(Gateway->GetDatabaseId());
@@ -1635,6 +1637,15 @@ private:
         return PrepareScanQueryInternal(query, isSql, ctx, {});
     }
 
+    TMaybe<NSQLTranslation::EYqlSelect> GetYqlSelect(const TPrepareSettings& settings) const {
+        if (settings.YqlSelect || !SessionCtx->Config().GetEnableNewRBO()) {
+            return settings.YqlSelect;
+        }
+
+        // Direct host callers need the same translation mode as the NewRBO compile actor.
+        return NSQLTranslation::EYqlSelect::Force;
+    }
+
     IAsyncQueryResultPtr PrepareDataQueryInternal(const TKqpQueryRef& query, const TPrepareSettings& settings,
         TExprContext& ctx)
     {
@@ -1660,7 +1671,7 @@ private:
         TKqpTranslationSettingsBuilder settingsBuilder(SessionCtx->Query().Type, Cluster, query.Text, SessionCtx->Config().GetYqlBindingsMode(), GUCSettings);
         settingsBuilder.SetSqlAutoCommit(false)
             .SetFromConfig(SessionCtx->Config())
-            .SetYqlSelect(settings.YqlSelect);
+            .SetYqlSelect(GetYqlSelect(settings));
         auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
         if (!compileResult.QueryExpr) {
             return nullptr;
@@ -1749,7 +1760,7 @@ private:
             settingsBuilder.SetSqlAutoCommit(false)
                 .SetFromConfig(SessionCtx->Config())
                 .SetValidateViewStatement(!settings.IsInternalCall.GetOrElse(false))
-                .SetYqlSelect(settings.YqlSelect);
+                .SetYqlSelect(GetYqlSelect(settings));
             auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
 
             if (compileResult.NeedToSplit) {
@@ -1832,7 +1843,7 @@ private:
         TKqpTranslationSettingsBuilder settingsBuilder(SessionCtx->Query().Type, Cluster, query.Text, SessionCtx->Config().GetYqlBindingsMode(), GUCSettings);
         settingsBuilder.SetSqlAutoCommit(false)
             .SetFromConfig(SessionCtx->Config())
-            .SetYqlSelect(prepareSettings.YqlSelect);
+            .SetYqlSelect(GetYqlSelect(prepareSettings));
         auto compileResult = CompileYqlQuery(query, true, ctx, sqlVersion, settingsBuilder);
         YQL_ENSURE(!compileResult.NeedToSplit);
         if (!compileResult.QueryExpr) {

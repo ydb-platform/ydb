@@ -581,6 +581,47 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         UNIT_ASSERT_VALUES_EQUAL("[]", eraseNeeded.Print());
     }
 
+    Y_UNIT_TEST(ShouldReachErasedFromWriteWithoutQuorum)
+    {
+        TTestReadyQueue readyQueue;
+        TInflightInfo inflightInfo(
+            &readyQueue,
+            MakeDDisks(),
+            THostMask::MakeEmpty());
+
+        // The quorum was not reached and the client got an error: H0 holds a
+        // copy, H1 and H2 answered with an error.
+        inflightInfo.OnWriteWithoutQuorum(
+            MakePrimaryHosts(),
+            THostMask::MakeOne(THostIndex{0}),
+            MakePrimaryHosts());
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferDiscarded,
+            inflightInfo.GetState());
+
+        // The write was answered with an error, so reads go to DDisk.
+        UNIT_ASSERT_VALUES_EQUAL(true, inflightInfo.ReadMask().OnlyDDisk());
+
+        // Only the host that confirmed the write is erased. H1 and H2
+        // answered with an error, so their copies are left to the barrier.
+        UNIT_ASSERT_VALUES_EQUAL("[H0]", inflightInfo.GetEraseNeeded().Print());
+
+        inflightInfo.RequestErase(THostIndex{0});
+        inflightInfo.ConfirmErase(THostIndex{0});
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferDiscarded,
+            inflightInfo.GetState());
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.CanBeCoveredByRestoreBarrier());
+
+        inflightInfo.MarkCoveredByRestoreBarrier();
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferErased,
+            inflightInfo.GetState());
+    }
+
     Y_UNIT_TEST(ShouldReturnEraseNeededAfterEraseFailed)
     {
         TTestReadyQueue readyQueue;

@@ -612,6 +612,7 @@ EScanOrder DeriveLegacyScanOrder(const TConstBaseQueryPtr& query, bool allowUnor
                 (!query->GroupClause ||
                  query->GroupClause->AllAggregatesAreFirst() ||
                  query->GroupClause->CommonPrefixWithPrimaryKey > 0);
+
             return ordered ? EScanOrder::Ordered : EScanOrder::Unordered;
         } else {
             return !query->OrderClause ? EScanOrder::Ordered : EScanOrder::Unordered;
@@ -1936,6 +1937,7 @@ void ToProto(NProto::TQuery* serialized, const TConstQueryPtr& original)
                 ? OrderedReadWithPrefetchHint
                 : UnorderedReadHint);
     }
+
     serialized->set_scan_order(ToProto(original->ScanOrder));
     serialized->set_use_disjoint_group_by(original->UseDisjointGroupBy);
     serialized->set_infer_ranges(original->InferRanges);

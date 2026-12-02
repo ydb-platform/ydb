@@ -63,6 +63,7 @@ PEERDIR(
     yql/essentials/core/expr_nodes
     yql/essentials/core/peephole_opt
     yql/essentials/core/services
+    yql/essentials/core/sql_types
     yql/essentials/minikql
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/providers/common/codec
@@ -79,6 +80,8 @@ PEERDIR(
     yql/essentials/public/issue
     yql/essentials/sql
     yql/essentials/sql/settings
+    yql/essentials/sql/v1/proto_parser
+    yql/essentials/sql/v1/translation
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber
     yql/essentials/utils

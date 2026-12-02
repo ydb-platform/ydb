@@ -6,6 +6,8 @@ SRCS(
     layers_ut.cpp
 )
 
-PEERDIR()
+PEERDIR(
+    yql/essentials/core/layers/impl
+)
 
 END()

@@ -50,9 +50,16 @@ bool ValidateColumnCodecLevel(EColumnCodec codec, i32 level, TString& errDescr) 
 namespace {
 
 bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig& config,
+        const TSchemeLimits& limits,
         const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
         const TMap<ui32, TTableInfo::TColumn>& alterColumns,
         const THashMap<TString, ui32>& colName2Id, TString& errDescr) {
+    if (static_cast<ui64>(proto.RulesSize()) > limits.GetMaxTieringRules()) {
+        errDescr = TStringBuilder() << "Too many tiering rules"
+            << ": requested: " << proto.RulesSize()
+            << ". Limit: " << limits.GetMaxTieringRules();
+        return false;
+    }
     if (proto.HasColumnName()) {
         const auto* columnId = colName2Id.FindPtr(proto.GetColumnName());
         if (!columnId) {
@@ -173,7 +180,7 @@ bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
 } // namespace
 
 bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
-        bool tieringPolicySpecified,
+        bool tieringPolicySpecified, const TSchemeLimits& limits,
         const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
         const TMap<ui32, TTableInfo::TColumn>& alterColumns,
         const THashMap<TString, ui32>& colName2Id, TString& errDescr) {
@@ -200,11 +207,11 @@ bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
             range->SetToInclusive(true);
         }
         if (fromTtl.RulesSize()) {
-            if (!ResolveTieringPolicy(fromTtl, config, sourceColumns, alterColumns, colName2Id, errDescr)) {
+            if (!ResolveTieringPolicy(fromTtl, config, limits, sourceColumns, alterColumns, colName2Id, errDescr)) {
                 return false;
             }
             if (config.HasTieringPolicy() && tieringPolicySpecified) {
-                if (!ResolveTieringPolicy(policy, config, sourceColumns, alterColumns, colName2Id, errDescr)) {
+                if (!ResolveTieringPolicy(policy, config, limits, sourceColumns, alterColumns, colName2Id, errDescr)) {
                     return false;
                 }
                 if (NTable::TieringPolicyFromProto(policy) != NTable::TieringPolicyFromProto(fromTtl)) {
@@ -217,7 +224,7 @@ bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
         }
     }
     if (config.HasTieringPolicy() || policy.RulesSize()) {
-        if (!resolved && !ResolveTieringPolicy(policy, config, sourceColumns, alterColumns, colName2Id, errDescr)) {
+        if (!resolved && !ResolveTieringPolicy(policy, config, limits, sourceColumns, alterColumns, colName2Id, errDescr)) {
             return false;
         }
         config.MutableTieringPolicy()->CopyFrom(policy);

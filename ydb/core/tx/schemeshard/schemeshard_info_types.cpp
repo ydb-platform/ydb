@@ -958,6 +958,12 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     }
 
     if (op.HasTTLSettings()) {
+        if (static_cast<ui64>(op.GetTTLSettings().GetEnabled().TiersSize()) > limits.GetMaxTieringRules()) {
+            errStr = TStringBuilder() << "Too many TTL rules"
+                << ": requested: " << op.GetTTLSettings().GetEnabled().TiersSize()
+                << ". Limit: " << limits.GetMaxTieringRules();
+            return nullptr;
+        }
         if (IsDeleteTtlEnabled(op.GetTTLSettings())) {
             for (const auto& indexDescription : op.GetTableIndexes()) {
                 if (!DoesIndexSupportTTL(indexDescription.GetType())) {
@@ -988,7 +994,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     }
 
     if (!PrepareTieringPolicy(alterData->PartitionConfigFull(), op.HasTTLSettings() ? &op.GetTTLSettings() : nullptr,
-            tieringPolicySpecified || changesTieringPolicy, sourceColumns,
+            tieringPolicySpecified || changesTieringPolicy, limits, sourceColumns,
             alterData->Columns, colName2Id, errStr)) {
         return nullptr;
     }

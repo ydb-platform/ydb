@@ -4898,6 +4898,7 @@ struct TTestShardSetInfo : public TSimpleRefCount<TTestShardSetInfo> {
 bool PrepareTieringPolicy(NKikimrSchemeOp::TPartitionConfig& config,
     const NKikimrSchemeOp::TTTLSettings* ttl,
     bool tieringPolicySpecified,
+    const TSchemeLimits& limits,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
     const THashMap<TString, ui32>& colName2Id,

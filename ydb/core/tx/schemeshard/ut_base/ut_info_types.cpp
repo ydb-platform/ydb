@@ -586,6 +586,107 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_VALUES_EQUAL(restored.MaxTableColumns, 456u);
     }
 
+    Y_UNIT_TEST(TieringRuleLimitFollowsMaxTiersOnCreateAndAlter) {
+        const auto makeTable = [](ui32 ruleCount) {
+            auto table = MakeTieringPolicyTable();
+            auto* policy = table.MutablePartitionConfig()->MutableTieringPolicy();
+            policy->ClearRules();
+            for (ui32 index = 0; index < ruleCount; ++index) {
+                auto* rule = policy->AddRules();
+                rule->SetTierName("warm");
+                auto* range = rule->AddRanges();
+                range->MutableFrom()->SetAbsoluteMicros(2 * index);
+                range->MutableTo()->SetAbsoluteMicros(2 * index + 1);
+            }
+            return table;
+        };
+
+        for (const ui32 maxTiers : {2u, 36u}) {
+            TTieringPolicyTestEnv env;
+            env.Limits.MaxTiers = maxTiers;
+            const ui32 ruleLimit = maxTiers + 1;
+            auto prepared = env.Prepare(makeTable(ruleLimit));
+            UNIT_ASSERT_C(prepared, env.Error);
+            UNIT_ASSERT_VALUES_EQUAL(prepared->PartitionConfigFull().GetTieringPolicy().RulesSize(), ruleLimit);
+            TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+            const auto original = source->PartitionConfig().SerializeAsString();
+
+            auto tooMany = makeTable(ruleLimit + 1);
+            const TString expectedError = TStringBuilder() << "Too many tiering rules: requested: "
+                << ruleLimit + 1 << ". Limit: " << ruleLimit;
+            UNIT_ASSERT(!env.Prepare(tooMany));
+            UNIT_ASSERT_VALUES_EQUAL(env.Error, expectedError);
+
+            NKikimrSchemeOp::TTableDescription alter;
+            alter.SetName("Table");
+            auto* policy = alter.MutablePartitionConfig()->MutableTieringPolicy();
+            policy->CopyFrom(tooMany.GetPartitionConfig().GetTieringPolicy());
+            // The size check must precede parsing and validating the ranges.
+            policy->MutableRules(0)->MutableRanges(0)->MutableFrom()->Clear();
+            UNIT_ASSERT(!env.Prepare(alter, source));
+            UNIT_ASSERT_VALUES_EQUAL(env.Error, expectedError);
+            UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), original);
+
+            alter.ClearPartitionConfig();
+            auto* column = alter.AddColumns();
+            column->SetName("extra");
+            column->SetType("Utf8");
+            const auto changed = env.Prepare(alter, source);
+            UNIT_ASSERT_C(changed, env.Error);
+            UNIT_ASSERT_VALUES_EQUAL(changed->PartitionConfigFull().GetTieringPolicy().DebugString(),
+                source->PartitionConfig().GetTieringPolicy().DebugString());
+        }
+    }
+
+    Y_UNIT_TEST(TtlRuleLimitIncludesDeleteAction) {
+        const auto makeTable = [](ui32 moveCount) {
+            auto table = MakeTieringPolicyTable();
+            table.MutablePartitionConfig()->ClearTieringPolicy();
+            auto* ttl = table.MutableTTLSettings()->MutableEnabled();
+            ttl->SetColumnName("created");
+            for (ui32 index = 0; index < moveCount; ++index) {
+                auto* move = ttl->AddTiers();
+                move->SetApplyAfterSeconds(3600 * (index + 1));
+                move->MutableMoveToTier()->SetTierName(index % 2 ? "archive" : "warm");
+            }
+            auto* deletion = ttl->AddTiers();
+            deletion->SetApplyAfterSeconds(3600 * (moveCount + 1));
+            deletion->MutableDelete();
+            return table;
+        };
+
+        TTieringPolicyTestEnv env;
+        env.Limits.MaxTiers = 2;
+        auto prepared = env.Prepare(makeTable(2));
+        UNIT_ASSERT_C(prepared, env.Error);
+        UNIT_ASSERT_VALUES_EQUAL(prepared->TableDescriptionFull->GetTTLSettings().GetEnabled().TiersSize(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(prepared->PartitionConfigFull().GetTieringPolicy().RulesSize(), 2);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+        const auto originalPolicy = source->PartitionConfig().SerializeAsString();
+        const auto originalTtl = source->TTLSettings().SerializeAsString();
+
+        // A repeated destination is valid, but the total action count is bounded.
+        const auto tooMany = makeTable(3);
+        UNIT_ASSERT(!env.Prepare(tooMany));
+        UNIT_ASSERT_VALUES_EQUAL(env.Error, "Too many TTL rules: requested: 4. Limit: 3");
+
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        alter.MutableTTLSettings()->CopyFrom(tooMany.GetTTLSettings());
+        UNIT_ASSERT(!env.Prepare(alter, source));
+        UNIT_ASSERT_VALUES_EQUAL(env.Error, "Too many TTL rules: requested: 4. Limit: 3");
+        UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), originalPolicy);
+        UNIT_ASSERT_VALUES_EQUAL(source->TTLSettings().SerializeAsString(), originalTtl);
+
+        env.Limits.MaxTiers = 0;
+        auto onlyDeletion = makeTable(0);
+        onlyDeletion.MutablePartitionConfig()->ClearTiers();
+        const auto deletionOnly = env.Prepare(onlyDeletion);
+        UNIT_ASSERT_C(deletionOnly, env.Error);
+        UNIT_ASSERT_VALUES_EQUAL(deletionOnly->TableDescriptionFull->GetTTLSettings().GetEnabled().TiersSize(), 1);
+        UNIT_ASSERT(!deletionOnly->PartitionConfigFull().HasTieringPolicy());
+    }
+
     Y_UNIT_TEST(TieringPolicyResolvesRelativeNames) {
         TTieringPolicyTestEnv env;
         const auto prepared = env.Prepare(MakeTieringPolicyTable());

@@ -59,6 +59,10 @@ struct TSchemeLimits {
     ui64 MaxExports = 10;
     ui64 MaxImports = 10;
 
+    ui64 GetMaxTieringRules() const {
+        return MaxTiers < Max<ui64>() ? MaxTiers + 1 : MaxTiers;
+    }
+
     static TSchemeLimits FromProto(const NKikimrSubDomains::TSchemeLimits& proto);
     void MergeFromProto(const NKikimrSubDomains::TSchemeLimits& proto);
     NKikimrSubDomains::TSchemeLimits AsProto() const;

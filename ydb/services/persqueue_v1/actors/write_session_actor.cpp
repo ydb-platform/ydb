@@ -527,8 +527,6 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWriteInit::TPt
         YDB_LOG_DEBUG_CTX(ctx, "Session request Disable deduplication for empty producer id",
             {"cookie", Cookie});
     }
-    LogSession(ctx);
-
     if (Request->GetSerializedToken().empty()) { // session without auth
         if (AppData(ctx)->EnforceUserTokenRequirement || AppData(ctx)->PQConfig.GetRequireCredentialsInNewProtocol()) {
             Request->ReplyUnauthenticated("Unauthenticated access is forbidden, please provide credentials");
@@ -1008,12 +1006,6 @@ void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
     InitSpan.End();
     InitSpan = {};
 
-    YDB_LOG_INFO_CTX(ctx, "Session inited",
-        {"cookie", Cookie},
-        {"partition", Partition},
-        {"maxSeqNo", maxSeqNo},
-        {"sessionId", OwnerCookie});
-
     if (!Request->Write(std::move(response))) {
         YDB_LOG_INFO_CTX(ctx, "Session v1 grpc write failed",
             {"cookie", Cookie},
@@ -1035,6 +1027,8 @@ void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
         Die(ctx);
         return;
     }
+
+    LogSession(ctx);
 }
 
 template<bool UseMigrationProtocol>
@@ -1768,14 +1762,19 @@ void TWriteSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& c
     if (DiscoveryConverter && DiscoveryConverter->IsValid()) {
         topic_path = DiscoveryConverter->GetPrintableString();
     }
-    YDB_LOG_INFO_CTX(ctx, "Write session: userAgent=",
+    YDB_LOG_INFO_CTX(ctx, "Write session",
         {"cookie", Cookie},
         {"sessionId", OwnerCookie},
         {"userAgent", UserAgent},
-        {"ip", PeerName},
+        {"ipaddress", PeerName},
         {"proto", ProtoName},
         {"user", (Token ? Token->GetUserSID() : "-")},
         {"topic", topic_path},
+        {"accountName", FullConverter->GetAccount()},
+        {"database", Request->GetDatabaseName().GetOrElse("/Root")},
+        {"topicPath", FullConverter->GetPrimaryPath()},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"partition", Partition},
         {"durationSec", (ctx.Now() - StartTime).Seconds()});
 
     LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);

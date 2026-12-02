@@ -6,6 +6,7 @@
 
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/library/persqueue/topic_parser/counters.h>
+#include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
 #include <library/cpp/protobuf/util/repeated_field_utils.h>
 #include <library/cpp/random_provider/random_provider.h>
@@ -13,6 +14,7 @@
 #include <util/string/join.h>
 #include <util/string/strip.h>
 
+#include <cstdlib>
 #include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PQ_READ_PROXY
@@ -1252,6 +1254,8 @@ bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& c
 
         NumPartitionsFromTopic[topic->FullConverter->GetInternalName()] = 0;
     }
+
+    LogSession(ctx);
 
     ctx.Schedule(TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()), new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
 
@@ -2523,10 +2527,30 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvents::TEvWakeup::TPtr& e
 }
 
 template <bool UseMigrationProtocol>
+void TReadSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& ctx) {
+    YDB_LOG_INFO_CTX(ctx, "Read session",
+        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        {"userAgent", UserAgent},
+        {"proto", UseMigrationProtocol ? "v1" : "topic"},
+        {"user", Token ? Token->GetUserSID() : "-"},
+        {"database", Request->GetDatabaseName().GetOrElse(TString())},
+        {"consumerName", ReadWithoutConsumer ? "-" : NPersQueue::ConvertOldConsumerName(ClientId, ctx)},
+        {"ipaddress", PeerName},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"durationSec", (ctx.Now() - StartTime).Seconds()});
+
+    LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);
+}
+
+template <bool UseMigrationProtocol>
 void TReadSessionActor<UseMigrationProtocol>::RecheckACL(const TActorContext& ctx) {
     const auto timeout = TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec());
 
     ctx.Schedule(timeout, new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
+
+    if (ctx.Now() >= LogSessionDeadline) {
+        LogSession(ctx);
+    }
 
     const bool authTimedOut = (ctx.Now() - LastACLCheckTimestamp) > timeout;
 

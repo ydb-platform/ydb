@@ -10,6 +10,8 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/location.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CHOOSE_PROXY
 
 //TODO: add here bucket counter for speed - find out borders from grpc
@@ -323,6 +325,7 @@ class TChooseProxyActor : public NMsgBusProxy::TMessageBusCancellableRequest<TCh
 
     using TBase = NMsgBusProxy::TMessageBusCancellableRequest<TChooseProxyActor>;
     THolder<NMsgBusProxy::TBusChooseProxy> Request;
+    const TString Authority;
     THashMap<ui32, TString> NodeNames;
     THashMap<ui32, TString> NodeDataCenter;
     THashMap<ui32, std::shared_ptr<TEvGRpcProxyStatus::TEvGetStatusResponse>> PerNodeResponse;
@@ -334,9 +337,10 @@ public:
     }
 
     //
-    TChooseProxyActor(NMsgBusProxy::TBusMessageContext &msg)
+    TChooseProxyActor(NMsgBusProxy::TBusMessageContext &msg, TString authority)
         : TBase(msg)
         , Request(static_cast<NMsgBusProxy::TBusChooseProxy*>(msg.ReleaseMessage()))
+        , Authority(std::move(authority))
     {
     }
 
@@ -379,6 +383,13 @@ public:
             record.HasDataCenterNum() ? std::make_optional(DataCenterToString(record.GetDataCenterNum())) : std::nullopt;
         const bool preferLocalProxy = Request->Record.GetPreferLocalProxy();
         const ui32 localNodeId = ctx.SelfID.NodeId();
+
+        const bool splitClientsByBalancer = AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit();
+        const auto& goodBalancers = AppData(ctx)->PQConfig.GetGoodBalancers();
+        const bool usedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [this](const auto& balancer) {
+            return balancer == Authority;
+        });
+        const ui32 nodeIdParity = usedGoodBalancer ? 0 : 1;
         //choose random proxy
         TStringBuilder s;
         for (auto& resp : PerNodeResponse) {
@@ -387,6 +398,9 @@ public:
             s << " " << NodeNames[resp.first] << "[" << resp.first << "], " << resp.second->Record.GetWeight() << " ";
             if (filterDataCenter && filterDataCenter != NodeDataCenter[resp.first])
                 continue;
+            if (splitClientsByBalancer && resp.first % 2 != nodeIdParity) {
+                continue;
+            }
 
             ui64 weight = resp.second->Record.GetWeight();
             ui64 rand = TAppData::RandomProvider->GenRand64();
@@ -426,8 +440,8 @@ IActor* CreateGRpcProxyStatus() {
 }
 namespace NMsgBusProxy {
 
-    IActor* CreateMessageBusChooseProxy(NMsgBusProxy::TBusMessageContext &msg) {
-        return new TChooseProxyActor(msg);
+    IActor* CreateMessageBusChooseProxy(NMsgBusProxy::TBusMessageContext &msg, TString authority) {
+        return new TChooseProxyActor(msg, std::move(authority));
     }
 
 }

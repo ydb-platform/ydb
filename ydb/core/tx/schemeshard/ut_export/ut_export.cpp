@@ -5786,7 +5786,7 @@ state: STATE_ENABLED
         }
         AsyncExport(Runtime(), 1000, "/MyRoot", request.DebugString());
         TAutoPtr<IEventHandle> handle;
-        const auto* response = Runtime().GrabEdgeEvent<TEvExport::TEvCreateExportResponse>(handle);
+        const auto* response = Runtime().template GrabEdgeEvent<TEvExport::TEvCreateExportResponse>(handle);
         const auto& entry = response->Record.GetResponse().GetEntry();
         UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
         const TString issues = entry.ShortDebugString();

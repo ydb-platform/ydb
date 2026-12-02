@@ -1647,6 +1647,57 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
     }
 
+    void CreateIndexedPair(TEnv<>& env, bool dst) {
+        auto table = TTestTableDescription{
+            .Name = "Source",
+            .KeyColumns = {"key"},
+            .Columns = {
+                {.Name = "key", .Type = "Uint32"},
+                {.Name = "value", .Type = "Uint32"},
+            },
+            .ReplicationConfig = Nothing(),
+        };
+        env.CreateTableWithIndex("/Root", *MakeTableDescription(table),
+            "by_value", TVector<TString>{"value"}, NKikimrSchemeOp::EIndexTypeGlobal);
+        if (dst) {
+            table.Name = "Dst";
+            env.CreateTableWithIndex("/Root", *MakeTableDescription(table),
+                "by_value", TVector<TString>{"value"}, NKikimrSchemeOp::EIndexTypeGlobal);
+        }
+    }
+
+    Y_UNIT_TEST(StrictOwnershipRefusesForeignIndexTable) {
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        TEnv env(flags);
+        CreateIndexedPair(env, true);
+
+        const auto ev = CreateStrict(env, TReplication::ETargetKind::IndexTable,
+            "/Root/Source/by_value/indexImplTable", "/Root/Dst/by_value/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusPreconditionFailed, ev->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, "not owned by this replication");
+    }
+
+    Y_UNIT_TEST(StrictOwnershipAcceptsOwnIndexTable) {
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        TEnv env(flags);
+        CreateIndexedPair(env, true);
+
+        auto ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Replicated");
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
+        ev = CreateStrict(env, TReplication::ETargetKind::IndexTable,
+            "/Root/Source/by_value/indexImplTable", "/Root/Replicated/by_value/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
+
+        // An unmarked impl table (as an index build leaves it) is ours through its table.
+        StampOwner(env, "/Root/Dst", env.GetPathId("/Root"));
+        ev = CreateStrict(env, TReplication::ETargetKind::IndexTable,
+            "/Root/Source/by_value/indexImplTable", "/Root/Dst/by_value/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DstPathId, env.GetPathId("/Root/Dst/by_value/indexImplTable"));
+    }
+
     Y_UNIT_TEST(StrictOwnershipErrorReportsOwnDestination) {
         TEnv env;
         auto table = TTestTableDescription{

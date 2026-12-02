@@ -106,9 +106,8 @@ public:
         // concurrent read sees the pre-write data on DDisk, as before).
         PBufferPendingWrite,
 
-        // During the recovery, an item without quorum was detected. It must be
-        // copied to other PBuffers.
-        // Reading will be possible only after receiving a quorum.
+        // Below quorum while the restore list is still being applied. A read
+        // waits. FinishPBufferRestore discards whatever is still below quorum.
         PBufferIncompleteWrite,
 
         // Data written to PBuffers with quorum.
@@ -123,11 +122,14 @@ public:
         // Read from DDisk.
         PBufferFlushed,
 
-        // The data is now being erasing from the PBuffers.
+        // The write got no quorum: the client got an error and this record
+        // will never be flushed to DDisk. The copies that did land still
+        // have to be erased, the same way as after a flush.
         // Read from DDisk.
-        PBufferErasing,
+        PBufferDiscarded,
 
         // Erased from the PBuffers or covered by the restore barrier.
+        // Reached from PBufferFlushed and from PBufferDiscarded.
         // Read from DDisk.
         PBufferErased,
     };
@@ -147,9 +149,31 @@ public:
     // Instance of PBuffer record found on host during recovery.
     void RestorePBuffer(THostIndex host);
 
+    // The restore list is finished and this record is still below quorum.
+    // Copies that were found are erased by address. Every other host stays
+    // unconfirmed, so the restore barrier finishes the record.
+    void DiscardBelowQuorum(THostMask allHosts);
+
     // Transitions a pending write (see the byteCount-only constructor) to the
     // written state once a quorum of PBuffers confirmed it.
-    void OnWritten(THostMask writeRequested, THostMask writeConfirmed);
+    void OnWritten(
+        THostMask writeRequested,
+        THostMask writeConfirmed,
+        THostMask hostsWithAllWritesAnswered);
+
+    // The quorum was not reached and the client got an error. Confirmed
+    // copies still have to be erased. A host that did not confirm is
+    // finished by the restore barrier.
+    void OnWriteWithoutQuorum(
+        THostMask writeRequested,
+        THostMask writeConfirmed,
+        THostMask hostsWithAllWritesAnswered);
+
+    // Answers that came after the client reply. A belated success confirms
+    // the host, and only then is it erased.
+    void OnBelatedWrite(
+        THostMask hostsWithSuccessfulWrites,
+        THostMask hostsWithAllWritesAnswered);
 
     [[nodiscard]] EState GetState() const;
 
@@ -171,8 +195,7 @@ public:
     void RequestErase(THostIndex host);
     void ConfirmErase(THostIndex host);
     void EraseFailed(THostIndex host);
-    // Enabled hosts where a write was requested but erase is not yet
-    // requested/confirmed.
+    // Confirmed hosts with all writes answered and no erase in flight or done.
     [[nodiscard]] THostMask GetEraseNeeded() const;
     [[nodiscard]] bool IsDataOnlyInPBuffers() const;
     [[nodiscard]] bool CanBeCoveredByRestoreBarrier() const;
@@ -211,7 +234,13 @@ private:
     void MaybeAdvanceToFlushed();
     void MaybeAdvanceToErased();
     void MaybeQueryErase();
+    [[nodiscard]] bool CanErase() const;
+    // Every requested host confirmed the erase. An unconfirmed host never
+    // does, so the restore barrier is what finishes that record.
     [[nodiscard]] bool AllPBuffersErased() const;
+    // Hosts that were asked to write and have not confirmed it. An error or a
+    // missing answer does not prove that the copy will not land.
+    [[nodiscard]] THostMask HostsWithUnconfirmedWrite() const;
 
     [[nodiscard]] TPBufferKey GetPBufferKey() const;
 
@@ -233,6 +262,8 @@ private:
     THostMask Disabled;
     THostMask WriteRequested;
     THostMask WriteConfirmed;
+    // Hosts whose direct and indirect write requests have all answered.
+    THostMask HostsWithAllWritesAnswered;
     THostMask FlushRequested;
     THostMask FlushConfirmed;
     THostMask EraseRequested;

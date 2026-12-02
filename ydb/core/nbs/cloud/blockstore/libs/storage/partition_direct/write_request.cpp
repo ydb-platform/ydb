@@ -6,6 +6,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/diagnostics/trace_helpers.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/oracle.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/error_utils.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/format.h>
 
 #include <ydb/library/actors/core/log.h>
@@ -138,9 +139,16 @@ void TWriteRequestExecutor::SendIndirectWriteRequest(THostMask hosts)
 void TWriteRequestExecutor::OnIndirectWriteResponse(
     const TDBGWriteBlocksToManyPBuffersResponse& response)
 {
-    THostMask completedWritesOfCurrentResponse;
+    THostMask answeredOnCurrentResponse;
     for (const auto& pbufferResponse: response.Responses) {
         const auto host = pbufferResponse.HostIndex;
+        answeredOnCurrentResponse.Set(host);
+        AnsweredIndirectWrites.Set(host);
+
+        // Undelivery does not fail a non-coordinator: a direct write may land.
+        const bool undeliveredOtherDisk =
+            HasError(pbufferResponse.Error) && !IndirectCoordinator.Get(host) &&
+            pbufferResponse.Error.GetMessage().Contains(UndeliveryErrorMessage);
 
         if (!HasError(pbufferResponse.Error)) {
             LOG_DEBUG(
@@ -150,8 +158,8 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
                 LogTitle.GetWithTime().c_str(),
                 PrintHostAndNode(host).c_str());
 
-            completedWritesOfCurrentResponse.Set(host);
-        } else {
+            CompletedWrites.Set(host);
+        } else if (!undeliveredOtherDisk) {
             LOG_WARN(
                 *ActorSystem,
                 NKikimrServices::NBS_PARTITION,
@@ -161,13 +169,10 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
                 FormatError(pbufferResponse.Error).Quote().c_str());
 
             FailedWrites.Set(host);
-            // The error will be set and replied below.
         }
     }
 
-    CompletedWrites = CompletedWrites.Include(completedWritesOfCurrentResponse);
-
-    MaybeReplyOrNotifyBelated(completedWritesOfCurrentResponse);
+    MaybeReplyOrNotifyBelated(answeredOnCurrentResponse);
     MaybeSendAdditionalDirectWrites();
 }
 
@@ -313,6 +318,8 @@ void TWriteRequestExecutor::OnDirectWriteResponse(
         PrintHostAndNode(host).c_str(),
         FormatError(response.Error).Quote().c_str());
 
+    AnsweredDirectWrites.Set(host);
+
     if (!HasError(response.Error)) {
         CompletedWrites.Set(host);
         MaybeReplyOrNotifyBelated(THostMask::MakeOne(host));
@@ -321,6 +328,7 @@ void TWriteRequestExecutor::OnDirectWriteResponse(
 
     FailedWrites.Set(host);
     auto ender = TEndSpanWithError(std::move(span), response.Error);
+    MaybeReplyOrNotifyBelated(THostMask::MakeOne(host));
     MaybeSendReplacementDirectWrite(response.Error);
 }
 
@@ -344,7 +352,7 @@ void TWriteRequestExecutor::MaybeSendReplacementDirectWrite(
     }
 
     const auto candidates = VChunkConfig.GetDesiredPBuffers()
-                                .Include(VChunkConfig.GetSecondaryPBuffers())
+                                .Union(VChunkConfig.GetSecondaryPBuffers())
                                 .Exclude(RequestedDirectWrites)
                                 .Exclude(FailedWrites)
                                 .Exclude(CompletedWrites)
@@ -365,12 +373,10 @@ void TWriteRequestExecutor::MaybeSendReplacementDirectWrite(
 }
 
 void TWriteRequestExecutor::MaybeReplyOrNotifyBelated(
-    THostMask completedOnCurrentResponse)
+    THostMask answeredOnCurrentResponse)
 {
     if (IsReplied) {
-        // A write completed after the reply is belated: its copy is on the
-        // PBuffer and has to be erased from there.
-        NotifyBelated(completedOnCurrentResponse);
+        NotifyBelated(answeredOnCurrentResponse);
         return;
     }
 
@@ -418,25 +424,33 @@ void TWriteRequestExecutor::Reply(NProto::TError error)
 
     Bundle->Reply(
         std::move(error),
-        RequestedDirectWrites.Include(RequestedIndirectWrites),
-        CompletedWrites);
+        RequestedDirectWrites.Union(RequestedIndirectWrites),
+        CompletedWrites,
+        GetHostsWithAllWritesAnswered());
 }
 
-void TWriteRequestExecutor::NotifyBelated(THostMask completedOnCurrentResponse)
+void TWriteRequestExecutor::NotifyBelated(THostMask answeredOnCurrentResponse)
 {
-    if (completedOnCurrentResponse.Empty()) {
+    const auto hostsWithAllWritesAnswered =
+        answeredOnCurrentResponse.LogicalAnd(GetHostsWithAllWritesAnswered());
+    if (hostsWithAllWritesAnswered.Empty()) {
         return;
     }
 
+    const auto hostsWithSuccessfulWrites =
+        hostsWithAllWritesAnswered.LogicalAnd(CompletedWrites);
     LOG_DEBUG(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
-        "%s NotifyBelated %s %s",
+        "%s NotifyBelated %s ok:%s answered:%s",
         LogTitle.GetWithTime().c_str(),
         ExtendedDebugState().c_str(),
-        completedOnCurrentResponse.Print().c_str());
+        hostsWithSuccessfulWrites.Print().c_str(),
+        hostsWithAllWritesAnswered.Print().c_str());
 
-    Bundle->NotifyBelated(completedOnCurrentResponse);
+    Bundle->NotifyBelated(
+        hostsWithSuccessfulWrites,
+        hostsWithAllWritesAnswered);
 }
 
 void TWriteRequestExecutor::ScheduleHedging(TDuration hedgingDelay)
@@ -535,7 +549,7 @@ bool TWriteRequestExecutor::IsQuorumReached() const
 bool TWriteRequestExecutor::IsQuorumReachable() const
 {
     auto maybeSuccess = VChunkConfig.GetDesiredPBuffers()
-                            .Include(VChunkConfig.GetSecondaryPBuffers())
+                            .Union(VChunkConfig.GetSecondaryPBuffers())
                             .Exclude(FailedWrites);
 
     return maybeSuccess.Count() >= QuorumDirectBlockGroupHostCount;
@@ -553,6 +567,13 @@ size_t TWriteRequestExecutor::GetQuorumDeficit() const
 THostMask TWriteRequestExecutor::GetRunningDirectWrites() const
 {
     return RequestedDirectWrites.Exclude(CompletedWrites).Exclude(FailedWrites);
+}
+
+THostMask TWriteRequestExecutor::GetHostsWithAllWritesAnswered() const
+{
+    return RequestedDirectWrites.Union(RequestedIndirectWrites)
+        .Exclude(RequestedDirectWrites.Exclude(AnsweredDirectWrites))
+        .Exclude(RequestedIndirectWrites.Exclude(AnsweredIndirectWrites));
 }
 
 TString TWriteRequestExecutor::ExtendedDebugState() const

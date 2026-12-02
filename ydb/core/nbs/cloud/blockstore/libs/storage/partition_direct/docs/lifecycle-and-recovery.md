@@ -57,9 +57,21 @@ is returned as an error. The DBG aggregates PB metadata by vChunk through
 original `(Generation, Lsn)`, range and host into the dirty map. Reads and
 writes wait for the vChunk's dirty-map readiness future.
 
-The dirty map merges replicas of the same key. A recovered record without a
-PB quorum starts in `PBufferIncompleteWrite`; it becomes written after a
-quorum is known. Restored data resumes the normal flush and erase machinery.
+The dirty map merges replicas of the same key. `RestorePBuffer` applies one
+recovered copy and marks that host confirmed. While fewer than three hosts
+are confirmed the record is `PBufferIncompleteWrite`. The call that confirms
+the third host moves it to `PBufferWritten`. When every listed host has
+answered, `FinishPBufferRestore` discards a record that is still below three
+copies: the copies found are erased by address, and the restore barrier
+finishes the record.
+
+A host whose list returns an error makes the aggregated response partial.
+`TRestoreRequestExecutor` returns the copies already collected and sets
+`response.Error`. `TVChunk::UpdateDirtyMap` applies those copies and does
+not call `FinishPBufferRestore`. A host that did not answer may still hold
+a copy, so a write that reached quorum must not be discarded. Any record
+still below three copies stays in `PBufferIncompleteWrite`.
+
 PB's own restart replay is a separate layer described in the shared PB page.
 
 `TInflightInfo` registers incomplete records in `ReadyToClone`, but the current
@@ -73,11 +85,32 @@ complete-quorum restart do not establish behavior for this case.
 The per-record progression is:
 
 ```text
-PendingWrite -- write quorum --> Written --> Flushing --> Flushed
-IncompleteWrite -- restored quorum --^                     |
-                                                          v
-                                                       Erasing --> Erased
+PBufferPendingWrite -- OnWriteWithoutQuorum --> PBufferDiscarded -----+
+                                                     erase or barrier |
+PBufferPendingWrite -- RestorePBuffer --> PBufferIncompleteWrite      |
+                       below quorum         |                         |
+                                            | RestorePBuffer          |
+                                            | confirms the third copy |
+                                            v                         |
+PBufferPendingWrite -- OnWritten --> PBufferWritten                   |
+                                            |                         |
+                                            | RequestFlush            |
+                                            v                         |
+                                     PBufferFlushing                  |
+                                            |                         |
+                                            | MaybeAdvanceToFlushed   |
+                                            v                         |
+                                     PBufferFlushed                   |
+                                            |                         |
+                                            | erase or barrier        |
+                                            v                         |
+                                      PBufferErased <-----------------+
 ```
+
+The vertical `RestorePBuffer` arrow is one call per recovered host. The
+call that confirms the third copy enters `PBufferWritten`. After a complete
+list, `FinishPBufferRestore` moves a record still in
+`PBufferIncompleteWrite` to `PBufferDiscarded`.
 
 [TVChunk::DoFlush](../vchunk.cpp) obtains dirty-map hints and creates one
 [TFlushRequestExecutor](../flush_request.cpp) per PB-source/DDisk-destination
@@ -108,11 +141,14 @@ persistence. The cleanup timer retries small tails when no writes or flushes
 are in flight. Its forced pass still honors read locks, host availability and
 the persist-before-erase condition.
 
-Explicit erase batches target the PB positions where writes were requested,
-including handoffs. They are separate requests to each PB. Failed erases are
-eligible for retry. A disabled host does not answer erases, so a flushed
-record whose only unerased copies are on disabled hosts cannot be finished by
-an explicit erase. The restore barrier of the vChunk finishes such records:
+Explicit erase batches target the PB positions that confirmed the write,
+including handoffs, after every write to that PB has answered. They are
+separate requests to each PB. Failed erases are eligible for retry. An erase of
+a missing key answers `OK`, so it cannot prove that a write which failed or
+never answered will not land later. A disabled host does not answer erases.
+The restore barrier of the vChunk finishes a flushed or discarded record
+whose only unerased copies are on disabled hosts or on hosts that never
+confirmed the write:
 
 1. The dirty map takes the largest key among such records that no read holds
    as the barrier target. The target stays below every record that is not
@@ -122,13 +158,12 @@ an explicit erase. The restore barrier of the vChunk finishes such records:
 3. Once that state is committed, the records at or below the barrier count as
    erased and leave the dirty map.
 4. On restart, recovery skips PB copies at or below the persisted barrier. The
-   copies left on disabled hosts are removed by PB barrier cleanup, which is a
+   copies left on these hosts are removed by PB barrier cleanup, which is a
    separate mechanism; see
    [Barrier cleanup and deletion](#barrier-cleanup-and-deletion).
 
-Belated successful writes have a separate erase queue. For the disk-level
-meaning of exact erases, compact erase records and barriers, use the shared PB
-page.
+For the disk-level meaning of exact erases, compact erase records and
+barriers, use the shared PB page.
 
 ## Persisted DDisk state and repair
 

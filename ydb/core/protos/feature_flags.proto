@@ -369,4 +369,28 @@ message TFeatureFlags {
     // the legacy zeroing behaviour that undercounted the consumed
     // write quota.
     optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
+<<<<<<< HEAD
+=======
+    optional bool EnableColumnShardStats = 395 [default = false];
+    optional bool EnableTopicReplication = 396 [default = false];
+    optional bool EnableRebuildIndex = 397 [default = false];
+    optional bool EnableDefaultFromExpression = 398 [default = false];
+    optional bool ShareShardedMkqlProgram = 399 [default = false];
+    // Disables client access to built-in PostgreSQL compatibility in YDB.
+    optional bool DisablePgCompatibility = 400 [default = true];
+    optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = false];
+    optional bool EnableChecksumTable = 402 [default = false];
+    // Enable after all nodes support packed S3 mappings and the rollback window has closed.
+    optional bool EnableBlobDepotDataCooling = 403 [default = false];
+    optional bool EnableAsyncReplicationSnapshotProvenance = 404 [default = false];
+    optional bool EnableConsistentVectorIndexBuild = 405 [default = true];
+    optional bool EnableReadSecretRpcHandler = 406 [default = false];
+    optional bool EnableCdcKeyRangeHeartbeats = 407 [default = false];
+    optional bool EnableDiscoveryLongPolling = 408 [default = false];
+    // Preparation only: unused until the lock-free page cache is integrated.
+    optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
+    // ChooseProxy and ListEndpoints route PQConfig.BadBalancers clients to even node IDs,
+    // and all other clients to odd node IDs.
+    optional bool EnableBalancerNodeSplit = 410 [default = false];
+>>>>>>> 59fc38c7c8d (split clients by balancers)
 }

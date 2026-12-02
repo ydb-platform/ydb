@@ -16,6 +16,8 @@
 
 #include <util/random/shuffle.h>
 
+#include <algorithm>
+
 namespace NKikimr::NGRpcService {
 
 using namespace NActors;
@@ -26,6 +28,8 @@ class TListEndpointsRPC : public TActorBootstrapped<TListEndpointsRPC> {
     THolder<TEvListEndpointsRequest> Request;
     const TActorId CacheId;
     TActorId Discoverer;
+    bool SplitClientsByBalancer = false;
+    bool UsedBadBalancer = false;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvInterconnect::TEvNodeInfo> NameserviceResponse;
@@ -57,6 +61,32 @@ public:
             {"client_instance_id", Request->GetPeerMetaValues("x-client-instance-id").GetOrElse("undef")});
 
         // request endpoints
+<<<<<<< HEAD
+=======
+        const TString& database = Request->GetProtoRequest()->database();
+        const TString resolvedDatabase = AppData()->FeatureFlags.GetEnableRelativePaths()
+            ? PrependDomainIfNeeded(TString("/") + AppData()->DomainsInfo->GetDomain()->Name, database)
+            : database;
+        const auto& request = *Request->GetProtoRequest();
+        const bool longPolling = IsDiscoveryLongPollingEnabled();
+        SplitClientsByBalancer = AppData()->FeatureFlags.GetEnableBalancerNodeSplit();
+        if (SplitClientsByBalancer) {
+            const auto& badBalancers = AppData()->PQConfig.GetBadBalancers();
+            const TString authority = Request->GetAuthority();
+            UsedBadBalancer = std::any_of(badBalancers.begin(), badBalancers.end(), [&authority](const auto& balancer) {
+                return balancer == authority;
+            });
+        }
+        // Request-specific filtering needs raw entries and cannot use the shared snapshot hash.
+        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty() && !SplitClientsByBalancer;
+        NDiscovery::TDiscoveryPoll poll;
+        if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
+            poll = {request.snapshot_hash(), Request->SslServer()};
+            Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
+                system->Send(self, new TEvents::TEvPoisonPill);
+            });
+        }
+>>>>>>> 59fc38c7c8d (split clients by balancers)
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
             database, Request->GetEndpointId().empty() && Request->GetProtoRequest()->Getservice().empty(),
             SelfId(), CacheId));
@@ -152,6 +182,18 @@ public:
             cachedMessage = LookupResponse->CachedMessage;
             cachedMessageSsl = LookupResponse->CachedMessageSsl;
         } else {
+            if (SplitClientsByBalancer) {
+                const ui32 nodeIdParity = UsedBadBalancer ? 0 : 1;
+                auto& entries = LookupResponse->InfoEntries;
+                for (auto it = entries.begin(); it != entries.end();) {
+                    NKikimrStateStorage::TEndpointBoardEntry entry;
+                    if (!entry.ParseFromString(it->second.Payload) || entry.GetNodeId() % 2 != nodeIdParity) {
+                        it = entries.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
             NDiscovery::TCachedMessageData cachedMessageData(
                 LookupResponse->InfoEntries,
                 NameserviceResponse, LookupResponse->BridgeInfo,

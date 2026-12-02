@@ -215,6 +215,7 @@ public:
     void DisableSchemaSync();
     // A target that joined late stays out of the replication's lag until it reports one.
     void MarkLateTarget(ui64 id);
+    void SetVersionCoversScope(bool value);
     // A catalog target whose worker failed waits, workers stopped, for a round to decide.
     void HoldTarget(ui64 id, const TString& error);
     bool IsTargetHeld(ui64 id) const;

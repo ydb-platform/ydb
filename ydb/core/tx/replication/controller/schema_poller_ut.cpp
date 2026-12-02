@@ -49,6 +49,8 @@ struct TProxyState {
     THashMap<TString, EType> Paths;
     THashMap<TString, std::vector<NYdb::NScheme::TSchemeEntry>> Dirs;
     THashMap<TString, Ydb::Table::DescribeTableResult> Tables;
+    THashMap<TString, ui64> Versions; // the database schema version in a path's entry
+    THashMap<TString, TString> BumpOnList; // listing this dir moves the version of that database
     THashMap<TString, TDeque<NYdb::EStatus>> Errors; // "<op>:<path>", consumed one per request
     THashSet<TString> Silent; // "<op>:<path>"
     THashMap<TString, ui32> Calls; // "<op>:<path>"
@@ -111,13 +113,19 @@ class TMockProxy: public TActor<TMockProxy> {
             return Reply<TEvYdbProxy::TEvDescribePathResponse>(ev, TProxyState::Status(*status),
                 NYdb::NScheme::TSchemeEntry());
         }
-        Reply<TEvYdbProxy::TEvDescribePathResponse>(ev, TProxyState::Status(NYdb::EStatus::SUCCESS),
-            Entry(path, State->Paths.at(path)));
+        auto entry = Entry(path, State->Paths.at(path));
+        if (const auto* version = State->Versions.FindPtr(path)) {
+            entry.Version = *version;
+        }
+        Reply<TEvYdbProxy::TEvDescribePathResponse>(ev, TProxyState::Status(NYdb::EStatus::SUCCESS), std::move(entry));
     }
 
     void Handle(TEvYdbProxy::TEvListDirectoryRequest::TPtr& ev) {
         const auto& path = std::get<0>(ev->Get()->GetArgs());
         const auto key = "list:" + path;
+        if (const auto* database = State->BumpOnList.FindPtr(path)) {
+            ++State->Versions[*database];
+        }
         if (State->Silent.contains(key)) {
             return;
         }
@@ -305,6 +313,131 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app/.sys"), 0);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/.tmp_table"), 0);
         UNIT_ASSERT(result->Absent.empty());
+    }
+
+    Y_UNIT_TEST(UnchangedVersionSkipsTheWalk) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
+
+        auto request = f.Request({{"/Root/app/gone", "3"}});
+        request.KnownVersion = 42;
+        request.WalkDue = false;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!result->Walked);
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+        UNIT_ASSERT(result->Tables.empty());
+        UNIT_ASSERT(result->Absent.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
+    }
+
+    Y_UNIT_TEST(ChangedVersionWalks) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 43;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = false;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 43);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 1);
+    }
+
+    Y_UNIT_TEST(DueWalkIgnoresVersion) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = true;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 1);
+    }
+
+    Y_UNIT_TEST(SourceWithoutVersionIsWalked) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = false;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT(!result->Version);
+
+        f.State->Versions["/Root"] = 42;
+        f.State->Errors["path:/Root"].push_back(NYdb::EStatus::UNAUTHORIZED);
+        auto deniedRequest = f.Request();
+        deniedRequest.KnownVersion = 42;
+        deniedRequest.WalkDue = false;
+        auto denied = f.Run(std::move(deniedRequest));
+        UNIT_ASSERT_C(denied->Success, denied->Error);
+        UNIT_ASSERT(denied->Walked);
+        UNIT_ASSERT(!denied->Version);
+    }
+
+    Y_UNIT_TEST(SilentVersionDescribeIsWalked) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->Silent.insert("path:/Root");
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = false;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 1);
+    }
+
+    Y_UNIT_TEST(StoredVersionIsReadBeforeTheWalk) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->BumpOnList["/Root/app"] = "/Root";
+        auto request = f.Request();
+        request.KnownVersion = 41;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+        UNIT_ASSERT_VALUES_EQUAL(f.State->Versions["/Root"], 43);
+    }
+
+    Y_UNIT_TEST(LowerVersionAlsoWalks) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        auto request = f.Request();
+        request.KnownVersion = 43;
+        request.WalkDue = false;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+    }
+
+    Y_UNIT_TEST(VersionCoverage) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        UNIT_ASSERT(f.Run(f.Request())->VersionCoversScope);
+
+        f.State->Paths["/Root/db"] = EType::SubDomain;
+        f.State->Dirs["/Root/db"] = {};
+        auto nested = f.Request();
+        nested.Roots = {{"/Root/db", "/Dst/db"}};
+        UNIT_ASSERT(!f.Run(std::move(nested))->VersionCoversScope);
+
+        auto outside = f.Request();
+        outside.SourceDatabase = "/Other";
+        f.State->Paths["/Other"] = EType::Directory;
+        UNIT_ASSERT(!f.Run(std::move(outside))->VersionCoversScope);
     }
 
     Y_UNIT_TEST(EmptyRoot) {

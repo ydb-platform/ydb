@@ -79,6 +79,43 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_C(topicReported, desc.ShortDebugString());
     }
 
+    Y_UNIT_TEST(IdleRoundSkipsTheWalk) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1});
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == "[]"; }, "initial set replicated");
+
+        // Our own changefeed and its initial scan move the source version for a while; wait until rounds stop walking.
+        TString walk;
+        ui32 quiet = 0;
+        env.WaitFor([&] {
+            const auto desc = env.WaitRound();
+            UNIT_ASSERT_C(!desc.GetSchemaSync().HasRoundIssue(), desc.ShortDebugString());
+            const auto current = desc.GetSchemaSync().GetLastWalkTime().ShortDebugString();
+            quiet = current == walk ? quiet + 1 : 0;
+            walk = current;
+            return quiet >= 3;
+        }, "idle rounds without a walk");
+
+        auto desc = env.Describe();
+        UNIT_ASSERT(desc.GetSchemaSync().HasVersion());
+        const auto version = desc.GetSchemaSync().GetVersion();
+
+        // After a restart the scope coverage is unknown: the first round walks, later ones skip again.
+        env.RebootController();
+        desc = env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetVersion(), version);
+        UNIT_ASSERT_VALUES_EQUAL(desc.TargetsSize(), 1);
+        walk = desc.GetSchemaSync().GetLastWalkTime().ShortDebugString();
+        env.WaitRound();
+        desc = env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetLastWalkTime().ShortDebugString(), walk);
+
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/t2` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetObjectCount() == 2; }, "walk after a version change");
+        desc = env.Describe();
+        UNIT_ASSERT_GT(desc.GetSchemaSync().GetVersion(), version);
+        UNIT_ASSERT_VALUES_UNEQUAL(desc.GetSchemaSync().GetLastWalkTime().ShortDebugString(), walk);
+    }
+
     Y_UNIT_TEST(RootThatIsATableFallsBackToFixedSet) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1}, "/Root/src/t1");
         env.WaitFor([&] {

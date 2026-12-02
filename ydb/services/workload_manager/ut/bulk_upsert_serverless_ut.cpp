@@ -17,6 +17,7 @@ Y_UNIT_TEST_SUITE(BulkUpsertServerless) {
         NStat::TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
             auto* flags = settings.AppConfig->MutableFeatureFlags();
             flags->SetEnableResourcePools(true);
+            flags->SetEnableResourcePoolsForBulkUpsert(true);
             flags->SetEnableResourcePoolsOnServerless(true);
             flags->SetEnableColumnStore(true);
             settings.FeatureFlags.MergeFrom(*flags);

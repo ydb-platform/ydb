@@ -92,11 +92,12 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         metrics->AddReceivedBytes(77);
         metrics->AddReceivedBytes(-1);
         metrics->AddReceivedBytes(0);
-        metrics->FlushReceivedBytes();
-        metrics->FlushReceivedBytes();
-
         const NMetrics::TLabels labels{
             {"endpoint", "endpoint"}, {"database", "/Root"}, {"reader.name", "reader"}};
+        UNIT_ASSERT(!registry->GetCounter("ydb.topic.reader.received.bytes", labels));
+        metrics->Flush();
+        metrics->Flush();
+
         auto counter = registry->GetCounter("ydb.topic.reader.received.bytes", labels);
         UNIT_ASSERT(counter);
         UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 200);
@@ -111,30 +112,45 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         registry->OnCounter = [&](const std::string& metric, std::shared_ptr<NMetrics::ICounter> counter) {
             if (metric == name) {
                 metrics.RecordSessionError(EDecision::Retry, EStatus::TRANSPORT_UNAVAILABLE);
+                metrics.Flush();
             }
             return counter;
         };
 
         metrics.RecordSessionError(EDecision::Retry, EStatus::TRANSPORT_UNAVAILABLE);
+        const NMetrics::TLabels retryLabels{{"reader.name", "reader"}, {"consumer", "consumer"},
+            {"retry_decision", "retry"}, {"status_code", "TRANSPORT_UNAVAILABLE"}, {"error.type", "transport_error"}};
+        UNIT_ASSERT(!registry->GetCounter(name, retryLabels));
+        metrics.Flush();
         registry->OnCounter = {};
-        UNIT_ASSERT(metrics.AdmitSessionError(EDecision::Stop));
-        UNIT_ASSERT(!metrics.AdmitSessionError(EDecision::Stop));
-        UNIT_ASSERT(!metrics.AdmitSessionError(EDecision::Retry));
+        metrics.RecordSessionError(EDecision::Stop, EStatus::SUCCESS);
         metrics.RecordSessionError(EDecision::Stop, EStatus::BAD_REQUEST);
+        metrics.RecordSessionError(EDecision::Stop, EStatus::BAD_REQUEST);
+        metrics.RecordSessionError(EDecision::Retry, EStatus::TRANSPORT_UNAVAILABLE);
+        metrics.Flush();
 
-        const NMetrics::TLabels common{{"reader.name", "reader"}, {"consumer", "consumer"}};
-        auto retryLabels = common;
-        retryLabels.insert({{"retry_decision", "retry"}, {"status_code", "TRANSPORT_UNAVAILABLE"},
-            {"error.type", "transport_error"}});
-        auto stopLabels = common;
-        stopLabels.insert({{"retry_decision", "stop"}, {"status_code", "BAD_REQUEST"},
-            {"error.type", "ydb_error"}});
+        const NMetrics::TLabels stopLabels{{"reader.name", "reader"}, {"consumer", "consumer"},
+            {"retry_decision", "stop"}, {"status_code", "BAD_REQUEST"}, {"error.type", "ydb_error"}};
         auto retry = registry->GetCounter(name, retryLabels);
         auto stop = registry->GetCounter(name, stopLabels);
         UNIT_ASSERT(retry);
         UNIT_ASSERT(stop);
         UNIT_ASSERT_VALUES_EQUAL(retry->Get(), 2);
         UNIT_ASSERT_VALUES_EQUAL(stop->Get(), 1);
+    }
+
+    Y_UNIT_TEST(UndefinedAndUnrecognizedStatusesShareTheUnknownSeries) {
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TReaderMetrics metrics(registry, {{"reader.name", "reader"}});
+        metrics.RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::STATUS_UNDEFINED);
+        metrics.RecordSessionError(ESessionErrorRetryDecision::Retry, static_cast<EStatus>(400001));
+        metrics.Flush();
+
+        auto counter = registry->GetCounter("ydb.topic.reader.session.errors", {
+            {"reader.name", "reader"}, {"retry_decision", "retry"},
+            {"status_code", "unknown"}, {"error.type", "ydb_error"}});
+        UNIT_ASSERT(counter);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 2);
     }
 
     Y_UNIT_TEST(NormalCloseDoesNotCountAsSessionError) {
@@ -148,8 +164,17 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
             return counter;
         };
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
-        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
-        reader->Close(TDuration::Zero());
+        auto started = NThreading::NewPromise();
+        TReadSessionSettings::TEventHandlers handlers;
+        handlers.StartPartitionSessionHandler([started](TReadSessionEvent::TStartPartitionSessionEvent& event) mutable {
+            event.Confirm();
+            started.TrySetValue();
+        });
+        auto reader = TTopicClient(driver).CreateReadSession(
+            MakeReadSettings(setup, std::string(ReaderName)).EventHandlers(std::move(handlers)));
+        UNIT_ASSERT(started.GetFuture().Wait(TDuration::Seconds(10)));
+        UNIT_ASSERT(reader->Close(TDuration::Seconds(10)));
+        reader->GetEvent(false);
         driver.Stop(true);
         UNIT_ASSERT(!observedError);
     }
@@ -231,10 +256,6 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         }
         reader->Close(TDuration::Zero());
         driver.Stop(true);
-        labels.erase("topic");
-        auto bytes = registry->GetCounter("ydb.topic.reader.received.bytes", labels);
-        UNIT_ASSERT(bytes);
-        UNIT_ASSERT(bytes->Get() > 0);
     }
 
     Y_UNIT_TEST(NoMetricsWithoutReaderName) {

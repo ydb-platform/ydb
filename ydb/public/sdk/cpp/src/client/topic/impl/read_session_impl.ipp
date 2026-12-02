@@ -147,9 +147,8 @@ void TPartitionStreamImpl<UseMigrationProtocol>::ConfirmCreate(std::optional<uin
     if (!callbackContext) {
         return;
     }
-    TDeferredActions<UseMigrationProtocol> deferred;
     if (auto sessionShared = callbackContext->LockShared()) {
-        sessionShared->ConfirmPartitionStreamCreate(this, readOffset, commitOffset, maxOffset, deferred);
+        sessionShared->ConfirmPartitionStreamCreate(this, readOffset, commitOffset, maxOffset);
     }
 }
 
@@ -385,16 +384,10 @@ TStringBuilder TSingleClusterReadSessionImpl<UseMigrationProtocol>::GetLogPrefix
 
 template<bool UseMigrationProtocol>
 void TSingleClusterReadSessionImpl<UseMigrationProtocol>::Start() {
-    TDeferredActions<UseMigrationProtocol> deferred;
-    Start(deferred);
-}
-
-template<bool UseMigrationProtocol>
-void TSingleClusterReadSessionImpl<UseMigrationProtocol>::Start(TDeferredActions<UseMigrationProtocol>& deferred) {
     Y_ABORT_UNLESS(this->SelfContext);
     Settings.DecompressionExecutor_->Start();
     Settings.EventHandlers_.HandlersExecutor_->Start();
-    if (!Reconnect(TPlainStatus(), deferred)) {
+    if (!Reconnect(TPlainStatus())) {
         AbortSession(EStatus::ABORTED, "Driver is stopping");
     }
 }
@@ -410,12 +403,6 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>:: UpdateReadSizeBudgetC
 
 template<bool UseMigrationProtocol>
 bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlainStatus& status) {
-    TDeferredActions<UseMigrationProtocol> deferred;
-    return Reconnect(status, deferred);
-}
-
-template<bool UseMigrationProtocol>
-bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlainStatus& status, TDeferredActions<UseMigrationProtocol>& deferred) {
     TDuration delay = TDuration::Zero();
 
     // Previous operations contexts.
@@ -436,6 +423,7 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlain
     NYdbGrpc::IQueueClientContextPtr connectContext = nullptr;
     NYdbGrpc::IQueueClientContextPtr connectTimeoutContext = nullptr;
 
+    TDeferredActions<UseMigrationProtocol> deferred;
     {
         std::lock_guard guard(Lock);
         if (Aborting) {
@@ -471,20 +459,18 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlain
         }
         if (!status.Ok()) {
             auto nextDelay = RetryState->GetNextRetryDelay(status.Status);
+            if (ReaderMetrics && !Closing && !ClientContext->IsCancelled()) {
+                ReaderMetrics->RecordSessionError(
+                    nextDelay ? ESessionErrorRetryDecision::Retry : ESessionErrorRetryDecision::Stop, status.Status);
+            }
 
             if (!nextDelay) {
-                if (ReaderMetrics && !Closing && !ClientContext->IsCancelled()) {
-                    deferred.DeferSessionError(ReaderMetrics, ESessionErrorRetryDecision::Stop, status.Status);
-                }
                 return false;
             }
             delay = *nextDelay;
             delayContext = ClientContext->CreateContext();
             if (!delayContext) {
                 return false;
-            }
-            if (ReaderMetrics && !Closing && !ClientContext->IsCancelled()) {
-                deferred.DeferSessionError(ReaderMetrics, ESessionErrorRetryDecision::Retry, status.Status);
             }
         }
 
@@ -509,24 +495,22 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlain
         Y_ASSERT((delay == TDuration::Zero()) == !ConnectDelayContext);
 
         // Destroy all partition streams before connecting.
-        DestroyAllPartitionStreamsImpl(deferred.DeferReconnectCleanup());
+        DestroyAllPartitionStreamsImpl(deferred);
 
         Y_ABORT_UNLESS(this->SelfContext);
 
         connectCallback = [cbContext = this->SelfContext,
                            connectContext = connectContext](TPlainStatus&& st, typename IProcessor::TPtr&& processor) {
-            TDeferredActions<UseMigrationProtocol> deferred;
             if (auto borrowedSelf = cbContext->LockShared()) {
-                borrowedSelf->OnConnect(std::move(st), std::move(processor), connectContext, deferred); // OnConnect could be called inplace!
+                borrowedSelf->OnConnect(std::move(st), std::move(processor), connectContext); // OnConnect could be called inplace!
             }
         };
 
         connectTimeoutCallback = [cbContext = this->SelfContext,
                                   connectTimeoutContext = connectTimeoutContext](bool ok) {
             if (ok) {
-                TDeferredActions<UseMigrationProtocol> deferred;
                 if (auto borrowedSelf = cbContext->LockShared()) {
-                    borrowedSelf->OnConnectTimeout(connectTimeoutContext, deferred);
+                    borrowedSelf->OnConnectTimeout(connectTimeoutContext);
                 }
             }
         };
@@ -540,16 +524,15 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlain
     Y_ASSERT(connectContext);
     Y_ASSERT(connectTimeoutContext);
     Y_ASSERT((delay == TDuration::Zero()) == !delayContext);
-    deferred.DeferConnectionStart(
-        [factory = ConnectionFactory, settings = TRpcRequestSettings::Make(Settings),
-         connectCallback = std::move(connectCallback), connectContext = std::move(connectContext),
-         connectTimeoutContext = std::move(connectTimeoutContext), connectTimeoutCallback = std::move(connectTimeoutCallback),
-         delay, delayContext = std::move(delayContext)]() mutable {
-            factory->CreateProcessor(
-                std::move(connectCallback), settings, std::move(connectContext),
-                TDuration::Seconds(30), std::move(connectTimeoutContext),
-                std::move(connectTimeoutCallback), delay, std::move(delayContext));
-        });
+    ConnectionFactory->CreateProcessor(
+        std::move(connectCallback),
+        TRpcRequestSettings::Make(Settings),
+        std::move(connectContext),
+        TDuration::Seconds(30) /* connect timeout */, // TODO: make connect timeout setting.
+        std::move(connectTimeoutContext),
+        std::move(connectTimeoutCallback),
+        delay,
+        std::move(delayContext));
     return true;
 }
 
@@ -569,7 +552,8 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::BreakConnectionAndReco
 }
 
 template<bool UseMigrationProtocol>
-void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnConnectTimeout(const NYdbGrpc::IQueueClientContextPtr& connectTimeoutContext, TDeferredActions<UseMigrationProtocol>& deferred) {
+void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnConnectTimeout(const NYdbGrpc::IQueueClientContextPtr& connectTimeoutContext) {
+    TDeferredActions<UseMigrationProtocol> deferred;
     {
         std::lock_guard guard(Lock);
         if (ConnectTimeoutContext == connectTimeoutContext) {
@@ -590,14 +574,15 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnConnectTimeout(const
     ++*Settings.Counters_->Errors;
     TStringBuilder description;
     description << "Failed to establish connection to server. Attempts done: " << ConnectionAttemptsDone;
-    if (!Reconnect(TPlainStatus(EStatus::TIMEOUT, description), deferred)) {
+    if (!Reconnect(TPlainStatus(EStatus::TIMEOUT, description))) {
         AbortSession(EStatus::TIMEOUT, description);
     }
 }
 
 template <bool UseMigrationProtocol>
 void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnConnect(
-    TPlainStatus&& st, typename IProcessor::TPtr&& processor, const NYdbGrpc::IQueueClientContextPtr& connectContext, TDeferredActions<UseMigrationProtocol>& deferred) {
+    TPlainStatus&& st, typename IProcessor::TPtr&& processor, const NYdbGrpc::IQueueClientContextPtr& connectContext) {
+    TDeferredActions<UseMigrationProtocol> deferred;
     {
         std::lock_guard guard(Lock);
         if (ConnectContext == connectContext) {
@@ -624,7 +609,7 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnConnect(
 
     if (!st.Ok()) {
         ++*Settings.Counters_->Errors;
-        if (!Reconnect(st, deferred)) {
+        if (!Reconnect(st)) {
             AbortSession(
                 st.Status, MakeIssueWithSubIssues(TStringBuilder() << "Failed to establish connection to server \""
                                                                    << st.Endpoint << "\" ( cluster " << ClusterName
@@ -782,7 +767,7 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::IsActualPartitionStrea
 
 template<bool UseMigrationProtocol>
 void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ConfirmPartitionStreamCreate(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream,
-    std::optional<ui64> readOffset, std::optional<ui64> commitOffset, std::optional<ui64> maxOffset, TDeferredActions<UseMigrationProtocol>& deferred) {
+    std::optional<ui64> readOffset, std::optional<ui64> commitOffset, std::optional<ui64> maxOffset) {
     TStringBuilder offsetLogStr;
     if (commitOffset) {
         offsetLogStr << ". Commit offset: " << *commitOffset;
@@ -853,7 +838,7 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ConfirmPartitionStream
                 .PartitionSessionId = static_cast<TPartitionSessionId>(partitionSessionId),
                 .PartitionId = static_cast<TPartitionId>(partitionStream->GetPartitionId()),
                 .Location = *location,
-            }, deferred);
+            });
         }
     }
 }
@@ -1069,11 +1054,8 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ReadFromProcessorImpl(
                          serverMessage = ServerMessage,
                          processor = Processor,
                          readerMetrics = ReaderMetrics](NYdbGrpc::TGrpcStatus&& grpcStatus) {
-            {
-                TDeferredActions<UseMigrationProtocol> deferred;
-                if (auto borrowedSelf = cbContext->LockShared()) {
-                    borrowedSelf->OnReadDone(std::move(grpcStatus), connectionGeneration, deferred);
-                }
+            if (auto borrowedSelf = cbContext->LockShared()) {
+                borrowedSelf->OnReadDone(std::move(grpcStatus), connectionGeneration);
             }
             if (readerMetrics) {
                 readerMetrics->Flush();
@@ -1086,12 +1068,13 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ReadFromProcessorImpl(
 }
 
 template<bool UseMigrationProtocol>
-void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration, TDeferredActions<UseMigrationProtocol>& deferred) {
+void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration) {
     TPlainStatus errorStatus;
     if (!grpcStatus.Ok()) {
         errorStatus = TPlainStatus(std::move(grpcStatus));
     }
 
+    TDeferredActions<UseMigrationProtocol> deferred;
     {
         std::lock_guard guard(Lock);
         if (Aborting) {
@@ -1182,7 +1165,7 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnReadDone(NYdbGrpc::T
     if (!errorStatus.Ok()) {
         ++*Settings.Counters_->Errors;
 
-        if (!Reconnect(errorStatus, deferred)) {
+        if (!Reconnect(errorStatus)) {
             AbortSession(std::move(errorStatus));
         }
     }
@@ -1604,9 +1587,9 @@ inline void TSingleClusterReadSessionImpl<false>::StopPartitionSessionImpl(
 
 template <>
 inline void TSingleClusterReadSessionImpl<false>::OnDirectReadDone(
-    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses,
-    TDeferredActions<false>& deferred
+    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses
 ) {
+    TDeferredActions<false> deferred;
     with_lock (Lock) {
         Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
         if (Aborting || !responses->Dequeue(&response)) {
@@ -1777,7 +1760,7 @@ template <>
 template <>
 inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
     Ydb::Topic::StreamReadMessage::UpdatePartitionSession&& msg,
-    TDeferredActions<false>& deferred
+    TDeferredActions<false>&
 ) {
     Y_ABORT_UNLESS(Lock.IsLocked());
     LOG_LAZY(Log, TLOG_DEBUG, GetLogPrefix() << "UpdatePartitionSession " << msg.DebugString());
@@ -1799,7 +1782,7 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         DirectReadSessionManager->UpdatePartitionSession(
             partitionSessionId,
             static_cast<TPartitionId>(it->second->GetPartitionId()),
-            msg.partition_location(), deferred
+            msg.partition_location()
         );
     }
 }
@@ -3906,43 +3889,6 @@ void TDeferredActions<UseMigrationProtocol>::DeferReconnection(TCallbackContextP
 }
 
 template<bool UseMigrationProtocol>
-TDeferredActions<UseMigrationProtocol>& TDeferredActions<UseMigrationProtocol>::DeferReconnectCleanup() {
-    return *ReconnectCleanups.emplace_back(std::make_unique<TDeferredActions>());
-}
-
-template<bool UseMigrationProtocol>
-void TDeferredActions<UseMigrationProtocol>::DeferConnectionStart(std::function<void()> callback) {
-    ConnectionStarts.push_back(std::move(callback));
-}
-
-template<bool UseMigrationProtocol>
-void TDeferredActions<UseMigrationProtocol>::DeferSessionError(const std::shared_ptr<TReaderMetrics>& metrics,
-    ESessionErrorRetryDecision decision, EStatus status) noexcept
-{
-    if (metrics && status != EStatus::SUCCESS && metrics->AdmitSessionError(decision)) {
-        try {
-            SessionErrors.push_back({metrics, decision, status});
-        } catch (...) {
-            // Observability must not affect recovery.
-        }
-    }
-}
-
-template<bool UseMigrationProtocol>
-void TDeferredActions<UseMigrationProtocol>::RecordSessionErrors() {
-    for (const auto& error : SessionErrors) {
-        error.Metrics->RecordSessionError(error.Decision, error.Status);
-    }
-}
-
-template<bool UseMigrationProtocol>
-void TDeferredActions<UseMigrationProtocol>::StartConnectionAttempts() {
-    for (auto& start : std::exchange(ConnectionStarts, {})) {
-        start();
-    }
-}
-
-template<bool UseMigrationProtocol>
 void TDeferredActions<UseMigrationProtocol>::DeferStartSession(TCallbackContextPtr<UseMigrationProtocol> cbContext) {
     CbContexts.push_back(std::move(cbContext));
 }
@@ -3972,13 +3918,8 @@ void TDeferredActions<UseMigrationProtocol>::DoActions() {
     StartExecutorTasks();
     AbortSession();
     Reconnect();
-    ReconnectCleanups.clear();
-    RecordSessionErrors();
-    StartConnectionAttempts();
     SignalWaiters();
     StartSessions();
-    ReconnectCleanups.clear();
-    StartConnectionAttempts();
     OnUserRetrievedEvent();
     DestroyDecompressionInfos();
 }
@@ -3987,7 +3928,7 @@ template<bool UseMigrationProtocol>
 void TDeferredActions<UseMigrationProtocol>::StartSessions() {
     for (auto& ctx : CbContexts) {
         if (auto session = ctx->LockShared()) {
-            session->Start(*this);
+            session->Start();
         }
     }
 }
@@ -4054,7 +3995,7 @@ template<bool UseMigrationProtocol>
 void TDeferredActions<UseMigrationProtocol>::Reconnect() {
     if (CbContext) {
         if (auto session = CbContext->LockShared()) {
-            if (!session->Reconnect(ReconnectionStatus, *this)) {
+            if (!session->Reconnect(ReconnectionStatus)) {
                 session->AbortSession(std::move(ReconnectionStatus));
             }
         }

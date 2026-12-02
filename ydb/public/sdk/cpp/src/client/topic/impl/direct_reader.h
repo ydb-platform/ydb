@@ -113,11 +113,10 @@ public:
         NYdbGrpc::IQueueClientContextPtr,
         const IDirectReadProcessorFactoryPtr,
         TLog,
-        std::shared_ptr<TReaderMetrics> readerMetrics = {}
+        std::shared_ptr<TReaderMetrics> readerMetrics
     );
 
     void Start();
-    void Start(TDeferredActions<false>& deferred);
     void Close();
     bool Empty() const;
     bool Closed() const;
@@ -136,8 +135,10 @@ public:
 
 private:
 
-    bool Reconnect(const TPlainStatus& status, TDeferredActions<false>& deferred,
-        std::optional<TPlainStatus> terminalStatus = std::nullopt);
+    bool Reconnect(
+        const TPlainStatus& status
+        // TGeneration generation
+    );
 
     void InitImpl(TDeferredActions<false>&);
     void CloseImpl();
@@ -231,13 +232,13 @@ public:
         NYdbGrpc::IQueueClientContextPtr,
         IDirectReadProcessorFactoryPtr,
         TLog,
-        std::shared_ptr<TReaderMetrics> readerMetrics = {}
+        std::shared_ptr<TReaderMetrics> readerMetrics
     );
 
     ~TDirectReadSessionManager();
 
-    void StartPartitionSession(TDirectReadPartitionSession&&, TDeferredActions<false>& deferred);
-    void UpdatePartitionSession(TPartitionSessionId, TPartitionId, TPartitionLocation, TDeferredActions<false>& deferred);
+    void StartPartitionSession(TDirectReadPartitionSession&&);
+    void UpdatePartitionSession(TPartitionSessionId, TPartitionId, TPartitionLocation);
     void StopPartitionSession(TPartitionSessionId);
 
     // Update LastDirectReadId in the partition session object.

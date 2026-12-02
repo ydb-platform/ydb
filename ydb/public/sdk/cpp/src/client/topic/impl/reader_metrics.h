@@ -34,6 +34,8 @@ public:
         friend class TTopic;
         friend class TReaderMetrics;
 
+        void Drain() noexcept;
+
         std::atomic<std::uint64_t> Pending = 0;
         std::shared_ptr<NMetrics::ICounter> Counter;
     };
@@ -70,17 +72,15 @@ public:
 
     std::shared_ptr<TTopic> GetTopic(const std::string& path);
 
-    void AddReceivedBytes(std::int64_t bytes);
-    void FlushReceivedBytes();
+    void AddReceivedBytes(std::int64_t bytes) noexcept;
 
-    bool AdmitSessionError(ESessionErrorRetryDecision decision) noexcept;
     void MarkSessionErrorsTerminal() noexcept;
     void RecordSessionError(ESessionErrorRetryDecision decision, EStatus status) noexcept;
 
     void Flush();
 
 private:
-    class TSessionCounter : public TCounter {
+    class TReaderCounter : public TCounter {
     public:
         template <class TRegister>
         void Flush(TRegister registerCounter) {
@@ -99,28 +99,21 @@ private:
                 // The registering thread drains the values accumulated so far.
                 return;
             }
-            const auto count = Pending.exchange(0, std::memory_order_relaxed);
-            if (count && Counter) {
-                try {
-                    Counter->Add(count);
-                } catch (...) {
-                    // Counter failure must not affect the reader.
-                }
-            }
+            Drain();
         }
 
     private:
         enum class ERegistration : std::uint8_t { New, Registering, Ready };
         std::atomic<ERegistration> Registration{ERegistration::New};
-
     };
 
     std::shared_ptr<NMetrics::IMetricRegistry> Registry;
     NMetrics::TLabels Labels;
 
-    TSessionCounter ReceivedBytes;
+    TReaderCounter ReceivedBytes;
     std::atomic<bool> SessionErrorsTerminal{false};
-    std::map<std::pair<ESessionErrorRetryDecision, EStatus>, TSessionCounter> SessionErrors;
+    std::map<std::pair<ESessionErrorRetryDecision, EStatus>, TReaderCounter> SessionErrors;
+    std::mutex SessionErrorsLock;
 
     std::mutex Lock;
     std::unordered_map<std::string, std::shared_ptr<TTopic>> Topics;

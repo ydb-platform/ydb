@@ -172,10 +172,6 @@ public:
     void DeferAbortSession(TCallbackContextPtr<UseMigrationProtocol> cbContext, TPlainStatus&& status);
     void DeferReconnection(TCallbackContextPtr<UseMigrationProtocol> cbContext, TPlainStatus&& status);
     void DeferStartSession(TCallbackContextPtr<UseMigrationProtocol> cbContext);
-    void DeferConnectionStart(std::function<void()> callback);
-    TDeferredActions& DeferReconnectCleanup();
-    void DeferSessionError(const std::shared_ptr<TReaderMetrics>& metrics,
-        ESessionErrorRetryDecision decision, EStatus status) noexcept;
     void DeferSignalWaiter(TWaiter&& waiter);
     void DeferOnUserRetrievedEvent(TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>&& accumulator);
     void DeferDestroyDecompressionInfos(std::vector<TDataDecompressionInfoPtr<UseMigrationProtocol>>&& infos);
@@ -192,22 +188,10 @@ private:
     void Reconnect();
     void SignalWaiters();
     void StartSessions();
-    void StartConnectionAttempts();
-    void RecordSessionErrors();
     void OnUserRetrievedEvent();
     void DestroyDecompressionInfos();
 
 private:
-    struct TSessionError {
-        std::shared_ptr<TReaderMetrics> Metrics;
-        ESessionErrorRetryDecision Decision;
-        EStatus Status;
-    };
-
-    std::vector<std::unique_ptr<TDeferredActions>> ReconnectCleanups;
-    std::vector<std::function<void()>> ConnectionStarts;
-    std::vector<TSessionError> SessionErrors;
-
     // Read.
     typename IProcessor<UseMigrationProtocol>::TPtr Processor;
     TServerMessage<UseMigrationProtocol>* ReadDst = nullptr;
@@ -1350,8 +1334,7 @@ public:
     ~TSingleClusterReadSessionImpl();
 
     void Start();
-    void Start(TDeferredActions<UseMigrationProtocol>& deferred);
-    void ConfirmPartitionStreamCreate(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, std::optional<ui64> readOffset, std::optional<ui64> commitOffset, std::optional<ui64> maxOffset, TDeferredActions<UseMigrationProtocol>& deferred);
+    void ConfirmPartitionStreamCreate(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, std::optional<ui64> readOffset, std::optional<ui64> commitOffset, std::optional<ui64> maxOffset);
     void ConfirmPartitionStreamDestroy(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream);
     void ConfirmPartitionStreamEnd(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, std::span<const ui32> childIds);
     void RequestPartitionStreamStatus(const TPartitionStreamImpl<UseMigrationProtocol>* partitionStream);
@@ -1401,7 +1384,6 @@ public:
     }
 
     bool Reconnect(const TPlainStatus& status);
-    bool Reconnect(const TPlainStatus& status, TDeferredActions<UseMigrationProtocol>& deferred);
 
     void StopReadingData();
     void ResumeReadingData();
@@ -1449,8 +1431,8 @@ private:
 
     bool HasCommitsInflightImpl() const;
 
-    void OnConnectTimeout(const NYdbGrpc::IQueueClientContextPtr& connectTimeoutContext, TDeferredActions<UseMigrationProtocol>& deferred);
-    void OnConnect(TPlainStatus&&, typename IProcessor::TPtr&&, const NYdbGrpc::IQueueClientContextPtr& connectContext, TDeferredActions<UseMigrationProtocol>& deferred);
+    void OnConnectTimeout(const NYdbGrpc::IQueueClientContextPtr& connectTimeoutContext);
+    void OnConnect(TPlainStatus&&, typename IProcessor::TPtr&&, const NYdbGrpc::IQueueClientContextPtr& connectContext);
     void DestroyAllPartitionStreamsImpl(TDeferredActions<UseMigrationProtocol>& deferred); // Destroy all streams before setting new connection // Assumes that we're under lock.
     void CleanupDecompressionQueueImpl(TDeferredActions<UseMigrationProtocol>& deferred); // Assumes that we're under lock.
 
@@ -1464,14 +1446,13 @@ private:
     // Read/Write.
     void ReadFromProcessorImpl(TDeferredActions<UseMigrationProtocol>& deferred); // Assumes that we're under lock.
     void WriteToProcessorImpl(TClientMessage<UseMigrationProtocol>&& req); // Assumes that we're under lock.
-    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration, TDeferredActions<UseMigrationProtocol>& deferred);
+    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
 
     // Direct Read
     bool IsDirectRead();
 
     // TODO(qyryq) Is it possible to revert back to the approach without TLockFreeQueue?
-    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>,
-        TDeferredActions<false>& deferred);
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>);
 
     void StopPartitionSession(TPartitionSessionId);
     void StopPartitionSessionImpl(TIntrusivePtr<TPartitionStreamImpl<false>>, bool graceful, TDeferredActions<false>&);

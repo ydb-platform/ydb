@@ -996,10 +996,6 @@ void TWriteSessionActor<Protocol>::MakeAndSendInitResponse(
     InitSpan.End();
     InitSpan = {};
 
-    LOG_I("Session inited",
-        {"partition", Partition},
-        {"maxSeqNo", maxSeqNo});
-
     if (!Request->Write(std::move(response))) {
         LOG_I("Session v1 grpc write failed");
         Die(ctx);
@@ -1017,6 +1013,14 @@ void TWriteSessionActor<Protocol>::MakeAndSendInitResponse(
         Die(ctx);
         return;
     }
+
+    LOG_I("Write session initialized",
+        {"accountName", FullConverter->GetAccount()},
+        {"database", Request->GetDatabaseName().GetOrElse("/Root")},
+        {"topicPath", FullConverter->GetPrimaryPath()},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"partition", Partition},
+        {"maxSeqNo", maxSeqNo});
 }
 
 template <EProtocol Protocol>

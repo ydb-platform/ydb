@@ -895,6 +895,13 @@ void TReadSessionActor::RegisterSessions(const TActorContext& ctx) {
         auto& topic = t.first;
         RegisterSession(t.second->PipeClient, topic, ctx);
         NumPartitionsFromTopic[topic] = 0;
+
+        YDB_LOG_INFO_CTX(ctx, "Read session initialized",
+            {PQ_LOG_PREFIX},
+            {"accountName", t.second->FullConverter->GetAccount()},
+            {"database", Database},
+            {"topicPath", t.second->FullConverter->GetPrimaryPath()},
+            {"nodeId", ctx.SelfID.NodeId()});
     }
 }
 

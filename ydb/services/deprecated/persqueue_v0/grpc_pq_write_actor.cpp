@@ -621,8 +621,12 @@ void TWriteSessionActor::Handle(NPQ::TEvPartitionWriter::TEvInitResult::TPtr& ev
     Y_ABORT_UNLESS(FullConverter);
     init->SetTopic(FullConverter->GetClientsideName());
 
-    YDB_LOG_INFO_CTX(ctx, "Session inited",
+    YDB_LOG_INFO_CTX(ctx, "Write session initialized",
         {"cookie", Cookie},
+        {"accountName", FullConverter->GetAccount()},
+        {"database", Database},
+        {"topicPath", FullConverter->GetPrimaryPath()},
+        {"nodeId", ctx.SelfID.NodeId()},
         {"partition", Partition},
         {"maxSeqNo", maxSeqNo},
         {"sessionId", OwnerCookie});

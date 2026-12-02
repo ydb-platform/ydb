@@ -53,10 +53,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSchemaVersion) {
         UNIT_ASSERT_GT(SchemaVersion(runtime), accepted);
     }
 
-    Y_UNIT_TEST(DropMovesItBeforeCompletion) {
+    void DropMovesItBeforeCompletion(bool disablePublicationsOfDropping) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;
+
+        TControlBoard::SetValue(disablePublicationsOfDropping, runtime.GetAppData().Icb->SchemeShardControls.DisablePublicationsOfDropping);
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "table"
@@ -91,6 +93,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSchemaVersion) {
         schemaChanged.Stop().Unblock();
         env.TestWaitNotification(runtime, txId);
         UNIT_ASSERT_GT(SchemaVersion(runtime), whenGone);
+    }
+
+    Y_UNIT_TEST(DropMovesItBeforeCompletion) {
+        DropMovesItBeforeCompletion(false);
+    }
+
+    Y_UNIT_TEST(DropMovesItBeforeCompletionWithoutPublications) {
+        DropMovesItBeforeCompletion(true);
     }
 
     Y_UNIT_TEST(AccessChangesKeepIt) {

@@ -6,6 +6,8 @@
 
 #include <ydb/core/tx/tx_processing.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
@@ -191,6 +193,7 @@ void TSideEffects::ApplyOnExecute(TSchemeShard* ss, NTabletFlatExecutor::TTransa
     DoWaitShardCreated(ss, ctx);
     DoActivateShardCreated(ss, ctx);
 
+    DoBumpDatabaseSchemaVersion(ss, txc);
     DoPersistPublishPaths(ss, txc, ctx); // before DoReadyToNotify
 
     DoReadyToNotify(ss, ctx);
@@ -651,6 +654,26 @@ static bool ChangesDatabaseSchema(TSchemeShard* ss, TTxId txId, const TOperation
     return operation.Parts.empty();
 }
 
+// The version moves in every local transaction in which such an operation is accepted, finishes a state or a part, or publishes a path.
+void TSideEffects::DoBumpDatabaseSchemaVersion(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc) {
+    const auto changesSchema = [&](TTxId txId) {
+        const auto* operation = ss->Operations.FindPtr(txId);
+        return operation && ChangesDatabaseSchema(ss, txId, **operation);
+    };
+    const auto partChangesSchema = [&](const TOperationId& opId) {
+        return changesSchema(opId.GetTxId());
+    };
+
+    const bool changed = AnyOf(ActivationParts, partChangesSchema)
+        || AnyOf(DoneOperations, partChangesSchema)
+        || AnyOf(PublishPaths, [&](const auto& kv) { return !kv.second.empty() && changesSchema(kv.first); });
+
+    if (changed) {
+        NIceDb::TNiceDb db(txc.DB);
+        ss->BumpDatabaseSchemaVersion(db);
+    }
+}
+
 void TSideEffects::DoPersistPublishPaths(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
     NIceDb::TNiceDb db(txc.DB);
 
@@ -666,11 +689,6 @@ void TSideEffects::DoPersistPublishPaths(TSchemeShard* ss, NTabletFlatExecutor::
         TOperation::TPtr operation = ss->Operations.at(txId);
 
         const auto& paths = kv.second;
-        // what is published here is already visible in describe
-        if (!paths.empty() && ChangesDatabaseSchema(ss, txId, *operation)) {
-            ss->BumpDatabaseSchemaVersion(db);
-        }
-
         for (TPathId pathId : paths) {
             Y_ABORT_UNLESS(ss->PathsById.contains(pathId));
 
@@ -1075,11 +1093,6 @@ void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTr
         }
 
         NIceDb::TNiceDb db(txc.DB);
-
-        // covers a change that was not published
-        if (ChangesDatabaseSchema(ss, txId, *operation)) {
-            ss->BumpDatabaseSchemaVersion(db);
-        }
 
         for (auto& item: operation->ReleasePathAtDone) {
             TPathId pathId = item.first;

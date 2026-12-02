@@ -2,6 +2,8 @@ LIBRARY()
 
 SRCS(
     vdisk_leader_events.h
+    vdisk_leader_peer_session.cpp
+    vdisk_leader_peer_session.h
     vdisk_leader_quorum.h
 )
 
@@ -9,7 +11,9 @@ PEERDIR(
     ydb/core/base
     ydb/core/blobstorage/base
     ydb/core/blobstorage/groupinfo
+    ydb/core/blobstorage/vdisk/common
     ydb/core/protos
+    ydb/library/actors/core
 )
 
 END()

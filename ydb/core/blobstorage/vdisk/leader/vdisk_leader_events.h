@@ -92,11 +92,16 @@ struct TEvVDiskLeaderVDiskConnected : TEventLocal<TEvVDiskLeaderVDiskConnected,
     TVDiskID VDiskId;
     ui64 RunGuid;
     ui64 ConnectionEpoch;
+    ui64 StateSeq;
+    google::protobuf::Any State;
 
-    TEvVDiskLeaderVDiskConnected(const TVDiskID& vdiskId, ui64 runGuid, ui64 connectionEpoch)
+    TEvVDiskLeaderVDiskConnected(const TVDiskID& vdiskId, ui64 runGuid, ui64 connectionEpoch, ui64 stateSeq,
+            google::protobuf::Any state)
         : VDiskId(vdiskId)
         , RunGuid(runGuid)
         , ConnectionEpoch(connectionEpoch)
+        , StateSeq(stateSeq)
+        , State(std::move(state))
     {}
 };
 

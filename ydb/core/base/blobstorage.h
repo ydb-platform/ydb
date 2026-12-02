@@ -714,6 +714,9 @@ struct TEvBlobStorage {
         EvVDiskLeaderVDiskConnected,
         EvVDiskLeaderVDiskDisconnected,
         EvVDiskLeaderVDiskStateChanged,
+        EvVDiskLeaderPeerSend,
+        EvVDiskLeaderPeerUpdateState,
+        EvVDiskLeaderPeerMessage,
 
         EvEnd
     };

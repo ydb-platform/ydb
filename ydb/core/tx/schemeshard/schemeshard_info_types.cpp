@@ -7,7 +7,7 @@
 
 #include <ydb/core/backup/regexp/regexp.h>
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/tablet_flat/bloom_filter_defaults.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/base/channel_profiles.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tx_processing.h>
@@ -545,6 +545,22 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             return nullptr;
         }
 
+        if (col.HasDefaultFromExpression() && col.GetDefaultFromExpression().GetWritable()) {
+            const auto& expression = col.GetDefaultFromExpression();
+            if (!expression.GetStored()) {
+                errStr = Sprintf("Writable expression column '%s' must be stored", colName.c_str());
+                return nullptr;
+            }
+            if (!expression.GetDependencyColumnNames().empty()) {
+                errStr = Sprintf("DEFAULT expression column '%s' cannot have dependencies", colName.c_str());
+                return nullptr;
+            }
+            if (expression.GetExprText().find_first_not_of(" \t\r\n\f\v") == TString::npos) {
+                errStr = Sprintf("DEFAULT expression column '%s' must have non-empty expression text", colName.c_str());
+                return nullptr;
+            }
+        }
+
         bool isAlterColumn = (source && colName2Id.contains(colName));
         if (isAlterColumn) {
             if (keys.contains(colName2Id.at(colName)) && columnFamily) {
@@ -558,7 +574,9 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 return nullptr;
             }
 
-            if (col.HasDefaultFromExpression()) {
+            if (col.HasDefaultFromExpression()
+                && !col.GetDefaultFromExpression().GetWritable())
+            {
                 errStr = Sprintf("Cannot add a generated (GENERATED ALWAYS AS) expression to the existing column '%s'", colName.data());
                 return nullptr;
             }
@@ -571,7 +589,8 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 && !columnFamily
                 && !col.HasDefaultFromSequence()
                 && !col.HasEmptyDefault()
-                && !col.HasDefaultFromLiteral())
+                && !col.HasDefaultFromLiteral()
+                && !col.HasDefaultFromExpression())
             {
                 errStr = Sprintf("Nothing to alter for column '%s'", colName.data());
                 return nullptr;
@@ -592,6 +611,13 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     case NKikimrSchemeOp::TColumnDescription::kDefaultFromLiteral: {
                         break;
                     }
+                    case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression: {
+                        if (!featureFlags.EnableDefaultFromExpression) {
+                            errStr = Sprintf("DEFAULT expressions are disabled. Column: %s", colName.c_str());
+                            return nullptr;
+                        }
+                        break;
+                    }
                     default: {
                         errStr = Sprintf("Cannot set default for column '%s'", colName.c_str());
                         return nullptr;
@@ -602,11 +628,24 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             ui32 colId = colName2Id[colName];
             const TTableInfo::TColumn& sourceColumn = source->Columns[colId];
 
+            if (featureFlags.DisablePgCompatibility && sourceColumn.PType.GetTypeId() == NScheme::NTypeIds::Pg
+                    && (col.HasDefaultFromSequence() || col.HasDefaultFromLiteral() || col.HasDefaultFromExpression())) {
+                errStr = Sprintf("PostgreSQL compatibility is disabled for column '%s'", colName.c_str());
+                return nullptr;
+            }
+
             if (sourceColumn.DefaultKind == ETableColumnDefaultKind::FromSequence) {
-                if (isChangeSetNotNullInProgress || isChangeNotNullConstraint || columnFamily) {
+                if (isChangeSetNotNullInProgress || isChangeNotNullConstraint || columnFamily || col.HasDefaultFromExpression()) {
                     errStr = Sprintf("Cannot alter serial column '%s'", colName.c_str());
                     return nullptr;
                 }
+            }
+
+            if (sourceColumn.IsGenerated()
+                && col.DefaultValue_case() != NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET)
+            {
+                errStr = Sprintf("Cannot alter the DEFAULT of generated column '%s'", colName.c_str());
+                return nullptr;
             }
 
             if (sourceColumn.DefaultKind == ETableColumnDefaultKind::FromExpression && columnFamily && columnFamily->GetId() != 0) {
@@ -618,18 +657,14 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
 
             if (isChangeNotNullConstraint || isChangeSetNotNullInProgress) {
-                if (sourceColumn.DefaultKind == ETableColumnDefaultKind::FromExpression) {
+                if (sourceColumn.IsGenerated()) {
                     errStr = Sprintf("Can't change nullability of generated column '%s'", colName.c_str());
                     return nullptr;
                 }
 
                 for (const auto& [_, srcCol] : source->Columns) {
-                    if (srcCol.DefaultKind != ETableColumnDefaultKind::FromExpression || srcCol.IsDropped()) {
-                        continue;
-                    }
-
                     NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
-                    if (!generatedDesc.ParseFromString(srcCol.DefaultValue)) {
+                    if (srcCol.IsDropped() || !srcCol.TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable()) {
                         continue;
                     }
 
@@ -718,6 +753,11 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     column.DefaultValue = col.GetDefaultFromLiteral().SerializeAsString();
                     break;
                 }
+                case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression: {
+                    column.DefaultKind = ETableColumnDefaultKind::FromExpression;
+                    column.DefaultValue = col.GetDefaultFromExpression().SerializeAsString();
+                    break;
+                }
                 default: break;
             }
         } else {
@@ -755,6 +795,10 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 break;
             }
             case NScheme::NTypeIds::Pg:
+                if (featureFlags.DisablePgCompatibility) {
+                    errStr = Sprintf("PostgreSQL compatibility is disabled for column '%s'", colName.c_str());
+                    return nullptr;
+                }
                 if (!featureFlags.EnableTablePgTypes) {
                     errStr = Sprintf("Type '%s' specified for column '%s', but support for pg types is disabled (EnableTablePgTypes feature flag is off)", col.GetType().data(), colName.data());
                     return nullptr;
@@ -776,13 +820,21 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
 
             if (col.HasDefaultFromExpression()) {
-                const bool stored = col.GetDefaultFromExpression().GetStored();
-                if (stored && !featureFlags.EnableGeneratedStored) {
+                const auto& defaultExpression = col.GetDefaultFromExpression();
+                const bool stored = defaultExpression.GetStored();
+                if (defaultExpression.GetWritable()) {
+                    if (source) {
+                        errStr = "Adding a column with a DEFAULT expression is not supported";
+                        return nullptr;
+                    }
+                    if (!featureFlags.EnableDefaultFromExpression) {
+                        errStr = Sprintf("DEFAULT expressions are disabled. Column: %s", colName.c_str());
+                        return nullptr;
+                    }
+                } else if (stored && !featureFlags.EnableGeneratedStored) {
                     errStr = Sprintf("STORED GENERATED columns are disabled. Column: %s", colName.c_str());
                     return nullptr;
-                }
-
-                if (!stored && !featureFlags.EnableGeneratedVirtual) {
+                } else if (!stored && !featureFlags.EnableGeneratedVirtual) {
                     errStr = Sprintf("VIRTUAL GENERATED columns are disabled. Column: %s", colName.c_str());
                     return nullptr;
                 }
@@ -852,7 +904,8 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 return nullptr;
             }
             for (const auto& [srcColId, srcCol] : source->Columns) {
-                if (srcCol.DefaultKind != ETableColumnDefaultKind::FromExpression || srcCol.IsDropped()) {
+                NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
+                if (srcCol.IsDropped() || !srcCol.TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable()) {
                     continue;
                 }
 
@@ -862,13 +915,10 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     continue;
                 }
 
-                NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
-                if (generatedDesc.ParseFromString(srcCol.DefaultValue)) {
-                    for (const auto& dependency : generatedDesc.GetDependencyColumnNames()) {
-                        if (dependency == colName) {
-                            errStr = Sprintf("Can't drop column '%s': it is used by generated column '%s'", colName.data(), srcCol.Name.data());
-                            return nullptr;
-                        }
+                for (const auto& dependency : generatedDesc.GetDependencyColumnNames()) {
+                    if (dependency == colName) {
+                        errStr = Sprintf("Can't drop column '%s': it is used by generated column '%s'", colName.data(), srcCol.Name.data());
+                        return nullptr;
                     }
                 }
             }
@@ -898,7 +948,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
 
         const auto& ttl = op.GetTTLSettings();
 
-        if (!ValidateTtlSettings(ttl, source ? source->Columns : TMap<ui32, TColumn>(), alterData->Columns, colName2Id, subDomain, errStr)) {
+        if (!ValidateTtlSettings(ttl, source ? source->Columns : TMap<ui32, TColumn>(), alterData->Columns, colName2Id, subDomain, featureFlags.DisablePgCompatibility, errStr)) {
             return nullptr;
         }
 
@@ -1119,7 +1169,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             errStr = Sprintf("Key column '%s' must belong to the default family", keyName.data());
             return nullptr;
         }
-        if (column.DefaultKind == ETableColumnDefaultKind::FromExpression) {
+        if (column.IsGenerated()) {
             errStr = Sprintf("Generated column '%s' cannot be part of the primary key", keyName.data());
             return nullptr;
         }
@@ -1210,6 +1260,7 @@ TVector<ui32> TTableInfo::FillDescriptionCache(TPathElement::TPtr pathInfo) {
             }
             colDescr->SetNotNull(column.NotNull);
             colDescr->SetSetNotNullInProgress(column.SetNotNullInProgress);
+            colDescr->SetIsBuildInProgress(column.IsBuildInProgress);
             colDescr->SetFamily(column.Family);
             if (column.DefaultKind == ETableColumnDefaultKind::FromSequence) {
                 colDescr->SetDefaultFromSequence(column.DefaultValue);
@@ -1352,7 +1403,6 @@ bool TPartitionConfigMerger::ApplyChanges(
         result.MutableCompactionPolicy()->Clear();
         policyPtr->Serialize(*result.MutableCompactionPolicy());
     }
-
 
     if (changes.FollowerGroupsSize()) {
         // use FollowerGroups
@@ -1860,9 +1910,11 @@ bool TPartitionConfigMerger::VerifyCreateParams(
 
     bool hasStorageConfig = false;
     bool hasAuxilaryFamilies = false;
+    THashSet<ui32> familyIds{0}; // The default family may be implicit.
 
     for (const auto& family : config.GetColumnFamilies()) {
         ui32 fId = family.GetId();
+        familyIds.insert(fId);
         if (fId == 0) {
             hasStorageConfig = family.HasStorageConfig();
         } else {
@@ -1895,6 +1947,17 @@ bool TPartitionConfigMerger::VerifyCreateParams(
 
     if (!VerifyCompactionPolicy(config.GetCompactionPolicy(), errDescr)) {
         return false;
+    }
+
+    const auto& policy = config.GetCompactionPolicy();
+    for (size_t index = 0; index < policy.GenerationSize(); ++index) {
+        const ui32 tierId = policy.GetGeneration(index).GetTierId();
+        if (!familyIds.contains(tierId)) {
+            errDescr = TStringBuilder()
+                << "Compaction generation " << index << " refers to tier " << tierId
+                << " that is not a column family of the table";
+            return false;
+        }
     }
 
     return true;
@@ -2066,30 +2129,8 @@ bool TPartitionConfigMerger::VerifyCompactionPolicy(const NKikimrCompaction::TCo
         }
     }
 
-    // Check constructor preconditions before building a runtime policy.
-    for (size_t index = 0; index < policy.GenerationSize(); ++index) {
-        const auto& generation = policy.GetGeneration(index);
-        if (generation.GetGenerationId() != index) {
-            err = TStringBuilder()
-                << "Compaction generation " << index
-                << ": expected GenerationId " << index
-                << ", got " << generation.GetGenerationId();
-            return false;
-        }
-
-        // The runtime policy derives omitted sizes by dividing by CountToCompact.
-        if (generation.HasCountToCompact() && generation.GetCountToCompact() == 0 &&
-            (!generation.HasExtraCompactionExpMaxSize() || !generation.HasUpliftPartSize()))
-        {
-            err = TStringBuilder()
-                << "Compaction generation " << index
-                << ": CountToCompact must be nonzero when "
-                   "ExtraCompactionExpMaxSize or UpliftPartSize is omitted";
-            return false;
-        }
-    }
-
-    return NLocalDb::ValidateCompactionPolicy(NLocalDb::TCompactionPolicy(policy), err);
+    auto parsed = NLocalDb::TryParseCompactionPolicy(policy, err);
+    return parsed && NLocalDb::ValidateCompactionPolicy(*parsed, err);
 }
 
 bool TPartitionConfigMerger::VerifyCommandOnFrozenTable(const NKikimrSchemeOp::TPartitionConfig &srcConfig, const NKikimrSchemeOp::TPartitionConfig &dstConfig)
@@ -3643,6 +3684,10 @@ std::optional<std::pair<i64, i64>> ValidateSequenceType(const TString& sequenceN
         auto typeDesc = NPg::TypeDescFromPgTypeName(typeName);
         if (!typeDesc) {
             errStr = Sprintf("Type '%s' specified for sequence '%s' is not supported", dataType.data(), sequenceName.c_str());
+            return std::nullopt;
+        }
+        if (AppData()->FeatureFlags.GetDisablePgCompatibility()) {
+            errStr = Sprintf("PostgreSQL compatibility is disabled for sequence '%s'", sequenceName.c_str());
             return std::nullopt;
         }
         if (!pgTypesEnabled) {

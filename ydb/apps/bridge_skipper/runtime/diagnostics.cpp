@@ -99,6 +99,12 @@ TString LogSummary(const TString& message) {
             summary += part.GetString();
         }
     }
+    if (structured["event"].GetString() == "mutation_outcome" && structured["status"].GetString() != "SUCCESS") {
+        summary += " · " + structured["status"].GetString();
+        if (!structured["issues"].GetString().empty()) {
+            summary += ": " + structured["issues"].GetString();
+        }
+    }
     return summary;
 }
 
@@ -137,6 +143,9 @@ TString HistorySummary(const NJson::TJsonValue& row) {
         summary = "Requested " + (row["kind"].IsString() ? row["kind"].GetString() : TString("operation"));
     } else if (type == "operation_outcome") {
         summary = row["outcome"].IsString() ? row["outcome"].GetString() : TString("Request outcome");
+        if (!row["issues"].GetString().empty() && row["outcome"].GetString() != "SUCCESS") {
+            summary += " · " + row["issues"].GetString();
+        }
     } else if (type == "view") {
         summary = "Observed state";
     } else {

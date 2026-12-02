@@ -1560,7 +1560,8 @@ class GnuCompiler(Compiler):
             '-g',
         ]
 
-        if self.target.is_linux:
+        if not self.build.is_release and self.target.is_linux:
+            # TAXICOMMON-8548: deal with runtime env issues and enable in release builds too
             self.debug_info_flags.append('-gz=zstd')
         if self.tc.is_clang and self.tc.version_at_least(14):
             # DTCC-1231: Clang 14 has switched to DWARFv5 by default
@@ -1933,7 +1934,8 @@ class LD(Linker):
             self.ld_flags.append('--ld-path={}/esp-clang/bin/ld.lld'.format(self.tc.name_marker))
             if is_positive('NO_CXX_RTTI'):
                 self.ld_flags.append('-fno-rtti')
-        if target.is_linux:
+        if not self.build.is_release and target.is_linux:
+            # TAXICOMMON-8548: deal with runtime env issues and enable in release builds too
             self.ld_flags.extend(['-Wl,--compress-debug-sections=zstd'])
 
         if self.musl.value:
@@ -2555,6 +2557,10 @@ class CudaToolkit(object):
             required_host_version='11.8',
         ),
     }
+    # CUDA toolkits available only for Linux x86-64 builds.
+    LINUX_X86_64 = {
+        '13.5': CudaSdk(host_tools_json='cuda_13.5.json', target_sdk_json='cuda_target_13.5.json'),
+    }
     WINDOWS_X86_64 = {
         '11.4': CudaSdk(host_tools_json='cuda_11.4.json', target_sdk_json=None),
     }
@@ -2574,7 +2580,12 @@ class CudaToolkit(object):
         if not (host.is_linux_x86_64 or host.is_linux_armv8 or host.is_linux_armv9a):
             return {}
         if target.is_linux_x86_64:
-            return cls.with_aliases(cls.LINUX)
+            sdks = dict(cls.LINUX)
+            # LINUX_X86_64 toolkits ship only x86-64 host tools.
+            # An ARM host needs ARM tools even when cross-compiling for an x86-64 target.
+            if host.is_linux_x86_64:
+                sdks.update(cls.LINUX_X86_64)
+            return cls.with_aliases(sdks)
         if target.is_linux_armv8 or target.is_linux_armv9a:
             sdks = dict(cls.LINUX)
             sdks.update(cls.LEGACY_JETPACK)
@@ -2744,6 +2755,7 @@ class Cuda(object):
         self.cuda_target_root.emit()
         self.cuda_version.emit()
         self.cuda_architectures.emit()
+        emit('CUDA_ARCHITECTURES_FROM_USER', self.cuda_architectures.from_user)
         self.use_arcadia_cuda.emit()
         self.use_arcadia_cuda_host_compiler.emit()
         self.cuda_sanitize.emit()

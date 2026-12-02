@@ -1,5 +1,7 @@
 UNITTEST_FOR(ydb/public/sdk/cpp/src/client/topic)
 
+INCLUDE(${ARCADIA_ROOT}/ydb/public/sdk/cpp/tests/coverage.inc)
+
 REQUIREMENTS(ram:32 cpu:1)
 
 IF (SANITIZER_TYPE)
@@ -13,7 +15,10 @@ ENDIF()
 FORK_SUBTESTS()
 
 PEERDIR(
+    library/cpp/testing/common
     ydb/library/persqueue
+    ydb/public/api/grpc
+    ydb/public/api/protos
     ydb/public/sdk/cpp/adapters/executor
     ydb/public/sdk/cpp/src/client/topic/ut/ut_utils
     ydb/public/sdk/cpp/src/library/kafka

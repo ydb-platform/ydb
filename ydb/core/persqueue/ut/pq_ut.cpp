@@ -1,6 +1,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/pqtablet/blob/blob.h>
 #include <ydb/core/persqueue/pqtablet/blob/header.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition.h>
@@ -14,8 +15,10 @@
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/fake_scheme_shard.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -398,6 +401,81 @@ void WaitRetentionCleanup(TTestContext& tc,
     }
 
     PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
+}
+
+Y_UNIT_TEST_TWIN(ReadAndCommitRestrictedByWriteMode, kafka) {
+    for (const size_t size : {16u, 600u * 1024, 3u * 1024 * 1024}) {
+        for (const ui32 count : {1u, 2u}) {
+            TTestContext tc;
+            TFinalizer finalizer(tc);
+            tc.Prepare();
+            tc.Runtime->SetScheduledLimit(5000);
+            SetEnableTopicMessagesBatching(tc);
+            const TVector<TConsumerPreparationParameters> consumers = {
+                {.Name = "replication", .Type = NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION},
+            };
+            PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, consumers, *tc.Runtime, tc.TabletId, tc.Edge);
+
+            const TString data(size, 'x');
+            if (kafka) {
+                CmdWriteKafkaBatch(0, "source", 1, TVector<TString>(count, data), tc, 10);
+            } else {
+                TVector<std::pair<ui64, TString>> messages;
+                for (ui32 i = 0; i < count; ++i) {
+                    messages.emplace_back(i + 1, data);
+                }
+                CmdWrite(0, "source", messages, tc, false, {}, true, "", -1, 10);
+            }
+
+            TPQCmdReadSettings readSettings{"", 0, 0, count, 16_MB, count};
+            auto checkRead = [&] {
+                const auto result = CmdReadAndGetResult(readSettings, tc);
+                UNIT_ASSERT(result.ResultSize() > 0);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetResult(0).GetOffset(), 10);
+            };
+            checkRead();
+
+            ui32 version = 1'000'000;
+            auto setMode = [&](NKikimrPQ::TPQTabletConfig::EWriteMode mode) {
+                auto config = MakePQTabletConfig({.partitions = 1, .writeSpeed = 50_MB}, consumers, *tc.Runtime, ++version);
+                config.SetWriteMode(mode);
+                SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, version, version);
+            };
+            i64 committed = CmdGetOffset(0, "user", 0, tc);
+            ui64 offset = 10;
+            for (auto mode : {NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE, NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED}) {
+                setMode(mode);
+                auto checkError = [&] {
+                    TAutoPtr<IEventHandle> handle;
+                    const auto* response = tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvResponse>(handle);
+                    UNIT_ASSERT(response);
+                    const auto expected = mode == NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE
+                        ? NPersQueue::NErrorCode::ERROR : NPersQueue::NErrorCode::BAD_REQUEST;
+                    UNIT_ASSERT_C(response->Record.GetErrorCode() == expected, response->Record.DebugString());
+                    UNIT_ASSERT(response->Record.GetPartitionResponse().GetCloseSession());
+                    UNIT_ASSERT(!response->Record.GetPartitionResponse().HasCmdReadResult());
+                };
+                BeginCmdRead(readSettings, tc);
+                checkError();
+
+                auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+                auto* partition = request->Record.MutablePartitionRequest();
+                partition->SetPartition(0);
+                partition->MutableCmdSetClientOffset()->SetClientId("user");
+                partition->MutableCmdSetClientOffset()->SetOffset(offset);
+                tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, request.Release(), 0, GetPipeConfigWithRetries());
+                checkError();
+                CmdGetOffset(0, "user", committed, tc);
+                CmdSetOffset(0, "replication", offset, false, tc);
+                CmdGetOffset(0, "replication", offset, tc);
+
+                setMode(NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE);
+                checkRead();
+                CmdSetOffset(0, "user", offset, false, tc);
+                committed = CmdGetOffset(0, "user", offset++, tc);
+            }
+        }
+    }
 }
 
 Y_UNIT_TEST(TestCompaction) {
@@ -1145,6 +1223,63 @@ void AssertReadMessage(
     UNIT_ASSERT_VALUES_EQUAL(actual.GetData(), expected.Data);
 }
 
+Y_UNIT_TEST(RejectForwardedWriteFromStoppedMirrorer) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    TActorId tablet;
+    auto init = tc.Runtime->AddObserver<TEvPQ::TEvInitComplete>([&](auto& ev) {
+        tablet = ev->Recipient;
+    });
+    TActorId mirrorer;
+    auto credentials = tc.Runtime->AddObserver<TEvPQ::TEvInitCredentials>([&](auto& ev) {
+        mirrorer = ev->Sender;
+        ev.Reset();
+    });
+
+    auto config = MakePQTabletConfig({.partitions = 1, .writeSpeed = 50_MB}, {}, *tc.Runtime, 1);
+    auto applyConfig = [&] {
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
+        tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    };
+    config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+    applyConfig();
+    UNIT_ASSERT(tablet && mirrorer);
+    const auto oldMirrorer = mirrorer;
+
+    auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+    request->FromMirrorer = true;
+    auto* partition = request->Record.MutablePartitionRequest();
+    partition->SetPartition(0);
+    partition->SetMessageNo(0);
+    partition->SetCmdWriteOffset(0);
+    auto* message = partition->AddCmdWrite();
+    message->SetSeqNo(1);
+    message->SetDisableDeduplication(true);
+    message->SetLogicalMessageCount(1);
+    message->SetData("payload");
+    TBlockEvents<TEvPQ::TEvWrite> writes(*tc.Runtime);
+    tc.Runtime->Send(tablet, oldMirrorer, request.Release());
+    tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(writes.size(), 1);
+
+    config.SetVersion(2);
+    config.MutablePartitionConfig()->ClearMirrorFrom();
+    applyConfig();
+    config.SetVersion(3);
+    config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+    applyConfig();
+    UNIT_ASSERT_UNEQUAL(mirrorer, oldMirrorer);
+
+    TBlockEvents<TEvPQ::TEvError> errors(*tc.Runtime);
+    writes.Stop().Unblock();
+    tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(errors.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(errors.front()->Get()->Error, "Mirroring has stopped");
+    errors.Stop().Unblock();
+    PQGetPartInfo(0, 0, tc);
+}
+
 void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
     for (bool prefill : {false, true}) {
         TTestContext tc;
@@ -1162,8 +1297,7 @@ void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
             }
             return TTestActorRuntimeBase::EEventAction::PROCESS;
         });
-        // No mirror rule: only KV can restore MirroredOffset after the restart.
-        PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+        PQTabletPrepare({.partitions = 1, .specVersion = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
         PQGetPartInfo(0, 0, tc);
         UNIT_ASSERT(partitionActor);
         tc.Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
@@ -1173,16 +1307,30 @@ void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
             CmdWrite(0, "sourceid_before_gap", {{1, "before-gap"}}, tc);
             expected.push_back({.SeqNo = 1, .Offset = 0, .Data = "before-gap"});
         }
+        TActorId mirrorer;
+        auto observeMirrorer = tc.Runtime->AddObserver<TEvPQ::TEvInitCredentials>([&](auto& ev) {
+            mirrorer = ev->Sender;
+            ev.Reset();
+        });
+        auto config = MakePQTabletConfig({.partitions = 1, .writeSpeed = 50_MB},
+            {{.Name = "user1", .Important = true}}, *tc.Runtime, 2);
+        config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
+        tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(mirrorer);
         constexpr ui64 mirroredOffset = 1000;
         // Only an empty partition advances its boundaries to the replicated position.
         const ui64 expectedStartOffset = prefill ? 0 : mirroredOffset;
         const ui64 expectedEndOffset = prefill ? 1 : mirroredOffset;
         auto replicationData = MakeHolder<TEvPQ::TEvReplicationData>();
         replicationData->MirroredOffset = mirroredOffset;
-        tc.Runtime->Send(new IEventHandle(partitionActor, tc.Edge, replicationData.Release(), 0, 17));
+        tc.Runtime->Send(new IEventHandle(partitionActor, mirrorer, replicationData.Release(), 0, 17));
         tc.Runtime->SimulateSleep(TDuration::Seconds(1));
         PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
 
+        config.SetVersion(3);
+        config.MutablePartitionConfig()->ClearMirrorFrom();
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
         PQTabletRestart(tc);
         PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
 

@@ -142,6 +142,7 @@ TTestEnv::TTestEnv(ui32 staticNodes, ui32 dynamicNodes, const TTestEnvSettings& 
     featureFlags.SetEnableExternalDataSources(true);
     featureFlags.SetCollectHourMetric(true);
     featureFlags.SetEnableSparsedColumns(settings.EnableSparsedColumns);
+    featureFlags.SetEnableCsDefaultValues(settings.EnableCsDefaultValues);
     featureFlags.SetEnableOlapCompression(settings.EnableOlapCompression);
     featureFlags.SetEnableTableCacheModes(settings.EnableTableCacheModes);
     featureFlags.SetEnableFulltextIndex(settings.EnableFulltextIndex);
@@ -160,6 +161,9 @@ TTestEnv::TTestEnv(ui32 staticNodes, ui32 dynamicNodes, const TTestEnvSettings& 
     Settings->SetEnableDbCounters(settings.EnableSVP);
     Settings->SetEnableForceFollowers(settings.EnableForceFollowers);
     Settings->SetEnableTablePgTypes(true);
+    if (settings.EnablePgCompatibility) {
+        Settings->SetDisablePgCompatibility(false);
+    }
 
     NKikimrConfig::TAppConfig appConfig;
     *appConfig.MutableFeatureFlags() = Settings->FeatureFlags;

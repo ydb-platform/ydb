@@ -1415,6 +1415,8 @@ message TQueryServiceConfig {
     reserved 24;
     optional TStreamingQueriesConfig StreamingQueries = 25;
     reserved 26;
+    // Legacy field retained for configuration compatibility. The embedder ignores it.
+    map<string, string> RemoteEmbedderSecretOrigins = 27;
 }
 
 // Config describes immediate controls and allows
@@ -2098,6 +2100,13 @@ message TImmediateControlsConfig {
             Description: "Period between cached VDisk space report refreshes; 0 disables periodic refreshes",
             MinValue: 0,
             MaxValue: 86400,
+            DefaultValue: 0,
+        }];
+
+        optional uint64 EnableVDiskSectorPreparation = 57 [(ControlOptions) = {
+            Description: "VDisk builds and checks PDisk data sectors itself, so PDisk threads do not copy, encrypt or hash the data; the on-disk format is unchanged, so it can be switched either way at any time",
+            MinValue: 0,
+            MaxValue: 1,
             DefaultValue: 0,
         }];
     }
@@ -3169,6 +3178,15 @@ message TColumnShardConfig {
     }
 
     optional TBackupSettings BackupSettings = 79;
+
+    message TDeferredPortionLoadingSettings {
+        optional bool Enabled = 1 [default = false];
+        // a batch also takes the rest of the portions sharing its last key
+        optional uint32 PortionsPerBatch = 2 [default = 1000];
+    }
+
+    optional TDeferredPortionLoadingSettings DeferredPortionLoadingSettings = 80;
+    optional uint32 SubColumnsHeaderPrefetchBytes = 81 [default = 4096];
 }
 
 // Cluster config for the database-wide small-blobs quota. Per-database limits are derived from

@@ -50,8 +50,10 @@ public:
     FEATURE_FLAG_SETTER(EnableUniqConstraint)
     FEATURE_FLAG_SETTER(EnableUuidAsPrimaryKey)
     FEATURE_FLAG_SETTER(EnableTablePgTypes)
+    FEATURE_FLAG_SETTER(DisablePgCompatibility)
     FEATURE_FLAG_SETTER(EnableServerlessExclusiveDynamicNodes)
     FEATURE_FLAG_SETTER(EnableAddColumsWithDefaults)
+    FEATURE_FLAG_SETTER(EnableCsDefaultValues)
     FEATURE_FLAG_SETTER(EnableReplaceIfExistsForExternalEntities)
     FEATURE_FLAG_SETTER(EnableCMSRequestPriorities)
     FEATURE_FLAG_SETTER(EnableTableDatetime64)
@@ -90,7 +92,7 @@ public:
     FEATURE_FLAG_SETTER(EnableDataShardDetailedMetrics)
     FEATURE_FLAG_SETTER(EnableTopicDeferredPublish)
     FEATURE_FLAG_SETTER(TransferInternalDataDecompression)
-    FEATURE_FLAG_SETTER(EnableCdcAggregator)
+    FEATURE_FLAG_SETTER(EnableCdcKeyRangePartitioning)
     #undef FEATURE_FLAG_SETTER
 };
 

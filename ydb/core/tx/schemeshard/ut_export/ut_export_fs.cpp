@@ -137,6 +137,42 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
     }
 
+    Y_UNIT_TEST(ShouldSucceedCreateExportToFs) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // Test that schemeshard accepts ExportToFsSettings
+        TestExport(runtime, ++txId, "/MyRoot", R"(
+            ExportToFsSettings {
+              base_path: "/mnt/exports"
+              items {
+                source_path: "/MyRoot/Table"
+                destination_path: "backup/Table"
+              }
+            }
+        )");
+
+        // Check that export was created
+        auto response = TestGetExport(runtime, txId, "/MyRoot");
+        UNIT_ASSERT(response.GetResponse().GetEntry().HasExportToFsSettings());
+
+        const auto& settings = response.GetResponse().GetEntry().GetExportToFsSettings();
+        UNIT_ASSERT_VALUES_EQUAL(settings.base_path(), "/mnt/exports");
+        UNIT_ASSERT_VALUES_EQUAL(settings.items_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(settings.items(0).source_path(), "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(settings.items(0).destination_path(), "backup/Table");
+    }
+
     Y_UNIT_TEST(FailedTableDropWaitsForSiblingBeforeForget) {
         TTempDir tempDir;
         TTestBasicRuntime runtime;
@@ -183,42 +219,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         env.TestWaitNotification(runtime, exportId);
         TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/export-" + ToString(exportId)), {NLs::PathNotExist});
-    }
-
-    Y_UNIT_TEST(ShouldSucceedCreateExportToFs) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        ui64 txId = 100;
-        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Utf8" }
-            Columns { Name: "value" Type: "Utf8" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        // Test that schemeshard accepts ExportToFsSettings
-        TestExport(runtime, ++txId, "/MyRoot", R"(
-            ExportToFsSettings {
-              base_path: "/mnt/exports"
-              items {
-                source_path: "/MyRoot/Table"
-                destination_path: "backup/Table"
-              }
-            }
-        )");
-
-        // Check that export was created
-        auto response = TestGetExport(runtime, txId, "/MyRoot");
-        UNIT_ASSERT(response.GetResponse().GetEntry().HasExportToFsSettings());
-
-        const auto& settings = response.GetResponse().GetEntry().GetExportToFsSettings();
-        UNIT_ASSERT_VALUES_EQUAL(settings.base_path(), "/mnt/exports");
-        UNIT_ASSERT_VALUES_EQUAL(settings.items_size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(settings.items(0).source_path(), "/MyRoot/Table");
-        UNIT_ASSERT_VALUES_EQUAL(settings.items(0).destination_path(), "backup/Table");
     }
 
     Y_UNIT_TEST(ShouldAcceptCompressionForFs) {

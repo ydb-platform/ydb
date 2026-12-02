@@ -1285,6 +1285,13 @@ private:
         }
     }
 
+    void EndFailedDrop(const TExportInfo::TPtr& exportInfo, NIceDb::TNiceDb& db) {
+        if (exportInfo->Issue.empty()) {
+            exportInfo->Issue = exportInfo->DropIssue;
+        }
+        EndExport(exportInfo, EState::Cancelled, db);
+    }
+
     void FinishDropTable(const TExportInfo::TPtr& exportInfo, ui32 itemIdx, bool success, NIceDb::TNiceDb& db) {
         auto& item = exportInfo->Items.at(itemIdx);
         if (success) {
@@ -1304,8 +1311,23 @@ private:
         if (exportInfo->AllItemsAreDropped()) {
             AllocateTxId(*exportInfo);
         } else {
-            EndExport(exportInfo, EState::Cancelled, db);
+            EndFailedDrop(exportInfo, db);
         }
+    }
+
+    void OnDropRejected(const TExportInfo::TPtr& exportInfo, ui32 itemIdx, const TString& reason, NIceDb::TNiceDb& db) {
+        YDB_LOG_WARN("TExport::TTxProgress: cleanup failed",
+            {"id", exportInfo->Id},
+            {"itemIdx", itemIdx},
+            {"reason", reason},
+        );
+        if (exportInfo->DropIssue.empty()) {
+            exportInfo->DropIssue = reason;
+        }
+        if (itemIdx < exportInfo->Items.size()) {
+            return FinishDropTable(exportInfo, itemIdx, false, db);
+        }
+        EndFailedDrop(exportInfo, db);
     }
 
     void OnAllocateResult() {
@@ -1472,18 +1494,7 @@ private:
                         return;
                     }
                 } else {
-                    YDB_LOG_WARN("TExport::TTxProgress: cleanup failed",
-                        {"id", id},
-                        {"txId", record.GetTxId()},
-                        {"reason", record.GetReason()},
-                    );
-                    if (exportInfo->Issue.empty()) {
-                        exportInfo->Issue = record.GetReason();
-                    }
-                    if (itemIdx < exportInfo->Items.size()) {
-                        return FinishDropTable(exportInfo, itemIdx, false, db);
-                    }
-                    return EndExport(exportInfo, EState::Cancelled, db);
+                    return OnDropRejected(exportInfo, itemIdx, record.GetReason(), db);
                 }
                 break;
 

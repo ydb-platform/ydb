@@ -475,6 +475,8 @@ void PrepareDropping(
         TExportInfo::EState::Dropping}, droppingState));
 
     ss->TxIdToExport.erase(exportInfo.WaitTxId);
+    exportInfo.DropIssue.clear();
+    exportInfo.PendingDropItems.clear();
     exportInfo.WaitTxId = InvalidTxId;
     exportInfo.State = droppingState;
     ss->PersistExportState(db, exportInfo);

@@ -31,10 +31,14 @@ class TListEndpointsRPC : public TActorBootstrapped<TListEndpointsRPC> {
     TActorId Discoverer;
     bool SplitClientsByBalancer = false;
 <<<<<<< HEAD
+<<<<<<< HEAD
     bool UsedGoodBalancer = false;
 =======
     bool UsedBadBalancer = false;
 >>>>>>> abc65730fe1 (split clients by balancers)
+=======
+    bool UsedGoodBalancer = false;
+>>>>>>> a4d01f52ac0 (fix after review)
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvInterconnect::TEvNodeInfo> NameserviceResponse;
@@ -82,9 +86,9 @@ public:
         const bool longPolling = IsDiscoveryLongPollingEnabled();
         SplitClientsByBalancer = AppData()->FeatureFlags.GetEnableBalancerNodeSplit();
         if (SplitClientsByBalancer) {
-            const auto& badBalancers = AppData()->PQConfig.GetBadBalancers();
+            const auto& goodBalancers = AppData()->PQConfig.GetGoodBalancers();
             const TString authority = Request->GetAuthority();
-            UsedBadBalancer = std::any_of(badBalancers.begin(), badBalancers.end(), [&authority](const auto& balancer) {
+            UsedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [&authority](const auto& balancer) {
                 return balancer == authority;
             });
         }
@@ -197,10 +201,14 @@ public:
         } else {
             if (SplitClientsByBalancer) {
 <<<<<<< HEAD
+<<<<<<< HEAD
                 const ui32 nodeIdParity = UsedGoodBalancer ? 0 : 1;
 =======
                 const ui32 nodeIdParity = UsedBadBalancer ? 0 : 1;
 >>>>>>> abc65730fe1 (split clients by balancers)
+=======
+                const ui32 nodeIdParity = UsedGoodBalancer ? 0 : 1;
+>>>>>>> a4d01f52ac0 (fix after review)
                 auto& entries = LookupResponse->InfoEntries;
                 for (auto it = entries.begin(); it != entries.end();) {
                     NKikimrStateStorage::TEndpointBoardEntry entry;

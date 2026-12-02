@@ -1256,6 +1256,7 @@ bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& c
     }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
     LogSession(ctx);
 =======
     for (const auto& [_, topic] : Topics) {
@@ -1266,6 +1267,13 @@ bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& c
             {"nodeId", ctx.SelfID.NodeId()});
     }
 >>>>>>> abc65730fe1 (split clients by balancers)
+=======
+    LOG_I("Read session initialized",
+        {"database", Request->GetDatabaseName().GetOrElse(TString())},
+        {"consumerName", ReadWithoutConsumer ? "-" : NPQ::MetricsConsumerName(ClientId)},
+        {"ipaddress", PeerName},
+        {"nodeId", ctx.SelfID.NodeId()});
+>>>>>>> a4d01f52ac0 (fix after review)
 
     ctx.Schedule(TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()), new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
 

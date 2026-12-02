@@ -247,8 +247,12 @@ message TPQConfig {
     repeated string GoodBalancers = 67;
 =======
     optional uint64 WriteSessionsInitRps = 66 [default = 1000];
+<<<<<<< HEAD
     repeated string BadBalancers = 67;
 >>>>>>> abc65730fe1 (split clients by balancers)
+=======
+    repeated string GoodBalancers = 67;
+>>>>>>> a4d01f52ac0 (fix after review)
 }
 
 message TChannelProfile {

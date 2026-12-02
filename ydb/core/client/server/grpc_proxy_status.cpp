@@ -386,6 +386,7 @@ public:
 
         const bool splitClientsByBalancer = AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit();
 <<<<<<< HEAD
+<<<<<<< HEAD
         const auto& goodBalancers = AppData(ctx)->PQConfig.GetGoodBalancers();
         const bool usedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [this](const auto& balancer) {
             return balancer == Authority;
@@ -398,6 +399,13 @@ public:
         });
         const ui32 nodeIdParity = usedBadBalancer ? 0 : 1;
 >>>>>>> abc65730fe1 (split clients by balancers)
+=======
+        const auto& goodBalancers = AppData(ctx)->PQConfig.GetGoodBalancers();
+        const bool usedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [this](const auto& balancer) {
+            return balancer == Authority;
+        });
+        const ui32 nodeIdParity = usedGoodBalancer ? 0 : 1;
+>>>>>>> a4d01f52ac0 (fix after review)
         //choose random proxy
         TStringBuilder s;
         for (auto& resp : PerNodeResponse) {

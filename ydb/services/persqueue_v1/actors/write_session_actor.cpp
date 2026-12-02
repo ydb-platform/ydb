@@ -1037,6 +1037,7 @@ void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
         {"topicPath", FullConverter->GetPrimaryPath()},
         {"nodeId", ctx.SelfID.NodeId()},
         {"partition", Partition},
+        {"ipaddress", PeerName},
         {"maxSeqNo", maxSeqNo});
 >>>>>>> abc65730fe1 (split clients by balancers)
 }

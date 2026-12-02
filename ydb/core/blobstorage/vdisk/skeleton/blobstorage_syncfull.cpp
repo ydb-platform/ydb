@@ -464,6 +464,16 @@ namespace NKikimr {
             }
         }
 
+        void HandlePoison() {
+            if (CurrentEvent) {
+                Result->Record.SetStatus(NKikimrProto::ERROR);
+                Result->Record.ClearData();
+                SendVDiskResponse(TActivationContext::AsActorContext(), CurrentEvent->Sender, Result.release(),
+                        CurrentEvent->Cookie, HullCtx->VCtx, {});
+            }
+            PassAway();
+        }
+
         void Handle(NSyncLog::TEvPhantomFlagStorageGetSnapshotResult::TPtr& ev) {
             auto* msg = ev->Get();
             std::move(msg->Flags.begin(), msg->Flags.end(), std::back_inserter(PhantomFlagsQueue));
@@ -475,7 +485,7 @@ namespace NKikimr {
         STRICT_STFUNC(StateFunc,
             hFunc(NSyncLog::TEvPhantomFlagStorageGetSnapshotResult, Handle)
             hFunc(TEvUnorderedFullSyncRequest, Handle)
-            cFunc(TEvents::TEvPoisonPill::EventType, PassAway)
+            cFunc(TEvents::TEvPoisonPill::EventType, HandlePoison)
             cFunc(TEvents::TEvWakeup::EventType, Run)
         )
 

@@ -398,7 +398,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
     }
 
     void Basic(const std::optional<TDuration>& resolvedTimestamps = {}, bool enableOmitBackupAttribute = false,
-            bool supportsKeyRangeAutopartitioning = false, bool schemaChanges = false, bool initialScan = true)
+            bool supportsKeyRangeAutopartitioning = false, bool schemaChanges = false, bool initialScan = true,
+            const TString& configuredConsumer = {})
     {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
@@ -432,15 +433,26 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSuccess);
         }
 
+        NKikimrReplication::TReplicationConfig replicationConfig;
+        if (!configuredConsumer.empty()) {
+            replicationConfig.SetConsumerName(configuredConsumer);
+        }
+        TReplication replication(1, TPathId(1, 1), replicationConfig, "/Root");
+        auto targetConfig = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica");
+        const auto targetId = replication.AddTarget(targetConfig->GetKind(), targetConfig);
+        auto* target = replication.FindTarget(targetId);
+        target->SetStreamName("Stream");
+        const auto consumerName = target->BuildStreamConsumerName();
+
         env.GetRuntime().Register(CreateStreamCreator({
             .Parent = env.GetSender(),
             .Proxy = env.GetYdbProxy(),
             .ReplicationId = 1 /* rid */,
             .TargetId = 1 /* tid */,
-            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            .Config = targetConfig,
             .StreamName = "Stream",
             .StreamPath = "/Root/Table/Stream",
-            .ConsumerName = "replicationConsumer",
+            .ConsumerName = consumerName,
             .RetentionPeriod = TDuration::Hours(1),
             .ResolvedTimestamps = resolvedTimestamps,
             .SupportsTopicAutopartitioning = false,
@@ -499,12 +511,18 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         const auto& config = topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
         UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().GetLifetimeSeconds(), 1);
         UNIT_ASSERT_VALUES_EQUAL(config.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetConsumers(0).GetName(),
+            configuredConsumer.empty() ? TString("replicationConsumer") : configuredConsumer);
         UNIT_ASSERT(!config.GetConsumers(0).GetImportant());
         UNIT_ASSERT_VALUES_EQUAL(config.GetConsumers(0).GetAvailabilityPeriodMs(), TDuration::Days(1).MilliSeconds());
     }
 
     Y_UNIT_TEST(Basic) {
         Basic();
+    }
+
+    Y_UNIT_TEST(NamedTableConsumer) {
+        Basic({}, false, false, false, true, "account/replication-reader");
     }
 
     Y_UNIT_TEST(OmitBackupAttributeEnabled) {

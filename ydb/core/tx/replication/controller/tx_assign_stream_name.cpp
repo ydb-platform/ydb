@@ -51,7 +51,11 @@ public:
             return true;
         }
 
-        target->SetStreamName(CreateGuidAsString());
+        // For a topic target the source stream is the replication consumer.
+        // Keep both persisted names identical for describe and source cleanup.
+        const auto& config = Replication->GetConfig();
+        target->SetStreamName(target->GetKind() == TReplication::ETargetKind::Topic && config.HasConsumerName()
+            ? config.GetConsumerName() : CreateGuidAsString());
 
         target->SetStreamConsumerName(target->BuildStreamConsumerName());
 

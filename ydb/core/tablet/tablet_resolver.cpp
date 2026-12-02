@@ -221,6 +221,12 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         // fills up, require direct confirmation of every newly reported leader.
         static constexpr size_t MaxDeadActors = 64;
         TVector<TActorId> DeadActors;
+        void RememberDeadActor(const TActorId& actorId) {
+            if (DeadActors.size() < MaxDeadActors && !IsIn(DeadActors, actorId)) {
+                DeadActors.push_back(actorId);
+            }
+        }
+
         bool LeaderNeedsConfirmation = false;
         bool LookupAllowsLeader = false;
         TAsyncEvent RoutesChanged;
@@ -742,9 +748,8 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
         // A pipe can report ActorGone after a lookup has already replaced the leader.
         const bool watchedLeader = entry.WatchedLeader == actorId;
-        if (permanent && entry.DeadActors.size() < TEntry::MaxDeadActors &&
-                !IsIn(entry.DeadActors, actorId)) {
-            entry.DeadActors.push_back(actorId);
+        if (permanent) {
+            entry.RememberDeadActor(actorId);
         }
         if (watchedLeader && permanent) {
             entry.WatchedLeaderTablet = {};
@@ -811,6 +816,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 // Defer a lookup until a caller needs followers.
                 auto& entry = Tablets.at(tabletId);
                 if (permanent) {
+                    entry.RememberDeadActor(actorId);
                     InvalidateFollower(entry, actorId, true);
                 } else {
                     auto& follower = entry.KnownFollowers.at(actorId);
@@ -901,7 +907,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 switch (ev->GetTypeRewrite()) {
                     case TEvTabletPipe::EvConnectResult: {
                         if (ev->Get<TEvTabletPipe::TEvConnectResult>()->Record.GetLeader()) {
-                            onProblem(/*permanent=*/true);
+                            InvalidateFollower(Tablets.at(tabletId), actorId, /*permanent=*/true);
                             co_return;
                         }
                         auto& entry = Tablets.at(tabletId);
@@ -916,31 +922,21 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                             {"tabletId", tabletId},
                             {"actorId", actorId},
                             {"update", msg->ToString()});
-                        // A late subscription can miss StateBooting entirely.
-                        if (role == ETabletRole::Follower && msg->Record.GetLeader()) {
+                        using TState = NKikimrTabletBase::TEvTabletStateUpdate;
+                        const auto state = msg->Record.GetState();
+                        if (state == TState::StateTerminating || state == TState::StateDead) {
                             onProblem(/*permanent=*/true);
                             co_return;
                         }
-                        switch (msg->Record.GetState()) {
-                            case NKikimrTabletBase::TEvTabletStateUpdate::StateBooting:
-                                // A follower is watched only after it was ready. It bootstraps again on promotion.
-                                if (role == ETabletRole::Leader) {
-                                    OnTabletAlive(tabletId, actorId);
-                                    break;
-                                }
-                                [[fallthrough]];
-                            case NKikimrTabletBase::TEvTabletStateUpdate::StateTerminating:
-                            case NKikimrTabletBase::TEvTabletStateUpdate::StateDead:
-                                onProblem(/*permanent=*/true);
-                                co_return;
-
-                            case NKikimrTabletBase::TEvTabletStateUpdate::StateActive:
-                                OnTabletActive(tabletId, actorId, *msg, seqNo);
-                                break;
-
-                            default:
-                                OnTabletAlive(tabletId, actorId);
-                                break;
+                        // A ready follower boots again on promotion. A late subscription may only see the new role.
+                        if (role == ETabletRole::Follower && (state == TState::StateBooting || msg->Record.GetLeader())) {
+                            InvalidateFollower(Tablets.at(tabletId), actorId, /*permanent=*/true);
+                            co_return;
+                        }
+                        if (state == TState::StateActive) {
+                            OnTabletActive(tabletId, actorId, *msg, seqNo);
+                        } else {
+                            OnTabletAlive(tabletId, actorId);
                         }
                         break;
                     }

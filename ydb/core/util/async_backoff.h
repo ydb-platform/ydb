@@ -5,6 +5,8 @@
 #include <ydb/library/actors/async/event.h>
 #include <ydb/library/actors/core/monotonic.h>
 
+#include <util/generic/yexception.h>
+
 #include <map>
 #include <optional>
 
@@ -22,14 +24,16 @@ public:
                             TDuration maxDelay = TBackoff::DefaultMaxDelay);
     std::optional<ui64> TryAcquire(NActors::TMonotonic now, TDuration reservation);
     // Return an undispatched recovery probe without changing the retry delay sequence.
-    bool ReleaseUnused(ui64 version);
+    bool ReleaseUnused(ui64 version, NActors::TMonotonic now);
     EUpdate OnFailure(ui64 version, NActors::TMonotonic now);
-    EUpdate OnSuccess(ui64 version);
+    EUpdate OnSuccess(ui64 version, NActors::TMonotonic now);
     ui64 GetVersion() const { return Version; }
     NActors::TMonotonic GetNextAllowedAt() const { return NextAllowedAt; }
 
 private:
     enum class EState { Healthy, Cooldown, ProbeInFlight };
+
+    bool AcceptsOutcome(ui64 version, NActors::TMonotonic now) const;
 
     TBackoff Backoff;
     EState State = EState::Healthy;
@@ -40,32 +44,49 @@ private:
 } // namespace NPrivate
 
 // One dependency's shared standard TBackoff, accessed only from its owning actor.
-// The owner must outlive all Wait() coroutines. This is volatile state;
+// The owner must outlive all waits and admissions. This is volatile state;
 // callers remain responsible for durable recovery and RPC timeouts.
 // Delays have millisecond precision; initialDelay must be at least 1 ms.
 class TAsyncBackoff {
 public:
-    using EUpdate = NPrivate::TSharedBackoff::EUpdate;
+    class TWaitTimeout : public yexception {};
+
+    class [[nodiscard]] TAdmission {
+        friend class TAsyncBackoff;
+
+    public:
+        TAdmission(TAdmission&& other) noexcept;
+        TAdmission(const TAdmission&) = delete;
+        TAdmission& operator=(const TAdmission&) = delete;
+        TAdmission& operator=(TAdmission&&) = delete;
+        ~TAdmission();
+
+        NActors::TMonotonic GetDeadline() const noexcept { return Deadline; }
+
+        // Report exactly one outcome on the owning actor. Before dispatch an
+        // unused probe can be returned without advancing the retry delay.
+        void OnSuccess() noexcept;
+        void OnError() noexcept;
+        void ReleaseUnused() noexcept;
+
+    private:
+        TAdmission(TAsyncBackoff& owner, ui64 version, NActors::TMonotonic deadline) noexcept;
+        TAsyncBackoff* Finish() noexcept;
+
+        TAsyncBackoff* Owner;
+        const ui64 Version;
+        const NActors::TMonotonic Deadline;
+    };
 
     explicit TAsyncBackoff(TDuration initialDelay = TBackoff::DefaultInitialDelay,
                            TDuration maxDelay = TBackoff::DefaultMaxDelay);
 
-    struct TAdmission {
-        ui64 Version;
-        NActors::TMonotonic Deadline;
-    };
-
-    // Healthy calls proceed concurrently. During recovery only one call is
-    // admitted until its outcome or Deadline. Carry this absolute deadline to
-    // the transport and discard the request if it expires before dispatch.
-    NActors::async<TAdmission> Wait(TDuration requestTimeout);
-    // The caller's deadline also bounds both the wait and the admitted request.
-    NActors::async<std::optional<TAdmission>> WaitUntil(NActors::TMonotonic deadline, TDuration requestTimeout);
-    void ReleaseUnused(const TAdmission& admission);
-    EUpdate OnFailure(const TAdmission& admission);
-    EUpdate OnSuccess(const TAdmission& admission);
-
-    ui64 GetVersion() const;
+    // requestTimeout starts at admission. The optional caller deadline caps both
+    // waiting and the RPC. Wait throws TWaitTimeout if that deadline expires first.
+    // Carry GetDeadline() to the transport. A recovery probe loses its reservation
+    // at this instant even if its completion runs before the next waiter.
+    NActors::async<TAdmission> Wait(TDuration requestTimeout,
+                                    NActors::TMonotonic deadline = NActors::TMonotonic::Max());
     NActors::TMonotonic GetNextAllowedAt() const;
 
 private:

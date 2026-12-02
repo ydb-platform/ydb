@@ -32,7 +32,7 @@ Y_UNIT_TEST_SUITE(SharedBackoff) {
         const auto now = TMonotonic::Seconds(100);
         gate.OnFailure(0, now);
         const auto due = gate.GetNextAllowedAt();
-        UNIT_ASSERT(gate.OnSuccess(0) == TSharedBackoff::EUpdate::Stale);
+        UNIT_ASSERT(gate.OnSuccess(0, now) == TSharedBackoff::EUpdate::Stale);
         UNIT_ASSERT(gate.OnFailure(0, now) == TSharedBackoff::EUpdate::Stale);
         UNIT_ASSERT_VALUES_EQUAL(gate.GetNextAllowedAt(), due);
         UNIT_ASSERT_VALUES_EQUAL(gate.GetVersion(), 1);
@@ -44,7 +44,7 @@ Y_UNIT_TEST_SUITE(SharedBackoff) {
         const auto now = gate.GetNextAllowedAt();
         const auto probe = gate.TryAcquire(now, TDuration::Seconds(10));
         UNIT_ASSERT(probe);
-        UNIT_ASSERT(gate.OnSuccess(*probe) == TSharedBackoff::EUpdate::Applied);
+        UNIT_ASSERT(gate.OnSuccess(*probe, now) == TSharedBackoff::EUpdate::Applied);
         for (size_t i = 0; i < 100; ++i) {
             UNIT_ASSERT(gate.TryAcquire(now, TDuration::Seconds(10)));
         }
@@ -60,7 +60,7 @@ Y_UNIT_TEST_SUITE(SharedBackoff) {
         const auto next = gate.TryAcquire(due, TDuration::Seconds(10));
         UNIT_ASSERT(next);
         UNIT_ASSERT(*next > *first);
-        UNIT_ASSERT(gate.OnSuccess(*first) == TSharedBackoff::EUpdate::Stale);
+        UNIT_ASSERT(gate.OnSuccess(*first, due) == TSharedBackoff::EUpdate::Stale);
         UNIT_ASSERT(gate.OnFailure(*first, due) == TSharedBackoff::EUpdate::Stale);
     }
 
@@ -70,7 +70,7 @@ Y_UNIT_TEST_SUITE(SharedBackoff) {
         auto now = TMonotonic::Seconds(100);
         const auto healthy = gate.TryAcquire(now, reservation);
         UNIT_ASSERT(healthy);
-        UNIT_ASSERT(!gate.ReleaseUnused(*healthy));
+        UNIT_ASSERT(!gate.ReleaseUnused(*healthy, now));
         gate.OnFailure(*healthy, now);
         now = gate.GetNextAllowedAt();
         const auto first = gate.TryAcquire(now, reservation);
@@ -79,14 +79,14 @@ Y_UNIT_TEST_SUITE(SharedBackoff) {
         now = gate.GetNextAllowedAt();
         const auto unused = gate.TryAcquire(now, reservation);
         UNIT_ASSERT(unused);
-        UNIT_ASSERT(!gate.ReleaseUnused(*first));
+        UNIT_ASSERT(!gate.ReleaseUnused(*first, now));
         UNIT_ASSERT(!gate.TryAcquire(now, reservation));
-        UNIT_ASSERT(gate.ReleaseUnused(*unused));
-        UNIT_ASSERT(!gate.ReleaseUnused(*unused));
+        UNIT_ASSERT(gate.ReleaseUnused(*unused, now));
+        UNIT_ASSERT(!gate.ReleaseUnused(*unused, now));
         const auto next = gate.TryAcquire(now, reservation);
         UNIT_ASSERT(next);
         UNIT_ASSERT(!gate.TryAcquire(now, reservation));
-        UNIT_ASSERT(gate.OnSuccess(*unused) == TSharedBackoff::EUpdate::Stale);
+        UNIT_ASSERT(gate.OnSuccess(*unused, now) == TSharedBackoff::EUpdate::Stale);
         UNIT_ASSERT(gate.OnFailure(*next, now) == TSharedBackoff::EUpdate::Applied);
         const auto delay = gate.GetNextAllowedAt() - now;
         UNIT_ASSERT(delay >= TDuration::Seconds(2));

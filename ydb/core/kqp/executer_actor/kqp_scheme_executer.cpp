@@ -931,11 +931,13 @@ public:
         // Fence before CTAS/temporary tables switch to a system token, and before
         // long-running index/constraint builds lose the original user token.
         // Keep the legacy EnableClientModifications behavior unchanged here.
+        // AlterTopic keeps the user token; SchemeShard checks the effective config.
         if (AppData()->FeatureFlags.GetEnableClientSchemaRestrictions()
             && !schemeOp.HasKillSession()
             && !schemeOp.HasCompactTable()
             && !schemeOp.HasAnalyzeTable()
             && !schemeOp.HasTruncateTable()
+            && !schemeOp.HasAlterTopic()
             && !IsClientSchemaModificationAllowed(AppData(), UserToken.Get()))
         {
             return ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,

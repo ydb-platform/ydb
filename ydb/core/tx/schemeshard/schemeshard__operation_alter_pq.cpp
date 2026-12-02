@@ -1458,6 +1458,12 @@ bool IsReplicationConsumerOnlyAlter(
         const TTopicInfo& alterData,
         const NKikimrSchemeOp::TPersQueueGroupDescription& alter)
 {
+    // An absent MetricsLevel uses default metrics, while an explicit zero disables them.
+    // EQUIVALENT below ignores this presence difference.
+    if (oldConfig.HasMetricsLevel() != newConfig.HasMetricsLevel()) {
+        return false;
+    }
+
     if ((alterData.TotalGroupCount && alterData.TotalGroupCount != topic.TotalGroupCount)
         || (alterData.MaxPartsPerTablet && alterData.MaxPartsPerTablet != topic.MaxPartsPerTablet)
         || !alterData.PartitionsToAdd.empty() || !alterData.PartitionsToDelete.empty()

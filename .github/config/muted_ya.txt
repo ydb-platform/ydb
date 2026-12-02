@@ -17,7 +17,6 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.RollbackAfterPileAddedAndRemoved
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.SyncLogMemOverflowSwapsDoNotFragmentDiskIndex
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.VCompactCutLogRecordMissingFromSyncLogAfterRestart
-ydb/core/client/ut TFlatTest.WriteMergeAndRead
 ydb/core/client/ut TObjectStorageListingTest.TestSkipShards
 ydb/core/external_sources/hive_metastore/ut unittest.sole chunk
 ydb/core/external_sources/s3/ut unittest.sole chunk
@@ -36,7 +35,6 @@ ydb/core/persqueue/pqtablet/partition/mlp/ut TMLPConsumerTests.FetchThrottledAtM
 ydb/core/persqueue/ut TPartitionTests.ReplicationDataRewindsConsumerOffsetsAndClampsToStart
 ydb/core/sys_view/ut AuthSystemView.AuthGroupMembers_Access
 ydb/core/transfer/ut/functional Transfer.RetentionGapDoesNotFailTransfer
-ydb/core/tx/replication/controller/ut_schema_change CredentialResolution.PublicForceEscalationReplayedAfterRestart+Cascade
 ydb/library/yql/providers/common/http_gateway/ut_large unittest.sole chunk
 ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.WriteSessionSwitchDatabases
 ydb/public/sdk/cpp/src/client/topic/ut TxUsage.ReadRuleGeneration
@@ -48,8 +46,6 @@ ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSession
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootTabletOnlyCombinedStress
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut unittest.sole chunk
 ydb/services/ydb/backup_ut BackupRestoreS3.OlapTieringPreservedThroughExportImport+DifferentDatabase
-ydb/tests/compatibility/common test_checksum_table.py.TestChecksumTable.test_checksum_survives_upgrade[restart_stable-26-3-1_to_stable-26-4-1]
-ydb/tests/compatibility/common test_checksum_table.py.TestChecksumTable.test_checksum_survives_upgrade[restart_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/common test_compatibility.py.TestCompatibility.test_simple[restart_prestable-27-1-1_to_prestable-27-1-1-column]
 ydb/tests/compatibility/common test_compatibility.py.TestCompatibility.test_simple[restart_prestable-27-1-1_to_prestable-27-1-1-row]
 ydb/tests/compatibility/common test_compatibility.py.TestCompatibility.test_simple[restart_prestable-27-1-1_to_stable-26-4-1-column]

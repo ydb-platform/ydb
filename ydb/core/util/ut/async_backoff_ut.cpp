@@ -251,7 +251,8 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         size_t completed = 0;
         for (size_t i = 0; i < 128; ++i) {
             f.Actor.RunAsync([&]() -> async<void> {
-                UNIT_ASSERT(co_await f.Backoff.WaitUntil(longDeadline, TFixture::RequestTimeout));
+                const auto admission = co_await f.Backoff.WaitUntil(longDeadline, TFixture::RequestTimeout);
+                UNIT_ASSERT(admission);
                 ++completed;
             });
         }
@@ -260,6 +261,26 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(completed, 128u);
         // Only the cooldown and the first probe's expiry need a scheduled wakeup.
         UNIT_ASSERT_LE(f.ScheduledWakeups, 2u);
+    }
+
+    Y_UNIT_TEST(DelayedDispatchUsesOriginalReservationExpiry) {
+        TFixture f;
+        f.Fail();
+        const auto due = f.Backoff.GetNextAllowedAt();
+        const auto budget = TDuration::MilliSeconds(100);
+        std::optional<ui64> first;
+        f.Actor.RunAsync([&]() -> async<void> {
+            first = co_await f.Backoff.WaitUntil(TMonotonic::Max(), budget);
+        });
+        f.AdvanceTo(due);
+        UNIT_ASSERT(first);
+        f.Wait();
+        f.AdvanceTo(due + TDuration::MilliSeconds(60));
+        // The original API tells the caller to apply the full timeout at dispatch.
+        const auto rpcDeadline = f.Runtime.GetCurrentMonotonicTime() + budget;
+        f.AdvanceTo(due + budget);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 1u);
+        UNIT_ASSERT_LE(rpcDeadline, f.Runtime.GetCurrentMonotonicTime());
     }
 
     Y_UNIT_TEST(CallerDeadlineDoesNotAdmitOrStrandOtherWaiters) {

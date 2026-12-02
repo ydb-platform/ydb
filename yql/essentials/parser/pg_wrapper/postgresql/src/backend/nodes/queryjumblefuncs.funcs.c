@@ -2066,6 +2066,7 @@ _jumbleCreateStatsStmt(JumbleState *jstate, Node *node)
 	JUMBLE_STRING(stxcomment);
 	JUMBLE_FIELD(transformed);
 	JUMBLE_FIELD(if_not_exists);
+	JUMBLE_FIELD(owner);
 }
 
 static void

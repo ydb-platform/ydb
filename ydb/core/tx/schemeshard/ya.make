@@ -20,6 +20,7 @@ RECURSE_FOR_TESTS(
     ut_continuous_backup
     ut_continuous_backup_reboots
     ut_database_freeze
+    ut_default_expr
     ut_shred
     ut_shred_reboots
     ut_export
@@ -387,6 +388,7 @@ PEERDIR(
     ydb/core/kesus/tablet
     ydb/core/keyvalue
     ydb/core/keyvalue/protos
+    ydb/core/kqp/common/compilation
     ydb/core/metering
     ydb/core/persqueue/events
     ydb/core/persqueue/public

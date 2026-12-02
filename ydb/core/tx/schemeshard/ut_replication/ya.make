@@ -8,6 +8,7 @@ ELSE()
 ENDIF()
 
 PEERDIR(
+    ydb/core/persqueue/events
     ydb/core/protos
     ydb/core/tx/schemeshard/ut_helpers
     ydb/core/ydb_convert

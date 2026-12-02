@@ -169,6 +169,8 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         "commit_interval",
         "initial_scan",
         "bootstrap",
+        "bootstrap_storage",
+        "bootstrap_prefix",
         "availability_period",
     };
 
@@ -3366,7 +3368,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     }),
     TableElemExt({
         .CanonicalName = "CheckedOps",
-        .IsYqlSelectCompatible = false,
+        .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();

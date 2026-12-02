@@ -434,6 +434,22 @@ bool PartiallyAnnotateTypes(
     auto callableTypeAnnTransformer = CreateExtCallableTypeAnnotationTransformer(typeCtx);
     TVector<TTransformStage> transformers;
 
+    // Quoted expressions are code, not values. Hide them before expanding applications
+    // or annotating types: their validity may depend on later code generation.
+    transformers.push_back(TTransformStage(
+        CreateFunctorTransformer([&typeCtx](TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
+            TOptimizeExprSettings settings(&typeCtx);
+            return OptimizeExpr(input, output, [](const TExprNode::TPtr& node, TExprContext& ctx) {
+                if (node->IsCallable("QuoteCode")) {
+                    return ctx.NewCallable(node->Pos(), "InstanceOf", {ctx.NewCallable(node->Pos(), "UniversalType", {})});
+                }
+
+                return node;
+            }, ctx, settings);
+        }),
+        "RewriteQuotedCode",
+        TIssuesIds::CORE_PRE_TYPE_ANN));
+
     transformers.push_back(TTransformStage(
         CreateFunctorTransformer([&typeCtx](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
             return ExpandApply(input, output, ctx, typeCtx);

@@ -315,6 +315,7 @@ class TDataShard
     friend class TReplicationSourceOffsetsServer;
     friend class TMultiTxIdManager;
 
+    template <class TPageCache>
     friend class TTableStatsCoroBuilder;
     friend class THnswIndexBuildActor;
     friend class THnswIndexBuildUnit;
@@ -1690,6 +1691,8 @@ public:
         return NKikimrServices::TActivity::TX_DATASHARD_ACTOR;
     }
 
+    static constexpr ui32 HnswIndexBuildResultEvent = TEvPrivate::EvHnswIndexBuildResult;
+
     TDataShard(const TActorId &tablet, TTabletStorageInfo *info);
     ~TDataShard();
 
@@ -2000,7 +2003,10 @@ public:
     void UpdateHnswSnapshotPin(const TSnapshotKey& snapshot, bool add);
     std::vector<TRowVersion> GetHnswReadVersions(ui32 localTid) const;
     void ScheduleHnswRebuild(ui32 localTid, TPathId indexId = {});
+    bool IsHnswInitialBuildDeferred(const TUserTable& table, TPathId indexId) const;
     void ScheduleHnswInitialBuilds();
+    void CheckHnswBuildGates(const TActorContext& ctx);
+    TInstant NextHnswBuildGateCheck;
     void TrackHnswOpenTransactions(ui32 localTid, const NTable::TDatabase& db, TPathId indexId = {});
     TRowVersion GetHnswBuildVersion() const;
     void StartHnswSnapshotScan(ui32 localTid, TUserTable::TCPtr table, TRowVersion base,
@@ -2958,7 +2964,8 @@ private:
 
         void DoSplit(const TActorContext& ctx) {
             Y_ENSURE(DstTabletIds);
-            Worker = ctx.Register(CreateChangeExchangeSplit(Self, TVector<ui64>(DstTabletIds.begin(), DstTabletIds.end())));
+            Worker = ctx.Register(CreateChangeExchangeSplit(Self, TVector<ui64>(DstTabletIds.begin(), DstTabletIds.end()),
+                *Self->SrcSplitDescription));
             Acked = false;
         }
 
@@ -3273,6 +3280,7 @@ private:
         ui64 RetryMemoryBytes = 4 * 1024 * 1024;
         ui64 EvictedMemoryBytes = 0;
         ui32 InitialBuildAttemptsLeft = 0;
+        ui64 CoordinatedBuildId = 0;
         bool RebuildScheduled = false;
         bool Building = false;
         TInstant NextScanAttemptAt;
@@ -4203,7 +4211,14 @@ protected:
             ev->Record.MutableTableStats()->SetRangeReads(TabletCounters->Cumulative()[COUNTER_ENGINE_HOST_SELECT_RANGE].Get());
             ev->Record.MutableTableStats()->SetRangeReadRows(TabletCounters->Cumulative()[COUNTER_ENGINE_HOST_SELECT_RANGE_ROWS].Get());
             if (resourceMetrics != nullptr) {
+                resourceMetrics->CPU.Increment(0, now);
                 resourceMetrics->Fill(*ev->Record.MutableTabletMetrics());
+                // Report split CPU usage only together with the total one, so that
+                // schemeshard can tell "not measured yet" from "no keyed load"
+                if (resourceMetrics->CPU.IsValueReady()) {
+                    ev->Record.MutableTableStats()->SetCPUWithKeys(resourceMetrics->CPU.GetValueWithKeys());
+                    ev->Record.MutableTableStats()->SetCPUWithoutKeys(resourceMetrics->CPU.GetValueWithoutKeys());
+                }
             }
 
             ev->Record.MutableTableStats()->SetLocksAcquired(TabletCounters->Cumulative()[COUNTER_LOCKS_ACQUIRED].Get());

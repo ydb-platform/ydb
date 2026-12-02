@@ -212,6 +212,11 @@ TConnection::TConnection(TConnectionConfigPtr config, TConnectionOptions options
     }
 }
 
+bool TConnection::IsKnownProxyAddress(TStringBuf address) const
+{
+    return ChannelPool_->ContainsPeer(address);
+}
+
 TConnection::~TConnection()
 {
     RunNoExcept([&] {

@@ -13,6 +13,8 @@
 #include <ydb/core/tablet/tablet_metrics.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/wilson_ids/wilson.h>
+#include <yql/essentials/core/issue/yql_issue.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <library/cpp/json/writer/json_value.h>
 #include <util/generic/algorithm.h>
@@ -179,6 +181,7 @@ void TKeyValueState::Clear() {
     CollectOperation.Reset(nullptr);
     IsCollectEventSent = false;
     ChannelDataUsage.fill(0);
+    StorageUsageRound = 0;
     UsedChannels.reset();
 
     TabletId = 0;
@@ -198,6 +201,10 @@ void TKeyValueState::Clear() {
         ClearTabletCounters();
         CountStarting();
     }
+}
+
+void TKeyValueState::PersistState(ISimpleDb& db) {
+    THelpers::DbUpdateState(StoredState, db);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -392,6 +399,19 @@ void TKeyValueState::CountRequestIncoming(TRequestType::EType requestType) {
         TabletCounters->Cumulative()[COUNTER_REQ_WO].Increment(1);
     } else {
         TabletCounters->Cumulative()[COUNTER_REQ_RW].Increment(1);
+    }
+}
+
+void TKeyValueState::FillStorageUsageReport(NKikimrKeyValue::StorageUsageReport& report, const THashMap<TString, TString>& poolKindsByName) {
+    report.set_tablet_id(TabletId);
+    report.set_generation(ExecutorGeneration);
+    report.set_round(++StorageUsageRound);
+    for (ui32 channel = 0; channel < ChannelDataUsage.size(); ++channel) {
+        if (const ui64 bytes = ChannelDataUsage[channel]) {
+            const auto* kind = channel < TabletInfo->Channels.size()
+                ? poolKindsByName.FindPtr(TabletInfo->Channels[channel].StoragePool) : nullptr;
+            (*report.mutable_bytes_by_pool_kind())[kind ? *kind : TString()] += bytes;
+        }
     }
 }
 
@@ -604,11 +624,7 @@ void TKeyValueState::Load(const TString &key, const TString& value) {
             Y_ABORT_UNLESS(!IsStatePresent);
             IsStatePresent = true;
             Y_ABORT_UNLESS(arbitraryPart.size() == 0);
-            Y_ABORT_UNLESS(value.size() >= sizeof(TKeyValueStoredStateData));
-            const TKeyValueStoredStateData *data = (const TKeyValueStoredStateData *) value.data();
-            Y_ABORT_UNLESS(data->CheckChecksum());
-            Y_ABORT_UNLESS(data->DataHeader.ItemType == EIT_STATE);
-            StoredState = *data;
+            StoredState.Load(value);
             break;
         }
         case EIT_VACUUM_GENERATION: {
@@ -780,7 +796,7 @@ void TKeyValueState::InitExecute(ui64 tabletId, TActorId keyValueActorId, ui32 e
 
     THelpers::DbEraseCollect(db);
     if (IsEmptyDbStart) {
-        THelpers::DbUpdateState(StoredState, db);
+        PersistState(db);
     }
 
     // corner case, if no CollectGarbage events were sent
@@ -815,7 +831,7 @@ void TKeyValueState::RegisterInitialGCCompletionExecute(ISimpleDb &db, const TAc
     Y_ABORT_UNLESS(ExecutorGeneration);
     StoredState.SetCollectGeneration(ExecutorGeneration - 1);
     StoredState.SetCollectStep(Max<ui32>());
-    THelpers::DbUpdateState(StoredState, db);
+    PersistState(db);
 }
 
 void TKeyValueState::RegisterInitialGCCompletionComplete(const TActorContext &ctx, const TTabletStorageInfo *info) {
@@ -1899,7 +1915,7 @@ bool TKeyValueState::IncrementGeneration(THolder<TIntermediate> &intermediate, I
     Y_ABORT_UNLESS(nextGeneration > StoredState.GetUserGeneration());
     StoredState.SetUserGeneration(nextGeneration);
 
-    THelpers::DbUpdateState(StoredState, db);
+    PersistState(db);
 
     intermediate->Response.MutableIncrementGenerationResult()->SetGeneration(nextGeneration);
     intermediate->Response.SetStatus(NMsgBusProxy::MSTATUS_OK);
@@ -3585,6 +3601,15 @@ bool TKeyValueState::PrepareExecuteTransactionRequest(const TActorContext &ctx,
         return false;
     }
 
+    if (GetDiskQuotaExceeded() && AnyOf(request.commands(), [](const auto& cmd) { return !cmd.has_delete_range(); })) {
+        const TString message = "Database disk quota exceeded";
+        const auto issue = NYql::YqlIssue({}, NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED, message);
+        NYql::IssueToMessage(issue, intermediate->ExecuteTransactionResponse.add_issues());
+        ReplyError<TEvKeyValue::TEvExecuteTransactionResponse>(ctx, message,
+            NKikimrKeyValue::Statuses::RSTATUS_DISK_QUOTA_EXCEEDED, intermediate);
+        return false;
+    }
+
     TPrepareResult result = PrepareCommands(request, intermediate, info, ctx, *ev->Get());
 
     if (result.WithError) {
@@ -4041,6 +4066,13 @@ bool TKeyValueState::PrepareIntermediate(TEvKeyValue::TEvRequest::TPtr &ev, THol
     }
 
     if (CheckGeneration(ctx, request, intermediate)) {
+        return false;
+    }
+
+    if (GetDiskQuotaExceeded() && (request.CmdWriteSize() || request.CmdPatchSize() || request.CmdRenameSize()
+            || request.CmdCopyRangeSize() || request.CmdConcatSize())) {
+        ReplyError(ctx, "Database disk quota exceeded", NMsgBusProxy::MSTATUS_REJECTED,
+            NKikimrKeyValue::Statuses::RSTATUS_DISK_QUOTA_EXCEEDED, intermediate);
         return false;
     }
 

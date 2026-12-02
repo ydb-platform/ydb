@@ -551,7 +551,7 @@ namespace NKikimr {
                 } else if (type == TTabletTypes::DataShard) {
                     bootstrapperActorId = Boot(ctx, type, &CreateDataShard, DataGroupErasure);
                 } else if (type == TTabletTypes::KeyValue) {
-                    bootstrapperActorId = Boot(ctx, type, &CreateKeyValueFlat, DataGroupErasure);
+                    bootstrapperActorId = Boot(ctx, type, &CreateKeyValueFlat, DataGroupErasure, &ev->Get()->Record);
                 } else if (type == TTabletTypes::ColumnShard) {
                     bootstrapperActorId = Boot(ctx, type, &CreateColumnShard, DataGroupErasure);
                 } else if (type == TTabletTypes::PersQueue) {
@@ -943,11 +943,28 @@ namespace NKikimr {
 
     private:
         TActorId Boot(const TActorContext& ctx, TTabletTypes::EType tabletType, std::function<IActor* (const TActorId &, TTabletStorageInfo *)> op,
-            TBlobStorageGroupType::EErasureSpecies erasure) {
+            TBlobStorageGroupType::EErasureSpecies erasure, const NKikimrHive::TEvCreateTablet* request = nullptr) {
             TIntrusivePtr<TBootstrapperInfo> bi(new TBootstrapperInfo(new TTabletSetupInfo(op, TMailboxType::Simple, 0,
                 TMailboxType::Simple, 0)));
-            return ctx.Register(CreateBootstrapper(
-                CreateTestTabletInfo(State->NextTabletId, tabletType, erasure), bi.Get()));
+            auto* info = CreateTestTabletInfo(State->NextTabletId, tabletType, erasure);
+            if (request) {
+                if (request->HasObjectDomain()) {
+                    info->TenantPathId = TPathId::FromDomainKey(request->GetObjectDomain());
+                }
+
+                const auto& bindings = request->GetBindedChannels();
+                if (bindings.size() > info->Channels.ysize()) {
+                    const auto sample = info->Channels.back();
+                    info->Channels.resize(bindings.size(), sample);
+                }
+
+                for (int channel = 0; channel < bindings.size(); ++channel) {
+                    info->Channels[channel].Channel = channel;
+                    info->Channels[channel].StoragePool = bindings.Get(channel).GetStoragePoolName();
+                }
+            }
+
+            return ctx.Register(CreateBootstrapper(info, bi.Get()));
         }
 
         void FillTabletInfo(NKikimrHive::TEvResponseHiveInfo& response, ui64 tabletId, const TFakeHiveTabletInfo *info) {

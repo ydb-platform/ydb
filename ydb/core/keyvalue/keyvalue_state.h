@@ -328,6 +328,7 @@ protected:
     bool IsCollectEventSent;
     bool InitWithoutCollect;
     std::array<ui64, 256> ChannelDataUsage;
+    ui64 StorageUsageRound = 0;
     std::bitset<256> UsedChannels;
     THolder<TChannelBalancer::TWeightManager> WeightManager;
 
@@ -398,6 +399,11 @@ public:
     TKeyValueState();
     void SetTabletInfo(TTabletStorageInfo* tabletInfo);
     void Clear();
+    void PersistState(ISimpleDb& db);
+    bool GetDiskQuotaExceeded() const { return StoredState.DiskQuotaExceeded; }
+    void SetDiskQuotaExceeded(bool exceeded) { StoredState.DiskQuotaExceeded = exceeded; }
+
+    void FillStorageUsageReport(NKikimrKeyValue::StorageUsageReport& report, const THashMap<TString, TString>& poolKindsByName);
     void SetupTabletCounters(TAutoPtr<TTabletCountersBase> counters);
     void ClearTabletCounters();
     TAutoPtr<TTabletCountersBase> TakeTabletCounters();
@@ -729,6 +735,10 @@ public:
 
         if (errorDescription) {
             response->Record.set_msg(errorDescription);
+        }
+
+        if constexpr (std::is_same_v<TResponse, TEvKeyValue::TEvExecuteTransactionResponse>) {
+            response->Record.mutable_issues()->Swap(intermediate->ExecuteTransactionResponse.mutable_issues());
         }
 
         ResourceMetrics->Network.Increment(response->Record.ByteSize());

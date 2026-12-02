@@ -1,11 +1,25 @@
 #pragma once
 
-#include <util/system/types.h>
+#include <ydb/core/tx/datashard/hnsw/protos/snapshot.pb.h>
+#include <ydb/library/nmslib/snapshot_io/snapshot_io.h>
+
+#include <library/cpp/digest/crc32c/crc32c.h>
+
 #include <istream>
 #include <ostream>
 #include <streambuf>
 
 namespace NKikimr::NDataShard::NHnswSerialization {
+
+    using NHnswSnapshotIO::ReadWord;
+    using NHnswSnapshotIO::WriteWord;
+
+    // Magic, a little-endian uint32 header length, protobuf header, binary
+    // payload, and a little-endian CRC32C of everything before the checksum.
+    void WriteHeader(std::ostream& out, NKikimrHnsw::TSnapshotHeader header);
+    NKikimrHnsw::TSnapshotHeader ReadHeader(std::istream& in, NKikimrHnsw::TSnapshotHeader::EKind kind);
+    void WriteChecksum(std::ostream& out, ui32 checksum);
+    void CheckChecksum(std::istream& in, ui32 checksum);
 
     // All snapshot integers (including float bit patterns) are little endian.
     // Hash the stream incrementally so snapshots need not fit in a second buffer.
@@ -15,12 +29,14 @@ namespace NKikimr::NDataShard::NHnswSerialization {
             : Stream(stream)
         {
         }
-        ui64 Hash = 14695981039346656037ULL;
+        ui32 Checksum() const {
+            return Crc;
+        }
 
     protected:
         std::streamsize xsputn(const char* data, std::streamsize size) override {
             const auto written = Stream->sputn(data, size);
-            HashBytes(data, written);
+            UpdateChecksum(data, written);
             return written;
         }
         int_type overflow(int_type ch) override {
@@ -32,7 +48,7 @@ namespace NKikimr::NDataShard::NHnswSerialization {
         }
         std::streamsize xsgetn(char* data, std::streamsize size) override {
             const auto read = Stream->sgetn(data, size);
-            HashBytes(data, read);
+            UpdateChecksum(data, read);
             return read;
         }
         int_type underflow() override {
@@ -42,19 +58,19 @@ namespace NKikimr::NDataShard::NHnswSerialization {
             auto ch = Stream->sbumpc();
             if (!traits_type::eq_int_type(ch, traits_type::eof())) {
                 const char byte = traits_type::to_char_type(ch);
-                HashBytes(&byte, 1);
+                UpdateChecksum(&byte, 1);
             }
             return ch;
         }
 
     private:
-        void HashBytes(const char* data, std::streamsize size) {
-            for (std::streamsize i = 0; i < size; ++i) {
-                Hash ^= static_cast<unsigned char>(data[i]);
-                Hash *= 1099511628211ULL;
+        void UpdateChecksum(const char* data, std::streamsize size) {
+            if (size > 0) {
+                Crc = Crc32cExtend(Crc, data, size);
             }
         }
         std::streambuf* Stream;
+        ui32 Crc = 0;
     };
 
 } // namespace NKikimr::NDataShard::NHnswSerialization

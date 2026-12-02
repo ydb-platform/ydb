@@ -113,26 +113,8 @@ namespace NKikimr::NDataShard {
             }
         };
 
-        using NHnswSerialization::TSnapshotStreamBuf;
-
-        template <class T>
-        void WriteSnapshotWord(std::ostream& out, T value) {
-            char bytes[sizeof(T)];
-            for (size_t i = 0; i < sizeof(T); ++i)
-                bytes[i] = static_cast<char>(value >> (8 * i));
-            out.write(bytes, sizeof(bytes));
-        }
-
-        template <class T>
-        T ReadSnapshotWord(std::istream& in) {
-            unsigned char bytes[sizeof(T)];
-            if (!in.read(reinterpret_cast<char*>(bytes), sizeof(bytes)))
-                ythrow yexception() << "Truncated HNSW snapshot";
-            T result = 0;
-            for (size_t i = 0; i < sizeof(T); ++i)
-                result |= T(bytes[i]) << (8 * i);
-            return result;
-        }
+        using namespace NHnswSerialization;
+        using NKikimrHnsw::TSnapshotHeader;
 
     } // namespace
 
@@ -603,30 +585,34 @@ namespace NKikimr::NDataShard {
         std::ostream out(&buffer);
         out.exceptions(std::ios::badbit | std::ios::failbit);
         const auto& graph = *Impl->Graph;
-        out.write("YHNSW001", 8);
-        WriteSnapshotWord<ui32>(out, graph.Settings.metric());
-        WriteSnapshotWord<ui32>(out, graph.Dimension);
-        WriteSnapshotWord<ui32>(out, graph.Connectivity);
-        WriteSnapshotWord<ui32>(out, graph.Settings.has_ef_construction()
+        TSnapshotHeader header;
+        header.SetKind(TSnapshotHeader::GRAPH);
+        header.SetEntryCount(graph.Keys.size());
+        auto* geometry = header.MutableGraph();
+        geometry->SetMetric(graph.Settings.metric());
+        geometry->SetVectorType(graph.Settings.vector_type());
+        geometry->SetDimension(graph.Dimension);
+        geometry->SetConnectivity(graph.Connectivity);
+        geometry->SetEfConstruction(graph.Settings.has_ef_construction()
             ? graph.Settings.ef_construction() : DefaultHnswEfConstruction);
-        WriteSnapshotWord<ui64>(out, graph.Keys.size());
+        geometry->SetMaxM(graph.Index ? graph.Index->GetMaxM() : graph.Connectivity);
+        geometry->SetMaxM0(graph.Index ? graph.Index->GetMaxM0() : 2 * graph.Connectivity);
+        WriteHeader(out, std::move(header));
         for (size_t i = 0; i < graph.Keys.size(); ++i) {
             const auto& key = graph.Keys[i];
             Y_ENSURE(key.size() <= Max<ui32>());
-            WriteSnapshotWord<ui32>(out, key.size());
+            WriteWord<ui32>(out, key.size());
             out.write(key.data(), key.size());
             const auto* data = graph.OwnedObjects[i]->data();
             for (size_t d = 0; d < graph.Dimension; ++d) {
                 ui32 bits;
                 std::memcpy(&bits, data + d * sizeof(float), sizeof(bits));
-                WriteSnapshotWord<ui32>(out, bits);
+                WriteWord<ui32>(out, bits);
             }
         }
         if (graph.Index)
             graph.Index->SaveTopology(out);
-        WriteSnapshotWord<ui64>(output, buffer.Hash);
-        if (!output)
-            ythrow yexception() << "Cannot write HNSW snapshot";
+        WriteChecksum(output, buffer.Checksum());
     }
 
     std::unique_ptr<THnswIndex> THnswIndex::LoadGraph(std::istream& input,
@@ -643,19 +629,20 @@ namespace NKikimr::NDataShard {
             }
             TSnapshotStreamBuf buffer(input.rdbuf());
             std::istream in(&buffer);
-            char magic[8];
-            if (!in.read(magic, sizeof(magic)) || std::memcmp(magic, "YHNSW001", 8))
-                ythrow yexception() << "Unsupported HNSW snapshot format";
-            const auto metric = ReadSnapshotWord<ui32>(in);
-            const auto dimension = ReadSnapshotWord<ui32>(in);
-            const auto connectivity = ReadSnapshotWord<ui32>(in);
-            const auto construction = ReadSnapshotWord<ui32>(in);
-            const auto rows = ReadSnapshotWord<ui64>(in);
-            if (metric != static_cast<ui32>(settings.metric()) || dimension != settings.vector_dimension()
+            const auto header = ReadHeader(in, TSnapshotHeader::GRAPH);
+            const auto& geometry = header.GetGraph();
+            const auto dimension = geometry.GetDimension();
+            const auto connectivity = geometry.GetConnectivity();
+            const auto rows = header.GetEntryCount();
+            if (geometry.GetMetric() != static_cast<ui32>(settings.metric())
+                    || geometry.GetVectorType() != static_cast<ui32>(settings.vector_type())
+                    || dimension != settings.vector_dimension()
                     || connectivity != (settings.has_m() ? settings.m() : DefaultHnswM)
-                    || construction != (settings.has_ef_construction()
-                        ? settings.ef_construction() : DefaultHnswEfConstruction))
+                    || geometry.GetMaxM() != connectivity || geometry.GetMaxM0() != 2 * connectivity
+                    || geometry.GetEfConstruction() != (settings.has_ef_construction()
+                        ? settings.ef_construction() : DefaultHnswEfConstruction)) {
                 ythrow yexception() << "Incompatible HNSW snapshot settings";
+            }
             if (rows > Max<similarity::IdType>() || !maxMemoryBytes
                     || EstimateMemoryBytes(rows, dimension, connectivity) > maxMemoryBytes)
                 ythrow yexception() << "HNSW snapshot exceeds memory budget";
@@ -665,7 +652,7 @@ namespace NKikimr::NDataShard {
             auto graph = std::make_shared<TGraph>(std::move(space), dimension);
             graph->SetSettings(settings);
             for (ui64 i = 0; i < rows; ++i) {
-                const auto keyBytes = ReadSnapshotWord<ui32>(in);
+                const auto keyBytes = ReadWord<ui32>(in);
                 if (keyBytes > maxMemoryBytes || graph->KeyBytes > maxMemoryBytes - keyBytes
                         || EstimateMemoryBytes(rows, dimension, connectivity,
                             graph->KeyBytes + keyBytes) > maxMemoryBytes)
@@ -678,7 +665,7 @@ namespace NKikimr::NDataShard {
                 TString vector = TString::Uninitialized(dimension * sizeof(float));
                 auto* data = vector.Detach();
                 for (ui32 d = 0; d < dimension; ++d) {
-                    const ui32 bits = ReadSnapshotWord<ui32>(in);
+                    const ui32 bits = ReadWord<ui32>(in);
                     std::memcpy(data + d * sizeof(float), &bits, sizeof(bits));
                 }
                 bool allZero = true;
@@ -699,10 +686,7 @@ namespace NKikimr::NDataShard {
                 graph->Index = std::make_unique<similarity::Hnsw<float>>(false, *graph->Space, graph->Objects);
                 graph->Index->LoadTopology(in, connectivity, maxMemoryBytes - inputs);
             }
-            if (ReadSnapshotWord<ui64>(input) != buffer.Hash)
-                ythrow yexception() << "HNSW snapshot checksum mismatch";
-            if (input.peek() != std::char_traits<char>::eof())
-                ythrow yexception() << "Trailing data in HNSW snapshot";
+            CheckChecksum(input, buffer.Checksum());
             return std::unique_ptr<THnswIndex>(new THnswIndex(std::make_unique<TImpl>(std::move(graph))));
         } catch (const std::exception& ex) {
             error = ex.what();

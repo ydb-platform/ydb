@@ -1036,6 +1036,46 @@ namespace NKikimr::NDataShard {
         UNIT_ASSERT_EXCEPTION(THnswJournalSnapshot::Load(tooSmall, 1), yexception);
     }
 
+    Y_UNIT_TEST(SnapshotHeaderIdentifiesKindGeometryAndChecksum) {
+        using namespace NHnswSerialization;
+        using NKikimrHnsw::TSnapshotHeader;
+
+        auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
+            Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 2);
+        settings.set_m(4);
+        TString error;
+        auto graph = THnswIndex::Build(settings, {{"a", SerializeFloatVector({1, 0})}}, 1_MB, error);
+        UNIT_ASSERT_C(graph, error);
+        std::ostringstream graphOutput(std::ios::binary);
+        graph->SaveGraph(graphOutput);
+        const auto bytes = graphOutput.str();
+        std::istringstream input(bytes, std::ios::binary);
+        auto header = ReadHeader(input, TSnapshotHeader::GRAPH);
+        const auto payloadOffset = static_cast<size_t>(input.tellg());
+        UNIT_ASSERT_VALUES_EQUAL(header.GetVersion(), HnswSnapshotFormatVersion);
+        UNIT_ASSERT(header.GetChecksum() == TSnapshotHeader::CRC32C);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetEntryCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetGraph().GetVectorType(), static_cast<ui32>(settings.vector_type()));
+        UNIT_ASSERT_VALUES_EQUAL(header.GetGraph().GetMaxM(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetGraph().GetMaxM0(), 8);
+        input.seekg(-static_cast<std::streamoff>(sizeof(ui32)), std::ios::end);
+        UNIT_ASSERT_VALUES_EQUAL(ReadWord<ui32>(input), Crc32c(bytes.data(), bytes.size() - sizeof(ui32)));
+
+        std::istringstream wrongKind(bytes, std::ios::binary);
+        UNIT_ASSERT_EXCEPTION(THnswJournalSnapshot::Load(wrongKind, 1_MB), yexception);
+
+        header.MutableGraph()->SetMaxM0(9);
+        std::ostringstream changed(std::ios::binary);
+        TSnapshotStreamBuf buffer(changed.rdbuf());
+        std::ostream output(&buffer);
+        WriteHeader(output, std::move(header));
+        output.write(bytes.data() + payloadOffset, bytes.size() - payloadOffset - sizeof(ui32));
+        WriteChecksum(changed, buffer.Checksum());
+        std::istringstream wrongGeometry(changed.str(), std::ios::binary);
+        UNIT_ASSERT(!THnswIndex::LoadGraph(wrongGeometry, settings, 1_MB, error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "Incompatible HNSW snapshot settings");
+    }
+
     Y_UNIT_TEST(SnapshotRestoresTopologyVectorsAndCanBeExportedAgain) {
         for (const auto metric : {Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
                 Ydb::Table::VectorIndexSettings::DISTANCE_MANHATTAN,

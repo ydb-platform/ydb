@@ -6,33 +6,17 @@
 namespace NKikimr::NDataShard {
     namespace {
 
-        void WriteWord(std::ostream& out, ui64 value) {
-            char data[8];
-            for (unsigned i = 0; i < 8; ++i) {
-                data[i] = static_cast<char>(value >> (8 * i));
-            }
-            out.write(data, sizeof(data));
-        }
-
-        ui64 ReadWord(std::istream& in) {
-            unsigned char data[8];
-            if (!in.read(reinterpret_cast<char*>(data), sizeof(data))) {
-                ythrow yexception() << "Truncated HNSW journal";
-            }
-            ui64 value = 0;
-            for (unsigned i = 0; i < 8; ++i) {
-                value |= ui64(data[i]) << (8 * i);
-            }
-            return value;
-        }
+        using namespace NHnswSerialization;
+        using NKikimrHnsw::TSnapshotHeader;
 
         void WriteBytes(std::ostream& out, TStringBuf value) {
-            WriteWord(out, value.size());
+            Y_ENSURE(value.size() <= Max<ui32>(), "HNSW journal value is too large");
+            WriteWord<ui32>(out, value.size());
             out.write(value.data(), value.size());
         }
 
         TString ReadBytes(std::istream& in, ui64& budget) {
-            const ui64 size = ReadWord(in);
+            const ui64 size = ReadWord<ui32>(in);
             if (size > budget) {
                 ythrow yexception() << "HNSW journal exceeds memory budget";
             }
@@ -50,30 +34,26 @@ namespace NKikimr::NDataShard {
         NHnswSerialization::TSnapshotStreamBuf buffer(destination.rdbuf());
         std::ostream output(&buffer);
         output.exceptions(std::ios::badbit | std::ios::failbit);
-        WriteWord(output, 1);
-        WriteWord(output, Changes.size());
+        TSnapshotHeader header;
+        header.SetKind(TSnapshotHeader::JOURNAL);
+        header.SetEntryCount(Changes.size());
+        WriteHeader(output, std::move(header));
         for (const auto& change : Changes) {
             WriteBytes(output, change.Key);
             WriteWord(output, change.Version.Step);
             WriteWord(output, change.Version.TxId);
-            WriteWord(output, bool(change.Vector));
+            WriteWord<ui8>(output, bool(change.Vector));
             if (change.Vector) {
                 WriteBytes(output, *change.Vector);
             }
         }
-        WriteWord(destination, buffer.Hash);
-        if (!destination) {
-            ythrow yexception() << "Cannot write HNSW journal";
-        }
+        WriteChecksum(destination, buffer.Checksum());
     }
 
     std::shared_ptr<THnswJournalSnapshot> THnswJournalSnapshot::Load(std::istream& source, ui64 budget) {
         NHnswSerialization::TSnapshotStreamBuf buffer(source.rdbuf());
         std::istream input(&buffer);
-        if (ReadWord(input) != 1) {
-            ythrow yexception() << "Unsupported HNSW journal format";
-        }
-        const auto count = ReadWord(input);
+        const auto count = ReadHeader(input, TSnapshotHeader::JOURNAL).GetEntryCount();
         if (count > budget / sizeof(TChange)) {
             ythrow yexception() << "HNSW journal exceeds memory budget";
         }
@@ -83,9 +63,9 @@ namespace NKikimr::NDataShard {
         for (ui64 i = 0; i < count; ++i) {
             TChange change;
             change.Key = ReadBytes(input, budget);
-            change.Version.Step = ReadWord(input);
-            change.Version.TxId = ReadWord(input);
-            const auto present = ReadWord(input);
+            change.Version.Step = ReadWord<ui64>(input);
+            change.Version.TxId = ReadWord<ui64>(input);
+            const auto present = ReadWord<ui8>(input);
             if (present > 1) {
                 ythrow yexception() << "Invalid HNSW journal entry";
             }
@@ -94,12 +74,7 @@ namespace NKikimr::NDataShard {
             }
             result->Changes.push_back(std::move(change));
         }
-        if (ReadWord(source) != buffer.Hash) {
-            ythrow yexception() << "HNSW journal checksum mismatch";
-        }
-        if (source.peek() != std::char_traits<char>::eof()) {
-            ythrow yexception() << "Trailing data in HNSW journal";
-        }
+        CheckChecksum(source, buffer.Checksum());
         return result;
     }
 

@@ -23,6 +23,8 @@
 *
 */
 
+#include <ydb/library/nmslib/snapshot_io/snapshot_io.h>
+
 #include <atomic>
 #include <cmath>
 #include <iostream>
@@ -789,37 +791,23 @@ namespace similarity {
     }
 
     namespace {
-        void WriteTopologyWord(std::ostream& output, uint32_t value) {
-            char bytes[4];
-            for (unsigned i = 0; i < 4; ++i)
-                bytes[i] = static_cast<char>(value >> (8 * i));
-            output.write(bytes, sizeof(bytes));
-        }
-
-        uint32_t ReadTopologyWord(std::istream& input) {
-            unsigned char bytes[4];
-            if (!input.read(reinterpret_cast<char*>(bytes), sizeof(bytes)))
-                throw std::runtime_error("Truncated HNSW topology");
-            uint32_t value = 0;
-            for (unsigned i = 0; i < 4; ++i)
-                value |= uint32_t(bytes[i]) << (8 * i);
-            return value;
-        }
+        using NHnswSnapshotIO::ReadWord;
+        using NHnswSnapshotIO::WriteWord;
     }
 
     template <typename dist_t>
     void Hnsw<dist_t>::SaveTopology(std::ostream& output) const {
-        WriteTopologyWord(output, ElList_.size());
-        WriteTopologyWord(output, maxlevel_);
-        WriteTopologyWord(output, enterpointId_);
+        WriteWord<uint32_t>(output, ElList_.size());
+        WriteWord<uint32_t>(output, maxlevel_);
+        WriteWord<uint32_t>(output, enterpointId_);
         // Levels precede links so the loader can validate every target level.
         for (const auto* node : ElList_)
-            WriteTopologyWord(output, node->level);
+            WriteWord<uint32_t>(output, node->level);
         for (const auto* node : ElList_) {
             for (const auto& friends : node->allFriends_) {
-                WriteTopologyWord(output, friends.size());
+                WriteWord<uint32_t>(output, friends.size());
                 for (const auto* neighbor : friends)
-                    WriteTopologyWord(output, neighbor->getId());
+                    WriteWord<uint32_t>(output, neighbor->getId());
             }
         }
     }
@@ -828,9 +816,9 @@ namespace similarity {
     void Hnsw<dist_t>::LoadTopology(std::istream& input, uint32_t connectivity, uint64_t maxBytes) {
         if (!ElList_.empty() || data_level0_memory_)
             throw std::runtime_error("HNSW topology must be loaded into a new index");
-        totalElementsStored_ = ReadTopologyWord(input);
-        const auto maxLevel = ReadTopologyWord(input);
-        enterpointId_ = ReadTopologyWord(input);
+        totalElementsStored_ = ReadWord<uint32_t>(input);
+        const auto maxLevel = ReadWord<uint32_t>(input);
+        enterpointId_ = ReadWord<uint32_t>(input);
         if (!totalElementsStored_ || totalElementsStored_ != this->data_.size()
                 || maxLevel > 64 || enterpointId_ >= totalElementsStored_
                 || connectivity < 1 || connectivity > 1000)
@@ -848,7 +836,7 @@ namespace similarity {
             throw std::runtime_error("HNSW topology exceeds memory budget");
         ElList_.resize(totalElementsStored_, nullptr);
         for (unsigned id = 0; id < totalElementsStored_; ++id) {
-            const auto level = ReadTopologyWord(input);
+            const auto level = ReadWord<uint32_t>(input);
             if (level > maxLevel)
                 throw std::runtime_error("Invalid HNSW node level");
             used += uint64_t(level + 1) * sizeof(std::vector<HnswNode*>)
@@ -868,7 +856,7 @@ namespace similarity {
         for (unsigned id = 0; id < totalElementsStored_; ++id) {
             auto& node = *ElList_[id];
             for (unsigned level = 0; level < node.allFriends_.size(); ++level) {
-                const auto count = ReadTopologyWord(input);
+                const auto count = ReadWord<uint32_t>(input);
                 if (count > (level ? maxM_ : maxM0_))
                     throw std::runtime_error("Invalid HNSW neighbor count");
                 used += uint64_t(count) * sizeof(HnswNode*);
@@ -877,7 +865,7 @@ namespace similarity {
                 auto& friends = node.allFriends_[level];
                 friends.reserve(count);
                 for (unsigned i = 0; i < count; ++i) {
-                    const auto target = ReadTopologyWord(input);
+                    const auto target = ReadWord<uint32_t>(input);
                     if (target >= totalElementsStored_ || target == id || ElList_[target]->level < level)
                         throw std::runtime_error("Invalid HNSW neighbor id");
                     friends.push_back(ElList_[target]);

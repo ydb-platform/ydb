@@ -6,11 +6,8 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/base/ticket_parser.h>
-<<<<<<< HEAD
 #include <util/generic/yexception.h>
-=======
 #include <util/system/event.h>
->>>>>>> stable-26-3-1
 
 #define YDB_LOG_THIS_FILE_COMPONENT NActorsServices::HTTP
 

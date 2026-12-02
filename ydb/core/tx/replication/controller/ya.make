@@ -53,6 +53,7 @@ SRCS(
     stream_consumer_remover.cpp
     stream_creator.cpp
     stream_remover.cpp
+    schema_poller.cpp
     sys_params.cpp
     target_base.cpp
     target_discoverer.cpp

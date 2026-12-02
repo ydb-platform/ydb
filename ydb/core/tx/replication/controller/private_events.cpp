@@ -236,6 +236,41 @@ TString TEvPrivate::TEvDescribeTargetsResult::ToString() const {
     << " }";
 }
 
+TEvPrivate::TEvSchemaRoundResult::TEvSchemaRoundResult(ui64 rid, ui64 roundId)
+    : ReplicationId(rid)
+    , RoundId(roundId)
+{
+}
+
+TEvPrivate::TEvSchemaRoundResult::TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error)
+    : ReplicationId(rid)
+    , RoundId(roundId)
+    , Success(false)
+    , Error(error)
+{
+}
+
+TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
+    auto out = TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " RoundId: " << RoundId
+        << " Success: " << Success
+        << " Error: " << Error
+        << " Tables [";
+    for (const auto& t : Tables) {
+        out << " " << t.SrcPath << " (" << t.Identity << (t.Finished ? "" : ", unfinished")
+            << ", targets: " << t.Targets.size() << ")";
+    }
+    out << " ] ListedDirs: " << ListedDirs.size() << " Absent [";
+    for (const auto& a : Absent) {
+        out << " " << a.SrcPath << (a.Gone ? " (gone)" : "");
+    }
+    out << " ] NotReplicated [" << JoinSeq(",", NotReplicated) << "]"
+        << " Walked: " << Walked
+    << " }";
+    return out;
+}
+
 }
 
 Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry, stream, value) {

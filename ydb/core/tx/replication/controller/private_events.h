@@ -11,6 +11,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 
 #include <optional>
 #include <variant>
@@ -48,6 +49,7 @@ struct TEvPrivate {
         EvCancelCreateStream,
         EvCancelDropStream,
         EvExpireWorkerLag,
+        EvSchemaRoundResult,
 
         EvEnd,
     };
@@ -329,6 +331,38 @@ struct TEvPrivate {
             : NodeId(nodeId)
         {
         }
+    };
+
+    struct TEvSchemaRoundResult: public TEventLocal<TEvSchemaRoundResult, EvSchemaRoundResult> {
+        using TAddEntry = TEvDiscoveryTargetsResult::TAddEntry;
+
+        struct TSeenTable {
+            TString SrcPath;
+            TString DstPath;
+            TString Identity;
+            bool Finished = false;
+            TVector<TAddEntry> Targets; // filled only when described
+        };
+
+        struct TGoneCheck {
+            TString SrcPath;
+            bool Gone = false;
+        };
+
+        const ui64 ReplicationId;
+        const ui64 RoundId;
+        bool Success = true;
+        TString Error;
+        TVector<TSeenTable> Tables;
+        THashSet<TString> ListedDirs;
+        TVector<TGoneCheck> Absent;
+        TVector<TString> NotReplicated;
+        std::optional<ui64> Version;
+        bool Walked = true;
+
+        explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
+        explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);
+        TString ToString() const override;
     };
 
 }; // TEvPrivate

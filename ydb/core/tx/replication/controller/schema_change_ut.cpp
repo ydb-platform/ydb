@@ -5449,33 +5449,42 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         WaitForColumnCount(env, "/Root/replica1", 3);
     }
 
-    Y_UNIT_TEST(ShouldCollectBarrierWhenExpectedParentIsRemoved) {
+    Y_UNIT_TEST(ShouldCollectRecoveredBarrierWhenChildDataEndIsReplayedFirst) {
         // given
         TEnv env;
         const auto info = StartReplication(env, 1, "root@builtin", true);
         const auto controllerId = info.ControllerId;
-        auto& runtime = env.GetRuntime();
-        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
-        AttachWorkers(env, controllerId, {parent});
-        const auto children = EndWithChildren(env, controllerId, parent);
-        AttachWorkers(env, controllerId, {parent, children[0], children[1]});
+        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, controllerId, parent);
         const auto schema = MakeSchemaChange();
-        SendHeartbeat(env, controllerId, children[0], TRowVersion(50, 0));
-        env.SendAsync(controllerId, MakeSchemaChangeReport(children[0], schema));
-        DescribeReplication(env, info);
+        env.SendAsync(controllerId, MakeSchemaChangeReport(sibling, schema));
         UNIT_ASSERT(HasSchemaBarrierWorker(env, controllerId, parent));
-        SendHeartbeat(env, controllerId, children[1], TRowVersion(50, 0));
-        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender())
-            ->Get()->Record.GetWorker()), parent);
+
+        const auto children = MakeChildren(parent);
+        const auto grandchildren = MakeChildren(children[0]);
+        RestartController(env, controllerId);
+        AttachWorkers(env, controllerId, {parent, sibling, children[0], children[1], grandchildren[0], grandchildren[1]});
+        SendDataEnd(env, controllerId, children[0], grandchildren);
+        SendDataEnd(env, controllerId, parent, children);
+
+        UNIT_ASSERT(!HasSchemaBarrierWorker(env, controllerId, parent));
+        UNIT_ASSERT(!HasSchemaBarrierWorker(env, controllerId, children[0]));
+        const THashSet<TWorkerId> reading{sibling, children[1], grandchildren[0], grandchildren[1]};
+        for (const auto& worker : reading) {
+            UNIT_ASSERT(HasSchemaBarrierWorker(env, controllerId, worker));
+        }
+
         env.SendAsync(controllerId, MakeSchemaChangeReport(children[1], schema));
+        env.SendAsync(controllerId, MakeSchemaChangeReport(grandchildren[0], schema));
         DescribeReplication(env, info);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().ColumnsSize(), 2);
 
         // when
-        SendWorkerStopped(env, controllerId, parent);
+        env.SendAsync(controllerId, MakeSchemaChangeReport(grandchildren[1], schema));
 
         // then
-        UNIT_ASSERT(GrabReleasedWorkers(env, 2) == THashSet<TWorkerId>(children.begin(), children.end()));
+        UNIT_ASSERT(GrabReleasedWorkers(env, 4) == reading);
         WaitForColumnCount(env, "/Root/replica1", 3);
     }
 

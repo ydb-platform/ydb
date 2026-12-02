@@ -47,9 +47,9 @@ namespace {
         }
 
         THolder<TTierCompactionRouter> Router(std::optional<TTieringPolicy> policy,
-                TInstant now = Now, bool allowCooling = true) const {
+                TInstant now = Now, bool applyTieringPolicy = true) const {
             auto result = MakeHolder<TTierCompactionRouter>(Conf, std::move(policy),
-                now, TVector<ui32>{0, ColdTier, ArchiveTier}, allowCooling);
+                now, TVector<ui32>{0, ColdTier, ArchiveTier}, applyTieringPolicy);
             result->Prepare(*Layout);
             return result;
         }

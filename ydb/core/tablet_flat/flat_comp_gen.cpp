@@ -1682,7 +1682,7 @@ bool TGenCompactionStrategy::TryReserveCompaction(TCompactionParams& rawParams) 
     if (params.Generation == 0 && !TierCompactions.empty()) {
         // Older scans only captured existing parts. Keep new memory keys in
         // the default tier until those scans have finished.
-        settings.AllowCooling = false;
+        settings.ApplyTieringPolicy = false;
     }
     auto& active = TierCompactions[params.Generation];
     active.Epochs = epochs;
@@ -1859,6 +1859,9 @@ ui64 TGenCompactionStrategy::PrepareTierCompaction(TTaskId taskId, TSnapEdge edg
             params->PreferredLevel = Policy->GetFinalLevel(params->TierId);
         }
     }
+    // Without default-tier generations, the flush itself must consolidate its final parts.
+    const bool flushToDefaultFinal = generation == 0
+        && params->PreferredLevel == Policy->GetFinalLevel(0);
 
     if (params->TieringForced) {
         params->Parts = Backend->TableParts(Table);
@@ -1887,16 +1890,17 @@ ui64 TGenCompactionStrategy::PrepareTierCompaction(TTaskId taskId, TSnapEdge edg
                 }
             }
         }
-        if (isFinal || (generation != 0 && IsLastTierGeneration(generation))) {
+        if (isFinal || flushToDefaultFinal || (generation != 0 && IsLastTierGeneration(generation))) {
             const ui32 finalLevel = Policy->GetFinalLevel(params->TierId);
             for (const auto& part : GetFinalParts(finalLevel)) {
-                if (!IsEpochReserved(part.Epoch)) {
+                // A flush must take all default finals; overlapping reservations defer it below.
+                if (flushToDefaultFinal || !IsEpochReserved(part.Epoch)) {
                     params->Parts.push_back(part.PartView);
                 }
             }
             for (const auto& part : ColdParts) {
                 if (KnownParts.Value(part->Label, 255) == finalLevel
-                        && !IsEpochReserved(part->Epoch)) {
+                        && (flushToDefaultFinal || !IsEpochReserved(part->Epoch))) {
                     params->ColdParts.push_back(part);
                 }
             }

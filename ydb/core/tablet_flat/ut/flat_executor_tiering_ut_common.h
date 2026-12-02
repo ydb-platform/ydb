@@ -129,8 +129,8 @@ private:
 
 class TEnv : public TMyEnvBase {
 public:
-    explicit TEnv(bool withTiering = true)
-        : LevelsPolicy(MakePolicy(withTiering))
+    explicit TEnv(bool withTiering = true, NLocalDb::TCompactionPolicyPtr policy = {})
+        : LevelsPolicy(policy ? std::move(policy) : MakePolicy(withTiering))
     {
         // TTestActorRuntime installs a mock TimeProvider initially at epoch 0.
         // Relative policies need a positive, deterministic clock before boot.

@@ -17,7 +17,7 @@ namespace NTable {
         THashMap<TLogoBlobID, ui32> PartLevels;
         TVector<ui32> TierOrder;
         TInstant Now;
-        bool AllowCooling = false;
+        bool ApplyTieringPolicy = false;
         THashMap<ui32, ui32> OutputTiers;
         // Preserve erase markers when a parallel memory compaction has keys
         // that are absent from this operation's captured underlay mask.

@@ -98,8 +98,17 @@ namespace {
         THashMap<TLogoBlobID, ui32> OutputTiers;
     };
 
+    NLocalDb::TCompactionPolicyPtr MakeColdOnlyPolicy() {
+        auto policy = MakePolicy();
+        policy->Generations.erase(std::remove_if(policy->Generations.begin(), policy->Generations.end(),
+            [](const auto& generation) { return generation.TierId.value_or(0) == 0; }),
+            policy->Generations.end());
+        return policy;
+    }
+
     TCompacted CompactGeneration(TEnv& env, ui32 generation,
-            NTable::TCompactionParams::EMode mode = NTable::TCompactionParams::EMode::TierAware) {
+            NTable::TCompactionParams::EMode mode = NTable::TCompactionParams::EMode::TierAware,
+            NLocalDb::TCompactionPolicyPtr policy = {}) {
         NActors::TBlockEvents<NOps::TEvResult> blocked(env.Env,
             [generation](const NOps::TEvResult::TPtr& ev) {
                 const auto* compact = dynamic_cast<const TProdCompact*>(ev->Get()->Result.Get());
@@ -107,7 +116,9 @@ namespace {
                     && static_cast<const NTable::NCompGen::TGenCompactionParams&>(
                         *compact->Params).Generation == generation;
             });
-        auto policy = MakePolicy();
+        if (!policy) {
+            policy = MakePolicy();
+        }
         policy->Generations[generation - 1].ForceCountToCompact = 1;
         env.Policy(*policy);
         env->WaitFor("tiering version compaction result", [&] { return !blocked.empty(); });
@@ -250,6 +261,103 @@ namespace {
 }
 
 Y_UNIT_TEST_SUITE(TFlatTableExecutor_TieringVersions) {
+
+    Y_UNIT_TEST(MemoryFlushConsolidatesDefaultFinalWithoutDefaultGenerations) {
+        for (bool enabled : {false, true}) {
+            auto policy = MakeColdOnlyPolicy();
+            TEnv env(true, policy);
+            env.Enable(enabled);
+            const ui64 now = env.NowSeconds();
+            TVector<TReadRow> expected;
+            std::optional<TLogoBlobID> previous;
+            for (ui64 key = 1; key <= 4; ++key) {
+                const auto part = env.FlushPart({{key, now, "hot"}});
+                const auto levels = env.Levels();
+                UNIT_ASSERT_VALUES_EQUAL(env.Parts().size(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(levels.at(part->Label), policy->GetFinalLevel(0));
+                if (previous) {
+                    UNIT_ASSERT(!levels.contains(*previous));
+                }
+                previous = part->Label;
+                expected.push_back({key, now, "hot"});
+                CheckRows(env, expected);
+            }
+            const auto levels = env.Levels();
+            env.Restart();
+            env.CheckLevels(levels, "after default-final consolidation/restart");
+            CheckRows(env, expected);
+        }
+    }
+
+    Y_UNIT_TEST(MemoryFlushReconsidersDefaultFinalWhenRowsAge) {
+        for (bool enabled : {false, true}) {
+            auto policy = MakeColdOnlyPolicy();
+            TEnv env(true, policy);
+            env.Enable(enabled);
+            const ui64 before = env.NowSeconds();
+            const auto original = env.FlushPart({{1, before, "will age"}});
+            env.Env.UpdateCurrentTime(env.Env.GetCurrentTime() + TDuration::Days(30));
+            const ui64 now = env.NowSeconds();
+            env.Write({{2, now, "still hot"}});
+            env.Flush();
+            const auto levels = env.Levels();
+            UNIT_ASSERT(!levels.contains(original->Label));
+            const auto parts = env.Parts();
+            UNIT_ASSERT_VALUES_EQUAL(parts.size(), enabled ? 2u : 1u);
+            ui32 hot = 0;
+            ui32 cold = 0;
+            for (const auto& part : parts) {
+                const ui32 tier = env.Tier(levels.at(part->Label));
+                UNIT_ASSERT(tier == 0 || (enabled && tier == ColdTier));
+                hot += tier == 0;
+                cold += tier == ColdTier;
+                UNIT_ASSERT_VALUES_EQUAL(part->GetDataChannel({}), tier == 0 ? 1u : 2u);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(hot, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(cold, enabled ? 1u : 0u);
+            const TVector<TReadRow> expected{{1, before, "will age"}, {2, now, "still hot"}};
+            CheckRows(env, expected);
+            env.Restart();
+            env.CheckLevels(levels, "after aging a default-final row/restart");
+            CheckRows(env, expected);
+        }
+    }
+
+    Y_UNIT_TEST(MemoryFlushPreservesErasesAgainstOtherTierFinalWithoutDefaultGenerations) {
+        auto policy = MakeColdOnlyPolicy();
+        TEnv env(true, policy);
+        env.Enable();
+        const ui64 oldTime = env.NowSeconds() - TDuration::Days(30).Seconds();
+        env.FlushPart({{1, oldTime, "old cold value", 7, TRowVersion(1, 10)}});
+        CompactGeneration(env, 1, NTable::TCompactionParams::EMode::TierAware, policy);
+        const auto finalized = CompactGeneration(env, 2,
+            NTable::TCompactionParams::EMode::TierAware, policy);
+        UNIT_ASSERT_VALUES_EQUAL(finalized.Outputs.size(), 1u);
+        const auto cold = finalized.Outputs.front()->Label;
+        UNIT_ASSERT_VALUES_EQUAL(env.Levels().at(cold), policy->GetFinalLevel(ColdTier));
+
+        env.Enable(false);
+        const ui64 now = env.NowSeconds();
+        const auto erased = env.FlushPart({
+            {1, std::nullopt, {}, 0, TRowVersion(2, 20), true},
+            {2, now, "hot peer", 8, TRowVersion(3, 30)}});
+        const auto consolidated = env.FlushPart({{3, now, "new peer", 9, TRowVersion(4, 40)}});
+        const auto levels = env.Levels();
+        UNIT_ASSERT_VALUES_EQUAL(env.Parts().size(), 2u);
+        UNIT_ASSERT(!levels.contains(erased->Label));
+        UNIT_ASSERT_VALUES_EQUAL(levels.at(cold), policy->GetFinalLevel(ColdTier));
+        UNIT_ASSERT_VALUES_EQUAL(levels.at(consolidated->Label), policy->GetFinalLevel(0));
+        const TVector<TReadRow> expected{{2, now, "hot peer", 8}, {3, now, "new peer", 9}};
+        const auto check = [&] {
+            CheckMissing(env, 1);
+            CheckRows(env, expected);
+            CheckRows(env, {{1, oldTime, "old cold value", 7}}, TRowVersion(1, 15));
+        };
+        check();
+        env.Restart();
+        env.CheckLevels(levels, "after default-final erase consolidation/restart");
+        check();
+    }
 
     Y_UNIT_TEST(SchemaChangesUseTheTierDataChannel) {
         TEnv env;

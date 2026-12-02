@@ -8,11 +8,11 @@ namespace NKikimr::NTabletFlatExecutor {
 
 TTierCompactionRouter::TTierCompactionRouter(const TCompactCfg& conf,
         std::optional<NTable::TTieringPolicy> policy, TInstant now,
-        TVector<ui32> tierOrder, bool allowCooling)
+        TVector<ui32> tierOrder, bool applyTieringPolicy)
     : Policy(std::move(policy))
     , Now(now)
     , TierOrder(std::move(tierOrder))
-    , AllowCooling(allowCooling)
+    , ApplyTieringPolicy(applyTieringPolicy)
 {
     Y_ENSURE(conf.Params && conf.Params->Mode == NTable::TCompactionParams::EMode::TierAware,
         "Tier-aware router requires a tier-aware compaction");
@@ -71,7 +71,7 @@ ui32 TTierCompactionRouter::RouteKey(TCellsRef, const NTable::TRowState* row, ui
     const auto desired = std::find(TierOrder.begin(), TierOrder.end(), desiredTier);
     Y_ENSURE(desired != TierOrder.end(), "Compaction desired tier is not in the tier order");
     ui32 tier = sourceTier;
-    if (desired > source && AllowCooling) {
+    if (desired > source && ApplyTieringPolicy) {
         tier = *(source + 1);
     } else if (desired < source) {
         tier = *(source - 1);

@@ -228,6 +228,12 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
         auto cache = ever ? ECache::Ever : family.Cache;
 
         cache = delta.HasCache() ? CacheFromProto(delta.GetCache()) : cache;
+        if (cache == ECache::Ever && delta.GetFamilyId() != 0) {
+            for (const auto& generation : tableInfo.CompactionPolicy->Generations) {
+                Y_ENSURE(generation.TierId.value_or(0) != delta.GetFamilyId(),
+                    "Legacy in-memory cache is not supported for non-default tier " << delta.GetFamilyId());
+            }
+        }
         ui32 small = delta.HasSmall() ? delta.GetSmall() : family.Small;
         ui32 large = delta.HasLarge() ? delta.GetLarge() : family.Large;
         bool keyIndexInDescriptor = delta.HasKeyIndexInDescriptor() ? delta.GetKeyIndexInDescriptor() : family.KeyIndexInDescriptor;
@@ -621,6 +627,8 @@ bool TSchemeModifier::SetCompactionPolicy(ui32 tid, const NKikimrCompaction::TCo
         Y_ENSURE(table->Families.contains(tier),
             "Compaction generation " << index + 1 << " refers to tier " << tier
                 << " that is not a family of the table");
+        Y_ENSURE(tier == 0 || table->Families.at(tier).Cache != ECache::Ever,
+            "Legacy in-memory cache is not supported for non-default tier " << tier);
     }
     if (table->TieringPolicy) {
         ValidateTieringGenerations(*table->TieringPolicy, *policy);

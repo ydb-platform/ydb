@@ -118,8 +118,8 @@ void PrepareTieringCompaction(TCompactionParams& params,
     }
     Y_ENSURE(hasPlacement(), "Compaction outputs have no admissible generation");
 
-    settings.AllowCooling = coolingRequested && enableDataTiering && table.TieringPolicy.has_value();
-    if (settings.AllowCooling) {
+    settings.ApplyTieringPolicy = coolingRequested && enableDataTiering && table.TieringPolicy.has_value();
+    if (settings.ApplyTieringPolicy) {
         for (const auto& rule : table.TieringPolicy->Rules) {
             Y_ENSURE(tiers.contains(rule.TierId),
                 "Compaction policy target has no generation: " << rule.TierId);

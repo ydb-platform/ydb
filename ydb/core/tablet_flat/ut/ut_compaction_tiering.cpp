@@ -389,7 +389,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionPreparation) {
         f.Prepare(*params, subset);
 
         UNIT_ASSERT(params->Mode == TCompactionParams::EMode::TierAware);
-        UNIT_ASSERT(!params->Tiering->AllowCooling);
+        UNIT_ASSERT(!params->Tiering->ApplyTieringPolicy);
         UNIT_ASSERT_VALUES_EQUAL(subset.Flatten.size(), 3);
         UNIT_ASSERT(Contains(subset.Flatten, hot->Label));
         UNIT_ASSERT(!Contains(subset.Flatten, outside->Label));
@@ -427,7 +427,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionPreparation) {
         f.Prepare(*params, subset);
 
         UNIT_ASSERT(params->Mode == TCompactionParams::EMode::TierAware);
-        UNIT_ASSERT(!params->Tiering->AllowCooling);
+        UNIT_ASSERT(!params->Tiering->ApplyTieringPolicy);
         UNIT_ASSERT_VALUES_EQUAL(subset.Flatten.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(subset.ColdParts.size(), 2);
         UNIT_ASSERT(Contains(subset.ColdParts, lowerPeer->Label));
@@ -448,7 +448,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionPreparation) {
 
         UNIT_ASSERT(params->Mode == TCompactionParams::EMode::Regular);
         UNIT_ASSERT_VALUES_EQUAL(params->TierId, ColdTier);
-        UNIT_ASSERT(!params->Tiering->AllowCooling);
+        UNIT_ASSERT(!params->Tiering->ApplyTieringPolicy);
     }
 
     Y_UNIT_TEST(EnabledPolicyStartsAnExplicitSingleTierTac) {
@@ -461,7 +461,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionPreparation) {
         f.Prepare(*params, subset, true);
 
         UNIT_ASSERT(params->Mode == TCompactionParams::EMode::TierAware);
-        UNIT_ASSERT(params->Tiering->AllowCooling);
+        UNIT_ASSERT(params->Tiering->ApplyTieringPolicy);
         UNIT_ASSERT_VALUES_EQUAL(params->Tiering->Now, f.Now);
         UNIT_ASSERT(params->Tiering->TierOrder == f.Policy->GetTierIds());
     }
@@ -475,7 +475,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionPreparation) {
         f.Prepare(*params, subset, true);
 
         UNIT_ASSERT(params->Mode == TCompactionParams::EMode::Regular);
-        UNIT_ASSERT(!params->Tiering->AllowCooling);
+        UNIT_ASSERT(!params->Tiering->ApplyTieringPolicy);
     }
 
     Y_UNIT_TEST(MixedInputsUpgradeRegularToMaintenanceTacWithoutEnablingCooling) {
@@ -490,7 +490,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionPreparation) {
 
         UNIT_ASSERT(params->Mode == TCompactionParams::EMode::TierAware);
         UNIT_ASSERT_VALUES_EQUAL(params->Context->Inputs.size(), 3);
-        UNIT_ASSERT(!params->Tiering->AllowCooling);
+        UNIT_ASSERT(!params->Tiering->ApplyTieringPolicy);
     }
 
     Y_UNIT_TEST(AFlagWithoutAPolicyDoesNotEnableCooling) {
@@ -503,7 +503,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionPreparation) {
         f.Prepare(*params, subset, true);
 
         UNIT_ASSERT(params->Mode == TCompactionParams::EMode::Regular);
-        UNIT_ASSERT(!params->Tiering->AllowCooling);
+        UNIT_ASSERT(!params->Tiering->ApplyTieringPolicy);
     }
 
     Y_UNIT_TEST(ActualFrozenAndStatusEpochsExtendThePreparedInputs) {
@@ -781,7 +781,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
         const auto& params = *f.Backend.Started.at(id);
 
         UNIT_ASSERT(params.Mode == TCompactionParams::EMode::TierAware);
-        UNIT_ASSERT(!params.Tiering->AllowCooling);
+        UNIT_ASSERT(!params.Tiering->ApplyTieringPolicy);
         UNIT_ASSERT_VALUES_EQUAL(params.Context->Inputs.size(), 3);
         UNIT_ASSERT(Contains(params.Parts, old->Label));
         UNIT_ASSERT(Contains(params.Parts, hot->Label));
@@ -827,7 +827,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
             const ui64 id = f.Backend.StartedGeneration(sourceLevel);
             const auto& params = *f.Backend.Started.at(id);
             UNIT_ASSERT(params.Mode == TCompactionParams::EMode::TierAware);
-            UNIT_ASSERT(params.Tiering->AllowCooling);
+            UNIT_ASSERT(params.Tiering->ApplyTieringPolicy);
             UNIT_ASSERT_VALUES_EQUAL(params.Context->Inputs.size(), 1);
             UNIT_ASSERT(Contains(params.Parts, source->Label));
             const auto changes = f.Complete(id, {ColdTier});
@@ -930,7 +930,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
             const auto& params = *f.Backend.Started.at(id);
             UNIT_ASSERT(params.Mode == TCompactionParams::EMode::Regular);
             UNIT_ASSERT_VALUES_EQUAL(params.TierId, 0);
-            UNIT_ASSERT(!params.Tiering->AllowCooling);
+            UNIT_ASSERT(!params.Tiering->ApplyTieringPolicy);
             UNIT_ASSERT_VALUES_EQUAL(
                 static_cast<const NCompGen::TGenCompactionParams&>(params).Generation, 255);
             UNIT_ASSERT_VALUES_EQUAL(params.Context->Inputs.size(), 1);
@@ -1122,6 +1122,97 @@ Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
         UNIT_ASSERT(!f.Broker.HasPending());
     }
 
+    Y_UNIT_TEST(MemoryWithoutDefaultGenerationsRewritesDefaultFinals) {
+        for (bool enabled : {false, true}) {
+            TStrategyFixture f;
+            f.Policy->Generations.erase(f.Policy->Generations.begin(), f.Policy->Generations.begin() + 2);
+            f.Backend.Enabled = enabled;
+            f.Backend.MemoryEpoch = TEpoch::FromIndex(30);
+            const ui32 finalLevel = f.Policy->GetFinalLevel(0);
+            const auto loaded = f.AddPart(10, finalLevel);
+            const auto unloaded = f.AddColdPart(20, finalLevel);
+            const auto retained = f.AddPart(5, 1, 2);
+            f.Start();
+
+            const ui64 first = f.Strategy->BeginMemCompaction(0, {0, TEpoch::Max()}, 0);
+            UNIT_ASSERT(first != 0);
+            const auto& params = *f.Backend.Started.at(first);
+            UNIT_ASSERT_VALUES_EQUAL(params.Context->Inputs.size(), 2);
+            UNIT_ASSERT(Contains(params.Parts, loaded->Label));
+            UNIT_ASSERT(Contains(params.ColdParts, unloaded->Label));
+            UNIT_ASSERT(!Contains(params.Parts, retained->Label));
+            UNIT_ASSERT_VALUES_EQUAL(params.Tiering->ApplyTieringPolicy, enabled);
+            const auto changes = f.Complete(first, {0});
+            UNIT_ASSERT_VALUES_EQUAL(changes.NewPartLevels.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(changes.NewPartLevels.begin()->second, finalLevel);
+            const auto previous = changes.NewPartLevels.begin()->first;
+            UNIT_ASSERT(!f.State.PartLevels.contains(loaded->Label));
+            UNIT_ASSERT(!f.State.PartLevels.contains(unloaded->Label));
+
+            f.Backend.MemoryEpoch = TEpoch::FromIndex(40);
+            const ui64 second = f.Strategy->BeginMemCompaction(0, {0, TEpoch::Max()}, 0);
+            UNIT_ASSERT(second != 0);
+            UNIT_ASSERT_VALUES_EQUAL(f.Backend.Started.at(second)->Context->Inputs.size(), 1);
+            UNIT_ASSERT(Contains(f.Backend.Started.at(second)->Parts, previous));
+            f.Complete(second, {0});
+            UNIT_ASSERT(!f.State.PartLevels.contains(previous));
+            UNIT_ASSERT(f.State.PartLevels.contains(retained->Label));
+            UNIT_ASSERT_VALUES_EQUAL(f.State.PartLevels.size(), 2);
+            UNIT_ASSERT(!f.Broker.HasPending());
+        }
+    }
+
+    Y_UNIT_TEST(MemoryWithDefaultGenerationsKeepsDefaultFinals) {
+        TStrategyFixture f;
+        f.Backend.MemoryEpoch = TEpoch::FromIndex(30);
+        const auto retained = f.AddPart(10, f.Policy->GetFinalLevel(0));
+        f.Start();
+
+        const ui64 id = f.Strategy->BeginMemCompaction(0, {0, TEpoch::Max()}, 0);
+        UNIT_ASSERT(id != 0);
+        UNIT_ASSERT(f.Backend.Started.at(id)->Context->Inputs.empty());
+        f.Complete(id, {0});
+        UNIT_ASSERT(f.State.PartLevels.contains(retained->Label));
+    }
+
+    Y_UNIT_TEST(MemoryWithoutDefaultGenerationsWaitsForReservedEpochs) {
+        for (bool reservedFinal : {false, true}) {
+            for (bool unloaded : {false, true}) {
+                TStrategyFixture f;
+                f.Policy->Generations.erase(f.Policy->Generations.begin(), f.Policy->Generations.begin() + 2);
+                f.Backend.Enabled = true;
+                f.Backend.MemoryEpoch = TEpoch::FromIndex(40);
+                const i64 finalEpoch = reservedFinal ? 20 : 10;
+                const ui32 finalLevel = f.Policy->GetFinalLevel(0);
+                const auto label = unloaded ? f.AddColdPart(finalEpoch, finalLevel)->Label
+                    : f.AddPart(finalEpoch, finalLevel)->Label;
+                f.AddPart(reservedFinal ? 10 : 20, 1, 2);
+                f.AddPart(30, 1, 3);
+                f.Policy->Generations[0].ForceCountToCompact = 2;
+                f.Start();
+                UNIT_ASSERT(f.Broker.RunPending(1));
+                const ui64 disk = f.Backend.OnlyStarted();
+                const auto& inputs = f.Backend.Started.at(disk)->Context->Inputs;
+                UNIT_ASSERT_VALUES_EQUAL(std::any_of(inputs.begin(), inputs.end(), [&](const auto& part) {
+                    return part.Label() == label;
+                }), reservedFinal);
+
+                UNIT_ASSERT_VALUES_EQUAL(f.Strategy->BeginMemCompaction(0, {0, TEpoch::Max()}, 0), 0);
+                UNIT_ASSERT_VALUES_EQUAL(f.Backend.Rejected.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(f.Backend.Rejected.front(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(f.Backend.OnlyStarted(), disk);
+
+                f.Complete(disk, reservedFinal ? TVector<ui32>{0, ColdTier} : TVector<ui32>{ColdTier});
+                UNIT_ASSERT(f.Backend.MemoryRetryRequests > 0);
+                const ui64 memory = f.Strategy->BeginMemCompaction(0, {0, TEpoch::Max()}, 0);
+                UNIT_ASSERT(memory != 0);
+                UNIT_ASSERT_VALUES_EQUAL(f.Backend.Started.at(memory)->Context->Inputs.size(), 2);
+                f.Complete(memory, {0, ColdTier});
+                UNIT_ASSERT(f.Backend.Started.empty());
+            }
+        }
+    }
+
     Y_UNIT_TEST(MemoryCompactionRunsBesideADisjointDiskCompaction) {
         TStrategyFixture f;
         f.Backend.Enabled = true;
@@ -1140,7 +1231,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
         UNIT_ASSERT(f.Backend.Started.at(diskId)->Mode == TCompactionParams::EMode::TierAware);
         UNIT_ASSERT(f.Backend.Started.at(memoryId)->Mode == TCompactionParams::EMode::TierAware);
         UNIT_ASSERT(f.Backend.Started.at(memoryId)->Context->Inputs.empty());
-        UNIT_ASSERT(!f.Backend.Started.at(memoryId)->Tiering->AllowCooling);
+        UNIT_ASSERT(!f.Backend.Started.at(memoryId)->Tiering->ApplyTieringPolicy);
         UNIT_ASSERT_VALUES_EQUAL(f.Backend.Started.at(memoryId)->Context->Epochs->Max,
             TEpoch::FromIndex(30));
         f.Complete(memoryId, {});
@@ -1227,7 +1318,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
         const auto& flush = *f.Backend.Started.at(memoryId);
         UNIT_ASSERT(flush.Mode == TCompactionParams::EMode::Regular);
         UNIT_ASSERT(flush.Tiering->HasMemoryInputs);
-        UNIT_ASSERT(!flush.Tiering->AllowCooling);
+        UNIT_ASSERT(!flush.Tiering->ApplyTieringPolicy);
         UNIT_ASSERT(flush.Context->Inputs.empty());
         const auto flushed = f.Complete(memoryId, {0});
         UNIT_ASSERT_VALUES_EQUAL(flushed.NewPartLevels.size(), 1);
@@ -1277,7 +1368,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
         const ui64 coldId = f.Backend.StartedGeneration(3);
         const auto& cold = *f.Backend.Started.at(coldId);
         UNIT_ASSERT(cold.Mode == TCompactionParams::EMode::TierAware);
-        UNIT_ASSERT(!cold.Tiering->AllowCooling);
+        UNIT_ASSERT(!cold.Tiering->ApplyTieringPolicy);
         UNIT_ASSERT_VALUES_EQUAL(cold.Context->Inputs.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(f.Backend.Started.size(), 2);
         UNIT_ASSERT(f.Backend.Rejected.empty());
@@ -1303,7 +1394,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
         UNIT_ASSERT(f.Broker.RunPending(3));
         const ui64 coldId = f.Backend.OnlyStarted();
         UNIT_ASSERT(f.Backend.Started.at(coldId)->Mode == TCompactionParams::EMode::TierAware);
-        UNIT_ASSERT(!f.Backend.Started.at(coldId)->Tiering->AllowCooling);
+        UNIT_ASSERT(!f.Backend.Started.at(coldId)->Tiering->ApplyTieringPolicy);
 
         UNIT_ASSERT(f.Broker.RunPending(5));
         const ui64 archiveId = f.Backend.StartedGeneration(5);
@@ -1745,7 +1836,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
             const ui64 id = f.RunPending();
             const auto& params = *f.Backend.Started.at(id);
             UNIT_ASSERT(params.Mode == TCompactionParams::EMode::TierAware);
-            UNIT_ASSERT_VALUES_EQUAL(params.Tiering->AllowCooling, enabled);
+            UNIT_ASSERT_VALUES_EQUAL(params.Tiering->ApplyTieringPolicy, enabled);
             UNIT_ASSERT(params.Edge.Head == TEpoch::Zero());
             UNIT_ASSERT_VALUES_EQUAL(params.Context->Inputs.size(), 3);
             f.Complete(id, {0, ColdTier, ArchiveTier});
@@ -1832,7 +1923,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
         const auto id = f.Backend.OnlyStarted();
         const auto& params = *f.Backend.Started.at(id);
         UNIT_ASSERT(params.Mode == TCompactionParams::EMode::TierAware);
-        UNIT_ASSERT(params.Tiering->AllowCooling);
+        UNIT_ASSERT(params.Tiering->ApplyTieringPolicy);
         UNIT_ASSERT(Contains(params.Parts, part->Label));
         f.Complete(id, {ArchiveTier});
         UNIT_ASSERT(!f.Broker.HasPending());

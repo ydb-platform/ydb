@@ -422,6 +422,88 @@ namespace {
 
 Y_UNIT_TEST_SUITE(TSchemeTiering) {
 
+    Y_UNIT_TEST(LegacyInMemoryCacheRejectedForBoundTiers) {
+        for (ui32 tier : {HddTier, ArchiveTier}) {
+            for (bool legacy : {false, true}) {
+                TScheme scheme = Apply(BuildTiered());
+                TAlter change;
+                change.SetFamilyCache(TableId, tier, ECache::Ever);
+                auto changes = change.Flush();
+                if (legacy) {
+                    changes->MutableDelta(0)->ClearCache();
+                }
+                const TString error = TStringBuilder()
+                    << "Legacy in-memory cache is not supported for non-default tier " << tier;
+                CheckRejectedUnchanged(scheme, *changes, error);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(GenerationBindingsRejectLegacyInMemoryCache) {
+        for (ui32 tier : {HddTier, ArchiveTier}) {
+            for (bool legacy : {false, true}) {
+                TScheme scheme = Apply(BuildTiered(false));
+                TAlter cache;
+                cache.SetFamilyCache(TableId, tier, ECache::Ever);
+                auto changes = cache.Flush();
+                if (legacy) {
+                    changes->MutableDelta(0)->ClearCache();
+                }
+                UNIT_ASSERT(TSchemeModifier(scheme).Apply(*changes));
+                UNIT_ASSERT(Table(scheme).Families.at(tier).Cache == ECache::Ever);
+
+                TAlter bind;
+                bind.SetCompactionPolicy(TableId, *TieredCompactionPolicy());
+                const TString error = TStringBuilder()
+                    << "Legacy in-memory cache is not supported for non-default tier " << tier;
+                CheckRejectedUnchanged(scheme, *bind.Flush(), error);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(LegacyInMemoryCacheAllowedForColumnFamilies) {
+        auto alter = BuildTiered();
+        alter.SetFamilyCache(TableId, TModel::GroupId2, ECache::Ever);
+        const TScheme scheme = Apply(alter);
+        UNIT_ASSERT(Table(scheme).Families.at(TModel::GroupId1).Cache == ECache::Ever);
+        UNIT_ASSERT(Table(scheme).Families.at(TModel::GroupId2).Cache == ECache::Ever);
+
+        TScheme restored;
+        TSchemeModifier(restored).Apply(*scheme.GetSnapshot());
+        UNIT_ASSERT(TCompare().Do(TableId, scheme, restored));
+    }
+
+    Y_UNIT_TEST(TierCachePoliciesRemainSupported) {
+        for (bool withGenerations : {false, true}) {
+            for (ECache cache : {ECache::None, ECache::Once}) {
+                auto alter = BuildTiered(withGenerations);
+                for (ui32 tier : {HddTier, ArchiveTier}) {
+                    alter.SetFamilyCache(TableId, tier, cache);
+                    alter.SetFamilyCacheMode(TableId, tier, ECacheMode::TryKeepInMemory);
+                }
+                if (!withGenerations) {
+                    alter.SetCompactionPolicy(TableId, *TieredCompactionPolicy());
+                }
+                const TScheme scheme = Apply(alter);
+                for (ui32 tier : {HddTier, ArchiveTier}) {
+                    const auto& family = Table(scheme).Families.at(tier);
+                    UNIT_ASSERT(family.Cache == cache);
+                    UNIT_ASSERT(family.CacheMode == ECacheMode::TryKeepInMemory);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(CacheSettingOverridesLegacyInMemoryFlag) {
+        TScheme scheme = Apply(BuildTiered());
+        TAlter change;
+        change.SetFamilyCache(TableId, HddTier, ECache::None);
+        auto changes = change.Flush();
+        changes->MutableDelta(0)->SetInMemory(true);
+        UNIT_ASSERT(!TSchemeModifier(scheme).Apply(*changes));
+        UNIT_ASSERT(Table(scheme).Families.at(HddTier).Cache == ECache::None);
+    }
+
     Y_UNIT_TEST(GenerationTierIdSnapshotAndAlter) {
         auto alter = BuildTiered();
         auto policy = NLocalDb::CreateDefaultUserTablePolicy();

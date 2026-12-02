@@ -5546,8 +5546,8 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
     if (comp->Params->Mode == NTable::TCompactionParams::EMode::TierAware) {
         const auto& settings = *comp->Params->Tiering;
         router = MakeHolder<TTierCompactionRouter>(*comp,
-            settings.AllowCooling ? tableInfo->TieringPolicy : std::nullopt,
-            settings.Now, settings.TierOrder, settings.AllowCooling);
+            settings.ApplyTieringPolicy ? tableInfo->TieringPolicy : std::nullopt,
+            settings.Now, settings.TierOrder, settings.ApplyTieringPolicy);
     } else {
         router = MakeHolder<TDefaultCompactionRouter>();
     }

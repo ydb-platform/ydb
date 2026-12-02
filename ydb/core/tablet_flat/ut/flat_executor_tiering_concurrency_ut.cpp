@@ -469,7 +469,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TieringConcurrency) {
         UNIT_ASSERT_VALUES_EQUAL(Generation(blocked.front()), 1);
         const auto& tac = Product(blocked.front());
         UNIT_ASSERT(tac.Params->Mode == NTable::TCompactionParams::EMode::TierAware);
-        UNIT_ASSERT(tac.Params->Tiering->AllowCooling);
+        UNIT_ASSERT(tac.Params->Tiering->ApplyTieringPolicy);
         auto afterTac = originalLevels;
         UNIT_ASSERT_VALUES_EQUAL(tac.Params->Context->Inputs.size(), 2);
         for (const auto& input : tac.Params->Context->Inputs) {
@@ -504,7 +504,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TieringConcurrency) {
         UNIT_ASSERT_VALUES_EQUAL(Generation(blocked.front()), 5);
         const auto& regular = Product(blocked.front());
         UNIT_ASSERT(regular.Params->Mode == NTable::TCompactionParams::EMode::Regular);
-        UNIT_ASSERT(!regular.Params->Tiering->AllowCooling);
+        UNIT_ASSERT(!regular.Params->Tiering->ApplyTieringPolicy);
         CheckAdjacentOutputs(regular, ColdTier);
         auto afterRegular = afterTac;
         UNIT_ASSERT_VALUES_EQUAL(regular.Params->Context->Inputs.size(), 2);

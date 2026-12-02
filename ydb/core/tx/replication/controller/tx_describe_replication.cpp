@@ -145,12 +145,11 @@ public:
         // Source statistics are optional: even a live proxy may never receive
         // a response from the source. Return the available results on timeout.
         constexpr auto timeout = TDuration::Seconds(5);
-        const auto deadline = NYdb::TDeadline::AfterDuration(timeout);
         Schedule(timeout, new TEvents::TEvWakeup());
         for (const auto& [id, target] : Targets) {
             if (const auto* topic = std::get_if<TTopicToDescribe>(&target)) {
                 Send(YdbProxy, new TEvYdbProxy::TEvDescribeConsumerRequest(topic->SrcPath, topic->Consumer,
-                    NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true).Deadline(deadline)), 0, id);
+                    NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true).Deadline(NYdb::TDeadline::AfterDuration(timeout))), 0, id);
             } else {
                 Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(std::get<TTableToDescribe>(target).SrcPath, {}), 0, id);
             }

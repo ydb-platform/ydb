@@ -51,8 +51,9 @@ The later recovery listing still supplies the records to the dirty map.
 `DoListPBuffers` snapshots all non-removed DBG slots, including appended hosts,
 and passes that host mask to [TRestoreRequestExecutor](../restore_request.cpp).
 The executor lists every selected host and reports success only after all have
-responded. Temporarily unavailable hosts remain in the mask and a listing error
-is returned as an error. The DBG aggregates PB metadata by vChunk through
+responded. Temporarily unavailable hosts remain in the mask. A host whose list
+fails is asked again with an exponential backoff from 100 ms to 10 s and no
+attempt limit, so a listing error never publishes a partial list. The DBG aggregates PB metadata by vChunk through
 `RestoreDBGPBuffers`. `TVChunk::UpdateDirtyMap` inserts each recovered record's
 original `(Generation, Lsn)`, range and host into the dirty map. Reads and
 writes wait for the vChunk's dirty-map readiness future.

@@ -2,9 +2,12 @@
 
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host_mask.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/backoff_delay_provider.h>
 #include <ydb/core/nbs/cloud/storage/core/protos/error.pb.h>
 
 #include <ydb/library/actors/core/actorsystem.h>
+
+#include <util/generic/vector.h>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
@@ -47,6 +50,8 @@ private:
         NThreading::NewPromise<TAggregatedListPBufferResponse>();
 
     std::unique_ptr<TAggregatedListPBufferResponse> Response;
+
+    TVector<TBackoffDelayProvider> ListRetryDelays;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

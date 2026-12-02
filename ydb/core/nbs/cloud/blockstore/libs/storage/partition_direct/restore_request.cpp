@@ -9,7 +9,18 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <util/datetime/base.h>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+constexpr TDuration MinListRetryDelay = TDuration::MilliSeconds(100);
+constexpr TDuration MaxListRetryDelay = TDuration::Seconds(10);
+
+}   // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -21,6 +32,9 @@ TRestoreRequestExecutor::TRestoreRequestExecutor(
     , DirectBlockGroup(std::move(directBlockGroup))
     , HostsToList(hostsToList)
     , Response(std::make_unique<TAggregatedListPBufferResponse>())
+    , ListRetryDelays(
+          MaxHostCount,
+          TBackoffDelayProvider(MinListRetryDelay, MaxListRetryDelay))
 {}
 
 TRestoreRequestExecutor::~TRestoreRequestExecutor()
@@ -67,8 +81,22 @@ void TRestoreRequestExecutor::OnResponse(
     TListPBufferResponse response)
 {
     if (HasError(response.Error)) {
-        // TODO(#55521): Retry failed lists; publish after all hosts succeed.
-        Reply(response.Error);
+        LOG_WARN(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "TRestoreRequestExecutor. List of host %u failed: %s",
+            static_cast<ui32>(hostIndex),
+            FormatError(response.Error).Quote().c_str());
+
+        // A failed list may hide a copy, so the host is asked again.
+        const TDuration delay =
+            ListRetryDelays[hostIndex].GetDelayAndIncrease();
+        DirectBlockGroup->Schedule(
+            delay,
+            [self = shared_from_this(), hostIndex]()
+            {
+                self->DoListPBuffers(hostIndex);   //
+            });
         return;
     }
 

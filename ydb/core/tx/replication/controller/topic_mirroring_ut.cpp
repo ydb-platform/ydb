@@ -6,6 +6,7 @@
 #include "topic_mirror.h"
 
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -669,6 +670,27 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
         test.WaitMirror(false);
         test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+    }
+
+    Y_UNIT_TEST(MissingPartitionConsumerStats) {
+        TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred, 2);
+        test.Start("localhost");
+        auto& env = test.Destination;
+        test.Wait([&] { return DescribeTopicLag(env, "/Root/replication", "/Root/topic").has_value(); },
+            "first consumer lag measurement");
+
+        auto& runtime = env.GetRuntime();
+        bool removed = false;
+        auto observer = runtime.AddObserver<TEvPersQueue::TEvStatusResponse>([&](auto& ev) {
+            for (auto& part : *ev->Get()->Record.MutablePartResult()) {
+                if (part.GetPartition() == 0 && part.HasLagsInfo()) {
+                    removed = true;
+                    part.ClearLagsInfo();
+                }
+            }
+        });
+        UNIT_ASSERT(!DescribeTopicLag(env, "/Root/replication", "/Root/topic"));
+        UNIT_ASSERT(removed);
     }
 
     Y_UNIT_TEST(PauseWhileConsumerLagIsPending) {

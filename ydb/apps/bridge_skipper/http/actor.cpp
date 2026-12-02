@@ -90,8 +90,7 @@ public:
         }
     }
 
-    std::optional<THttpResponse> Check(const NHttp::THttpIncomingRequest& request) const {
-        const NHttp::THeaders headers(request.Headers);
+    std::optional<THttpResponse> Check(const NHttp::THeaders& headers) const {
         if (headers.Headers.count("Host") != 1) {
             return Error(403, "HOST_NOT_ALLOWED");
         }
@@ -235,7 +234,8 @@ public:
 private:
     void Handle(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& event) {
         const auto& request = event->Get()->Request;
-        if (const auto error = RequestPolicy.Check(*request)) {
+        const NHttp::THeaders headers(request->Headers);
+        if (const auto error = RequestPolicy.Check(headers)) {
             Respond(NActors::TActivationContext::ActorSystem(), event->Sender, event->Cookie, request, *error);
             return;
         }
@@ -252,7 +252,6 @@ private:
         }
         const auto snapshot = Snapshots->Read();
         Y_ENSURE(snapshot, "HTTP request before the seed snapshot");
-        const NHttp::THeaders headers(request->Headers);
         const auto response = RouteHttpRequest(request->Method, request->URL, *snapshot,
             NActors::TActivationContext::Monotonic(), NActors::TActivationContext::Now(), headers.Get("X-Skipper-Database-Revision"));
         Respond(NActors::TActivationContext::ActorSystem(), event->Sender, event->Cookie, request, response);

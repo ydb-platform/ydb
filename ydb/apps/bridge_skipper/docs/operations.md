@@ -175,18 +175,20 @@ alternate.
 A two-pile takedown leaves no alternate; rejoining a pile does not count it as
 synchronized before YDB observes that transition.
 
-A review expires after 120 seconds. Execute freshly evaluates the inputs,
-consumes the plan even on refusal, persists pending and then hands off. Manual
-failover, switchover and take-offline first reread storage status and evaluate
-again when it settles. A concurrent execute refused with
-`409 DATABASE_RECHECK_IN_PROGRESS` neither consumes its plan nor records a
-receipt, so the same `request_id` can be retried. `202` acknowledges handoff
-only. Supporting evidence must meet TTL rules at evaluation and immediately
+A review expires after 120 seconds. Execute reevaluates the inputs. Manual
+failover, switchover and take-offline also reread storage status and reevaluate
+the plan when the response arrives. If a concurrent execute returns
+`409 DATABASE_RECHECK_IN_PROGRESS`, wait for the in-flight recheck to finish,
+then retry the identical request with the same `plan_id` and `request_id`.
+A refusal during plan validation consumes the plan. A successful execute consumes
+the plan and persists pending before handoff. `202` acknowledges handoff only.
+Supporting evidence must meet TTL rules at evaluation and immediately
 before SDK launch. The actor rechecks after
 persistence, and the SDK adapter rechecks after token reload. Local expiry
 returns `409 EVIDENCE_EXPIRED`, keeps pending and records no invocation. A pause
 after the final launch check or network delay can still outlast the evidence TTL.
-After `409`, read current state and review again. A timeout or
+For other `409` responses, read current state and obtain a new review before
+another attempt. A timeout or
 `504 COMMAND_OUTCOME_UNKNOWN` never means cancelled and must never trigger an
 automatic repost.
 
@@ -214,8 +216,10 @@ work already handed off or establish that a remote request cannot commit.
 POST bodies are JSON, limited to 64 KiB. There is no login or browser auth setup;
 anyone reaching the configured host/port can administer it. No CORS headers are
 emitted. GET/HEAD are read-only and every response uses `Cache-Control: no-store`.
-Generations and revisions are decimal strings; do not convert them through a
-JavaScript floating-point number.
+Keep generations and `mode_revision` as decimal strings to preserve their precision.
+Treat `snapshot_revision` and `database_revision` as opaque strings. When polling
+`/api/state`, send the full `database_revision` value from the last response in
+`X-Skipper-Database-Revision`.
 
 | Route | Contract |
 | --- | --- |

@@ -71,6 +71,7 @@ ydb/core/tx/datashard/ut_database_freeze DataShardDatabaseFreeze.FinalResolvedWa
 ydb/core/tx/replication/service/ut_worker Worker.WriterRestartAfterAppliedReplaysRelease
 ydb/core/tx/schemeshard/ut_stats TStoragePoolsStatsPersistence.DatabaseUsageAfterRestartDuringMoveWithShardIdxStats
 ydb/core/viewer/ut Viewer.ClusterBridgePileQueryMatrix
+ydb/core/viewer/ut Viewer.PutRecordViewer
 ydb/core/viewer/ut unittest.[*/*] chunk
 ydb/library/yql/providers/common/http_gateway/ut_large unittest.sole chunk
 ydb/library/yql/providers/generic/connector/tests/datasource/mysql py3test.sole chunk

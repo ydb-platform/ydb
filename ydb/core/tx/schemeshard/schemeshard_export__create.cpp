@@ -17,6 +17,7 @@
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/feature_flags.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
+#include <ydb/core/backup/common/index_metadata_scheme.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/ptr.h>
@@ -408,24 +409,19 @@ private:
 
             if (exportInfo.IncludeIndexData && path.Base()->IsTable()) {
                 for (const auto& [childName, childPathId] : path.Base()->GetChildren()) {
-                    TVector<TString> childParts;
-                    childParts.push_back(childName);
-
                     auto childPath = path.Child(childName);
                     if (childPath.IsDeleted() || !childPath.IsTableIndex()) {
                         continue;
                     }
-                    // An async index may lag behind the base table snapshot. Restore it by building
-                    // from the exported table data instead of exporting its impl table.
-                    if (childPath.IsTableIndex(NKikimrSchemeOp::EIndexTypeGlobalAsync)) {
+                    if (NBackup::RequiresIndexRebuild(Self->Indexes.at(childPathId)->Type)) {
                         continue;
                     }
                     for (const auto& [implTableName, implTablePathId] : childPath.Base()->GetChildren()) {
                         auto implTablePath = childPath.Child(implTableName);
-                        if (implTablePath.IsDeleted()) {
+                        if (implTablePath.IsDeleted() || NTableIndex::IsBuildImplTable(implTableName)) {
                             continue;
                         }
-                        const auto implTableRelPath = JoinPath(ChildPath(childParts, implTableName));
+                        const auto implTableRelPath = JoinPath({childName, implTableName});
                         indexItems.emplace_back(implTableRelPath, implTablePathId, childPath->PathType, itemIdx);
                     }
                 }

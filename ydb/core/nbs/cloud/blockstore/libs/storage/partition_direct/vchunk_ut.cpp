@@ -1745,6 +1745,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                 .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
                 .RequestId = 1,
                 .Range = ConvertRangeSafe<TBlockRange64>(range)});
+        RangeData = GenerateRandomString(BlockSize * range.Size());
         request->Sglist = MakeSgList();
         auto bundle = std::make_shared<TWriteRequestBundle>(
             Runtime->GetActorSystem(0),

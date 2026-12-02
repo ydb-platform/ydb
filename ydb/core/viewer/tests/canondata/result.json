@@ -5385,7 +5385,8 @@
                         "MaxTableColumnNameLength": "255",
                         "MaxTableColumns": "200",
                         "MaxTableIndices": "20",
-                        "MaxTableKeyColumns": "30"
+                        "MaxTableKeyColumns": "30",
+                        "MaxTiers": "36"
                     },
                     "SchemeShardId_Depricated": "72057594046678944",
                     "SecurityState": {
@@ -5615,7 +5616,8 @@
                         "MaxTableColumnNameLength": "255",
                         "MaxTableColumns": "200",
                         "MaxTableIndices": "20",
-                        "MaxTableKeyColumns": "30"
+                        "MaxTableKeyColumns": "30",
+                        "MaxTiers": "36"
                     },
                     "SchemeShardId_Depricated": "72057594046678944",
                     "SecurityState": {
@@ -5736,7 +5738,8 @@
                         "MaxTableColumnNameLength": "255",
                         "MaxTableColumns": "200",
                         "MaxTableIndices": "20",
-                        "MaxTableKeyColumns": "30"
+                        "MaxTableKeyColumns": "30",
+                        "MaxTiers": "36"
                     },
                     "SchemeShardId_Depricated": "72057594046678944",
                     "SecurityState": {
@@ -5877,7 +5880,8 @@
                         "MaxTableColumnNameLength": "255",
                         "MaxTableColumns": "200",
                         "MaxTableIndices": "20",
-                        "MaxTableKeyColumns": "30"
+                        "MaxTableKeyColumns": "30",
+                        "MaxTiers": "36"
                     },
                     "SchemeShardId_Depricated": "72057594046678944",
                     "SecurityState": {

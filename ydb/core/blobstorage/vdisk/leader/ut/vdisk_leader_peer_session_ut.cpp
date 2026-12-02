@@ -128,14 +128,16 @@ struct TPeerSessionFixture {
         UNIT_ASSERT(Runtime.DispatchEvents(options, WaitTimeout));
     }
 
-    void SendFromRemote(IEventBase* event, ui64 cookie, const TActorId& session = {}) {
+    void SendFromRemote(IEventBase* event, ui64 cookie, const TActorId& session = {},
+            const TActorId& sender = {}) {
         const TActorId replySession = session ? session : ActiveSession;
-        auto handle = std::make_unique<IEventHandle>(Peer, Target, event, 0, cookie);
+        const TActorId replySender = sender ? sender : Target;
+        auto handle = std::make_unique<IEventHandle>(Peer, replySender, event, 0, cookie);
         if (replySession) {
             const ui32 type = handle->Type;
             const ui32 flags = handle->Flags;
             auto buffer = handle->ReleaseChainBuffer();
-            handle = std::make_unique<IEventHandle>(replySession, type, flags, Peer, Target, std::move(buffer),
+            handle = std::make_unique<IEventHandle>(replySession, type, flags, Peer, replySender, std::move(buffer),
                 cookie, TScopeId::LocallyGenerated, NWilson::TTraceId());
         }
         Runtime.Send(handle.release());
@@ -162,13 +164,14 @@ struct TPeerSessionFixture {
     }
 
     void ReplyHello(const THelloRecord& hello, ui64 envelopeCookie,
-            const std::function<void(THelloResultRecord&)>& mutate = {}, const TActorId& session = {}) {
+            const std::function<void(THelloResultRecord&)>& mutate = {}, const TActorId& session = {},
+            const TActorId& sender = {}) {
         auto result = std::make_unique<TEvBlobStorage::TEvVDiskLeaderElectionHelloResult>();
         result->Record = MakeHelloResult(hello);
         if (mutate) {
             mutate(result->Record);
         }
-        SendFromRemote(result.release(), envelopeCookie, session);
+        SendFromRemote(result.release(), envelopeCookie, session, sender);
     }
 
     TEvBlobStorage::TEvVDiskLeaderElectionHello::TPtr PrepareHello() {
@@ -276,6 +279,20 @@ Y_UNIT_TEST(ExactGenerationHelloConnectsAndCarriesState) {
     UNIT_ASSERT_VALUES_EQUAL(message->Get()->Cookie, fixture.LastHello.GetCookie());
     UNIT_ASSERT_VALUES_EQUAL(message->Get()->Event->Type(),
         static_cast<ui32>(TEvBlobStorage::EvVDiskLeaderElectionStateReport));
+}
+
+Y_UNIT_TEST(ParticipantSenderOnTargetNodeCanCompleteHello) {
+    TPeerSessionFixture fixture;
+    auto hello = fixture.PrepareHello();
+    const auto participant = fixture.Runtime.AllocateEdgeActor();
+    UNIT_ASSERT(participant != fixture.Target);
+    UNIT_ASSERT_VALUES_EQUAL(participant.NodeId(), fixture.Target.NodeId());
+    fixture.ReplyHello(hello->Get()->Record, hello->Cookie, {}, {}, participant);
+    auto connected = fixture.Runtime.GrabEdgeEventRethrow<TEvVDiskLeaderVDiskConnected>(
+        fixture.Parent, WaitTimeout);
+    UNIT_ASSERT(connected);
+    UNIT_ASSERT_VALUES_EQUAL(connected->Get()->RunGuid, RemoteRunGuid);
+    UNIT_ASSERT_VALUES_EQUAL(connected->Get()->ConnectionCookie, hello->Get()->Record.GetCookie());
 }
 
 Y_UNIT_TEST(InvalidHelloResultsRetryWithoutConnecting) {

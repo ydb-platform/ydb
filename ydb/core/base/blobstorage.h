@@ -717,6 +717,7 @@ struct TEvBlobStorage {
         EvVDiskLeaderPeerSend,
         EvVDiskLeaderPeerUpdateState,
         EvVDiskLeaderPeerMessage,
+        EvVDiskLeaderUpdateState,
 
         EvEnd
     };

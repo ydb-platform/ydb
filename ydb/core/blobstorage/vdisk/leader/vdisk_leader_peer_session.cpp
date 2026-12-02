@@ -67,6 +67,12 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
             && ev->Cookie == ConnectionEpoch;
     }
 
+    template<typename T>
+    bool CheckLeaderReply(const TAutoPtr<TEventHandle<T>>& ev) const {
+        return ev->Sender.NodeId() == TargetActorId.NodeId() && ev->InterconnectSession == SessionId
+            && ev->Cookie == ConnectionEpoch;
+    }
+
     void SendToTarget(std::unique_ptr<IEventBase> event, const TActorContext& ctx) {
         const ui32 flags = IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_SMALL_MSG,
             IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession);
@@ -149,7 +155,7 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
         if (State != EState::HelloSent || ev->Cookie != ConnectionEpoch) {
             return;
         }
-        if (!CheckReply(ev)) {
+        if (!CheckLeaderReply(ev)) {
             ResetConnection(ctx);
             return;
         }
@@ -168,7 +174,7 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
         RemoteRunGuid = record.GetRunGuid();
         State = EState::Connected;
         ctx.Send(Parent, new TEvVDiskLeaderVDiskConnected(TargetVDiskId, RemoteRunGuid, ConnectionEpoch,
-            record.GetStateSeq(), record.GetState()));
+            record.GetStateSeq(), record.GetState(), ConnectionCookie));
     }
 
     void HandleReadyNotify(TEvBlobStorage::TEvVReadyNotify::TPtr& ev, const TActorContext& ctx) {
@@ -250,7 +256,7 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
 
     template<typename T>
     void HandlePeerMessage(TAutoPtr<TEventHandle<T>>& ev, const TActorContext& ctx) {
-        if (State != EState::Connected || !CheckReply(ev) || !ValidateRemoteRecord(ev->Get()->Record)) {
+        if (State != EState::Connected || !CheckLeaderReply(ev) || !ValidateRemoteRecord(ev->Get()->Record)) {
             return;
         }
         const auto& record = ev->Get()->Record;

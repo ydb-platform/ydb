@@ -11,6 +11,7 @@ using EVDiskStatus = NKikimrBlobStorage::EVDiskStatus;
 const TVDiskID SelfVDiskId(42, 7, 0, 0, 0);
 const TVDiskID PeerVDiskId(42, 7, 0, 1, 0);
 const TVDiskID OtherPeerVDiskId(42, 7, 0, 2, 0);
+constexpr ui64 TestConnectionCookie = 1000;
 
 TVDiskID MakeRemoteVDiskId(ui32 generation = 7) {
     return TVDiskID(42, generation, 1, 0, 0);
@@ -97,7 +98,7 @@ Y_UNIT_TEST(FinalQuorumLossThenRemovalClearsLeadershipAndStates) {
     TVDiskLeaderState state(SelfVDiskId);
     Elect(state);
     ChangeQuorum(state, 1, {SelfVDiskId, PeerVDiskId}, true);
-    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 1, 10, MakeState(EVDiskStatus::READY)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 1, 10, MakeState(EVDiskStatus::READY), TestConnectionCookie));
 
     ChangeQuorum(state, 2, {SelfVDiskId}, false);
     auto snapshot = state.GetSnapshot();
@@ -116,7 +117,7 @@ Y_UNIT_TEST(FinalQuorumLossThenRemovalClearsLeadershipAndStates) {
 
     Remove(state);
     ChangeQuorum(state, 3, {SelfVDiskId, PeerVDiskId}, true);
-    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 2, 20, MakeState(EVDiskStatus::READY)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 2, 20, MakeState(EVDiskStatus::READY), TestConnectionCookie));
     snapshot = state.GetSnapshot();
     UNIT_ASSERT(!snapshot->LeaderToken);
     UNIT_ASSERT_VALUES_EQUAL(snapshot->QuorumEpoch, 0u);
@@ -197,22 +198,22 @@ Y_UNIT_TEST(DuplicateAndStaleLeaderAndQuorumEventsAreIgnored) {
 
 Y_UNIT_TEST(VDiskStateCollectionIsLimitedToCurrentSelfLeadership) {
     TVDiskLeaderState state(SelfVDiskId);
-    state.Handle(TEvVDiskLeaderVDiskConnected(SelfVDiskId, 100, 1, 1, MakeState(EVDiskStatus::READY)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(SelfVDiskId, 100, 1, 1, MakeState(EVDiskStatus::READY), TestConnectionCookie));
     UNIT_ASSERT(state.GetSnapshot()->VDiskStates.empty());
 
     const TVDiskID remoteLeader = MakeRemoteVDiskId();
     Elect(state, remoteLeader, 3, 300);
-    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 1, 1, MakeState(EVDiskStatus::READY)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 1, 1, MakeState(EVDiskStatus::READY), TestConnectionCookie));
     state.Handle(TEvVDiskLeaderVDiskStateChanged(PeerVDiskId, 200, 1, 2, MakeState(EVDiskStatus::ERROR)));
     UNIT_ASSERT(state.GetSnapshot()->VDiskStates.empty());
 
     Remove(state, remoteLeader, 3, 300);
     Elect(state, SelfVDiskId, 4);
-    state.Handle(TEvVDiskLeaderVDiskConnected(SelfVDiskId, 100, 1, 1, MakeState(EVDiskStatus::READY)));
-    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 1, 1, MakeState(EVDiskStatus::REPLICATING)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(SelfVDiskId, 100, 1, 1, MakeState(EVDiskStatus::READY), TestConnectionCookie));
+    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 1, 1, MakeState(EVDiskStatus::REPLICATING), TestConnectionCookie));
     auto wrongGeneration = OtherPeerVDiskId;
     ++wrongGeneration.GroupGeneration;
-    state.Handle(TEvVDiskLeaderVDiskConnected(wrongGeneration, 300, 1, 1, MakeState(EVDiskStatus::READY)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(wrongGeneration, 300, 1, 1, MakeState(EVDiskStatus::READY), TestConnectionCookie));
 
     auto snapshot = state.GetSnapshot();
     UNIT_ASSERT_VALUES_EQUAL(snapshot->VDiskStates.size(), 2u);
@@ -229,7 +230,7 @@ Y_UNIT_TEST(VDiskStateCollectionIsLimitedToCurrentSelfLeadership) {
 Y_UNIT_TEST(ConnectionRunEpochAndStateSequenceFencing) {
     TVDiskLeaderState state(SelfVDiskId);
     Elect(state);
-    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 7, 10, MakeState(EVDiskStatus::READY)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 7, 10, MakeState(EVDiskStatus::READY), TestConnectionCookie));
 
     auto snapshot = state.GetSnapshot();
     auto record = snapshot->VDiskStates.at(TVDiskIdShort(PeerVDiskId));
@@ -239,7 +240,7 @@ Y_UNIT_TEST(ConnectionRunEpochAndStateSequenceFencing) {
     UNIT_ASSERT_VALUES_EQUAL(record.StateSeq, 10u);
     CheckState(record.State, EVDiskStatus::READY);
 
-    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 7, 99, MakeState(EVDiskStatus::ERROR)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 7, 99, MakeState(EVDiskStatus::ERROR), TestConnectionCookie));
     state.Handle(TEvVDiskLeaderVDiskStateChanged(PeerVDiskId, 200, 7, 11, MakeState(EVDiskStatus::REPLICATING)));
     state.Handle(TEvVDiskLeaderVDiskStateChanged(PeerVDiskId, 200, 7, 11, MakeState(EVDiskStatus::ERROR)));
     state.Handle(TEvVDiskLeaderVDiskStateChanged(PeerVDiskId, 200, 7, 10, MakeState(EVDiskStatus::ERROR)));
@@ -262,7 +263,7 @@ Y_UNIT_TEST(ConnectionRunEpochAndStateSequenceFencing) {
     UNIT_ASSERT_VALUES_EQUAL(record.StateSeq, 11u);
     CheckState(record.State, EVDiskStatus::REPLICATING);
 
-    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 300, 8, 1, MakeState(EVDiskStatus::ERROR)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 300, 8, 1, MakeState(EVDiskStatus::ERROR), TestConnectionCookie));
     state.Handle(TEvVDiskLeaderVDiskDisconnected(PeerVDiskId, 200, 7));
     state.Handle(TEvVDiskLeaderVDiskStateChanged(PeerVDiskId, 200, 7, 100, MakeState(EVDiskStatus::READY)));
     snapshot = state.GetSnapshot();
@@ -273,7 +274,7 @@ Y_UNIT_TEST(ConnectionRunEpochAndStateSequenceFencing) {
     UNIT_ASSERT_VALUES_EQUAL(record.StateSeq, 1u);
     CheckState(record.State, EVDiskStatus::ERROR);
 
-    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 7, 100, MakeState(EVDiskStatus::READY)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 7, 100, MakeState(EVDiskStatus::READY), TestConnectionCookie));
     snapshot = state.GetSnapshot();
     record = snapshot->VDiskStates.at(TVDiskIdShort(PeerVDiskId));
     UNIT_ASSERT_VALUES_EQUAL(record.RunGuid, 300u);
@@ -290,7 +291,7 @@ Y_UNIT_TEST(GenerationAdvanceClearsStateAndFencesOldGeneration) {
     TVDiskLeaderState state(SelfVDiskId);
     Elect(state);
     ChangeQuorum(state, 1, {SelfVDiskId, PeerVDiskId}, true);
-    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 1, 10, MakeState(EVDiskStatus::READY)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 1, 10, MakeState(EVDiskStatus::READY), TestConnectionCookie));
 
     state.AdvanceGeneration(nextSelf);
     auto snapshot = state.GetSnapshot();
@@ -301,9 +302,9 @@ Y_UNIT_TEST(GenerationAdvanceClearsStateAndFencesOldGeneration) {
     UNIT_ASSERT(snapshot->VDiskStates.empty());
 
     Elect(state, nextSelf, 1, 101);
-    state.Handle(TEvVDiskLeaderVDiskConnected(nextSelf, 101, 1, 1, MakeState(EVDiskStatus::READY)));
-    state.Handle(TEvVDiskLeaderVDiskConnected(nextPeer, 201, 1, 1, MakeState(EVDiskStatus::REPLICATING)));
-    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 2, 20, MakeState(EVDiskStatus::ERROR)));
+    state.Handle(TEvVDiskLeaderVDiskConnected(nextSelf, 101, 1, 1, MakeState(EVDiskStatus::READY), TestConnectionCookie));
+    state.Handle(TEvVDiskLeaderVDiskConnected(nextPeer, 201, 1, 1, MakeState(EVDiskStatus::REPLICATING), TestConnectionCookie));
+    state.Handle(TEvVDiskLeaderVDiskConnected(PeerVDiskId, 200, 2, 20, MakeState(EVDiskStatus::ERROR), TestConnectionCookie));
     state.Handle(TEvVDiskLeaderVDiskStateChanged(PeerVDiskId, 200, 2, 21, MakeState(EVDiskStatus::ERROR)));
 
     snapshot = state.GetSnapshot();

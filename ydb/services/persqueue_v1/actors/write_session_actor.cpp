@@ -1008,15 +1008,6 @@ void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
     InitSpan.End();
     InitSpan = {};
 
-<<<<<<< HEAD
-    YDB_LOG_INFO_CTX(ctx, "Session inited",
-        {"cookie", Cookie},
-        {"partition", Partition},
-        {"maxSeqNo", maxSeqNo},
-        {"sessionId", OwnerCookie});
-
-=======
->>>>>>> 59fc38c7c8d (split clients by balancers)
     if (!Request->Write(std::move(response))) {
         YDB_LOG_INFO_CTX(ctx, "Session v1 grpc write failed",
             {"cookie", Cookie},
@@ -1039,7 +1030,9 @@ void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
         return;
     }
 
-    LOG_I("Write session initialized",
+    YDB_LOG_INFO_CTX(ctx, "Write session initialized",
+        {"cookie", Cookie},
+        {"sessionId", OwnerCookie},
         {"accountName", FullConverter->GetAccount()},
         {"database", Request->GetDatabaseName().GetOrElse("/Root")},
         {"topicPath", FullConverter->GetPrimaryPath()},

@@ -10,6 +10,8 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/location.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CHOOSE_PROXY
 
 //TODO: add here bucket counter for speed - find out borders from grpc

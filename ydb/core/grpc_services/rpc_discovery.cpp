@@ -3,6 +3,7 @@
 #include "rpc_calls.h"
 #include "rpc_kqp_base.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/location.h>
 #include <ydb/core/discovery/discovery.h>
 
@@ -61,14 +62,6 @@ public:
             {"client_instance_id", Request->GetPeerMetaValues("x-client-instance-id").GetOrElse("undef")});
 
         // request endpoints
-<<<<<<< HEAD
-=======
-        const TString& database = Request->GetProtoRequest()->database();
-        const TString resolvedDatabase = AppData()->FeatureFlags.GetEnableRelativePaths()
-            ? PrependDomainIfNeeded(TString("/") + AppData()->DomainsInfo->GetDomain()->Name, database)
-            : database;
-        const auto& request = *Request->GetProtoRequest();
-        const bool longPolling = IsDiscoveryLongPollingEnabled();
         SplitClientsByBalancer = AppData()->FeatureFlags.GetEnableBalancerNodeSplit();
         if (SplitClientsByBalancer) {
             const auto& badBalancers = AppData()->PQConfig.GetBadBalancers();
@@ -77,19 +70,11 @@ public:
                 return balancer == authority;
             });
         }
-        // Request-specific filtering needs raw entries and cannot use the shared snapshot hash.
-        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty() && !SplitClientsByBalancer;
-        NDiscovery::TDiscoveryPoll poll;
-        if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
-            poll = {request.snapshot_hash(), Request->SslServer()};
-            Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
-                system->Send(self, new TEvents::TEvPoisonPill);
-            });
-        }
->>>>>>> 59fc38c7c8d (split clients by balancers)
+        // Request-specific filtering needs raw entries instead of the shared serialized response.
+        const bool unfiltered = Request->GetEndpointId().empty()
+            && Request->GetProtoRequest()->Getservice().empty() && !SplitClientsByBalancer;
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
-            database, Request->GetEndpointId().empty() && Request->GetProtoRequest()->Getservice().empty(),
-            SelfId(), CacheId));
+            database, unfiltered, SelfId(), CacheId));
 
         // request self node info
         Send(GetNameserviceActorId(), new TEvInterconnect::TEvGetNode(SelfId().NodeId()));

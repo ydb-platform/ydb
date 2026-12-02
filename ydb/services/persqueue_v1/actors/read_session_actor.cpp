@@ -1254,7 +1254,8 @@ bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& c
     }
 
     for (const auto& [_, topic] : Topics) {
-        LOG_I("Read session initialized",
+        YDB_LOG_INFO_CTX(ctx, "Read session initialized",
+            {"PQLOGPREFIX", PQ_LOG_PREFIX},
             {"accountName", topic->FullConverter->GetAccount()},
             {"database", Request->GetDatabaseName().GetOrElse(TString())},
             {"topicPath", topic->FullConverter->GetPrimaryPath()},

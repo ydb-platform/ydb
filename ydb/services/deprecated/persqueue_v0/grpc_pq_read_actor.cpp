@@ -893,7 +893,7 @@ void TReadSessionActor::RegisterSessions(const TActorContext& ctx) {
         NumPartitionsFromTopic[topic] = 0;
 
         YDB_LOG_INFO_CTX(ctx, "Read session initialized",
-            {PQ_LOG_PREFIX},
+            {"PQLOGPREFIX", PQ_LOG_PREFIX},
             {"accountName", t.second->FullConverter->GetAccount()},
             {"database", Database},
             {"topicPath", t.second->FullConverter->GetPrimaryPath()},

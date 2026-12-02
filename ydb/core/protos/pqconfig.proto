@@ -234,7 +234,6 @@ message TPQConfig {
 
     optional TCloudEventsConfig CloudEventsConfig = 61;
     optional uint64 MinOffset = 63;
-<<<<<<< HEAD
 
     // DC and federation account written into a CDC topic when topics are not first-class citizens.
     // Both must be set; SchemeShard rejects CDC creation when this block or either value is missing.
@@ -244,10 +243,7 @@ message TPQConfig {
     }
     optional TCdcAttributes CdcAttributes = 64;
     repeated string ClientIdsAllowCommitWhenTopicMutateDisabled = 65;
-=======
-    optional uint64 WriteSessionsInitRps = 66 [default = 1000];
     repeated string BadBalancers = 67;
->>>>>>> 59fc38c7c8d (split clients by balancers)
 }
 
 message TChannelProfile {

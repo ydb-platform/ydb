@@ -35,6 +35,8 @@
 #include <util/string/escape.h>
 #include <util/generic/overloaded.h>
 
+#include <memory>
+
 // FIXME: this check is obsolete; TEvVGet message generators check expected reply size by their own
 #ifndef BS_EVVGET_SIZE_VERIFY
 #define BS_EVVGET_SIZE_VERIFY 0
@@ -45,6 +47,8 @@
 #endif
 
 namespace NKikimr {
+
+    struct TVDiskLeaderStateSnapshot;
 
     namespace NBackpressure {
 
@@ -3376,6 +3380,7 @@ namespace NKikimr {
             TEvBlobStorage::EvGetSkeletonStateResult> {
     public:
         TActorId ChunkKeeperActorId;
+        std::shared_ptr<const TVDiskLeaderStateSnapshot> LeaderState;
 
         TEvGetSkeletonStateResult(TActorId chunkKeeperActorId);
     };

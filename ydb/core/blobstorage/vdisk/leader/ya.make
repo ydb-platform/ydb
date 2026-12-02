@@ -5,6 +5,7 @@ SRCS(
     vdisk_leader_peer_session.cpp
     vdisk_leader_peer_session.h
     vdisk_leader_quorum.h
+    vdisk_leader_state.h
 )
 
 PEERDIR(

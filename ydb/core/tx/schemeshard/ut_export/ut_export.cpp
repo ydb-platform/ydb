@@ -2606,6 +2606,51 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
     Y_UNIT_TEST(CancelledExportCleanupDuringMetadataUpload) { ExportMetadataCleanup(true); }
     Y_UNIT_TEST(CancelledExportCleanupAfterMetadataUploadFailure) { ExportMetadataCleanup(false); }
 
+    Y_UNIT_TEST_TWIN(ExportCleanupStopsOnNonEmptyDirectory, CancelManually) {
+        using namespace NKikimr::NWrappers::NExternalStorage;
+        Env();
+        Runtime().UpdateCurrentTime(TInstant::Now());
+        TBlockEvents<TEvPutObjectRequest> markers(Runtime(), [](auto& ev) {
+            return TString(ev->Get()->Request.GetKey()).EndsWith("data_complete.json");
+        });
+        const ui64 exportId = StartCompletionMarkerExport();
+        Runtime().WaitFor("table marker upload", [&] { return !markers.empty(); });
+        const TString exportPath = "/MyRoot/export-" + ToString(exportId);
+        TestMkDir(Runtime(), 102, exportPath, "Keep");
+        Env().TestWaitNotification(Runtime(), 102);
+
+        ui32 dropAttempts = 0;
+        auto observer = Runtime().AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            if (ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpRmDir) {
+                UNIT_ASSERT_VALUES_EQUAL(++dropAttempts, 1u);
+            }
+        });
+        if (CancelManually) {
+            TestCancelExport(Runtime(), 103, "/MyRoot", exportId);
+        }
+        markers.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        UNIT_ASSERT_VALUES_EQUAL(dropAttempts, 1u);
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        const auto entry = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED).GetResponse().GetEntry();
+        UNIT_ASSERT(entry.HasEndTime());
+        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
+        if (CancelManually) {
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetIssues(0).message(), "Cancelled manually");
+        } else {
+            UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "path has children");
+        }
+        TestDescribeResult(DescribePath(Runtime(), exportPath + "/Keep"), {NLs::PathExist});
+
+        observer.Remove();
+        TestRmDir(Runtime(), 104, exportPath, "Keep");
+        Env().TestWaitNotification(Runtime(), 104);
+        TestForgetExport(Runtime(), 105, "/MyRoot", exportId);
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        TestDescribeResult(DescribePath(Runtime(), exportPath), {NLs::PathNotExist});
+    }
+
     Y_UNIT_TEST(CancelledExportWithoutCreatedDirectory) {
         Env();
         TestMkDir(Runtime(), 99, "/MyRoot", "export-101");

@@ -1274,12 +1274,13 @@ private:
     }
 
     void EndExport(TExportInfo::TPtr exportInfo, EState finalState, NIceDb::TNiceDb& db) {
-        const bool wasAutoDropping = exportInfo->IsAutoDropping();
+        const bool forgetting = exportInfo->IsDropping();
+        const bool allowAutoDropping = !forgetting && !exportInfo->IsAutoDropping();
         exportInfo->State = finalState;
         exportInfo->EndTime = TAppData::TimeProvider->Now();
 
-        PersistExportStateAndNotify(exportInfo, db, !wasAutoDropping);
-        if (exportInfo->IsFinished()) {
+        PersistExportStateAndNotify(exportInfo, db, allowAutoDropping);
+        if (!forgetting && exportInfo->IsFinished()) {
             AuditLogExportEnd(*exportInfo, Self);
         }
     }
@@ -1447,6 +1448,16 @@ private:
 
                         return;
                     }
+                } else {
+                    YDB_LOG_WARN("TExport::TTxProgress: cleanup failed",
+                        {"id", id},
+                        {"txId", record.GetTxId()},
+                        {"reason", record.GetReason()},
+                    );
+                    if (exportInfo->Issue.empty()) {
+                        exportInfo->Issue = record.GetReason();
+                    }
+                    return EndExport(exportInfo, EState::Cancelled, db);
                 }
                 break;
 

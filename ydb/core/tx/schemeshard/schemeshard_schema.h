@@ -1940,7 +1940,7 @@ struct Schema : NIceDb::Schema {
         struct TraceIds: Column<12, NScheme::NTypeIds::Bool> {};
         struct Compression: Column<13, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamCompression; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamCompressionNone; };
         struct CompressionLevel: Column<14, NScheme::NTypeIds::Int32> {};
-        struct HeartbeatMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamHeartbeatMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect; };
+        struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
         using TColumns = TableColumns<
@@ -1958,7 +1958,7 @@ struct Schema : NIceDb::Schema {
             TraceIds,
             Compression,
             CompressionLevel,
-            HeartbeatMode
+            PartitioningMode
         >;
     };
 
@@ -1977,7 +1977,7 @@ struct Schema : NIceDb::Schema {
         struct TraceIds: Column<12, NScheme::NTypeIds::Bool> {};
         struct Compression: Column<13, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamCompression; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamCompressionNone; };
         struct CompressionLevel: Column<14, NScheme::NTypeIds::Int32> {};
-        struct HeartbeatMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamHeartbeatMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect; };
+        struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
         using TColumns = TableColumns<
@@ -1995,7 +1995,7 @@ struct Schema : NIceDb::Schema {
             TraceIds,
             Compression,
             CompressionLevel,
-            HeartbeatMode
+            PartitioningMode
         >;
     };
 

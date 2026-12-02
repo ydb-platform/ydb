@@ -45,6 +45,7 @@ SRCS(
     partition_split_merge_transitions.cpp
     private_events.cpp
     replication.cpp
+    schema_sync.cpp
     resource_id_resolver.cpp
     dst_schema_changer.cpp
     secret_resolver.cpp
@@ -94,6 +95,7 @@ RECURSE_FOR_TESTS(
     ut_dst_creator
     ut_replication
     ut_schema_change
+    ut_schema_sync
     ut_stream_creator
     ut_target_discoverer
     ut_worker_lifecycle

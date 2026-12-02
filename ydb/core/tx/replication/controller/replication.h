@@ -1,5 +1,6 @@
 #pragma once
 
+#include "schema_sync.h"
 #include "sys_params.h"
 
 #include <ydb/core/base/defs.h>
@@ -191,6 +192,9 @@ public:
 
     void SetNextTargetId(ui64 value);
     ui64 GetNextTargetId() const;
+
+    TSchemaSyncState& GetSchemaSync();
+    const TSchemaSyncState& GetSchemaSync() const;
 
     bool IsCredentialsReady() const;
     void UpdateSecret(const TString& secretValue);

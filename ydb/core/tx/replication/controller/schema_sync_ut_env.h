@@ -1,0 +1,156 @@
+#pragma once
+
+#include "public_events.h"
+
+#include <ydb/core/base/statestorage.h>
+#include <ydb/core/base/tablet.h>
+#include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/testlib/tx_helpers.h>
+#include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/library/mkql_proto/protos/minikql.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <optional>
+
+namespace NKikimr::NReplication::NController {
+
+// Two clusters; replication /Root/src -> /Root/dst created by ModifyScheme with SchemaSync in the config.
+class TSchemaSyncEnv {
+public:
+    using TEnv = NReplication::NTestHelpers::TEnv<>;
+    using TFeatureFlags = NReplication::NTestHelpers::TFeatureFlags;
+
+    static constexpr const char* ReplicationPath = "/Root/replication";
+
+    static TFeatureFlags DefaultFlags() {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(true);
+        return flags;
+    }
+
+    explicit TSchemaSyncEnv(bool schemaSync = true, const TFeatureFlags& flags = DefaultFlags())
+        : Source(flags)
+        , Destination(flags)
+    {
+        Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+        });
+        CreateReplication(schemaSync);
+        ControllerId = Destination.GetDescription(ReplicationPath)
+            .GetPathDescription().GetReplicationDescription().GetControllerId();
+        UNIT_ASSERT(ControllerId);
+        ReplicationPathId = Destination.GetPathId(ReplicationPath);
+        if (schemaSync) {
+            UNIT_ASSERT(Describe().GetSchemaSync().GetEnabled());
+        }
+    }
+
+    static NKikimrReplication::TReplicationConfig MakeConfig(const TString& endpoint, bool schemaSync) {
+        NKikimrReplication::TReplicationConfig config;
+        auto& params = *config.MutableSrcConnectionParams();
+        params.SetEndpoint(endpoint);
+        params.SetDatabase("/Root");
+        params.MutableOAuthToken()->SetToken("root@builtin");
+        config.MutableConsistencySettings()->MutableRow();
+        auto& target = *config.MutableSpecific()->AddTargets();
+        target.SetSrcPath("/Root/src");
+        target.SetDstPath("/Root/dst");
+        if (schemaSync) {
+            config.MutableSchemaSync()->SetEnabled(true);
+        }
+        return config;
+    }
+
+    void Exec(TEnv& env, const TString& query) {
+        NYdb::NTable::TTableClient client(env.GetDriver());
+        auto session = env.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        const auto result = env.RunCall([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    NKikimrReplication::TEvDescribeReplicationResult Describe() {
+        auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+        ReplicationPathId.ToProto(request->Record.MutablePathId());
+        auto result = Destination.Send<TEvController::TEvDescribeReplicationResult>(ControllerId, std::move(request));
+        const auto& record = result->Get()->Record;
+        UNIT_ASSERT_C(record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS,
+            record.ShortDebugString());
+        return record;
+    }
+
+    // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
+    void RebootController() {
+        auto& runtime = Destination.GetRuntime();
+        const auto generation = Generation();
+        ForwardToTablet(runtime, ControllerId, Destination.GetSender(), new TEvents::TEvPoisonPill());
+        for (int i = 0; i < 300 && Generation() <= generation; ++i) {
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT_GT(Generation(), generation);
+        InvalidateTabletResolverCache(runtime, ControllerId);
+    }
+
+    // Runs a MiniKQL program against the controller's local database.
+    NKikimrMiniKQL::TResult LocalQuery(const TString& program) {
+        NKikimrMiniKQL::TResult result;
+        const auto status = NKikimr::LocalQuery(Destination.GetRuntime(), ControllerId, program, result);
+        UNIT_ASSERT_VALUES_EQUAL(status, NKikimrProto::OK);
+        return result;
+    }
+
+    ui64 GetReplicationId() {
+        const auto result = LocalQuery(R"((
+            (let range '('('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'Replications range '('Id) '()))))
+        ))");
+        const auto& list = result.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(list.ListSize(), 1);
+        return list.GetList(0).GetStruct(0).GetOptional().GetUint64();
+    }
+
+private:
+    void CreateReplication(bool schemaSync) {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
+        const ui64 txId = 281474976715000;
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateReplication);
+        tx.SetWorkingDir("/Root");
+        auto& desc = *tx.MutableReplication();
+        desc.SetName("replication");
+        *desc.MutableConfig() = MakeConfig(Source.GetEndpoint(), schemaSync);
+
+        auto& runtime = Destination.GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, schemeShard, edge, request.Release());
+        auto result = runtime.GrabEdgeEvent<TEvSchemeShard::TEvModifySchemeTransactionResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            result->Get()->Record.ShortDebugString());
+
+        ForwardToTablet(runtime, schemeShard, edge, new TEvSchemeShard::TEvNotifyTxCompletion(txId));
+        runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionResult>(edge);
+    }
+
+    ui32 Generation() {
+        auto& runtime = Destination.GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvLookup(ControllerId, 0)));
+        const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge);
+        return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
+    }
+
+public:
+    TEnv Source;
+    TEnv Destination;
+    ui64 ControllerId = 0;
+    TPathId ReplicationPathId;
+};
+
+}

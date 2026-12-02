@@ -395,6 +395,7 @@ private:
     TActorId TargetDiscoverer;
     ui64 TargetDiscovererRevision = 0;
     bool TargetDiscoveryComplete = false;
+    TSchemaSyncState SchemaSync;
 
 }; // TImpl
 
@@ -561,6 +562,14 @@ void TReplication::SetNextTargetId(ui64 value) {
 
 ui64 TReplication::GetNextTargetId() const {
     return Impl->NextTargetId;
+}
+
+TSchemaSyncState& TReplication::GetSchemaSync() {
+    return Impl->SchemaSync;
+}
+
+const TSchemaSyncState& TReplication::GetSchemaSync() const {
+    return Impl->SchemaSync;
 }
 
 bool TReplication::IsCredentialsReady() const {

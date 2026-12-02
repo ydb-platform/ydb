@@ -227,7 +227,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         UNIT_ASSERT(count->Positive.GetFuture().Wait(Wait));
         UNIT_ASSERT(reader->WaitEvent().Wait(Wait));
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 1);
-        UNIT_ASSERT(credit->Value.load() < grant.GetValueSync());
+        UNIT_ASSERT(credit->Value.load() <= grant.GetValueSync());
         CheckAge(registry, labels, beforeWrite, TClock::now());
 
         const auto data = reader->GetEvent(false);

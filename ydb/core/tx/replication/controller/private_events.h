@@ -52,6 +52,7 @@ struct TEvPrivate {
         EvExpireWorkerLag,
         EvRetryCommit,
         EvSchemaRoundResult,
+        EvRunSchemaSyncRound,
 
         EvEnd,
     };
@@ -292,6 +293,13 @@ struct TEvPrivate {
         TString ToString() const override;
     };
 
+    struct TEvRunSchemaSyncRound: public TEventLocal<TEvRunSchemaSyncRound, EvRunSchemaSyncRound> {
+        const ui64 ReplicationId;
+
+        explicit TEvRunSchemaSyncRound(ui64 rid);
+        TString ToString() const override;
+    };
+
     struct TEvRemoveWorker: public TEventLocal<TEvRemoveWorker, EvRemoveWorker> {
         const TWorkerId Id;
 
@@ -377,6 +385,7 @@ struct TEvPrivate {
         TVector<TString> NotReplicated;
         std::optional<ui64> Version;
         bool Walked = true;
+        bool RootNotDirectory = false;
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);

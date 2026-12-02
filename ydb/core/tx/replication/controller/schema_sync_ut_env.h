@@ -2,6 +2,9 @@
 
 #include "public_events.h"
 
+#include <ydb/core/tx/replication/service/service.h>
+#include <ydb/public/lib/yson_value/ydb_yson_value.h>
+
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -26,6 +29,8 @@ public:
     using TFeatureFlags = NReplication::NTestHelpers::TFeatureFlags;
 
     static constexpr const char* ReplicationPath = "/Root/replication";
+    // Rounds against it fail only after the request timeout and change nothing but the round issue.
+    static constexpr const char* UnreachableEndpoint = "localhost:1";
 
     static TFeatureFlags DefaultFlags() {
         TFeatureFlags flags;
@@ -34,24 +39,78 @@ public:
         return flags;
     }
 
-    explicit TSchemaSyncEnv(bool schemaSync = true, const TFeatureFlags& flags = DefaultFlags())
+    explicit TSchemaSyncEnv(bool schemaSync = true, const TFeatureFlags& flags = DefaultFlags(),
+            const TVector<TString>& sourceSetup = {}, const TString& srcRoot = "/Root/src",
+            const TString& endpointOverride = {})
         : Source(flags)
         , Destination(flags)
     {
         Source.RunCall([&] {
             UNIT_ASSERT_VALUES_EQUAL(Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
         });
-        CreateReplication(schemaSync);
+        for (const auto& query : sourceSetup) {
+            Exec(Source, query);
+        }
+        auto& runtime = Destination.GetRuntime();
+        runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(1);
+        const auto service = runtime.Register(CreateReplicationService());
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
+        CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : Source.GetEndpoint());
         ControllerId = Destination.GetDescription(ReplicationPath)
             .GetPathDescription().GetReplicationDescription().GetControllerId();
         UNIT_ASSERT(ControllerId);
         ReplicationPathId = Destination.GetPathId(ReplicationPath);
-        if (schemaSync) {
+        if (schemaSync && srcRoot == "/Root/src") {
             UNIT_ASSERT(Describe().GetSchemaSync().GetEnabled());
         }
     }
 
-    static NKikimrReplication::TReplicationConfig MakeConfig(const TString& endpoint, bool schemaSync) {
+    template <typename TPredicate>
+    void WaitFor(TPredicate&& predicate, TStringBuf description, TDuration timeout = TDuration::Seconds(60)) {
+        const auto deadline = TInstant::Now() + timeout;
+        while (!predicate()) {
+            UNIT_ASSERT_C(TInstant::Now() < deadline, "Timed out waiting for " << description);
+            Sleep(TDuration::MilliSeconds(100));
+        }
+    }
+
+    TString Read(TEnv& env, const TString& table) {
+        NYdb::NTable::TTableClient client(env.GetDriver());
+        auto session = env.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        const auto result = env.RunCall([&] {
+            return session.ExecuteDataQuery(TStringBuilder() << "SELECT * FROM `" << table << "` ORDER BY key;",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        });
+        if (!result.IsSuccess()) {
+            return TStringBuilder() << "error: " << result.GetIssues().ToOneLineString();
+        }
+        return NYdb::FormatResultSetYson(result.GetResultSet(0));
+    }
+
+    void ExecData(TEnv& env, const TString& query) {
+        NYdb::NTable::TTableClient client(env.GetDriver());
+        auto session = env.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        const auto result = env.RunCall([&] {
+            return session.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    // Waits for a round that started after now to complete.
+    NKikimrReplication::TEvDescribeReplicationResult WaitRound() {
+        const auto since = TInstant::Now();
+        NKikimrReplication::TEvDescribeReplicationResult result;
+        WaitFor([&] {
+            result = Describe();
+            const auto& state = result.GetSchemaSync();
+            return state.HasLastRoundTime()
+                && TInstant::Seconds(state.GetLastRoundTime().seconds()) + TDuration::MicroSeconds(state.GetLastRoundTime().nanos() / 1000) > since;
+        }, "schema sync round");
+        return result;
+    }
+
+    static NKikimrReplication::TReplicationConfig MakeConfig(const TString& endpoint, bool schemaSync,
+            const TString& srcRoot = "/Root/src") {
         NKikimrReplication::TReplicationConfig config;
         auto& params = *config.MutableSrcConnectionParams();
         params.SetEndpoint(endpoint);
@@ -59,7 +118,7 @@ public:
         params.MutableOAuthToken()->SetToken("root@builtin");
         config.MutableConsistencySettings()->MutableRow();
         auto& target = *config.MutableSpecific()->AddTargets();
-        target.SetSrcPath("/Root/src");
+        target.SetSrcPath(srcRoot);
         target.SetDstPath("/Root/dst");
         if (schemaSync) {
             config.MutableSchemaSync()->SetEnabled(true);
@@ -115,7 +174,7 @@ public:
     }
 
 private:
-    void CreateReplication(bool schemaSync) {
+    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
         const ui64 txId = 281474976715000;
@@ -125,7 +184,7 @@ private:
         tx.SetWorkingDir("/Root");
         auto& desc = *tx.MutableReplication();
         desc.SetName("replication");
-        *desc.MutableConfig() = MakeConfig(Source.GetEndpoint(), schemaSync);
+        *desc.MutableConfig() = MakeConfig(endpoint, schemaSync, srcRoot);
 
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();

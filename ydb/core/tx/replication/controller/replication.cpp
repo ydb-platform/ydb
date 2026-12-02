@@ -1,6 +1,7 @@
 #include "lag_provider.h"
 #include "private_events.h"
 #include "replication.h"
+#include "schema_poller.h"
 #include "resource_id_resolver.h"
 #include "secret_resolver.h"
 #include "target_discoverer.h"
@@ -9,6 +10,7 @@
 #include "target_transfer.h"
 #include "util.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -111,6 +113,43 @@ class TReplication::TImpl: public TLagProvider {
             default:
                 return ErrorState(TStringBuilder() << "Unexpected targets: " << Config.GetTargetCase());
         }
+    }
+
+    TDuration SchemaPollInterval() const {
+        return TDuration::Seconds(Max<ui32>(1, AppData()->ReplicationConfig.GetSchemaSyncPollIntervalSeconds()));
+    }
+
+    void ProgressSchemaSync(const TActorContext& ctx) {
+        if (SchemaPoller || !YdbProxy || DesiredState == EState::Done) {
+            return;
+        }
+        if (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused)) {
+            return;
+        }
+
+        const auto now = ctx.Now();
+        if (!SchemaRoundRequested && now < NextSchemaRound) {
+            if (!SchemaRoundScheduled) {
+                SchemaRoundScheduled = true;
+                ctx.Schedule(NextSchemaRound - now, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId));
+            }
+            return;
+        }
+
+        TSchemaRoundRequest request;
+        for (const auto& target : Config.GetSpecific().GetTargets()) {
+            request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
+        }
+        for (const auto& [_, object] : SchemaSync.Objects) {
+            if (object.State == ESchemaObjectState::Active) {
+                request.Known.push_back({object.SrcPath, object.SrcIdentity});
+            }
+        }
+        request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
+
+        SchemaRoundRequested = false;
+        SchemaPollerRevision = CredentialsRevision;
+        SchemaPoller = ctx.Register(CreateSchemaPoller(ctx.SelfID, ReplicationId, ++SchemaRoundId, YdbProxy, std::move(request)));
     }
 
     void ProgressTargets(const TActorContext& ctx) {
@@ -247,6 +286,11 @@ public:
         switch (State) {
         case EState::Ready:
         case EState::Paused:
+            if (IsSchemaSync(Config)) {
+                // The catalog is the only source of targets: the discoverer never runs.
+                ProgressSchemaSync(ctx);
+                return ProgressTargets(ctx);
+            }
             if (!Targets) {
                 return DiscoverTargets(ctx);
             } else {
@@ -270,7 +314,7 @@ public:
             target->Shutdown(ctx);
         }
 
-        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &YdbProxy}) {
+        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &SchemaPoller, &YdbProxy}) {
             if (auto actorId = std::exchange(*x, {})) {
                 ctx.Send(actorId, new TEvents::TEvPoison());
             }
@@ -338,7 +382,7 @@ public:
         ++CredentialsRevision;
         TargetDiscoveryComplete = false;
         StopTargetDescribers(ctx);
-        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &YdbProxy}) {
+        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &SchemaPoller, &YdbProxy}) {
             if (auto actorId = std::exchange(*x, {})) {
                 ctx.Send(actorId, new TEvents::TEvPoison());
             }
@@ -396,6 +440,12 @@ private:
     ui64 TargetDiscovererRevision = 0;
     bool TargetDiscoveryComplete = false;
     TSchemaSyncState SchemaSync;
+    TActorId SchemaPoller;
+    ui64 SchemaPollerRevision = 0;
+    ui64 SchemaRoundId = 0;
+    TInstant NextSchemaRound;
+    bool SchemaRoundScheduled = false;
+    bool SchemaRoundRequested = false;
 
 }; // TImpl
 
@@ -663,6 +713,29 @@ void TReplication::UpdateResourceId(const TString& value) {
     default:
         Y_ABORT("unreachable");
     }
+}
+
+bool TReplication::IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId) const {
+    return actorId && actorId == Impl->SchemaPoller && roundId == Impl->SchemaRoundId
+        && Impl->SchemaPollerRevision == Impl->CredentialsRevision;
+}
+
+void TReplication::FinishSchemaRound(TInstant now, bool success) {
+    Impl->SchemaPoller = {};
+    const auto interval = Impl->SchemaPollInterval();
+    Impl->NextSchemaRound = now + (success ? interval : Min(interval, TDuration::Seconds(10)));
+}
+
+void TReplication::RequestSchemaRound() {
+    Impl->SchemaRoundRequested = true;
+}
+
+void TReplication::OnSchemaRoundTimer() {
+    Impl->SchemaRoundScheduled = false;
+}
+
+void TReplication::DisableSchemaSync() {
+    Impl->Config.MutableSchemaSync()->SetEnabled(false);
 }
 
 void TReplication::SetDropOp(const TActorId& sender, const std::pair<ui64, ui32>& opId) {

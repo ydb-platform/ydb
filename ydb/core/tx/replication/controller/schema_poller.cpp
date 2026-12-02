@@ -141,6 +141,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 ListDirectory(req->SrcPath);
                 return MaybeDone();
             default:
+                RootNotDirectory = true;
                 return Fail(TStringBuilder() << "Root " << req->SrcPath << " is not a directory");
             }
         }
@@ -309,7 +310,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         YDB_LOG_WARN("Schema round failed",
             {"roundId", RoundId},
             {"error", error});
-        Send(Parent, new TResult(ReplicationId, RoundId, error));
+        auto result = MakeHolder<TResult>(ReplicationId, RoundId, error);
+        result->RootNotDirectory = RootNotDirectory;
+        Send(Parent, result.Release());
         PassAway();
     }
 
@@ -381,6 +384,7 @@ private:
     THashSet<TString> SeenTables;
     THashSet<size_t> VanishedTables;
     bool Checking = false;
+    bool RootNotDirectory = false;
     THolder<TResult> Result;
 
 }; // TSchemaPoller

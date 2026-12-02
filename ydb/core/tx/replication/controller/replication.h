@@ -207,6 +207,13 @@ public:
 
     bool CheckAlterDone() const;
 
+    // Schema sync rounds: one poller at a time, started by Progress when due.
+    bool IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId) const;
+    void FinishSchemaRound(TInstant now, bool success);
+    void RequestSchemaRound();
+    void OnSchemaRoundTimer();
+    void DisableSchemaSync();
+
     void SetDropOp(const TActorId& sender, const std::pair<ui64, ui32>& opId);
     const std::optional<TDropOp>& GetDropOp() const;
 

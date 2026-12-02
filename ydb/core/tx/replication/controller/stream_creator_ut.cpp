@@ -82,6 +82,29 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             "/Root/Topic");
     }
 
+    Y_UNIT_TEST(RowResolvedTimestampsOnlyForIndexBuildTarget) {
+        const auto check = [](const NKikimrReplication::TReplicationConfig& config,
+                std::optional<TDuration> plain, std::optional<TDuration> indexBuild) {
+            TReplication replication(1, TPathId(1, 1), config, "/Root");
+            const auto tableId = replication.AddTarget(TReplication::ETargetKind::Table,
+                std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"));
+            const auto indexId = replication.AddTarget(TReplication::ETargetKind::IndexTable,
+                std::make_shared<TTargetIndexTable::TIndexTableConfig>(
+                    "/Root/Table/Index", "/Root/Replica/Index/indexImplTable", false));
+            replication.FindTarget(indexId)->SetIndexBuild(true);
+            UNIT_ASSERT_EQUAL(GetStreamResolvedTimestamps(replication, *replication.FindTarget(tableId)), plain);
+            UNIT_ASSERT_EQUAL(GetStreamResolvedTimestamps(replication, *replication.FindTarget(indexId)), indexBuild);
+        };
+
+        NKikimrReplication::TReplicationConfig row;
+        row.MutableConsistencySettings()->MutableRow();
+        check(row, std::nullopt, TDuration::Seconds(1));
+
+        NKikimrReplication::TReplicationConfig global;
+        global.MutableConsistencySettings()->MutableGlobal()->SetCommitIntervalMilliSeconds(10000);
+        check(global, TDuration::Seconds(10), TDuration::Seconds(10));
+    }
+
     enum class EBootstrapStage {
         Changefeed,
         Consumer,

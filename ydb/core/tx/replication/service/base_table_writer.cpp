@@ -576,7 +576,6 @@ class TLocalTableWriter
                 } else {
                     versionsWithoutTxId.insert(version);
                     PendingTxId.insert(record->GetOrder());
-                    PendingTxIdVersions.emplace(version, record->GetOrder());
                 }
             } else {
                 records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
@@ -637,18 +636,83 @@ class TLocalTableWriter
             return;
         }
 
-        for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
-            TxIds.emplace(TRowVersion::FromProto(kv.GetVersion()), kv);
-            RewritePendingTxIds(kv);
+        if (ev->Get()->Record.VersionTxIdsSize() && ev->Get()->Record.GetVersionTxIds(0).HasBegin()) {
+            for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
+                TxIds.emplace(TRowVersion::FromProto(kv.GetVersion()), kv);
+                RewritePendingTxIds(kv);
+            }
+
+            for (auto it = BlockedRecords.begin();
+                it != BlockedRecords.end()
+                && (PendingTxId.empty() || *it < *PendingTxId.begin());)
+            {
+                Y_ABORT_UNLESS(PendingRecords.contains(*it));
+                records.emplace_back(*it, TablePathId, PendingRecords.at(*it)->GetBody().size());
+                it = BlockedRecords.erase(it);
+            }
+
+            if (records) {
+                EnqueueRecords(std::move(records));
+            }
+
+            return;
         }
 
-        for (auto it = BlockedRecords.begin();
-            it != BlockedRecords.end()
-            && (PendingTxId.empty() || *it < *PendingTxId.begin());)
-        {
-            Y_ABORT_UNLESS(PendingRecords.contains(*it));
-            records.emplace_back(*it, TablePathId, PendingRecords.at(*it)->GetBody().size());
-            it = BlockedRecords.erase(it);
+        for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
+            const auto version = TRowVersion::FromProto(kv.GetVersion());
+            TxIds.emplace(version, kv);
+
+            auto pendingIt = PendingTxId.begin();
+            auto blockedIt = BlockedRecords.begin();
+
+            auto processPending = [this, &records, &version, txId = kv.GetTxId()](auto& it) -> bool {
+                Y_ABORT_UNLESS(PendingRecords.contains(*it));
+                auto& record = PendingRecords.at(*it);
+
+                const auto recordVersion = TRowVersion(record->GetStep(), record->GetTxId());
+                if (recordVersion >= version) {
+                    return false;
+                }
+
+                record->RewriteTxId(txId);
+                records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
+
+                it = PendingTxId.erase(it);
+                return true;
+            };
+
+            auto processBlocked = [this, &records](auto& it) {
+                Y_ABORT_UNLESS(PendingRecords.contains(*it));
+                auto& record = PendingRecords.at(*it);
+
+                records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
+
+                it = BlockedRecords.erase(it);
+            };
+
+            while (pendingIt != PendingTxId.end() && blockedIt != BlockedRecords.end()) {
+                if (*pendingIt < *blockedIt) {
+                    if (!processPending(pendingIt)) {
+                        break;
+                    }
+                } else {
+                    processBlocked(blockedIt);
+                }
+            }
+
+            if (blockedIt == BlockedRecords.end()) {
+                for (; pendingIt != PendingTxId.end();) {
+                    if (!processPending(pendingIt)) {
+                        break;
+                    }
+                }
+            }
+
+            if (pendingIt == PendingTxId.end()) {
+                for (; blockedIt != BlockedRecords.end();) {
+                    processBlocked(blockedIt);
+                }
+            }
         }
 
         if (records) {
@@ -657,14 +721,18 @@ class TLocalTableWriter
     }
 
     void RewritePendingTxIds(const NKikimrReplication::TEvTxIdResult::TVersionTxId& assignment) {
+        const auto begin = TRowVersion::FromProto(assignment.GetBegin());
         const auto end = TRowVersion::FromProto(assignment.GetVersion());
-        auto it = PendingTxIdVersions.lower_bound(TRowVersion::FromProto(assignment.GetBegin()));
-        while (it != PendingTxIdVersions.end() && it->first < end) {
-            Y_ABORT_UNLESS(PendingRecords.contains(it->second));
-            PendingRecords.at(it->second)->RewriteTxId(assignment.GetTxId());
-            BlockedRecords.insert(it->second);
-            PendingTxId.erase(it->second);
-            it = PendingTxIdVersions.erase(it);
+        for (auto it = PendingTxId.begin(); it != PendingTxId.end();) {
+            auto& record = PendingRecords.at(*it);
+            const auto version = TRowVersion(record->GetStep(), record->GetTxId());
+            if (begin <= version && version < end) {
+                record->RewriteTxId(assignment.GetTxId());
+                BlockedRecords.insert(*it);
+                it = PendingTxId.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 
@@ -871,7 +939,6 @@ private:
     THashMap<ui64, NChangeExchange::IChangeRecord::TPtr> PendingRecords;
     TMap<TRowVersion, NKikimrReplication::TEvTxIdResult::TVersionTxId> TxIds; // key is non-inclusive right hand edge
     TSet<ui64> PendingTxId;
-    TMultiMap<TRowVersion, ui64> PendingTxIdVersions;
     TSet<ui64> BlockedRecords;
     TRowVersion PendingHeartbeat = TRowVersion::Min();
     THolder<TEvWorker::TEvSchemaChange> PendingSchemaChange;

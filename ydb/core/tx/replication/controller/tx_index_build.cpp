@@ -339,7 +339,7 @@ class TController::TTxIndexBuild: public TTxBase {
                 auto join = Max(IntervalEnd(heartbeat, interval),
                     IntervalEnd(Self->CommittedVersions[key.first], interval));
                 if (const auto& assignedTxIds = Self->GlobalWriteTxs.GetAssignedTxIds(); !assignedTxIds.empty()) {
-                    join = Max(join, IntervalEnd(assignedTxIds.rbegin()->first, interval));
+                    join = Max(join, IntervalEnd(assignedTxIds.rbegin()->first.To, interval));
                 }
 
                 for (const auto& assigned : build.GetAssignments()) {

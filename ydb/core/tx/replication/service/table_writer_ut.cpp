@@ -432,7 +432,7 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
 
     Y_UNIT_TEST(ShouldReleaseRecordsInTopicOrderWhenLaterIntervalIsAssignedFirst) {
         // given
-        TEnv env;
+        TEnv env(true, ERuntimeMode::Simulated);
         CreateConsistentTable(env);
         TVector<ui64> requested;
         auto observer = env.GetRuntime().AddObserver<NChangeExchange::TEvChangeExchange::TEvRequestRecords>([&](auto& ev) {
@@ -458,6 +458,31 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(requested, TVector<ui64>({1, 2}));
+        CommitWrites(env.GetRuntime(), {"/Root/Table"}, 101);
+        auto rows = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(rows), "key = 1, value = earlier");
+    }
+
+    Y_UNIT_TEST(ShouldMatchRecordsInOffsetOrderWhenReplyHasNoIntervalBegin) {
+        // given
+        TEnv env;
+        CreateConsistentTable(env);
+        const auto writer = env.GetRuntime().Register(CreateLocalTableWriter(
+            "/Root", env.GetPathId("/Root/Table"), EWriteMode::Consistent));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        env.Send<TEvService::TEvGetTxId>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"first"},"ts":[5,9]})"),
+            TRecord(2, R"({"key":[2],"update":{"value":"second"},"ts":[15,7]})"),
+            TRecord(3, R"({"key":[3],"update":{"value":"first"},"ts":[5,9]})"),
+        }));
+
+        // when
+        env.Send<TEvWorker::TEvPoll>(writer, MakeTxIdResult({{TRowVersion(10, 0), 101}, {TRowVersion(20, 0), 102}}));
+
+        // then
+        CommitWrites(env.GetRuntime(), {"/Root/Table"}, 101);
+        auto rows = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(rows), "key = 1, value = first");
     }
 
     Y_UNIT_TEST(WaitTxIds) {

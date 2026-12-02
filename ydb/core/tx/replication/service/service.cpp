@@ -514,7 +514,7 @@ public:
         WorkersByHeartbeat[version].insert(id);
 
         if (Workers.size() - IndexBuildWorkers.size() == WorkersWithHeartbeat.size()) {
-            while (!TxIds.empty() && TxIds.begin()->first <= WorkersByHeartbeat.begin()->first) {
+            while (!TxIds.empty() && WorkersByHeartbeat.begin()->first < TxIds.begin()->first) {
                 TxIds.erase(TxIds.begin());
             }
         }

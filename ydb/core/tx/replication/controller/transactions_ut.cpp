@@ -273,7 +273,22 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_VALUES_EQUAL(env.SdkTransactions(true).value().Assigned.size(), 0);
     }
 
-    Y_UNIT_TEST(ShouldReplyIntervalBeginWhenTxIdIsAssigned) {
+    Y_UNIT_TEST(ShouldReplyIntervalBeginWhenKeyRangeHeartbeatsAreEnabled) {
+        // given
+        TTransactionsEnv env;
+        env.GetRuntime().GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+
+        // when
+        const auto result = env.Send<TEvService::TEvTxIdResult>(env.TabletId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(15000, 0)}));
+
+        // then
+        const auto& assigned = result->Get()->Record.GetVersionTxIds(0);
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetVersion()), TRowVersion(20000, 0));
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetBegin()), TRowVersion(10000, 0));
+    }
+
+    Y_UNIT_TEST(ShouldNotReplyIntervalBeginWhenKeyRangeHeartbeatsAreDisabled) {
         // given
         TTransactionsEnv env;
 
@@ -284,7 +299,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         // then
         const auto& assigned = result->Get()->Record.GetVersionTxIds(0);
         UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetVersion()), TRowVersion(20000, 0));
-        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetBegin()), TRowVersion(10000, 0));
+        UNIT_ASSERT(!assigned.HasBegin());
     }
 
     Y_UNIT_TEST(ShouldReuseExtendedTxIdForItsFirstIntervalWhenEarlierTxIdIsCommitted) {
@@ -301,6 +316,30 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
         env.CommitStatus(first, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
         UNIT_ASSERT_VALUES_EQUAL(env.Count(), 4);
+
+        // when
+        const auto repeated = env.Assign(49999);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(repeated, last);
+    }
+
+    Y_UNIT_TEST(ShouldReuseExtendedTxIdForItsFirstIntervalWhenControllerRestarts) {
+        // given
+        TTransactionsEnv env;
+        const auto first = env.Assign(1);
+        env.Assign(19999);
+        env.Assign(29999);
+        env.Assign(39999);
+        const auto last = env.Assign(49999);
+        UNIT_ASSERT_VALUES_EQUAL(env.Assign(59999), last);
+        env.HoldCommits();
+        env.Heartbeat();
+        env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        env.CommitStatus(first, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        UNIT_ASSERT_VALUES_EQUAL(env.Count(), 4);
+        env.SendAsync(env.TabletId, new TEvents::TEvPoisonPill());
+        env.Handshake();
 
         // when
         const auto repeated = env.Assign(49999);

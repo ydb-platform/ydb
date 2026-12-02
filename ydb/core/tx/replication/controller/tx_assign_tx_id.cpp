@@ -1,5 +1,7 @@
 #include "controller_impl.h"
 
+#include <ydb/core/base/appdata.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -11,9 +13,11 @@ void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& change
     for (const auto& version : changes.Deleted) {
         db.Table<Schema::TxIds>().Key(version.Step, version.TxId).Delete();
     }
-    for (const auto& [version, writeTxId] : changes.Inserted) {
-        db.Table<Schema::TxIds>().Key(version.Step, version.TxId).Update(
-            NIceDb::TUpdate<Schema::TxIds::WriteTxId>(writeTxId)
+    for (const auto& [range, writeTxId] : changes.Inserted) {
+        db.Table<Schema::TxIds>().Key(range.To.Step, range.To.TxId).Update(
+            NIceDb::TUpdate<Schema::TxIds::WriteTxId>(writeTxId),
+            NIceDb::TUpdate<Schema::TxIds::FromVersionStep>(range.From.Step),
+            NIceDb::TUpdate<Schema::TxIds::FromVersionTxId>(range.From.TxId)
         );
     }
 }
@@ -70,7 +74,7 @@ public:
             Self->PendingTxId.clear();
             return true;
         }
-        if (replication) {
+        if (replication && AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
             CommitIntervalMs = replication->GetConfig().GetConsistencySettings()
                 .GetGlobal().GetCommitIntervalMilliSeconds();
         }

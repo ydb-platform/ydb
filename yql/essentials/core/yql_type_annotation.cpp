@@ -69,14 +69,9 @@ bool TTypeAnnotationContext::ValidateProjectSettings(TExprContext& ctx) const {
 }
 
 bool TTypeAnnotationContext::DoInitialize(TExprContext& ctx) {
-    THashMap<TString, NLayers::ILayersIntegrationPtr> layersIntegrations;
-
     for (auto& [name, source] : DataSourceMap) {
         if (!source->Initialize(ctx)) {
             return false;
-        }
-        if (auto layersIntegration = source->GetLayersIntegration()) {
-            layersIntegrations[name] = layersIntegration;
         }
     }
 
@@ -96,7 +91,15 @@ bool TTypeAnnotationContext::DoInitialize(TExprContext& ctx) {
     DisableConstraintCheck.emplace(TUniqueConstraintNode::Name());
     DisableConstraintCheck.emplace(TDistinctConstraintNode::Name());
 
-    LayersRegistry = NLayers::MakeLayersRegistry(RemoteLayerProviderByName, layersIntegrations);
+    if (LayersRegistryFactory) {
+        THashMap<TString, NLayers::ILayersIntegrationPtr> layersIntegrations;
+        for (auto& [name, source] : DataSourceMap) {
+            if (auto layersIntegration = source->GetLayersIntegration()) {
+                layersIntegrations[name] = layersIntegration;
+            }
+        }
+        LayersRegistry = LayersRegistryFactory(RemoteLayerProviderByName, layersIntegrations);
+    }
     return true;
 }
 
@@ -112,7 +115,9 @@ void TTypeAnnotationContext::Reset() {
     StatisticsMap.clear();
     NoBlockRewriteCallableStats.clear();
     NoBlockRewriteTypeStats.clear();
-    LayersRegistry->ClearLayers();
+    if (LayersRegistry) {
+        LayersRegistry->ClearLayers();
+    }
 }
 
 void TTypeAnnotationContext::IncNoBlockCallable(TStringBuf callableName) {

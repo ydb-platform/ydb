@@ -184,7 +184,6 @@ namespace NKikimr {
                     TEvBlobStorage::TEvVSyncFullResult::TPtr &ev,
                     const TSyncState &syncState,
                     const TActorId &parentId);
-            TSjOutcome HandleRestart(const TSyncState &newSyncState);
 
             void SetSyncState(const TSyncState &syncState) {
                 Current.SyncState = syncState;

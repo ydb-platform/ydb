@@ -51,10 +51,12 @@ TExprNode::TPtr TypeAnnotateLambda(TExprNode::TPtr lambda, const TStructExprType
 // The extractor builds a key range for Exists, which requires an optional key.
 TExprNode::TPtr FoldExistsOverNonOptional(TExprNode::TPtr lambda, const TStructExprType* structType, TRBOContext& ctx) {
     TOptimizeExprSettings settings(&ctx.TypeCtx);
+
     // So we try to fold Exists.
     const auto status = OptimizeExpr(lambda, lambda, [&](const TExprNode::TPtr& node, TExprContext& exprCtx) -> TExprNode::TPtr {
         return node->IsCallable("Exists") ? OptimizeExists(node, exprCtx, ctx.TypeCtx) : node;
     }, ctx.ExprCtx, settings);
+
     if (status == IGraphTransformer::TStatus::Error) {
         return nullptr;
     }
@@ -124,6 +126,7 @@ TPredicateExtractorSettings PrepareExtractorSettings(TKqpOptimizeContext& kqpCtx
     if (kqpCtx.QueryCtx->RuntimeParameterSizeLimitSatisfied && kqpCtx.QueryCtx->RuntimeParameterSizeLimit > 0) {
         settings.ExternalParameterMaxSize = kqpCtx.QueryCtx->RuntimeParameterSizeLimit;
     }
+
     return settings;
 }
 
@@ -230,6 +233,7 @@ const TStructExprType* PrepareSchemeType(const THashMap<TString, TString>& names
     for (const auto itemType : schemeType->GetItems()) {
         newItemTypes.push_back(ctx.MakeType<TItemExprType>(names.at(TString(itemType->GetName())), itemType->GetItemType()));
     }
+
     // Several Read IDs may fetch the same storage field. Key matching chooses
     // one, but every ID referenced by the predicate must still have a type.
     for (const auto id : read.GetColumns()) {
@@ -239,6 +243,7 @@ const TStructExprType* PrepareSchemeType(const THashMap<TString, TString>& names
             newItemTypes.push_back(ctx.MakeType<TItemExprType>(name, schemeType->FindItemType(physical)));
         }
     }
+
     return ctx.MakeType<TStructExprType>(newItemTypes);
 }
 
@@ -248,6 +253,7 @@ std::optional<TOpRead::TPointPrefix> ExtractPointPrefix(size_t pointPrefixLen, c
                                                         const TPredicateExtractorSettings& baseSettings, TRBOContext& rboCtx) {
     const auto& physicalKeyColumns = tableMeta.KeyColumnNames;
     Y_ENSURE(exposedKeyColumns.size() == physicalKeyColumns.size());
+
     // A lookup join needs key columns after the prefix to look up by.
     if (pointPrefixLen == 0 || pointPrefixLen >= exposedKeyColumns.size()) {
         return std::nullopt;
@@ -313,6 +319,7 @@ bool HasNoResidualPredicate(const TExprNode::TPtr& prunedLambda) {
     if (!prunedLambda) {
         return false;
     }
+
     const auto body = TCoLambda(prunedLambda).Body();
     if (const auto cond = body.Maybe<TCoConditionalValueBase>()) {
         const auto boolLit = cond.Cast().Predicate().Maybe<TCoBool>();
@@ -355,12 +362,14 @@ TVector<TString> FindConsumingTopSortColumns(const IOperator* op, TExprContext& 
         if (!GetKeyReadDirection(sort->GetSortElements())) {
             return {};
         }
+
         TVector<TString> sortColumns;
         const auto& sortElements = sort->GetSortElements().Items();
         sortColumns.reserve(sortElements.size());
         for (const auto& [id, order] : sortElements) {
             sortColumns.push_back(TString(ctx.GetIndexAsString(Substitute(id, copies))));
         }
+
         return sortColumns;
     }
 
@@ -550,8 +559,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         Y_ENSURE(forcedIndexMeta && FindTable(kqpCtx, forcedIndexMeta->Name), "No metadata of the index " << read->ForceIndex);
     }
     const auto mainKeyColumns = ResolveExposedKeyColumns(extractorNames, mainMeta.KeyColumnNames);
-    const auto sortColumns =
-        read->GetTableStorageType() == NYql::EStorageType::RowStorage ? FindConsumingTopSortColumns(input.get(), ctx) : TVector<TString>();
+    const auto sortColumns = read->GetTableStorageType() == NYql::EStorageType::RowStorage ? FindConsumingTopSortColumns(input.get(), ctx) : TVector<TString>();
 
     // Cost-based selection matches the candidates on the normalized predicate and builds the ranges of the chosen one only.
     // Rule-based selection scores the ranges the extractor builds for every candidate.
@@ -610,16 +618,20 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     if (forcedIndexMeta) {
         filterPhysical = FilterPhysicalColumns(*filter, *read, props);
         auto indexKeyColumns = ResolveExposedKeyColumns(extractorNames, forcedIndexMeta->KeyColumnNames);
+
         std::optional<IPredicateRangeExtractor::TBuildResult> indexBuilt;
         auto indexMatch = matchKey(indexKeyColumns, indexBuilt);
+
         const size_t pointPrefixLen = extractedPointPrefixLen(indexKeyColumns, indexBuilt);
         const bool covering = IsCovering(*read, *forcedIndexMeta, props.InfoUnitRegistry);
+
         // Without ranges the expansion of index reads reads the whole index, and the filter stays over the read. As in
         // the old optimizer, a filter of a non-covering index read which needs only the columns of the index runs on the
         // index instead, so only the rows it passes are looked up in the main table.
         if (!indexBuilt->ComputeNode && (covering || !HoldsColumns(*forcedIndexMeta, filterPhysical))) {
             return input;
         }
+
         if (allPointPrefixes) {
             addPointPrefix(*forcedIndexMeta, pointPrefixLen, indexKeyColumns);
         }
@@ -633,6 +645,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             .Covering = covering,
             .Score = std::move(score),
         });
+
         SetTableSize(candidates.back(), mainMeta);
         built.push_back(std::move(indexBuilt));
     } else {
@@ -649,9 +662,11 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             .Covering = true,
             .Score = std::move(mainScore),
         });
+
         SetTableSize(candidates.front(), mainMeta);
         built.push_back(std::move(mainBuilt));
     }
+
     // As in the old optimizer, VIEW PRIMARY KEY keeps the read on the main table.
     if (!forcedIndexMeta && !kqpCtx.Config->IsAutoIndexSelectionDisabled() && !read->ForcePrimary
         && !candidates.front().Score.PointCoversKey) {
@@ -757,6 +772,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         } else {
             AddWholeIndexReadWarning(read->ForceIndex, read->Pos, ctx);
         }
+
         // The part of the predicate the ranges do not cover, or the whole predicate without ranges.
         const auto residual = lookupResult.ComputeNode ? TExpression(lookupResult.PrunedLambda, &ctx, &props) : filter->GetFilterExpression();
         const bool residualIsTrue = lookupResult.ComputeNode && IsPrunedToTrue(lookupResult.PrunedLambda);
@@ -806,9 +822,11 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
                 .ForceIndex = read->ForceIndex,
             };
         }
+
         if (filterOnIndex || residualIsTrue) {
             return lookup;
         }
+
         return MakeIntrusive<TOpFilter>(std::move(lookup), filter->Pos, filter->Props, residual, partiallyPushedDown);
     }
 
@@ -838,6 +856,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         .PointPrefixes = std::move(pointPrefixes),
         .MainTable = mainMeta.Name,
     };
+
     const auto storageType = chosenIndexMeta ? GetStorageType(*chosenIndexMeta) : read->GetTableStorageType();
 
     // Only the row storage read source takes a literal range, but explain shows it for any storage.
@@ -848,6 +867,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
 
     const auto tableCallable = chosenIndexMeta ? BuildTableCallable(*chosenIndexMeta, read->Pos, ctx) : read->TableCallable;
     const auto sortDir = chosenIndexMeta ? ESortDir::None : read->SortDir;
+
     auto newRead = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), storageType, tableCallable, read->OlapFilterLambda,
                                           read->Limit, std::move(rangeInfo), TExpression(originalLambda, &ctx, &props), sortDir, read->Props, read->Pos);
     newRead->ForcePrimary = read->ForcePrimary;
@@ -857,6 +877,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     if (IsPrunedToTrue(chosen.PrunedLambda)) {
         return newRead;
     }
+
     return MakeIntrusive<TOpFilter>(newRead, filter->Pos, filter->Props, TExpression(chosen.PrunedLambda, &ctx, &props), true);
 }
 
@@ -874,6 +895,7 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
     if (!direction) {
         return input;
     }
+
     auto& kqpCtx = rboCtx.KqpCtx;
     // As in the old optimizer, a scan query does not read an index in the reverse order.
     if (kqpCtx.Config->IsAutoIndexSelectionDisabled() || (!*direction && kqpCtx.IsScanQuery())) {
@@ -885,6 +907,7 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
     for (const auto& [column, order] : sort->GetSortElements().Items()) {
         keys.push_back(column);
     }
+
     TIntrusivePtr<IOperator> lowestMap;
     auto current = sort->GetInput();
     while (current->Kind == EOperator::Map) {
@@ -903,9 +926,11 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
         lowestMap = current;
         current = CastOperator<IUnaryOperator>(current)->GetInput();
     }
+
     if (current->Kind != EOperator::Source || current->Parents.size() != 1) {
         return input;
     }
+
     const auto read = CastOperator<TOpRead>(current);
     if (read->GetTableStorageType() != NYql::EStorageType::RowStorage || read->ForcePrimary || !read->ForceIndex.empty()
         || read->RangeInfo || read->Limit || read->SortDir != ESortDir::None) {
@@ -925,6 +950,7 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
         }
         sortColumns.push_back(props.InfoUnitRegistry.Get(key).GetColumnName());
     }
+
     // The main table already returns the rows in the order of the sort.
     if (SortMatchesKeyOrder(sortColumns, mainMeta->KeyColumnNames, 0)) {
         return input;
@@ -943,6 +969,7 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
         return MakeIntrusive<TOpSort>(std::move(indexRead), sort->Pos, sort->Props, sort->GetSortElements(), sort->LimitCond, sort->GetSortPhase());
     }
     lowestMap->SetChild(0, std::move(indexRead));
+
     return MakeIntrusive<TOpSort>(sort->GetInput(), sort->Pos, sort->Props, sort->GetSortElements(), sort->LimitCond, sort->GetSortPhase());
 }
 
@@ -963,6 +990,7 @@ TIntrusivePtr<IOperator> TExpandViewIndexReadRule::SimpleMatchAndApply(const TIn
     const auto tablePath = TExprBase(read->GetTable()).Cast<TKqpTable>().Path().StringValue();
     const auto mainMeta = FindTableMetadata(rboCtx.KqpCtx, tablePath);
     Y_ENSURE(mainMeta, "No metadata of the table " << tablePath);
+
     const auto indexMeta = mainMeta->GetIndexMetadata(read->ForceIndex).first;
     Y_ENSURE(indexMeta && FindTableMetadata(rboCtx.KqpCtx, indexMeta->Name), "No metadata of the index " << read->ForceIndex);
 
@@ -983,6 +1011,7 @@ TIntrusivePtr<IOperator> TExpandViewIndexReadRule::SimpleMatchAndApply(const TIn
         indexColumns.Add(id);
         lookupKeys.Append(id, column);
     }
+
     auto indexRead = MakeIntrusive<TOpRead>(read->Alias, std::move(indexColumns), NYql::EStorageType::RowStorage, indexTable,
                                             nullptr, nullptr, std::nullopt, std::nullopt, ESortDir::None, read->Props, read->Pos);
     return MakeIntrusive<TOpTableLookup>(std::move(indexRead), read->Pos, read->GetTable(), read->GetColumns(), std::move(lookupKeys));

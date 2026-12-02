@@ -229,7 +229,8 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
             if ((OptLevel != 3) && (left->Stats.Nrows > 5000)) {
                 return false;
             }
-            return IsLookupJoinApplicable(left, right, leftJoinKeys, rightJoinKeys, joinKind, *this, Lineage);
+            bool result = IsLookupJoinApplicable(left, right, leftJoinKeys, rightJoinKeys, joinKind, *this, Lineage);
+            return result;
         }
         // FIXME: Don't pick reverse lookup join yet
         /*
@@ -243,13 +244,15 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
             return IsLookupJoinApplicable(right, left, rightJoinKeys, leftJoinKeys, joinKind, *this, Lineage);
         }
         */
-        case EJoinAlgoType::MapJoin:
-            return joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion && right->Stats.ByteSize < 1e6;
-        case EJoinAlgoType::GraceJoin:
+        case EJoinAlgoType::MapJoin: {
+            bool result = joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion && right->Stats.ByteSize < 1e6;
+            return result;
+        } case EJoinAlgoType::GraceJoin: {
             return true;
-        case EJoinAlgoType::ReverseBlockJoin:
-            return BlockJoinEnabled && (joinKind == EJoinKind::LeftJoin | joinKind == EJoinKind::LeftOnly | joinKind == EJoinKind::LeftSemi);
-        default:
+        } case EJoinAlgoType::ReverseBlockJoin: {
+            bool result = BlockJoinEnabled && (joinKind == EJoinKind::LeftJoin | joinKind == EJoinKind::LeftOnly | joinKind == EJoinKind::LeftSemi);
+            return result;
+        } default:
             return false;
     }
 }

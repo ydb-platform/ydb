@@ -19,6 +19,7 @@ std::optional<TExpression> BuildFetchedRowFilter(const TOpRead& read, TOpFilter*
         const auto original = read.OriginalPredicate->SplitConjunct();
         conjuncts.insert(conjuncts.end(), original.begin(), original.end());
     }
+
     if (filter) {
         const auto filters = filter->GetFilterExpression().SplitConjunct();
         conjuncts.insert(conjuncts.end(), filters.begin(), filters.end());
@@ -136,13 +137,14 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     if (!ctx.KqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin()) {
         return input;
     }
+
     if (!ctx.KqpCtx.IsDataQuery() && !ctx.KqpCtx.IsGenericQuery()) {
         return input;
     }
 
     auto join = CastOperator<TOpJoin>(input);
 
-    if (join->Props.JoinAlgo.has_value() && *join->Props.JoinAlgo != EJoinAlgoType::LookupJoin){
+    if (join->Props.JoinAlgo.has_value() && *join->Props.JoinAlgo != EJoinAlgoType::LookupJoin) {
         return input;
     }
 
@@ -170,6 +172,7 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     if (!rightSide) {
         return input;
     }
+
     auto* read = rightSide->Read.Get();
     auto* rightFilter = rightSide->Filter.Get();
     TIntrusivePtr<TOpRead> rewrittenRead;
@@ -201,6 +204,7 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     if (!target) {
         return input;
     }
+
     const auto& tableMeta = target->Metadata;
     if (TKqpTable(read->GetTable()).Path().Value() != tableMeta->Name) {
         auto rightOriginalType = read->Type;

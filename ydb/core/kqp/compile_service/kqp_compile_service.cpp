@@ -1204,7 +1204,7 @@ bool TKqpQueryCache::AddToLru(TItem& item) {
 
 void TKqpQueryCache::Forget(const TItem& unlinked) {
     if (const auto& plan = unlinked.Value.GenericPlan) {
-        DecBytes(plan->ByteSize() + plan->Key.ByteSize());
+        DecBytes(plan->ByteSize());
     } else {
         const auto& result = *unlinked.Value.CompileResult;
         DecBytes(result.PreparedQuery->ByteSize() + unlinked.Value.ReplayMessage.size());
@@ -1304,9 +1304,9 @@ bool TKqpQueryCache::Replace(const TKqpCompileResult::TConstPtr& compileResult) 
         // Preserve the existing text lookup when this prepared UID changes mode.
         QueryIndex.try_emplace(*compileResult->Query, compileResult->Uid);
         EraseQueryIndex(previous);
+        DecBytes(previous.PreparedQuery->ByteSize());
+        IncBytes(compileResult->PreparedQuery->ByteSize());
     }
-    DecBytes(previous.PreparedQuery->ByteSize());
-    IncBytes(compileResult->PreparedQuery->ByteSize());
     Snapshot.Erase(previous.Uid);
     item.Value.CompileResult = compileResult;
     Snapshot.Insert(compileResult->Uid, compileResult, TInstant::Now());
@@ -1545,7 +1545,7 @@ bool TKqpQueryCache::Insert(const std::shared_ptr<const TFdwGenericPlan>& plan) 
     }
     auto [it, inserted] = Index.emplace(std::move(item));
     Y_ABORT_UNLESS(inserted);
-    IncBytes(plan->ByteSize() + plan->Key.ByteSize());
+    IncBytes(plan->ByteSize());
     return AddToLru(const_cast<TItem&>(*it));
 }
 

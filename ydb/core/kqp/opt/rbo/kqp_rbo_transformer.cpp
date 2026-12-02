@@ -645,7 +645,23 @@ bool TKqpNewRBOTransformer::IsSuitableToRequestStatistics() {
     return KqpCtx.Config->FeatureFlags.GetEnableColumnStatistics();
 }
 
-IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) try {
+TAutoPtr<IGraphTransformer> TKqpNewRBOTransformer::ExtractOptimization() {
+    SeparateOptimization = true;
+    return CreateSinglePassFunctorTransformer([this](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+        return Optimize(input, output, ctx);
+    }).Release();
+}
+
+IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
+    if (SeparateOptimization) {
+        // The next stage can look up an FDW plan once this request's column statistics are available.
+        output = input;
+        return TStatus::Ok;
+    }
+    return Optimize(input, output, ctx);
+}
+
+IGraphTransformer::TStatus TKqpNewRBOTransformer::Optimize(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) try {
     Y_ENSURE(!Roots.empty(), "NEW RBO OpRoot is not initialized.");
     TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
     TRBOTraceOutput traceOutput(rboCtx);
@@ -938,9 +954,18 @@ TAutoPtr<IGraphTransformer> CreateKqpRewriteSelectTransformer(const TIntrusivePt
 TAutoPtr<IGraphTransformer> CreateKqpNewRBOTransformer(TIntrusivePtr<TKqpOptimizeContext>& kqpCtx, TTypeAnnotationContext& typeCtx,
                                                        TAutoPtr<IGraphTransformer>&& rboTypeAnnTransformer, TKikimrTablesData& tables,
                                                        const TString& cluster, const TString& database, TActorSystem* actorSystem,
-                                                       const NMiniKQL::IFunctionRegistry& funcRegistry, TIntrusivePtr<TKqlTransformContext> transformCtx) {
-    return new TKqpNewRBOTransformer(kqpCtx, typeCtx, std::move(rboTypeAnnTransformer), tables, cluster, database,
-                                     actorSystem, funcRegistry, transformCtx);
+                                                       const NMiniKQL::IFunctionRegistry& funcRegistry, TIntrusivePtr<TKqlTransformContext> transformCtx,
+                                                       TWrapRboOptimization wrapOptimization) {
+    auto rbo = MakeHolder<TKqpNewRBOTransformer>(kqpCtx, typeCtx, std::move(rboTypeAnnTransformer), tables, cluster, database,
+        actorSystem, funcRegistry, transformCtx);
+    if (!wrapOptimization) {
+        return rbo.Release();
+    }
+    auto optimize = wrapOptimization(rbo->ExtractOptimization());
+    return CreateCompositeGraphTransformer({
+        TTransformStage(rbo.Release(), "PrepareRboOperatorsAndStatistics", TIssuesIds::DEFAULT_ERROR),
+        TTransformStage(optimize, "OptimizeRboOperators", TIssuesIds::DEFAULT_ERROR)
+    }, false);
 }
 
 TAutoPtr<IGraphTransformer> CreateKqpRBOCleanupTransformer(TTypeAnnotationContext &typeCtx) {

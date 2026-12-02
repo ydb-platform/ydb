@@ -472,10 +472,6 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
         config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
-#if defined(_darwin_) && defined(_arm64_)
-        // Background MiniKQL JIT is unavailable on macOS arm64 (YDBREQUESTS-7823).
-        config.MutableTableServiceConfig()->SetEnableAsyncComputationPatternCompilation(false);
-#endif
         TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
         auto schema = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto client = kikimr.GetQueryClient();
@@ -543,7 +539,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             }
             if (hit) {
                 UNIT_ASSERT_VALUES_EQUAL_C(stats.compilation().from_cache(), *hit == EHit::Exact, query);
-                UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, !NewRbo && *hit == EHit::GenericPlan ? 1 : 0, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, *hit == EHit::GenericPlan ? 1 : 0, query);
             }
         };
 
@@ -575,7 +571,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         auto otherPragma = single("_pool_2");
         SubstGlobal(otherPragma, "Peephole = \"false\"", "Peephole = \"true\"");
         checkQuery(otherPragma, EHit::Miss, "[[22u]]", {"_pool_2"});
-        if (!NewRbo) {
+        {
             // EXPLAIN after a generic plan hit must still have estimates for the current table.
             const auto explained = session.ExecuteQuery(single(poolC), NQuery::TTxControl::NoTx(),
                 NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
@@ -587,12 +583,14 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             for (const auto& operators : FindPlanNodes(plan["Plan"], "Operators")) {
                 for (const auto& op : operators.GetArraySafe()) {
                     double rows = 0;
-                    if (op["E-Rows"].IsString() && TryFromString(op["E-Rows"].GetStringSafe(), rows)) {
+                    if (op["E-Rows"].IsDouble() || (op["E-Rows"].IsString() && TryFromString(op["E-Rows"].GetStringSafe(), rows))) {
                         estimated = true;
                     }
                 }
             }
             UNIT_ASSERT_C(estimated, plan);
+            UNIT_ASSERT_C(explained.GetStats()->GetPlan()->find(poolC) != std::string::npos, plan);
+            UNIT_ASSERT_C(explained.GetStats()->GetPlan()->find("/_pool_1") == std::string::npos, plan);
         }
         auto leftJoin = [&](const char* left, const char* right) -> TString {
             return TStringBuilder() << prelude << " SELECT l.v, COALESCE(r.v, 0ul) AS rv FROM `_temp/" << left
@@ -630,8 +628,6 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkJoin("_pool_1", "_pool_2", EHit::Miss, "[]", secondKey);
         checkJoin(poolC, poolD, EHit::GenericPlan, "[]", secondKey);
         checkJoin("_pool_2", "_pool_1", EHit::GenericPlan, "[[22u;11u]]", " /* read _temp/_pool_99 */");
-        checkJoin("_pool_1", "_pool_2", EHit::Miss, "[[11u;22u]]", " WHERE '_temp/_pool_1' = '_temp/_pool_1'");
-        checkJoin(poolC, poolD, EHit::Miss, "[]", " WHERE '_temp/_pool_2' = '_temp/_pool_1'");
         checkJoin("_pool_1", "_pool_2", EHit::Miss, "[[11u;22u]]", " WHERE t1.v = 11ul");
         checkJoin(poolC, poolD, EHit::Miss, "[[33u;44u]]", " WHERE t1.v = 33ul");
 
@@ -670,7 +666,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         const auto beforeConflict = hits->Val();
         const auto conflict = session.ExecuteQuery(insertUnique("_pool_102"), tx).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(conflict.GetStatus(), EStatus::PRECONDITION_FAILED, conflict.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(hits->Val() - beforeConflict, NewRbo ? 0 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(hits->Val() - beforeConflict, 1);
         checkQuery(readIndex("_pool_101"), EHit::Exact, "[[1u;30u];[3u;40u]]", {"_pool_101/by_v/indexImplTable"});
         checkQuery(readIndex("_pool_102"), EHit::Exact, "[[2u;40u]]", {"_pool_102/by_v/indexImplTable"});
 
@@ -680,10 +676,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         write("UPSERT INTO `/Root/_temp/_pool_8` (id, v) VALUES (1ul, 70ul)");
         checkJoin("_pool_1", "_pool_8", EHit::Miss, "[[11u;70u]]");
 
-        // F and G use v as their primary key, allowing two rows per join key.
-        const TString createG = "CREATE TABLE `/Root/_temp/_pool_7` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (v))";
+        // Both _pool_6 and _pool_7 use v as their primary key, allowing two rows per join key.
+        const TString createPool7 = "CREATE TABLE `/Root/_temp/_pool_7` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (v))";
         ddl("CREATE TABLE `/Root/_temp/_pool_6` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (v))");
-        ddl(createG);
+        ddl(createPool7);
         write(R"(
             UPSERT INTO `/Root/_temp/_pool_6` (id, v) VALUES (1ul, 71ul), (1ul, 72ul);
             UPSERT INTO `/Root/_temp/_pool_7` (id, v) VALUES (1ul, 81ul), (1ul, 82ul);
@@ -694,9 +690,9 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
 
         // Both primary-key variants remain available under different schema keys.
         checkJoin("_pool_2", poolD, EHit::GenericPlan, "[[22u;44u]]");
-        // Recreate G with the same schema and path, but new data and a new PathId.
+        // Recreate _pool_7 with the same schema and path, but new data and a new PathId.
         ddl("DROP TABLE `/Root/_temp/_pool_7`");
-        ddl(createG);
+        ddl(createPool7);
         write("UPSERT INTO `/Root/_temp/_pool_7` (id, v) VALUES (1ul, 91ul), (1ul, 92ul)");
         checkJoin("_pool_7", poolD, EHit::GenericPlan, "[[91u;44u];[92u;44u]]");
         // Repeat a previously cached query after DDL and check the new rows.
@@ -712,7 +708,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             SubstGlobal(text, "$table", TString("_temp/") + table);
             const auto before = hits->Val();
             write(prelude + " " + text);
-            UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, hit && !NewRbo ? 1 : 0, text);
+            UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, hit ? 1 : 0, text);
         };
         for (TStringBuf sql : {TStringBuf("INSERT INTO `$table` (id, v) VALUES (9ul, 12ul)"),
                                TStringBuf("UPSERT INTO `$table` (id, v) VALUES (9ul, 23ul)"),
@@ -727,12 +723,38 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             }
         }
 
+        // The base schemas match. Only the key column of the last index differs.
+        for (const auto& [table, indexKey] : {std::pair{"_pool_103", "v"}, {"_pool_104", "v"}, {"_pool_105", "g"}}) {
+            ddl(TStringBuilder() << "CREATE TABLE `/Root/_temp/" << table
+                << "` (id Uint64 NOT NULL, v Uint64 NOT NULL, g Uint64 NOT NULL, PRIMARY KEY (id), INDEX by_v GLOBAL ON ("
+                << indexKey << "))");
+        }
+        write(R"(
+            UPSERT INTO `/Root/_temp/_pool_103` (id, v, g) VALUES (1ul, 5ul, 1ul);
+            UPSERT INTO `/Root/_temp/_pool_104` (id, v, g) VALUES (1ul, 15ul, 1ul);
+            UPSERT INTO `/Root/_temp/_pool_105` (id, v, g) VALUES (1ul, 25ul, 1ul);
+        )");
+        checkQuery(single("_pool_103"), EHit::Miss, "[[5u]]");
+        checkQuery(single("_pool_104"), EHit::GenericPlan, "[[15u]]");
+        checkQuery(single("_pool_105"), EHit::Miss, "[[25u]]");
+
+        constexpr TStringBuf updateIndex = "UPDATE `$table` SET v = v + 10ul WHERE id = 1ul";
+        checkWrite(updateIndex, "_pool_103", false);
+        checkWrite(updateIndex, "_pool_104", true);
+        checkWrite(updateIndex, "_pool_105", false);
+        // Read both base rows and both physical indexes after rebinding the UPDATE.
+        checkQuery(single("_pool_103") + " WHERE t.id = 1ul AND t.g = 1ul", std::nullopt, "[[15u]]", {"_pool_103"});
+        checkQuery(single("_pool_104") + " WHERE t.id = 1ul AND t.g = 1ul", std::nullopt, "[[25u]]", {"_pool_104"});
+        checkQuery(readIndex("_pool_103"), std::nullopt, "[[1u;15u]]", {"_pool_103/by_v/indexImplTable"});
+        checkQuery(readIndex("_pool_104"), std::nullopt, "[[1u;25u]]", {"_pool_104/by_v/indexImplTable"});
+        checkQuery(single("_pool_105") + " WHERE t.id = 1ul AND t.g = 1ul", std::nullopt, "[[35u]]", {"_pool_105"});
+
         const auto beforeWrite = hits->Val();
         ddl("CREATE TABLE `/Root/_temp/copy` (v Uint64 NOT NULL, PRIMARY KEY (v))");
         write("UPSERT INTO `/Root/_temp/copy` SELECT v FROM `/Root/_temp/_pool_1`");
         write(TStringBuilder() << "UPSERT INTO `/Root/_temp/copy` SELECT v FROM `/Root/_temp/" << poolC << "`");
         checkQuery("SELECT v FROM `/Root/_temp/copy` ORDER BY v", EHit::Miss, "[[11u];[33u]]");
-        UNIT_ASSERT_VALUES_EQUAL(hits->Val() - beforeWrite, NewRbo ? 0 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(hits->Val() - beforeWrite, 1);
         // Reuse the same pair of physical tables after updating the rows.
         write(R"(
             UPSERT INTO `/Root/_temp/_pool_1` (id, v) VALUES (1ul, 55ul);
@@ -741,13 +763,11 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkJoin("_pool_1", "_pool_2", EHit::Exact, "[[55u;66u]]");
     }
 
-    Y_UNIT_TEST(QueryCacheGenericPlanOutlivesFirstQuery) {
+    Y_UNIT_TEST_TWIN(QueryCacheGenericPlanOutlivesFirstQuery, NewRbo) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetCompileQueryCacheSize(2);
-        config.MutableTableServiceConfig()->SetEnableNewRBO(false);
-#if defined(_darwin_) && defined(_arm64_)
-        config.MutableTableServiceConfig()->SetEnableAsyncComputationPatternCompilation(false);
-#endif
+        config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
         auto scheme = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();

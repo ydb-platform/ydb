@@ -448,9 +448,7 @@ private:
         }
         prepareSettings.UsePessimisticLocks = UsePessimisticLocks;
         prepareSettings.CompileTrace = CompileTrace;
-        if (!EnableNewRBO) {
-            prepareSettings.FdwPlan = FdwPlan;
-        }
+        prepareSettings.FdwPlan = FdwPlan;
 
         switch (QueryId.Settings().Syntax) {
             case Ydb::Query::Syntax::SYNTAX_YQL_V1:

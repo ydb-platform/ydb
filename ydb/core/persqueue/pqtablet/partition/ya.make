@@ -24,6 +24,7 @@ SRCS(
     sourceid.cpp
     subscriber.cpp
     user_info.cpp
+    working_time_counter.cpp
 )
 
 

@@ -1260,13 +1260,6 @@ IGraphTransformer::TStatus YqlAggWrapper(
         return IGraphTransformer::TStatus::Error;
     }
 
-    if (!EnsureMaxArgsCount(*input, 4, ctx.Expr)) {
-        ctx.Expr.AddError(TIssue(
-            input->Child(0)->Pos(ctx.Expr),
-            TStringBuilder() << "2+ arguments are not implemented yet"));
-        return IGraphTransformer::TStatus::Error;
-    }
-
     if (input->Child(0)->GetTypeAnn() && input->Child(0)->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
         input->SetTypeAnn(input->Child(0)->GetTypeAnn());
         return IGraphTransformer::TStatus::Ok;
@@ -1320,6 +1313,11 @@ IGraphTransformer::TStatus YqlAggWrapper(
             if (!EnsureTupleSize(*setting, 1, ctx.Expr)) {
                 return IGraphTransformer::TStatus::Error;
             }
+
+            if (input->ChildrenSize() != 4) {
+                ctx.Expr.AddError(TIssue(input->Pos(ctx.Expr), "DISTINCT with multiple aggregation arguments is not supported"));
+                return IGraphTransformer::TStatus::Error;
+            }
         } else if (content == "as_optional") {
             if (!EnsureTupleSize(*setting, 1, ctx.Expr)) {
                 return IGraphTransformer::TStatus::Error;
@@ -1337,41 +1335,27 @@ IGraphTransformer::TStatus YqlAggWrapper(
         return IGraphTransformer::TStatus::Error;
     }
 
+    if (!ValidateYqlAggregationFactoryArity(input->Head(), input->ChildrenSize() - 3, ctx)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+
     if (auto status = TryFinishYqlTypeSlot(input->ChildPtr(2), input, ctx)) {
         return *status;
     }
 
-    TExprNode::TPtr body = input->Child(3);
-    if (body->GetTypeAnn() && body->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
-        input->SetTypeAnn(body->GetTypeAnn());
-        return IGraphTransformer::TStatus::Ok;
+    for (ui32 index = 3; index < input->ChildrenSize(); ++index) {
+        const auto* type = input->Child(index)->GetTypeAnn().Get();
+        if (type && type->GetKind() == ETypeAnnotationKind::Universal) {
+            input->SetTypeAnn(type);
+            return IGraphTransformer::TStatus::Ok;
+        }
     }
 
-    YQL_ENSURE(input->ChildrenSize() <= 4);
-
-    // clang-format off
-    TExprNode::TPtr listType = ctx.Expr.Builder(input->Pos())
-        .Callable("ListType")
-            .Callable(0, "TypeOf")
-                .Add(0, input->ChildPtr(2))
-            .Seal()
-        .Seal()
-        .Build();
-
-    TExprNode::TPtr extractor = ctx.Expr.Builder(input->Pos())
-        .Lambda()
-            .Param("row")
-            .Set(body) // extractor body defined in terms of a `row`
-        .Seal()
-        .Build();
-    // clang-format on
-
-    TExprNode::TPtr traits = ExpandYqlTraitsFactory(
-        input->Child(0), std::move(listType), std::move(extractor), ctx.Expr, ctx.Types);
+    auto traits = ExpandYqlAggregationTraits(input, 3, ctx);
 
     const bool isDefault = !traits->ChildPtr(DefValIndex(traits))->IsCallable("Null");
 
-    TExprNode::TPtr result = ExpandResultType(traits, body, ctx.Expr);
+    TExprNode::TPtr result = ExpandResultType(traits, input->ChildPtr(3), ctx.Expr);
     if (!result) {
         return IGraphTransformer::TStatus::Error;
     }
@@ -1396,13 +1380,6 @@ IGraphTransformer::TStatus YqlAggWinWrapper(
     Y_UNUSED(output);
 
     if (!EnsureMinArgsCount(*input, 5, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    if (!EnsureMaxArgsCount(*input, 5, ctx.Expr)) {
-        ctx.Expr.AddError(TIssue(
-            input->Child(0)->Pos(ctx.Expr),
-            TStringBuilder() << "2+ arguments are not implemented yet"));
         return IGraphTransformer::TStatus::Error;
     }
 
@@ -1490,39 +1467,25 @@ IGraphTransformer::TStatus YqlAggWinWrapper(
         }
     }
 
+    if (!ValidateYqlAggregationFactoryArity(input->Head(), input->ChildrenSize() - 4, ctx)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+
     if (auto status = TryFinishYqlTypeSlot(input->ChildPtr(3), input, ctx)) {
         return *status;
     }
 
-    TExprNode::TPtr body = input->Child(4);
-    if (body->GetTypeAnn() && body->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
-        input->SetTypeAnn(body->GetTypeAnn());
-        return IGraphTransformer::TStatus::Ok;
+    for (ui32 index = 4; index < input->ChildrenSize(); ++index) {
+        const auto* type = input->Child(index)->GetTypeAnn().Get();
+        if (type && type->GetKind() == ETypeAnnotationKind::Universal) {
+            input->SetTypeAnn(type);
+            return IGraphTransformer::TStatus::Ok;
+        }
     }
 
-    YQL_ENSURE(input->ChildrenSize() <= 5);
+    auto traits = ExpandYqlAggregationTraits(input, 4, ctx);
 
-    // clang-format off
-    TExprNode::TPtr listType = ctx.Expr.Builder(input->Pos())
-        .Callable("ListType")
-            .Callable(0, "TypeOf")
-                .Add(0, input->ChildPtr(3))
-            .Seal()
-        .Seal()
-        .Build();
-
-    TExprNode::TPtr extractor = ctx.Expr.Builder(input->Pos())
-        .Lambda()
-            .Param("row")
-            .Set(body) // extractor body defined in terms of a `row`
-        .Seal()
-        .Build();
-    // clang-format on
-
-    TExprNode::TPtr traits = ExpandYqlTraitsFactory(
-        input->Child(0), std::move(listType), std::move(extractor), ctx.Expr, ctx.Types);
-
-    TExprNode::TPtr result = ExpandResultType(traits, body, ctx.Expr);
+    TExprNode::TPtr result = ExpandResultType(traits, input->ChildPtr(4), ctx.Expr);
     if (!result) {
         return IGraphTransformer::TStatus::Error;
     }

@@ -2,7 +2,9 @@
 #include "hnsw_index_build_actor.h"
 #include <ydb/core/tx/datashard/build_index/kmeans_helper.h>
 
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/tablet_flat/flat_scan_iface.h>
+#include <ydb/core/tx/schemeshard/index/build_index.h>
 
 namespace NKikimr::NDataShard {
 
@@ -250,6 +252,7 @@ namespace NKikimr::NDataShard {
         TTxType GetTxType() const override {
             return TXTYPE_READ;
         }
+        bool IsKeyedOperation() const override { return false; }
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
             if (auto* entry = Self->FindHnswIndexEntry(LocalTid, IndexId)) {
@@ -265,7 +268,7 @@ namespace NKikimr::NDataShard {
                     table = candidate; break;
                 }
             }
-            if (!table || table->ShadowTid) {
+            if (!table || table->ShadowTid || Self->IsHnswInitialBuildDeferred(*table, IndexId)) {
                  return true;
             }
             const auto* metadata = table->HnswIndexes.FindPtr(IndexId);
@@ -1045,6 +1048,29 @@ namespace NKikimr::NDataShard {
             entry->UnsupportedReads, entry->RangeFallbacks, entry->CandidateFallbacks};
     }
 
+    bool TDataShard::IsHnswInitialBuildDeferred(const TUserTable& table, TPathId indexId) const {
+        if (!table.HnswInitialBuildId || AppData()->TimeProvider->Now() >= table.HnswInitialBuildDeadline) {
+            return false;
+        }
+        const auto* entry = FindHnswIndexEntry(table.LocalTid, indexId);
+        return !entry || entry->CoordinatedBuildId != table.HnswInitialBuildId;
+    }
+
+    void TDataShard::CheckHnswBuildGates(const TActorContext& ctx) {
+        if (IsFollower() || State != TShardState::Ready || !PathOwnerId ||
+                !AppData(ctx)->FeatureFlags.GetEnableHnswIndex() || ctx.Now() < NextHnswBuildGateCheck) {
+            return;
+        }
+        NextHnswBuildGateCheck = ctx.Now() + TDuration::Seconds(30);
+        for (const auto& [tableId, table] : TableInfos) {
+            if (table->HnswInitialBuildId && ctx.Now() < table->HnswInitialBuildDeadline) {
+                auto request = MakeHolder<NSchemeShard::TEvIndexBuilder::TEvCheckHnswBuildGate>(
+                    table->HnswInitialBuildId, tableId);
+                ctx.Send(PersistentPipeCache, new TEvPipeCache::TEvForward(request.Release(), PathOwnerId, false));
+            }
+        }
+    }
+
     void TDataShard::ScheduleHnswInitialBuilds() {
         if (!AppData()->FeatureFlags.GetEnableHnswIndex() || IsFollower() || State != TShardState::Ready) {
             return;
@@ -1056,7 +1082,8 @@ namespace NKikimr::NDataShard {
             for (const auto& [indexId, metadata] : table->HnswIndexes) {
                 // Reconciliation erases changed definitions. Existing entries
                 // retain their thresholds, disabled state and retry budgets.
-                if (!metadata.VectorColumnTag || FindHnswIndexEntry(table->LocalTid, indexId)) {
+                if (!metadata.VectorColumnTag || IsHnswInitialBuildDeferred(*table, indexId)
+                        || FindHnswIndexEntry(table->LocalTid, indexId)) {
                     continue;
                 }
                 auto* entry = GetOrCreateHnswIndexEntry(table->LocalTid, indexId);

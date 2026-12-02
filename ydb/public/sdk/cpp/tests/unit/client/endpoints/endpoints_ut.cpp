@@ -152,6 +152,7 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
                 elector.PessimizeNode(0);
                 elector.PessimizeNode(endpointCount + 1);
                 elector.PessimizeEndpoint("unknown");
+                UNIT_ASSERT(!elector.HasPessimizedEndpoints());
                 UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 0);
                 UNIT_ASSERT_VALUES_EQUAL(count.Get(), endpointCount);
                 UNIT_ASSERT_VALUES_EQUAL(ratio.Get(), 0);
@@ -167,6 +168,7 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
                         }
                         elector.PessimizeEndpoint("unknown");
                         elector.PessimizeNode(endpointCount + 1);
+                        UNIT_ASSERT(elector.HasPessimizedEndpoints());
                         UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), nodeId * 100 / endpointCount);
                         UNIT_ASSERT_VALUES_EQUAL(count.Get(), endpointCount);
                         UNIT_ASSERT_VALUES_EQUAL(ratio.Get(), elector.GetPessimizationRatio());

@@ -3,6 +3,10 @@
 
 namespace NYdb::inline Dev {
 
+namespace {
+constexpr auto LONG_POLL_MIN_INTERVAL = std::chrono::milliseconds(250);
+}
+
 TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client)
     : Provider_(provider)
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
@@ -39,13 +43,14 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
         }
         if (DiscoveryPromise_.Initialized()) {
             return {DiscoveryPromise_.GetFuture(), false};
-        } else {
-            RenewalPending_ = false;
-            DiscoveryPromise_ = NThreading::NewPromise<TEndpointUpdateResult>();
-            future = DiscoveryPromise_.GetFuture();
         }
+        RenewalPending_ = false;
+        DiscoveryPromise_ = NThreading::NewPromise<TEndpointUpdateResult>();
+        future = DiscoveryPromise_.GetFuture();
     }
-    auto handler = [this, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
+    const auto nextPollAt = reason == EUpdate::RenewLongPoll
+        ? TDeadline::Clock::now() + LONG_POLL_MIN_INTERVAL : TDeadline::TimePoint::min();
+    auto handler = [this, nextPollAt, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
         TListEndpointsResult result = future.GetValue();
         std::vector<std::string> removed;
         if (result.DiscoveryStatus.Ok() && !result.Unchanged) {
@@ -128,7 +133,7 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
             onUpdate(update);
         }
         NThreading::TPromise<TEndpointUpdateResult> promise;
-        std::function<void()> nextPoll;
+        TLongPollCallback nextPoll;
         {
             std::lock_guard guard(Mutex_);
             if (result.DiscoveryStatus.Ok()) {
@@ -146,7 +151,7 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
         }
         promise.SetValue(std::move(update));
         if (nextPoll) {
-            nextPoll();
+            nextPoll(nextPollAt);
         }
     };
 
@@ -156,15 +161,16 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
 
 std::string TEndpointPool::GetSnapshotHash() {
     std::lock_guard guard(Mutex_);
-    // An ordinary snapshot restores local priorities after transport failures.
+    // Periodic full snapshots refresh self_location and rerun the discovery mutator
+    // even when the server's snapshot hash has not changed.
     if (!SnapshotHash_.empty() && (GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD ||
-        (TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD && Elector_.HasPessimizedEndpoints()))) {
+        TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD)) {
         return {};
     }
     return SnapshotHash_;
 }
 
-void TEndpointPool::SetLongPollCallback(std::function<void()> callback) {
+void TEndpointPool::SetLongPollCallback(TLongPollCallback callback) {
     {
         std::lock_guard guard(Mutex_);
         LongPollCallback_ = callback;
@@ -173,7 +179,7 @@ void TEndpointPool::SetLongPollCallback(std::function<void()> callback) {
         }
         RenewalPending_ = true;
     }
-    callback();
+    callback(TDeadline::TimePoint::min());
 }
 
 void TEndpointPool::SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context) {

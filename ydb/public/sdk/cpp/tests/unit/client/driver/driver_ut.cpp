@@ -582,10 +582,12 @@ not-base64
                 snapshot.set_snapshot_hash("initial");
             }
 
-            // A 250 ms timer between even half these responses would exceed the 10 s wait.
-            constexpr unsigned expectedPolls = 100;
+            constexpr unsigned expectedPolls = 6;
             std::atomic_uint initial = 0, polls = 0;
             std::atomic<double> pollTimeoutSeconds = 0;
+            using TClock = std::chrono::steady_clock;
+            std::atomic<TClock::time_point> firstPoll;
+            std::atomic<TClock::duration> pollSpan;
             TManualEvent renewed, afterWithdrawal;
             service.OnListEndpoints = [&](const auto& request, const auto& context) {
                 if (renewed.WaitT(TDuration::Zero())) {
@@ -598,13 +600,16 @@ not-base64
                     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "stale snapshot hash");
                 } else {
                     const auto poll = ++polls;
+                    const auto now = TClock::now();
                     if (poll == 1) {
                         pollTimeoutSeconds = std::chrono::duration<double>(context.deadline() - std::chrono::system_clock::now()).count();
+                        firstPoll = now;
                     }
                     if (poll % 2 == 1) {
                         return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "unchanged");
                     }
                     if (poll == expectedPolls) {
+                        pollSpan = now - firstPoll.load();
                         snapshot.clear_snapshot_hash();
                         renewed.Signal();
                     } else {
@@ -619,6 +624,8 @@ not-base64
             UNIT_ASSERT_VALUES_EQUAL(renewed.WaitT(TDuration::Seconds(expectPoll ? 10 : 1)), expectPoll);
             if (expectPoll) {
                 UNIT_ASSERT_DOUBLES_EQUAL(pollTimeoutSeconds.load(), expectedPollTimeout.Seconds(), 5);
+                // Five 250 ms start intervals, with slack for transport and scheduling jitter.
+                UNIT_ASSERT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(pollSpan.load()).count(), 1100);
                 UNIT_ASSERT(!afterWithdrawal.WaitT(TDuration::Seconds(1)));
             }
             UNIT_ASSERT_VALUES_EQUAL(initial.load(), 1u);

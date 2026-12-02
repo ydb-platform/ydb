@@ -40,7 +40,8 @@ public:
     std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(
         EUpdate reason = EUpdate::Ordinary, std::function<void(const TEndpointUpdateResult&)> onUpdate = {});
     std::string GetSnapshotHash();
-    void SetLongPollCallback(std::function<void()> callback);
+    using TLongPollCallback = std::function<void(TDeadline::TimePoint)>;
+    void SetLongPollCallback(TLongPollCallback callback);
     void SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context);
     void CancelLongPoll();
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
@@ -67,7 +68,7 @@ private:
     TListEndpointsResultProvider Provider_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
-    std::function<void()> LongPollCallback_;
+    TLongPollCallback LongPollCallback_;
     bool RenewalPending_ = false;
     std::weak_ptr<NYdbGrpc::IQueueClientContext> LongPollContext_;
     TEndpointElectorSafe Elector_;

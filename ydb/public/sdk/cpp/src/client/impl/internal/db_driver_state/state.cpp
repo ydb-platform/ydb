@@ -7,6 +7,7 @@
 
 #include <library/cpp/string_utils/quote/quote.h>
 
+#include <algorithm>
 #include <thread>
 #include <unordered_map>
 
@@ -134,14 +135,15 @@ static void UpdateDiscovery(TDbDriverState& state, TEndpointPool::EUpdate reason
 static void SchedulePeriodicDiscovery(const TDbDriverState::TPtr& state, bool longPolling) {
     auto weak = std::weak_ptr(state);
     if (longPolling) {
-        state->EndpointPool.SetLongPollCallback([weak] {
+        state->EndpointPool.SetLongPollCallback([weak](TDeadline::TimePoint nextPollAt) {
             if (auto state = weak.lock()) {
+                const auto now = TDeadline::Clock::now();
                 state->Client->AddPeriodicTask([weak](NYdb::NIssue::TIssues&&, EStatus status) {
                     if (auto state = weak.lock(); state && status == EStatus::SUCCESS) {
                         UpdateDiscovery(*state, TEndpointPool::EUpdate::RenewLongPoll);
                     }
                     return false;
-                }, 0ms);
+                }, std::max(nextPollAt, now) - now);
             }
         });
     }

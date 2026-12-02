@@ -7,6 +7,8 @@
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 #include <ydb/library/services/services.pb.h>
 #include <util/string/ascii.h>
+#include <atomic>
+#include <memory>
 #include "grpc_service_settings.h"
 
 #define BLOG_GRPC_D(stream) LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::GRPC_CLIENT, stream)
@@ -17,6 +19,12 @@ inline IOutputStream& operator <<(IOutputStream& out, const NYdbGrpc::TGrpcStatu
 }
 
 namespace NGrpcActorClient {
+
+namespace NPrivate {
+
+std::shared_ptr<grpc::CallCredentials> MakeDeadlineCredentials(TMonotonic deadline, std::shared_ptr<std::atomic_bool> expiredBeforeSend);
+
+} // namespace NPrivate
 
 template <typename TGrpcService>
 class TGrpcServiceClient  {
@@ -98,8 +106,13 @@ public:
             meta.Aux.push_back({k, v});
         }
 
+        auto expiredBeforeSend = deadline != TMonotonic::Max() ? std::make_shared<std::atomic_bool>(false) : nullptr;
         NYdbGrpc::TResponseCallback<TResponseType> callback =
-            [actorSystem = NActors::TActivationContext::ActorSystem(), prefix = Prefix(requestId), request = ev](NYdbGrpc::TGrpcStatus&& status, TResponseType&& response) -> void {
+            [actorSystem = NActors::TActivationContext::ActorSystem(), prefix = Prefix(requestId), request = ev, expiredBeforeSend](NYdbGrpc::TGrpcStatus&& status, TResponseType&& response) -> void {
+                // gRPC translates a rejected metadata plugin into UNAVAILABLE.
+                if (status.GRpcStatusCode == grpc::StatusCode::UNAVAILABLE && expiredBeforeSend && expiredBeforeSend->load()) {
+                    status.GRpcStatusCode = grpc::StatusCode::DEADLINE_EXCEEDED;
+                }
                 if (status.Ok()) {
                     BLOG_GRPC_DC(*actorSystem, prefix << "Response " << Trim(TCallType::Obfuscate(response)));
                 } else {
@@ -124,6 +137,7 @@ public:
                 return;
             }
             meta.Timeout = grpcNow + Min(timeout, NYdb::TDeadline::SafeDurationCast(deadline - now));
+            meta.CallCredentials = NPrivate::MakeDeadlineCredentials(deadline, std::move(expiredBeforeSend));
         } else {
             meta.Timeout = timeout;
         }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/interface/interface.h>
 #include <yql/essentials/public/purecalc/helpers/protobuf/schema_from_proto.h>
 
 #include <google/protobuf/message.h>

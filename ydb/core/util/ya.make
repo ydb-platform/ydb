@@ -51,7 +51,6 @@ SRCS(
     queue_inplace.h
     queue_oneone_inplace.h
     random.cpp
-    shared_backoff.cpp
     simple_cache.h
     source_location.cpp
     spsc_circular_queue.h
@@ -89,6 +88,10 @@ PEERDIR(
 )
 
 END()
+
+RECURSE(
+    s3_uri
+)
 
 RECURSE_FOR_TESTS(
     btree_benchmark

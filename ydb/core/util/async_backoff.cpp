@@ -1,90 +1,171 @@
 #include "async_backoff.h"
 
+#include <ydb/library/actors/async/continuation.h>
 #include <ydb/library/actors/async/timeout.h>
 #include <util/generic/scope.h>
 
 namespace NKikimr {
+
+namespace NPrivate {
+
+TSharedBackoff::TSharedBackoff(TDuration initialDelay, TDuration maxDelay)
+    : Backoff(initialDelay, maxDelay)
+{
+    Y_ABORT_UNLESS(initialDelay.MilliSeconds() > 0);
+}
+
+std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuration reservation) {
+    Y_ABORT_UNLESS(reservation > TDuration::Zero() && reservation != TDuration::Max());
+    if (now < NextAllowedAt) {
+        return std::nullopt;
+    }
+    if (State != EState::Healthy) {
+        // Fence earlier outcomes and other waiters before dispatching one probe.
+        State = EState::ProbeInFlight;
+        ++Version;
+        NextAllowedAt = now + reservation;
+    }
+    return Version;
+}
+
+bool TSharedBackoff::ReleaseUnused(ui64 version) {
+    if (version != Version || State != EState::ProbeInFlight) {
+        return false;
+    }
+    State = EState::Cooldown;
+    NextAllowedAt = NActors::TMonotonic::Zero();
+    ++Version;
+    return true;
+}
+
+TSharedBackoff::EUpdate TSharedBackoff::OnFailure(ui64 version, NActors::TMonotonic now) {
+    if (version != Version) {
+        return EUpdate::Stale;
+    }
+    State = EState::Cooldown;
+    NextAllowedAt = now + Backoff.Next();
+    ++Version;
+    return EUpdate::Applied;
+}
+
+TSharedBackoff::EUpdate TSharedBackoff::OnSuccess(ui64 version) {
+    if (version != Version) {
+        return EUpdate::Stale;
+    }
+    if (State != EState::Healthy) {
+        State = EState::Healthy;
+        Backoff.Reset();
+        NextAllowedAt = NActors::TMonotonic::Zero();
+        ++Version;
+    }
+    return EUpdate::Applied;
+}
+
+} // namespace NPrivate
+
+struct TAsyncBackoff::TWaiter {
+    NActors::TAsyncEvent Ready;
+    TWaiters::iterator Position;
+};
 
 TAsyncBackoff::TAsyncBackoff(TDuration initialDelay, TDuration maxDelay)
     : Backoff(initialDelay, maxDelay)
 {
 }
 
-NActors::async<ui64> TAsyncBackoff::Wait(TDuration requestTimeout) {
+NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestTimeout) {
     co_return (co_await WaitUntil(NActors::TMonotonic::Max(), requestTimeout)).value();
 }
 
-NActors::async<std::optional<ui64>> TAsyncBackoff::WaitUntil(NActors::TMonotonic deadline, TDuration requestTimeout) {
+NActors::async<std::optional<TAsyncBackoff::TAdmission>> TAsyncBackoff::WaitUntil(
+        NActors::TMonotonic deadline, TDuration requestTimeout) {
     Y_ABORT_UNLESS(requestTimeout > TDuration::Zero() && requestTimeout != TDuration::Max());
-    std::optional<ui64> version;
-    auto admittedOrExpired = [&] {
+    Y_DEFER {
+        // A notified caller may expire or be cancelled before it takes over the timer.
+        if (NActors::TlsActivationContext && !TimerAt && !Waiters.empty()) {
+            WakeFirst();
+        }
+    };
+    for (;;) {
+        // A notified TAsyncEvent resumes even if cancelled in the same mailbox
+        // turn. This synchronous cancellation point unwinds before taking a probe.
+        co_await NActors::WithAsyncContinuation<void>([](auto resume) { resume.Resume(); });
         const auto now = NActors::TActivationContext::Monotonic();
         if (now >= deadline) {
-            return true;
+            co_return std::nullopt;
         }
-        version = Backoff.TryAcquire(now, Min(requestTimeout, deadline - now));
-        return version.has_value();
-    };
-    if (!admittedOrExpired()) {
+        const auto budget = Min(requestTimeout, deadline - now);
+        if (const auto version = Backoff.TryAcquire(now, budget)) {
+            co_return TAdmission{*version, now + budget};
+        }
+        co_await WaitForChange(deadline);
+    }
+}
+
+void TAsyncBackoff::WakeFirst() {
+    auto* waiter = Waiters.begin()->second;
+    Waiters.erase(waiter->Position);
+    waiter->Position = Waiters.end();
+    waiter->Ready.NotifyOne();
+}
+
+void TAsyncBackoff::WakeThrough(NActors::TMonotonic deadline) {
+    while (!Waiters.empty() && Waiters.begin()->first <= deadline) {
+        WakeFirst();
+    }
+}
+
+NActors::async<void> TAsyncBackoff::WaitForChange(NActors::TMonotonic deadline) {
+    if (TimerAt) {
+        TWaiter waiter;
+        waiter.Position = Waiters.emplace(deadline, &waiter);
         Y_DEFER {
-            // A notified waiter may itself expire before it can own the timer.
-            // Hand it on when this caller leaves, including on cancellation.
-            if (NActors::TlsActivationContext && !WakeupActive) {
-                Waiters.NotifyOne();
+            if (waiter.Position != Waiters.end()) {
+                Waiters.erase(waiter.Position);
             }
         };
-        co_await NActors::WithDeadline(deadline, [&]() -> NActors::async<void> {
-            do {
-                co_await WaitForChange();
-            } while (!admittedOrExpired());
-        });
-    }
-    co_return version;
-}
-
-NActors::async<void> TAsyncBackoff::WaitForChange() {
-    if (WakeupActive) {
-        co_await Waiters.Wait();
+        if (deadline < *TimerAt) {
+            TimerChanged.NotifyOne();
+        }
+        co_await waiter.Ready.Wait();
     } else {
-        // One waiting coroutine owns the active timer. Cancelling it hands
-        // that responsibility to a remaining waiter; no detached task lives
-        // beyond the callers' lifetimes.
-        WakeupActive = true;
-        Y_DEFER {
-            WakeupActive = false;
-        };
-        co_await NActors::WithDeadline(Backoff.GetNextAllowedAt(), [this]() -> NActors::async<void> {
+        WakeThrough(NActors::TActivationContext::Monotonic());
+        auto wakeAt = Min(deadline, Backoff.GetNextAllowedAt());
+        if (!Waiters.empty()) {
+            wakeAt = Min(wakeAt, Waiters.begin()->first);
+        }
+        TimerAt = wakeAt;
+        Y_DEFER { TimerAt.reset(); };
+        co_await NActors::WithDeadline(wakeAt, [this]() -> NActors::async<void> {
             co_await TimerChanged.Wait();
         });
+        // Expire parked callers even when the timer owner is itself admitted.
+        WakeThrough(NActors::TActivationContext::Monotonic());
     }
 }
 
-void TAsyncBackoff::ReleaseUnused(ui64 version) {
-    if (Backoff.ReleaseUnused(version)) {
+void TAsyncBackoff::ReleaseUnused(const TAdmission& admission) {
+    if (Backoff.ReleaseUnused(admission.Version)) {
         TimerChanged.NotifyOne();
     }
 }
 
-TAsyncBackoff::EUpdate TAsyncBackoff::OnFailure(ui64 version) {
-    if (version != Backoff.GetVersion()) {
-        return EUpdate::Stale;
+TAsyncBackoff::EUpdate TAsyncBackoff::OnFailure(const TAdmission& admission) {
+    const auto update = Backoff.OnFailure(admission.Version, NActors::TActivationContext::Monotonic());
+    if (update == EUpdate::Applied) {
+        TimerChanged.NotifyOne();
     }
-    Backoff.OnFailure(version, NActors::TActivationContext::Monotonic());
-    TimerChanged.NotifyOne();
-    return EUpdate::Applied;
+    return update;
 }
 
-TAsyncBackoff::EUpdate TAsyncBackoff::OnSuccess(ui64 version) {
-    if (version != Backoff.GetVersion()) {
-        return EUpdate::Stale;
-    }
+TAsyncBackoff::EUpdate TAsyncBackoff::OnSuccess(const TAdmission& admission) {
     const auto previousVersion = Backoff.GetVersion();
-    Backoff.OnSuccess(version);
+    const auto update = Backoff.OnSuccess(admission.Version);
     if (Backoff.GetVersion() != previousVersion) {
         TimerChanged.NotifyOne();
-        Waiters.NotifyAll();
+        WakeThrough(NActors::TMonotonic::Max());
     }
-    return EUpdate::Applied;
+    return update;
 }
 
 ui64 TAsyncBackoff::GetVersion() const {

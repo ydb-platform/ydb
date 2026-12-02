@@ -8,6 +8,8 @@
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
@@ -36,8 +38,8 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
     return false;
 }
 
-bool ShouldUseKeyRangeHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TFeatureFlags& featureFlags) {
-    return featureFlags.GetEnableCdcKeyRangeHeartbeats()
+bool ShouldUseKeyRangePartitioning(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TFeatureFlags& featureFlags) {
+    return featureFlags.GetEnableCdcKeyRangePartitioning()
         && streamDesc.GetResolvedTimestampsIntervalMs() > 0
         && !streamDesc.GetSchemaChanges()
         && IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning");
@@ -294,9 +296,9 @@ public:
             return result;
         }
 
-        if (streamDesc.HasHeartbeatMode() || streamDesc.HasAggregatorTabletId()) {
+        if (streamDesc.HasPartitioningMode() || streamDesc.HasAggregatorTabletId()) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "HeartbeatMode and AggregatorTabletId are assigned by SchemeShard and cannot be set in a request");
+                "PartitioningMode and AggregatorTabletId are assigned by SchemeShard and cannot be set in a request");
             return result;
         }
 
@@ -370,18 +372,10 @@ public:
             return result;
         }
 
-        const auto [heartbeatMode, heartbeatModeError] = ChooseHeartbeatMode(op, AppData()->FeatureFlags);
-        if (!heartbeatMode) {
-            result->SetError(NKikimrScheme::StatusInvalidParameter, heartbeatModeError);
+        const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(op, AppData()->FeatureFlags);
+        if (!partitioningMode) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, partitioningModeError);
             return result;
-        }
-
-        TMaybe<TChannelsBindings> aggregatorChannels;
-        if (ShouldAggregateHeartbeats(streamDesc)) {
-            aggregatorChannels = CheckCdcAggregatorCanBeCreated(op, streamPath, context, result);
-            if (!aggregatorChannels) {
-                return result;
-            }
         }
 
         auto stream = TCdcStreamInfo::Create(streamDesc);
@@ -421,11 +415,7 @@ public:
 
         context.SS->CdcStreams.Set(pathId, stream);
 
-        stream->AlterData->HeartbeatMode = *heartbeatMode;
-
-        if (aggregatorChannels) {
-            PlanCdcAggregatorCreation(OperationId, streamPath, *aggregatorChannels, context);
-        }
+        stream->AlterData->PartitioningMode = *partitioningMode;
 
         streamPath.DomainInfo()->IncPathsInside(context.SS);
         IncAliveChildrenSafeWithUndo(OperationId, tablePath, context); // for correct discard of ChildrenExist prop
@@ -745,20 +735,20 @@ void DoCreateLock(
 
 } // anonymous
 
-std::pair<std::optional<NKikimrSchemeOp::ECdcStreamHeartbeatMode>, TString> ChooseHeartbeatMode(
+std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
     const NKikimrSchemeOp::TCreateCdcStream& op,
     const TFeatureFlags& featureFlags)
 {
-    if (!ShouldUseKeyRangeHeartbeats(op.GetStreamDescription(), featureFlags)) {
-        return {NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect, TString()};
+    if (!ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
+        return {NKikimrSchemeOp::ECdcStreamPartitioningModeDirect, TString()};
     }
 
     if (op.HasTopicPartitions() || op.GetTopicAutoPartitioning()) {
         return {std::nullopt,
-            "TopicPartitions and TopicAutoPartitioning are not supported for CDC streams with key range heartbeats"};
+            "TopicPartitions and TopicAutoPartitioning are not supported for CDC streams with key range partitioning"};
     }
 
-    return {NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange, TString()};
+    return {NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange, TString()};
 }
 
 TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op, ui64 tablePartitionCount,
@@ -769,7 +759,7 @@ TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op
     const ui64 minPartitionCountLimit = maxPartitionCountLimit / 4;
 
     // Start a key range CDC topic with one partition per table shard and let it split up to the path shard limit
-    if (ShouldUseKeyRangeHeartbeats(op.GetStreamDescription(), featureFlags)) {
+    if (ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
         const auto totalGroupCount = static_cast<ui32>(tablePartitionCount);
         return TCdcPqPartParams{
             .TotalGroupCount = totalGroupCount,
@@ -1052,69 +1042,6 @@ bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcSt
 
 } // anonymous
 
-bool ShouldAggregateHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc) {
-    return AppData()->FeatureFlags.GetEnableCdcAggregator()
-        // DataShards emit heartbeats only with a resolved timestamps interval, otherwise there is nothing to aggregate
-        && streamDesc.GetResolvedTimestampsIntervalMs() > 0
-        && !ShouldUseKeyRangeHeartbeats(streamDesc, AppData()->FeatureFlags);
-}
-
-TMaybe<TChannelsBindings> CheckCdcAggregatorCanBeCreated(
-        const NKikimrSchemeOp::TCreateCdcStream& op,
-        const TPath& streamPath,
-        TOperationContext& context,
-        const THolder<TProposeResponse>& result)
-{
-    const auto checks = streamPath.Check();
-    checks.ShardsLimit(1);
-
-    if (!checks) {
-        result->SetError(checks.GetStatus(), checks.GetError());
-        return Nothing();
-    }
-
-    if (op.GetTopicAutoPartitioning()) {
-        result->SetError(NKikimrScheme::StatusInvalidParameter,
-            "RESOLVED_TIMESTAMPS with topic autopartitioning are not supported when CDC heartbeats are aggregated");
-        return Nothing();
-    }
-
-    TChannelsBindings channelsBindings;
-    if (!context.SS->ResolveTabletChannels(0, streamPath.GetPathIdForDomain(), channelsBindings)) {
-        result->SetError(NKikimrScheme::StatusInvalidParameter,
-            "Unable to construct channel binding for CDC aggregator with the storage pool");
-        return Nothing();
-    }
-
-    return channelsBindings;
-}
-
-void PlanCdcAggregatorCreation(
-        const TOperationId& opId,
-        const TPath& streamPath,
-        const TChannelsBindings& channelsBindings,
-        TProposeContext& context)
-{
-    auto* txState = context.SS->FindTx(opId);
-    Y_ABORT_UNLESS(txState);
-    const auto& stream = context.SS->CdcStreams.at(streamPath.Base()->PathId);
-
-    const auto shardIdx = context.SS->RegisterShardInfo(
-        TShardInfo::CdcAggregatorInfo(opId.GetTxId(), streamPath.Base()->PathId)
-            .WithBindedChannels(channelsBindings));
-    context.MemChanges.GrabNewShard(context.SS, shardIdx);
-    context.DbChanges.PersistShard(shardIdx);
-
-    stream->AlterData->HeartbeatMode = NKikimrSchemeOp::ECdcStreamHeartbeatModeAggregated;
-    stream->AlterData->AggregatorShardIdx = shardIdx;
-
-    txState->Shards.emplace_back(shardIdx, ETabletType::CdcAggregator, TTxState::CreateParts);
-    txState->State = TTxState::CreateParts;
-
-    streamPath.Base()->IncShardsInside();
-    streamPath.DomainInfo()->AddInternalShards(*txState, context.SS);
-}
-
 TConfigureParts::TConfigureParts(TOperationId id)
     : OperationId(id)
 {
@@ -1142,11 +1069,24 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool internal)
+    bool internal,
+    bool isAsyncReplication)
 {
     const auto tablePath = workingDirPath.Child(tableName, TPath::TSplitChildTag{});
     if (auto reject = RejectOnTablePathChecks(context, opId, tablePath, internal)) {
         return reject;
+    }
+
+    // An existing changefeed can return success on a bootstrap retry.
+    if (isAsyncReplication) {
+        const auto& table = context.SS->Tables.at(tablePath.Base()->PathId);
+        for (const auto& [_, column] : table->Columns) {
+            NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
+            if (!column.IsDropped() && column.TryGetDefaultExpression(expression) && expression.GetWritable()) {
+                return CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                    << "Cannot create a replication changefeed on a table with DEFAULT expressions. Column: " << column.Name);
+            }
+        }
     }
 
     const auto streamPath = tablePath.Child(streamName);
@@ -1197,8 +1137,12 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     const auto& streamDesc = op.GetStreamDescription();
     const auto& streamName = streamDesc.GetName();
     const auto workingDirPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
+    const bool isAsyncReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
+        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
+    });
 
-    const auto checksResult = DoNewStreamPathChecks(context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal());
+    const auto checksResult = DoNewStreamPathChecks(
+        context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal(), isAsyncReplication);
     if (std::holds_alternative<ISubOperation::TPtr>(checksResult)) {
         return {std::get<ISubOperation::TPtr>(checksResult)};
     }

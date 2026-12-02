@@ -2085,15 +2085,16 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
         DoSplitMergeTable(cleverServer, annoyingClient, table, partitionIdxs, {});
     }
 
-    void DisableSplitMergePartCountLimit(TServer& cleverServer) {
-        SetSplitMergePartCountLimit(cleverServer.GetRuntime(), -1);
+    TServerSettings DisableSplitMergePartCountLimit(TServerSettings settings) {
+        // Keep the initial control board and asynchronous config notifications consistent.
+        settings.Controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+        return settings;
     }
 
     Y_UNIT_TEST(SplitInvalidPath) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         TFlatMsgBusClient annoyingClient(port);
 
@@ -2111,8 +2112,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(SplitEmptyAndWrite) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2146,8 +2146,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(SplitEmptyToMany) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2172,8 +2171,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(SplitEmptyTwice) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2209,8 +2207,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(MergeEmptyAndWrite) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2245,8 +2242,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(WriteMergeAndRead) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2281,7 +2277,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(WriteSplitByPartialKeyAndRead) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2331,16 +2327,13 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_DEBUG);
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::TX_DATASHARD, NActors::NLog::PRI_DEBUG);
 
-        // Set the control after SchemeShard has registered it
-        DisableSplitMergePartCountLimit(cleverServer);
         SplitTwoKeysTable(cleverServer, annoyingClient, "/dc-1/Dir/TableOld", 0, {splitKey});
     }
 
     Y_UNIT_TEST(SplitThenMerge) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2377,8 +2370,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(WriteSplitAndRead) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2417,8 +2409,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(WriteSplitAndReadFromFollower) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port).SetNodeCount(2));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port).SetNodeCount(2)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2473,8 +2464,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(WriteSplitKillRead) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2521,8 +2511,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(SplitBoundaryRead) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2540,8 +2529,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(WriteSplitWriteSplit) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2588,8 +2576,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(AutoSplitBySize) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_INFO);
 
@@ -2761,8 +2748,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(AutoMergeBySize) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port)));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_ERROR);
 
@@ -2869,8 +2855,7 @@ Y_UNIT_TEST_SUITE(TFlatTest) {
     Y_UNIT_TEST(AutoSplitMergeQueue) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(TServerSettings(port).SetKeepSnapshotTimeout(TDuration::Seconds(1)));
-        DisableSplitMergePartCountLimit(cleverServer);
+        TServer cleverServer = TServer(DisableSplitMergePartCountLimit(TServerSettings(port).SetKeepSnapshotTimeout(TDuration::Seconds(1))));
 
         cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_ERROR);
         //cleverServer.GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_DEBUG);

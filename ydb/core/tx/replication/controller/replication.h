@@ -213,6 +213,8 @@ public:
     void RequestSchemaRound();
     void OnSchemaRoundTimer();
     void DisableSchemaSync();
+    // A target that joined late stays out of the replication's lag until it reports one.
+    void MarkLateTarget(ui64 id);
 
     void SetDropOp(const TActorId& sender, const std::pair<ui64, ui32>& opId);
     const std::optional<TDropOp>& GetDropOp() const;

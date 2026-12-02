@@ -199,6 +199,7 @@ public:
         const auto it = Targets.find(id);
         if (it != Targets.end()) {
             TLagProvider::RemoveLag(it->second, id);
+            LateTargets.erase(id);
             Targets.erase(it);
             NotifyLagChanged(previousLag);
         }
@@ -393,11 +394,28 @@ public:
         SetState(EState::Error, issue);
     }
 
+    void MarkLateTarget(ui64 targetId) {
+        auto it = Targets.find(targetId);
+        if (it == Targets.end()) {
+            return;
+        }
+
+        const auto previousLag = GetLag();
+        TLagProvider::RemoveLag(it->second, targetId);
+        LateTargets.insert(targetId);
+        NotifyLagChanged(previousLag);
+    }
+
     void UpdateLag(ui64 targetId, std::optional<TDuration> lag) {
         auto it = Targets.find(targetId);
         if (it == Targets.end()) {
             return;
         }
+
+        if (!lag && LateTargets.contains(targetId)) {
+            return;
+        }
+        LateTargets.erase(targetId);
 
         const auto previousLag = GetLag();
         if (lag) {
@@ -428,6 +446,7 @@ private:
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
     THashSet<ui64> PendingAlterTargets;
+    THashSet<ui64> LateTargets;
     TActorId SecretResolver;
     ui64 SecretResolverCookie = 0;
     ui64 CredentialsRevision = 0;
@@ -732,6 +751,10 @@ void TReplication::RequestSchemaRound() {
 
 void TReplication::OnSchemaRoundTimer() {
     Impl->SchemaRoundScheduled = false;
+}
+
+void TReplication::MarkLateTarget(ui64 id) {
+    Impl->MarkLateTarget(id);
 }
 
 void TReplication::DisableSchemaSync() {

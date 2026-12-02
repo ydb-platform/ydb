@@ -300,6 +300,32 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT(!replication->GetLag());
     }
 
+    Y_UNIT_TEST(LateTargetDoesNotHideLag) {
+        NKikimrReplication::TReplicationConfig config;
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root/db");
+        const auto first = replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/src/a", "/dst/a"));
+        auto* target = replication->FindTarget(first);
+        target->AddWorker(1);
+        target->UpdateLag(1, TDuration::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        const auto late = replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/src/b", "/dst/b"));
+        replication->MarkLateTarget(late);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        replication->FindTarget(late)->AddWorker(1);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        replication->FindTarget(late)->UpdateLag(1, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(5));
+
+        // Once reported, a silent worker makes the lag unknown again, as for any target.
+        replication->FindTarget(late)->InvalidateLag(1);
+        UNIT_ASSERT(!replication->GetLag());
+    }
+
     Y_UNIT_TEST(RemoveTargetClearsPendingLag) {
         auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2),
             NKikimrReplication::TReplicationConfig(), "/Root/db");

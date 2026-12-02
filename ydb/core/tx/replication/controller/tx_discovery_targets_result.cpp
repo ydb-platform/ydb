@@ -124,10 +124,6 @@ ui64 TController::PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replicatio
     return tid;
 }
 
-void TController::StartSchemaObjectRemoval(NIceDb::TNiceDb&, TReplication&, TSchemaObject&) {
-    // M12: the target and its index targets go to Removing.
-}
-
 void TController::RunTxDiscoveryTargetsResult(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxDiscoveryTargetsResult(this, ev), ctx);
 }

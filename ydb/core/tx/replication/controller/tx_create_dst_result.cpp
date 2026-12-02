@@ -106,6 +106,18 @@ public:
                 << ": " << NKikimrScheme::EStatus_Name(Ev->Get()->Status)
                 << ", " << Ev->Get()->Error);
 
+            if (auto* object = Self->FindSchemaObject(*Replication, *target)) {
+                // A failed join stays with its row; the next round tries again.
+                NIceDb::TNiceDb db(txc.DB);
+                db.Table<Schema::Targets>().Key(rid, tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                    NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+                Self->BlockSchemaObject(db, *Replication, *object, target->GetIssue());
+                YDB_LOG_ERROR_CTX(ctx, "Create dst error, schema object blocked",
+                    {"rid", rid}, {"tid", tid}, {"srcPath", object->SrcPath}, {"error", Ev->Get()->Error});
+                return true;
+            }
+
             Self->SetReplicationError(*Replication, *target);
 
             YDB_LOG_ERROR_CTX(ctx, "Create dst error",

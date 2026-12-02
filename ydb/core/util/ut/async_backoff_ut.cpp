@@ -13,7 +13,7 @@ struct TFixture {
     static constexpr TDuration RequestTimeout = TDuration::Seconds(10);
 
     TAsyncBackoff Backoff;
-    TVector<ui64> Admitted;
+    TVector<TAsyncBackoff::TAdmission> Admitted;
     size_t ScheduledWakeups = 0;
     TAsyncTestActor::TState State;
     TAsyncTestActorRuntime Runtime;
@@ -38,8 +38,10 @@ struct TFixture {
     }
 
     void Fail() {
-        Actor.RunSync([this] {
-            UNIT_ASSERT(Backoff.OnFailure(Backoff.GetVersion()) == TAsyncBackoff::EUpdate::Applied);
+        Actor.RunAsync([this]() -> async<void> {
+            const auto admission = !Admitted.empty() && Admitted.back().Version == Backoff.GetVersion()
+                ? Admitted.back() : co_await Backoff.Wait(RequestTimeout);
+            UNIT_ASSERT(Backoff.OnFailure(admission) == TAsyncBackoff::EUpdate::Applied);
         });
     }
 
@@ -64,8 +66,8 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
             f.Wait();
         }
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 20);
-        for (ui64 version : f.Admitted) {
-            UNIT_ASSERT_VALUES_EQUAL(version, 0);
+        for (const auto& admission : f.Admitted) {
+            UNIT_ASSERT_VALUES_EQUAL(admission.Version, 0);
         }
         UNIT_ASSERT_VALUES_EQUAL(f.ScheduledWakeups, 0);
     }
@@ -84,18 +86,20 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT(f.Admitted.empty());
         f.AdvanceTo(due);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.front(), failedVersion + 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.front().Version, failedVersion + 1);
         UNIT_ASSERT_VALUES_EQUAL(f.Backoff.GetNextAllowedAt(), due + TFixture::RequestTimeout);
     }
 
     Y_UNIT_TEST(StaleAndDuplicateOutcomesCannotRescheduleRecovery) {
         TFixture f;
+        f.Wait();
+        const auto stale = f.Admitted.front();
         f.Fail();
         const auto version = f.Backoff.GetVersion();
         const auto due = f.Backoff.GetNextAllowedAt();
         f.Actor.RunSync([&] {
-            UNIT_ASSERT(f.Backoff.OnFailure(0) == TAsyncBackoff::EUpdate::Stale);
-            UNIT_ASSERT(f.Backoff.OnSuccess(0) == TAsyncBackoff::EUpdate::Stale);
+            UNIT_ASSERT(f.Backoff.OnFailure(stale) == TAsyncBackoff::EUpdate::Stale);
+            UNIT_ASSERT(f.Backoff.OnSuccess(stale) == TAsyncBackoff::EUpdate::Stale);
         });
         UNIT_ASSERT_VALUES_EQUAL(f.Backoff.GetVersion(), version);
         UNIT_ASSERT_VALUES_EQUAL(f.Backoff.GetNextAllowedAt(), due);
@@ -125,7 +129,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 3);
         f.Actor.RunSync([&] {
             const auto version = f.Backoff.GetVersion();
-            UNIT_ASSERT(f.Backoff.OnSuccess(version) == TAsyncBackoff::EUpdate::Applied);
+            UNIT_ASSERT(f.Backoff.OnSuccess(f.Admitted.back()) == TAsyncBackoff::EUpdate::Applied);
             UNIT_ASSERT_VALUES_EQUAL(f.Backoff.GetVersion(), version);
         });
         f.Fail();
@@ -168,11 +172,10 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
             });
         }
 
-        // A wakeup is observable once these deadlines pass. Deliver the probe
-        // failure first and leave the parked callers' own timers in the scheduler.
+        // The probe failure wakes the shared timer owner at the caller deadline.
         f.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(10));
         f.Fail();
-        UNIT_ASSERT_VALUES_EQUAL(expired, 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 1u);
         f.AdvanceTo(f.Backoff.GetNextAllowedAt());
         UNIT_ASSERT_VALUES_EQUAL(expired, 20);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 2);
@@ -190,7 +193,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 1);
         f.AdvanceTo(next);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 2);
-        UNIT_ASSERT(f.Admitted[1] > f.Admitted[0]);
+        UNIT_ASSERT(f.Admitted[1].Version > f.Admitted[0].Version);
         f.Actor.RunSync([&] {
             UNIT_ASSERT(f.Backoff.OnSuccess(f.Admitted[0]) == TAsyncBackoff::EUpdate::Stale);
         });
@@ -239,7 +242,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT(!admitted);
         UNIT_ASSERT(cancelled);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 2u);
-        UNIT_ASSERT_GT(f.Admitted.back(), first);
+        UNIT_ASSERT_GT(f.Admitted.back().Version, first.Version);
     }
 
     Y_UNIT_TEST(RecoveryDoesNotLeaveOneTimerPerFiniteWaiter) {
@@ -268,7 +271,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         f.Fail();
         const auto due = f.Backoff.GetNextAllowedAt();
         const auto budget = TDuration::MilliSeconds(100);
-        std::optional<ui64> first;
+        std::optional<TAsyncBackoff::TAdmission> first;
         f.Actor.RunAsync([&]() -> async<void> {
             first = co_await f.Backoff.WaitUntil(TMonotonic::Max(), budget);
         });
@@ -276,17 +279,16 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT(first);
         f.Wait();
         f.AdvanceTo(due + TDuration::MilliSeconds(60));
-        // The original API tells the caller to apply the full timeout at dispatch.
-        const auto rpcDeadline = f.Runtime.GetCurrentMonotonicTime() + budget;
+        UNIT_ASSERT_VALUES_EQUAL(first->Deadline - f.Runtime.GetCurrentMonotonicTime(), TDuration::MilliSeconds(40));
         f.AdvanceTo(due + budget);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted.size(), 1u);
-        UNIT_ASSERT_LE(rpcDeadline, f.Runtime.GetCurrentMonotonicTime());
+        UNIT_ASSERT_VALUES_EQUAL(first->Deadline, f.Runtime.GetCurrentMonotonicTime());
     }
 
     Y_UNIT_TEST(CallerDeadlineDoesNotAdmitOrStrandOtherWaiters) {
         TFixture f;
         f.Fail();
-        std::optional<ui64> result;
+        std::optional<TAsyncBackoff::TAdmission> result;
         bool finished = false;
         f.Actor.RunAsync([&]() -> async<void> {
             result = co_await WithTimeout(TDuration::MilliSeconds(100),
@@ -387,7 +389,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
             const auto deadline = f.Runtime.GetCurrentMonotonicTime() + TDuration::MilliSeconds(1);
             for (size_t i = 0; i < callers; ++i) {
                 f.Actor.RunAsync([&]() -> async<void> {
-                    const auto version = co_await WithDeadline(deadline, [&]() -> async<ui64> {
+                    const auto version = co_await WithDeadline(deadline, [&]() -> async<TAsyncBackoff::TAdmission> {
                         co_return co_await f.Backoff.Wait(TFixture::RequestTimeout);
                     });
                     UNIT_ASSERT(!version);

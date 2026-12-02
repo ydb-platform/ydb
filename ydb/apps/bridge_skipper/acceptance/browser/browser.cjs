@@ -867,6 +867,7 @@ async function canonicalLabels(browser) {
   assert.equal(detail.message, data.logs.rows[0].message,
     'expanded log detail retains the original structured message');
   data.database_revision = 'updated-copies';
+  data.database_expires_in_ms = 2500;
   data.database_status = { summary: 'Updated database copies', databases: [{
     path: '/Root/test', storage_owner: '/Root/shared', copies: [
       { owner: '/Root/shared', pile: 'a', mode: 'BRIDGED', sync: 'SYNCED' },
@@ -882,9 +883,25 @@ async function canonicalLabels(browser) {
     ['/Root/test', '/Root/shared', 'Bridge', 'a', 'Synchronised'],
     ['/Root/shared', 'Bridge', 'b', 'Pending']
   ]);
+  const stale = page.locator('#database-stale');
+  assert.equal(await stale.isVisible(), false);
+  delete data.database_status; // Same revision: the server only updates the remaining lifetime.
+  data.database_expires_in_ms = 1000;
+  await Promise.all([
+    page.waitForResponse(response => response.url().endsWith('/api/state')),
+    page.locator('#refresh').click()
+  ]);
+  assert.equal(await database.isVisible(), true);
+  const failStatePoll = route => route.abort('failed');
+  await page.route('**/api/state', failStatePoll);
+  await stale.waitFor({ state: 'visible' });
+  assert.equal(await database.isVisible(), true, 'last known rows remain visible after expiry');
   data.database_revision = 'empty-directory';
+  data.database_expires_in_ms = null;
   data.database_status = { summary: 'Empty database directory', databases: [] };
+  await page.unroute('**/api/state', failStatePoll);
   await until(async () => await table.locator('tbody tr').count() === 0, 'old database copies disappear on refresh');
+  assert.equal(await stale.isVisible(), false, 'a current response clears the local warning');
   await context.close();
   await canonicalHistoryCoverage(browser);
   await compactDrawerReferences(browser);

@@ -285,9 +285,11 @@ NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic
     result["schema"] = 3;
     const auto generation = snapshot.Selection.View ? std::optional(snapshot.Selection.View->Generation) : std::nullopt;
     const auto& databases = snapshot.Databases;
+    const auto nextExpiry = databases.NextExpiry(now, snapshot.EvidenceTtl);
     const auto revision = snapshot.ControllerBootId + ":" + ::ToString(databases.Revision) + ":"
         + (generation ? ::ToString(*generation) : TString("-")) + ":"
-        + ::ToString(databases.NextExpiry(now, snapshot.EvidenceTtl).MicroSeconds());
+        + ::ToString(nextExpiry.MicroSeconds());
+    result["database_expires_in_ms"] = nextExpiry == TMonotonic::Max() ? Null() : TJson((nextExpiry - now).MilliSeconds());
     result["database_revision"] = revision;
     if (knownDatabaseRevision != revision) {
         result["database_status"] = databases.ToJson(generation, now, snapshot.EvidenceTtl);

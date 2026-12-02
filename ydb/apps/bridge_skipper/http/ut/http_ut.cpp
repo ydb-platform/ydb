@@ -212,10 +212,16 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         const auto state = Json(RenderStateJson(snapshot, now, TInstant::Now()));
         const auto& status = state["database_status"];
         const auto revision = state["database_revision"].GetString();
-        const auto unchanged = RouteHttpRequest("GET", "/api/state", snapshot, now, TInstant::Now(), revision);
-        UNIT_ASSERT(!Json(unchanged.Body).Has("database_status"));
+        UNIT_ASSERT_VALUES_EQUAL(state["database_expires_in_ms"].GetUInteger(), snapshot.EvidenceTtl.MilliSeconds());
+        const auto unchanged = Json(RouteHttpRequest("GET", "/api/state", snapshot, now + TDuration::Seconds(1),
+            TInstant::Now(), revision).Body);
+        UNIT_ASSERT(!unchanged.Has("database_status"));
+        UNIT_ASSERT_VALUES_EQUAL(unchanged["database_expires_in_ms"].GetUInteger(),
+            (snapshot.EvidenceTtl - TDuration::Seconds(1)).MilliSeconds());
         const auto expired = Json(RenderStateJson(snapshot, now + snapshot.EvidenceTtl, TInstant::Now(), revision));
         UNIT_ASSERT(expired.Has("database_status"));
+        const auto allExpired = Json(RenderStateJson(snapshot, now + TDuration::Minutes(1), TInstant::Now()));
+        UNIT_ASSERT(allExpired["database_expires_in_ms"].IsNull());
         UNIT_ASSERT(!expired["database_status"]["coverage_issue"].GetString().empty());
         const auto page = RenderPage(snapshot, now, TInstant::Now());
         UNIT_ASSERT_STRING_CONTAINS(page, "<th scope=\"rowgroup\" rowspan=\"2\">/Root/tenant</th><td>/Root/shared</td>");

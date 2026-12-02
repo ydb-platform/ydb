@@ -201,6 +201,7 @@ constexpr TStringBuf Javascript = R"js(
         const n=Math.max(0,Math.floor(ms/1000));
         return n<60?n+' s ago':n<3600?Math.floor(n/60)+' min ago':Math.floor(n/3600)+' h ago'
     };
+    let databaseExpiresAt=Infinity;
     const elapsed=()=>Math.max(0,performance.now()-received);
     const jsonText=x=>JSON.stringify(x,null,2);
     const text=(el,value)=>{
@@ -406,6 +407,7 @@ constexpr TStringBuf Javascript = R"js(
         }
     }
     function refreshAges(){
+        $('#database-stale').hidden=performance.now()<databaseExpiresAt;
         const view=state.view||state.last_observed_view;
         const age=view?.age_ms;
         const ttl=view?.evidence?.ttl_ms||state.evidence_ttl_ms||30000;
@@ -627,17 +629,17 @@ constexpr TStringBuf Javascript = R"js(
         }
     }
 
-    function apply(next,sequence){
+    function apply(next,sequence,requestStarted){
         if(sequence<acceptedSequence)return;
         if(next.controller_boot_id===state.controller_boot_id&&BigInt(next.mode_revision||'0')<BigInt(state.mode_revision||'0'))return;
         acceptedSequence=sequence;
         const bootChanged=next.controller_boot_id!==state.controller_boot_id;
         if(next.database_revision!==state.database_revision && next.database_status){
             renderDatabases(next.database_status);
-        }else if(!next.database_status && next.database_revision===state.database_revision){
-            next.database_status=state.database_status;
         }
         state=next;
+        // A slow response consumes part of the server's remaining evidence lifetime.
+        databaseExpiresAt=next.database_expires_in_ms==null?Infinity:requestStarted+next.database_expires_in_ms;
         if(bootChanged){
             logWindow=null;
             resetLogQuery({discardPrevious:true});
@@ -681,13 +683,13 @@ constexpr TStringBuf Javascript = R"js(
             readAgain=true;
             return
         }readBusy=true;
-        const seq=++readSequence;
+        const seq=++readSequence, requestStarted=performance.now();
         try{
             const r=await fetch('/api/state',{
                 cache:'no-store',headers:{'X-Skipper-Database-Revision':state.database_revision}
             });
             if(!r.ok)throw Error('State request failed ('+r.status+')');
-            apply(await r.json(),seq)
+            apply(await r.json(),seq,requestStarted)
         }catch(e){
             text($('#controller-status'),'Connection unavailable: '+e.message)
         }finally{
@@ -1179,7 +1181,7 @@ constexpr TStringBuf Javascript = R"js(
     }theme($('#theme-select').value);
     for(const el of $$('time[datetime]'))if(el.dateTime)formatTime(el);
     appendLogs(state.logs,true);
-    apply(state,0);
+    apply(state,0,performance.getEntriesByType('navigation')[0]?.requestStart??received);
     setInterval(()=>{
         readState();
         fetchLogs();
@@ -1251,7 +1253,7 @@ TString RenderPage(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wa
     if (observedAt.IsString()) {
         html << " · Observed <time datetime=\"" << Escape(observedAt.GetString()) << "\">" << Escape(observedAt.GetString()) << " UTC</time>";
     }
-    html << "</span></p>"
+    html << "</span> <strong id=\"database-stale\" hidden>Database report is stale. Last known values are shown.</strong></p>"
         << "<div class=\"scroll-region\"><table id=\"database-rows\" aria-labelledby=\"database-heading\"><thead><tr>"
         << "<th scope=\"col\">Database</th><th scope=\"col\">Storage owner</th><th scope=\"col\">Mode</th>"
         << "<th scope=\"col\">Pile</th><th scope=\"col\">Sync status</th></tr></thead>";

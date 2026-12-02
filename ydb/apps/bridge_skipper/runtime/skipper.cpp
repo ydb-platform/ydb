@@ -625,7 +625,12 @@ private:
         if (rpc.Method == EYdbMethod::DatabaseStorage || rpc.Method == EYdbMethod::DatabaseRecheck) {
             if (rpc.Request.Sequence > LastStorageSequence) {
                 LastStorageSequence = rpc.Request.Sequence;
-                ++Databases.Revision;
+                if (error.empty() && result.Storage) {
+                    Databases.Storage = std::move(result.Storage);
+                    ++Databases.Revision;
+                } else if (error != Databases.StorageError) {
+                    ++Databases.Revision;
+                }
                 Databases.StorageError = error;
                 // An unchanged unfiltered request cannot satisfy a server-side size or scan limit.
                 // Manual execution still makes its own immediate read.
@@ -635,9 +640,6 @@ private:
                 } else if (StorageRetryDelay) {
                     StorageRetryDelay = {};
                     NextDatabasePoll[EYdbMethod::DatabaseStorage] = now + DatabaseStoragePollInterval();
-                }
-                if (error.empty() && result.Storage) {
-                    Databases.Storage = std::move(result.Storage);
                 }
             }
             if (rpc.Method == EYdbMethod::DatabaseRecheck && DatabaseRecheck) {

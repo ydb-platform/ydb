@@ -212,6 +212,8 @@ TLoadedCredentials TestCredentials() {
 }
 
 struct THarness {
+    static constexpr ui64 DeferredExecuteCookie = 918;
+
     // The runtime and its logger are destroyed before their captured records.
     std::vector<TString> Records;
     NActors::TTestActorRuntimeBase Runtime;
@@ -357,9 +359,16 @@ struct THarness {
         execute.PlanId = plan;
         execute.AcknowledgeDatabaseRisk = acknowledge;
         Clients->HoldRecheck = true;
-        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvCommand(execute)));
+        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvCommand(execute), 0, DeferredExecuteCookie));
         Tick();
         UNIT_ASSERT(Clients->RecheckReply);
+    }
+
+    TCommandResult FinishRecheck() {
+        Clients->RecheckReply(std::move(Clients->RecheckResult));
+        auto reply = Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(Edge);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, DeferredExecuteCookie);
+        return reply->Get()->Result;
     }
 
     void Tick() {
@@ -1539,9 +1548,8 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, polls);
         auto& reply = f.Clients->RecheckResult;
         reply.Storage->Owners["/Root/db"] = {{TString("a"), {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired}}};
-        f.Clients->RecheckReply(std::move(reply));
-        const auto result = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(f.Edge);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        const auto result = f.FinishRecheck();
+        UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
         UNIT_ASSERT(f.Clients->Updates.empty());
     }
 
@@ -1561,9 +1569,8 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "second", false).Body["error"].GetString(), "DATABASE_RECHECK_IN_PROGRESS");
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 1);
 
-        f.Clients->RecheckReply(std::move(f.Clients->RecheckResult));
-        const auto result = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(f.Edge);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Status, 202);
+        const auto result = f.FinishRecheck();
+        UNIT_ASSERT_VALUES_EQUAL(result.Status, 202);
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
         // The refused concurrent request recorded no receipt, so its retry sees the consumed plan.
         UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "second", false).Body["error"].GetString(), "PLAN_CONSUMED");
@@ -1580,13 +1587,12 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
 
         f.HoldExecute(review.Body["plan_id"].GetString(), "acknowledged", true);
         // The plan endpoint fails differently from the preview's source.
-        auto reply = std::move(f.Clients->RecheckResult);
+        auto& reply = f.Clients->RecheckResult;
         SetSdkStatus(reply.Rpc, NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED);
-        f.Clients->RecheckReply(std::move(reply));
-        const auto result = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(f.Edge);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Status, 202);
+        const auto result = f.FinishRecheck();
+        UNIT_ASSERT_VALUES_EQUAL(result.Status, 202);
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
-        const auto operation = f.Store->Read()->Diagnostics->ReadOperation(result->Get()->Result.Body["operation_id"].GetString());
+        const auto operation = f.Store->Read()->Diagnostics->ReadOperation(result.Body["operation_id"].GetString());
         UNIT_ASSERT(operation);
         UNIT_ASSERT_STRING_CONTAINS((*operation)["database_impact"]["coverage_issue"].GetString(), "CLIENT_DEADLINE_EXCEEDED");
     }
@@ -1604,12 +1610,11 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
 
         f.HoldExecute(review.Body["plan_id"].GetString(), "unverified", true);
         // The retained rows keep the same warnings, but no storage was revalidated.
-        auto reply = std::move(f.Clients->RecheckResult);
+        auto& reply = f.Clients->RecheckResult;
         SetSdkStatus(reply.Rpc, NYdb::EStatus::UNAVAILABLE);
         reply.Storage.reset();
-        f.Clients->RecheckReply(std::move(reply));
-        const auto result = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(f.Edge);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        const auto result = f.FinishRecheck();
+        UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
         UNIT_ASSERT(f.Clients->Updates.empty());
     }
 
@@ -1691,10 +1696,9 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         f.HoldExecute(review.Body["plan_id"].GetString(), "owner-resolved", true);
         // Deliver the first owner before the storage recheck, without another directory publication.
         f.Clients->ReleaseOwner();
-        f.Clients->RecheckReply(std::move(f.Clients->RecheckResult));
-        const auto result = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(f.Edge);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Status, 409);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        const auto result = f.FinishRecheck();
+        UNIT_ASSERT_VALUES_EQUAL(result.Status, 409);
+        UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
         UNIT_ASSERT(f.Clients->Updates.empty());
 
         const auto fresh = f.Review();
@@ -1757,6 +1761,23 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         const auto& original = report["databases"][0];
         UNIT_ASSERT_VALUES_EQUAL(original["path"].GetString(), "/Root/db");
         UNIT_ASSERT(original["incomplete"].GetBoolean());
+    }
+
+    Y_UNIT_TEST(RepeatedDatabaseStorageErrorsKeepThePublishedRevision) {
+        THarness f(EMode::Observe);
+        f.Run(22);
+        const auto failed = f.Store->Read()->Databases;
+        UNIT_ASSERT_STRING_CONTAINS(failed.StorageError, "UNSUPPORTED");
+        const auto polls = f.Clients->DatabasePolls;
+        f.Run(12);
+        UNIT_ASSERT_GT(f.Clients->DatabasePolls, polls);
+        UNIT_ASSERT_VALUES_EQUAL(f.Store->Read()->Databases.Revision, failed.Revision);
+        f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+        f.Run(5);
+        const auto recovered = f.Store->Read()->Databases;
+        UNIT_ASSERT(recovered.Storage);
+        UNIT_ASSERT(recovered.StorageError.empty());
+        UNIT_ASSERT_GT(recovered.Revision, failed.Revision);
     }
 
     Y_UNIT_TEST(DatabaseStorageBackoffAllowsManualRecheckAndRecovers) {

@@ -823,41 +823,45 @@ std::string MakeDeepListJson(int depth)
 TEST(TJsonParserTest, ParseDeepMapNoExcept)
 {
     TStringStream yson;
-    NYT::NYson::TYsonWriter writer(&yson);
+    NYT::NYson::TBufferedYsonWriter writer(&yson);
     auto config = NYT::New<TJsonFormatConfig>();
     config->NestingLevelLimit = 20;
     TJsonParser parser(&writer, config, EYsonType::Node);
     EXPECT_NO_THROW(parser.Read(MakeDeepMapJson(config->NestingLevelLimit)));
+    writer.Flush();
 }
 
 TEST(TJsonParserTest, ParseDeepMapExcept)
 {
     TStringStream yson;
-    NYT::NYson::TYsonWriter writer(&yson);
+    NYT::NYson::TBufferedYsonWriter writer(&yson);
     auto config = NYT::New<TJsonFormatConfig>();
     config->NestingLevelLimit = 20;
     TJsonParser parser(&writer, config, EYsonType::Node);
     EXPECT_THROW(parser.Read(MakeDeepMapJson(config->NestingLevelLimit + 1)), NYT::TErrorException);
+    writer.Flush();
 }
 
 TEST(TJsonParserTest, ParseDeepListNoExcept)
 {
     TStringStream yson;
-    NYT::NYson::TYsonWriter writer(&yson);
+    NYT::NYson::TBufferedYsonWriter writer(&yson);
     auto config = NYT::New<TJsonFormatConfig>();
     config->NestingLevelLimit = 20;
     TJsonParser parser(&writer, config, EYsonType::Node);
     EXPECT_NO_THROW(parser.Read(MakeDeepListJson(config->NestingLevelLimit)));
+    writer.Flush();
 }
 
 TEST(TJsonParserTest, ParseDeepListExcept)
 {
     TStringStream yson;
-    NYT::NYson::TYsonWriter writer(&yson);
+    NYT::NYson::TBufferedYsonWriter writer(&yson);
     auto config = NYT::New<TJsonFormatConfig>();
     config->NestingLevelLimit = 20;
     TJsonParser parser(&writer, config, EYsonType::Node);
     EXPECT_THROW(parser.Read(MakeDeepListJson(config->NestingLevelLimit + 1)), NYT::TErrorException);
+    writer.Flush();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

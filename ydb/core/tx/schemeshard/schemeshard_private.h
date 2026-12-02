@@ -66,6 +66,7 @@ namespace TEvPrivate {
         EvKesusResourcesDescribeResult,
         EvKesusSemaphoresDescribeResult,
         EvImportKesusResult,
+        EvProgressHnswIndexBuild,
         EvEnd
     };
 
@@ -112,6 +113,11 @@ namespace TEvPrivate {
         explicit TEvFlushConditionalEraseBatch(const TInstant& batchStartTime)
             : BatchStartTime(batchStartTime)
         { }
+    };
+
+    struct TEvProgressHnswIndexBuild : TEventLocal<TEvProgressHnswIndexBuild, EvProgressHnswIndexBuild> {
+        explicit TEvProgressHnswIndexBuild(ui64 buildId) : BuildId(buildId) {}
+        const ui64 BuildId;
     };
 
     struct TEvIndexBuildingMakeABill: public TEventLocal<TEvIndexBuildingMakeABill, EvIndexBuildBilling> {

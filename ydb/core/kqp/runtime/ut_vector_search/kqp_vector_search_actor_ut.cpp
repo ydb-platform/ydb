@@ -1058,6 +1058,57 @@ namespace NKikimr::NKqp {
 
     } // namespace
 
+    Y_UNIT_TEST_SUITE(KqpVectorIndexLevelsCache) {
+
+        // Out-of-order reads from different level table shards may hand
+        // centroids over in any order. The cache normalizes them by cluster id,
+        // so the search actor can keep assuming sorted children.
+        Y_UNIT_TEST(PutSortsRowsByClusterId) {
+            auto cache = MakeLevelsCache();
+            const auto tableId = LevelTablePathId();
+            const TString key = ParentCacheKey(0);
+
+            cache->Put(tableId, key, CachedChildren({
+                {30, NearVec},
+                {10, FarVec},
+                {20, WeakVec},
+            }));
+
+            auto data = cache->Get(tableId, key);
+            UNIT_ASSERT(data);
+            UNIT_ASSERT_VALUES_EQUAL(data->BatchRows.Size(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(data->BatchRows[0][0].AsValue<ui64>(), 10);
+            UNIT_ASSERT_VALUES_EQUAL(data->BatchRows[1][0].AsValue<ui64>(), 20);
+            UNIT_ASSERT_VALUES_EQUAL(data->BatchRows[2][0].AsValue<ui64>(), 30);
+            UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[0][1].AsBuf()), FarVec);
+            UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[1][1].AsBuf()), WeakVec);
+            UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[2][1].AsBuf()), NearVec);
+        }
+
+        Y_UNIT_TEST(PutKeepsAlreadySortedRows) {
+            auto cache = MakeLevelsCache();
+            const auto tableId = LevelTablePathId();
+            const TString key = ParentCacheKey(1);
+
+            cache->Put(tableId, key, CachedChildren({
+                {10, FarVec},
+                {20, WeakVec},
+                {30, NearVec},
+            }));
+
+            auto data = cache->Get(tableId, key);
+            UNIT_ASSERT(data);
+            UNIT_ASSERT_VALUES_EQUAL(data->BatchRows.Size(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(data->BatchRows[0][0].AsValue<ui64>(), 10);
+            UNIT_ASSERT_VALUES_EQUAL(data->BatchRows[1][0].AsValue<ui64>(), 20);
+            UNIT_ASSERT_VALUES_EQUAL(data->BatchRows[2][0].AsValue<ui64>(), 30);
+            UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[0][1].AsBuf()), FarVec);
+            UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[1][1].AsBuf()), WeakVec);
+            UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[2][1].AsBuf()), NearVec);
+        }
+
+    }
+
     Y_UNIT_TEST_SUITE(KqpVectorSearchActor) {
 
         // ---- input and early exits ----

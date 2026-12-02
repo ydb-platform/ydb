@@ -23,7 +23,8 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool internal = false);
+    bool internal = false,
+    bool isAsyncReplication = false);
 
 void DoCreateStreamImpl(
     TVector<ISubOperation::TPtr>& result,
@@ -43,8 +44,6 @@ void DoCreateStream(
     const bool acceptExisted,
     const bool initialScan,
     const bool internal = false);
-
-bool ShouldAggregateHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc);
 
 std::pair<std::optional<NKikimrSchemeOp::ECdcStreamHeartbeatMode>, TString> ChooseHeartbeatMode(
     const NKikimrSchemeOp::TCreateCdcStream& op,

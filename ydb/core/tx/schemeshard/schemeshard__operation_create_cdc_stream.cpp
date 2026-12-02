@@ -8,6 +8,8 @@
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
@@ -376,14 +378,6 @@ public:
             return result;
         }
 
-        TMaybe<TChannelsBindings> aggregatorChannels;
-        if (ShouldAggregateHeartbeats(streamDesc)) {
-            aggregatorChannels = CheckCdcAggregatorCanBeCreated(op, streamPath, context, result);
-            if (!aggregatorChannels) {
-                return result;
-            }
-        }
-
         auto stream = TCdcStreamInfo::Create(streamDesc);
         Y_ABORT_UNLESS(stream);
 
@@ -422,10 +416,6 @@ public:
         context.SS->CdcStreams.Set(pathId, stream);
 
         stream->AlterData->HeartbeatMode = *heartbeatMode;
-
-        if (aggregatorChannels) {
-            PlanCdcAggregatorCreation(OperationId, streamPath, *aggregatorChannels, context);
-        }
 
         streamPath.DomainInfo()->IncPathsInside(context.SS);
         IncAliveChildrenSafeWithUndo(OperationId, tablePath, context); // for correct discard of ChildrenExist prop
@@ -1052,13 +1042,6 @@ bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcSt
 
 } // anonymous
 
-bool ShouldAggregateHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc) {
-    return AppData()->FeatureFlags.GetEnableCdcAggregator()
-        // DataShards emit heartbeats only with a resolved timestamps interval, otherwise there is nothing to aggregate
-        && streamDesc.GetResolvedTimestampsIntervalMs() > 0
-        && !ShouldUseKeyRangeHeartbeats(streamDesc, AppData()->FeatureFlags);
-}
-
 TMaybe<TChannelsBindings> CheckCdcAggregatorCanBeCreated(
         const NKikimrSchemeOp::TCreateCdcStream& op,
         const TPath& streamPath,
@@ -1142,11 +1125,24 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool internal)
+    bool internal,
+    bool isAsyncReplication)
 {
     const auto tablePath = workingDirPath.Child(tableName, TPath::TSplitChildTag{});
     if (auto reject = RejectOnTablePathChecks(context, opId, tablePath, internal)) {
         return reject;
+    }
+
+    // An existing changefeed can return success on a bootstrap retry.
+    if (isAsyncReplication) {
+        const auto& table = context.SS->Tables.at(tablePath.Base()->PathId);
+        for (const auto& [_, column] : table->Columns) {
+            NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
+            if (!column.IsDropped() && column.TryGetDefaultExpression(expression) && expression.GetWritable()) {
+                return CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                    << "Cannot create a replication changefeed on a table with DEFAULT expressions. Column: " << column.Name);
+            }
+        }
     }
 
     const auto streamPath = tablePath.Child(streamName);
@@ -1197,8 +1193,12 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     const auto& streamDesc = op.GetStreamDescription();
     const auto& streamName = streamDesc.GetName();
     const auto workingDirPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
+    const bool isAsyncReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
+        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
+    });
 
-    const auto checksResult = DoNewStreamPathChecks(context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal());
+    const auto checksResult = DoNewStreamPathChecks(
+        context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal(), isAsyncReplication);
     if (std::holds_alternative<ISubOperation::TPtr>(checksResult)) {
         return {std::get<ISubOperation::TPtr>(checksResult)};
     }

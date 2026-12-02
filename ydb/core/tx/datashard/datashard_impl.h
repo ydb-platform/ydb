@@ -315,6 +315,7 @@ class TDataShard
     friend class TReplicationSourceOffsetsServer;
     friend class TMultiTxIdManager;
 
+    template <class TPageCache>
     friend class TTableStatsCoroBuilder;
     friend class THnswIndexBuildActor;
     friend class THnswIndexBuildUnit;
@@ -4210,7 +4211,14 @@ protected:
             ev->Record.MutableTableStats()->SetRangeReads(TabletCounters->Cumulative()[COUNTER_ENGINE_HOST_SELECT_RANGE].Get());
             ev->Record.MutableTableStats()->SetRangeReadRows(TabletCounters->Cumulative()[COUNTER_ENGINE_HOST_SELECT_RANGE_ROWS].Get());
             if (resourceMetrics != nullptr) {
+                resourceMetrics->CPU.Increment(0, now);
                 resourceMetrics->Fill(*ev->Record.MutableTabletMetrics());
+                // Report split CPU usage only together with the total one, so that
+                // schemeshard can tell "not measured yet" from "no keyed load"
+                if (resourceMetrics->CPU.IsValueReady()) {
+                    ev->Record.MutableTableStats()->SetCPUWithKeys(resourceMetrics->CPU.GetValueWithKeys());
+                    ev->Record.MutableTableStats()->SetCPUWithoutKeys(resourceMetrics->CPU.GetValueWithoutKeys());
+                }
             }
 
             ev->Record.MutableTableStats()->SetLocksAcquired(TabletCounters->Cumulative()[COUNTER_LOCKS_ACQUIRED].Get());

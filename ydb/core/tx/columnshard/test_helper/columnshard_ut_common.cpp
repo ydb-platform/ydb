@@ -407,6 +407,11 @@ TCell MakeTestCell(const TTypeInfo& typeInfo, ui32 value, std::vector<TString>& 
         return TCell::Make<float>(value);
     } else if (type == NTypeIds::Double) {
         return TCell::Make<double>(value);
+    } else if (type == NTypeIds::Decimal) {
+        const std::pair<ui64, i64> decimal(value, 0);
+        mem.push_back(TString(reinterpret_cast<const char*>(&decimal), sizeof(decimal)));
+        const TString& str = mem.back();
+        return TCell(str.data(), str.size());
     }
 
     UNIT_ASSERT(false);
@@ -694,6 +699,21 @@ ui64 CountTxInfoRows(TTestBasicRuntime& runtime, ui64 tabletId) {
         )
     )");
     return NClient::TValue::Create(result)[0]["List"].Size();
+}
+
+std::optional<ui64> ReadIndexCounter(TTestBasicRuntime& runtime, ui64 tabletId, ui32 counterId) {
+    const auto result = LocalMiniKQL(runtime, tabletId, Sprintf(R"(
+        (
+            (let key '('('Index (Uint32 '0)) '('Counter (Uint32 '%u))))
+            (let select '('ValueUI64))
+            (return (AsList (SetResult 'Result (SelectRow 'IndexCounters key select))))
+        )
+    )", counterId));
+    const auto& row = result.GetValue().GetStruct(0).GetOptional();
+    if (!row.HasOptional()) {
+        return std::nullopt;
+    }
+    return row.GetOptional().GetStruct(0).GetOptional().GetUint64();
 }
 
 ui64 CountBackgroundSessionsRows(TTestBasicRuntime& runtime, ui64 tabletId) {

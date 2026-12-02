@@ -41,6 +41,7 @@ namespace NKikimr::NStorage {
         bool Detached = false;
         bool AdvancesConflictingGeneration = false;
         bool RecoveryProposition = false;
+        bool BridgeFailover = false;
 
     public: // Error handling
         struct TExError : yexception {
@@ -69,6 +70,8 @@ namespace NKikimr::NStorage {
                                   std::shared_ptr<TFreshConfigQueryGroup> freshConfigQueryGroup = {});
         TInvokeRequestHandlerActor(TDistributedConfigKeeper *self, TInvokeExternalOperation&& query, ui32 hopNodeId);
 
+        TInvokeOperation::EKind ClassifyForQueue();
+        void YieldToQueuedFailover() const;
         void HandleExecuteQuery();
         void Handle(TEvPrivate::TEvAbortQuery::TPtr ev);
 
@@ -210,6 +213,7 @@ namespace NKikimr::NStorage {
         void FinishConfigChange();
         void CollectCommittedConfig();
         void TryEnableDistconf();
+        void YieldIfValidatingReplace() const;
         void ConnectToController();
         void Handle(TEvTabletPipe::TEvClientConnected::TPtr ev);
         void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev);
@@ -224,6 +228,7 @@ namespace NKikimr::NStorage {
         void NeedBridgeMode();
         void CheckPileNotification(TBridgePileId bridgePileId, ui64 generation);
 
+        bool ValidateBridgeSwitch(const TQuery::TSwitchBridgeClusterState& cmd);
         void SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd);
 
         void NotifyBridgeSyncFinished(const TQuery::TNotifyBridgeSyncFinished& cmd);
@@ -269,6 +274,7 @@ namespace NKikimr::NStorage {
         void QueryConfig(const TQuery::TQueryConfig& request);
         void CollectConfig(std::function<void(TProcessCollectConfigsResult&&)> callback, bool allowConflictingGenerationAdvance = false);
         void StartRecoveryProposition(TProcessCollectConfigsResult& result);
+        void ResumeAfterBridgeRecovery();
         void CollectBridgeConfig(const NKikimrBlobStorage::TStorageConfig& config, std::function<void()> callback);
         void StartProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev = true,
             const NKikimrBlobStorage::TStorageConfig *propositionBase = nullptr, bool fromBootstrap = false);

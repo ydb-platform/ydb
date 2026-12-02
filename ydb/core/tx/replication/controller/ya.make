@@ -43,6 +43,7 @@ SRCS(
     logging.cpp
     monitoring.cpp
     nodes_manager.cpp
+    partition_split_merge_transitions.cpp
     private_events.cpp
     replication.cpp
     resource_id_resolver.cpp

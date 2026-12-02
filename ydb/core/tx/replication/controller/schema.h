@@ -146,9 +146,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct VersionStep: Column<1, NScheme::NTypeIds::Uint64> {};
         struct VersionTxId: Column<2, NScheme::NTypeIds::Uint64> {};
         struct WriteTxId: Column<3, NScheme::NTypeIds::Uint64> {};
+        struct FromVersionStep: Column<4, NScheme::NTypeIds::Uint64> {};
+        struct FromVersionTxId: Column<5, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<VersionStep, VersionTxId>;
-        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId>;
+        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId, FromVersionStep, FromVersionTxId>;
     };
 
     struct Workers: Table<6> {
@@ -200,6 +202,14 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, TargetId, WorkerId, NextOffset>;
     };
 
+    struct CompletedSplitMergeWorkers: Table<11> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};
+        struct WorkerId: Column<3, NScheme::NTypeIds::Uint64> {};
+        using TKey = TableKey<ReplicationId, TargetId, WorkerId>;
+        using TColumns = TableColumns<ReplicationId, TargetId, WorkerId>;
+    };
+
     using TTables = SchemaTables<
         SysParams,
         Replications,
@@ -209,7 +219,8 @@ struct TControllerSchema: NIceDb::Schema {
         Workers,
         SchemaBarrierWorkers,
         IndexBuildWorkers,
-        ProcessedSourceOffsets
+        ProcessedSourceOffsets,
+        CompletedSplitMergeWorkers
     >;
 
 }; // TControllerSchema

@@ -182,7 +182,7 @@ namespace NKikimr {
                 // either protocol violation, or race on generation change
                 RespondWithErroneousStatus(evInfo, {}, NKikimrProto::ERROR);
             } else {
-                Send(evInfo.Event->Forward(it->second));
+                Send(it->second, new TEvUnorderedFullSyncRequest(evInfo.Event, Hull->GetIndexSnapshot()));
             }
         }
 

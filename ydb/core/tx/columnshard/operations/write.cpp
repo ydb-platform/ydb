@@ -59,10 +59,15 @@ void TWriteOperation::CommitOnExecute(
     TBlobGroupSelector dsGroupSelector(owner.Info());
     NOlap::TDbWrapper dbTable(txc.DB, &dsGroupSelector);
 
-    for (auto&& i : InsertWriteIds) {
-        owner.MutableIndexAs<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(PathId.InternalPathId).CommitPortionOnExecute(txc, i,
-            snapshot);
+    if (InsertWriteIds.empty()) {
+        return;
     }
+    auto& index = owner.MutableIndexAs<NOlap::TColumnEngineForLogs>();
+    auto& granule = index.MutableGranuleVerified(PathId.InternalPathId);
+    for (auto&& i : InsertWriteIds) {
+        granule.CommitPortionOnExecute(txc, i, snapshot);
+    }
+    index.GetDataStats()->PersistEssentials(dbTable);
 }
 
 void TWriteOperation::CommitOnComplete(TColumnShard& owner, const NOlap::TSnapshot& /*snapshot*/) const {
@@ -119,8 +124,7 @@ void TWriteOperation::FromProto(const NKikimrTxColumnShard::TInternalOperationDa
         InsertWriteIds.push_back(TInsertWriteId(writeId));
     }
     PortionIds.assign(proto.GetPortionIds().begin(), proto.GetPortionIds().end());
-    // TODO: drop empty() once the normalizer (C10) fills the portion ids of older operations
-    YDB_LOG_VERIFY(PortionIds.empty() || PortionIds.size() == InsertWriteIds.size(),
+    YDB_LOG_VERIFY(PortionIds.size() == InsertWriteIds.size(),
         {"insertWriteIds", InsertWriteIds.size()},
         {"portionIds", PortionIds.size()});
     PathId.InternalPathId = TInternalPathId::FromProto(proto);

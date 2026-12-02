@@ -3,6 +3,8 @@
 
 #include <ydb/core/protos/replication.pb.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -351,9 +353,18 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
             continue;
         }
 
+        if (IsParkedTable(*target)) {
+            continue;
+        }
+
         const auto stream = target->GetStreamState();
         const auto dst = target->GetDstState();
-        if (stream == TReplication::EStreamState::Creating
+        if (target->GetKind() == TReplication::ETargetKind::IndexTable && stream != TReplication::EStreamState::Creating
+            && !target->GetDstPathId() && dst == TReplication::EDstState::Creating)
+        {
+            // An index creator never creates anything, it only waits for the table: stop it.
+            target->SetDstState(TReplication::EDstState::Error);
+        } else if (stream == TReplication::EStreamState::Creating
             || (!target->GetDstPathId() && (dst == TReplication::EDstState::Creating || dst == TReplication::EDstState::Alter)))
         {
             // A create is in flight: its result resumes the removal, so nothing it makes is left behind.
@@ -410,6 +421,19 @@ void TController::StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& re
         EraseSchemaObject(db, replication.GetId(), objectId);
         replication.GetSchemaSync().Objects.erase(objectId);
     }
+}
+
+bool TController::HasIndexTargets(const TReplication& replication, const TReplication::ITarget& table) {
+    return AnyOf(replication.GetTargets(), [&](const auto* target) {
+        return replication.FindBaseTableTarget(*target) == &table;
+    });
+}
+
+bool TController::IsParkedTable(const TReplication::ITarget& target) {
+    return target.GetKind() == TReplication::ETargetKind::Table
+        && target.GetDstState() == TReplication::EDstState::Done
+        && target.GetStreamState() == TReplication::EStreamState::Removed
+        && !target.GetDstPathId();
 }
 
 bool TController::IsSchemaSyncRemoval(const TReplication& replication, const TReplication::ITarget& target) {

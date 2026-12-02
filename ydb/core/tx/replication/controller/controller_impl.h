@@ -234,6 +234,8 @@ private:
     TSchemaObject* FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const;
     TVector<ui64> CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const;
     static bool IsSchemaSyncRemoval(const TReplication& replication, const TReplication::ITarget& target);
+    static bool HasIndexTargets(const TReplication& replication, const TReplication::ITarget& table);
+    static bool IsParkedTable(const TReplication::ITarget& target);
     static void EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& replication);
     void RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
     void BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId, const TString& issue, TInstant now);

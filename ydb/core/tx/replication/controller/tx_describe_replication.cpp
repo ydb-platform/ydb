@@ -89,7 +89,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
         CheckDone();
     }
 
-    void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
+    void Handle(TEvYdbProxy::TEvDescribeConsumerResponse::TPtr& ev) {
         const auto id = ev->Cookie;
         const auto* target = std::get_if<TTopicToDescribe>(Targets.FindPtr(id));
         if (!target || Result.contains(id)) {
@@ -99,13 +99,10 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
         std::optional<ui64> lagMs;
         const auto& result = ev->Get()->Result;
         if (result.IsSuccess()) {
-            const auto& topic = NYdb::TProtoAccessor::GetProto(result.GetTopicDescription());
-            const auto* consumer = FindIfPtr(topic.consumers(), [&](const auto& consumer) {
-                return consumer.name() == target->Consumer;
-            });
-            if (consumer && consumer->consumer_stats().has_max_committed_time_lag()) {
+            const auto& consumer = NYdb::TProtoAccessor::GetProto(result.GetConsumerDescription()).consumer();
+            if (consumer.consumer_stats().has_max_committed_time_lag()) {
                 lagMs = google::protobuf::util::TimeUtil::DurationToMilliseconds(
-                    consumer->consumer_stats().max_committed_time_lag());
+                    consumer.consumer_stats().max_committed_time_lag());
             }
         }
 
@@ -152,8 +149,8 @@ public:
         Schedule(timeout, new TEvents::TEvWakeup());
         for (const auto& [id, target] : Targets) {
             if (const auto* topic = std::get_if<TTopicToDescribe>(&target)) {
-                Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(topic->SrcPath,
-                    NYdb::NTopic::TDescribeTopicSettings().IncludeStats(true).Deadline(deadline)), 0, id);
+                Send(YdbProxy, new TEvYdbProxy::TEvDescribeConsumerRequest(topic->SrcPath, topic->Consumer,
+                    NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true).Deadline(deadline)), 0, id);
             } else {
                 Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(std::get<TTableToDescribe>(target).SrcPath, {}), 0, id);
             }
@@ -166,7 +163,7 @@ public:
             {"actorState", "StateWork"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
-            hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
+            hFunc(TEvYdbProxy::TEvDescribeConsumerResponse, Handle);
             sFunc(TEvents::TEvWakeup, Reply);
             sFunc(TEvents::TEvPoison, Reply);
         }

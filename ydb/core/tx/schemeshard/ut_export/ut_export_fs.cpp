@@ -7,6 +7,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <google/protobuf/text_format.h>
 #include <util/folder/path.h>
@@ -925,7 +926,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/export-102"), {NLs::PathExist, NLs::PathIdEqual(dirId)});
     }
 
-    Y_UNIT_TEST(ExportDirectoryOwnershipSurvivesLostMkDirReply) {
+    Y_UNIT_TEST_TWIN(ExportDirectoryOwnershipSurvivesLostMkDirReply, MkDirInFlight) {
         TTempDir tempDir;
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -948,6 +949,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](auto& ev) {
             return !mkdirTxIds.empty() && ev->Get()->Record.GetTxId() == mkdirTxIds.back();
         });
+        NActors::TBlockEvents<TEvTxProcessing::TEvPlanStep> plans(runtime, [&](const auto& ev) {
+            return MkDirInFlight && !mkdirTxIds.empty() && AnyOf(ev->Get()->Record.GetTransactions(), [&](const auto& tx) {
+                return tx.GetTxId() == mkdirTxIds.front();
+            });
+        });
         TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
             ExportToFsSettings {
                 base_path: "%s"
@@ -955,9 +961,23 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
             }
         )", tempDir.Path().c_str()));
         runtime.WaitFor("mkdir reply", [&] { return !replies.empty(); });
-        env.TestWaitNotification(runtime, mkdirTxIds.front());
-        replies.Stop();
+        replies.pop_front(); // Lose the original reply.
+        if (MkDirInFlight) {
+            runtime.WaitFor("mkdir waiting for its plan step", [&] { return !plans.empty(); });
+        } else {
+            env.TestWaitNotification(runtime, mkdirTxIds.front());
+        }
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("replayed mkdir reply", [&] { return !replies.empty(); });
+        const auto& replay = replies.front()->Get()->Record;
+        if (MkDirInFlight) {
+            UNIT_ASSERT_VALUES_EQUAL(replay.GetStatus(), NKikimrScheme::StatusAccepted);
+            UNIT_ASSERT(!replay.HasPathId());
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(replay.GetStatus(), NKikimrScheme::StatusAlreadyExists);
+        }
+        replies.Stop().Unblock();
+        plans.Stop().Unblock();
 
         env.TestWaitNotification(runtime, 101);
         UNIT_ASSERT_VALUES_EQUAL(mkdirTxIds.size(), 2);

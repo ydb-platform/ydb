@@ -10,6 +10,7 @@
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
+#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -636,7 +637,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TString error;
         test.Wait([&] {
             const auto result = test.Destination.RunCall([&] {
-                return client.DescribeReplication("/Root/replication").GetValueSync();
+                return client.DescribeReplication("/Root/replication").ExtractValueSync();
             });
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             const auto& description = result.GetReplicationDescription();

@@ -1,5 +1,4 @@
 #include "ydb_proxy.h"
-#include <ydb/core/persqueue/public/describer/describer.h>
 #include <ydb/core/security/sasl/base_auth_actors.h>
 #include <ydb/library/testlib/helpers.h>
 
@@ -10,7 +9,6 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/hash_set.h>
-#include <util/generic/scope.h>
 #include <util/string/printf.h>
 
 namespace NKikimr::NReplication {
@@ -706,37 +704,6 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             UNIT_ASSERT_VALUES_EQUAL(schema.GetTotalPartitionsCount(), 1);
             UNIT_ASSERT_VALUES_EQUAL(schema.GetRetentionPeriod(), TDuration::Days(1));
         }
-
-    }
-
-    Y_UNIT_TEST(LocalDescribeConsumerDeadlineWhileWaitingForSchema) {
-        TEnv<> env(true, NTestHelpers::ERuntimeMode::Simulated);
-        auto& runtime = env.GetRuntime();
-        const auto proxy = runtime.Register(CreateLocalYdbProxy("/Root"));
-
-        auto previous = runtime.SetRegistrationObserverFunc(
-            [proxy](TTestActorRuntimeBase& rt, const TActorId& parent, const TActorId& actor) {
-                if (parent == proxy) {
-                    rt.EnableScheduleForActor(actor);
-                }
-            });
-        Y_DEFER { runtime.SetRegistrationObserverFunc(std::move(previous)); };
-
-        bool waiting = false;
-        auto block = runtime.AddObserver<NPQ::NDescriber::TEvDescribeTopicsResponse>([&](auto& ev) {
-            waiting = true;
-            ev.Reset();
-        });
-        auto settings = NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true)
-            .Deadline(NYdb::TDeadline::AfterDuration(TDuration::Seconds(5)));
-        runtime.Send(new IEventHandle(proxy, env.GetSender(),
-            new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer", settings)), 0, /* viaActorSystem */ true);
-
-        const auto response = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeConsumerResponse>(
-            env.GetSender(), TDuration::Seconds(10));
-        UNIT_ASSERT(waiting);
-        UNIT_ASSERT(response);
-        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Result.GetStatus(), NYdb::EStatus::TIMEOUT);
     }
 
     Y_UNIT_TEST(DescribeConsumer) {
@@ -761,14 +728,12 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
-        const auto local = env.GetRuntime().Register(CreateLocalYdbProxy("/Root"));
         // ok
-        for (const auto& proxy : {env.GetYdbProxy(), local}) {
-            auto ev = env.Send<TEvYdbProxy::TEvDescribeConsumerResponse>(proxy,
+        {
+            auto ev = env.Send<TEvYdbProxy::TEvDescribeConsumerResponse>(
                 new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer", {}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
-            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetConsumerDescription().GetConsumer().GetConsumerName(), "consumer");
         }
         // fail
         {
@@ -777,14 +742,6 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
-        }
-        for (const auto& proxy : {env.GetYdbProxy(), local}) {
-            auto settings = NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true).Deadline(NYdb::TDeadline::Now());
-            auto ev = env.Send<TEvYdbProxy::TEvDescribeConsumerResponse>(proxy,
-                new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer", settings));
-            UNIT_ASSERT(ev);
-            const auto status = ev->Get()->Result.GetStatus();
-            UNIT_ASSERT_C(status == NYdb::EStatus::TIMEOUT || status == NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED, status);
         }
     }
 

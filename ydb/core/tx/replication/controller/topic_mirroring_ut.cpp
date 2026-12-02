@@ -1,4 +1,5 @@
 #include "private_events.h"
+#include "public_events.h"
 #include "dst_alterer.h"
 #include "dst_remover.h"
 #include "stream_remover.h"
@@ -7,6 +8,7 @@
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
@@ -678,6 +680,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.CommitAndWaitForConsumerOffset(1);
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
         test.WaitMirror(false);
+        UNIT_ASSERT(!DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic"));
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
         test.WaitMirror(true);
         test.WriteAndReadBack("third", 2);
@@ -686,6 +689,36 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
         test.WaitMirror(false);
         test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+    }
+
+    Y_UNIT_TEST(PauseWhileConsumerLagIsPending) {
+        TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        test.Start("localhost");
+        auto& env = test.Destination;
+        auto& runtime = env.GetRuntime();
+        WaitForReplication(env, [&] { return DescribeTopicLag(env, "/Root/replication", "/Root/topic").has_value(); },
+            "first consumer lag measurement");
+        const auto controller = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
+        auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+        env.GetPathId("/Root/replication").ToProto(request->Record.MutablePathId());
+        request->Record.SetIncludeStats(true);
+
+        NActors::TBlockEvents<TEvPrivate::TEvDescribeTargetsResult> pending(runtime, [](const auto& ev) {
+            return ev->HasEvent() && dynamic_cast<TEvPrivate::TEvDescribeTargetsResult*>(ev->GetBase());
+        });
+        env.SendAsync(controller, std::move(request));
+        runtime.WaitFor("consumer lag result", [&] { return !pending.empty(); });
+        const auto& stats = pending.front()->Get()->Result;
+        UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
+        UNIT_ASSERT(std::get<TEvPrivate::TEvDescribeTargetsResult::TTopicLagMs>(stats.begin()->second).has_value());
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        test.WaitMirror(false);
+        pending.Stop().Unblock();
+
+        auto reply = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.TargetsSize(), 1);
+        UNIT_ASSERT(!reply->Get()->Record.GetTargets(0).HasLagMilliSeconds());
     }
 
     Y_UNIT_TEST(DrainsBacklogWhenSourceClientModificationsAreDisabled) {

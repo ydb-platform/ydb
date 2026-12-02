@@ -147,6 +147,9 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
             ++it;
         }
     }
+    if (const auto* target = replication.FindTarget(targetId); target->GetKind() == TReplication::ETargetKind::Table) {
+        replication.GetSchemaSync().NotReplicatedIndexes.erase(target->GetSrcPath());
+    }
     if (auto* object = FindSchemaObject(replication, *replication.FindTarget(targetId)); object && object->TargetId == targetId) {
         object->TargetId = 0;
         if (object->State == ESchemaObjectState::Dropping) {

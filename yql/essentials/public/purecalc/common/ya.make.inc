@@ -1,6 +1,4 @@
-SRCDIR(
-    yql/essentials/public/purecalc/common
-)
+SRCDIR(yql/essentials/public/purecalc/common)
 
 ADDINCL(
     yql/essentials/public/purecalc/common
@@ -37,8 +35,10 @@ PEERDIR(
     yql/essentials/utils/backtrace
     yql/essentials/utils/log
     yql/essentials/public/langver
+    yql/essentials/public/purecalc/interface
     yql/essentials/core/langver
     yql/essentials/core
+    yql/essentials/core/layers/impl
     yql/essentials/core/type_ann
     yql/essentials/sql
     yql/essentials/sql/v1/translation
@@ -56,6 +56,3 @@ PEERDIR(
     yql/essentials/providers/common/arrow_resolve
     yql/essentials/providers/config
 )
-
-GENERATE_ENUM_SERIALIZATION(interface.h)
-

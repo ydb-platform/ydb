@@ -1,10 +1,8 @@
 #include "proto_holder.h"
 #include "spec.h"
+#include <library/cpp/time_provider/time_provider.h>
 
 #include <yql/essentials/public/udf/udf_value.h>
-#include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
-#include <yql/essentials/minikql/computation/mkql_custom_list.h>
-#include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/utils/yql_panic.h>
 #include <google/protobuf/reflection.h>
 
@@ -14,7 +12,6 @@ using namespace NYql;
 using namespace NYql::NPureCalc;
 using namespace google::protobuf;
 using namespace NKikimr::NUdf;
-using namespace NKikimr::NMiniKQL;
 
 TProtobufRawInputSpec::TProtobufRawInputSpec(
     const Descriptor& descriptor,
@@ -177,7 +174,8 @@ struct TFieldMapping {
 };
 
 void FillFieldMappingsImpl(
-    const TStructType* fromType,
+    const ITypeInfoHelper& helper,
+    const TType* fromType,
     const Descriptor& toType,
     TVector<TFieldMapping>& mappings,
     const TMaybe<TString>& timestampColumn,
@@ -185,9 +183,12 @@ void FillFieldMappingsImpl(
     bool enableRecursiveRenaming,
     const THashMap<TString, TString>& inverseFieldRenames) {
     static const THashMap<TString, TString> EmptyInverseFieldRenames;
-    mappings.resize(fromType->GetMembersCount());
-    for (ui32 i = 0; i < fromType->GetMembersCount(); ++i) {
-        TString fieldName(fromType->GetMemberName(i));
+    const TStructTypeInspector structure(helper, fromType);
+    YQL_ENSURE(structure, "Expected a struct type");
+    mappings.resize(structure.GetMembersCount());
+    for (ui32 i = 0; i < structure.GetMembersCount(); ++i) {
+        const auto memberName = structure.GetMemberName(i);
+        TString fieldName(memberName.Data(), memberName.Size());
         if (auto fieldRenamePtr = inverseFieldRenames.FindPtr(fieldName)) {
             fieldName = *fieldRenamePtr;
         }
@@ -198,27 +199,20 @@ void FillFieldMappingsImpl(
             mappings[i].Field || timestampColumn && *timestampColumn == fieldName,
             "Missing field: " << fieldName);
 
-        const auto* fieldType = fromType->GetMemberType(i);
-        if (fieldType->GetKind() == NKikimr::NMiniKQL::TType::EKind::List) {
-            const auto* listType = static_cast<const NKikimr::NMiniKQL::TListType*>(fieldType);
-            fieldType = listType->GetItemType();
-        } else if (fieldType->GetKind() == NKikimr::NMiniKQL::TType::EKind::Optional) {
-            const auto* optionalType = static_cast<const NKikimr::NMiniKQL::TOptionalType*>(fieldType);
-            fieldType = optionalType->GetItemType();
-
-            if (listIsOptional) {
-                if (fieldType->GetKind() == NKikimr::NMiniKQL::TType::EKind::List) {
-                    const auto* listType = static_cast<const NKikimr::NMiniKQL::TListType*>(fieldType);
-                    fieldType = listType->GetItemType();
-                }
+        const auto* fieldType = structure.GetMemberType(i);
+        if (const TListTypeInspector list(helper, fieldType); list) {
+            fieldType = list.GetItemType();
+        } else if (const TOptionalTypeInspector optional(helper, fieldType); optional) {
+            fieldType = optional.GetItemType();
+            if (const TListTypeInspector list(helper, fieldType); listIsOptional && list) {
+                fieldType = list.GetItemType();
             }
         }
-        YQL_ENSURE(fieldType->GetKind() == NKikimr::NMiniKQL::TType::EKind::Struct ||
-                       fieldType->GetKind() == NKikimr::NMiniKQL::TType::EKind::Data,
-                   "unsupported field kind [" << fieldType->GetKindAsStr() << "], field [" << fieldName << "]");
-        if (fieldType->GetKind() == NKikimr::NMiniKQL::TType::EKind::Struct) {
+        const TStructTypeInspector nested(helper, fieldType);
+        YQL_ENSURE(nested || TDataTypeInspector(helper, fieldType), "Unsupported type for field " << fieldName);
+        if (nested) {
             FillFieldMappingsImpl(
-                static_cast<const NKikimr::NMiniKQL::TStructType*>(fieldType),
+                helper, fieldType,
                 *mappings[i].Field->message_type(),
                 mappings[i].NestedFields,
                 Nothing(),
@@ -238,7 +232,8 @@ void FillFieldMappingsImpl(
  *                the order of field names.
  */
 void FillFieldMappings(
-    const TStructType* fromType,
+    const ITypeInfoHelper& helper,
+    const TType* fromType,
     const Descriptor& toType,
     TVector<TFieldMapping>& mappings,
     const TMaybe<TString>& timestampColumn,
@@ -251,7 +246,7 @@ void FillFieldMappings(
         Y_ENSURE(emplaced, "Duplicate rename field found: " << source << " -> " << target);
     }
 
-    FillFieldMappingsImpl(fromType, toType, mappings, timestampColumn, listIsOptional, enableRecursiveRenaming, inverseFieldRenames);
+    FillFieldMappingsImpl(helper, fromType, toType, mappings, timestampColumn, listIsOptional, enableRecursiveRenaming, inverseFieldRenames);
 }
 
 /**
@@ -266,7 +261,7 @@ void FillFieldMappings(
  * @param scratch temporary string which will be used during conversion.
  */
 void FillInputValue(
-    const THolderFactory& factory,
+    const IValueBuilder& factory,
     const Message* source,
     TUnboxedValue* destination,
     const TVector<TFieldMapping>& mappings,
@@ -287,10 +282,10 @@ void FillInputValue(
         if (mapping.Field->label() == FieldDescriptor::LABEL_REPEATED) {
             const auto size = static_cast<ui32>(reflection->FieldSize(*source, mapping.Field));
             if (size == 0) {
-                destination[i] = factory.GetEmptyContainerLazy();
+                destination[i] = factory.NewEmptyList();
             } else {
                 TUnboxedValue* inplace = nullptr;
-                destination[i] = factory.CreateDirectArrayHolder(size, inplace);
+                destination[i] = factory.NewArray(size, inplace);
                 for (ui32 j = 0; j < size; ++j) {
                     switch (type) {
                         case FieldDescriptor::TYPE_DOUBLE:
@@ -313,7 +308,7 @@ void FillInputValue(
                                     inplace[j] = TUnboxedValuePod(reflection->GetRepeatedEnumValue(*source, mapping.Field, j));
                                     break;
                                 case EEnumFormatType::String:
-                                    inplace[j] = MakeString(reflection->GetRepeatedEnum(*source, mapping.Field, j)->name());
+                                    inplace[j] = factory.NewString(reflection->GetRepeatedEnum(*source, mapping.Field, j)->name());
                                     break;
                             }
                             break;
@@ -339,18 +334,18 @@ void FillInputValue(
                             break;
 
                         case FieldDescriptor::TYPE_STRING:
-                            inplace[j] = MakeString(reflection->GetRepeatedStringReference(*source, mapping.Field, j, &scratch));
+                            inplace[j] = factory.NewString(reflection->GetRepeatedStringReference(*source, mapping.Field, j, &scratch));
                             break;
 
                         case FieldDescriptor::TYPE_BYTES:
-                            inplace[j] = MakeString(reflection->GetRepeatedStringReference(*source, mapping.Field, j, &scratch));
+                            inplace[j] = factory.NewString(reflection->GetRepeatedStringReference(*source, mapping.Field, j, &scratch));
                             break;
 
                         case FieldDescriptor::TYPE_MESSAGE: {
                             const Message& nestedMessage = reflection->GetRepeatedMessage(*source, mapping.Field, j);
                             TUnboxedValue* nestedValues = nullptr;
-                            inplace[j] = factory.CreateDirectArrayHolder(static_cast<ui32>(mapping.NestedFields.size()),
-                                                                         nestedValues);
+                            inplace[j] = factory.NewArray(static_cast<ui32>(mapping.NestedFields.size()),
+                                                          nestedValues);
                             FillInputValue(factory, &nestedMessage, nestedValues, mapping.NestedFields, Nothing(), timeProvider, enumPolicy);
                         } break;
 
@@ -385,7 +380,7 @@ void FillInputValue(
                             destination[i] = TUnboxedValuePod(reflection->GetEnumValue(*source, mapping.Field));
                             break;
                         case EEnumFormatType::String:
-                            destination[i] = MakeString(reflection->GetEnum(*source, mapping.Field)->name());
+                            destination[i] = factory.NewString(reflection->GetEnum(*source, mapping.Field)->name());
                             break;
                     }
                     break;
@@ -411,17 +406,17 @@ void FillInputValue(
                     break;
 
                 case FieldDescriptor::TYPE_STRING:
-                    destination[i] = MakeString(reflection->GetStringReference(*source, mapping.Field, &scratch));
+                    destination[i] = factory.NewString(reflection->GetStringReference(*source, mapping.Field, &scratch));
                     break;
 
                 case FieldDescriptor::TYPE_BYTES:
-                    destination[i] = MakeString(reflection->GetStringReference(*source, mapping.Field, &scratch));
+                    destination[i] = factory.NewString(reflection->GetStringReference(*source, mapping.Field, &scratch));
                     break;
                 case FieldDescriptor::TYPE_MESSAGE: {
                     const Message& nestedMessage = reflection->GetMessage(*source, mapping.Field);
                     TUnboxedValue* nestedValues = nullptr;
-                    destination[i] = factory.CreateDirectArrayHolder(static_cast<ui32>(mapping.NestedFields.size()),
-                                                                     nestedValues);
+                    destination[i] = factory.NewArray(static_cast<ui32>(mapping.NestedFields.size()),
+                                                      nestedValues);
                     FillInputValue(factory, &nestedMessage, nestedValues, mapping.NestedFields, Nothing(), timeProvider, enumPolicy);
                 } break;
 
@@ -614,7 +609,7 @@ class TInputConverter {
 protected:
     IWorker* Worker_;
     TVector<TFieldMapping> Mappings_;
-    TPlainContainerCache Cache_;
+    THolder<TPlainArrayCache> Cache_;
     TMaybe<TString> TimestampColumn_;
     EEnumPolicy EnumPolicy_ = EEnumPolicy::Int32;
 
@@ -625,22 +620,23 @@ public:
         , EnumPolicy_(inputSpec.GetSchemaOptions().EnumPolicy)
     {
         FillFieldMappings(
-            Worker_->GetInputType(), inputSpec.GetDescriptor(),
+            *Worker_->GetTypeInfoHelper(), Worker_->GetUdfInputType(), inputSpec.GetDescriptor(),
             Mappings_, TimestampColumn_,
             inputSpec.GetSchemaOptions().ListIsOptional,
             inputSpec.GetSchemaOptions().EnableRecursiveRenaming,
             inputSpec.GetSchemaOptions().FieldRenames);
+        Cache_ = MakeHolder<TPlainArrayCache>(static_cast<ui32>(Mappings_.size()));
     }
 
     void DoConvert(const Message* message, TUnboxedValue& result) {
-        auto& holderFactory = Worker_->GetGraph().GetHolderFactory();
+        const auto& valueBuilder = *Worker_->GetValueBuilder();
         TUnboxedValue* items = nullptr;
-        result = Cache_.NewArray(holderFactory, static_cast<ui32>(Mappings_.size()), items);
-        FillInputValue(holderFactory, message, items, Mappings_, TimestampColumn_, Worker_->GetTimeProvider(), EnumPolicy_);
+        result = Cache_->NewArray(valueBuilder, items);
+        FillInputValue(valueBuilder, message, items, Mappings_, TimestampColumn_, Worker_->GetTimeProvider(), EnumPolicy_);
     }
 
     void ClearCache() {
-        Cache_.Clear();
+        Cache_->Clear();
     }
 };
 
@@ -666,12 +662,13 @@ public:
         : Worker_(worker)
         , EnumPolicy_(outputSpec.GetSchemaOptions().EnumPolicy)
     {
-        if (!Worker_->GetOutputType()->IsStruct()) {
+        const auto& helper = Worker_->GetTypeInfoHelper();
+        if (!TStructTypeInspector(*helper, Worker_->GetUdfOutputType())) {
             ythrow yexception() << "protobuf output spec does not support multiple outputs";
         }
 
         FillFieldMappings(
-            static_cast<const NKikimr::NMiniKQL::TStructType*>(Worker_->GetOutputType()),
+            *helper, Worker_->GetUdfOutputType(),
             outputSpec.GetDescriptor(),
             OutputColumns_,
             Nothing(),
@@ -710,27 +707,25 @@ public:
         : Worker_(worker)
         , EnumPolicy_(outputSpec.GetSchemaOptions().EnumPolicy)
     {
-        const auto* outputType = Worker_->GetOutputType();
-        Y_ENSURE(outputType->IsVariant(), "protobuf multi-output spec requires multi-output program");
-        const auto* variantType = static_cast<const NKikimr::NMiniKQL::TVariantType*>(outputType);
-        Y_ENSURE(
-            variantType->GetUnderlyingType()->IsTuple(),
-            "protobuf multi-output spec requires variant over tuple as program output type");
-        Y_ENSURE(
-            outputSpec.GetOutputsNumber() == variantType->GetAlternativesCount(),
-            "number of outputs provided by spec does not match number of variant alternatives");
+        const auto& helper = Worker_->GetTypeInfoHelper();
+        const TVariantTypeInspector variant(*helper, Worker_->GetUdfOutputType());
+        Y_ENSURE(variant, "protobuf multi-output spec requires multi-output program");
+        const TTupleTypeInspector alternatives(*helper, variant.GetUnderlyingType());
+        Y_ENSURE(alternatives, "protobuf multi-output spec requires variant over tuple as program output type");
+        Y_ENSURE(outputSpec.GetOutputsNumber() == alternatives.GetElementsCount(),
+                 "number of outputs provided by spec does not match number of variant alternatives");
 
         auto defaultFactory = MessageFactory::generated_factory();
 
-        for (ui32 i = 0; i < variantType->GetAlternativesCount(); ++i) {
-            const auto* type = variantType->GetAlternativeType(i);
-            Y_ASSERT(type->IsStruct());
+        for (ui32 i = 0; i < alternatives.GetElementsCount(); ++i) {
+            const auto* type = alternatives.GetElementType(i);
+            Y_ENSURE(TStructTypeInspector(*helper, type), "Expected struct output");
             Y_ASSERT(OutputColumns_.size() == i && Messages_.size() == i);
 
             OutputColumns_.push_back({});
 
             FillFieldMappings(
-                static_cast<const NKikimr::NMiniKQL::TStructType*>(type),
+                *helper, type,
                 outputSpec.GetDescriptor(i),
                 OutputColumns_.back(),
                 Nothing(),
@@ -757,56 +752,38 @@ public:
 };
 
 /**
- * List (or, better, stream) of unboxed values. Used as an input value in pull workers.
+ * Stream of unboxed values. Used as an input value in pull workers.
  */
-class TProtoListValue final: public TCustomListValue {
+class TProtoStreamValue final: public TBoxedValue {
 private:
-    mutable bool HasIterator_ = false;
     THolder<IStream<Message*>> Underlying_;
     TInputConverter Converter_;
-    IWorker* Worker_;
-    TScopedAlloc& ScopedAlloc_;
+    TWorkerAllocatorHandle Allocator_;
 
 public:
-    TProtoListValue(
-        TMemoryUsageInfo* memInfo,
+    TProtoStreamValue(
         const TProtobufRawInputSpec& inputSpec,
         THolder<IStream<Message*>> underlying,
         IWorker* worker)
-        : TCustomListValue(memInfo)
-        , Underlying_(std::move(underlying))
+        : Underlying_(std::move(underlying))
         , Converter_(inputSpec, worker)
-        , Worker_(worker)
-        , ScopedAlloc_(Worker_->GetScopedAlloc())
+        , Allocator_(worker->GetAllocatorHandle())
     {
     }
 
-    ~TProtoListValue() override {
+    ~TProtoStreamValue() override {
         {
-            // This list value stored in the worker's computation graph and destroyed upon the computation
-            // graph's destruction. This brings us to an interesting situation: scoped alloc is acquired,
-            // worker and computation graph are half-way destroyed, and now it's our turn to die. The problem is,
-            // the underlying stream may own another worker. This happens when chaining programs. Now, to destroy
-            // that worker correctly, we need to release our scoped alloc (because that worker has its own
-            // computation graph and scoped alloc).
-            // By the way, note that we shouldn't interact with the worker here because worker is in the middle of
-            // its own destruction. So we're using our own reference to the scoped alloc. That reference is alive
-            // because scoped alloc destroyed after computation graph.
-            auto unguard = Unguard(ScopedAlloc_);
+            // The handle remains valid during graph teardown, when the worker cannot be called.
+            // Release this allocator before destroying a stream that may own another worker.
+            auto unguard = Allocator_.Unbind();
             Underlying_.reset();
         }
-    }
-
-    TUnboxedValue GetListIterator() const override {
-        YQL_ENSURE(!HasIterator_, "Only one pass over input is supported");
-        HasIterator_ = true;
-        return TUnboxedValuePod(const_cast<TProtoListValue*>(this));
     }
 
     bool Next(TUnboxedValue& result) override {
         const Message* message;
         {
-            auto unguard = Unguard(ScopedAlloc_);
+            auto unguard = Allocator_.Unbind();
             message = Underlying_->Fetch();
         }
 
@@ -847,29 +824,26 @@ public:
     }
 
     ~TProtoConsumerImpl() override {
-        with_lock (WorkerHolder_->GetScopedAlloc()) {
-            Converter_.ClearCache();
-        }
+        auto allocatorGuard = WorkerHolder_->BindAllocator();
+        Converter_.ClearCache();
     }
 
     void OnObject(Message* message) override {
-        TBindTerminator bind(WorkerHolder_->GetGraph().GetTerminator());
+        auto bind = WorkerHolder_->BindTerminator();
 
-        with_lock (WorkerHolder_->GetScopedAlloc()) {
-            TUnboxedValue result;
-            Converter_.DoConvert(message, result);
-            WorkerHolder_->Push(std::move(result));
-            WorkerHolder_->CheckState(false);
-        }
+        auto allocatorGuard = WorkerHolder_->BindAllocator();
+        TUnboxedValue result;
+        Converter_.DoConvert(message, result);
+        WorkerHolder_->Push(std::move(result));
+        WorkerHolder_->CheckState(false);
     }
 
     void OnFinish() override {
-        TBindTerminator bind(WorkerHolder_->GetGraph().GetTerminator());
+        auto bind = WorkerHolder_->BindTerminator();
 
-        with_lock (WorkerHolder_->GetScopedAlloc()) {
-            WorkerHolder_->OnFinish();
-            WorkerHolder_->CheckState(true);
-        }
+        auto allocatorGuard = WorkerHolder_->BindAllocator();
+        WorkerHolder_->OnFinish();
+        WorkerHolder_->CheckState(true);
     }
 };
 
@@ -890,22 +864,21 @@ public:
     }
 
     OutputItemType<TOutputSpec> Fetch() override {
-        TBindTerminator bind(WorkerHolder_->GetGraph().GetTerminator());
+        auto bind = WorkerHolder_->BindTerminator();
 
-        with_lock (WorkerHolder_->GetScopedAlloc()) {
-            TUnboxedValue value;
+        auto allocatorGuard = WorkerHolder_->BindAllocator();
+        TUnboxedValue value;
 
-            auto status = WorkerHolder_->GetOutput().Fetch(value);
+        auto status = WorkerHolder_->GetOutput().Fetch(value);
 
-            YQL_ENSURE(status != EFetchStatus::Yield, "Yield is not supported in pull mode");
+        YQL_ENSURE(status != EFetchStatus::Yield, "Yield is not supported in pull mode");
 
-            if (status == EFetchStatus::Finish) {
-                WorkerHolder_->CheckState(true);
-                return TOutputSpecTraits<TOutputSpec>::StreamSentinel;
-            }
-
-            return Converter_.DoConvert(value);
+        if (status == EFetchStatus::Finish) {
+            WorkerHolder_->CheckState(true);
+            return TOutputSpecTraits<TOutputSpec>::StreamSentinel;
         }
+
+        return Converter_.DoConvert(value);
     }
 };
 
@@ -926,18 +899,17 @@ public:
     }
 
     OutputItemType<TOutputSpec> Fetch() override {
-        TBindTerminator bind(WorkerHolder_->GetGraph().GetTerminator());
+        auto bind = WorkerHolder_->BindTerminator();
 
-        with_lock (WorkerHolder_->GetScopedAlloc()) {
-            TUnboxedValue value;
+        auto allocatorGuard = WorkerHolder_->BindAllocator();
+        TUnboxedValue value;
 
-            if (!WorkerHolder_->GetOutputIterator().Next(value)) {
-                WorkerHolder_->CheckState(true);
-                return TOutputSpecTraits<TOutputSpec>::StreamSentinel;
-            }
-
-            return Converter_.DoConvert(value);
+        if (!WorkerHolder_->GetOutputIterator().Next(value)) {
+            WorkerHolder_->CheckState(true);
+            return TOutputSpecTraits<TOutputSpec>::StreamSentinel;
         }
+
+        return Converter_.DoConvert(value);
     }
 };
 
@@ -962,18 +934,16 @@ public:
     {
     }
 
-    // If you've read a comment in the TProtoListValue's destructor, you may be wondering why don't we do the
-    // same trick here. Well, that's because in push mode, consumer is destroyed before acquiring scoped alloc and
-    // destroying computation graph.
+    // Push consumers are destroyed before the worker attaches its allocator for graph teardown.
 
     void OnObject(const TUnboxedValue* value) override {
         OutputItemType<TOutputSpec> message = Converter_.DoConvert(*value);
-        auto unguard = Unguard(Worker_->GetScopedAlloc());
+        auto unguard = Worker_->GetAllocatorHandle().Unbind();
         Underlying_->OnObject(message);
     }
 
     void OnFinish() override {
-        auto unguard = Unguard(Worker_->GetScopedAlloc());
+        auto unguard = Worker_->GetAllocatorHandle().Unbind();
         Underlying_->OnFinish();
     }
 };
@@ -985,20 +955,18 @@ void TInputSpecTraits<TProtobufRawInputSpec>::PreparePullStreamWorker(
     const TProtobufRawInputSpec& inputSpec,
     IPullStreamWorker* worker,
     THolder<IStream<Message*>> stream) {
-    with_lock (worker->GetScopedAlloc()) {
-        worker->SetInput(
-            worker->GetGraph().GetHolderFactory().Create<TProtoListValue>(inputSpec, std::move(stream), worker), 0);
-    }
+    auto allocatorGuard = worker->BindAllocator();
+    worker->SetInput(
+        TUnboxedValuePod(new TProtoStreamValue(inputSpec, std::move(stream), worker)), 0);
 }
 
 void TInputSpecTraits<TProtobufRawInputSpec>::PreparePullListWorker(
     const TProtobufRawInputSpec& inputSpec,
     IPullListWorker* worker,
     THolder<IStream<Message*>> stream) {
-    with_lock (worker->GetScopedAlloc()) {
-        worker->SetInput(
-            worker->GetGraph().GetHolderFactory().Create<TProtoListValue>(inputSpec, std::move(stream), worker), 0);
-    }
+    auto allocatorGuard = worker->BindAllocator();
+    worker->SetInput(
+        worker->MakeForwardList(TUnboxedValuePod(new TProtoStreamValue(inputSpec, std::move(stream), worker))), 0);
 }
 
 ConsumerType TInputSpecTraits<TProtobufRawInputSpec>::MakeConsumer(

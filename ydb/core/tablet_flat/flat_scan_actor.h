@@ -194,7 +194,7 @@ namespace NOps {
             void HandleMetadata(TAutoPtr<NActors::IEventHandle>& ev) {
                 TPageCacheMetadataResult metadata;
                 if (!PageCacheProtocol.ReadMetadataResult(*ev, metadata)) {
-                    const ui32 etype = ev->GetTypeRewrite();
+                    [[maybe_unused]] const ui32 etype = ev->GetTypeRewrite();
                     STFUNC_STRICT_UNHANDLED_MSG_HANDLER;
                     return;
                 }

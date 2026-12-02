@@ -986,3 +986,33 @@ def test_shared_ssh_connection_reuses_master_for_commands_and_copies(monkeypatch
         assert 'ProxyCommand=false' in command
     assert stop[-4:] == ['-O', 'exit', '--', host]
     assert not Path(socket).parent.exists()
+
+
+@pytest.mark.parametrize('missing_part', [False, True])
+def test_sandbox_resource_search_selects_newest_per_part_across_pages(monkeypatch, missing_part):
+    import json
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import fill_tables
+
+    first = [
+        {'id': 42, 'attributes': {'part': '1'}, 'multifile': True},
+        {'id': 41, 'attributes': {'part': '1'}},
+        {'id': 40, 'attributes': {'part': '99'}},
+    ]
+    second = [{'id': 39, 'attributes': {'part': '0'}, 'file_name': 'part0'}] if not missing_part else []
+    calls = []
+
+    def get(url, *, params, **kwargs):
+        assert json.loads(params['attrs']) == {'benchmark_type': 'clickbench'}
+        assert params['order'] == '-id'
+        calls.append(params['offset'])
+        items = first if params['offset'] == 0 else second
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'items': items, 'total': len(first) + 1})
+
+    monkeypatch.setattr(fill_tables.requests, 'get', get)
+    if missing_part:
+        with pytest.raises(RuntimeError, match='clickbench, part 0'):
+            fill_tables.find_resources('clickbench', 2)
+    else:
+        assert fill_tables.find_resources('clickbench', 2) == [second[0], first[0]]
+    assert calls == [0, len(first)]

@@ -136,18 +136,29 @@ def find_resources(workload: str, count: int) -> list[dict]:
     headers = {}
     if os.getenv('SANDBOX_TOKEN'):
         headers['Authorization'] = f"OAuth {os.environ['SANDBOX_TOKEN']}"
-    resources = []
-    for part in range(count):
+    parts = {str(part): part for part in range(count)}
+    resources = {}
+    limit = 100
+    offset = 0
+    while len(resources) < count:
         response = requests.get(SANDBOX_RESOURCE_API, headers=headers, timeout=(5, 90), params={
-            'type': 'OTHER_RESOURCE', 'state': 'READY', 'limit': 1, 'order': '-id',
-            'attrs': json.dumps({'benchmark_type': workload, 'part': str(part)}),
+            'type': 'OTHER_RESOURCE', 'state': 'READY', 'limit': limit, 'offset': offset, 'order': '-id',
+            'attrs': json.dumps({'benchmark_type': workload}),
         })
         response.raise_for_status()
-        items = response.json()['items']
-        if not items or not items[0].get('id'):
+        page = response.json()
+        items = page['items']
+        for item in items:
+            part = parts.get(str((item.get('attributes') or {}).get('part')))
+            if part is not None and item.get('id'):
+                resources.setdefault(part, item)
+        offset += len(items)
+        if not items or offset >= page['total']:
+            break
+    for part in range(count):
+        if part not in resources:
             raise RuntimeError(f'No downloadable Sandbox resource for {workload}, part {part}')
-        resources.append(items[0])
-    return resources
+    return [resources[part] for part in range(count)]
 
 
 class TableFiller:

@@ -1,7 +1,5 @@
 #include "ydb_clients.h"
 
-#include <ydb/library/bridge/synchronization.h>
-#include <ydb/public/api/protos/draft/ydb_bridge.pb.h>
 #include <ydb/public/api/protos/ydb_monitoring.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/config/config.h>
 #include <yaml-cpp/yaml.h>
@@ -732,9 +730,16 @@ TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchron
             default: copy.Mode = "UNKNOWN"; break;
         }
         const auto& counts = row.Groups;
-        const auto sync = NKikimr::NBridge::SynchronizationStatus<Ydb::Bridge::SynchronizationStatus>(
-            counts.Required, counts.Synced, counts.Syncing, counts.Unknown);
-        copy.Sync = Ydb::Bridge::SynchronizationStatus_Name(sync);
+        // Match the storage controller and Viewer aggregate precedence.
+        if (!counts.Required) {
+            copy.Sync = "NOT_REQUIRED";
+        } else if (counts.Synced == counts.Required) {
+            copy.Sync = "SYNCED";
+        } else if (counts.Syncing) {
+            copy.Sync = "SYNCING";
+        } else {
+            copy.Sync = counts.Unknown ? "UNKNOWN" : "PENDING";
+        }
         auto& copies = storage->Owners[TString(*row.DatabasePath)];
         if (!copies.emplace(row.PileName, std::move(copy)).second) {
             Fail(decoded, "AMBIGUOUS_DATABASE_STORAGE");

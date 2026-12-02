@@ -4,13 +4,21 @@
 
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/protos/bridge_storage.pb.h>
-#include <ydb/library/bridge/synchronization.h>
 
 namespace NKikimr {
 
     inline NKikimrBridge::ESynchronizationStatus GetBridgeSynchronizationStatus(ui64 required, ui64 synced,
             ui64 syncing, ui64 unknown) {
-        return NBridge::SynchronizationStatus<NKikimrBridge::ESynchronizationStatus>(required, synced, syncing, unknown);
+        if (!required) {
+            return NKikimrBridge::NOT_REQUIRED;
+        }
+        if (synced == required) {
+            return NKikimrBridge::SYNCED;
+        }
+        if (syncing) {
+            return NKikimrBridge::SYNCING;
+        }
+        return unknown ? NKikimrBridge::UNKNOWN : NKikimrBridge::PENDING;
     }
 
     struct TEvBlobStorage::TEvControllerQueryBridgeStorage: TEventPB<TEvControllerQueryBridgeStorage,

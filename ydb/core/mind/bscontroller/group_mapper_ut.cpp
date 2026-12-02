@@ -1294,6 +1294,51 @@ Y_UNIT_TEST_SUITE(TGroupMapperTest) {
         UNIT_ASSERT_VALUES_EQUAL(tracker.GetFreeSlotsOnRack(secondRack.GetRackId()), 0);
     }
 
+    Y_UNIT_TEST(RackPreferenceFitsFiveGroupsAcrossFiveRacks) {
+        // Each group needs four distinct racks. Five racks with four slots each can fit five groups.
+        const auto geometry = TTestContext::CreateGroupGeometry(TBlobStorageGroupType::ErasureNone, 1, 4, 1);
+        const auto countGroups = [&](bool preferLessOccupiedRack) {
+            TGroupMapper mapper(geometry, {.PreferLessOccupiedRack = preferLessOccupiedRack});
+            TGroupMapper::TPlacementBuilder builder(mapper);
+            // Register the racks in A, E, B, C, D order. Without the rack preference,
+            // free bytes break occupancy ties and the first two groups both skip A.
+            constexpr ui64 freeBytesByRack[] = {102, 101, 100, 100, 100};
+            ui32 rackId = 0;
+            for (const ui64 freeBytes : freeBytesByRack) {
+                ++rackId;
+                for (ui32 diskId = 1; diskId <= 2; ++diskId) {
+                    builder.AddPDisk({
+                        .PDiskId = TPDiskId(rackId, diskId),
+                        .Location = MakeTestLocation(rackId),
+                        .ExpectedSlotCount = 2,
+                        .Space = TGroupMapper::TPDiskSpaceState{.AvailableSize = freeBytes, .TotalSize = 102},
+                        .Operational = true,
+                    });
+                }
+            }
+            builder.Finish();
+
+            ui32 allocatedGroups = 0;
+            for (ui32 groupId = 1; groupId <= 6; ++groupId) {
+                TGroupMapper::TGroupDefinition group;
+                TGroupMapperError error;
+                if (!mapper.AllocateGroup(groupId, group, {}, {}, 1, 0, true, {}, error)) {
+                    break;
+                }
+                THashSet<ui32> hosts;
+                TGroupMapper::Traverse(group, [&](TVDiskIdShort, TPDiskId disk) {
+                    hosts.insert(disk.NodeId);
+                });
+                UNIT_ASSERT_VALUES_EQUAL(hosts.size(), 4);
+                ++allocatedGroups;
+            }
+            return allocatedGroups;
+        };
+
+        UNIT_ASSERT_VALUES_EQUAL(countGroups(false), 4);
+        UNIT_ASSERT_VALUES_EQUAL(countGroups(true), 5);
+    }
+
     Y_UNIT_TEST(PlacementBuilderBuildsTrackers) {
         const TPDiskId pdiskId(1, 1);
         const TVSlotId vslotId(pdiskId, 1);

@@ -38,6 +38,7 @@ IF (NOT OS_WINDOWS)
         ut_export.cpp
         ut_export_fs.cpp
         ut_export_secrets.cpp
+        ut_import_secrets.cpp
     )
 ENDIF()
 

@@ -123,6 +123,9 @@ message ImportFromS3Settings {
     repeated string exclude_regexps = 17;
 
     reserved 18;
+
+    // Exclude schema secrets from import. If a secret is selected, no_acl=true causes the import to fail.
+    bool exclude_secrets = 19;
 }
 
 message ImportFromS3Result {
@@ -211,6 +214,9 @@ message ImportFromFsSettings {
     ImportFromS3Settings.IndexPopulationMode index_population_mode = 10;
 
     reserved 11;
+
+    // Exclude schema secrets from import. If a secret is selected, no_acl=true causes the import to fail.
+    bool exclude_secrets = 12;
 }
 
 message ImportFromFsResult {

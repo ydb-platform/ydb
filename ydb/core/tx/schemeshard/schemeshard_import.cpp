@@ -261,7 +261,8 @@ void TSchemeShard::PersistCreateImport(NIceDb::TNiceDb& db, const TImportInfo& i
         NIceDb::TUpdate<Schema::Imports::PeerName>(importInfo.PeerName),
         NIceDb::TUpdate<Schema::Imports::SanitizedToken>(importInfo.SanitizedToken),
         NIceDb::TUpdate<Schema::Imports::CanRestoreRateLimiterMetering>(importInfo.CanRestoreRateLimiterMetering),
-        NIceDb::TUpdate<Schema::Imports::EnableTableChecksum>(importInfo.EnableBackupTableChecksum)
+        NIceDb::TUpdate<Schema::Imports::EnableTableChecksum>(importInfo.EnableBackupTableChecksum),
+        NIceDb::TUpdate<Schema::Imports::ImportSecrets>(importInfo.ImportSecrets)
     );
 
     if (importInfo.UserSID) {
@@ -421,6 +422,10 @@ void TSchemeShard::PersistImportItemScheme(NIceDb::TNiceDb& db, const TImportInf
         record.Update(
             NIceDb::TUpdate<Schema::ImportItems::Permissions>(item.Permissions->SerializeAsString())
         );
+    }
+
+    if (item.Secret) {
+        record.Update(NIceDb::TUpdate<Schema::ImportItems::Secret>(item.Secret->SerializeAsString()));
     }
 
     db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).Update(

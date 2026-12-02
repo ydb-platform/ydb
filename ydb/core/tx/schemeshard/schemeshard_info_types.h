@@ -21,6 +21,7 @@
 
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/backup/common/secrets.h>
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/fulltext.h>
 #include <ydb/core/base/kmeans_clusters.h>
@@ -4225,6 +4226,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TMaybe<Ydb::Topic::CreateTopicRequest> Topic;
         TMaybe<Ydb::Table::DescribeSystemViewResult> SysView;
         TMaybe<NKikimrSchemeOp::TImportKesus> Kesus;
+        TMaybe<NKikimrSchemeOp::TSecretDescription> Secret;
         TString CreationQuery;
         TMaybe<NKikimrSchemeOp::TModifyScheme> PreparedCreationQuery;
         TMaybeFail<Ydb::Scheme::ModifyPermissionsRequest> Permissions;
@@ -4286,6 +4288,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TMaybe<NBackup::TSchemaMapping> SchemaMapping;
     TActorId SchemaMappingGetter;
     bool CanRestoreRateLimiterMetering = false;
+    bool ImportSecrets = false;
 
     bool EnableBackupTableChecksum = false;
     EState State = EState::Invalid;
@@ -4348,6 +4351,12 @@ public:
     }
 
     // Getters for common settings fields
+    bool ShouldImportSecrets(const TAppData& appData) const {
+        return Visit([&appData](const auto& settings) {
+            return NBackup::ShouldImportSecrets(settings, appData);
+        });
+    }
+
     bool GetNoAcl() const {
         return Visit([](const auto& settings) {
             return settings.no_acl();

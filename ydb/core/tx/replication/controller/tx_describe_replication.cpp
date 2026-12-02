@@ -368,9 +368,7 @@ public:
                 if (lag && *lag) {
                     item.SetLagMilliSeconds(**lag);
                 }
-            }
-
-            if (PrivEv && NeedsTableDescribe(target->GetKind())) {
+            } else if (PrivEv && NeedsTableDescribe(target->GetKind())) {
                 const auto& result = PrivEv->Get()->Result.Tables;
 
                 auto it = result.find(tid);

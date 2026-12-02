@@ -2,6 +2,7 @@
 
 #include "defs.h"
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
 namespace NKikimr::NFulltext {
@@ -81,6 +82,9 @@ class TMultiDeltaReader {
     bool WithFreq = false;
     bool Sign = false;
     bool OneLeft = false;
+    // All added generations are in the legacy range -> merge by summing frequencies (the behaviour
+    // of indexes written before the fixed erase/upsert order). Otherwise use gen priority.
+    bool Legacy = true;
     static bool CompareItems(const TItem& a, const TItem& b) {
         return a.DocId > b.DocId; // min-heap
     }

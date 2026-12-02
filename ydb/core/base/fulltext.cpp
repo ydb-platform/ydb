@@ -1473,10 +1473,12 @@ void TMultiDeltaReader::Reset(bool withFreq, bool sign) {
     OneLeft = false;
     Started = false;
     NextItem = {};
+    Legacy = true;
 }
 
 void TMultiDeltaReader::Add(bool added, ui64 gen, TDeltaReader* rdr) {
     Y_ENSURE(!Started);
+    Legacy = Legacy && NTableIndex::NFulltext::IsLegacyGen(gen);
     Readers.push_back({ gen, rdr, added, false });
 }
 
@@ -1485,6 +1487,7 @@ void TMultiDeltaReader::Add(bool added, ui64 gen, TConstArrayRef<ui8> buf) {
     if (!buf.size()) {
         return;
     }
+    Legacy = Legacy && NTableIndex::NFulltext::IsLegacyGen(gen);
     auto rdr = std::make_unique<TDeltaReader>(buf, WithFreq, Sign);
     Readers.push_back({ gen, rdr.get(), added, true });
     OwnedReaders.push_back(std::move(rdr));
@@ -1564,9 +1567,13 @@ bool TMultiDeltaReader::Read(ui64& docId, i64& freq) {
     while (Items.size() > 0) {
         SelectNext();
         if (cur.DocId == NextItem.DocId) {
-            // Newer (smaller) generation override older generations
-            // Same generation stands for duplicated segments
-            if (cur.Gen >= NextItem.Gen) {
+            if (Legacy) {
+                // Legacy indexes were written before the fixed erase/upsert order and are merged
+                // by summing signed frequencies (the historical behaviour).
+                cur.Freq += NextItem.Freq;
+            } else if (cur.Gen >= NextItem.Gen) {
+                // Newer (smaller) generation override older generations
+                // Same generation stands for duplicated segments
                 cur.Freq = NextItem.Freq;
                 cur.Gen = NextItem.Gen;
             }

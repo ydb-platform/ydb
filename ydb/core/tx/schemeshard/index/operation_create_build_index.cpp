@@ -408,9 +408,9 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
                 index.PathString() + "/" + NTableIndex::ImplTable,
                 NKikimrSchemeOp::EOperationType::ESchemeOpCreateSequence);
             outTx.MutableSequence()->SetName(NTableIndex::NFulltext::GenSequence);
-            outTx.MutableSequence()->SetStartValue(static_cast<i64>(Max<NTableIndex::NFulltext::TGen>() - 1));
+            outTx.MutableSequence()->SetStartValue(static_cast<i64>(NTableIndex::NFulltext::NewGenStart));
             outTx.MutableSequence()->SetIncrement(-1);
-            outTx.MutableSequence()->SetMaxValue(static_cast<i64>(Max<NTableIndex::NFulltext::TGen>() - 1));
+            outTx.MutableSequence()->SetMaxValue(static_cast<i64>(NTableIndex::NFulltext::NewGenStart));
             outTx.SetInternal(tx.GetInternal());
             result.push_back(CreateNewSequence(NextPartId(opId, result), outTx));
 

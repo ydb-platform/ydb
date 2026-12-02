@@ -143,6 +143,10 @@ namespace NTabletFlatExecutor {
         bool FtMergerStarted = false;
         bool AbortMerge = false;
         bool GuardMerge = false;
+        // Gen of initial build rows and the max gen of the current token's epoch. Legacy indexes
+        // use Max and the sum merge, new indexes use NewBuildGen and the gen-priority merge.
+        ui64 FtGenMax = std::numeric_limits<NTableIndex::NFulltext::TGen>::max();
+        bool FtGenEpochKnown = false;
         ui64 AddedGen = 0;
         size_t AddedDeltas = 0;
         NFulltext::TMultiDeltaReader FtMerger;
@@ -201,11 +205,21 @@ namespace NTabletFlatExecutor {
                 FlushFulltextToken();
                 FtCurrentPrefix = std::move(newPrefix);
                 FtCurrentToken = TString(newToken);
+                FtGenEpochKnown = false;
             }
 
             // Start buffering a new key (DON'T call Writer->BeginKey)
             FtCurKey = {};
             FtCurKey.Gen = key[PrefixSize+1].AsValue<NTableIndex::NFulltext::TGen>();
+            if (!FtGenEpochKnown) {
+                FtGenMax = NTableIndex::NFulltext::IsLegacyGen(FtCurKey.Gen)
+                    ? std::numeric_limits<NTableIndex::NFulltext::TGen>::max()
+                    : NTableIndex::NFulltext::NewBuildGen;
+                FtGenEpochKnown = true;
+            } else if (!NTableIndex::NFulltext::IsLegacyGen(FtCurKey.Gen)) {
+                // A mixed token (should not happen for a single index) is merged with gen priority.
+                FtGenMax = NTableIndex::NFulltext::NewBuildGen;
+            }
             FtCurKey.MaxId = Conf->FulltextKeySize == 8
                 ? key[PrefixSize+2].AsValue<ui64>()
                 : key[PrefixSize+2].AsValue<ui32>();
@@ -253,7 +267,7 @@ namespace NTabletFlatExecutor {
 
         void EndKey()
         {
-            if (FtCurKey.Gen < std::numeric_limits<NTableIndex::NFulltext::TGen>::max()) {
+            if (FtCurKey.Gen != FtGenMax) {
                 Y_ENSURE(!FtMergerStarted);
                 if (Conf->Params->IsFinal && !FtCurKey.IsMergeable(FtMinRowVersion)) {
                     ReplayKey(FtCurKey);
@@ -284,7 +298,7 @@ namespace NTabletFlatExecutor {
                 } else {
                     StartFulltextMerge();
                     const auto& ver = FtCurKey.Versions[0];
-                    FtMerger.Add(ver.Added, std::numeric_limits<NTableIndex::NFulltext::TGen>::max(), TConstArrayRef<ui8>((const ui8*)ver.Segment.data(), ver.Segment.size()));
+                    FtMerger.Add(ver.Added, FtGenMax, TConstArrayRef<ui8>((const ui8*)ver.Segment.data(), ver.Segment.size()));
                     // Try to merge up to MaxId
                     FtMerger.SetMaxId(FtCurKey.MaxId);
                     FtMerger.Start();
@@ -295,7 +309,7 @@ namespace NTabletFlatExecutor {
                         if (FtWriter.GetCount() >= Conf->FulltextMaxSegment) {
                             // Flush current segment
                             // It's the final level, so we don't have to preserve deltas here
-                            WriteFulltextSegment(FtWriter.GetMaxId(), FtWriter.GetBuf(), true, std::numeric_limits<NTableIndex::NFulltext::TGen>::max());
+                            WriteFulltextSegment(FtWriter.GetMaxId(), FtWriter.GetBuf(), true, FtGenMax);
                             FtWriter.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
                         }
                     }
@@ -378,8 +392,8 @@ namespace NTabletFlatExecutor {
             FtMerger.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
             AddedDeltas = 0;
             RemovedDeltas = 0;
-            AddedGen = std::numeric_limits<NTableIndex::NFulltext::TGen>::max();
-            RemovedGen = std::numeric_limits<NTableIndex::NFulltext::TGen>::max();
+            AddedGen = FtGenMax;
+            RemovedGen = FtGenMax;
             auto forEachMergeable = [this](auto&& callback) {
                 for (const auto& key: FtTokenBuf) {
                     if (!key.IsMergeable(FtMinRowVersion)) {
@@ -422,7 +436,7 @@ namespace NTabletFlatExecutor {
                 FtMerger.Add(ver.Added, key.Gen, TConstArrayRef<ui8>((const ui8*)ver.Segment.data(), ver.Segment.size()));
             });
             if (Conf->Params->IsFinal) {
-                RemovedGen = AddedGen = std::numeric_limits<NTableIndex::NFulltext::TGen>::max();
+                RemovedGen = AddedGen = FtGenMax;
             } else if (AddedDeltas > 0 && RemovedDeltas > 0 && AddedGen < RemovedGen) {
                 // Make sure AddedGen is always > RemovedGen -- because if we have only 1
                 // added segment with gen=max on non-final level, we want to preserve its gen=max

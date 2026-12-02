@@ -77,24 +77,26 @@ do { \
 
 #define TEST_DATA_EQUALS(a, b) \
 do { \
-    if ((a).size() > 255 || (b).size() > 255) { \
-        ASSERT_YTHROW((a).size() == (b).size(), "Unexpected data size, got size# " << (a).size() << " expected size# " << (b).size()); \
+    const auto& testDataActual = (a); \
+    const auto& testDataExpected = (b); \
+    if (testDataActual.size() > 255 || testDataExpected.size() > 255) { \
+        ASSERT_YTHROW(testDataActual.size() == testDataExpected.size(), "Unexpected data size, got size# " << testDataActual.size() << " expected size# " << testDataExpected.size()); \
     } else { \
-        ASSERT_YTHROW((a).size() == (b).size(), "Unexpected data size, got size# " << (a).size() << " expected size# " << (b).size() << \
-            "\n got \n'" << a.data() << "'\n expected \n'" << (b).data() << "'\n" ); \
+        ASSERT_YTHROW(testDataActual.size() == testDataExpected.size(), "Unexpected data size, got size# " << testDataActual.size() << " expected size# " << testDataExpected.size() << \
+            "\n got \n'" << testDataActual.data() << "'\n expected \n'" << testDataExpected.data() << "'\n" ); \
     } \
-    for (ui32 i = 0; i < (a).size(); ++i) { \
-        if ((a).data()[i] != (b).data()[i]) { \
-            if ((a).size() > 255) { \
+    for (ui32 i = 0; i < testDataActual.size(); ++i) { \
+        if (testDataActual.data()[i] != testDataExpected.data()[i]) { \
+            if (testDataActual.size() > 255) { \
                 ASSERT_YTHROW(false, \
-                    "Unexpected data at position " << i << " got " << (ui32)(a)[i] << \
-                    " expected " << (ui32)(b)[i]); \
+                    "Unexpected data at position " << i << " got " << (ui32)testDataActual[i] << \
+                    " expected " << (ui32)testDataExpected[i]); \
             } else { \
                 ASSERT_YTHROW(false, \
-                    "Unexpected data at position " << i << " got " << (ui32)(a)[i] << \
-                    " expected " << (ui32)(b)[i] << \
-                    "\n got \n'" << (a) << \
-                    "'\n expected \n'" << (b) << "'\n" ); \
+                    "Unexpected data at position " << i << " got " << (ui32)testDataActual[i] << \
+                    " expected " << (ui32)testDataExpected[i] << \
+                    "\n got \n'" << testDataActual << \
+                    "'\n expected \n'" << testDataExpected << "'\n" ); \
             } \
         } \
     } \

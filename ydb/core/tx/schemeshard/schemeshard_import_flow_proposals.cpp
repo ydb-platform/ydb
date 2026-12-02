@@ -147,6 +147,46 @@ bool CheckIndexMaterializationCompatible(
 
 } // namespace
 
+static void StampAsyncReplicationFeeds(NKikimrSchemeOp::TTableReplicationConfig& config,
+        const NBackup::TAsyncReplicationFeeds& feeds)
+{
+    if (!feeds) {
+        return;
+    }
+    config.SetSnapshotFeedsKnown(true);
+    for (const auto& feed : *feeds) {
+        auto& out = *config.AddSnapshotReplicationFeeds();
+        out.SetName(feed.Name);
+        out.SetCreateStep(feed.CreateStep);
+        out.SetCreateTxId(feed.CreateTxId);
+    }
+}
+
+// Index implementation tables are created with their base table's replication config, so one stamp
+// serves all of them: the table's own feeds plus every exported index's. Each feed name belongs to
+// exactly one target, so a sibling's feed can never satisfy another target's check.
+static void StampSnapshotProvenance(NKikimrSchemeOp::TTableReplicationConfig& config,
+        const NBackup::TMetadata& metadata)
+{
+    config.ClearSnapshotSourceDatabase();
+    config.ClearSnapshotReplicationFeeds();
+    config.ClearSnapshotFeedsKnown();
+
+    if (const auto& database = metadata.GetSourceDatabase()) {
+        config.SetSnapshotSourceDatabase(database);
+    }
+
+    NBackup::TAsyncReplicationFeeds feeds = metadata.GetAsyncReplicationFeeds();
+    if (feeds && metadata.GetIndexes()) {
+        for (const auto& index : *metadata.GetIndexes()) {
+            if (index.AsyncReplicationFeeds) {
+                feeds->insert(feeds->end(), index.AsyncReplicationFeeds->begin(), index.AsyncReplicationFeeds->end());
+            }
+        }
+    }
+    StampAsyncReplicationFeeds(config, feeds);
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     TSchemeShard* ss,
     TTxId txId,
@@ -266,6 +306,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
         if (item.ReplicationConfig) {
             auto config = *item.ReplicationConfig;
             config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTING);
+            StampSnapshotProvenance(config, item.Metadata);
             *tableDesc.MutableReplicationConfig() = config;
             for (auto& index : *indexedTable.MutableIndexDescription()) {
                 if (!NTableIndex::HasReplicatedImplTables(NTableIndex::GetIndexType(index))) {

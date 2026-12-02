@@ -14,11 +14,12 @@ using namespace NYTree;
 std::string BuildYsonAndGetResult(std::function<void(TFluentAny&)> build, std::optional<int> limit = std::nullopt)
 {
     TStringStream yson;
-    TYsonWriter writer(&yson, EYsonFormat::Text);
+    TBufferedYsonWriter writer(&yson, EYsonFormat::Text);
     TListVerbLazyYsonConsumer consumer(&writer, limit);
     auto fluent = BuildYsonFluently(&consumer);
 
     build(fluent);
+    writer.Flush();
 
     return yson.Str();
 }

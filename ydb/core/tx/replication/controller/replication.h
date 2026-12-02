@@ -210,6 +210,8 @@ public:
     // Schema sync rounds: one poller at a time, started by Progress when due.
     bool IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId) const;
     void FinishSchemaRound(TInstant now, bool success);
+    // A deferred alter can bump the revision without ResetCredentials: forget its poller and rerun the round.
+    bool DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId);
     void RequestSchemaRound();
     void OnSchemaRoundTimer();
     void DisableSchemaSync();

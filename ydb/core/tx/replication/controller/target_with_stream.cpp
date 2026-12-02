@@ -300,6 +300,13 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
     case EStreamState::Removing:
         if (HasWorkers()) {
             RemoveWorkers(ctx);
+        } else if (!StreamRemover && !replication->GetYdbProxy() && IsSchemaSync(replication->GetConfig())
+            && replication->GetDesiredState() == TReplication::EState::Done
+            && replication->GetState() != TReplication::EState::Removing)
+        {
+            // DONE has no source connection after a restart: leave the source stream behind.
+            ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropStreamResult(
+                replication->GetId(), GetId(), NYdb::TStatus(NYdb::EStatus::CLIENT_CANCELLED, {})));
         } else if (!StreamRemover) {
             StreamRemover = ctx.Register(CreateStreamRemover(replication, GetId(), ctx));
         }

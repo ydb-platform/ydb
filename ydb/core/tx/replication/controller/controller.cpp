@@ -240,13 +240,27 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     }
 
     const auto replication = Find(replicationId);
-    return replication
-        && replication->GetDesiredState() == TReplication::EState::Done
-        && AnyOf(IndexBuilds, [replicationId](const auto& item) {
+    if (!replication || replication->GetDesiredState() != TReplication::EState::Done) {
+        return false;
+    }
+    if (AnyOf(IndexBuilds, [replicationId](const auto& item) {
             return item.first.first == replicationId
                 && item.second.GetPhase() != NKikimrReplication::TIndexBuildState::READY
                 && item.second.GetPhase() != NKikimrReplication::TIndexBuildState::CANCELLED;
-        });
+        }))
+    {
+        return true;
+    }
+    // DONE stops Progress, so a schema-sync removal must finish first.
+    return AnyOf(replication->GetTargets(), [&](const auto* target) {
+        return IsSchemaSyncRemoval(*replication, *target) && target->GetDstState() != TReplication::EDstState::Error;
+    });
+}
+
+void TController::MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx) {
+    if (DeferredAlters.contains(replicationId) && !HasPendingAlter(replicationId)) {
+        ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
+    }
 }
 
 void TController::Handle(TEvController::TEvCreateReplication::TPtr& ev, const TActorContext& ctx) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "private_events.h"
 #include "public_events.h"
 
 #include <ydb/core/tx/replication/service/service.h>
@@ -187,6 +188,15 @@ public:
             runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionResult>(edge);
         }
         return status;
+    }
+
+    // Source stream drops wait for permission while the limit is zero; Poke re-runs the queue.
+    void SetDropStreamLimit(ui32 limit) {
+        Destination.GetRuntime().GetAppData().ReplicationConfig.MutableSchemeOperationLimits()->SetInflightDropStreamLimit(limit);
+    }
+
+    void PokeDropStreamQueue() {
+        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelDropStream());
     }
 
     // Runs a MiniKQL program against the controller's local database.

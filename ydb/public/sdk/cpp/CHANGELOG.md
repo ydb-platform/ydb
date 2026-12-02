@@ -1,5 +1,7 @@
 * Added Topic reader metrics `ydb.topic.reader.received.messages`, `ydb.topic.reader.delivered.messages`, `ydb.topic.reader.commit.queued` and `ydb.topic.reader.commit.acknowledged`, published for readers with `TReadSessionSettings::ReaderName` set.
 
+* Added `TOperationRequestSettings::Labels`/`AddLabel()`, sent as `operation_params.labels`; the server treats the `uid` label as an idempotency key for long-running operations.
+
 * Added opt-in long polling for endpoint discovery via `SetDiscoveryLongPolling(true)`.
 
 * Added Topic Reader observable gauges `ydb.topic.reader.partition_session.count` and `ydb.topic.reader.commit_offset.lag.max` per topic. The SDK observes points only for topics with active partition assignments.

@@ -54,6 +54,7 @@ struct TIndexMetadata {
     TString ExportPrefix;
     TString ImplTablePrefix;
     TAsyncReplicationFeeds AsyncReplicationFeeds = std::nullopt;
+    TMaybe<TEncryptionIV> IV = Nothing();
 };
 
 struct TRateLimiterResourceMetadata {
@@ -150,6 +151,8 @@ public:
         TString ExportPrefix;
         TString ObjectPath;
         TMaybe<NBackup::TEncryptionIV> IV;
+        TMap<TString, TEncryptionIV> IndexIVs = {};
+        TMap<TString, TString> IndexExportPrefixes = {};
     };
 
     TSchemaMapping() = default;

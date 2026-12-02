@@ -1146,6 +1146,29 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
 
     const bool enableChangefeedsExport = AppData()->FeatureFlags.GetEnableChangefeedsExport();
 
+    // Index impl tables listed in the table metadata. SchemeShard fixes their prefixes
+    // once per export (older SchemeShards do not, so compute them the same way here).
+    TVector<TIndexMetadata> indexes;
+    if (scheme) {
+        if (Task.HasIndexExportPrefixes()) {
+            for (const auto& index : Task.GetIndexExportPrefixes().GetIndexes()) {
+                indexes.push_back(TIndexMetadata{
+                    .ExportPrefix = index.GetExportPrefix(),
+                    .ImplTablePrefix = index.GetImplTablePrefix(),
+                });
+            }
+        } else {
+            // SchemeShard computes the same list (see ComputeIndexItemSuffix)
+            const ui32 changefeedsCount = enableChangefeedsExport ? Task.GetTable().GetTable().CdcStreamsSize() : 0;
+            indexes = MakeIndexesMetadata(GetBackupIndexes(*scheme), changefeedsCount + 1, encrypted);
+        }
+    }
+
+    THashSet<TString> indexPrefixes;
+    for (const auto& index : indexes) {
+        indexPrefixes.insert(index.ExportPrefix);
+    }
+
     // Computed by the SchemeShard against the snapshot the export copied, and recorded whether
     // or not changefeed definitions are exported.
     const auto toFeedMetadata = [](const NKikimrSchemeOp::TAsyncReplicationFeed& feed) {
@@ -1171,6 +1194,7 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
         const int changefeedsCount = cdcStreams.size();
         changefeeds.reserve(changefeedsCount);
 
+        ui32 changefeedPrefixNumber = 0;
         for (int i = 0; i < changefeedsCount; ++i) {
             Ydb::Table::ChangefeedDescription changefeed;
             const auto& cdcStream = cdcStreams.at(i);
@@ -1191,7 +1215,11 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
             auto& descr = changefeeds.emplace_back(changefeed, topic);
             descr.Name = descr.ChangefeedDescription.name();
             if (encrypted) {
-                descr.Prefix = Sprintf("%03zu", changefeeds.size());
+                // Anonymize changefeed name in export. Skip the prefixes of indexes:
+                // a changefeed could be created after SchemeShard fixed them.
+                do {
+                    descr.Prefix = Sprintf("%03u", ++changefeedPrefixNumber);
+                } while (indexPrefixes.contains(descr.Prefix));
             } else {
                 descr.Prefix = descr.Name;
             }
@@ -1203,22 +1231,18 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
         }
     }
 
-    if (scheme) {
-        const ui32 changefeedsCount = enableChangefeedsExport ? Task.GetTable().GetTable().CdcStreamsSize() : 0;
-        auto indexes = MakeIndexesMetadata(GetBackupIndexes(*scheme), changefeedsCount + 1, encrypted);
-        for (auto& index : indexes) {
-            if (Task.GetAsyncReplicationFeedsKnown()) {
-                auto& feeds = index.AsyncReplicationFeeds.emplace();
-                for (const auto& entry : Task.GetIndexAsyncReplicationFeeds()) {
-                    if (entry.GetImplTablePrefix() == index.ImplTablePrefix) {
-                        for (const auto& feed : entry.GetFeeds()) {
-                            feeds.push_back(toFeedMetadata(feed));
-                        }
+    for (auto& index : indexes) {
+        if (Task.GetAsyncReplicationFeedsKnown()) {
+            auto& feeds = index.AsyncReplicationFeeds.emplace();
+            for (const auto& entry : Task.GetIndexAsyncReplicationFeeds()) {
+                if (entry.GetImplTablePrefix() == index.ImplTablePrefix) {
+                    for (const auto& feed : entry.GetFeeds()) {
+                        feeds.push_back(toFeedMetadata(feed));
                     }
                 }
             }
-            metadata.AddIndex(index);
         }
+        metadata.AddIndex(index);
     }
 
     auto permissions = (Task.GetEnablePermissions() && Task.GetShardNum() == 0)

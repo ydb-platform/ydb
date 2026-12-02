@@ -218,9 +218,14 @@ protected:
     }
 
     bool MaybeDecrypt(const TString& content, TString& result, NBackup::EBackupFileType fileType, ui32 shardNumber = 0) {
-        if (Key && IV) {
+        return MaybeDecryptWithIV(content, result, fileType, IV, shardNumber);
+    }
+
+    bool MaybeDecryptWithIV(const TString& content, TString& result, NBackup::EBackupFileType fileType,
+            const TMaybe<NBackup::TEncryptionIV>& itemIV, ui32 shardNumber = 0) {
+        if (Key && itemIV) {
             try {
-                NBackup::TEncryptionIV expectedIV = NBackup::TEncryptionIV::Combine(*IV, fileType, 0 /* backupItemNumber: already combined */, shardNumber);
+                NBackup::TEncryptionIV expectedIV = NBackup::TEncryptionIV::Combine(*itemIV, fileType, 0 /* backupItemNumber: already combined */, shardNumber);
                 auto buffer = NBackup::TEncryptedFileDeserializer::DecryptFullFile(*Key, expectedIV, TBuffer(content.data(), content.size()));
                 result.assign(buffer.Data(), buffer.Size());
                 return true;
@@ -568,6 +573,20 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
 
+        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
+        if (Key && !IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].IV) {
+            // Index data cannot be decrypted without its IV
+            if (canSkip) {
+                YDB_LOG_NOTICE("No index IV in schema mapping, index will be rebuilt",
+                    {"self", SelfId()},
+                    {"key", CurrentMaterializedIndexSchemeKey()},
+                );
+                return skipIndex();
+            }
+            return Reply(Ydb::StatusIds::BAD_REQUEST,
+                TStringBuilder() << CurrentMaterializedIndexSchemeKey() << ": no index IV in schema mapping");
+        }
+
         GetObject(CurrentMaterializedIndexSchemeKey(), result.GetResult().GetContentLength());
     }
 
@@ -911,8 +930,11 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
 
+        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
+        const auto& indexImplTablePrefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable];
+
         TString content;
-        if (!MaybeDecrypt(msg.Body, content, NBackup::EBackupFileType::TableSchema, IndexCheckedMaterializedIndexImplTable)) {
+        if (!MaybeDecryptWithIV(msg.Body, content, NBackup::EBackupFileType::TableSchema, indexImplTablePrefix.IV)) {
             return;
         }
 
@@ -930,8 +952,6 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 TStringBuilder() << CurrentMaterializedIndexSchemeKey() << ": cannot parse index");
         }
 
-        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
-        const auto& indexImplTablePrefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable];
         item.MaterializedIndexes.emplace_back(indexImplTablePrefix, std::move(request));
 
         auto nextStep = [this]() {
@@ -1156,8 +1176,32 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             }
         }
 
+        const auto& prefixes = item.ExportIndexIVs.GetExportPrefixes();
+        const auto& indexIVs = item.ExportIndexIVs.GetIVs();
         const bool strict = IndexPopulationMode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT;
-        if (const auto& indexes = item.Metadata.GetIndexes()) {
+        if (Key && item.Table && !prefixes.empty()) {
+            // SchemeShard records the directories it actually exported. An older DataShard
+            // can list a different full-text layout in metadata.json and renumber later indexes.
+            THashSet<TStringBuf> mappedIndexes;
+            for (const auto& [path, prefix] : prefixes) {
+                mappedIndexes.insert(TStringBuf(path).Before('/'));
+            }
+            for (auto& index : NBackup::MakeIndexesMetadata(backupIndexes, 0, false)) {
+                const auto it = prefixes.find(index.ImplTablePrefix);
+                if (it != prefixes.end()) {
+                    index.ExportPrefix = it->second;
+                    IndexImplTablePrefixes.push_back(std::move(index));
+                } else {
+                    const auto name = TStringBuf(index.ImplTablePrefix).Before('/');
+                    if (mappedIndexes.contains(name) || indexIVs.contains(index.ImplTablePrefix)) {
+                        if (strict) {
+                            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Missing index export prefix in schema mapping: " << index.ImplTablePrefix);
+                        }
+                        IndexesToRebuild.emplace(name);
+                    }
+                }
+            }
+        } else if (const auto& indexes = item.Metadata.GetIndexes()) {
             // Without a directory mapping, a layout mismatch can shift all encrypted prefixes.
             if (item.Table && (Key || strict)) {
                 if (const auto issue = NBackup::GetIndexMetadataIssue(backupIndexes, *indexes)) {
@@ -1174,11 +1218,15 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": no indexes described in table metadata");
         }
 
+        for (auto& index : IndexImplTablePrefixes) {
+            if (const auto it = indexIVs.find(index.ImplTablePrefix); it != indexIVs.end()) {
+                index.IV = NBackup::TEncryptionIV::FromBinaryString(it->second);
+            }
+        }
         DownloadMaterializedIndexes();
     }
 
     void DownloadMaterializedIndexes() {
-        // Preserve metadata positions: encrypted index schemes use them to derive their IVs.
         while (IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size()) {
             const auto& prefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].ImplTablePrefix;
             if (!IndexesToRebuild.contains(prefix.substr(0, prefix.find('/')))) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/base/defs.h>
+#include <ydb/core/tx/data_events/workload_manager_context.h>
 #include <ydb/core/tx/long_tx_service/public/types.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
@@ -45,12 +46,13 @@ class TLongTxWrite {
     YDB_READONLY_DEF(TIntrusivePtr<NACLib::TUserContext>, UserCtx);
     YDB_READONLY_DEF(TInstant, Deadline);
     YDB_READONLY_DEF(TDuration, OperationTimeout);
+    YDB_READONLY_DEF(TWorkloadManagerContext, WorkloadManagerContext);
 
 public:
     TLongTxWrite(const TActorId& replyTo, const NLongTxService::TLongTxId& longTxId, const TString& dedupId, const TString& databaseName,
         const TString& path, std::shared_ptr<const NSchemeCache::TSchemeCacheNavigate> navigateResult, std::shared_ptr<arrow::RecordBatch> batch,
         std::shared_ptr<NYql::TIssues> issues, TIntrusivePtr<NACLib::TUserContext> userCtx, TInstant deadline = TInstant::Max(),
-        TDuration operationTimeout = TDuration::Seconds(5 * 60))
+        TDuration operationTimeout = TDuration::Seconds(5 * 60), const TWorkloadManagerContext& workloadManagerContext = {})
         : ReplyTo(replyTo)
         , LongTxId(longTxId)
         , DedupId(dedupId)
@@ -62,6 +64,7 @@ public:
         , UserCtx(std::move(userCtx))
         , Deadline(deadline)
         , OperationTimeout(operationTimeout)
+        , WorkloadManagerContext(workloadManagerContext)
     {
     }
 

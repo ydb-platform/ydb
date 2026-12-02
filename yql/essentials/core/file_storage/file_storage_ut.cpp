@@ -1,4 +1,5 @@
 #include "file_storage.h"
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 
 #include <yql/essentials/utils/test_http_server/test_http_server.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>

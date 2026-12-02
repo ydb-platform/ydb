@@ -196,9 +196,8 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
         });
     }
 
-    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateStreamWithCdcAggregator, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
-        // Reboots hit CreateParts and ConfigureParts of the aggregator creation as well
-        t.GetTestEnvOptions().EnableCdcAggregator(true);
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateStreamWithKeyRangeHeartbeats, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
+        t.GetTestEnvOptions().EnableCdcKeyRangeHeartbeats(true);
 
         RunWithoutDefaultDirectory(t, [&](TTestActorRuntime& runtime, bool& activeZone) {
             {
@@ -216,9 +215,14 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
                 TableName: "Table"
                 StreamDescription {
                   Name: "Stream"
-                  Mode: ECdcStreamModeKeysOnly
-                  Format: ECdcStreamFormatProto
+                  Mode: ECdcStreamModeUpdate
+                  Format: ECdcStreamFormatJson
+                  VirtualTimestamps: true
                   ResolvedTimestampsIntervalMs: 1000
+                  UserAttributes {
+                    Key: "__async_replication"
+                    Value: "{\"id\":\"1\",\"path\":\"/Root/replica\",\"supports_key_range_autopartitioning\":true}"
+                  }
                 }
             )");
             t.TestEnv->TestWaitNotification(runtime, t.TxId);
@@ -226,8 +230,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
             {
                 TInactiveZone inactive(activeZone);
                 TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-                    NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeAggregated),
-                    NLs::StreamHasAggregatorTabletId(true),
+                    NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
                 });
             }
         });

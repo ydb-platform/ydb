@@ -70,6 +70,33 @@ Y_UNIT_TEST(CreatesNewSketchWhenWindowAdvances) {
     UNIT_ASSERT(m.GetMedianKey() != 0);
 }
 
+Y_UNIT_TEST(ShouldReturnMedianKeyWhenKeysAreInsideWindow) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(7, 16, t0);
+    m.Add(9, 32, t0);
+
+    // when
+    const auto median = m.GetMedianKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(median), 9u);
+}
+
+Y_UNIT_TEST(ShouldReturnEmptyMedianKeyWhenWindowExpires) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(1));
+    const TInstant t0 = TInstant::Now();
+    m.Add(7, 16, t0);
+
+    // when
+    const auto median = m.GetMedianKey(t0 + TDuration::Seconds(2));
+
+    // then
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(median), 0u);
+}
+
 } // Y_UNIT_TEST_SUITE(TPartitioningKeysManagerCommonTest)
 
 } // namespace NKikimr::NPQ

@@ -3957,6 +3957,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
     TVector<TItem> Items;
 
     TPathId ExportPathId = InvalidPathId;
+    EState StateBeforeForget = EState::Invalid;
     EState State = EState::Invalid;
     TTxId WaitTxId = InvalidTxId;
     THashSet<TTxId> DependencyTxIds; // volatile set of concurrent tx(s)

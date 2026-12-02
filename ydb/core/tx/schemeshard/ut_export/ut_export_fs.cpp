@@ -7,6 +7,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <google/protobuf/text_format.h>
 #include <util/folder/path.h>
@@ -121,6 +122,82 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         env.TestWaitNotification(runtime, exportId);
         TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/export-" + ToString(exportId)), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST_TWIN(ForgetFailurePreservesExportOutcome, Cancelled) {
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(false);
+        TestCreateTable(runtime, 100, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, 100);
+
+        auto reject = [&](auto& ev, const TString& reason) {
+            auto reply = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>();
+            reply->Record.SetTxId(ev->Get()->Record.GetTxId());
+            reply->Record.SetStatus(NKikimrScheme::StatusSchemeError);
+            reply->Record.SetReason(reason);
+            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.Release()), 0, true);
+            ev.Reset();
+        };
+        bool rejectDrop = true;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto type = ev->Get()->Record.GetTransaction(0).GetOperationType();
+            if (Cancelled && type == NKikimrSchemeOp::ESchemeOpBackup) {
+                reject(ev, "original backup error");
+            } else if (type == NKikimrSchemeOp::ESchemeOpDropTable && rejectDrop) {
+                rejectDrop = false;
+                reject(ev, "forget cleanup error");
+            }
+        });
+        TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
+            ExportToFsSettings {
+                base_path: "%s"
+                items { source_path: "/MyRoot/Table" destination_path: "backup/Table" }
+            }
+        )", tempDir.Path().c_str()));
+        env.TestWaitNotification(runtime, 101);
+        const auto status = Cancelled ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS;
+        const auto before = TestGetExport(runtime, 101, "/MyRoot", status).GetResponse().GetEntry();
+        UNIT_ASSERT(before.HasEndTime());
+        auto checkOutcome = [&] {
+            const auto after = TestGetExport(runtime, 101, "/MyRoot", status).GetResponse().GetEntry();
+            UNIT_ASSERT_VALUES_EQUAL(after.GetProgress(), before.GetProgress());
+            UNIT_ASSERT_VALUES_EQUAL(after.GetEndTime().SerializeAsString(), before.GetEndTime().SerializeAsString());
+            UNIT_ASSERT_VALUES_EQUAL(after.IssuesSize(), before.IssuesSize());
+            for (int i = 0; i < before.IssuesSize(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(after.GetIssues(i).SerializeAsString(), before.GetIssues(i).SerializeAsString());
+            }
+        };
+
+        runtime.AdvanceCurrentTime(TDuration::Minutes(5));
+        TestForgetExport(runtime, 102, "/MyRoot", 101);
+        env.TestWaitNotification(runtime, 101);
+        UNIT_ASSERT(!rejectDrop);
+        checkOutcome();
+
+        TestMkDir(runtime, 103, "/MyRoot/export-101", "Keep");
+        env.TestWaitNotification(runtime, 103);
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> rmdir(runtime, [](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpRmDir;
+        });
+        TestForgetExport(runtime, 104, "/MyRoot", 101);
+        runtime.WaitFor("forget directory proposal", [&] { return !rmdir.empty(); });
+        rmdir.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, 101);
+        checkOutcome();
+
+        TestRmDir(runtime, 105, "/MyRoot/export-101", "Keep");
+        env.TestWaitNotification(runtime, 105);
+        TestForgetExport(runtime, 106, "/MyRoot", 101);
+        env.TestWaitNotification(runtime, 101);
+        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
     }
 
     Y_UNIT_TEST(ShouldAcceptCompressionForFs) {

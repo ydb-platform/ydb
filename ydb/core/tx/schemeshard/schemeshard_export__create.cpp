@@ -1261,6 +1261,14 @@ private:
     }
 
     void EndFailedDrop(const TExportInfo::TPtr& exportInfo, NIceDb::TNiceDb& db) {
+        if (exportInfo->IsDropping()) {
+            // Older in-flight Forget requests did not record the original outcome.
+            exportInfo->State = exportInfo->StateBeforeForget == EState::Invalid
+                ? EState::Cancelled : exportInfo->StateBeforeForget;
+            Self->PersistExportState(db, *exportInfo);
+            return SendNotificationsIfFinished(exportInfo);
+        }
+
         if (exportInfo->Issue.empty()) {
             exportInfo->Issue = exportInfo->DropIssue;
         }

@@ -786,6 +786,17 @@ private:
                 // Its impl tables stay importing, so the replication refuses to attach the index.
                 continue;
             }
+            if (NTableIndex::UsesFulltextGenerations(indexInfo->Type)) {
+                // Legacy generations are read with the sum merge, which is not idempotent, so the
+                // replication must not attach such an index. It is rebuilt during import instead.
+                const auto sequence = index.Child(TString(NTableIndex::ImplTable)).Child(TString(NTableIndex::NFulltext::GenSequence));
+                if (sequence.IsResolved() && Self->Sequences.contains(sequence.Base()->PathId)) {
+                    const auto& description = Self->Sequences.at(sequence.Base()->PathId)->Description;
+                    if (!description.HasStartValue() || NTableIndex::NFulltext::IsLegacyGen(static_cast<ui64>(description.GetStartValue()))) {
+                        continue;
+                    }
+                }
+            }
             for (const auto& implTable : NTableIndex::GetImplTables(indexInfo->Type, indexInfo->IndexKeys)) {
                 const auto impl = index.Child(TString{implTable});
                 if (!impl.IsResolved() || impl.IsDeleted() || !Self->Tables.contains(impl.Base()->PathId)) {

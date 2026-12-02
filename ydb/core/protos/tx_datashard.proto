@@ -2302,6 +2302,10 @@ message TEvBuildFulltextIndexRequest {
     // Prefix (leading) key columns of the posting impl table, in order. The posting key is
     // [PrefixColumns..., __ydb_token, doc_id...]. Empty for a non-prefixed fulltext index.
     repeated string PrefixColumns = 17;
+
+    // __ydb_generation of initial build rows. Legacy indexes use Max and new indexes use the
+    // lower (gen-priority) epoch; the builder must write the same epoch as the index sequence.
+    optional uint64 BuildGen = 18;
 }
 
 message TEvBuildFulltextIndexResponse {
@@ -2361,6 +2365,9 @@ message TEvBuildFulltextDictRequest {
     optional string StatsTableName = 19;
     optional bool SkipFirstPrefix = 20;
     optional bool SkipLastPrefix = 21;
+
+    // __ydb_generation of initial build rows, same as in TEvBuildFulltextIndexRequest.
+    optional uint64 BuildGen = 22;
 }
 
 message TEvBuildFulltextDictResponse {

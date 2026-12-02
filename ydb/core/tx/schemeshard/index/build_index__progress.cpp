@@ -27,6 +27,8 @@
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
+#include <limits>
+
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
 
@@ -2046,6 +2048,18 @@ private:
         ToTabletSend.emplace(shardId, std::move(ev));
     }
 
+    static ui64 GetFulltextBuildGen(TSchemeShard* self, const TIndexBuildInfo& buildInfo) {
+        TPath implTable = GetBuildPath(self, buildInfo, NTableIndex::ImplTable);
+        TPath sequence = implTable.Child(NTableIndex::NFulltext::GenSequence);
+        if (sequence.IsResolved() && self->Sequences.contains(sequence.Base()->PathId)) {
+            const auto& description = self->Sequences.at(sequence.Base()->PathId)->Description;
+            if (description.HasStartValue()) {
+                return static_cast<ui64>(description.GetStartValue()) + 1;
+            }
+        }
+        return std::numeric_limits<NTableIndex::NFulltext::TGen>::max();
+    }
+
     void SendBuildFulltextIndexRequest(TShardIdx shardIdx, TIndexBuildInfo& buildInfo) {
         auto ev = MakeHolder<TEvDataShard::TEvBuildFulltextIndexRequest>();
         ev->Record.SetId(ui64(BuildId));
@@ -2098,6 +2112,7 @@ private:
         }
         ev->Record.SetIndexName(buildInfo.TargetName);
         ev->Record.SetIndexType(ConvertFulltextType(buildInfo.IndexType));
+        ev->Record.SetBuildGen(GetFulltextBuildGen(Self, buildInfo));
 
         auto shardId = FillScanRequestCommon(ev->Record, shardIdx, buildInfo);
 
@@ -2143,6 +2158,7 @@ private:
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::ImplTable);
 
         ev->Record.SetIndexType(ConvertFulltextType(buildInfo.IndexType));
+        ev->Record.SetBuildGen(GetFulltextBuildGen(Self, buildInfo));
 
         if (buildInfo.IsBuildFulltextCompact()) {
             ev->Record.SetPostingTableName(path.PathString());

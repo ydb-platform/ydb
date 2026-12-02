@@ -42,9 +42,9 @@ namespace NKikimr::NFulltext {
         };
 
         struct TGeneration {
-            ui64 Gen;
             bool Added;
             TVector<TDeltaItem> Items;
+            ui64 Gen = Max<ui64>();
         };
 
         TVector<ui8> Encode(const TVector<TDeltaItem>& items, bool withFreq = true) {
@@ -306,9 +306,9 @@ namespace NKikimr::NFulltext {
 
             TMultiDeltaReader reader;
             reader.Reset(true, false);
-            reader.Add(true, 0, base);
-            reader.Add(false, 0, deleted);
-            reader.Add(true, 0, added);
+            reader.Add(true, Max<ui64>(), base);
+            reader.Add(false, Max<ui64>(), deleted);
+            reader.Add(true, Max<ui64>(), added);
             reader.Start();
 
             TVector<TDeltaItem> actual;
@@ -341,8 +341,8 @@ namespace NKikimr::NFulltext {
 
             TMultiDeltaReader reader;
             reader.Reset(true, false);
-            reader.Add(true, UINT64_MAX, base);
-            reader.Add(true, UINT64_MAX-1, added1);
+            reader.Add(true, NTableIndex::NFulltext::NewBuildGen, base);
+            reader.Add(true, NTableIndex::NFulltext::NewBuildGen-1, added1);
             reader.Start();
 
             TVector<TDeltaItem> actual;
@@ -354,6 +354,34 @@ namespace NKikimr::NFulltext {
 
             const TVector<TDeltaItem> expected = {{1, 2}, {2, 1}, {3, 1}, {4, 5}};
             AssertDeltaItemsEqual(actual, expected);
+        }
+
+        Y_UNIT_TEST(MultiDeltaReaderLegacyEraseOrder) {
+            auto encode = [](std::initializer_list<TDeltaItem> items) {
+                TDeltaWriter writer;
+                writer.Reset(true, false);
+                for (const auto& item : items) {
+                    writer.Add(item.DocId, item.Freq);
+                }
+                return TVector<ui8>(writer.GetBuf().begin(), writer.GetBuf().end());
+            };
+
+            // Before the write order fix the remove could be newer than the paired add. Legacy indexes
+            // are still merged by sum, so such a pair (and the build row) telescopes to +1.
+            TMultiDeltaReader reader;
+            reader.Reset(true, false);
+            reader.Add(true, Max<ui64>(), encode({{1, 1}}));
+            reader.Add(false, Max<ui64>() - 2, encode({{1, 1}}));
+            reader.Add(true, Max<ui64>() - 1, encode({{1, 1}}));
+            reader.Start();
+
+            TVector<TDeltaItem> actual;
+            ui64 docId = 0;
+            i64 freq = 0;
+            while (reader.Read(docId, freq)) {
+                actual.push_back({docId, freq});
+            }
+            AssertDeltaItemsEqual(actual, {{1, 1}});
         }
 
         Y_UNIT_TEST(MultiDeltaReaderManyGenerationsDifferentialAndIdempotent) {
@@ -371,6 +399,8 @@ namespace NKikimr::NFulltext {
 
             for (ui32 gen = 0; gen < 250; ++gen) {
                 TGeneration generation{.Added = (nextRandom() % 3) != 0};
+                // Legacy indexes allocate generations from Max downwards and are merged by sum.
+                generation.Gen = Max<ui64>() - gen;
                 TMap<ui64, ui32> uniqueItems;
                 for (ui32 i = 0, count = 1 + nextRandom() % 40; i < count; ++i) {
                     // Mix a dense head with a sparse tail. Repeated ids occur across generations, while

@@ -545,9 +545,9 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
                     indexDescription.GetName() + "/" + NTableIndex::ImplTable,
                     NKikimrSchemeOp::EOperationType::ESchemeOpCreateSequence);
                 outTx.MutableSequence()->SetName(NTableIndex::NFulltext::GenSequence);
-                outTx.MutableSequence()->SetStartValue(static_cast<i64>(Max<NTableIndex::NFulltext::TGen>() - 1));
+                outTx.MutableSequence()->SetStartValue(static_cast<i64>(NTableIndex::NFulltext::NewGenStart));
                 outTx.MutableSequence()->SetIncrement(-1);
-                outTx.MutableSequence()->SetMaxValue(static_cast<i64>(Max<NTableIndex::NFulltext::TGen>() - 1));
+                outTx.MutableSequence()->SetMaxValue(static_cast<i64>(NTableIndex::NFulltext::NewGenStart));
                 outTx.SetFailOnExist(tx.GetFailOnExist());
                 outTx.SetAllowCreateInTempDir(tx.GetAllowCreateInTempDir());
                 outTx.SetInternal(tx.GetInternal());

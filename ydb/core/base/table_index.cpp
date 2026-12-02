@@ -418,6 +418,17 @@ bool HasReplicatedImplTables(NKikimrSchemeOp::EIndexType indexType) {
     }
 }
 
+bool UsesFulltextGenerations(NKikimrSchemeOp::EIndexType indexType) {
+    switch (indexType) {
+    case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
+    case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
+    case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+        return true;
+    default:
+        return false;
+    }
+}
+
 namespace NFulltext {
 
 namespace {

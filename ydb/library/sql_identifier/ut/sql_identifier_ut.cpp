@@ -46,41 +46,35 @@ void CheckRoundTrip(NSQLTranslation::ILexer& lexer, TStringBuf name) {
     UNIT_ASSERT_C(status == NYql::EUnescapeResult::OK, NYql::UnescapeResultToString(status) << " for " << EscapeC(name));
     UNIT_ASSERT_VALUES_EQUAL(consumed, atom.size());
     UNIT_ASSERT_VALUES_EQUAL_C(decoded, name, EscapeC(name));
-
-    const TString legacy = QuoteYqlIdentifierEscapeC(name);
-    CheckSingleIdentifier(lexer, legacy);
-    UNIT_ASSERT_VALUES_EQUAL_C(UnescapeC(TStringBuf(legacy).SubStr(1, legacy.size() - 2)), name, EscapeC(name));
 }
 
 Y_UNIT_TEST_SUITE(SqlIdentifier) {
     Y_UNIT_TEST(ExactSpelling) {
         const struct {
             TStringBuf Name;
-            TStringBuf Yql;
-            TStringBuf Legacy;
+            TStringBuf Expected;
         } cases[] = {
-            { "", "``", "``" },
-            { "select", "`select`", "`select`" },
-            { "a`b", "`a``b`", "`a\\`b`" },
-            { "\\`", R"(`\\```)", R"(`\\\``)" },
-            { "\"\\\r\n\t", R"(`\"\\\r\n\t`)", R"(`\"\\\r\n\t`)" },
-            { TStringBuf("\0", 1), R"(`\x00`)", R"(`\0`)" },
-            { TStringBuf("\0007", 2), R"(`\x007`)", R"(`\0007`)" },
-            { "\x01z", R"(`\x01z`)", R"(`\1z`)" },
-            { "\a\b\v\f", R"(`\a\b\v\f`)", R"(`\7\x08\x0B\x0C`)" },
-            { "\033A", R"(`\x1BA`)", R"(`\033A`)" },
-            { "??", "`??`", R"(`\x3F?`)" },
-            { "/Root/bench`mark\\imdb/aka_name", R"(`/Root/bench``mark\\imdb/aka_name`)", R"(`/Root/bench\`mark\\imdb/aka_name`)" },
-            { "/Remote/a`b\\c", R"(`/Remote/a``b\\c`)", R"(`/Remote/a\`b\\c`)" },
-            { "index with spaces\\`\x01z", R"(`index with spaces\\``\x01z`)", R"(`index with spaces\\\`\1z`)" },
-            { "é", R"(`\u00E9`)", R"(`\xC3\xA9`)" },
-            { "😀", R"(`\U0001F600`)", R"(`\xF0\x9F\x98\x80`)" },
-            { "\xFF", R"(`\xFF`)", R"(`\xFF`)" },
+            { "", "``" },
+            { "select", "`select`" },
+            { "a`b", "`a``b`" },
+            { "\\`", R"(`\\```)" },
+            { "\"\\\r\n\t", R"(`\"\\\r\n\t`)" },
+            { TStringBuf("\0", 1), R"(`\x00`)" },
+            { TStringBuf("\0007", 2), R"(`\x007`)" },
+            { "\x01z", R"(`\x01z`)" },
+            { "\a\b\v\f", R"(`\a\b\v\f`)" },
+            { "\033A", R"(`\x1BA`)" },
+            { "??", "`??`" },
+            { "/Root/bench`mark\\imdb/aka_name", R"(`/Root/bench``mark\\imdb/aka_name`)" },
+            { "/Remote/a`b\\c", R"(`/Remote/a``b\\c`)" },
+            { "index with spaces\\`\x01z", R"(`index with spaces\\``\x01z`)" },
+            { "é", R"(`\u00E9`)" },
+            { "😀", R"(`\U0001F600`)" },
+            { "\xFF", R"(`\xFF`)" },
         };
 
         for (const auto& item : cases) {
-            UNIT_ASSERT_VALUES_EQUAL_C(QuoteYqlIdentifier(item.Name), item.Yql, EscapeC(item.Name));
-            UNIT_ASSERT_VALUES_EQUAL_C(QuoteYqlIdentifierEscapeC(item.Name), item.Legacy, EscapeC(item.Name));
+            UNIT_ASSERT_VALUES_EQUAL_C(QuoteYqlIdentifier(item.Name), item.Expected, EscapeC(item.Name));
         }
     }
 

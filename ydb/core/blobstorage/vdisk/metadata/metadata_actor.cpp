@@ -3,19 +3,31 @@
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
+#include <util/generic/deque.h>
+
 namespace NKikimr {
 
 class TMetadataActor : public TActor<TMetadataActor> {
     TIntrusivePtr<TVDiskLogContext> LogCtx;
     NKikimrVDiskData::TMetadataEntryPoint MetadataEntryPoint;
 
+    struct TPendingCommit {
+        TActorId Sender;
+        ui64 Cookie;
+        TMaybe<NKikimrVDiskData::TElectionState> ElectionState;
+    };
+
     ui64 CurEntryPointLsn = 0;
-    TActorId CommitNotifyId;
+    TDeque<TPendingCommit> PendingCommits;
     bool CommitInFlight = false;
 
     void WriteEntryPoint() {
         if (CommitInFlight) {
             return;
+        }
+
+        if (!PendingCommits.empty() && PendingCommits.front().ElectionState) {
+            MetadataEntryPoint.MutableElection()->CopyFrom(*PendingCommits.front().ElectionState);
         }
 
         NPDisk::TCommitRecord commitRecord;
@@ -40,11 +52,12 @@ class TMetadataActor : public TActor<TMetadataActor> {
 
     void Handle(TEvCommitVDiskMetadata::TPtr& ev) {
         if (!LogCtx->WriteMetadata) {
-            Send(ev->Sender, new TEvCommitVDiskMetadataDone);
+            const auto status = ev->Get()->ElectionState ? NKikimrProto::ERROR : NKikimrProto::OK;
+            Send(ev->Sender, new TEvCommitVDiskMetadataDone(status), 0, ev->Cookie);
             return;
         }
 
-        CommitNotifyId = ev->Sender;
+        PendingCommits.push_back({ev->Sender, ev->Cookie, ev->Get()->ElectionState});
         WriteEntryPoint();
     }
 
@@ -55,11 +68,15 @@ class TMetadataActor : public TActor<TMetadataActor> {
 
         if (ev->Get()->Status == NKikimrProto::OK) {
             CurEntryPointLsn = ev->Get()->Results.back().Lsn;
-            if (CommitNotifyId) {
-                Send(CommitNotifyId, new TEvCommitVDiskMetadataDone);
-                CommitNotifyId = {};
+            if (!PendingCommits.empty()) {
+                const auto& commit = PendingCommits.front();
+                Send(commit.Sender, new TEvCommitVDiskMetadataDone(NKikimrProto::OK), 0, commit.Cookie);
+                PendingCommits.pop_front();
             }
             Send(LogCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::Metadata, CurEntryPointLsn));
+            if (!PendingCommits.empty()) {
+                WriteEntryPoint();
+            }
         }
     }
 

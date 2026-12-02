@@ -112,6 +112,11 @@ TExprNode::TPtr RebuildLambdaYqlWin(
     const TExprNode* windows,
     TExprContext& ctx);
 
+bool ValidateYqlAggregationFactoryArity(const TExprNode& input, size_t extractorCount, TExtContext& ctx);
+
+TExprNode::TPtr ExpandYqlAggregationTraits(
+    const TExprNode::TPtr& input, ui32 argumentsOffset, TExtContext& ctx);
+
 IGraphTransformer::TStatus YqlAggFactoryWrapper(
     const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
 

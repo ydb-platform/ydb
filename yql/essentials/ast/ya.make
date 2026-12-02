@@ -37,7 +37,6 @@ PEERDIR(
     library/cpp/yson/node
     yql/essentials/public/udf
     yql/essentials/utils
-    yql/essentials/utils/fetch
     yql/essentials/core/issue
     yql/essentials/core/sql_types
     yql/essentials/core/url_lister/interface

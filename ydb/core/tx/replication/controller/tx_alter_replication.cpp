@@ -223,6 +223,24 @@ class TController::TTxAlterReplication: public TTxBase {
         }
     }
 
+    // Rounds stop once DONE is requested, so no round would ever confirm or release a hold.
+    void FailHeldTargets(NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        const auto rid = Replication->GetId();
+        for (auto* target : Replication->GetTargets()) {
+            auto error = Replication->ReleaseHeldTarget(target->GetId());
+            if (!error || target->GetDstState() == TReplication::EDstState::Removing) {
+                continue;
+            }
+            target->SetDstState(TReplication::EDstState::Error);
+            target->SetIssue(*error);
+            Self->SetReplicationError(*Replication, *target);
+            db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+            YDB_LOG_ERROR_CTX(ctx, "Held worker error failed by DONE", {"rid", rid}, {"tid", target->GetId()}, {"error", *error});
+        }
+    }
+
 public:
     explicit TTxAlterReplication(TController* self, TEvController::TEvAlterReplication::TPtr& ev)
         : TTxBase("TxAlterReplication", self)
@@ -279,6 +297,11 @@ public:
             }
         }
 
+        NIceDb::TNiceDb db(txc.DB);
+        if (desiredState == TReplication::EState::Done) {
+            FailHeldTargets(db, ctx);
+        }
+
         if (alter && Replication->GetState() == TReplication::EState::Error) {
             Replication->SetState(TReplication::EState::Ready);
             ResetFailedSchemaBarriers = true;
@@ -304,7 +327,6 @@ public:
             Replication->SetLocation(record.GetLocation());
         }
 
-        NIceDb::TNiceDb db(txc.DB);
         if (!alter && RetryPausedBootstrap(*Replication, db, ctx)) {
             issue.clear();
         }

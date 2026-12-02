@@ -161,6 +161,20 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitFirstPartitionAfterAllNu
     EXPECT_EQ(manager->SplitBoundary(), MakePairKey(1, 2).GetBuffer());
 }
 
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtLastKeyWhenItCarriesMostLoad) {
+    // given
+    auto manager = CreateManager();
+    WriteKeys(*manager, 100, 101, 16);
+    WriteKeys(*manager, 200, 201, 1024);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(200).GetBuffer());
+}
+
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldOrderKeysByTypeWhenBytesOrderDiffers) {
     // given
     auto manager = CreateManager();
@@ -220,6 +234,39 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenWrittenKeysLeftWi
     auto manager = CreateManager();
     WriteKeys(*manager, 1, 101, 16);
     TimeProvider->Value += TDuration::Seconds(12);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenKeySamplesLeftWindow) {
+    // given
+    auto manager = CreateManager();
+    WriteKeys(*manager, 1, 2, 16);
+    TimeProvider->Value += TDuration::MilliSeconds(900);
+    WriteKeys(*manager, 2, 101, 16);
+    TimeProvider->Value += TDuration::MilliSeconds(9600);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenOnlySampledKeyIsPartitionLowerBound) {
+    // given
+    SetPartition(MakeRange(100, 300), 1);
+    auto manager = CreateManager();
+    WriteKeys(*manager, 200, 201, 16);
+    TimeProvider->Value += TDuration::MilliSeconds(900);
+    WriteKeys(*manager, 200, 201, 16);
+    TimeProvider->Value += TDuration::MilliSeconds(3100);
+    WriteKeys(*manager, 100, 101, 1024);
+    TimeProvider->Value += TDuration::MilliSeconds(6500);
 
     // when
     const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);

@@ -10,6 +10,7 @@
 #include <ydb/library/kll_median/dynamic_sketch.h>
 
 #include <deque>
+#include <map>
 #include <random>
 
 namespace NKikimr::NPQ {
@@ -23,8 +24,7 @@ struct TBasicPartitioningKeysManager {
     void Add(TKey key, ui64 weight, TInstant now);
     TKey GetMedianKey();
     TKey GetMedianKey(TInstant now);
-    TKey GetSplitKey();
-    TKey GetSplitKey(TInstant now);
+    std::map<TKey, ui64> SumWeightsByKey(TInstant now);
     bool MoreThanOneKey(TInstant since);
     void Merge(const TBasicPartitioningKeysManager& other);
     void RemoveOldSketches(TInstant now);
@@ -123,42 +123,18 @@ TKey TBasicPartitioningKeysManager<TKey>::GetMedianKey(TInstant now) {
 }
 
 template <class TKey>
-TKey TBasicPartitioningKeysManager<TKey>::GetSplitKey() {
-    return GetSplitKey(Now());
-}
+std::map<TKey, ui64> TBasicPartitioningKeysManager<TKey>::SumWeightsByKey(TInstant now) {
+    RemoveOldSketches(now);
 
-template <class TKey>
-TKey TBasicPartitioningKeysManager<TKey>::GetSplitKey(TInstant now) {
-    const TKey median = GetMedianKey(now);
-
-    ui64 totalWeight = 0;
-    ui64 weightBeforeMedian = 0;
-    ui64 medianWeight = 0;
-    const TKey* keyAfterMedian = nullptr;
+    std::map<TKey, ui64> keyToWeight;
     for (const auto& sketch : Sketches) {
         for (const auto& level : sketch.Sketch.GetLevels()) {
             for (const auto& key : level.Items) {
-                totalWeight += level.Weight;
-                if (key < median) {
-                    weightBeforeMedian += level.Weight;
-                } else if (median < key) {
-                    if (!keyAfterMedian || key < *keyAfterMedian) {
-                        keyAfterMedian = &key;
-                    }
-                } else {
-                    medianWeight += level.Weight;
-                }
+                keyToWeight[key] += level.Weight;
             }
         }
     }
-
-    const ui64 weightUpToMedian = weightBeforeMedian + medianWeight;
-    const ui64 largerPartCutAtMedian = Max(weightBeforeMedian, totalWeight - weightBeforeMedian);
-    const ui64 largerPartCutAfterMedian = Max(weightUpToMedian, totalWeight - weightUpToMedian);
-    if (keyAfterMedian && largerPartCutAfterMedian < largerPartCutAtMedian) {
-        return *keyAfterMedian;
-    }
-    return median;
+    return keyToWeight;
 }
 
 template <class TKey>

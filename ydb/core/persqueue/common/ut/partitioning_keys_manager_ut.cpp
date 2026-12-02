@@ -97,58 +97,21 @@ Y_UNIT_TEST(ShouldReturnEmptyMedianKeyWhenWindowExpires) {
     UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(median), 0u);
 }
 
-Y_UNIT_TEST(ShouldSplitAfterMedianKeyWhenItCarriesMostWeight) {
+Y_UNIT_TEST(ShouldSumWeightsByKeyWhenKeyIsAddedSeveralTimes) {
     // given
     TPartitioningKeysManager m(1, TDuration::Seconds(4));
     const TInstant t0 = TInstant::Now();
-    m.Add(42, 96, t0);
-    m.Add(90, 64, t0);
+    m.Add(42, 32, t0);
+    m.Add(42, 64, t0);
+    m.Add(90, 16, t0);
 
     // when
-    const auto splitKey = m.GetSplitKey(t0 + TDuration::Seconds(1));
+    const auto keyToWeight = m.SumWeightsByKey(t0 + TDuration::Seconds(1));
 
     // then
-    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(splitKey), 90u);
-}
-
-Y_UNIT_TEST(ShouldSplitAtMedianKeyWhenCutAfterItIsNotMoreBalanced) {
-    // given
-    TPartitioningKeysManager m(1, TDuration::Seconds(4));
-    const TInstant t0 = TInstant::Now();
-    m.Add(10, 32, t0);
-    m.Add(20, 32, t0);
-    m.Add(30, 32, t0);
-
-    // when
-    const auto splitKey = m.GetSplitKey(t0 + TDuration::Seconds(1));
-
-    // then
-    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(splitKey), 20u);
-}
-
-Y_UNIT_TEST(ShouldSplitAtMedianKeyWhenNoKeyFollowsIt) {
-    // given
-    TPartitioningKeysManager m(1, TDuration::Seconds(4));
-    const TInstant t0 = TInstant::Now();
-    m.Add(10, 16, t0);
-    m.Add(20, 32, t0);
-
-    // when
-    const auto splitKey = m.GetSplitKey(t0 + TDuration::Seconds(1));
-
-    // then
-    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(splitKey), 20u);
-}
-
-Y_UNIT_TEST(ShouldReturnEmptySplitKeyWhenWindowIsEmpty) {
-    // given
-    TPartitioningKeysManager m(1, TDuration::Seconds(4));
-
-    // when
-    const auto splitKey = m.GetSplitKey(TInstant::Now());
-
-    // then
-    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(splitKey), 0u);
+    UNIT_ASSERT_VALUES_EQUAL(keyToWeight.size(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(keyToWeight.at(42), 96u);
+    UNIT_ASSERT_VALUES_EQUAL(keyToWeight.at(90), 16u);
 }
 
 } // Y_UNIT_TEST_SUITE(TPartitioningKeysManagerCommonTest)

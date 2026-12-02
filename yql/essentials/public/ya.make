@@ -6,6 +6,7 @@ RECURSE(
     fastcheck/impl
     issue
     langver
+    mkql_alloc
     purecalc
     result_format
     sql_meta

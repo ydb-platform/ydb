@@ -392,7 +392,7 @@ private:
 
     THashMap<TString, TUdfLibraryPtr> LoadedLibraries_;
     TUdfModulesMap UdfModules_;
-    THolder<TMemoryUsageInfo> UdfMemoryInfo_;
+    THolder<TMemoryUsageHolder> UdfMemoryInfo_;
     TUdfModulePathsMap SystemModulePaths_;
     NUdf::TBackTraceCallback BackTraceCallback_ = nullptr;
 };

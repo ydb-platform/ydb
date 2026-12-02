@@ -148,13 +148,14 @@ TYPED_TEST(TYsonTypedTest, ConvertToProducerNode)
 {
     // Make consumer
     TStringStream output;
-    TYsonWriter writer(&output, EYsonFormat::Text);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Text);
 
     // Make producer
     auto ysonProducer = ConvertToProducer(TypeParam(TStringBuf("{key=value}")));
 
     // Apply producer to consumer
     ysonProducer.Run(&writer);
+    writer.Flush();
 
     EXPECT_EQ("{\"key\"=\"value\";}", output.Str());
 }

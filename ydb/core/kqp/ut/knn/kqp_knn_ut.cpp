@@ -1,12 +1,22 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
+#include <ydb/core/kqp/opt/kqp_opt.h>
+#include <ydb/core/kqp/opt/physical/kqp_opt_phy_rules.h>
+#include <ydb/core/kqp/provider/yql_kikimr_provider.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+
 #include <ydb/core/tx/datashard/datashard.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <ydb/library/testlib/helpers.h>
 
+#include <ydb/public/sdk/cpp/tests/unit/client/oidc/helpers/test_server.h>
+
+#include <util/generic/scope.h>
 #include <util/string/subst.h>
+
+#include <thread>
 
 namespace NKikimr {
 namespace NKqp {
@@ -15,6 +25,147 @@ using namespace NYdb;
 using namespace NYdb::NTable;
 
 Y_UNIT_TEST_SUITE(KqpKnn) {
+    Y_UNIT_TEST_TWIN(RemoteEmbedderYieldsDuringHttp, streaming) {
+        TOidcTestServer server;
+        const TString url(server.Issuer());
+        server.Enqueue(R"({"data":[{"index":0,"embedding":[1]}]})", HTTP_OK);
+
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        TKikimrRunner kikimr(settings);
+        auto* runtime = kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+        auto create = kikimr.RunCall([&] {
+            return client.ExecuteQuery("CREATE SECRET `/Root/embedder_token` WITH (value = 'embedder-token')",
+                NQuery::TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        auto release = NThreading::NewPromise();
+        auto handshake = NThreading::NewPromise();
+        server.BlockTlsHandshakeUntil(release.GetFuture());
+        std::jthread watchdog([&] {
+            if (server.WaitForTlsHandshake()) {
+                handshake.SetValue();
+                release.GetFuture().Wait(TDuration::Seconds(5));
+            }
+            release.TrySetValue();
+        });
+        Y_DEFER { release.TrySetValue(); };
+
+        TStringBuilder query;
+        if (streaming) {
+            query << R"(
+                PROCESS AS_TABLE(AsList(AsStruct('text' AS Text, 1 AS PassThrough)))
+                USING ApplyRemoteEmbedder(TableRows(), 'model', ')";
+        } else {
+            query << "SELECT ApplyRemoteEmbedder('text', 'model', '";
+        }
+        query << url << "', '/Root/embedder_token'";
+        query << (streaming ? ", 1, 0, 0)" : ", 0).Status AS Status");
+        auto pending = kikimr.RunInThreadPool([&] {
+            return client.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+        });
+
+        // The simulated runtime dispatches one actor at a time. It can reach this
+        // condition while TLS is held only if the compute actor gives up the worker.
+        TDispatchOptions options;
+        options.CustomFinalCondition = [&] { return handshake.HasValue() || pending.IsReady(); };
+        runtime->DispatchEvents(options);
+        const bool parked = handshake.HasValue() && !release.HasValue() && !pending.IsReady();
+        release.TrySetValue();
+        const auto result = runtime->WaitFuture(pending);
+        UNIT_ASSERT(parked);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        auto rows = TResultSetParser(result.GetResultSet(0));
+        UNIT_ASSERT(rows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("Status").GetUint32(), 200);
+        UNIT_ASSERT(!rows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(server.Requests().size(), 1);
+    }
+
+    Y_UNIT_TEST(RemoteEmbedderRfcSyntax) {
+        TOidcTestServer server;
+        const TString url(server.Issuer());
+        for (size_t i = 0; i < 4; ++i) {
+            server.Enqueue(R"({"data":[{"index":0,"embedding":[0.5,-0.25]}]})", HTTP_OK);
+        }
+
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto create = client.ExecuteQuery(R"(
+            CREATE SECRET `/Root/embedder_token` WITH (value = 'embedder-token');
+        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        auto scalar = client.ExecuteQuery(TStringBuilder() << R"(
+            SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '/Root/embedder_token', 180 AS Timeout).Status AS Status;
+        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(scalar.IsSuccess(), scalar.GetIssues().ToString());
+        auto scalarRows = TResultSetParser(scalar.GetResultSet(0));
+        UNIT_ASSERT(scalarRows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(scalarRows.ColumnParser("Status").GetUint32(), 200);
+        UNIT_ASSERT(!scalarRows.TryNextRow());
+
+        const TString conditional = TStringBuilder() << R"(
+            DECLARE $call AS Bool;
+            SELECT ListMap(AsList('Молоко'), ($text) -> {
+                RETURN IF($call, ApplyRemoteEmbedder($text, 'test-model', ')" << url << R"(', '/Root/embedder_token', 0).Status, 42u);
+            }) AS Statuses;
+        )";
+        for (bool call : {false, true}) {
+            auto params = TParamsBuilder().AddParam("$call").Bool(call).Build().Build();
+            auto nested = client.ExecuteQuery(conditional, NQuery::TTxControl::NoTx(), std::move(params)).ExtractValueSync();
+            UNIT_ASSERT_C(nested.IsSuccess(), nested.GetIssues().ToString());
+            CompareYson(call ? "[[[200u]]]" : "[[[42u]]]", FormatResultSetYson(nested.GetResultSet(0)));
+            UNIT_ASSERT_VALUES_EQUAL(server.Requests().size(), call ? 2 : 1);
+        }
+
+        auto batch = client.ExecuteQuery(TStringBuilder() << R"(
+            $requests = AsList(AsStruct('Молоко' AS Text, AsStruct(1 AS Id) AS PassThrough));
+            PROCESS AS_TABLE($requests)
+            USING ApplyRemoteEmbedder(TableRows(), 'test-model', ')" << url << R"(', '/Root/embedder_token', 32, 10240, 5, 180);
+        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(batch.IsSuccess(), batch.GetIssues().ToString());
+        auto batchRows = TResultSetParser(batch.GetResultSet(0));
+        UNIT_ASSERT(batchRows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(batchRows.ColumnParser("Status").GetUint32(), 200);
+        UNIT_ASSERT(!batchRows.TryNextRow());
+
+        auto invalid = client.ExecuteQuery(TStringBuilder() << R"(
+            SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '').Status;
+        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(invalid.GetStatus(), EStatus::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "AuthSecretName must be a non-empty String literal");
+
+        auto table = client.ExecuteQuery(R"(
+            CREATE TABLE `/Root/EmbedderInput` (id Int32, text String, PRIMARY KEY (id));
+        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(table.IsSuccess(), table.GetIssues().ToString());
+        auto missingSecret = client.ExecuteQuery(TStringBuilder() << R"(
+            SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '/Root/missing_embedder_token', 0).Status;
+        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(missingSecret.GetStatus(), EStatus::BAD_REQUEST, missingSecret.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(missingSecret.GetIssues().ToString(), "/Root/missing_embedder_token");
+
+        auto insert = client.ExecuteQuery(R"(
+            UPSERT INTO `/Root/EmbedderInput` (id, text) VALUES (1, 'Молоко');
+        )", NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(insert.IsSuccess(), insert.GetIssues().ToString());
+        auto scan = kikimr.GetTableClient().StreamExecuteScanQuery(TStringBuilder() << R"(
+            SELECT ApplyRemoteEmbedder(Unwrap(text), 'test-model', ')" << url << R"(', '/Root/embedder_token', 0).Status
+            FROM `/Root/EmbedderInput`;
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(scan.IsSuccess(), scan.GetIssues().ToString());
+        CompareYson("[[200u]]", StreamResultToYson(scan));
+        const auto requests = server.Requests();
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 4);
+        for (const auto& request : requests) {
+            UNIT_ASSERT_VALUES_EQUAL(request.Authorization, "Bearer embedder-token");
+            UNIT_ASSERT_VALUES_EQUAL(request.Path, "/realm/embeddings");
+        }
+    }
+
     void CheckDistance(float actual, float expected) {
         UNIT_ASSERT_C(std::abs(actual - expected) < 0.0001f,
             "Expected distance " << expected << ", got " << actual);
@@ -361,6 +512,112 @@ Y_UNIT_TEST_SUITE(KqpKnn) {
 
         // Observer is automatically removed when it goes out of scope
         observer.Remove();
+    }
+
+    Y_UNIT_TEST(VectorSearchStageDoesNotPushIntoUnrelatedSource) {
+        using namespace NYql;
+        using namespace NYql::NNodes;
+
+        TExprContext ctx;
+        const TPositionHandle pos;
+        const auto sourceRows = Build<TCoArgument>(ctx, pos).Name("sourceRows").Done();
+        const auto otherRows = Build<TCoArgument>(ctx, pos).Name("otherRows").Done();
+        const auto rows = Build<TCoArgument>(ctx, pos).Name("rows").Done();
+        const auto row = Build<TCoArgument>(ctx, pos).Name("row").Done();
+        const auto sort = Build<TCoTopSort>(ctx, pos)
+            .Input(rows)
+            .Count<TCoUint64>().Literal().Build("1").Build()
+            .SortDirections<TCoBool>().Literal().Build("true").Build()
+            .KeySelectorLambda().Args({row}).Body<TCoMember>().Struct(row).Name().Build("emb").Build().Build()
+            .Done();
+        const auto stage = Build<TDqStage>(ctx, pos)
+            .Inputs()
+                .Add<TDqSource>()
+                    .DataSource<TCoDataSource>().Category().Build("kqp").Build()
+                    .Settings<TKqpReadRangesSourceSettings>()
+                        .Table<TKqpTable>()
+                            .Path().Build("/Root/TestTable")
+                            .PathId().Build("1:1")
+                            .SysView().Build("")
+                            .Version().Build("1")
+                            .Build()
+                        .Columns().Build()
+                        .Settings().Build()
+                        .RangesExpr<TCoVoid>().Build()
+                        .Build()
+                    .Build()
+                .Add(TExprBase(ctx.NewCallable(pos, "OtherSource", {})))
+                .Build()
+            .Program()
+                .Args({sourceRows, otherRows})
+                .Body<TCoMap>()
+                    .Input<TCoAsList>().Add(otherRows).Build()
+                    .Lambda().Args({rows}).Body(sort).Build()
+                    .Build()
+                .Build()
+            .Settings().Build()
+            .Done();
+
+        // Resolving row-source metadata would be incorrect for this sort.
+        const NOpt::TKqpOptimizeContext optimizeCtx("cluster", MakeIntrusive<TKikimrConfiguration>(),
+            MakeIntrusive<TKikimrQueryContext>(nullptr, nullptr, nullptr), MakeIntrusive<TKikimrTablesData>(), {});
+        UNIT_ASSERT_VALUES_EQUAL(NOpt::KqpApplyVectorTopKToStageWithSource(stage, ctx, optimizeCtx).Raw(), stage.Raw());
+    }
+
+    Y_UNIT_TEST_TWIN(VectorSearchPushdownPreservesReadPath, ScanQuery) {
+        auto settings = TKikimrSettings().SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(true);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto session = kikimr.RunCall([&] { return CreateTableForVectorSearch(db, true); });
+        const auto table = Navigate(runtime, runtime.AllocateEdgeActor(), "/Root/TestTable",
+            NSchemeCache::TSchemeCacheNavigate::EOp::OpUnknown)->ResultSet.at(0).TableId.PathId.LocalPathId;
+
+        ui32 reads = 0;
+        bool expectPushdown = true;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            const auto& read = ev->Get()->Record;
+            if (read.GetTableId().GetTableId() == table) {
+                ++reads;
+                UNIT_ASSERT_VALUES_EQUAL(read.HasVectorTopK(), expectPushdown);
+            }
+        });
+        auto check = [&](const TString& query, const char* expected) {
+            reads = 0;
+            const auto result = kikimr.RunCall([&]() -> TString {
+                if constexpr (ScanQuery) {
+                    auto stream = db.StreamExecuteScanQuery(query).GetValueSync();
+                    UNIT_ASSERT_C(stream.IsSuccess(), stream.GetIssues().ToString());
+                    return StreamResultToYson(stream);
+                } else {
+                    auto result = session.ExecuteDataQuery(query,
+                        TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx()).GetValueSync();
+                    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                    return FormatResultSetYson(result.GetResultSet(0));
+                }
+            });
+            CompareYson(expected, result);
+            UNIT_ASSERT(reads > 0);
+        };
+
+        check(R"(
+            SELECT pk FROM `/Root/TestTable`
+            ORDER BY Knn::CosineDistance(emb, String::HexDecode("677102")) LIMIT 1;
+        )", "[[[8]]]");
+
+        expectPushdown = false;
+        check(R"(
+            SELECT pk FROM (
+                SELECT pk, Knn::CosineDistance(emb, String::HexDecode("677102")) AS distance
+                FROM `/Root/TestTable` WHERE data != "8"
+            ) ORDER BY distance LIMIT 1;
+        )", "[[[5]]]");
+        check(R"(
+            SELECT pk FROM `/Root/TestTable`
+            FLATTEN LIST BY (IF(data = "8", ListCreate(Int64?), AsList(pk)) AS item)
+            ORDER BY Knn::CosineDistance(emb, String::HexDecode("677102")) LIMIT 1;
+        )", "[[[5]]]");
     }
 
     Y_UNIT_TEST_TWIN(VectorSearchSamplingSkipsPushdown, ScanQuery) {

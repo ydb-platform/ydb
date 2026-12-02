@@ -58,6 +58,24 @@ zlib1g-dev
 
 7. Update pg_catalog data
 
+   Report OID changes in the uncommitted `.dat` files against HEAD:
+
+   `python3 compare_catalog_oids.py`
+
+   To inspect an already committed upgrade, compare a commit with its first parent:
+
+   `python3 compare_catalog_oids.py --commit <revision>`
+
+   The script checks the `.dat` resources listed in `pg_catalog/ya.make`, counting
+   declared `oid` and `array_type_oid` values, not references to other catalogs.
+   Files without declared OIDs produce no output. It prints nonzero counts of
+   added and removed OIDs per catalog and old/new OIDs for entities with the same
+   name and signature.
+   Overloaded functions and operators are matched by their argument types;
+   operator classes and families also include the access method. Unchanged
+   catalogs and zero counts are omitted. OID differences are informational and
+   do not cause a nonzero exit status; input or Arc errors do.
+
    (cd ../../tools/pg_catalog_dump/ && ya make --build=relwithdebinfo && YQL_ALLOW_ALL_PG_FUNCTIONS=1 ./pg_catalog_dump | jq > dump.json)
 
 8. Regenerate Arrow postgresql kernels

@@ -2,6 +2,8 @@
 
 #include "antlr_token.h"
 
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+
 #include <yql/essentials/utils/yql_paths.h>
 
 namespace NSQLTranslationV1 {

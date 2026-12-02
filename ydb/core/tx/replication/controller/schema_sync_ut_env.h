@@ -89,9 +89,11 @@ public:
 
     void ExecData(TEnv& env, const TString& query) {
         NYdb::NTable::TTableClient client(env.GetDriver());
-        auto session = env.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        // a write can race with the controller altering the source table (cdc stream)
         const auto result = env.RunCall([&] {
-            return session.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            return client.RetryOperationSync([&](NYdb::NTable::TSession session) -> NYdb::TStatus {
+                return session.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            });
         });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }

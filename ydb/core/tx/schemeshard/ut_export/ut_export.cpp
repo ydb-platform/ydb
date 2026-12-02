@@ -36,6 +36,7 @@
 #include <ydb/library/aws_init/aws.h>
 #include <ydb/public/lib/value/value.h>
 
+#include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 
 #include <library/cpp/json/json_reader.h>
@@ -51,8 +52,8 @@
 #include <util/folder/tempdir.h>
 #include <util/generic/algorithm.h>
 #include <util/stream/file.h>
+#include <util/stream/str.h>
 #include <util/string/cast.h>
-#include <util/string/escape.h>
 #include <util/string/printf.h>
 #include <util/system/env.h>
 
@@ -5822,13 +5823,15 @@ state: STATE_ENABLED
         Runtime().WaitFor("export directory creation", [&] { return !completion.empty(); });
 
         settings.set_source_path(RootObject ? "/MyRoot/Table" : "/MyRoot/Tab");
+        TStringStream escapedSettings;
+        NYql::EscapeArbitraryAtom(settings.SerializeAsString(), '"', &escapedSettings);
         LocalMiniKQL(Runtime(), TTestTxConfig::SchemeShard, Sprintf(R"(
             (
                 (let key '('('Id (Uint64 '%lu))))
-                (let update '('('Settings (String '"%s"))))
+                (let update '('('Settings (String '%s))))
                 (return (AsList (UpdateRow 'Exports key update)))
             )
-        )", exportId, EscapeC(settings.SerializeAsString()).c_str()));
+        )", exportId, escapedSettings.Str().c_str()));
 
         completion.Stop();
         RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());

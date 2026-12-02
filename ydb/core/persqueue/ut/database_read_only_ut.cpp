@@ -225,7 +225,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
             }
             auto request = std::move(event->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request);
             auto& entry = request->ResultSet.front();
-            entry.Status = NSchemeCache::TSchemeCacheNavigate::Ok;
+            entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
             entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(TPathId(100, 1), TPathId(100, 1));
             auto self = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TDirEntryInfo>();
             self->Info.SetSchemeshardId(100);

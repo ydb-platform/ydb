@@ -101,7 +101,7 @@ void TPersQueue::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev
         return;
     }
     const auto& entry = entries.front();
-    if (entry.Status != NSchemeCache::TSchemeCacheNavigate::Ok || !entry.DomainInfo
+    if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok || !entry.DomainInfo
         || !entry.Self || !entry.PQGroupInfo || CanonizePath(JoinPath(entry.Path)) != CanonizePath(Config.GetTopicPath())
         || !AnyOf(entry.PQGroupInfo->Description.GetPartitions(), [&](const auto& partition) {
             return partition.GetTabletId() == TabletID();

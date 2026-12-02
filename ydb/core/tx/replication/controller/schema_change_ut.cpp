@@ -5313,9 +5313,9 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         WaitForColumnCount(env, "/Root/replica1", 3);
     }
 
-    Y_UNIT_TEST_TWIN(BarrierSnapshotIncludesChildrenBeforeTheyRegister, Global) {
+    Y_UNIT_TEST(GlobalBarrierSnapshotIncludesChildrenBeforeTheyRegister) {
         TEnv env;
-        const auto info = StartReplication(env, 1, "root@builtin", Global);
+        const auto info = StartReplication(env, 1, "root@builtin", true);
         const auto controllerId = info.ControllerId;
         auto& runtime = env.GetRuntime();
 

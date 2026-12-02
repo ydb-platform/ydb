@@ -1113,11 +1113,6 @@ Y_UNIT_TEST_SUITE(TDqPqRdReadActorTests) {
 
     Y_UNIT_TEST_F(MetadataFields, TFixture) {
         TReadValueParser<TMessage> metadataUVParser = [](const NUdf::TUnboxedValue& item) -> std::vector<TMessage> {
-<<<<<<< HEAD
-            UNIT_ASSERT_VALUES_EQUAL(item.GetListLength(), 3);
-            auto stringElement = item.GetElement(2);
-            return { {item.GetElement(1).Get<ui64>(), TString(stringElement.AsStringRef())} };
-=======
             UNIT_ASSERT_VALUES_EQUAL(item.GetListLength(), 4);
             // FIXME validate current status: SystemMetadata is unimplemented
             UNIT_ASSERT(item.GetElement(0).IsEmbedded());
@@ -1126,7 +1121,6 @@ Y_UNIT_TEST_SUITE(TDqPqRdReadActorTests) {
             UNIT_ASSERT_VALUES_EQUAL(item.GetElement(1).GetDictLength(), 0);
             auto stringElement = item.GetElement(3);
             return { { item.GetElement(2).Get<ui64>(), TString(stringElement.AsStringRef()) } };
->>>>>>> 28ab1ec1d17 (pq rd: fix __ydb_user_attributes placeholder with shared reading (#41617))
         };
 
         auto source = Settings;

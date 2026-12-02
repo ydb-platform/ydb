@@ -208,7 +208,7 @@ public:
         TCardinalityHints::TCardinalityHint* maybeBytesHint
     );
 
-    std::array<std::shared_ptr<IBaseOptimizerNode>, 2> PickBestJoinRightSideShuffled(
+    std::array<std::shared_ptr<IBaseOptimizerNode>, 4> PickBestJoinRightSideShuffled(
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
         const TJoinHypergraph<TNodeSet>::TEdge& edge,
@@ -217,7 +217,7 @@ public:
         TCardinalityHints::TCardinalityHint* maybeBytesHint
     );
 
-    std::array<std::shared_ptr<IBaseOptimizerNode>, 2> PickBestJoinLeftSideShuffled(
+    std::array<std::shared_ptr<IBaseOptimizerNode>, 4> PickBestJoinLeftSideShuffled(
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
         const TJoinHypergraph<TNodeSet>::TEdge& edge,
@@ -226,7 +226,7 @@ public:
         TCardinalityHints::TCardinalityHint* maybeBytesHint
     );
 
-    std::array<std::shared_ptr<IBaseOptimizerNode>, 3> PickBestJoinNoSidesShuffled(
+    std::array<std::shared_ptr<IBaseOptimizerNode>, 5> PickBestJoinNoSidesShuffled(
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
         const TJoinHypergraph<TNodeSet>::TEdge& edge,
@@ -241,6 +241,20 @@ public:
         const TJoinHypergraph<TNodeSet>::TEdge& edge,
         TCardinalityHints::TCardinalityHint* maybeCardHint,
         TCardinalityHints::TCardinalityHint* maybeBytesHint
+    );
+
+    // A lookup join probes the right side by its key and keeps the distribution of the left side, like a map join, so it
+    // needs no shuffle whichever side is shuffled. Adds a lookup join tree for each direction it is applicable in.
+    template <std::size_t N>
+    void AddLookupJoinTrees(
+        const std::shared_ptr<IBaseOptimizerNode>& left,
+        const std::shared_ptr<IBaseOptimizerNode>& right,
+        const TJoinHypergraph<TNodeSet>::TEdge& edge,
+        TCardinalityHints::TCardinalityHint* maybeCardHint,
+        TJoinAlgoHints::TJoinAlgoHint* maybeAlgoHint,
+        TCardinalityHints::TCardinalityHint* maybeBytesHint,
+        std::array<std::shared_ptr<IBaseOptimizerNode>, N>& trees,
+        std::size_t& treeCount
     );
 
     THashMap<TNodeSet, std::vector<std::shared_ptr<IBaseOptimizerNode>>, std::hash<TNodeSet>> DpTable_;
@@ -845,7 +859,7 @@ template <typename TNodeSet> std::shared_ptr<IBaseOptimizerNode> TDPHypSolverShu
     }
 }
 
-template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 2> TDPHypSolverShuffleElimination<TNodeSet>::PickBestJoinRightSideShuffled(
+template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 4> TDPHypSolverShuffleElimination<TNodeSet>::PickBestJoinRightSideShuffled(
     const std::shared_ptr<IBaseOptimizerNode>& left,
     const std::shared_ptr<IBaseOptimizerNode>& right,
     const TJoinHypergraph<TNodeSet>::TEdge& edge,
@@ -853,7 +867,7 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 2> 
     TJoinAlgoHints::TJoinAlgoHint* maybeAlgoHint,
     TCardinalityHints::TCardinalityHint* maybeBytesHint
 ) {
-    std::array<std::shared_ptr<IBaseOptimizerNode>, 2> trees = { nullptr, nullptr };
+    std::array<std::shared_ptr<IBaseOptimizerNode>, 4> trees = { nullptr, nullptr, nullptr, nullptr };
     std::size_t treeCount = 0;
 
     if ((this->Pctx_.IsJoinApplicable(left, right, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind) && !maybeAlgoHint) || (maybeAlgoHint && maybeAlgoHint->Algo == EJoinAlgoType::MapJoin)) {
@@ -889,10 +903,11 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 2> 
     }
     trees[treeCount++] = std::move(tree);
 
+    AddLookupJoinTrees(left, right, edge, maybeCardHint, maybeAlgoHint, maybeBytesHint, trees, treeCount);
     return trees;
 }
 
-template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 2> TDPHypSolverShuffleElimination<TNodeSet>::PickBestJoinLeftSideShuffled(
+template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 4> TDPHypSolverShuffleElimination<TNodeSet>::PickBestJoinLeftSideShuffled(
     const std::shared_ptr<IBaseOptimizerNode>& left,
     const std::shared_ptr<IBaseOptimizerNode>& right,
     const TJoinHypergraph<TNodeSet>::TEdge& edge,
@@ -900,7 +915,7 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 2> 
     TJoinAlgoHints::TJoinAlgoHint* maybeAlgoHint,
     TCardinalityHints::TCardinalityHint* maybeBytesHint
 ) {
-    std::array<std::shared_ptr<IBaseOptimizerNode>, 2> trees = { nullptr, nullptr };
+    std::array<std::shared_ptr<IBaseOptimizerNode>, 4> trees = { nullptr, nullptr, nullptr, nullptr };
     std::size_t treeCount = 0;
 
     if ((edge.IsCommutative && this->Pctx_.IsJoinApplicable(right, left, edge.RightJoinKeys, edge.LeftJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind) && !maybeAlgoHint) || (edge.IsCommutative && maybeAlgoHint && maybeAlgoHint->Algo == EJoinAlgoType::MapJoin)) {
@@ -936,10 +951,11 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 2> 
     }
     trees[treeCount++] = std::move(tree);
 
+    AddLookupJoinTrees(left, right, edge, maybeCardHint, maybeAlgoHint, maybeBytesHint, trees, treeCount);
     return trees;
 }
 
-template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 3> TDPHypSolverShuffleElimination<TNodeSet>::PickBestJoinNoSidesShuffled(
+template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 5> TDPHypSolverShuffleElimination<TNodeSet>::PickBestJoinNoSidesShuffled(
     const std::shared_ptr<IBaseOptimizerNode>& left,
     const std::shared_ptr<IBaseOptimizerNode>& right,
     const TJoinHypergraph<TNodeSet>::TEdge& edge,
@@ -947,7 +963,7 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 3> 
     TJoinAlgoHints::TJoinAlgoHint* maybeAlgoHint,
     TCardinalityHints::TCardinalityHint* maybeBytesHint
 ) {
-    std::array<std::shared_ptr<IBaseOptimizerNode>, 3> trees = { nullptr, nullptr, nullptr };
+    std::array<std::shared_ptr<IBaseOptimizerNode>, 5> trees = { nullptr, nullptr, nullptr, nullptr, nullptr };
     std::size_t treeCount = 0;
 
     if ((this->Pctx_.IsJoinApplicable(left, right, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind) && !maybeAlgoHint) || (maybeAlgoHint && maybeAlgoHint->Algo == EJoinAlgoType::MapJoin)) {
@@ -1036,6 +1052,7 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 3> 
     // }
 
     trees[treeCount++] = std::move(tree);
+    AddLookupJoinTrees(left, right, edge, maybeCardHint, maybeAlgoHint, maybeBytesHint, trees, treeCount);
     return trees;
 }
 
@@ -1056,6 +1073,40 @@ template <typename TNodeSet>  std::array<std::shared_ptr<IBaseOptimizerNode>, 2>
     trees[1] = MakeJoinInternal(std::move(reversedStats), right, left, edge.RightJoinKeys, edge.LeftJoinKeys, edge.JoinKind, EJoinAlgoType::Undefined, edge.RightAny, edge.LeftAny, right->Stats.LogicalOrderings);
 
     return trees;
+}
+
+template <typename TNodeSet>
+template <std::size_t N>
+void TDPHypSolverShuffleElimination<TNodeSet>::AddLookupJoinTrees(
+    const std::shared_ptr<IBaseOptimizerNode>& left,
+    const std::shared_ptr<IBaseOptimizerNode>& right,
+    const TJoinHypergraph<TNodeSet>::TEdge& edge,
+    TCardinalityHints::TCardinalityHint* maybeCardHint,
+    TJoinAlgoHints::TJoinAlgoHint* maybeAlgoHint,
+    TCardinalityHints::TCardinalityHint* maybeBytesHint,
+    std::array<std::shared_ptr<IBaseOptimizerNode>, N>& trees,
+    std::size_t& treeCount
+) {
+    // A hinted join algorithm is picked by PickBestJoin
+    if (maybeAlgoHint) {
+        return;
+    }
+
+    if (this->Pctx_.IsJoinApplicable(left, right, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::LookupJoin, edge.JoinKind)) {
+        Y_ENSURE(treeCount < N, "No room for a lookup join tree");
+        auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::LookupJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
+        auto tree = MakeJoinInternal(std::move(stats), left, right, edge.LeftJoinKeys, edge.RightJoinKeys, edge.JoinKind, EJoinAlgoType::LookupJoin, edge.LeftAny, edge.RightAny, left->Stats.LogicalOrderings);
+        tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | right->Stats.LogicalOrderings.GetFDs());
+        trees[treeCount++] = std::move(tree);
+    }
+
+    if (edge.IsCommutative && this->Pctx_.IsJoinApplicable(right, left, edge.RightJoinKeys, edge.LeftJoinKeys, EJoinAlgoType::LookupJoin, edge.JoinKind)) {
+        Y_ENSURE(treeCount < N, "No room for a lookup join tree");
+        auto stats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, edge.RightJoinKeys, edge.LeftJoinKeys, EJoinAlgoType::LookupJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
+        auto tree = MakeJoinInternal(std::move(stats), right, left, edge.RightJoinKeys, edge.LeftJoinKeys, edge.JoinKind, EJoinAlgoType::LookupJoin, edge.RightAny, edge.LeftAny, right->Stats.LogicalOrderings);
+        tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | left->Stats.LogicalOrderings.GetFDs());
+        trees[treeCount++] = std::move(tree);
+    }
 }
 
 inline void AddNodeToDpTableEntries(

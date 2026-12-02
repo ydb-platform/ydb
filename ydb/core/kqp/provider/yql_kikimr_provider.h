@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/kqp/common/simple/pool_plan.h>
+#include <ydb/core/kqp/common/simple/fdw_plan.h>
 
 #include "yql_kikimr_gateway.h"
 
@@ -143,7 +143,9 @@ struct TKikimrQueryContext : TThrRefBase {
     TKikimrQueryContext(const TKikimrQueryContext&) = delete;
     TKikimrQueryContext& operator=(const TKikimrQueryContext&) = delete;
 
-    std::shared_ptr<NKikimr::NKqp::TPoolPlanRequest> PoolPlan;
+    std::shared_ptr<NKikimr::NKqp::TFdwPlanRequest> FdwPlan;
+    TExprNode::TPtr FdwPlanProgram;
+    THashMap<ui64, TString> FdwTableKeys;
     bool PrepareOnly = false;
 
     /*

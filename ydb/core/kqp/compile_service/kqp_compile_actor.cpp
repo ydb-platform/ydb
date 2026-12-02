@@ -92,7 +92,7 @@ public:
         ECompileActorAction compileAction,
         std::shared_ptr<NYql::TExprContext> splitCtx,
         NYql::TExprNode::TPtr splitExpr,
-        bool usePessimisticLocks, TKqpQueryCachePtr fdwPlanCache, ui64 configGeneration)
+        bool usePessimisticLocks, TKqpQueryCachePtr queryCache, ui64 configGeneration)
         : Owner(owner)
         , ModuleResolverState(moduleResolverState)
         , Counters(counters)
@@ -121,7 +121,7 @@ public:
         , EnableNewRBO(ShouldUseNewRBO(tableServiceConfig, queryId))
         , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer())
         , UsePessimisticLocks(usePessimisticLocks)
-        , FdwPlanCache(std::move(fdwPlanCache))
+        , QueryCache(std::move(queryCache))
         , ConfigGeneration(configGeneration)
     {
         Config = BuildConfiguration(tableServiceConfig);
@@ -449,18 +449,20 @@ private:
         }
         prepareSettings.UsePessimisticLocks = UsePessimisticLocks;
         prepareSettings.CompileTrace = CompileTrace;
-        if (FdwPlanCache && !EnableNewRBO && !CollectFullDiagnostics) {
+        if (QueryCache && !EnableNewRBO && !CollectFullDiagnostics) {
             prepareSettings.GetFdwPlanRequest = [this] {
-                if (!PoolPlan) {
-                    PoolPlan = std::make_shared<TPoolPlanRequest>();
-                    PoolPlan->Lookup = [cache = FdwPlanCache, query = QueryId, generation = ConfigGeneration](const TString& key, const TVector<TFdwTableSize>& sizes) {
-                        return cache->FindPoolTemplate(query, key, sizes, generation);
+                if (!FdwPlan) {
+                    FdwPlan = std::make_shared<TFdwPlanRequest>();
+                    FdwPlan->QueryContext = QueryId.CompilationContextKey();
+                    FdwPlan->DisablePgCompatibility = QueryId.DisablePgCompatibility();
+                    FdwPlan->Lookup = [cache = QueryCache, generation = ConfigGeneration](const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes) {
+                        return cache->FindFdwGenericPlan(key, sizes, generation);
                     };
-                    PoolPlan->Reject = [cache = FdwPlanCache, query = QueryId](const TPoolPlanTemplate& candidate) {
-                        cache->RejectPoolTemplate(query, candidate);
+                    FdwPlan->Reject = [cache = QueryCache](const TFdwGenericPlan& candidate) {
+                        cache->RejectFdwGenericPlan(candidate);
                     };
                 }
-                return PoolPlan;
+                return FdwPlan;
             };
         }
 
@@ -560,9 +562,9 @@ private:
         ReplayMessageUserView = std::nullopt;
         auto& stats = responseEv->Stats;
         stats.FromCache = false;
-        if (PoolPlan && PoolPlan->Reused && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
+        if (FdwPlan && FdwPlan->Reused && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
             Counters->ReportFdwTempTablePlanHit(DbCounters);
-            CompileActorSpan.Attribute("ydb.compile.pool_plan_hit", true);
+            CompileActorSpan.Attribute("ydb.compile.fdw_temp_table_plan_hit", true);
         }
         stats.DurationUs = (TInstant::Now() - StartTime).MicroSeconds();
         stats.CpuTimeUs = CompileCpuTime.MicroSeconds();
@@ -645,15 +647,17 @@ private:
             return;
         }
 
-        if (PoolPlan && PoolPlan->Reused && (status == Ydb::StatusIds::INTERNAL_ERROR || status == Ydb::StatusIds::GENERIC_ERROR ||
+        if (FdwPlan && FdwPlan->Reused && (status == Ydb::StatusIds::INTERNAL_ERROR || status == Ydb::StatusIds::GENERIC_ERROR ||
             status == Ydb::StatusIds::BAD_REQUEST || status == Ydb::StatusIds::SCHEME_ERROR || status == Ydb::StatusIds::PRECONDITION_FAILED)) {
-            // Only remove the template we actually tried. A concurrent compilation may have replaced it.
-            PoolPlan->Reject(*PoolPlan->Candidate);
-            PoolPlan->Lookup = {};
-            PoolPlan->Candidate.reset();
-            PoolPlan->Reused = false;
-            PoolPlan->Captured.reset();
-            RebuildConfigAndStartCompilation(ctx, "Retry compilation without the pool plan template", status, kqpResult.Issues());
+            // Only remove the generic plan we actually tried. A concurrent compilation may have replaced it.
+            if (status != Ydb::StatusIds::SCHEME_ERROR && status != Ydb::StatusIds::PRECONDITION_FAILED) {
+                FdwPlan->Reject(*FdwPlan->Candidate);
+            }
+            FdwPlan->Lookup = {};
+            FdwPlan->Candidate.reset();
+            FdwPlan->Reused = false;
+            FdwPlan->Captured.reset();
+            RebuildConfigAndStartCompilation(ctx, "Retry compilation without the FDW generic plan", status, kqpResult.Issues());
             return;
         }
         if (IsSuitableToFallbackToYqlOptimizer(status)) {
@@ -692,8 +696,8 @@ private:
         if (status == Ydb::StatusIds::SUCCESS) {
             YQL_ENSURE(kqpResult.PreparingQuery);
             FillCompileResult(std::move(kqpResult.PreparingQuery), queryType, kqpResult.AllowCache, true);
-            if (PoolPlan) {
-                KqpCompileResult->PoolTemplate = PoolPlan->Captured;
+            if (FdwPlan) {
+                KqpCompileResult->FdwGenericPlan = FdwPlan->Captured;
             }
 
             auto now = TInstant::Now();
@@ -850,9 +854,9 @@ private:
     TMaybe<NYql::TIssue> FallbackToYqlOptimizerIssue;
     bool EnableFallbackToYqlOptimizer;
     bool UsePessimisticLocks;
-    TKqpQueryCachePtr FdwPlanCache;
+    TKqpQueryCachePtr QueryCache;
     ui64 ConfigGeneration;
-    std::shared_ptr<TPoolPlanRequest> PoolPlan;
+    std::shared_ptr<TFdwPlanRequest> FdwPlan;
 };
 
 IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstPtr& kqpSettings,
@@ -866,7 +870,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     NWilson::TTraceId traceId, TKqpTempTablesState::TConstPtr tempTablesState,
     ECompileActorAction compileAction, bool collectFullDiagnostics,
     std::shared_ptr<NYql::TExprContext> splitCtx, NYql::TExprNode::TPtr splitExpr,
-    bool usePessimisticLocks, TKqpQueryCachePtr fdwPlanCache, ui64 configGeneration)
+    bool usePessimisticLocks, TKqpQueryCachePtr queryCache, ui64 configGeneration)
 {
     return new TKqpCompileActor(owner, kqpSettings, tableServiceConfig, pathNormalizer, queryServiceConfig,
                                 moduleResolverState, counters, gUCSettings, applicationName,
@@ -874,7 +878,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
                                 federatedQuerySetup, userRequestContext,
                                 std::move(traceId), std::move(tempTablesState), collectFullDiagnostics,
                                 compileAction,
-                                std::move(splitCtx), std::move(splitExpr), usePessimisticLocks, std::move(fdwPlanCache), configGeneration);
+                                std::move(splitCtx), std::move(splitExpr), usePessimisticLocks, std::move(queryCache), configGeneration);
 }
 
 } // namespace NKikimr::NKqp

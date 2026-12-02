@@ -29,6 +29,7 @@
 
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/api/protos/ydb_value.pb.h>
+#include <ydb/services/workload_manager/common/session_id.h>
 #include <ydb/services/workload_manager/events.h>
 #include <ydb/services/workload_manager/gateway.h>
 
@@ -879,7 +880,7 @@ private:
             return false;
         }
 
-        SessionId = NWorkloadManager::CreateRequestId("bulk-upsert");
+        SessionId = NWorkloadManager::CreateSessionId("bulk-upsert");
         Span && Span.Event("WorkloadManagerAdmission", {{"pool_id", WorkloadManagerContext.PoolId}});
         ctx.Send(NWorkloadManager::MakeServiceId(ctx.SelfID.NodeId()),
             new NWorkloadManager::TEvPlaceRequestIntoPool(0, WorkloadManagerContext.DatabaseId, SessionId,

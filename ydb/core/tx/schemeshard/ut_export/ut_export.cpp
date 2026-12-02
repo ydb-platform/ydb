@@ -2620,7 +2620,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         Env().TestWaitNotification(Runtime(), 102);
 
         ui32 dropAttempts = 0;
-        auto observer = Runtime().AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+        auto observer = Runtime().template AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
             if (ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpRmDir) {
                 UNIT_ASSERT_VALUES_EQUAL(++dropAttempts, 1u);
             }

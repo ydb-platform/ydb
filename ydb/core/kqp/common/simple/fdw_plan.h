@@ -68,9 +68,10 @@ struct TFdwGenericPlan {
     TString Graph;
     TVector<TFdwTableSize> Sizes;
     TVector<ui32> PositionAnchors;
+    TString ExplainJson; // NewRBO emits its explain plan together with the physical graph.
 
     size_t ByteSize() const {
-        size_t bytes = Key.ByteSize() + Graph.size() + Sizes.size() * sizeof(TFdwTableSize) + PositionAnchors.size() * sizeof(ui32);
+        size_t bytes = Key.ByteSize() + Graph.size() + ExplainJson.size() + Sizes.size() * sizeof(TFdwTableSize) + PositionAnchors.size() * sizeof(ui32);
         for (const auto& size : Sizes) {
             bytes += size.ColumnEstimates.size() * sizeof(double);
         }

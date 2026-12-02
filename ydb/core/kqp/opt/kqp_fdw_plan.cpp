@@ -1,6 +1,9 @@
 #include "kqp_fdw_plan.h"
 
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/writer/json.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/kqp/host/kqp_transform.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
@@ -12,13 +15,12 @@
 #include <util/string/cast.h>
 #include <util/ysaveload.h>
 
-#include <chrono>
-
 namespace NKikimr::NKqp {
 namespace {
 
 using namespace NYql;
 using namespace NYql::NNodes;
+
 // Only logical tables have numbered slots. An index is identified within its owning slot by name.
 struct TTableBindings {
     struct TPhysicalTable {
@@ -31,18 +33,8 @@ struct TTableBindings {
     TVector<TIntrusivePtr<TKikimrTableMetadata>> Roots;
     THashMap<TString, TPhysicalTable> ByPath;
 };
-constexpr size_t MaxFdwGenericPlanBytes = 256 * 1024;
 
-TString SerializeFdwGraph(const TExprNode& node, TExprContext& ctx, TStringBuf phase) {
-    if (!YQL_CLOG_ACTIVE(DEBUG, ProviderKqp)) {
-        return SerializeGraph(node, ctx);
-    }
-    const auto start = std::chrono::steady_clock::now();
-    auto bytes = SerializeGraph(node, ctx);
-    YQL_CLOG(DEBUG, ProviderKqp) << "FDW plan serialization " << phase
-        << " bytes=" << bytes.size() << " us=" << std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
-    return bytes;
-}
+constexpr size_t MaxFdwGenericPlanBytes = 256 * 1024;
 
 bool DescribeTable(const TKikimrTableMetadata& meta, bool fixed, bool immutable, bool compareStatistics,
         TStringOutput& out, TVector<TFdwTableSize>& sizes, TTypeAnnotationContext& types) {
@@ -127,18 +119,21 @@ bool DescribeSlots(const TFdwPlanRequest& request, TKikimrSessionContext& sessio
         for (size_t i = 0; i < root.Indexes.size(); ++i) {
             const auto& index = root.Indexes[i];
             auto impl = root.ImplTables[i];
-            if (fixed) {
-                NKikimrKqp::TIndexDescriptionProto proto;
-                index.ToMessage(&proto);
-                ::Save(&out, TString(proto.SerializeAsString()));
-            } else {
+            if (!fixed) {
                 using EType = TIndexDescription::EType;
                 if ((index.Type != EType::GlobalSync && index.Type != EType::GlobalAsync && index.Type != EType::GlobalSyncUnique)
                     || index.State != TIndexDescription::EIndexState::Ready || !impl || impl->Next) {
                     return false;
                 }
-                ::SaveMany(&out, index.Name, index.Type, index.State, index.KeyColumns, index.DataColumns);
             }
+            NKikimrKqp::TIndexDescriptionProto proto;
+            index.ToMessage(&proto);
+            if (!fixed) {
+                proto.ClearPathOwnerId();
+                proto.ClearLocalPathId();
+                proto.ClearSchemaVersion();
+            }
+            ::Save(&out, TString(proto.SerializeAsString()));
             for (; impl; impl = impl->Next) {
                 const auto* desc = loaded.FindPtr(std::make_pair(cluster, impl->Name));
                 if (!desc || desc->Metadata.Get() != impl.Get() || !add(*impl, index.Name, impl->Name)) {
@@ -188,6 +183,52 @@ TExprNode::TPtr NormalizeTables(TExprNode::TPtr graph, const TTableBindings& tab
     return ctx.ReplaceNodes(std::move(graph), replace);
 }
 
+// Read operators expose the full Path and a display Table, lookups expose only a full Table.
+bool TransformExplainTables(NJson::TJsonValue& value, const TTableBindings& tables, bool bind) {
+    if (value.IsArray()) {
+        for (auto& child : value.GetArraySafe()) {
+            if (!TransformExplainTables(child, tables, bind)) {
+                return false;
+            }
+        }
+    } else if (value.IsMap()) {
+        const bool read = value.Has("Path") && value.Has("Table");
+        if (value.Has("Table")) {
+            auto& field = value[read ? "Path" : "Table"];
+            if (bind && field.IsArray()) {
+                const auto& slot = field.GetArraySafe();
+                const auto& root = tables.Roots.at(slot.at(0).GetUIntegerSafe());
+                const auto& index = slot.at(1).GetStringSafe();
+                const auto meta = index.empty() ? root : root->GetIndex(index).first;
+                field = meta->Name;
+                if (read) {
+                    value["Table"] = meta->Name.substr(root->Name.rfind('/') + 1);
+                }
+            } else if (!bind && field.IsString()) {
+                const auto* table = tables.ByPath.FindPtr(field.GetStringSafe());
+                if (table && !table->Fixed) {
+                    if (read) {
+                        const auto& root = tables.Roots.at(table->Owner);
+                        if (value["Table"] != table->Metadata->Name.substr(root->Name.rfind('/') + 1)) {
+                            return false;
+                        }
+                        value["Table"] = NJson::TJsonValue(NJson::JSON_NULL);
+                    }
+                    field = NJson::TJsonValue(NJson::JSON_ARRAY);
+                    field.AppendValue(static_cast<ui64>(table->Owner));
+                    field.AppendValue(table->IndexName);
+                }
+            }
+        }
+        for (auto& [_, child] : value.GetMapSafe()) {
+            if (!TransformExplainTables(child, tables, bind)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 TExprNode::TPtr BindFdwGenericPlan(const TFdwGenericPlan& plan, const TTableBindings& tables, const TVector<TPositionHandle>& inputPositions,
         TPositionHandle pos, TExprContext& ctx) {
     TVector<TPositionHandle> positions;
@@ -221,7 +262,7 @@ bool BuildFdwPlanKey(TKikimrQueryContext& query, const TKiDataQueryBlocks& block
     if (!normalized) {
         return false;
     }
-    auto key = SerializeFdwGraph(*normalized, ctx, "program");
+    auto key = SerializeGraph(*normalized, ctx);
     if (key.size() > 65536) {
         YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: YQL key exceeds 64 KiB";
         return false;
@@ -238,7 +279,8 @@ bool BuildFdwPlanKey(TKikimrQueryContext& query, const TKiDataQueryBlocks& block
 }
 
 TAutoPtr<NYql::IGraphTransformer> WrapFdwPlanOptimizer(TAutoPtr<NYql::IGraphTransformer> optimizer, TAutoPtr<NYql::IGraphTransformer> annotateBoundPlan,
-        TIntrusivePtr<TKikimrSessionContext> session, const TString& cluster, TTypeAnnotationContext& types) {
+        TIntrusivePtr<TKikimrSessionContext> session, const TString& cluster, TTypeAnnotationContext& types,
+        TKqlTransformContext* newRbo) {
     auto request = session->Query().FdwPlan;
     struct TSlotState {
         TTableBindings Tables;
@@ -247,7 +289,10 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPlanOptimizer(TAutoPtr<NYql::IGraphTran
         TVector<TPositionHandle> InputPositions;
     };
     auto state = std::make_shared<TSlotState>();
-    auto choose = [request, state, session, cluster, &types](const TExprNode::TPtr& input, TExprContext& ctx) {
+    auto choose = [request, state, session, cluster, &types, newRbo](const TExprNode::TPtr& input, TExprContext& ctx) {
+        request->Candidate.reset();
+        request->Captured.reset();
+        request->Reused = false;
         state->Tables = {};
         state->Sizes.clear();
         TString schemas;
@@ -269,14 +314,14 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPlanOptimizer(TAutoPtr<NYql::IGraphTran
             state->InputPositions.push_back(node->Pos());
             return true;
         });
-        const auto inputGraph = SerializeFdwGraph(*normalized, ctx, "input");
+        const auto inputGraph = SerializeGraph(*normalized, ctx);
         if (inputGraph.empty() || inputGraph.size() + schemas.size() > MaxFdwGenericPlanBytes) {
             YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: unsupported or oversized optimizer input";
             return false;
         }
         TString key;
         TStringOutput out(key);
-        ::SaveMany(&out, request->Key, inputGraph, schemas);
+        ::SaveMany(&out, newRbo != nullptr, request->Key, inputGraph, schemas);
         state->Key.emplace(request->QueryContext, request->DisablePgCompatibility, request->ConfigGeneration, std::move(key));
         if (!request->Lookup) {
             return false;
@@ -287,16 +332,25 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPlanOptimizer(TAutoPtr<NYql::IGraphTran
         }
         return bool(request->Candidate);
     };
-    auto bind = CreateSinglePassFunctorTransformer([request, state](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+    auto bind = CreateSinglePassFunctorTransformer([request, state, newRbo](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
         output = BindFdwGenericPlan(*request->Candidate, state->Tables, state->InputPositions, input->Pos(), ctx);
         request->Reused = true;
+        if (output && newRbo) {
+            NJson::TJsonValue plan;
+            if (!NJson::ReadJsonTree(request->Candidate->ExplainJson, &plan)
+                || !TransformExplainTables(plan, state->Tables, true)) {
+                return IGraphTransformer::TStatus::Error;
+            }
+            newRbo->PlanJson = std::move(plan);
+        }
         return output ? IGraphTransformer::TStatus::Ok : IGraphTransformer::TStatus::Error;
     });
-    auto capture = CreateSinglePassFunctorTransformer([request, state](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+    auto capture = CreateSinglePassFunctorTransformer([request, state, newRbo](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
         output = input;
         if (state->Key) {
             auto normalized = NormalizeTables(input, state->Tables, ctx);
             if (normalized) {
+                // AppendPosition interns equal positions in a deque, so their addresses stay stable.
                 THashMap<const TPosition*, ui32> anchors;
                 for (ui32 i = 0; i < state->InputPositions.size(); ++i) {
                     anchors.try_emplace(&ctx.GetPosition(state->InputPositions[i]), i);
@@ -312,10 +366,23 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPlanOptimizer(TAutoPtr<NYql::IGraphTran
                     return mapped;
                 });
                 if (mapped) {
-                    auto graph = SerializeFdwGraph(*normalized, ctx, "capture");
-                    if (graph.size() + positions.size() * sizeof(ui32) <= MaxFdwGenericPlanBytes) {
+                    auto graph = SerializeGraph(*normalized, ctx);
+                    TString explainJson;
+                    if (newRbo) {
+                        if (!newRbo->PlanJson || newRbo->CacheOutput.CacheSnapshot || !newRbo->CacheOutput.NewPeephole.empty()) {
+                            return IGraphTransformer::TStatus::Ok;
+                        }
+                        auto plan = *newRbo->PlanJson;
+                        if (!TransformExplainTables(plan, state->Tables, false)) {
+                            return IGraphTransformer::TStatus::Ok;
+                        }
+                        NJsonWriter::TBuf writer;
+                        writer.WriteJsonValue(&plan, false, PREC_NDIGITS, 17);
+                        explainJson = writer.Str();
+                    }
+                    if (graph.size() + explainJson.size() + positions.size() * sizeof(ui32) <= MaxFdwGenericPlanBytes) {
                         request->Captured = std::make_shared<TFdwGenericPlan>(TFdwGenericPlan{
-                            *state->Key, std::move(graph), state->Sizes, std::move(positions)});
+                            *state->Key, std::move(graph), state->Sizes, std::move(positions), std::move(explainJson)});
                     }
                 } else {
                     YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: unmapped optimizer source position";

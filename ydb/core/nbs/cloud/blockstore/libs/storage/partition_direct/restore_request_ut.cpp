@@ -94,17 +94,15 @@ Y_UNIT_TEST_SUITE(TRestoreRequestTest)
         UNIT_ASSERT_VALUES_EQUAL(hosts.Count(), future.GetValue().Meta.size());
     }
 
-    Y_UNIT_TEST_F(ShouldRetryAddedHostListError, TBaseFixture)
+    Y_UNIT_TEST_F(ShouldReportFailedHostAfterAllHostsAnswer, TBaseFixture)
     {
         Init();
-        TVector<TPromise<TListPBufferResponse>> addedHostLists;
-        DirectBlockGroup->ListPBuffersHandler = [&](THostIndex host)
+        TMap<THostIndex, TPromise<TListPBufferResponse>> promises;
+        DirectBlockGroup->ListPBuffersHandler = [&promises](THostIndex host)
         {
-            if (host != THostIndex{5}) {
-                return MakeFuture(TListPBufferResponse{});
-            }
-            addedHostLists.push_back(NewPromise<TListPBufferResponse>());
-            return addedHostLists.back().GetFuture();
+            auto promise = NewPromise<TListPBufferResponse>();
+            promises.emplace(host, promise);
+            return promise.GetFuture();
         };
         const auto request = std::make_shared<TRestoreRequestExecutor>(
             Runtime->GetActorSystem(0),
@@ -112,35 +110,19 @@ Y_UNIT_TEST_SUITE(TRestoreRequestTest)
             THostMask::MakeAll(6));
         const auto future = request->GetFuture();
         request->Run();
-        UNIT_ASSERT_VALUES_EQUAL(1, addedHostLists.size());
+        UNIT_ASSERT_VALUES_EQUAL(6, promises.size());
 
-        // A failed list is asked again instead of publishing a partial one.
-        addedHostLists[0].SetValue({.Error = MakeError(E_FAIL)});
+        // A failed host does not end the list, the other hosts still answer.
+        promises.at(THostIndex{0}).SetValue({.Error = MakeError(E_FAIL)});
         UNIT_ASSERT_VALUES_EQUAL(false, future.HasValue());
-        UNIT_ASSERT_VALUES_EQUAL(
-            true,
-            WaitScheduledTasks(1, TDuration::Seconds(10)));
-        UNIT_ASSERT_VALUES_EQUAL(
-            TDuration::MilliSeconds(100),
-            ScheduledTasks[0].Delay);
-        RunScheduledTasks().GetValue(TDuration::Seconds(10));
-        UNIT_ASSERT_VALUES_EQUAL(2, addedHostLists.size());
 
-        // The next failure of the same host waits twice as long.
-        addedHostLists[1].SetValue({.Error = MakeError(E_FAIL)});
-        UNIT_ASSERT_VALUES_EQUAL(
-            true,
-            WaitScheduledTasks(1, TDuration::Seconds(10)));
-        UNIT_ASSERT_VALUES_EQUAL(
-            TDuration::MilliSeconds(200),
-            ScheduledTasks[0].Delay);
-        RunScheduledTasks().GetValue(TDuration::Seconds(10));
-        UNIT_ASSERT_VALUES_EQUAL(3, addedHostLists.size());
-
-        addedHostLists[2].SetValue({});
+        for (THostIndex host = 1; host < 6; ++host) {
+            promises.at(host).SetValue({});
+        }
         UNIT_ASSERT_VALUES_EQUAL(true, future.HasValue());
-        UNIT_ASSERT_VALUES_EQUAL(S_OK, future.GetValue().Error.GetCode());
-        UNIT_ASSERT_VALUES_EQUAL(6, future.GetValue().Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(E_FAIL, future.GetValue().Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL("[H0]", future.GetValue().FailedHosts.Print());
+        UNIT_ASSERT_VALUES_EQUAL(5, future.GetValue().Meta.size());
     }
 }
 

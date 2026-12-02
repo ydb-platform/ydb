@@ -88,8 +88,11 @@ struct TListPBufferResponse
 
 struct TAggregatedListPBufferResponse
 {
+    // The error of one of the failed hosts.
     NProto::TError Error;
     TMap<THostIndex, TListPBufferMetaVector> Meta;
+    // Hosts whose list failed. Meta has no records of them.
+    THostMask FailedHosts;
 };
 
 struct TDBGDumpResponse

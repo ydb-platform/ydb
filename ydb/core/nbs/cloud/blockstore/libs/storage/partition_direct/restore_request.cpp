@@ -9,18 +9,7 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
-#include <util/datetime/base.h>
-
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
-
-namespace {
-
-////////////////////////////////////////////////////////////////////////////////
-
-constexpr TDuration MinListRetryDelay = TDuration::MilliSeconds(100);
-constexpr TDuration MaxListRetryDelay = TDuration::Seconds(10);
-
-}   // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -32,9 +21,6 @@ TRestoreRequestExecutor::TRestoreRequestExecutor(
     , DirectBlockGroup(std::move(directBlockGroup))
     , HostsToList(hostsToList)
     , Response(std::make_unique<TAggregatedListPBufferResponse>())
-    , ListRetryDelays(
-          MaxHostCount,
-          TBackoffDelayProvider(MinListRetryDelay, MaxListRetryDelay))
 {}
 
 TRestoreRequestExecutor::~TRestoreRequestExecutor()
@@ -88,27 +74,22 @@ void TRestoreRequestExecutor::OnResponse(
             static_cast<ui32>(hostIndex),
             FormatError(response.Error).Quote().c_str());
 
-        // A failed list may hide a copy, so the host is asked again.
-        const TDuration delay =
-            ListRetryDelays[hostIndex].GetDelayAndIncrease();
-        DirectBlockGroup->Schedule(
-            delay,
-            [self = shared_from_this(), hostIndex]()
-            {
-                self->DoListPBuffers(hostIndex);   //
-            });
-        return;
+        Response->FailedHosts.Set(hostIndex);
+        Response->Error = std::move(response.Error);
+    } else {
+        Response->Meta[hostIndex] = std::move(response.Meta);
     }
 
-    Response->Meta[hostIndex] = std::move(response.Meta);
-    if (Response->Meta.size() == HostsToList.Count()) {
-        Reply(MakeError(S_OK));
+    // A failed host does not end the list, the other hosts still answer.
+    const size_t answered =
+        Response->Meta.size() + Response->FailedHosts.Count();
+    if (answered == HostsToList.Count()) {
+        Reply();
     }
 }
 
-void TRestoreRequestExecutor::Reply(NProto::TError error)
+void TRestoreRequestExecutor::Reply()
 {
-    Response->Error = std::move(error);
     Promise.TrySetValue(std::move(*Response));
 }
 

@@ -196,6 +196,61 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         vchunk->Stop().GetValue(WaitTimeout);
     }
 
+    Y_UNIT_TEST_F(ShouldListFailedHostAgainOnStartup, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto pbuffers = transport->GetPBufferIds();
+
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        auto failedListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            failedListPromise.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        WaitReady(
+            executor,
+            RunAndGetInitialReady(dbg, false /* dropScheduledCallbacks */));
+
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(false, restored.HasValue());
+
+        // Arm the second list of the host before the first one fails.
+        auto retriedListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            retriedListPromise.GetFuture();
+
+        TListPersistentBufferResult failedList;
+        failedList.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
+        failedListPromise.SetValue(std::move(failedList));
+
+        // Drain the failed list (queues the retry), then the retry itself.
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+
+        // A failed list is asked again instead of publishing a partial one.
+        UNIT_ASSERT_VALUES_EQUAL(false, restored.HasValue());
+        const auto requested =
+            RunOnExecutor(
+                executor,
+                [transport] { return transport->RequestedPBufferIds; })
+                .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(pbuffers.size() + 1, requested.size());
+        UNIT_ASSERT(requested.back() == pbuffers.back());
+
+        retriedListPromise.SetValue(TStorageTransportMock::MakeListing({key}));
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(
+            4u,
+            static_cast<ui32>(response.Meta[0].HostIndex));
+        UNIT_ASSERT_VALUES_EQUAL(key.Lsn, response.Meta[0].PBufferKey.Lsn);
+    }
+
     Y_UNIT_TEST_F(ShouldSkipRemovedSlotWhenRestoringPBuffers, TDBGFixture)
     {
         constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;

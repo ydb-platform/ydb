@@ -166,7 +166,8 @@ struct TEvPrivate {
         TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
-        explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error);
+        explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,
+            const TPathId& dstPathId = {}); // on error: a destination of this replication found at the path
         TString ToString() const override;
     };
 

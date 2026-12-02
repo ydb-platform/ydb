@@ -113,6 +113,13 @@ public:
             if (auto* object = Self->FindSchemaObject(*Replication, *target)) {
                 // A failed join stays with its row; the next round tries again.
                 NIceDb::TNiceDb db(txc.DB);
+                if (const auto& own = Ev->Get()->DstPathId; own && !target->GetDstPathId()) {
+                    // Ours by its mark (a create committed before a restart): dropped with the target, never left behind.
+                    target->SetDstPathId(own);
+                    db.Table<Schema::Targets>().Key(rid, tid).Update(
+                        NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(own.OwnerId),
+                        NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(own.LocalPathId));
+                }
                 db.Table<Schema::Targets>().Key(rid, tid).Update(
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                     NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));

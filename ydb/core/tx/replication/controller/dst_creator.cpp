@@ -736,7 +736,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         const auto& config = table.GetReplicationConfig();
         if (StrictOwnership && Kind == TReplication::ETargetKind::Table) {
             // Schema sync creates and never adopts: only a table carrying this replication's mark is ours.
-            return config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == PathId;
+            return HasOwnMark(table);
         }
         // Tables without an owner keep the legacy behavior.
         return !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) == PathId;
@@ -1130,8 +1130,66 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             {"status", status},
             {"reason", error});
 
+        if (StrictOwnership && Kind == TReplication::ETargetKind::Table && !PendingError) {
+            // A create committed before a controller restart may have left our destination at the path.
+            PendingError = TRefusal{.PathVersion = 0, .Status = status, .Reason = error};
+            return ProbeOwnDst();
+        }
+
         Send(Parent, new TEvPrivate::TEvCreateDstResult(ReplicationId, TargetId, status, error));
         PassAway();
+    }
+
+    void ProbeOwnDst() {
+        if (!PipeCache) {
+            PipeCache = MakePipePerNodeCacheID(false);
+        }
+        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvDescribeScheme(DstPath), SchemeShardId));
+        Become(&TThis::StateProbeOwnDst);
+    }
+
+    STATEFN(StateProbeOwnDst) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StateProbeOwnDst"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleProbe);
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void HandleProbe(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        const auto& record = ev->Get()->GetRecord();
+        TPathId own;
+        switch (record.GetStatus()) {
+        case NKikimrScheme::StatusSuccess:
+            if (record.GetPathDescription().HasTable() && HasOwnMark(record.GetPathDescription().GetTable())) {
+                own = TPathId(record.GetPathOwnerId(), record.GetPathId());
+            }
+            break;
+        case NKikimrScheme::StatusPathDoesNotExist:
+        case NKikimrScheme::StatusSchemeError:
+        case NKikimrScheme::StatusAccessDenied:
+        case NKikimrScheme::StatusRedirectDomain:
+        case NKikimrScheme::StatusNameConflict:
+        case NKikimrScheme::StatusInvalidParameter:
+        case NKikimrScheme::StatusPreconditionFailed:
+            break;
+        default:
+            return Retry();
+        }
+
+        YDB_LOG_INFO("Destination probed after error",
+            {"ownDstPathId", own});
+        Send(Parent, new TEvPrivate::TEvCreateDstResult(ReplicationId, TargetId,
+            PendingError->Status, PendingError->Reason, own));
+        PassAway();
+    }
+
+    bool HasOwnMark(const NKikimrSchemeOp::TTableDescription& table) const {
+        const auto& config = table.GetReplicationConfig();
+        return config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == PathId;
     }
 
     void Retry() {
@@ -1151,6 +1209,8 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             DescribeStream();
         } else if (state == &TThis::StateDescribeDstPath) {
             DescribeDstPath();
+        } else if (state == &TThis::StateProbeOwnDst) {
+            ProbeOwnDst();
         } else if (state == &TThis::StateExecuteSchemeTx) {
             if (SwitchoverTx.HasAlterTable()) {
                 // The demote may already have committed: its reply or completion notification can
@@ -1365,6 +1425,7 @@ private:
         TString Reason;
     };
     std::optional<TRefusal> SwitchoverRefusal;
+    std::optional<TRefusal> PendingError;
     TActorId PipeCache;
     bool NeedToCheck = false;
     bool AssignOwner = false;

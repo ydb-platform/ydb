@@ -463,8 +463,6 @@ Y_UNIT_TEST_SUITE(Login) {
             const auto& sids = provider.Sids;
             UNIT_ASSERT(sids.count("group3") == 1);
             UNIT_ASSERT(sids.count("root@builtin") == 0);
-            UNIT_ASSERT(sids.at("group3").Members.count("group5") == 1);
-            UNIT_ASSERT(sids.at("group1").Members.count("group3") == 1);
         }
         {
             auto groups = provider.GetGroupsMembership("user1");

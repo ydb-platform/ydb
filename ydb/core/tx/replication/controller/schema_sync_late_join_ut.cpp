@@ -261,6 +261,23 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         FreePathAndRejoin(env);
     }
 
+    // A restart while the table target is parked behind an index target still being removed; the setup parks nothing.
+    Y_UNIT_TEST(ParkedTableTargetSurvivesRestart) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Done, TReplication::EStreamState::Removed},
+            {TReplication::ETargetKind::IndexTable, "/Root/src/late/by_value", "/Root/dst/late/by_value/indexImplTable",
+                TReplication::EDstState::Error, TReplication::EStreamState::Removing},
+        });
+        env.RebootController();
+        WaitTargetsGone(env);
+        env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 0);
+        FreePathAndRejoin(env, false);
+    }
+
     Y_UNIT_TEST(ForeignTableAtDestinationBlocksJoin) {
         TSchemaSyncEnv env;
         env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");

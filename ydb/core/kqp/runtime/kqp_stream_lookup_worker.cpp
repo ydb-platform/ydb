@@ -288,6 +288,13 @@ public:
 
         ReadStateByReadId.erase(it);
 
+        // The read has to be retried, so its rows will be read again and the batch
+        // cannot be completed from the rows already collected. Do not cache the key
+        // in this case instead of tracking partially read keys.
+        if (state.CacheKey) {
+            DropCacheBatch(*state.CacheKey);
+        }
+
         ui32 firstUnprocessedQuery = state.FirstUnprocessedQuery;
         const auto& lastProcessedKey = state.LastProcessedKey;
 
@@ -586,6 +593,12 @@ public:
         }
         auto& keys = it->second.PendingKeys;
 
+        if (it->second.CacheKey) {
+            TString key;
+            std::swap(key, it->second.CacheKey.value());
+            DropCacheBatch(key);
+        }
+
         ui32 firstUnprocessedQuery = it->second.FirstUnprocessedQuery;
         const auto& lastProcessedKey = it->second.LastProcessedKey;
 
@@ -607,6 +620,18 @@ public:
     }
 
 private:
+    // Drops a partially collected level table batch. Used when a read of the key is
+    // going to be retried: the batch cannot be completed from the rows already
+    // collected, so the key is simply not cached this time.
+    void DropCacheBatch(const TString& cacheKey) {
+        CacheKeysMap.erase(cacheKey);
+        for (auto& [readId, readState] : ReadStateByReadId) {
+            if (readState.CacheKey && readState.CacheKey.value() == cacheKey) {
+                readState.CacheKey.reset();
+            }
+        }
+    }
+
     void FillReadRequest(ui64 readId, THolder<TEvDataShard::TEvRead>& request, const std::vector<TOwnedTableRange>& ranges) {
         auto& record = request->Record;
 

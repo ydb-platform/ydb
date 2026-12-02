@@ -52,6 +52,7 @@
 #include <util/generic/algorithm.h>
 #include <util/stream/file.h>
 #include <util/string/cast.h>
+#include <util/string/escape.h>
 #include <util/string/printf.h>
 #include <util/system/env.h>
 
@@ -412,6 +413,38 @@ namespace {
                 return it->second;
             }
             return {};
+        }
+
+        NKikimrExport::TCreateExportRequest PrepareSchemaMappingCollisionExport() {
+            Env();
+            Runtime().GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
+            ui64 txId = 100;
+            TestMkDir(Runtime(), ++txId, "/MyRoot", "Tab");
+            Env().TestWaitNotification(Runtime(), txId);
+            TestMkDir(Runtime(), ++txId, "/MyRoot/Tab", "MyRoot");
+            Env().TestWaitNotification(Runtime(), txId);
+            for (const TString& parent : {TString("/MyRoot"), TString("/MyRoot/Tab/MyRoot")}) {
+                TestCreateTable(Runtime(), ++txId, parent, R"(
+                    Name: "Table"
+                    Columns { Name: "key" Type: "Utf8" }
+                    KeyColumnNames: ["key"]
+                )");
+                Env().TestWaitNotification(Runtime(), txId);
+            }
+
+            NKikimrExport::TCreateExportRequest request;
+            auto& settings = *request.MutableExportToS3Settings();
+            settings.set_endpoint(TStringBuilder() << "localhost:" << S3Port());
+            settings.set_scheme(Ydb::Export::ExportToS3Settings::HTTP);
+            settings.set_source_path("/MyRoot/Tab");
+            settings.set_destination_prefix("backup");
+            auto* item = settings.add_items();
+            item->set_source_path("/MyRoot/Table");
+            item->set_destination_prefix("a");
+            item = settings.add_items();
+            item->set_source_path("/MyRoot/Tab/MyRoot/Table");
+            item->set_destination_prefix("b");
+            return request;
         }
 
         ui64 StartCompletionMarkerExport(bool autoDropping = true) {
@@ -5742,6 +5775,117 @@ state: STATE_ENABLED
         UNIT_ASSERT(HasS3File("/my_export/Table1/scheme.pb"));
         UNIT_ASSERT(HasS3File("/my_export/table2_prefix/scheme.pb"));
         UNIT_ASSERT_STRINGS_EQUAL(GetS3FileContent("/my_export/metadata.json"), "{\"kind\":\"SimpleExportV0\",\"checksum\":\"sha256\"}");
+    }
+
+    Y_UNIT_TEST_TWIN(SchemaMappingCollisionRejected, ExplicitDestinations) {
+        auto request = PrepareSchemaMappingCollisionExport();
+        if (!ExplicitDestinations) {
+            for (auto& item : *request.MutableExportToS3Settings()->mutable_items()) {
+                item.clear_destination_prefix();
+            }
+        }
+        AsyncExport(Runtime(), 1000, "/MyRoot", request.DebugString());
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = Runtime().GrabEdgeEvent<TEvExport::TEvCreateExportResponse>(handle);
+        const auto& entry = response->Record.GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+        const TString issues = entry.ShortDebugString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, "/MyRoot/Table");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "/MyRoot/Tab/MyRoot/Table");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "both map to backup path");
+        TestGetExport(Runtime(), 1000, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        UNIT_ASSERT(S3Mock().GetData().empty());
+    }
+
+    Y_UNIT_TEST(SchemaMappingCollisionWithoutCommonDestination) {
+        auto request = PrepareSchemaMappingCollisionExport();
+        request.MutableExportToS3Settings()->clear_destination_prefix();
+        TestExport(Runtime(), 1000, "/MyRoot", request.DebugString());
+        Env().TestWaitNotification(Runtime(), 1000);
+        TestGetExport(Runtime(), 1000, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(HasS3File("/a/scheme.pb"));
+        UNIT_ASSERT(HasS3File("/b/scheme.pb"));
+    }
+
+    Y_UNIT_TEST_TWIN(SchemaMappingInvalidPersistedExportCancelled, RootObject) {
+        auto request = PrepareSchemaMappingCollisionExport();
+        auto& settings = *request.MutableExportToS3Settings();
+        if (RootObject) {
+            settings.mutable_items()->RemoveLast();
+        }
+        // Persist a valid export, then replace its settings to model an operation
+        // accepted by an older binary before source-path validation was added.
+        settings.set_source_path("/MyRoot");
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> completion(Runtime());
+        const ui64 exportId = 1000;
+        TestExport(Runtime(), exportId, "/MyRoot", request.DebugString());
+        Runtime().WaitFor("export directory creation", [&] { return !completion.empty(); });
+
+        settings.set_source_path(RootObject ? "/MyRoot/Table" : "/MyRoot/Tab");
+        LocalMiniKQL(Runtime(), TTestTxConfig::SchemeShard, Sprintf(R"(
+            (
+                (let key '('('Id (Uint64 '%lu))))
+                (let update '('('Settings (String '"%s"))))
+                (return (AsList (UpdateRow 'Exports key update)))
+            )
+        )", exportId, EscapeC(settings.SerializeAsString()).c_str()));
+
+        completion.Stop();
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Env().TestWaitNotification(Runtime(), exportId);
+        const auto checkCancelled = [&] {
+            const auto response = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            const auto& entry = response.GetResponse().GetEntry();
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(entry.ShortDebugString(),
+                RootObject ? "equals the export source_path" : "both map to backup path");
+            UNIT_ASSERT(entry.HasEndTime());
+            UNIT_ASSERT(S3Mock().GetData().empty());
+        };
+        checkCancelled();
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        checkCancelled();
+    }
+
+    Y_UNIT_TEST_TWIN(ExcludedSourceRootDoesNotRequireReadPermission, EmptyPathRegexp) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
+        ui64 txId = 100;
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        const TString user = "exporter@builtin";
+        NACLib::TDiffACL databaseAcl;
+        databaseAcl.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericRead | NACLib::GenericWrite, user);
+        TestModifyACL(Runtime(), ++txId, "/", "MyRoot", databaseAcl.SerializeAsString(), "");
+        Env().TestWaitNotification(Runtime(), txId);
+        NACLib::TDiffACL tableAcl;
+        tableAcl.SetInterruptInheritance(true);
+        TestModifyACL(Runtime(), ++txId, "/MyRoot", "Table", tableAcl.SerializeAsString(), "");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        using TExportRpc = NKikimr::NGRpcService::TGrpcRequestOperationCall<
+            Ydb::Export::ExportToS3Request, Ydb::Export::ExportToS3Response>;
+        Ydb::Export::ExportToS3Request request;
+        auto& settings = *request.mutable_settings();
+        settings.set_endpoint(TStringBuilder() << "localhost:" << S3Port());
+        settings.set_scheme(Ydb::Export::ExportToS3Settings::HTTP);
+        settings.set_source_path("/MyRoot/Table");
+        settings.set_destination_prefix("backup");
+        settings.add_items()->set_source_path("/MyRoot/Table");
+
+        // Prove the same selected table requires read permission without exclusion.
+        UNIT_ASSERT_VALUES_EQUAL(CallOperationRpc<TExportRpc>(Runtime(), request, user).operation().status(),
+            Ydb::StatusIds::UNAUTHORIZED);
+        settings.add_exclude_regexps(EmptyPathRegexp ? "^$" : ".*");
+        const auto response = CallOperationRpc<TExportRpc>(Runtime(), request, user);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::BAD_REQUEST, response.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "Nothing to export");
+        UNIT_ASSERT(S3Mock().GetData().empty());
     }
 
     Y_UNIT_TEST(SchemaMappingSourcePathBoundary) {

@@ -5,16 +5,6 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap.h>
 
 namespace NKikimr {
-    struct TEvUnorderedFullSyncRequest : TEventLocal<TEvUnorderedFullSyncRequest, TEvBlobStorage::EvUnorderedFullSyncRequest> {
-        TEvBlobStorage::TEvVSyncFull::TPtr Request;
-        THullDsSnap Snapshot;
-
-        TEvUnorderedFullSyncRequest(TEvBlobStorage::TEvVSyncFull::TPtr request, THullDsSnap&& snapshot)
-            : Request(request)
-            , Snapshot(std::move(snapshot))
-        {}
-    };
-
     // Actor for legacy protocol
     // New instance of the actor is created to prepare every TEvVSyncFullResult message
     // Reads part of snapshot, starting from given key*
@@ -35,7 +25,7 @@ namespace NKikimr {
             const TKeyBarrier &keyBarrier,
             NKikimrBlobStorage::ESyncFullStage stage);
 
-    // One actor per session keeps the scan position and uses a fresh snapshot for each request.
+    // One actor per session owns the Hull index snapshot and the scan position.
     // Passes away on Poison or when all data is sent.
     IActor* CreateHullSyncFullActorUnorderedDataProtocol(
         const TIntrusivePtr<TVDiskConfig> &config,

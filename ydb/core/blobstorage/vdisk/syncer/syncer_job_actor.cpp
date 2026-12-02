@@ -36,11 +36,17 @@ namespace NKikimr {
         TSjOutcome PostponedOutcome;
         bool SyncTokenRequested = false;
 
+        ui64 FullSyncAttempt = 0;
+        std::optional<NKikimrBlobStorage::TEvVSyncFull> OpeningRequest;
+        TActorId FullSyncHandler;
+        TActorId FullSyncTransport;
+
         friend class TActorBootstrapped<TSyncerJob>;
 
         // handle outcome
         void Handle(TSjOutcome &&outcome, const TActorContext &ctx) {
             if (outcome.EnterFullRecovery) {
+                CloseSession();
                 PostponedOutcome = std::move(outcome);
                 PostponedOutcome.EnterFullRecovery = false;
                 ctx.Send(MakeBlobStorageSyncBrokerID(), new TEvQuerySyncToken(SyncerCtx->VCtx->VDiskActorId),
@@ -51,7 +57,7 @@ namespace NKikimr {
             }
 
             if (outcome.Ev) {
-                SendOutcomeMsg(std::move(outcome.Ev), std::move(outcome.To), ctx);
+                SendOutcomeMsg(std::move(outcome.Ev), outcome.To);
             }
 
             if (outcome.ActorActivity) {
@@ -75,15 +81,53 @@ namespace NKikimr {
             }
         }
 
-        // function for sending a message
-        void SendOutcomeMsg(std::unique_ptr<IEventBase> &&ev, TActorId &&to, const TActorContext &ctx) {
-            Y_VERIFY_S(ev && to != TActorId(), SyncerCtx->VCtx->VDiskLogPrefix);
-            // subscribe on Interconnect Session/Message tracking
-            ui32 flags = IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession;
-            const auto channel = TInterconnectChannels::IC_BLOBSTORAGE_SYNCER;
-            flags = IEventHandle::MakeFlags(channel, flags);
+        void SendRequest(const TActorId& to, std::unique_ptr<IEventBase> request, ui32 flags,
+                const TActorId& transport = {}) {
+            if (request->Type() == TEvBlobStorage::EvVSyncFull) {
+                SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += request->CalculateSerializedSizeCached();
+                ++SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
+            }
+            auto handle = std::make_unique<IEventHandle>(to, SelfId(), request.release(),
+                    IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_SYNCER, flags));
+            if (transport) {
+                handle->Rewrite(TEvInterconnect::EvForward, transport);
+            }
+            Send(handle.release());
+        }
 
-            ctx.Send(to, ev.release(), flags);
+        void SendSessionControl(NKikimrBlobStorage::EFullSyncSessionAction action, ui32 flags) {
+            auto msg = std::make_unique<TEvBlobStorage::TEvVSyncFull>();
+            msg->Record = *OpeningRequest;
+            msg->Record.SetSessionAction(action);
+            SendRequest(FullSyncHandler, std::move(msg), flags, FullSyncTransport);
+        }
+
+        void CloseSession() {
+            if (FullSyncHandler) {
+                SendSessionControl(NKikimrBlobStorage::FullSyncClose, 0);
+                FullSyncHandler = {};
+                FullSyncTransport = {};
+            }
+            OpeningRequest.reset();
+        }
+
+        void SendOutcomeMsg(std::unique_ptr<IEventBase> ev, const TActorId& to) {
+            Y_VERIFY_S(ev && to != TActorId(), SyncerCtx->VCtx->VDiskLogPrefix);
+            if (ev->Type() == TEvBlobStorage::EvVSyncFull) {
+                auto* request = static_cast<TEvBlobStorage::TEvVSyncFull*>(ev.get());
+                if (request->IsInitial()) {
+                    request->Record.SetSessionAttempt(++FullSyncAttempt);
+                    request->Record.SetSessionAction(NKikimrBlobStorage::FullSyncOpen);
+                    OpeningRequest = request->Record;
+                } else if (FullSyncHandler) {
+                    request->Record.SetSessionAttempt(FullSyncAttempt);
+                    SendRequest(to, std::move(ev), IEventHandle::FlagTrackDelivery, FullSyncTransport);
+                    return;
+                }
+            }
+
+            const auto flags = IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession;
+            SendRequest(to, std::move(ev), flags);
         }
 
         void ProcessPostponedOutcome(const TActorContext &ctx) {
@@ -93,6 +137,7 @@ namespace NKikimr {
 
         // overridden Die (unsubsribe from Message/Session tracking)
         void Die(const TActorContext &ctx) override {
+            CloseSession();
             if (SyncTokenRequested) {
                 ctx.Send(MakeBlobStorageSyncBrokerID(), new TEvReleaseSyncToken(SyncerCtx->VCtx->VDiskActorId));
             }
@@ -132,6 +177,21 @@ namespace NKikimr {
         }
 
         void Handle(TEvBlobStorage::TEvVSyncFullResult::TPtr &ev, const TActorContext &ctx) {
+            Task->AccountFullSyncResult(*ev->Get());
+            const auto& record = ev->Get()->Record;
+            if (record.HasSessionOffer()) {
+                if (OpeningRequest && !FullSyncHandler && record.GetSessionOffer() == FullSyncAttempt &&
+                        ev->Sender.NodeId() == NodeId && VDiskIDFromVDiskID(record.GetVDiskID()) == Task->VDiskId) {
+                    // Record the close destination before sending the accept that pins the Hull snapshot.
+                    FullSyncHandler = ev->Sender;
+                    FullSyncTransport = ev->InterconnectSession;
+                    SendSessionControl(NKikimrBlobStorage::FullSyncAccept, IEventHandle::FlagTrackDelivery);
+                }
+                return;
+            }
+            if (!FullSyncHandler) {
+                OpeningRequest.reset();
+            }
             TSjOutcome outcome = Task->Handle(ev, SelfId());
             Handle(std::move(outcome), ctx);
         }

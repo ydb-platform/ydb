@@ -1,6 +1,7 @@
 #include "iam_delegation_service.h"
 #include "iam_actor_base.h"
 
+#include <ydb/library/actors/async/wait_for_event.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/ycloud/api/operation_service.h>
 #include <ydb/library/ycloud/api/service_control_service.h>
@@ -130,6 +131,14 @@ private:
         Send(replyTo, new TEvIamDelegation::TEvRevokeDelegationResult(std::move(result)), 0, cookie);
     }
 
+    async<TAsyncBackoff::TAdmission> WaitForAdmission(TMonotonic deadline) {
+        try {
+            co_return co_await RetryBackoff.Wait(Settings.RequestTimeout * 2 + TDuration::Seconds(1), deadline);
+        } catch (const TAsyncBackoff::TWaitTimeout&) {
+            throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM service retry deadline exceeded before dispatch";
+        }
+    }
+
     // Shared scheduling never replays a mutation. A request ID is correlation
     // metadata; IAM does not guarantee idempotency for it.
     template<class TRequest, class TResponse>
@@ -137,32 +146,33 @@ private:
             TStringBuf method, ECall call, TString operationId = {}, TMonotonic deadline = TMonotonic::Max()) {
         deadline = Min(deadline, Now() + Settings.RequestRetryTimeout);
         co_await GetIamCallToken(Credentials, deadline);
-        const auto admission = co_await RetryBackoff.WaitUntil(deadline, Settings.RequestTimeout * 2 + TDuration::Seconds(1));
-        if (!admission) {
-            throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM service retry deadline exceeded before dispatch";
-        }
-        // Re-read after cooldown to observe token rotation. Local credential
-        // failures do not assert an IAM service outage.
-        TDeferredOnceFunction releaseUnused([&]() noexcept {
-            if (TlsActivationContext) {
-                RetryBackoff.ReleaseUnused(*admission);
+        auto admission = co_await WaitForAdmission(deadline);
+        auto stage = EIamCallStage::BeforeDispatch;
+        TDeferredOnceFunction abandon([&]() noexcept {
+            if (stage == EIamCallStage::BeforeDispatch) {
+                admission.ReleaseUnused();
+            } else {
+                admission.OnError();
             }
         });
-        request->Token = co_await GetIamCallToken(Credentials, admission->Deadline);
+        // Re-read after cooldown to observe token rotation. Local credential
+        // failures do not assert an IAM service outage.
+        request->Token = co_await GetIamCallToken(Credentials, admission.GetDeadline());
         request->RequestId = CreateGuidAsString();
-        CheckIamCallDeadline(admission->Deadline, EIamCallStage::BeforeDispatch);
-        std::move(releaseUnused).Drop();
-        const auto responseDeadline = Min(admission->Deadline, Now() + Settings.RequestTimeout + TDuration::Seconds(1));
+        const auto responseDeadline = Min(admission.GetDeadline(), Now() + Settings.RequestTimeout + TDuration::Seconds(1));
         request->Deadline = responseDeadline;
-        auto response = co_await WithDeadline(responseDeadline,
-            &IamClientRequest, client, std::move(request));
-        CheckIamCallDeadline(deadline, operationId.empty() ? EIamCallStage::MutationDispatched : EIamCallStage::Polling);
+        auto response = co_await WithDeadline(responseDeadline, [&]() -> async<IEventHandle::TPtr> {
+            CheckIamCallDeadline(responseDeadline, stage);
+            const auto cookie = AllocateWaitCookie();
+            Send(client, request.Release(), IEventHandle::FlagTrackDelivery, cookie);
+            stage = operationId.empty() ? EIamCallStage::MutationDispatched : EIamCallStage::Polling;
+            co_return co_await ActorWaitForEvent<IEventHandle>(cookie);
+        });
+        CheckIamCallDeadline(deadline, stage);
         if (!response) {
-            RetryBackoff.OnFailure(*admission);
             throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM response was not received; outcome is unknown";
         }
         if ((*response)->GetTypeRewrite() == TEvents::TEvUndelivered::EventType) {
-            RetryBackoff.OnFailure(*admission);
             throw TIamCallError(Ydb::StatusIds::UNAVAILABLE, EIamFailureKind::Transient) << "IAM client is unavailable; outcome is unknown";
         }
         if ((*response)->GetTypeRewrite() != TResponse::EventType) {
@@ -170,10 +180,12 @@ private:
         }
         typename TResponse::TPtr typed(reinterpret_cast<TEventHandle<TResponse>*>(response->Release()));
         const auto& status = typed->Get()->Status;
-        if (IamServiceHealth(status) == EIamServiceHealth::Healthy) {
-            RetryBackoff.OnSuccess(*admission);
+        const auto health = IamServiceHealth(status);
+        std::move(abandon).Drop();
+        if (health == EIamServiceHealth::Healthy) {
+            admission.OnSuccess();
         } else {
-            RetryBackoff.OnFailure(*admission);
+            admission.OnError();
         }
         if (!status.Ok()) {
             if (status.InternalError) {

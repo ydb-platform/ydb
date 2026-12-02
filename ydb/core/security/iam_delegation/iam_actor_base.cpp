@@ -1,7 +1,5 @@
 #include "iam_actor_base.h"
 
-#include <ydb/library/actors/async/wait_for_event.h>
-
 namespace NKikimr::NIamDelegation {
 
 namespace {
@@ -46,14 +44,5 @@ NActors::async<TString> GetIamCallToken(TIamCallCredentials& credentials, TMonot
     }
     co_return credentials.Token;
 }
-
-NActors::async<NActors::IEventHandle::TPtr> IamClientRequest(NActors::TActorId client, THolder<NActors::IEventBase> request) {
-    const ui64 cookie = NActors::AllocateWaitCookie();
-    const auto self = NActors::TActivationContext::AsActorContext().SelfID;
-    NActors::TActivationContext::Send(new NActors::IEventHandle(client, self, request.Release(),
-        NActors::IEventHandle::FlagTrackDelivery, cookie));
-    co_return co_await NActors::ActorWaitForEvent<NActors::IEventHandle>(cookie);
-}
-
 
 } // namespace NKikimr::NIamDelegation

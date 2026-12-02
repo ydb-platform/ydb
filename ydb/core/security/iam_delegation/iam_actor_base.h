@@ -57,10 +57,6 @@ enum class EIamCallStage { BeforeDispatch, MutationDispatched, Polling };
 // Reject work at or beyond its absolute deadline.
 void CheckIamCallDeadline(TMonotonic deadline, EIamCallStage stage);
 
-// Sends the request to the client actor and waits for its reply of any type: the typed response, or
-// TEvUndelivered when the client actor is gone (a typed wait would never resume in that case).
-NActors::async<NActors::IEventHandle::TPtr> IamClientRequest(NActors::TActorId client, THolder<NActors::IEventBase> request);
-
 // Common part of the IAM delegation service actors: their calls are authorized with the system service
 // account token cached from token-manager updates, and an exception that escapes a handler or a
 // top-level coroutine is logged and the actor lives on (the request it was serving is lost, its sender

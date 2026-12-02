@@ -511,10 +511,6 @@ message TFeatureFlags {
     optional bool EnableDiscoveryLongPolling = 408 [default = false];   
     // Preparation only: unused until the lock-free page cache is integrated.
     optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
-    optional bool EnableCdcKeyRangePartitioning = 407 [default = false];
-    optional bool EnableDiscoveryLongPolling = 408 [default = false];
-    // Preparation only: unused until the lock-free page cache is integrated.
-    optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
     optional bool EnableVectorIndexTtl = 410 [default = true];
     // Enable before CDC enrollment, once all eligible destination SchemeShard and DataShard
     // hosts have been upgraded and rollback to a version without CDC handoff is ruled out.

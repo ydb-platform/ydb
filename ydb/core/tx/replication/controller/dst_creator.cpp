@@ -388,12 +388,6 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
         auto request = BuildTopicMirrorRequest(result.GetTopicDescription(), TopicMirror.Config->GetConsumer());
 
-        std::pair<TString, TString> path;
-        TString error;
-        if (!TrySplitPathByDb(DstPath, Database, path, error)) {
-            return Error(NKikimrScheme::StatusInvalidParameter, error);
-        }
-
         request.set_path(CanonizePath(DstPath));
         TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {
             .Database = Database,
@@ -425,6 +419,15 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         TxBody = std::move(response.ModifyScheme);
+
+        std::pair<TString, TString> path;
+        TString error;
+        if (!TrySplitPathByDb(DstPath, Database, path, error)) {
+            return Error(NKikimrScheme::StatusInvalidParameter, error);
+        }
+        // Keep missing parent directories in Name so SchemeShard can create them.
+        TxBody.SetWorkingDir(path.first);
+        TxBody.MutableCreatePersQueueGroup()->SetName(path.second);
 
         // Start mirroring only after the controller has persisted the destination id.
         TxBody.MutableCreatePersQueueGroup()->MutablePQTabletConfig()

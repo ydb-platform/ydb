@@ -564,6 +564,46 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(TopicMirroring) {
+<<<<<<< HEAD
+=======
+    Y_UNIT_TEST(CreatesMissingDestinationParent) {
+        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        const auto parent = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,
+            new NSchemeShard::TEvSchemeShard::TEvDescribeScheme("/Root/nested"));
+        UNIT_ASSERT_VALUES_EQUAL(parent->Get()->GetRecord().GetStatus(), NKikimrScheme::StatusPathDoesNotExist);
+
+        test.Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/nested/topic`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", test.Source.GetEndpoint().c_str()));
+
+        test.Wait([&] {
+            const auto result = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,
+                new NSchemeShard::TEvSchemeShard::TEvDescribeScheme("/Root/nested/topic"));
+            const auto& record = result->Get()->GetRecord();
+            return record.GetStatus() == NKikimrScheme::StatusSuccess
+                && record.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig()
+                    .GetPartitionConfig().HasMirrorFrom();
+        }, "nested destination topic creation and mirroring setup");
+    }
+
+    Y_UNIT_TEST(DoesNotInheritSourceWriteMode) {
+        for (const auto* mode : {"unavailable", "prohibited"}) {
+            TTopicMirroringFixture test("localhost", false, nullptr, mode);
+            const auto config = test.Config();
+            UNIT_ASSERT(!config.HasWriteMode());
+            UNIT_ASSERT(config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE);
+
+            NYdb::NTopic::TTopicClient client(test.Destination.GetDriver());
+            const auto description = client.DescribeTopic("/Root/topic").GetValueSync();
+            UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
+            UNIT_ASSERT(!description.GetTopicDescription().GetAttributes().contains("_write_mode"));
+
+            test.SetSourceWriteMode("available");
+            test.WriteAndReadBack("after-reopening-source", 0);
+        }
+    }
+
+>>>>>>> 80a11ab1478 (fix after review)
     Y_UNIT_TEST(ConsumerCleanupRetriesUnauthorizedAndAcceptsMissing) {
         TConsumerRemovalFixture test;
         test.DenyAndWaitForRetry();

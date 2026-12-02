@@ -3,6 +3,7 @@
 #include "util.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 

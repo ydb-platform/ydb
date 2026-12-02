@@ -185,6 +185,7 @@ TJson Invocation(const TMutationInvocation& invocation, const TSkipperSnapshot& 
         : Timestamp(invocation.SentAt, snapshot, now, wallNow);
     result["kind"] = ToString(invocation.Kind);
     result["origin"] = ToString(invocation.Origin);
+    result["issues"] = Diagnostic(invocation.Issues);
     result["status"] = invocation.Status ? TJson(*invocation.Status) : Null();
     result["outcome"] = invocation.Outcome ? TJson(ToString(*invocation.Outcome)) : Null();
     result["ambiguous_resends"] = invocation.AmbiguousResends;
@@ -371,6 +372,7 @@ NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic
     result["operation_details"]["last_attempt"] = result["last_mutation"];
     result["operation_details"]["next_retry_at"] = result["retry_at"];
     result["operation_message"] = Null();
+    result["operation_error"] = false;
     if (pending && snapshot.LastMutation && !matchingPendingAttempt) {
         result["operation_message"] = "Current pending update does not match the latest recorded attempt. See attempt details; earlier requests may still complete.";
     } else if (snapshot.LastMutation) {
@@ -394,6 +396,14 @@ NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic
                 case EMutationOutcome::Ambiguous:
                     message = "Outcome unknown; request may still complete.";
                     break;
+            }
+            if (*invocation.Outcome != EMutationOutcome::Success && invocation.Status) {
+                TString diagnostic = ToString(invocation.Kind) + " RPC returned " + *invocation.Status;
+                if (!invocation.Issues.empty()) {
+                    diagnostic += ": " + invocation.Issues;
+                }
+                message = diagnostic + " · " + message;
+                result["operation_error"] = true;
             }
         }
         if (observed && observed->Generation > invocation.Plan.ExpectedGeneration) {

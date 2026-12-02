@@ -199,6 +199,17 @@ TString TEvPrivate::TEvResumeDeferredAlter::ToString() const {
     << " }";
 }
 
+TEvPrivate::TEvRunSchemaSyncRound::TEvRunSchemaSyncRound(ui64 rid)
+    : ReplicationId(rid)
+{
+}
+
+TString TEvPrivate::TEvRunSchemaSyncRound::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+       << " ReplicationId: " << ReplicationId
+    << " }";
+}
+
 TEvPrivate::TEvRemoveWorker::TEvRemoveWorker(ui64 rid, ui64 tid, ui64 wid)
     : Id(rid, tid, wid)
 {

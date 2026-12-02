@@ -78,6 +78,7 @@ SRCS(
     tx_index_build.cpp
     tx_init.cpp
     tx_schema_change.cpp
+    tx_schema_sync_round.cpp
     tx_init_schema.cpp
     tx_resolve_resource_id_result.cpp
     tx_resolve_secret_result.cpp

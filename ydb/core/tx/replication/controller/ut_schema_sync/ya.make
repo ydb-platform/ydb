@@ -4,13 +4,18 @@ FORK_SUBTESTS()
 
 SIZE(MEDIUM)
 
+TIMEOUT(600)
+
 PEERDIR(
     ydb/core/tablet_flat/test/libs/table
+    ydb/core/tx/replication/service
     ydb/core/tx/replication/ut_helpers
+    ydb/public/lib/yson_value
     library/cpp/testing/unittest
 )
 
 SRCS(
+    schema_sync_rounds_ut.cpp
     schema_sync_ut.cpp
 )
 

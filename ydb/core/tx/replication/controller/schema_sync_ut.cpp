@@ -166,7 +166,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
     }
 
     Y_UNIT_TEST(DescribeShowsInitialState) {
-        TSchemaSyncEnv env;
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src", TSchemaSyncEnv::UnreachableEndpoint);
         const auto record = env.Describe();
         UNIT_ASSERT_C(record.HasSchemaSync(), record.ShortDebugString());
         const auto& state = record.GetSchemaSync();
@@ -182,7 +182,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
     }
 
     Y_UNIT_TEST(SurvivesControllerReboot) {
-        TSchemaSyncEnv env;
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src", TSchemaSyncEnv::UnreachableEndpoint);
         const ui64 rid = env.GetReplicationId();
         SeedObjects(env, rid);
 
@@ -206,7 +206,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
     }
 
     Y_UNIT_TEST(DropErasesCatalog) {
-        TSchemaSyncEnv env;
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src", TSchemaSyncEnv::UnreachableEndpoint);
         SeedObjects(env, env.GetReplicationId());
         env.RebootController();
         UNIT_ASSERT_VALUES_EQUAL(env.Describe().GetSchemaSync().GetObjectCount(), 2);

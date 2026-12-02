@@ -8,6 +8,7 @@
 #include "public_events.h"
 #include "replication.h"
 #include "schema.h"
+#include "schema_sync.h"
 #include "session_info.h"
 #include "sys_params.h"
 #include "worker_lag_expiry_queue.h"
@@ -150,6 +151,8 @@ private:
     void Handle(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvDropReplication::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvRunSchemaSyncRound::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvAssignStreamName::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvCreateStreamResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvDropStreamResult::TPtr& ev, const TActorContext& ctx);
@@ -225,6 +228,9 @@ private:
     void ProcessCreateStreamQueue(const TActorContext& ctx);
     void ProcessDropStreamQueue(const TActorContext& ctx);
     void RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId);
+    ui64 PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replication,
+        const TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& entry);
+    void StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, TSchemaObject& object);
 
     // local transactions
     class TTxInitSchema;
@@ -235,6 +241,7 @@ private:
     class TTxDropReplication;
     class TTxDescribeReplication;
     class TTxDiscoveryTargetsResult;
+    class TTxSchemaSyncRoundResult;
     class TTxAssignStreamName;
     class TTxCreateStreamResult;
     class TTxDropStreamResult;
@@ -269,6 +276,7 @@ private:
     void RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx);
     void RunTxDescribeReplication(TEvPrivate::TEvDescribeTargetsResult::TPtr& ev, const TActorContext& ctx);
     void RunTxDiscoveryTargetsResult(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const TActorContext& ctx);
+    void RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx);
     void RunTxAssignStreamName(TEvPrivate::TEvAssignStreamName::TPtr& ev, const TActorContext& ctx);
     void RunTxCreateStreamResult(TEvPrivate::TEvCreateStreamResult::TPtr& ev, const TActorContext& ctx);
     void RunTxDropStreamResult(TEvPrivate::TEvDropStreamResult::TPtr& ev, const TActorContext& ctx);

@@ -7,6 +7,8 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+TString ExportDirName(ui64 exportId);
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> MkDirPropose(
     TSchemeShard* ss,
     TTxId txId,

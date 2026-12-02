@@ -19,6 +19,10 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+TString ExportDirName(ui64 exportId) {
+    return Sprintf("export-%" PRIu64, exportId);
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> MkDirPropose(
     TSchemeShard* ss,
     TTxId txId,
@@ -35,7 +39,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> MkDirPropose(
     modifyScheme.SetWorkingDir(domainPath.PathString());
 
     auto& mkDir = *modifyScheme.MutableMkDir();
-    mkDir.SetName(Sprintf("export-%" PRIu64, exportInfo.Id));
+    mkDir.SetName(ExportDirName(exportInfo.Id));
 
     return propose;
 }
@@ -434,7 +438,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
     modifyScheme.SetWorkingDir(domainPath.PathString());
 
     auto& drop = *modifyScheme.MutableDrop();
-    drop.SetName(Sprintf("export-%" PRIu64, exportInfo.Id));
+    drop.SetName(ExportDirName(exportInfo.Id));
 
     return propose;
 }

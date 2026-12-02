@@ -3,6 +3,8 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/protos/fs_settings.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
 
@@ -889,5 +891,79 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         auto desc = TestGetExport(runtime, txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
         const auto& entry = desc.GetResponse().GetEntry();
         UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLED);
+    }
+
+    Y_UNIT_TEST(ExportDirectoryOwnershipPreservesExistingDirectory) {
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+        TestCreateTable(runtime, 100, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, 100);
+        TestMkDir(runtime, 101, "/MyRoot", "export-102");
+        env.TestWaitNotification(runtime, 101);
+        const auto dir = DescribePath(runtime, "/MyRoot/export-102");
+        TestDescribeResult(dir, {NLs::PathExist});
+        const auto dirId = dir.GetPathDescription().GetSelf().GetPathId();
+
+        TestExport(runtime, 102, "/MyRoot", Sprintf(R"(
+            ExportToFsSettings {
+                base_path: "%s"
+                items { source_path: "/MyRoot/Table" destination_path: "backup/Table" }
+            }
+        )", tempDir.Path().c_str()));
+        env.TestWaitNotification(runtime, 102);
+        TestGetExport(runtime, 102, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestForgetExport(runtime, 103, "/MyRoot", 102);
+        env.TestWaitNotification(runtime, 102);
+        TestGetExport(runtime, 102, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/export-102"), {NLs::PathExist, NLs::PathIdEqual(dirId)});
+    }
+
+    Y_UNIT_TEST(ExportDirectoryOwnershipSurvivesLostMkDirReply) {
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+        TestCreateTable(runtime, 100, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, 100);
+
+        TVector<ui64> mkdirTxIds;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpMkDir) {
+                mkdirTxIds.push_back(record.GetTxId());
+            }
+        });
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](auto& ev) {
+            return !mkdirTxIds.empty() && ev->Get()->Record.GetTxId() == mkdirTxIds.back();
+        });
+        TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
+            ExportToFsSettings {
+                base_path: "%s"
+                items { source_path: "/MyRoot/Table" destination_path: "backup/Table" }
+            }
+        )", tempDir.Path().c_str()));
+        runtime.WaitFor("mkdir reply", [&] { return !replies.empty(); });
+        env.TestWaitNotification(runtime, mkdirTxIds.front());
+        replies.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        env.TestWaitNotification(runtime, 101);
+        UNIT_ASSERT_VALUES_EQUAL(mkdirTxIds.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(mkdirTxIds.front(), mkdirTxIds.back());
+        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(FileExists(MakeExportPath(tempDir.Path(), "backup/Table", "scheme.pb")));
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/export-101"), {NLs::PathNotExist});
     }
 }

@@ -5141,6 +5141,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         exportInfo->ExportPathId = InvalidPathId;
                     }
                     exportInfo->State = static_cast<TExportInfo::EState>(rowset.GetValue<Schema::Exports::State>());
+                    exportInfo->MkDirTxId = rowset.GetValueOrDefault<Schema::Exports::MkDirTxId>(InvalidTxId);
                     exportInfo->WaitTxId = rowset.GetValueOrDefault<Schema::Exports::WaitTxId>(InvalidTxId);
                     exportInfo->Issue = rowset.GetValueOrDefault<Schema::Exports::Issue>(TString());
 

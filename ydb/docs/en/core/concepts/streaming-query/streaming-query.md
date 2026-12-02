@@ -64,7 +64,7 @@ We are constantly working on improving streaming processing mechanisms. In futur
 
 The following are also not supported in the current version:
 
-- Specifying the [important reader](../datamodel/topic.md#important-consumer) flag in a streaming query text. The importance flag is set when creating a consumer on a topic, not in the query text. To use an important reader, create a topic with an important reader and attach it to the query via the `PRAGMA pq.Consumer` pragma. See the example in [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md#example-consumer).
+- Creating an [important reader](../datamodel/topic.md#important-consumer) in a streaming query text. To use an important reader, create it in the source in advance and set it in the `PRAGMA pq.Consumer` pragma — see the example in [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md#example-consumer).
 - [Autopartitioning](../datamodel/topic.md#autopartitioning) (split/merge of partitions) of topics used by streaming queries. When the number of partitions in a topic from which a running streaming query reads increases, new partitions will not be processed.
 - Changing the text of a running query. To change a query, you need to recreate it — delete it using [DROP STREAMING QUERY](../../yql/reference/syntax/drop-streaming-query.md) and create it again using [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md).
 

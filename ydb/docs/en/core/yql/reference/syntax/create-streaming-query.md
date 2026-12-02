@@ -129,7 +129,7 @@ END DO
 
 ### Reading with a Consumer {#example-consumer}
 
-An example of reading from a topic with a [consumer](../../../concepts/datamodel/topic.md#consumer) attached via the `PRAGMA pq.Consumer` pragma. For more about consumers, see the [Using a Consumer](#consumer-usage) section.
+Reading a topic with a [consumer](../../../concepts/datamodel/topic.md#consumer) set in the `PRAGMA pq.Consumer` pragma. For more about consumers, see the [Using a Consumer](#consumer-usage) section.
 
 ```yql
 CREATE STREAMING QUERY my_streaming_query AS

@@ -116,7 +116,7 @@ END DO
 
 ### Чтение с указанием читателя {#example-consumer}
 
-Пример чтения из топика с привязкой [читателя](../../../concepts/datamodel/topic.md#consumer) через прагму `PRAGMA pq.Consumer`. Подробнее о читателях — в разделе [Использование читателя](#consumer-usage).
+Чтение топика [читателем](../../../concepts/datamodel/topic.md#consumer), заданным в прагме `PRAGMA pq.Consumer`. Подробнее о читателях — в разделе [Использование читателя](#consumer-usage).
 
 ```yql
 CREATE STREAMING QUERY my_streaming_query AS

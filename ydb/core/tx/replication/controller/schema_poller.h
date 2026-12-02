@@ -6,6 +6,8 @@
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
+#include <optional>
+
 namespace NKikimr::NReplication::NController {
 
 // Observer seam (MVP sec. 6): which source paths to read again; empty means the whole scope.
@@ -34,6 +36,9 @@ struct TSchemaRoundRequest {
     TVector<TString> Paths; // from ISchemaObserver::PathsToCheck(); empty = whole scope
     TString SourceDatabase;
     TDuration RequestTimeout = TDuration::Seconds(30);
+    // The version stored after the last walk, and whether the walk must run whatever the version says.
+    std::optional<ui64> KnownVersion;
+    bool WalkDue = true;
     ui32 MaxInflight = 32;
 };
 

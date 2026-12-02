@@ -1,6 +1,8 @@
 #include "logging.h"
 #include "private_events.h"
 #include "schema_poller.h"
+
+#include <util/generic/algorithm.h>
 #include "target_discoverer.h"
 #include "util.h"
 
@@ -24,6 +26,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
     using TResult = TEvPrivate::TEvSchemaRoundResult;
 
     enum class EKind {
+        DescribeDatabase,
         DescribeRoot,
         List,
         DescribeTable,
@@ -53,6 +56,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         const ui64 id = NextId++;
         switch (req.Kind) {
+        case EKind::DescribeDatabase:
         case EKind::DescribeRoot:
         case EKind::CheckKnown:
             Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(req.SrcPath, {}), 0, id);
@@ -128,6 +132,28 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
 
         const auto& result = ev->Get()->Result;
+        if (req->Kind == EKind::DescribeDatabase) {
+            if (!result.IsSuccess() && MaybeRetry(*req, result)) {
+                return;
+            }
+            if (result.IsSuccess() && result.GetEntry().Version) {
+                Result->Version = *result.GetEntry().Version;
+            } else {
+                YDB_LOG_INFO("Source database version unavailable, walking",
+                    {"database", req->SrcPath},
+                    {"status", StatusString(result)});
+            }
+            if (!Request.WalkDue && Result->Version && Result->Version == Request.KnownVersion) {
+                // Nothing visible changed in the source database since the last walk.
+                Result->Walked = false;
+                YDB_LOG_DEBUG("Schema round skipped the walk",
+                    {"roundId", RoundId},
+                    {"version", *Result->Version});
+                Send(Parent, Result.Release());
+                return PassAway();
+            }
+            return StartWalk();
+        }
         if (req->Kind == EKind::DescribeRoot) {
             if (!result.IsSuccess()) {
                 if (MaybeRetry(*req, result)) {
@@ -136,8 +162,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 return Fail(TStringBuilder() << "Cannot describe root " << req->SrcPath << ": " << StatusString(result));
             }
             switch (result.GetEntry().Type) {
-            case NYdb::NScheme::ESchemeEntryType::Directory:
             case NYdb::NScheme::ESchemeEntryType::SubDomain:
+                if (req->SrcPath != CanonizePath(Request.SourceDatabase)) {
+                    // Another database has a counter of its own.
+                    Result->VersionCoversScope = false;
+                }
+                [[fallthrough]];
+            case NYdb::NScheme::ESchemeEntryType::Directory:
                 ListDirectory(req->SrcPath);
                 return MaybeDone();
             default:
@@ -264,6 +295,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         if (it == Inflight.end()) {
             return;
         }
+        if (it->second.Kind == EKind::DescribeDatabase) {
+            // The version is an optimisation: a source that does not answer it is walked.
+            YDB_LOG_INFO("Source database version timed out, walking",
+                {"database", it->second.SrcPath});
+            Inflight.erase(it);
+            return StartWalk();
+        }
         Fail(TStringBuilder() << "Request timeout: " << it->second.SrcPath);
     }
 
@@ -345,6 +383,18 @@ public:
         if (!Request.Paths.empty()) {
             return Fail("Path-scoped rounds are not supported yet");
         }
+        if (Request.SourceDatabase) {
+            // Read before the walk: a change made during the walk moves the version past this value.
+            return SendRequest(TRequest{.Kind = EKind::DescribeDatabase, .SrcPath = CanonizePath(Request.SourceDatabase)});
+        }
+        StartWalk();
+    }
+
+    void StartWalk() {
+        const auto database = CanonizePath(Request.SourceDatabase);
+        Result->VersionCoversScope = !Request.SourceDatabase.empty() && AllOf(Roots, [&](const auto& root) {
+            return root.first == database || root.first.StartsWith(database + "/");
+        });
         if (Roots.empty()) {
             return MaybeDone();
         }

@@ -371,6 +371,8 @@ struct TEvPrivate {
         std::optional<ui64> Version;
         bool Walked = true;
         bool RootNotDirectory = false;
+        // Whether the source database's version moves for every change in the walked scope.
+        bool VersionCoversScope = false;
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);

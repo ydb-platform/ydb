@@ -119,6 +119,25 @@ class TReplication::TImpl: public TLagProvider {
         return TDuration::Seconds(Max<ui32>(1, AppData()->ReplicationConfig.GetSchemaSyncPollIntervalSeconds()));
     }
 
+    // The version alone may skip the walk only when nothing waits for a round's decision.
+    bool IsWalkDue(TInstant now) const {
+        if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaRoundRequested || !HeldTargets.empty()
+            || VersionCoversScope != true)
+        {
+            return true;
+        }
+        const auto walkInterval = TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncWalkIntervalSeconds());
+        if (SchemaSync.LastWalkTime > now || now >= SchemaSync.LastWalkTime + walkInterval) {
+            return true;
+        }
+        for (const auto& [_, object] : SchemaSync.Objects) {
+            if (object.State != ESchemaObjectState::Active || object.MissingCount) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void ProgressSchemaSync(const TActorContext& ctx) {
         if (SchemaPoller || !YdbProxy || DesiredState == EState::Done) {
             return;
@@ -146,6 +165,8 @@ class TReplication::TImpl: public TLagProvider {
             }
         }
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
+        request.KnownVersion = SchemaSync.Version;
+        request.WalkDue = IsWalkDue(now);
 
         SchemaRoundRequested = false;
         SchemaPollerRevision = CredentialsRevision;
@@ -448,6 +469,8 @@ private:
     THashMap<ui64, TTarget> Targets;
     THashSet<ui64> PendingAlterTargets;
     THashSet<ui64> LateTargets;
+    std::optional<bool> VersionCoversScope; // known after a walk
+
     struct THold {
         TString Error;
         ui64 RoundId = 0;
@@ -757,6 +780,10 @@ void TReplication::RequestSchemaRound() {
 
 void TReplication::OnSchemaRoundTimer() {
     Impl->SchemaRoundScheduled = false;
+}
+
+void TReplication::SetVersionCoversScope(bool value) {
+    Impl->VersionCoversScope = value;
 }
 
 void TReplication::MarkLateTarget(ui64 id) {

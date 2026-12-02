@@ -70,7 +70,11 @@ public:
             return true;
         }
 
-        ApplyRound(db, result, state, ctx);
+        if (result.Walked) {
+            Replication->SetVersionCoversScope(result.VersionCoversScope);
+            ApplyRound(db, result, state, ctx);
+            state.NotReplicated = result.NotReplicated;
+        }
 
         state.RoundIssue.clear();
         state.LastRoundTime = now;
@@ -80,7 +84,6 @@ public:
         if (result.Version) {
             state.Version = result.Version;
         }
-        state.NotReplicated = result.NotReplicated;
         state.InitialRoundDone = true;
         PersistSchemaSyncState(db, rid, state);
 

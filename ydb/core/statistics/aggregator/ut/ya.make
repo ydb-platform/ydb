@@ -1,10 +1,5 @@
 UNITTEST_FOR(ydb/core/statistics/aggregator)
 
-# Avoid DWARF32 relocation overflow when linking this test executable.
-IF (OS_LINUX)
-    LDFLAGS(-Wl,--strip-debug)
-ENDIF()
-
 FORK_SUBTESTS()
 
 SPLIT_FACTOR(60)

@@ -4,11 +4,11 @@ SRCS(
     sql_identifier.cpp
 )
 
-PEERDIR(
-    yql/essentials/ast
-)
-
 END()
+
+RECURSE(
+    yql
+)
 
 RECURSE_FOR_TESTS(
     ut

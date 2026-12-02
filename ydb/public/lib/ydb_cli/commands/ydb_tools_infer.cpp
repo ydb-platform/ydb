@@ -109,7 +109,7 @@ namespace {
     void PrintStringQuotedIfNeeded(TStringBuilder& builder, const TString& str) {
         for (size_t i = 0; i < str.size(); ++i) {
             if (!((str[i] >= '0' && str[i] <= '9' && i > 0) || (str[i] >= 'a' && str[i] <= 'z') || (str[i] >= 'A' && str[i] <= 'Z') || str[i] == '_')) {
-                builder << NKikimr::QuoteYqlIdentifier(str);
+                builder << NKikimr::QuoteYqlIdentifierEscapeC(str);
                 return;
             }
         }
@@ -343,7 +343,7 @@ int TCommandToolsInferCsv::Run(TConfig& config) {
         }
         query << ',' << Endl;
     }
-    query << "    PRIMARY KEY (" << NKikimr::QuoteYqlIdentifier(firstColumnName) << ") -- First column is chosen. Probably need to change this." << Endl;
+    query << "    PRIMARY KEY (" << NKikimr::QuoteYqlIdentifierEscapeC(firstColumnName) << ") -- First column is chosen. Probably need to change this." << Endl;
     query <<
 R"()
 WITH (

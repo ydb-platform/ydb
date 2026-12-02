@@ -21,7 +21,7 @@ PEERDIR(
     ydb/library/actors/core
     ydb/library/aclib
     ydb/library/services
-    ydb/library/sql_identifier
+    ydb/library/sql_identifier/yql
     ydb/public/api/protos
     ydb/public/sdk/cpp/src/client/resources
     ydb/services/metadata/request

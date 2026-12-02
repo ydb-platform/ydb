@@ -3,7 +3,7 @@
 
 #include "metadata_subscription/udf_module.h"
 
-#include <ydb/library/sql_identifier/sql_identifier.h>
+#include <ydb/library/sql_identifier/yql/sql_identifier.h>
 #include <ydb/services/metadata/manager/ydb_value_operator.h>
 
 #include <google/protobuf/any.pb.h>

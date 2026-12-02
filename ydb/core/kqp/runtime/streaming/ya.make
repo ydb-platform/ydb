@@ -12,7 +12,7 @@ PEERDIR(
     ydb/library/actors/helpers
     ydb/library/mkql_proto
     ydb/library/query_actor
-    ydb/library/sql_identifier
+    ydb/library/sql_identifier/yql
     ydb/library/yverify_stream
     ydb/public/sdk/cpp/src/client/params
     ydb/public/sdk/cpp/src/client/proto

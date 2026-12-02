@@ -7,7 +7,7 @@
 #include <ydb/library/actors/helpers/future_callback.h>
 #include <ydb/library/mkql_proto/mkql_proto.h>
 #include <ydb/library/query_actor/query_actor.h>
-#include <ydb/library/sql_identifier/sql_identifier.h>
+#include <ydb/library/sql_identifier/yql/sql_identifier.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/params/params.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>

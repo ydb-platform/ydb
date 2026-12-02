@@ -1,4 +1,5 @@
 #include <ydb/library/sql_identifier/sql_identifier.h>
+#include <ydb/library/sql_identifier/yql/sql_identifier.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/stream/str.h>
@@ -35,12 +36,10 @@ void CheckSingleIdentifier(NSQLTranslation::ILexer& lexer, const TString& quoted
     UNIT_ASSERT_VALUES_EQUAL(names, expected);
 }
 
-void CheckRoundTrip(NSQLTranslation::ILexer& lexer, TStringBuf name) {
-    const TString quoted = QuoteYqlIdentifier(name);
-    CheckSingleIdentifier(lexer, quoted);
+void CheckYqlDecoding(TStringBuf quoted, TStringBuf name) {
     TString decoded;
     TStringOutput out(decoded);
-    const auto atom = TStringBuf(quoted).SubStr(1);
+    const auto atom = quoted.SubStr(1);
     size_t consumed = 0;
     const auto status = NYql::UnescapeArbitraryAtom(atom, '`', &out, &consumed);
     UNIT_ASSERT_C(status == NYql::EUnescapeResult::OK, NYql::UnescapeResultToString(status) << " for " << EscapeC(name));
@@ -48,33 +47,51 @@ void CheckRoundTrip(NSQLTranslation::ILexer& lexer, TStringBuf name) {
     UNIT_ASSERT_VALUES_EQUAL_C(decoded, name, EscapeC(name));
 }
 
+void CheckRoundTrip(NSQLTranslation::ILexer& lexer, TStringBuf name) {
+    const TString quoted = QuoteYqlIdentifier(name);
+    CheckSingleIdentifier(lexer, quoted);
+    CheckYqlDecoding(quoted, name);
+
+    const TString legacy = QuoteYqlIdentifierEscapeC(name);
+    CheckSingleIdentifier(lexer, legacy);
+    UNIT_ASSERT_VALUES_EQUAL_C(UnescapeC(TStringBuf(legacy).SubStr(1, legacy.size() - 2)), name, EscapeC(name));
+
+    // EscapeC can emit one-digit octal escapes for bytes 0 through 7. YQL requires three octal digits.
+    if (name.find_first_of(TStringBuf("\0\1\2\3\4\5\6\7", 8)) == TStringBuf::npos) {
+        CheckYqlDecoding(legacy, name);
+    }
+}
+
 Y_UNIT_TEST_SUITE(SqlIdentifier) {
     Y_UNIT_TEST(ExactSpelling) {
         const struct {
             TStringBuf Name;
-            TStringBuf Expected;
+            TStringBuf Yql;
+            TStringBuf Legacy;
         } cases[] = {
-            { "", "``" },
-            { "select", "`select`" },
-            { "a`b", "`a``b`" },
-            { "\\`", R"(`\\```)" },
-            { "\"\\\r\n\t", R"(`\"\\\r\n\t`)" },
-            { TStringBuf("\0", 1), R"(`\x00`)" },
-            { TStringBuf("\0007", 2), R"(`\x007`)" },
-            { "\x01z", R"(`\x01z`)" },
-            { "\a\b\v\f", R"(`\a\b\v\f`)" },
-            { "\033A", R"(`\x1BA`)" },
-            { "??", "`??`" },
-            { "/Root/bench`mark\\imdb/aka_name", R"(`/Root/bench``mark\\imdb/aka_name`)" },
-            { "/Remote/a`b\\c", R"(`/Remote/a``b\\c`)" },
-            { "index with spaces\\`\x01z", R"(`index with spaces\\``\x01z`)" },
-            { "é", R"(`\u00E9`)" },
-            { "😀", R"(`\U0001F600`)" },
-            { "\xFF", R"(`\xFF`)" },
+            { "", "``", "``" },
+            { "select", "`select`", "`select`" },
+            { "a`b", "`a``b`", "`a\\`b`" },
+            { "\\`", R"(`\\```)", R"(`\\\``)" },
+            { "\"\\\r\n\t", R"(`\"\\\r\n\t`)", R"(`\"\\\r\n\t`)" },
+            { TStringBuf("\0", 1), R"(`\x00`)", R"(`\0`)" },
+            { TStringBuf("\0007", 2), R"(`\x007`)", R"(`\0007`)" },
+            { "\x01z", R"(`\x01z`)", R"(`\1z`)" },
+            { R"(\1\7)", R"(`\\1\\7`)", R"(`\\1\\7`)" },
+            { "\a\b\v\f", R"(`\a\b\v\f`)", R"(`\7\x08\x0B\x0C`)" },
+            { "\033A", R"(`\x1BA`)", R"(`\033A`)" },
+            { "??", "`??`", R"(`\x3F?`)" },
+            { "/Root/bench`mark\\imdb/aka_name", R"(`/Root/bench``mark\\imdb/aka_name`)", R"(`/Root/bench\`mark\\imdb/aka_name`)" },
+            { "/Remote/a`b\\c", R"(`/Remote/a``b\\c`)", R"(`/Remote/a\`b\\c`)" },
+            { "index with spaces\\`\x01z", R"(`index with spaces\\``\x01z`)", R"(`index with spaces\\\`\1z`)" },
+            { "é", R"(`\u00E9`)", R"(`\xC3\xA9`)" },
+            { "😀", R"(`\U0001F600`)", R"(`\xF0\x9F\x98\x80`)" },
+            { "\xFF", R"(`\xFF`)", R"(`\xFF`)" },
         };
 
         for (const auto& item : cases) {
-            UNIT_ASSERT_VALUES_EQUAL_C(QuoteYqlIdentifier(item.Name), item.Expected, EscapeC(item.Name));
+            UNIT_ASSERT_VALUES_EQUAL_C(QuoteYqlIdentifier(item.Name), item.Yql, EscapeC(item.Name));
+            UNIT_ASSERT_VALUES_EQUAL_C(QuoteYqlIdentifierEscapeC(item.Name), item.Legacy, EscapeC(item.Name));
         }
     }
 

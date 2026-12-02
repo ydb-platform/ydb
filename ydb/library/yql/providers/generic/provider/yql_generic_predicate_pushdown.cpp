@@ -2,7 +2,7 @@
 
 #include <ydb/core/fq/libs/common/util.h>
 
-#include <ydb/library/sql_identifier/sql_identifier.h>
+#include <ydb/library/sql_identifier/yql/sql_identifier.h>
 #include <ydb/library/yql/providers/common/pushdown/collection.h>
 #include <ydb/library/yql/providers/generic/connector/api/service/protos/connector.pb.h>
 

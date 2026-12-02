@@ -83,26 +83,26 @@ TString TSelectBuilder::Build(
                     } else {
                         res << ",";
                     }
-                    res << QuoteYqlIdentifier(columnName);
+                    res << QuoteYqlIdentifierEscapeC(columnName);
                 }
                 res << "))";
             } else {
                 Y_ABORT_UNLESS(agg.ColumnName);
-                res << QuoteYqlIdentifier(*agg.ColumnName);
+                res << QuoteYqlIdentifierEscapeC(*agg.ColumnName);
             }
             res << "," << "$f" << *agg.UdafFactory << "(" << agg.Params << "))";
         } else {
             Y_ABORT_UNLESS(agg.AggName);
             res << *agg.AggName;
             if (agg.ColumnName) {
-                res << "(" << QuoteYqlIdentifier(*agg.ColumnName) << ")";
+                res << "(" << QuoteYqlIdentifierEscapeC(*agg.ColumnName) << ")";
             } else {
                 res << "(*)";
             }
         }
     }
 
-    res << " FROM " << QuoteYqlIdentifier(table);
+    res << " FROM " << QuoteYqlIdentifierEscapeC(table);
     if (tabletId) {
         res << " WITH TabletId = '" << *tabletId << "'";
     } else if (sampleRate < 1.0) {

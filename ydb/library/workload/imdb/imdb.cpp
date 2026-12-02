@@ -47,7 +47,7 @@ TVector<TString> TImdbWorkloadGenerator::GetAnalyzeQueries() const {
     const auto tables = GetTablesJson();
     for (const auto& table: tables["tables"].GetArray()) {
         const auto path = Params.GetFullTableName(table["name"].GetString().c_str());
-        queries.emplace_back(TStringBuilder() << "ANALYZE " << NKikimr::QuoteYqlIdentifier(path) << ';');
+        queries.emplace_back(TStringBuilder() << "ANALYZE " << NKikimr::QuoteYqlIdentifierEscapeC(path) << ';');
     }
     return queries;
 }

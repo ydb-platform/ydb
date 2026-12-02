@@ -1,10 +1,5 @@
 UNITTEST()
 
-# Avoid DWARF32 relocation overflow when linking this test executable.
-IF (OS_LINUX)
-    LDFLAGS(-Wl,--strip-debug)
-ENDIF()
-
 SIZE(MEDIUM)
 YQL_LAST_ABI_VERSION()
 

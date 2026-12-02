@@ -25,7 +25,7 @@ PEERDIR(
     ydb/core/tx/sequenceproxy
     ydb/core/ydb_convert
     ydb/library/formats/arrow/protos
-    ydb/library/sql_identifier
+    ydb/library/sql_identifier/yql
     ydb/library/yql/providers/pq/proto
     ydb/public/api/protos
     ydb/public/lib/json_value

@@ -7,7 +7,7 @@ SRCS(
 
 PEERDIR(
     contrib/libs/apache/arrow
-    ydb/library/sql_identifier
+    ydb/library/sql_identifier/yql
     ydb/library/yql/providers/native
     ydb/library/yql/providers/ydb_external/common
     ydb/library/yql/providers/ydb_external/proto

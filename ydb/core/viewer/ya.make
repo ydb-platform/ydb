@@ -98,7 +98,9 @@ SRCS(
     viewer_request.h
     viewer_storage.h
     viewer_storage_nbs.h
+    viewer_storage_stats.cpp
     viewer_storage_stats.h
+    viewer_storage_stats_scheduler.cpp
     viewer_storage_usage.h
     viewer_sysinfo.h
     viewer_tabletcounters.h

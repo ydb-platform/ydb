@@ -159,6 +159,7 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         Become(&TThis::StateWork);
+        StorageStatsScheduler = Register(CreateStorageStatsScheduler());
         NActors::TMon* mon = AppData(ctx)->Mon;
         if (mon) {
             TVector<TString> databaseAllowedSIDs;
@@ -926,6 +927,7 @@ private:
     }
 
     void PassAway() override {
+        Send(StorageStatsScheduler, new TEvents::TEvPoisonPill);
         EndPoolRefresh();
         for (const auto& [tabletId, pipe] : TabletPipes) {
             NTabletPipe::CloseClient(SelfId(), pipe);

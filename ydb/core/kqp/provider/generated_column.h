@@ -50,7 +50,8 @@ TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& column
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
 
 // Compiles an assembled DEFAULT query into one empty-row lambda per column, in columnNames order.
-TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> columnNames, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
+TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> expressions,
+    TConstArrayRef<TString> columnNames, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
+    const IModuleResolver::TPtr& moduleResolver);
 
 }   // namespace NYql

@@ -112,7 +112,9 @@ Those confirmations may include handoffs. They do not wait for PB-to-DDisk
 flush. On hedging or insufficient indirect results, the executor issues
 additional **direct** writes, first to eligible handoffs and then, when
 needed, to desired hosts. Requested/completed/failed masks prevent counting
-one destination twice. The request timeout bounds the client operation.
+one destination twice. The request timeout bounds the client operation. It
+also stops the wait for writes still in flight: those hosts are not erased by
+address, and the restore barrier finishes the record.
 
 Late responses still matter after the client reply, even when the quorum was
 never reached. A success while the record is still in the dirty map confirms

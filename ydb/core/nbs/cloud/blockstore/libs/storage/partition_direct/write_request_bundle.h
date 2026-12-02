@@ -52,6 +52,8 @@ public:
     void NotifyBelated(
         THostMask hostsWithSuccessfulWrites,
         THostMask hostsWithAllWritesAnswered);
+    // Reports hosts whose writes are still in flight at the request timeout.
+    void NotifyAbandoned(THostMask hosts);
 
     // Respond via Promise to FastPathService.
     void SendFinalReply(TWriteBlocksLocalResponse response);
@@ -88,6 +90,10 @@ struct IWriteClient
         std::shared_ptr<TWriteRequestBundle> bundle,
         THostMask hostsWithSuccessfulWrites,
         THostMask hostsWithAllWritesAnswered) = 0;
+
+    virtual void OnWritesAbandoned(
+        std::shared_ptr<TWriteRequestBundle> bundle,
+        THostMask hosts) = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

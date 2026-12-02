@@ -514,6 +514,27 @@ void TVChunk::OnBelatedWriteBlocksResponse(
     ScheduleCleaningUp();
 }
 
+void TVChunk::OnWritesAbandoned(
+    std::shared_ptr<TWriteRequestBundle> bundle,
+    THostMask hosts)
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    LOG_WARN(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s OnWritesAbandoned %s. Range %s",
+        LogTitle.GetWithTime().c_str(),
+        hosts.Print().c_str(),
+        bundle->GetVChunkRange().Print().c_str());
+
+    BlocksDirtyMap->AbandonWrites(bundle->GetPBufferKey(), hosts);
+
+    DoErase(false /* force */);
+    MaybeStartPersist();
+    ScheduleCleaningUp();
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 std::optional<TBlockRange16> TVChunk::GetFreshRange(THostIndex host) const

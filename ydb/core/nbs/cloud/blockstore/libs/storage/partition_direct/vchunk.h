@@ -122,6 +122,9 @@ public:
         std::shared_ptr<TWriteRequestBundle> bundle,
         THostMask hostsWithSuccessfulWrites,
         THostMask hostsWithAllWritesAnswered) override;
+    void OnWritesAbandoned(
+        std::shared_ptr<TWriteRequestBundle> bundle,
+        THostMask hosts) override;
 
     // IRangeSyncClient implementation
     [[nodiscard]] std::optional<TBlockRange16> GetFreshRange(

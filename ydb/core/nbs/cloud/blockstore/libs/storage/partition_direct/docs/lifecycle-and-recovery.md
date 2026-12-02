@@ -131,7 +131,10 @@ Explicit erase batches target the PB positions that confirmed the write,
 including handoffs, after every write to that PB has answered. They are
 separate requests to each PB. Failed erases are eligible for retry. An erase of
 a missing key answers `OK`, so it cannot prove that a write which failed or
-never answered will not land later. A disabled host does not answer erases.
+never answered will not land later. A write still in flight at the request
+timeout is no longer waited for and is treated the same way; a later answer
+while the record is tracked resumes the address erase. A disabled host does
+not answer erases.
 The restore barrier of the vChunk finishes a flushed or discarded record
 whose only unerased copies are on disabled hosts or on hosts that never
 confirmed the write:

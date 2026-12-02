@@ -11,20 +11,20 @@
 
 namespace NKikimr::NDataShard {
 
-constexpr ui32 HnswSnapshotFormatVersion = 1;
+    constexpr ui32 HnswSnapshotFormatVersion = 1;
 
-struct THnswJournalSnapshot {
-    struct TChange {
-        TString Key;
-        TRowVersion Version;
-        std::optional<TString> Vector;
+    struct THnswJournalSnapshot {
+        struct TChange {
+            TString Key;
+            TRowVersion Version;
+            std::optional<TString> Vector;
+        };
+
+        std::shared_ptr<void> Reservation;
+        std::vector<TChange> Changes;
+
+        void Save(std::ostream& output) const;
+        static std::shared_ptr<THnswJournalSnapshot> Load(std::istream& input, ui64 maxBytes);
     };
-
-    std::shared_ptr<void> Reservation;
-    std::vector<TChange> Changes;
-
-    void Save(std::ostream& output) const;
-    static std::shared_ptr<THnswJournalSnapshot> Load(std::istream& input, ui64 maxBytes);
-};
 
 } // namespace NKikimr::NDataShard

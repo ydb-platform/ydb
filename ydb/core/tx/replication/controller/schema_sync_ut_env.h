@@ -19,9 +19,44 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <atomic>
+#include <memory>
 #include <optional>
 
 namespace NKikimr::NReplication::NController {
+
+// Forwards everything to the replication service; holds TEvStopWorker while closed.
+class TServiceGate: public TActor<TServiceGate> {
+public:
+    static constexpr ui64 ReleaseTag = 0x6a7e;
+
+    TServiceGate(const TActorId& service, std::shared_ptr<std::atomic<bool>> closed)
+        : TActor(&TThis::StateWork)
+        , Service(service)
+        , Closed(std::move(closed))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
+            for (auto& held : Held) {
+                TActivationContext::Forward(held, Service);
+            }
+            Held.clear();
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvService::EvStopWorker && Closed->load()) {
+            Held.push_back(ev);
+            return;
+        }
+        TActivationContext::Forward(ev, Service);
+    }
+
+private:
+    const TActorId Service;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    TVector<TAutoPtr<IEventHandle>> Held;
+};
 
 // Two clusters; replication /Root/src -> /Root/dst created by ModifyScheme with SchemaSync in the config.
 class TSchemaSyncEnv {
@@ -55,7 +90,8 @@ public:
         auto& runtime = Destination.GetRuntime();
         runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(1);
         const auto service = runtime.Register(CreateReplicationService());
-        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
+        ServiceGate = runtime.Register(new TServiceGate(service, StopWorkerHeld));
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), ServiceGate);
         CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : Source.GetEndpoint());
         ControllerId = Destination.GetDescription(ReplicationPath)
             .GetPathDescription().GetReplicationDescription().GetControllerId();
@@ -199,6 +235,14 @@ public:
         ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelDropStream());
     }
 
+    void HoldStopWorker(bool hold) {
+        StopWorkerHeld->store(hold);
+        if (!hold) {
+            Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(),
+                new TEvents::TEvWakeup(TServiceGate::ReleaseTag)));
+        }
+    }
+
     // Runs a MiniKQL program against the controller's local database.
     NKikimrMiniKQL::TResult LocalQuery(const TString& program) {
         NKikimrMiniKQL::TResult result;
@@ -255,6 +299,8 @@ public:
     ui64 ControllerId = 0;
     TPathId ReplicationPathId;
     ui64 NextTxId = 281474976716000;
+    std::shared_ptr<std::atomic<bool>> StopWorkerHeld = std::make_shared<std::atomic<bool>>(false);
+    TActorId ServiceGate;
 };
 
 }

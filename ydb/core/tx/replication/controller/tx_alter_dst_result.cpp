@@ -80,7 +80,9 @@ public:
                 {"rid", rid},
                 {"tid", tid});
 
-            if (!removing && Replication->CheckAlterDone()) {
+            // A deferred schema-sync alter completes only through TTxResumeDeferredAlter.
+            const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid);
+            if (!removing && !deferred && Replication->CheckAlterDone()) {
                 YDB_LOG_NOTICE_CTX(ctx, "Replication altered",
                     {"rid", rid},
                     {"state", Replication->GetDesiredState()});

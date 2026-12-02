@@ -24,6 +24,16 @@ bool DstExists(TSchemaSyncEnv& env, const TString& path) {
     return env.Destination.GetDescription(path).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
 }
 
+bool IsDropping(TSchemaSyncEnv& env) {
+    const auto desc = env.Describe();
+    for (const auto& object : desc.GetSchemaSync().GetObjects()) {
+        if (object.GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_DROPPING) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // DONE arrives while a source drop is removing t: its source stream drop waits for permission.
 void DoneDuringRemoval(bool keep, bool reboot) {
     TVector<TString> setup = {CreateT};
@@ -35,15 +45,7 @@ void DoneDuringRemoval(bool keep, bool reboot) {
 
     env.SetDropStreamLimit(0);
     env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
-    env.WaitFor([&] {
-        const auto desc = env.Describe();
-        for (const auto& object : desc.GetSchemaSync().GetObjects()) {
-            if (object.GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_DROPPING) {
-                return true;
-            }
-        }
-        return false;
-    }, "drop path started");
+    env.WaitFor([&] { return IsDropping(env); }, "drop path started");
 
     SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
     if (reboot) {
@@ -147,6 +149,37 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
 
     Y_UNIT_TEST(DeferredDoneCompletesWhenLastTargetRemovedAcrossReboot) {
         DoneDuringRemoval(false, true);
+    }
+
+    // A target altered while DONE is deferred must not complete DONE past the removal.
+    Y_UNIT_TEST(DoneWaitsForRemovalWhileAnotherTargetIsAltered) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(),
+            {CreateT, "CREATE TABLE `/Root/src/keep` (key Uint32, value Utf8, PRIMARY KEY (key));"});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/keep` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/keep") == R"([[[1u];["a"]]])"; }, "keep replicated");
+
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.WaitFor([&] { return IsDropping(env); }, "drop path started");
+
+        // PAUSE puts keep into Alter; its worker stop is held, so keep stays there.
+        env.HoldStopWorker(true);
+        SetState(env, "STATE = 'PAUSED'");
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        Sleep(TDuration::Seconds(2));
+        env.HoldStopWorker(false);
+        Sleep(TDuration::Seconds(3));
+        UNIT_ASSERT_C(!env.Describe().GetState().HasDone(), env.Describe().ShortDebugString());
+
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] { return !DstExists(env, "/Root/dst/t"); }, "destination of the dropped table dropped");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        UNIT_ASSERT(DstExists(env, "/Root/dst/keep"));
     }
 
     Y_UNIT_TEST(CredentialsChangeRestartsPoller) {

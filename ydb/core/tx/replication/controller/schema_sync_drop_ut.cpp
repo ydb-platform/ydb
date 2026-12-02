@@ -106,8 +106,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
         WaitReplicated(env, R"([[[1u];["a"]]])");
-        auto& config = env.Destination.GetRuntime().GetAppData().ReplicationConfig;
-        config.SetSchemaSyncPollIntervalSeconds(3600);
+        // Rounds slow enough that the old incarnation cannot see the drop twice before the restart.
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(5);
 
         // The state a restart leaves when CreateTable committed but its result was not persisted.
         const auto desc = env.Describe();
@@ -135,13 +135,12 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         env.RebootController();
 
         env.WaitFor([&] { return !DstExists(env, "/Root/dst/t"); }, "destination of the failed resumed create dropped");
-        config.SetSchemaSyncPollIntervalSeconds(1);
-        env.RebootController(); // the next round was scheduled with the long interval
+        NKikimrReplication::TEvDescribeReplicationResult last;
         env.WaitFor([&] {
-            const auto desc = env.Describe();
-            return desc.TargetsSize() == 0 && desc.GetSchemaSync().GetObjectCount() == 0;
+            last = env.Describe();
+            return last.TargetsSize() == 0 && last.GetSchemaSync().GetObjectCount() == 0;
         }, "target and catalog row gone");
-        UNIT_ASSERT_C(!env.Describe().GetState().HasError(), env.Describe().ShortDebugString());
+        UNIT_ASSERT_C(!last.GetState().HasError(), last.ShortDebugString());
     }
 
     Y_UNIT_TEST(ChangefeedDroppedByHandIsAnError) {

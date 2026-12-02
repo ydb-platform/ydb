@@ -185,6 +185,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             } else if (MaybeRetry(*req, result)) {
                 return;
             }
+        } else if (result.GetEntry().Type != NYdb::NScheme::ESchemeEntryType::Table) {
+            // Another kind of object took the path: the table is gone.
+            gone = true;
         }
         YDB_LOG_DEBUG("Known table checked",
             {"path", req->SrcPath},

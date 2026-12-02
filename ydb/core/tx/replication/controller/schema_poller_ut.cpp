@@ -492,6 +492,19 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(!FindAbsent(*result, "/Root/app/old").Gone);
     }
 
+    Y_UNIT_TEST(KnownTablePathTakenByAnotherKindIsGone) {
+        for (const auto type : {EType::Directory, EType::ColumnTable, EType::Topic}) {
+            TFixture f;
+            f.State->Paths["/Root/app/old"] = type;
+            f.State->Dirs["/Root/app"] = {Entry("old", type)};
+            f.State->Dirs["/Root/app/old"] = {};
+
+            auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_C(FindAbsent(*result, "/Root/app/old").Gone, static_cast<int>(type));
+        }
+    }
+
     Y_UNIT_TEST(TransientDescribeErrorIsNotGone) {
         {
             TFixture f;

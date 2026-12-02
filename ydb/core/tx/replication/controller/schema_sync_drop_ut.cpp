@@ -189,6 +189,20 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t"), R"([[[1u];["a"]]])");
     }
 
+    Y_UNIT_TEST(DirectoryAtTablePathDropsDestination) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
+        WaitReplicated(env, R"([[[1u];["a"]]])");
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root/src", "t"), NMsgBusProxy::MSTATUS_OK);
+        });
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && !DstExists(env, "/Root/dst/t"); }, "target removed");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasStandBy(), desc.ShortDebugString());
+    }
+
     Y_UNIT_TEST(DropAfterSchemaChangeKeepsControllerBootable) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");

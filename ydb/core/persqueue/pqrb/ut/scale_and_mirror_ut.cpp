@@ -477,6 +477,7 @@ Y_UNIT_TEST(ReplicationConfigRaisesMaximumBeforePendingSplit) {
     auto blockedRequest = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
     auto* blockedConfig = blockedRequest->Record.MutableTabletConfig();
     blockedConfig->SetVersion(0);
+    blockedConfig->MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
     blockedConfig->AddPartitions()->SetPartitionId(1);
     ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, blockedRequest.Release());
     DispatchFor(tc);

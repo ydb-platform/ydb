@@ -887,17 +887,17 @@ void TReadSessionActor::RegisterSession(const TActorId& pipe, const TString& top
 void TReadSessionActor::RegisterSessions(const TActorContext& ctx) {
     InitDone = true;
 
+    YDB_LOG_INFO_CTX(ctx, "Read session initialized",
+        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        {"database", Database},
+        {"ipaddress", PeerName},
+        {"consumerName", ClientPath},
+        {"nodeId", ctx.SelfID.NodeId()});
+
     for (auto& t : Topics) {
         auto& topic = t.first;
         RegisterSession(t.second->PipeClient, topic, ctx);
         NumPartitionsFromTopic[topic] = 0;
-
-        YDB_LOG_INFO_CTX(ctx, "Read session initialized",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX},
-            {"accountName", t.second->FullConverter->GetAccount()},
-            {"database", Database},
-            {"topicPath", t.second->FullConverter->GetPrimaryPath()},
-            {"nodeId", ctx.SelfID.NodeId()});
     }
 }
 

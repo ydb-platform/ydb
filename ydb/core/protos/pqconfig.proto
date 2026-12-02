@@ -243,7 +243,7 @@ message TPQConfig {
     }
     optional TCdcAttributes CdcAttributes = 64;
     repeated string ClientIdsAllowCommitWhenTopicMutateDisabled = 65;
-    repeated string BadBalancers = 67;
+    repeated string GoodBalancers = 67;
 }
 
 message TChannelProfile {

@@ -6,6 +6,7 @@
 
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/library/persqueue/topic_parser/counters.h>
+#include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
 #include <library/cpp/protobuf/util/repeated_field_utils.h>
 #include <library/cpp/random_provider/random_provider.h>
@@ -1253,14 +1254,12 @@ bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& c
         NumPartitionsFromTopic[topic->FullConverter->GetInternalName()] = 0;
     }
 
-    for (const auto& [_, topic] : Topics) {
-        YDB_LOG_INFO_CTX(ctx, "Read session initialized",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX},
-            {"accountName", topic->FullConverter->GetAccount()},
-            {"database", Request->GetDatabaseName().GetOrElse(TString())},
-            {"topicPath", topic->FullConverter->GetPrimaryPath()},
-            {"nodeId", ctx.SelfID.NodeId()});
-    }
+    YDB_LOG_INFO_CTX(ctx, "Read session initialized",
+        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        {"database", Request->GetDatabaseName().GetOrElse(TString())},
+        {"consumerName", ReadWithoutConsumer ? "-" : NPersQueue::ConvertOldConsumerName(ClientId, ctx)},
+        {"ipaddress", PeerName},
+        {"nodeId", ctx.SelfID.NodeId()});
 
     ctx.Schedule(TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()), new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
 

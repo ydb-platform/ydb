@@ -787,8 +787,8 @@ enum ESyncFullStage {
 }
 
 // Legacy takes a fresh Hull snapshot and the scan position from each request.
-// UnorderedData keeps one Hull snapshot and the scan position for the session
-// and also sends phantom flags.
+// UnorderedData scans Hull from one snapshot and also sends phantom flags.
+// If an older requester resumes after idle expiry, its Hull scan starts over.
 enum EFullSyncProtocol {
     Legacy = 1;
     UnorderedData = 2;

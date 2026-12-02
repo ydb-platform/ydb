@@ -41,9 +41,12 @@ namespace NKikimr {
             ui64 Attempt;
             ui64 Cookie;
             TActorId Worker;
+            ui64 LastPageCookie = 0;
+            TSyncState SyncState = {};
         };
 
         // Keep the current scan until its replacement has reserved its incremental tail.
+        // On idle expiry an older requester keeps only its page cookie and SyncLog position.
         std::list<TSession> Sessions;
         THashMap<TActorId, ui32> SessionUsers;
         ui64 LastCookie = 0;
@@ -173,15 +176,15 @@ namespace NKikimr {
             Send(SyncLogActorId, new NSyncLog::TEvSyncLogReserveFullSync(orderNumber, lsn), 0, cookie);
         }
 
-        void StartWorker(const TEventInfo& evInfo, TSession& session, const TSyncState& syncState,
-                THullDsSnap&& snapshot) {
+        void StartWorker(const TEventInfo& evInfo, TSession& session, THullDsSnap&& snapshot) {
+            session.LastPageCookie = evInfo.Record.GetCookie();
             session.Worker = Register(CreateHullSyncFullActorUnorderedDataProtocol(
                     Db->Config,
                     HullCtx,
                     SelfId(),
                     SyncLogActorId,
                     std::move(snapshot),
-                    syncState,
+                    session.SyncState,
                     SelfVDiskId,
                     IFaceMonGroup,
                     FullSyncGroup,
@@ -255,9 +258,20 @@ namespace NKikimr {
                     ReserveFullSync(evInfo, it->Cookie);
                     return;
                 }
-                if (action == NKikimrBlobStorage::FullSyncPage && it->Worker && !evInfo.Event->Get()->IsInitial()) {
-                    Send(evInfo.Event->Forward(it->Worker));
-                    return;
+                if (action == NKikimrBlobStorage::FullSyncPage && !evInfo.Event->Get()->IsInitial()) {
+                    if (it->Worker) {
+                        it->LastPageCookie = evInfo.Record.GetCookie();
+                        Send(evInfo.Event->Forward(it->Worker));
+                        return;
+                    }
+                    if (!it->Attempt && !PendingFullSyncs.contains(it->Cookie) &&
+                            evInfo.Record.GetCookie() == it->LastPageCookie + 1 &&
+                            evInfo.ClientSyncState == it->SyncState) {
+                        // Older jobs can commit a partial scan on error. Replay the entire Hull scan
+                        // at their next cookie and keep their original incremental position.
+                        StartWorker(evInfo, *it, Hull->GetIndexSnapshot());
+                        return;
+                    }
                 }
             }
             RespondWithErroneousStatus(evInfo, {}, NKikimrProto::ERROR);
@@ -275,6 +289,17 @@ namespace NKikimr {
 
         void Handle(TEvents::TEvGone::TPtr& ev) {
             DropSessions([&](const TSession& session) { return session.Worker == ev->Sender; }, false);
+        }
+
+        void Handle(TEvCheckFullSyncIdle::TPtr& ev) {
+            // A continuation already forwarded to the worker takes precedence over its idle timeout.
+            auto it = FindIf(Sessions, [&](const TSession& session) {
+                return session.Worker == ev->Sender && session.LastPageCookie == ev->Cookie;
+            });
+            if (it != Sessions.end()) {
+                Send(it->Worker, new TEvents::TEvPoisonPill);
+                it->Worker = {};
+            }
         }
 
         void DropTransportSessions(const TActorId& transport) {
@@ -385,7 +410,8 @@ namespace NKikimr {
                     DropSessions([&](const TSession& other) {
                         return other.Key == session->Key && other.Cookie != session->Cookie && !IsOffer(other);
                     });
-                    StartWorker(evInfo, *session, pending.SyncState, std::move(pending.Snapshot));
+                    session->SyncState = pending.SyncState;
+                    StartWorker(evInfo, *session, std::move(pending.Snapshot));
                     return;
                 }
             }
@@ -401,6 +427,7 @@ namespace NKikimr {
 
         STRICT_STFUNC(StateFunc,
             hFunc(TEvents::TEvGone, Handle)
+            hFunc(TEvCheckFullSyncIdle, Handle)
             hFunc(TEvents::TEvUndelivered, Handle)
             hFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
             IgnoreFunc(TEvInterconnect::TEvNodeConnected)

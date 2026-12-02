@@ -1,4 +1,5 @@
 #include "schemeshard_impl.h"
+#include "index/index_build_info.h"
 #include "schemeshard_generated_column_utils.h"
 #include "schemeshard__local_index_migration.h"
 #include "schemeshard_svp_migration.h"
@@ -30,10 +31,10 @@
 #include <ydb/core/statistics/service/service.h>
 #include <ydb/core/sys_view/common/path.h>
 #include <ydb/core/sys_view/common/resolver.h>
-#include <ydb/core/sys_view/partition_stats/partition_stats.h>
+#include <ydb/core/sys_view/partition_stats/collector/collector.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
-#include <ydb/core/tablet_flat/bloom_filter_defaults.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/test_tablet/events.h>
 #include <ydb/core/tx/columnshard/bg_tasks/events/events.h>
@@ -235,9 +236,6 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
                 }
             }
 
-            if (indexProto.GetImplementationCase() == NKikimrSchemeOp::TOlapIndexDescription::kMaxIndex) {
-                continue;
-            }
 
             NKikimrSchemeOp::TIndexCreationConfig indexConfig;
             if (!NOlap::ConvertOlapIndexToCreationConfig(indexProto, columnIdToName, indexConfig)) {
@@ -1945,14 +1943,14 @@ bool TSchemeShard::CanCreateSingleSnapshot(const TPathId& tablePathId, TTxId txI
     if (txId == snapshotTxId) {
         status = NKikimrScheme::StatusAlreadyExists;
         errStr = TStringBuilder()
-            << "Snapshot with the same txId already presents for table"
+            << "Snapshot with the same txId already present for table"
             << ", tableId:" << tablePathId
             << ", snapshotTxId: " << txId
             << ", snapshotStepId: " << snapshotStepId;
     } else {
         status = NKikimrScheme::StatusSchemeError;
         errStr = TStringBuilder()
-            << "Snapshot with another txId already presents for table, only one snapshot is allowed for table for now"
+            << "Snapshot with another txId already present for table, only one snapshot is allowed for table for now"
             << ", tableId:" << tablePathId
             << ", txId: " << txId
             << ", snapshotTxId: " << snapshotTxId
@@ -2108,6 +2106,7 @@ TPathElement::EPathState TSchemeShard::CalcPathState(TTxState::ETxType txType, T
     case TTxState::TxAlterUserAttributes:
     case TTxState::TxInitializeBuildIndex:
     case TTxState::TxPrepareIndexValidation:
+    case TTxState::TxPrepareVectorIndex:
     case TTxState::TxFinalizeBuildIndex:
     case TTxState::TxCreateLock:
     case TTxState::TxDropLock:
@@ -2362,7 +2361,7 @@ void TSchemeShard::PersistCdcStream(NIceDb::TNiceDb& db, const TPathId& pathId) 
         NIceDb::TUpdate<Schema::CdcStream::TraceIds>(alterData->TraceIds),
         NIceDb::TUpdate<Schema::CdcStream::Compression>(alterData->Compression),
         NIceDb::TUpdate<Schema::CdcStream::CompressionLevel>(alterData->CompressionLevel),
-        NIceDb::TUpdate<Schema::CdcStream::HeartbeatMode>(alterData->HeartbeatMode)
+        NIceDb::TUpdate<Schema::CdcStream::PartitioningMode>(alterData->PartitioningMode)
     );
 
     db.Table<Schema::CdcStreamAlterData>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
@@ -2394,7 +2393,7 @@ void TSchemeShard::PersistCdcStreamAlterData(NIceDb::TNiceDb& db, const TPathId&
         NIceDb::TUpdate<Schema::CdcStreamAlterData::TraceIds>(alterData->TraceIds),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::Compression>(alterData->Compression),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::CompressionLevel>(alterData->CompressionLevel),
-        NIceDb::TUpdate<Schema::CdcStreamAlterData::HeartbeatMode>(alterData->HeartbeatMode)
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::PartitioningMode>(alterData->PartitioningMode)
     );
 }
 
@@ -5404,6 +5403,13 @@ void TSchemeShard::PersistLongIncrementalRestoreOp(NIceDb::TNiceDb& db, const NK
         .Key(op.GetTxId())
         .Update(
             NIceDb::TUpdate<Schema::IncrementalRestoreOperations::Operation>(data));
+    PersistedIncrementalRestoreOps[op.GetTxId()] = TPathId(
+        op.GetBackupCollectionPathId().GetOwnerId(), op.GetBackupCollectionPathId().GetLocalId());
+}
+
+void TSchemeShard::PersistRemoveLongIncrementalRestoreOp(NIceDb::TNiceDb& db, ui64 operationId) {
+    db.Table<Schema::IncrementalRestoreOperations>().Key(operationId).Delete();
+    PersistedIncrementalRestoreOps.erase(operationId);
 }
 
 TTabletId TSchemeShard::GetGlobalHive() const {
@@ -5964,6 +5970,7 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableBackgroundCompactionServerless = appData->FeatureFlags.GetEnableBackgroundCompactionServerless();
     EnableBorrowedSplitCompaction = appData->FeatureFlags.GetEnableBorrowedSplitCompaction();
     EnableMoveIndex = appData->FeatureFlags.GetEnableMoveIndex();
+    EnableRebuildIndex = appData->FeatureFlags.GetEnableRebuildIndex();
     EnableAlterDatabaseCreateHiveFirst = appData->FeatureFlags.GetEnableAlterDatabaseCreateHiveFirst();
     EnableStatistics = appData->FeatureFlags.GetEnableStatistics();
     EnableWasmCompileController = appData->FeatureFlags.GetEnableWasmCompileController();
@@ -5974,6 +5981,7 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableInitialUniqueIndex = appData->FeatureFlags.GetEnableUniqConstraint();
     EnableAddUniqueIndex = appData->FeatureFlags.GetEnableAddUniqueIndex();
     EnableOnlineAddUniqueIndex = appData->FeatureFlags.GetEnableOnlineAddUniqueIndex();
+    EnableConsistentVectorIndexBuild = appData->FeatureFlags.GetEnableConsistentVectorIndexBuild();
     EnableHnswIndex = appData->FeatureFlags.GetEnableHnswIndex();
     EnableFulltextIndex = appData->FeatureFlags.GetEnableFulltextIndex();
     EnableCompactFulltextIndex = appData->FeatureFlags.GetEnableCompactFulltextIndex();
@@ -5982,6 +5990,7 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableExternalDataSourcesOnServerless = appData->FeatureFlags.GetEnableExternalDataSourcesOnServerless();
     EnableShred = appData->FeatureFlags.GetEnableDataErasure();
     EnableExternalSourceSchemaInference = appData->FeatureFlags.GetEnableExternalSourceSchemaInference();
+    EnableVectorIndexTtl = appData->FeatureFlags.GetEnableVectorIndexTtl();
 
     ConfigureCompactionQueues(appData->CompactionConfig, ctx);
     ConfigureStatsBatching(appData->SchemeShardConfig, ctx);
@@ -6289,16 +6298,19 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvColumnShard::TEvValidateRowConditionResponse, Handle);
         HFuncTraced(TEvIndexBuilder::TEvCreateRequest, Handle);
         HFuncTraced(TEvIndexBuilder::TEvGetRequest, Handle);
+        HFuncTraced(TEvIndexBuilder::TEvCheckHnswBuildGate, Handle);
         HFuncTraced(TEvIndexBuilder::TEvCancelRequest, Handle);
         HFuncTraced(TEvIndexBuilder::TEvForgetRequest, Handle);
         HFuncTraced(TEvIndexBuilder::TEvListRequest, Handle);
         HFuncTraced(TEvDataShard::TEvBuildIndexProgressResponse, Handle);
         HFuncTraced(TEvPrivate::TEvIndexBuildingMakeABill, Handle);
+        HFuncTraced(TEvPrivate::TEvProgressHnswIndexBuild, Handle);
         HFuncTraced(TEvDataShard::TEvSampleKResponse, Handle);
         HFuncTraced(TEvDataShard::TEvReshuffleKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvRecomputeKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvFilterKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvLocalKMeansResponse, Handle);
+        HFuncTraced(TEvDataShard::TEvDeltaKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvPrefixKMeansResponse, Handle);
         HFuncTraced(TEvIndexBuilder::TEvUploadSampleKResponse, Handle);
         HFuncTraced(TEvDataShard::TEvValidateUniqueIndexResponse, Handle);
@@ -8440,6 +8452,8 @@ void FillHnswPostingTableDescription(const TSchemeShard& ss, TPathId tableId,
     // This metadata is derived from the owning index. In particular, a copied
     // posting table must not retain a graph identity from the source table.
     tableDescr->ClearLocalHnswIndex();
+    tableDescr->ClearHnswInitialBuildId();
+    tableDescr->ClearHnswInitialBuildDeadlineUs();
     const auto index = pendingIndex && indexIt->second->AlterData
         ? indexIt->second->AlterData : indexIt->second;
     if (index->Type != NKikimrSchemeOp::EIndexTypeGlobalHnsw || index->IndexKeys.empty()) {
@@ -8460,6 +8474,31 @@ void FillHnswPostingTableDescription(const TSchemeShard& ss, TPathId tableId,
         description->SetSchemaVersion(index->AlterVersion);
         *description->MutableHnswIndexDescription() = *hnsw;
         description->MutableHnswIndexDescription()->SetEmbeddingColumnId(columnId);
+        break;
+    }
+
+    if (!tableDescr->HasLocalHnswIndex() || !AppData()->FeatureFlags.GetEnableHnswIndex()
+            || hnsw->GetSettings().settings().vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT) {
+        return;
+    }
+    const auto& indexPath = ss.PathsById.at(path->ParentPathId);
+    for (const auto& [buildId, build] : ss.IndexBuilds) {
+        if (build->IndexType != NKikimrSchemeOp::EIndexTypeGlobalHnsw
+                || build->State != TIndexBuildInfo::EState::Applying
+                || !build->HnswWaitStartedAt || build->TablePathId != indexPath->ParentPathId) {
+            continue;
+        }
+        const bool replaced = build->SubState == TIndexBuildInfo::ESubState::RebuildReplacing
+            && build->ApplyTxDone && build->IndexName == indexPath->Name;
+        if (build->GetBuildIndexName() != indexPath->Name && !replaced) {
+            continue;
+        }
+        const auto timeout = TDuration::Seconds(AppData()->SchemeShardConfig.GetHnswIndexBuildWaitTimeoutSeconds());
+        const auto deadline = build->HnswWaitStartedAt + timeout;
+        if (timeout && AppData()->TimeProvider->Now() < deadline) {
+            tableDescr->SetHnswInitialBuildId(ui64(buildId));
+            tableDescr->SetHnswInitialBuildDeadlineUs(deadline.MicroSeconds());
+        }
         break;
     }
 }
@@ -8513,6 +8552,7 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
             descr->SetFamily(colInfo.Family);
             descr->SetNotNull(colInfo.NotNull);
             descr->SetSetNotNullInProgress(colInfo.SetNotNullInProgress);
+            descr->SetIsBuildInProgress(colInfo.IsBuildInProgress);
             if (colInfo.DefaultKind == ETableColumnDefaultKind::FromSequence) {
                 descr->SetDefaultFromSequence(colInfo.DefaultValue);
             }
@@ -9116,6 +9156,7 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
     EnableBackgroundCompactionServerless = featureFlags.GetEnableBackgroundCompactionServerless();
     EnableBorrowedSplitCompaction = featureFlags.GetEnableBorrowedSplitCompaction();
     EnableMoveIndex = featureFlags.GetEnableMoveIndex();
+    EnableRebuildIndex = featureFlags.GetEnableRebuildIndex();
     EnableAlterDatabaseCreateHiveFirst = featureFlags.GetEnableAlterDatabaseCreateHiveFirst();
     EnableStatistics = featureFlags.GetEnableStatistics();
     EnableWasmCompileController = featureFlags.GetEnableWasmCompileController();
@@ -9126,6 +9167,7 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
     EnableResourcePoolsOnServerless = featureFlags.GetEnableResourcePoolsOnServerless();
     EnableInitialUniqueIndex = featureFlags.GetEnableUniqConstraint();
     EnableAddUniqueIndex = featureFlags.GetEnableAddUniqueIndex();
+    EnableConsistentVectorIndexBuild = featureFlags.GetEnableConsistentVectorIndexBuild();
     EnableHnswIndex = featureFlags.GetEnableHnswIndex();
     EnableFulltextIndex = featureFlags.GetEnableFulltextIndex();
     EnableCompactFulltextIndex = featureFlags.GetEnableCompactFulltextIndex();
@@ -9133,6 +9175,7 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
     EnableExternalDataSourcesOnServerless = featureFlags.GetEnableExternalDataSourcesOnServerless();
     EnableShred = featureFlags.GetEnableDataErasure();
     EnableExternalSourceSchemaInference = featureFlags.GetEnableExternalSourceSchemaInference();
+    EnableVectorIndexTtl = featureFlags.GetEnableVectorIndexTtl();
 }
 
 void TSchemeShard::ConfigureStatsBatching(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext& ctx) {

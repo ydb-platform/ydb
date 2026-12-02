@@ -3,8 +3,13 @@
 #include <library/cpp/scheme/tests/ut/scheme_ut.pb.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <google/protobuf/descriptor.pb.h>
+#include <google/protobuf/dynamic_message.h>
+
+#include <memory>
+
 Y_UNIT_TEST_SUITE(TSchemeProtoTest) {
-    void DoTestProtobuf(bool fromProto, bool mapAsDict);
+    void DoTestProtobuf(bool fromProto, bool mapAsDict, bool sharedPool = false);
 
     Y_UNIT_TEST(TestFromProtobuf) {
         DoTestProtobuf(true, false);
@@ -22,6 +27,128 @@ Y_UNIT_TEST_SUITE(TSchemeProtoTest) {
         DoTestProtobuf(false, true);
     }
 
+    Y_UNIT_TEST(TestFromProtobufWithSharedPool) {
+        DoTestProtobuf(true, false, true);
+    }
+
+    Y_UNIT_TEST(TestFromProtobufWithDictAndSharedPool) {
+        DoTestProtobuf(true, true, true);
+    }
+
+    Y_UNIT_TEST(TestFromProtobufWithEmptyPoolKeepsLegacyAllocation) {
+        NSc::TMessage m;
+        m.MutableMessage()->SetString("nested");
+        m.AddStrings("repeated");
+        const auto legacy = NSc::TValue::From(m);
+        const auto emptyPool = NSc::TValue::From(m, false, NSc::TValue::TPoolPtr());
+        UNIT_ASSERT(NSc::TValue::Equal(legacy, emptyPool));
+        UNIT_ASSERT(!NSc::TValue::SamePool(legacy, legacy["Message"]));
+        UNIT_ASSERT(!NSc::TValue::SamePool(legacy, legacy["Strings"][0]));
+        UNIT_ASSERT(!NSc::TValue::SamePool(emptyPool, emptyPool["Message"]));
+        UNIT_ASSERT(!NSc::TValue::SamePool(emptyPool, emptyPool["Strings"][0]));
+    }
+
+    Y_UNIT_TEST(TestSharedPoolChildOutlivesInputs) {
+        NSc::TValue child;
+        {
+            auto pool = NSc::TValue::TPoolPtr(new NSc::NDefinitions::TPool);
+            NSc::TMessage m;
+            m.MutableMessage()->SetString(TString(1024, 'x'));
+            m.MutableMessage()->AddStrings("retained");
+            const auto root = NSc::TValue::From(m, false, pool);
+            UNIT_ASSERT(NSc::TValue::SamePool(root, root["Message"]["Strings"][0]));
+            child = root["Message"];
+            pool.Reset();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(child["String"].GetString(), TString(1024, 'x'));
+        UNIT_ASSERT_VALUES_EQUAL(child["Strings"][0].GetString(), "retained");
+        child["String"] = "changed";
+        UNIT_ASSERT_VALUES_EQUAL(child["String"].GetString(), "changed");
+    }
+
+    Y_UNIT_TEST(TestReturnedFromProtobufOutlivesLocalMessageAndPool) {
+        for (const bool sharedPool : {false, true}) {
+            auto convert = [sharedPool]() {
+                NSc::TMessage response;
+                response.SetString(TString(1024, 's'));
+                response.AddStrings(TString(1024, 'r'));
+                response.MutableMessage()->SetString(TString(1024, 'n'));
+                (*response.mutable_mapstring())["key"] = TString(1024, 'v');
+                if (sharedPool) {
+                    auto pool = NSc::TValue::TPoolPtr(new NSc::NDefinitions::TPool);
+                    return NSc::TValue::From(response, true, pool);
+                }
+                return NSc::TValue::From(response, true);
+            };
+            const auto result = convert();
+            UNIT_ASSERT_VALUES_EQUAL(result["String"].GetString(), TString(1024, 's'));
+            UNIT_ASSERT_VALUES_EQUAL(result["Strings"][0].GetString(), TString(1024, 'r'));
+            UNIT_ASSERT_VALUES_EQUAL(result["Message"]["String"].GetString(), TString(1024, 'n'));
+            UNIT_ASSERT_VALUES_EQUAL(result["MapString"]["key"].GetString(), TString(1024, 'v'));
+        }
+    }
+
+    Y_UNIT_TEST(TestSharedPoolCopyOnWrite) {
+        auto pool = NSc::TValue::TPoolPtr(new NSc::NDefinitions::TPool);
+        NSc::TMessage m;
+        m.MutableMessage()->SetString("original");
+        m.AddMessages()->SetString("repeated");
+        const auto root = NSc::TValue::From(m, false, pool);
+        NSc::TValue copy = root;
+        UNIT_ASSERT(NSc::TValue::SamePool(root, copy));
+        copy["Message"]["String"] = "changed";
+        copy["Messages"][0]["String"] = "changed repeated";
+        UNIT_ASSERT_VALUES_EQUAL(root["Message"]["String"].GetString(), "original");
+        UNIT_ASSERT_VALUES_EQUAL(root["Messages"][0]["String"].GetString(), "repeated");
+        UNIT_ASSERT_VALUES_EQUAL(copy["Message"]["String"].GetString(), "changed");
+        UNIT_ASSERT_VALUES_EQUAL(copy["Messages"][0]["String"].GetString(), "changed repeated");
+        UNIT_ASSERT(!NSc::TValue::SamePool(root, copy));
+    }
+
+    Y_UNIT_TEST(TestReuseSharedPoolForIndependentConversions) {
+        auto pool = NSc::TValue::TPoolPtr(new NSc::NDefinitions::TPool);
+        NSc::TMessage m;
+        m.MutableMessage()->SetString("first");
+        auto first = NSc::TValue::From(m, false, pool);
+        m.MutableMessage()->SetString("second");
+        auto second = NSc::TValue::From(m, false, pool);
+        UNIT_ASSERT(NSc::TValue::SamePool(first, second));
+        UNIT_ASSERT(NSc::TValue::SamePool(first["Message"], second["Message"]));
+        first["Message"]["String"] = "changed";
+        UNIT_ASSERT_VALUES_EQUAL(second["Message"]["String"].GetString(), "second");
+        pool.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(first["Message"]["String"].GetString(), "changed");
+    }
+
+    Y_UNIT_TEST(TestSharedPoolKeepsNestedMapsAsArrays) {
+        google::protobuf::FileDescriptorProto file;
+        file.set_name("scheme_shared_pool_nested_map.proto");
+        file.add_dependency(NSc::TMessage::descriptor()->file()->name());
+        auto* field = file.add_message_type()->add_field();
+        file.mutable_message_type(0)->set_name("TSharedPoolOuter");
+        field->set_name("nested");
+        field->set_number(1);
+        field->set_label(google::protobuf::FieldDescriptorProto::LABEL_OPTIONAL);
+        field->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
+        field->set_type_name("." + NSc::TMessage::descriptor()->full_name());
+        google::protobuf::DescriptorPool descriptors(google::protobuf::DescriptorPool::generated_pool());
+        const auto* builtFile = descriptors.BuildFile(file);
+        UNIT_ASSERT(builtFile);
+        google::protobuf::DynamicMessageFactory factory(&descriptors);
+        std::unique_ptr<google::protobuf::Message> outer(factory.GetPrototype(builtFile->message_type(0))->New());
+        NSc::TMessage nested;
+        (*nested.mutable_mapstring())["key"] = "value";
+        outer->GetReflection()->MutableMessage(outer.get(), builtFile->message_type(0)->field(0))->CopyFrom(nested);
+        auto pool = NSc::TValue::TPoolPtr(new NSc::NDefinitions::TPool);
+        const auto legacy = NSc::TValue::From(*outer, true);
+        const auto shared = NSc::TValue::From(*outer, true, pool);
+        UNIT_ASSERT(NSc::TValue::Equal(legacy, shared));
+        UNIT_ASSERT(shared["nested"]["MapString"].IsArray());
+        UNIT_ASSERT_VALUES_EQUAL(shared["nested"]["MapString"][0]["key"].GetString(), "key");
+        UNIT_ASSERT_VALUES_EQUAL(shared["nested"]["MapString"][0]["value"].GetString(), "value");
+        UNIT_ASSERT(NSc::TValue::SamePool(shared, shared["nested"]["MapString"][0]["value"]));
+    }
+
     template <class T>
     void AddMapPair(NSc::TValue& v, TStringBuf key, T value, bool mapAsDict) {
         if (mapAsDict) {
@@ -33,7 +160,7 @@ Y_UNIT_TEST_SUITE(TSchemeProtoTest) {
         }
     }
 
-    void DoTestProtobuf(bool fromProto, bool mapAsDict) {
+    void DoTestProtobuf(bool fromProto, bool mapAsDict, bool sharedPool) {
         NSc::TMessage m;
         NSc::TValue v;
         m.SetDouble((double)1 / 3), v["Double"] = (double)1 / 3;
@@ -208,7 +335,14 @@ Y_UNIT_TEST_SUITE(TSchemeProtoTest) {
         *(m.AddMessages()) = m2, v["Messages"][1] = v2;
 
         if (fromProto) {
-            UNIT_ASSERT(NSc::TValue::Equal(v, NSc::TValue::From(m, mapAsDict)));
+            auto pool = sharedPool ? NSc::TValue::TPoolPtr(new NSc::NDefinitions::TPool) : NSc::TValue::TPoolPtr();
+            const auto actual = sharedPool ? NSc::TValue::From(m, mapAsDict, pool) : NSc::TValue::From(m, mapAsDict);
+            UNIT_ASSERT(NSc::TValue::Equal(v, actual));
+            UNIT_ASSERT_VALUES_EQUAL(NSc::TValue::SamePool(actual, actual["Double"]), sharedPool);
+            UNIT_ASSERT_VALUES_EQUAL(NSc::TValue::SamePool(actual, actual["Doubles"][0]), sharedPool);
+            UNIT_ASSERT_VALUES_EQUAL(NSc::TValue::SamePool(actual, actual["Message"]["Double"]), sharedPool);
+            UNIT_ASSERT_VALUES_EQUAL(NSc::TValue::SamePool(actual, actual["Messages"][0]["Double"]), sharedPool);
+            UNIT_ASSERT_VALUES_EQUAL(NSc::TValue::SamePool(actual, mapAsDict ? actual["MapString"]["intro"] : actual["MapString"][0]["value"]), sharedPool);
         } else {
             NSc::TMessage proto;
             v.To(proto);

@@ -139,7 +139,7 @@ std::pair<TExprNode::TPtr, TExprNode::TPtr> RewriteYqlLambdaSubLinks(
 TExprNode::TPtr BuildYqlAggregationTraits(
     const TExprNode::TPtr& node,
     TExprNode::TPtr type,
-    TExprNode::TPtr extractor,
+    TExprNode::TListType extractors,
     TExprContext& ctx,
     TOptimizeContext& optCtx)
 {
@@ -152,7 +152,7 @@ TExprNode::TPtr BuildYqlAggregationTraits(
     // clang-format on
 
     return NYql::ExpandYqlTraitsFactory(
-        node->Child(0), std::move(type), std::move(extractor), ctx, *optCtx.Types);
+        node->Child(0), std::move(type), std::move(extractors), ctx, *optCtx.Types);
 }
 
 TExprNode::TPtr ExpandYqlFlatten(

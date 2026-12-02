@@ -5,7 +5,7 @@
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/tx/schemeshard/index/common.h>
 #include <ydb/core/statistics/events.h>
-#include <ydb/core/statistics/service/service.h>
+#include <ydb/core/statistics/service_id.h>
 
 #include <ydb/library/actors/core/log.h>
 
@@ -13,7 +13,9 @@
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <ydb/core/base/auth.h>
+#include <ydb/core/base/domain.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/protos/schemeshard_config.pb.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tx/datashard/range_ops.h>
@@ -488,8 +490,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateRebuildImplPropose(
     auto addCreateTable = [&](NKikimrSchemeOp::TTableDescription&& implTableDesc) {
         InheritDetailedMetricsSettings(tableInfo, implTableDesc);
 
-        implTableDesc.MutablePartitionConfig()->SetShadowData(true);
-        implTableDesc.MutablePartitionConfig()->MutableCompactionPolicy()->SetKeepEraseMarkers(true);
+        // As in the new build, only the posting table keeps its data in the shadow
+        // until the index is applied; level/prefix are written to the user table.
+        const bool needShadow = implTableDesc.GetName() == NTableIndex::NKMeans::PostingTable;
+        implTableDesc.MutablePartitionConfig()->SetShadowData(needShadow);
+        implTableDesc.MutablePartitionConfig()->MutableCompactionPolicy()->SetKeepEraseMarkers(needShadow);
 
         NKikimrSchemeOp::TModifyScheme& modifyScheme = *propose->Record.AddTransaction();
         modifyScheme.SetInternal(true);
@@ -499,8 +504,15 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateRebuildImplPropose(
     };
 
     using namespace NTableIndex::NKMeans;
-    addCreateTable(CalcVectorKmeansTreeLevelImplTableDesc(tableInfo->PartitionConfig(), {}));
-    addCreateTable(CalcVectorKmeansTreePostingImplTableDesc(tableInfo, tableInfo->PartitionConfig(), indexDataColumns, {}));
+    auto level = CalcVectorKmeansTreeLevelImplTableDesc(tableInfo->PartitionConfig(), {});
+    auto posting = CalcVectorKmeansTreePostingImplTableDesc(tableInfo, tableInfo->PartitionConfig(), indexDataColumns, {});
+    if (buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw && !buildInfo.IsBuildPrefixedVectorIndex()) {
+        const auto domain = TPath::Init(buildInfo.TablePathId, ss).DomainInfo();
+        ConfigureHnswPostingPartitions(tableInfo, indexDesc.GetHnswIndexDescription().GetSettings(),
+            GetHnswPostingPartitionLimit(*domain, level), posting);
+    }
+    addCreateTable(std::move(level));
+    addCreateTable(std::move(posting));
     if (buildInfo.IsBuildPrefixedVectorIndex()) {
         const auto& baseTableColumns = NTableIndex::ExtractInfo(tableInfo);
         auto indexKeys = NTableIndex::ExtractInfo(indexDesc);
@@ -584,6 +596,10 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateBuildPropose(
     if (buildInfo.IsBuildPrefixedVectorIndex() && buildInfo.KMeans.Level == 1) {
         op.SetName(TString::Join(PostingTable, suffix));
         NTableIndex::FillIndexTableColumns(tableInfo->Columns, implTableColumns.Keys, implTableColumns.Columns, op);
+        // This temporary table uses the domain default and has only the implicit default family.
+        auto& config = *op.MutablePartitionConfig();
+        AppData()->DomainsInfo->GetDefaultUserTablePolicy()->Serialize(*config.MutableCompactionPolicy());
+        NTableIndex::FilterIndexTableTierIds(config);
         auto& policy = *resetPartitionsSettings();
         // Prevent merging partitions
         policy.SetMinPartitionsCount(maxShardsInPath);
@@ -994,6 +1010,36 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> PrepareValidationPropose(
     return propose;
 }
 
+THolder<TEvSchemeShard::TEvModifySchemeTransaction> PrepareVectorIndexPropose(
+    TSchemeShard* ss, const TIndexBuildInfo& buildInfo)
+{
+    Y_ENSURE(buildInfo.IsBuildVectorIndex());
+
+    auto propose = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(ui64(buildInfo.ApplyTxId), ss->TabletID());
+    propose->Record.SetFailOnExist(true);
+
+    NKikimrSchemeOp::TModifyScheme& modifyScheme = *propose->Record.AddTransaction();
+    modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpPrepareVectorIndex);
+    modifyScheme.SetInternal(true);
+    modifyScheme.SetWorkingDir(TPath::Init(buildInfo.TablePathId, ss).PathString());
+    modifyScheme.MutableLockGuard()->SetOwnerTxId(ui64(buildInfo.LockTxId));
+
+    auto& prepare = *modifyScheme.MutablePrepareVectorIndex();
+    prepare.SetIndexName(buildInfo.GetBuildIndexName());
+    if (const auto* settings = buildInfo.TryGetVectorSettings()) {
+        // Publish autodetected settings - updates in WriteOnly require correct settings.
+        *prepare.MutableVectorIndexKmeansTreeDescription()->MutableSettings() = *settings;
+    }
+
+    YDB_LOG_NOTICE("PrepareVectorIndexPropose",
+        {"buildId", buildInfo.Id},
+        {"state", buildInfo.State},
+        {"propose", propose->Record.ShortDebugString()},
+    );
+
+    return propose;
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> ApplyPropose(
     TSchemeShard* ss, const TIndexBuildInfo& buildInfo)
 {
@@ -1154,6 +1200,146 @@ using namespace NTabletFlatExecutor;
 struct TSchemeShard::TIndexBuilder::TTxProgress: public TSchemeShard::TIndexBuilder::TTxBase {
 private:
     TMap<TTabletId, THolder<IEventBase>> ToTabletSend;
+    TActorId HnswProbeReplyTo;
+    bool CloseHnswPipes = false;
+    bool ScheduleHnswProgress = false;
+
+    bool WaitForHnswBuilds(TIndexBuildInfo& buildInfo, TTransactionContext& txc, const TActorContext& ctx) {
+        const auto* vector = std::get_if<NKikimrSchemeOp::THnswIndexDescription>(
+            &buildInfo.SpecializedIndexDescription);
+        if (buildInfo.IndexType != NKikimrSchemeOp::EIndexTypeGlobalHnsw || !vector
+                || vector->GetSettings().settings().vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT) {
+            return false;
+        }
+        // The apply transaction has released the impl-table schema operation,
+        // so its size splits may proceed. Keep the main-table build lock until
+        // the current posting partitions have finished their graph work.
+        const auto posting = TPath::Init(buildInfo.TablePathId, Self)
+            .Child(buildInfo.IndexName).Child(NTableIndex::NKMeans::PostingTable);
+        if (!posting.IsResolved() || posting.IsDeleted() || !Self->Tables.contains(posting->PathId)) {
+            // Schema locks normally prevent this, but recovery must not crash
+            // on a path that has disappeared. The published index is optional
+            // cache work's only owner, so there is nothing left to wait for.
+            CloseHnswPipes = true;
+            return false;
+        }
+        if (!buildInfo.HnswWaitStartedAt) {
+            buildInfo.HnswWaitStartedAt = ctx.Now();
+            NIceDb::TNiceDb db(txc.DB);
+            db.Table<Schema::IndexBuild>().Key(buildInfo.Id).Update(
+                NIceDb::TUpdate<Schema::IndexBuild::HnswWaitStartedAt>(buildInfo.HnswWaitStartedAt.MicroSeconds()));
+        }
+        const auto timeout = TDuration::Seconds(AppData()->SchemeShardConfig.GetHnswIndexBuildWaitTimeoutSeconds());
+        const bool finishWithFallback = !AppData()->FeatureFlags.GetEnableHnswIndex() || ctx.Now() >= buildInfo.HnswWaitStartedAt + timeout;
+        const auto table = Self->Tables.at(posting->PathId);
+        THashSet<ui64> tablets;
+        for (const auto* partition : table->GetPartitions()) {
+            tablets.insert(ui64(Self->ShardInfos.at(partition->ShardIdx).TabletID));
+        }
+        const bool samePartitions = buildInfo.HnswPostingPathId == posting->PathId
+            && buildInfo.HnswProbeTablets == tablets;
+        const bool allReplied = samePartitions && !tablets.empty()
+            && buildInfo.HnswBuildStatuses.size() == tablets.size();
+        bool topologyReady = allReplied && table->GetSplitOpsInFlight().empty() && !posting.IsUnderOperation();
+        bool partitionsReady = topologyReady;
+        for (const auto& [_, status] : buildInfo.HnswBuildStatuses) {
+            topologyReady &= status.ShardReady;
+            partitionsReady &= status.ShardReady && status.StatisticsReady;
+        }
+        using EPhase = TIndexBuildInfo::EHnswPhase;
+        bool phaseChanged = false;
+        auto changePhase = [&](EPhase phase) {
+            buildInfo.HnswPhase = phase;
+            NIceDb::TNiceDb db(txc.DB);
+            db.Table<Schema::IndexBuild>().Key(buildInfo.Id).Update(
+                NIceDb::TUpdate<Schema::IndexBuild::HnswPhase>(ui32(phase)));
+            YDB_LOG_NOTICE("HNSW build phase changed", {"buildId", buildInfo.Id},
+                {"phase", ui32(phase)}, {"partitions", tablets.size()},
+                {"elapsed", ctx.Now() - buildInfo.HnswWaitStartedAt});
+            buildInfo.HnswBuildStatuses.clear();
+            phaseChanged = true;
+        };
+        // Once planned partitions are authorized, writes may keep statistics
+        // changing. Wait for graphs and known topology work, not a quiet table.
+        bool finished = topologyReady;
+        bool released = topologyReady;
+        for (const auto& [_, status] : buildInfo.HnswBuildStatuses) {
+            finished &= status.Finished && !status.Building;
+            released &= status.Released;
+        }
+        if (finishWithFallback) {
+            YDB_LOG_NOTICE((AppData()->FeatureFlags.GetEnableHnswIndex()
+                ? "HNSW readiness wait expired; completing with scan fallback"
+                : "HNSW disabled; completing with scan fallback"), {"buildId", buildInfo.Id});
+            // Best-effort release; the persisted shard deadline also releases
+            // an unavailable tablet when it eventually recovers.
+        } else if (buildInfo.HnswPhase == EPhase::Releasing && released && finished) {
+            CloseHnswPipes = true;
+            return false;
+        } else if (!samePartitions && buildInfo.HnswPhase != EPhase::Partitioning) {
+            changePhase(EPhase::Partitioning);
+        } else if (buildInfo.HnswPhase == EPhase::Partitioning && partitionsReady) {
+            changePhase(EPhase::Building);
+        } else if (buildInfo.HnswPhase == EPhase::Building && finished) {
+            for (const auto& [tabletId, status] : buildInfo.HnswBuildStatuses) {
+                if (!status.FallbackReason.empty()) {
+                    YDB_LOG_NOTICE("HNSW shard completed with scan fallback", {"buildId", buildInfo.Id},
+                        {"tabletId", tabletId}, {"reason", status.FallbackReason});
+                }
+            }
+            changePhase(EPhase::Releasing);
+        } else if (buildInfo.HnswPhase != EPhase::Partitioning && allReplied && !topologyReady) {
+            // New topology work needs another planning pass. Split children
+            // inherit the deferred schema, not the parent's authorization.
+            changePhase(EPhase::Partitioning);
+        }
+
+        // Re-probe after every partitioning change, and retry missing replies.
+        // Rounds prevent a delayed response from a preceding probe from making
+        // a replacement shard look ready. Only the round is persisted.
+        const bool newRound = finishWithFallback || phaseChanged || !samePartitions || allReplied || !buildInfo.HnswProbeRound;
+        if (newRound) {
+            CloseHnswPipes = !samePartitions;
+            buildInfo.HnswPostingPathId = posting->PathId;
+            buildInfo.HnswProbeTablets = std::move(tablets);
+            buildInfo.HnswBuildStatuses.clear();
+            ++buildInfo.HnswProbeRound;
+            NIceDb::TNiceDb db(txc.DB);
+            db.Table<Schema::IndexBuild>().Key(buildInfo.Id).Update(
+                NIceDb::TUpdate<Schema::IndexBuild::HnswProbeRound>(buildInfo.HnswProbeRound));
+            Self->ClearHnswProbeAlias(buildInfo);
+            if (!finishWithFallback) {
+                // Older DataShards reply to the sender without echoing the build id, round or cookie.
+                buildInfo.HnswProbeReplyTo = Self->RegisterAlias();
+                Self->HnswProbeAliases.emplace(buildInfo.HnswProbeReplyTo, BuildId);
+            }
+        }
+        if (newRound || ctx.Now() >= buildInfo.HnswProbeSentAt + TDuration::Seconds(10)) {
+            HnswProbeReplyTo = buildInfo.HnswProbeReplyTo;
+            buildInfo.HnswProbeSentAt = ctx.Now();
+            for (ui64 tabletId : buildInfo.HnswProbeTablets) {
+                if (buildInfo.HnswBuildStatuses.contains(tabletId)) {
+                    continue;
+                }
+                auto request = MakeHolder<TEvDataShard::TEvGetTableStats>(ui64(posting->PathId.LocalPathId));
+                request->Record.SetHnswIndexBuildId(ui64(BuildId));
+                request->Record.SetHnswProbeRound(buildInfo.HnswProbeRound);
+                request->Record.SetHnswStartBuild(!finishWithFallback && buildInfo.HnswPhase == EPhase::Building
+                    && table->GetSplitOpsInFlight().empty() && !posting.IsUnderOperation());
+                request->Record.SetHnswReleaseBuild(finishWithFallback || buildInfo.HnswPhase == EPhase::Releasing);
+                ToTabletSend.emplace(TTabletId(tabletId), std::move(request));
+            }
+        }
+        if (finishWithFallback) {
+            CloseHnswPipes = true;
+            return false;
+        }
+        if (!buildInfo.HnswProgressScheduled) {
+            buildInfo.HnswProgressScheduled = true;
+            ScheduleHnswProgress = true;
+        }
+        return true;
+    }
 
     template <bool WithSnapshot = true, typename TRequest>
     TTabletId FillScanRequestCommon(TRequest& request, TShardIdx shardIdx, TIndexBuildInfo& buildInfo) {
@@ -2520,6 +2706,10 @@ private:
             {"buildInfo", buildInfo.DebugString()},
         );
 
+        if (buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::Delta) {
+            return FillVectorIndexDelta(buildInfo);
+        }
+
         if (buildInfo.KMeans.Level == 1) {
             if (buildInfo.KMeans.NeedVectorAutodetect) {
                 if (!DoVectorAutodetect(txc, buildInfo, true)) {
@@ -2620,10 +2810,112 @@ private:
         return false;
     }
 
+    void EnsureDeltaSnapshots(TIndexBuildInfo& buildInfo) {
+        if (!buildInfo.DeltaSnapshotTxId) {
+            // The prepare operation's tx id is kept in ApplyTxId until delta scans finish.
+            buildInfo.DeltaSnapshotTxId = buildInfo.ApplyTxId;
+        }
+        Y_ENSURE(buildInfo.DeltaSnapshotTxId);
+
+        if (!buildInfo.DeltaSnapshotStep) {
+            auto it = Self->SnapshotsStepIds.find(buildInfo.DeltaSnapshotTxId);
+            Y_ENSURE(it != Self->SnapshotsStepIds.end());
+            buildInfo.DeltaSnapshotStep = it->second;
+        }
+        Y_ENSURE(buildInfo.DeltaSnapshotStep);
+
+        Y_ENSURE(buildInfo.InitiateTxId);
+        Y_ENSURE(Self->SnapshotsStepIds.contains(buildInfo.InitiateTxId));
+    }
+
+    void SendDeltaKMeansRequest(TShardIdx shardIdx, TIndexBuildInfo& buildInfo) {
+        Y_ENSURE(buildInfo.IsBuildVectorIndex());
+        EnsureDeltaSnapshots(buildInfo);
+
+        auto ev = MakeHolder<TEvDataShard::TEvDeltaKMeansRequest>();
+        ev->Record.SetId(ui64(BuildId));
+
+        buildInfo.TablePathId.ToProto(ev->Record.MutablePathId());
+
+        ev->Record.SetFromSnapshotTxId(ui64(buildInfo.InitiateTxId));
+        ev->Record.SetFromSnapshotStep(ui64(Self->SnapshotsStepIds.at(buildInfo.InitiateTxId)));
+        ev->Record.SetToSnapshotTxId(ui64(buildInfo.DeltaSnapshotTxId));
+        ev->Record.SetToSnapshotStep(ui64(buildInfo.DeltaSnapshotStep));
+
+        *ev->Record.MutableSettings() = buildInfo.GetKMeansVectorSettings();
+        ev->Record.SetIndexType(buildInfo.IndexType);
+
+        auto path = TPath::Init(buildInfo.TablePathId, Self).Dive(buildInfo.GetBuildIndexName());
+        ev->Record.SetOutputName(path.Dive(NTableIndex::NKMeans::PostingTable).PathString());
+        ev->Record.SetLevelName(path.Rise().Dive(NTableIndex::NKMeans::LevelTable).PathString());
+        if (buildInfo.IsBuildPrefixedVectorIndex()) {
+            ev->Record.SetPrefixName(path.Rise().Dive(NTableIndex::NKMeans::PrefixTable).PathString());
+            Y_ENSURE(buildInfo.IndexColumns.size() >= 2);
+            ev->Record.SetPrefixColumns(buildInfo.IndexColumns.size() - 1);
+            for (size_t i = 0; i + 1 < buildInfo.IndexColumns.size(); ++i) {
+                ev->Record.AddPrefixColumnNames(buildInfo.IndexColumns[i]);
+            }
+        }
+
+        ev->Record.SetEmbeddingColumn(buildInfo.IndexColumns.back());
+        *ev->Record.MutableDataColumns() = {
+            buildInfo.DataColumns.begin(), buildInfo.DataColumns.end()
+        };
+
+        ev->Record.SetDatabaseName(CanonizePath(Self->RootPathElements));
+        ev->Record.SetOverlapClusters(buildInfo.KMeans.OverlapClusters);
+        ev->Record.SetOverlapRatio(buildInfo.KMeans.OverlapRatio);
+
+        auto shardId = FillScanRequestCommon<false>(ev->Record, shardIdx, buildInfo);
+        {
+            auto& shardStatus = buildInfo.Shards.at(shardIdx);
+            if (shardStatus.LastKeyAck) {
+                TSerializedCellVec lastKey{shardStatus.LastKeyAck};
+                TSerializedTableRange range{lastKey.GetCells(), false, {}, false};
+                range.Serialize(*ev->Record.MutableKeyRange());
+            } else {
+                shardStatus.Range.Serialize(*ev->Record.MutableKeyRange());
+            }
+        }
+
+        YDB_LOG_NOTICE(LogPrefix << "TTxBuildProgress: TEvDeltaKMeansRequest",
+            {"record", ev->Record.ShortDebugString()},
+        );
+
+        ToTabletSend.emplace(shardId, std::move(ev));
+    }
+
+    bool FillVectorIndexDelta(TIndexBuildInfo& buildInfo) {
+        Y_ENSURE(buildInfo.IsBuildVectorIndex());
+        Y_ENSURE(buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::Delta);
+
+        EnsureDeltaSnapshots(buildInfo);
+        Y_ENSURE(!buildInfo.Shards.empty());
+
+        if (NoShardsAdded(buildInfo)) {
+            AddAllShards(buildInfo);
+        }
+
+        const bool done = SendToShards(buildInfo, [&](TShardIdx idx) { SendDeltaKMeansRequest(idx, buildInfo); })
+            && buildInfo.DoneShards.size() == buildInfo.Shards.size();
+
+        if (done) {
+            YDB_LOG_DEBUG(LogPrefix << "FillVectorIndexDelta Done ",
+                {"buildInfo", buildInfo.DebugString()},
+            );
+        }
+
+        return done;
+    }
+
     bool FillVectorIndex(TTransactionContext& txc, TIndexBuildInfo& buildInfo) {
         YDB_LOG_DEBUG(LogPrefix << "FillVectorIndex Start ",
             {"buildInfo", buildInfo.DebugString()},
         );
+
+        if (buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::Delta) {
+            return FillVectorIndexDelta(buildInfo);
+        }
 
         // (Sample -> Recompute* -> Reshuffle -> UploadClusters)* -> MultiLocal -> (Filter)? -> NextLevel
         if (buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::Sample ||
@@ -3484,6 +3776,22 @@ public:
                     nextState = buildInfo.IsBuildColumns()
                         ? TIndexBuildInfo::EState::Cancellation_DroppingColumns
                         : TIndexBuildInfo::EState::Cancellation_Applying;
+                } else if (fillRes && buildInfo.IsBuildVectorIndex()) {
+                    if (buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::Delta) {
+                        // Delta scan finished: release the transaction id held for the
+                        // ToSnapshot and proceed to the regular Apply.
+                        NIceDb::TNiceDb db(txc.DB);
+                        buildInfo.ApplyTxId = {};
+                        buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
+                        buildInfo.ApplyTxDone = false;
+                        buildInfo.SubState = TIndexBuildInfo::ESubState::None;
+                        Self->PersistBuildIndexApplyTx(db, buildInfo);
+                        Self->PersistBuildIndexState(db, buildInfo);
+                    } else if (Self->EnableConsistentVectorIndexBuild) {
+                        // All levels are built: take a main table snapshot and switch
+                        // the index to WriteOnly.
+                        nextState = TIndexBuildInfo::EState::PrepareVectorIndex;
+                    }
                 }
 
                 ClearAfterFill(ctx, buildInfo);
@@ -3491,7 +3799,9 @@ public:
                 Progress(BuildId);
 
                 // make final bill
-                Bill(buildInfo);
+                if (nextState != TIndexBuildInfo::EState::PrepareVectorIndex) {
+                    Bill(buildInfo);
+                }
             } else {
                 AskToScheduleBilling(buildInfo);
             }
@@ -3574,7 +3884,8 @@ public:
             break;
         case TIndexBuildInfo::EState::LockBuild:
             Y_ENSURE(buildInfo.IsBuildVectorIndex() && (buildInfo.KMeans.Level > 1 ||
-                buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::Filter) ||
+                buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::Filter ||
+                buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::Delta) ||
                 buildInfo.SubState == TIndexBuildInfo::ESubState::UniqIndexValidation ||
                 buildInfo.SubState == TIndexBuildInfo::ESubState::UniqConsistentValidation ||
                 buildInfo.SubState == TIndexBuildInfo::ESubState::PrepareValidation ||
@@ -3640,6 +3951,32 @@ public:
                 Progress(BuildId);
             }
             break;
+        case TIndexBuildInfo::EState::PrepareVectorIndex: {
+            Y_ENSURE(buildInfo.IsBuildVectorIndex());
+            if (buildInfo.ApplyTxId == InvalidTxId) {
+                AllocateTxId(BuildId);
+            } else if (buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess) {
+                Send(Self->SelfId(), PrepareVectorIndexPropose(Self, buildInfo), 0, ui64(BuildId));
+            } else if (!buildInfo.ApplyTxDone) {
+                Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.ApplyTxId)));
+            } else {
+                NIceDb::TNiceDb db(txc.DB);
+
+                // The prepare transaction id is kept in ApplyTxId: it identifies the
+                // ToSnapshot until the delta scan completes (and survives restarts).
+                buildInfo.DeltaSnapshotTxId = buildInfo.ApplyTxId;
+                buildInfo.DeltaSnapshotStep = Self->SnapshotsStepIds.at(buildInfo.ApplyTxId);
+                Y_ENSURE(buildInfo.DeltaSnapshotStep);
+                buildInfo.KMeans.State = TIndexBuildInfo::TKMeans::Delta;
+                PersistKMeansState(txc, buildInfo);
+                Self->PersistBuildIndexState(db, buildInfo);
+                Self->PersistBuildIndexShardStatusReset(db, buildInfo);
+
+                ChangeState(BuildId, TIndexBuildInfo::EState::Filling);
+                Progress(BuildId);
+            }
+            break;
+        }
         case TIndexBuildInfo::EState::PrepareValidation:
             Y_ENSURE(buildInfo.BuildKind == TIndexBuildInfo::EBuildKind::BuildSecondaryUniqueIndex);
             if (buildInfo.ApplyTxId == InvalidTxId) {
@@ -3664,6 +4001,12 @@ public:
             if (buildInfo.ApplyTxId == InvalidTxId) {
                 AllocateTxId(BuildId);
             } else if (buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess) {
+                if (buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw && !buildInfo.HnswWaitStartedAt) {
+                    buildInfo.HnswWaitStartedAt = ctx.Now();
+                    NIceDb::TNiceDb db(txc.DB);
+                    db.Table<Schema::IndexBuild>().Key(buildInfo.Id).Update(
+                        NIceDb::TUpdate<Schema::IndexBuild::HnswWaitStartedAt>(buildInfo.HnswWaitStartedAt.MicroSeconds()));
+                }
                 Send(Self->SelfId(), ApplyPropose(Self, buildInfo), 0, ui64(BuildId));
             } else if (!buildInfo.ApplyTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.ApplyTxId)));
@@ -3680,6 +4023,9 @@ public:
                     Self->PersistBuildIndexState(db, buildInfo);
                     Self->PersistBuildIndexApplyTx(db, buildInfo);
                 } else {
+                    if (WaitForHnswBuilds(buildInfo, txc, ctx)) {
+                        break;
+                    }
                     ChangeState(BuildId, TIndexBuildInfo::EState::Unlocking);
                 }
                 Progress(BuildId);
@@ -3693,6 +4039,8 @@ public:
             } else if (!buildInfo.UnlockTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.UnlockTxId)));
             } else {
+                // A timeout can open pipes for a final best-effort release.
+                CloseHnswPipes = bool(buildInfo.HnswWaitStartedAt);
                 ChangeState(BuildId, TIndexBuildInfo::EState::Done);
                 Progress(BuildId);
             }
@@ -3867,6 +4215,10 @@ public:
         static constexpr std::string_view LogPrefix = "";
         TString prevBound = TSerializedCellVec::Serialize(TVector<TCell>(tableColumns.Keys.size()));
 
+        const bool addParents = buildInfo.BuildKind == TIndexBuildInfo::EBuildKind::BuildVectorIndex &&
+            buildInfo.KMeans.State != TIndexBuildInfo::TKMeans::Delta &&
+            buildInfo.KMeans.State != TIndexBuildInfo::TKMeans::Filter;
+
         buildInfo.Cluster2Shards.clear();
         for (const auto& x: table->GetPartitions()) {
             Y_ENSURE(Self->ShardInfos.contains(x->ShardIdx));
@@ -3874,8 +4226,7 @@ public:
             // it will describe the first and the last index keys for further validation.
             TSerializedTableRange shardRange = (buildInfo.IsValidatingUniqueIndex()
                 ? TSerializedTableRange() : TSerializedTableRange(prevBound, x->EndOfRange, true, false));
-            if (buildInfo.BuildKind == TIndexBuildInfo::EBuildKind::BuildVectorIndex &&
-                buildInfo.KMeans.State != TIndexBuildInfo::TKMeans::Filter) {
+            if (addParents) {
                 YDB_LOG_DEBUG(LogPrefix << "InitiateShard",
                     {"shardIdx", x->ShardIdx},
                     {"shardrange", buildInfo.KMeans.RangeToDebugStr(shardRange)},
@@ -3886,7 +4237,9 @@ public:
                     {"shardIdx", x->ShardIdx},
                 );
             }
-            auto [it, emplaced] = buildInfo.Shards.emplace(x->ShardIdx, TIndexBuildShardStatus{std::move(shardRange), ""});
+            TIndexBuildShardStatus status{std::move(shardRange), ""};
+            status.SeqNoRound = (buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::Delta ? (ui64)1 << 32 : 0);
+            auto [it, emplaced] = buildInfo.Shards.emplace(x->ShardIdx, status);
             Y_ENSURE(emplaced);
             prevBound = x->EndOfRange;
 
@@ -3897,8 +4250,14 @@ public:
     }
 
     void DoComplete(const TActorContext& ctx) override {
+        if (CloseHnswPipes) {
+            Self->IndexBuildPipes.CloseAll(BuildId, ctx);
+        }
+        if (ScheduleHnswProgress) {
+            ctx.Schedule(TDuration::Seconds(5), new TEvPrivate::TEvProgressHnswIndexBuild(ui64(BuildId)));
+        }
         for (auto& [shardId, ev]: ToTabletSend) {
-            Self->IndexBuildPipes.Send(BuildId, shardId, std::move(ev), ctx);
+            Self->IndexBuildPipes.Send(BuildId, shardId, std::move(ev), ctx, HnswProbeReplyTo);
         }
         ToTabletSend.clear();
     }
@@ -4004,19 +4363,34 @@ public:
     {}
 
     bool DoExecute([[maybe_unused]] TTransactionContext& txc, const TActorContext& ctx) override {
-        const auto& shardIdx = Self->GetShardIdx(ShardId);
-
-        YDB_LOG_NOTICE(LogPrefix << "TTxReply : PipeRetry",
-            {"buildId", BuildId},
-            {"shardId", ShardId},
-            {"shardIdx", shardIdx},
-        );
-
         const auto* buildInfoPtr = Self->IndexBuilds.FindPtr(BuildId);
         if (!buildInfoPtr) {
             return true;
         }
         auto& buildInfo = *buildInfoPtr->get();
+        if (buildInfo.State == TIndexBuildInfo::EState::Applying && buildInfo.ApplyTxDone
+                && buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
+            // Readiness probes use posting shards, which are not the source
+            // shards in buildInfo.Shards and may disappear after a split.
+            // Replace the dead pipe before sending another probe round.
+            Self->IndexBuildPipes.Close(BuildId, ShardId, ctx);
+            buildInfo.HnswBuildStatuses.erase(ui64(ShardId));
+            buildInfo.HnswProbeSentAt = TInstant::Zero();
+            Progress(BuildId);
+            return true;
+        }
+        if (buildInfo.State != TIndexBuildInfo::EState::Filling) {
+            YDB_LOG_INFO(LogPrefix << "TTxReply : PipeRetry superfluous event",
+                {"buildId", BuildId},
+            );
+            return true;
+        }
+        const auto& shardIdx = Self->GetShardIdx(ShardId);
+        YDB_LOG_NOTICE(LogPrefix << "TTxReply : PipeRetry",
+            {"buildId", BuildId},
+            {"shardId", ShardId},
+            {"shardIdx", shardIdx},
+        );
         YDB_LOG_DEBUG(LogPrefix << "TTxReply : PipeRetry",
             {"buildInfo", buildInfo},
             {"shardId", ShardId},
@@ -4024,13 +4398,6 @@ public:
         );
 
         if (!buildInfo.Shards.contains(shardIdx)) {
-            return true;
-        }
-
-        if (buildInfo.State != TIndexBuildInfo::EState::Filling) {
-            YDB_LOG_INFO(LogPrefix << "TTxReply : PipeRetry superfluous event",
-                {"buildId", BuildId},
-            );
             return true;
         }
 
@@ -4367,6 +4734,33 @@ struct TSchemeShard::TIndexBuilder::TTxReplyLocalKMeans: public TTxShardReply<TE
             buildInfo.KMeans.IsEmpty = true;
             Self->PersistBuildIndexKMeansState(db, buildInfo);
         }
+    }
+};
+
+struct TSchemeShard::TIndexBuilder::TTxReplyDeltaKMeans: public TTxShardReply<TEvDataShard::TEvDeltaKMeansResponse> {
+    explicit TTxReplyDeltaKMeans(TSelf* self, TEvDataShard::TEvDeltaKMeansResponse::TPtr& response)
+        : TTxShardReply(self, TIndexBuildId(response->Get()->Record.GetId()), response)
+    {
+    }
+
+    void UpdateLastKeyAck(TIndexBuildShardStatus& shardStatus, TIndexBuildInfo&, const TString& lastKeyAck) override {
+        // LastKeyAck contains main table key cells, but GetShardsPath may already point
+        // to a build table at this point, so skip the generic monotonicity check.
+        if (!lastKeyAck.empty()) {
+            shardStatus.LastKeyAck = lastKeyAck;
+        }
+    }
+
+    void HandleProgress(NIceDb::TNiceDb&, TIndexBuildShardStatus& shardStatus, TIndexBuildInfo& buildInfo) override {
+        UpdateLastKeyAck(shardStatus, buildInfo, Response->Get()->Record.GetLastKeyAck());
+    }
+
+    void HandleDone(NIceDb::TNiceDb&, TIndexBuildInfo& buildInfo) override {
+        const auto& record = Response->Get()->Record;
+        TTabletId shardId = TTabletId(record.GetTabletId());
+        TShardIdx shardIdx = Self->GetShardIdx(shardId);
+        TIndexBuildShardStatus& shardStatus = buildInfo.Shards.at(shardIdx);
+        UpdateLastKeyAck(shardStatus, buildInfo, record.GetLastKeyAck());
     }
 };
 
@@ -4715,6 +5109,7 @@ public:
         case TIndexBuildInfo::EState::AlterSequence:
         case TIndexBuildInfo::EState::AlterIndexTable:
         case TIndexBuildInfo::EState::PrepareValidation:
+        case TIndexBuildInfo::EState::PrepareVectorIndex:
         case TIndexBuildInfo::EState::Applying:
         case TIndexBuildInfo::EState::Cancellation_Applying:
         case TIndexBuildInfo::EState::Rejection_Applying:
@@ -4957,6 +5352,7 @@ public:
         case TIndexBuildInfo::EState::LockBuild:
         case TIndexBuildInfo::EState::AlterSequence:
         case TIndexBuildInfo::EState::PrepareValidation:
+        case TIndexBuildInfo::EState::PrepareVectorIndex:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId, state);
 
@@ -5222,6 +5618,7 @@ public:
         case TIndexBuildInfo::EState::AlterSequence:
         case TIndexBuildInfo::EState::AlterIndexTable:
         case TIndexBuildInfo::EState::PrepareValidation:
+        case TIndexBuildInfo::EState::PrepareVectorIndex:
         case TIndexBuildInfo::EState::Applying:
         case TIndexBuildInfo::EState::Cancellation_Applying:
         case TIndexBuildInfo::EState::Rejection_Applying:
@@ -5335,6 +5732,10 @@ ITransaction* TSchemeShard::CreateTxReply(TEvDataShard::TEvFilterKMeansResponse:
 
 ITransaction* TSchemeShard::CreateTxReply(TEvDataShard::TEvLocalKMeansResponse::TPtr& local) {
     return new TIndexBuilder::TTxReplyLocalKMeans(this, local);
+}
+
+ITransaction* TSchemeShard::CreateTxReply(TEvDataShard::TEvDeltaKMeansResponse::TPtr& delta) {
+    return new TIndexBuilder::TTxReplyDeltaKMeans(this, delta);
 }
 
 ITransaction* TSchemeShard::CreateTxReply(TEvDataShard::TEvPrefixKMeansResponse::TPtr& prefix) {

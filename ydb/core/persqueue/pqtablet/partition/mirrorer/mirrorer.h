@@ -140,9 +140,7 @@ public:
     void RequestSourcePartitionStatus(TEvPQ::TEvRequestPartitionStatus::TPtr& ev, const TActorContext& ctx);
     void RequestSourcePartitionStatus();
     void TryUpdateWriteTimetsamp(const TActorContext &ctx);
-    void AddMessagesToQueue(
-        std::vector<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage>&& messages
-    );
+    void AddMessagesToQueue(std::vector<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage>&& messages);
     void StartWaitNextReaderEvent(const TActorContext& ctx);
 
 private:
@@ -203,7 +201,8 @@ bool AppendToWriteRequest(
     NKikimrClient::TPersQueuePartitionRequest& request,
     NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage& message,
     bool& incorrectRequest,
-    ui64& nextOffset
+    ui64& nextOffset,
+    bool mirrorProducerId = true
 );
 
 }// NPQ

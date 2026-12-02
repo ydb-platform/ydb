@@ -46,6 +46,8 @@ message TValue {
     optional bool Public = 4;
     optional bool GoingToAssimilate = 5;
     optional uint32 ValueVersion = 6;
+    optional uint32 HotWriteGeneration = 7;
+    optional uint64 HotWriteSequence = 8;
 }
 
 message TGivenIdRange {
@@ -66,6 +68,43 @@ message TResolvedValueChain {
 }
 
 
+
+// Logical inventory served by the BlobDepot tablet. Cursors are exclusive.
+message TEvBridgeScan {
+    optional uint32 BridgeGroupGeneration = 1;
+    optional bool Reverse = 2;
+    optional fixed64 SkipBlocksUpTo = 3;
+    optional fixed64 SkipBarrierTabletId = 4;
+    optional uint32 SkipBarrierChannel = 5;
+    optional NKikimrProto.TLogoBlobID SkipBlobsUpTo = 6;
+    // A generation check for an agent request that might otherwise be served entirely from cache.
+    optional bool CheckGenerationOnly = 7;
+}
+
+message TEvBridgeScanResult {
+    message TBlock {
+        optional fixed64 TabletId = 1;
+        optional uint32 Generation = 2;
+    }
+    message TBarrier {
+        optional fixed64 TabletId = 1;
+        optional uint32 Channel = 2;
+        optional fixed64 SoftGenCtr = 3;
+        optional fixed64 Soft = 4;
+        optional fixed64 HardGenCtr = 5;
+        optional fixed64 Hard = 6;
+    }
+    message TBlob {
+        optional NKikimrProto.TLogoBlobID Id = 1;
+        optional EKeepState KeepState = 2;
+        optional bool HasData = 3;
+    }
+    optional NKikimrProto.EReplyStatus Status = 1;
+    optional uint32 BridgeGroupGeneration = 2;
+    repeated TBlock Blocks = 3;
+    repeated TBarrier Barriers = 4;
+    repeated TBlob Blobs = 5;
+}
 
 message TEvApplyConfig {
     optional uint64 TxId = 1;
@@ -106,6 +145,8 @@ message TEvRegisterAgentResult {
     // everything at or below these steps -- free ids and writes still in flight alike -- before it resumes serving
     // queries, because the tablet may already have garbage collected the blobs behind them.
     repeated TEvPushNotify.TInvalidatedStep InvalidatedSteps = 8;
+    optional uint64 HotWriteCreditEpoch = 9;
+    optional uint32 BridgeGroupGeneration = 11;
 }
 
 message TEvAllocateIds {
@@ -125,9 +166,13 @@ message TEvBlock {
     optional uint64 IssuerGuid = 3;
     optional uint32 Version = 4;
     optional uint32 WriteSourceOp = 5;
+    // Backing blocks inherit the initiating query's bridge accounting.
+    optional bool SkipBridgeAccountingForSubrequests = 6;
+    optional uint32 BridgeGroupGeneration = 7;
 }
 
 message TEvBlockResult {
+    optional uint32 BridgeGroupGeneration = 6;
     optional NKikimrProto.EReplyStatus Status = 1;
     optional string ErrorReason = 2;
     optional uint32 TimeToLiveMs = 3;
@@ -150,6 +195,7 @@ message TEvPushNotify {
     repeated TInvalidatedStep InvalidatedSteps = 2;
     optional NKikimrBlobStorage.TPDiskSpaceColor.E SpaceColor = 3;
     optional float ApproximateFreeSpaceShare = 4;
+    optional bool RecallHotWriteCredits = 5;
 }
 
 message TEvPushNotifyResult {
@@ -177,9 +223,11 @@ message TEvCollectGarbage {
     optional uint32 CollectGeneration = 8;
     optional uint64 CollectStep = 9;
     optional bool IgnoreBlock = 10;
+    optional uint32 BridgeGroupGeneration = 11;
 }
 
 message TEvCollectGarbageResult {
+    optional uint32 BridgeGroupGeneration = 3;
     optional NKikimrProto.EReplyStatus Status = 1;
     optional string ErrorReason = 2;
 }
@@ -200,12 +248,17 @@ message TEvCommitBlobSeq {
         repeated TExtraBlockCheck ExtraBlockChecks = 7;
         optional bool IssueKeepFlag = 8;
         optional bool IgnoreBlock = 9;
+        // The SDK retried this S3 PUT; an earlier attempt may still complete after the mapping is collected.
+        optional bool S3PutMayArriveLate = 10;
+        optional uint64 HotWriteCreditEpoch = 11;
     }
 
     repeated TItem Items = 1;
+    optional uint32 BridgeGroupGeneration = 2;
 }
 
 message TEvCommitBlobSeqResult {
+    optional uint32 BridgeGroupGeneration = 2;
     message TItem {
         optional NKikimrProto.EReplyStatus Status = 1;
         optional string ErrorReason = 2;
@@ -218,6 +271,8 @@ message TEvDiscardSpoiledBlobSeq {
     repeated TBlobSeqId Items = 1;
     repeated TS3Locator S3Locators = 2;
     optional bool S3SlowDown = 3; // set when at least one S3Locator is being discarded due to S3 SlowDown response
+    // A dispatched PUT can still reach S3 after the tablet releases its logical write slot.
+    optional bool S3PutMayArriveLate = 4;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -255,6 +310,9 @@ message TEvResolve {
     // Wall clock time after which the requesting query no longer waits for the result; work done on its behalf in
     // decommission mode (reads of the decommitted group, copying blobs) is bounded by it. Unset means no deadline.
     optional uint64 DeadlineUs = 3;
+
+    // Set when the initiating query's backing reads and writes are excluded from logical bridge request counters.
+    optional bool SkipBridgeAccountingForSubrequests = 4;
 }
 
 message TEvResolveResult {
@@ -267,6 +325,7 @@ message TEvResolveResult {
         optional string ErrorReason = 6; // if set, this means value wasn't resolved due to error
         optional uint32 ValueVersion = 7; // ValueChain version, gets increased every time value is changed
         optional bool ReliablyWritten = 8; // MustRestoreFirst was either set, or the blob is in local storage
+        optional EKeepState KeepState = 9;
     }
     optional NKikimrProto.EReplyStatus Status = 1; // OVERRUN means there are more messages on the way
     optional string ErrorReason = 2;
@@ -302,4 +361,20 @@ message TEvPrepareWriteS3Result {
     }
 
     repeated TItem Items = 1;
+}
+
+message TEvHotWriteCredit {
+    optional uint64 Epoch = 1;
+    optional uint64 ReturnBytes = 2;
+    // Returning credit without requesting a grant does not require a reply.
+    optional uint64 MinBytes = 3;
+    optional uint64 DeadlineUs = 4;
+    optional bool FailOnSlowDown = 5;
+}
+
+message TEvHotWriteCreditResult {
+    optional uint64 Epoch = 1;
+    optional uint64 GrantedBytes = 2;
+    optional NKikimrProto.EReplyStatus Status = 3;
+    optional string ErrorReason = 4;
 }

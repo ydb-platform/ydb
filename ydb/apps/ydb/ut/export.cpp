@@ -1,7 +1,8 @@
-#include "mock_env.h"
+#include "mock_table.h"
 
 #include <ydb/public/api/grpc/ydb_export_v1.grpc.pb.h>
-#include <ydb/public/api/grpc/ydb_table_v1.grpc.pb.h>
+
+#include <library/cpp/json/json_reader.h>
 
 #include <type_traits>
 
@@ -23,6 +24,8 @@ public:
     grpc::Status ExportToFs(grpc::ServerContext*, const Ydb::Export::ExportToFsRequest* request, Ydb::Export::ExportToFsResponse* response) override {
         ++ExportCalls;
         CHECK_EXP(request->settings().base_path() == CommonDstPrefix, "Incorrect FS base path");
+        CHECK_EXP(request->settings().source_path() == CommonSourcePrefix, "Incorrect FS source path");
+        CheckExcludeRegexps(request->settings());
         CheckItems(request);
         return FillResponse<Ydb::Export::ExportToFsResult>(response, "fs");
     }
@@ -43,6 +46,13 @@ public:
         CHECK_EXP(settings.source_path() == CommonSourcePrefix, "Incorrect common source prefix: \"" << settings.source_path() << "\" instead of \"" << CommonSourcePrefix << "\"");
         CHECK_EXP(settings.destination_prefix() == CommonDstPrefix, "Incorrect common destination prefix: \"" << settings.destination_prefix() << "\" instead of \"" << CommonDstPrefix << "\"");
         CHECK_EXP(settings.include_index_data() == IncludeIndexData, "Incorrect include index data: " << settings.include_index_data() << " instead of " << IncludeIndexData);
+        if (ParquetRowGroupSize) {
+            CHECK_EXP(settings.has_parquet(), "Expected Parquet format");
+            CHECK_EXP(settings.parquet().row_group_size() == *ParquetRowGroupSize,
+                "Incorrect Parquet row group size: " << settings.parquet().row_group_size() << " instead of " << *ParquetRowGroupSize);
+        } else {
+            CHECK_EXP(settings.has_ydb_dump(), "Expected YDB dump format");
+        }
         CheckEncryptionSettings(settings);
         CheckExcludeRegexps(settings);
     }
@@ -75,7 +85,8 @@ public:
             "Incorrect symmetric encryption key: \"" << encryptionSettings.symmetric_key().key() << "\" instead of \"" << SymmetricKey << "\"");
     }
 
-    void CheckExcludeRegexps(const Ydb::Export::ExportToS3Settings& settings) {
+    template <typename TSettings>
+    void CheckExcludeRegexps(const TSettings& settings) {
         CHECK_EXP(settings.exclude_regexps_size() == static_cast<int>(ExcludeRegexps.size()),
             "Exclude regexps size does not match. settings.exclude_regexps_size(): " << settings.exclude_regexps_size() << ". ExcludeRegexps.size(): " << ExcludeRegexps.size());
         for (int i = 0; i < settings.exclude_regexps_size() && i < static_cast<int>(ExcludeRegexps.size()); ++i) {
@@ -116,6 +127,7 @@ public:
         NumberOfRetries = DEFAULT_RETRIES;
         StorageClass = Ydb::Export::ExportToS3Settings::STORAGE_CLASS_UNSPECIFIED;
         Compression.clear();
+        ParquetRowGroupSize.Clear();
         Region.clear();
         DisableVirtualAddressing = false;
         CommonSourcePrefix.clear();
@@ -189,6 +201,11 @@ public:
         return *this;
     }
 
+    TExportImpl& ExpectParquet(ui32 rowGroupSize) {
+        ParquetRowGroupSize = rowGroupSize;
+        return *this;
+    }
+
     TExportImpl& ExpectRegion(TString region) {
         Region = std::move(region);
         return *this;
@@ -235,6 +252,7 @@ public:
     ui32 NumberOfRetries = DEFAULT_RETRIES;
     Ydb::Export::ExportToS3Settings::StorageClass StorageClass = Ydb::Export::ExportToS3Settings::STORAGE_CLASS_UNSPECIFIED;
     TString Compression;
+    TMaybe<ui32> ParquetRowGroupSize;
     TString Region;
     bool DisableVirtualAddressing = false;
     TString CommonSourcePrefix;
@@ -248,35 +266,8 @@ public:
     TString BadRequestMessage;
 };
 
-class TTableImpl : public TMockGrpcServiceBase<Ydb::Table::V1::TableService::Service> {
+class TTableImpl : public TMockTableService {
 public:
-    grpc::Status CreateSession(grpc::ServerContext* context, const Ydb::Table::CreateSessionRequest* request, Ydb::Table::CreateSessionResponse* response) override {
-        Y_UNUSED(context);
-        Y_UNUSED(request);
-        Ydb::Table::CreateSessionResult res;
-        res.set_session_id("test-session-id");
-        FillOperation(response, res);
-        return grpc::Status();
-    }
-
-    grpc::Status DeleteSession(grpc::ServerContext* context, const Ydb::Table::DeleteSessionRequest* request, Ydb::Table::DeleteSessionResponse* response) override {
-        Y_UNUSED(context);
-        Y_UNUSED(request);
-        auto* operation = response->mutable_operation();
-        operation->set_ready(true);
-        operation->set_status(Ydb::StatusIds::SUCCESS);
-        return grpc::Status();
-    }
-
-    grpc::Status KeepAlive(grpc::ServerContext* context, const Ydb::Table::KeepAliveRequest* request, Ydb::Table::KeepAliveResponse* response) override {
-        Y_UNUSED(context);
-        Y_UNUSED(request);
-        Ydb::Table::KeepAliveResult res;
-        res.set_session_status(Ydb::Table::KeepAliveResult::SESSION_STATUS_READY);
-        FillOperation(response, res);
-        return grpc::Status();
-    }
-
     grpc::Status DescribeTable(grpc::ServerContext* context, const Ydb::Table::DescribeTableRequest* request, Ydb::Table::DescribeTableResponse* response) override {
         Y_UNUSED(context);
         Ydb::Table::DescribeTableResult res;
@@ -302,14 +293,6 @@ public:
 
 private:
     THashMap<TString, THashMap<TString, TString>> TableAttributes;
-
-    template <typename TResponse, typename TResult>
-    void FillOperation(TResponse* response, const TResult& result) {
-        auto* operation = response->mutable_operation();
-        operation->set_ready(true);
-        operation->set_status(Ydb::StatusIds::SUCCESS);
-        operation->mutable_result()->PackFrom(result);
-    }
 };
 
 class TExportFixture : public TCliTestFixture {
@@ -318,9 +301,98 @@ class TExportFixture : public TCliTestFixture {
         AddService<TExportImpl>();
         AddService<TTableImpl>();
     }
+
+public:
+    TList<TString> ExportArgs(const TList<TString>& options, const TString& database = {}, bool nfs = false) {
+        TList<TString> args = {"-e", GetEndpoint(), "-d", database.empty() ? GetDatabase() : database, "export"};
+        if (nfs) {
+            args.insert(args.end(), {"nfs", "--fs-path", "/dst"});
+        } else {
+            args.insert(args.end(), {"s3", "--bucket", TEST_BUCKET, "--s3-endpoint", TEST_S3_ENDPOINT,
+                "--access-key", "test-key", "--secret-key", "test-access-key", "--destination-prefix", "dst"});
+        }
+        args.insert(args.end(), options.begin(), options.end());
+        return args;
+    }
 };
 
 Y_UNIT_TEST_SUITE(ExportTest) {
+    Y_UNIT_TEST_F(RelativeDatabaseCommonBase, TExportFixture) {
+        for (const auto& [nfs, expand] : {std::pair{false, false}, {false, true}, {true, false}, {true, true}}) {
+            Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+            if (expand) {
+                Service<TSchemeImpl>().ExpectListDirectory("root/path/orders", Ydb::Scheme::Entry::TABLE);
+            }
+            Service<TExportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectCommonSourcePrefix("root/path").ExpectCommonDstPrefix(nfs ? "/dst" : "dst")
+                .ExpectItem("orders", "");
+            auto args = ExportArgs({"--root-path", "root/path", "--include", "orders"}, "tenant", nfs);
+            if (expand) {
+                args.insert(args.end(), {"--exclude", "^never$"});
+                Service<TExportImpl>().ExpectExcludeRegexp("^never$");
+            }
+            RunCli(args);
+        }
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseRootExclusions, TExportFixture) {
+        for (const TString root : {"", ".", "reports", "reports/", "/test_database/tenant/reports", "table"}) {
+            for (const auto& [nfs, excludeAll] : {std::pair{false, false}, {false, true}, {true, false}, {true, true}}) {
+                const TString listRoot = root.empty() || root == "." ? TString(".") : root == "reports/" ? TString("reports") : root;
+                Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+                Service<TSchemeImpl>().ExpectListDirectory(listRoot,
+                    root == "table" ? Ydb::Scheme::Entry::TABLE : Ydb::Scheme::Entry::DIRECTORY);
+                if (root != "table") {
+                    Service<TSchemeImpl>().ExpectChild(listRoot, "keep", Ydb::Scheme::Entry::TABLE)
+                        .ExpectChild(listRoot, "skip", Ydb::Scheme::Entry::TABLE);
+                }
+                auto& service = Service<TExportImpl>();
+                service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                    .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                    .ExpectCommonSourcePrefix(root).ExpectCommonDstPrefix(nfs ? "/dst" : "dst")
+                    .ExpectExcludeRegexp(excludeAll ? "^.*$" : "^skip$");
+                if (excludeAll) {
+                    service.ExpectNoExportCall();
+                    ExpectFail();
+                } else {
+                    service.ExpectItem(root == "table" ? "." : "keep", nfs ? "" : root == "table" ? "dst" : "dst/keep");
+                }
+                auto args = ExportArgs({"--exclude", excludeAll ? "^.*$" : "^skip$"}, "tenant", nfs);
+                if (!root.empty()) {
+                    args.insert(args.end(), {"--root-path", root});
+                }
+                RunCli(args);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseDotIncludeExclusion, TExportFixture) {
+        Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+        Service<TSchemeImpl>().ExpectListDirectory("reports/./private", Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>().ExpectNoExportCall();
+        ExpectFail();
+        RunCli(ExportArgs({"--root-path", "reports", "--include", "./private", "--exclude", "^private$"}, "tenant"));
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseAbsoluteIncludeExclusion, TExportFixture) {
+        const TString source = GetDatabase() + "/tenant/reports/private";
+        for (const auto& [nfs, root] : {std::pair<bool, TString>{false, "reports"}, {true, "reports"},
+                                      {false, GetDatabase() + "/tenant/reports/priv"}, {true, GetDatabase() + "/tenant/reports/priv"}}) {
+            Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+            Service<TSchemeImpl>().ExpectListDirectory(source, Ydb::Scheme::Entry::TABLE);
+            Service<TExportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectCommonSourcePrefix(root).ExpectCommonDstPrefix(nfs ? "/dst" : "dst")
+                .ExpectItem(source, "").ExpectExcludeRegexp("^private$");
+            if (root == "reports") {
+                Service<TExportImpl>().ReplyWithBadRequest("Nothing to export");
+                ExpectFail();
+            }
+            RunCli(ExportArgs({"--root-path", root, "--include", source, "--exclude", "^private$"}, "tenant", nfs));
+        }
+    }
+
     Y_UNIT_TEST_F(BadRequestDoesNotRetryWithTablesOnly, TExportFixture) {
         for (const bool nfs : {false, true}) {
             for (const bool includeTable : {false, true}) {
@@ -405,6 +477,75 @@ Y_UNIT_TEST_SUITE(ExportTest) {
                 "--include-index-data", "true",
             }
         );
+    }
+
+    Y_UNIT_TEST_F(PassS3FileFormat, TExportFixture) {
+        struct TTestCase {
+            TList<TString> Options;
+            TMaybe<ui32> RowGroupSize;
+            TString Compression;
+        };
+        const TTestCase cases[] = {
+            {{"--file-format", "csv"}, {}, {}},
+            {{"--file-format", "parquet"}, 10000, {}},
+            {{"--file-format", "parquet", "--parquet-row-group-size", "1", "--compression", "zstd-3"}, 1, "zstd-3"},
+            {{"--file-format", "parquet", "--parquet-row-group-size", "10000000"}, 10000000, {}},
+        };
+
+        for (const auto& testCase : cases) {
+            auto& service = Service<TExportImpl>()
+                .ExpectBucket(TEST_BUCKET)
+                .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key")
+                .ExpectS3SecretKey("test-access-key")
+                .ExpectCommonDstPrefix("dst")
+                .ExpectCompression(testCase.Compression);
+            if (testCase.RowGroupSize) {
+                service.ExpectParquet(*testCase.RowGroupSize);
+            }
+
+            auto args = ExportArgs(testCase.Options);
+            args.insert(args.end(), {"--format", "proto-json-base64"});
+            const auto output = RunCli(std::move(args));
+            NJson::TJsonValue operation;
+            UNIT_ASSERT(NJson::ReadJsonTree(output, &operation, true));
+            UNIT_ASSERT_VALUES_EQUAL(operation["id"].GetStringSafe(), "ydb://export/6?id=1&kind=s3");
+        }
+    }
+
+    Y_UNIT_TEST_F(RejectInvalidS3FileFormatOptions, TExportFixture) {
+        struct TTestCase {
+            TList<TString> Options;
+            THashMap<TString, TString> Env;
+            TString Error;
+        };
+        const TString keyFile = EnvFile("test-encryption-key", "parquet-export.key");
+        const TTestCase cases[] = {
+            {{"--file-format", "tsv"}, {}, "file-format"},
+            {{"--file-format"}, {}, "file-format"},
+            {{"--parquet-row-group-size", "1"}, {}, "--parquet-row-group-size"},
+            {{"--file-format", "csv", "--parquet-row-group-size", "1"}, {}, "--parquet-row-group-size"},
+            {{"--file-format", "parquet", "--parquet-row-group-size", "0"}, {}, "--parquet-row-group-size"},
+            {{"--file-format", "parquet", "--parquet-row-group-size", "10000001"}, {}, "--parquet-row-group-size"},
+            {{"--file-format", "parquet", "--parquet-row-group-size=-1"}, {}, "Unexpected symbol"},
+            {{"--file-format", "parquet", "--parquet-row-group-size", "abc"}, {}, "Unexpected symbol"},
+            {{"--file-format", "parquet", "--parquet-row-group-size", "4294967296"}, {}, "Integer overflow"},
+            {{"--file-format", "parquet", "--parquet-row-group-size"}, {}, "parquet-row-group-size"},
+            {{"--file-format", "parquet", "--encryption-algorithm", "AES-128-GCM"}, {}, "incompatible with YDB backup encryption"},
+            {{"--file-format", "parquet", "--encryption-key-file", keyFile}, {}, "incompatible with YDB backup encryption"},
+            {{"--file-format", "parquet"},
+                {{"YDB_ENCRYPTION_KEY", "31323334353637383930313233343536"}}, "incompatible with YDB backup encryption"},
+            {{"--file-format", "parquet"},
+                {{"YDB_ENCRYPTION_KEY_FILE", keyFile}}, "incompatible with YDB backup encryption"},
+        };
+
+        for (const auto& testCase : cases) {
+            Service<TExportImpl>().ExpectNoExportCall();
+            ExpectFail();
+            TString error;
+            RunCli(ExportArgs(testCase.Options), testCase.Env, {}, &error);
+            UNIT_ASSERT_STRING_CONTAINS(error, testCase.Error);
+        }
     }
 
     Y_UNIT_TEST_F(PassItems, TExportFixture) {

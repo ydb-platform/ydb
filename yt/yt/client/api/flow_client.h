@@ -97,6 +97,7 @@ struct TPipelineDynamicSpecPatch
     std::vector<TPipelineDynamicSpecPatchChange> Changes;
     std::optional<std::string> Comment;
     TInstant Timestamp;
+    std::optional<bool> ZeroDiff;
 };
 
 struct TGetPipelineDynamicSpecPatchesOptions

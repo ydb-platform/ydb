@@ -2,11 +2,11 @@ UNITTEST()
 
 SRCS(
     yql_yt_native_folders_ut.cpp
-    yt_helpers_ut.cpp
     yql_yt_op_tracker_ut.cpp
 )
 
 PEERDIR(
+    yql/essentials/core/file_storage/impl
     yt/yql/providers/yt/gateway/native
     yt/yql/providers/yt/gateway/file
     yt/yql/providers/yt/codec/codegen

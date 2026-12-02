@@ -1310,6 +1310,7 @@ struct Schema : NIceDb::Schema {
         struct EnableChecksums : Column<17, NScheme::NTypeIds::Bool> {};
         struct EnablePermissions : Column<18, NScheme::NTypeIds::Bool> {};
         struct IncludeIndexData : Column<21, NScheme::NTypeIds::Bool> {};
+        struct CancelRequestedBy : Column<22, NScheme::NTypeIds::Utf8> {};
 
         struct ExportMetadata : Column<19, NScheme::NTypeIds::String> { using Type = NKikimrSchemeOp::TExportMetadata; };
 
@@ -1335,7 +1336,8 @@ struct Schema : NIceDb::Schema {
             EnablePermissions,
             ExportMetadata,
             SanitizedToken,
-            IncludeIndexData
+            IncludeIndexData,
+            CancelRequestedBy
         >;
     };
 
@@ -1517,6 +1519,9 @@ struct Schema : NIceDb::Schema {
         struct ParentBuildId : Column<58, NScheme::NTypeIds::Uint64> { using Type = TIndexBuildId; };
         struct IsRebuild : Column<59, NScheme::NTypeIds::Bool> {};
         struct RebuildIndexName : Column<60, NScheme::NTypeIds::Utf8> {};
+        struct HnswWaitStartedAt : Column<61, NScheme::NTypeIds::Uint64> {};
+        struct HnswPhase : Column<62, NScheme::NTypeIds::Uint32> {};
+        struct HnswProbeRound : Column<63, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -1579,7 +1584,10 @@ struct Schema : NIceDb::Schema {
             RowIdUniqueBuildId,
             ParentBuildId,
             IsRebuild,
-            RebuildIndexName
+            RebuildIndexName,
+            HnswWaitStartedAt,
+            HnswPhase,
+            HnswProbeRound
         >;
     };
 
@@ -1938,7 +1946,7 @@ struct Schema : NIceDb::Schema {
         struct TraceIds: Column<12, NScheme::NTypeIds::Bool> {};
         struct Compression: Column<13, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamCompression; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamCompressionNone; };
         struct CompressionLevel: Column<14, NScheme::NTypeIds::Int32> {};
-        struct HeartbeatMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamHeartbeatMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect; };
+        struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
         using TColumns = TableColumns<
@@ -1956,7 +1964,7 @@ struct Schema : NIceDb::Schema {
             TraceIds,
             Compression,
             CompressionLevel,
-            HeartbeatMode
+            PartitioningMode
         >;
     };
 
@@ -1975,7 +1983,7 @@ struct Schema : NIceDb::Schema {
         struct TraceIds: Column<12, NScheme::NTypeIds::Bool> {};
         struct Compression: Column<13, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamCompression; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamCompressionNone; };
         struct CompressionLevel: Column<14, NScheme::NTypeIds::Int32> {};
-        struct HeartbeatMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamHeartbeatMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect; };
+        struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
         using TColumns = TableColumns<
@@ -1993,7 +2001,7 @@ struct Schema : NIceDb::Schema {
             TraceIds,
             Compression,
             CompressionLevel,
-            HeartbeatMode
+            PartitioningMode
         >;
     };
 

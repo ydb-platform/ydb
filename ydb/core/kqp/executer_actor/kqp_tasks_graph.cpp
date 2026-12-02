@@ -1077,6 +1077,9 @@ void TKqpTasksGraph::BuildStreamLookupChannels(const TStageInfo& stageInfo, ui32
     settings->SetKeepRowsOrder(streamLookup.GetKeepRowsOrder());
     settings->SetCookieFormatVersion(streamLookup.GetCookieFormatVersion());
     settings->SetAllowNullKeysPrefixSize(streamLookup.GetAllowNullKeysPrefixSize());
+    if (streamLookup.GetLookupJoinUniqueKeys()) {
+        settings->SetLookupJoinUniqueKeys(true);
+    }
     settings->SetIsolationLevel(GetMeta().RequestIsolationLevel);
 
     if (streamLookup.GetIsTableImmutable()
@@ -1095,13 +1098,23 @@ void TKqpTasksGraph::BuildStreamLookupChannels(const TStageInfo& stageInfo, ui32
         if (limit) {
             auto& out = *settings->MutableVectorTopK();
             out.SetColumn(in.GetColumn());
+            if (in.HasHnswEfSearch()) {
+                out.SetHnswEfSearch(in.GetHnswEfSearch());
+            }
             *out.MutableSettings() = in.GetSettings();
             if (in.HasHnswIndexId()) {
                 *out.MutableHnswIndexId() = in.GetHnswIndexId();
             }
-            auto target = ExtractPhyValue(stageInfo, in.GetTargetVector(), TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod());
+            NMiniKQL::TType* targetType = nullptr;
+            auto target = ExtractPhyValue(stageInfo, in.GetTargetVector(), TxAlloc->HolderFactory, TxAlloc->TypeEnv,
+                NUdf::TUnboxedValuePod(), &targetType, /*allowOptional=*/in.HasHnswEfSearch());
+            if (targetType && targetType->GetKind() == NMiniKQL::TType::EKind::Optional) {
+                // HNSW validates the target before supplying a nonzero pushed limit.
+                YQL_ENSURE(target);
+                target = target.GetOptionalValue();
+            }
             out.SetTargetVector(TString(target.AsStringRef()));
-            out.SetLimit((ui32)limit);
+            out.SetLimit(static_cast<ui32>(std::min<ui64>(limit, Max<ui32>())));
             for (const auto& colIdx: in.GetDistinctColumns()) {
                 out.AddDistinctColumns(colIdx);
             }
@@ -1128,6 +1141,8 @@ void TKqpTasksGraph::BuildVectorResolveChannels(const TStageInfo& stageInfo, ui3
     *settings->MutableIndexSettings() = vectorResolve.GetIndexSettings();
     settings->SetOverlapClusters(vectorResolve.GetOverlapClusters());
     settings->SetOverlapRatio(vectorResolve.GetOverlapRatio());
+    settings->SetIndexType(vectorResolve.GetIndexType());
+    settings->SetOperation(vectorResolve.GetOperation());
 
     YQL_ENSURE(stageInfo.Meta.IndexMetas.size() == 1);
     const auto& levelTableInfo = stageInfo.Meta.IndexMetas.back().TableConstInfo;
@@ -1211,8 +1226,12 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
         settings->SetTopK(static_cast<ui32>(std::min<ui64>(raw, Max<ui32>())));
     }
     settings->SetLevelTop(vectorSearch.GetLevelTop());
+    if (vectorSearch.HasHnswEfSearch()) {
+        settings->SetHnswEfSearch(vectorSearch.GetHnswEfSearch());
+    }
     settings->SetVectorColumnIndex(vectorSearch.GetVectorColumnIndex());
     settings->SetHasPrefix(vectorSearch.GetHasPrefix());
+    settings->SetFullRangeHnsw(vectorSearch.GetFullRangeHnsw());
 
     YQL_ENSURE(stageInfo.Meta.IndexMetas.size() == 2);
     const auto& levelTableInfo = stageInfo.Meta.IndexMetas[0].TableConstInfo;
@@ -2499,7 +2518,7 @@ std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> TKqpTasksGraph::GetMax
     } else if (nodesCount) {
         const TStagePredictor& predictor = stageInfo.Meta.Tx.Body->GetCalculationPredictor(stageInfo.Meta.GetStageIdx(stageInfo.Id));
         taskReason = TTaskType::LEVEL_PREDICTED; // TODO: need to store also params for predictor
-        result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), previousTasksCount / nodesCount) * nodesCount;
+        result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), nodesCount, previousTasksCount);
     }
 
     return {result, taskReason};
@@ -2518,11 +2537,6 @@ void TKqpTasksGraph::BuildComputeTasks(TStageInfo& stageInfo) {
 std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> TKqpTasksGraph::GetScanTasksPerNode(const TStageInfo& stageInfo, const bool isOlapScan, const ui64 /* nodeId */, bool enableShuffleElimination) const {
     TTaskType::ECreateReason taskReason = TTaskType::UNKNOWN;
     const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
-    if (const auto taskCount = stage.GetTaskCount()) {
-        taskReason = TTaskType::FORCED;
-        return {taskCount, taskReason};
-    }
-
     ui32 result = 0;
     if (isOlapScan) {
         if (AggregationSettings.HasCSScanThreadsPerNode()) {
@@ -2531,7 +2545,7 @@ std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> TKqpTasksGraph::GetSca
         } else {
             const TStagePredictor& predictor = stageInfo.Meta.Tx.Body->GetCalculationPredictor(stageInfo.Meta.GetStageIdx(stageInfo.Id));
             taskReason = TTaskType::LEVEL_PREDICTED; // TODO: need to store also params for predictor
-            result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), {});
+            result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), 1, {});
         }
     } else {
         taskReason = TTaskType::OLTP_AGGREGATION_SCAN;
@@ -3273,19 +3287,27 @@ TMaybe<size_t> TKqpTasksGraph::BuildScanTasksFromSource(TStageInfo& stageInfo, T
         if (source.HasVectorTopK()) {
             const auto& in = source.GetVectorTopK();
             const auto guard = TxAlloc->TypeEnv.BindAllocator();
-            // A parametric LIMIT can resolve to 0. The datashard rejects a VectorTopK with
-            // limit 0, so skip the pushdown; the plan's own LIMIT still yields no rows.
-            const ui64 limit = ExtractPhyValue(stageInfo, in.GetLimit(), TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod()).Get<ui64>();
-            if (limit) {
+            const auto limit = ExtractPhyValue(stageInfo, in.GetLimit(), TxAlloc->HolderFactory, TxAlloc->TypeEnv,
+                NUdf::TUnboxedValuePod()).Get<ui64>();
+            NMiniKQL::TType* targetType = nullptr;
+            auto target = ExtractPhyValue(stageInfo, in.GetTargetVector(), TxAlloc->HolderFactory, TxAlloc->TypeEnv,
+                NUdf::TUnboxedValuePod(), &targetType, /*allowOptional=*/true);
+            if (limit && target) {
+                // With a NULL target the SQL sort keys are NULL, so leave the full input to KQP.
+                if (targetType->GetKind() == NMiniKQL::TType::EKind::Optional) {
+                    target = target.GetOptionalValue();
+                }
                 auto& out = *settings->MutableVectorTopK();
                 out.SetColumn(in.GetColumn());
+                if (in.HasHnswEfSearch()) {
+                    out.SetHnswEfSearch(in.GetHnswEfSearch());
+                }
                 *out.MutableSettings() = in.GetSettings();
                 if (in.HasHnswIndexId()) {
                     *out.MutableHnswIndexId() = in.GetHnswIndexId();
                 }
-                auto target = ExtractPhyValue(stageInfo, in.GetTargetVector(), TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod());
                 out.SetTargetVector(TString(target.AsStringRef()));
-                out.SetLimit((ui32)limit);
+                out.SetLimit(static_cast<ui32>(std::min<ui64>(limit, Max<ui32>())));
             }
         }
 
@@ -3944,19 +3966,24 @@ TKqpTasksGraph::TKqpTasksGraph(
             GetMeta().StreamResult = true;
             break;
         case NKqpProto::TKqpPhyTx::TYPE_SCAN: {
-            size_t resultsSize = Transactions.at(0).Body->ResultsSize();
-            YQL_ENSURE(resultsSize != 0);
+            GetMeta().IsScan = true;
 
-            GetMeta().StreamResult = Transactions.at(0).Body->GetResults(0).GetIsStream();
-
-            if (GetMeta().StreamResult) {
-                YQL_ENSURE(resultsSize == 1);
-            } else {
-                for (size_t i = 1; i < resultsSize; ++i) {
-                    YQL_ENSURE(Transactions.at(0).Body->GetResults(i).GetIsStream() == GetMeta().StreamResult);
+            // A scan query may be split into several physical transactions: a precompute phase
+            // followed by the main one. Results of the precompute phase are materialized and passed
+            // to the next transaction as parameters, so they may freely mix DqCnValue and collected
+            // DqCnResult connections. Only query-visible results are streamed to the client.
+            size_t streamedResults = 0;
+            for (const auto& tx : Transactions) {
+                for (ui32 i = 0; i < tx.Body->ResultsSize(); ++i) {
+                    const auto& result = tx.Body->GetResults(i);
+                    if (result.GetIsStream() && result.HasQueryResultIndex()) {
+                        ++streamedResults;
+                    }
                 }
             }
-            GetMeta().IsScan = true;
+
+            YQL_ENSURE(streamedResults <= 1, "Scan query has multiple streaming results");
+            GetMeta().StreamResult = (streamedResults == 1);
         }   break;
         default:
             YQL_ENSURE(false, "Unsupported physical tx type: " << (ui32)*txsType);
@@ -4176,7 +4203,7 @@ void TKqpTasksGraph::CountScanTasksFromSource(TStageInfo& stageInfo, bool limitT
         ui64 nodeId = GetMeta().ShardIdToNodeId.at(shardId);
         auto& nodeTasks = tasksPerNode[nodeId];
 
-        if (limitTasksPerNode) {
+        if (limitTasksPerNode && !stage.GetTaskCount()) {
             auto maxTasks = maxTasksPerNode.find(nodeId);
             if (maxTasks == maxTasksPerNode.end()) {
                 maxTasks = maxTasksPerNode.emplace(nodeId, GetScanTasksPerNode(stageInfo, /* isOlapScan */ false, nodeId)).first;
@@ -4188,6 +4215,24 @@ void TKqpTasksGraph::CountScanTasksFromSource(TStageInfo& stageInfo, bool limitT
         } else {
             // TODO: put the reason for task creation here.
             ++nodeTasks;
+        }
+    }
+
+    if (const auto requested = stage.GetTaskCount()) {
+        const ui64 limit = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage();
+        ui64 budget = std::max<ui64>(tasksPerNode.size(), limit ? std::min<ui64>(requested, limit) : requested);
+        TVector<std::pair<ui64, ui64>> nodes;
+        nodes.reserve(tasksPerNode.size());
+        for (const auto& [node, capacity] : tasksPerNode) {
+            nodes.emplace_back(capacity, node);
+        }
+        // Give nodes with few shards their share first; leave the unused slots for the rest.
+        std::sort(nodes.begin(), nodes.end());
+        size_t remaining = nodes.size();
+        for (const auto& [capacity, node] : nodes) {
+            const auto count = std::min(capacity, budget / remaining--);
+            tasksPerNode.at(node) = count;
+            budget -= count;
         }
     }
 
@@ -4443,6 +4488,9 @@ void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCo
         } else {
             auto [newPartitionCount, _] = GetMaxTasksAggregation(stageInfo, inputTasks, nodesCount);
             partitionsCount = std::max(newPartitionCount, partitionsCount);
+            if (const ui64 maxTasksPerStage = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage()) {
+                partitionsCount = static_cast<ui32>(std::min<ui64>(partitionsCount, maxTasksPerStage));
+            }
         }
     }
 
@@ -4492,7 +4540,36 @@ void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enable
         ++nodeShards[GetMeta().ShardIdToNodeId.at(shardId)];
     }
 
-    if (readSettings.RequireSortedRead || (!AppData()->FeatureFlags.GetEnableSeparationComputeActorsFromRead() && !shuffleEliminated) || (!isOlapScan && isSorted)) {
+    const bool mergeShards = readSettings.RequireSortedRead ||
+        (!AppData()->FeatureFlags.GetEnableSeparationComputeActorsFromRead() && !shuffleEliminated) || (!isOlapScan && isSorted);
+    if (const auto requested = stage.GetTaskCount(); requested && !(mergeShards && stageInfo.Meta.IsOlap() && isSorted)) {
+        // The separated scan can split work further than one task per shard;
+        // merged and shuffle-eliminated scans cannot. Sorted OLAP scans below
+        // require exactly one task per shard regardless of the override.
+        const ui64 limit = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage();
+        ui64 budget = std::max<ui64>(nodeShards.size(), limit ? std::min<ui64>(requested, limit) : requested);
+        TVector<std::pair<ui64, ui64>> nodes;
+        nodes.reserve(nodeShards.size());
+        for (const auto& [nodeId, shards] : nodeShards) {
+            nodes.emplace_back(mergeShards || shuffleEliminated ? shards : requested, nodeId);
+        }
+        std::sort(nodes.begin(), nodes.end());
+        size_t remaining = nodes.size();
+        for (const auto& [capacity, nodeId] : nodes) {
+            const auto count = std::min(capacity, budget / remaining--);
+            nodeShards.at(nodeId) = count;
+            budget -= count;
+        }
+        MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::FIXED, inputs);
+        for (const auto& [nodeId, tasks] : nodeShards) {
+            for (ui64 i = 0; i < tasks; ++i) {
+                MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::UNKNOWN), nodeId);
+            }
+        }
+        return;
+    }
+
+    if (mergeShards) {
         if (stageInfo.Meta.IsOlap() && isSorted) {
             MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::FIXED, inputs);
             for (const auto& [nodeId, shards] : nodeShards) {
@@ -4501,8 +4578,7 @@ void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enable
                 }
             }
         } else {
-            const auto stageType = stage.GetTaskCount() ? TMaxTasksGraph::FIXED : TMaxTasksGraph::ANY;
-            MaxTasksGraph->AddStage(stageInfo, stageType, inputs);
+            MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::ANY, inputs);
             for (const auto& [nodeId, shards] : nodeShards) {
                 const auto maxTasksPerNode = GetScanTasksPerNode(stageInfo, isOlapScan, nodeId).first;
                 for (ui32 i = 0, count = std::min<ui32>(shards, maxTasksPerNode); i < count; ++i) {
@@ -4520,8 +4596,7 @@ void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enable
             }
         }
     } else {
-        const auto stageType = stage.GetTaskCount() ? TMaxTasksGraph::FIXED : TMaxTasksGraph::ANY;
-        MaxTasksGraph->AddStage(stageInfo, stageType, inputs);
+        MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::ANY, inputs);
 
         // It's ok to create tasks only on nodes with shards - to prevent cross-network traffic.
         for (const auto& [nodeId, _] : nodeShards) {

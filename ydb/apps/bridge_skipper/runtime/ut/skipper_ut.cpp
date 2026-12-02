@@ -1086,6 +1086,30 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT(h.Clients->Updates.empty());
     }
 
+    Y_UNIT_TEST(UnreachableHotStandbySeedDoesNotBlockClusterView) {
+        THarness h(EMode::Manual);
+        h.Failed.clear();
+        h.Piles["b"] = static_cast<EPileState>(8);
+        for (const auto method : {EYdbMethod::PlainState, EYdbMethod::ConnectivityState, EYdbMethod::SelfCheck}) {
+            h.FailedMethods.insert({B, method});
+        }
+        h.Run(35);
+        const auto snapshot = h.Store->Read();
+        UNIT_ASSERT(snapshot->Selection.View);
+        UNIT_ASSERT(snapshot->Selection.View->Piles.at("b") == static_cast<EPileState>(8));
+        UNIT_ASSERT(snapshot->Decision.Kind == EDecisionKind::Stable);
+        UNIT_ASSERT(!snapshot->Piles.contains("b"));
+        for (const auto& endpoint : snapshot->Endpoints) {
+            UNIT_ASSERT_VALUES_UNEQUAL(endpoint.Pile, "b");
+        }
+        const size_t healthCalls = h.Clients->Health.size();
+        h.Run(10);
+        for (size_t i = healthCalls; i < h.Clients->Health.size(); ++i) {
+            UNIT_ASSERT_VALUES_UNEQUAL(h.Clients->Health[i].Request.Pile, "b");
+        }
+        UNIT_ASSERT(h.Clients->Updates.empty());
+    }
+
     Y_UNIT_TEST(RemovedPileEndpointsAreRetiredWithoutRestart) {
         THarness fixture(EMode::Auto);
         fixture.Failed.clear();
@@ -1676,6 +1700,18 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         auto review = f.Review();
         UNIT_ASSERT_VALUES_EQUAL(f.Execute(review.Body["plan_id"].GetString(), "first").Status, 202);
         f.Outcome(0, NYdb::EStatus::INTERNAL_ERROR);
+        const auto snapshot = f.Store->Read();
+        UNIT_ASSERT_VALUES_EQUAL(snapshot->LastMutation->Issues, "credential [REDACTED]; remote detail");
+        const auto history = snapshot->Diagnostics->ReadHistory();
+        const auto& rows = history["rows"].GetArray();
+        const auto record = std::find_if(rows.begin(), rows.end(), [](const auto& row) {
+            return row["type"].GetString() == "operation_outcome";
+        });
+        UNIT_ASSERT(record != rows.end());
+        UNIT_ASSERT_STRING_CONTAINS((*record)["summary"].GetString(), snapshot->LastMutation->Issues);
+        const auto operation = snapshot->Diagnostics->ReadOperation((*record)["operation_id"].GetString());
+        UNIT_ASSERT(operation);
+        UNIT_ASSERT_VALUES_EQUAL((*operation)["issues"].GetString(), snapshot->LastMutation->Issues);
         f.Run(40);
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
         UNIT_ASSERT(f.Store->Read()->MayApplyElsewhere);

@@ -25,6 +25,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_INIT; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext &ctx) override;
 
@@ -41,6 +43,8 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_INIT_RESTORED; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext& ctx) override;
@@ -85,7 +89,7 @@ bool TDataShard::TTxInit::Execute(TTransactionContext& txc, const TActorContext&
         bool done = ReadEverything(txc);
 
         if (done && Self->State != TShardState::Offline) {
-            Self->SnapshotManager.Fix_KIKIMR_14259(txc.DB);
+            Self->SnapshotManager.CleanupRowVersionsBelowLowWatermark(txc.DB);
             for (const auto& pr : Self->TableInfos) {
                 pr.second->Fix_KIKIMR_17222(txc.DB);
             }
@@ -756,6 +760,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_INIT_SCHEMA; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext &txc, const TActorContext &ctx) override {
         Y_UNUSED(txc);
         YDB_LOG_DEBUG_CTX(ctx, "TxInitSchema.Execute");
@@ -837,6 +843,8 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_INIT_SCHEMA_DEFAULTS; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext &txc, const TActorContext &ctx) override {
         YDB_LOG_DEBUG_CTX(ctx, "TxInitSchemaDefaults.Execute");
@@ -1055,6 +1063,7 @@ public:
     { }
 
     TTxType GetTxType() const override { return TXTYPE_SYNC_SCHEME_ON_FOLLOWER; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         // The follower might have been promoted to the leader meanwhile

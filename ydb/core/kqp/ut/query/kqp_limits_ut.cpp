@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/core/kqp/common/events/events.h>
@@ -97,10 +98,12 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
             result.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST_TWIN(StreamWrite, Allowed) {
+    Y_UNIT_TEST_QUAD(StreamWrite, Allowed, NewRbo) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableStreamWrite(Allowed);
-
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableStreamWrite(Allowed);
+        config->SetEnableNewRBO(NewRbo);
+        DisableRowTableDmlFallbacks(*config);
 
         TKikimrRunner kikimr(settings);
         CreateLargeTable(kikimr, 1000, 1_KB, 64_KB);
@@ -820,6 +823,8 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
 
     Y_UNIT_TEST_TWIN(ComputeNodeMemoryLimit, EnableComputeSchedulerMemory) {
         NKikimrConfig::TAppConfig appConfig;
+        // FIXME: Switch back to the new optimizer after the MiniKQL unpacking cleanup fix (PR #61010).
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
         appConfig.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
         appConfig.MutableTableServiceConfig()->MutableResourceManager()->SetMkqlLightProgramMemoryLimit(1'000'000);
         auto& queryLimits = *appConfig.MutableTableServiceConfig()->MutableQueryLimits();

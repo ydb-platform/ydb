@@ -34,6 +34,7 @@ private:
     YDB_READONLY(bool, IsSetNotNullInProgress, false);
     YDB_READONLY(bool, FilterNullsOnRead, false);
     YDB_READONLY_DEF(TColumnDefaultScalarValue, DefaultValue);
+    YDB_READONLY_DEF(std::optional<TColumnDefaultScalarValue>, CreatedDefaultValue);
     bool OwnSerializer = false;
     std::shared_ptr<TColumnLoader> Loader;
 

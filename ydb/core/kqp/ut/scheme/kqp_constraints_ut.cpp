@@ -7805,8 +7805,8 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
 
         Ydb::Table::SetNotNullMetadata metadata;
         UNIT_ASSERT_C(response.operation().metadata().UnpackTo(&metadata), response.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(metadata.state(), containsNull
-            ? Ydb::Table::SetNotNullState::STATE_REJECTED : Ydb::Table::SetNotNullState::STATE_DONE,
+        UNIT_ASSERT_VALUES_EQUAL_C(static_cast<int>(metadata.state()), static_cast<int>(containsNull
+            ? Ydb::Table::SetNotNullState::STATE_REJECTED : Ydb::Table::SetNotNullState::STATE_DONE),
             response.DebugString());
         fixture.CheckNoDefault("/Root/SetNotNullRpc", {"Value"}, !containsNull);
         if (containsNull) {

@@ -125,8 +125,9 @@ public:
             pool->SetKind(Pool->Kind);
         }
         if (PoolId) {
-            // the mode of the existing pool is the one resolved at its creation, or set by BSC afterwards
+            // BSC owns these settings after creation. The tenant template may be stale on resize.
             pool->ClearBridgeMode();
+            pool->ClearTargetDataCenters();
         }
 
         YDB_LOG_DEBUG("Send pool request",

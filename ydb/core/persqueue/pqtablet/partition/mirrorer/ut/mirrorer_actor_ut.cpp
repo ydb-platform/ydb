@@ -52,8 +52,12 @@ public:
         ++CommitCount;
     }
 
-    void ConfirmCreate(std::optional<uint64_t>, std::optional<uint64_t>, std::optional<uint64_t>) override {
+    void ConfirmCreate(std::optional<uint64_t> readOffset, std::optional<uint64_t> commitOffset,
+            std::optional<uint64_t>) override
+    {
         Confirmed = true;
+        ConfirmedReadOffset = readOffset;
+        ConfirmedCommitOffset = commitOffset;
     }
 
     void ConfirmDestroy() override {
@@ -67,6 +71,8 @@ public:
     ui32 CommitCount = 0;
     bool Confirmed = false;
     bool DestroyConfirmed = false;
+    std::optional<uint64_t> ConfirmedReadOffset;
+    std::optional<uint64_t> ConfirmedCommitOffset;
 };
 
 class TMockReadSession : public IReadSession {
@@ -887,6 +893,42 @@ Y_UNIT_TEST(ClosedAndLostSessionRecreateConsumer) {
     env.Dispatch();
     env.Advance(TDuration::Seconds(1));
     env.WaitSessions(3);
+}
+
+Y_UNIT_TEST(SwitchoverReopensFromTheLastAcknowledgedWrite) {
+    auto config = MakeMirrorConfig();
+    config.SetRequireContiguousOffsets(true);
+    TMirrorerEnv env({.EndOffset = 10, .MirrorConfig = std::move(config)});
+
+    const auto start = [&](size_t index) {
+        env.WaitSessions(index + 1);
+        auto& session = env.Factory.Session(index);
+        session.PushEvent(TReadSessionEvent::TStartPartitionSessionEvent(
+            session.Partition, 10, 10, 11, 0));
+        env.Dispatch();
+        UNIT_ASSERT(session.Partition->Confirmed);
+    };
+
+    env.Advance(TDuration::Seconds(1));
+    start(0);
+    auto& first = env.Factory.Session(0);
+    first.PushEvent(MakeDataEvent(first.Partition, 10));
+    env.Dispatch();
+    UNIT_ASSERT_VALUES_EQUAL(env.CountRequests(1), 1u);
+
+    first.PushEvent(NYdb::NTopic::TSessionClosedEvent(
+        NYdb::EStatus::UNAVAILABLE, NYdb::NIssue::TIssues()));
+    env.Dispatch();
+    env.Advance(TDuration::Seconds(1));
+    UNIT_ASSERT_VALUES_EQUAL(env.Factory.Sessions.size(), 1u);
+
+    env.AckWrite(10);
+    env.Advance(TDuration::Seconds(5));
+    start(1);
+    const auto& replacement = env.Factory.Session(1).Partition;
+    UNIT_ASSERT_VALUES_EQUAL(replacement->ConfirmedReadOffset.value(), 11);
+    UNIT_ASSERT_VALUES_EQUAL(replacement->ConfirmedCommitOffset.value(), 11);
+    UNIT_ASSERT_VALUES_EQUAL(env.CountRequests(1), 1u);
 }
 
 Y_UNIT_TEST(StatusWrongSessionIgnored) {

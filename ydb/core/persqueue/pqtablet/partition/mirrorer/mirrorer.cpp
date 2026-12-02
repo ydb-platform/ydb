@@ -677,6 +677,11 @@ void TMirrorer::CreateConsumer(TEvPQ::TEvCreateConsumer::TPtr& ev, const TActorC
         return;
     }
 
+    if (Config.GetRequireContiguousOffsets() && WriteRequestInFlight) {
+        ScheduleConsumerCreation(ctx);
+        return;
+    }
+
     LastInitStageTimestamp = ctx.Now();
     LOG_N("Creating new read session");
 
@@ -944,6 +949,15 @@ void TMirrorer::DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup) 
         }
         ui64 commitOffset = createStream->GetCommittedOffset();
         if (Config.GetRequireContiguousOffsets()) {
+            // The SDK can replace the partition session while an old session's writes are
+            // outstanding. Reopen after those writes finish so the next start can commit
+            // exactly the durable prefix.
+            if (WriteRequestInFlight || !Queue.empty()) {
+                ScheduleConsumerCreation(ctx);
+                return;
+            }
+
+            OffsetToRead = EndOffset;
             const auto start = createStream->GetRetainedStartOffset();
             if (!start || OffsetToRead < *start || OffsetToRead < commitOffset
                 || OffsetToRead > createStream->GetEndOffset())
@@ -954,8 +968,7 @@ void TMirrorer::DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup) 
                 return;
             }
 
-            // The old primary already contains this prefix. Never commit a write still in flight.
-            commitOffset = Max(commitOffset, Min(EndOffset, OffsetToRead));
+            commitOffset = OffsetToRead;
         } else if (OffsetToRead < commitOffset) {
             ProcessError(ctx, TStringBuilder() << "stream has commit offset more then partition end offset,"
                 << "gap will be created [" << OffsetToRead << ";" << createStream->GetCommittedOffset() << ")"

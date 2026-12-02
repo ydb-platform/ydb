@@ -22,6 +22,7 @@ message TLongTxServiceConfig {
     // Liveness bound for one collect/propagate tree round. A live peer that has not reached
     // StateWork yet silently drops the tree message (no TEvUndelivered for a live recipient),
     // which would otherwise wedge the round and the leader's UpdateInflight forever. On timeout
-    // the round completes with the results received so far and the next exchange tick retries.
+    // the round is marked incomplete and the next exchange tick retries it. Incomplete propagation
+    // preserves the previous cleanup floor and border.
     optional uint64 SnapshotsExchangeTimeoutSeconds = 11 [default = 30];
 }

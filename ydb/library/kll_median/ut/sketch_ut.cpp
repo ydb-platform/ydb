@@ -271,4 +271,16 @@ Y_UNIT_TEST_SUITE(TDynamicKllSketchTest) {
         UNIT_ASSERT_VALUES_EQUAL(d1.Median(), d2.Median());
     }
 
+    Y_UNIT_TEST(LevelsAllocateOnlyStoredItems) {
+        TDynamicKllSketch<ui64> d(100, 1u, 16);
+        d.Add(1, 4096);
+
+        size_t capacity = 0;
+        for (const auto& level : d.GetLevels()) {
+            capacity += level.Items.capacity();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(d.GetLevels().size(), 9);
+        UNIT_ASSERT_VALUES_EQUAL(capacity, 1);
+    }
+
 } // Y_UNIT_TEST_SUITE(TDynamicKllSketchTest)

@@ -22,6 +22,11 @@ bool IsAllNull(TConstArrayRef<TCell> cells) {
 
 }
 
+TKeyRangePartitionKey::TKeyRangePartitionKey(TIntrusiveConstPtr<TData> data)
+    : Data(std::move(data))
+{
+}
+
 std::optional<TKeyRangePartitionKey> TKeyRangePartitionKey::Parse(const TString& key, TConstArrayRef<NScheme::TTypeInfo> keyTypes) {
     TSerializedCellVec cells;
     if (key.empty() || key.size() > MaxPartitionKeySize || !TSerializedCellVec::TryParse(key, cells)
@@ -34,23 +39,34 @@ std::optional<TKeyRangePartitionKey> TKeyRangePartitionKey::Parse(const TString&
             return std::nullopt;
         }
     }
-    return TKeyRangePartitionKey{std::move(cells), keyTypes};
+    auto data = MakeIntrusive<TData>();
+    data->Key = std::move(cells);
+    data->KeyTypes = keyTypes;
+    return TKeyRangePartitionKey(std::move(data));
 }
 
-int TKeyRangePartitionKey::Compare(const TSerializedCellVec& bound) const {
-    return ComparePrefixBorders(KeyTypes,
-        Key.GetCells(), PrefixModeLeftBorderInclusive,
-        bound.GetCells(), PrefixModeLeftBorderInclusive);
+TConstArrayRef<TCell> TKeyRangePartitionKey::GetCells() const {
+    return Data ? Data->Key.GetCells() : TConstArrayRef<TCell>();
+}
+
+TString TKeyRangePartitionKey::GetBuffer() const {
+    return Data ? Data->Key.GetBuffer() : TString();
+}
+
+int TKeyRangePartitionKey::Compare(TConstArrayRef<TCell> bound) const {
+    return ComparePrefixBorders(Data->KeyTypes,
+        Data->Key.GetCells(), PrefixModeLeftBorderInclusive,
+        bound, PrefixModeLeftBorderInclusive);
 }
 
 bool TKeyRangePartitionKey::IsInside(const TPartitionKeyRange& range) const {
-    return (IsUnbounded(range.FromBound) || Compare(*range.FromBound) >= 0)
-        && (IsUnbounded(range.ToBound) || Compare(*range.ToBound) < 0);
+    return (IsUnbounded(range.FromBound) || Compare(range.FromBound->GetCells()) >= 0)
+        && (IsUnbounded(range.ToBound) || Compare(range.ToBound->GetCells()) < 0);
 }
 
 bool TKeyRangePartitionKey::IsStrictlyInside(const TPartitionKeyRange& range) const {
-    return (IsUnbounded(range.FromBound) ? !IsAllNull(Key.GetCells()) : Compare(*range.FromBound) > 0)
-        && (IsUnbounded(range.ToBound) || Compare(*range.ToBound) < 0);
+    return (IsUnbounded(range.FromBound) ? !IsAllNull(GetCells()) : Compare(range.FromBound->GetCells()) > 0)
+        && (IsUnbounded(range.ToBound) || Compare(range.ToBound->GetCells()) < 0);
 }
 
 }

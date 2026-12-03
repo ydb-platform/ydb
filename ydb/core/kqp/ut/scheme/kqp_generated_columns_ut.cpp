@@ -6328,6 +6328,31 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             CompareYson("[[1;11]]", FormatResultSetYson(exec("SELECT k, v FROM Temp;").GetResultSet(0)));
         }
 
+        Y_UNIT_TEST_TWIN(AlterAddVirtualColumnToTemporaryTableWithPermanentRename, RenameFirst) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
+            TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true));
+            auto client = kikimr.GetQueryClient();
+            auto owner = client.GetSession().GetValueSync().GetSession();
+            auto observer = client.GetSession().GetValueSync().GetSession();
+            const auto exec = [](NYdb::NQuery::TSession& session, const std::string& query) {
+                auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                return result;
+            };
+
+            exec(observer, "CREATE TABLE Source (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));");
+            exec(observer, "INSERT INTO Source (k, a) VALUES (10, 100);");
+
+            const std::string rename = "ALTER TABLE Source RENAME TO Target;";
+            const std::string create = "CREATE TEMP TABLE Target (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));";
+            exec(owner, (RenameFirst ? rename + create : create + rename) + "ALTER TABLE Target ADD COLUMN v Int32 AS (a + 1);");
+
+            exec(owner, "INSERT INTO Target (k, a) VALUES (20, 200);");
+            CompareYson("[[20;[200];[201]]]", FormatResultSetYson(exec(owner, "SELECT k, a, v FROM Target;").GetResultSet(0)));
+            CompareYson("[[[100];10]]", FormatResultSetYson(exec(observer, "SELECT * FROM Target;").GetResultSet(0)));
+        }
+
         Y_UNIT_TEST_TWIN(AlterAddVirtualColumnAfterCreateTempIfNotExists, TempExists) {
             auto appConfig = GeneratedColumnsAppConfig();
             appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);

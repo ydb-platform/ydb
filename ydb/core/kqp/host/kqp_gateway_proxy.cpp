@@ -6,6 +6,7 @@
 #include <ydb/core/formats/arrow/serializer/parsing.h>
 #include <ydb/core/formats/arrow/serializer/utils.h>
 #include <ydb/core/grpc_services/table_settings.h>
+#include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/set_column_constraint.pb.h>
@@ -943,9 +944,16 @@ void FillExpectedTableSchema(NKikimrSchemeOp::TTableDescription& expected, const
     expected.MutableKeyColumnNames()->CopyFrom(metadata.GetKeyColunmNames());
 }
 
-TString CheckGeneratedAlterBatch(const NKqpProto::TKqpPhyQuery& query, const NKikimrSchemeOp::TTableDescription& expected)
+TString CheckGeneratedAlterBatch(const NKqpProto::TKqpPhyQuery& query, const NKikimrSchemeOp::TTableDescription& expected,
+    const TKqpTempTablesState* tempTables)
 {
-    const auto tablePath = NKikimr::CanonizePath(expected.GetName());
+    // A temporary table created in the batch has a logical name in the prepared ALTER.
+    if (expected.GetTemporary() && !tempTables) {
+        return {};
+    }
+    const auto tablePath = expected.GetTemporary()
+        ? GetTempTablePath(tempTables->Database, tempTables->TempDirName, expected.GetName())
+        : NKikimr::CanonizePath(expected.GetName());
     THashSet<TString> droppedColumns;
     THashMap<TString, bool> notNullChanges;
     // Keep the last nullability change per column within the current table's lifetime.
@@ -1582,7 +1590,7 @@ public:
                         }
 
                         // The expression was typed before any DDL in the plan runs.
-                        if (auto batchError = CheckGeneratedAlterBatch(phyQuery, expected); !batchError.empty()) {
+                        if (auto batchError = CheckGeneratedAlterBatch(phyQuery, expected, sessionCtx->GetTempTablesState().get()); !batchError.empty()) {
                             tablePromise.SetValue(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST, batchError, {}));
                             return;
                         }

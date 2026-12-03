@@ -1911,28 +1911,30 @@ public:
                 return SyncStatus(requireStatus);
             }
 
-            auto cluster = TString(maybeCreate.Cast().DataSink().Cluster());
-            auto& table = SessionCtx->Tables().GetTable(cluster, TString(maybeCreate.Cast().Table()));
+            const auto create = maybeCreate.Cast();
+            const auto cluster = TString(create.DataSink().Cluster());
+            const auto* declaration = SessionCtx->Query().ConditionalCreateMetadata.FindPtr(create.Table().Ref().UniqueId());
+            const auto& metadata = declaration ? *declaration : SessionCtx->Tables().GetTable(cluster, TString(create.Table())).Metadata;
 
-            auto tableTypeItem = table.Metadata->TableType;
+            auto tableTypeItem = metadata->TableType;
             if (tableTypeItem == ETableType::ExternalTable && !SessionCtx->Config().FeatureFlags.GetEnableExternalDataSources()) {
                 ctx.AddError(TIssue(ctx.GetPosition(input->Pos()),
                     TStringBuilder() << "External tables are disabled. Please contact your system administrator to enable it"));
                 return SyncError();
             }
 
-            if ((tableTypeItem == ETableType::Unknown || tableTypeItem == ETableType::Table) && !ApplyDdlOperation(cluster, input->Pos(), table.Metadata->Name, TYdbOperation::CreateTable, ctx)) {
+            if ((tableTypeItem == ETableType::Unknown || tableTypeItem == ETableType::Table) && !ApplyDdlOperation(cluster, input->Pos(), metadata->Name, TYdbOperation::CreateTable, ctx)) {
                 return SyncError();
             }
 
             NThreading::TFuture<IKikimrGateway::TGenericResult> future;
-            bool isColumn = (table.Metadata->StoreType == EStoreType::Column);
-            bool existingOk = (maybeCreate.ExistingOk().Cast().Value() == "1");
-            bool replaceIfExists = (maybeCreate.ReplaceIfExists().Cast().Value() == "1");
+            bool isColumn = (metadata->StoreType == EStoreType::Column);
+            bool existingOk = (create.ExistingOk().Value() == "1");
+            bool replaceIfExists = (create.ReplaceIfExists().Value() == "1");
             switch (tableTypeItem) {
                 case ETableType::ExternalTable: {
                     future = Gateway->CreateExternalTable(cluster,
-                        ParseCreateExternalTableSettings(maybeCreate.Cast(), table.Metadata->TableSettings), true, existingOk, replaceIfExists);
+                        ParseCreateExternalTableSettings(create, metadata->TableSettings), true, existingOk, replaceIfExists);
                     break;
                 }
                 case ETableType::TableStore: {
@@ -1941,13 +1943,13 @@ public:
                             TStringBuilder() << "TABLESTORE with not COLUMN store"));
                         return SyncError();
                     }
-                    future = Gateway->CreateTableStore(cluster, ParseCreateTableStoreSettings(maybeCreate.Cast(), *table.Metadata), existingOk);
+                    future = Gateway->CreateTableStore(cluster, ParseCreateTableStoreSettings(create, *metadata), existingOk);
                     break;
                 }
                 case ETableType::Table:
                 case ETableType::Unknown: {
-                    future = isColumn ? Gateway->CreateColumnTable(table.Metadata, true, existingOk)
-                        : Gateway->CreateTable(table.Metadata, true, existingOk);
+                    future = isColumn ? Gateway->CreateColumnTable(metadata, true, existingOk)
+                        : Gateway->CreateTable(metadata, true, existingOk);
                     break;
                 }
             }

@@ -943,16 +943,16 @@ void FillExpectedTableSchema(NKikimrSchemeOp::TTableDescription& expected, const
     expected.MutableKeyColumnNames()->CopyFrom(metadata.GetKeyColunmNames());
 }
 
-const NKikimrSchemeOp::TColumnDescription* FindDependencyWithChangedNullability(
-    const NKqpProto::TKqpPhyQuery& query, const NKikimrSchemeOp::TTableDescription& expected)
+TString CheckGeneratedAlterDependencies(const NKqpProto::TKqpPhyQuery& query, const NKikimrSchemeOp::TTableDescription& expected)
 {
     if (expected.GetColumns().empty()) {
-        return nullptr;
+        return {};
     }
 
     auto tablePath = NKikimr::CanonizePath(expected.GetName());
+    THashSet<TString> droppedColumns;
     THashMap<TString, bool> notNullChanges;
-    // Follow the table backwards through renames and keep the last change per column.
+    // Follow the table backwards through renames and keep the last nullability change per column.
     for (int i = query.TransactionsSize(); i > 0; --i) {
         const auto& tx = query.GetTransactions(i - 1);
         if (tx.GetType() != NKqpProto::TKqpPhyTx::TYPE_SCHEME) {
@@ -985,6 +985,9 @@ const NKikimrSchemeOp::TColumnDescription* FindDependencyWithChangedNullability(
             if (NKikimr::CanonizePath(JoinPath({modify.GetWorkingDir(), alter.GetName()})) != tablePath) {
                 continue;
             }
+            for (const auto& column : alter.GetDropColumns()) {
+                droppedColumns.insert(column.GetName());
+            }
             for (const auto& column : alter.GetColumns()) {
                 if (!column.HasType() && column.HasNotNull()) {
                     notNullChanges.try_emplace(column.GetName(), column.GetNotNull());
@@ -1002,12 +1005,17 @@ const NKikimrSchemeOp::TColumnDescription* FindDependencyWithChangedNullability(
     }
 
     for (const auto& dependency : expected.GetColumns()) {
+        if (droppedColumns.contains(dependency.GetName())) {
+            return TStringBuilder() << "The batch drops generated column dependency '" << dependency.GetName()
+                << "' before adding the generated column.";
+        }
         const auto* notNull = notNullChanges.FindPtr(dependency.GetName());
         if (notNull && *notNull != dependency.GetNotNull()) {
-            return &dependency;
+            return TStringBuilder() << "Change the nullability of a generated column dependency in a separate query. The batch changes '"
+                << dependency.GetName() << "'.";
         }
     }
-    return nullptr;
+    return {};
 }
 
 class TKqpGatewayProxy : public IKikimrGateway {
@@ -1574,10 +1582,8 @@ public:
                         FillExpectedTableSchema(expected, metadata, modifyScheme.GetAlterTable());
 
                         // The expression was typed before any DDL in the plan runs.
-                        if (const auto* changed = FindDependencyWithChangedNullability(phyQuery, expected)) {
-                            tablePromise.SetValue(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST,
-                                TStringBuilder() << "Change the nullability of a generated column dependency in a separate query. The batch changes '"
-                                    << changed->GetName() << "'.", {}));
+                        if (auto dependencyError = CheckGeneratedAlterDependencies(phyQuery, expected); !dependencyError.empty()) {
+                            tablePromise.SetValue(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST, dependencyError, {}));
                             return;
                         }
                     }

@@ -6267,6 +6267,19 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k, v FROM TestTable;", "[[1;11]]");
         }
 
+        Y_UNIT_TEST_TWIN(AlterAddVirtualColumnAfterCreateIfNotExistsWithDifferentSchema, TableExists) {
+            const std::string existing = "CREATE TABLE TestTable (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));";
+            TTestFixture fixture(TableExists ? existing : "CREATE TABLE OtherTable (k Int32 NOT NULL, PRIMARY KEY (k));");
+
+            fixture.Exec(R"(
+                CREATE TABLE IF NOT EXISTS TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));
+                ALTER TABLE TestTable ADD COLUMN v Int32 AS (COALESCE(a, 0) + 1);
+            )");
+
+            fixture.Exec(TableExists ? "INSERT INTO TestTable (k, a) VALUES (1, NULL);" : "INSERT INTO TestTable (k, a) VALUES (1, 10);");
+            fixture.Check("SELECT k, a, v FROM TestTable;", TableExists ? "[[1;#;[1]]]" : "[[1;10;[11]]]");
+        }
+
         Y_UNIT_TEST(AlterAddVirtualColumnAfterCreateWithRepeatedSlash) {
             TTestFixture fixture(R"(
                 CREATE TABLE `/Root//TestTable` (k Int32 NOT NULL, PRIMARY KEY (k));
@@ -6365,6 +6378,17 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k, a, v FROM TestTable;", SetNotNull ? "[[1;10;[11]]]" : "[[1;[10];[11]]]");
         }
 
+        Y_UNIT_TEST(AlterAddVirtualColumnAfterDroppingDependencyIsRejected) {
+            TTestFixture fixture("CREATE TABLE TestTable (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));",
+                "INSERT INTO TestTable (k, a) VALUES (1, 10);");
+
+            fixture.Rejects(R"(
+                ALTER TABLE TestTable DROP COLUMN a;
+                ALTER TABLE TestTable ADD COLUMN v Int32 AS (a + 1);
+            )", "The batch drops generated column dependency 'a'");
+            fixture.Check("SELECT k, a FROM TestTable;", "[[1;[10]]]");
+        }
+
         Y_UNIT_TEST(AlterAddVirtualColumnAfterAlteringSameNamedColumnInOtherTable) {
             TTestFixture fixture(R"(
                 CREATE TABLE TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));
@@ -6378,12 +6402,15 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k, a, v FROM TestTable;", "[[1;10;11]]");
         }
 
-        Y_UNIT_TEST_TWIN(AlterAddVirtualColumnAfterRecreatingTableInQuery, RenameTable) {
+        Y_UNIT_TEST_QUAD(AlterAddVirtualColumnAfterRecreatingTableInQuery, RenameTable, IfNotExists) {
             const std::string create = "CREATE TABLE TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));";
             TTestFixture fixture(create, "");
 
             const std::string remove = RenameTable ? "ALTER TABLE TestTable RENAME TO OldTable;" : "DROP TABLE TestTable;";
-            fixture.Exec("ALTER TABLE TestTable ALTER COLUMN a DROP NOT NULL;" + remove + create
+            const std::string recreate = IfNotExists
+                ? "CREATE TABLE IF NOT EXISTS TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));"
+                : create;
+            fixture.Exec("ALTER TABLE TestTable ALTER COLUMN a DROP NOT NULL;" + remove + recreate
                 + "ALTER TABLE TestTable ADD COLUMN v Int32 NOT NULL AS (a + 1);");
 
             fixture.Exec("INSERT INTO TestTable (k, a) VALUES (1, 10);");

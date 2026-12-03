@@ -166,6 +166,8 @@ struct TKikimrQueryContext : TThrRefBase {
     std::shared_ptr<const NKikimrKqp::TPreparedQuery> PreparedQuery;
     std::shared_ptr<NKikimr::NKqp::TQueryData> QueryData;
 
+    // CREATE IF NOT EXISTS declarations kept apart from the schema visible to later statements.
+    THashMap<ui64, TKikimrTableMetadataPtr> ConditionalCreateMetadata;
     THashMap<ui64, IKikimrQueryExecutor::TQueryResult> Results;
     THashMap<ui64, TIntrusivePtr<IKikimrQueryExecutor::TAsyncQueryResult>> InProgress;
     TVector<ui64> ExecutionOrder;

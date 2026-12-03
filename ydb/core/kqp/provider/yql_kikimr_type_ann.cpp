@@ -4,6 +4,7 @@
 #include "yql_kikimr_type_ann_pg.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 
 #include <ydb/core/base/fulltext.h>
@@ -1794,6 +1795,30 @@ private:
         return true;
     }
 
+    static bool IsTableRemovedBeforeCreate(TKiCreateTable create) {
+        const auto cluster = create.DataSink().Cluster();
+        const auto path = NKikimr::CanonizePath(TString(create.Table()));
+        const auto isSameTable = [&](const auto& operation) {
+            return operation.DataSink().Cluster() == cluster && NKikimr::CanonizePath(TString(operation.Table())) == path;
+        };
+
+        // The nearest prior CREATE, DROP or rename away determines whether the path was vacated.
+        const auto prior = FindNode(create.World().Ptr(), [&](const TExprNode::TPtr& node) {
+            const TExprBase expr(node);
+            if (const auto previous = expr.Maybe<TKiCreateTable>()) {
+                return isSameTable(previous.Cast());
+            }
+            if (const auto drop = expr.Maybe<TKiDropTable>()) {
+                return isSameTable(drop.Cast());
+            }
+            if (const auto alter = expr.Maybe<TKiAlterTable>(); alter && isSameTable(alter.Cast())) {
+                return AnyOf(alter.Cast().Actions(), [](const auto& action) { return action.Name().Value() == "renameTo"; });
+            }
+            return false;
+        });
+        return prior && !TKiCreateTable::Match(prior.Get());
+    }
+
     virtual TStatus HandleCreateTable(TKiCreateTable create, TExprContext& ctx) override {
         TString cluster = TString(create.DataSink().Cluster());
         TString table = TString(create.Table());
@@ -2311,9 +2336,14 @@ private:
             return TStatus::Error;
         }
 
-        tableDesc.Metadata = meta;
-        bool sysColumnsEnabled = SessionCtx->Config().SystemColumnsEnabled();
-        YQL_ENSURE(tableDesc.Load(ctx, sysColumnsEnabled));
+        if (existingOk && meta->TableType == ETableType::Table && !meta->Temporary
+            && tableDesc.Metadata && tableDesc.DoesExist() && !tableDesc.Metadata->Temporary && !IsTableRemovedBeforeCreate(create))
+        {
+            SessionCtx->Query().ConditionalCreateMetadata.insert_or_assign(create.Table().Ref().UniqueId(), std::move(meta));
+        } else {
+            tableDesc.Metadata = std::move(meta);
+            YQL_ENSURE(tableDesc.Load(ctx, SessionCtx->Config().SystemColumnsEnabled()));
+        }
 
         create.Ptr()->SetTypeAnn(create.World().Ref().GetTypeAnn());
         return TStatus::Ok;

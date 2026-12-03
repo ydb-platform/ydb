@@ -1189,6 +1189,8 @@ message TEvUploadRowsRequest {
     optional uint64 SchemaVersion = 9;
     optional string UserSID = 10;
     optional bool DisableChangeCollection = 11 [ default = false ];
+    optional string DatabaseId = 13;
+    optional string PoolId = 14;
 }
 
 message TEvUploadRowsResponse {

@@ -12,10 +12,9 @@ using namespace NYdb;
 
 namespace {
 
-const IQueryClassifier::TReject& AssertReject(const IQueryClassifier::TPreCompileClassifyResult& result) {
-    UNIT_ASSERT_C(
-        std::holds_alternative<IQueryClassifier::TReject>(result), TStringBuilder() << "Expected TReject, got variant index " << result.index());
-    return std::get<IQueryClassifier::TReject>(result);
+const TReject& AssertReject(const IQueryClassifier::TPreCompileClassifyResult& result) {
+    UNIT_ASSERT_C(std::holds_alternative<TReject>(result), TStringBuilder() << "Expected TReject, got variant index " << result.index());
+    return std::get<TReject>(result);
 }
 
 }   // anonymous namespace

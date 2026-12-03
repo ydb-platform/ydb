@@ -11,6 +11,10 @@ ENDIF()
 
 SRCS(
     action_reject_ut.cpp
+    bulk_upsert_classifier_ut.cpp
+    bulk_upsert_rpc_ut.cpp
+    bulk_upsert_serverless_ut.cpp
+    bulk_upsert_ut.cpp
     classifier_representation_ut.cpp
     gateway_ut.cpp
     has_app_name_ut.cpp
@@ -39,6 +43,7 @@ PEERDIR(
     library/cpp/json
     ydb/core/base
     ydb/core/cms/console
+    ydb/core/grpc_services/local_rpc
     ydb/core/kqp/common
     ydb/core/kqp/common/events
     ydb/core/kqp/common/simple
@@ -47,11 +52,14 @@ PEERDIR(
     ydb/core/protos
     ydb/core/protos/schemeshard
     ydb/core/resource_pools
+    ydb/core/statistics/ut_common
     ydb/core/testlib/basics
+    ydb/core/tx/data_events
     ydb/core/tx/scheme_cache
     ydb/core/tx/tx_proxy
     ydb/library/yql/providers/pq/common
     ydb/library/yql/providers/pq/proto
+    ydb/public/api/grpc
     ydb/public/lib/ut_helpers
     ydb/public/sdk/cpp/src/client/operation
     ydb/public/sdk/cpp/src/client/proto

@@ -41,24 +41,38 @@ bool NPrivate::TSnapshot::IsResourcePoolsEnabled(const TString& databaseId) cons
     return EnableResourcePools && !databaseId.empty() && (EnableResourcePoolsOnServerless || !IsServerlessDatabaseId(databaseId));
 }
 
+NPrivate::TSnapshotPtr NPrivate::TWorkloadManagerGateway::GetSnapshotForClassifier(const TString& databaseId, const TString& poolId) const {
+    TSnapshotPtr snapshot = Snapshot_;
+    if (!snapshot || !snapshot->IsResourcePoolsEnabled(databaseId)) {
+        return {};
+    }
+
+    if (poolId && (!snapshot->Pools || !snapshot->Pools->contains(GetPoolKey(databaseId, poolId)))) {
+        NActors::TActivationContext::Send(
+            new NActors::IEventHandle(snapshot->StateActorId, {}, new TEvEnsurePoolSubscribed(databaseId, poolId)));
+    }
+    return snapshot;
+}
+
 std::shared_ptr<IQueryClassifier> NPrivate::TWorkloadManagerGateway::TryCreateQueryClassifier(
     const TString& databaseId, TClassifyContext context)
 {
-    TSnapshotPtr snapshot = Snapshot_;
-
-    if (!snapshot || !snapshot->IsResourcePoolsEnabled(databaseId)) {
+    auto snapshot = GetSnapshotForClassifier(databaseId, context.PoolId ? context.PoolId : NResourcePool::DEFAULT_POOL_ID);
+    if (!snapshot) {
         return nullptr;
     }
-
-    const TString effectivePoolId = context.PoolId ? context.PoolId : NResourcePool::DEFAULT_POOL_ID;
-
-    if (!snapshot->Pools || !snapshot->Pools->contains(GetPoolKey(databaseId, effectivePoolId))) {
-        NActors::TActivationContext::Send(
-            new NActors::IEventHandle(snapshot->StateActorId, {}, new TEvEnsurePoolSubscribed(databaseId, effectivePoolId)));
-    }
-
     return CreateQueryClassifier(
         snapshot->Pools, TClassifierConfigsView(snapshot->Classifiers, databaseId), databaseId, std::move(context), *AppData());
+}
+
+std::shared_ptr<IClassifier> NPrivate::TWorkloadManagerGateway::TryCreateBulkUpsertClassifier(
+    const TString& databaseId, TBulkUpsertContext context)
+{
+    auto snapshot = GetSnapshotForClassifier(databaseId, context.PoolId);
+    if (!snapshot) {
+        return nullptr;
+    }
+    return CreateBulkUpsertClassifier(snapshot->Pools, databaseId, std::move(context));
 }
 
 namespace {

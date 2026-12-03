@@ -936,6 +936,16 @@ async function databaseRefresh(page, data) {
   await page.route('**/api/state', failStatePoll);
   await stale.waitFor({ state: 'visible', timeout: 5000 });
   assert.equal(await database.isVisible(), true, 'last known rows remain visible after expiry');
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.locator('#copy-snapshot').click();
+  await until(async () => {
+    const text = await page.evaluate(() => navigator.clipboard.readText());
+    if (!text) return false;
+    const snapshot = JSON.parse(text);
+    if (snapshot.database_revision !== data.database_revision) return false;
+    assert.deepEqual(snapshot.database_status, data.database_status);
+    return true;
+  }, 'copied snapshot includes the database report after a conditional refresh');
   data.database_revision = 'empty-directory';
   data.database_expires_in_ms = null;
   data.database_status = { summary: 'Empty database directory', databases: [] };

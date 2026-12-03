@@ -718,7 +718,12 @@ TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchron
             continue;
         }
         TDatabaseCopy copy;
-        copy.Mode = row.StorageMode;
+        switch (row.StorageMode) {
+            case NYdb::NBridge::EStorageMode::Ordinary: copy.Mode = EStorageMode::Ordinary; break;
+            case NYdb::NBridge::EStorageMode::Bridged: copy.Mode = EStorageMode::Bridged; break;
+            case NYdb::NBridge::EStorageMode::Mixed: copy.Mode = EStorageMode::Mixed; break;
+            default: break; // Preserve unknown storage modes as unspecified.
+        }
         const auto& counts = row.Groups;
         // Match the storage controller and Viewer aggregate precedence.
         if (!counts.Required) {

@@ -153,12 +153,12 @@ TString SdkStatusName(NYdb::EStatus status);
 // The A5 table; any other status, including an unknown value, is Ambiguous.
 EMutationOutcome ClassifyUpdateOutcome(NYdb::EStatus status);
 
-// Decode before constructing name-keyed maps; an invalid response retains Error.
 TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchronizationResult& result,
     TRpcResult rpc, const TRedactor& redactor);
 // A serverless database is owned by its shared database. A reply for another path leaves Owner empty.
 TDatabaseResult DecodeDatabaseOwner(const NYdb::NCms::TGetDatabaseStatusResult& result,
     TRpcResult rpc, const TRedactor& redactor, const TString& database);
+// Decode before constructing name-keyed maps; an invalid response retains Error.
 TStateResult DecodeStateResult(
     const NYdb::NBridge::TGetClusterStateResult& result,
     TRpcResult rpc,

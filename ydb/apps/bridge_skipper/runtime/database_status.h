@@ -1,15 +1,14 @@
 #pragma once
 
 #include <ydb/apps/bridge_skipper/domain/types.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_bridge.h>
 #include <library/cpp/json/json_value.h>
 #include <memory>
 #include <utility>
 
 namespace NBridgeSkipper {
 
-using NYdb::NBridge::EStorageMode;
-using NYdb::NBridge::ESynchronizationStatus;
+enum class EStorageMode { Unspecified, Ordinary, Bridged, Mixed };
+enum class ESynchronizationStatus { Unknown, NotRequired, Pending, Syncing, Synced };
 
 inline constexpr auto DatabaseDirectoryTtl = TDuration::Minutes(1);
 
@@ -17,8 +16,15 @@ inline constexpr auto DatabaseDirectoryTtl = TDuration::Minutes(1);
 struct TDatabaseCopy {
     EStorageMode Mode = EStorageMode::Unspecified;
     ESynchronizationStatus Sync = ESynchronizationStatus::Unknown;
-    bool HasOrdinaryPools() const { return Mode == EStorageMode::Ordinary || Mode == EStorageMode::Mixed; }
-    bool HasBridgedPools() const { return Mode == EStorageMode::Bridged || Mode == EStorageMode::Mixed; }
+
+    bool HasOrdinaryPools() const {
+        return Mode == EStorageMode::Ordinary || Mode == EStorageMode::Mixed;
+    }
+
+    bool HasBridgedPools() const {
+        return Mode == EStorageMode::Bridged || Mode == EStorageMode::Mixed;
+    }
+
     bool operator==(const TDatabaseCopy&) const = default;
 };
 

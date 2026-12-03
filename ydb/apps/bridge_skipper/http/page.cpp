@@ -686,7 +686,9 @@ constexpr TStringBuf Javascript = R"js(
         if(next.controller_boot_id===state.controller_boot_id&&BigInt(next.mode_revision||'0')<BigInt(state.mode_revision||'0'))return;
         acceptedSequence=sequence;
         const bootChanged=next.controller_boot_id!==state.controller_boot_id;
-        if(next.database_revision!==state.database_revision && next.database_status){
+        if(!bootChanged && next.database_revision===state.database_revision){
+            next.database_status??=state.database_status;
+        }else if(next.database_status){
             renderDatabases(next.database_status);
         }
         state=next;

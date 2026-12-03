@@ -576,7 +576,7 @@ private:
     void ScheduleDatabases(TMonotonic now) {
         // The execution-time read owns the next storage observation until it settles.
         if (!DatabaseRecheck) {
-            ScheduleDatabaseRead(EYdbMethod::DatabaseStorage, now, DatabaseStoragePollInterval());
+            ScheduleDatabaseRead(EYdbMethod::DatabaseStorage, now, std::max(DatabaseStoragePollInterval(), StorageRetryDelay));
         }
         ScheduleDatabaseRead(EYdbMethod::DatabaseList, now, DatabaseDirectoryPollInterval);
         if (OwnerCatalog.empty() || DatabaseCalls.contains(EYdbMethod::DatabaseOwner)) {
@@ -625,7 +625,8 @@ private:
         if (rpc.Method == EYdbMethod::DatabaseStorage || rpc.Method == EYdbMethod::DatabaseRecheck) {
             if (rpc.Request.Sequence > LastStorageSequence) {
                 LastStorageSequence = rpc.Request.Sequence;
-                if (error.empty() && result.Storage) {
+                const bool freshStorage = error.empty() && result.Storage;
+                if (freshStorage) {
                     Databases.Storage = std::move(result.Storage);
                     ++Databases.Revision;
                 } else if (error != Databases.StorageError) {
@@ -637,7 +638,7 @@ private:
                 if (current && rpc.SdkStatus == NYdb::EStatus::PRECONDITION_FAILED) {
                     StorageRetryDelay = std::min(MaxStorageRetryDelay, std::max(TDuration::Seconds(10), StorageRetryDelay * 2));
                     NextDatabasePoll[EYdbMethod::DatabaseStorage] = now + StorageRetryDelay;
-                } else if (StorageRetryDelay) {
+                } else if (freshStorage && StorageRetryDelay) {
                     StorageRetryDelay = {};
                     NextDatabasePoll[EYdbMethod::DatabaseStorage] = now + DatabaseStoragePollInterval();
                 }
@@ -666,10 +667,13 @@ private:
             owner->second.CheckedAt = rpc.SentAt;
             // A failed refresh is not evidence of another owner. Like other
             // evidence, the previous observation lasts until its ValidUntil.
-            if (error.empty() && !result.Owner.empty()) {
-                owner->second.ValidUntil = rpc.SentAt + DatabaseOwnerTtl();
-                owner->second.Path = result.Owner;
-            } else {
+            if (current && rpc.Success) {
+                owner->second.FailedEndpoint.clear();
+                if (!result.Owner.empty()) {
+                    owner->second.ValidUntil = rpc.SentAt + DatabaseOwnerTtl();
+                    owner->second.Path = result.Owner;
+                }
+            } else if (current) {
                 // Start this path's next lookup after its failed endpoint, independently of other paths.
                 owner->second.FailedEndpoint = rpc.Request.Endpoint;
             }

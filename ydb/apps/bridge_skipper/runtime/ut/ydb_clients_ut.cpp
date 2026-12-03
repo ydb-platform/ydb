@@ -616,8 +616,9 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
     }
 
     Y_UNIT_TEST(DatabaseSynchronizationMatchesViewerPrecedence) {
-        using namespace NYdb::NBridge;
-        const std::vector<std::pair<TGroupSyncCounts, ESynchronizationStatus>> cases = {
+        using NYdb::NBridge::TDatabaseSynchronization;
+        using NYdb::NBridge::TListDatabaseSynchronizationResult;
+        const std::vector<std::pair<NYdb::NBridge::TGroupSyncCounts, ESynchronizationStatus>> cases = {
             {{}, ESynchronizationStatus::NotRequired}, {{.Required = 2, .Synced = 2}, ESynchronizationStatus::Synced},
             {{.Required = 3, .Syncing = 1, .Pending = 1, .Unknown = 1}, ESynchronizationStatus::Syncing},
             {{.Required = 2, .Pending = 1, .Unknown = 1}, ESynchronizationStatus::Unknown}, {{.Required = 1, .Pending = 1}, ESynchronizationStatus::Pending}
@@ -626,7 +627,7 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
             TDatabaseSynchronization row;
             row.DatabasePath = "/Root/db";
             row.PileName = "a";
-            row.StorageMode = EStorageMode::Bridged;
+            row.StorageMode = NYdb::NBridge::EStorageMode::Bridged;
             row.Groups = counts;
             const auto result = DecodeDatabaseStorage(TListDatabaseSynchronizationResult(Status(), {row}),
                 Rpc(EYdbMethod::DatabaseStorage), TRedactor(TLoadedCredentials{}));
@@ -636,8 +637,9 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
     }
 
     Y_UNIT_TEST(DatabaseStorageDecodeKeepsPlacementAndAttribution) {
-        using namespace NYdb::NBridge;
-        auto row = [](std::optional<std::string> path, std::optional<std::string> pile, EStorageMode mode) {
+        using NYdb::NBridge::TDatabaseSynchronization;
+        using NYdb::NBridge::TListDatabaseSynchronizationResult;
+        auto row = [](std::optional<std::string> path, std::optional<std::string> pile, NYdb::NBridge::EStorageMode mode) {
             TDatabaseSynchronization result;
             result.DatabasePath = std::move(path);
             result.PileName = std::move(pile);
@@ -646,12 +648,12 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         };
         const TRedactor redactor(TLoadedCredentials{});
         const auto decoded = DecodeDatabaseStorage(TListDatabaseSynchronizationResult(Status(), {
-            row("/Root/ordinary", std::nullopt, EStorageMode::Ordinary),
-            row("/Root/ordinary", "", EStorageMode::Ordinary),
-            row("/Root/mixed", "a", EStorageMode::Mixed),
-            row("/Root/unspecified", "a", EStorageMode::Unspecified),
-            row(std::nullopt, "a", EStorageMode::Bridged),
-            row("", "a", EStorageMode::Bridged),
+            row("/Root/ordinary", std::nullopt, NYdb::NBridge::EStorageMode::Ordinary),
+            row("/Root/ordinary", "", NYdb::NBridge::EStorageMode::Ordinary),
+            row("/Root/mixed", "a", NYdb::NBridge::EStorageMode::Mixed),
+            row("/Root/unspecified", "a", NYdb::NBridge::EStorageMode::Unspecified),
+            row(std::nullopt, "a", NYdb::NBridge::EStorageMode::Bridged),
+            row("", "a", NYdb::NBridge::EStorageMode::Bridged),
         }), Rpc(EYdbMethod::DatabaseStorage), redactor);
         UNIT_ASSERT(decoded.Rpc.Success);
         UNIT_ASSERT(decoded.Storage);
@@ -667,8 +669,8 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT(owners.at("/Root/unspecified").at(TString("a")).Mode == EStorageMode::Unspecified);
 
         const auto duplicate = DecodeDatabaseStorage(TListDatabaseSynchronizationResult(Status(), {
-            row("/Root/db", "a", EStorageMode::Bridged),
-            row("/Root/db", "a", EStorageMode::Bridged),
+            row("/Root/db", "a", NYdb::NBridge::EStorageMode::Bridged),
+            row("/Root/db", "a", NYdb::NBridge::EStorageMode::Bridged),
         }), Rpc(EYdbMethod::DatabaseStorage), redactor);
         UNIT_ASSERT(!duplicate.Rpc.Success);
         UNIT_ASSERT_VALUES_EQUAL(duplicate.Rpc.Status, "AMBIGUOUS_DATABASE_STORAGE");

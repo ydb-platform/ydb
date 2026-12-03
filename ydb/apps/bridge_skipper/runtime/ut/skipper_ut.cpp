@@ -12,6 +12,8 @@
 
 #include <util/folder/tempdir.h>
 
+#include <algorithm>
+
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -109,8 +111,9 @@ public:
     std::function<void()> ReleaseOwner;
     bool FailOwner = false;
     std::set<TString> FailedOwnerEndpoints;
-    bool StoragePreconditionFailed = false;
-    ui64 OwnerLookups = 0;
+    NYdb::EStatus StorageStatus = NYdb::EStatus::SUCCESS;
+    bool FailList = false;
+    std::vector<TString> OwnerEndpoints;
     bool HoldRecheck = false;
     std::function<void(TDatabaseResult)> RecheckReply;
     TDatabaseResult RecheckResult;
@@ -128,19 +131,23 @@ public:
         } else if (method == EYdbMethod::DatabaseStorage) {
             ++DatabasePolls;
         } else if (method == EYdbMethod::DatabaseOwner) {
-            ++OwnerLookups;
+            OwnerEndpoints.push_back(result.Rpc.Request.Endpoint);
         }
         if (DatabaseStorage) {
             SetSdkStatus(result.Rpc, NYdb::EStatus::SUCCESS);
             if (method == EYdbMethod::DatabaseStorage || method == EYdbMethod::DatabaseRecheck) {
-                if (StoragePreconditionFailed) {
-                    SetSdkStatus(result.Rpc, NYdb::EStatus::PRECONDITION_FAILED);
+                if (StorageStatus != NYdb::EStatus::SUCCESS) {
+                    SetSdkStatus(result.Rpc, StorageStatus);
                 } else {
                     result.Storage = std::make_shared<TDatabaseStorage>(*DatabaseStorage);
                     result.Storage->SentAt = Now();
                 }
             } else if (method == EYdbMethod::DatabaseList) {
-                result.Paths = DatabasePaths;
+                if (FailList) {
+                    SetSdkStatus(result.Rpc, NYdb::EStatus::UNAVAILABLE);
+                } else {
+                    result.Paths = DatabasePaths;
+                }
             } else if (FailOwner || FailedOwnerEndpoints.contains(result.Rpc.Request.Endpoint)) {
                 SetSdkStatus(result.Rpc, NYdb::EStatus::UNAVAILABLE);
             } else {
@@ -774,7 +781,7 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         view.Generation = 7;
         view.Piles = {{"a", EPileState::Primary}, {"b", EPileState::Synchronized}};
         auto impact = [&](EOperationKind kind, TExactUpdate update) {
-            return status.Assess(status.Catalog->Owners, view, {7, std::move(update), "endpoint"}, kind, now, TDuration::Seconds(8));
+            return status.Assess({}, view, {7, std::move(update), "endpoint"}, kind, now, TDuration::Seconds(8));
         };
         UNIT_ASSERT(impact(EOperationKind::Switchover, {{"b", EPileState::Promoted}}).Warnings.contains("/Root/x"));
         UNIT_ASSERT(!impact(EOperationKind::TakeOffline, {{"b", EPileState::Suspended}}).RequiresAcknowledgement());
@@ -792,6 +799,7 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT(!impact(EOperationKind::TakeOffline, {}).RequiresAcknowledgement());
         UNIT_ASSERT(impact(EOperationKind::Failover, {{"b", EPileState::Disconnected}}).Warnings.contains("/Root/x"));
         // Every independent coverage gap is part of the impact.
+        status.Catalog.reset();
         status.CatalogError = "list_databases UNAVAILABLE";
         const auto directoryOnly = impact(EOperationKind::Failover, failover).CoverageKind;
         UNIT_ASSERT_VALUES_EQUAL(directoryOnly, "DIRECTORY_UNAVAILABLE");
@@ -1618,6 +1626,61 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT(f.Clients->Updates.empty());
     }
 
+    Y_UNIT_TEST(FailedDirectoryRefreshKeepsTheLastListingUntilExpiry) {
+        THarness f(EMode::Manual);
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/db"][TString("a")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        f.Clients->DatabasePaths = {"/Root/db"};
+        f.Run(22);
+        const auto sentAt = f.Store->Read()->Databases.CatalogSentAt;
+        const auto expires = sentAt + DatabaseDirectoryTtl;
+        f.Clients->FailList = true;
+        f.Run(22);
+        auto reviewCoverage = [&] {
+            auto review = f.Review();
+            UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+            return review.Body["database_impact"]["coverage_kind"].GetString();
+        };
+        UNIT_ASSERT(!f.Store->Read()->Databases.CatalogError.empty());
+        UNIT_ASSERT(reviewCoverage().empty());
+        while (f.Clients->Now() + TDuration::Seconds(1) < expires) {
+            f.Step();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(f.Store->Read()->Databases.CatalogSentAt, sentAt);
+        UNIT_ASSERT(reviewCoverage().empty());
+        f.Step();
+        UNIT_ASSERT_VALUES_EQUAL(reviewCoverage(), "DIRECTORY_UNAVAILABLE");
+        f.Clients->FailList = false;
+        f.Run(21);
+        UNIT_ASSERT(reviewCoverage().empty());
+    }
+
+    Y_UNIT_TEST(OwnerEndpointRotationResumesAfterSuccessfulCmsReply) {
+        for (const bool emptyOwner : {false, true}) {
+            THarness f(EMode::Observe);
+            f.Failed.clear();
+            f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+            f.Clients->DatabasePaths = {"/Root/db"};
+            if (emptyOwner) {
+                f.Clients->SharedOwners["/Root/db"] = "";
+            }
+            f.Clients->FailedOwnerEndpoints.insert(B);
+            f.Run(100);
+            UNIT_ASSERT(std::find(f.Clients->OwnerEndpoints.begin(), f.Clients->OwnerEndpoints.end(), B)
+                != f.Clients->OwnerEndpoints.end());
+            f.Clients->FailedOwnerEndpoints.clear();
+            f.Clients->OwnerEndpoints.clear();
+            f.Run(100);
+            const auto& endpoints = f.Clients->OwnerEndpoints;
+            UNIT_ASSERT_GE(endpoints.size(), 3u);
+            UNIT_ASSERT(std::adjacent_find(endpoints.begin(), endpoints.end()) == endpoints.end());
+            const auto directory = f.Store->Read()->Databases.Catalog;
+            UNIT_ASSERT(directory);
+            UNIT_ASSERT(directory->Owners.at("/Root/db").FailedEndpoint.empty());
+        }
+    }
+
     Y_UNIT_TEST(FailedOwnerRefreshKeepsTheObservationUntilItExpires) {
         THarness f(EMode::Manual);
         auto& storage = f.Clients->DatabaseStorage.emplace();
@@ -1627,11 +1690,11 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         f.Run(22);
         const auto expires = f.Store->Read()->Databases.Catalog->Owners.at("/Root/db").ValidUntil;
         f.Clients->FailOwner = true;
-        const auto lookups = f.Clients->OwnerLookups;
+        const auto lookups = f.Clients->OwnerEndpoints.size();
         while (f.Clients->Now() + TDuration::Seconds(2) < expires) {
             f.Step();
         }
-        UNIT_ASSERT(f.Clients->OwnerLookups > lookups);
+        UNIT_ASSERT(f.Clients->OwnerEndpoints.size() > lookups);
         auto incomplete = [&] {
             const auto snapshot = f.Store->Read();
             const auto report = snapshot->Databases.ToJson(f.Generation, f.Clients->Now(), snapshot->EvidenceTtl);
@@ -1784,14 +1847,14 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         THarness f(EMode::Manual);
         f.Failed = {"a"};
         f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
-        f.Clients->StoragePreconditionFailed = true;
+        f.Clients->StorageStatus = NYdb::EStatus::PRECONDITION_FAILED;
         f.Run(100);
         UNIT_ASSERT_GE(f.Clients->DatabasePolls, 3u);
         UNIT_ASSERT_LE(f.Clients->DatabasePolls, 5u);
         const auto review = f.Review();
         UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
         UNIT_ASSERT_STRING_CONTAINS(review.Body["database_impact"]["coverage_kind"].GetString(), "STORAGE_UNAVAILABLE");
-        f.Clients->StoragePreconditionFailed = false;
+        f.Clients->StorageStatus = NYdb::EStatus::SUCCESS;
         const auto refused = f.Execute(review.Body["plan_id"].GetString(), "recovered");
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 1);
         UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
@@ -1804,13 +1867,13 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
     Y_UNIT_TEST(DatabaseStoragePeriodicPollingRecoversAtTheRetryCap) {
         THarness f(EMode::Observe);
         f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
-        f.Clients->StoragePreconditionFailed = true;
+        f.Clients->StorageStatus = NYdb::EStatus::PRECONDITION_FAILED;
         // The seventh periodic poll follows a capped five-minute delay.
         for (size_t i = 0; i < 700 && f.Clients->DatabasePolls < 7; ++i) {
             f.Step();
         }
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 7);
-        f.Clients->StoragePreconditionFailed = false;
+        f.Clients->StorageStatus = NYdb::EStatus::SUCCESS;
         f.Run(299);
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 7);
         f.Run(1);
@@ -1820,29 +1883,61 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 0);
     }
 
-    Y_UNIT_TEST(DatabaseOwnerLookupsRecoverOnAnEndpointWithCms) {
+    Y_UNIT_TEST(TransientStorageFailurePreservesTheSizeLimitBackoff) {
+        THarness f(EMode::Observe);
+        f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+        f.Clients->StorageStatus = NYdb::EStatus::PRECONDITION_FAILED;
+        for (size_t i = 0; i < 50 && f.Clients->DatabasePolls < 2; ++i) {
+            f.Step();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 2u);
+        f.Clients->StorageStatus = NYdb::EStatus::UNAVAILABLE;
+        f.Run(20);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 3u);
+        f.Clients->StorageStatus = NYdb::EStatus::PRECONDITION_FAILED;
+        f.Run(19);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 3u);
+        f.Run(1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 4u);
+        f.Run(39);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 4u);
+        f.Run(1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 5u);
+    }
+
+    void CheckDatabaseOwnerSweep(size_t databaseCount, size_t seconds, bool failedEndpoint) {
         THarness f(EMode::Manual);
         f.Failed.clear();
-        f.Clients->FailedOwnerEndpoints.insert(B);
+        if (failedEndpoint) {
+            f.Clients->FailedOwnerEndpoints.insert(B);
+        }
         auto& storage = f.Clients->DatabaseStorage.emplace();
         storage.Generation = f.Generation;
-        for (size_t i = 0; i < 242; ++i) {
+        for (size_t i = 0; i < databaseCount; ++i) {
             const auto path = "/Root/db" + std::to_string(i);
             f.Clients->DatabasePaths.push_back(path);
             storage.Owners[TString(path)][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
         }
-        f.Run(550);
+        f.Run(seconds);
         const auto review = f.Review(EOperationKind::Switchover, TString("b"));
         UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
         const auto snapshot = f.Store->Read();
         const auto report = snapshot->Databases.ToJson(f.Generation, f.Clients->Now(), snapshot->EvidenceTtl);
         const auto& databases = report["databases"].GetArray();
-        UNIT_ASSERT_VALUES_EQUAL(databases.size(), 242);
+        UNIT_ASSERT_VALUES_EQUAL(databases.size(), databaseCount);
         for (const auto& db : databases) {
             UNIT_ASSERT_VALUES_EQUAL(db["storage_owner"].GetString(), db["path"].GetString());
             UNIT_ASSERT(!db["incomplete"].GetBoolean());
         }
         UNIT_ASSERT(!review.Body["database_impact"]["requires_acknowledgement"].GetBoolean());
+    }
+
+    Y_UNIT_TEST(LargeHealthyDatabaseDirectoryCompletesItsSweep) {
+        CheckDatabaseOwnerSweep(241, 250, false);
+    }
+
+    Y_UNIT_TEST(DatabaseOwnerLookupsRecoverOnAnEndpointWithCms) {
+        CheckDatabaseOwnerSweep(242, 550, true);
     }
 
     Y_UNIT_TEST(OrdinaryDatabasesRequireManualConsentButNeverBlockEmergencyFailover) {

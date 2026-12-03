@@ -47,7 +47,7 @@ TMonotonic TDatabaseStatus::NextReportExpiry(TMonotonic now, TDuration ttl) cons
     }
     if (Catalog) {
         const auto expires = CatalogSentAt + DatabaseDirectoryTtl;
-        if (CatalogError.empty() && now < expires) {
+        if (now < expires) {
             next = std::min(next, expires);
         }
     }
@@ -85,10 +85,12 @@ std::pair<TString, TString> TDatabaseStatus::CoverageState(
     } else if (Storage->Generation != generation || now >= Storage->SentAt + ttl) {
         gap("STORAGE_STALE", "Stale storage report");
     }
-    if (!CatalogError.empty()) {
-        gap("DIRECTORY_UNAVAILABLE", CatalogError);
-    } else if (!Catalog || now >= CatalogSentAt + DatabaseDirectoryTtl) {
-        gap("DIRECTORY_STALE", "Database directory unavailable or stale");
+    if (!Catalog || now >= CatalogSentAt + DatabaseDirectoryTtl) {
+        if (CatalogError.empty()) {
+            gap("DIRECTORY_STALE", "Database directory unavailable or stale");
+        } else {
+            gap("DIRECTORY_UNAVAILABLE", CatalogError);
+        }
     }
     if (Storage && Storage->Unattributed) {
         gap("UNATTRIBUTED_POOLS", "Some storage pools have no known database");
@@ -114,11 +116,14 @@ std::map<TString, TDatabaseStatus::TEntry> TDatabaseStatus::DatabaseEntries(
             auto& entry = entries[path];
             entry.Owner = &owner;
             entry.Incomplete = now >= owner.ValidUntil;
-            if (owner.Path && Storage && Storage->Owners.contains(*owner.Path)) {
-                entry.Owners.emplace(*owner.Path, &Storage->Owners.at(*owner.Path));
-            } else {
-                entry.Incomplete = true;
+            if (owner.Path && Storage) {
+                const auto it = Storage->Owners.find(*owner.Path);
+                if (it != Storage->Owners.end()) {
+                    entry.Owners.emplace(it->first, &it->second);
+                    continue;
+                }
             }
+            entry.Incomplete = true;
         }
     }
     return entries;

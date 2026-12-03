@@ -6,6 +6,7 @@ ydb/core/blobstorage/ut_blobstorage unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CheckIntegrityAfterMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CopyNodataAfterDelete
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CopyNodataAfterOverwrite
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CurrentKeyDeletedBeforeIndexUpdate
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CurrentKeyOverwrittenBeforeIndexUpdate
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.KeepDoesNotTouchMovingRecord
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.KeepFlagsDoNotNeedAnotherPass

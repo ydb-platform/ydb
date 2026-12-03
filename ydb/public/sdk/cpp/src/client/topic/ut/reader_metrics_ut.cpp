@@ -410,6 +410,28 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         reader->Close(TDuration::Zero());
     }
 
+    Y_UNIT_TEST(ExpandedMessagesHaveOneCodecSampleAndOneProcessingSamplePerRecord) {
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TReaderMetrics metrics(registry, {});
+        auto topic = metrics.GetTopic("/Root/topic");
+        using TTimings = TReaderDecompressionMetrics;
+        constexpr int codec = static_cast<int>(ECodec::KAFKA_BATCH);
+        std::optional<TTimings::TTask> task(std::in_place, topic->Durations, TTimings::TClock::now());
+        {
+            auto timer = TTimings::TTask::TimeCodec(task, codec);
+        }
+        task->Prepared(codec, 3);
+        task->Ready();
+        metrics.Flush();
+
+        const NMetrics::TLabels labels{{"topic", "/Root/topic"}, {"codec", "kafka_batch"}, {"outcome", "ok"}};
+        const auto compression = registry->GetHistogram(Compression, labels);
+        const auto processing = registry->GetHistogram(Processing, labels);
+        UNIT_ASSERT(compression && processing);
+        UNIT_ASSERT_VALUES_EQUAL(compression->Count(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 3);
+    }
+
     Y_UNIT_TEST(HistogramRegistrationRetriesAndCanReenterFlush) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         TReaderMetrics metrics(registry, {});

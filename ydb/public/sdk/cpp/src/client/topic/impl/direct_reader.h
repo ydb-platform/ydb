@@ -9,10 +9,6 @@
 
 #include <util/thread/lfqueue.h>
 
-#include <chrono>
-#include <optional>
-#include <variant>
-
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -33,7 +29,6 @@ using TDirectReadId = std::int64_t;
 
 using TDirectReadServerMessage = Ydb::Topic::StreamDirectReadMessage::FromServer;
 using TDirectReadClientMessage = Ydb::Topic::StreamDirectReadMessage::FromClient;
-using TDirectReadResponse = Ydb::Topic::StreamDirectReadMessage::DirectReadResponse;
 using IDirectReadProcessorFactory = ISessionConnectionProcessorFactory<TDirectReadClientMessage, TDirectReadServerMessage>;
 using IDirectReadProcessorFactoryPtr = std::shared_ptr<IDirectReadProcessorFactory>;
 using IDirectReadProcessor = IDirectReadProcessorFactory::IProcessor;
@@ -41,23 +36,12 @@ using IDirectReadProcessor = IDirectReadProcessorFactory::IProcessor;
 class TDirectReadSession;
 using TDirectReadSessionContextPtr = std::shared_ptr<TCallbackContext<TDirectReadSession>>;
 
-struct TDirectReadResponseEnvelope {
-    TDirectReadResponse Response;
-    std::optional<std::chrono::steady_clock::time_point> ReceivedAt;
-};
-
-using TDirectReadResponses = std::variant<
-    std::shared_ptr<TLockFreeQueue<TDirectReadResponse>>,
-    std::shared_ptr<TLockFreeQueue<TDirectReadResponseEnvelope>>>;
-
-bool DequeueDirectReadResponse(const TDirectReadResponses& responses, TDirectReadResponse& response,
-                               std::optional<std::chrono::steady_clock::time_point>& receivedAt);
-
 struct IDirectReadSessionControlCallbacks {
     using TPtr = std::shared_ptr<IDirectReadSessionControlCallbacks>;
 
     virtual ~IDirectReadSessionControlCallbacks() {}
-    virtual void OnDirectReadDone(const TDirectReadResponses&) {}
+    // virtual void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&) {}
+    virtual void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>) {}
     virtual void AbortSession(TSessionClosedEvent&&) {}
     virtual void ScheduleCallback(TDuration, std::function<void()>) {}
     virtual void ScheduleCallback(TDuration, std::function<void()>, TDeferredActions<false>&) {}
@@ -69,7 +53,8 @@ class TDirectReadSessionControlCallbacks : public IDirectReadSessionControlCallb
 public:
 
     TDirectReadSessionControlCallbacks(TSingleClusterReadSessionContextPtr contextPtr);
-    void OnDirectReadDone(const TDirectReadResponses&) override;
+    // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response, TDeferredActions<false>&) override;
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>) override;
     void AbortSession(TSessionClosedEvent&& closeEvent) override;
     void ScheduleCallback(TDuration delay, std::function<void()> callback) override;
     void ScheduleCallback(TDuration delay, std::function<void()> callback, TDeferredActions<false>&) override;
@@ -125,8 +110,7 @@ public:
         IDirectReadSessionControlCallbacks::TPtr,
         NYdbGrpc::IQueueClientContextPtr,
         const IDirectReadProcessorFactoryPtr,
-        TLog,
-        bool measureProcessing = false
+        TLog
     );
 
     void Start();
@@ -158,13 +142,11 @@ private:
 
     void WriteToProcessorImpl(TDirectReadClientMessage&& req);
     void ReadFromProcessorImpl(TDeferredActions<false>&);
-    void OnReadDone(NYdbGrpc::TGrpcStatus&&, size_t connectionGeneration, TDeferredActions<false>&,
-                    std::optional<std::chrono::steady_clock::time_point> receivedAt = std::nullopt);
+    void OnReadDone(NYdbGrpc::TGrpcStatus&&, size_t connectionGeneration, TDeferredActions<false>&);
 
     void OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::InitResponse&&, TDeferredActions<false>&);
     void OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::StartDirectReadPartitionSessionResponse&&, TDeferredActions<false>&);
-    void OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&,
-                        std::optional<std::chrono::steady_clock::time_point> receivedAt);
+    void OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&);
     void OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::StopDirectReadPartitionSession&&, TDeferredActions<false>&);
     void OnReadDoneImpl(Ydb::Topic::UpdateTokenResponse&&, TDeferredActions<false>&);
 
@@ -218,8 +200,7 @@ private:
     const IDirectReadProcessorFactoryPtr ProcessorFactory;
     const TNodeId NodeId;
 
-    const bool MeasureProcessing;
-    const TDirectReadResponses IncomingMessagesForControlSession;
+    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> IncomingMessagesForControlSession;
 
     IDirectReadSessionControlCallbacks::TPtr ControlCallbacks;
     IDirectReadProcessor::TPtr Processor;
@@ -246,8 +227,7 @@ public:
         IDirectReadSessionControlCallbacks::TPtr,
         NYdbGrpc::IQueueClientContextPtr,
         IDirectReadProcessorFactoryPtr,
-        TLog,
-        bool measureProcessing = false
+        TLog
     );
 
     ~TDirectReadSessionManager();
@@ -276,7 +256,6 @@ private:
     const TReadSessionId ServerSessionId;
     const NYdbGrpc::IQueueClientContextPtr ClientContext;
     const IDirectReadProcessorFactoryPtr ProcessorFactory;
-    const bool MeasureProcessing;
 
     IDirectReadSessionControlCallbacks::TPtr ControlCallbacks;
     TNodeSessionsMap NodeSessions;

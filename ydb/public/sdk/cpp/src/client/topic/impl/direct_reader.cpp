@@ -100,28 +100,13 @@ TDirectReadSessionControlCallbacks::TDirectReadSessionControlCallbacks(TSingleCl
     : SingleClusterReadSessionContextPtr(contextPtr)
     {}
 
-bool DequeueDirectReadResponse(const TDirectReadResponses& responses, TDirectReadResponse& response,
-                               std::optional<std::chrono::steady_clock::time_point>& receivedAt)
-{
-    if (const auto* measured = std::get_if<1>(&responses)) {
-        TDirectReadResponseEnvelope envelope;
-        if (!(*measured)->Dequeue(&envelope)) {
-            return false;
-        }
-        response = std::move(envelope.Response);
-        receivedAt = envelope.ReceivedAt;
-        return true;
-    }
-    return std::get<0>(responses)->Dequeue(&response);
-}
-
-void TDirectReadSessionControlCallbacks::OnDirectReadDone(const TDirectReadResponses& responses) {
+void TDirectReadSessionControlCallbacks::OnDirectReadDone(
+    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses
+    // Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
+    // TDeferredActions<false>& deferred
+) {
     std::shared_ptr<TReaderMetrics> readerMetrics;
     if (auto s = SingleClusterReadSessionContextPtr->LockShared()) {
-        std::optional<TReaderDecompressionMetrics::TNoPublishScope> noPublish;
-        if (s->GetReaderMetrics()) {
-            noPublish.emplace();
-        }
         s->OnDirectReadDone(responses);
         readerMetrics = s->GetReaderMetrics();
     }
@@ -176,14 +161,12 @@ TDirectReadSessionManager::TDirectReadSessionManager(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log,
-    bool measureProcessing
+    TLog log
 )
     : ReadSessionSettings(settings)
     , ServerSessionId(std::move(serverSessionId))
     , ClientContext(clientContext)
     , ProcessorFactory(processorFactory)
-    , MeasureProcessing(measureProcessing)
     , ControlCallbacks(controlCallbacks)
     , Log(log)
     {}
@@ -204,8 +187,7 @@ TDirectReadSessionContextPtr TDirectReadSessionManager::CreateDirectReadSession(
         ControlCallbacks,
         ClientContext->CreateContext(),
         ProcessorFactory,
-        Log,
-        MeasureProcessing);
+        Log);
 }
 
 void TDirectReadSessionManager::Close() {
@@ -352,18 +334,14 @@ TDirectReadSession::TDirectReadSession(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log,
-    bool measureProcessing
+    TLog log
 )
     : ClientContext(clientContext)
     , ReadSessionSettings(settings)
     , ServerSessionId(std::move(serverSessionId))
     , ProcessorFactory(processorFactory)
     , NodeId(nodeId)
-    , MeasureProcessing(measureProcessing)
-    , IncomingMessagesForControlSession(measureProcessing
-        ? TDirectReadResponses(std::make_shared<TLockFreeQueue<TDirectReadResponseEnvelope>>())
-        : TDirectReadResponses(std::make_shared<TLockFreeQueue<TDirectReadResponse>>()))
+    , IncomingMessagesForControlSession(std::make_shared<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>())
     , ControlCallbacks(controlCallbacks)
     , State(EState::CREATED)
     , Log(log)
@@ -528,9 +506,7 @@ void TDirectReadSession::AbortImpl(TPlainStatus&& status, TDeferredActions<false
     }
 }
 
-void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration,
-                                   TDeferredActions<false>& deferred,
-                                   std::optional<std::chrono::steady_clock::time_point> receivedAt) {
+void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration, TDeferredActions<false>& deferred) {
     TPlainStatus errorStatus;
     if (!grpcStatus.Ok()) {
         errorStatus = TPlainStatus(std::move(grpcStatus));
@@ -594,7 +570,7 @@ void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t c
                     break;
                 case TDirectReadServerMessage::kDirectReadResponse:
                     partitionSessionId = ServerMessage->mutable_direct_read_response()->partition_session_id();
-                    OnReadDoneImpl(std::move(*ServerMessage->mutable_direct_read_response()), receivedAt);
+                    OnReadDoneImpl(std::move(*ServerMessage->mutable_direct_read_response()), deferred);
                     break;
                 case TDirectReadServerMessage::kUpdateTokenResponse:
                     OnReadDoneImpl(std::move(*ServerMessage->mutable_update_token_response()), deferred);
@@ -776,10 +752,7 @@ void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::Sto
     LOG_LAZY(Log, TLOG_DEBUG, GetLogPrefix() << "Got StopDirectReadPartitionSession " << response.ShortDebugString());
 }
 
-void TDirectReadSession::OnReadDoneImpl(
-    Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
-    std::optional<std::chrono::steady_clock::time_point> receivedAt)
-{
+void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response, TDeferredActions<false>&) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     auto partitionSessionId = response.partition_session_id();
@@ -809,11 +782,9 @@ void TDirectReadSession::OnReadDoneImpl(
 
     ++partitionSession.NextDirectReadId;
 
-    if (MeasureProcessing) {
-        std::get<1>(IncomingMessagesForControlSession)->Enqueue(TDirectReadResponseEnvelope{std::move(response), receivedAt});
-    } else {
-        std::get<0>(IncomingMessagesForControlSession)->Enqueue(std::move(response));
-    }
+    IncomingMessagesForControlSession->Enqueue(std::move(response));
+
+    // ControlCallbacks->OnDirectReadDone(std::move(response), deferred);
 
     // If here we get a DirectReadResponse(direct_read_id) and after that the control session receives
     // a StopPartitionSession command with the same direct_read_id, we need to stop it from the control session.
@@ -850,17 +821,11 @@ void TDirectReadSession::ReadFromProcessorImpl(TDeferredActions<false>& deferred
                          // Capture message & processor not to read in freed memory.
                          serverMessage = ServerMessage,
                          connectionGeneration = ConnectionGeneration,
-                         processor = Processor,
-                         measureProcessing = MeasureProcessing](
-                            NYdbGrpc::TGrpcStatus&& grpcStatus) {
-            std::optional<std::chrono::steady_clock::time_point> receivedAt;
-            if (measureProcessing && grpcStatus.Ok() && serverMessage->has_direct_read_response()) {
-                receivedAt = std::chrono::steady_clock::now();
-            }
+                         processor = Processor](NYdbGrpc::TGrpcStatus&& grpcStatus) {
             bool cancelContext = false;
             TDeferredActions<false> deferred;
             if (auto s = cbContext->LockShared()) {
-                s->OnReadDone(std::move(grpcStatus), connectionGeneration, deferred, receivedAt);
+                s->OnReadDone(std::move(grpcStatus), connectionGeneration, deferred);
                 if (s->State == EState::CLOSED) {
                     cancelContext = true;
                 }

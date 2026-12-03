@@ -105,6 +105,15 @@ public:
         , SharedLockCounter(std::make_shared<TSharedLockCounter>())
         {}
 
+    // Observers can test the existing recursive-borrow state without keeping
+    // the guarded session alive (or acquiring its shared mutex again).
+    auto MakeBorrowedByCurrentThreadProbe() const {
+        return [lock = SharedLockCounterMutex, counts = SharedLockCounter] {
+            std::lock_guard guard(*lock);
+            return counts->contains(std::this_thread::get_id());
+        };
+    }
+
     TBorrowed LockShared() {
         return TBorrowed(*this);
     }

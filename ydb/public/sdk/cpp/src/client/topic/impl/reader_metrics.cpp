@@ -37,6 +37,24 @@ std::optional<TReaderDecompressionMetrics::ECodecKind> TReaderDecompressionMetri
     }
 }
 
+void TReaderDecompressionMetrics::TTask::Prepared(int codec, size_t count) noexcept {
+    if (const auto kind = ClassifyCodec(codec)) {
+        Counts[static_cast<size_t>(*kind)][static_cast<size_t>(Outcome)] += count;
+    }
+    Outcome = EOutcome::LookupError;
+}
+
+void TReaderDecompressionMetrics::TTask::Ready() const noexcept {
+    const auto elapsed = std::chrono::duration<double>(TClock::now() - ReceivedAt).count();
+    for (size_t codec = 0; codec < Counts.size(); ++codec) {
+        for (size_t outcome = 0; outcome < Counts[codec].size(); ++outcome) {
+            if (const auto count = Counts[codec][outcome]) {
+                Durations.QueueProcessing(static_cast<ECodecKind>(codec), static_cast<EOutcome>(outcome), elapsed, count);
+            }
+        }
+    }
+}
+
 std::shared_ptr<NMetrics::IHistogram> TReaderDecompressionMetrics::MakeHistogram(
     EHistogram type, ECodecKind codec, EOutcome outcome) noexcept
 {
@@ -150,9 +168,6 @@ void TReaderDecompressionMetrics::Queue(TObservation observation) noexcept {
 }
 
 void TReaderDecompressionMetrics::Flush() noexcept {
-    if (TNoPublishScope::ActiveScopes) {
-        return;
-    }
     std::vector<TObservation> observations;
     {
         std::lock_guard guard(Lock_);
@@ -164,14 +179,21 @@ void TReaderDecompressionMetrics::Flush() noexcept {
     }
 }
 
-TReaderMetrics::TTopic::TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
+TReaderMetrics::TTopic::TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels,
+                              std::function<bool()> readerIsBorrowed)
     : Registry(std::move(registry))
     , Labels(std::move(labels))
+    , ReaderIsBorrowed(std::move(readerIsBorrowed))
     , Durations(*Registry, Labels)
 {
 }
 
 void TReaderMetrics::TTopic::Flush() {
+    // An inline executor can reach a flush with an outer callback borrow and
+    // partition lock still held. Leave samples for the next unlocked caller.
+    if (ReaderIsBorrowed && ReaderIsBorrowed()) {
+        return;
+    }
     if (Registration.load(std::memory_order_acquire) != ERegistration::Ready) {
         auto expected = ERegistration::New;
         if (!Registration.compare_exchange_strong(expected, ERegistration::Registering)) {
@@ -244,13 +266,13 @@ TReaderMetrics::TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> regist
 {
 }
 
-std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::string& path) {
+std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::string& path, std::function<bool()> readerIsBorrowed) {
     std::lock_guard guard(Lock);
     auto& topic = Topics[path];
     if (!topic) {
         auto labels = Labels;
         labels.emplace(std::string(NObs::MetricLabel::kTopic), path);
-        topic.reset(new TTopic(Registry, std::move(labels)));
+        topic.reset(new TTopic(Registry, std::move(labels), std::move(readerIsBorrowed)));
     }
     return topic;
 }

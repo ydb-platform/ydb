@@ -3,9 +3,14 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metrics.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/read_session.h>
 
+#include <util/generic/scope.h>
+
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -29,16 +34,34 @@ public:
     TReaderDecompressionMetrics(NMetrics::IMetricRegistry& registry, const NMetrics::TLabels& topicLabels);
     using TClock = std::chrono::steady_clock;
 
-    class TNoPublishScope {
+    // Local to a decompression task. Only the task that transitions to Ready
+    // publishes these counts; cancellation drops them with the stack frame.
+    class TTask {
     public:
-        TNoPublishScope() noexcept { ++ActiveScopes; }
-        ~TNoPublishScope() { --ActiveScopes; }
-        TNoPublishScope(const TNoPublishScope&) = delete;
-        TNoPublishScope& operator=(const TNoPublishScope&) = delete;
+        TTask(TReaderDecompressionMetrics& durations, TClock::time_point receivedAt)
+            : Durations(durations), ReceivedAt(receivedAt) {}
+
+        static auto TimeCodec(std::optional<TTask>& task, int codec) {
+            const auto exceptions = task ? std::uncaught_exceptions() : 0;
+            const auto start = task ? TClock::now() : TClock::time_point{};
+            return TDeferredOnceFunction([&task, codec, exceptions, start]() noexcept {
+                if (task) {
+                    const auto elapsed = std::chrono::duration<double>(TClock::now() - start).count();
+                    task->Outcome = std::uncaught_exceptions() == exceptions ? EOutcome::Ok : EOutcome::DecompressionError;
+                    task->Durations.QueueCompression(*ClassifyCodec(codec), task->Outcome, elapsed);
+                }
+            });
+        }
+
+        void Prepared(int codec, size_t count) noexcept;
+        void Ready() const noexcept;
 
     private:
-        friend class TReaderDecompressionMetrics;
-        inline static thread_local unsigned ActiveScopes = 0;
+        TReaderDecompressionMetrics& Durations;
+        TClock::time_point ReceivedAt;
+        // If lookup throws, TimeCodec never runs for this input.
+        EOutcome Outcome = EOutcome::LookupError;
+        std::array<std::array<size_t, static_cast<size_t>(EOutcome::Count)>, static_cast<size_t>(ECodecKind::Count)> Counts{};
     };
     static std::optional<ECodecKind> ClassifyCodec(int codec) noexcept;
 
@@ -106,6 +129,7 @@ public:
     class TTopic {
         const std::shared_ptr<NMetrics::IMetricRegistry> Registry;
         const NMetrics::TLabels Labels;
+        const std::function<bool()> ReaderIsBorrowed;
 
     public:
         TCounter ReceivedMessages;
@@ -119,7 +143,8 @@ public:
     private:
         friend class TReaderMetrics;
 
-        TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
+        TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels,
+               std::function<bool()> readerIsBorrowed);
         void RegisterCounters();
 
         enum class ERegistration : std::uint8_t { New, Registering, Ready };
@@ -135,7 +160,7 @@ public:
 
     TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
 
-    std::shared_ptr<TTopic> GetTopic(const std::string& path);
+    std::shared_ptr<TTopic> GetTopic(const std::string& path, std::function<bool()> readerIsBorrowed = {});
 
     void Flush();
 

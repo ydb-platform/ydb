@@ -28,6 +28,7 @@
 #include <util/digest/numeric.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -149,18 +150,6 @@ private:
     std::map<TDataDecompressionInfoPtr<UseMigrationProtocol>, TCounter> Counters;
 };
 
-struct TReaderProcessingSample {
-    std::shared_ptr<TReaderMetrics::TTopic> Topic;
-    TReaderDecompressionMetrics::ECodecKind Codec;
-    TReaderDecompressionMetrics::EOutcome Outcome;
-    TReaderDecompressionMetrics::TClock::time_point ReceivedAt;
-    size_t Count;
-
-    void Queue(TReaderDecompressionMetrics::TClock::time_point readyAt) const noexcept {
-        Topic->Durations.QueueProcessing(Codec, Outcome, std::chrono::duration<double>(readyAt - ReceivedAt).count(), Count);
-    }
-};
-
 // Special class that stores actions to be done after lock will be released.
 template <bool UseMigrationProtocol>
 class TDeferredActions {
@@ -263,6 +252,9 @@ public:
     using TMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TMessage;
     using TCompressedMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TCompressedMessage;
 
+    // Set before tasks are planned; absent when decompression timings are disabled.
+    std::optional<std::chrono::steady_clock::time_point> ReceivedAt;
+
     struct TDecompressedData {
         std::vector<TMessage> Messages;
         std::vector<TCompressedMessage> CompressedMessages;
@@ -363,10 +355,6 @@ public:
                                size_t message,
                                size_t& maxByteSize);
 
-    void EnableDurationMetrics(TReaderDecompressionMetrics::TClock::time_point receivedAt,
-                               const std::shared_ptr<TReaderMetrics::TTopic>& topic) noexcept;
-    std::optional<TReaderProcessingSample> TakeProcessingSample(size_t batch, size_t message) noexcept;
-
     size_t GetPreparedDataSize(size_t batch, size_t message) const;
     size_t GetPreparedMessageCount(size_t batch, size_t message) const;
 
@@ -435,16 +423,6 @@ private:
     std::vector<std::vector<TDecompressedData>> DecompressedData;
     TCallbackContextPtr<UseMigrationProtocol> CbContext;
     bool DoDecompress;
-    struct TDurationState {
-        struct TBatch {
-            std::optional<TReaderDecompressionMetrics::ECodecKind> Codec;
-            std::vector<std::optional<TReaderDecompressionMetrics::EOutcome>> Outcomes;
-        };
-        TReaderDecompressionMetrics::TClock::time_point ReceivedAt;
-        std::shared_ptr<TReaderMetrics::TTopic> Topic;
-        std::vector<TBatch> Batches;
-    };
-    std::unique_ptr<TDurationState> DurationState;
     ui64 CommittedOffset = 0;
     std::atomic<i64> ServerBytesSize = 0;
     std::atomic<i64> SourceDataNotProcessed = 0;
@@ -499,10 +477,6 @@ public:
 
     size_t GetDataSize() const;
     size_t GetMessageCount() const;
-
-    std::optional<TReaderProcessingSample> TakeProcessingSample() noexcept {
-        return Parent->TakeProcessingSample(Batch, Message);
-    }
 
     TDataDecompressionInfoPtr<UseMigrationProtocol> GetParent() const {
         return Parent;
@@ -708,8 +682,7 @@ private:
                                  std::vector<typename TADataReceivedEvent<UseMigrationProtocol>::TMessage>& messages,
                                  std::vector<typename TADataReceivedEvent<UseMigrationProtocol>::TCompressedMessage>& compressedMessages,
                                  TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>& accumulator,
-                                 std::deque<TRawPartitionStreamEvent<UseMigrationProtocol>>& queue,
-                                 std::vector<TReaderProcessingSample>* processing = nullptr);
+                                 std::deque<TRawPartitionStreamEvent<UseMigrationProtocol>>& queue);
 
 private:
     TCallbackContextPtr<UseMigrationProtocol> CbContext;
@@ -1477,14 +1450,14 @@ private:
     // Read/Write.
     void ReadFromProcessorImpl(TDeferredActions<UseMigrationProtocol>& deferred); // Assumes that we're under lock.
     void WriteToProcessorImpl(TClientMessage<UseMigrationProtocol>&& req); // Assumes that we're under lock.
-    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration,
-                    std::optional<TReaderDecompressionMetrics::TClock::time_point> receivedAt = std::nullopt);
+    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
 
     // Direct Read
     bool IsDirectRead();
 
     // TODO(qyryq) Is it possible to revert back to the approach without TLockFreeQueue?
-    void OnDirectReadDone(const TDirectReadResponses&);
+    // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&);
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>); //, TDeferredActions<false>&);
 
     void StopPartitionSession(TPartitionSessionId);
     void StopPartitionSessionImpl(TIntrusivePtr<TPartitionStreamImpl<false>>, bool graceful, TDeferredActions<false>&);
@@ -1492,9 +1465,6 @@ private:
     // Assumes that we're under lock.
     template<typename TMessage>
     inline void OnReadDoneImpl(TMessage&& msg, TDeferredActions<UseMigrationProtocol>& deferred);
-
-    void OnReadResponse(Ydb::Topic::StreamReadMessage::ReadResponse&& msg, TDeferredActions<UseMigrationProtocol>& deferred,
-                        std::optional<TReaderDecompressionMetrics::TClock::time_point> receivedAt);
 
     void StartDecompressionTasksImpl(TDeferredActions<UseMigrationProtocol>& deferred); // Assumes that we're under lock.
 

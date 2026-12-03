@@ -3940,7 +3940,7 @@ FROM `{table_name}`"""
         self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool = True
     ) -> None:
         base = f"test_slj_local_with_token{local_topics!s:.1}"
-        username = ("a" * 128) + "@builtin"
+        usernames = [*map(lambda x: (x * 128) + "@builtin", "ab")]
         inp, out, endpoint = self.get_io_names(kikimr, base, local_topics, entity_name)
         database = kikimr.get_database_name()
 
@@ -3952,16 +3952,26 @@ FROM `{table_name}`"""
                 PRIMARY KEY (Data)
             );
         """)
-        kikimr.ydb_client.query(f"""
-            GRANT SELECT ROW ON {inp} TO `{username}`;
-            GRANT UPDATE ROW ON {out} TO `{username}`;
-            GRANT SELECT ROW ON {join_table} TO `{username}`;
-            GRANT DESCRIBE SCHEMA ON {inp} TO `{username}`;
-            GRANT DESCRIBE SCHEMA ON {out} TO `{username}`;
-            GRANT DESCRIBE SCHEMA ON {join_table} TO `{username}`;
-            GRANT CREATE TABLE ON `{database}` TO `{username}`;
-            GRANT 'ydb.database.connect' ON `{database}` TO `{username}`;
-        """)
+
+        def modify_permissions(username: str, action: str, dir: str) -> None:
+            kikimr.ydb_client.query(f"""
+                {action} SELECT ROW ON {inp} {dir} `{username}`;
+                {action} UPDATE ROW ON {out} {dir} `{username}`;
+                {action} SELECT ROW ON {join_table} {dir} `{username}`;
+                {action} DESCRIBE SCHEMA ON {inp} {dir} `{username}`;
+                {action} DESCRIBE SCHEMA ON {out} {dir} `{username}`;
+                {action} DESCRIBE SCHEMA ON {join_table} {dir} `{username}`;
+                {action} CREATE TABLE ON `{database}` {dir} `{username}`;
+                {action} 'ydb.database.connect' ON `{database}` {dir} `{username}`;
+            """)
+
+        def grant_permissions(username: str) -> None:
+            modify_permissions(username, 'GRANT', 'TO')
+
+        def revoke_permissions(username: str) -> None:
+            modify_permissions(username, 'REVOKE', 'FROM')
+
+        grant_permissions(usernames[0])
         kikimr.ydb_client.query(f"""
             UPSERT INTO `{join_table}`
                 (Data, Value)
@@ -3969,8 +3979,9 @@ FROM `{table_name}`"""
                 ("test_data2", "-value-j");
         """)
 
+        # this part validates access with long user name (that triggered protobuf parsing error)
         query_name = f"{base}_q"
-        client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=username)
+        client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[0])
         client.query(f"""
             CREATE STREAMING QUERY `{query_name}` AS
             DO BEGIN
@@ -3986,6 +3997,35 @@ FROM `{table_name}`"""
 
         self.write_stream(["test_data2"], endpoint=endpoint)
         assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j"]
+
+        client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET(RUN=FALSE)
+        """)
+        client.stop()
+
+        # this parts validate that query is executed under user that invoked ALTER
+        revoke_permissions(usernames[0])
+
+        grant_permissions(usernames[1])
+        kikimr.ydb_client.query(f"""
+            GRANT ALL ON `{database}/{query_name}` TO `{usernames[1]}`;
+        """)
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("test_data3", "-value-J");
+        """)
+        client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[1])
+        client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET(RUN=TRUE)
+        """)
+        client.stop()
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        self.write_stream(["test_data3"], endpoint=endpoint)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data3-value-J"]
 
         kikimr.ydb_client.query(f"""
             DROP STREAMING QUERY `{query_name}`;

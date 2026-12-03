@@ -3,6 +3,7 @@
 #include "udf_counter.h"
 #include "udf_types.h"
 #include "udf_ptr.h"
+#include "udf_secure_params_provider.h"
 #include "udf_string_ref.h"
 #include "udf_type_size_check.h"
 #include "udf_value.h"
@@ -14,16 +15,6 @@ namespace NYql::NUdf {
 
 class TStringRef;
 class IBoxedValue;
-
-///////////////////////////////////////////////////////////////////////////////
-// ISecureParamsProvider
-///////////////////////////////////////////////////////////////////////////////
-
-class ISecureParamsProvider {
-public:
-    virtual ~ISecureParamsProvider() = default;
-    virtual bool GetSecureParam(NUdf::TStringRef key, NUdf::TStringRef& value) const = 0;
-};
 
 template <typename T>
 struct TAutoMap {

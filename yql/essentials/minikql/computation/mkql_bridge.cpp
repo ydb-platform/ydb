@@ -962,7 +962,7 @@ TBridgeWorkerSetup CreateBridgeWorkerSetup(const IFunctionRegistry& functionRegi
     TBridgeWorkerSetup setup;
     setup.Alloc = MakeHolder<TScopedAlloc>(__LOCATION__);
     setup.Env = MakeHolder<TTypeEnvironment>(*setup.Alloc);
-    setup.MemInfo = MakeHolder<TMemoryUsageInfo>("UdfBridgeWorker");
+    setup.MemInfo = MakeHolder<TMemoryUsageHolder>("UdfBridgeWorker");
     setup.HolderFactory = MakeHolder<THolderFactory>(setup.Alloc->Ref(), *setup.MemInfo, &functionRegistry);
     setup.ValueBuilder = MakeHolder<TDefaultValueBuilder>(*setup.HolderFactory, NUdf::EValidatePolicy::Exception);
     setup.CalleePosition = MakeHolder<const NUdf::TSourcePosition*>(nullptr);

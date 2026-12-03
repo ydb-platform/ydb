@@ -23,6 +23,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_INIT_SPLIT_MERGE_DESTINATION; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Y_UNUSED(ctx);
 
@@ -133,6 +135,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_TRANSFER_SNAPSHOT; }
+    bool IsKeyedOperation() const override { return false; }
 
     /**
      * Initialize schema based on the first received snapshot
@@ -164,20 +167,14 @@ public:
         }
     }
 
-    void RestoreHnswMetadata(TTransactionContext& txc) {
+    void RestoreLocalHnswMetadata(TTransactionContext& txc) {
         // Modern split initialization receives the logical schema from SchemeShard.
         // Local graph annotations belong to the source DataShard's persisted schema.
         const auto& source = Ev->Get()->Record.GetUserTableScheme();
         const ui64 tableId = source.HasPathId() ? source.GetPathId().GetLocalId() : source.GetId_Deprecated();
-        TUserTable::TPtr updated;
-        for (const auto& index : source.GetTableIndexes()) {
-            if (index.GetType() != NKikimrSchemeOp::EIndexTypeGlobalHnsw) { continue; }
-            if (!updated) { updated = new TUserTable(*Self->TableInfos.at(tableId)); }
-            const TPathId id(index.GetPathOwnerId(), index.GetLocalPathId());
-            if (updated->Indexes.contains(id)) { updated->DropIndex(id); }
-            updated->AddIndex(index);
-        }
-        if (updated) {
+        if (source.HasLocalHnswIndex()) {
+            TUserTable::TPtr updated = new TUserTable(*Self->TableInfos.at(tableId));
+            updated->UpdateLocalHnswIndex(source);
             NIceDb::TNiceDb db(txc.DB);
             Self->PersistUserTable(db, tableId, *updated);
             Self->SetUserTable(TPathId(Self->GetPathOwnerId(), tableId), std::move(updated));
@@ -209,7 +206,7 @@ public:
         if (!Self->DstSplitSchemaInitialized) {
             LegacyInitSchema(txc);
         } else {
-            RestoreHnswMetadata(txc);
+            RestoreLocalHnswMetadata(txc);
         }
 
         bool restoreLegacyRemovedRowVersions = false;
@@ -417,6 +414,8 @@ public:
             : TTransactionBase(self)
         {}
 
+        bool IsKeyedOperation() const override { return false; }
+
         bool Execute(TTransactionContext&, const TActorContext&) override {
             return true;
         }
@@ -458,6 +457,7 @@ public:
 class TDataShard::TTxSplitReplicationSourceOffsets : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
 private:
     TEvPrivate::TEvReplicationSourceOffsets::TPtr Ev;
+    bool ProcessesSplitKeys = false;
 
 public:
     TTxSplitReplicationSourceOffsets(TDataShard* ds, TEvPrivate::TEvReplicationSourceOffsets::TPtr& ev)
@@ -466,6 +466,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_REPLICATION_SOURCE_OFFSETS; }
+    bool IsKeyedOperation() const override { return ProcessesSplitKeys; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         auto* msg = Ev->Get();
@@ -519,7 +520,11 @@ public:
         TConstArrayRef<NScheme::TTypeInfo> keyColumnTypes = tableInfo->KeyColumnTypes;
 
         auto* replTable = Self->EnsureReplicatedTable(msg->PathId);
-        Y_ENSURE(replTable);
+        if (!replTable) {
+            // An older source may send offsets after replication was disabled.
+            // Keep the receipt bookkeeping without recreating replication state.
+            return true;
+        }
 
         if (Self->SrcTabletToRange.empty()) {
             for (const auto& srcRange : Self->DstSplitDescription->GetSourceRanges()) {
@@ -599,6 +604,7 @@ public:
             return r < 0;
         };
 
+        ProcessesSplitKeys = !msg->SourceOffsets.empty();
         for (auto& kvSource : msg->SourceOffsets) {
             const TString& sourceName = kvSource.first;
             auto& source = replTable->EnsureSource(rdb, sourceName);

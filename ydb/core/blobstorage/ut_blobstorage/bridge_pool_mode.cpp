@@ -289,20 +289,30 @@ namespace {
 
 }
 
-namespace {
-    NKikimrBridge::TStorageState QueryStorageDiagnostics(TEnvironmentSetup& env, const NKikimrBridge::TStorageQuery& query) {
-        const TActorId edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-        auto request = std::make_unique<TEvBlobStorage::TEvControllerQueryBridgeStorage>();
-        request->Record.CopyFrom(query);
-        env.Runtime->SendToPipe(env.TabletId, edge, request.release(), 0,
-            TTestActorSystem::GetPipeConfigWithRetries());
-        auto response = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerQueryBridgeStorageResult>(edge, false);
-        return response->Get()->Record;
-    }
-
-}
-
 Y_UNIT_TEST_SUITE(BridgePoolMode) {
+
+    Y_UNIT_TEST(RequestCountersFollowPoolRename) {
+        TEnvironmentSetup env(MakeTwoPileSettings());
+        const ui32 groupId = CreatePoolAndGetGroup(env);
+        const ui32 nodeId = 1;
+        auto pool = ReadStoragePool(env, 1);
+        const auto oldWrites = GetCompletedTestWrites(env, nodeId, pool.GetName());
+        const auto before = oldWrites->Val();
+        TDataChecker checker(env);
+        checker.Write(groupId, nodeId);
+        UNIT_ASSERT_VALUES_EQUAL(oldWrites->Val(), before + 1);
+
+        const ui32 generation = GetNodeGroupGeneration(env, groupId, nodeId);
+        pool.SetName("renamed_pool");
+        NKikimrBlobStorage::TConfigRequest rename;
+        rename.AddCommand()->MutableDefineStoragePool()->CopyFrom(pool);
+        const auto response = env.Invoke(rename);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        WaitUntil(env, [&] { return GetNodeGroupGeneration(env, groupId, nodeId) > generation; }, "renamed group");
+        checker.Write(groupId, nodeId);
+        UNIT_ASSERT_VALUES_EQUAL(GetCompletedTestWrites(env, nodeId, pool.GetName())->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(oldWrites->Val(), before + 1);
+    }
 
     Y_UNIT_TEST(RejectIncompatiblePileOverrideErasure) {
         CheckIncompatiblePoolPileOverride("none", 8, 0);
@@ -495,6 +505,8 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         UNIT_ASSERT_VALUES_EQUAL(overview.GetPiles().unattributed_storage_pools(), 2);
         UNIT_ASSERT(overview.GetPiles().has_bridge_databases());
         UNIT_ASSERT_VALUES_EQUAL(overview.GetPiles().bridge_databases(), 0);
+        UNIT_ASSERT(overview.GetPiles().has_bridge_databases_by_sync_status());
+        UNIT_ASSERT_VALUES_EQUAL(overview.GetPiles().bridge_databases_by_sync_status().total(), 0);
         UNIT_ASSERT_VALUES_EQUAL(overview.GetPiles().cluster_state_generation(), QueryStorageConfig(env).GetClusterState().GetGeneration());
         UNIT_ASSERT(overview.GetPiles().has_observed_at());
         for (const auto& row : overview.GetPiles().piles()) {
@@ -638,6 +650,7 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         UNIT_ASSERT_VALUES_EQUAL(mixedOverview.GetPiles().unattributed_storage_pools(), 0);
         UNIT_ASSERT(mixedOverview.GetPiles().has_bridge_databases());
         UNIT_ASSERT_VALUES_EQUAL(mixedOverview.GetPiles().bridge_databases(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(mixedOverview.GetPiles().bridge_databases_by_sync_status().total(), 0);
         for (const auto& row : mixedOverview.GetPiles().piles()) {
             UNIT_ASSERT_VALUES_EQUAL(row.databases().total(), 1); // two groups and two pools, one storage owner
             UNIT_ASSERT_VALUES_EQUAL(row.databases().synced(), 1);
@@ -651,6 +664,7 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         const auto filteredOverview = QueryStorageDiagnostics(env, query);
         UNIT_ASSERT_C(filteredOverview.GetStatus() == Ydb::StatusIds::SUCCESS, filteredOverview.DebugString());
         UNIT_ASSERT(!filteredOverview.GetPiles().has_bridge_databases());
+        UNIT_ASSERT(!filteredOverview.GetPiles().has_bridge_databases_by_sync_status());
         for (const auto& row : filteredOverview.GetPiles().piles()) {
             UNIT_ASSERT(!row.has_bridge_databases());
             UNIT_ASSERT_VALUES_EQUAL(row.databases().total(), 1);
@@ -669,6 +683,7 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         UNIT_ASSERT_VALUES_EQUAL(separateOverview.GetPiles().unattributed_storage_pools(), 0);
         UNIT_ASSERT(separateOverview.GetPiles().has_bridge_databases());
         UNIT_ASSERT_VALUES_EQUAL(separateOverview.GetPiles().bridge_databases(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(separateOverview.GetPiles().bridge_databases_by_sync_status().synced(), 1);
         for (const auto& row : separateOverview.GetPiles().piles()) {
             UNIT_ASSERT(row.has_pile_name());
             UNIT_ASSERT_VALUES_EQUAL(row.databases().total(), row.pile_name() == "pile_2" ? 2 : 1);
@@ -800,6 +815,9 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         UNIT_ASSERT_C(overview.GetStatus() == Ydb::StatusIds::SUCCESS, overview.DebugString());
         UNIT_ASSERT(overview.GetPiles().has_bridge_databases());
         UNIT_ASSERT_VALUES_EQUAL(overview.GetPiles().bridge_databases(), 1);
+        UNIT_ASSERT(overview.GetPiles().has_bridge_databases_by_sync_status());
+        UNIT_ASSERT_VALUES_EQUAL(overview.GetPiles().bridge_databases_by_sync_status().total(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(overview.GetPiles().bridge_databases_by_sync_status().synced(), 1);
         UNIT_ASSERT_VALUES_EQUAL(overview.GetPiles().unattributed_storage_pools(), 0);
         UNIT_ASSERT_VALUES_EQUAL(overview.GetPiles().piles_size(), 2);
         for (const auto& row : overview.GetPiles().piles()) {
@@ -809,10 +827,18 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
             UNIT_ASSERT_VALUES_EQUAL(row.bridge_databases().synced(), 1);
         }
 
+        query.SetPileName("pile_1");
+        const auto pileOnly = QueryStorageDiagnostics(env, query);
+        UNIT_ASSERT_C(pileOnly.GetStatus() == Ydb::StatusIds::SUCCESS, pileOnly.DebugString());
+        UNIT_ASSERT(pileOnly.GetPiles().has_bridge_databases());
+        UNIT_ASSERT(!pileOnly.GetPiles().has_bridge_databases_by_sync_status());
+        query.ClearPileName();
+
         const auto checkFiltered = [&] {
             const auto response = QueryStorageDiagnostics(env, query);
             UNIT_ASSERT_C(response.GetStatus() == Ydb::StatusIds::SUCCESS, response.DebugString());
             UNIT_ASSERT(!response.GetPiles().has_bridge_databases());
+            UNIT_ASSERT(!response.GetPiles().has_bridge_databases_by_sync_status());
             for (const auto& row : response.GetPiles().piles()) {
                 UNIT_ASSERT(!row.has_bridge_databases());
             }
@@ -898,9 +924,13 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
             UNIT_ASSERT_VALUES_EQUAL(row.groups().syncing(), 0);
             UNIT_ASSERT_VALUES_EQUAL(row.groups().pending(), 0);
             UNIT_ASSERT_VALUES_EQUAL(row.groups().unknown(), 0);
+            UNIT_ASSERT(!row.has_remaining_bytes());
+            UNIT_ASSERT(!row.has_remaining_bytes_complete());
+            UNIT_ASSERT(!row.has_copy_bytes_per_second());
         }
 
         query.SetGroupByStoragePool(true);
+        query.SetIncludeSyncMetrics(true);
         const auto byPool = QueryStorageDiagnostics(env, query);
         UNIT_ASSERT_C(byPool.GetStatus() == Ydb::StatusIds::SUCCESS, byPool.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(byPool.GetDatabases().databases_size(), 3);
@@ -915,6 +945,12 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
             UNIT_ASSERT(row.storage_mode() == (pool.id().pool_id() == 1 ? NKikimrBridge::BRIDGED : NKikimrBridge::ORDINARY));
             UNIT_ASSERT_VALUES_EQUAL(row.groups().required(), pool.id().pool_id() == 1 ? logical.size() : 0);
             UNIT_ASSERT_VALUES_EQUAL(row.groups().synced(), row.groups().required());
+            const bool bridged = pool.id().pool_id() == 1;
+            UNIT_ASSERT_VALUES_EQUAL(row.has_remaining_bytes(), bridged);
+            UNIT_ASSERT_VALUES_EQUAL(row.remaining_bytes_complete(), bridged);
+            UNIT_ASSERT_VALUES_EQUAL(row.has_copy_bytes_per_second(), bridged);
+            UNIT_ASSERT_VALUES_EQUAL(row.remaining_bytes(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(row.copy_bytes_per_second(), 0);
         }
         for (const auto& owner : byPool.GetOwners()) {
             UNIT_ASSERT_VALUES_EQUAL(owner.GetOwnerSchemeShardId(), 1000);
@@ -922,13 +958,18 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
             UNIT_ASSERT(owner.GetRowIndex() < static_cast<ui32>(byPool.GetDatabases().databases_size()));
         }
         for (const auto view : {NKikimrBridge::TStorageQuery::PILES, NKikimrBridge::TStorageQuery::GROUPS}) {
-            auto invalidView = query;
-            invalidView.SetView(view);
-            const auto invalid = QueryStorageDiagnostics(env, invalidView);
-            UNIT_ASSERT(invalid.GetStatus() == Ydb::StatusIds::BAD_REQUEST);
-            UNIT_ASSERT(!invalid.HasPiles() && !invalid.HasGroups() && !invalid.HasDatabases());
+            for (bool groupByPool : {true, false}) {
+                NKikimrBridge::TStorageQuery invalidView;
+                invalidView.SetView(view);
+                invalidView.SetGroupByStoragePool(groupByPool);
+                invalidView.SetIncludeSyncMetrics(!groupByPool);
+                const auto invalid = QueryStorageDiagnostics(env, invalidView);
+                UNIT_ASSERT_C(invalid.GetStatus() == Ydb::StatusIds::BAD_REQUEST, invalidView.ShortDebugString());
+                UNIT_ASSERT(!invalid.HasPiles() && !invalid.HasGroups() && !invalid.HasDatabases());
+            }
         }
         query.SetGroupByStoragePool(false);
+        query.SetIncludeSyncMetrics(false);
 
         query.SetView(NKikimrBridge::TStorageQuery::GROUPS);
         const auto groups = QueryStorageDiagnostics(env, query);
@@ -1004,6 +1045,12 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         CreateOrdinaryPool(env, 2, 4, 1);
         const auto groups = GetLogicalPoolGroups(env, 2);
         UNIT_ASSERT_VALUES_EQUAL(groups.size(), 4);
+        auto pool = ReadStoragePool(env, 2);
+        pool.MutableScopeId()->SetX1(1000);
+        pool.MutableScopeId()->SetX2(5);
+        NKikimrBlobStorage::TConfigRequest owner;
+        owner.AddCommand()->MutableDefineStoragePool()->CopyFrom(pool);
+        UNIT_ASSERT(env.Invoke(owner).GetSuccess());
         SetBridgeSyncMaxSyncers(env, 2);
 
         TSyncerTracker tracker;
@@ -1015,11 +1062,36 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         WaitUntil(env, [&] { return tracker.GetNumRunning() >= 2; }, "syncers running");
         env.Sim(TDuration::Seconds(5));
         UNIT_ASSERT_VALUES_EQUAL(tracker.GetNumRunning(), 2);
+        NKikimrBridge::TStorageQuery query;
+        query.SetView(NKikimrBridge::TStorageQuery::PILES);
+        const auto syncing = QueryStorageDiagnostics(env, query);
+        UNIT_ASSERT_C(syncing.GetStatus() == Ydb::StatusIds::SUCCESS, syncing.DebugString());
+        const auto& counts = syncing.GetPiles().bridge_databases_by_sync_status();
+        UNIT_ASSERT_VALUES_EQUAL(counts.total(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counts.synced(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counts.syncing(), 1);
+        NKikimrBridge::TStorageQuery metrics;
+        metrics.SetView(NKikimrBridge::TStorageQuery::DATABASES);
+        metrics.SetStoragePool(pool.GetName());
+        metrics.SetPileName("pile_1");
+        metrics.SetIncludeSyncMetrics(true);
+        const auto incomplete = QueryStorageDiagnostics(env, metrics);
+        UNIT_ASSERT_C(incomplete.GetStatus() == Ydb::StatusIds::SUCCESS, incomplete.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(incomplete.GetDatabases().databases_size(), 1);
+        const auto& row = incomplete.GetDatabases().databases(0);
+        UNIT_ASSERT_VALUES_EQUAL(row.groups().pending(), 2);
+        UNIT_ASSERT(row.has_remaining_bytes_complete());
+        UNIT_ASSERT(!row.remaining_bytes_complete()); // the two waiting copies have not been scanned
+        UNIT_ASSERT(row.has_copy_bytes_per_second());
+        UNIT_ASSERT_VALUES_EQUAL(row.copy_bytes_per_second(), 0); // no data in the pool
         tracker.RunUntil(env, 2, "groups fully bridged", [&] {
             return std::ranges::all_of(groups, [&](ui32 groupId) {
                 return IsFullyBridged(GetGroupInfo(env, groupId));
             });
         });
+        const auto synced = QueryStorageDiagnostics(env, query);
+        UNIT_ASSERT_C(synced.GetStatus() == Ydb::StatusIds::SUCCESS, synced.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(synced.GetPiles().bridge_databases_by_sync_status().synced(), 1);
         env.Runtime->FilterFunction = {};
     }
 

@@ -1,15 +1,19 @@
 #include "kqp_query_compiler.h"
+#include "remote_embedder/secrets.h"
 
+#include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kqp/common/kqp_expr_helpers.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
+#include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/query_compiler/kqp_mkql_compiler.h>
 #include <ydb/core/kqp/query_compiler/kqp_olap_compiler.h>
-#include <ydb/core/kqp/query_data/kqp_predictor.h>
+#include <ydb/core/kqp/predictor/kqp_predictor.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <ydb/core/kqp/query_data/kqp_request_predictor.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
@@ -26,7 +30,10 @@
 #include <yql/essentials/core/dq_integration/yql_dq_integration.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_type_helpers.h>
+#include <yql/essentials/minikql/mkql_node_builder.h>
+#include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_node_serialization.h>
+#include <yql/essentials/minikql/mkql_node_visitor.h>
 #include <yql/essentials/providers/common/mkql/yql_type_mkql.h>
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/structured_token/yql_token_builder.h>
@@ -40,6 +47,38 @@ using namespace NYql;
 using namespace NYql::NNodes;
 
 namespace {
+
+TString WrapRemoteEmbedderProgram(TStringBuf bytecode, const TTypeEnvironment& env) {
+    // Wrap the compiled root so MiniKQL keeps all of the original lambda scopes.
+    const auto program = DeserializeRuntimeNode(bytecode, env);
+    const auto* literal = AS_VALUE(TStructLiteral, program);
+    const auto* type = literal->GetType();
+    TExploringNodeVisitor explorer;
+    explorer.Walk(program.GetNode(), env);
+    ui32 nextId = 0;
+    for (const auto* node : explorer.GetNodes()) {
+        if (node->GetType()->IsCallable()) {
+            nextId = Max(nextId, static_cast<const TCallable*>(node)->GetUniqueId());
+        }
+    }
+
+    TStructLiteralBuilder builder(env);
+    for (ui32 i = 0; i < type->GetMembersCount(); ++i) {
+        const auto name = type->GetMemberName(i);
+        auto value = literal->GetValue(i);
+        if (name == "Program") {
+            const auto* streamType = value.GetStaticType();
+            YQL_ENSURE(streamType->IsStream(), "KqpRemoteEmbedderStage expects a stream");
+            TCallableBuilder wrapper(env, "KqpRemoteEmbedderStage", value.GetStaticType());
+            wrapper.Add(value);
+            auto* root = wrapper.Build();
+            root->SetUniqueId(++nextId);
+            value = TRuntimeNode(root, false);
+        }
+        builder.Add(name, value);
+    }
+    return SerializeNode(builder.Build(), env);
+}
 
 // Helper function to set VectorTopK metric from string
 void SetVectorTopKMetric(Ydb::Table::VectorIndexSettings* indexSettings, const TString& metric) {
@@ -89,7 +128,7 @@ template <typename TColumnsRange>
 void FillVectorTopKSettings(
     NKqpProto::TKqpPhyVectorTopK& vectorTopK,
     const TKqpReadTableSettings& settings,
-    const TColumnsRange& columns)
+    const TColumnsRange& columns, TMaybe<ui32> hnswEfSearch)
 {
     // Find column index
     ui32 columnIdx = 0;
@@ -103,6 +142,11 @@ void FillVectorTopKSettings(
     }
     YQL_ENSURE(columnFound, "VectorTopK column " << settings.VectorTopKColumn << " not found in read columns");
     vectorTopK.SetColumn(columnIdx);
+    // Direct posting-table SQL has no logical index node. Forward an explicit
+    // override; DataShard applies it only after matching local HNSW metadata.
+    if (hnswEfSearch) {
+        vectorTopK.SetHnswEfSearch(*hnswEfSearch);
+    }
 
     // Set the metric settings
     auto* indexSettings = vectorTopK.MutableSettings();
@@ -490,7 +534,7 @@ void FillReadRange(const TKqpWideReadTable& read, const TKikimrTableMetadata& ta
 }
 
 template <typename TReader, typename TProto>
-void FillReadRanges(const TReader& read, const TKikimrTableMetadata& /*tableMeta*/, TProto& readProto) {
+void FillReadRanges(const TReader& read, const TKikimrTableMetadata& /*tableMeta*/, TProto& readProto, TMaybe<ui32> hnswEfSearch) {
     auto ranges = read.Ranges().template Maybe<TCoParameter>();
 
     if (ranges.IsValid()) {
@@ -528,7 +572,7 @@ void FillReadRanges(const TReader& read, const TKikimrTableMetadata& /*tableMeta
     // Handle VectorTopK settings for brute force vector search
     if constexpr (std::is_same_v<TProto, NKqpProto::TKqpPhyOpReadRanges>) {
         if (settings.VectorTopKColumn) {
-            FillVectorTopKSettings(*readProto.MutableVectorTopK(), settings, read.Columns());
+            FillVectorTopKSettings(*readProto.MutableVectorTopK(), settings, read.Columns(), hnswEfSearch);
         }
     }
 
@@ -586,6 +630,7 @@ void FillOlapProgram(const T& node, const NKikimr::NMiniKQL::TType* miniKqlResul
 THashMap<TString, TString> FindSecureParams(const TExprNode::TPtr& node, const TTypeAnnotationContext& typesCtx, TSet<TString>& secretNames) {
     THashMap<TString, TString> secureParams;
     NYql::NCommon::FillSecureParams(node, typesCtx, secureParams);
+    FillRemoteEmbedderSecureParams(node, secureParams);
 
     for (auto& [secretName, structuredToken] : secureParams) {
         const auto& tokenParser = CreateStructuredTokenParser(structuredToken);
@@ -1040,7 +1085,7 @@ private:
                 FillTablesMap(readTableRanges.Table(), readTableRanges.Columns(), tablesMap);
                 FillTableId(readTableRanges.Table(), *tableOp.MutableTable());
                 FillColumns(readTableRanges.Columns(), *tableMeta, tableOp, true);
-                FillReadRanges(readTableRanges, *tableMeta, *tableOp.MutableReadRanges());
+                FillReadRanges(readTableRanges, *tableMeta, *tableOp.MutableReadRanges(), Config->HNSWEfSearch.Get());
             } else if (auto maybeReadWideTableRanges = node.Maybe<TKqpWideReadOlapTableRanges>()) {
                 auto readTableRanges = maybeReadWideTableRanges.Cast();
                 auto tableMeta = TablesData->ExistingTable(Cluster, readTableRanges.Table().Path()).Metadata;
@@ -1050,7 +1095,7 @@ private:
                 FillTablesMap(readTableRanges.Table(), readTableRanges.Columns(), tablesMap);
                 FillTableId(readTableRanges.Table(), *tableOp.MutableTable());
                 FillColumns(readTableRanges.Columns(), *tableMeta, tableOp, true);
-                FillReadRanges(readTableRanges, *tableMeta, *tableOp.MutableReadOlapRange());
+                FillReadRanges(readTableRanges, *tableMeta, *tableOp.MutableReadOlapRange(), Config->HNSWEfSearch.Get());
                 auto miniKqlResultType = GetMKqlResultType(readTableRanges.Process().Ref().GetTypeAnn());
                 {
                     TCompileTraceScope traceScope(OptimizeCtx.GetCompileTrace(), TCompileTraceLevels::Step, "Compile OLAP program");
@@ -1066,7 +1111,7 @@ private:
                 FillTablesMap(readTableRanges.Table(), readTableRanges.Columns(), tablesMap);
                 FillTableId(readTableRanges.Table(), *tableOp.MutableTable());
                 FillColumns(readTableRanges.Columns(), *tableMeta, tableOp, true);
-                FillReadRanges(readTableRanges, *tableMeta, *tableOp.MutableReadOlapRange());
+                FillReadRanges(readTableRanges, *tableMeta, *tableOp.MutableReadOlapRange(), Config->HNSWEfSearch.Get());
                 auto miniKqlResultType = GetMKqlResultType(readTableRanges.Process().Ref().GetTypeAnn());
                 {
                     TCompileTraceScope traceScope(OptimizeCtx.GetCompileTrace(), TCompileTraceLevels::Step, "Compile OLAP program");
@@ -1138,12 +1183,10 @@ private:
                     YQL_ENSURE(maybeTransformNode);
                     auto transformNode = maybeTransformNode.Cast();
 
-                    AFL_ENSURE(IsTableSink(transformNode.DataSink().Cast<TCoDataSink>().Category()));
+                    YDB_LOG_ENSURE(IsTableSink(transformNode.DataSink().Cast<TCoDataSink>().Category()));
 
                     auto* transformProto = stageProto.AddOutputTransforms();
-                    transformProto->MutableInternalSink()->SetType(TString(NYql::KqpTableSinkName));
-
-                    NKikimrKqp::TKqpTableSinkSettings settingsProto;
+                    auto& settingsProto = *transformProto->MutableInternalSink()->MutableTableSinkSettings();
                     auto settings = transformNode.Settings().Maybe<TKqpTableSinkSettings>();
                     YQL_ENSURE(settings, "Unsupported sink type");
 
@@ -1156,14 +1199,13 @@ private:
                     // compilation so New RBO can fall back before any effects.
                     YQL_ENSURE(!settingsProto.GetReturningColumns().empty(),
                         "Returning table sink requires returning-column metadata");
-                    transformProto->MutableInternalSink()->MutableSettings()->PackFrom(settingsProto);
                     transformProto->SetOutputIndex(FromString(TStringBuf(transformNode.Index())));
 
                     const auto inputRowType = transformNode.InputType().Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
                     const auto outputRowType = transformNode.OutputType().Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
 
                     const auto programOutputType = GetSeqItemType(stage.Program().Ref().GetTypeAnn());
-                    AFL_ENSURE(inputRowType->Equals(*programOutputType));
+                    YDB_LOG_ENSURE(inputRowType->Equals(*programOutputType));
 
                     TProgramBuilder pgmBuilder(TypeEnv, FuncRegistry);
                     transformProto->SetInputType(NMiniKQL::SerializeNode(CompileType(pgmBuilder, *inputRowType), TypeEnv));
@@ -1180,6 +1222,11 @@ private:
         NDq::TSpillingSettings spillingSettings{Config->GetEnabledSpillingNodes()};
         auto programBytecode = NDq::BuildProgram(stage.Program(), *paramsType, *KqlCompiler, TypeEnv, FuncRegistry,
             ctx, {}, spillingSettings);
+        if (FindNode(stage.Program().Ptr(), [](const TExprNode::TPtr& node) {
+            return node->IsCallable("Udf") && node->ChildrenSize() && node->Head().Content() == "Knn.ApplyRemoteEmbedder";
+        })) {
+            programBytecode = WrapRemoteEmbedderProgram(programBytecode, TypeEnv);
+        }
 
         auto& programProto = *stageProto.MutableProgram();
         programProto.SetRuntimeVersion(NYql::NDqProto::ERuntimeVersion::RUNTIME_VERSION_YQL_1_0);
@@ -1205,6 +1252,7 @@ private:
 
     void CompileTransaction(const TKqpPhysicalTx& tx, NKqpProto::TKqpPhyTx& txProto, TExprContext& ctx,
                             ui32 txIdx, const THashSet<std::pair<ui32, ui32>>& shouldCreateChannel, bool hasDiscards) {
+        SecretNames.clear();
         auto txSettings = TKqpPhyTxSettings::Parse(tx);
         YQL_ENSURE(txSettings.Type);
         txProto.SetType(GetPhyTxType(*txSettings.Type));
@@ -1414,7 +1462,7 @@ private:
 
             // Handle VectorTopK settings for brute force vector search
             if (readSettings.VectorTopKColumn) {
-                FillVectorTopKSettings(*readProto.MutableVectorTopK(), readSettings, settings.Columns().Cast());
+                FillVectorTopKSettings(*readProto.MutableVectorTopK(), readSettings, settings.Columns().Cast(), Config->HNSWEfSearch.Get());
             }
 
         } else if (auto settings = source.Settings().Maybe<TKqpReadTableFullTextIndexSourceSettings>()) {
@@ -1823,6 +1871,11 @@ private:
         FillDqInput(read.Ptr(), stageProto, stageProto.AddSources(), dataSourceCategory, ctx, false);
     }
 
+    static bool IsInsertOnlyDefaultColumn(const TKikimrColumnMetadata& column) {
+        return column.IsDefaultFromSequence() || column.IsDefaultFromLiteral()
+            || (column.IsDefaultFromExpression() && column.DefaultExpression && column.DefaultExpression->Writable);
+    }
+
     THashMap<TStringBuf, ui32> CreateColumnToOrder(
             const TVector<TStringBuf>& columns,
             const TKikimrTableMetadataPtr& tableMeta,
@@ -1843,9 +1896,7 @@ private:
         }
 
         const auto isDefaultColumn = [&tableMeta](const TString& columnName) {
-            const auto defaultKind = tableMeta->Columns.at(columnName).DefaultKind;
-            return defaultKind == NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_SEQUENCE
-                || defaultKind == NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_LITERAL;
+            return IsInsertOnlyDefaultColumn(tableMeta->Columns.at(columnName));
         };
 
         // Not DEFAULT columns
@@ -1862,7 +1913,7 @@ private:
             if (usedColumns.contains(columnName)
                     && !columnToOrder.contains(columnName)
                     && !localDefaultColumnsIds.contains(columnName)) {
-                AFL_ENSURE(isDefaultColumn(columnName));
+                YDB_LOG_ENSURE(isDefaultColumn(columnName));
                 columnToOrder[columnName] = number++;
             }
         }
@@ -1870,8 +1921,8 @@ private:
         // Default columns with local processing
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName) && !columnToOrder.contains(columnName)) {
-                AFL_ENSURE(isDefaultColumn(columnName));
-                AFL_ENSURE(localDefaultColumnsIds.contains(columnName));
+                YDB_LOG_ENSURE(isDefaultColumn(columnName));
+                YDB_LOG_ENSURE(localDefaultColumnsIds.contains(columnName));
                 columnToOrder[columnName] = number++;
             }
         }
@@ -1930,18 +1981,18 @@ private:
                     return false;
                 }
             }
-            AFL_ENSURE(names.contains("new"));
-            AFL_ENSURE(names.contains("old"));
+            YDB_LOG_ENSURE(names.contains("new"));
+            YDB_LOG_ENSURE(names.contains("old"));
             return true;
         }();
 
         if (shape.IsStructOfNewAndOldValues) {
-            AFL_ENSURE(Config->GetEnableIndexStreamWrite());
-            AFL_ENSURE(settings.Mode().StringValue() == "update_conditional");
+            YDB_LOG_ENSURE(Config->GetEnableIndexStreamWrite());
+            YDB_LOG_ENSURE(settings.Mode().StringValue() == "update_conditional");
 
             settingsProto.SetInputRowFormat(NKikimrKqp::INPUT_ROW_FORMAT_STRUCT_OF_ROWS);
 
-            AFL_ENSURE(structType->GetSize() == 2);
+            YDB_LOG_ENSURE(structType->GetSize() == 2);
             for (const auto& item : structType->GetItems()) {
                 if (item->GetName() == "new") {
                     shape.NewStructType = item->GetItemType()->Cast<TStructExprType>();
@@ -1977,14 +2028,15 @@ private:
     // Collects DEFAULT columns that are processed locally (shards DefaultColumnsCount feature).
     TLocalDefaultColumns CollectLocalDefaultColumns(const TKqpTableSinkSettings& settings, const TKikimrTableMetadataPtr& tableMeta) {
         TLocalDefaultColumns result;
+        if (tableMeta->Kind == EKikimrTableKind::Olap) {
+            return result;
+        }
         for (const auto& columnNameAtom : settings.DefaultColumns()) {
             const auto columnName = TStringBuf(columnNameAtom);
             const auto columnMeta = tableMeta->Columns.FindPtr(columnName);
             YQL_ENSURE(columnMeta != nullptr, "Unknown column in sink: \"" + TString(columnName) + "\"");
 
-            const bool isDefault = columnMeta->DefaultKind == NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_SEQUENCE
-                            ||  columnMeta->DefaultKind == NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_LITERAL;
-            if (isDefault) {
+            if (IsInsertOnlyDefaultColumn(*columnMeta)) {
                 result.Ids.insert(columnMeta->Id);
                 result.Names.insert(columnName);
             }
@@ -2076,13 +2128,13 @@ private:
             }
             const auto& implTable = tableMeta->ImplTables[index];
 
-            AFL_ENSURE(implTable->Kind == EKikimrTableKind::Datashard);
+            YDB_LOG_ENSURE(implTable->Kind == EKikimrTableKind::Datashard);
 
             for (const auto& columnName : implTable->KeyColumnNames) {
                 if (mode == "insert") {
                     // In case of INSERT we assume that row doesn't exist (otherwise, query will fail),
                     // so we don't need to lookup existing rows.
-                    AFL_ENSURE(columnsSet.contains(columnName));
+                    YDB_LOG_ENSURE(columnsSet.contains(columnName));
                 } else if (mode == "delete" && columnsSet.contains(columnName)) {
                     // In case of DELETE we assume that forwarded rows are from WHERE
                 } else if (!mainKeyColumnsSet.contains(columnName)) {
@@ -2118,7 +2170,7 @@ private:
             const TKikimrTableMetadataPtr& tableMeta, const TSinkInputShape& shape,
             const THashSet<TStringBuf>& columnsSet, const THashSet<TStringBuf>& mainKeyColumnsSet, THashSet<TStringBuf>& localDefaultColumns,
             const bool streamIndexWrite) {
-        AFL_ENSURE(settings.Mode().StringValue() != "insert");
+        YDB_LOG_ENSURE(settings.Mode().StringValue() != "insert");
 
         THashSet<TStringBuf> lookupColumnsSet;
         if (streamIndexWrite) {
@@ -2173,7 +2225,7 @@ private:
             // Register them as LookupColumns only to provide runtime metadata for indexes and RETURNING.
             for (const auto& item : shape.OldStructType->GetItems()) {
                 const auto& columnName = item->GetName();
-                AFL_ENSURE(!mainKeyColumnsSet.contains(columnName));
+                YDB_LOG_ENSURE(!mainKeyColumnsSet.contains(columnName));
 
                 const auto columnMeta = tableMeta->Columns.FindPtr(columnName);
                 YQL_ENSURE(columnMeta != nullptr, "Unknown column in sink: \"" + TString(columnName) + "\"");
@@ -2419,7 +2471,7 @@ private:
                 YQL_ENSURE(implTable->Name.EndsWith(NTableIndex::ImplTable));
             }
 
-            AFL_ENSURE(implTable->Kind == EKikimrTableKind::Datashard);
+            YDB_LOG_ENSURE(implTable->Kind == EKikimrTableKind::Datashard);
 
             auto indexSettings = settingsProto.AddIndexes();
             indexSettings->SetIndexName(indexDescription.Name);
@@ -2463,7 +2515,7 @@ private:
             localDefaultColumns = CollectLocalDefaultColumns(settings, tableMeta);
         }
 
-        AFL_ENSURE(tableMeta->Indexes.size() == tableMeta->ImplTables.size());
+        YDB_LOG_ENSURE(tableMeta->Indexes.size() == tableMeta->ImplTables.size());
 
         THashSet<TStringBuf> columnsSet;
         for (const auto& columnName : shape.Columns) {
@@ -2472,7 +2524,7 @@ private:
         THashSet<TStringBuf> mainKeyColumnsSet;
         for (const auto& columnName : tableMeta->KeyColumnNames) {
             mainKeyColumnsSet.insert(columnName);
-            AFL_ENSURE(columnsSet.contains(columnName));
+            YDB_LOG_ENSURE(columnsSet.contains(columnName));
         }
 
         const auto affectedIndexes = ComputeAffectedIndexes(settings, tableMeta, columnsSet, mainKeyColumnsSet, streamIndexWrite);
@@ -2537,7 +2589,7 @@ private:
             FillColumnProto(columnName, columnMeta, columnProto);
         }
 
-        AFL_ENSURE(tableMeta->Kind == EKikimrTableKind::Datashard || tableMeta->Kind == EKikimrTableKind::Olap);
+        YDB_LOG_ENSURE(tableMeta->Kind == EKikimrTableKind::Datashard || tableMeta->Kind == EKikimrTableKind::Olap);
         const auto columnToOrder = CreateColumnToOrder(
             shape.Columns,
             tableMeta,
@@ -2547,7 +2599,7 @@ private:
             settingsProto.AddWriteIndexes(columnToOrder.at(columnName));
         }
 
-        AFL_ENSURE(settingsProto.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_UPSERT
+        YDB_LOG_ENSURE(settingsProto.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_UPSERT
                     || localDefaultColumns.Ids.empty());
         for (const auto& defaultColumnId : localDefaultColumns.Ids) { // from plan!!!
             settingsProto.AddDefaultColumnsIds(defaultColumnId);
@@ -2556,7 +2608,7 @@ private:
         settingsProto.SetIsOlap(tableMeta->Kind == EKikimrTableKind::Olap);
 
         const bool inconsistentWrite = settings.InconsistentWrite().Value() == "true"sv;
-        AFL_ENSURE(!inconsistentWrite || (OptimizeCtx.UserRequestContext && OptimizeCtx.UserRequestContext->IsStreamingQuery));
+        YDB_LOG_ENSURE(!inconsistentWrite || (OptimizeCtx.UserRequestContext && OptimizeCtx.UserRequestContext->IsStreamingQuery));
         settingsProto.SetInconsistentTx(inconsistentWrite);
     }
 
@@ -2569,11 +2621,11 @@ private:
             settingsProto.AddInputColumns(TString(column));
         }
 
-        AFL_ENSURE(settings.InconsistentWrite().StringValue() == "true");
+        YDB_LOG_ENSURE(settings.InconsistentWrite().StringValue() == "true");
         settingsProto.SetInconsistentTx(true);
 
-        AFL_ENSURE(settings.Priority().StringValue() == "0");
-        AFL_ENSURE(settings.StreamWrite().StringValue() == "true");
+        YDB_LOG_ENSURE(settings.Priority().StringValue() == "0");
+        YDB_LOG_ENSURE(settings.StreamWrite().StringValue() == "true");
     }
 
     // Trailing flags common to all sink modes (priority, stream-write, batch, impl-table).
@@ -2599,13 +2651,12 @@ private:
         const TSinkInputShape shape = DetermineInputRowFormat(settings, settingsProto, stage);
 
         if (settings.Mode().StringValue() != "fill_table") {
-            AFL_ENSURE(settings.Table().PathId() != "");
+            YDB_LOG_ENSURE(settings.Table().PathId() != "");
             FillTableId(settings.Table(), *settingsProto.MutableTable());
             FillTablesMap(settings.Table(), shape.Columns, tablesMap);
 
             const auto tableMeta = TablesData->ExistingTable(Cluster, settings.Table().Path()).Metadata;
 
-            // Default columns processed locally (filled by the stream-write path only).
             TLocalDefaultColumns localDefaultColumns;
 
             const bool streamIndexWrite = Config->GetEnableIndexStreamWrite();
@@ -2613,6 +2664,12 @@ private:
                 localDefaultColumns = BuildStreamIndexWrite(settings, settingsProto, tablesMap, tableMeta, shape, streamIndexWrite);
             } else {
                 SetSinkOperationType(settings, settingsProto);
+                // A plain DataShard UPSERT passes insert-only defaults to the shard regardless of index stream writes.
+                if (!settings.DefaultColumns().Empty() && tableMeta->Kind == EKikimrTableKind::Datashard
+                    && std::ranges::none_of(tableMeta->Indexes, &TIndexDescription::ItUsedForWrite))
+                {
+                    localDefaultColumns = CollectLocalDefaultColumns(settings, tableMeta);
+                }
             }
 
             FillMainTableColumnsAndOrder(settings, settingsProto, tableMeta, shape, localDefaultColumns);
@@ -2634,20 +2691,11 @@ private:
         const TStringBuf dataSinkCategory = sink.DataSink().Cast<TCoDataSink>().Category();
         if (dataSinkCategory == KqpTableTruncateSinkName) {
             const auto settings = sink.Settings().Cast<TKqpTableTruncateSettings>();
-            NKikimrKqp::TKqpTableTruncateSettings settingsProto;
-            settingsProto.SetTablePath(settings.TablePath().StringValue());
-            auto& internalSink = *protoSink->MutableInternalSink();
-            internalSink.SetType(TString(KqpTableTruncateSinkName));
-            internalSink.MutableSettings()->PackFrom(settingsProto);
+            protoSink->MutableInternalSink()->MutableTableTruncateSettings()->SetTablePath(settings.TablePath().StringValue());
         } else if (IsTableSink(dataSinkCategory)) {
             auto settings = sink.Settings().Maybe<TKqpTableSinkSettings>();
             YQL_ENSURE(settings, "Unsupported sink type");
-            NKqpProto::TKqpInternalSink& internalSinkProto = *protoSink->MutableInternalSink();
-            internalSinkProto.SetType(TString(NYql::KqpTableSinkName));
-
-            NKikimrKqp::TKqpTableSinkSettings settingsProto;
-            FillKqpSinkSettings(settings.Cast(), settingsProto, tablesMap, stage);
-            internalSinkProto.MutableSettings()->PackFrom(settingsProto);
+            FillKqpSinkSettings(settings.Cast(), *protoSink->MutableInternalSink()->MutableTableSinkSettings(), tablesMap, stage);
         } else {
             // Delegate sink filling to dq integration of specific provider
             const auto provider = TypesCtx.DataSinkMap.find(dataSinkCategory);
@@ -2677,12 +2725,15 @@ private:
 
         const TIndexDescription *indexDesc = nullptr;
         for (const auto& index: mainTable->Metadata->Indexes) {
-            if (index.Type == TIndexDescription::EType::GlobalSyncVectorKMeansTree &&
+            if (TIndexDescription::IsVectorIndex(index.Type) &&
                 index.Name == settings.VectorTopIndex) {
                 indexDesc = &index;
             }
         }
         YQL_ENSURE(indexDesc);
+        if (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw) {
+            vectorTopK.SetHnswEfSearch(Config->HNSWEfSearch.Get().GetOrElse(NKikimr::NKMeans::DefaultHnswEfSearch));
+        }
         // Old schemas omit the index owner; use the same fallback as the
         // metadata loader when resolving the index implementation tables.
         vectorTopK.MutableHnswIndexId()->SetOwnerId(
@@ -2965,11 +3016,14 @@ private:
 
             auto settings = TKqpStreamLookupSettings::Parse(streamLookup);
             streamLookupProto.SetLookupStrategy(GetStreamLookupStrategy(settings.Strategy));
-            streamLookupProto.SetKeepRowsOrder(Config->OrderPreservingLookupJoinEnabled());
+            streamLookupProto.SetKeepRowsOrder(!settings.LookupJoinUniqueKeys && Config->OrderPreservingLookupJoinEnabled());
             if (Config->GetEnableStreamLookupJoinCookieV2()) {
                 // 1 == StreamLookupJoinCookieVersionV1 (see kqp_stream_lookup_join_helpers.h);
                 // kept as a literal to avoid a runtime PEERDIR from the compiler.
                 streamLookupProto.SetCookieFormatVersion(1);
+            }
+            if (settings.LookupJoinUniqueKeys) {
+                streamLookupProto.SetLookupJoinUniqueKeys(true);
             }
             if (settings.AllowNullKeysPrefixSize) {
                 streamLookupProto.SetAllowNullKeysPrefixSize(*settings.AllowNullKeysPrefixSize);
@@ -3076,6 +3130,12 @@ private:
             *vectorResolveProto.MutableIndexSettings() = kmeansDesc.GetSettings().Getsettings();
             vectorResolveProto.SetOverlapClusters(kmeansDesc.GetSettings().overlap_clusters());
             vectorResolveProto.SetOverlapRatio(kmeansDesc.GetSettings().overlap_ratio());
+            vectorResolveProto.SetIndexType(indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
+                ? NKqpProto::TKqpPhyCnVectorResolve::INDEX_TYPE_HNSW
+                : NKqpProto::TKqpPhyCnVectorResolve::INDEX_TYPE_KMEANS_TREE);
+            vectorResolveProto.SetOperation(vectorResolve.WithData() == "true"
+                ? NKqpProto::TKqpPhyCnVectorResolve::OPERATION_UPSERT
+                : NKqpProto::TKqpPhyCnVectorResolve::OPERATION_DELETE);
 
             // Main table
             FillTablesMap(vectorResolve.Table(), tablesMap);
@@ -3148,6 +3208,9 @@ private:
                 copyColumns.insert(keyColumn);
             }
             if (vectorResolve.WithData() == "true") {
+                if (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw) {
+                    copyColumns.insert(vectorColumn);
+                }
                 for (const auto& dataColumn : indexDesc->DataColumns) {
                     copyColumns.insert(dataColumn);
                 }
@@ -3187,10 +3250,15 @@ private:
             const auto& kmeansDesc = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(indexDesc->SpecializedIndexDescription);
             *proto.MutableIndexSettings() = kmeansDesc.GetSettings().Getsettings();
             proto.SetOverlapClusters(kmeansDesc.GetSettings().overlap_clusters());
+            proto.SetFullRangeHnsw(indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
+                && indexDesc->KeyColumns.size() == 1);
             proto.SetLevels(std::max<ui32>(1, kmeansDesc.GetSettings().levels()));
 
             const bool withOverlap = kmeansDesc.GetSettings().overlap_clusters() > 1;
             proto.SetLevelTop(Config->KMeansTreeSearchTopSize.Get().GetOrElse(withOverlap ? 4 : 10));
+            if (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw) {
+                proto.SetHnswEfSearch(Config->HNSWEfSearch.Get().GetOrElse(NKikimr::NKMeans::DefaultHnswEfSearch));
+            }
 
             // Main table
             FillTablesMap(vectorSearch.Table(), tablesMap);

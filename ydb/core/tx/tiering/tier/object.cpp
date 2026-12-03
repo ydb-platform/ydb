@@ -1,5 +1,5 @@
 #include "object.h"
-#include "s3_uri.h"
+#include <ydb/core/util/s3_uri/s3_uri.h>
 
 #include <library/cpp/json/writer/json_value.h>
 #include <library/cpp/protobuf/json/proto2json.h>
@@ -13,7 +13,7 @@ TConclusion<NKikimrSchemeOp::TS3Settings> TTierConfig::GetPatchedConfig(
     if (secrets) {
         {
             auto secretIdOrValue = NMetadata::NSecret::TSecretIdOrValue::DeserializeFromString(config.GetAccessKey());
-            AFL_VERIFY(secretIdOrValue);
+            YDB_LOG_VERIFY(secretIdOrValue);
             auto value = secrets->GetSecretValue(*secretIdOrValue);
             if (value.IsFail()) {
                 return TConclusionStatus::Fail(TStringBuilder() << "Can't read access key: " << value.GetErrorMessage());
@@ -22,7 +22,7 @@ TConclusion<NKikimrSchemeOp::TS3Settings> TTierConfig::GetPatchedConfig(
         }
         {
             auto secretIdOrValue = NMetadata::NSecret::TSecretIdOrValue::DeserializeFromString(config.GetSecretKey());
-            AFL_VERIFY(secretIdOrValue);
+            YDB_LOG_VERIFY(secretIdOrValue);
             auto value = secrets->GetSecretValue(*secretIdOrValue);
             if (value.IsFail()) {
                 return TConclusionStatus::Fail(TStringBuilder() << "Can't read secret key: " << value.GetErrorMessage());
@@ -54,7 +54,7 @@ TConclusionStatus TTierConfig::DeserializeFromProto(const NKikimrSchemeOp::TExte
         }
     }
 
-    auto parsedUri = TS3Uri::ParseUri(proto.GetLocation());
+    auto parsedUri = NS3::TS3Uri::ParseUri(proto.GetLocation());
     if (parsedUri.IsFail()) {
         return parsedUri;
     }

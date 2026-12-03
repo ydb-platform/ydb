@@ -100,6 +100,7 @@ struct TControllerSchema: NIceDb::Schema {
             static constexpr Type Default = InvalidLocalPathId;
         };
         struct IndexBuild: Column<20, NScheme::NTypeIds::String> {};
+        struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -122,7 +123,8 @@ struct TControllerSchema: NIceDb::Schema {
             SchemaBarrierFlushTxIds,
             PendingDstPathOwnerId,
             PendingDstPathLocalId,
-            IndexBuild
+            IndexBuild,
+            SrcIsImpl
         >;
     };
 
@@ -142,9 +144,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct VersionStep: Column<1, NScheme::NTypeIds::Uint64> {};
         struct VersionTxId: Column<2, NScheme::NTypeIds::Uint64> {};
         struct WriteTxId: Column<3, NScheme::NTypeIds::Uint64> {};
+        struct FromVersionStep: Column<4, NScheme::NTypeIds::Uint64> {};
+        struct FromVersionTxId: Column<5, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<VersionStep, VersionTxId>;
-        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId>;
+        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId, FromVersionStep, FromVersionTxId>;
     };
 
     struct Workers: Table<6> {
@@ -158,8 +162,9 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, TargetId, WorkerId, HeartbeatVersionStep, HeartbeatVersionTxId>;
     };
 
-    // Freeze membership at the first schema report until every partition has
-    // crossed the same record. These rows outlive the live Workers rows.
+    // Take membership at the first schema report and follow partition splits
+    // until every partition has crossed the same record. These rows outlive
+    // the live Workers rows.
     struct SchemaBarrierWorkers: Table<8> {
         struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
         struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};
@@ -196,6 +201,14 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, TargetId, WorkerId, NextOffset>;
     };
 
+    struct CompletedSplitMergeWorkers: Table<11> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};
+        struct WorkerId: Column<3, NScheme::NTypeIds::Uint64> {};
+        using TKey = TableKey<ReplicationId, TargetId, WorkerId>;
+        using TColumns = TableColumns<ReplicationId, TargetId, WorkerId>;
+    };
+
     using TTables = SchemaTables<
         SysParams,
         Replications,
@@ -205,7 +218,8 @@ struct TControllerSchema: NIceDb::Schema {
         Workers,
         SchemaBarrierWorkers,
         IndexBuildWorkers,
-        ProcessedSourceOffsets
+        ProcessedSourceOffsets,
+        CompletedSplitMergeWorkers
     >;
 
 }; // TControllerSchema

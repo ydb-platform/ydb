@@ -2063,6 +2063,8 @@ TUserTable::TPtr TDataShard::MoveUserTable(TOperation::TPtr op, const NKikimrTxD
 
     NKikimrSchemeOp::TTableDescription schema;
     newTableInfo->GetSchema(schema);
+    newId.ToProto(schema.MutablePathId());
+    schema.SetId_Deprecated(newId.LocalPathId);
     for (auto& indexDesc: *schema.MutableTableIndexes()) {
         Y_ENSURE(indexDesc.HasPathOwnerId() && indexDesc.HasLocalPathId());
         auto prevPathId = TPathId(indexDesc.GetPathOwnerId(), indexDesc.GetLocalPathId());
@@ -2073,8 +2075,22 @@ TUserTable::TPtr TDataShard::MoveUserTable(TOperation::TPtr op, const NKikimrTxD
         indexDesc.SetLocalPathId(newPathId.LocalPathId);
 
         auto node = newTableInfo->Indexes.extract(prevPathId);
+        Y_ENSURE(!node.empty());
         node.key() = newPathId;
         newTableInfo->Indexes.insert(std::move(node));
+    }
+    if (schema.HasLocalHnswIndex() && schema.GetLocalHnswIndex().HasIndexId()) {
+        auto& indexDesc = *schema.MutableLocalHnswIndex();
+        const auto prevPathId = TPathId::FromProto(indexDesc.GetIndexId());
+        if (const auto it = remap.find(prevPathId); it != remap.end()) {
+            const auto& newPathId = it->second;
+            newPathId.ToProto(indexDesc.MutableIndexId());
+            auto hnswNode = newTableInfo->HnswIndexes.extract(prevPathId);
+            if (!hnswNode.empty()) {
+                hnswNode.key() = newPathId;
+                newTableInfo->HnswIndexes.insert(std::move(hnswNode));
+            }
+        }
     }
     newTableInfo->SetSchema(schema);
 
@@ -2895,6 +2911,8 @@ public:
         , ReadStep(readStep)
         , ObservedStep(observedStep)
     {}
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         Y_ENSURE(Self->MediatorStateRestoreTxPending);
@@ -4195,6 +4213,7 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
     // the shard. Stop active direct imports on the next periodic check as well.
     AbortDirectImportsForSpace();
     PruneHnswIndexes();
+    CheckHnswBuildGates(ctx);
     UpdateLagCounters(ctx);
     UpdateChangeExchangeLag(ctx.Now());
     UpdateTableStats(ctx);
@@ -4916,6 +4935,8 @@ public:
         , Ev(std::move(ev))
     { }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         auto pathId = Ev->Get()->PathId;
         auto it = pathId ? Self->GetUserTables().find(pathId.LocalPathId) : Self->GetUserTables().begin();
@@ -5065,6 +5086,8 @@ public:
         : TTransactionBase(self)
         , Ev(std::move(ev))
     { }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         auto pathId = Ev->Get()->PathId;

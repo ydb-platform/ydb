@@ -25,6 +25,8 @@ message TStorageQuery {
     optional EStorageMode StorageMode = 11;
     // DATABASES only: return separate summaries for each storage pool and pile.
     bool GroupByStoragePool = 12;
+    // DATABASES only: include aggregate copy metrics for required group copies.
+    bool IncludeSyncMetrics = 13;
 }
 
 message TStorageState {
@@ -52,6 +54,9 @@ message TPileSynchronizationResult {
     // Known storage-owning databases whose pools are all bridged; shared storage counts once.
     // Omitted for pool-filtered reports. Serverless databases without own storage pools do not increase this count.
     optional uint64 bridge_databases = 5;
+    // Each fully bridged storage owner is counted once, using all required copies in all piles.
+    // Omitted for pool- or pile-filtered reports.
+    TDatabaseSyncCounts bridge_databases_by_sync_status = 6;
 }
 
 message TDatabaseSynchronizationResult {
@@ -104,7 +109,7 @@ message TGroupSyncCounts {
     uint64 unknown = 5;
 }
 
-// One known storage owner per pile; shared storage counts once.
+// Known storage owners classified by synchronization status; shared storage counts once.
 // total = synced + syncing + pending + unknown + not_required.
 message TDatabaseSyncCounts {
     uint64 total = 1;
@@ -138,6 +143,12 @@ message TDatabaseSynchronization {
     // Mixed mode counts only bridged pools.
     TGroupSyncCounts groups = 4;
     TSynchronizationError last_sync_error = 5;
+    // Blob bytes left to copy. Omitted when no estimate is available.
+    optional uint64 remaining_bytes = 6;
+    // False if an unfinished copy has no full scan; in that case remaining_bytes is a lower bound.
+    optional bool remaining_bytes_complete = 7;
+    // Sum of the one-minute rates of unfinished required copies. Omitted for unknown copies or while syncers re-register after restart.
+    optional uint64 copy_bytes_per_second = 8;
 }
 
 message TGroupSynchronization {

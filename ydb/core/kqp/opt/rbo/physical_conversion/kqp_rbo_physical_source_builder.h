@@ -67,12 +67,18 @@ private:
     TExprNode::TPtr AddOlapAggregate(TExprNode::TPtr processLambda, TVector<TString>& outputFields) const;
     // Mark the DISTINCT key in the program and list its only output field.
     TExprNode::TPtr AddOlapDistinct(TExprNode::TPtr processLambda, TVector<TString>& outputFields) const;
+    // Make the program output only `outputFields`.
+    TExprNode::TPtr AddOlapExtractMembers(TExprNode::TPtr processLambda, const TVector<TString>& outputFields) const;
     // A program projection that casts `column` to Double into `field`.
     TExprBase BuildOlapDoubleCast(const TString& column, const TTypeAnnotationNode& columnType, const TString& field) const;
     // Rebuild the aggregate's outputs, its keys and partial states, from the program row.
     TExprNode::TPtr BuildOlapAggregateRow(const TProgramFields& fields) const;
     // The intermediate AVG state built from the sum and count in the program row.
     TExprNode::TPtr BuildOlapAverageState(const TOlapAggregation& aggregation, const TProgramFields& fields) const;
+    // The program fields of the columns the program of the read computes, see TOpRead::GetComputedColumns, by the
+    // IDs which name them in the program. A column the read no longer outputs still has its field. `olapNames` maps
+    // the IDs of the stored columns to their names.
+    THashMap<TString, TString> GetOlapComputedFields(const THashMap<TString, TString>& olapNames) const;
     // Add the compute sharding keys to the read settings.
     TExprNode::TPtr AddOlapComputeSharding(TExprNode::TPtr settings) const;
 

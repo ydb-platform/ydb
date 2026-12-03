@@ -20,8 +20,9 @@
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/aclib/aclib.h>
 #include <yql/essentials/core/pg_settings/guc_settings.h>
@@ -102,6 +103,7 @@ void CollectCallableNodes(const TExprNode::TPtr& node, TStringBuf callableName, 
 void TestMultiConsumer(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -183,6 +185,7 @@ void RunReplicateAggregationQueries(bool columnTables, const TString& table, con
     NKikimrConfig::TAppConfig appConfig;
     auto* config = appConfig.MutableTableServiceConfig();
     config->SetEnableNewRBO(true);
+    config->SetEnableFallbackOnRowTables(false);
     config->SetEnableFallbackToYqlOptimizer(false);
     config->SetAllowOlapDataQuery(true);
     TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -312,6 +315,7 @@ void TestMixedDistinctAggregationBeforeHashShuffle(bool columnTables) {
 void TestBlockHashCombine(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetDqHashOperatorsUseBlocks(true);
@@ -620,7 +624,6 @@ TPreparedQueryHolder::TConstPtr CompilePreparedQuery(TKikimrRunner& kikimr, cons
             TMaybe<TKqpQueryId>(std::move(queryId)),
             /*keepInCache*/ false,
             /*isQueryActionPrepare*/ false,
-            /*perStatementResult*/ false,
             /*deadline*/ TInstant::Max(),
             /*dbCounters*/ nullptr,
             std::make_shared<TGUCSettings>(),
@@ -640,6 +643,7 @@ TPreparedQueryHolder::TConstPtr CompilePreparedQuery(TKikimrRunner& kikimr, cons
 std::pair<TString, TString> ExplainHashCompatibilityQueryWithAst(const TVector<TString>& tables, const TString& query, bool blockChannelsAuto = false) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -685,6 +689,41 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
+    Y_UNIT_TEST_TWIN(StreamWriteForPredicateDml, Enabled) {
+        NKikimrConfig::TAppConfig config;
+        auto& tableService = *config.MutableTableServiceConfig();
+        tableService.SetEnableNewRBO(true);
+        DisableRowTableDmlFallbacks(tableService);
+        tableService.SetEnableStreamWrite(Enabled);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE A (k Uint64 NOT NULL, v Uint64, PRIMARY KEY (k));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        auto checkStreamWrite = [&](const TString& query, bool expected) {
+            const auto prepared = CompilePreparedQuery(kikimr, query);
+            size_t sinkCount = 0;
+            for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+                for (const auto& stage : tx.GetStages()) {
+                    for (const auto& sink : stage.GetSinks()) {
+                        NKikimrKqp::TKqpTableSinkSettings settings;
+                        UNIT_ASSERT_C(sink.GetInternalSink().GetSettings().UnpackTo(&settings), query);
+                        UNIT_ASSERT_VALUES_EQUAL_C(settings.GetEnableStreamWrite(), expected, query);
+                        ++sinkCount;
+                    }
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(sinkCount, 1, query);
+        };
+
+        checkStreamWrite("UPDATE A SET v = 8ul WHERE v = 7ul;", Enabled);
+        checkStreamWrite("DELETE FROM A WHERE v = 7ul;", Enabled);
+        checkStreamWrite("UPSERT INTO A SELECT k, v + 1ul AS v FROM A WHERE v = 7ul;", false);
+        checkStreamWrite("DELETE FROM A ON SELECT k FROM A WHERE v = 7ul;", false);
+    }
+
     Y_UNIT_TEST_TWIN(MultiConsumer, ColumnStore) {
         TestMultiConsumer(ColumnStore);
     }
@@ -692,6 +731,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(MultiConsumerRowStorageSourceProducesDqPhyStage) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
 
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -1068,6 +1108,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(PropagateLimitThroughStages) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -1176,6 +1217,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(PropagateTopSortThroughStages) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -1343,6 +1385,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -1467,7 +1510,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select a, a + 1 as c from `/Root/olap` limit 3 offset 2", 3, "5"},
             // An inner offset is not moved past by an outer limit.
             {"select * from (select a from `/Root/olap` limit 5 offset 1) limit 2", 2, "6"},
-            {"select a from `/Root/row` limit 3 offset 2", 3, ""},
+            // A row table read takes the limit with the offset too.
+            {"select a from `/Root/row` limit 3 offset 2", 3, "5"},
+            {"select a from `/Root/row` limit 3 offset 8", 2, "11"},
         };
 
         for (const auto& testCase : unsortedCases) {
@@ -1584,6 +1629,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                                 NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_FORCE}) {
             NKikimrConfig::TAppConfig appConfig;
             appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+            appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
             appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
             appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
             appConfig.MutableTableServiceConfig()->SetBlockChannelsMode(mode);
@@ -1643,6 +1689,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -1766,6 +1813,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -1910,6 +1958,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(PropagateAggregateThroughStages) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -2000,6 +2049,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetAllowOlapDataQuery(true);
         config->SetDefaultHashShuffleFuncType(NKikimrConfig::TTableServiceConfig_EHashKind_HASH_V2);
@@ -2110,6 +2160,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(ShuffleEliminationSimpleJoin) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -2187,6 +2238,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(ShuffleEliminationTPCHQ5CompositeJoinKeys) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -2270,6 +2322,7 @@ PRAGMA ydb.OptimizerHints = '
     Y_UNIT_TEST(ShuffleEliminationSimpleJoinKeysBothSides) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -2357,6 +2410,7 @@ PRAGMA ydb.OptimizerHints = '
     Y_UNIT_TEST(ShuffleEliminationTwoJoinsHashFuncCompatibility) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -2462,6 +2516,7 @@ PRAGMA ydb.OptimizerHints = '
         NKikimrConfig::TAppConfig appConfig;
         auto* config = appConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetAllowOlapDataQuery(true);
         config->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -2576,6 +2631,7 @@ PRAGMA ydb.OptimizerHints = '
     Y_UNIT_TEST(ShuffleEliminationCompositeSourceSubsetKeyExecute) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -3020,6 +3076,7 @@ PRAGMA ydb.OptimizerHints = '
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -3098,6 +3155,7 @@ PRAGMA ydb.OptimizerHints = '
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -3176,6 +3234,7 @@ PRAGMA ydb.OptimizerHints = '
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 

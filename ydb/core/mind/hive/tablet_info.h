@@ -166,6 +166,8 @@ public:
     TNodeInfo* Node;
     TNodeId LastNodeId;
     TTabletCountersInfo Counters;
+    // The tablet is counted in TNodeInfo::DataCenterBalanceTablets of its node, see THive::IsTabletCountedForDataCenterBalance
+    bool CountedForDataCenterBalance = false;
     NKikimrHive::TTabletStatistics Statistics;
 
     TString GetLogPrefix() const;
@@ -281,6 +283,10 @@ public:
     bool IsPinnedToNode() const;
 
     void UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics);
+    // Named resources describe the current incarnation of the tablet: on restart the work follows the tablet,
+    // but its values become an estimate until the new incarnation reports them
+    void CarryOverNamedResources();
+    void DropExpiredNamedResourceEstimates();
     TResourceRawValues GetResourceCurrentValues() const;
     TResourceRawValues GetResourceMaximumValues() const;
     i64 GetCounterValue() const;

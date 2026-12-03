@@ -27,7 +27,7 @@ TVector<const TItemExprType*> GetSqlStarItems(const TStructExprType& type, const
 TExprNode::TPtr ExpandYqlTraitsFactory(
     const TExprNode::TPtr& factory,
     TExprNode::TPtr listType,
-    TExprNode::TPtr extractor,
+    TExprNode::TListType extractors,
     TExprContext& ctxExpr,
     TTypeAnnotationContext& ctxTypes)
 {
@@ -54,10 +54,13 @@ TExprNode::TPtr ExpandYqlTraitsFactory(
     TExprNode::TPtr traits = ctxExpr.Builder(factory->Pos())
         .Apply(traitsFactory)
             .With(0, std::move(listType))
-            .With(1, std::move(extractor))
             .Do([&](TExprNodeReplaceBuilder& parent) -> TExprNodeReplaceBuilder& {
+                for (ui32 index = 0; index < extractors.size(); ++index) {
+                    parent.With(index + 1, std::move(extractors[index]));
+                }
+
                 for (ui32 index = 1; index < factory->ChildrenSize(); ++index) {
-                    parent.With(index + 1, factory->ChildPtr(index));
+                    parent.With(index + extractors.size(), factory->ChildPtr(index));
                 }
 
                 return parent;
@@ -116,24 +119,34 @@ TExprNode::TPtr ExpandResultType(
     TExprNode::TPtr defVal = traits->ChildPtr(defValIndex);
     const bool isDefault = !defVal->IsCallable("Null");
 
-    TExprNode::TPtr finish;
-    if (!isDefault) {
+    // clang-format off
+    TExprNode::TPtr finish = ctxExpr.Builder(traits->Pos())
+        .Apply(traits->Child(defValIndex - 1))
+            .With(0, std::move(init))
+        .Seal()
+        .Build();
+    // clang-format on
+
+    if (defVal->IsLambda()) {
         // clang-format off
-        finish = ctxExpr.Builder(traits->Pos())
-            .Apply(traits->Child(defValIndex - 1))
-                .With(0, std::move(init))
+        auto finishType = ctxExpr.Builder(traits->Pos())
+            .Callable("TypeOf")
+                .Add(0, finish)
             .Seal()
             .Build();
         // clang-format on
-    } else if (defVal->IsLambda()) {
-        ctxExpr.AddError(TIssue(
-            traits->Pos(ctxExpr),
-            TStringBuilder()
-                << "An aggregation with a lambda DefVal "
-                << "is not yet supported"));
-        return nullptr;
-    } else {
-        finish = std::move(defVal);
+        defVal = ExpandTraitsDefaultLambda(*defVal, std::move(finishType), ctxExpr);
+    }
+
+    if (isDefault) {
+        // clang-format off
+        finish = ctxExpr.Builder(traits->Pos())
+            .Callable("Coalesce")
+                .Add(0, std::move(finish))
+                .Add(1, std::move(defVal))
+            .Seal()
+            .Build();
+        // clang-format on
     }
 
     // clang-format off

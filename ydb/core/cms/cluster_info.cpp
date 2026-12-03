@@ -367,7 +367,8 @@ void TVDiskInfo::MigrateOldInfo(const TLockableItem &old)
 TStateStorageRingInfo::RingState TStateStorageRingInfo::CountState(TInstant now,
                                                                    TDuration retryTime,
                                                                    TDuration duration,
-                                                                   const TString &requestId) const
+                                                                   const TString &requestId,
+                                                                   TDuration restartCooldown) const
 {
     if (IsDisabled) {
         return Disabled;
@@ -386,7 +387,7 @@ TStateStorageRingInfo::RingState TStateStorageRingInfo::CountState(TInstant now,
             }
         }
 
-        if (now <= node->StartTime + Timeout) {
+        if (now <= node->StartTime + restartCooldown) {
             hasTimeout = true;
         }
     }
@@ -572,7 +573,7 @@ void TClusterInfo::UpdatePDiskState(const TPDiskID &id, const NKikimrWhiteboard:
     // treats the fully-up Normal state as UP; consumers that need to
     // distinguish "still starting up" from "genuinely broken" (e.g. the NBS
     // 2.0 DDisk availability check) should use IsPDiskStateUp(RawState)
-    // instead, see IsDDiskAvailable()/GetDDiskStateName().
+    // when the owning node is available.
     pdisk.State = info.GetState() == NKikimrBlobStorage::TPDiskState::Normal ? UP : DOWN;
     pdisk.RawState = info.GetState();
 }

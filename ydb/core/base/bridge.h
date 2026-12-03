@@ -19,6 +19,8 @@ namespace NKikimr {
         struct TPile {
             TBridgePileId BridgePileId; // essentially an index into TBridgeInfo::Piles array
             TString Name; // textual name as written in config, may be empty
+            NKikimrBridge::EPileType Type = NKikimrBridge::REGULAR;
+            ui64 AddedGeneration = 0;
             bool IsFreeSlot = false; // slot of pile registry not taken by any pile; such pile has no name and no nodes
             std::vector<ui32> StaticNodeIds; // a sorted set of static node ids belonging to this very pile
             NKikimrBridge::TClusterState::EPileState State = {}; // state of this pile
@@ -83,6 +85,7 @@ namespace NKikimr {
             switch (state) {                                               //  DQ     CQ     AC     ACWP
                 case NKikimrBridge::TClusterState::SYNCHRONIZED:       return {true,  true,  true,  true };
                 case NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1: return {false, false, true,  true };
+                case NKikimrBridge::TClusterState::HOT_STANDBY:        return {false, false, true,  true };
                 case NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2: return {true,  true,  true,  true };
                 case NKikimrBridge::TClusterState::DISCONNECTED:       return {false, false, false, true };
                 case NKikimrBridge::TClusterState::SUSPENDED:          return {false, true,  true,  true };

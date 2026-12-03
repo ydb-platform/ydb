@@ -210,6 +210,8 @@ public:
         return TXTYPE_APPLY_REPLICATION_CHANGES;
     }
 
+    bool IsKeyedOperation() const override { return KeyedOperation; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Result.Reset();
         MvccVersion.reset();
@@ -254,6 +256,13 @@ public:
         }
 
         const auto& userTable = *it->second;
+        if (!userTable.IsIncrementalRestore() && !userTable.IsReplicated()) {
+            Result = MakeHolder<TEvDataShard::TEvApplyReplicationChangesResult>(
+                NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_REJECTED,
+                NKikimrTxDataShard::TEvApplyReplicationChangesResult::REASON_BAD_REQUEST,
+                "Table is not replicated");
+            return true;
+        }
         if (tableId.GetSchemaVersion() != 0 && userTable.GetTableSchemaVersion() != tableId.GetSchemaVersion()) {
             TString error = TStringBuilder()
                 << "DataShard " << Self->TabletID() << " has table "
@@ -409,6 +418,8 @@ public:
             return false;
         }
 
+        // Even duplicate changes look up the source offset by the user-table key.
+        KeyedOperation = true;
         auto offset = source.Offsets.upper_bound(keyCellVec.GetCells());
         Y_ENSURE(offset != source.Offsets.begin());
         if (sourceOffset <= (*std::prev(offset))->MaxOffset) {
@@ -457,11 +468,13 @@ public:
         TReplicationSourceOffsetsDb rdb(txc);
         source.AdvanceMaxOffset(rdb, keyCellVec.GetCells(), sourceOffset);
 
+        if (!MvccVersion && (!writeTxId || collector)) {
+            // Index collection must see earlier immediate writes in this batch.
+            MvccVersion = userDb.GetMvccVersion();
+        }
+
         if (writeTxId) {
             if (collector) {
-                if (!MvccVersion) {
-                    MvccVersion = Self->GetMvccVersion();
-                }
                 if (!collector->OnUpdate(tableId, userTable.LocalTid, rop, key, update, *MvccVersion, nullptr)) {
                     throw TNotReadyTabletException();
                 }
@@ -473,10 +486,6 @@ public:
             Self->UpdateHnswIndex(userTable.LocalTid, rop, keyCellVec.GetCells(), update, txc.DB, TRowVersion::Min(), writeTxId);
             Self->GetConflictsCache().GetTableCache(userTable.LocalTid).AddUncommittedWrite(keyCellVec.GetCells(), writeTxId, txc.DB);
         } else {
-            if (!MvccVersion) {
-                MvccVersion = Self->GetMvccVersion();
-            }
-
             Self->SysLocksTable().BreakLocks(tableId, keyCellVec.GetCells());
             if (collector && !collector->OnUpdate(tableId, userTable.LocalTid, rop, key, update, *MvccVersion, nullptr)) {
                 throw TNotReadyTabletException();
@@ -553,6 +562,7 @@ private:
     THolder<TEvDataShard::TEvApplyReplicationChangesResult> Result;
     std::optional<TRowVersion> MvccVersion;
     bool CommittingOpRegistered = false;
+    bool KeyedOperation = false;
     TVector<IDataShardChangeCollector::TChange> Changes;
 }; // TTxApplyReplicationChanges
 

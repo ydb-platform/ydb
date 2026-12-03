@@ -306,54 +306,48 @@ void TTableConflictsCache::OnRollbackChanges() {
     }
 }
 
-class TConflictsCache::TTxFindWriteConflicts
-    : public NTabletFlatExecutor::TTransactionBase<TDataShard>
-{
-public:
-    TTxFindWriteConflicts(TDataShard* self, ui64 txId)
-        : TBase(self)
-        , TxId(txId)
-    { }
+TConflictsCache::TTxFindWriteConflicts::TTxFindWriteConflicts(TDataShard* self, ui64 txId)
+    : TBase(self)
+    , TxId(txId)
+{ }
 
-    TTxType GetTxType() const override { return TXTYPE_FIND_WRITE_CONFLICTS; }
+TTxType TConflictsCache::TTxFindWriteConflicts::GetTxType() const {
+    return TXTYPE_FIND_WRITE_CONFLICTS;
+}
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        auto& cache = Self->GetConflictsCache();
-        auto itWrites = cache.PendingWrites.find(TxId);
-        if (itWrites == cache.PendingWrites.end()) {
-            // Already cancelled
-            return true;
-        }
-
-        auto& writes = itWrites->second;
-        Y_ENSURE(!writes.empty());
-
-        auto dst = writes.begin();
-        for (auto it = writes.begin(); it != writes.end(); ++it) {
-            if (!cache.GetTableCache(it->LocalTid).RegisterDistributedWrite(TxId, it->WriteKey, txc.DB)) {
-                if (dst != it) {
-                    *dst = std::move(*it);
-                }
-                ++dst;
-            }
-        }
-        writes.erase(dst, writes.end());
-
-        if (!writes.empty()) {
-            return false;
-        }
-
-        cache.PendingWrites.erase(itWrites);
+bool TConflictsCache::TTxFindWriteConflicts::Execute(TTransactionContext& txc, const TActorContext&) {
+    auto& cache = Self->GetConflictsCache();
+    auto itWrites = cache.PendingWrites.find(TxId);
+    if (itWrites == cache.PendingWrites.end()) {
+        // Already cancelled
         return true;
     }
 
-    void Complete(const TActorContext&) override {
-        // nothing
+    auto& writes = itWrites->second;
+    Y_ENSURE(!writes.empty());
+
+    auto dst = writes.begin();
+    for (auto it = writes.begin(); it != writes.end(); ++it) {
+        if (!cache.GetTableCache(it->LocalTid).RegisterDistributedWrite(TxId, it->WriteKey, txc.DB)) {
+            if (dst != it) {
+                *dst = std::move(*it);
+            }
+            ++dst;
+        }
+    }
+    writes.erase(dst, writes.end());
+
+    if (!writes.empty()) {
+        return false;
     }
 
-private:
-    const ui64 TxId;
-};
+    cache.PendingWrites.erase(itWrites);
+    return true;
+}
+
+void TConflictsCache::TTxFindWriteConflicts::Complete(const TActorContext&) {
+    // nothing
+}
 
 void TConflictsCache::RegisterDistributedWrites(ui64 txId, TPendingWrites&& writes, NTable::TDatabase& db) {
     auto dst = writes.begin();

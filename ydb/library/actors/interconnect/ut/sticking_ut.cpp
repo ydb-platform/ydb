@@ -38,21 +38,20 @@ class TPinger : public TActorBootstrapped<TPinger> {
     ui32 PingInFlight = 0;
     TActorId PongerId;
     TDuration MaxRTT;
+    NMonitoring::TDynamicCounters::TCounterPtr CompletedBatches;
 
 public:
-    TPinger(TActorId pongerId)
+    TPinger(TActorId pongerId, NMonitoring::TDynamicCounters::TCounterPtr completedBatches)
         : PongerId(pongerId)
+        , CompletedBatches(std::move(completedBatches))
     {}
 
     void Bootstrap() {
         Become(&TThis::StateFunc);
-        Action();
+        StartBatch();
     }
 
-    void Action() {
-        if (PingInFlight) {
-            return;
-        }
+    void StartBatch() {
         const ui32 max = 1 + RandomNumber(10u);
         while (PingInFlight < max) {
             IssuePing();
@@ -73,8 +72,10 @@ public:
             Cerr << "Updated MaxRTT# " << MaxRTT << Endl;
             Y_ABORT_UNLESS(MaxRTT <= TDuration::MilliSeconds(500));
         }
-        --PingInFlight;
-        Action();
+        if (--PingInFlight == 0) {
+            CompletedBatches->Inc();
+            StartBatch();
+        }
     }
 
     STRICT_STFUNC(StateFunc,
@@ -101,8 +102,11 @@ Y_UNIT_TEST_SUITE(Sticking) {
         auto& node2 = *++nodes.begin();
 
         const TActorId ponger = node2.RegisterActor(new TPonger());
-        node1.RegisterActor(new TPinger(ponger));
+        auto completedBatches = counters->GetCounter("CompletedPingBatches", true);
+        node1.RegisterActor(new TPinger(ponger, completedBatches));
 
         Sleep(TDuration::Seconds(10));
+        const auto count = completedBatches->Val();
+        UNIT_ASSERT_C(count >= 2, "Completed ping batches: " << count);
     }
 }

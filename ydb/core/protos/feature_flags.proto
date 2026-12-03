@@ -521,6 +521,7 @@ message TFeatureFlags {
     optional bool EnableCdcHandoff = 412 [default = false];
     // Decided at CREATE ASYNC REPLICATION; existing replications keep their mode.
     optional bool EnableAsyncReplicationSchemaSync = 413 [default = false];
-    // Enable after all nodes support UseRingIndexForNodeSelection. SelfHeal migrates managed ring groups.
+    // Enable after all static and dynamic nodes support UseRingIndexForNodeSelection.
+    // Before downgrading, disable this flag and migrate every affected ring group back to legacy selection.
     optional bool EnableStateStorageSelfHealRingIndexSelection = 414 [default = false];
 }

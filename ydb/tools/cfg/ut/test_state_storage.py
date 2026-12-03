@@ -1,6 +1,7 @@
 from collections import Counter
 
 import pytest
+from jsonschema.exceptions import ValidationError
 
 from ydb.tools.cfg.static import StaticConfigGenerator
 
@@ -89,3 +90,28 @@ def test_explicit_state_storage_node_ids(erasure, n_to_select, mode):
     ring = generator.domains_txt.StateStorage[0].Ring
     assert list(ring.Node) == node_ids
     assert ring.NToSelect == n_to_select
+
+
+@pytest.mark.parametrize('policy', [False, True, 'false'])
+def test_static_state_storage_selection_policy(policy):
+    template = {
+        'static_erasure': 'block-4-2',
+        'hosts': [{
+            'name': 'node.example.net', 'node_id': 1, 'rack': 1, 'datacenter': 1, 'body': 1,
+            'drives': [{'path': '/dev/disk/ssd', 'type': 'SSD'}],
+        }],
+        'state_storages': [{
+            'ssid': 1, 'n_to_select': 1, 'use_explicit_ss': True, 'rings': [{'node_ids': [1]}],
+            'use_ring_index_for_node_selection': policy,
+        }],
+    }
+    if isinstance(policy, str):
+        with pytest.raises(ValidationError, match='boolean'):
+            StaticConfigGenerator(template, binary_path="", output_dir="")
+    else:
+        generator = StaticConfigGenerator(template, binary_path="", output_dir="")
+        if policy:
+            with pytest.raises(RuntimeError, match='staged ring group migration'):
+                _ = generator.domains_txt
+        else:
+            assert not generator.domains_txt.StateStorage[0].Ring.UseRingIndexForNodeSelection

@@ -5157,6 +5157,67 @@ selector_config: []
             || (edge && CaptureInvokeResult(ev, edge, response));
     }
 
+    Y_UNIT_TEST(UnrelatedYamlReplacementPreservesSelfHealedSchemeBoard) {
+        TCommitConfirmationFixture fixture(true);
+        const TString layout = "  domains_config:\n"
+            "    explicit_scheme_board_config:\n"
+            "      ring_groups: [{nto_select: 1, ring: [{node: [1, 2]}]}]\n";
+        const TString yaml = fixture.MakeReplacementYaml(0) + layout;
+        const auto error = NStorage::TDistributedConfigKeeper::UpdateConfigComposite(fixture.Config, yaml, yaml);
+        UNIT_ASSERT_C(!error, error.value_or(""));
+
+        // The committed group has completed a policy-only SelfHeal migration since the YAML was installed.
+        auto *group = fixture.Config.MutableSchemeBoardConfig()->AddRingGroups();
+        group->SetNToSelect(1);
+        auto *ring = group->AddRing();
+        ring->AddNode(1);
+        ring->AddNode(2);
+        group->SetRingGroupActorIdOffset(1);
+        group->SetUseRingIndexForNodeSelection(true);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fixture.Config);
+        for (ui32 nodeId : {1, 2, 3}) {
+            fixture.Metadata(nodeId).MutableCommittedStorageConfig()->CopyFrom(fixture.Config);
+        }
+        fixture.Start();
+        auto& runtime = fixture.Runtime;
+        const auto root = fixture.Root();
+        const auto edge = runtime.AllocateEdgeActor(1);
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        std::optional<TResult> response;
+        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            return !HandleReplaceEvent(runtime, nodeId, *ev, edge, response);
+        };
+        Y_DEFER { runtime.FilterFunction = {}; };
+        const auto replace = [&](ui64 version, const TString& suffix, bool disableAutomaticManagement) {
+            auto request = fixture.MakeReplaceRequest(version, "none", suffix);
+            if (disableAutomaticManagement) {
+                auto *replace = request->Record.MutableReplaceStorageConfig();
+                TString yaml = replace->GetYAML();
+                const auto pos = yaml.find("enabled: true");
+                UNIT_ASSERT(pos != TString::npos);
+                yaml.insert(pos, "automatic_scheme_board_management: false, ");
+                replace->SetYAML(yaml);
+            }
+            response.reset();
+            runtime.Send(new IEventHandle(root, edge, request.release()), 1);
+            UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
+        };
+        for (ui64 version : {1, 2}) {
+            replace(version, layout + "  log_config: {default_level: 5}\n", version == 2);
+            UNIT_ASSERT_C(response->GetStatus() == TResult::OK, response->DebugString());
+            const auto committed = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
+            UNIT_ASSERT_VALUES_EQUAL(committed.GetGeneration(), fixture.Config.GetGeneration() + version);
+            UNIT_ASSERT_VALUES_EQUAL(committed.GetSchemeBoardConfig().SerializeAsString(),
+                fixture.Config.GetSchemeBoardConfig().SerializeAsString());
+        }
+        // A deliberate in-place routing change must still pass migration validation.
+        replace(3, "  domains_config:\n"
+            "    explicit_scheme_board_config:\n"
+            "      ring_groups: [{nto_select: 1, ring: [{node: [2, 1]}]}]\n", true);
+        UNIT_ASSERT_C(response->GetStatus() == TResult::ERROR, response->DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response->GetErrorReason(), "SchemeBoard");
+    }
+
     enum class EDisableDistconfCase { Normal, QueuedRepeat, LostPublication };
 
     void CheckDisableDistconfVersion(ui64 version, EDisableDistconfCase testCase = EDisableDistconfCase::Normal) {
@@ -9382,25 +9443,23 @@ selector_config: []
         fixture.Config.MutableSelfManagementConfig()->SetAutomaticStateStorageManagement(false);
         fixture.Config.MutableSelfManagementConfig()->SetAutomaticStateStorageBoardManagement(true);
         fixture.Config.MutableSelfManagementConfig()->SetAutomaticSchemeBoardManagement(false);
-        const auto makeConfig = [](auto *config, ui32 nodeId, ui32 actorIdOffset) {
+        const auto makeConfig = [](auto *config, std::initializer_list<ui32> nodes, ui32 actorIdOffset) {
             config->SetSSId(1);
             auto *group = config->MutableRing();
-            group->SetNToSelect(1);
+            group->SetNToSelect(nodes.size());
             group->SetRingGroupActorIdOffset(actorIdOffset);
-            group->AddRing()->AddNode(nodeId);
-        };
-        makeConfig(fixture.Config.MutableStateStorageConfig(), 1, 7);
-        makeConfig(fixture.Config.MutableStateStorageBoardConfig(), 2, 3);
-        makeConfig(fixture.Config.MutableSchemeBoardConfig(), 3, 5);
-        if (migrateSelection) {
-            // The missing selection policy is the only reason to migrate this healthy Board.
-            auto* group = fixture.Config.MutableStateStorageBoardConfig()->MutableRing();
-            group->SetNToSelect(3);
-            group->ClearRing();
-            for (ui32 nodeId : {1, 2, 3}) {
+            for (ui32 nodeId : nodes) {
                 group->AddRing()->AddNode(nodeId);
             }
+        };
+        makeConfig(fixture.Config.MutableStateStorageConfig(), {1}, 7);
+        // For a policy-only migration Board already occupies all three recommended rings.
+        if (migrateSelection) {
+            makeConfig(fixture.Config.MutableStateStorageBoardConfig(), {1, 2, 3}, 3);
+        } else {
+            makeConfig(fixture.Config.MutableStateStorageBoardConfig(), {2}, 3);
         }
+        makeConfig(fixture.Config.MutableSchemeBoardConfig(), {3}, 5);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fixture.Config);
         const auto beforeConversion = fixture.Config;
         auto& runtime = fixture.Runtime;

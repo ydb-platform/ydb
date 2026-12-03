@@ -189,8 +189,15 @@ EValidationResult ValidateStaticGroup(const NKikimrConfig::TAppConfig& current, 
 }
 
 
+static bool HasNestedRingIndexPolicy(const NKikimrConfig::TStateStorageConfig::TRing& group) {
+    return AnyOf(group.GetRing(), [](const auto& ring) { return ring.HasUseRingIndexForNodeSelection(); });
+}
+
 TString ValidateStateStorageConfigSelection(const NKikimrConfig::TStateStorageConfig& config) {
     const auto validate = [](const auto& group, const TString& path) -> TString {
+        if (HasNestedRingIndexPolicy(group)) {
+            return TStringBuilder() << path << ": UseRingIndexForNodeSelection must be set on the ring group";
+        }
         const ui32 rings = group.RingSize() ? group.RingSize() : group.NodeSize();
         if (!group.GetNToSelect() || group.GetNToSelect() > rings) {
             return TStringBuilder() << path << ".NToSelect# " << group.GetNToSelect()
@@ -454,7 +461,7 @@ TString ValidateStateStorageConfig(
     constexpr size_t MaxNodeCount = 1024;
 
     const auto validateStructure = [name](const char* configName,
-            const NKikimrConfig::TStateStorageConfig& config) -> TString {
+            const NKikimrConfig::TStateStorageConfig& config, bool proposed) -> TString {
         if (config.GetSSId() != 1) {
             return TStringBuilder() << configName << ' ' << name << " configuration has invalid SSId";
         }
@@ -463,7 +470,7 @@ TString ValidateStateStorageConfig(
                 << " configuration must contain either Ring or RingGroups";
         }
 
-        const auto validateRingGroup = [name, configName](
+        const auto validateRingGroup = [name, configName, proposed](
                 const NKikimrConfig::TStateStorageConfig::TRing& ringGroup) -> TString {
             if (ringGroup.RingSize() && ringGroup.NodeSize()) {
                 return TStringBuilder() << configName << ' ' << name
@@ -478,13 +485,14 @@ TString ValidateStateStorageConfig(
             if (!ringGroup.RingSize() && !ringGroup.NodeSize()) {
                 return TStringBuilder() << configName << ' ' << name << " has empty ring group";
             }
+            // Older configurations may carry this ignored field. Allow a proposal to remove it.
+            if (proposed && HasNestedRingIndexPolicy(ringGroup)) {
+                return TStringBuilder() << configName << ' ' << name
+                    << " UseRingIndexForNodeSelection must be set on the ring group";
+            }
             for (const auto& ring : ringGroup.GetRing()) {
                 if (ring.RingSize()) {
                     return TStringBuilder() << configName << ' ' << name << " has too deep nested ring declaration";
-                }
-                if (ring.HasUseRingIndexForNodeSelection()) {
-                    return TStringBuilder() << configName << ' ' << name
-                        << " UseRingIndexForNodeSelection must be set on the ring group";
                 }
                 if (ring.HasRingGroupActorIdOffset()) {
                     return TStringBuilder() << configName << ' ' << name
@@ -515,11 +523,11 @@ TString ValidateStateStorageConfig(
     if (!newSSConfig.HasRing() && newSSConfig.RingGroupsSize() == 0) {
         return TStringBuilder() << "New " << name << " configuration is not filled in";
     }
-    if (TString error = validateStructure("New", newSSConfig)) {
+    if (TString error = validateStructure("New", newSSConfig, true)) {
         return error;
     }
     if (oldSSConfig.HasRing() || oldSSConfig.RingGroupsSize()) {
-        if (TString error = validateStructure("Old", oldSSConfig)) {
+        if (TString error = validateStructure("Old", oldSSConfig, false)) {
             return error;
         }
     }

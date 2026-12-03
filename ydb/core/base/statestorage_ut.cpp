@@ -447,6 +447,20 @@ Y_UNIT_TEST_SUITE(TStateStorageConfig) {
         UNIT_ASSERT(StabilityRun(13, 9, 8, true) == 5026957911653120252ULL);
     }
 
+    Y_UNIT_TEST(ContentHashDistinguishesRingIndexPolicy) {
+        NKikimrConfig::TStateStorageConfig config;
+        auto* group = config.MutableRing();
+        group->SetNToSelect(1);
+        auto* ring = group->AddRing();
+        ring->AddNode(1);
+        ring->AddNode(2);
+        const auto legacy = BuildStateStorageInfo(config)->ContentHash();
+        group->SetUseRingIndexForNodeSelection(false);
+        UNIT_ASSERT_VALUES_EQUAL(BuildStateStorageInfo(config)->ContentHash(), legacy);
+        group->SetUseRingIndexForNodeSelection(true);
+        UNIT_ASSERT_UNEQUAL(BuildStateStorageInfo(config)->ContentHash(), legacy);
+    }
+
     Y_UNIT_TEST(RingIndexSelectionIsStableAcrossReplicaReplacement) {
         NKikimrConfig::TStateStorageConfig config;
         auto* group = config.MutableRing();

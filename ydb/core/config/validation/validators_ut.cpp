@@ -461,6 +461,27 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         UNIT_ASSERT(res.empty());
     }
 
+    Y_UNIT_TEST(RejectNestedRingIndexPolicyBeforeBootstrapAndAllowItsRemoval) {
+        NKikimrConfig::TAppConfig app;
+        app.MutableSelfManagementConfig()->SetEnabled(true);
+        auto* domains = app.MutableDomainsConfig();
+        auto* legacy = domains->AddStateStorage();
+        auto* explicitBoard = domains->MutableExplicitStateStorageBoardConfig();
+        for (auto* config : {legacy, explicitBoard}) {
+            FillRing(config == legacy ? config->MutableRing() : config->AddRingGroups());
+            auto valid = *config;
+            auto* group = config->HasRing() ? config->MutableRing() : config->MutableRingGroups(0);
+            group->MutableRing(0)->SetUseRingIndexForNodeSelection(true);
+
+            std::vector<TString> errors;
+            UNIT_ASSERT_EQUAL(ValidateStateStorageConfig(app, errors), EValidationResult::Error);
+            UNIT_ASSERT_STRING_CONTAINS(errors.at(0), "must be set on the ring group");
+            UNIT_ASSERT(!ValidateStateStorageConfig("Board", valid, *config).empty());
+            UNIT_ASSERT(ValidateStateStorageConfig("Board", *config, valid).empty());
+            config->Swap(&valid);
+        }
+    }
+
     Y_UNIT_TEST(RingIndexSelectionRequiresNewGroup) {
         NKikimrConfig::TStateStorageConfig current;
         FillRing(current.MutableRing());

@@ -141,6 +141,9 @@ ui32 TStateStorageInfo::ContentHash() const {
     if (Y_UNLIKELY(hash == Max<ui64>())) {
         hash = 37;
         for (auto &ringGroup : RingGroups) {
+            if (ringGroup.UseRingIndexForNodeSelection) {
+                hash = Hash64to32((hash << 32) | 1);
+            }
             for (const TRing &ring : ringGroup.Rings) {
                 hash = Hash64to32((hash << 32) | ring.ContentHash());
             }

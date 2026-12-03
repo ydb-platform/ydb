@@ -197,8 +197,9 @@ Y_UNIT_TEST_SUITE(RemoteTopicReader) {
         runtime.Send(reader, worker, new TEvents::TEvPoison());
         runtime.Send(reader, ydbProxy, new TEvYdbProxy::TEvCreateTopicReaderResponse(session));
 
-        const auto poison = runtime.GrabEdgeEvent<TEvents::TEvPoison>(session, TDuration::Seconds(1));
-        UNIT_ASSERT_C(poison, "Read session did not receive shutdown");
+        const auto poison = runtime.GrabEdgeEvent<TEvents::TEvPoison>({worker, ydbProxy, session}, TDuration::Seconds(1));
+        UNIT_ASSERT(poison);
+        UNIT_ASSERT_VALUES_EQUAL_C(poison->Recipient, session, "Read session did not receive shutdown");
         UNIT_ASSERT_VALUES_EQUAL(poison->Sender, reader);
     }
 

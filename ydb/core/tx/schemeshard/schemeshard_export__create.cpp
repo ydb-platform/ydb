@@ -289,11 +289,13 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                 );
             }
             if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>
-                    || std::is_same_v<TSettings, Ydb::Export::ExportToFsSettings>) {
+                    || std::is_same_v<TSettings, Ydb::Export::ExportToFsSettings>)
+            {
                 for (const auto& item : exportInfo->Items) {
                     const auto table = Self->Tables.find(item.SourcePathId);
                     if (table != Self->Tables.end()
-                            && HasDataTieringSettings(table->second->PartitionConfig(), table->second->TTLSettings())) {
+                            && HasDataTieringSettings(table->second->PartitionConfig(), table->second->TTLSettings()))
+                    {
                         return Reply(std::move(response), Ydb::StatusIds::UNSUPPORTED,
                             TStringBuilder() << "Cannot export table '" << item.SourcePathName
                                 << "': exporting tables with data tiering settings is not supported");

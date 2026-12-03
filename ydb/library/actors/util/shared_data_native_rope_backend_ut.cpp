@@ -10,15 +10,17 @@ namespace NActors {
 
         TRope CreateRope(TString s, size_t sliceSize) {
             TRope res;
+            bool useSharedData = false;
             for (size_t i = 0; i < s.size(); ) {
                 size_t len = std::min(sliceSize, s.size() - i);
-                if (i % 2) {
+                if (useSharedData) {
                     auto str = s.substr(i, len);
                     res.Insert(res.End(), TRope(
                         TSharedData::Copy(str.data(), str.size())));
                 } else {
                     res.Insert(res.End(), TRope(s.substr(i, len)));
                 }
+                useSharedData = !useSharedData;
                 i += len;
             }
             return res;

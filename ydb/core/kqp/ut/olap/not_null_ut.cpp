@@ -9,6 +9,7 @@
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -142,12 +143,9 @@ std::optional<TValidationRequestIds> GetValidationRequestIds(IEventHandle& event
         case TEvDataShard::TEvValidateRowConditionRequest::EventType:
             UNIT_ASSERT(tableKind == ETableKind::Row);
             return ids(event.Get<TEvDataShard::TEvValidateRowConditionRequest>()->Record);
-        case TEvColumnShard::TEvValidateRowConditionRequest::EventType: {
+        case TEvColumnShard::TEvValidateRowConditionRequest::EventType:
             UNIT_ASSERT(tableKind == ETableKind::Column);
-            const auto& record = event.Get<TEvColumnShard::TEvValidateRowConditionRequest>()->Record;
-            UNIT_ASSERT_VALUES_EQUAL(record.GetDatabaseName(), "/Root");
-            return ids(record);
-        }
+            return ids(event.Get<TEvColumnShard::TEvValidateRowConditionRequest>()->Record);
 
         default:
             return std::nullopt;
@@ -452,20 +450,16 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         check("SELECT COUNT(*), COUNT(v), COUNT(w) FROM `/Root/t`;", "[[6u;5u;5u]]");
     }
 
-    Y_UNIT_TEST(SnapshotReadAfterSetNotNull, ETableKind, ESnapshotRead) {
-        const auto tableKind = Arg<0>();
-        const bool project = Arg<1>() == ESnapshotRead::Projection;
+    Y_UNIT_TEST(SnapshotReadAfterSetNotNull, ESnapshotRead) {
+        const bool project = Arg<0>() == ESnapshotRead::Projection;
         const TString query = project ? "SELECT k, v FROM `/Root/t` ORDER BY k;" : "SELECT COUNT(*) FROM `/Root/t` WHERE v IS NULL;";
         auto controller = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
         controller->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
-        TFixture f(tableKind, true, 1);
-        TStringBuilder anchor;
-        anchor << "CREATE TABLE `/Root/anchor` (k Uint64 NOT NULL, PRIMARY KEY(k))";
-        if (tableKind == ETableKind::Column) {
-            anchor << " PARTITION BY HASH(k) WITH (STORE=COLUMN, PARTITION_COUNT=1)";
-        }
-
-        f.Success(anchor, true);
+        TFixture f(ETableKind::Column, true, 1);
+        f.Success(R"(
+            CREATE TABLE `/Root/anchor` (k Uint64 NOT NULL, PRIMARY KEY(k))
+            PARTITION BY HASH(k) WITH (STORE=COLUMN, PARTITION_COUNT=1);
+        )", true);
         f.Success("UPSERT INTO `/Root/anchor` (k) VALUES (1u);");
         f.Success("UPSERT INTO `/Root/t` (k, v) VALUES (1u, NULL), (2u, 'keep'u);");
 
@@ -894,6 +888,54 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         const auto secondResult = runtime.WaitFuture(secondAlter);
         UNIT_ASSERT_C(secondResult.IsSuccess(), secondResult.GetIssues().ToString());
         f.CheckRows("[[1u;\"filled\"]]");
+    }
+
+    Y_UNIT_TEST(ValidationWaitsForDatabasePathAfterReboot) {
+        auto controller = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+        TFixture f(ETableKind::Column, true, 1);
+        f.Success("UPSERT INTO `/Root/t` (k, v) VALUES (1u, 'one'u);");
+        auto& runtime = *f.Kikimr.GetTestServer().GetRuntime();
+        const auto* original = controller->GetTheOnlyShard();
+        const auto tabletId = original->TabletID();
+        const auto originalId = original->SelfId();
+        NActors::TBlockEvents<TEvTxProxySchemeCache::TEvWatchNotifyUpdated> domainUpdate(runtime, [&](const auto& ev) {
+            const auto* shard = dynamic_cast<NColumnShard::TColumnShard*>(runtime.FindActor(ev->GetRecipientRewrite()));
+            return shard && shard->TabletID() == tabletId && shard->SelfId() != originalId;
+        });
+
+        RebootTablet(runtime, tabletId, runtime.AllocateEdgeActor());
+        runtime.WaitFor("recovered ColumnShard watches its database", [&] { return !domainUpdate.empty(); });
+
+        TTableId tableId;
+        unsigned requests = 0;
+        auto validation = runtime.AddObserver<TEvColumnShard::TEvValidateRowConditionRequest>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTabletId() == tabletId) {
+                tableId = TTableId(record.GetOwnerId(), record.GetPathId());
+                ++requests;
+            }
+        });
+
+        bool acquired = false;
+        auto snapshot = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto& ev) {
+            const auto* request = ev->Get();
+            if (requests && request->TableIds.size() == 1 && request->TableIds.front() == tableId) {
+                UNIT_ASSERT(domainUpdate.empty());
+                UNIT_ASSERT_VALUES_EQUAL(request->DatabaseName, "/Root");
+                acquired = true;
+            }
+        });
+
+        auto alter = f.Kikimr.RunInThreadPool([&] {
+            return f.Client.ExecuteQuery(SetNotNull, NQuery::TTxControl::NoTx()).GetValueSync();
+        });
+
+        runtime.WaitFor("validation retried while waiting for the database path", [&] { return requests >= 2 || alter.HasValue(); });
+        UNIT_ASSERT(!alter.HasValue());
+        domainUpdate.Stop().Unblock();
+        const auto result = runtime.WaitFuture(alter);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(acquired);
     }
 
     Y_UNIT_TEST(UnavailableSnapshotServiceReleasesWriteBarrier) {

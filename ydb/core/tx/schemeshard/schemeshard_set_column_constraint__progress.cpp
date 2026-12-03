@@ -691,13 +691,14 @@ private:
         Y_ENSURE(path.LockedBy() == operationInfo.LockTxId);
 
         TVector<TShardIdx> shards;
-        if (path->IsColumnTable()) {
-            for (const auto tabletId : Self->ColumnTables.GetVerifiedPtr(path->PathId)->GetColumnShards()) {
-                shards.push_back(Self->GetShardIdx(TTabletId(tabletId)));
-            }
-        } else {
+        if (path->IsTable()) {
             for (const auto* partition : Self->Tables.at(path->PathId)->GetPartitions()) {
                 shards.push_back(partition->ShardIdx);
+            }
+        } else {
+            Y_ENSURE(path->IsColumnTable());
+            for (const auto tabletId : Self->ColumnTables.GetVerifiedPtr(path->PathId)->GetColumnShards()) {
+                shards.push_back(Self->GetShardIdx(TTabletId(tabletId)));
             }
         }
 
@@ -747,12 +748,11 @@ private:
             ToTabletSend.emplace(shard.TabletID, std::move(ev));
         };
 
-        if (shard.TabletType == ETabletType::ColumnShard) {
-            auto ev = MakeHolder<TEvColumnShard::TEvValidateRowConditionRequest>();
-            ev->Record.SetDatabaseName(TPath::Init(operationInfo.DomainPathId, Self).PathString());
-            enqueue(std::move(ev));
-        } else {
+        if (shard.TabletType == ETabletType::DataShard) {
             enqueue(MakeHolder<TEvDataShard::TEvValidateRowConditionRequest>());
+        } else {
+            Y_ENSURE(shard.TabletType == ETabletType::ColumnShard);
+            enqueue(MakeHolder<TEvColumnShard::TEvValidateRowConditionRequest>());
         }
     }
 

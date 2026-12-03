@@ -17,7 +17,11 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableColumnShardSetNotNull(Enabled);
-        TestCreateColumnTable(runtime, 100, "/MyRoot", R"(
+        const TString database = "/MyRoot/Tenant";
+        const TString tablePath = database + "/ColumnTable";
+        TestCreateSubDomain(runtime, 99, "/MyRoot", R"(Name: "Tenant")");
+        env.TestWaitNotification(runtime, 99);
+        TestCreateColumnTable(runtime, 100, database, R"(
             Name: "ColumnTable"
             ColumnShardCount: 1
             Schema {
@@ -27,15 +31,15 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
             }
         )");
         env.TestWaitNotification(runtime, 100);
-        TestAlterColumnTable(runtime, 102, "/MyRoot", R"(
+        TestAlterColumnTable(runtime, 102, database, R"(
             Name: "ColumnTable"
             AlterSchema { AlterColumns { Name: "value" NotNull: true } }
         )", {NKikimrScheme::StatusSchemeError});
-        TestAlterColumnTable(runtime, 103, "/MyRoot", R"(
+        TestAlterColumnTable(runtime, 103, database, R"(
             Name: "ColumnTable"
             AlterSchema { AlterColumns { Name: "value" SetNotNullInProgress: true } }
         )", {NKikimrScheme::StatusSchemeError});
-        TestAlterColumnTable(runtime, 104, "/MyRoot", R"(
+        TestAlterColumnTable(runtime, 104, database, R"(
             Name: "ColumnTable"
             AlterSchema { AddColumns { Name: "extra" Type: "Utf8" FilterNullsOnRead: true } }
         )", {NKikimrScheme::StatusSchemeError});
@@ -44,20 +48,20 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         const auto snapshotService = runtime.AllocateEdgeActor();
         runtime.RegisterService(NLongTxService::MakeLongTxServiceID(runtime.GetNodeId()), snapshotService);
         auto response = TestSetColumnConstraint(runtime, 101, TTestTxConfig::SchemeShard,
-            "/MyRoot", "/MyRoot/ColumnTable", {"value"});
+            database, tablePath, {"value"});
         UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), Enabled ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::UNSUPPORTED,
             response.ShortDebugString());
         if constexpr (Enabled) {
             using TEvents = NLongTxService::TEvLongTxService;
             auto request = runtime.GrabEdgeEventRethrow<TEvents::TEvAcquireReadSnapshot>(snapshotService);
-            UNIT_ASSERT_VALUES_EQUAL(request->Get()->DatabaseName, "/MyRoot");
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->DatabaseName, database);
             UNIT_ASSERT_VALUES_EQUAL(request->Get()->TableIds.size(), 1);
             runtime.Send(new IEventHandle(request->Sender, snapshotService, new TEvents::TEvAcquireReadSnapshotResult(
                 request->Get()->DatabaseName, TRowVersion(env.GetCoordinatorStep(), Max<ui64>()), {}, std::move(request->Get()->Orbit))));
             env.TestWaitNotification(runtime, 101);
         }
 
-        auto description = DescribePath(runtime, "/MyRoot/ColumnTable");
+        auto description = DescribePath(runtime, tablePath);
         const auto& columns = description.GetPathDescription().GetColumnTableDescription().GetSchema().GetColumns();
         UNIT_ASSERT_VALUES_EQUAL(columns.size(), 2);
         for (const auto& column : columns) {
@@ -72,12 +76,12 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         }
 
         if constexpr (Enabled) {
-            TestAlterColumnTable(runtime, 105, "/MyRoot", R"(
+            TestAlterColumnTable(runtime, 105, database, R"(
                 Name: "ColumnTable"
                 AlterSchema { AlterColumns { Name: "value" NotNull: false } }
             )");
             env.TestWaitNotification(runtime, 105);
-            auto afterDrop = DescribePath(runtime, "/MyRoot/ColumnTable");
+            auto afterDrop = DescribePath(runtime, tablePath);
             for (const auto& column : afterDrop.GetPathDescription().GetColumnTableDescription().GetSchema().GetColumns()) {
                 UNIT_ASSERT(!column.HasFilterNullsOnRead());
             }

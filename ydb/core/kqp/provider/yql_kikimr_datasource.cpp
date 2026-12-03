@@ -202,7 +202,7 @@ private:
             return TStatus::Error;
         }
 
-        return HandleKey(cluster, key, sysViewRewritten, node.Ref());
+        return HandleKey(cluster, key, sysViewRewritten);
     }
 
     TStatus HandleRead(TExprBase node, TExprNode::TPtr& output, TExprContext& ctx) override {
@@ -230,7 +230,7 @@ private:
             return TStatus::Repeat;
         }
 
-        return HandleKey(cluster, key, sysViewRewritten, node.Ref());
+        return HandleKey(cluster, key, sysViewRewritten);
     }
 
     TStatus HandleLength(TExprBase node, TExprContext& ctx) override {
@@ -246,7 +246,7 @@ private:
     }
 
 private:
-    TStatus HandleKey(const TStringBuf& cluster, const TKikimrKey& key, bool sysViewRewritten, const TExprNode& read) {
+    TStatus HandleKey(const TStringBuf& cluster, const TKikimrKey& key, bool sysViewRewritten = false) {
         switch (key.GetKeyType()) {
             case TKikimrKey::Type::Database:
                 return TStatus::Ok;
@@ -258,8 +258,6 @@ private:
 
                 if (key.GetKeyType() == TKikimrKey::Type::TableScheme) {
                     table.RequireStats();
-                } else if (!IsShowCreate(read)) {
-                    table.HasReadIntent = true;
                 }
 
                 return TStatus::Ok;

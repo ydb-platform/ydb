@@ -138,15 +138,12 @@ public:
                 .IsResolved()
                 .NotDeleted()
                 .NotUnderDeleting()
-                .NotUnderOperation();
+                .NotUnderOperation()
+                .Or(&TPath::TChecker::IsTable, &TPath::TChecker::IsColumnTable)
+                .NotReadOnlyColumnTable();
 
-            if (checks && tablePath->IsColumnTable()) {
-                checks.NotReadOnlyColumnTable();
-            } else {
-                checks.IsTable();
-                if (checks && (!Transaction.GetInternal() || !tablePath.IsImportingReplica())) {
-                    checks.NotAsyncReplicaTable();
-                }
+            if (checks && (!Transaction.GetInternal() || !tablePath.IsImportingReplica())) {
+                checks.NotAsyncReplicaTable();
             }
 
             if (checks && !parentPath.IsTableIndex()) {

@@ -196,7 +196,6 @@ public:
     TKikimrTableMetadataPtr Metadata = nullptr;
     const TStructExprType* SchemeNode = nullptr;
     TMaybe<TString> RelativePath;
-    bool HasReadIntent = false;
 
     // These lambdas belong to the current query's expression context.
     THashMap<TString, TExprNode::TPtr> DefaultExpressionLambdas;

@@ -153,7 +153,7 @@ void TColumnShard::Handle(TEvColumnShard::TEvValidateRowConditionRequest::TPtr& 
     };
 
     if (request.GetOwnerId() != CurrentSchemeShardId || request.GetTabletId() != TabletID() || !internalPathId ||
-        !TablesManager.GetPrimaryIndex() || !request.NotNullColumnsSize() || request.GetDatabaseName().empty()) {
+        !TablesManager.GetPrimaryIndex() || !request.NotNullColumnsSize()) {
         fail("Invalid column constraint validation request");
         return;
     }
@@ -188,8 +188,8 @@ void TColumnShard::Handle(TEvColumnShard::TEvValidateRowConditionRequest::TPtr& 
     }
 
     // Fence retries before waiting: a local timer may outlive its SchemeShard sender.
-    // Drain pre-barrier writes, including transactions restored after a restart.
-    if (OperationsManager->HasWriteOperationsBeforeSchema(*internalPathId, schema->GetVersion())) {
+    // After a restart the domain watch and writes accepted before the barrier can both be pending.
+    if (SpaceWatcher->SubDomainPath.empty() || OperationsManager->HasWriteOperationsBeforeSchema(*internalPathId, schema->GetVersion())) {
         ctx.Schedule(TDuration::MilliSeconds(100), std::make_unique<IEventHandle>(SelfId(), ev->Sender, ev->Release().Release(), 0, ev->Cookie));
         return;
     }
@@ -200,7 +200,7 @@ void TColumnShard::Handle(TEvColumnShard::TEvValidateRowConditionRequest::TPtr& 
     scan->Record.SetDataFormat(NKikimrDataEvents::FORMAT_ARROW);
 
     validation.ActorId = ctx.Register(new TColumnConstraintValidator(SelfId(), ev->Sender, ev->Cookie, request.GetId(), TabletID(),
-        request.GetDatabaseName(), TTableId(request.GetOwnerId(), request.GetPathId()), std::move(scan)));
+        SpaceWatcher->SubDomainPath, TTableId(request.GetOwnerId(), request.GetPathId()), std::move(scan)));
     validation.ScanStarted = true;
 }
 

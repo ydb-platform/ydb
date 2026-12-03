@@ -495,9 +495,6 @@ message TTableDescription {
     // authorizes them for the current posting partition layout.
     optional uint64 HnswInitialBuildId = 57;
     optional uint64 HnswInitialBuildDeadlineUs = 58;
-
-    // First snapshot compatible with the most recent nullable to NOT NULL transition.
-    optional NKikimrProto.TRowVersion NotNullSince = 59;
 }
 
 message TCompressionOptions {

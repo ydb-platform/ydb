@@ -92,19 +92,12 @@ public:
                 .IsAtLocalSchemeShard()
                 .IsResolved()
                 .NotDeleted()
-                .NotUnderDeleting();
-
-            if (!checks) {
-                return Reply(checks.GetStatus(), checks.GetError());
-            }
-
-            if (tablePath->IsColumnTable()) {
-                checks.NotReadOnlyColumnTable();
-            } else {
-                checks.IsTable().NotAsyncReplicaTable();
-            }
-
-            checks.IsCommonSensePath().IsTheSameDomain(domainPath);
+                .NotUnderDeleting()
+                .Or(&TPath::TChecker::IsTable, &TPath::TChecker::IsColumnTable)
+                .NotAsyncReplicaTable()
+                .NotReadOnlyColumnTable()
+                .IsCommonSensePath()
+                .IsTheSameDomain(domainPath);
 
             if (!checks) {
                 return Reply(checks.GetStatus(), checks.GetError());
@@ -125,7 +118,23 @@ public:
             return Reply(Ydb::StatusIds::BAD_REQUEST, std::move(error));
         }
 
-        if (tablePath->IsColumnTable()) {
+        if (tablePath->IsTable()) {
+            Y_ABORT_UNLESS(Self->Tables.contains(tablePath.Base()->PathId));
+            const auto& tableInfo = Self->Tables.at(tablePath.Base()->PathId);
+            Y_ABORT_UNLESS(tableInfo);
+
+            for (const auto& columnName : sortedSetNotNullColumns) {
+                const auto id = tableInfo->GetColumnIdByNameSlow(columnName);
+                if (id == TTableInfo::InvalidColumnId) {
+                    return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Failed item check: Column '" << columnName << "' does not exist");
+                }
+
+                if (tableInfo->Columns.at(id).IsGenerated()) {
+                    return Reply(Ydb::StatusIds::BAD_REQUEST,
+                        TStringBuilder() << "Cannot SET NOT NULL on GENERATED column '" << columnName << "'");
+                }
+            }
+        } else {
             if (!AppData()->FeatureFlags.GetEnableColumnShardSetNotNull()) {
                 return Reply(Ydb::StatusIds::UNSUPPORTED, "SET NOT NULL for column tables is disabled");
             }
@@ -139,21 +148,6 @@ public:
                 const auto& columns = table->Description.GetSchema().GetColumns();
                 if (std::none_of(columns.begin(), columns.end(), [&](const auto& column) { return column.GetName() == name; })) {
                     return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Column '" << name << "' does not exist");
-                }
-            }
-        } else {
-            Y_ABORT_UNLESS(Self->Tables.contains(tablePath.Base()->PathId));
-            const auto& tableInfo = Self->Tables.at(tablePath.Base()->PathId);
-            Y_ABORT_UNLESS(tableInfo);
-
-            for (const auto& columnName : sortedSetNotNullColumns) {
-                const auto id = tableInfo->GetColumnIdByNameSlow(columnName);
-                if (id == TTableInfo::InvalidColumnId) {
-                    return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Failed item check: Column '" << columnName << "' does not exist");
-                }
-                if (tableInfo->Columns.at(id).IsGenerated()) {
-                    return Reply(Ydb::StatusIds::BAD_REQUEST,
-                        TStringBuilder() << "Cannot SET NOT NULL on GENERATED column '" << columnName << "'");
                 }
             }
         }

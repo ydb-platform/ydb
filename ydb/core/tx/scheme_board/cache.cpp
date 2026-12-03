@@ -793,7 +793,6 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
 
         void FillTableInfo(const NKikimrSchemeOp::TPathDescription& pathDesc) {
             const auto& tableDesc = pathDesc.GetTable();
-            NotNullSince = TRowVersion::FromProto(tableDesc.GetNotNullSince());
 
             for (const auto& columnDesc : tableDesc.GetColumns()) {
                 auto& column = Columns[columnDesc.GetId()];

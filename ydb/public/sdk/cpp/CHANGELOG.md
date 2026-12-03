@@ -2,6 +2,8 @@
 
 * Added opt-in long polling for endpoint discovery via `SetDiscoveryLongPolling(true)`.
 
+* Fixed a deadlock when a write-session callback releases the last owner of a Topic producer.
+
 ## v3.28.0
 
 * Fixed Topic producers to retry temporary overloads within the configured limits and reroute writes from inactive partitions.

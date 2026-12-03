@@ -1,5 +1,7 @@
 #pragma once
 
+#include "replication.h"
+
 #include <util/datetime/base.h>
 #include <util/generic/map.h>
 #include <util/generic/string.h>
@@ -35,6 +37,8 @@ struct TSchemaObject {
     ui64 TargetId = 0;
     ui32 MissingCount = 0;
     TString Issue;
+    TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
+    ui32 PartitionCount = 0; // topics: the last source partition count acted on
     // Not persisted: a blocked join is retried with a growing delay.
     TInstant RetryAfter;
     TDuration RetryDelay;

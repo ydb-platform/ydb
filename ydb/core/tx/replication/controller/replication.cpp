@@ -1,6 +1,7 @@
 #include "lag_provider.h"
 #include "private_events.h"
 #include "replication.h"
+#include "schema_sync.h"
 #include "schema_poller.h"
 #include "resource_id_resolver.h"
 #include "secret_resolver.h"
@@ -202,7 +203,7 @@ class TReplication::TImpl: public TLagProvider {
         }
         for (const auto& [_, object] : SchemaSync.Objects) {
             if (object.State == ESchemaObjectState::Active) {
-                request.Known.push_back({object.SrcPath, object.SrcIdentity});
+                request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
             }
         }
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();

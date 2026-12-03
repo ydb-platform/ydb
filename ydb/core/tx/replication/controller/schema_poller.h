@@ -1,5 +1,7 @@
 #pragma once
 
+#include "replication.h"
+
 #include <ydb/core/base/defs.h>
 
 #include <util/datetime/base.h>
@@ -29,6 +31,7 @@ struct TSchemaRoundRequest {
     struct TKnown {
         TString SrcPath;
         TString Identity;
+        TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
     };
 
     TVector<std::pair<TString, TString>> Roots; // src, dst

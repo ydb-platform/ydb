@@ -138,7 +138,8 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         state.RoundIssue = "issue";
         state.NextObjectId = 3;
         state.Objects[1] = TSchemaObject{.Id = 1, .SrcPath = "/Root/src/a", .DstPath = "/Root/dst/a",
-            .SrcIdentity = "100", .State = ESchemaObjectState::Dropping, .TargetId = 5, .MissingCount = 2, .Issue = "gone"};
+            .SrcIdentity = "100", .State = ESchemaObjectState::Dropping, .TargetId = 5, .MissingCount = 2, .Issue = "gone",
+            .Kind = TReplication::ETargetKind::Topic, .PartitionCount = 4};
         state.Objects[2] = TSchemaObject{.Id = 2, .SrcPath = "/Root/src/b", .DstPath = "/Root/dst/b"};
         run([&] {
             PersistSchemaSyncState(db, 7, state);
@@ -166,6 +167,13 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::TargetId>(), 5);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::MissingCount>(), 2);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::Issue>(), "gone");
+            UNIT_ASSERT(object.GetValueOrDefault<Schema::SchemaObjects::Kind>() == TReplication::ETargetKind::Topic);
+            UNIT_ASSERT_VALUES_EQUAL(object.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>(), 4);
+
+            auto table = db.Table<Schema::SchemaObjects>().Key(7, 2).Select();
+            UNIT_ASSERT(table.IsReady() && table.IsValid());
+            UNIT_ASSERT(table.GetValueOrDefault<Schema::SchemaObjects::Kind>() == TReplication::ETargetKind::Table);
+            UNIT_ASSERT_VALUES_EQUAL(table.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>(), 0);
         });
 
         state.Version.reset();
@@ -187,6 +195,48 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             auto row = db.Table<Schema::SchemaSync>().Key(7).Select();
             UNIT_ASSERT(row.IsReady());
             UNIT_ASSERT(!row.IsValid());
+        });
+    }
+
+    Y_UNIT_TEST(RowWithoutKindLoadsAsTable) {
+        using Schema = TControllerSchema;
+        NTable::TDatabase database;
+        NIceDb::TNiceDb db(database);
+        ui64 stamp = 0;
+        auto run = [&](auto&& body) {
+            NTable::TDummyEnv env;
+            database.Begin(++stamp, env);
+            body();
+            database.Commit(stamp, true);
+        };
+
+        run([&] { db.Materialize<Schema>(); });
+        // the columns of a row written before Kind and PartitionCount existed
+        run([&] {
+            db.Table<Schema::SchemaObjects>().Key(7, 1).Update(
+                NIceDb::TUpdate<Schema::SchemaObjects::SrcPath>("/Root/src/a"),
+                NIceDb::TUpdate<Schema::SchemaObjects::DstPath>("/Root/dst/a"),
+                NIceDb::TUpdate<Schema::SchemaObjects::SrcIdentity>("100"),
+                NIceDb::TUpdate<Schema::SchemaObjects::State>(ESchemaObjectState::Active),
+                NIceDb::TUpdate<Schema::SchemaObjects::TargetId>(3));
+        });
+        run([&] {
+            auto row = db.Table<Schema::SchemaObjects>().Key(7, 1).Select();
+            UNIT_ASSERT(row.IsReady() && row.IsValid());
+            UNIT_ASSERT(!row.HaveValue<Schema::SchemaObjects::Kind>());
+            UNIT_ASSERT(!row.HaveValue<Schema::SchemaObjects::PartitionCount>());
+            UNIT_ASSERT(row.GetValueOrDefault<Schema::SchemaObjects::Kind>() == TReplication::ETargetKind::Table);
+            UNIT_ASSERT_VALUES_EQUAL(row.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>(), 0);
+        });
+
+        TSchemaObject object{.Id = 1, .SrcPath = "/Root/src/a", .DstPath = "/Root/dst/a", .SrcIdentity = "100",
+            .State = ESchemaObjectState::Active, .TargetId = 3, .Kind = TReplication::ETargetKind::Topic, .PartitionCount = 2};
+        run([&] { PersistSchemaObject(db, 7, object); });
+        run([&] {
+            auto row = db.Table<Schema::SchemaObjects>().Key(7, 1).Select();
+            UNIT_ASSERT(row.IsReady() && row.IsValid());
+            UNIT_ASSERT(row.GetValueOrDefault<Schema::SchemaObjects::Kind>() == TReplication::ETargetKind::Topic);
+            UNIT_ASSERT_VALUES_EQUAL(row.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>(), 2);
         });
     }
 

@@ -2,35 +2,30 @@
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
-#include <vector>
+#include <utility>
 
 namespace NYdb::inline Dev::NTopic {
 
 namespace NObs = NObservability;
 
-TReaderMetrics::TTopic::TTopic(
-    std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels, TScheduler scheduler)
-    : Registry(std::move(registry))
+TReaderMetrics::TTopic::TTopic(std::weak_ptr<TReaderMetrics> owner, NMetrics::TLabels labels)
+    : Owner(std::move(owner))
     , Labels(std::move(labels))
-    , Scheduler(std::move(scheduler))
 {
 }
 
 void TReaderMetrics::TTopic::ScheduleFlush() {
-    if (FlushScheduled.exchange(true, std::memory_order_acq_rel)) {
+    if (Dirty.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    Scheduler([topic = weak_from_this()](bool ok) {
-        auto self = topic.lock();
-        if (ok && self) {
-            self->FlushScheduled.store(false, std::memory_order_release);
-            self->Flush();
-        }
-    });
+    if (auto owner = Owner.lock()) {
+        owner->ScheduleFlush(shared_from_this());
+    }
 }
 
-void TReaderMetrics::TTopic::Flush() {
-    if (!Registered.load(std::memory_order_acquire) && !Register()) {
+void TReaderMetrics::TTopic::Flush(NMetrics::IMetricRegistry& registry) {
+    Dirty.store(false, std::memory_order_release);
+    if (!Registered.load(std::memory_order_acquire) && !Register(registry)) {
         return;
     }
 
@@ -45,15 +40,14 @@ void TReaderMetrics::TTopic::Flush() {
     }
 }
 
-bool TReaderMetrics::TTopic::Register() {
-    // Registry code may call back into the reader and flush again: such a flush,
-    // like a concurrent one, keeps its values pending instead of waiting.
+bool TReaderMetrics::TTopic::Register(NMetrics::IMetricRegistry& registry) {
+    // A concurrent flush that is registering the counters will also export these values.
     if (Registering.exchange(true, std::memory_order_acq_rel)) {
         return false;
     }
 
-    const auto makeCounter = [this](std::string_view name, std::string_view description) {
-        return Registry->Counter(
+    const auto makeCounter = [&](std::string_view name, std::string_view description) {
+        return registry.Counter(
             std::string(name), Labels, std::string(description), std::string(NObs::MetricUnit::kMessage));
     };
     try {
@@ -66,7 +60,7 @@ bool TReaderMetrics::TTopic::Register() {
         CommitAcknowledged.Counter = makeCounter(
             NObs::MetricName::kTopicReaderCommitAcknowledged, NObs::MetricDescription::kTopicReaderCommitAcknowledged);
     } catch (...) {
-        // Values stay pending and the next flush retries the registration.
+        // Values stay pending and the next flush of this topic retries the registration.
         Registering.store(false, std::memory_order_release);
         return false;
     }
@@ -110,22 +104,33 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
     if (!topic) {
         auto labels = Labels;
         labels.emplace(std::string(NObs::MetricLabel::kTopic), path);
-        topic.reset(new TTopic(Registry, std::move(labels), Scheduler));
+        topic.reset(new TTopic(weak_from_this(), std::move(labels)));
     }
     return topic;
+}
+
+void TReaderMetrics::ScheduleFlush(std::shared_ptr<TTopic> topic) {
+    {
+        std::lock_guard guard(Lock);
+        DirtyTopics.push_back(std::move(topic));
+        if (std::exchange(FlushScheduled, true)) {
+            return;
+        }
+    }
+    Scheduler([self = shared_from_this()] {
+        self->Flush();
+    });
 }
 
 void TReaderMetrics::Flush() {
     std::vector<std::shared_ptr<TTopic>> topics;
     {
         std::lock_guard guard(Lock);
-        topics.reserve(Topics.size());
-        for (const auto& [_, topic] : Topics) {
-            topics.push_back(topic);
-        }
+        topics.swap(DirtyTopics);
+        FlushScheduled = false;
     }
     for (const auto& topic : topics) {
-        topic->Flush();
+        topic->Flush(*Registry);
     }
 }
 

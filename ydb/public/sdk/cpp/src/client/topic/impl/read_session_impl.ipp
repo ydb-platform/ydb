@@ -56,27 +56,6 @@ size_t GetReadMessageCount(const Ydb::Topic::StreamReadMessage_ReadResponse_Mess
 
 } // namespace
 
-inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& event) {
-    const auto& partitionStream = static_cast<const TPartitionStreamImpl<false>&>(*event.GetPartitionSession());
-    const auto& metricsTopic = partitionStream.GetMetricsTopic();
-    if (!metricsTopic || event.GetMessagesCount() == 0) {
-        return;
-    }
-
-    ui64 count = 0;
-    if (event.HasCompressedMessages()) {
-        for (const auto& message : event.GetCompressedMessages()) {
-            count += message.GetLogicalMessageCount();
-        }
-    } else {
-        for (const auto& message : event.GetMessages()) {
-            count += message.GetLogicalMessageCount();
-        }
-    }
-    metricsTopic->DeliveredMessages.Add(count);
-    metricsTopic->ScheduleFlush();
-}
-
 static const bool RangesMode = !std::string{std::getenv("PQ_OFFSET_RANGES_MODE") ? std::getenv("PQ_OFFSET_RANGES_MODE") : ""}.empty();
 static const bool ExperimentalDirectRead = !std::string{std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") ? std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") : ""}.empty();
 static const bool DecompressEverything = !std::string{std::getenv("PQ_DECOMPRESS_EVERYTHING") ? std::getenv("PQ_DECOMPRESS_EVERYTHING") : ""}.empty();
@@ -110,7 +89,7 @@ void TPartitionStreamImpl<UseMigrationProtocol>::Commit(uint64_t startOffset, ui
             if (!AddToCommitRanges(startOffset, endOffset, true)) // Add range for real commit always.
                 return;
 
-            if (!sessionShared->Aborting && !sessionShared->Closing && sessionShared->IsActualPartitionStreamImpl(this)) {
+            if (MetricsTopic && !sessionShared->Aborting && !sessionShared->Closing && sessionShared->IsActualPartitionStreamImpl(this)) {
                 OnUserCommitQueued(startOffset, endOffset);
             }
 
@@ -124,9 +103,6 @@ void TPartitionStreamImpl<UseMigrationProtocol>::Commit(uint64_t startOffset, ui
         for (auto range: toCommit) {
             sessionShared->Commit(this, range.first, Min(range.second, static_cast<ui64>(endOffset)));
         }
-    }
-    if (MetricsTopic) {
-        MetricsTopic->ScheduleFlush();
     }
 }
 
@@ -1048,13 +1024,9 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ReadFromProcessorImpl(
                          connectionGeneration = ConnectionGeneration,
                          // Capture message & processor not to read in freed memory.
                          serverMessage = ServerMessage,
-                         processor = Processor,
-                         readerMetrics = ReaderMetrics](NYdbGrpc::TGrpcStatus&& grpcStatus) {
+                         processor = Processor](NYdbGrpc::TGrpcStatus&& grpcStatus) {
             if (auto borrowedSelf = cbContext->LockShared()) {
                 borrowedSelf->OnReadDone(std::move(grpcStatus), connectionGeneration);
-            }
-            if (readerMetrics) {
-                readerMetrics->Flush();
             }
         };
 
@@ -1466,7 +1438,6 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         i64 firstOffset = std::numeric_limits<i64>::max();
         i64 currentOffset = std::numeric_limits<i64>::max();
         i64 desiredOffset = partitionStream->GetFirstNotReadOffset();
-        ui64 receivedMessages = 0;
         for (const auto& batch : partitionData.batches()) {
             // Validate messages.
             for (const auto& messageData : batch.message_data()) {
@@ -1479,7 +1450,6 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
                 *Settings.Counters_->BytesInflightTotal += messageSize;
                 *Settings.Counters_->BytesInflightCompressed += messageSize;
                 *Settings.Counters_->MessagesInflight += logicalMessageCount;
-                receivedMessages += logicalMessageCount;
 
                 // Deliver control payloads to the client without making their dummy
                 // offset part of the read position or the ranges awaiting a commit.
@@ -1511,9 +1481,6 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
             return;
         }
         partitionStream->SetFirstNotReadOffset(desiredOffset);
-        if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
-            metricsTopic->ReceivedMessages.Add(receivedMessages);
-        }
 
         const ui64 committedOffset = partitionStream->GetMaxCommittedOffset();
         auto decompressionInfo = std::make_shared<TDataDecompressionInfo<false>>(std::move(partitionData),
@@ -1521,6 +1488,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
                                                                                  Settings.Decompress_,
                                                                                  serverBytesSize,
                                                                                  committedOffset);
+        if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
+            decompressionInfo->SetMetricsTopic(metricsTopic);
+        }
         // TODO (ildar-khisam@): share serverBytesSize between partitions data according to their actual sizes;
         //                       for now whole serverBytesSize goes with first (and only) partition data.
         serverBytesSize = 0;
@@ -2960,6 +2930,7 @@ TReadSessionEventsQueue<UseMigrationProtocol>::GetEvents(bool block, std::option
         } while (block && eventInfos.empty());
     }
 
+    accumulator.OnDelivered();
     accumulator.OnUserRetrievedEvent();
 
     std::vector<typename TAReadSessionEvent<UseMigrationProtocol>::TEvent> result;
@@ -2995,6 +2966,7 @@ TReadSessionEventsQueue<UseMigrationProtocol>::GetEvent(bool block, size_t maxBy
         } while (block && !eventInfo);
     }
 
+    accumulator.OnDelivered();
     accumulator.OnUserRetrievedEvent();
 
     if (eventInfo) {
@@ -3061,9 +3033,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
         auto action = [func = TParent::Settings.EventHandlers_.DataReceivedHandler_,
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
-            if constexpr (!UseMigrationProtocol) {
-                CountDeliveredMessages(data);
-            }
+            eventsInfo.OnDelivered();
             func(data);
             eventsInfo.OnUserRetrievedEvent();
         };
@@ -3073,9 +3043,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
         auto action = [func = TParent::Settings.EventHandlers_.CommonHandler_,
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
-            if constexpr (!UseMigrationProtocol) {
-                CountDeliveredMessages(data);
-            }
+            eventsInfo.OnDelivered();
             typename TParent::TEvent event(std::move(data));
 
             func(event);
@@ -3614,6 +3582,23 @@ void TDataDecompressionInfo<UseMigrationProtocol>::OnUserRetrievedEvent(i64 deco
 }
 
 template<bool UseMigrationProtocol>
+void TDataDecompressionInfo<UseMigrationProtocol>::SetMetricsTopic(std::shared_ptr<TReaderMetrics::TTopic> topic)
+{
+    topic->ReceivedMessages.Add(static_cast<ui64>(MessagesInflight.load()));
+    topic->ScheduleFlush();
+    MetricsTopic = std::move(topic);
+}
+
+template<bool UseMigrationProtocol>
+void TDataDecompressionInfo<UseMigrationProtocol>::OnDelivered(size_t messagesCount)
+{
+    if (MetricsTopic && messagesCount) {
+        MetricsTopic->DeliveredMessages.Add(messagesCount);
+        MetricsTopic->ScheduleFlush();
+    }
+}
+
+template<bool UseMigrationProtocol>
 void TDataDecompressionInfo<UseMigrationProtocol>::OnTaskCanceled(i64 sourceSize, size_t messagesCount)
 {
     SourceDataNotProcessed -= sourceSize;
@@ -3783,6 +3768,14 @@ void TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>::OnUserRetrievedE
 {
     for (auto& [parent, counter] : Counters) {
         parent->OnUserRetrievedEvent(counter.DecompressedSize, counter.MessagesCount);
+    }
+}
+
+template<bool UseMigrationProtocol>
+void TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>::OnDelivered() const
+{
+    for (auto& [parent, counter] : Counters) {
+        parent->OnDelivered(counter.MessagesCount);
     }
 }
 

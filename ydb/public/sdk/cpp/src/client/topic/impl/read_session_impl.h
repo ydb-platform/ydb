@@ -139,6 +139,7 @@ class TUserRetrievedEventsInfoAccumulator {
 public:
     void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1);
     void OnUserRetrievedEvent() const;
+    void OnDelivered() const;
 
 private:
     struct TCounter {
@@ -358,6 +359,9 @@ public:
     void OnUserRetrievedEvent(i64 decompressedDataSize, size_t messagesCount);
     void OnTaskCanceled(i64 sourceSize, size_t messagesCount);
 
+    void SetMetricsTopic(std::shared_ptr<TReaderMetrics::TTopic> topic);
+    void OnDelivered(size_t messagesCount);
+
 private:
     // Special struct for marking (batch/message) as ready.
     struct TReadyMessageThreshold {
@@ -432,6 +436,7 @@ private:
     std::vector<std::vector<std::exception_ptr>> DecompressionErrors;
 
     std::atomic<i64> MessagesInflight = 0;
+    std::shared_ptr<TReaderMetrics::TTopic> MetricsTopic;
     std::atomic<i64> CompressedDataSize = 0;
     std::atomic<i64> DecompressedDataSize = 0;
 
@@ -867,17 +872,18 @@ public:
     }
 
     void OnUserCommitQueued(ui64 startOffset, ui64 endOffset) {
-        if (MetricsTopic) {
-            UserCommits.InsertInterval(startOffset, endOffset);
-            MetricsTopic->CommitQueued.Add(endOffset - startOffset);
-        }
+        UserCommits.InsertInterval(startOffset, endOffset);
+        MetricsTopic->CommitQueued.Add(endOffset - startOffset);
+        MetricsTopic->ScheduleFlush();
     }
 
     void OnCommitAcknowledged(ui64 committedOffset) {
-        if (MetricsTopic) {
-            const ui64 queued = UserCommits.GetNumElements();
-            UserCommits.EraseInterval(0, committedOffset);
-            MetricsTopic->CommitAcknowledged.Add(queued - UserCommits.GetNumElements());
+        if (!MetricsTopic) {
+            return;
+        }
+        if (const auto acknowledged = UserCommits.EraseInterval(0, committedOffset)) {
+            MetricsTopic->CommitAcknowledged.Add(acknowledged);
+            MetricsTopic->ScheduleFlush();
         }
     }
 
@@ -1339,10 +1345,6 @@ public:
     void ConfirmPartitionStreamEnd(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, std::span<const ui32> childIds);
     void RequestPartitionStreamStatus(const TPartitionStreamImpl<UseMigrationProtocol>* partitionStream);
     void Commit(const TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, ui64 startOffset, ui64 endOffset);
-
-    const std::shared_ptr<TReaderMetrics>& GetReaderMetrics() const {
-        return ReaderMetrics;
-    }
 
     void OnCreateNewDecompressionTask();
     void OnDecompressionTaskFinished();

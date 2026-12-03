@@ -30,8 +30,10 @@ TReadSession::TReadSession(const TReadSessionSettings& settings,
     , DbDriverState(std::move(dbDriverState))
     , ReaderMetrics(TReaderMetrics::Create(
         Connections->GetExternalMetricRegistry(), DbDriverState->DiscoveryEndpoint, DbDriverState->Database, Settings,
-        [connections = Connections](std::function<void(bool)> callback) {
-            connections->ScheduleCallback(TDuration::Zero(), std::move(callback));
+        [connections = std::weak_ptr<TGRpcConnectionsImpl>(Connections)](std::function<void()> task) {
+            if (auto connectionsPtr = connections.lock()) {
+                connectionsPtr->PostToResponseQueue(std::move(task));
+            }
         }))
 {
     if (!Settings.RetryPolicy_) {
@@ -157,13 +159,6 @@ std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(bool block, std::
     if (EventsQueue->IsClosed()) {
         Abort(EStatus::ABORTED, "Aborted");
     }
-    if (ReaderMetrics) {
-        for (const auto& event : res) {
-            if (const auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event)) {
-                CountDeliveredMessages(*data);
-            }
-        }
-    }
     return res;
 }
 
@@ -184,11 +179,6 @@ std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(bool block, size
     auto res = EventsQueue->GetEvent(block, maxByteSize);
     if (EventsQueue->IsClosed()) {
         Abort(EStatus::ABORTED, "Aborted");
-    }
-    if (ReaderMetrics && res) {
-        if (const auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*res)) {
-            CountDeliveredMessages(*data);
-        }
     }
     return res;
 }

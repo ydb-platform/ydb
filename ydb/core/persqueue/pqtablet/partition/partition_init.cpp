@@ -354,7 +354,17 @@ void TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
             GetContext().EndOffset = meta.GetEndOffset();
         }
 
-        Partition()->SubDomainOutOfSpace = meta.GetSubDomainOutOfSpace();
+        const bool quota = meta.GetSubDomainDiskQuotaExceeded();
+        const bool storage = meta.GetSubDomainStorageSpaceExhausted();
+        if (Partition()->SubDomainSpaceStatusKnown) {
+            // Keep the current balancer notification and persist it with the next batch.
+            Partition()->SubDomainSpaceStatusDirty = Partition()->SubDomainDiskQuotaExceeded != quota
+                || Partition()->SubDomainStorageSpaceExhausted != storage;
+        } else {
+            Partition()->SubDomainDiskQuotaExceeded = quota;
+            Partition()->SubDomainStorageSpaceExhausted = storage;
+            Partition()->SubDomainSpaceStatusDirty = false;
+        }
         Partition()->EndWriteTimestamp = TInstant::MilliSeconds(meta.GetEndWriteTimestamp());
         Partition()->PendingWriteTimestamp = Partition()->EndWriteTimestamp;
         Partition()->MessageIdDeduplicator.NextMessageIdDeduplicatorWAL = meta.GetNextMessageIdDeduplicatorWAL();

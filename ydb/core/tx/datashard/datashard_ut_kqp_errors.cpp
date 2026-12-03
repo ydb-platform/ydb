@@ -198,7 +198,12 @@ Y_UNIT_TEST(ProposeErrorEvWrite) {
     test(NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
          Ydb::StatusIds::UNAVAILABLE,
          NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
-         "Disk space exhausted.");
+         "Database disk space quota exceeded.");
+
+    test(NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED,
+         Ydb::StatusIds::UNAVAILABLE,
+         NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED,
+         "Database storage space exhausted.");
 
     test(NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE,
          Ydb::StatusIds::UNAVAILABLE,

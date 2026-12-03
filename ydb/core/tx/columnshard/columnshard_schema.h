@@ -86,13 +86,14 @@ struct Schema: NIceDb::Schema {
         GCBarrierPreparationGen = 16,
         GCBarrierPreparationStep = 17,
         SubDomainLocalPathId = 18,
-        SubDomainOutOfSpace = 19,
+        SubDomainOutOfSpace = 19, // database disk quota exceeded
         InternalOwnerPathId = 20,
         MaxInternalPathId = 21,   //max internal path id ever known in this tablet
         LastCompletedBackupTransaction = 22,
         LastCleanupSnapshotStep = 23,
         LastCleanupSnapshotTxId = 24,
         SubDomainSmallBlobsQuotaExceeded = 25,
+        SubDomainStorageSpaceExhausted = 26,
     };
 
     enum class EInsertTableIds: ui8 {

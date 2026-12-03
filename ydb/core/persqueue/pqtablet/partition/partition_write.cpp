@@ -1904,7 +1904,7 @@ void TPartition::AddNewFastWriteBlob(std::pair<TKey, ui32>& res, TEvKeyValue::TE
 void TPartition::SetDeadlinesForWrites(const TActorContext& ctx) {
     LOG_T("TPartition::SetDeadlinesForWrites");
     auto quotaWaitDurationMs = TDuration::MilliSeconds(AppData(ctx)->PQConfig.GetQuotingConfig().GetQuotaWaitDurationMs());
-    if (SubDomainOutOfSpace) {
+    if (WaitingForSubDomainQuota()) {
         quotaWaitDurationMs = quotaWaitDurationMs ? std::min(quotaWaitDurationMs, SubDomainQuotaWaitDurationMs) : SubDomainQuotaWaitDurationMs;
     }
     if (quotaWaitDurationMs > TDuration::Zero() && QuotaDeadline == TInstant::Zero()) {
@@ -1935,9 +1935,21 @@ void TPartition::FilterDeadlinedWrites(const TActorContext& ctx) {
 
 void TPartition::FilterDeadlinedWrites(const TActorContext& ctx, TMessageQueue& requests)
 {
+    const bool waitingForSpace = WaitingForSubDomainQuota();
+    const char* errorMsg = "quota exceeded";
+    if (waitingForSpace) {
+        if (SubDomainDiskQuotaExceeded && SubDomainStorageSpaceExhausted) {
+            errorMsg = "database disk space quota exceeded. database storage space exhausted";
+        } else if (SubDomainDiskQuotaExceeded) {
+            errorMsg = "database disk space quota exceeded";
+        } else {
+            errorMsg = "database storage space exhausted";
+        }
+    }
+
     TMessageQueue newRequests;
     for (auto& w : requests) {
-        if (!w.IsWrite() || (w.GetWrite().Msg.IgnoreQuotaDeadline && !SubDomainOutOfSpace)) {
+        if (!w.IsWrite() || (w.GetWrite().Msg.IgnoreQuotaDeadline && !waitingForSpace)) {
             newRequests.emplace_back(std::move(w));
             continue;
         }
@@ -1953,7 +1965,6 @@ void TPartition::FilterDeadlinedWrites(const TActorContext& ctx, TMessageQueue& 
             WriteInflightSize -= msg.Data.size();
         }
 
-        TString errorMsg = SubDomainOutOfSpace ? "database size exceeded" : "quota exceeded";
         ReplyError(ctx, w.GetCookie(), NPersQueue::NErrorCode::OVERLOAD, errorMsg);
     }
     requests = std::move(newRequests);
@@ -2235,12 +2246,12 @@ bool TPartition::WaitingForPreviousBlobQuota() const {
 }
 
 bool TPartition::WaitingForSubDomainQuota(const ui64 withSize) const {
-    if (!SubDomainOutOfSpace || !AppData()->FeatureFlags.GetEnableTopicDiskSubDomainQuota()) {
+    if ((!SubDomainDiskQuotaExceeded && !SubDomainStorageSpaceExhausted) || !AppData()->FeatureFlags.GetEnableTopicDiskSubDomainQuota()) {
         return false;
     }
 
     if (NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS == Config.GetMeteringMode()) {
-        // We allow one message to be written even when the SubDomainOutOfSpace.
+        // Allow one message even when database writes are blocked for space.
         return withSize > 0 || Size() > 0;
     }
 

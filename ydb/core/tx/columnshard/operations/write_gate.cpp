@@ -7,6 +7,7 @@
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/operations/manager.h>
 #include <ydb/core/tx/columnshard/tables_manager.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
 
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/formats/arrow/size_calcer.h>
@@ -92,15 +93,20 @@ TOverloadStatus TWriteGate::CheckExecutorOverload() const {
 }
 
 std::optional<TWriteGate::TRejection> TWriteGate::TryStartWrite(const bool isDelete, const ui64 dataSize) {
-    if (SpaceWatcher.IsSubDomainOutOfSpace() && !isDelete) {
+    const bool quota = SpaceWatcher.IsSubDomainDiskQuotaExceeded();
+    const bool storage = SpaceWatcher.IsSubDomainStorageSpaceExhausted();
+    if (!isDelete && (quota || storage)) {
+        namespace NError = NEvWrite::NErrorCodes;
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
             {"event", "skip_writing"},
-            {"reason", "quota_exceeded"},
+            {"diskQuotaExceeded", quota},
+            {"storageSpaceExhausted", storage},
             {"source", "dataevent"});
         return TRejection{
-            { EOverloadStatus::Disk,
-                "The disk quota has been exhausted. Please increase the available database disk resources or delete unused data." },
-            NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED
+            { EOverloadStatus::Disk, NError::DatabaseSpaceErrorMessage(quota, storage) },
+            quota ? NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED
+                  : NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED,
+            NError::DatabaseSpaceIssues(quota, storage)
         };
     }
     if (TOverloadStatus overload = CheckExecutorOverload(); overload.Status != EOverloadStatus::None) {

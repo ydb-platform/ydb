@@ -1313,8 +1313,7 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
         entry->MutableDatabaseQuotas()->CopyFrom(*databaseQuotas);
     }
 
-    // exhausted storage blocks user writes through the same flag as the exceeded disk quota
-    if (subDomainInfo->GetDiskQuotaExceeded() || subDomainInfo->GetStorageSpaceExhausted()) {
+    if (subDomainInfo->GetDiskQuotaExceeded()) {
         entry->MutableDomainState()->SetDiskQuotaExceeded(true);
     }
 

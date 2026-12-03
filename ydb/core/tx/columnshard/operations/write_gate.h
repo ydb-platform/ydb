@@ -1,4 +1,5 @@
 #pragma once
+
 #include "events.h"
 
 #include <ydb/core/protos/data_events.pb.h>
@@ -7,6 +8,7 @@
 #include <ydb/core/tx/columnshard/operations/batch_builder/builder.h>
 #include <ydb/core/tx/columnshard/operations/write_task.h>
 #include <ydb/core/tx/columnshard/overload_manager/overload_manager_service.h>
+#include <yql/essentials/public/issue/yql_issue.h>
 
 #include <optional>
 #include <set>
@@ -24,6 +26,7 @@ public:
     struct TRejection {
         TOverloadStatus Overload;
         NKikimrDataEvents::TEvWriteResult::EStatus Answer;
+        NYql::TIssues Issues = {};
     };
 
     // the shard starts or answers these in the same handler, so no drop can come between the check and the write operation

@@ -1136,15 +1136,16 @@ Y_UNIT_TEST(BlobAcknowledgementDuringChecksumRetry) {
         NBackup::ComputeChecksum(expected));
 }
 
-Y_UNIT_TEST_TWIN(RejectDiskQuotaExceeded, beforeBegin) {
+Y_UNIT_TEST_QUAD(RejectDatabaseSpace, beforeBegin, storage) {
     TTestEnv env;
     using TUpdated = TEvTxProxySchemeCache::TEvWatchNotifyUpdated;
     TAutoPtr<IEventHandle> notification;
     auto quota = env.Runtime.AddObserver<TUpdated>([&](auto& ev) {
         auto* msg = ev->Get();
         NKikimrScheme::TEvDescribeSchemeResult record = *msg->Result;
-        record.MutablePathDescription()->MutableDomainDescription()->MutableDomainState()
-            ->SetDiskQuotaExceeded(beforeBegin);
+        auto& state = *record.MutablePathDescription()->MutableDomainDescription()->MutableDomainState();
+        state.SetDiskQuotaExceeded(beforeBegin && !storage);
+        state.SetStorageSpaceExhausted(beforeBegin && storage);
         msg->Result = NSchemeCache::TDescribeResult::Create(record);
         notification.Reset(new IEventHandle(ev->Recipient, ev->Sender,
             new TUpdated(msg->Key, msg->Path, msg->PathId, msg->Result)));
@@ -1171,18 +1172,22 @@ Y_UNIT_TEST_TWIN(RejectDiskQuotaExceeded, beforeBegin) {
         UNIT_ASSERT(!finish.empty());
         auto* msg = notification->Get<TUpdated>();
         NKikimrScheme::TEvDescribeSchemeResult record = *msg->Result;
-        record.MutablePathDescription()->MutableDomainDescription()->MutableDomainState()->SetDiskQuotaExceeded(true);
+        auto& state = *record.MutablePathDescription()->MutableDomainDescription()->MutableDomainState();
+        state.SetDiskQuotaExceeded(!storage);
+        state.SetStorageSpaceExhausted(storage);
         msg->Result = NSchemeCache::TDescribeResult::Create(record);
         env.Runtime.Send(notification.Release(), 0, true);
         TDispatchOptions options;
         options.CustomFinalCondition = [&] { return result.Defined(); };
         options.FinalEvents.emplace_back([](IEventHandle&) { return false; });
         env.Runtime.DispatchEvents(options, TDuration::Seconds(30));
-        UNIT_ASSERT_C(result, "Disk quota change did not stop the active direct import");
+        UNIT_ASSERT_C(result, "Database space change did not stop the active direct import");
     }
     finish.Unblock().Stop();
     env.Runtime.WaitFor("restore result", [&] { return result.Defined(); }, TDuration::Seconds(30));
-    UNIT_ASSERT_C(!result->GetSuccess(), "Direct import bypassed the database disk quota");
+    UNIT_ASSERT_C(!result->GetSuccess(), "Direct import bypassed the database space check");
+    UNIT_ASSERT_STRING_CONTAINS(result->GetExplain(), storage
+        ? "Database storage space exhausted" : "Database disk space quota exceeded");
     UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, shards, tableId), EmptyTableState);
 }
 

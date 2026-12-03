@@ -71,8 +71,8 @@ TString TDataShard::CheckDirectImportSpace() {
         return TStringBuilder() << "Cannot perform writes: out of disk space at tablet " << TabletID();
     }
     if (IsSubDomainOutOfSpace()) {
-        IncCounter(COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
-        return "Cannot perform writes: database is out of disk space";
+        CountSubDomainSpaceRejection();
+        return NKikimr::NEvWrite::NErrorCodes::DatabaseSpaceErrorMessage(SubDomainDiskQuotaExceeded, SubDomainStorageSpaceExhausted);
     }
     return {};
 }
@@ -86,14 +86,11 @@ void TDataShard::CancelS3DirectWrite(ui64 txId) {
 }
 
 void TDataShard::AbortDirectImportsForSpace() {
-    if (DirectImports.empty()) {
-        return;
-    }
-    const auto error = CheckDirectImportSpace();
-    if (!error) {
-        return;
-    }
     for (const auto& [txId, session] : DirectImports) {
+        const auto error = CheckDirectImportSpace();
+        if (!error) {
+            return;
+        }
         Send(session.Actor, new TEvDataShard::TEvS3DirectWriteFinishResult(txId, false, error));
         Executor()->ReleaseWritePart(session.Step);
     }

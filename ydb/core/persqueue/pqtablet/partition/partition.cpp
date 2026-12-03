@@ -354,9 +354,15 @@ void AddCheckDiskRequest(TEvKeyValue::TEvRequest *request, ui32 numChannels) {
     }
 }
 
+static bool IsSubDomainSpaceStatusKnown(const NKikimrPQ::TEvSubDomainStatus& status) {
+    // A clear from a legacy balancer may be a startup placeholder.
+    return status.GetSubDomainDiskQuotaExceeded() || status.HasSubDomainStorageSpaceExhausted();
+}
+
 TPartition::TPartition(ui64 tabletId, const TPartitionId& partition, const TActorId& tablet, ui32 tabletGeneration, const TActorId& blobCache,
                        const NPersQueue::TTopicConverterPtr& topicConverter, TString dcId, bool isServerless,
-                       const NKikimrPQ::TPQTabletConfig& tabletConfig, const std::shared_ptr<TTabletCountersBase>& counters, bool subDomainOutOfSpace, ui32 numChannels,
+                       const NKikimrPQ::TPQTabletConfig& tabletConfig, const std::shared_ptr<TTabletCountersBase>& counters,
+                       const NKikimrPQ::TEvSubDomainStatus& subDomainStatus, ui32 numChannels,
                        const TActorId& writeQuoterActorId,
                        const TActorId& batchProcessorActorId,
                        TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl,
@@ -385,7 +391,10 @@ TPartition::TPartition(ui64 tabletId, const TPartitionId& partition, const TActo
     , NewPartition(newPartition)
     , Subscriber(partition, TabletCounters, TabletActorId)
     , DiskIsFull(false)
-    , SubDomainOutOfSpace(subDomainOutOfSpace)
+    , SubDomainDiskQuotaExceeded(subDomainStatus.GetSubDomainDiskQuotaExceeded())
+    , SubDomainStorageSpaceExhausted(subDomainStatus.GetSubDomainStorageSpaceExhausted())
+    , SubDomainSpaceStatusKnown(IsSubDomainSpaceStatusKnown(subDomainStatus))
+    , SubDomainSpaceStatusDirty(SubDomainDiskQuotaExceeded || SubDomainStorageSpaceExhausted)
     , HasDataReqNum(0)
     , WriteQuotaTrackerActor(writeQuoterActorId)
     , BatchProcessorActor(batchProcessorActorId)
@@ -763,7 +772,9 @@ void TPartition::AddMetaKey(TEvKeyValue::TEvRequest* request) {
     meta.SetStartOffset(GetStartOffset());
     meta.SetEndOffset(GetEndOffset());
     meta.SetMirroredOffset(BlobEncoder.MirroredOffset);
-    meta.SetSubDomainOutOfSpace(SubDomainOutOfSpace);
+    meta.SetSubDomainDiskQuotaExceeded(SubDomainDiskQuotaExceeded);
+    meta.SetSubDomainStorageSpaceExhausted(SubDomainStorageSpaceExhausted);
+    SubDomainSpaceStatusDirty = false;
     meta.SetEndWriteTimestamp(PendingWriteTimestamp.MilliSeconds());
     meta.SetNextMessageIdDeduplicatorWAL(MessageIdDeduplicator.NextMessageIdDeduplicatorWAL);
     if (!LastEmittedHeartbeat.IsMin()) {
@@ -3342,7 +3353,7 @@ void TPartition::RunPersist() {
         && PersistRequest->Record.CmdWriteSize() == 0
         && PersistRequest->Record.CmdRenameSize() == 0;
 
-    if (haveChanges || !requestEmpty) {
+    if (haveChanges || !requestEmpty || (SubDomainSpaceStatusKnown && SubDomainSpaceStatusDirty)) {
         // EndOffset still describes the previous KV state: accepted messages may
         // already be buffered, including an incomplete multipart message at offset 0.
         const auto hasNoBufferedMessages = [](const TPartitionBlobEncoder& encoder) {
@@ -5414,20 +5425,27 @@ bool TPartition::IsQuotingEnabled() const
 
 void TPartition::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext& ctx)
 {
-    const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
+    const auto& status = ev->Get()->Record;
+    const bool quota = status.GetSubDomainDiskQuotaExceeded();
+    const bool storage = status.GetSubDomainStorageSpaceExhausted();
+    const bool statusKnown = IsSubDomainSpaceStatusKnown(status);
+    const bool statusBecameKnown = statusKnown && !SubDomainSpaceStatusKnown;
+    SubDomainSpaceStatusKnown = statusKnown;
 
-    bool statusChanged = SubDomainOutOfSpace != event.SubDomainOutOfSpace();
-    SubDomainOutOfSpace = event.SubDomainOutOfSpace();
-
-    if (statusChanged) {
-        LOG_I(
-            "SubDomainOutOfSpace was changed. Topic",
+    const bool changed = SubDomainDiskQuotaExceeded != quota || SubDomainStorageSpaceExhausted != storage;
+    if (changed) {
+        SubDomainDiskQuotaExceeded = quota;
+        SubDomainStorageSpaceExhausted = storage;
+        SubDomainSpaceStatusDirty = true;
+        LOG_I("Topic subdomain space status changed",
             {"topicName", TopicName()},
-            {"subDomainOutOfSpace", SubDomainOutOfSpace}
-        );
+            {"diskQuotaExceeded", quota},
+            {"storageSpaceExhausted", storage});
+    }
 
-        if (!SubDomainOutOfSpace) {
-            ProcessTxsAndUserActs(ctx);
+    if (InitDone && (changed || (statusBecameKnown && SubDomainSpaceStatusDirty))) {
+        ProcessTxsAndUserActs(ctx);
+        if (changed && !quota && !storage) {
             ProcessReserveRequests(ctx);
         }
     }
@@ -5636,13 +5654,13 @@ void TPartition::Handle(TEvPQ::TEvExclusiveLockAcquired::TPtr&) {
 
 IActor* CreatePartitionActor(ui64 tabletId, const TPartitionId& partition, const TActorId& tablet, ui32 tabletGeneration,
     const TActorId& blobCache, const NPersQueue::TTopicConverterPtr& topicConverter, TString dcId, bool isServerless,
-    const NKikimrPQ::TPQTabletConfig& config, const std::shared_ptr<TTabletCountersBase>& counters, bool SubDomainOutOfSpace,
+    const NKikimrPQ::TPQTabletConfig& config, const std::shared_ptr<TTabletCountersBase>& counters, const NKikimrPQ::TEvSubDomainStatus& subDomainStatus,
     ui32 numChannels, const TActorId& writeQuoterActorId, const TActorId& batchProcessorActorId,
     TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl, bool newPartition
 ) {
 
     return new TPartition(tabletId, partition, tablet, tabletGeneration, blobCache, topicConverter, dcId, isServerless,
-        config, counters, SubDomainOutOfSpace, numChannels, writeQuoterActorId, batchProcessorActorId, samplingControl,
+        config, counters, subDomainStatus, numChannels, writeQuoterActorId, batchProcessorActorId, samplingControl,
         newPartition);
 }
 

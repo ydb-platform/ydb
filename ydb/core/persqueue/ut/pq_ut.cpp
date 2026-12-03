@@ -2329,7 +2329,7 @@ TKey FindOrdinaryHeadKey(TTestContext& tc, ui64 offset, ui32 count) {
     return *found;
 }
 
-TString ReadOrdinaryStoredBlob(TTestContext& tc, const TKey& key) {
+TString ReadTabletValue(TTestContext& tc, const TKeyPrefix& key) {
     auto request = MakeHolder<TEvKeyValue::TEvRequest>();
     request->Record.AddCmdRead()->SetKey(key.ToString());
     tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, request.Release(), 0, GetPipeConfigWithRetries());
@@ -2370,7 +2370,7 @@ void CheckPersistedMixedHeadCompaction(bool enableAfterFirstWrite, bool multipar
     const auto firstKey = FindOrdinaryHeadKey(tc, 100, 1);
     UNIT_ASSERT_VALUES_EQUAL(firstKey.HasOffsetDelta(), !enableAfterFirstWrite);
     UNIT_ASSERT_VALUES_EQUAL(firstKey.GetPartNo() > 0, multipart);
-    const TString firstBlob = ReadOrdinaryStoredBlob(tc, firstKey);
+    const TString firstBlob = ReadTabletValue(tc, firstKey);
     if (multipart) {
         bool hasBeginning = false;
         for (const auto& key : GetOrdinaryDataKeys(tc)) {
@@ -2402,7 +2402,7 @@ void CheckPersistedMixedHeadCompaction(bool enableAfterFirstWrite, bool multipar
         UNIT_ASSERT_VALUES_EQUAL(*mergedKey.GetOffsetDelta(), 2);
     }
     UNIT_ASSERT_VALUES_EQUAL(mergedKey.GetPartNo(), firstKey.GetPartNo());
-    const TString mergedBlob = ReadOrdinaryStoredBlob(tc, mergedKey);
+    const TString mergedBlob = ReadTabletValue(tc, mergedKey);
     // This is the path that copies packed head batches without rewriting them.
     UNIT_ASSERT(mergedBlob.StartsWith(firstBlob));
     bool hasOldHeader = false;
@@ -5764,6 +5764,65 @@ Y_UNIT_TEST(TestLegacyRetentionIdlePartition) {
 
 Y_UNIT_TEST(TestLegacyRetentionIdlePartitionSubDomainOutOfSpace) {
     TestLegacyRetentionIdlePartition(true);
+}
+
+Y_UNIT_TEST(TestLegacyFalseDoesNotPersistTopicQuotaClear) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    auto& runtime = *tc.Runtime;
+    runtime.SetScheduledLimit(5000);
+    auto& appData = runtime.GetAppData(0);
+    appData.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
+    appData.PQConfig.MutableQuotingConfig()->SetQuotaWaitDurationMs(50);
+
+    PQTabletPrepare({.deleteTime = 1000, .partitions = 1,
+        .meteringMode = NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS,
+        .AddDefaultConsumer = false}, {}, tc);
+    CmdWrite(0, "producer", {{1, "first"}}, tc);
+
+    const auto sendStatus = [&](THolder<TEvPQ::TEvSubDomainStatus> status) {
+        runtime.SendToPipe(tc.TabletId, tc.Edge, status.Release(), 0, GetPipeConfigWithRetries());
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(TEvPQ::EvSubDomainStatus, 2);
+        runtime.DispatchEvents(options);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    };
+    const auto sendLegacyFalse = [&] {
+        auto status = MakeHolder<TEvPQ::TEvSubDomainStatus>();
+        status->Record.SetSubDomainDiskQuotaExceeded(false);
+        sendStatus(std::move(status));
+    };
+    const auto readPersistedQuota = [&] {
+        NKikimrPQ::TPartitionMeta meta;
+        UNIT_ASSERT(meta.ParseFromString(ReadTabletValue(tc, TKeyPrefix(TKeyPrefix::TypeMeta, TPartitionId(0)))));
+        return meta.GetSubDomainDiskQuotaExceeded();
+    };
+
+    sendStatus(MakeHolder<TEvPQ::TEvSubDomainStatus>(true, false));
+    UNIT_ASSERT(readPersistedQuota());
+
+    // An old balancer sends false on connection before its domain watch responds.
+    sendLegacyFalse();
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, 1, tc);
+
+    auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+    auto* partition = request->Record.MutablePartitionRequest();
+    partition->SetPartition(0);
+    partition->SetIsDirectWrite(true);
+    auto* write = partition->AddCmdWrite();
+    write->SetData("second");
+    write->SetDisableDeduplication(true);
+    runtime.SendToPipe(tc.TabletId, tc.Edge, request.Release(), 0, GetPipeConfigWithRetries());
+    const auto response = runtime.GrabEdgeEvent<TEvPersQueue::TEvResponse>(TDuration::Seconds(5));
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_EQUAL(response->Record.GetErrorCode(), NPersQueue::NErrorCode::OVERLOAD);
+    UNIT_ASSERT_STRING_CONTAINS(response->Record.GetErrorReason(), "database disk space quota exceeded");
+
+    sendLegacyFalse();
+    sendStatus(MakeHolder<TEvPQ::TEvSubDomainStatus>(false, false));
+    UNIT_ASSERT(!readPersistedQuota());
 }
 
 Y_UNIT_TEST(TestRetentionDeletesLastBlobInFwz) {

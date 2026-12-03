@@ -234,13 +234,14 @@ static TString GetUserSID(const IRequestOpCtx* request) {
 class TUploadRowsRPCPublic : public NTxProxy::TUploadRowsBase<NKikimrServices::TActivity::GRPC_REQ> {
     using TBase = NTxProxy::TUploadRowsBase<NKikimrServices::TActivity::GRPC_REQ>;
 public:
-    explicit TUploadRowsRPCPublic(IRequestOpCtx* request, bool diskQuotaExceeded, const char* name)
+    explicit TUploadRowsRPCPublic(IRequestOpCtx* request, const char* name)
         : TBase(std::make_shared<TVector<std::pair<TSerializedCellVec,TString>>>(),
             NACLib::TUserContextBuilder()
                 .WithUserSID(GetUserSID(request))
                 .WithUserTraceId(request->GetWilsonTraceId())
                 .Build(),
-            GetDuration(GetProtoRequest(request)->operation_params().operation_timeout()), diskQuotaExceeded,
+            GetDuration(GetProtoRequest(request)->operation_params().operation_timeout()),
+            request->GetDiskQuotaExceeded(), request->GetStorageSpaceExhausted(),
             NWilson::TSpan(TWilsonKqp::BulkUpsertActor, request->GetWilsonTraceId(), name))
         , Request(request)
         , Database(Request->GetDatabaseName().GetOrElse(""))
@@ -377,13 +378,14 @@ private:
 class TUploadColumnsRPCPublic : public NTxProxy::TUploadRowsBase<NKikimrServices::TActivity::GRPC_REQ> {
     using TBase = NTxProxy::TUploadRowsBase<NKikimrServices::TActivity::GRPC_REQ>;
 public:
-    explicit TUploadColumnsRPCPublic(IRequestOpCtx* request, bool diskQuotaExceeded)
+    explicit TUploadColumnsRPCPublic(IRequestOpCtx* request)
         : TBase(std::make_shared<TVector<std::pair<TSerializedCellVec,TString>>>(),
             NACLib::TUserContextBuilder()
                 .WithUserSID(GetUserSID(request))
                 .WithUserTraceId(request->GetWilsonTraceId())
                 .Build(),
-            GetDuration(GetProtoRequest(request)->operation_params().operation_timeout()), diskQuotaExceeded)
+            GetDuration(GetProtoRequest(request)->operation_params().operation_timeout()),
+            request->GetDiskQuotaExceeded(), request->GetStorageSpaceExhausted())
         , Request(request)
         , Database(Request->GetDatabaseName().GetOrElse(""))
         , TablePath(Request->NormalizePath(GetProtoRequest(Request.get())->table()))
@@ -666,12 +668,11 @@ public:
             return;
         }
 
-        const bool diskQuotaExceeded = Request->GetDiskQuotaExceeded();
         const auto* proto = GetProtoRequest(Request.get());
         if (proto->has_arrow_batch_settings() || proto->has_csv_settings()) {
-            Register(new TUploadColumnsRPCPublic(Request.release(), diskQuotaExceeded));
+            Register(new TUploadColumnsRPCPublic(Request.release()));
         } else {
-            Register(new TUploadRowsRPCPublic(Request.release(), diskQuotaExceeded, "BulkRowsUpsertActor"));
+            Register(new TUploadRowsRPCPublic(Request.release(), "BulkRowsUpsertActor"));
         }
         PassAway();
     }

@@ -6,7 +6,9 @@ package NKikimrPQ;
 option java_package = "ru.yandex.kikimr.proto";
 
 message TEvSubDomainStatus {
-    required bool SubDomainOutOfSpace = 1;
+    required bool SubDomainDiskQuotaExceeded = 1;
+    optional bool SubDomainStorageSpaceExhausted = 2;
+    optional bool SpaceStatusKnown = 3 [default = true];
 };
 
 message TEvCheckPartitionStatusRequest {

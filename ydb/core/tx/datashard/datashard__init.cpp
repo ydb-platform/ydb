@@ -393,7 +393,8 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         // the older code version that did not support updating this path id.
         Self->SubDomainPathId.emplace(subDomainOwnerId, subDomainLocalPathId);
     }
-    LOAD_SYS_BOOL(db, Schema::Sys_SubDomainOutOfSpace, Self->SubDomainOutOfSpace);
+    LOAD_SYS_BOOL(db, Schema::Sys_SubDomainOutOfSpace, Self->SubDomainDiskQuotaExceeded);
+    LOAD_SYS_BOOL(db, Schema::Sys_SubDomainStorageSpaceExhausted, Self->SubDomainStorageSpaceExhausted);
 
     {
         ui64 subDomainTablesMetricsLevel = NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;

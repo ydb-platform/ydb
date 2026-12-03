@@ -396,7 +396,7 @@ protected:
     void SendChangePartitionConfig(const TConfigParams& config = {});
     void WaitPartitionConfigChanged(const TChangePartitionConfigMatcher& matcher = {});
 
-    void SendSubDomainStatus(bool subDomainOutOfSpace = false);
+    void SendSubDomainStatus(bool quota, bool storage = false);
     void SendReserveBytes(const ui64 cookie, const ui32 size, const TString& ownerCookie, const ui64 messageNo, bool lastRequest = false);
     void SendChangeOwner(const ui64 cookie, const TString& owner, const TActorId& pipeClient, const bool force = true);
     void SendWrite(const ui64 cookie, const ui64 messageNo, const TString& ownerCookie, const TMaybe<ui64> offset, const TString& data,
@@ -410,7 +410,7 @@ protected:
     void TestOffsetsSnapshotSendInterval(bool clientModificationsEnabled);
 
     void TestWriteSubDomainOutOfSpace(TDuration quotaWaitDuration, bool ignoreQuotaDeadline);
-    void TestWriteSubDomainOutOfSpace_DeadlineWork(bool ignoreQuotaDeadline);
+    void TestWriteSubDomainOutOfSpace_DeadlineWork(bool ignoreQuotaDeadline, bool quota, bool storage);
     void WaitKeyValueRequest(TMaybe<ui64>& cookie);
 
     void CmdChangeOwner(ui64 cookie, const TString& sourceId, TDuration duration, TString& ownerCookie);
@@ -566,7 +566,7 @@ TPartition* TPartitionFixture::CreatePartitionActor(const TPartitionId& id,
                                      false,
                                      Config,
                                      TabletCounters,
-                                     false,
+                                     {},
                                      1,
                                      quoterId,
                                      TActorId{},
@@ -864,12 +864,27 @@ void TPartitionFixture::WaitForReplicationDataPersisted(const TPartition& partit
                   "Replication data did not finish persisting");
 }
 
-void TPartitionFixture::SendSubDomainStatus(bool subDomainOutOfSpace)
+void TPartitionFixture::SendSubDomainStatus(bool quota, bool storage)
 {
-    auto event = MakeHolder<TEvPQ::TEvSubDomainStatus>();
-    event->Record.SetSubDomainOutOfSpace(subDomainOutOfSpace);
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, new TEvPQ::TEvSubDomainStatus(quota, storage)));
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    const auto metaKey = TKeyPrefix(TKeyPrefix::TypeMeta, TPartitionId{1}).ToString();
+    while (true) {
+        auto event = Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
+        UNIT_ASSERT_C(event, "No metadata write with the requested domain space status");
+        TMaybe<ui64> cookie = event->Record.HasCookie() ? TMaybe<ui64>(event->Record.GetCookie()) : Nothing();
+        SendDiskStatusResponse(&cookie);
+
+        for (const auto& write : event->Record.GetCmdWrite()) {
+            if (write.GetKey() == metaKey) {
+                NKikimrPQ::TPartitionMeta meta;
+                UNIT_ASSERT(meta.ParseFromString(write.GetValue()));
+                if (meta.GetSubDomainDiskQuotaExceeded() == quota && meta.GetSubDomainStorageSpaceExhausted() == storage) {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 void TPartitionFixture::SendReserveBytes(const ui64 cookie, const ui32 size, const TString& ownerCookie, const ui64 messageNo, bool lastRequest)
@@ -1673,7 +1688,7 @@ void TPartitionFixture::EmulateKVTablet()
      Cerr << "Send disk status response with cookie: " << cookie.GetOrElse(0) << Endl;
 }
 
-void TPartitionFixture::TestWriteSubDomainOutOfSpace_DeadlineWork(bool ignoreQuotaDeadline)
+void TPartitionFixture::TestWriteSubDomainOutOfSpace_DeadlineWork(bool ignoreQuotaDeadline, bool quota, bool storage)
 {
     Ctx->Runtime->GetAppData().FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
     Ctx->Runtime->GetAppData().PQConfig.MutableQuotingConfig()->SetQuotaWaitDurationMs(300);
@@ -1693,7 +1708,7 @@ void TPartitionFixture::TestWriteSubDomainOutOfSpace_DeadlineWork(bool ignoreQuo
                     {.Version=2, .Consumers={{.Consumer="client-1"}}});
     TMaybe<ui64> kvCookie;
 
-    SendSubDomainStatus(true);
+    SendSubDomainStatus(quota, storage);
 
     ui64 cookie = 1;
     ui64 messageNo = 0;
@@ -1728,6 +1743,8 @@ void TPartitionFixture::TestWriteSubDomainOutOfSpace_DeadlineWork(bool ignoreQuo
         auto event = Ctx->Runtime->GrabEdgeEventIf<TEvPQ::TEvError>(handle, truth, TDuration::Seconds(1));
         UNIT_ASSERT(event != nullptr);
         UNIT_ASSERT_EQUAL(NPersQueue::NErrorCode::OVERLOAD, event->ErrorCode);
+        UNIT_ASSERT_VALUES_EQUAL(event->Error.Contains("database disk space quota exceeded"), quota);
+        UNIT_ASSERT_VALUES_EQUAL(event->Error.Contains("database storage space exhausted"), storage);
     }
 }
 
@@ -5377,8 +5394,6 @@ void TPartitionFixture::CmdChangeOwner(ui64 cookie, const TString& sourceId, TDu
 {
     SendChangeOwner(cookie, sourceId, Ctx->Edge);
 
-    EmulateKVTablet();
-
     auto event = Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvProxyResponse>(duration);
     UNIT_ASSERT(event != nullptr);
     ownerCookie = event->Response->GetPartitionResponse().GetCmdGetOwnershipResult().GetOwnerCookie();
@@ -5443,8 +5458,7 @@ Y_UNIT_TEST_F(ReserveSubDomainOutOfSpace, TPartitionFixture)
                     //
                     {.Version=2, .Consumers={{.Consumer="client-1"}}});
 
-    SendSubDomainStatus(true);
-    //EmulateKVTablet();
+    SendSubDomainStatus(true, true);
     ui64 cookie = 1;
     ui64 messageNo = 0;
     TString ownerCookie;
@@ -5467,9 +5481,13 @@ Y_UNIT_TEST_F(ReserveSubDomainOutOfSpace, TPartitionFixture)
         UNIT_ASSERT(reserveEvent == nullptr);
     }
 
-    // SudDomain quota available - second message will be processed..
-    SendSubDomainStatus(false);
+    SendSubDomainStatus(false, true);
+    {
+        auto reserveEvent = Ctx->Runtime->GrabEdgeEventIf<TEvPQ::TEvProxyResponse>(handle, truth, TDuration::Seconds(1));
+        UNIT_ASSERT(reserveEvent == nullptr);
+    }
 
+    SendSubDomainStatus(false);
     {
         auto reserveEvent = Ctx->Runtime->GrabEdgeEventIf<TEvPQ::TEvProxyResponse>(handle, truth, TDuration::Seconds(1));
         UNIT_ASSERT(reserveEvent != nullptr);
@@ -5478,7 +5496,7 @@ Y_UNIT_TEST_F(ReserveSubDomainOutOfSpace, TPartitionFixture)
 
 Y_UNIT_TEST_F(WriteSubDomainOutOfSpace, TPartitionFixture)
 {
-    TestWriteSubDomainOutOfSpace_DeadlineWork(false);
+    TestWriteSubDomainOutOfSpace_DeadlineWork(false, true, false);
 }
 
 Y_UNIT_TEST_F(WriteSubDomainOutOfSpace_DisableExpiration, TPartitionFixture)
@@ -5488,7 +5506,12 @@ Y_UNIT_TEST_F(WriteSubDomainOutOfSpace_DisableExpiration, TPartitionFixture)
 
 Y_UNIT_TEST_F(WriteSubDomainOutOfSpace_IgnoreQuotaDeadline, TPartitionFixture)
 {
-    TestWriteSubDomainOutOfSpace_DeadlineWork(true);
+    TestWriteSubDomainOutOfSpace_DeadlineWork(true, true, true);
+}
+
+Y_UNIT_TEST_F(WriteSubDomainStorageExhausted, TPartitionFixture)
+{
+    TestWriteSubDomainOutOfSpace_DeadlineWork(false, false, true);
 }
 
 Y_UNIT_TEST_F(GetWriteInfoDuringInitStopsSupportivePartitionCompaction, TPartitionFixture) {

@@ -526,7 +526,11 @@ void TPersQueueReadBalancer::RequestTabletIfNeeded(const ui64 tabletId, const TA
     TActorId pipeClient = GetPipeClient(tabletId, ctx);
 
     if (SchemeShardId != tabletId) {
-        NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(SubDomainOutOfSpace));
+        // This message also establishes the read balancer's actor ID on the tablet.
+        auto status = SubDomainStatus.HasSubDomainDiskQuotaExceeded()
+            ? MakeHolder<TEvPQ::TEvSubDomainStatus>(SubDomainStatus)
+            : MakeHolder<TEvPQ::TEvSubDomainStatus>(false, false, /*spaceStatusKnown=*/false);
+        NTabletPipe::SendData(ctx, pipeClient, status.Release());
     }
 
     auto it = StatsRequestTracker.Cookies.find(tabletId);
@@ -659,7 +663,8 @@ TEvPersQueue::TEvPeriodicTopicStats* TPersQueueReadBalancer::GetStatsEvent() {
     rec.SetRound(++StatsReportRound);
     rec.SetDataSize(metrics.TotalDataSize);
     rec.SetUsedReserveSize(metrics.TotalUsedReserveSize);
-    rec.SetSubDomainOutOfSpace(SubDomainOutOfSpace);
+    rec.SetSubDomainDiskQuotaExceeded(SubDomainStatus.GetSubDomainDiskQuotaExceeded());
+    rec.SetSubDomainStorageSpaceExhausted(SubDomainStatus.GetSubDomainStorageSpaceExhausted());
 
     return ev;
 }
@@ -789,20 +794,18 @@ void TPersQueueReadBalancer::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated
     }
 
     if (SubDomainPathId && msg->PathId == *SubDomainPathId) {
-        const bool outOfSpace = msg->Result->GetPathDescription()
-            .GetDomainDescription()
-            .GetDomainState()
-            .GetDiskQuotaExceeded();
+        const auto& domainState = msg->Result->GetPathDescription().GetDomainDescription().GetDomainState();
+        SubDomainStatus.SetSubDomainDiskQuotaExceeded(domainState.GetDiskQuotaExceeded());
+        SubDomainStatus.SetSubDomainStorageSpaceExhausted(domainState.GetStorageSpaceExhausted());
 
         LOG_D("Discovered subdomain state, at RB", {"pathId", msg->PathId},
-            {"outOfSpace", outOfSpace});
-
-        SubDomainOutOfSpace = outOfSpace;
+            {"diskQuotaExceeded", domainState.GetDiskQuotaExceeded()},
+            {"storageSpaceExhausted", domainState.GetStorageSpaceExhausted()});
 
         for (auto& p : PartitionsInfo) {
             const ui64& tabletId = p.second.TabletId;
             TActorId pipeClient = GetPipeClient(tabletId, ctx);
-            NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(outOfSpace));
+            NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(SubDomainStatus));
         }
     }
 }

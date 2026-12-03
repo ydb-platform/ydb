@@ -366,6 +366,7 @@ public:
     virtual void RaiseIssue(const NYql::TIssue& issue) = 0;
     virtual void RaiseIssues(const NYql::TIssues& issues) = 0;
     virtual bool GetDiskQuotaExceeded() const = 0;
+    virtual bool GetStorageSpaceExhausted() const { return false; }
 
 };
 
@@ -551,6 +552,7 @@ public:
     }
     virtual void SetAuditLogHook(TAuditLogHook&& hook) = 0;
     virtual void SetDiskQuotaExceeded(bool disk) = 0;
+    virtual void SetStorageSpaceExhausted(bool) {}
 
     virtual EEmptyDatabaseMode GetEmptyDatabaseMode() const {
         return EEmptyDatabaseMode::EmptyDatabaseForbidden;
@@ -1400,6 +1402,14 @@ public:
         return QuotaExceeded ? QuotaExceeded->disk() : false;
     }
 
+    void SetStorageSpaceExhausted(bool exhausted) override {
+        StorageSpaceExhausted = exhausted;
+    }
+
+    bool GetStorageSpaceExhausted() const override {
+        return StorageSpaceExhausted;
+    }
+
     bool Validate(TString&) override {
         return true;
     }
@@ -1694,6 +1704,7 @@ private:
     NYql::TIssueManager IssueManager;
     Ydb::CostInfo* CostInfo = nullptr;
     Ydb::QuotaExceeded* QuotaExceeded = nullptr;
+    bool StorageSpaceExhausted = false;
     ui64 Ru = 0;
     TRespHook RespHook;
     TMaybe<NRpcService::TRlPath> RlPath;

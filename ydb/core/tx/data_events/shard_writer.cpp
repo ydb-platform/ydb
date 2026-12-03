@@ -51,13 +51,17 @@ EWriteOutcome ClassifyWriteOutcome(bool wasEverOverloaded, ui32 lastResultNodeId
         }
     }
 
-    NO_SANITIZE_THREAD
     void TWritersController::OnFail(const Ydb::StatusIds::StatusCode code, const TString& message) {
+        OnFail(code, NYql::TIssue(message));
+    }
+
+    NO_SANITIZE_THREAD
+    void TWritersController::OnFail(const Ydb::StatusIds::StatusCode code, NYql::TIssue issue) {
         Counters->OnCSFailed(code);
         FailsCount.Inc();
         if (AtomicCas(&HasCodeFail, 1, 0)) {
             YDB_LOG_VERIFY(!Code);
-            Issues.AddIssue(message);
+            Issues.AddIssue(std::move(issue));
             Code = code;
         }
         if (!WritesCount.Dec()) {
@@ -135,12 +139,17 @@ EWriteOutcome ClassifyWriteOutcome(bool wasEverOverloaded, ui32 lastResultNodeId
 
         auto gPassAway = PassAwayGuard();
         if (ydbStatus != NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED) {
-            auto statusInfo = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ydbStatus).DetachResult();
-            const auto issues = msg->Record.GetIssues();
-            const TString issueString = issues.empty() ? "unspecified error" : issues[0].message();
-            ExternalController->OnFail(statusInfo.GetYdbStatusCode(),
-                TStringBuilder() << "Cannot write data into shard(" << statusInfo.GetIssueGeneralText() << ": " << issueString << ") " << ShardId
-                                 << " in longTx " << ExternalController->GetLongTxId().ToString());
+            const auto statusInfo = NErrorCodes::TOperator::GetStatusInfo(ydbStatus).DetachResult();
+            NYql::TIssue issue(TStringBuilder() << "Cannot write data into shard " << ShardId << " in longTx "
+                << ExternalController->GetLongTxId().ToString() << ". " << statusInfo.GetIssueGeneralText());
+            if (ydbStatus == NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED ||
+                ydbStatus == NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED) {
+                NYql::SetIssueCode(statusInfo.GetIssueCode(), issue);
+            }
+            for (const auto& detail : msg->Record.GetIssues()) {
+                issue.AddSubIssue(MakeIntrusive<NYql::TIssue>(NYql::IssueFromMessage(detail)));
+            }
+            ExternalController->OnFail(statusInfo.GetYdbStatusCode(), std::move(issue));
             return;
         }
 

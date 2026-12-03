@@ -1140,12 +1140,19 @@ struct TEvPQ {
         TEvSubDomainStatus() {
         }
 
-        explicit TEvSubDomainStatus(bool subDomainOutOfSpace)
+        explicit TEvSubDomainStatus(bool diskQuotaExceeded, bool storageSpaceExhausted = false, bool spaceStatusKnown = true)
         {
-            Record.SetSubDomainOutOfSpace(subDomainOutOfSpace);
+            Record.SetSubDomainDiskQuotaExceeded(diskQuotaExceeded);
+            Record.SetSubDomainStorageSpaceExhausted(storageSpaceExhausted);
+            if (!spaceStatusKnown) {
+                Record.SetSpaceStatusKnown(false);
+            }
         }
 
-        bool SubDomainOutOfSpace() const { return Record.GetSubDomainOutOfSpace(); }
+        explicit TEvSubDomainStatus(const NKikimrPQ::TEvSubDomainStatus& status)
+        {
+            Record.CopyFrom(status);
+        }
     };
 
     struct TEvStatsWakeup : public TEventLocal<TEvStatsWakeup, EvStatsWakeup> {

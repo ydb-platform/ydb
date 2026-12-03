@@ -92,12 +92,18 @@ EExecutionStatus TCheckWriteUnit::Execute(TOperation::TPtr op,
                             break;
 
                         default: {
-                            // Updates are not allowed when database is out of space
-                            TString err = "Cannot perform writes: database is out of disk space";
+                            namespace NError = NKikimr::NEvWrite::NErrorCodes;
+                            const bool quota = DataShard.IsSubDomainDiskQuotaExceeded();
+                            const bool storage = DataShard.IsSubDomainStorageSpaceExhausted();
+                            const TString err = NError::DatabaseSpaceErrorMessage(quota, storage);
 
-                            DataShard.IncCounter(COUNTER_WRITE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
+                            DataShard.CountSubDomainSpaceRejection(/*dataEvent=*/true);
 
-                            writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED, err);
+                            writeOp->SetError(quota
+                                ? NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED
+                                : NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED, err);
+                            auto& record = writeOp->GetWriteResult()->Record;
+                            NYql::IssuesToMessage(NError::DatabaseSpaceIssues(quota, storage), record.MutableIssues());
                             op->Abort(EExecutionUnitKind::FinishProposeWrite);
 
                             DataShard.SetOverloadSubscribed(writeOp->GetWriteTx()->GetOverloadSubscribe(), writeOp->GetRecipient(), op->GetTarget(), ERejectReasons::YellowChannels, writeOp->GetWriteResult()->Record);

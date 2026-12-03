@@ -314,7 +314,7 @@ Y_UNIT_TEST_SUITE(DataShardDiskQuotas) {
             "<empty>");
     }
 
-    Y_UNIT_TEST(StorageSpaceExhausted) {
+    Y_UNIT_TEST_TWIN(StorageSpaceExhausted, clearQuotaFirst) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
@@ -346,32 +346,54 @@ Y_UNIT_TEST_SUITE(DataShardDiskQuotas) {
             return ev->Get()->GetRecord().GetPathDescription().GetDomainDescription().GetDomainState();
         };
 
-        auto waitRootState = [&](bool exhausted) {
-            for (int i = 0; i < 10; ++i) {
+        auto waitRootState = [&](bool quota, bool storage) {
+            for (int i = 0; i < 30; ++i) {
                 const auto state = describeRootState();
-                if (state.GetStorageSpaceExhausted() == exhausted) {
-                    UNIT_ASSERT_VALUES_EQUAL(state.GetDiskQuotaExceeded(), exhausted);
+                if (state.GetDiskQuotaExceeded() == quota && state.GetStorageSpaceExhausted() == storage) {
+                    UNIT_ASSERT_VALUES_EQUAL(state.HasDiskQuotaExceeded(), quota);
+                    UNIT_ASSERT_VALUES_EQUAL(state.HasStorageSpaceExhausted(), storage);
                     return;
                 }
-                runtime.SimulateSleep(TDuration::MilliSeconds(100));
+                runtime.SimulateSleep(TDuration::Seconds(1));
             }
-            UNIT_FAIL("root domain state has not become StorageSpaceExhausted# " << exhausted);
+            UNIT_FAIL("Unexpected domain state: " << describeRootState().ShortDebugString());
         };
 
         auto upsert = [&](int key) {
             return KqpSimpleExec(runtime, Sprintf("UPSERT INTO `/Root/table` (key, value) VALUES (%d, %d);", key, key));
         };
 
-        auto waitUpsertResult = [&](int key, const TString& expected) {
-            TString result;
+        auto waitUpsertResult = [&](bool quota, bool storage) {
+            const auto expectedStatus = quota || storage ? Ydb::StatusIds::UNAVAILABLE : Ydb::StatusIds::SUCCESS;
+            const auto query = "UPSERT INTO `/Root/table` (key, value) VALUES (3, 3);";
+            auto contains = [](const auto& issues, auto code, TStringBuf message, const auto& self) -> bool {
+                for (const auto& issue : issues) {
+                    if ((issue.issue_code() == static_cast<ui32>(code) && TStringBuf(issue.message()).Contains(message))
+                        || self(issue.issues(), code, message, self)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             for (int i = 0; i < 30; ++i) {
-                result = upsert(key);
-                if (result == expected) {
+                const auto response = AwaitResponse(runtime, KqpSimpleSend(runtime, query));
+                const auto& result = response.operation();
+                const bool quotaIssue = contains(result.issues(), NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
+                    "Database disk space quota exceeded", contains);
+                const bool storageIssue = contains(result.issues(), NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED,
+                    "Database storage space exhausted", contains);
+                if (result.status() == expectedStatus && quotaIssue == quota && storageIssue == storage) {
+                    if (quota || storage) {
+                        UNIT_ASSERT(!result.issues().empty());
+                        const auto primary = quota ? NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED
+                                                   : NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED;
+                        UNIT_ASSERT_VALUES_EQUAL(result.issues(0).issue_code(), static_cast<ui32>(primary));
+                    }
                     return;
                 }
                 runtime.SimulateSleep(TDuration::Seconds(1));
             }
-            UNIT_FAIL("unexpected upsert result# " << result << " expected# " << expected);
+            UNIT_FAIL("Unexpected upsert result for quota=" << quota << ", storage=" << storage);
         };
 
         Cerr << "... Adding storage pool to the root domain" << Endl;
@@ -392,10 +414,23 @@ Y_UNIT_TEST_SUITE(DataShardDiskQuotas) {
         UNIT_ASSERT_VALUES_EQUAL(upsert(1), "<empty>");
         UNIT_ASSERT_VALUES_EQUAL(upsert(2), "<empty>");
 
-        Cerr << "... Reporting storage space exhausted" << Endl;
+        auto setQuota = [&](ui64 quota) {
+            const auto alter = AsyncAlterSubDomain(server, sender, "/", "Root", Sprintf(R"(
+                StoragePools {
+                    Name: "/Root:test"
+                    Kind: "test"
+                }
+                DatabaseQuotas {
+                    data_size_hard_quota: %llu
+                }
+            )", static_cast<unsigned long long>(quota)));
+            WaitTxNotification(server, sender, alter);
+        };
+
+        waitRootState(false, false);
         setExhausted(true);
-        waitRootState(true);
-        waitUpsertResult(3, "ERROR: UNAVAILABLE");
+        waitRootState(false, true);
+        waitUpsertResult(false, true);
 
         Cerr << "... Reading and erasing are still allowed" << Endl;
         UNIT_ASSERT_VALUES_EQUAL(
@@ -407,26 +442,58 @@ Y_UNIT_TEST_SUITE(DataShardDiskQuotas) {
 
         Cerr << "... The state survives schemeshard restart" << Endl;
         RebootTablet(runtime, schemeShardId, sender);
-        waitRootState(true);
+        waitRootState(false, true);
 
-        Cerr << "... The state survives altering the database" << Endl;
-        txId = AsyncAlterSubDomain(server, sender, "/", "Root", R"(
-                StoragePools {
-                    Name: "/Root:test"
-                    Kind: "test"
-                }
-                DatabaseQuotas {
-                    data_size_hard_quota: 1000000000
-                }
-            )");
-        WaitTxNotification(server, sender, txId);
-        waitRootState(true);
-        UNIT_ASSERT_VALUES_EQUAL(upsert(3), "ERROR: UNAVAILABLE");
+        setQuota(1);
+        waitRootState(true, true);
+        waitUpsertResult(true, true);
 
-        Cerr << "... Reporting storage space is available again" << Endl;
-        setExhausted(false);
-        waitRootState(false);
-        waitUpsertResult(3, "<empty>");
+        const ui64 shard = GetTableShards(server, sender, "/Root/table").at(0);
+        TMaybe<ui64> rejectedBySpace;
+        auto statsObserver = runtime.AddObserver<TEvDataShard::TEvPeriodicTableStats>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetDatashardId() == shard && record.HasTableStats()) {
+                rejectedBySpace = record.GetTableStats().GetTxRejectedBySpace();
+            }
+        });
+        runtime.WaitFor("periodic table stats", [&] { return rejectedBySpace.Defined(); }, TDuration::Minutes(2));
+        const ui64 beforeUpload = *rejectedBySpace;
+
+        // Exercise the S3 admission path with both causes set.
+        TS3Download download;
+        download.DataETag = "test";
+        ForwardToTablet(runtime, shard, sender, new TEvDataShard::TEvS3UploadRowsRequest(
+            1, std::make_shared<NKikimrTxDataShard::TEvUploadRowsRequest>(), download));
+        const auto s3Reply = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvS3UploadRowsResponse>(sender);
+        const auto& record = s3Reply->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), static_cast<ui32>(NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED));
+        UNIT_ASSERT_VALUES_EQUAL(record.IssuesSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetIssues(0).issue_code(), static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED));
+        UNIT_ASSERT_VALUES_EQUAL(record.GetIssues(1).issue_code(), static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED));
+        runtime.WaitFor("S3 rejection reported in table stats", [&] { return *rejectedBySpace > beforeUpload; }, TDuration::Minutes(2));
+        UNIT_ASSERT_VALUES_EQUAL(*rejectedBySpace, beforeUpload + 1);
+        statsObserver.Remove();
+
+        {
+            TBlockEvents<TEvTxProxySchemeCache::TEvWatchNotifyUpdated> watches(runtime);
+            RebootTablet(runtime, shard, sender);
+            waitUpsertResult(true, true);
+            watches.Unblock().Stop();
+        }
+
+        if (clearQuotaFirst) {
+            setQuota(1'000'000'000);
+            waitRootState(false, true);
+            waitUpsertResult(false, true);
+            setExhausted(false);
+        } else {
+            setExhausted(false);
+            waitRootState(true, false);
+            waitUpsertResult(true, false);
+            setQuota(1'000'000'000);
+        }
+        waitRootState(false, false);
+        waitUpsertResult(false, false);
     }
 
 } // Y_UNIT_TEST_SUITE(DataShardDiskQuotas)

@@ -109,14 +109,14 @@ message TDiskSpaceUsage {
 }
 
 message TDomainState {
-    optional bool DiskQuotaExceeded = 1; // also set when StorageSpaceExhausted is set
+    optional bool DiskQuotaExceeded = 1; // the database disk quota is exceeded
     optional bool SmallBlobsQuotaExceeded = 2;
     optional bool StorageSpaceExhausted = 3; // storage pools of the database are running out of space (reported by BS_CONTROLLER)
 }
 
 // Disk space quotas exactly as SchemeShard enforces them, together with the usage it compares them against.
 // Lets clients show the quota state without reproducing SchemeShard accounting rules.
-// Whether the quotas are exceeded is reported in TDomainState.DiskQuotaExceeded (which StorageSpaceExhausted sets as well).
+// Whether the quotas are exceeded is reported in TDomainState.DiskQuotaExceeded.
 message TDiskSpaceQuotaUsage {
     enum EMode {
         MODE_UNSPECIFIED = 0;

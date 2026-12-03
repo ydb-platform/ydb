@@ -660,7 +660,7 @@ void InferStatisticsForDqJoinBase(const TExprNode::TPtr& input, TTypeAnnotationC
     resStats->Labels = std::make_shared<TVector<TString>>();
     resStats->Labels->insert(resStats->Labels->begin(), unionOfLabels.begin(), unionOfLabels.end());
 
-    if (auto maybeMapJoin = TMaybeNode<TDqPhyMapJoin>(inputNode.Raw())) {
+    if (TMaybeNode<TDqPhyMapJoin>(inputNode.Raw()) || TMaybeNode<TDqPhyScalarHashJoin>(inputNode.Raw())) {
         resStats->SortingOrderings = leftStats->SortingOrderings;
     }
 

@@ -126,6 +126,7 @@ static TKikimrRunner GetKikimrWithJoinSettings(
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
     appConfig.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(useStreamLookupJoin);
     appConfig.MutableTableServiceConfig()->SetEnableOrderOptimizaionFSM(true);
+    appConfig.MutableTableServiceConfig()->SetUseScalarHashJoinForMap(false);
     appConfig.MutableTableServiceConfig()->SetCompileTimeoutMs(TDuration::Minutes(10).MilliSeconds());
     if (!useCBO) {
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(0);

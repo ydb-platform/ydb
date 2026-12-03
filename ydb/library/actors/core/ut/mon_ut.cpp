@@ -132,6 +132,22 @@ Y_UNIT_TEST_SUITE(ActorSystemMonContracts) {
         UNIT_ASSERT(empty.Html.empty());
     }
 
+    Y_UNIT_TEST(HttpResponseWithNonceUsesEventOwnedHtml) {
+        TEvRemoteHttpInfoRes event(TString(1024, 'x'));
+        event.Nonce = "nonce";
+
+        TCoroutineChunkSerializer serializer;
+        serializer.SetSerializingEvent(&event, true, false);
+        char buffer[2048];
+        const auto chunks = serializer.FeedBuf(buffer, sizeof(buffer));
+        UNIT_ASSERT(serializer.IsComplete());
+        UNIT_ASSERT(serializer.IsSuccessfull());
+        UNIT_ASSERT(!chunks.empty());
+        UNIT_ASSERT(chunks.front().Buf == buffer);
+        UNIT_ASSERT(chunks.back().Buf == event.Html.data());
+        UNIT_ASSERT_VALUES_EQUAL(chunks.back().Size, event.Html.size());
+    }
+
     Y_UNIT_TEST(TruncatedExtendedResponseFallsBackToOriginalBytes) {
         for (size_t size = 1; size <= sizeof(ui32); ++size) {
             const TString raw(size, '\0');

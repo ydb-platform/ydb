@@ -54,6 +54,7 @@ TString TKeyRangePartitionKey::GetBuffer() const {
 }
 
 int TKeyRangePartitionKey::Compare(TConstArrayRef<TCell> bound) const {
+    Y_DEBUG_ABORT_UNLESS(Data);
     return ComparePrefixBorders(Data->KeyTypes,
         Data->Key.GetCells(), PrefixModeLeftBorderInclusive,
         bound, PrefixModeLeftBorderInclusive);

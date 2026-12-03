@@ -118,7 +118,19 @@ std::vector<ui32> TPartitionScaleManager::ReorderSplits() const {
 }
 
 TPartitionScaleManager::TScaleRequest TPartitionScaleManager::BuildScaleRequest(const TActorContext&) {
-    const size_t allowedSplitsCountLimit = BalancerConfig.MaxActivePartitions > BalancerConfig.CurPartitions ? BalancerConfig.MaxActivePartitions - BalancerConfig.CurPartitions : 0;
+    size_t maxActivePartitions = BalancerConfig.MaxActivePartitions;
+    if (MirroredFromSomewhere) {
+        if (MirrorTopicDescription.has_value()) {
+            // The destination must follow the source topology even when the source
+            // partition limit was raised after the destination was created.
+            maxActivePartitions = Max(maxActivePartitions,
+                static_cast<size_t>(MirrorTopicDescription->GetPartitioningSettings().GetMaxActivePartitions()));
+        }
+        // Prescribed splits follow the source topology immediately; they must not
+        // wait for the periodic source description refresh.
+        maxActivePartitions = Max(maxActivePartitions, BalancerConfig.CurPartitions + PartitionsToSplit.size());
+    }
+    const size_t allowedSplitsCountLimit = maxActivePartitions > BalancerConfig.CurPartitions ? maxActivePartitions - BalancerConfig.CurPartitions : 0;
     size_t allowedSplitsCount = allowedSplitsCountLimit;
 
     auto boundsToApply = BuildSetBoundaryRequest(allowedSplitsCount);

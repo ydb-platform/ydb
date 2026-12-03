@@ -285,10 +285,17 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             error = "Topic replication supports row consistency only";
             return false;
         }
-        if (description.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
-            != NYdb::NTopic::EAutoPartitioningStrategy::Disabled)
+
+        // The mirrorer follows source splits, but cannot follow merges yet.
+        const auto strategy = description.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy();
+        if (strategy == NYdb::NTopic::EAutoPartitioningStrategy::ScaleUpAndDown) {
+            error = "Topic replication does not support partition merges yet";
+            return false;
+        }
+        if (strategy == NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp
+            && !AppData()->FeatureFlags.GetEnableMirroredTopicSplitMerge())
         {
-            error = "Topic replication requires fixed partitions";
+            error = "Mirrored topic splits are disabled on the destination";
             return false;
         }
 

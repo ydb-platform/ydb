@@ -2319,6 +2319,34 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         UNIT_ASSERT(!partitioning.at(1).Range->EndKeyPrefix);
     }
 
+    Y_UNIT_TEST(ShouldRejectMergeOfKeyRangeTopicPartitionsWhenStreamHasSchemaChanges) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+        auto stream = GlobalReplicationStream(false, true);
+        stream.MutableStreamDescription()->SetSchemaChanges(true);
+        CreateReplicationStream(runtime, env, txId, 3, stream);
+
+        // when
+        AlterStreamTopic(runtime, txId, [](auto& alter) {
+            auto* merge = alter.AddMerge();
+            merge->SetPartition(0);
+            merge->SetAdjacentPartition(1);
+        }, {{NKikimrScheme::StatusPreconditionFailed,
+            "Partitions of a key range CDC topic with schema changes cannot be merged"}});
+
+        // then
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
+        const auto& partitions = topic.GetPathDescription().GetPersQueueGroup().GetPartitions();
+        UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(CountIf(partitions, [](const auto& partition) {
+            return partition.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active;
+        }), 3);
+    }
+
     Y_UNIT_TEST(ShouldRejectKeyColumnsWhenTableHasKeyRangeStream) {
         // given
         TTestBasicRuntime runtime;

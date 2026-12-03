@@ -3,7 +3,6 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
-#include <ydb/public/sdk/cpp/src/client/topic/common/callback_context.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/threading/future/future.h>
@@ -86,26 +85,6 @@ TContinuationToken WaitForWriteToken(IWriteSession& session) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(WriteSessionConnect) {
-    Y_UNIT_TEST(CleanupWaitsForOutermostCallbackBorrow) {
-        TCallbackContext<int> outer(std::make_shared<int>());
-        TCallbackContext<int> inner(std::make_shared<int>());
-        bool cleanedUp = false;
-        {
-            auto outerBorrow = outer.LockShared();
-            UNIT_ASSERT(outerBorrow);
-            {
-                auto innerBorrow = inner.LockShared();
-                UNIT_ASSERT(innerBorrow);
-                TCallbackContext<int>::AfterCurrentBorrows([&] {
-                    cleanedUp = true;
-                });
-                UNIT_ASSERT(!cleanedUp);
-            }
-            UNIT_ASSERT(!cleanedUp);
-        }
-        UNIT_ASSERT(cleanedUp);
-    }
-
     // After TDriver::Stop the driver scope is cancelled. DirectWriteToPartition
     // (false) makes reconnect call Connect() with a still-live ClientContext.
     // Connect must AbortImpl instead of creating children of that context.

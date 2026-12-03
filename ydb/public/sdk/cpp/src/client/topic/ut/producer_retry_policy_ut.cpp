@@ -1,5 +1,6 @@
 #include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
 #include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/producer.h>
 #include <ydb/public/sdk/cpp/src/client/topic/ut/ut_utils/topic_sdk_test_setup.h>
 
@@ -39,7 +40,7 @@ namespace {
 
 constexpr auto Timeout = TDuration::Seconds(15);
 
-class TOverloadedWriteService final : public Ydb::Topic::V1::TopicService::Service {
+class TOverloadedWriteService : public Ydb::Topic::V1::TopicService::Service {
     using TClientMessage = Ydb::Topic::StreamWriteMessage::FromClient;
     using TServerMessage = Ydb::Topic::StreamWriteMessage::FromServer;
 
@@ -79,6 +80,22 @@ public:
     std::atomic<size_t> WriteAttempts{0};
 };
 
+class TFailingDescribePartitionService final : public TOverloadedWriteService {
+public:
+    grpc::Status DescribePartition(grpc::ServerContext*, const Ydb::Topic::DescribePartitionRequest*,
+                                   Ydb::Topic::DescribePartitionResponse* response) override {
+        if (!AllowFailure.GetFuture().Wait(Timeout)) {
+            return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "Test did not release DescribePartition");
+        }
+        auto* operation = response->mutable_operation();
+        operation->set_ready(true);
+        operation->set_status(Ydb::StatusIds::BAD_REQUEST);
+        return grpc::Status::OK;
+    }
+
+    NThreading::TPromise<void> AllowFailure = NThreading::NewPromise<void>();
+};
+
 void WriteAndFlush(IProducer& producer) {
     UNIT_ASSERT(producer.Write(TWriteMessage("message")).IsQueued());
     auto flush = producer.Flush();
@@ -97,6 +114,50 @@ std::shared_ptr<IProducer> StartProducer(const NTests::TTopicSdkTestSetup& setup
 } // namespace
 
 Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
+    Y_UNIT_TEST(ReleasesLastProducerOwnerOnDescribePartitionError) {
+        TFailingDescribePartitionService service;
+        const auto port = NTesting::GetFreePort();
+        const std::string endpoint = "localhost:" + std::to_string(static_cast<ui16>(port));
+        auto server = grpc::ServerBuilder()
+                          .AddListeningPort(TString(endpoint), grpc::InsecureServerCredentials())
+                          .RegisterService(&service)
+                          .BuildAndStart();
+        UNIT_ASSERT(server);
+        Y_DEFER {
+            server->Shutdown(std::chrono::system_clock::now());
+            server->Wait();
+        };
+
+        TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Off));
+        TTopicClient client(driver);
+        auto owner = std::make_shared<std::shared_ptr<IProducer>>();
+        auto closed = NThreading::NewPromise<EStatus>();
+        auto destroyed = NThreading::NewPromise<void>();
+        {
+            auto lifetime = std::shared_ptr<void>(nullptr, [destroyed](void*) mutable { destroyed.TrySetValue(); });
+            TProducerSettings settings;
+            settings.Path("topic").ProducerIdPrefix("describe-error").Codec(ECodec::RAW);
+            settings.RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
+            settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
+            settings.EventHandlers_.SessionClosedHandler(
+                [owner = std::weak_ptr(owner), closed, lifetime](const TSessionClosedEvent& event) mutable {
+                    Y_UNUSED(lifetime);
+                    if (auto slot = owner.lock()) {
+                        slot->reset();
+                    }
+                    closed.TrySetValue(event.GetStatus());
+                });
+            *owner = client.CreateProducer(settings);
+        }
+
+        UNIT_ASSERT((*owner)->Write(TWriteMessage("message")).IsQueued());
+        service.AllowFailure.SetValue();
+        auto status = closed.GetFuture();
+        UNIT_ASSERT_C(status.Wait(Timeout), "Producer did not report the partition error");
+        UNIT_ASSERT_VALUES_EQUAL(status.GetValue(), EStatus::BAD_REQUEST);
+        UNIT_ASSERT_C(destroyed.GetFuture().Wait(Timeout), "Producer did not release its handlers");
+    }
+
     Y_UNIT_TEST(RetriesTemporaryOverload) {
         NTests::TTopicSdkTestSetup setup(TEST_CASE_NAME);
         TProducerSettings settings;

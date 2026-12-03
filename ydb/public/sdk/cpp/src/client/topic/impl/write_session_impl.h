@@ -82,19 +82,21 @@ public:
         return result;
     }
 
-    void Close(const TSessionClosedEvent& event) {
-        TWaiter waiter;
-        {
-            std::lock_guard guard(Mutex);
-            CloseEvent = event;
-            Closed = true;
-            waiter = TWaiter(Waiter.ExtractPromise(), this);
-        }
+    TWaiter PrepareClose(const TSessionClosedEvent& event) {
+        std::lock_guard guard(Mutex);
+        CloseEvent = event;
+        Closed = true;
+        return TWaiter(Waiter.ExtractPromise(), this);
+    }
 
+    void NotifyClosed(const TSessionClosedEvent& event, TWaiter waiter) {
         TEventInfo info(event);
         ApplyHandler(info);
-
         waiter.Signal();
+    }
+
+    void Close(const TSessionClosedEvent& event) {
+        NotifyClosed(event, PrepareClose(event));
     }
 
 private:
@@ -370,7 +372,13 @@ private:
         ui64 UnackedCount = 0;
     };
 
-    THandleResult OnErrorImpl(NYdb::TPlainStatus&& status); // true - should Start(), false - should Close(), empty - no action
+    struct TCloseNotification {
+        TSessionClosedEvent Event;
+        TWaiter Waiter;
+        NThreading::TPromise<uint64_t> InitSeqNo;
+    };
+
+    THandleResult OnErrorImpl(NYdb::TPlainStatus&& status, std::optional<TCloseNotification>* notification = nullptr);
 
 public:
     TWriteSessionImpl(const TWriteSessionSettings& settings,
@@ -473,7 +481,7 @@ private:
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void AbortImpl();
-    void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
+    void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues, std::optional<TCloseNotification>* notification = nullptr);
     void CloseImpl(EStatus statusCode, const std::string& message);
     void CloseImpl(TPlainStatus&& status);
 
@@ -487,7 +495,9 @@ private:
     void UpdateTimedCountersImpl();
 
     void ConnectToPreferredPartitionLocation(const TDuration& delay);
-    void OnDescribePartition(const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto, const NYdbGrpc::IQueueClientContextPtr& describePartitionContext);
+    void OnDescribePartition(const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto,
+                             const NYdbGrpc::IQueueClientContextPtr& describePartitionContext,
+                             std::optional<TCloseNotification>& notification);
 
     std::optional<TEndpointKey> GetPreferredEndpointImpl(ui32 partitionId, uint64_t partitionNodeId);
 

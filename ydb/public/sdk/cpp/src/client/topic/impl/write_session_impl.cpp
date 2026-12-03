@@ -415,8 +415,20 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
             response->operation().result().UnpackTo(&result);
 
         TStatus st = status.Status == EStatus::SUCCESS ? MakeErrorFromProto(response->operation()) : std::move(status);
+        std::optional<TCloseNotification> notification;
+        std::shared_ptr<TWriteSessionImpl> session;
         if (auto self = cbContext->LockShared()) {
-            self->OnDescribePartition(st, result, context);
+            self->OnDescribePartition(st, result, context, notification);
+            if (notification) {
+                session = cbContext->TryGet();
+            }
+        }
+        // Keep the queue's settings alive, but let subscribers close the session without the borrow.
+        if (notification) {
+            session->EventsQueue->NotifyClosed(notification->Event, std::move(notification->Waiter));
+            if (notification->InitSeqNo.Initialized()) {
+                notification->InitSeqNo.SetException("session closed");
+            }
         }
     };
 
@@ -437,11 +449,12 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
     Connections->ScheduleDelayedTask(std::move(callback), TDeadline::SafeDurationCast(delay));
 }
 
-void TWriteSessionImpl::OnDescribePartition(const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto, const NYdbGrpc::IQueueClientContextPtr& describePartitionContext)
-{
-    THandleResult handleResult;
-
+void TWriteSessionImpl::OnDescribePartition(const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto,
+                                           const NYdbGrpc::IQueueClientContextPtr& describePartitionContext,
+                                           std::optional<TCloseNotification>& notification) {
     const Ydb::Topic::DescribeTopicResult_PartitionInfo& partition = proto.partition();
+    THandleResult handleResult;
+    std::optional<TEndpointKey> preferredEndpoint;
 
     with_lock(Lock) {
         LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Got PartitionLocation response. Status " << status.GetStatus() << ", proto:\n" << proto.DebugString());
@@ -457,58 +470,45 @@ void TWriteSessionImpl::OnDescribePartition(const TStatus& status, const Ydb::To
             TRACE_KV("active", partition.active()),
             TRACE_KV("pl_node_id", partition.partition_location().node_id()),
             TRACE_KV("pl_generation", partition.partition_location().generation()));
-    }
-
-    if (!status.IsSuccess()) {
-        with_lock(Lock) {
+        std::optional<TPlainStatus> error;
+        if (!status.IsSuccess()) {
             if (status.GetStatus() == EStatus::CLIENT_CALL_UNIMPLEMENTED) {
                 Settings.DirectWriteToPartition_ = false;
-                handleResult = OnErrorImpl({
-                    EStatus::UNAVAILABLE,
-                    MakeIssueWithSubIssues("The server does not support direct write, fallback to in-direct write", status.GetIssues())
-                });
+                error.emplace(EStatus::UNAVAILABLE,
+                    MakeIssueWithSubIssues("The server does not support direct write, fallback to in-direct write", status.GetIssues()));
             } else {
-                handleResult = OnErrorImpl({status.GetStatus(), MakeIssueWithSubIssues("Failed to get partition location", status.GetIssues())});
+                error.emplace(status.GetStatus(), MakeIssueWithSubIssues("Failed to get partition location", status.GetIssues()));
+            }
+        } else if ((Settings.PartitionId_ && partition.partition_id() != *Settings.PartitionId_) ||
+                   !partition.has_partition_location() || partition.partition_location().node_id() == 0 ||
+                   partition.partition_location().generation() == 0) {
+            error.emplace(EStatus::INTERNAL_ERROR, "Wrong partition location");
+        } else {
+            preferredEndpoint = GetPreferredEndpointImpl(partition.partition_id(), partition.partition_location().node_id());
+            if (preferredEndpoint) {
+                PreferredPartitionLocation = {*preferredEndpoint, partition.partition_location().generation()};
+            } else {
+                error.emplace(EStatus::UNAVAILABLE, "Partition preferred endpoint is not found");
             }
         }
-        ProcessHandleResult(handleResult);
-        return;
-    }
-
-    if (partition.partition_id() != Settings.PartitionId_ && Settings.PartitionId_.has_value() ||
-        !partition.has_partition_location() || partition.partition_location().node_id() == 0 || partition.partition_location().generation() == 0) {
-        {
-            std::lock_guard guard(Lock);
-            handleResult = OnErrorImpl({EStatus::INTERNAL_ERROR, "Wrong partition location"});
+        if (error) {
+            handleResult = OnErrorImpl(std::move(*error), &notification);
+            if (handleResult.DoSetSeqNo) {
+                notification->InitSeqNo = InitSeqNoPromise;
+                handleResult.DoSetSeqNo = false;
+            }
         }
+    }
+
+    if (!preferredEndpoint) {
         ProcessHandleResult(handleResult);
         return;
-    }
-
-    std::optional<TEndpointKey> preferredEndpoint;
-    {
-        std::lock_guard guard(Lock);
-        preferredEndpoint = GetPreferredEndpointImpl(partition.partition_id(), partition.partition_location().node_id());
-    }
-
-    if (!preferredEndpoint.has_value()) {
-        {
-            std::lock_guard guard(Lock);
-            handleResult = OnErrorImpl({EStatus::UNAVAILABLE, "Partition preferred endpoint is not found"});
-        }
-        ProcessHandleResult(handleResult);
-        return;
-    }
-
-    {
-        std::lock_guard guard(Lock);
-        PreferredPartitionLocation = {*preferredEndpoint, partition.partition_location().generation()};
     }
 
     TRACE_LAZY(DbDriverState->Log, "PreferredPartitionLocation",
-        TRACE_KV("Endpoint", PreferredPartitionLocation.Endpoint.Endpoint),
-        TRACE_KV("NodeId", PreferredPartitionLocation.Endpoint.NodeId),
-        TRACE_KV("Generation", PreferredPartitionLocation.Generation));
+        TRACE_KV("Endpoint", preferredEndpoint->Endpoint),
+        TRACE_KV("NodeId", preferredEndpoint->NodeId),
+        TRACE_KV("Generation", partition.partition_location().generation()));
 
     Connect(TDuration::Zero());
 }
@@ -900,13 +900,13 @@ void TWriteSessionImpl::WriteEncoded(TContinuationToken&& token, TWriteMessage&&
     WriteInternal(std::move(token), std::move(message));
 }
 
-TWriteSessionImpl::THandleResult TWriteSessionImpl::OnErrorImpl(NYdb::TPlainStatus&& status) {
+TWriteSessionImpl::THandleResult TWriteSessionImpl::OnErrorImpl(NYdb::TPlainStatus&& status, std::optional<TCloseNotification>* notification) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     (*Counters->Errors)++;
     auto result = RestartImpl(status);
     if (result.DoStop) {
-        CloseImpl(status.Status, std::move(status.Issues));
+        CloseImpl(status.Status, std::move(status.Issues), notification);
     }
     return result;
 }
@@ -2211,7 +2211,10 @@ bool TWriteSessionImpl::Close(TDuration closeTimeout) {
     }
     {
         std::lock_guard guard(Lock);
-        ready = (OriginalMessagesToSend.empty() && SentOriginalMessages.empty()) && !Aborting.load();
+        if (Aborting.load()) {
+            return false;
+        }
+        ready = OriginalMessagesToSend.empty() && SentOriginalMessages.empty();
         CloseImpl(EStatus::SUCCESS, NYdb::NIssue::TIssues{});
         needSetSeqNoValue = !InitSeqNoSetDone && (InitSeqNoSetDone = true);
         if (ready) {
@@ -2358,11 +2361,17 @@ void TWriteSessionImpl::CancelDeferredPublications()
     }
 }
 
-void TWriteSessionImpl::CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues) {
+void TWriteSessionImpl::CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues, std::optional<TCloseNotification>* notification) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
-    EventsQueue->Close(TSessionClosedEvent(statusCode, std::move(issues)));
+    TSessionClosedEvent event(statusCode, std::move(issues));
+    if (notification) {
+        auto waiter = EventsQueue->PrepareClose(event);
+        notification->emplace(TCloseNotification{std::move(event), std::move(waiter), {}});
+    } else {
+        EventsQueue->Close(event);
+    }
     AbortImpl();
 }
 

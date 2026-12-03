@@ -4,15 +4,11 @@
 #include <util/system/guard.h>
 #include <util/system/spinlock.h>
 
-#include <cstddef>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
-#include <utility>
-#include <vector>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -60,7 +56,6 @@ public:
             }
 
             Ptr = parent.GuardedObjectPtr.get();
-            ++BorrowDepth;
         }
 
         ~TBorrowed() {
@@ -79,11 +74,6 @@ public:
 
             if (releaseLock) {
                 Mutex->unlock_shared();
-            }
-            if (--BorrowDepth == 0) {
-                for (auto& action : std::exchange(DeferredActions, {})) {
-                    action();
-                }
             }
         }
 
@@ -119,14 +109,6 @@ public:
         return TBorrowed(*this);
     }
 
-    static void AfterCurrentBorrows(std::function<void()> action) {
-        if (BorrowDepth == 0) {
-            action();
-        } else {
-            DeferredActions.push_back(std::move(action));
-        }
-    }
-
 // TODO change section below to private after removing pqv1 read session implementation
 // (relation of 1 owner : n impls)
 public:
@@ -144,9 +126,6 @@ public:
     }
 
 private:
-
-    inline static thread_local std::size_t BorrowDepth = 0;
-    inline static thread_local std::vector<std::function<void()>> DeferredActions;
 
     TMutexPtr Mutex;
     std::shared_ptr<TGuardedObject> GuardedObjectPtr;

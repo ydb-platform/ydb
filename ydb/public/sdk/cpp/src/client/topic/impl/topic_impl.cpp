@@ -90,12 +90,9 @@ std::shared_ptr<IProducer> TTopicClient::TImpl::CreateProducer(const TProducerSe
         }
     }
 
-    return std::shared_ptr<TProducer>(
-        new TProducer(alteredSettings, shared_from_this(), Connections_, DbDriverState_),
-        [](TProducer* producer) {
-            // A write-session callback can drop the last owner while holding the session locks.
-            TCallbackContext<TWriteSessionImpl>::AfterCurrentBorrows([producer] { delete producer; });
-        });
+    return std::make_shared<TProducer>(
+        alteredSettings, shared_from_this(), Connections_, DbDriverState_
+    );
 }
 
 std::shared_ptr<TTopicClient::TImpl::IReadSessionConnectionProcessorFactory> TTopicClient::TImpl::CreateReadSessionConnectionProcessorFactory() {

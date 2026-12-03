@@ -1,210 +1,93 @@
 #include "reader_buffer_metrics.h"
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
-#include <ydb/public/sdk/cpp/src/client/impl/observability/shared_observable_gauge_registry.h>
 
 #include <algorithm>
+#include <utility>
 
 namespace NYdb::inline Dev::NTopic {
 
 namespace NObs = NObservability;
 
-TLocalBufferLease::TLocalBufferLease(
-    std::shared_ptr<TLocalBufferLedger> ledger, TReadReceipt receivedAt, std::uint64_t count) noexcept
-    : Ledger_(std::move(ledger))
-    , ReceivedAt_(receivedAt)
-    , Count_(count)
-{
-}
-
-TLocalBufferLease::TLocalBufferLease(TLocalBufferLease&& other) noexcept
-    : Ledger_(std::move(other.Ledger_))
-    , ReceivedAt_(other.ReceivedAt_)
-    , Count_(std::exchange(other.Count_, 0))
-{
-}
-
-TLocalBufferLease& TLocalBufferLease::operator=(TLocalBufferLease&& other) noexcept {
-    if (this != &other) {
-        Resize(0);
-        Ledger_ = std::move(other.Ledger_);
-        ReceivedAt_ = other.ReceivedAt_;
-        Count_ = std::exchange(other.Count_, 0);
-    }
-    return *this;
-}
-
-TLocalBufferLease::~TLocalBufferLease() {
-    Resize(0);
-}
-
-TLocalBufferLease TLocalBufferLease::Split(std::uint64_t count) noexcept {
-    count = std::min(count, Count_);
-    Count_ -= count;
-    return TLocalBufferLease(Ledger_, ReceivedAt_, count);
-}
-
-void TLocalBufferLease::Resize(std::uint64_t count) noexcept {
-    if (Count_ && Count_ != count) {
-        Ledger_->Resize(ReceivedAt_, Count_, count);
-        Count_ = count;
-    }
-}
-
-TLocalBufferLease TLocalBufferLedger::Acquire(std::uint64_t count, TReadReceipt receivedAt) noexcept {
-    if (count) {
-        try {
-            auto self = shared_from_this();
-            std::lock_guard guard(Lock_);
-            Entries_[receivedAt] += static_cast<std::int64_t>(count);
-            Count_ += static_cast<std::int64_t>(count);
-            return TLocalBufferLease(std::move(self), receivedAt, count);
-        } catch (...) {
-        }
-    }
-    return {};
-}
-
-void TLocalBufferLedger::Resize(TReadReceipt receivedAt, std::uint64_t from, std::uint64_t to) noexcept {
-    std::lock_guard guard(Lock_);
-    const auto it = Entries_.find(receivedAt);
-    const auto delta = static_cast<std::int64_t>(to) - static_cast<std::int64_t>(from);
-    Count_ += delta;
-    it->second += delta;
-    if (!it->second) {
-        Entries_.erase(it);
-    }
-}
-
-std::int64_t TLocalBufferLedger::Publish() noexcept {
-    std::lock_guard guard(Lock_);
-    PublishedOldest_ = Entries_.empty() ? TReadReceipt::max() : Entries_.begin()->first;
-    return Count_;
-}
-
-TReadReceipt TLocalBufferLedger::PublishedOldest() const noexcept {
-    std::lock_guard guard(Lock_);
-    return PublishedOldest_;
-}
-
-void TDirectReadBuffer::Put(std::uint64_t partition, std::int64_t readId, TLocalBufferLease lease) noexcept {
-    try {
-        std::lock_guard guard(Lock_);
-        Pending_.try_emplace({partition, readId}, std::move(lease));
-    } catch (...) {
-    }
-}
-
-TLocalBufferLease TDirectReadBuffer::Take(std::uint64_t partition, std::int64_t readId) noexcept {
-    std::lock_guard guard(Lock_);
-    auto node = Pending_.extract({partition, readId});
-    return node.empty() ? TLocalBufferLease{} : std::move(node.mapped());
-}
-
-class TLocalBufferAgeSeries {
-    struct TSnapshot {
-        std::mutex Lock;
-        std::vector<std::weak_ptr<TLocalBufferLedger>> Ledgers;
-
-        std::optional<double> Observe() {
-            auto oldest = TReadReceipt::max();
-            std::lock_guard guard(Lock);
-            bool active = false;
-            for (const auto& entry : Ledgers) {
-                if (auto ledger = entry.lock()) {
-                    active = true;
-                    oldest = std::min(oldest, ledger->PublishedOldest());
-                }
-            }
-            if (!active) {
-                return std::nullopt;
-            }
-            return oldest == TReadReceipt::max() ? 0.0
-                : std::chrono::duration<double>(std::chrono::steady_clock::now() - oldest).count();
-        }
-    };
-
-public:
-    static std::shared_ptr<TLocalBufferAgeSeries> Attach(
-        const std::shared_ptr<NMetrics::IMetricRegistry>& registry, const NMetrics::TLabels& labels,
-        const std::shared_ptr<TLocalBufferLedger>& ledger)
-    {
-        auto sharedRegistry = NMetrics::ResolveSharedObservableGaugeRegistry(registry);
-        auto* observable = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(sharedRegistry.get());
-        if (!observable) {
-            return {};
-        }
-
-        using TKey = std::pair<const NMetrics::IMetricRegistry*, NMetrics::TLabels>;
-        static std::mutex cacheLock;
-        static std::map<TKey, std::weak_ptr<TLocalBufferAgeSeries>> cache;
-        std::shared_ptr<TLocalBufferAgeSeries> series;
-        {
-            std::lock_guard guard(cacheLock);
-            std::erase_if(cache, [](const auto& entry) { return entry.second.expired(); });
-            auto& slot = cache[{sharedRegistry.get(), labels}];
-            series = slot.lock();
-            if (!series) {
-                series = std::make_shared<TLocalBufferAgeSeries>();
-                series->Registry_ = std::move(sharedRegistry);
-                slot = series;
-            }
-        }
-        {
-            std::lock_guard guard(series->Snapshot_->Lock);
-            auto& ledgers = series->Snapshot_->Ledgers;
-            std::erase_if(ledgers, [](const auto& entry) { return entry.expired(); });
-            ledgers.emplace_back(ledger);
-        }
-        if (!series->Registering_.test_and_set()) {
-            series->Registration_ = observable->ObservableGauge(
-                std::string(NObs::MetricName::kTopicReaderLocalBufferMessageAgeMax),
-                [weak = std::weak_ptr(series->Snapshot_)]() -> std::optional<double> {
-                    const auto snapshot = weak.lock();
-                    return snapshot ? snapshot->Observe() : std::nullopt;
-                },
-                labels, std::string(NObs::MetricDescription::kTopicReaderLocalBufferMessageAgeMax),
-                std::string(NObs::MetricUnit::kSeconds));
-        }
-        return series;
-    }
-
-    void Detach(const std::shared_ptr<TLocalBufferLedger>& ledger) noexcept {
-        std::lock_guard guard(Snapshot_->Lock);
-        std::erase_if(Snapshot_->Ledgers, [&](const auto& entry) {
-            const auto existing = entry.lock();
-            return !existing || existing == ledger;
-        });
-    }
-
-private:
-    std::shared_ptr<NMetrics::IMetricRegistry> Registry_;
-    std::shared_ptr<TSnapshot> Snapshot_ = std::make_shared<TSnapshot>();
-    std::atomic_flag Registering_{};
-    std::shared_ptr<NMetrics::IObservableGauge> Registration_;
-};
-
 TReaderBufferMetrics::TReaderBufferMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
     : Registry_(std::move(registry))
     , Labels_(std::move(labels))
 {
-    Labels_.erase(std::string(NObs::MetricLabel::kEndpoint));
 }
 
 TReaderBufferMetrics::~TReaderBufferMetrics() {
-    if (AgeSeries_) {
-        AgeSeries_->Detach(Ledger_);
+    // Balance signed Add()s before the reader name can be reused.
+    ClearPartitions();
+    Credit_ = 0;
+    if (Registered_) {
+        Publish();
     }
 }
 
+void TReaderBufferMetrics::Receive(std::uint64_t partition, std::uint64_t firstOffset, std::uint64_t endOffset,
+    std::uint64_t count, TClock::time_point receivedAt) noexcept
+{
+    if (count) {
+        try {
+            std::lock_guard guard(Lock_);
+            Pending_[partition].push_back({firstOffset, endOffset, count, receivedAt});
+            Count_ += count;
+        } catch (...) {
+        }
+    }
+}
+
+void TReaderBufferMetrics::Deliver(std::uint64_t partition, std::uint64_t offset, std::uint64_t count) noexcept {
+    std::lock_guard guard(Lock_);
+    const auto it = Pending_.find(partition);
+    if (it == Pending_.end()) {
+        return;
+    }
+    auto& receipts = it->second;
+    // Concurrent handlers may report a later event first. Only consume from the
+    // response that contains this message, never from an older undelivered one.
+    // Replication service messages have a dummy zero offset and do not advance
+    // the read position. Consume those (and ordinary offset zero) in FIFO order.
+    auto receipt = offset == 0 ? receipts.begin() : std::upper_bound(receipts.begin(), receipts.end(), offset,
+        [](std::uint64_t start, const TReceipt& entry) { return start < entry.EndOffset; });
+    if (receipt == receipts.end() || (offset && offset < receipt->FirstOffset)) {
+        return;
+    }
+    const auto delivered = std::min(count, receipt->Remaining);
+    Count_ -= delivered;
+    receipt->Remaining -= delivered;
+    while (!receipts.empty() && !receipts.front().Remaining) {
+        receipts.pop_front();
+    }
+    if (receipts.empty()) {
+        Pending_.erase(it);
+    }
+}
+
+void TReaderBufferMetrics::RemovePartition(std::uint64_t partition) noexcept {
+    std::lock_guard guard(Lock_);
+    if (auto node = Pending_.extract(partition)) {
+        for (const auto& receipt : node.mapped()) {
+            Count_ -= receipt.Remaining;
+        }
+    }
+}
+
+void TReaderBufferMetrics::ClearPartitions() noexcept {
+    std::lock_guard guard(Lock_);
+    Pending_.clear();
+    Count_ = 0;
+    Oldest_->store(TClock::time_point::max());
+}
+
 void TReaderBufferMetrics::StartCreditStream(size_t generation) noexcept {
-    std::lock_guard guard(CreditLock_);
+    std::lock_guard guard(Lock_);
     Generation_ = generation;
     Credit_ = 0;
 }
 
 void TReaderBufferMetrics::FinishCreditStream(size_t generation) noexcept {
-    std::lock_guard guard(CreditLock_);
+    std::lock_guard guard(Lock_);
     if (Generation_ == generation) {
         Generation_.reset();
         Credit_ = 0;
@@ -212,54 +95,91 @@ void TReaderBufferMetrics::FinishCreditStream(size_t generation) noexcept {
 }
 
 void TReaderBufferMetrics::AdjustCredit(size_t generation, std::int64_t delta) noexcept {
-    std::lock_guard guard(CreditLock_);
+    std::lock_guard guard(Lock_);
     if (Generation_ == generation) {
         Credit_ += delta;
     }
 }
 
-void TReaderBufferMetrics::Flush(bool allowGaugeRegistryCalls) noexcept {
-    if (Flushing_.test_and_set(std::memory_order_acquire)) {
-        return;
-    }
-    if (allowGaugeRegistryCalls && !Registered_) {
-        const auto makeGauge = [&](auto name, auto description, auto unit) {
-            try {
-                return Registry_->Gauge(std::string(name), Labels_, std::string(description), std::string(unit));
-            } catch (...) {
-                return std::shared_ptr<NMetrics::IGauge>{};
-            }
-        };
-        CountGauge_ = makeGauge(NObs::MetricName::kTopicReaderLocalBufferMessages,
-            NObs::MetricDescription::kTopicReaderLocalBufferMessages, NObs::MetricUnit::kMessage);
-        CreditGauge_ = makeGauge(NObs::MetricName::kTopicReaderCreditBalanceBytes,
-            NObs::MetricDescription::kTopicReaderCreditBalanceBytes, NObs::MetricUnit::kBytes);
+void TReaderBufferMetrics::RegisterGauges() noexcept {
+    const auto makeGauge = [&](auto name, auto description, auto unit) {
         try {
-            AgeSeries_ = TLocalBufferAgeSeries::Attach(Registry_, Labels_, Ledger_);
+            return Registry_->Gauge(std::string(name), Labels_, std::string(description), std::string(unit));
+        } catch (...) {
+            return std::shared_ptr<NMetrics::IGauge>{};
+        }
+    };
+    CountGauge_ = makeGauge(NObs::MetricName::kTopicReaderLocalBufferMessages,
+        NObs::MetricDescription::kTopicReaderLocalBufferMessages, NObs::MetricUnit::kMessage);
+    CreditGauge_ = makeGauge(NObs::MetricName::kTopicReaderCreditBalanceBytes,
+        NObs::MetricDescription::kTopicReaderCreditBalanceBytes, NObs::MetricUnit::kBytes);
+    if (auto* registry = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry_.get())) {
+        try {
+            AgeGauge_ = registry->ObservableGauge(std::string(NObs::MetricName::kTopicReaderLocalBufferMessageAgeMax),
+                [weak = std::weak_ptr(Oldest_)]() -> std::optional<double> {
+                    const auto snapshot = weak.lock();
+                    if (!snapshot) {
+                        return std::nullopt;
+                    }
+                    const auto oldest = snapshot->load();
+                    return oldest == TClock::time_point::max() ? 0.0
+                        : std::chrono::duration<double>(TClock::now() - oldest).count();
+                }, Labels_, std::string(NObs::MetricDescription::kTopicReaderLocalBufferMessageAgeMax),
+                std::string(NObs::MetricUnit::kSeconds));
         } catch (...) {
         }
-        Registered_ = true;
     }
-    if (Registered_) {
-        const auto count = Ledger_->Publish();
-        std::int64_t credit;
-        {
-            std::lock_guard guard(CreditLock_);
-            credit = Credit_;
-        }
-        const auto publish = [](const auto& gauge, std::int64_t value, std::int64_t& published) {
-            if (gauge && value != published) {
-                try {
-                    gauge->Add(static_cast<double>(value - published));
-                    published = value;
-                } catch (...) {
-                }
+    Registered_ = true;
+}
+
+void TReaderBufferMetrics::Publish() noexcept {
+    std::int64_t count, credit;
+    {
+        std::lock_guard guard(Lock_);
+        count = Count_;
+        credit = Credit_;
+        auto oldest = TClock::time_point::max();
+        for (const auto& [_, receipts] : Pending_) {
+            if (!receipts.empty()) {
+                oldest = std::min(oldest, receipts.front().ReceivedAt);
             }
-        };
-        publish(CreditGauge_, credit, PublishedCredit_);
-        publish(CountGauge_, count, PublishedCount_);
+        }
+        Oldest_->store(oldest);
     }
-    Flushing_.clear(std::memory_order_release);
+    const auto publish = [](const auto& gauge, std::int64_t value, std::int64_t& published) {
+        if (gauge && value != published) {
+            try {
+                gauge->Add(static_cast<double>(value - published));
+                published = value;
+            } catch (...) {
+            }
+        }
+    };
+    publish(CreditGauge_, credit, PublishedCredit_);
+    publish(CountGauge_, count, PublishedCount_);
+}
+
+void TReaderBufferMetrics::Flush(bool allowGaugeRegistryCalls) noexcept {
+    std::unique_lock lock(FlushLock_);
+    RegistrationRequested_ |= allowGaugeRegistryCalls;
+    if (Flushing_) {
+        FlushRequested_ = true;
+        return;
+    }
+    Flushing_ = true;
+    do {
+        const bool registerGauges = std::exchange(RegistrationRequested_, false) && !Registered_;
+        FlushRequested_ = false;
+        lock.unlock(); // registry callbacks can reenter Flush
+        if (registerGauges) {
+            RegisterGauges();
+        }
+        if (Registered_) {
+            Publish();
+        }
+        lock.lock();
+    } while (FlushRequested_);
+    Flushing_ = false;
 }
 
 } // namespace NYdb::NTopic

@@ -45,6 +45,9 @@ public:
 
         ~TTopic();
         void Flush(bool allowGaugeRegistryCalls = false, bool flushReaderBuffer = false);
+        void OnMessagesReceived(std::uint64_t incarnationId, std::uint64_t firstOffset, std::uint64_t endOffset,
+            std::uint64_t count, std::uint64_t skipped) noexcept;
+        void OnMessagesDelivered(const TReadSessionEvent::TDataReceivedEvent& event);
         void StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset,
             std::optional<std::uint64_t> replaced = std::nullopt) noexcept;
         void RemovePartitionAssignment(std::uint64_t incarnationId) noexcept;

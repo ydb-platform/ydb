@@ -28,6 +28,36 @@ TReaderMetrics::TTopic::TTopic(
 {
 }
 
+void TReaderMetrics::TTopic::OnMessagesReceived(std::uint64_t incarnationId, std::uint64_t firstOffset,
+    std::uint64_t endOffset, std::uint64_t count, std::uint64_t skipped) noexcept
+{
+    ReceivedMessages.Add(count);
+    if (auto buffer = Buffer.lock()) {
+        buffer->Receive(incarnationId, firstOffset, endOffset, count - skipped);
+    }
+}
+
+void TReaderMetrics::TTopic::OnMessagesDelivered(const TReadSessionEvent::TDataReceivedEvent& event) {
+    const auto buffer = Buffer.lock();
+    const auto partition = event.GetPartitionSession()->GetPartitionSessionId();
+    const auto deliver = [&](const auto& messages) {
+        std::uint64_t count = 0;
+        for (const auto& message : messages) {
+            const auto logicalCount = message.GetLogicalMessageCount();
+            count += logicalCount;
+            if (buffer) {
+                buffer->Deliver(partition, message.GetOffset(), logicalCount);
+            }
+        }
+        DeliveredMessages.Add(count);
+    };
+    if (event.HasCompressedMessages()) {
+        deliver(event.GetCompressedMessages());
+    } else {
+        deliver(event.GetMessages());
+    }
+}
+
 void TReaderMetrics::TTopic::Flush(bool allowGaugeRegistryCalls, bool flushReaderBuffer) {
     if (flushReaderBuffer) {
         if (auto buffer = Buffer.lock()) {
@@ -224,6 +254,9 @@ void TReaderMetrics::TTopic::RemovePartitionAssignment(std::uint64_t incarnation
 }
 
 void TReaderMetrics::TTopic::RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept {
+    if (auto buffer = Buffer.lock()) {
+        buffer->RemovePartition(incarnationId);
+    }
     if (auto it = PartitionOffsets.find(incarnationId); it != PartitionOffsets.end()) {
         PartitionLags.erase(PartitionLags.find(it->second.Lag()));
         PartitionOffsets.erase(it);
@@ -231,6 +264,7 @@ void TReaderMetrics::TTopic::RemovePartitionAssignmentLocked(std::uint64_t incar
 }
 
 void TReaderMetrics::ResetPartitionAssignments() noexcept {
+    Buffer->ClearPartitions();
     auto epoch = AssignmentsEpoch->load(std::memory_order_relaxed);
     while (epoch != TerminalEpoch &&
         !AssignmentsEpoch->compare_exchange_weak(epoch, epoch + 1, std::memory_order_release, std::memory_order_relaxed))
@@ -239,6 +273,7 @@ void TReaderMetrics::ResetPartitionAssignments() noexcept {
 }
 
 void TReaderMetrics::MarkPartitionAssignmentsTerminal() noexcept {
+    Buffer->ClearPartitions();
     AssignmentsEpoch->store(TerminalEpoch, std::memory_order_release);
 }
 

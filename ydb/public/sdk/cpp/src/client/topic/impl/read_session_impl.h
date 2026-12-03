@@ -139,12 +139,6 @@ class TUserRetrievedEventsInfoAccumulator {
 public:
     void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1);
     void OnUserRetrievedEvent() const;
-    void TrackDelivery(TLocalBufferLease lease) noexcept;
-    void DeliverLocalBuffer() noexcept {
-        if (LocalBufferDelivery) {
-            LocalBufferDelivery->clear();
-        }
-    }
 
 private:
     struct TCounter {
@@ -153,7 +147,6 @@ private:
     };
 
     std::map<TDataDecompressionInfoPtr<UseMigrationProtocol>, TCounter> Counters;
-    std::shared_ptr<std::vector<TLocalBufferLease>> LocalBufferDelivery;
 };
 
 // Special class that stores actions to be done after lock will be released.
@@ -272,14 +265,11 @@ public:
         TCallbackContextPtr<UseMigrationProtocol> cbContext,
         bool doDecompress,
         i64 serverBytesSize = 0, // to increment read request bytes size
-        ui64 committedOffset = 0,
-        TLocalBufferLease* buffer = nullptr
+        ui64 committedOffset = 0
     );
     ~TDataDecompressionInfo();
 
     void Cleanup();
-    bool TracksLocalBuffer() const noexcept { return bool(SourceLeases); }
-    TLocalBufferLease TakeBufferLease(size_t batch, size_t message) noexcept;
 
     i64 StartDecompressionTasks(const typename IExecutor::TPtr& executor,
                                 i64 availableMemory,
@@ -422,11 +412,6 @@ private:
 
 private:
     TPartitionData<UseMigrationProtocol> ServerMessage;
-    struct TSourceLeases {
-        std::mutex Lock;
-        std::vector<std::vector<TLocalBufferLease>> Batches;
-    };
-    std::unique_ptr<TSourceLeases> SourceLeases;
     using TMetadataPtrVector = std::vector<typename TAWriteSessionMeta<UseMigrationProtocol>::TPtr>;
     using TMessageMetaPtrVector = std::vector<typename TAMessageMeta<UseMigrationProtocol>::TPtr>;
     TMetadataPtrVector BatchesMeta;
@@ -491,22 +476,6 @@ public:
 
     TDataDecompressionInfoPtr<UseMigrationProtocol> GetParent() const {
         return Parent;
-    }
-
-    void DiscardLocalBuffer() const noexcept {
-        if constexpr (!UseMigrationProtocol) {
-            if (Parent->TracksLocalBuffer()) {
-                Parent->TakeBufferLease(Batch, Message);
-            }
-        }
-    }
-
-    void TrackDelivery(TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>& accumulator) const noexcept {
-        if constexpr (!UseMigrationProtocol) {
-            if (Parent->TracksLocalBuffer()) {
-                accumulator.TrackDelivery(Parent->TakeBufferLease(Batch, Message));
-            }
-        }
     }
 
 private:
@@ -1477,17 +1446,14 @@ private:
     // Read/Write.
     void ReadFromProcessorImpl(TDeferredActions<UseMigrationProtocol>& deferred); // Assumes that we're under lock.
     void WriteToProcessorImpl(TClientMessage<UseMigrationProtocol>&& req); // Assumes that we're under lock.
-    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration, TReadReceipt receivedAt);
+    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
 
     // Direct Read
     bool IsDirectRead();
 
     // TODO(qyryq) Is it possible to revert back to the approach without TLockFreeQueue?
     // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&);
-    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>,
-        TDirectReadBuffer* buffer);
-    void OnReadResponse(Ydb::Topic::StreamReadMessage::ReadResponse&&, TDeferredActions<false>&,
-        TReadReceipt, TLocalBufferLease* directLease = nullptr);
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>); //, TDeferredActions<false>&);
 
     void StopPartitionSession(TPartitionSessionId);
     void StopPartitionSessionImpl(TIntrusivePtr<TPartitionStreamImpl<false>>, bool graceful, TDeferredActions<false>&);

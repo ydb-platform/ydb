@@ -968,7 +968,19 @@ public:
         UNIT_ASSERT(credit);
         UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 120);
 
-        TDirectReadSession session(0, "", TReadSessionSettings{}, nullptr, nullptr, nullptr, TLog{}, metrics, 1);
+        TReadSessionSettings settings;
+        settings.Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()));
+        auto parentContext = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
+            settings, "", "", "", TLog{}, nullptr, std::make_shared<TReadSessionEventsQueue<false>>(settings),
+            std::make_shared<::TReadSessionImplTestSetup::TFakeContext>(), 1, 1);
+        Y_DEFER { parentContext->Cancel(); };
+        const auto parent = parentContext->TryGet();
+        parent->ReaderMetrics = metrics;
+        parent->ConnectionGeneration = 1;
+        parent->PartitionStreams[1] = MakeIntrusive<TPartitionStreamImpl<false>>(
+            ui64{1}, "topic", "", 0, 1, 0, std::nullopt, parentContext);
+        auto callbacks = std::make_shared<TDirectReadSessionControlCallbacks>(parentContext);
+        TDirectReadSession session(0, "", settings, callbacks, nullptr, nullptr, TLog{});
         session.PartitionSessions.try_emplace(1, TDirectReadPartitionSession{
             .PartitionSessionId = 1, .PartitionId = 0, .Location = {0, 1}});
         const auto receiveEmpty = [&](i64 id, i64 bytes) {
@@ -977,11 +989,12 @@ public:
             response.mutable_partition_data()->set_partition_session_id(1);
             response.set_direct_read_id(id);
             response.set_bytes_size(bytes);
+            TDeferredActions<false> deferred;
             {
                 std::lock_guard guard(session.Lock);
-                session.OnReadDoneImpl(std::move(response), std::chrono::steady_clock::now());
+                session.OnReadDoneImpl(std::move(response), deferred);
             }
-            metrics->Flush();
+            callbacks->OnDirectReadDone(session.IncomingMessagesForControlSession);
         };
         receiveEmpty(1, 20);
         UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 100);

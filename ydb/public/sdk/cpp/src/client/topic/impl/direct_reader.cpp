@@ -101,12 +101,13 @@ TDirectReadSessionControlCallbacks::TDirectReadSessionControlCallbacks(TSingleCl
     {}
 
 void TDirectReadSessionControlCallbacks::OnDirectReadDone(
-    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses,
-    TDirectReadBuffer* buffer
+    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses
+    // Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
+    // TDeferredActions<false>& deferred
 ) {
     std::shared_ptr<TReaderMetrics> readerMetrics;
     if (auto s = SingleClusterReadSessionContextPtr->LockShared()) {
-        s->OnDirectReadDone(responses, buffer);
+        s->OnDirectReadDone(responses);
         readerMetrics = s->GetReaderMetrics();
     }
     if (readerMetrics) {
@@ -160,13 +161,9 @@ TDirectReadSessionManager::TDirectReadSessionManager(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log,
-    std::shared_ptr<TReaderMetrics> readerMetrics,
-    size_t controlGeneration
+    TLog log
 )
     : ReadSessionSettings(settings)
-    , ReaderMetrics(std::move(readerMetrics))
-    , ControlGeneration(controlGeneration)
     , ServerSessionId(std::move(serverSessionId))
     , ClientContext(clientContext)
     , ProcessorFactory(processorFactory)
@@ -190,7 +187,7 @@ TDirectReadSessionContextPtr TDirectReadSessionManager::CreateDirectReadSession(
         ControlCallbacks,
         ClientContext->CreateContext(),
         ProcessorFactory,
-        Log, ReaderMetrics, ControlGeneration);
+        Log);
 }
 
 void TDirectReadSessionManager::Close() {
@@ -337,14 +334,10 @@ TDirectReadSession::TDirectReadSession(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log,
-    std::shared_ptr<TReaderMetrics> readerMetrics,
-    size_t controlGeneration
+    TLog log
 )
     : ClientContext(clientContext)
     , ReadSessionSettings(settings)
-    , ReaderMetrics(std::move(readerMetrics))
-    , ControlGeneration(controlGeneration)
     , ServerSessionId(std::move(serverSessionId))
     , ProcessorFactory(processorFactory)
     , NodeId(nodeId)
@@ -353,12 +346,6 @@ TDirectReadSession::TDirectReadSession(
     , State(EState::CREATED)
     , Log(log)
     {
-        if (ReaderMetrics) {
-            try {
-                Buffer = std::make_shared<TDirectReadBuffer>();
-            } catch (...) {
-            }
-        }
     }
 
 
@@ -519,9 +506,7 @@ void TDirectReadSession::AbortImpl(TPlainStatus&& status, TDeferredActions<false
     }
 }
 
-void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration,
-    TDeferredActions<false>& deferred, TReadReceipt receivedAt)
-{
+void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration, TDeferredActions<false>& deferred) {
     TPlainStatus errorStatus;
     if (!grpcStatus.Ok()) {
         errorStatus = TPlainStatus(std::move(grpcStatus));
@@ -585,7 +570,7 @@ void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t c
                     break;
                 case TDirectReadServerMessage::kDirectReadResponse:
                     partitionSessionId = ServerMessage->mutable_direct_read_response()->partition_session_id();
-                    OnReadDoneImpl(std::move(*ServerMessage->mutable_direct_read_response()), receivedAt);
+                    OnReadDoneImpl(std::move(*ServerMessage->mutable_direct_read_response()), deferred);
                     break;
                 case TDirectReadServerMessage::kUpdateTokenResponse:
                     OnReadDoneImpl(std::move(*ServerMessage->mutable_update_token_response()), deferred);
@@ -609,9 +594,9 @@ void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t c
         deferred.DeferCallback(
             [
                 callbacks = ControlCallbacks, messages = IncomingMessagesForControlSession,
-                cbContext = SelfContext, partitionSessionId = partitionSessionId.value(), buffer = Buffer
+                cbContext = SelfContext, partitionSessionId = partitionSessionId.value()
             ]() {
-                callbacks->OnDirectReadDone(messages, buffer.get());
+                callbacks->OnDirectReadDone(messages);
             },
             ClientContext->GetCallbackGuardFactory()
         );
@@ -767,7 +752,7 @@ void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::Sto
     LOG_LAZY(Log, TLOG_DEBUG, GetLogPrefix() << "Got StopDirectReadPartitionSession " << response.ShortDebugString());
 }
 
-void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response, TReadReceipt receivedAt) {
+void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response, TDeferredActions<false>&) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     auto partitionSessionId = response.partition_session_id();
@@ -797,28 +782,6 @@ void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::Dir
 
     ++partitionSession.NextDirectReadId;
 
-    if (ReaderMetrics) {
-        auto& metrics = ReaderMetrics->GetBufferMetrics();
-        metrics.AdjustCredit(ControlGeneration, -response.bytes_size());
-        if (Buffer) {
-            try {
-                std::uint64_t count = 0;
-                for (const auto& batch : response.partition_data().batches()) {
-                    if (batch.codec() == Ydb::Topic::CODEC_KAFKA_BATCH) {
-                        for (const auto& message : batch.message_data()) {
-                            count += GetReadMessageCount(message, batch.codec());
-                        }
-                    } else {
-                        count += batch.message_data_size();
-                    }
-                }
-                if (count) {
-                    Buffer->Put(partitionSessionId, directReadId, metrics.GetLocalBufferLedger()->Acquire(count, receivedAt));
-                }
-            } catch (...) {
-            }
-        }
-    }
     IncomingMessagesForControlSession->Enqueue(std::move(response));
 
     // ControlCallbacks->OnDirectReadDone(std::move(response), deferred);
@@ -858,15 +821,11 @@ void TDirectReadSession::ReadFromProcessorImpl(TDeferredActions<false>& deferred
                          // Capture message & processor not to read in freed memory.
                          serverMessage = ServerMessage,
                          connectionGeneration = ConnectionGeneration,
-                         processor = Processor, trackBuffer = bool(Buffer)](NYdbGrpc::TGrpcStatus&& grpcStatus) {
-            TReadReceipt receivedAt;
-            if (trackBuffer && grpcStatus.Ok() && serverMessage->has_direct_read_response()) {
-                receivedAt = std::chrono::steady_clock::now();
-            }
+                         processor = Processor](NYdbGrpc::TGrpcStatus&& grpcStatus) {
             bool cancelContext = false;
             TDeferredActions<false> deferred;
             if (auto s = cbContext->LockShared()) {
-                s->OnReadDone(std::move(grpcStatus), connectionGeneration, deferred, receivedAt);
+                s->OnReadDone(std::move(grpcStatus), connectionGeneration, deferred);
                 if (s->State == EState::CLOSED) {
                     cancelContext = true;
                 }

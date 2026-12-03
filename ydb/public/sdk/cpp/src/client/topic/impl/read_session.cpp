@@ -6,6 +6,7 @@
 #undef INCLUDE_YDB_INTERNAL_H
 
 #include <util/generic/guid.h>
+#include <util/generic/scope.h>
 
 #include <initializer_list>
 #include <mutex>
@@ -259,6 +260,11 @@ std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(const TReadSessi
 }
 
 bool TReadSession::Close(TDuration timeout) {
+    Y_DEFER {
+        if (ReaderMetrics) {
+            ReaderMetrics->GetBufferMetrics().Flush(false);
+        }
+    };
     LOG_LAZY(Log, TLOG_INFO, GetLogPrefix() << "Closing read session. Close timeout: " << timeout);
     // Log final counters.
     if (CountersLogger) {

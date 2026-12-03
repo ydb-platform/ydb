@@ -1,5 +1,7 @@
 #include "schema_sync_ut_env.h"
 
+#include <ydb/core/tx/tx_proxy/proxy.h>
+
 #include <ydb/core/protos/replication.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -13,6 +15,43 @@ namespace {
 const TString SrcTopic = "/Root/src/topic";
 const TString DstTopic = "/Root/dst/topic";
 
+// Forwards everything to the tx proxy; holds TEvAllocateTxId while closed.
+class TTxProxyGate: public TActor<TTxProxyGate> {
+public:
+    static constexpr ui64 ReleaseTag = 0x7a11;
+
+    TTxProxyGate(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> closed,
+            std::shared_ptr<std::atomic<ui32>> held)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Closed(std::move(closed))
+        , HeldCount(std::move(held))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
+            for (auto& event : Held) {
+                TActivationContext::Forward(event, Proxy);
+            }
+            Held.clear();
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvAllocateTxId && Closed->load()) {
+            Held.push_back(ev);
+            ++*HeldCount;
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<ui32>> HeldCount;
+    TVector<TAutoPtr<IEventHandle>> Held;
+};
+
 class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
     explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags())
@@ -24,13 +63,53 @@ public:
         return Destination.GetDescription(path).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
     }
 
-    std::optional<ui64> EndOffset(TEnv& env, const TString& path) {
+    std::optional<ui64> EndOffset(TEnv& env, const TString& path, ui32 partition = 0) {
         const auto desc = DescribeTopic(env, path);
-        if (!desc || desc->GetPartitions().empty() || !desc->GetPartitions().front().GetPartitionStats()) {
+        if (!desc || desc->GetPartitions().size() <= partition || !desc->GetPartitions()[partition].GetPartitionStats()) {
             return std::nullopt;
         }
-        return desc->GetPartitions().front().GetPartitionStats()->GetEndOffset();
+        return desc->GetPartitions()[partition].GetPartitionStats()->GetEndOffset();
     }
+
+    size_t PartitionCount(TEnv& env, const TString& path) {
+        const auto desc = DescribeTopic(env, path);
+        return desc ? desc->GetPartitions().size() : 0;
+    }
+
+    void SetPartitions(const TString& path, ui64 count) {
+        AlterTopic(Source, path, NYdb::NTopic::TAlterTopicSettings().AlterPartitioningSettings(count, count));
+    }
+
+    // Destination tx id allocations wait at the gate while held.
+    void HoldAllocateTxId(bool hold) {
+        auto& runtime = Destination.GetRuntime();
+        if (!TxProxyGate) {
+            const auto proxy = runtime.GetLocalServiceId(MakeTxProxyID());
+            TxProxyGate = runtime.Register(new TTxProxyGate(proxy, AllocateHeld, AllocateHeldCount));
+            runtime.RegisterService(MakeTxProxyID(), TxProxyGate);
+        }
+        AllocateHeld->store(hold);
+        if (!hold) {
+            runtime.Send(new IEventHandle(TxProxyGate, Destination.GetSender(),
+                new TEvents::TEvWakeup(TTxProxyGate::ReleaseTag)));
+        }
+    }
+
+    TString ReplicationIssue() {
+        const auto desc = Describe();
+        if (!desc.GetState().HasError()) {
+            return {};
+        }
+        TStringBuilder issues;
+        for (const auto& issue : desc.GetState().GetError().GetIssues()) {
+            issues << issue.message() << ";";
+        }
+        return issues;
+    }
+
+    std::shared_ptr<std::atomic<bool>> AllocateHeld = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<ui32>> AllocateHeldCount = std::make_shared<std::atomic<ui32>>(0);
+    TActorId TxProxyGate;
 
     TVector<TString> Consumers(const TString& path) {
         const auto desc = DescribeTopic(Source, path);
@@ -210,6 +289,110 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         desc = env.Describe();
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 3, desc.ShortDebugString());
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+    }
+
+    Y_UNIT_TEST(PartitionIncreaseIsFollowed) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+
+        env.SetPartitions(SrcTopic, 3);
+        env.WriteTopic(env.Source, SrcTopic, {"p1-a"}, 1);
+        env.WriteTopic(env.Source, SrcTopic, {"p2-a"}, 2);
+        env.WaitFor([&] { return env.PartitionCount(env.Destination, DstTopic) == 3; }, "destination partitions");
+        env.WriteTopic(env.Source, SrcTopic, {"p1-b"}, 1);
+        env.WaitFor([&] {
+            return env.EndOffset(env.Destination, DstTopic, 1) == 2u && env.EndOffset(env.Destination, DstTopic, 2) == 1u;
+        }, "new partitions mirrored");
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 2, 1), (TVector<TString>{"p1-a", "p1-b"}));
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1, 2), (TVector<TString>{"p2-a"}));
+        env.WriteTopic(env.Source, SrcTopic, {"b"});
+        env.WaitMirrored({"a", "b"});
+        env.CheckOneTopicTarget();
+    }
+
+    Y_UNIT_TEST(AutoPartitioningFailsReplicationAndKeepsDestination) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+        const auto dstId = env.Destination.GetPathId(DstTopic);
+
+        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings()
+            .BeginAlterPartitioningSettings()
+                .MaxActivePartitions(4)
+                .BeginAlterAutoPartitioningSettings()
+                    .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+                .EndAlterAutoPartitioningSettings()
+            .EndAlterTopicPartitioningSettings());
+        env.WaitFor([&] { return env.ReplicationIssue().Contains("Source topic cannot be followed"); }, "replication error");
+
+        Sleep(TDuration::Seconds(3));
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT(env.DstExists(DstTopic));
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1), (TVector<TString>{"a"}));
+    }
+
+    Y_UNIT_TEST(RestartDuringPartitionAlterConverges) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+
+        env.HoldAllocateTxId(true);
+        env.SetPartitions(SrcTopic, 2);
+        env.WaitFor([&] { return env.AllocateHeldCount->load() >= 1; }, "partition alter started");
+        env.RebootController();
+        env.WaitFor([&] { return env.AllocateHeldCount->load() >= 2; }, "partition alter restarted");
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionCount(env.Destination, DstTopic), 1);
+        env.HoldAllocateTxId(false);
+
+        env.WriteTopic(env.Source, SrcTopic, {"p1"}, 1);
+        env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, 1) == 1u; }, "new partition mirrored");
+        env.WaitRound();
+        env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionCount(env.Destination, DstTopic), 2);
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1, 1), (TVector<TString>{"p1"}));
+        env.WriteTopic(env.Source, SrcTopic, {"b"});
+        env.WaitMirrored({"a", "b"});
+        env.CheckOneTopicTarget();
+    }
+
+    Y_UNIT_TEST(DoneRequestedNoPartitionAlter) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+
+        env.SetPartitions(SrcTopic, 2);
+        Sleep(TDuration::Seconds(4));
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionCount(env.Destination, DstTopic), 1);
+        UNIT_ASSERT(env.MirrorConsumer(DstTopic).empty());
+    }
+
+    Y_UNIT_TEST(PausedFollowsPartitionsAfterResume) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+        const auto setState = [&](TStringBuf state) {
+            env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+                << "` SET (STATE = '" << state << "');");
+        };
+        setState("PAUSED");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+
+        env.SetPartitions(SrcTopic, 2);
+        Sleep(TDuration::Seconds(4));
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionCount(env.Destination, DstTopic), 1);
+
+        setState("STANDBY");
+        env.WaitFor([&] { return env.PartitionCount(env.Destination, DstTopic) == 2; }, "destination partitions");
+        env.WriteTopic(env.Source, SrcTopic, {"p1"}, 1);
+        env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, 1) == 1u; }, "new partition mirrored");
+        env.CheckOneTopicTarget();
     }
 
     Y_UNIT_TEST(TopicNotReplicatedWithoutFollowTopics) {

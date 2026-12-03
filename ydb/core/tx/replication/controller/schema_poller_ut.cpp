@@ -980,9 +980,15 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             {"/Root/app/topic", "20", TReplication::ETargetKind::Topic},
         }));
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT(result->Objects.empty());
         UNIT_ASSERT(FindAbsent(*result, "/Root/app/t").Gone);
-        UNIT_ASSERT(!FindAbsent(*result, "/Root/app/topic").Gone);
+        // The known topic is still seen, with the reason it can no longer be followed.
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+        const auto& topic = result->Objects.front();
+        UNIT_ASSERT_VALUES_EQUAL(topic.SrcPath, "/Root/app/topic");
+        UNIT_ASSERT(topic.Targets.empty());
+        UNIT_ASSERT_STRING_CONTAINS(topic.Issue, "fixed partitions");
+        UNIT_ASSERT(!IsIn(result->NotReplicated, "/Root/app/topic"));
+        UNIT_ASSERT(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/topic"; }));
     }
 
     Y_UNIT_TEST(PathScopedRoundIsRefused) {

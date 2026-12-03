@@ -90,13 +90,8 @@ Ydb::Topic::CreateTopicRequest BuildTopicMirrorRequest(const NYdb::NTopic::TTopi
     request.set_partition_write_speed_messages_per_second(source.partition_write_speed_messages_per_second());
 
     request.mutable_attributes()->erase("_ydb_replication_consumer");
-    // DescribeTopic exposes federation consumer names as shared/<uuid>, while
-    // the controller stores <uuid>. The attribute uses the same public name
-    // as the consumer list, so no federation-specific normalization is needed.
-    const auto replicationConsumer = source.attributes().find("_ydb_replication_consumer");
     EraseIf(*request.mutable_consumers(), [&](const auto& item) {
-        return item.name() == consumer
-            || (replicationConsumer != source.attributes().end() && item.name() == replicationConsumer->second);
+        return item.name() == consumer;
     });
 
     return request;

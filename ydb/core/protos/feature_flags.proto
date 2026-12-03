@@ -519,6 +519,8 @@ message TFeatureFlags {
     // A DataShard restarted on an older binary after PREPARED can detach the table
     // while ignoring ActivateCdcStreams.
     optional bool EnableCdcHandoff = 412 [default = false];
-    // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
+    // Decided at CREATE ASYNC REPLICATION; existing replications keep their mode.
+    optional bool EnableAsyncReplicationSchemaSync = 413 [default = false];
+     // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
     optional bool EnableTopicSchemaReplication = 413 [default = false];
 }

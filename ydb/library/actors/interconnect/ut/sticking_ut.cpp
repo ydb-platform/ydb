@@ -93,7 +93,7 @@ Y_UNIT_TEST_SUITE(Sticking) {
         NMonitoring::TDynamicCounterPtr counters = new NMonitoring::TDynamicCounters;
         std::list<TNode> nodes;
         for (auto [nodeId, _] : nodeToPort) {
-            nodes.emplace_back(nodeId, nodeToPort.size(), nodeToPort, "127.1.0.0",
+            nodes.emplace_back(nodeId, nodeToPort.size(), nodeToPort, "127.0.0.1",
                 counters->GetSubgroup("nodeId", TStringBuilder() << nodeId), TDuration::Seconds(10),
                 TChannelsConfig(), 0, 1, nullptr, 40 << 20);
         }

@@ -1314,6 +1314,77 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexState::EIndexStateReady)});
     }
 
+    Y_UNIT_TEST(RebuildVectorIndexWithBackupStreamCreatedAfterLock) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableRebuildIndex(true).EnableChangefeedsOnIndexTables(true));
+        ui64 txId = 100;
+
+        ui64 tenantSchemeShard = 0;
+        TestCreateServerLessDb(runtime, env, txId, tenantSchemeShard);
+
+        TestCreateTable(runtime, tenantSchemeShard, ++txId, "/MyRoot/ServerLessDB", R"(
+            Name: "Table"
+            Columns { Name: "key"       Type: "Uint32" }
+            Columns { Name: "embedding" Type: "String" }
+            Columns { Name: "data"      Type: "String" }
+            Columns { Name: "value"     Type: "String" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+
+        WriteVectorTableRows(runtime, tenantSchemeShard, ++txId, "/MyRoot/ServerLessDB/Table", 0, 0, 200);
+
+        ui64 buildIndexTx = ++txId;
+        TestBuildVectorIndex(runtime, buildIndexTx, tenantSchemeShard, "/MyRoot/ServerLessDB", "/MyRoot/ServerLessDB/Table", "index1", {"embedding"});
+        env.TestWaitNotification(runtime, buildIndexTx, tenantSchemeShard);
+
+        // Hold the replacing move so a backup stream lands after the post-lock check.
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> blockApply(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() > 0
+                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveIndex;
+        });
+
+        const ui64 rebuildTx = ++txId;
+        {
+            Ydb::Table::TableIndex index;
+            index.set_name("index1");
+            index.add_index_columns("embedding");
+            index.mutable_global_vector_kmeans_tree_index();
+
+            NKikimrIndexBuilder::TIndexBuildSettings settings;
+            settings.set_source_path("/MyRoot/ServerLessDB/Table");
+            settings.MutableScanSettings()->SetMaxBatchRows(1);
+            settings.set_max_shards_in_flight(2);
+            settings.set_is_rebuild(true);
+            *settings.mutable_index() = index;
+
+            ForwardToTablet(runtime, tenantSchemeShard, runtime.AllocateEdgeActor(),
+                new TEvIndexBuilder::TEvCreateRequest(rebuildTx, "/MyRoot/ServerLessDB", std::move(settings)));
+        }
+        runtime.WaitFor("replacing move propose", [&] { return !blockApply.empty(); });
+
+        TestCreateCdcStream(runtime, tenantSchemeShard, ++txId, "/MyRoot/ServerLessDB/Table/index1", R"(
+            TableName: "indexImplPostingTable"
+            StreamDescription {
+              Name: "Stream_continuousBackupImpl"
+              Mode: ECdcStreamModeKeysOnly
+              Format: ECdcStreamFormatProto
+            }
+        )");
+        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+
+        blockApply.Stop().Unblock();
+        env.TestWaitNotification(runtime, rebuildTx, tenantSchemeShard);
+
+        const auto build = TestGetBuildIndex(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB", rebuildTx);
+        UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED,
+            build.DebugString());
+        TestDescribeResult(DescribePrivatePath(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB/Table/index1/indexImplPostingTable/Stream_continuousBackupImpl"), {NLs::PathExist});
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB/Table/index1", true, true, true),
+            {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexState::EIndexStateReady)});
+    }
+
     Y_UNIT_TEST(RebuildNonExistentVectorIndex) {
         // Rebuilding an index that does not exist must be rejected at request creation time.
         TTestBasicRuntime runtime;

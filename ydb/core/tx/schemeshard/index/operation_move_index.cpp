@@ -524,7 +524,8 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
                     << "exists, but overwrite flag has not been set";
                 return {CreateReject(nextId, NKikimrScheme::StatusSchemeError, errStr)};
             }
-            if (!tx.GetInternal() && NCdcStreamAtTable::HasCdcStreamOnImplTables(dstIndexPath)) {
+            // Internal too: a stream created after a rebuild's lock check would be dropped with the old index.
+            if (NCdcStreamAtTable::HasCdcStreamOnImplTables(dstIndexPath)) {
                 return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot replace index with cdc streams")};
             }
             AddDropIndex(result, nextId, dstIndexPath);

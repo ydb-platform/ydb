@@ -70,16 +70,20 @@ public:
             ResetSplitBoundary();
             return NKikimrPQ::EScaleStatus::NORMAL;
         }
+        const auto now = TAppData::TimeProvider->Now();
+        WrittenBytes->Update(now);
         const double writeLoadPercent = GetWriteLoadPercent();
-        const bool overloaded = writeLoadPercent >= Config.GetPartitionStrategy().GetScaleUpPartitionWriteSpeedThresholdPercent();
+        const auto scaleUpThresholdPercent = Config.GetPartitionStrategy().GetScaleUpPartitionWriteSpeedThresholdPercent();
+        const bool overloaded = writeLoadPercent >= scaleUpThresholdPercent;
         LOG_D("TKeyRangeAutopartitioningManager::GetScaleStatus",
+            {"writtenBytes", WrittenBytes->GetValue()},
             {"writeLoadPercent", writeLoadPercent},
+            {"scaleUpThresholdPercent", scaleUpThresholdPercent},
             {"overloaded", overloaded});
         if (!overloaded) {
             ResetSplitBoundary();
             return NKikimrPQ::EScaleStatus::NORMAL;
         }
-        const auto now = TAppData::TimeProvider->Now();
         if (BoundaryTime + SplitBoundaryTtl <= now) {
             Boundary = FindSplitBoundary(now);
             BoundaryTime = now;
@@ -124,17 +128,24 @@ private:
             LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary fewer than two keys in the window");
             return std::nullopt;
         }
-        const auto median = WrittenKeys->GetMedianKey(now);
-        if (median.GetCells().empty()) {
-            LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary no median key in the window");
+        const auto splitKey = WrittenKeys->FindBalancedSplitKey(now);
+        if (!splitKey) {
+            LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary no balanced split key among the sampled keys");
             return std::nullopt;
         }
-        if (!median.IsStrictlyInside(Range)) {
-            LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary median key is not strictly inside the partition range");
+        auto boundary = splitKey->GetBuffer();
+        const ui64 splitKeyCells = splitKey->GetCells().size();
+        const ui64 splitKeyBytes = boundary.size();
+        if (!splitKey->IsStrictlyInside(Range)) {
+            LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split key is not strictly inside the partition range",
+                {"splitKeyCells", splitKeyCells},
+                {"splitKeyBytes", splitKeyBytes});
             return std::nullopt;
         }
-        LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split at the median key");
-        return median.GetBuffer();
+        LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split at the balanced key",
+            {"splitKeyCells", splitKeyCells},
+            {"splitKeyBytes", splitKeyBytes});
+        return boundary;
     }
 
     void ResetSplitBoundary() {

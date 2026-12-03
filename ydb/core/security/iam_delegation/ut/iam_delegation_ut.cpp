@@ -11,6 +11,7 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/core/mon.h>
 #include <ydb/library/testlib/service_mocks/operation_service_mock.h>
 #include <ydb/library/testlib/service_mocks/service_control_service_mock.h>
 
@@ -345,6 +346,20 @@ Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
         bool Started() {
             return bool(Service());
         }
+
+        TString MonitoringPage() {
+            struct TMonitoringRequest : NMonitoring::TMonService2HttpRequest {
+                using TMonService2HttpRequest::TMonService2HttpRequest;
+                const TCgiParameters& GetParams() const override {
+                    return Params;
+                }
+                TCgiParameters Params;
+            } request(nullptr, nullptr, nullptr, nullptr, "/actors/kqp_proxy", nullptr);
+            Runtime->Send(Proxy, Sender, new NMon::TEvHttpInfo(request));
+            auto reply = Runtime->GrabEdgeEvent<NMon::TEvHttpInfoRes>(Sender, TDuration::Seconds(10));
+            UNIT_ASSERT(reply);
+            return reply->Get()->Answer;
+        }
     };
 
     NKikimrConfig::TAppConfig FullConfig() {
@@ -388,6 +403,17 @@ Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
         // An AccessService identity is not an implicit delegation identity.
         appConfig.MutableAuthConfig()->SetAccessServiceTokenName("access-service-account");
         UNIT_ASSERT(!TProxyNode(appConfig, true).Started());
+    }
+
+    Y_UNIT_TEST(MonitoringExplainsWhyDynamicEnableDidNotStartDelegation) {
+        auto appConfig = FullConfig();
+        appConfig.MutableIamConfig()->ClearMicroserviceId();
+        TProxyNode node(appConfig, false);
+        node.Notify(true);
+        UNIT_ASSERT(!node.Started());
+        UNIT_ASSERT_STRING_CONTAINS(node.MonitoringPage(), "missing IamConfig fields: MicroserviceId");
+        node.Notify(false);
+        UNIT_ASSERT(!node.MonitoringPage().Contains("missing IamConfig fields"));
     }
 
     Y_UNIT_TEST(NothingWithDisabledTokenManager) {

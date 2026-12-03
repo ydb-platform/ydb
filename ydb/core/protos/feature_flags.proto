@@ -482,6 +482,7 @@ message TFeatureFlags {
     // A DataShard restarted on an older binary after PREPARED can detach the table
     // while ignoring ActivateCdcStreams.
     optional bool EnableCdcHandoff = 412 [default = false];
+<<<<<<< HEAD
     // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
     optional bool EnableTopicSchemaReplication = 414 [default = false];
     optional bool EnableFulltextIndexTtl = 418 [default = false];
@@ -502,4 +503,8 @@ message TFeatureFlags {
     // PersQueue cluster discovery returns only the local cluster.
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
     optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
+=======
+    // Decided at CREATE ASYNC REPLICATION; existing replications keep their mode.
+    optional bool EnableAsyncReplicationSchemaSync = 413 [default = false];
+>>>>>>> 04e0323dacb (feat: add EnableAsyncReplicationSchemaSync feature flag (#61688))
 }

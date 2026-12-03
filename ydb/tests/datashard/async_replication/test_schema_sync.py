@@ -38,6 +38,9 @@ class SchemaSyncTestBase(MulticlusterTestBase):
         return super().get_extra_feature_flags() + [
             "enable_async_replication_schema_changes",
             "enable_async_replication_schema_sync",
+            "enable_topic_replication",
+            # Mirroring between local clusters without TLS.
+            "enable_insecure_mirror_factory",
         ]
 
     @classmethod
@@ -450,3 +453,154 @@ class TestSchemaSyncIdleRound(SchemaSyncTestBase):
         assert delta.get("DescribePath", 0) >= len(rounds) - 1, (delta, len(rounds))
         assert delta.get("DescribePath", 0) <= 2 * (self.IDLE_SECONDS // POLL_INTERVAL_SECONDS + 2), delta
         self.assert_healthy()
+
+
+class TestSchemaSyncTopics(SchemaSyncTestBase):
+    CONSUMER = "reader"
+
+    @staticmethod
+    def messages(tag, count):
+        return [f"{tag}-{i}".encode() for i in range(count)]
+
+    def create_topic(self, rel, partitions=1):
+        self.src.driver.topic_client.create_topic(
+            f"{self.src_dir}/{rel}", min_active_partitions=partitions, consumers=[self.CONSUMER])
+
+    def write(self, rel, payloads, partition_id=0):
+        with self.src.driver.topic_client.writer(f"{self.src_dir}/{rel}", partition_id=partition_id) as writer:
+            writer.write_with_ack(payloads, timeout=TIMEOUT)
+
+    def dst_offsets(self, rel):
+        try:
+            desc = self.dst.driver.topic_client.describe_topic(f"{self.dst_dir}/{rel}", include_stats=True)
+        except ydb.Error as e:
+            logger.info("describe %s: %s", rel, e)
+            return None
+        partitions = sorted(desc.partitions, key=lambda p: p.partition_id)
+        return [p.partition_stats.partition_end if p.partition_stats else None for p in partitions]
+
+    def wait_dst_offsets(self, rel, expected):
+        last = None
+
+        def check():
+            nonlocal last
+            last = self.dst_offsets(rel)
+            return last == expected
+        assert wait_for(check, timeout_seconds=TIMEOUT), \
+            f"{self.dst_dir}/{rel}: expected end offsets {expected}, got {last}: {self.describe()}"
+
+    def read_dst_topic(self, rel, count):
+        result = {}
+        with self.dst.driver.topic_client.reader(f"{self.dst_dir}/{rel}", consumer=self.CONSUMER) as reader:
+            for _ in range(count):
+                message = reader.receive_message(timeout=TIMEOUT)
+                result.setdefault(message.partition_id, []).append(message.data)
+        return result
+
+    def wait_mirrored(self, rel, partitions):
+        self.wait_dst_offsets(rel, [len(partitions.get(i, [])) for i in range(len(partitions))])
+        assert self.read_dst_topic(rel, sum(len(p) for p in partitions.values())) == partitions
+
+    def wait_settled(self, objects):
+        def settled():
+            desc = self.describe()
+            state = desc.get("schema_sync", {})
+            return "running" in desc and int(state.get("object_count", 0)) == objects \
+                and not state.get("objects") and len(desc.get("items", [])) == objects
+        assert wait_for(settled, timeout_seconds=TIMEOUT), self.describe()
+        return self.assert_healthy()
+
+    def test_new_topic(self):
+        self.create_replication()
+        self.wait_initial_round()
+        assert self.schema_sync().get("follow_topics"), self.describe()
+        assert "Follow topics: yes" in self.run_cli(
+            self.clusters[1], "scheme", "describe", self.replication).decode()
+
+        self.create_topic("q")
+        first = self.messages("a", 10)
+        self.write("q", first)
+        self.wait_mirrored("q", {0: first})
+
+        second = self.messages("b", 5)
+        self.write("q", second)
+        self.wait_dst_offsets("q", [15])
+
+        desc = self.wait_settled(1)
+        assert len(self.items_for(desc, f"{self.src_dir}/q")) == 1, desc
+
+    def test_nested_directory(self):
+        self.create_replication()
+        self.wait_initial_round()
+
+        self.create_topic("a/b/q")
+        payloads = self.messages("n", 5)
+        self.write("a/b/q", payloads)
+        self.wait_mirrored("a/b/q", {0: payloads})
+        self.wait_settled(1)
+
+    def test_drop(self):
+        self.create_replication()
+        self.wait_initial_round()
+
+        self.create_topic("q")
+        self.write("q", self.messages("d", 3))
+        self.wait_dst_offsets("q", [3])
+
+        self.src.driver.topic_client.drop_topic(f"{self.src_dir}/q")
+        assert wait_for(lambda: not self.dst_exists("q"), timeout_seconds=TIMEOUT), \
+            f"Destination topic was not dropped: {self.describe()}"
+        self.wait_settled(0)
+
+    def test_drop_and_recreate(self):
+        self.create_replication()
+        self.wait_initial_round()
+
+        self.create_topic("q")
+        self.write("q", self.messages("old", 5))
+        self.wait_dst_offsets("q", [5])
+
+        self.src.driver.topic_client.drop_topic(f"{self.src_dir}/q")
+        self.create_topic("q")
+        new = self.messages("new", 3)
+        self.write("q", new)
+
+        self.wait_mirrored("q", {0: new})
+        more = self.messages("more", 2)
+        self.write("q", more)
+        self.wait_mirrored("q", {0: new + more})
+        self.wait_settled(1)
+
+    def test_partition_increase(self):
+        self.create_replication()
+        self.wait_initial_round()
+
+        self.create_topic("q")
+        p0 = self.messages("p0", 4)
+        self.write("q", p0)
+        self.wait_dst_offsets("q", [4])
+
+        self.src.query(f"ALTER TOPIC `{self.src_dir}/q` SET (min_active_partitions = 3)")
+        p1 = self.messages("p1", 2)
+        p2 = self.messages("p2", 3)
+        self.write("q", p1, partition_id=1)
+        self.write("q", p2, partition_id=2)
+
+        self.wait_mirrored("q", {0: p0, 1: p1, 2: p2})
+        self.wait_settled(1)
+
+    def test_mixed_directory(self):
+        self.create_replication()
+        self.wait_initial_round()
+
+        self.create_table("t")
+        self.create_topic("q")
+        self.upsert("t", range(1, 6), "m")
+        payloads = self.messages("m", 4)
+        self.write("q", payloads)
+
+        self.wait_dst_rows("t", self.expected(range(1, 6), "m"))
+        self.wait_mirrored("q", {0: payloads})
+        desc = self.wait_settled(2)
+        assert len(self.items_for(desc, f"{self.src_dir}/t")) == 1, desc
+        assert len(self.items_for(desc, f"{self.src_dir}/q")) == 1, desc

@@ -58,6 +58,7 @@ private:
             HFuncTraced(TEvPQ::TEvUpdateCounters, Handle);
             HFuncTraced(TEvPQ::TEvRewindCommitResult, HandleRewindCommit);
             HFuncTraced(TEvPQ::TEvPersistDone, Handle);
+            HFuncTraced(TEvPQ::TEvReadBalancerChanged, Handle);
             HFuncTraced(TEvents::TEvPoisonPill, Handle);
         default:
             break;
@@ -80,6 +81,7 @@ private:
             HFuncTraced(TEvPQ::TEvReaderEventArrived, ProcessNextReaderEvent);
             HFuncTraced(TEvPQ::TEvRewindCommitResult, HandleRewindCommit);
             HFuncTraced(TEvPQ::TEvPersistDone, Handle);
+            HFuncTraced(TEvPQ::TEvReadBalancerChanged, Handle);
             HFuncTraced(TEvents::TEvPoisonPill, Handle);
         default:
             break;
@@ -138,6 +140,7 @@ public:
     void Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvUpdateCounters::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvPersistDone::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvReadBalancerChanged::TPtr& ev, const TActorContext& ctx);
     void HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, const TActorContext& ctx);
     void TryToRead(const TActorContext& ctx);
     void TryToWrite(const TActorContext& ctx);
@@ -209,6 +212,8 @@ private:
     y_absl::flat_hash_map<TString, ui64> ReplicatedOffsetsByConsumers;
     TInstant LastReplicationDataTimestamp;
     TMaybe<ui64> MirroredOffsetToSend;
+    TMaybe<NKikimrPQ::TPQTabletConfig> NewTabletConfig;
+    TMaybe<ui64> LastSentConfigVersion;
 };
 
 bool AppendToWriteRequest(

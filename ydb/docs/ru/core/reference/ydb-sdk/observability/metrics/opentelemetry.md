@@ -2,7 +2,7 @@
 
 {{ ydb-short-name }} SDK инструментируют операции Query Service и клиентов [топиков](../../../../concepts/datamodel/topic.md) метриками [OpenTelemetry](https://opentelemetry.io/), позволяя наблюдать состояние клиента — длительность и количество операций, состояние пула сессий, чтение и запись сообщений в топики — от кода приложения до gRPC-вызовов к YDB. Метрики экспортируются по стандартному протоколу OTLP и совместимы с Prometheus, Grafana, VictoriaMetrics и любым другим бэкендом, поддерживающим OpenTelemetry.
 
-## Список метрик {#metrics-list}
+## Список метрик таблиц {#metrics-list}
 
 ### Метрики операций {#operation-metrics}
 
@@ -30,17 +30,11 @@
 | `ydb.client.retry.duration`  | Histogram | `s`         | Полная видимая клиенту длительность логической операции, выполненной через политику повторов, включая все попытки и задержки backoff. |
 | `ydb.client.retry.attempts`  | Histogram | `{attempt}` | Распределение числа попыток на одну логическую операцию. Значение `1` означает успех с первой попытки.                               |
 
-### Метрики топиков {#topic-metrics}
+## Список метрик топиков {#topic-metrics}
 
 Метрики топиков описывают работу клиентов топиков внутри приложения: читателя (Reader) и писателя (Writer). Они дополняют [серверные метрики топиков](../../../observability/metrics/index.md#topics): серверные метрики показывают состояние топика и отставание консьюмера, а клиентские — что происходит в SDK конкретного экземпляра приложения.
 
-{% note info %}
-
-Метрики топиков поддерживаются в Java SDK начиная с версии 2.5.0 и в C# SDK (`Ydb.Sdk`) начиная с версии 0.36.0. В остальных SDK метрики топиков пока не поддерживаются.
-
-{% endnote %}
-
-#### Метрики Reader {#topic-reader-metrics}
+### Метрики Reader {#topic-reader-metrics}
 
 Метрики с атрибутом `topic` публикуются отдельно для каждого читаемого топика. Остальные метрики описывают Reader целиком и публикуются без атрибута `topic`.
 
@@ -62,7 +56,7 @@
 
 Метрики `message.processing.duration` и `compression.duration` публикуются только для сообщений, сжатых кодеком (`codec` не равен `RAW`). C# SDK эти метрики не публикует.
 
-#### Метрики Writer {#topic-writer-metrics}
+### Метрики Writer {#topic-writer-metrics}
 
 Writer пишет в один топик, поэтому все его метрики публикуются с атрибутом `topic`.
 
@@ -82,7 +76,7 @@ Writer пишет в один топик, поэтому все его метр�
 
 Метрики `message.processing.duration` и `compression.duration` публикуются только при включённом сжатии (`codec` не равен `RAW`). C# SDK поддерживает запись только без сжатия и эти метрики не публикует. В C# SDK отсчёт `message.ack.duration` начинается с момента приёма сообщения в буфер отправки.
 
-## Атрибуты {#attributes}
+## Атрибуты таблиц {#attributes}
 
 | Имя                           | Применяется к                                                  | Значение                                                                                                        |
 |-------------------------------|----------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------|
@@ -109,7 +103,7 @@ Writer пишет в один топик, поэтому все его метр�
 
 Поддерживаемые значения `reason` зависят от SDK: каждый SDK передаёт только те причины закрытия сессии, которые распознаёт его реализация.
 
-### Атрибуты метрик топиков {#topic-attributes}
+## Атрибуты топиков {#topic-attributes}
 
 | Имя | Применяется к | Значение |
 |-----|---------------|----------|
@@ -127,6 +121,8 @@ Writer пишет в один топик, поэтому все его метр�
 Имена Reader и Writer задаёт приложение. Имя не меняется при переподключении, а одновременно работающим Writer нужно задавать разные имена, иначе их метрики будут неразличимы. Номера партиций и идентификаторы сессий в атрибуты не входят, чтобы не увеличивать число временных рядов.
 
 ## Подключение к SDK {#integration}
+
+### Метрики таблиц {#integration-tables}
 
 {% list tabs %}
 
@@ -250,7 +246,7 @@ Writer пишет в один топик, поэтому все его метр�
 
   {% note info %}
 
-  В Java SDK на данный момент поддерживаются [метрики пула сессий](#session-pool-metrics) и [метрики топиков](#topic-metrics).
+  В Java SDK на данный момент поддерживаются только [метрики пула сессий](#session-pool-metrics).
 
   {% endnote %}
 
@@ -291,41 +287,6 @@ Writer пишет в один топик, поэтому все его метр�
 
   Если уже настроен глобальный `GlobalOpenTelemetry`, можно использовать `OpenTelemetryMeter.createGlobal()`. `TableClient` также поддерживает `withMeter(...)`.
 
-  **Метрики топиков**
-
-  Метрики топиков доступны начиная с версии 2.5.0 и включаются отдельно для каждого Reader и Writer: передайте `Meter` и имя в метод `withMeter(meter, name)` билдера `ReaderSettings` или `WriterSettings`. Имя обязательно, оно публикуется в атрибутах `reader.name` и `writer.name`. Следующий пример является фрагментом: добавьте импорты в начало исходного файла, а создание `Meter` и блок `try (TopicClient ...)` поместите внутрь блока `try` предыдущего примера, где доступен `transport`. Вызов `meterProvider.close()` должен оставаться после работы со всеми клиентами.
-
-  ```java
-  import tech.ydb.core.metrics.Meter;
-  import tech.ydb.core.metrics.OpenTelemetryMeter;
-  import tech.ydb.topic.TopicClient;
-  import tech.ydb.topic.read.SyncReader;
-  import tech.ydb.topic.settings.ReaderSettings;
-  import tech.ydb.topic.settings.TopicReadSettings;
-  import tech.ydb.topic.settings.WriterSettings;
-  import tech.ydb.topic.write.SyncWriter;
-
-  Meter meter = OpenTelemetryMeter.fromOpenTelemetry(openTelemetry);
-
-  try (TopicClient topicClient = TopicClient.newClient(transport).build()) {
-      SyncWriter writer = topicClient.createSyncWriter(WriterSettings.newBuilder()
-          .setTopicPath("orders")
-          .setProducerId("orders-producer")
-          .withMeter(meter, "orders-writer")
-          .build());
-
-      SyncReader reader = topicClient.createSyncReader(ReaderSettings.newBuilder()
-          .setConsumerName("orders-consumer")
-          .addTopic(TopicReadSettings.newBuilder().setPath("orders").build())
-          .withMeter(meter, "orders-reader")
-          .build());
-
-      // Используйте writer и reader
-  }
-  ```
-
-  Reader и Writer без `withMeter(...)` метрики не публикуют. Метод `withMeter(...)` есть и у билдеров асинхронных клиентов: настройки передаются в `createAsyncReader` и `createAsyncWriter` так же.
-
 - Python
 
   {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
@@ -358,40 +319,6 @@ Writer пишет в один топик, поэтому все его метр�
   ```
 
   Имя пула сессий задаётся параметром `PoolName=` в строке подключения `YdbDataSource`. Полный пример с нагрузкой и Grafana — в репозитории SDK ([Ydb.Sdk.AdoNet.OpenTelemetry/Metrics](https://github.com/ydb-platform/ydb-dotnet-sdk/blob/main/examples/Ydb.Sdk.AdoNet.OpenTelemetry/Metrics/Program.cs)).
-
-  **Метрики топиков**
-
-  Метрики топиков доступны в `Ydb.Sdk` начиная с версии 0.36.0 и публикуются в отдельный `Meter` с именем `Ydb.Sdk.Topic`. Добавьте его в конвейер метрик:
-
-  ```csharp
-  services.AddOpenTelemetry()
-      .WithMetrics(builder => builder
-          .AddYdb()
-          .AddMeter("Ydb.Sdk.Topic")
-          .AddOtlpExporter());
-  ```
-
-  Задайте имена Reader и Writer свойствами `ReaderName` и `WriterName` билдеров:
-
-  ```csharp
-  using Ydb.Sdk.Topic.Reader;
-  using Ydb.Sdk.Topic.Writer;
-
-  await using var writer = new WriterBuilder<string>(connectionString, "orders")
-  {
-      ProducerId = "orders-producer",
-      WriterName = "orders-writer"
-  }.Build();
-
-  await using var reader = new ReaderBuilder<string>(connectionString)
-  {
-      ConsumerName = "orders-consumer",
-      ReaderName = "orders-reader",
-      SubscribeSettings = { new SubscribeSettings("orders") }
-  }.Build();
-  ```
-
-  Если имя не задано, SDK сгенерирует его в формате `reader-N` или `writer-N`; такое имя меняется при перезапуске приложения, поэтому для дашбордов задавайте имя явно. `WriterName` должно быть уникальным среди активных Writer процесса: создание второго Writer с тем же именем завершается исключением `ArgumentException`.
 
 - JavaScript
 
@@ -454,6 +381,81 @@ Writer пишет в один топик, поэтому все его метр�
 - PHP
 
   {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
+{% endlist %}
+
+### Метрики топиков {#integration-topics}
+
+{% list tabs %}
+
+- Java
+
+  Метрики топиков доступны начиная с версии 2.5.0 и включаются отдельно для каждого Reader и Writer: передайте `Meter` и имя в метод `withMeter(meter, name)` билдера `ReaderSettings` или `WriterSettings`. Имя обязательно, оно публикуется в атрибутах `reader.name` и `writer.name`. Следующий пример является фрагментом: добавьте импорты в начало исходного файла, а создание `Meter` и блок `try (TopicClient ...)` поместите внутрь блока `try` примера Java из раздела [Метрики таблиц](#integration-tables), где доступен `transport`. Вызов `meterProvider.close()` должен оставаться после работы со всеми клиентами.
+
+  ```java
+  import tech.ydb.core.metrics.Meter;
+  import tech.ydb.core.metrics.OpenTelemetryMeter;
+  import tech.ydb.topic.TopicClient;
+  import tech.ydb.topic.read.SyncReader;
+  import tech.ydb.topic.settings.ReaderSettings;
+  import tech.ydb.topic.settings.TopicReadSettings;
+  import tech.ydb.topic.settings.WriterSettings;
+  import tech.ydb.topic.write.SyncWriter;
+
+  Meter meter = OpenTelemetryMeter.fromOpenTelemetry(openTelemetry);
+
+  try (TopicClient topicClient = TopicClient.newClient(transport).build()) {
+      SyncWriter writer = topicClient.createSyncWriter(WriterSettings.newBuilder()
+          .setTopicPath("orders")
+          .setProducerId("orders-producer")
+          .withMeter(meter, "orders-writer")
+          .build());
+
+      SyncReader reader = topicClient.createSyncReader(ReaderSettings.newBuilder()
+          .setConsumerName("orders-consumer")
+          .addTopic(TopicReadSettings.newBuilder().setPath("orders").build())
+          .withMeter(meter, "orders-reader")
+          .build());
+
+      // Используйте writer и reader
+  }
+  ```
+
+  Reader и Writer без `withMeter(...)` метрики не публикуют. Метод `withMeter(...)` есть и у билдеров асинхронных клиентов: настройки передаются в `createAsyncReader` и `createAsyncWriter` так же.
+
+- C#
+
+  Метрики топиков доступны в `Ydb.Sdk` начиная с версии 0.36.0 и публикуются в отдельный `Meter` с именем `Ydb.Sdk.Topic`. Добавьте его в конвейер метрик:
+
+  ```csharp
+  services.AddOpenTelemetry()
+      .WithMetrics(builder => builder
+          .AddYdb()
+          .AddMeter("Ydb.Sdk.Topic")
+          .AddOtlpExporter());
+  ```
+
+  Задайте имена Reader и Writer свойствами `ReaderName` и `WriterName` билдеров:
+
+  ```csharp
+  using Ydb.Sdk.Topic.Reader;
+  using Ydb.Sdk.Topic.Writer;
+
+  await using var writer = new WriterBuilder<string>(connectionString, "orders")
+  {
+      ProducerId = "orders-producer",
+      WriterName = "orders-writer"
+  }.Build();
+
+  await using var reader = new ReaderBuilder<string>(connectionString)
+  {
+      ConsumerName = "orders-consumer",
+      ReaderName = "orders-reader",
+      SubscribeSettings = { new SubscribeSettings("orders") }
+  }.Build();
+  ```
+
+  Если имя не задано, SDK сгенерирует его в формате `reader-N` или `writer-N`; такое имя меняется при перезапуске приложения, поэтому для дашбордов задавайте имя явно. `WriterName` должно быть уникальным среди активных Writer процесса: создание второго Writer с тем же именем завершается исключением `ArgumentException`.
 
 {% endlist %}
 

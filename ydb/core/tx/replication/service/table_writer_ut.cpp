@@ -8,6 +8,9 @@
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+
+#include <library/cpp/json/json_reader.h>
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -75,6 +78,18 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         env.Send<TEvWorker::TEvPoll>(writer, new TEvWorker::TEvData(0, "TestSource", {
             TRecord(2, R"({"key":[1], "update":{"value":"one"}})"),
         }));
+    }
+
+    static NYdb::TResultSet ReadWrittenRows(TEnv<>& env) {
+        NYdb::NTable::TTableClient client(env.GetDriver());
+        auto session = env.RunCall([&] { return client.CreateSession().GetValueSync(); });
+        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+        auto result = env.RunCall([&] {
+            return session.GetSession().ExecuteDataQuery("SELECT * FROM `/Root/Table` ORDER BY key",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result.GetResultSet(0);
     }
 
     Y_UNIT_TEST(SupportedTypes) {
@@ -160,6 +175,46 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
             TRecord(30, R"({"key":[30], "update":{"pgtext_value":"lorem \"ipsum\""}})"),
             TRecord(31, R"({"key":[31], "update":{"decimal35_value":"355555555555555.321"}})"),
         }));
+
+        NYdb::TResultSetParser rows(ReadWrittenRows(env));
+        auto next = [&](ui32 key, const char* column) -> NYdb::TValueParser& {
+            UNIT_ASSERT_C(rows.TryNextRow(), "Missing row for " << column);
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("key").GetOptionalUint32().value(), key);
+            return rows.ColumnParser(column);
+        };
+        UNIT_ASSERT_VALUES_EQUAL(next(1, "int32_value").GetOptionalInt32().value(), -100500);
+        UNIT_ASSERT_VALUES_EQUAL(next(2, "uint32_value").GetOptionalUint32().value(), 100500u);
+        UNIT_ASSERT_VALUES_EQUAL(next(3, "int64_value").GetOptionalInt64().value(), -200500);
+        UNIT_ASSERT_VALUES_EQUAL(next(4, "uint64_value").GetOptionalUint64().value(), 200500u);
+        UNIT_ASSERT_VALUES_EQUAL(next(5, "uint8_value").GetOptionalUint8().value(), 255u);
+        UNIT_ASSERT(next(6, "bool_value").GetOptionalBool().value());
+        UNIT_ASSERT_VALUES_EQUAL(next(7, "double_value").GetOptionalDouble().value(), 1.1234);
+        UNIT_ASSERT_VALUES_EQUAL(next(8, "float_value").GetOptionalFloat().value(), -1.123f);
+        UNIT_ASSERT_VALUES_EQUAL(next(9, "date_value").GetOptionalDate().value(), TInstant::Days(18486));
+        UNIT_ASSERT_VALUES_EQUAL(next(10, "datetime_value").GetOptionalDatetime().value(), TInstant::Seconds(1597235696));
+        UNIT_ASSERT_VALUES_EQUAL(next(11, "timestamp_value").GetOptionalTimestamp().value(), TInstant::MicroSeconds(1597235696123456));
+        UNIT_ASSERT_VALUES_EQUAL(next(12, "interval_value").GetOptionalInterval().value(), -300500);
+        UNIT_ASSERT_VALUES_EQUAL(next(13, "decimal_value").GetOptionalDecimal().value().ToString(), "3.321");
+        UNIT_ASSERT_VALUES_EQUAL(next(14, "dynumber_value").GetOptionalDyNumber().value(), ".3321e1");
+        UNIT_ASSERT_VALUES_EQUAL(next(15, "string_value").GetOptionalString().value(), "lorem ipsum");
+        UNIT_ASSERT_VALUES_EQUAL(next(16, "utf8_value").GetOptionalUtf8().value(), "lorem ipsum");
+        const auto expectedJson = NJson::ReadJsonFastTree(R"({"key":"value"})");
+        UNIT_ASSERT_VALUES_EQUAL(NJson::ReadJsonFastTree(next(17, "json_value").GetOptionalJson().value()), expectedJson);
+        UNIT_ASSERT_VALUES_EQUAL(NJson::ReadJsonFastTree(next(18, "jsondoc_value").GetOptionalJsonDocument().value()), expectedJson);
+        UNIT_ASSERT_VALUES_EQUAL(next(19, "uuid_value").GetOptionalUuid().value().ToString(), "65df1ec1-a97d-47b2-ae56-3c023da6ee8c");
+        UNIT_ASSERT_VALUES_EQUAL(next(20, "date32_value").GetOptionalDate32().value().time_since_epoch().count(), 18486);
+        UNIT_ASSERT_VALUES_EQUAL(next(21, "datetime64_value").GetOptionalDatetime64().value().time_since_epoch().count(), 1597235696);
+        UNIT_ASSERT_VALUES_EQUAL(next(22, "timestamp64_value").GetOptionalTimestamp64().value().time_since_epoch().count(), 1597235696123456);
+        UNIT_ASSERT_VALUES_EQUAL(next(23, "interval64_value").GetOptionalInterval64().value().count(), -300500);
+        UNIT_ASSERT_VALUES_EQUAL(next(24, "pgint2_value").GetPg().Content_, "-42");
+        UNIT_ASSERT_VALUES_EQUAL(next(25, "pgint4_value").GetPg().Content_, "-420");
+        UNIT_ASSERT_VALUES_EQUAL(next(26, "pgint8_value").GetPg().Content_, "-4200");
+        UNIT_ASSERT_VALUES_EQUAL(next(27, "pgfloat4_value").GetPg().Content_, "3.1415");
+        UNIT_ASSERT_VALUES_EQUAL(next(28, "pgfloat8_value").GetPg().Content_, "2.718");
+        UNIT_ASSERT_VALUES_EQUAL(next(29, "pgbytea_value").GetPg().Content_, R"(\x6c6f72656d2022697073756d22)");
+        UNIT_ASSERT_VALUES_EQUAL(next(30, "pgtext_value").GetPg().Content_, R"(lorem "ipsum")");
+        UNIT_ASSERT_VALUES_EQUAL(next(31, "decimal35_value").GetOptionalDecimal().value().ToString(), "355555555555555.321");
+        UNIT_ASSERT(!rows.TryNextRow());
     }
 
     Y_UNIT_TEST(StringEscaping) {
@@ -207,6 +262,17 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
             TRecord(2, R"({"key":["2.0"], "update":{"value":"255555555555555.321"}})"),
             TRecord(3, R"({"key":["3.0"], "update":{"value":"355555555555555.321"}})"),
         }));
+
+        NYdb::TResultSetParser rows(ReadWrittenRows(env));
+        auto checkRow = [&](const char* key, const char* value) {
+            UNIT_ASSERT_C(rows.TryNextRow(), "Missing decimal key " << key);
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("key").GetOptionalDecimal().value().ToString(), key);
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("value").GetOptionalDecimal().value().ToString(), value);
+        };
+        checkRow("1", "155555555555555.321");
+        checkRow("2", "255555555555555.321");
+        checkRow("3", "355555555555555.321");
+        UNIT_ASSERT(!rows.TryNextRow());
     }
 
     THolder<TEvService::TEvTxIdResult> MakeTxIdResult(const TMap<TRowVersion, ui64>& result) {

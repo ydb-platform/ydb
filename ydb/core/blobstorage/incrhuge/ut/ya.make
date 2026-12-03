@@ -12,6 +12,7 @@ ENDIF()
 PEERDIR(
     ydb/apps/version
     ydb/library/actors/protos
+    ydb/library/actors/testlib
     ydb/core/blobstorage
     ydb/core/blobstorage/incrhuge
     ydb/core/blobstorage/pdisk

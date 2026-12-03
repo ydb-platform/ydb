@@ -6,6 +6,7 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_tools.h>
 #include <ydb/library/actors/protos/services_common.pb.h>
+#include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/pdisk_io/aio.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/random/fast.h>
@@ -140,6 +141,33 @@ public:
 };
 
 Y_UNIT_TEST_SUITE(TIncrHugeBasicTest) {
+    Y_UNIT_TEST(SequentialRecoveryReadsConfirmedBlob) {
+        TTestActorSeq::TTestActorState state;
+        const TString data(512 << 10, 'x');
+        const TLogoBlobID logoId(1, 1, 1, 0, data.size(), 0);
+        const ui64 lsn = 7;
+        const TIncrHugeBlobId id = 42;
+        state.ConfirmedState.emplace(lsn, TTestActorSeq::TBlobInfo{logoId, lsn, data, id});
+        state.Lsn = lsn + 1;
+
+        TTestActorRuntimeBase runtime;
+        runtime.Initialize();
+        const auto keeper = runtime.AllocateEdgeActor();
+        const auto actor = runtime.Register(new TTestActorSeq(keeper, state, 1, nullptr));
+        runtime.GrabEdgeEvent<TEvIncrHugeInit>(keeper);
+        TBlobMetadata meta{};
+        memcpy(meta.RawU64, logoId.GetRaw(), 3 * sizeof(ui64));
+        TVector<TEvIncrHugeInitResult::TItem> items{{id, lsn, meta}};
+        runtime.Send(actor, keeper, new TEvIncrHugeInitResult(NKikimrProto::OK, std::move(items)));
+
+        auto read = runtime.GrabEdgeEvent<TEvIncrHugeRead>(keeper, TDuration::Seconds(1));
+        UNIT_ASSERT_C(read, "expected readback of the confirmed blob");
+        UNIT_ASSERT_VALUES_EQUAL(read->Get()->Id, id);
+        UNIT_ASSERT_VALUES_EQUAL(read->Cookie, lsn);
+        UNIT_ASSERT_VALUES_EQUAL(read->Get()->Offset, 0);
+        UNIT_ASSERT_VALUES_EQUAL(read->Get()->Size, 0);
+    }
+
     Y_UNIT_TEST(WriteReadDeleteEnum) {
         return; /* TODO(alexvru): KIKIMR-7588 */
 

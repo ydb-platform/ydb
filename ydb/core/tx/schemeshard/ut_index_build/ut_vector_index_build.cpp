@@ -1316,7 +1316,8 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
 
     Y_UNIT_TEST(RebuildVectorIndexRefusesBackupStreamWhileLocked) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableRebuildIndex(true).EnableChangefeedsOnIndexTables(true));
+        TTestEnv env(runtime, TTestEnvOptions().EnableRebuildIndex(true).EnableChangefeedsOnIndexTables(true)
+            .EnableBackupService(true).EnableAccessToIndexImplTables(true));
         ui64 txId = 100;
 
         ui64 tenantSchemeShard = 0;
@@ -1390,6 +1391,26 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
                 }
             )", {NKikimrScheme::StatusMultipleModifications});
         }
+
+        // An incremental backup collection listing the replacement impl table explicitly.
+        TestMkDir(runtime, tenantSchemeShard, ++txId, "/MyRoot/ServerLessDB", ".backups");
+        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+        TestMkDir(runtime, tenantSchemeShard, ++txId, "/MyRoot/ServerLessDB/.backups", "collections");
+        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+        TestCreateBackupCollection(runtime, tenantSchemeShard, ++txId, "/MyRoot/ServerLessDB/.backups/collections/", Sprintf(R"(
+            Name: "Collection"
+            ExplicitEntryList {
+                Entries {
+                    Type: ETypeTable
+                    Path: "/MyRoot/ServerLessDB/Table/%s/indexImplPostingTable"
+                }
+            }
+            Cluster {}
+            IncrementalBackupConfig {}
+        )", replacement.c_str()));
+        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+        TestBackupBackupCollection(runtime, tenantSchemeShard, ++txId, "/MyRoot/ServerLessDB",
+            R"(Name: ".backups/collections/Collection")", {NKikimrScheme::StatusMultipleModifications});
 
         blockApply.Stop().Unblock();
         env.TestWaitNotification(runtime, rebuildTx, tenantSchemeShard);

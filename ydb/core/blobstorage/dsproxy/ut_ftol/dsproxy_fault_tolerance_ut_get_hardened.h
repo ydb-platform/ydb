@@ -304,10 +304,11 @@ public:
 
             layout.ForEachPartOfDisk(type, [&](ui32 partIdx, ui32 idxInSubgroup) {
                 const TLogoBlobID partId(id, partIdx + 1);
-                const NKikimrProto::EReplyStatus res = PutToVDisk(orderNums[idxInSubgroup], partId,
+                const ui32 orderNum = orderNums[idxInSubgroup];
+                const NKikimrProto::EReplyStatus res = PutToVDisk(orderNum, partId,
                     parts.Parts[partIdx].OwnedString.ConvertToString());
                 UNIT_ASSERT_VALUES_EQUAL(res, NKikimrProto::OK);
-                disksWrittenTo |= {topology, topology->GetVDiskId(idxInSubgroup)};
+                disksWrittenTo |= {topology, topology->GetVDiskId(orderNum)};
             });
 
             BlobsWritten.emplace(id, TBlobInfo{.DisksWrittenTo = disksWrittenTo, .Layout = layout, .AlmostWritten = almostWritten, .Unwritten = unwritten});

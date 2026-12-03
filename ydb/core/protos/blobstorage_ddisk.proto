@@ -85,12 +85,15 @@ message TDDiskId {
 
 // Opaque connection handle issued by DDisk:
 // - Low[0..31]   — connection-vector index
-// - Low[32..63]  — low 32 bits of TabletId
+// - Low[32..63]  — random, high 32 of the 40 random bits
 // - High[0..7]   — sequence number of this vector slot
-// - High[8..15]  — random restart sanity check
+// - High[8..15]  — random, low 8 of the 40 random bits
 // - High[16..31] — low 16 bits of NodeId
 // - High[32..47] — low 16 bits of PDiskId
 // - High[48..63] — low 16 bits of VSlotId
+// The random bits are drawn anew for every issued token, so a token of a previous DDisk (or PersistentBuffer)
+// actor instance, or one issued before the sequence number wrapped, matches a current token of the same slot
+// with a probability of 2^-40.
 // Callers must return both parts unchanged.
 message TConnectionToken {
     fixed64 Low = 1;

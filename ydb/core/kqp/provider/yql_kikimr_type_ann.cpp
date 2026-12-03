@@ -906,8 +906,9 @@ namespace {
         return false;
     }
 
-    IGraphTransformer::TStatus ValidateColumnExpressions(const TKiCreateTable& create, TKikimrTableMetadata& meta,
-        TExprContext& ctx, TTypeAnnotationContext& typeCtx, const TString& cluster, TKikimrSessionContext& sessionCtx)
+    IGraphTransformer::TStatus ValidateColumnExpressions(const TExprList& columns, TPositionHandle pos,
+        TKikimrTableMetadata& meta, TExprContext& ctx, TTypeAnnotationContext& typeCtx, const TString& cluster,
+        TKikimrSessionContext& sessionCtx, const TStructExprType* existingRowType = nullptr)
     {
         THashSet<TString> generatedColumns;
         THashSet<TString> expressionColumns;
@@ -930,7 +931,7 @@ namespace {
         }
 
         if (!generatedColumns.empty() && !sessionCtx.Config().GetEnableIndexStreamWrite()) {
-            ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), "Generated columns require EnableIndexStreamWrite"));
+            ctx.AddError(TIssue(ctx.GetPosition(pos), "Generated columns require EnableIndexStreamWrite"));
             return IGraphTransformer::TStatus::Error;
         }
 
@@ -940,7 +941,10 @@ namespace {
         // cannot reference columns, so it is typed against an empty struct instead
         TVector<const TItemExprType*> rowTypeItems;
         rowTypeItems.reserve(meta.Columns.size());
-        for (auto item : create.Columns()) {
+        if (existingRowType) {
+            rowTypeItems.assign(existingRowType->GetItems().begin(), existingRowType->GetItems().end());
+        }
+        for (auto item : columns) {
             auto columnTuple = item.Cast<TExprList>();
             auto name = columnTuple.Item(0).Cast<TCoAtom>().Value();
 
@@ -956,7 +960,7 @@ namespace {
         const TTypeAnnotationNode* rowType = ctx.MakeType<TStructExprType>(rowTypeItems);
 
         TStringBuf checkedDefaultPrefix;
-        for (auto item : create.Columns()) {
+        for (auto item : columns) {
             auto columnTuple = item.Cast<TExprList>();
             auto columnName = TString(columnTuple.Item(0).Cast<TCoAtom>().Value());
             if (!expressionColumns.contains(columnName)) {
@@ -965,7 +969,7 @@ namespace {
 
             auto& columnMeta = meta.Columns[columnName];
             if (!columnMeta.DefaultExpression->IsGenerated()) {
-                if (!CheckDefaultExpressionEnabled(sessionCtx.Config(), create.Pos(), columnName, ctx)) {
+                if (!CheckDefaultExpressionEnabled(sessionCtx.Config(), pos, columnName, ctx)) {
                     return IGraphTransformer::TStatus::Error;
                 }
                 if (const auto* source = FindDefaultSourceConstraint(columnTuple);
@@ -997,19 +1001,19 @@ namespace {
 
             const bool stored = columnMeta.DefaultExpression->Stored;
             if (stored && !sessionCtx.Config().FeatureFlags.GetEnableGeneratedStored()) {
-                ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                     << "STORED GENERATED columns are disabled. Column: " << columnName));
                 return IGraphTransformer::TStatus::Error;
             }
 
             if (!stored && !sessionCtx.Config().FeatureFlags.GetEnableGeneratedVirtual()) {
-                ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                     << "VIRTUAL GENERATED columns are disabled. Column: " << columnName));
                 return IGraphTransformer::TStatus::Error;
             }
 
             if (keyColumns.contains(columnName)) {
-                ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                     << "Generated columns cannot be part of the primary key"));
                 return IGraphTransformer::TStatus::Error;
             }
@@ -1032,19 +1036,19 @@ namespace {
 
             for (const auto& ref : refs) {
                 if (ref == columnName) {
-                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                    ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                         << "Generated column " << columnName << " can not reference itself"));
                     return IGraphTransformer::TStatus::Error;
                 }
 
                 if (!allColumns.contains(ref)) {
-                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                    ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                         << "Generated column " << columnName << " references an unknown column: " << ref));
                     return IGraphTransformer::TStatus::Error;
                 }
 
                 if (generatedColumns.contains(ref)) {
-                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                    ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                         << "Generated column " << columnName << " references another generated column: " << ref));
                     return IGraphTransformer::TStatus::Error;
                 }
@@ -1066,7 +1070,7 @@ namespace {
             }
 
             if (!lambda->GetTypeAnn()) {
-                ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                     << "Failed to infer the type of generated column " << columnName));
                 return IGraphTransformer::TStatus::Error;
             }
@@ -1170,12 +1174,6 @@ namespace {
         } else if (constraint.Name().Value() == "not_null") {
             columnMeta.NotNull = true;
         } else if (constraint.Name().Value() == "generated") {
-            if (isAddColumn) {
-                ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
-                    "Column addition with a GENERATED ALWAYS AS expression is not supported"));
-                return false;
-            }
-
             if (columnMeta.IsDefaultKindDefined()) {
                 ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()), TStringBuilder()
                     << "Column " << columnName << " is GENERATED and can not have a Serial/DEFAULT value at the same time"));
@@ -1186,6 +1184,12 @@ namespace {
 
             const auto& generatedValue = constraint.Value().Cast().Ref();
             YQL_ENSURE(generatedValue.ChildrenSize() >= 3);
+
+            if (isAddColumn && generatedValue.Child(2)->Content() != "stored") {
+                ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
+                    "Column addition with a GENERATED ALWAYS AS expression is not supported for VIRTUAL columns"));
+                return false;
+            }
 
             columnMeta.DefaultExpression = TDefaultExpressionColumnInfo{};
             columnMeta.DefaultExpression->ExprText = TString(generatedValue.Child(1)->Content());
@@ -1897,7 +1901,7 @@ private:
 
         MaybeAutoBindRowIdSequence(*meta);
 
-        if (auto status = ValidateColumnExpressions(create, *meta, ctx, Types, cluster, *SessionCtx); status != TStatus::Ok) {
+        if (auto status = ValidateColumnExpressions(create.Columns().Cast<TExprList>(), create.Pos(), *meta, ctx, Types, cluster, *SessionCtx); status != TStatus::Ok) {
             return status;
         }
 
@@ -2655,6 +2659,50 @@ private:
 
                     if (!ParseColumnExtra(columnTuple, columnMeta, ctx)) {
                         return TStatus::Error;
+                    }
+
+                    if (columnMeta.IsDefaultFromExpression() && columnMeta.DefaultExpression->IsGenerated()) {
+                        if (!SessionCtx->Config().FeatureFlags.GetEnableAddColumnGeneratedStored()) {
+                            ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "ADD GENERATED STORED is disabled"));
+                            return TStatus::Error;
+                        }
+                        if (node.Actions().Size() != 1 || listNode.Size() != 1) {
+                            ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "ADD GENERATED cannot be combined with other ALTER TABLE actions"));
+                            return TStatus::Error;
+                        }
+                        if (table->Metadata->IsOlap()) {
+                            ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "Generated columns are not supported in column tables"));
+                            return TStatus::Error;
+                        }
+                        auto meta = *table->Metadata;
+                        meta.Columns.emplace(name, columnMeta);
+                        const TExprList columns(ctx.NewList(columnTuple.Pos(), {columnTuple.Ptr()}));
+                        if (auto status = ValidateColumnExpressions(columns, node.Pos(), meta, ctx, Types,
+                            TString(node.DataSink().Cluster()), *SessionCtx, table->SchemeNode); status != TStatus::Ok)
+                        {
+                            return status;
+                        }
+                        // Carry validated dependencies to the DDL executor.
+                        for (auto constraint : columnTuple.Item(2).Cast<TCoNameValueTuple>().Value().Cast<TCoNameValueTupleList>()) {
+                            if (constraint.Name().Value() == "generated") {
+                                auto value = constraint.Value().Cast().Ptr();
+                                if (value->ChildrenSize() == 4) {
+                                    continue;
+                                }
+                                auto children = value->ChildrenList();
+                                children.resize(3);
+                                TExprNode::TListType dependencies;
+                                for (const auto& dependency : meta.Columns.at(name).DefaultExpression->Dependencies) {
+                                    dependencies.push_back(ctx.NewAtom(value->Pos(), dependency));
+                                }
+                                children.push_back(ctx.NewList(value->Pos(), std::move(dependencies)));
+                                auto updatedValue = ctx.ChangeChildren(*value, std::move(children));
+                                if (!InstantAnnotateTypes(updatedValue, ctx, false, Types)) {
+                                    return TStatus::Error;
+                                }
+                                constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value) = std::move(updatedValue);
+                            }
+                        }
                     }
 
                     if (table->Metadata->IsOlap() && !columnMeta.Families.empty()) {

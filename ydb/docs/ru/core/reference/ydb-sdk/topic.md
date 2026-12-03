@@ -1028,8 +1028,6 @@
 
   Для отправки сообщений можно передавать как просто содержимое сообщения (bytes, str), так и вручную задавать некоторые свойства. Объекты можно передавать по одному или сразу в массиве (list). Метод `write` выполняется асинхронно. Возврат из метода происходит сразу после того как сообщения будут положены во внутренний буфер клиента, обычно это происходит быстро. Ожидание может возникнуть, если внутренний буфер уже заполнен и нужно подождать, пока часть данных будет отправлена на сервер.
 
-  Начиная с версии 3.37.0 Python SDK поддерживает запись в несколько партиций топика по строковому ключу сообщения. Откройте сессию записи через `topic_client.multiwriter()` и передайте ключ в `TopicWriterMessage.key`. Обычный `topic_client.writer()` отклоняет сообщения с ключом. SDK выбирает способ маршрутизации по описанию топика. При разделении или слиянии партиций писатель сохраняет порядок сообщений с одинаковым ключом. Порядок между разными ключами не гарантируется. Подробнее о [выборе партиции](https://ydb-platform.github.io/ydb-python-sdk/topic.html#writing-by-key-multiple-partitions).
-
   {% list tabs %}
   - Native SDK
 
@@ -1060,13 +1058,6 @@
       ])
     ```
 
-    Запись по ключу
-
-    ```python
-    with driver.topic_client.multiwriter(topic_path) as writer:
-        writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
-    ```
-
   - Native SDK (Asyncio)
 
     ```python
@@ -1076,7 +1067,20 @@
     await writer.write(["mess-1", "mess-2"])
     ```
 
-    Запись по ключу
+  {% endlist %}
+
+  Для записи по ключу в несколько партиций используйте `topic_client.multiwriter()` (Python SDK 3.37.0 и выше). Передавайте строковый ключ в параметре `key` каждого сообщения. SDK выбирает партицию по ключу и сохраняет порядок сообщений с одинаковым ключом при разделении и слиянии партиций.
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```python
+    with driver.topic_client.multiwriter(topic_path) as writer:
+        writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
+    ```
+
+  - Native SDK (Asyncio)
 
     ```python
     async with driver.topic_client.multiwriter(topic_path) as writer:
@@ -1084,6 +1088,8 @@
     ```
 
   {% endlist %}
+
+  Обычный `topic_client.writer()` отклоняет сообщения с ключом. Подробнее о [стратегиях выбора партиции](https://ydb-platform.github.io/ydb-python-sdk/topic.html#writing-by-key-multiple-partitions).
 
 - Java
 

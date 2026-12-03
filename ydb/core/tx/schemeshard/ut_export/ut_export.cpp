@@ -2795,46 +2795,185 @@ partitioning_settings {
 )");
     }
 
-    Y_UNIT_TEST(ShouldRejectExportOfTableWithGeneratedColumn) {
+    Y_UNIT_TEST(ExportImportGeneratedColumns, EBackupTestDataFormat) {
+        const auto format = Arg<0>();
+        EnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true);
         Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
-        Runtime().GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
+        auto& features = Runtime().GetAppData().FeatureFlags;
+        features.SetEnableGeneratedStored(true);
+        features.SetEnableGeneratedVirtual(true);
+        EnableParquetFormats(Runtime());
 
-        const TVector<TString> tables = { R"(
+        ui64 txId = 100;
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
             Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            Columns { Name: "a"   Type: "Int32"  }
-            Columns { Name: "b"   Type: "Int32"  }
+            Columns { Name: "key" Type: "Int32" }
             Columns {
-              Name: "sum"
+              Name: "virtual_value"
               Type: "Int32"
               DefaultFromExpression {
-                ExprText: "a + b"
+                ExprText: "a + key"
+                DependencyColumnNames: ["a", "key"]
+              }
+            }
+            Columns { Name: "a" Type: "Int32" }
+            Columns {
+              Name: "stored_value"
+              Type: "Int32"
+              DefaultFromExpression {
+                ExprText: "a + 1"
                 Stored: true
-                DependencyColumnNames: ["a", "b"]
+                DependencyColumnNames: "a"
               }
             }
             KeyColumnNames: ["key"]
-        )" };
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
 
-        Run(Runtime(), Env(), tables,
-            Sprintf(R"(
+        const auto source = DescribePath(Runtime(), "/MyRoot/Table", true, false, true);
+        UNIT_ASSERT_VALUES_EQUAL(source.GetPathDescription().TablePartitionsSize(), 1);
+        const auto sourceShard = source.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        // Use a distinct materialized value to detect recomputation during the round trip.
+        LocalMiniKQL(Runtime(), sourceShard, R"(
+            (
+                (let key '('('key (Int32 '4))))
+                (let row '('('a (Int32 '7)) '('stored_value (Int32 '42))))
+                (return (AsList (UpdateRow '__user__Table key row)))
+            )
+        )");
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
             ExportToS3Settings {
               endpoint: "localhost:%d"
               scheme: HTTP
+              %s
               items {
                 source_path: "/MyRoot/Table"
-                destination_prefix: ""
+                destination_prefix: "generated"
               }
             }
-        )",
-                S3Port()),
-            Ydb::StatusIds::CANCELLED);
+        )", S3Port(), ExportDataFormatSettings(format)));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        VerifyS3ExportHasData("generated", format);
+
+        Ydb::Table::CreateTableRequest scheme;
+        const auto contents = GetS3FileContent("/generated/scheme.pb");
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(contents, &scheme));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns_size(), 4);
+        for (const auto* name : {"virtual_value", "stored_value"}) {
+            const auto column = FindIf(scheme.columns(), [name](const auto& c) { return c.name() == name; });
+            UNIT_ASSERT(column != scheme.columns().end());
+            UNIT_ASSERT_C(column->has_generated_from_expression(), column->DebugString());
+            const bool stored = column->name() == "stored_value";
+            const auto& expression = column->generated_from_expression();
+            UNIT_ASSERT_VALUES_EQUAL(expression.expression(), stored ? "a + 1" : "a + key");
+            const auto expectedMode = stored ? Ydb::Table::GeneratedExpression::MODE_STORED
+                : Ydb::Table::GeneratedExpression::MODE_VIRTUAL;
+            UNIT_ASSERT_C(expression.mode() == expectedMode, column->ShortDebugString());
+        }
+
+        TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_prefix: "generated"
+                destination_path: "/MyRoot/Restored"
+              }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        const auto restored = DescribePath(Runtime(), "/MyRoot/Restored", true, false, true);
+        TestDescribeResult(restored, {NLs::PathExist, NLs::IsTable});
+        const auto& description = restored.GetPathDescription();
+        const auto& columns = description.GetTable().GetColumns();
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 4);
+        for (const auto* name : {"virtual_value", "stored_value"}) {
+            const auto column = FindIf(columns, [name](const auto& c) { return c.GetName() == name; });
+            UNIT_ASSERT(column != columns.end());
+            UNIT_ASSERT_C(column->HasDefaultFromExpression(), column->DebugString());
+            const bool stored = column->GetName() == "stored_value";
+            const auto& expression = column->GetDefaultFromExpression();
+            UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), stored ? "a + 1" : "a + key");
+            UNIT_ASSERT_VALUES_EQUAL(expression.GetStored(), stored);
+            UNIT_ASSERT(!expression.GetWritable());
+            UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), stored ? 1 : 2);
+            UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "a");
+            if (!stored) {
+                UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(1), "key");
+            }
+            UNIT_ASSERT(!expression.GetNeedsValidation());
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(description.TablePartitionsSize(), 1);
+        const auto row = ReadTable(Runtime(), description.GetTablePartitions(0).GetDatashardId(),
+            "Restored", {"key"}, {"key", "a", "stored_value"});
+        const auto rows = NClient::TValue::Create(row)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["key"]), 4);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["a"]), 7);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["stored_value"]), 42);
     }
 
-    Y_UNIT_TEST(ShouldRejectExportOfTableWithDefaultExpression) {
+    Y_UNIT_TEST_TWIN(ShouldRejectImportWithInvalidColumnExpression, Writable) {
+        EnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true);
+        Env();
+        auto& features = Runtime().GetAppData().FeatureFlags;
+        features.SetEnableGeneratedStored(!Writable);
+        features.SetEnableDefaultFromExpression(Writable);
+
+        const char* expression = Writable
+            ? R"(default_from_expression { expression: "key + 1u" })"
+            : R"(generated_from_expression { expression: "missing_column + 1u" mode: MODE_STORED })";
+
+        auto& data = S3Mock().GetData();
+        data["/invalid/metadata.json"] = R"({"version": 0})";
+        data["/invalid/scheme.pb"] = Sprintf(R"(
+            columns {
+              name: "key"
+              type { optional_type { item { type_id: UINT32 } } }
+            }
+            columns {
+              name: "value"
+              type { optional_type { item { type_id: UINT32 } } }
+              %s
+            }
+            primary_key: "key"
+        )", expression);
+
+        const ui64 txId = 100;
+        TestImport(Runtime(), txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              no_acl: true
+              items {
+                source_prefix: "invalid"
+                destination_path: "/MyRoot/Restored"
+              }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        const auto result = TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        const auto& entry = result.GetResponse().GetEntry();
+        const TStringBuf expected = Writable
+            ? "Column reference"
+            : "Generated column value references an unknown column: missing_column";
+        UNIT_ASSERT_C(AnyOf(entry.GetIssues(), [expected](const auto& issue) {
+            return TStringBuf(issue.message()).Contains(expected);
+        }), entry.DebugString());
+        TestDescribeResult(DescribePath(Runtime(), "/MyRoot/Restored"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ExportImportDefaultExpression, EBackupTestDataFormat) {
+        const auto format = Arg<0>();
+        EnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true);
         Env();
         Runtime().GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        EnableParquetFormats(Runtime());
         ui64 txId = 100;
 
         TestCreateTable(Runtime(), ++txId, "/MyRoot", R"pb(
@@ -2845,36 +2984,60 @@ partitioning_settings {
               Type: "Timestamp"
               DefaultFromExpression {
                 ExprText: "CurrentUtcTimestamp()"
-                Stored: true Writable: true
+                Stored: true
+                Writable: true
               }
             }
             KeyColumnNames: ["key"]
         )pb");
         Env().TestWaitNotification(Runtime(), txId);
 
-        TestExport(Runtime(), ++txId, "/MyRoot",
-            Sprintf(R"pb(
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"pb(
             ExportToS3Settings {
               endpoint: "localhost:%d"
               scheme: HTTP
+              %s
               items {
                 source_path: "/MyRoot/Table"
-                destination_prefix: ""
+                destination_prefix: "default_expression"
               }
             }
-        )pb",
-                S3Port()));
-        const ui64 exportId = txId;
-        Env().TestWaitNotification(Runtime(), exportId);
-        const auto response = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        const auto& entry = response.GetResponse().GetEntry();
-        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
-        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(),
-            "Cannot backup table with DEFAULT expression column 'ts'");
+        )pb", S3Port(), ExportDataFormatSettings(format)));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
 
-        TestForgetExport(Runtime(), ++txId, "/MyRoot", exportId);
-        Env().TestWaitNotification(Runtime(), exportId);
-        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        Ydb::Table::CreateTableRequest scheme;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(GetS3FileContent("/default_expression/scheme.pb"), &scheme));
+        const auto column = FindIf(scheme.columns(), [](const auto& c) { return c.name() == "ts"; });
+        UNIT_ASSERT(column != scheme.columns().end());
+        UNIT_ASSERT_C(column->has_default_from_expression(), column->DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(column->default_from_expression().expression(), "CurrentUtcTimestamp()");
+
+        TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"pb(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_prefix: "default_expression"
+                destination_path: "/MyRoot/Restored"
+              }
+            }
+        )pb", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        const auto restored = DescribePath(Runtime(), "/MyRoot/Restored", true, false, true);
+        TestDescribeResult(restored, {NLs::PathExist, NLs::IsTable});
+        const auto& columns = restored.GetPathDescription().GetTable().GetColumns();
+        const auto restoredColumn = FindIf(columns, [](const auto& c) { return c.GetName() == "ts"; });
+        UNIT_ASSERT(restoredColumn != columns.end());
+        UNIT_ASSERT_C(restoredColumn->HasDefaultFromExpression(), restoredColumn->DebugString());
+        const auto& expression = restoredColumn->GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), "CurrentUtcTimestamp()");
+        UNIT_ASSERT(expression.GetStored());
+        UNIT_ASSERT(expression.GetWritable());
+        UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 0);
+        UNIT_ASSERT(!expression.GetNeedsValidation());
     }
 
     Y_UNIT_TEST(ShouldPreserveIncrBackupFlag) {

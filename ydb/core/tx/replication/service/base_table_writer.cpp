@@ -367,6 +367,9 @@ class TLocalTableWriter
         }
 
         for (const auto& [_, column] : entry.Columns) {
+            if (column.DefaultExpression && !column.DefaultExpression->Stored) {
+                continue;
+            }
             if (column.KeyOrder >= 0) {
                 if (schema->KeyColumns.size() <= static_cast<ui32>(column.KeyOrder)) {
                     schema->KeyColumns.resize(column.KeyOrder + 1);
@@ -392,6 +395,10 @@ class TLocalTableWriter
 
             TVector<TString> actualPrimaryKey(schema->KeyColumns.size());
             for (const auto& [_, column] : entry.Columns) {
+                // CDC schema records contain physical columns only.
+                if (column.DefaultExpression && !column.DefaultExpression->Stored) {
+                    continue;
+                }
                 const auto expected = expectedColumns.find(column.Name);
                 if (expected == expectedColumns.end()
                     || expected->second != NScheme::TypeName(column.PType, column.PTypeMod))

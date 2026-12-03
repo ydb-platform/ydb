@@ -10,11 +10,43 @@
 #include <ydb/core/kqp/common/simple/query_id.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
 
 #include <optional>
 
+namespace NActors {
+struct TActorContext;
+}
+
 namespace NKikimr::NKqp::NPrivateEvents {
+
+struct TEvCompileTableExpressionsRequest
+    : public TEventLocal<TEvCompileTableExpressionsRequest, TKqpEvents::EvCompileTableExpressionsRequest>
+{
+    TEvCompileTableExpressionsRequest(NKikimrSchemeOp::TTableDescription table, TInstant deadline)
+        : Table(std::move(table))
+        , Deadline(deadline)
+    {}
+
+    NKikimrSchemeOp::TTableDescription Table;
+    TInstant Deadline;
+};
+
+struct TEvCompileTableExpressionsResponse
+    : public TEventLocal<TEvCompileTableExpressionsResponse, TKqpEvents::EvCompileTableExpressionsResponse>
+{
+    TEvCompileTableExpressionsResponse(Ydb::StatusIds::StatusCode status, NYql::TIssues issues,
+        NKikimrSchemeOp::TTableDescription table = {})
+        : Status(status)
+        , Issues(std::move(issues))
+        , Table(std::move(table))
+    {}
+
+    Ydb::StatusIds::StatusCode Status;
+    NYql::TIssues Issues;
+    NKikimrSchemeOp::TTableDescription Table;
+};
 
 struct TEvCompileRequest: public TEventLocal<TEvCompileRequest, TKqpEvents::EvCompileRequest> {
     TEvCompileRequest(const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TString& clientAddress, const TMaybe<TString>& uid,
@@ -183,5 +215,12 @@ struct TEvCompileInvalidateRequest: public TEventLocal<TEvCompileInvalidateReque
     TKqpCompileResult::TConstPtr CompileResult;
     TKqpDbCountersPtr DbCounters;
 };
+
+} // namespace NKikimr::NKqp::NPrivateEvents
+
+namespace NKikimr::NKqp {
+
+bool HasUncompiledTableExpressions(const NKikimrSchemeOp::TTableDescription& table);
+void CompileTableExpressions(const NActors::TActorContext& ctx, NKikimrSchemeOp::TTableDescription table);
 
 } // namespace NKikimr::NKqp

@@ -14,10 +14,13 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kesus/tablet/quoter_resource_tree.h>
 #include <ydb/core/kesus/tablet/semaphore_limits.h>
+#include <ydb/core/kqp/common/compilation/events.h>
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/wrappers/retry_policy.h>
 #include <ydb/core/wrappers/s3_storage_config.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
+#include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/backup/proto/proto.h>
@@ -317,6 +320,12 @@ protected:
 
 // Downloads scheme-related objects from S3
 class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
+    static bool HasExpressionDefaults(const Ydb::Table::CreateTableRequest& scheme) {
+        return std::ranges::any_of(scheme.columns(), [](const auto& column) {
+            return column.has_default_from_expression() || column.has_generated_from_expression();
+        });
+    }
+
     static TString GetItemSource(const TImportInfo& importInfo, ui32 itemIdx) {
         TString srcPrefix = importInfo.GetItemSrcPrefix(itemIdx);
 
@@ -914,6 +923,10 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return Reply(Ydb::StatusIds::BAD_REQUEST,
                 TStringBuilder() << CurrentMaterializedIndexSchemeKey() << ": cannot parse index");
         }
+        if (HasExpressionDefaults(request)) {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder()
+                << CurrentMaterializedIndexSchemeKey() << ": index implementation tables cannot contain generated columns");
+        }
 
         Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
         const auto& indexImplTablePrefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable];
@@ -1014,7 +1027,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         auto nextStep = [this]() {
             if (++IndexDownloadedChangefeed >= ChangefeedsPrefixes.size()) {
                 DropOmittedChangefeeds();
-                Reply();
+                FinishDownloading();
             } else {
                 Become(&TThis::StateDownloadChangefeeds);
                 HeadObject(CurrentChangefeedDescriptionKey());
@@ -1078,6 +1091,51 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
 
         DownloadChangefeedsData();
+    }
+
+    void FinishDownloading() {
+        const auto& item = ImportInfo->Items.at(ItemIdx);
+        if (!item.Table || !HasExpressionDefaults(*item.Table)) {
+            return Reply();
+        }
+
+        const auto& scheme = *item.Table;
+        if (scheme.store_type() == Ydb::Table::STORE_TYPE_COLUMN) {
+            return Reply(Ydb::StatusIds::UNSUPPORTED, TStringBuilder()
+                << SchemeKey << ": generated columns are not supported in column tables");
+        }
+
+        NKikimrSchemeOp::TTableDescription table;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        if (!FillColumnDescription(table, scheme.columns(), status, error)) {
+            return Reply(status, TStringBuilder() << SchemeKey << ": " << error);
+        }
+        table.MutableKeyColumnNames()->CopyFrom(scheme.primary_key());
+
+        Become(&TThis::StateValidateTableExpressions);
+        NKqp::CompileTableExpressions(TlsActivationContext->AsActorContext(), std::move(table));
+    }
+
+    void Handle(NKqp::TEvKqp::TEvCompileTableExpressionsResponse::TPtr& ev) {
+        const auto& result = *ev->Get();
+        if (result.Status != Ydb::StatusIds::SUCCESS) {
+            return Reply(result.Status, TStringBuilder() << SchemeKey << ": " << result.Issues.ToOneLineString());
+        }
+        if (NKqp::HasUncompiledTableExpressions(result.Table)) {
+            return Reply(Ydb::StatusIds::INTERNAL_ERROR, TStringBuilder() << SchemeKey << ": column expressions were not validated");
+        }
+
+        auto& validated = ImportInfo->Items.at(ItemIdx).ValidatedTableExpressions.ConstructInPlace();
+        for (const auto& column : result.Table.GetColumns()) {
+            if (column.HasDefaultFromExpression()) {
+                auto* expressionColumn = validated.AddColumns();
+                expressionColumn->SetName(column.GetName());
+                expressionColumn->MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(
+                    column.GetDefaultFromExpression().GetDependencyColumnNames());
+            }
+        }
+        Reply();
     }
 
     void Reply(Ydb::StatusIds::StatusCode statusCode = Ydb::StatusIds::SUCCESS, const TString& error = TString()) override {
@@ -1230,7 +1288,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
 
             HeadObject(CurrentChangefeedDescriptionKey());
         } else {
-            Reply();
+            FinishDownloading();
         }
     }
 
@@ -1358,6 +1416,13 @@ public:
             hFunc(TEvExternalStorage::TEvGetObjectResponse, HandleTopic);
 
             sFunc(TEvents::TEvWakeup, DownloadChangefeeds);
+            sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
+    STATEFN(StateValidateTableExpressions) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NKqp::TEvKqp::TEvCompileTableExpressionsResponse, Handle);
             sFunc(TEvents::TEvPoisonPill, PassAway);
         }
     }

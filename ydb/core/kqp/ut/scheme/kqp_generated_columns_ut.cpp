@@ -7,11 +7,20 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 
+#include <ydb/public/api/grpc/ydb_table_v1.grpc.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
 #include <library/cpp/json/json_reader.h>
+
+#include <google/protobuf/text_format.h>
+#include <grpcpp/client_context.h>
+#include <grpcpp/create_channel.h>
+#include <grpcpp/security/credentials.h>
+
+#include <chrono>
+#include <initializer_list>
 
 namespace NKikimr::NKqp {
 
@@ -26,6 +35,58 @@ static NKikimrConfig::TAppConfig GeneratedColumnsAppConfig(bool enableIndexStrea
     appConfig.MutableFeatureFlags()->SetEnableGeneratedVirtual(true);
     appConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(enableIndexStreamWrite);
     return appConfig;
+}
+
+Ydb::Table::CreateTableRequest MakeGeneratedDefaultsRequest() {
+    Ydb::Table::CreateTableRequest request;
+    UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"pb(
+        path: "/Root/GeneratedDefaults"
+        columns { name: "k" type { type_id: INT32 } }
+        columns { name: "base" type { optional_type { item { type_id: INT32 } } } }
+        columns { name: "extra" type { optional_type { item { type_id: INT32 } } } }
+        columns { name: "stored_value" type { optional_type { item { type_id: INT32 } } }
+            generated_from_expression { expression: "k + COALESCE(base, 0) + COALESCE(extra, 0)" mode: MODE_STORED } }
+        columns { name: "computed" type { optional_type { item { type_id: INT32 } } }
+            generated_from_expression { expression: "k * 10 + COALESCE(base, 0)" } }
+        primary_key: "k"
+    )pb", &request));
+    return request;
+}
+
+constexpr const char* WritableDefaultExpression = "RandomNumber(1) * 0ul + 42ul";
+
+Ydb::Table::CreateTableRequest MakeWritableDefaultRequest() {
+    Ydb::Table::CreateTableRequest request;
+    request.set_path("/Root/WritableDefault");
+    request.add_primary_key("k");
+
+    auto& key = *request.add_columns();
+    key.set_name("k");
+    key.mutable_type()->set_type_id(Ydb::Type::INT32);
+
+    auto& value = *request.add_columns();
+    value.set_name("v");
+    value.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+    value.mutable_default_from_expression()->set_expression(WritableDefaultExpression);
+    return request;
+}
+
+using TTableServiceStub = Ydb::Table::V1::TableService::Stub;
+
+template <class TRequest, class TResponse>
+Ydb::Operations::Operation CallTableSchemaRpc(TTableServiceStub& stub,
+    grpc::Status (TTableServiceStub::*method)(grpc::ClientContext*, const TRequest&, TResponse*), TRequest request)
+{
+    grpc::ClientContext context;
+    context.AddMetadata("x-ydb-database", "/Root");
+    context.AddMetadata("x-ydb-auth-ticket", "root@builtin");
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
+    request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::SYNC);
+    TResponse response;
+    const auto status = (stub.*method)(&context, request, &response);
+    UNIT_ASSERT_C(status.ok(), status.error_message());
+    UNIT_ASSERT_C(response.operation().ready(), response.DebugString());
+    return std::move(*response.mutable_operation());
 }
 
 static NKikimrConfig::TAppConfig GeneratedColumnsPgAppConfig() {
@@ -793,6 +854,234 @@ void CheckVirtualReturningWithFulltextIndex(bool compact) {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(GeneratedStored) {
+    Y_UNIT_TEST_TWIN(TableServiceCompilesGeneratedDefaults, ExplicitVirtualMode) {
+        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
+        auto stub = Ydb::Table::V1::TableService::NewStub(
+            grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
+        auto request = MakeGeneratedDefaultsRequest();
+        if (ExplicitVirtualMode) {
+            request.mutable_columns(4)->mutable_generated_from_expression()
+                ->set_mode(Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+        }
+        const auto created = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(created.status(), Ydb::StatusIds::SUCCESS, created.DebugString());
+
+        const auto describe = kikimr.GetTestClient().Ls("/Root/GeneratedDefaults");
+        const auto& columns = describe->Record.GetPathDescription().GetTable().GetColumns();
+        auto tableClient = kikimr.GetTableClient();
+        auto tableSession = tableClient.GetSession().GetValueSync().GetSession();
+        const auto publicDescribe = tableSession.DescribeTable("/Root/GeneratedDefaults").GetValueSync();
+        UNIT_ASSERT_C(publicDescribe.IsSuccess(), publicDescribe.GetIssues().ToString());
+        const auto& publicDescription = NYdb::TProtoAccessor::GetProto(publicDescribe.GetTableDescription());
+        const auto& publicColumns = publicDescription.columns();
+
+        const auto checkColumn = [&](TStringBuf name, TStringBuf expr, bool stored, std::initializer_list<TStringBuf> dependencies) {
+            const auto column = std::find_if(columns.begin(), columns.end(), [name](const auto& column) {
+                return column.GetName() == name;
+            });
+            UNIT_ASSERT_C(column != columns.end(), name);
+            UNIT_ASSERT_C(column->HasDefaultFromExpression(), column->DebugString());
+            const auto& generated = column->GetDefaultFromExpression();
+            UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), expr);
+            UNIT_ASSERT_VALUES_EQUAL(generated.GetStored(), stored);
+            UNIT_ASSERT(!generated.GetWritable());
+            UNIT_ASSERT(!generated.GetNeedsValidation());
+            UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), dependencies.size());
+            int i = 0;
+            for (const auto dependency : dependencies) {
+                UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(i++), dependency);
+            }
+
+            const auto publicColumn = std::find_if(publicColumns.begin(), publicColumns.end(), [name](const auto& column) {
+                return TStringBuf(column.name()) == name;
+            });
+            UNIT_ASSERT_C(publicColumn != publicColumns.end(), name);
+            UNIT_ASSERT_C(publicColumn->has_generated_from_expression(), publicColumn->ShortDebugString());
+            const auto& publicGenerated = publicColumn->generated_from_expression();
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(publicGenerated.expression()), expr);
+            const auto expectedMode = stored ? Ydb::Table::GeneratedExpression::MODE_STORED
+                : Ydb::Table::GeneratedExpression::MODE_VIRTUAL;
+            UNIT_ASSERT_C(publicGenerated.mode() == expectedMode, publicColumn->ShortDebugString());
+        };
+        checkColumn("stored_value", "k + COALESCE(base, 0) + COALESCE(extra, 0)", true, {"base", "extra", "k"});
+        checkColumn("computed", "k * 10 + COALESCE(base, 0)", false, {"base", "k"});
+
+        auto client = kikimr.GetQueryClient();
+        const auto sessionResult = client.GetSession().GetValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        const auto execute = [&](const std::string& query) {
+            auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << '\n' << result.GetIssues().ToString());
+            return result;
+        };
+        const auto checkRows = [&](const TString& expected) {
+            const auto result = execute("SELECT k, base, extra, stored_value, computed FROM GeneratedDefaults ORDER BY k;");
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+        };
+
+        execute("INSERT INTO GeneratedDefaults (k, base, extra) VALUES (1, 5, 2), (2, NULL, 3);");
+        checkRows("[[1;[5];[2];[8];[15]];[2;#;[3];[5];[20]]]");
+
+        const auto upsert = execute("UPSERT INTO GeneratedDefaults (k, base) VALUES (1, 7) RETURNING stored_value, computed;");
+        CompareYson("[[[10];[17]]]", FormatResultSetYson(upsert.GetResultSet(0)));
+        checkRows("[[1;[7];[2];[10];[17]];[2;#;[3];[5];[20]]]");
+
+        execute("UPDATE GeneratedDefaults SET base = 4 WHERE stored_value = 10;");
+        checkRows("[[1;[4];[2];[7];[14]];[2;#;[3];[5];[20]]]");
+
+        execute("REPLACE INTO GeneratedDefaults (k) VALUES (1);");
+        checkRows("[[1;#;#;[1];[10]];[2;#;[3];[5];[20]]]");
+
+        for (const auto* column : {"stored_value", "computed"}) {
+            const TString query = TStringBuilder() << "UPDATE GeneratedDefaults SET " << column << " = 99 WHERE k = 1;";
+            const auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(!result.IsSuccess(), query);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "cannot be set explicitly");
+        }
+        checkRows("[[1;#;#;[1];[10]];[2;#;[3];[5];[20]]]");
+
+        execute("DELETE FROM GeneratedDefaults WHERE computed = 20;");
+        checkRows("[[1;#;#;[1];[10]]]");
+    }
+
+    Y_UNIT_TEST(TableServiceRejectsInvalidGeneratedDefaults) {
+        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
+        auto stub = Ydb::Table::V1::TableService::NewStub(
+            grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
+        const auto request = MakeGeneratedDefaultsRequest();
+        const std::pair<const char*, const char*> invalidExpressions[] = {
+            {"stored_value + 1", "can not reference itself"},
+            {"missing + 1", "unknown column: missing"},
+            {"computed + 1", "references another generated column: computed"},
+            {"AsList(k)", "expression type mismatch"},
+            {"k + (SELECT COUNT(*) FROM OtherTable)", "subquery"},
+            {"1, 2", "stored_value"},
+            {"k) + (base", "single scalar expression"},
+        };
+        for (const auto& [expr, issue] : invalidExpressions) {
+            auto bad = request;
+            bad.mutable_columns(3)->mutable_generated_from_expression()->set_expression(expr);
+            const auto response = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, std::move(bad));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::BAD_REQUEST, expr << '\n' << response.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS_C(response.DebugString(), issue, expr);
+        }
+
+        auto badMode = request;
+        badMode.mutable_columns(3)->mutable_generated_from_expression()
+            ->set_mode(static_cast<Ydb::Table::GeneratedExpression::Mode>(3));
+        const auto response = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, std::move(badMode));
+        UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::BAD_REQUEST, response.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "Invalid generated expression mode");
+
+        const auto describe = kikimr.GetTestClient().Ls("/Root/GeneratedDefaults");
+        UNIT_ASSERT_VALUES_EQUAL_C(describe->Record.GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist, describe->Record.DebugString());
+    }
+
+    Y_UNIT_TEST(TableServiceCompilesWritableDefault) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(true);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto stub = Ydb::Table::V1::TableService::NewStub(
+            grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
+        const auto created = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, MakeWritableDefaultRequest());
+        UNIT_ASSERT_VALUES_EQUAL_C(created.status(), Ydb::StatusIds::SUCCESS, created.DebugString());
+
+        const auto describe = kikimr.GetTestClient().Ls("/Root/WritableDefault");
+        const auto& columns = describe->Record.GetPathDescription().GetTable().GetColumns();
+        const auto column = std::find_if(columns.begin(), columns.end(), [](const auto& column) {
+            return column.GetName() == "v";
+        });
+        UNIT_ASSERT(column != columns.end());
+        UNIT_ASSERT_C(column->HasDefaultFromExpression(), column->DebugString());
+        const auto& expression = column->GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), WritableDefaultExpression);
+        UNIT_ASSERT(expression.GetStored());
+        UNIT_ASSERT(expression.GetWritable());
+        UNIT_ASSERT(!expression.GetNeedsValidation());
+        UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 0);
+
+        auto client = kikimr.GetQueryClient();
+        const auto sessionResult = client.GetSession().GetValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        const auto execute = [&](const std::string& query) {
+            auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << '\n' << result.GetIssues().ToString());
+            return result;
+        };
+        const auto checkRows = [&](const TString& expected) {
+            const auto result = execute("SELECT k, v FROM WritableDefault ORDER BY k;");
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+        };
+
+        execute("INSERT INTO WritableDefault (k) VALUES (1);");
+        execute("INSERT INTO WritableDefault (k, v) VALUES (2, 7ul);");
+        checkRows("[[1;[42u]];[2;[7u]]]");
+
+        execute("UPDATE WritableDefault SET v = 8ul WHERE k = 1;");
+        execute("UPSERT INTO WritableDefault (k) VALUES (2), (3);");
+        checkRows("[[1;[8u]];[2;[7u]];[3;[42u]]]");
+    }
+
+    Y_UNIT_TEST(TableServiceRejectsInvalidWritableDefault) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(true);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto stub = Ydb::Table::V1::TableService::NewStub(
+            grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
+        const auto request = MakeWritableDefaultRequest();
+        const std::pair<const char*, const char*> invalidExpressions[] = {
+            {"k + 1", "Column reference"},
+            {"AsList(42ul)", "type mismatch"},
+            {"42ul) + (1ul", "single scalar expression"},
+        };
+        for (const auto& [expr, issue] : invalidExpressions) {
+            auto bad = request;
+            bad.mutable_columns(1)->mutable_default_from_expression()->set_expression(expr);
+            const auto response = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, std::move(bad));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::BAD_REQUEST, expr << '\n' << response.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS_C(response.DebugString(), issue, expr);
+        }
+
+        const auto describe = kikimr.GetTestClient().Ls("/Root/WritableDefault");
+        UNIT_ASSERT_VALUES_EQUAL_C(describe->Record.GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist, describe->Record.DebugString());
+    }
+
+    Y_UNIT_TEST(TableServiceRejectsWritableDefaultWhenDisabled) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(false);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto stub = Ydb::Table::V1::TableService::NewStub(
+            grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
+        const auto rejected = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, MakeWritableDefaultRequest());
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::UNSUPPORTED, rejected.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "DEFAULT expressions are disabled");
+    }
+
+    Y_UNIT_TEST_TWIN(TableServiceRejectsAlteringExpressionDefaults, Writable) {
+        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
+        auto stub = Ydb::Table::V1::TableService::NewStub(
+            grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
+        const auto created = CallTableSchemaRpc(*stub, &TTableServiceStub::CreateTable, MakeGeneratedDefaultsRequest());
+        UNIT_ASSERT_VALUES_EQUAL_C(created.status(), Ydb::StatusIds::SUCCESS, created.DebugString());
+        for (const bool addColumn : {false, true}) {
+            Ydb::Table::AlterTableRequest alter;
+            alter.set_path("/Root/GeneratedDefaults");
+            auto& column = *(addColumn ? alter.add_add_columns() : alter.add_alter_columns());
+            if (Writable) {
+                column.CopyFrom(MakeWritableDefaultRequest().columns(1));
+            } else {
+                column.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::INT32);
+                column.mutable_generated_from_expression()->set_expression("k");
+            }
+            column.set_name(addColumn ? "new_column" : "base");
+            const auto response = CallTableSchemaRpc(*stub, &TTableServiceStub::AlterTable, std::move(alter));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::UNSUPPORTED, response.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), addColumn ? "ADD COLUMN" : "SET DEFAULT");
+        }
+    }
+
     Y_UNIT_TEST(Basic) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (

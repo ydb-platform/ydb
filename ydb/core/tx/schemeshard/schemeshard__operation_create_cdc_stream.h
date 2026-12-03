@@ -24,7 +24,7 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& streamName,
     bool acceptExisted,
     bool internal = false,
-    bool isAsyncReplication = false);
+    bool rejectExpressionDefaults = false);
 
 void DoCreateStreamImpl(
     TVector<ISubOperation::TPtr>& result,

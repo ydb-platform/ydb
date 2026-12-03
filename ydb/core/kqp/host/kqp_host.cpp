@@ -11,6 +11,7 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join_cbo_factory.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
+#include <ydb/core/kqp/provider/generated_column.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <ydb/library/yql/dq/opt/dq_opt_join_cbo_factory.h>
@@ -2516,6 +2517,41 @@ Ydb::Table::QueryStatsCollection::Mode GetStatsMode(NYql::EKikimrStatsMode stats
         default:
             return Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE;
     }
+}
+
+Ydb::StatusIds::StatusCode CompileTableGeneratedExpressions(NKikimrSchemeOp::TTableDescription& table,
+    const TString& cluster, const TKikimrConfiguration& config, const IModuleResolver::TPtr& moduleResolver,
+    TInstant deadline, TIssues& issues)
+{
+    TExprContext ctx;
+    ctx.NodesAllocationLimit = config._KqpExprNodesAllocationLimit.Get().GetRef();
+    ctx.StringsAllocationLimit = config._KqpExprStringsAllocationLimit.Get().GetRef();
+    if (table.ByteSizeLong() > ctx.StringsAllocationLimit) {
+        issues.AddIssue(TIssue("Table schema exceeds the KQP expression compilation size limit"));
+        return Ydb::StatusIds::BAD_REQUEST;
+    }
+    auto types = MakeIntrusive<TTypeAnnotationContext>();
+    types->LangVer = config.GetDefaultLangVer();
+    types->BackportMode = config.GetYqlBackportMode();
+    types->Modules = moduleResolver;
+    types->UdfResolver = CreateSimpleUdfResolver(AppData()->FunctionRegistry);
+    types->TimeProvider = TAppData::TimeProvider;
+    types->RandomProvider = TAppData::RandomProvider;
+    types->JsonQueryReturnsJsonDocument = true;
+    types->ArrowResolver = MakeSimpleArrowResolver(*AppData()->FunctionRegistry);
+    types->UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable(), nullptr, nullptr);
+    if (!config.FeatureFlags.GetDisablePgCompatibility()) {
+        auto pgState = MakeIntrusive<TPgState>();
+        pgState->Types = types.Get();
+        types->AddDataSource(PgProviderName, CreatePgDataSource(pgState));
+        types->AddDataSink(PgProviderName, CreatePgDataSink(pgState));
+    }
+
+    const auto status = types->Initialize(ctx)
+        ? ValidateTableColumnExpressions(table, cluster, config, ctx, *types, deadline)
+        : Ydb::StatusIds::INTERNAL_ERROR;
+    issues = ctx.IssueManager.GetIssues();
+    return status;
 }
 
 TIntrusivePtr<IKqpHost> CreateKqpHost(TIntrusivePtr<IKqpGateway> gateway, const TString& cluster,

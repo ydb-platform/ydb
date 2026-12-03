@@ -1566,3 +1566,49 @@ TEST(TTableDescription, SequenceDescriptionRoundTrip) {
     EXPECT_EQ(result.set_val().next_value(), 42);
     EXPECT_TRUE(result.set_val().next_used());
 }
+
+TEST(TTableDescription, ColumnExpressionsRoundTrip) {
+    using Ydb::Table::GeneratedExpression;
+    const std::pair<const char*, GeneratedExpression::Mode> generatedColumns[] = {
+        {"stored", GeneratedExpression::MODE_STORED},
+        {"virtual", GeneratedExpression::MODE_VIRTUAL},
+        {"unspecified", GeneratedExpression::MODE_UNSPECIFIED},
+    };
+
+    Ydb::Table::CreateTableRequest request;
+    auto* defaultColumn = request.add_columns();
+    defaultColumn->set_name("defaulted");
+    defaultColumn->mutable_type()->set_type_id(Ydb::Type::TIMESTAMP);
+    defaultColumn->mutable_default_from_expression()->set_expression("CurrentUtcTimestamp()");
+
+    for (const auto& [name, mode] : generatedColumns) {
+        auto* column = request.add_columns();
+        column->set_name(name);
+        column->mutable_type()->set_type_id(Ydb::Type::INT32);
+        auto* expression = column->mutable_generated_from_expression();
+        expression->set_expression("key + 1");
+        expression->set_mode(mode);
+    }
+
+    const auto check = [&](const NTable::TTableDescription& table) {
+        Ydb::Table::CreateTableRequest result;
+        table.SerializeTo(result);
+        ASSERT_EQ(result.columns_size(), 4);
+        ASSERT_TRUE(result.columns(0).has_default_from_expression());
+        EXPECT_EQ(result.columns(0).default_from_expression().expression(), "CurrentUtcTimestamp()");
+
+        int index = 1;
+        for (const auto& [name, mode] : generatedColumns) {
+            const auto& column = result.columns(index++);
+            EXPECT_EQ(column.name(), name);
+            ASSERT_TRUE(column.has_generated_from_expression());
+            EXPECT_EQ(column.generated_from_expression().expression(), "key + 1");
+            EXPECT_EQ(column.generated_from_expression().mode(), mode);
+        }
+    };
+
+    check(TProtoAccessor::FromProto(request));
+    Ydb::Table::DescribeTableResult description;
+    description.mutable_columns()->CopyFrom(request.columns());
+    check(NTable::TTableDescription(std::move(description), NTable::TDescribeTableSettings()));
+}

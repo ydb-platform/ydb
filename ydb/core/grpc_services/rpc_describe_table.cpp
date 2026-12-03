@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/executer_actor/shards_resolver/kqp_shards_resolver_events.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
 #include <util/string/builder.h>
 
@@ -176,18 +177,18 @@ private:
                 }
 
                 const auto& tableDescription = pathDescription.GetTable();
-                // Neither the dump schema nor replication's public schema can represent expressions.
                 const TString requestType = Request_->GetRequestType().GetOrElse("");
-                if (requestType == "dump" || requestType == "replication") {
+                const bool legacyReplication = requestType == "replication"
+                    && !Request_->HasClientCapability(NYdb::YDB_CLIENT_CAPABILITY_EXPRESSION_DEFAULTS);
+                if (requestType == "dump" || legacyReplication) {
                     for (const auto& column : tableDescription.GetColumns()) {
                         if (column.HasDefaultFromExpression()) {
-                            const bool replication = requestType == "replication";
                             Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
-                                << "Cannot " << (replication ? "replicate" : "dump") << " table " << TablePath.Quote()
-                                << ": " << (replication ? "replicating" : "exporting") << " tables with "
+                                << "Cannot " << (legacyReplication ? "replicate" : "dump") << " table " << TablePath.Quote()
+                                << ": " << (legacyReplication ? "replicating" : "exporting") << " tables with "
                                 << (column.GetDefaultFromExpression().GetWritable()
                                     ? "DEFAULT expressions" : "generated columns") << " is not supported"));
-                            return Reply(replication ? Ydb::StatusIds::BAD_REQUEST : Ydb::StatusIds::UNSUPPORTED, ctx);
+                            return Reply(legacyReplication ? Ydb::StatusIds::BAD_REQUEST : Ydb::StatusIds::UNSUPPORTED, ctx);
                         }
                     }
                 }

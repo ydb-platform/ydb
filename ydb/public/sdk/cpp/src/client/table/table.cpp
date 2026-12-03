@@ -36,6 +36,7 @@
 
 #include <map>
 #include <utility>
+#include <variant>
 
 namespace NYdb::inline Dev {
 namespace NTable {
@@ -368,6 +369,7 @@ void TExplicitPartitions::SerializeTo(Ydb::Table::ExplicitPartitions& proto) con
 
 class TTableDescription::TImpl {
     using EUnit = TValueSinceUnixEpochModeSettings::EUnit;
+    using TColumnExpression = std::variant<Ydb::Table::DefaultExpression, Ydb::Table::GeneratedExpression>;
 
     template <typename TProto>
     TImpl(const TProto& proto)
@@ -423,6 +425,12 @@ class TTableDescription::TImpl {
                     sequenceDescription = std::move(currentSequenceDescription);
                     break;
                 }
+                case Ydb::Table::ColumnMeta::kDefaultFromExpression:
+                    ExpressionDefaults_.emplace(std::string(col.name()), col.default_from_expression());
+                    break;
+                case Ydb::Table::ColumnMeta::kGeneratedFromExpression:
+                    ExpressionDefaults_.emplace(std::string(col.name()), col.generated_from_expression());
+                    break;
                 default: break;
             }
             Columns_.emplace_back(col.name(), col.type(), col.family(), not_null, std::move(sequenceDescription));
@@ -679,6 +687,11 @@ public:
         return Columns_;
     }
 
+    const TColumnExpression* GetExpressionDefault(const std::string& columnName) const {
+        const auto it = ExpressionDefaults_.find(columnName);
+        return it == ExpressionDefaults_.end() ? nullptr : &it->second;
+    }
+
     const std::vector<TIndexDescription>& GetIndexDescriptions() const {
         return Indexes_;
     }
@@ -785,6 +798,7 @@ private:
     TStorageSettings StorageSettings_;
     std::vector<std::string> PrimaryKey_;
     std::vector<TTableColumn> Columns_;
+    std::unordered_map<std::string, TColumnExpression> ExpressionDefaults_;
     std::vector<TIndexDescription> Indexes_;
     std::vector<TMultiColumnStatisticsDescription> MultiColumnStatistics_;
     std::vector<TChangefeedDescription> Changefeeds_;
@@ -1132,6 +1146,15 @@ void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) con
                 setVal->set_next_value(sequence.SetVal->NextValue);
                 setVal->set_next_used(sequence.SetVal->NextUsed);
             }
+        } else if (const auto* expression = Impl_->GetExpressionDefault(column.Name)) {
+            std::visit(TOverloaded{
+                [&protoColumn](const Ydb::Table::DefaultExpression& value) {
+                    protoColumn.mutable_default_from_expression()->CopyFrom(value);
+                },
+                [&protoColumn](const Ydb::Table::GeneratedExpression& value) {
+                    protoColumn.mutable_generated_from_expression()->CopyFrom(value);
+                },
+            }, *expression);
         }
     }
 

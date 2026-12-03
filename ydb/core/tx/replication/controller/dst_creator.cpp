@@ -8,6 +8,7 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
@@ -24,6 +25,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -107,6 +109,25 @@ bool AreLiteralDefaultsEqual(
     const auto& expectedDefault = expected.GetDefaultFromLiteral();
     const auto& actualDefault = actual.GetDefaultFromLiteral();
     return expectedDefault.SerializeAsString() == actualDefault.SerializeAsString();
+}
+
+bool AreExpressionDefaultsEqual(
+        const NKikimrSchemeOp::TColumnDescription& expected,
+        const NKikimrSchemeOp::TColumnDescription& actual)
+{
+    if (expected.HasDefaultFromExpression() != actual.HasDefaultFromExpression()) {
+        return false;
+    }
+
+    if (!expected.HasDefaultFromExpression()) {
+        return true;
+    }
+
+    const auto& expectedDefault = expected.GetDefaultFromExpression();
+    const auto& actualDefault = actual.GetDefaultFromExpression();
+    return expectedDefault.GetExprText() == actualDefault.GetExprText()
+        && expectedDefault.GetStored() == actualDefault.GetStored()
+        && expectedDefault.GetWritable() == actualDefault.GetWritable();
 }
 
 bool IsImported(const NKikimrSchemeOp::TTableDescription& table) {
@@ -226,6 +247,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
                 Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, NYdb::NTable::TDescribeTableSettings()
                     .WithSetVal(true)
                     .RequestType("replication")
+                    .Header({{NYdb::YDB_CLIENT_CAPABILITIES, NYdb::YDB_CLIENT_CAPABILITY_EXPRESSION_DEFAULTS}})
                     .WithKeyShardBoundary(true)),
                     0,
                     RetryGeneration);
@@ -378,6 +400,37 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             }
         }
 
+        if (NKqp::HasUncompiledTableExpressions(*desc)) {
+            Become(&TThis::StateCompileTableExpressions);
+            NKqp::CompileTableExpressions(TActivationContext::AsActorContext(), std::move(*desc));
+            return;
+        }
+
+        AllocateTxId();
+    }
+
+    STATEFN(StateCompileTableExpressions) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StateCompileTableExpressions"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NKqp::TEvKqp::TEvCompileTableExpressionsResponse, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void Handle(NKqp::TEvKqp::TEvCompileTableExpressionsResponse::TPtr& ev) {
+        auto& response = *ev->Get();
+        if (response.Status != Ydb::StatusIds::SUCCESS) {
+            return Error(ConvertStatus(static_cast<NYdb::EStatus>(response.Status)), TStringBuilder()
+                << "Cannot compile column expressions for destination table '" << DstPath << "': "
+                << response.Issues.ToOneLineString());
+        }
+
+        auto* table = TxBody.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateIndexedTable
+            ? TxBody.MutableCreateIndexedTable()->MutableTableDescription()
+            : TxBody.MutableCreateTable();
+        table->Swap(&response.Table);
         AllocateTxId();
     }
 
@@ -884,6 +937,12 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
             if (!AreLiteralDefaultsEqual(column, *it->second)) {
                 error = TStringBuilder() << "Column literal default mismatch"
+                    << ": name: " << column.GetName();
+                return false;
+            }
+
+            if (!AreExpressionDefaultsEqual(column, *it->second)) {
+                error = TStringBuilder() << "Column expression default mismatch"
                     << ": name: " << column.GetName();
                 return false;
             }

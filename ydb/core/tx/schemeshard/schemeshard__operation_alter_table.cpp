@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard_generated_column_utils.h"
 #include "schemeshard_impl.h"
 
 #include "index/index_utils.h"
@@ -1013,16 +1014,33 @@ public:
                     return result;
                 }
             }
-            if (AnyOf(alter.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); })) {
+            if (AnyOf(alter.GetColumns(), [&table](const auto& column) {
+                    if (column.HasDefaultFromExpression()) {
+                        return true;
+                    }
+                    if (column.GetDefaultValueCase() == NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET) {
+                        return false;
+                    }
+                    const auto id = table->GetColumnIdByNameSlow(column.GetName());
+                    const auto it = table->Columns.find(id);
+                    return it != table->Columns.end() && it->second.DefaultKind == ETableColumnDefaultKind::FromExpression;
+                })) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Cannot set an expression default on replicated table");
+                    "Cannot change an expression default on replicated table");
                 return result;
             }
         }
 
-        // CDC schema records contain the resulting column name/type/key
-        // snapshot, but cannot reproduce defaults or NOT NULL transitions.
+        // CDC schema records describe physical column names and types. They omit virtual
+        // columns, defaults and NOT NULL constraints.
         if (hasSchemaReplicationStream) {
+            for (const auto& [_, column] : alterData->Columns) {
+                if (column.DeleteVersion == alterData->AlterVersion && IsVirtualGeneratedColumn(column)) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Cannot drop a virtual generated column from a replicated table");
+                    return result;
+                }
+            }
             for (const auto& column : alter.GetColumns()) {
                 const bool altersExistingColumn = table->GetColumnIdByNameSlow(column.GetName())
                     != TTableInfo::InvalidColumnId;

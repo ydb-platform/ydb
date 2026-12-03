@@ -1,4 +1,5 @@
 #include "generated_column.h"
+#include "yql_kikimr_settings.h"
 
 #include <ydb/core/kqp/sql/translator.h>
 
@@ -42,7 +43,7 @@ TString AssembleBatchQuery(TConstArrayRef<TString> exprBodies, TStringBuf source
 }   // namespace
 
 TString AssembleGeneratedQuery(const TString& exprBody) {
-    return TStringBuilder() << "SELECT " << exprBody << " FROM `__yql_generated_column_source`;";
+    return TStringBuilder() << "SELECT (" << exprBody << "\n)" << GeneratedSourceClause << ";";
 }
 
 TString AssembleGeneratedQuery(TConstArrayRef<TString> exprBodies) {
@@ -55,7 +56,7 @@ TString AssembleGeneratedQuery(TConstArrayRef<TString> exprBodies) {
 }
 
 TString AssembleDefaultQuery(const TString& exprBody) {
-    return TStringBuilder() << "SELECT " << exprBody << ";";
+    return TStringBuilder() << "SELECT (" << exprBody << "\n);";
 }
 
 TString AssembleDefaultQuery(TConstArrayRef<TString> exprBodies) {
@@ -100,8 +101,9 @@ namespace {
 
 using namespace NNodes;
 
-TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver)
+TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver,
+    const TString* exprText, const TString& diagnosticSubject)
 {
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
@@ -109,6 +111,27 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::
     NSQLTranslation::TTranslators translators(nullptr,
         NKikimr::NKqp::MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError(), /*enableRemoteEmbedderAlias=*/false),
         nullptr);
+
+    if (exprText) {
+        // The expression must stay inside the synthetic SELECT's parentheses. Lexing distinguishes
+        // delimiters from parentheses inside comments, strings and quoted identifiers.
+        i64 depth = 0;
+        bool closesOuterParenthesis = false;
+        TIssues lexerIssues;
+        auto lexer = translators.V1->MakeLexer(translationSettings);
+        const bool tokenized = lexer->Tokenize(*exprText, diagnosticSubject, [&](NSQLTranslation::TParsedToken&& token) {
+            if (token.Content == "(") {
+                ++depth;
+            } else if (token.Content == ")") {
+                closesOuterParenthesis |= --depth < 0;
+            }
+        }, lexerIssues, translationSettings.MaxErrors);
+        ctx.IssueManager.AddIssues(lexerIssues);
+        if (!tokenized || closesOuterParenthesis || depth != 0) {
+            ctx.AddError(TIssue(TStringBuilder() << diagnosticSubject << " must be defined by a single scalar expression"));
+            return nullptr;
+        }
+    }
 
     auto queryAst = NSQLTranslation::SqlToYql(translators, sqlText, translationSettings);
     ctx.IssueManager.AddIssues(queryAst.Issues);
@@ -402,9 +425,9 @@ bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubqu
 // everything that is not a scalar expression over the row
 TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& diagnostics, EColumnExpressionKind kind,
     TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver)
+    const IModuleResolver::TPtr& moduleResolver, const TString* exprText = nullptr)
 {
-    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver);
+    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver, exprText, diagnostics.Subject);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -520,11 +543,14 @@ bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& col
 
 }   // namespace
 
-TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
+TExprNode::TPtr CompileGeneratedExpr(const TString& exprText, const TString& columnName, const TString& cluster,
+    EKikimrQueryType queryType, const TKikimrConfiguration& config, TExprContext& ctx, const IModuleResolver::TPtr& moduleResolver)
 {
-    // The generated envelope reads the table the column belongs to
-    return CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated, ctx, settingsBuilder, moduleResolver);
+    const TString sqlText = AssembleGeneratedQuery(exprText);
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder settingsBuilder(queryType, cluster, sqlText, config.GetYqlBindingsMode(), nullptr);
+    settingsBuilder.SetFromConfig(config);
+    return CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated,
+        ctx, settingsBuilder, moduleResolver, &exprText);
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, TConstArrayRef<TString> columnNames,
@@ -600,13 +626,17 @@ bool CheckDefaultExpressionPragmas(const TStringBuf prefix, const NSQLTranslatio
     return false;
 }
 
-TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
+TExprNode::TPtr CompileDefaultExpr(const TString& exprText, const TString& columnName, const TString& cluster,
+    const TKikimrConfiguration& config, TExprContext& ctx, const IModuleResolver::TPtr& moduleResolver)
 {
     const TDiagnostics diagnostics = DefaultDiagnostics(columnName);
+    const TString sqlText = AssembleDefaultQuery(exprText);
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder settingsBuilder(
+        EKikimrQueryType::Query, cluster, sqlText, config.GetYqlBindingsMode(), nullptr);
+    settingsBuilder.SetFromConfig(config);
 
-    // The DEFAULT envelope has no FROM, so any read at all is a subquery
-    auto lambda = CompileScalarExpr(sqlText, diagnostics, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver);
+    // The DEFAULT envelope has no FROM, so any read at all is a subquery.
+    auto lambda = CompileScalarExpr(sqlText, diagnostics, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver, &exprText);
     if (!lambda) {
         return nullptr;
     }

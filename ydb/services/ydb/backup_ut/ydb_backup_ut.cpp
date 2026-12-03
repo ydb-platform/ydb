@@ -4922,6 +4922,99 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         );
     }
 
+    void ExportAndImportTable(TS3TestEnv& testEnv, const std::string& source, const std::string& destination, bool parquet) {
+        auto& features = testEnv.GetServer().GetRuntime()->GetAppData().FeatureFlags;
+        features.SetEnableExportInParquet(parquet);
+        features.SetEnableImportInParquet(parquet);
+
+        const std::string prefix = "table";
+        auto exportSettings = NExport::TExportToS3Settings()
+            .Endpoint(Sprintf("localhost:%u", testEnv.GetS3Port()))
+            .Scheme(ES3Scheme::HTTP)
+            .Bucket("test_bucket")
+            .AccessKey("test_key")
+            .SecretKey("test_secret")
+            .AppendItem({.Src = source, .Dst = prefix});
+        if (parquet) {
+            exportSettings.Format(NExport::TParquetFormat());
+        }
+
+        NExport::TExportClient exportClient(testEnv.GetDriver());
+        NOperation::TOperationClient operationClient(testEnv.GetDriver());
+        const auto response = exportClient.ExportToS3(exportSettings).ExtractValueSync();
+        UNIT_ASSERT_C(response.Status().IsSuccess(), response.Status().GetIssues().ToString());
+        UNIT_ASSERT(WaitForOperation<NExport::TExportToS3Response>(operationClient, response.Id()));
+
+        NImport::TImportClient importClient(testEnv.GetDriver());
+        ImportFromS3(importClient, testEnv.GetS3Port(), operationClient,
+            {{.Src = prefix, .Dst = destination}});
+    }
+
+    Y_UNIT_TEST_TWIN(UseGeneratedColumnsAfterRestore, Parquet) {
+        TS3TestEnv testEnv;
+        auto& features = testEnv.GetServer().GetRuntime()->GetAppData().FeatureFlags;
+        features.SetEnableGeneratedStored(true);
+        features.SetEnableGeneratedVirtual(true);
+
+        auto& session = testEnv.GetQuerySession();
+        ExecuteQuery(session, R"(
+            CREATE TABLE `/Root/Source` (
+                key Int32 NOT NULL,
+                virtual_value Int32 GENERATED ALWAYS AS (a + key) VIRTUAL,
+                a Int32,
+                stored_value Int32 GENERATED ALWAYS AS (a + 1) STORED,
+                PRIMARY KEY (key)
+            );
+        )", true);
+        ExecuteQuery(session, "INSERT INTO `/Root/Source` (key, a) VALUES (4, 7);");
+
+        ExportAndImportTable(testEnv, "/Root/Source", "/Root/Restored", Parquet);
+
+        const TString select = R"(
+            SELECT key, a, stored_value, virtual_value FROM `/Root/Restored` ORDER BY key;
+        )";
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(ExecuteQuery(session, select).GetResultSet(0)),
+            "[[4;[7];[8];[11]]]");
+        ExecuteQuery(session, R"(
+            UPDATE `/Root/Restored` SET a = 9 WHERE key = 4;
+            INSERT INTO `/Root/Restored` (key, a) VALUES (5, 20);
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(ExecuteQuery(session, select).GetResultSet(0)),
+            "[[4;[9];[10];[13]];[5;[20];[21];[25]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(UseDefaultExpressionAfterRestore, Parquet) {
+        TS3TestEnv testEnv;
+        testEnv.GetServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+
+        auto& session = testEnv.GetQuerySession();
+        ExecuteQuery(session, R"(
+            CREATE TABLE `/Root/Source` (
+                key Int32 NOT NULL,
+                value Uint64 DEFAULT RandomNumber(1) * 0ul + 17ul,
+                PRIMARY KEY (key)
+            );
+        )", true);
+        ExecuteQuery(session, R"(
+            INSERT INTO `/Root/Source` (key) VALUES (1);
+            INSERT INTO `/Root/Source` (key, value) VALUES (2, 55ul);
+        )");
+
+        ExportAndImportTable(testEnv, "/Root/Source", "/Root/Restored", Parquet);
+
+        const TString select = "SELECT key, value FROM `/Root/Restored` ORDER BY key;";
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(ExecuteQuery(session, select).GetResultSet(0)),
+            "[[1;[17u]];[2;[55u]]]");
+
+        ExecuteQuery(session, R"(
+            UPDATE `/Root/Restored` SET value = 99ul WHERE key = 1;
+            INSERT INTO `/Root/Restored` (key) VALUES (3);
+            INSERT INTO `/Root/Restored` (key, value) VALUES (4, 71ul);
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(ExecuteQuery(session, select).GetResultSet(0)),
+            "[[1;[99u]];[2;[55u]];[3;[17u]];[4;[71u]]]");
+    }
+
     // Items marked with __omit_backup are dropped from the export, whether the
     // client listed them explicitly or the server expanded a directory.
     Y_UNIT_TEST(OmittedObjectsAreNotExported) {

@@ -853,6 +853,27 @@ message ColumnEncoding {
     }
 }
 
+message DefaultExpression {
+    // YQL v1 expression without SELECT, for example "CurrentUtcTimestamp()".
+    string expression = 1;
+}
+
+message GeneratedExpression {
+    enum Mode {
+        MODE_UNSPECIFIED = 0;
+        // GENERATED ALWAYS AS (expr) STORED
+        MODE_STORED = 1;
+        // GENERATED ALWAYS AS (expr) VIRTUAL
+        MODE_VIRTUAL = 2;
+    }
+
+    // YQL v1 expression without SELECT, for example "price * quantity".
+    string expression = 1;
+
+    // MODE_UNSPECIFIED behaves as MODE_VIRTUAL.
+    Mode mode = 2;
+}
+
 message ColumnMeta {
     // Name of column
     string name = 1;
@@ -867,6 +888,12 @@ message ColumnMeta {
         TypedValue from_literal = 5;
         SequenceDescription from_sequence = 6;
         google.protobuf.NullValue empty_default = 7;
+
+        // DEFAULT expr
+        DefaultExpression default_from_expression = 10;
+
+        // GENERATED ALWAYS AS (expr) STORED/VIRTUAL
+        GeneratedExpression generated_from_expression = 11;
     }
     optional ColumnCompression compression = 8;
     repeated ColumnEncoding encoding = 9;

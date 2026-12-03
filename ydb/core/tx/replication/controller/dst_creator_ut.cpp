@@ -447,7 +447,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         Basic("/Root/Replicated");
     }
 
-    Y_UNIT_TEST(RejectsExpressionDefaultBootstrap) {
+    Y_UNIT_TEST(CreateTableWithExpressionDefault) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableDefaultFromExpression(true);
         TEnv env(flags);
@@ -468,14 +468,22 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             "/Root", env.GetPathId("/Root"),
             1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table,
             "/Root/Table", "/Root/Replica", EReplicationMode::ReadOnly, EConsistencyLevel::Row));
-        auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
-        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusInvalidParameter, result->Get()->Error);
-        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "replicating tables with DEFAULT expressions is not supported");
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+
         const auto replica = env.GetDescription("/Root/Replica");
-        UNIT_ASSERT_VALUES_EQUAL_C(replica.GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist, replica.ShortDebugString());
-        const auto describe = env.GetDescription("/Root/Table");
-        UNIT_ASSERT_VALUES_EQUAL(describe.GetPathDescription().GetTable().GetColumns(1)
-            .GetDefaultFromExpression().SerializeAsString(), expression->SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL_C(replica.GetSchemeStatus(), NKikimrScheme::StatusSuccess, replica.ShortDebugString());
+        const auto* column = FindIfPtr(replica.GetPathDescription().GetTable().GetColumns(), [](const auto& column) {
+            return column.GetName() == "value";
+        });
+        UNIT_ASSERT(column);
+        UNIT_ASSERT(column->HasDefaultFromExpression());
+        const auto& replicated = column->GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(replicated.GetExprText(), "RandomNumber(1)");
+        UNIT_ASSERT(replicated.GetStored());
+        UNIT_ASSERT(replicated.GetWritable());
+        UNIT_ASSERT_VALUES_EQUAL(replicated.DependencyColumnNamesSize(), 0);
+        UNIT_ASSERT(!replicated.GetNeedsValidation());
     }
 
     Y_UNIT_TEST(CreateTableWithLiteralDefaults) {
@@ -532,6 +540,80 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 }
             }
         }
+    }
+
+    auto MakeTableWithGeneratedColumns(const TString& name, const TString& storedExpression = "value + 1") {
+        auto table = MakeTableDescription(TTestTableDescription{
+            .Name = name,
+            .KeyColumns = {"key"},
+            .Columns = {
+                {.Name = "key", .Type = "Uint32"},
+                {.Name = "value", .Type = "Int32"},
+                {.Name = "stored_value", .Type = "Int32"},
+                {.Name = "virtual_value", .Type = "Int32"},
+            },
+            .ReplicationConfig = Nothing(),
+        });
+        auto& stored = *table->MutableColumns(2)->MutableDefaultFromExpression();
+        stored.SetExprText(storedExpression);
+        stored.SetStored(true);
+        stored.AddDependencyColumnNames("value");
+        auto& virtualColumn = *table->MutableColumns(3)->MutableDefaultFromExpression();
+        virtualColumn.SetExprText("value + 2");
+        virtualColumn.AddDependencyColumnNames("value");
+        return table;
+    }
+
+    Y_UNIT_TEST(CreateTableWithGeneratedColumns) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableGeneratedStored(true);
+        flags.FeatureFlags.SetEnableGeneratedVirtual(true);
+        TEnv env(flags);
+        env.CreateTable("/Root", *MakeTableWithGeneratedColumns("Source"));
+
+        env.GetRuntime().Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
+            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
+            "/Root/Source", "/Root/Replica", EReplicationMode::ReadOnly, EConsistencyLevel::Row));
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+
+        const auto description = env.GetDescription("/Root/Replica");
+        const auto& columns = description.GetPathDescription().GetTable().GetColumns();
+        const auto checkColumn = [&](TStringBuf name, TStringBuf expression, bool stored) {
+            const auto* column = FindIfPtr(columns, [name](const auto& column) {
+                return column.GetName() == name;
+            });
+            UNIT_ASSERT_C(column, name);
+            UNIT_ASSERT_C(column->HasDefaultFromExpression(), name);
+            const auto& generated = column->GetDefaultFromExpression();
+            UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), expression);
+            UNIT_ASSERT_VALUES_EQUAL(generated.GetStored(), stored);
+            UNIT_ASSERT(!generated.GetWritable());
+            UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "value");
+        };
+        checkColumn("stored_value", "value + 1", true);
+        checkColumn("virtual_value", "value + 2", false);
+    }
+
+    Y_UNIT_TEST(RejectsDifferentGeneratedColumnExpressionInExistingDestination) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableGeneratedStored(true);
+        flags.FeatureFlags.SetEnableGeneratedVirtual(true);
+        TEnv env(flags);
+        env.CreateTable("/Root", *MakeTableWithGeneratedColumns("Source"));
+        auto destination = MakeTableWithGeneratedColumns("Replica", "value + 3");
+        FillReplicationConfig(*destination->MutableReplicationConfig(), EReplicationMode::ReadOnly, EConsistencyLevel::Row);
+        env.CreateTable("/Root", *destination);
+
+        env.GetRuntime().Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
+            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
+            "/Root/Source", "/Root/Replica", EReplicationMode::ReadOnly, EConsistencyLevel::Row));
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusSchemeError, result->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "stored_value");
     }
 
     void ExistingDstLiteralDefault(const TMaybe<ui64>& sourceDefault, const TMaybe<ui64>& destinationDefault) {

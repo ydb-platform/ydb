@@ -687,6 +687,26 @@ static void FillColumnDefaultLiteral(const Ydb::TypedValue& literal,
     }
 }
 
+static bool CheckAlterExpressionDefaults(const Ydb::Table::AlterTableRequest& request,
+    Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    for (const auto& column : request.add_columns()) {
+        if (column.has_default_from_expression() || column.has_generated_from_expression()) {
+            status = Ydb::StatusIds::UNSUPPORTED;
+            error = "ADD COLUMN with an expression default is not supported by AlterTable";
+            return false;
+        }
+    }
+    for (const auto& column : request.alter_columns()) {
+        if (column.has_default_from_expression() || column.has_generated_from_expression()) {
+            status = Ydb::StatusIds::UNSUPPORTED;
+            error = "SET DEFAULT with an expression is not supported by AlterTable";
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
     NKikimrSchemeOp::TColumnDescription* column, const TString& workingDir,
     Ydb::StatusIds::StatusCode& code, TString& error)
@@ -1015,6 +1035,9 @@ bool BuildAlterTableModifyScheme(const TString& path, const Ydb::Table::AlterTab
     const TPathId& resolvedPathId,
     Ydb::StatusIds::StatusCode& code, TString& error)
 {
+    if (!CheckAlterExpressionDefaults(*req, code, error)) {
+        return false;
+    }
     return BuildAlterTableModifySchemeImpl(path, req, modifyScheme, profiles, resolvedPathId, code, error);
 }
 
@@ -1145,6 +1168,19 @@ Ydb::Type* AddColumn<NKikimrSchemeOp::TColumnDescription>(Ydb::Table::ColumnMeta
         }
         case NKikimrSchemeOp::TColumnDescription::kEmptyDefault: {
             newColumn->set_empty_default(google::protobuf::NullValue());
+            break;
+        }
+        case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression: {
+            const auto& expression = column.GetDefaultFromExpression();
+            if (expression.GetWritable()) {
+                newColumn->mutable_default_from_expression()->set_expression(expression.GetExprText());
+            } else {
+                auto* generated = newColumn->mutable_generated_from_expression();
+                generated->set_expression(expression.GetExprText());
+                generated->set_mode(expression.GetStored()
+                    ? Ydb::Table::GeneratedExpression::MODE_STORED
+                    : Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+            }
             break;
         }
         default: break;
@@ -1616,6 +1652,38 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
                 cd->SetEmptyDefault(google::protobuf::NullValue());
                 break;
             }
+            case Ydb::Table::ColumnMeta::kDefaultFromExpression: {
+                auto* expression = cd->MutableDefaultFromExpression();
+                expression->SetExprText(column.default_from_expression().expression());
+                expression->SetStored(true);
+                expression->SetWritable(true);
+                expression->SetNeedsValidation(true);
+                break;
+            }
+            case Ydb::Table::ColumnMeta::kGeneratedFromExpression: {
+                const auto& generated = column.generated_from_expression();
+                using TGenerated = Ydb::Table::GeneratedExpression;
+                bool stored = false;
+                switch (generated.mode()) {
+                    case TGenerated::MODE_STORED:
+                        stored = true;
+                        break;
+                    case TGenerated::MODE_UNSPECIFIED:
+                    case TGenerated::MODE_VIRTUAL:
+                        break;
+                    default:
+                        status = Ydb::StatusIds::BAD_REQUEST;
+                        error = TStringBuilder() << "Invalid generated expression mode for column: " << column.name();
+                        return false;
+                }
+
+                auto* expression = cd->MutableDefaultFromExpression();
+                expression->SetExprText(generated.expression());
+                expression->SetStored(stored);
+                expression->SetWritable(false);
+                expression->SetNeedsValidation(true);
+                break;
+            }
             default: break;
         }
     }
@@ -1708,6 +1776,11 @@ template <typename TColumnTable>
 bool FillColumnDescriptionImpl(TColumnTable& out, const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error) {
     for (const auto& column : in) {
+        if (column.has_default_from_expression() || column.has_generated_from_expression()) {
+            status = Ydb::StatusIds::UNSUPPORTED;
+            error = "Expression defaults are not supported in column tables";
+            return false;
+        }
         if (column.type().has_pg_type()) {
             status = Ydb::StatusIds::BAD_REQUEST;
             error = "Unsupported column type for column: " + column.name();
@@ -2315,6 +2388,9 @@ static bool BuildAlterColumnTableModifySchemeImpl(const TString& path, const TRe
 bool BuildAlterColumnTableModifyScheme(const TString& path, const Ydb::Table::AlterTableRequest* req,
     NKikimrSchemeOp::TModifyScheme* modifyScheme, const NYql::TKikimrTableMetadataPtr& alteredTable, Ydb::StatusIds::StatusCode& status, TString& error)
 {
+    if (!CheckAlterExpressionDefaults(*req, status, error)) {
+        return false;
+    }
     return BuildAlterColumnTableModifySchemeImpl(path, req, modifyScheme, alteredTable, status, error);
 }
 

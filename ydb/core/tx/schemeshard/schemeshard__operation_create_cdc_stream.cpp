@@ -1070,7 +1070,7 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& streamName,
     bool acceptExisted,
     bool internal,
-    bool isAsyncReplication)
+    bool rejectExpressionDefaults)
 {
     const auto tablePath = workingDirPath.Child(tableName, TPath::TSplitChildTag{});
     if (auto reject = RejectOnTablePathChecks(context, opId, tablePath, internal)) {
@@ -1078,7 +1078,7 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     }
 
     // An existing changefeed can return success on a bootstrap retry.
-    if (isAsyncReplication) {
+    if (rejectExpressionDefaults) {
         const auto& table = context.SS->Tables.at(tablePath.Base()->PathId);
         for (const auto& [_, column] : table->Columns) {
             NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
@@ -1141,8 +1141,9 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
     });
 
+    const bool rejectExpressionDefaults = isAsyncReplication && !IsReplicationSupport(streamDesc, "supports_expression_defaults");
     const auto checksResult = DoNewStreamPathChecks(
-        context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal(), isAsyncReplication);
+        context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal(), rejectExpressionDefaults);
     if (std::holds_alternative<ISubOperation::TPtr>(checksResult)) {
         return {std::get<ISubOperation::TPtr>(checksResult)};
     }

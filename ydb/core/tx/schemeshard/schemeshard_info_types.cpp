@@ -594,6 +594,11 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             return nullptr;
         }
 
+        if (col.HasDefaultFromExpression() && col.GetDefaultFromExpression().GetNeedsValidation()) {
+            errStr = Sprintf("Expression default for column '%s' must be validated by KQP", colName.c_str());
+            return nullptr;
+        }
+
         if (col.HasDefaultFromExpression() && col.GetDefaultFromExpression().GetWritable()) {
             const auto& expression = col.GetDefaultFromExpression();
             if (!expression.GetStored()) {

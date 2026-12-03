@@ -60,6 +60,8 @@ struct TEvKqp {
     using TEvCompileRequest = NPrivateEvents::TEvCompileRequest;
     using TEvRecompileRequest = NPrivateEvents::TEvRecompileRequest;
     using TEvCompileResponse = NPrivateEvents::TEvCompileResponse;
+    using TEvCompileTableExpressionsRequest = NPrivateEvents::TEvCompileTableExpressionsRequest;
+    using TEvCompileTableExpressionsResponse = NPrivateEvents::TEvCompileTableExpressionsResponse;
     using TEvSplitResponse = NPrivateEvents::TEvSplitResponse;
     using TEvCompileInvalidateRequest = NPrivateEvents::TEvCompileInvalidateRequest;
 

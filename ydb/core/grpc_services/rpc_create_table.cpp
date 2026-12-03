@@ -9,6 +9,7 @@
 #include <util/generic/hash_set.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/engine/mkql_proto.h>
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/local_indexes/bloom/const.h>
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -58,8 +59,23 @@ private:
 
     void StateWork(TAutoPtr<IEventHandle>& ev) {
         switch (ev->GetTypeRewrite()) {
+            HFunc(NKqp::TEvKqp::TEvCompileTableExpressionsResponse, Handle);
             default: TBase::StateWork(ev);
         }
+    }
+
+    void Handle(NKqp::TEvKqp::TEvCompileTableExpressionsResponse::TPtr& ev, const TActorContext& ctx) {
+        auto& response = *ev->Get();
+        if (response.Status != StatusIds::SUCCESS) {
+            return Reply(response.Status, response.Issues, ctx);
+        }
+
+        auto& scheme = *PendingPropose->Record.MutableTransaction()->MutableModifyScheme();
+        auto* table = scheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateIndexedTable
+            ? scheme.MutableCreateIndexedTable()->MutableTableDescription()
+            : scheme.MutableCreateTable();
+        table->Swap(&response.Table);
+        ctx.Send(MakeTxProxyID(), PendingPropose.release());
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr &/*ev*/, const TActorContext &ctx)
@@ -502,11 +518,17 @@ private:
             );
         }
 
+        if (NKqp::HasUncompiledTableExpressions(*tableDesc)) {
+            PendingPropose = std::move(proposeRequest);
+            NKqp::CompileTableExpressions(ctx, std::move(*tableDesc));
+            return;
+        }
         ctx.Send(MakeTxProxyID(), proposeRequest.release());
     }
 
 private:
     TTableProfiles Profiles;
+    std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> PendingPropose;
 };
 
 void DoCreateTableRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {

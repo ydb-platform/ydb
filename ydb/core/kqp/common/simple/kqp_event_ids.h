@@ -59,6 +59,8 @@ struct TKqpEvents {
         EvKillSessionResponse,
         EvGetVectorIndexLevelsCacheRequest,
         EvGetVectorIndexLevelsCacheResponse,
+        EvCompileTableExpressionsRequest,
+        EvCompileTableExpressionsResponse,
     };
 
     static_assert (EvCompileInvalidateRequest + 1 == EvAbortExecution);

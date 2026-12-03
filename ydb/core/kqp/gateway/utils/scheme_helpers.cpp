@@ -35,8 +35,10 @@ bool ValidateColumnBuildAlter(const TModifyScheme& modifyScheme,
     }
     bool onlyDefaultColumns = extraAlter.ByteSizeLong() == 0;
     THashSet<TString> columnsToBuild;
+    bool generated = false;
     for (const auto& column : buildSettings.column()) {
         columnsToBuild.insert(column.GetColumnName());
+        generated |= column.has_default_from_expression();
     }
     for (const auto& column : modifyScheme.GetAlterTable().GetColumns()) {
         // Also reject repeated descriptors rather than silently ignoring them.
@@ -45,7 +47,7 @@ bool ValidateColumnBuildAlter(const TModifyScheme& modifyScheme,
             break;
         }
     }
-    if (!onlyDefaultColumns) {
+    if (!onlyDefaultColumns || (generated && buildSettings.column_size() != 1)) {
         code = Ydb::StatusIds::UNSUPPORTED;
         error = "ADD COLUMN with DEFAULT or generated values cannot be combined with other ALTER TABLE actions";
         return false;

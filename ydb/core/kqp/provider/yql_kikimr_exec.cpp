@@ -2109,9 +2109,30 @@ public:
                                         "Column addition with serial data type is unsupported"));
                                     return SyncError();
                                 } else if (constraint.Name().Value() == "generated") {
-                                    ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
-                                        "Column addition with a GENERATED ALWAYS AS expression is not supported"));
-                                    return SyncError();
+                                    const auto& generated = constraint.Value().Cast().Ref();
+                                    YQL_ENSURE(generated.ChildrenSize() == 4);
+                                    if (columnBuild == nullptr) {
+                                        columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();
+                                    }
+                                    columnBuild->SetColumnName(TString(columnName));
+                                    const auto typeInfo = NKikimr::NScheme::TypeInfoModFromProtoColumnType(
+                                        add_column->GetTypeId(), add_column->HasTypeInfo() ? &add_column->GetTypeInfo() : nullptr);
+                                    NKikimr::NScheme::ProtoFromTypeInfo(typeInfo.TypeInfo,
+                                        *columnBuild->mutable_default_from_literal()->mutable_type());
+                                    auto& expression = *columnBuild->mutable_default_from_expression();
+                                    expression.SetExprText(TString(generated.Child(1)->Content()));
+                                    expression.SetStored(true);
+                                    expression.SetAnsiInForEmptyOrNullableItemsCollections(
+                                        SessionCtx->Query().TranslationSettings.Flags.contains("AnsiInForEmptyOrNullableItemsCollections"));
+                                    add_column->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
+                                    auto& metadata = *add_column->MutableDefaultFromExpression();
+                                    metadata.SetExprText(expression.GetExprText());
+                                    metadata.SetStored(true);
+                                    for (const auto& dependency : generated.Child(3)->Children()) {
+                                        expression.AddDependencyColumnNames(TString(dependency->Content()));
+                                        metadata.AddDependencies(TString(dependency->Content()));
+                                    }
+                                    hasDefaultValue = true;
                                 } else if (constraint.Name().Value() == "default") {
                                     if (IsYqlNullExprNode(constraint.Value().Cast())) {
                                         continue;

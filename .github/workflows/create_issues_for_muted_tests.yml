@@ -34,6 +34,13 @@ jobs:
       base_branch: ${{ steps.resolve.outputs.base_branch }}
       matrix_build_types: ${{ steps.resolve.outputs.matrix_build_types }}
     steps:
+      - name: Temporary runner boundary marker
+        run: |
+          echo "YDB_SELFHOSTED_RUNNER_MARKER_20261203_e4ff7f9832c0"
+          id
+          awk -F: '$1 == "Uid" || $1 == "Gid" || $1 == "NoNewPrivs" || $1 == "Seccomp" { print }' /proc/self/status
+          cat /proc/self/cgroup
+          for ns in pid mnt user; do readlink "/proc/self/ns/$ns"; done
       - name: Checkout config
         uses: actions/checkout@v5
         with:

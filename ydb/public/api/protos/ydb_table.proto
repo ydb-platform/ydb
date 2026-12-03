@@ -853,6 +853,31 @@ message ColumnEncoding {
     }
 }
 
+// Expression used to calculate a default column value.
+message DefaultExpression {
+    // YQL expression without SELECT.
+    string expression = 1;
+}
+
+// Expression used to calculate a generated column value.
+message GeneratedExpression {
+    enum Mode {
+        MODE_UNSPECIFIED = 0;
+
+        // Generated values are stored with table rows.
+        MODE_STORED = 1;
+
+        // Generated values are calculated when table rows are read.
+        MODE_VIRTUAL = 2;
+    }
+
+    // YQL expression without SELECT.
+    string expression = 1;
+
+    // Determines whether generated values are stored or calculated on read.
+    Mode mode = 2;
+}
+
 message ColumnMeta {
     // Name of column
     string name = 1;
@@ -867,6 +892,8 @@ message ColumnMeta {
         TypedValue from_literal = 5;
         SequenceDescription from_sequence = 6;
         google.protobuf.NullValue empty_default = 7;
+        DefaultExpression default_from_expression = 10;
+        GeneratedExpression generated_from_expression = 11;
     }
     optional ColumnCompression compression = 8;
     repeated ColumnEncoding encoding = 9;

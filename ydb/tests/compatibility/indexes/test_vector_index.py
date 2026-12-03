@@ -11,11 +11,8 @@ class TestVectorIndex(RollingUpgradeAndDowngradeFixture):
     def setup(self):
         if min(self.versions) < (25, 1):
             pytest.skip("Only available since 25-1")
-        # A two-level tree with two clusters needs enough rows in each prefix
-        # to keep both clusters populated at every level. Sparse branches are
-        # handled differently by older versions during DML.
         self.rows_count = 12
-        self.rows_per_user = 3
+        self.user_count = 3
         self.index_name = "vector_idx"
         self.vector_dimension = 3
         self.clusters = 2
@@ -38,14 +35,12 @@ class TestVectorIndex(RollingUpgradeAndDowngradeFixture):
 
         yield from self.setup_cluster(extra_feature_flags=["enable_vector_index"])
 
-    def get_vector(self, data_type, numb):
+    def get_vector(self, data_type, axis):
+        # Unit vectors on distinct axes remain distinct after Bit quantization
+        # and favor their own centroids under every tested metric.
+        values = [int(i == axis) for i in range(self.vector_dimension)]
         if data_type == "Float":
-            values = [float(i) for i in range(self.vector_dimension - 1)]
-            values.append(float(numb))
-            return ",".join(f'{val}f' for val in values)
-
-        values = [i for i in range(self.vector_dimension - 1)]
-        values.append(numb)
+            return ",".join(f"{val}.0f" for val in values)
         return ",".join(str(val) for val in values)
 
     def _create_index_sql(self, vector_type, table_name, target, prefixed, overlap):
@@ -78,8 +73,11 @@ class TestVectorIndex(RollingUpgradeAndDowngradeFixture):
         [data_type, converter] = self.vector_types[vector_type]
         values = []
         for key in range(self.rows_count):
-            vector = self.get_vector(data_type, key + 1)
-            user = 1 + (key % self.rows_per_user)
+            row, user = divmod(key, self.user_count)
+            # Give each prefix rows along both axes. Older releases can reject
+            # DML when a centroid loses all its rows during index construction.
+            vector = self.get_vector(data_type, row % self.clusters)
+            user += 1
             values.append(f'({key}, {user}, Untag({converter}([{vector}]), "{vector_type}Vector"))')
 
         sql_upsert = f"""
@@ -99,7 +97,7 @@ class TestVectorIndex(RollingUpgradeAndDowngradeFixture):
                     for distance_func in self.targets[distance].keys():
                         table_name = f"{vector_type}_{distance}_{distance_func}{prefixed}_"
                         order = "ASC" if distance != "similarity" else "DESC"
-                        vector = self.get_vector(data_type, 1)
+                        vector = self.get_vector(data_type, 0)
                         where = ""
                         if prefixed:
                             where = "WHERE user=1"
@@ -119,7 +117,7 @@ class TestVectorIndex(RollingUpgradeAndDowngradeFixture):
         [data_type, converter] = self.vector_types[vector_type]
         table_name = f"{vector_type}_{distance}_{distance_func}{prefixed}_{overlap}"
         order = "ASC" if distance != "similarity" else "DESC"
-        vector = self.get_vector(data_type, 1)
+        vector = self.get_vector(data_type, 0)
         where = ""
         if prefixed:
             where = "WHERE user=1"
@@ -135,15 +133,14 @@ class TestVectorIndex(RollingUpgradeAndDowngradeFixture):
         ])
         # Insert, update, upsert, delete
         key = self.rows_count+1
-        vector = self.get_vector(data_type, key+1)
         queries.append([
             False, f"""
             INSERT INTO `{table_name}` (key, user, vec)
-            VALUES ({key}, {1 + (key) % self.rows_per_user},
+            VALUES ({key}, {1 + key % self.user_count},
                 Untag({converter}([{vector}]), "{vector_type}Vector"))
             """
         ])
-        vector = self.get_vector(data_type, key+2)
+        vector = self.get_vector(data_type, 1)
         queries.append([
             False, f"""
             UPDATE `{table_name}` SET user=user+1,
@@ -151,11 +148,11 @@ class TestVectorIndex(RollingUpgradeAndDowngradeFixture):
             WHERE key={key}
             """
         ])
-        vector = self.get_vector(data_type, key+3)
+        vector = self.get_vector(data_type, 0)
         queries.append([
             False, f"""
             UPSERT INTO `{table_name}` (key, user, vec)
-            VALUES ({key}, {1 + (key) % self.rows_per_user},
+            VALUES ({key}, {1 + key % self.user_count},
                 Untag({converter}([{vector}]), "{vector_type}Vector"))
             """
         ])

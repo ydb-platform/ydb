@@ -592,7 +592,7 @@ struct TStateStorageInfo : public TThrRefBase {
         TVector<TRing> Rings;
         bool UseRingIndexForNodeSelection = false;
 
-        TActorId SelectReplica(ui32 hash, ui32 ringIdx) const;
+        TActorId SelectReplica(ui32 ringIdx, ui64 key, ui32 legacyHash) const;
 
         TString ToString() const;
         bool SameSelectionParameters(const TRingGroup& rg) const;

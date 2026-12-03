@@ -84,29 +84,28 @@ void TStateStorageInfo::SelectReplicas(ui64 tabletId, TSelection *selection, ui3
 
     if (ringGroup.NToSelect == total) {
         for (ui32 idx : xrange(total)) {
-            selection->SelectedReplicas[idx] = ringGroup.SelectReplica(hash, idx);
+            selection->SelectedReplicas[idx] = ringGroup.SelectReplica(idx, tabletId, hash);
         }
     } else { // NToSelect < total, first - select rings with walker, then select concrete node
         for (ui32 idx = 0; ui32 ringIdx : TStateStorageRingWalker::Select(hash, total, ringGroup.NToSelect)) {
-            selection->SelectedReplicas[idx++] = ringGroup.SelectReplica(hash, ringIdx);
+            selection->SelectedReplicas[idx++] = ringGroup.SelectReplica(ringIdx, tabletId, hash);
         }
     }
 }
 
-TActorId TStateStorageInfo::TRingGroup::SelectReplica(ui32 hash, ui32 ringIdx) const {
+TActorId TStateStorageInfo::TRingGroup::SelectReplica(ui32 ringIdx, ui64 key, ui32 legacyHash) const {
     const auto& ring = Rings[ringIdx];
     Y_ABORT_UNLESS(!ring.Replicas.empty());
     if (ring.Replicas.size() == 1) {
         return ring.Replicas.front();
     }
     if (UseRingIndexForNodeSelection) {
-        const ui64 seed = (static_cast<ui64>(hash) << 32) | ringIdx;
-        return ring.Replicas[IntHash(seed) % ring.Replicas.size()];
+        return ring.Replicas[Hash128to64({key, ringIdx}) % ring.Replicas.size()];
     }
     if (ring.UseRingSpecificNodeSelection) {
-        hash = CombineHashes(hash, ring.ContentHash());
+        legacyHash = CombineHashes(legacyHash, ring.ContentHash());
     }
-    return ring.Replicas[hash % ring.Replicas.size()];
+    return ring.Replicas[legacyHash % ring.Replicas.size()];
 }
 
 TList<TActorId> TStateStorageInfo::SelectAllReplicas() const {

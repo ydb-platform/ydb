@@ -9,6 +9,8 @@
 #include <ydb/core/blobstorage/base/utility.h>
 #include "statestorage_ringwalker.h"
 
+#include <array>
+
 namespace NKikimr {
 
 // With the scope validation of interconnect, a Board subscription gets its updates from a system replica, and the
@@ -470,13 +472,19 @@ Y_UNIT_TEST_SUITE(TStateStorageConfig) {
             const auto partial = build(partialConfig);
             const auto replaced = build(replacedConfig);
             TStateStorageInfo::TSelection before, after, subset;
-            // Routing is shared by nodes running different binary versions during an upgrade.
-            full->SelectReplicas(42, &before, 0);
-            const ui32 expectedNodes[] = {2, 5, 12, 16, 20};
-            UNIT_ASSERT_VALUES_EQUAL(before.Sz, std::size(expectedNodes));
-            for (ui32 i : xrange(before.Sz)) {
-                UNIT_ASSERT_VALUES_EQUAL(before.SelectedReplicas[i].NodeId(), expectedNodes[i]);
-            }
+            // Pin routing across binary versions, including keys which collide in the ring walker's hash.
+            constexpr ui64 firstKey = 0x1000000000004ULL;
+            constexpr ui64 secondKey = 0x10000e04dc1e2ULL;
+            UNIT_ASSERT_VALUES_EQUAL(StateStorageHashFromTabletID(firstKey), StateStorageHashFromTabletID(secondKey));
+            const auto checkRoute = [&](ui64 key, const std::array<ui32, 5>& expected) {
+                full->SelectReplicas(key, &before, 0);
+                UNIT_ASSERT_VALUES_EQUAL(before.Sz, expected.size());
+                for (ui32 i : xrange(before.Sz)) {
+                    UNIT_ASSERT_VALUES_EQUAL(before.SelectedReplicas[i].NodeId(), expected[i]);
+                }
+            };
+            checkRoute(firstKey, {2, 8, 12, 13, 18});
+            checkRoute(secondKey, {1, 5, 11, 14, 18});
             THashSet<std::pair<ui32, ui32>> firstTwoRings;
             for (ui64 key : xrange(1024)) {
                 full->SelectReplicas(key, &before, 0);

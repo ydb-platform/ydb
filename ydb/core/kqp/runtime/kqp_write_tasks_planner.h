@@ -4,17 +4,22 @@
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 #include <util/generic/set.h>
+#include <optional>
+#include <vector>
 
 namespace NKikimr::NKqp {
 
 class TWriteTasksPlanner {
 public:
-    using TPaths = THashSet<TPathId>;
+    // Unique write paths, with the main table first so it takes precedence over its indexes.
+    using TPaths = std::vector<TPathId>;
     using TCookies = TStackVec<ui64, 1>;
 
     void AddTask(ui64 cookie, i64 priority, TPaths paths);
-    void StartUnblockedTasks(TCookies& started);
+    // Returns the number of candidates examined in this scheduling round.
+    size_t StartUnblockedTasks(TCookies& started);
     void ReleaseTask(ui64 cookie);
     void GetActiveCookies(TCookies& cookies) const;
     void ResetPriorities();
@@ -25,17 +30,14 @@ private:
         TPaths Paths;
     };
 
-    struct TLock {
-        bool Held = false;
-        TSet<i64> Waiters;
-    };
+    void WakeNext(const TPathId& path);
 
-    void WakeFirst(const TLock& lock);
-
-    THashMap<TPathId, TLock> Locks;
+    THashSet<TPathId> HeldPaths;
+    THashMap<TPathId, TSet<i64>> Waiters;
     THashMap<i64, TTask> Blocked;
     THashMap<ui64, TPaths> Active;
-    TSet<i64> Candidates;
+    // A woken candidate either acquires this path or passes it to the next waiter.
+    TMap<i64, std::optional<TPathId>> Candidates;
     i64 FirstUnknownPriority = 0;
 };
 

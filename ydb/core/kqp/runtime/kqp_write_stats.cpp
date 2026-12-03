@@ -5,7 +5,7 @@ namespace NKikimr::NKqp {
 TWriteStatsAccumulator::TWriteStatsAccumulator(NYql::NDqProto::TDqTaskStats& stats)
     : Stats(stats)
 {
-    for (int i = 0; i < Stats.TablesSize(); ++i) {
+    for (size_t i = 0; i < Stats.TablesSize(); ++i) {
         Tables[Stats.GetTables(i).GetTablePath()] = i;
     }
     if (Stats.HasExtra()) {

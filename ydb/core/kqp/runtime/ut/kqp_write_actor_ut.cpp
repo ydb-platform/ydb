@@ -1045,6 +1045,30 @@ Y_UNIT_TEST_SUITE(KqpBufferWrite) {
         UNIT_ASSERT(cookies.empty());
     }
 
+    Y_UNIT_TEST(AlternatingIndexesWakeOnlyTheNextTableWriter) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId table(1, 1), indexA(1, 2), indexB(1, 3);
+        constexpr ui64 count = 128;
+        for (ui64 i = 0; i < count; ++i) {
+            planner.AddTask(i, i, {table, i % 2 == 0 ? indexA : indexB});
+        }
+        for (ui64 i = count; i < 2 * count; ++i) {
+            planner.AddTask(i, i, {table, indexA, indexB});
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(planner.StartUnblockedTasks(cookies), 2 * count);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0}));
+        for (ui64 i = 1; i < 2 * count; ++i) {
+            planner.ReleaseTask(i - 1);
+            // Starting the next writer must not revisit the tail waiting for the table.
+            UNIT_ASSERT_VALUES_EQUAL(planner.StartUnblockedTasks(cookies), 1);
+            UNIT_ASSERT_EQUAL(cookies, (TCookies{i}));
+        }
+        planner.ReleaseTask(2 * count - 1);
+        planner.ResetPriorities();
+    }
+
     Y_UNIT_TEST(MultiPathWriterWaitsForBothPaths) {
         TWriteTasksPlanner planner;
         TCookies cookies;

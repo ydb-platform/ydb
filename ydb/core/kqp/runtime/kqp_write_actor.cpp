@@ -2315,8 +2315,13 @@ public:
 
     TWriteTasksPlanner::TPaths GetLockPaths() const {
         TWriteTasksPlanner::TPaths paths;
+        YDB_LOG_ENSURE(PathWriteInfo.contains(PathId));
+        paths.reserve(PathWriteInfo.size());
+        paths.push_back(PathId);
         for (const auto& [path, _] : PathWriteInfo) {
-            paths.insert(path);
+            if (path != PathId) {
+                paths.push_back(path);
+            }
         }
         return paths;
     }

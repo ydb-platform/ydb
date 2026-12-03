@@ -96,13 +96,17 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
     return result;
 }
 
-TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description) {
+TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description, bool switchover) {
     if (!rowConsistency) {
         return "Topic replication supports row consistency only";
     }
     const auto& partitions = description.GetPartitions();
     if (partitions.empty()) {
         return "Source topic has no partitions";
+    }
+    if (switchover) {
+        // The creator compares the source graph with the existing destination.
+        return {};
     }
     const auto invalidPartition = FindIf(partitions, [&](const auto& partition) {
         return !partition.GetActive() || partition.GetPartitionId() >= partitions.size()
@@ -284,7 +288,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             if (IsReplication()) {
                 const bool row = Config.GetConsistencySettings().GetLevelCase()
                     == NKikimrReplication::TConsistencySettings::kRow;
-                if (auto error = CheckTopic(row, result.GetTopicDescription())) {
+                if (auto error = CheckTopic(row, result.GetTopicDescription(), IsSwitchover(Config))) {
                     return RejectTarget(ev->Cookie, error);
                 }
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,

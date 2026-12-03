@@ -6,9 +6,13 @@
 #include <ydb/library/testlib/service_mocks/operation_service_mock.h>
 #include <ydb/library/grpc/actor_client/grpc_service_client.h>
 #include <ydb/library/grpc/server/grpc_server.h>
+#include <library/cpp/logger/record.h>
+#include <library/cpp/logger/stream.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
+#include <util/stream/str.h>
 #include <util/string/builder.h>
+#include <util/system/event.h>
 #include "operation_service.h"
 #include "service_control_service.h"
 
@@ -22,16 +26,77 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
         TTestActorRuntime* Runtime = nullptr;
         TActorId Sender;
 
-        TFixture() {
+        explicit TFixture(TAutoPtr<TLogBackend> backend = {}) {
             ui16 kikimrPort = PortManager.GetPort(2134);
             NKikimrProto::TAuthConfig authConfig;
             auto settings = TServerSettings(kikimrPort, authConfig);
             settings.SetDomainName("Root");
+            if (backend) {
+                settings.SetLogBackend(backend);
+            }
             Server = MakeHolder<TServer>(settings);
             Runtime = Server->GetRuntime();
             Sender = Runtime->AllocateEdgeActor();
         }
     };
+
+    Y_UNIT_TEST(ProviderErrorsStayOutOfTransportLogs) {
+        struct TCapture : public TStreamLogBackend {
+            TCapture(TStringStream& stream, TManualEvent& drained)
+                : TStreamLogBackend(&stream), Drained(drained)
+            {}
+            void WriteData(const TLogRecord& record) override {
+                TStreamLogBackend::WriteData(record);
+                if (TStringBuf(record.Data, record.Len).Contains("iam-log-barrier")) {
+                    Drained.Signal();
+                }
+            }
+            TManualEvent& Drained;
+        };
+
+        TStringStream logs;
+        TManualEvent drained;
+        {
+            TFixture f(new TCapture(logs, drained));
+            f.Runtime->SetLogPriority(NKikimrServices::GRPC_CLIENT, NActors::NLog::PRI_DEBUG);
+            TServiceControlServiceMock mutations;
+            mutations.FailCount = 2;
+            mutations.FailStatus = grpc::StatusCode::PERMISSION_DENIED;
+            TOperationServiceMock reads;
+            reads.OperationError = "private-operation-error";
+            grpc::ServerBuilder builder;
+            int port = 0;
+            builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+            builder.RegisterService(&mutations);
+            builder.RegisterService(&reads);
+            auto server = builder.BuildAndStart();
+            UNIT_ASSERT(server);
+            const TString endpoint = "127.0.0.1:" + ToString(port);
+            const auto control = f.Runtime->Register(NCloud::CreateServiceControlService(NCloud::TServiceControlServiceSettings(endpoint, "test")));
+            const auto operations = f.Runtime->Register(NCloud::CreateOperationService(NCloud::TOperationServiceSettings(endpoint, "test")));
+            using TControl = NCloud::TEvServiceControlService;
+            using TRead = NCloud::TEvOperationService;
+            auto call = [&]<class TRequest, class TReply>(TActorId client, TString id) {
+                auto request = MakeHolder<TRequest>();
+                request->RequestId = std::move(id);
+                f.Runtime->Send(new IEventHandle(client, f.Sender, request.Release()));
+                return f.Runtime->GrabEdgeEvent<TReply>(f.Sender);
+            };
+            auto setup = call.template operator()<TControl::TEvSetupDelegationRequest, TControl::TEvSetupDelegationResponse>(control, "setup-log");
+            auto revoke = call.template operator()<TControl::TEvRevokeDelegationRequest, TControl::TEvRevokeDelegationResponse>(control, "revoke-log");
+            auto get = call.template operator()<TRead::TEvGetOperationRequest, TRead::TEvGetOperationResponse>(operations, "get-log");
+            UNIT_ASSERT_VALUES_EQUAL(setup->Get()->Status.Msg, "injected failure");
+            UNIT_ASSERT_VALUES_EQUAL(revoke->Get()->Status.Msg, "injected failure");
+            UNIT_ASSERT_VALUES_EQUAL(get->Get()->Response.error().message(), "private-operation-error");
+            LOG_DEBUG_S(*f.Runtime->GetActorSystem(0), NKikimrServices::GRPC_CLIENT, "iam-log-barrier");
+            UNIT_ASSERT(drained.WaitT(TDuration::Seconds(10)));
+        }
+        UNIT_ASSERT(!logs.Str().Contains("injected failure"));
+        UNIT_ASSERT(!logs.Str().Contains("private-operation-error"));
+        UNIT_ASSERT_STRING_CONTAINS(logs.Str(), "{setup-log} Status 7");
+        UNIT_ASSERT_STRING_CONTAINS(logs.Str(), "{revoke-log} Status 7");
+        UNIT_ASSERT_STRING_CONTAINS(logs.Str(), "{get-log} Status 0");
+    }
 
     Y_UNIT_TEST(RetryPolicyDoesNotReplaySetupOrRevoke) {
         using namespace yandex::cloud::priv::iam::v1;

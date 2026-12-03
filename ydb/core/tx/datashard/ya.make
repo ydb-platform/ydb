@@ -42,6 +42,7 @@ SRCS(
     build_index/filter_kmeans.cpp
     build_index/fulltext.cpp
     build_index/fulltext_dict.cpp
+    build_index/generated_column.cpp
     build_index/table_range_reader.cpp
     build_index/vector_resolve_actor.cpp
     build_index/recompute_kmeans.cpp
@@ -510,6 +511,7 @@ PEERDIR(
     ydb/library/json_index
     ydb/library/protobuf_printer
     ydb/library/yql/dq/actors
+    ydb/library/yql/sql_row_program
     ydb/public/api/protos
     ydb/services/lib/sharding
     yql/essentials/core/minsketch

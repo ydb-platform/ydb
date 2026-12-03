@@ -3,6 +3,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/change_exchange.pb.h>
+#include <ydb/core/protos/tx_proxy.pb.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
@@ -28,6 +29,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
     const TInstant ResultDeadline;
     THashSet<TString> RequestedFeeds;
     NKikimrChangeExchange::TCdcChecksumResult Result;
+    Ydb::Replication::TableChecksum ScanChecksum;
     EPhase Phase = EPhase::Table;
     TActorId Child;
     NMonitoring::TDynamicCounters::TCounterPtr ActivePublications;
@@ -87,13 +89,18 @@ class TPublication: public TActorBootstrapped<TPublication> {
         NKikimrTxUserProxy::TTransaction proposal;
         auto* publish = proposal.MutablePublishChecksumResult();
         publish->SetTablePath(Settings.Path);
-        *publish->MutableResult() = Result;
+        auto& record = *publish->MutableResult();
+        record = Result;
+        if (record.GetStatus() == Ydb::StatusIds::SUCCESS) {
+            auto& checksum = *record.MutableChecksum();
+            checksum.SetRowCount(ScanChecksum.row_count());
+            checksum.SetHash(ScanChecksum.hash());
+        }
         Phase = EPhase::Result;
         Child = Register(ProposeChecksum(SelfId(), Settings, ResultDeadline, std::move(proposal)));
     }
 
     void Fail(Ydb::StatusIds::StatusCode status, const TString& reason) {
-        Result.ClearChecksum();
         Result.SetStatus(status);
         Result.AddIssues()->set_message(reason);
         if (Phase == EPhase::Checkpoint && Child) {
@@ -106,21 +113,23 @@ class TPublication: public TActorBootstrapped<TPublication> {
         Finish();
     }
 
-    void Reply(Ydb::StatusIds::StatusCode status, NYql::TIssues issues, const Ydb::Replication::TableChecksum& checksum = {}) {
+    void Reply(Ydb::StatusIds::StatusCode status, NYql::TIssues issues) {
         if (!Parent) {
             return;
         }
         auto result = MakeHolder<TEvResult>();
         result->Status = status;
         result->Issues = std::move(issues);
-        result->Checksum = checksum;
+        if (status == Ydb::StatusIds::SUCCESS) {
+            result->Checksum = std::move(ScanChecksum);
+        }
         Send(std::exchange(Parent, {}), result.Release());
     }
 
     void Finish() {
         NYql::TIssues issues;
         NYql::IssuesFromMessage(Result.GetIssues(), issues);
-        Reply(Result.GetStatus(), std::move(issues), Result.GetChecksum());
+        Reply(Result.GetStatus(), std::move(issues));
         PassAway();
     }
 
@@ -154,9 +163,11 @@ class TPublication: public TActorBootstrapped<TPublication> {
             return;
         }
         if (entries.size() != 1 || entries.front().Status != TNavigate::EStatus::Ok) {
-            return Fail(entries.size() == 1 && entries.front().Status == TNavigate::EStatus::AccessDenied
-                            ? Ydb::StatusIds::UNAUTHORIZED
-                            : Ydb::StatusIds::SCHEME_ERROR, "Cannot resolve checksum table");
+            return Fail(
+                entries.size() == 1 && entries.front().Status == TNavigate::EStatus::AccessDenied
+                    ? Ydb::StatusIds::UNAUTHORIZED
+                    : Ydb::StatusIds::SCHEME_ERROR,
+                "Cannot resolve checksum table");
         }
         const auto& table = entries.front();
         if (table.Kind != TNavigate::KindTable) {
@@ -211,7 +222,6 @@ class TPublication: public TActorBootstrapped<TPublication> {
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
             if (Phase == EPhase::Result && Result.GetStatus() == Ydb::StatusIds::SUCCESS &&
                 (ev->Get()->Status == Ydb::StatusIds::PRECONDITION_FAILED || ev->Get()->Status == Ydb::StatusIds::ABORTED)) {
-                Result.ClearChecksum();
                 Result.SetStatus(ev->Get()->Status);
                 Result.AddIssues()->set_message("Checksum target changed before result publication");
                 return ProposeResult();
@@ -241,7 +251,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
             return ProposeResult();
         }
-        *Result.MutableChecksum() = ev->Get()->Checksum;
+        ScanChecksum = std::move(ev->Get()->Checksum);
         NavigateTable();
     }
 

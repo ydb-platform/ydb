@@ -1,19 +1,18 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/change_exchange/cdc_checksum.h>
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
-#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/replication/checksum/checksum.h>
+#include <ydb/core/tx/replication/service/json_change_record.h>
 #include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -33,6 +32,18 @@ namespace NKikimr::NReplication::NController {
 
 Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     using namespace NTestHelpers;
+
+    bool ParseChecksumControl(const TString& body, NKikimrReplication::TSchemaChange& control) {
+        const auto record = NService::TChangeRecordBuilder().WithBody(body).Build();
+        using EKind = NService::TChangeRecord::EKind;
+        const auto kind = record->GetKind();
+        if (kind != EKind::CdcChecksumCheckpoint && kind != EKind::CdcChecksumResult) {
+            return false;
+        }
+        TString error;
+        UNIT_ASSERT_C(record->TryGetSchemaChange(control, error), error);
+        return true;
+    }
 
     NKikimrReplication::TSchemaChange Checkpoint(ui64 step = 100, ui64 txId = 10) {
         NKikimrReplication::TSchemaChange control;
@@ -149,8 +160,9 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT(proposals[1].HasPublishChecksumResult());
         for (const auto& proposal : proposals) {
             const bool checkpoint = proposal.HasCreateVolatileSnapshot();
-            const auto& meta = checkpoint ? proposal.GetCreateVolatileSnapshot().GetChecksumCheckpoint().GetMeta()
-                                          : proposal.GetPublishChecksumResult().GetResult().GetMeta();
+            const auto& meta = checkpoint
+                ? proposal.GetCreateVolatileSnapshot().GetChecksumCheckpoint().GetMeta()
+                : proposal.GetPublishChecksumResult().GetResult().GetMeta();
             THashSet<TString> names;
             for (const auto& feed : meta.GetStreams()) {
                 names.insert(feed.GetName());
@@ -214,11 +226,11 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         auto writes = runtime.AddObserver<TEvPQ::TEvWrite>([&](TEvPQ::TEvWrite::TPtr& ev) {
             for (const auto& msg : ev->Get()->Msgs) {
                 NKikimrPQClient::TDataChunk chunk;
-                NJson::TJsonValue json;
-                if (!chunk.ParseFromString(msg.Data) || !NJson::ReadJsonTree(chunk.GetData(), &json) || !NChangeExchange::IsCdcChecksum(json)) {
+                NKikimrReplication::TSchemaChange control;
+                if (!chunk.ParseFromString(msg.Data) || !ParseChecksumControl(chunk.GetData(), control)) {
                     continue;
                 }
-                if (json.Has("checksum_checkpoint")) {
+                if (control.HasChecksumCheckpoint()) {
                     UNIT_ASSERT(msg.SchemaChangeVersion);
                     checkpointPartitions.insert(ev->GetRecipientRewrite());
                 } else {
@@ -610,9 +622,9 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         auto writes = runtime.AddObserver<TEvPQ::TEvWrite>([&](auto& ev) {
             for (const auto& msg : ev->Get()->Msgs) {
                 NKikimrPQClient::TDataChunk chunk;
-                NJson::TJsonValue json;
-                if (chunk.ParseFromString(msg.Data) && NJson::ReadJsonTree(chunk.GetData(), &json) && json.Has("checksum_result")) {
-                    UNIT_ASSERT(NChangeExchange::ParseCdcChecksum(json, terminal));
+                NKikimrReplication::TSchemaChange control;
+                if (chunk.ParseFromString(msg.Data) && ParseChecksumControl(chunk.GetData(), control) && control.HasChecksumResult()) {
+                    terminal = control.GetChecksumResult();
                 }
             }
         });
@@ -704,9 +716,9 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             auto writes = runtime.AddObserver<TEvPQ::TEvWrite>([&](auto& ev) {
                 for (const auto& msg : ev->Get()->Msgs) {
                     NKikimrPQClient::TDataChunk chunk;
-                    NJson::TJsonValue json;
-                    if (chunk.ParseFromString(msg.Data) && NJson::ReadJsonTree(chunk.GetData(), &json) && json.Has("checksum_result")) {
-                        UNIT_ASSERT(NChangeExchange::ParseCdcChecksum(json, terminal));
+                    NKikimrReplication::TSchemaChange control;
+                    if (chunk.ParseFromString(msg.Data) && ParseChecksumControl(chunk.GetData(), control) && control.HasChecksumResult()) {
+                        terminal = control.GetChecksumResult();
                     }
                 }
             });
@@ -795,10 +807,11 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                     firstCheckpoint = TRowVersion(cmd.GetSchemaChange().GetStep(), cmd.GetSchemaChange().GetTxId());
                     otherCheckpoint.ConstructInPlace(cmd.GetSourceId(), cmd.GetSeqNo());
                 }
-                NKikimrChangeExchange::TCdcChecksumResult result;
+                NKikimrReplication::TSchemaChange control;
                 if (part.GetPartition() == 0 && firstCheckpoint && json.Has("checksum_result") &&
-                    NChangeExchange::ParseCdcChecksum(json, result) &&
-                    *firstCheckpoint == TRowVersion(result.GetMeta().GetSnapshotStep(), result.GetMeta().GetSnapshotTxId())) {
+                    ParseChecksumControl(chunk.GetData(), control) &&
+                    *firstCheckpoint == TRowVersion::FromProto(control.GetVersion())) {
+                    const auto& result = control.GetChecksumResult();
                     if (result.GetStatus() == Ydb::StatusIds::SUCCESS) {
                         UNIT_ASSERT_C(sawInvalidation, "Successful result overtook the invalidation");
                         sawResult = true;
@@ -896,13 +909,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             const auto& part = ev->Get()->Record.GetPartitionRequest();
             for (const auto& cmd : part.GetCmdWrite()) {
                 NKikimrPQClient::TDataChunk chunk;
-                NJson::TJsonValue json;
+                NKikimrReplication::TSchemaChange control;
                 if (!chunk.ParseFromString(cmd.HasSchemaChange() ? cmd.GetSchemaChange().GetData() : cmd.GetData()) ||
-                    !NJson::ReadJsonTree(chunk.GetData(), &json) || !NChangeExchange::IsCdcChecksum(json)) {
+                    !ParseChecksumControl(chunk.GetData(), control)) {
                     continue;
                 }
                 EWrite kind;
-                if (json.Has("checksum_checkpoint")) {
+                if (control.HasChecksumCheckpoint()) {
                     kind = EWrite::Checkpoint;
                     if (part.GetPartition() == 0) {
                         const TRowVersion checkpoint(cmd.GetSchemaChange().GetStep(), cmd.GetSchemaChange().GetTxId());
@@ -917,8 +930,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                 } else {
                     UNIT_ASSERT_VALUES_EQUAL(part.GetPartition(), 0);
                     UNIT_ASSERT(!cmd.HasSchemaChange());
-                    NKikimrChangeExchange::TCdcChecksumResult result;
-                    UNIT_ASSERT(NChangeExchange::ParseCdcChecksum(json, result));
+                    const auto& result = control.GetChecksumResult();
                     UNIT_ASSERT(version && *version == TRowVersion(result.GetMeta().GetSnapshotStep(), result.GetMeta().GetSnapshotTxId()));
                     if (result.GetStatus() == Ydb::StatusIds::PRECONDITION_FAILED) {
                         kind = EWrite::Invalidation;
@@ -1038,15 +1050,14 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         auto writes = runtime.AddObserver<TEvPQ::TEvWrite>([&](TEvPQ::TEvWrite::TPtr& ev) {
             for (const auto& msg : ev->Get()->Msgs) {
                 NKikimrPQClient::TDataChunk chunk;
-                NJson::TJsonValue json;
-                if (!chunk.ParseFromString(msg.Data) || !NJson::ReadJsonTree(chunk.GetData(), &json) || !NChangeExchange::IsCdcChecksum(json)) {
+                NKikimrReplication::TSchemaChange control;
+                if (!chunk.ParseFromString(msg.Data) || !ParseChecksumControl(chunk.GetData(), control)) {
                     continue;
                 }
-                if (json.Has("checksum_checkpoint")) {
+                if (control.HasChecksumCheckpoint()) {
                     checkpoints.emplace(msg.SourceId, msg.SeqNo);
                 } else {
-                    NKikimrChangeExchange::TCdcChecksumResult result;
-                    UNIT_ASSERT(NChangeExchange::ParseCdcChecksum(json, result));
+                    const auto& result = control.GetChecksumResult();
                     UNIT_ASSERT(!msg.SchemaChangeVersion);
                     const TRowVersion version(result.GetMeta().GetSnapshotStep(), result.GetMeta().GetSnapshotTxId());
                     if (result.GetStatus() == Ydb::StatusIds::PRECONDITION_FAILED) {
@@ -1315,8 +1326,8 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         checkpoint.MutableChecksumCheckpoint()->SetPartitionCount(2);
         auto result = checkpoint;
         auto* digest = SetResult(result, Ydb::StatusIds::SUCCESS).MutableChecksum();
-        digest->set_row_count(0);
-        digest->set_hash("0000000000000000");
+        digest->SetRowCount(0);
+        digest->SetHash("0000000000000000");
         env.SendAsync(info.ControllerId, MakeSchemaChangeReport(first, checkpoint));
         env.SendAsync(info.ControllerId, MakeSchemaChangeReport(first, checkpoint));
         constexpr ui32 CollectingPhase = 1;
@@ -1426,8 +1437,8 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         // is free to finish on either side of this arrival.
         auto result = control;
         auto* digest = SetResult(result, Ydb::StatusIds::SUCCESS).MutableChecksum();
-        digest->set_row_count(matches ? 0 : 1);
-        digest->set_hash("0000000000000000");
+        digest->SetRowCount(matches ? 0 : 1);
+        digest->SetHash("0000000000000000");
         env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, result));
         env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         CompleteSchemaChange(env, info.ControllerId, worker, result);
@@ -1533,8 +1544,8 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             control.MutableChecksumCheckpoint()->MutableMeta()->SetAlgorithm(algorithm);
             report(control);
             auto* digest = SetResult(control, Ydb::StatusIds::SUCCESS).MutableChecksum();
-            digest->set_hash(TString(digits, '0'));
-            digest->set_row_count(txId == count ? 0 : 1);
+            digest->SetHash(TString(digits, '0'));
+            digest->SetRowCount(txId == count ? 0 : 1);
             results.push_back(control);
         }
 

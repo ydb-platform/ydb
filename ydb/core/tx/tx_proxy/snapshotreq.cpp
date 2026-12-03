@@ -4,7 +4,6 @@
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/long_tx_service/public/events.h>
 

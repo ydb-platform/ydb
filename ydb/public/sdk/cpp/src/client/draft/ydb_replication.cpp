@@ -452,8 +452,12 @@ TChecksumStatus::TChecksumStatus(const Ydb::Replication::DescribeReplicationResu
             .Destination = ReadChecksum(result.destination()),
             .Matches = result.matches(),
             .FinishedAt = TInstant::MicroSeconds(google::protobuf::util::TimeUtil::TimestampToMicroseconds(result.finished_at())),
-            .SourceSnapshot = result.has_source_snapshot() ? std::make_optional(NScheme::TVirtualTimestamp(result.source_snapshot())) : std::nullopt,
-            .DestinationSnapshot = result.has_destination_snapshot() ? std::make_optional(NScheme::TVirtualTimestamp(result.destination_snapshot())) : std::nullopt,
+            .SourceSnapshot = result.has_source_snapshot()
+                ? std::make_optional(NScheme::TVirtualTimestamp(result.source_snapshot()))
+                : std::nullopt,
+            .DestinationSnapshot = result.has_destination_snapshot()
+                ? std::make_optional(NScheme::TVirtualTimestamp(result.destination_snapshot()))
+                : std::nullopt,
             .Algorithm = result.has_algorithm() ? std::make_optional(std::string(result.algorithm())) : std::nullopt,
         });
     }

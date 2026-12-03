@@ -1,13 +1,16 @@
-#include <ydb/core/change_exchange/cdc_checksum.h>
 #include "json_change_record.h"
 
 #include <ydb/core/io_formats/cell_maker/cell_maker.h>
 #include <ydb/core/io_formats/json/json.h>
 #include <ydb/core/protos/base.pb.h>
+#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
+#include <ydb/library/table_digest/aggregate.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
 
@@ -79,6 +82,66 @@ public:
 private:
     TVector<const NJson::TJsonValue*> SchemaMaps;
 };
+
+TMaybe<NYql::NDigest::EAlgorithm> ParseChecksumMetadata(const NJson::TJsonValue& value, NKikimrChangeExchange::TCdcChecksumMetadata& metadata) {
+    const auto& timestamp = value["ts"];
+    if (!value.IsMap() || !value["algorithm"].IsString() || !value["algorithm_version"].IsUInteger() ||
+        value["algorithm_version"].GetUInteger() != 1 || !timestamp.IsArray() || timestamp.GetArray().size() != 2 ||
+        !timestamp[0].IsUInteger() || !timestamp[1].IsUInteger() || !timestamp[0].GetUInteger() || !timestamp[1].GetUInteger()) {
+        return Nothing();
+    }
+    const auto& name = value["algorithm"].GetString();
+    const auto algorithm = NYql::NDigest::TryParseAlgorithm(name);
+    if (algorithm) {
+        metadata.SetSnapshotStep(timestamp[0].GetUInteger());
+        metadata.SetSnapshotTxId(timestamp[1].GetUInteger());
+        metadata.SetAlgorithm(name);
+        metadata.SetAlgorithmVersion(1);
+    }
+    return algorithm;
+}
+
+bool ParseChecksumCheckpoint(const NJson::TJsonValue& json, NKikimrChangeExchange::TCdcChecksumCheckpoint& checkpoint) {
+    const auto& value = json["checksum_checkpoint"];
+    const auto& count = value["partition_count"];
+    if (json.Has("checksum_result") || !count.IsUInteger() || !count.GetUInteger() || count.GetUInteger() > Max<ui32>() ||
+        !ParseChecksumMetadata(value, *checkpoint.MutableMeta())) {
+        return false;
+    }
+    checkpoint.SetPartitionCount(count.GetUInteger());
+    return true;
+}
+
+bool ParseChecksumResult(const NJson::TJsonValue& json, NKikimrChangeExchange::TCdcChecksumResult& result) {
+    const auto& value = json["checksum_result"];
+    const auto algorithm = ParseChecksumMetadata(value, *result.MutableMeta());
+    Ydb::StatusIds::StatusCode status;
+    if (json.Has("checksum_checkpoint") || !algorithm || !value["status"].IsString() ||
+        !Ydb::StatusIds::StatusCode_Parse(value["status"].GetString(), &status) || status == Ydb::StatusIds::STATUS_CODE_UNSPECIFIED) {
+        return false;
+    }
+    result.SetStatus(status);
+    if (value.Has("issues")) {
+        if (!value["issues"].IsArray()) {
+            return false;
+        }
+        for (const auto& issue : value["issues"].GetArray()) {
+            if (!issue.IsString()) {
+                return false;
+            }
+            result.AddIssues()->set_message(issue.GetString());
+        }
+    }
+    if (status == Ydb::StatusIds::SUCCESS) {
+        if (!value["row_count"].IsUInteger() || !value["hash"].IsString() ||
+            !NYql::NDigest::IsValidHexDigest(*algorithm, value["hash"].GetString())) {
+            return false;
+        }
+        result.MutableChecksum()->SetRowCount(value["row_count"].GetUInteger());
+        result.MutableChecksum()->SetHash(value["hash"].GetString());
+    }
+    return true;
+}
 
 } // namespace
 
@@ -357,11 +420,12 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
         return false;
     }
 
-    if (NChangeExchange::IsCdcChecksum(JsonBody)) {
+    const auto kind = GetKind();
+    if (kind == EKind::CdcChecksumCheckpoint || kind == EKind::CdcChecksumResult) {
         schema.Clear();
-        const bool parsed = JsonBody.Has("checksum_checkpoint")
-                                ? NChangeExchange::ParseCdcChecksum(JsonBody, *schema.MutableChecksumCheckpoint())
-                                : NChangeExchange::ParseCdcChecksum(JsonBody, *schema.MutableChecksumResult());
+        const bool parsed = kind == EKind::CdcChecksumCheckpoint
+            ? ParseChecksumCheckpoint(JsonBody, *schema.MutableChecksumCheckpoint())
+            : ParseChecksumResult(JsonBody, *schema.MutableChecksumResult());
         if (!parsed) {
             error = "Invalid or unsupported CDC checksum control record";
             return false;
@@ -370,7 +434,7 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
         schema.SetSourceSchemaVersion(1);
         return true;
     }
-    if (GetKind() != EKind::CdcSchemaChange) {
+    if (kind != EKind::CdcSchemaChange) {
         error = "record is not a schema change";
         return false;
     }

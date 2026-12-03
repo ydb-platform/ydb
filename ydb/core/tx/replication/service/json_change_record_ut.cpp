@@ -1,5 +1,4 @@
 #include "json_change_record.h"
-#include <ydb/core/change_exchange/cdc_checksum.h>
 
 #include <ydb/core/io_formats/json/json.h>
 #include <ydb/core/protos/base.pb.h>
@@ -13,7 +12,6 @@
 #include <ydb/core/tx/datashard/change_record_cdc_serializer.h>
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/testlib/helpers.h>
-#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
 
@@ -595,11 +593,12 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         NKikimrChangeExchange::TCdcChecksumResult terminal;
         *terminal.MutableMeta() = *metadata;
         terminal.SetStatus(Ydb::StatusIds::SUCCESS);
-        terminal.MutableChecksum()->set_row_count(7);
-        terminal.MutableChecksum()->set_hash("0123456789ABCDEF");
+        terminal.MutableChecksum()->SetRowCount(7);
+        terminal.MutableChecksum()->SetHash("0123456789ABCDEF");
         for (const bool result : {false, true}) {
-            const auto json = result ? SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, terminal)
-                                     : SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumCheckpoint, checkpoint);
+            const auto json = result
+                ? SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, terminal)
+                : SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumCheckpoint, checkpoint);
             const auto& value = json[result ? "checksum_result" : "checksum_checkpoint"];
             for (const auto* removed : { "id", "table", "schema", "snapshot", "partitions", "version" }) {
                 UNIT_ASSERT(!value.Has(removed));
@@ -609,7 +608,8 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             UNIT_ASSERT_VALUES_EQUAL(value["ts"][1].GetUInteger(), 20);
             auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
             UNIT_ASSERT_VALUES_EQUAL(record->GetKind(), result
-                ? TChangeRecord::EKind::CdcChecksumResult : TChangeRecord::EKind::CdcChecksumCheckpoint);
+                ? TChangeRecord::EKind::CdcChecksumResult
+                : TChangeRecord::EKind::CdcChecksumCheckpoint);
             UNIT_ASSERT_VALUES_EQUAL(record->GetStep(), 100);
             UNIT_ASSERT_VALUES_EQUAL(record->GetTxId(), 20);
             NKikimrReplication::TSchemaChange parsed;
@@ -635,15 +635,18 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         control.MutableMeta()->SetSnapshotTxId(20);
         control.SetPartitionCount(1);
         const auto checkpoint = SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumCheckpoint, control);
-        NKikimrChangeExchange::TCdcChecksumCheckpoint parsed;
+        NKikimrReplication::TSchemaChange parsed;
+        TString error;
         for (const auto count : {-1ll, 0ll, 0x100000000ll}) {
             auto json = checkpoint;
             json["checksum_checkpoint"]["partition_count"] = count;
-            UNIT_ASSERT(!NChangeExchange::ParseCdcChecksum(json, parsed));
+            const auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
+            UNIT_ASSERT(!record->TryGetSchemaChange(parsed, error));
         }
         auto missing = checkpoint;
         missing["checksum_checkpoint"].EraseValue("partition_count");
-        UNIT_ASSERT(!NChangeExchange::ParseCdcChecksum(missing, parsed));
+        const auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(missing)).Build();
+        UNIT_ASSERT(!record->TryGetSchemaChange(parsed, error));
     }
 
     Y_UNIT_TEST(RejectMalformedChecksumControls) {
@@ -651,7 +654,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         control.MutableMeta()->SetSnapshotStep(100);
         control.MutableMeta()->SetSnapshotTxId(20);
         control.SetStatus(Ydb::StatusIds::SUCCESS);
-        control.MutableChecksum()->set_hash("0123456789ABCDEF");
+        control.MutableChecksum()->SetHash("0123456789ABCDEF");
         const auto valid = SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, control);
         for (ui32 mutation = 0; mutation < 13; ++mutation) {
             auto json = valid;
@@ -714,8 +717,12 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             UNIT_ASSERT_VALUES_EQUAL(value["status"].GetString(), Ydb::StatusIds::StatusCode_Name(status));
             UNIT_ASSERT(!value.Has("hash"));
             UNIT_ASSERT(!value.Has("row_count"));
-            NKikimrChangeExchange::TCdcChecksumResult parsed;
-            UNIT_ASSERT(NChangeExchange::ParseCdcChecksum(json, parsed));
+            const auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
+            NKikimrReplication::TSchemaChange schema;
+            TString error;
+            UNIT_ASSERT_C(record->TryGetSchemaChange(schema, error), error);
+            UNIT_ASSERT(schema.HasChecksumResult());
+            const auto& parsed = schema.GetChecksumResult();
             UNIT_ASSERT_VALUES_EQUAL(parsed.GetStatus(), status);
             UNIT_ASSERT_VALUES_EQUAL(parsed.GetMeta().GetSnapshotStep(), Max<ui64>());
             UNIT_ASSERT_VALUES_EQUAL(parsed.GetMeta().GetSnapshotTxId(), Max<ui64>());
@@ -736,7 +743,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         NKikimrChangeExchange::TCdcChecksumResult control;
         *control.MutableMeta() = first.GetMeta();
         control.SetStatus(Ydb::StatusIds::SUCCESS);
-        control.MutableChecksum()->set_hash("0000000000000000");
+        control.MutableChecksum()->SetHash("0000000000000000");
         const auto result =
             NDataShard::TChangeRecordBuilder(TSourceRecord::EKind::CdcChecksumResult).WithOrder(1).WithBody(control.SerializeAsString()).Build();
         const auto retry =

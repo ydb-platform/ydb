@@ -2,7 +2,6 @@
 
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/table_digest/aggregate.h>
-#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 
 #include <util/generic/algorithm.h>
 
@@ -66,7 +65,7 @@ public:
         if (!AppData(ctx)->FeatureFlags.GetEnableAsyncReplicationChecksumCheck() || !table || tableId.OwnerId != Self->GetPathOwnerId() ||
             (*table)->IsBackup || (*table)->IsReplicated() || !algorithm || meta.GetAlgorithmVersion() != 1 || !meta.GetSnapshotStep() ||
             !meta.GetSnapshotTxId() || !meta.StreamsSize() || result.GetStatus() == Ydb::StatusIds::STATUS_CODE_UNSPECIFIED ||
-            (success && !NYql::NDigest::IsValidHexDigest(*algorithm, result.GetChecksum().hash()))) {
+            (success && !NYql::NDigest::IsValidHexDigest(*algorithm, result.GetChecksum().GetHash()))) {
             Status = Ydb::StatusIds::BAD_REQUEST;
             return true;
         }

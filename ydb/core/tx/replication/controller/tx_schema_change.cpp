@@ -23,8 +23,9 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
         const auto& metadata = schema.HasChecksumResult() ? schema.GetChecksumResult().GetMeta() : schema.GetChecksumCheckpoint().GetMeta();
         return schema.HasVersion() && metadata.GetSnapshotStep() && metadata.GetSnapshotTxId() &&
                TRowVersion::FromProto(schema.GetVersion()) == TRowVersion(metadata.GetSnapshotStep(), metadata.GetSnapshotTxId()) &&
-               (schema.HasChecksumResult() ? schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED
-                                           : schema.GetChecksumCheckpoint().GetPartitionCount() > 0);
+               (schema.HasChecksumResult()
+                   ? schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED
+                   : schema.GetChecksumCheckpoint().GetPartitionCount() > 0);
     }
     if (!schema.HasVersion() || !schema.GetSourceSchemaVersion()) {
         return false;
@@ -745,8 +746,11 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         if ((schema.HasChecksumCheckpoint() || schema.HasChecksumResult()) && Self->ObserveChecksum(key, schema, db, ctx.Now())) {
-            ReporterReply = record.GetCompleted() ? EReporterReply::Completed
-                : record.GetApplied() ? EReporterReply::Applied : EReporterReply::Release;
+            ReporterReply = record.GetCompleted()
+                ? EReporterReply::Completed
+                : record.GetApplied()
+                    ? EReporterReply::Applied
+                    : EReporterReply::Release;
             return true;
         }
         // Schema changes need the complete current roster. A checksum counts

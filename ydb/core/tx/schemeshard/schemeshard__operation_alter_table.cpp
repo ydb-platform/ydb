@@ -2,6 +2,7 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 
+#include "index/index_build_info.h"
 #include "index/index_utils.h"
 
 #include <ydb/core/base/auth.h>
@@ -54,6 +55,36 @@ bool CheckAllowedFields(const TMessage& message, THashSet<TString>&& allowedFiel
         }
     }
     return true;
+}
+
+bool MatchesGeneratedColumnBuild(const TTxTransaction& tx, TOperationId operationId, TPathId pathId,
+                                 const TSchemeShard& ss) {
+    const auto& alter = tx.GetAlterTable();
+    if (!tx.GetInternal() || tx.GetOperationType() != NKikimrSchemeOp::ESchemeOpAlterTable
+        || operationId.GetSubTxId() != FirstSubTxId || alter.ColumnsSize() != 1
+        || !CheckAllowedFields(alter, {"Name", "PathId", "Id_Deprecated", "Columns"}))
+    {
+        return false;
+    }
+
+    const auto txId = operationId.GetTxId();
+    const auto* buildId = ss.TxIdToIndexBuilds.FindPtr(txId);
+    const auto* build = buildId ? ss.IndexBuilds.FindPtr(*buildId) : nullptr;
+    if (!build) {
+        return false;
+    }
+
+    const auto& info = **build;
+    if (!info.IsBuildGeneratedColumn() || info.IsBroken || info.TablePathId != pathId
+        || info.State != TIndexBuildInfo::EState::AlterMainTable || info.AlterMainTableTxId != txId
+        || info.AlterMainTableTxDone || !info.LockTxId || tx.GetLockGuard().GetOwnerTxId() != ui64(info.LockTxId))
+    {
+        return false;
+    }
+
+    NKikimrSchemeOp::TColumnDescription expected;
+    return info.BuildColumns.front().FillAlterColumnDescription(expected)
+        && google::protobuf::util::MessageDifferencer::Equals(alter.GetColumns(0), expected);
 }
 
 TString CheckCdcActivation(const TTxTransaction& tx, const TPath& tablePath, TOperationContext& context) {
@@ -199,7 +230,7 @@ bool CheckIndexNotNullConstraints(const NKikimrSchemeOp::TTableDescription& alte
 TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table, const NKikimrSchemeOp::TTableDescription& alter,
                                       const bool shadowDataAllowed, const THashSet<TString>& localSequences,
                                       TString& errStr, NKikimrScheme::EStatus& status, TOperationContext& context,
-                                      bool isInternal = false) {
+                                      bool isInternal, bool isGeneratedColumnBuild) {
     const TAppData* appData = AppData(context.Ctx);
 
     if (!path.IsCommonSensePath()) {
@@ -303,7 +334,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     for (auto& col : *copyAlter.MutableColumns()) {
         const bool hasLiteralDefault = col.HasDefaultFromLiteral();
         const bool hasSequenceDefault = col.HasDefaultFromSequence();
-        const bool hasDefault = hasLiteralDefault || hasSequenceDefault;
+        const bool hasDefault = hasLiteralDefault || hasSequenceDefault || isGeneratedColumnBuild;
         if (hasLiteralDefault && !context.SS->EnableAddColumsWithDefaults) {
             errStr = Sprintf("Adding columns with defaults is disabled");
             status = NKikimrScheme::StatusInvalidParameter;
@@ -415,7 +446,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         .EnableParameterizedDecimal = AppData()->FeatureFlags.GetEnableParameterizedDecimal(),
         .EnableDetailedMetrics = AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics(),
         .EnableColumnStatistics = AppData()->FeatureFlags.GetEnableColumnStatistics(),
-        .EnableGeneratedStored = AppData()->FeatureFlags.GetEnableGeneratedStored(),
+        .EnableGeneratedStored = isGeneratedColumnBuild || AppData()->FeatureFlags.GetEnableGeneratedStored(),
         .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
         .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
     };
@@ -874,6 +905,15 @@ public:
             return result;
         }
 
+        const bool isGeneratedColumnBuild = AnyOf(alter.GetColumns(), [](const auto& column) {
+            return column.GetIsBuildInProgress() && column.HasDefaultFromExpression()
+                && column.GetDefaultFromExpression().GetStored() && !column.GetDefaultFromExpression().GetWritable();
+        });
+        if (isGeneratedColumnBuild && !MatchesGeneratedColumnBuild(Transaction, OperationId, path.Base()->PathId, *context.SS)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, "Adding a STORED GENERATED column requires a column build operation");
+            return result;
+        }
+
         Y_ABORT_UNLESS(context.SS->Tables.contains(path.Base()->PathId));
         TTableInfo::TPtr table = context.SS->Tables.at(path.Base()->PathId);
 
@@ -973,7 +1013,7 @@ public:
         NKikimrScheme::EStatus status;
         TTableInfo::TAlterDataPtr alterData = ParseParams(
             path, table, alter, IsShadowDataAllowed(), localSequences, errStr, status, context,
-            Transaction.GetInternal());
+            Transaction.GetInternal(), isGeneratedColumnBuild);
         if (!alterData) {
             result->SetError(status, errStr);
             return result;

@@ -217,12 +217,15 @@ void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuil
     for(ui32 i = 0; i < info.BuildColumns.size(); i++) {
         db.Table<Schema::BuildColumnOperationSettings>().Key(info.Id, i).Update(
             NIceDb::TUpdate<Schema::BuildColumnOperationSettings::ColumnName>(info.BuildColumns[i].ColumnName),
+            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::BuildColumnId>(info.BuildColumns[i].ColumnId),
             NIceDb::TUpdate<Schema::BuildColumnOperationSettings::DefaultFromLiteral>(
                 TString(info.BuildColumns[i].DefaultFromLiteral.SerializeAsString())),
             NIceDb::TUpdate<Schema::BuildColumnOperationSettings::NotNull>(info.BuildColumns[i].NotNull),
             NIceDb::TUpdate<Schema::BuildColumnOperationSettings::FamilyName>(info.BuildColumns[i].FamilyName),
             NIceDb::TUpdate<Schema::BuildColumnOperationSettings::DefaultFromSequence>(info.BuildColumns[i].DefaultFromSequence),
-            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::BitReverseSequenceValue>(info.BuildColumns[i].BitReverseSequenceValue)
+            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::BitReverseSequenceValue>(info.BuildColumns[i].BitReverseSequenceValue),
+            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::DefaultFromExpression>(
+                info.BuildColumns[i].DefaultFromExpression ? info.BuildColumns[i].DefaultFromExpression->SerializeAsString() : TString{})
         );
     }
 }

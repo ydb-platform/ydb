@@ -7,6 +7,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_xxport__helpers.h>
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/table_settings.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
@@ -290,6 +291,57 @@ public:
                 }
             }
         } else if (settings.has_column_build_operation()) {
+            const auto& columns = settings.column_build_operation().column();
+            const bool generated = AnyOf(columns, [](const auto& column) { return column.has_default_from_expression(); });
+            if (generated) {
+                if (columns.size() != 1) {
+                    return makeReply("ADD GENERATED cannot be combined with other column additions");
+                }
+                const auto& column = columns[0];
+                const auto& expression = column.default_from_expression();
+                if (expression.GetWritable()) {
+                    return makeReply("Column addition with a DEFAULT expression is not supported");
+                }
+                if (!AppData()->FeatureFlags.GetEnableGeneratedStored()) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "STORED GENERATED columns are disabled");
+                }
+                if (!AppData()->FeatureFlags.GetEnableAddColumnGeneratedStored()) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Adding STORED GENERATED columns is disabled");
+                }
+                if (!expression.GetStored() || expression.GetExprText().empty()
+                    || !column.default_from_sequence().empty() || column.default_from_literal().has_value())
+                {
+                    return makeReply("Expected a STORED GENERATED expression without DEFAULT or sequence");
+                }
+                const auto& type = column.default_from_literal().type();
+                const auto& itemType = type.has_optional_type() ? type.optional_type().item() : type;
+                if (itemType.has_type_id()
+                    && (!Ydb::Type::PrimitiveTypeId_IsValid(itemType.type_id()) || !NScheme::NTypeIds::IsYqlType(itemType.type_id())))
+                {
+                    return makeReply(TStringBuilder() << "Invalid primitive type for STORED GENERATED column '"
+                        << column.GetColumnName() << "': " << static_cast<int>(itemType.type_id()));
+                }
+                NScheme::TTypeInfo typeInfo;
+                TString typeMod;
+                Ydb::StatusIds::StatusCode status;
+                TString error;
+                if (!ExtractColumnTypeInfo(typeInfo, typeMod, type, status, error)) {
+                    return makeReply(TStringBuilder() << "Invalid type for STORED GENERATED column '"
+                        << column.GetColumnName() << "': " << error);
+                }
+                const auto table = Self->Tables.at(tablePath.Base()->PathId);
+                for (const auto& dependency : expression.GetDependencyColumnNames()) {
+                    const auto it = FindIf(table->Columns, [&](const auto& entry) {
+                        return entry.second.Name == dependency && !entry.second.IsDropped();
+                    });
+                    if (it == table->Columns.end()) {
+                        return makeReply(TStringBuilder() << "Generated expression references an unknown column: " << dependency);
+                    }
+                    if (it->second.IsGenerated()) {
+                        return makeReply("Generated expression references another generated column");
+                    }
+                }
+            }
             bool allFromSequence = settings.column_build_operation().column_size() > 0;
             for (int i = 0; i < settings.column_build_operation().column_size(); i++) {
                 if (settings.column_build_operation().column(i).default_from_sequence().empty()) {
@@ -297,7 +349,7 @@ public:
                     break;
                 }
             }
-            if (!Self->EnableAddColumsWithDefaults && !allFromSequence) {
+            if (!Self->EnableAddColumsWithDefaults && !allFromSequence && !generated) {
                 return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Adding columns with defaults is disabled");
             }
 
@@ -335,6 +387,9 @@ public:
                     buildInfo->BuildColumns.push_back(
                         TIndexBuildInfo::TColumnBuildInfo(
                             colInfo.GetColumnName(), literal, notNull, familyName));
+                }
+                if (colInfo.has_default_from_expression()) {
+                    buildInfo->BuildColumns.back().DefaultFromExpression = colInfo.default_from_expression();
                 }
             }
         } else {

@@ -3,7 +3,6 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_element.h>
-#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
@@ -121,6 +120,10 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
             "Replication index finalization requires an internal operation on a replica")};
     }
 
+    const auto* buildInfo = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
+    const ui32 buildColumnId = buildInfo && (*buildInfo)->IsBuildGeneratedColumn()
+        ? (*buildInfo)->BuildColumns.front().ColumnId : 0;
+
     TVector<ISubOperation::TPtr> result;
     {
         auto finalize = TransactionTemplate(table.Parent().PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpFinalizeBuildIndexMainTable);
@@ -143,6 +146,10 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
                     }
                 }
             }
+        }
+        if (buildColumnId) {
+            op->SetBuildColumnId(buildColumnId);
+            op->MutableOutcome()->MutableApplyColumn();
         }
         if (!indexName.empty()) {
             TPath index = table.Child(indexName);
@@ -241,6 +248,10 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
             "Replication index cancellation requires an internal operation on a replica")};
     }
 
+    const auto* buildInfo = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
+    const ui32 buildColumnId = buildInfo && (*buildInfo)->IsBuildGeneratedColumn()
+        ? (*buildInfo)->BuildColumns.front().ColumnId : 0;
+
     TVector<ISubOperation::TPtr> result;
 
     {
@@ -252,6 +263,9 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         op->SetTableName(table.LeafName());
         op->SetSnapshotTxId(config.GetSnapshotTxId());
         op->SetBuildIndexId(config.GetBuildIndexId());
+        if (buildColumnId) {
+            op->SetBuildColumnId(buildColumnId);
+        }
 
         const auto* buildInfoPtr = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
         if (buildInfoPtr && *buildInfoPtr && (*buildInfoPtr)->IsBuildVectorIndex()) {

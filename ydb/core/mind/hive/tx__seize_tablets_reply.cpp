@@ -49,6 +49,36 @@ public:
             tablet.AssignDomains(objectDomain, allowedDomains);
 
             tablet.UpdateResourceUsage(protoTabletInfo.GetResourceUsage());
+            // Release while BoundChannels still holds the bindings the units point at.
+            // Channel StoragePool is often unset here, and ReleaseAllocationUnits then looks in
+            // the "default" pool. AcquireAllocationUnits stored those units under the raw name.
+            if (tablet.TabletStorageInfo) {
+                for (ui32 channelId = 0; channelId < tablet.TabletStorageInfo->Channels.size(); ++channelId) {
+                    const auto& channel = tablet.TabletStorageInfo->Channels[channelId];
+                    if (channel.History.empty()) {
+                        continue;
+                    }
+                    const auto unit = tablet.GetChannel(channelId);
+                    if (!unit.ChannelInfo) {
+                        continue;
+                    }
+                    const auto releaseFrom = [&](const TString& poolName) {
+                        auto* pool = Self->FindStoragePool(poolName);
+                        if (!pool) {
+                            return;
+                        }
+                        auto it = pool->Groups.find(channel.History.back().GroupID);
+                        if (it != pool->Groups.end()) {
+                            it->second.ReleaseAllocationUnit(unit);
+                        }
+                    };
+                    releaseFrom(channel.StoragePool);
+                    const TString normalized = tablet.GetChannelStoragePoolName(channel);
+                    if (normalized != channel.StoragePool) {
+                        releaseFrom(normalized);
+                    }
+                }
+            }
             tablet.BoundChannels.clear();
             tablet.TabletStorageInfo.Reset(new TTabletStorageInfo(tablet.Id, tablet.Type));
             tablet.TabletStorageInfo->TenantPathId = tablet.GetTenant();
@@ -106,10 +136,12 @@ public:
                     tablet.ChannelProfileNewGroup.set(channelId);
                 }
 
-                tabletChannels.emplace_back();
-                tabletChannels.back().Channel = channelId;
+                tabletChannels.emplace_back(channelId, protoTabletChannel.GetStoragePool());
 
                 TTabletChannelInfo& channel = tablet.TabletStorageInfo->Channels[channelId];
+                if (channel.StoragePool.empty()) {
+                    channel.StoragePool = bind.GetStoragePoolName();
+                }
 
                 for (const auto& protoTabletChannelGen : protoTabletChannel.GetHistory()) {
                     ui64 generation = protoTabletChannelGen.GetGeneration();

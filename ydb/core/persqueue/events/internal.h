@@ -2054,6 +2054,7 @@ struct TEvWriteSessionsQuoter {
         EvQuotaAcquired,
         EvRemove,
         EvQuotaDeclined,
+        EvCancel,
         EvEnd,
     };
 
@@ -2100,6 +2101,10 @@ struct TEvWriteSessionsQuoter {
 
     struct TEvQuotaDeclined : TEventLocal<TEvQuotaDeclined, EvQuotaDeclined> {
         TEvQuotaDeclined() = default;
+    };
+
+    struct TEvCancel : TEventLocal<TEvCancel, EvCancel> {
+        TEvCancel() = default;
     };
 
     struct TEvRemove : TEventLocal<TEvRemove, EvRemove> {

@@ -5814,13 +5814,15 @@ Y_UNIT_TEST_SUITE(Viewer) {
     enum class ENodesLostPoolData {
         None,
         Pools,
+        PoolsLate, // the answer comes after the timeout of BSC
         Groups,
     };
 
     // The pools of the database could not be resolved to groups, but the VSlots were received: the pool filter
     // is dropped, and the VSlots still give the disks of a node that does not answer itself.
     void CheckNodesKeepBscVDisksWithoutPoolFilterCase(TTestActorRuntime& runtime, const TString& problem,
-                                                      const std::vector<TNodeId>& allNodeIds, TNodeId silentNodeId) {
+                                                      const std::vector<TNodeId>& allNodeIds, TNodeId silentNodeId,
+                                                      const std::function<void()>& beforeReply = {}) {
         auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
             TStringBuilder() << "GET /viewer/json/nodes?type=static&sort=NodeId&offload_merge=false"
@@ -5829,6 +5831,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 << "&database=/Root&direct=1 HTTP/1.1\r\n\r\n", endpoint, {});
         const TActorId sender = runtime.AllocateEdgeActor();
         runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        if (beforeReply) {
+            beforeReply();
+        }
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         const TString context = TStringBuilder() << problem << ": " << result->Response->Body;
@@ -5876,8 +5881,20 @@ Y_UNIT_TEST_SUITE(Viewer) {
         ENodesDatabasePools databasePools = ENodesDatabasePools::TestPool;
         ENodesLostPoolData lostPoolData = ENodesLostPoolData::None;
         TNodeId silentNodeId = 0; // the whiteboard of this node does not answer
+        TActorId poolsRequester; // the handler of the request with the late answer about the pools
+        bool poolsRequesterTimeout = false;
+        TAutoPtr<IEventHandle> latePoolsReply;
 
         runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (lostPoolData == ENodesLostPoolData::PoolsLate) {
+                if (!poolsRequester && ev->Type == NSysView::TEvSysView::EvGetStoragePoolsRequest) {
+                    poolsRequester = ev->Sender;
+                } else if (poolsRequester && ev->GetTypeRewrite() == TEvents::TSystem::Wakeup
+                        && ev->GetRecipientRewrite() == poolsRequester) {
+                    // the first timeout of the handler fails its BSC requests
+                    poolsRequesterTimeout = true;
+                }
+            }
             if (silentNodeId && ev->Cookie == silentNodeId
                     && (ev->GetTypeRewrite() == TEvWhiteboard::EvSystemStateResponse
                         || ev->GetTypeRewrite() == TEvWhiteboard::EvVDiskStateResponse
@@ -5898,6 +5915,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 }
             } else if (ev->GetTypeRewrite() == NSysView::TEvSysView::EvGetStoragePoolsResponse) {
                 if (lostPoolData == ENodesLostPoolData::Pools) {
+                    return TTestActorRuntime::EEventAction::DROP;
+                }
+                if (lostPoolData == ENodesLostPoolData::PoolsLate) {
+                    if (!latePoolsReply) {
+                        auto reply = std::make_unique<NSysView::TEvSysView::TEvGetStoragePoolsResponse>();
+                        reply->Record.CopyFrom(ev->Get<NSysView::TEvSysView::TEvGetStoragePoolsResponse>()->Record);
+                        latePoolsReply.Reset(new IEventHandle(poolsRequester, ev->Sender, reply.release()));
+                    }
                     return TTestActorRuntime::EEventAction::DROP;
                 }
                 auto& record = ev->Get<NSysView::TEvSysView::TEvGetStoragePoolsResponse>()->Record;
@@ -6016,6 +6041,19 @@ Y_UNIT_TEST_SUITE(Viewer) {
             CheckNodesKeepBscVDisksWithoutPoolFilterCase(runtime, "bsc-storage-pools-no-data", allNodeIds, silentNodeId);
             lostPoolData = ENodesLostPoolData::Groups;
             CheckNodesKeepBscVDisksWithoutPoolFilterCase(runtime, "bsc-storage-groups-no-data", allNodeIds, silentNodeId);
+            // the answer about the pools comes after the timeout of BSC, while the handler still waits for the silent node
+            lostPoolData = ENodesLostPoolData::PoolsLate;
+            CheckNodesKeepBscVDisksWithoutPoolFilterCase(runtime, "bsc-storage-pools-no-data", allNodeIds, silentNodeId, [&] {
+                TDispatchOptions options;
+                options.CustomFinalCondition = [&] {
+                    return poolsRequesterTimeout && bool(latePoolsReply);
+                };
+                runtime.DispatchEvents(options, TDuration::Seconds(10));
+                UNIT_ASSERT(poolsRequesterTimeout);
+                UNIT_ASSERT(latePoolsReply);
+                lostPoolData = ENodesLostPoolData::None;
+                runtime.Send(latePoolsReply.Release(), 0, true);
+            });
         }
     }
 

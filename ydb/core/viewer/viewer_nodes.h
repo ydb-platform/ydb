@@ -3386,7 +3386,7 @@ public:
     }
 
     void Handle(NSysView::TEvSysView::TEvGetStoragePoolsResponse::TPtr& ev) {
-        if (StoragePoolsResponse->Set(std::move(ev))) {
+        if (StoragePoolsResponse && StoragePoolsResponse->Set(std::move(ev))) { // the response is reset once it is processed
             ProcessResponses();
             RequestDone();
         }

@@ -302,7 +302,12 @@ public:
 
     TTestFixture(const std::string& createTable, const std::string& seed,
         const NKikimrConfig::TAppConfig& appConfig)
-        : Kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false))
+        : TTestFixture(createTable, seed, TKikimrSettings(appConfig).SetWithSampleTables(false))
+    {}
+
+    TTestFixture(const std::string& createTable, const std::string& seed,
+        const TKikimrSettings& settings)
+        : Kikimr(settings)
         , Db(Kikimr.GetQueryClient())
         , Session(Db.GetSession().GetValueSync().GetSession())
     {
@@ -6141,6 +6146,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             runtime.Send(heldNavigate.release());
             const auto result = runtime.WaitFuture(addFuture);
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Table schema changed while adding a generated column");
             exec("INSERT INTO TestTable (k, a) VALUES (9, 90);");
             CompareYson("[[90;9]]", FormatResultSetYson(exec("SELECT * FROM TestTable;").GetResultSet(0)));
         }
@@ -6242,7 +6248,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 CREATE EXTERNAL DATA SOURCE ExternalSource WITH (
                     SOURCE_TYPE="ObjectStorage", LOCATION="my-bucket", AUTH_METHOD="NONE"
                 );
-            )", "", appConfig);
+            )", "", TKikimrSettings(appConfig).SetWithSampleTables(false).SetInitFederatedQuerySetupFactory(true));
             fixture.Exec(R"(
                 CREATE EXTERNAL TABLE TestTable (payload Uint64)
                     WITH (DATA_SOURCE="/Root/ExternalSource", LOCATION="/");

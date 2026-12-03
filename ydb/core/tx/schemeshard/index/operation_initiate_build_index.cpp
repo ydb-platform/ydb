@@ -51,7 +51,12 @@ public:
         NKikimrTxDataShard::TFlatSchemeTransaction txTemplate;
         auto initiate = txTemplate.MutableInitiateBuildIndex();
         pathId.ToProto(initiate->MutablePathId());
-        initiate->SetSnapshotName("Snapshot0");
+        if (txState->BuildColumnId) {
+            initiate->SetBuildIndexId(ui64(txState->BuildIndexId));
+            initiate->SetBuildColumnId(txState->BuildColumnId);
+        } else {
+            initiate->SetSnapshotName("Snapshot0");
+        }
         initiate->SetTableSchemaVersion(tableInfo->AlterVersion + 1);
 
         bool found = false;
@@ -147,8 +152,10 @@ public:
         Y_ABORT_UNLESS(txState->TxType == TTxState::TxInitializeBuildIndex);
 
         NIceDb::TNiceDb db(context.GetDB());
-        context.SS->SnapshotsStepIds[OperationId.GetTxId()] = step;
-        context.SS->PersistSnapshotStepId(db, OperationId.GetTxId(), step);
+        if (!txState->BuildColumnId) {
+            context.SS->SnapshotsStepIds[OperationId.GetTxId()] = step;
+            context.SS->PersistSnapshotStepId(db, OperationId.GetTxId(), step);
+        }
 
         const TTableInfo::TPtr tableInfo = context.SS->Tables.at(txState->TargetPathId);
         tableInfo->AlterVersion += 1;
@@ -324,18 +331,29 @@ public:
             return result;
         }
 
-        NKikimrScheme::EStatus status;
-        if (!context.SS->CanCreateSingleSnapshot(tablePathId, OperationId.GetTxId(), status, errStr)) {
-            result->SetError(status, errStr);
-            return result;
+        if (schema.GetBuildColumnId()) {
+            const auto table = context.SS->Tables.at(tablePathId);
+            const auto* column = table->Columns.FindPtr(schema.GetBuildColumnId());
+            if (!schema.GetBuildIndexId() || !column || column->IsDropped() || !column->IsBuildInProgress) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter, "Generated-column build target changed");
+                return result;
+            }
+        } else {
+            NKikimrScheme::EStatus status;
+            if (!context.SS->CanCreateSingleSnapshot(tablePathId, OperationId.GetTxId(), status, errStr)) {
+                result->SetError(status, errStr);
+                return result;
+            }
         }
 
         auto guard = context.DbGuard();
         context.MemChanges.GrabPath(context.SS, tablePathId);
-        context.MemChanges.GrabNewTableSnapshot(context.SS, tablePathId, OperationId.GetTxId());
+        if (!schema.GetBuildColumnId()) {
+            context.MemChanges.GrabNewTableSnapshot(context.SS, tablePathId, OperationId.GetTxId());
+            context.DbChanges.PersistTableSnapshot(tablePathId, OperationId.GetTxId());
+        }
         context.MemChanges.GrabNewTxState(context.SS, OperationId);
 
-        context.DbChanges.PersistTableSnapshot(tablePathId, OperationId.GetTxId());
         context.DbChanges.PersistTxState(OperationId);
 
         pathEl->LastTxId = OperationId.GetTxId();
@@ -343,14 +361,18 @@ public:
 
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxInitializeBuildIndex, tablePathId);
         txState.State = TTxState::CreateParts;
+        txState.BuildIndexId = TTxId(schema.GetBuildIndexId());
+        txState.BuildColumnId = schema.GetBuildColumnId();
 
         TTableInfo::TPtr table = context.SS->Tables.at(tablePathId);
         for (auto splitTx: table->GetSplitOpsInFlight()) {
             context.OnComplete.Dependence(splitTx.GetTxId(), OperationId.GetTxId());
         }
 
-        context.SS->AddTableSnapshot(tablePathId, OperationId.GetTxId());
-        context.SS->TabletCounters->Simple()[COUNTER_SNAPSHOTS_COUNT].Add(1);
+        if (!txState.BuildColumnId) {
+            context.SS->AddTableSnapshot(tablePathId, OperationId.GetTxId());
+            context.SS->TabletCounters->Simple()[COUNTER_SNAPSHOTS_COUNT].Add(1);
+        }
 
         context.OnComplete.ActivateTx(OperationId);
 
@@ -360,7 +382,9 @@ public:
 
     void AbortPropose(TProposeContext& context) override {
         YDB_LOG_NOTICE_CTX(context.Ctx, "");
-        context.SS->TabletCounters->Simple()[COUNTER_SNAPSHOTS_COUNT].Sub(1);
+        if (!Transaction.GetInitiateBuildIndexMainTable().GetBuildColumnId()) {
+            context.SS->TabletCounters->Simple()[COUNTER_SNAPSHOTS_COUNT].Sub(1);
+        }
     }
 
     void AbortUnsafe(TTxId forceDropTxId, TOperationContext& context) override {

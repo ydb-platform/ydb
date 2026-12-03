@@ -14,7 +14,10 @@ using namespace NTableIndex;
 ISubOperation::TPtr CreateBuildColumn(TOperationId opId, const TTxTransaction& tx, TOperationContext& context) {
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpCreateColumnBuild);
 
-    if (!context.SS->EnableAddColumsWithDefaults) {
+    const auto& columns = tx.GetInitiateColumnBuild().column();
+    // Keep the protocol consistent with the persisted build even if feature flags change.
+    const bool generated = columns.size() == 1 && columns[0].has_default_from_expression();
+    if (!context.SS->EnableAddColumsWithDefaults && !generated) {
         return CreateReject(opId, NKikimrScheme::EStatus::StatusPreconditionFailed, "Adding columns with defaults is disabled");
     }
 
@@ -47,6 +50,11 @@ ISubOperation::TPtr CreateBuildColumn(TOperationId opId, const TTxTransaction& t
 
         auto& snapshot = *outTx.MutableInitiateBuildIndexMainTable();
         snapshot.SetTableName(tablePath.LeafName());
+        if (generated) {
+            Y_ENSURE(op.GetBuildIndexId() && columns[0].GetColumnId());
+            snapshot.SetBuildIndexId(op.GetBuildIndexId());
+            snapshot.SetBuildColumnId(columns[0].GetColumnId());
+        }
 
         return CreateInitializeBuildIndexMainTable(opId, outTx);
     }

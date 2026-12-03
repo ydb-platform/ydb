@@ -794,6 +794,8 @@ message TBaseConfig {
     repeated TDevice Device = 5;
     TUpdateSettings Settings = 6;
     TInferPDiskSlotCountSettings InferPDiskSlotCountSettings = 7;
+    // The controller reports donors of static group VDisks in TVSlot.Donors.
+    optional bool SupportsStaticGroupDonorReporting = 9;
 }
 
 message TMoveCommand {

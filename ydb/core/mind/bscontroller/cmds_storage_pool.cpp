@@ -464,6 +464,7 @@ namespace NKikimr::NBsController {
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TQueryBaseConfig& cmd, TStatus& status) {
         NKikimrBlobStorage::TBaseConfig *pb = status.MutableBaseConfig();
+        pb->SetSupportsStaticGroupDonorReporting(true);
 
         if (cmd.GetRetrieveDevices()) {
             DrivesSerials.ForEach([&](const auto& serial, const auto& driveInfo) {
@@ -572,6 +573,17 @@ namespace NKikimr::NBsController {
                 }
                 x->SetStatus(NKikimrBlobStorage::EVDiskStatus_Name(vslot.VDiskStatus.value_or(NKikimrBlobStorage::EVDiskStatus::ERROR)));
                 x->SetReady(vslot.ReadySince <= mono);
+                for (const auto& donor : vslot.Donors) {
+                    auto *item = x->AddDonors();
+                    item->MutableVDiskId()->CopyFrom(donor.GetVDiskId());
+                    const auto& location = donor.GetVDiskLocation();
+                    const TVSlotId donorId(location.GetNodeID(), location.GetPDiskID(), location.GetVDiskSlotID());
+                    donorId.Serialize(item->MutableVSlotId());
+                    if (const auto it = StaticVSlots.find(donorId); it != StaticVSlots.end() && it->second.VDiskMetrics) {
+                        item->MutableVDiskMetrics()->CopyFrom(*it->second.VDiskMetrics);
+                        item->MutableVDiskMetrics()->ClearVDiskId();
+                    }
+                }
             }
             if (const auto& s = Self.StorageConfig; s.HasBlobStorageConfig()) {
                 if (const auto& bsConfig = s.GetBlobStorageConfig(); bsConfig.HasServiceSet()) {

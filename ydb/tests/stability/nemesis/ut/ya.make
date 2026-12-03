@@ -5,6 +5,7 @@ SIZE(SMALL)
 TEST_SRCS(
     test_chaos_target.py
     test_boundary_scheduler.py
+    test_bridge_rejoin.py
     test_recovery_probe.py
     test_command_dispatch.py
     test_chaos_problems.py

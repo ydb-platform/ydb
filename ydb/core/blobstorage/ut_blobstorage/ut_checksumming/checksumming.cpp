@@ -321,6 +321,48 @@ Y_UNIT_TEST(DsProxySendsXxh3ChecksumToVDisk) {
     UNIT_ASSERT(seenVPut);
 }
 
+Y_UNIT_TEST(DsProxyPreservesDisablePayloadChecksumsFlag) {
+    TTetsEnvBase env(Xxh3HeaderSettings());
+    env.EnableChecksumCalcAndValidationOnDsProxy();
+
+    UNIT_ASSERT_VALUES_EQUAL(env.GroupInfo->GetTotalVDisksNum(), 1);
+
+    // Test via BSProxy
+    const TActorId vdiskActorId = env.GroupInfo->GetActorId(0);
+    for (const ui32 nodeId : env.Env.Runtime->GetNodes()) {
+        if (nodeId != vdiskActorId.NodeId()) {
+            env.Env.Runtime->DestroyActor(env.Sender);
+            env.Sender = env.Env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
+            break;
+        }
+    }
+    const ui32 senderNodeId = env.Sender.NodeId();
+    UNIT_ASSERT_VALUES_UNEQUAL(senderNodeId, vdiskActorId.NodeId());
+
+    ui32 inputsWithFlag = 0;
+    ui32 icWithFlag = 0;
+    env.Env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        if (nodeId != senderNodeId) {
+            return true;
+        }
+        if (ev->GetTypeRewrite() == TEvBlobStorage::EvVPut && ev->Recipient.NodeId() == senderNodeId) {
+            if ((ev->Flags & IEventHandle::FlagDisablePayloadChecksums) != 0) {
+                ++inputsWithFlag;
+            }
+        } else if (ev->GetTypeRewrite() == TEvInterconnect::EvForward && ev->Recipient == vdiskActorId) {
+            if ((ev->Flags & IEventHandle::FlagDisablePayloadChecksums) != 0) {
+                ++icWithFlag;
+            }
+        }
+        return true;
+    };
+
+    auto writeResult = env.WriteData(GenData(16_KB, 1));
+    UNIT_ASSERT_EQUAL(writeResult->Get()->Status, NKikimrProto::OK);
+    UNIT_ASSERT(inputsWithFlag != 0);
+    UNIT_ASSERT(inputsWithFlag == icWithFlag);
+}
+
 Y_UNIT_TEST(DsProxyDoesNotSendXxh3ChecksumByDefault) {
     TTetsEnvBase env(Xxh3HeaderSettings());
 

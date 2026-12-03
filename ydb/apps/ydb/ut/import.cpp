@@ -469,6 +469,9 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/keep/data_00.csv");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/report/create_view.sql");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/updates/create_topic.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql.sha256");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/skip_source/create_external_data_source.sql");
 
         const TString s3Endpoint = GetS3Endpoint();
 
@@ -483,6 +486,7 @@ Y_UNIT_TEST_SUITE(ImportTest) {
                 .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
                 .ExpectDisableVirtualAddressing(true).ExpectCommonDestinationPath(root)
                 .ExpectItem("source/prefix/keep", expected + "/keep")
+                .ExpectItem("source/prefix/nested/source", expected + "/nested/source")
                 .ExpectItem("source/prefix/report", expected + "/report")
                 .ExpectItem("source/prefix/updates", expected + "/updates")
                 .ExpectItem("source/standalone", "/test_database/import-root/renamed");

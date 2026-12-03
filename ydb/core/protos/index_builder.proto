@@ -1,3 +1,4 @@
+import "ydb/core/protos/generated_column.proto";
 import "ydb/public/api/protos/ydb_issue_message.proto";
 import "ydb/public/api/protos/ydb_operation.proto";
 import "ydb/public/api/protos/ydb_status_codes.proto";
@@ -23,11 +24,16 @@ message TColumnBuildSetting {
     // before it is written into the row. Used for hot-shard mitigation of monotone
     // sequences when the sequence column is part of a range-partitioned PK/index.
     optional bool bit_reverse_sequence_value = 6;
+    // As with sequence builds, default_from_literal.type carries the output type.
+    optional NKikimrSchemeOp.TDefaultExpressionColumnDescription default_from_expression = 7;
+    // Immutable identity of the column created by a generated-column build.
+    optional uint32 ColumnId = 8;
 }
 
 message TColumnBuildSettings {
     repeated TColumnBuildSetting column = 1;
     optional string Table = 2;
+    optional uint64 BuildIndexId = 3;
 }
 
 message TIndexBuildScanSettings {

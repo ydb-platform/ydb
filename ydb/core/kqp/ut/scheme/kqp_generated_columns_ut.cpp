@@ -6353,6 +6353,37 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             CompareYson("[[[100];10]]", FormatResultSetYson(exec(observer, "SELECT * FROM Target;").GetResultSet(0)));
         }
 
+        Y_UNIT_TEST_TWIN(OrdinaryAlterAfterTemporaryTableCreationInBatchIsRejected, AddGeneratedColumn) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
+            TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true));
+            auto client = kikimr.GetQueryClient();
+            auto owner = client.GetSession().GetValueSync().GetSession();
+            auto observer = client.GetSession().GetValueSync().GetSession();
+            const auto exec = [](NYdb::NQuery::TSession& session, const std::string& query) {
+                auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                return result;
+            };
+
+            exec(observer, "CREATE TABLE Temp (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));");
+            exec(observer, "INSERT INTO Temp (k, a) VALUES (10, 100);");
+
+            const std::string create = "CREATE TEMP TABLE Temp (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));";
+            const std::string dropColumn = "ALTER TABLE Temp DROP COLUMN a;";
+            const std::string add = AddGeneratedColumn ? "ALTER TABLE Temp ADD COLUMN v Int32 AS (a + 1);" : "";
+            const auto result = owner.ExecuteQuery(create + dropColumn + add, TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Alter the temporary table in a separate query after creating it");
+            CompareYson("[[[100];10]]", FormatResultSetYson(exec(owner, "SELECT * FROM Temp;").GetResultSet(0)));
+
+            exec(owner, create);
+            exec(owner, "INSERT INTO Temp (k, a) VALUES (20, 200);");
+            exec(owner, dropColumn);
+            CompareYson("[[20]]", FormatResultSetYson(exec(owner, "SELECT * FROM Temp;").GetResultSet(0)));
+            CompareYson("[[[100];10]]", FormatResultSetYson(exec(observer, "SELECT * FROM Temp;").GetResultSet(0)));
+        }
+
         Y_UNIT_TEST_TWIN(AlterAddVirtualColumnAfterCreateTempIfNotExists, TempExists) {
             auto appConfig = GeneratedColumnsAppConfig();
             appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);

@@ -944,6 +944,20 @@ void FillExpectedTableSchema(NKikimrSchemeOp::TTableDescription& expected, const
     expected.MutableKeyColumnNames()->CopyFrom(metadata.GetKeyColunmNames());
 }
 
+bool HasPreparedTemporaryTableCreate(const NKqpProto::TKqpPhyQuery& query, const TString& path)
+{
+    const auto tablePath = NKikimr::CanonizePath(path);
+    return AnyOf(query.GetTransactions(), [&](const auto& tx) {
+        if (tx.GetType() != NKqpProto::TKqpPhyTx::TYPE_SCHEME || !tx.GetSchemeOperation().HasCreateTable()) {
+            return false;
+        }
+
+        const auto& create = tx.GetSchemeOperation().GetCreateTable();
+        const auto& table = create.HasCreateIndexedTable() ? create.GetCreateIndexedTable().GetTableDescription() : create.GetCreateTable();
+        return table.GetTemporary() && NKikimr::CanonizePath(JoinPath({create.GetWorkingDir(), table.GetName()})) == tablePath;
+    });
+}
+
 TString CheckGeneratedAlterBatch(const NKqpProto::TKqpPhyQuery& query, const NKikimrSchemeOp::TTableDescription& expected,
     const TKqpTempTablesState* tempTables)
 {
@@ -1439,6 +1453,12 @@ public:
             errResult.SetStatus(NYql::YqlStatusFromYdbStatus(code));
             promise.SetValue(errResult);
             return promise.GetFuture();
+        }
+
+        // Ordinary ALTER cannot bind the logical path to a temporary table created earlier in this batch.
+        if (!req.has_table_metadata() && HasPreparedTemporaryTableCreate(SessionCtx->Query().PreparingQuery->GetPhysicalQuery(), req.path())) {
+            return MakeFuture(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST,
+                "Alter the temporary table in a separate query after creating it.", {}));
         }
 
         const auto opType = *ops.begin();

@@ -34,6 +34,10 @@ namespace NPageCollection {
         }
 
         size_t BackingSize() const noexcept;
+
+        ui64 GetMemoryUsage() const noexcept {
+            return sizeof(TMeta) + Steps.capacity() * sizeof(ui64) + Raw.GetAllocationSize();
+        }
         TBorder Bounds(ui32 begin, ui32 end) const;
         TInfo Page(ui32 page) const;
         ui32 GetPageType(ui32 pageId) const;

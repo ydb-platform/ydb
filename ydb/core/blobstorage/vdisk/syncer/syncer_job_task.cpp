@@ -399,9 +399,7 @@ namespace NKikimr {
 
             Sublog.Log() << "Handle(TEvVSyncFullResult): " << ev->Get()->ToString() << "\n";
 
-            size_t bytesReceived = ev->Get()->GetCachedByteSize();
-            Ctx->SyncerCtx->MonGroup.SyncerVSyncFullBytesReceived() += bytesReceived;
-            BytesReceived += bytesReceived;
+            BytesReceived += ev->Get()->GetCachedByteSize();
 
             const NKikimrBlobStorage::TEvVSyncFullResult &record = ev->Get()->Record;
             Y_VERIFY_S(record.GetCookie() == FullRecoverInfo->VSyncFullMsgsReceived,

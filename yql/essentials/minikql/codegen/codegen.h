@@ -45,6 +45,7 @@ struct TCompileStats {
 
 class ICodegen {
 public:
+    using TUnwindFrameCallback = void (*)(void* context, const void* frame, bool registerFrame) noexcept;
     virtual ~ICodegen() = default;
     virtual ETarget GetEffectiveTarget() const = 0;
     virtual llvm::LLVMContext& GetContext() = 0;
@@ -60,6 +61,11 @@ public:
     virtual void LoadBitCode(TStringBuf bitcode, TStringBuf uniqId) = 0;
     virtual void AddGlobalMapping(TStringBuf name, const void* address) = 0;
     virtual void TogglePerfJITEventListener() = 0;
+
+    // Linux amd64 only: receives the relocated .eh_frame section, not individual FDEs.
+    // Called with true after finalization and false before freeing generated code.
+    // Attach before compilation. The callback and context must outlive this codegen.
+    virtual void AddUnwindFrameCallback(TUnwindFrameCallback callback, void* context) = 0;
 
     using TPtr = std::unique_ptr<ICodegen>;
     static TPtr Make(ETarget target, ESanitize sanitize = ESanitize::Auto);

@@ -1183,7 +1183,7 @@ private:
 protected:
     inline TMemoryUsageInfo* GetMemInfo() const {
 #ifndef NDEBUG
-        return static_cast<TMemoryUsageInfo*>(M_.MemInfo);
+        return M_.MemInfo;
 #else
         return nullptr;
 #endif
@@ -1213,7 +1213,7 @@ public:
 private:
 #ifndef NDEBUG
     struct {
-        void* MemInfo; // used for tracking memory usage during execution
+        TMemoryUsageInfo* MemInfo;
     } M_;
 #endif
 };

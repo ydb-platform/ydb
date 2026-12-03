@@ -187,7 +187,7 @@ constexpr size_t ColumnCount = 1000;
 template <typename T, NUdf::EDataSlot Slot, bool Desc>
 struct TModernFixture {
     TScopedAlloc Alloc{__LOCATION__};
-    TMemoryUsageInfo MemInfo{"Memory"};
+    TMemoryUsageHolder MemInfo{"Memory"};
     TVector<NUdf::TUnboxedValue> Values;
     TPresortEncoder Encoder;
     TPresortDecoder Decoder;
@@ -225,7 +225,7 @@ struct TModernFixture {
 template <typename T, bool Desc>
 struct TLegacyFixture {
     TScopedAlloc Alloc{__LOCATION__};
-    TMemoryUsageInfo MemInfo{"Memory"};
+    TMemoryUsageHolder MemInfo{"Memory"};
     TVector<NUdf::TUnboxedValue> Values;
     TVector<TSettings> Settings;
     TStringStream Stream;

@@ -12,6 +12,7 @@ SRCS(
     yql_library_compiler_ut.cpp
     yql_opt_utils_ut.cpp
     yql_udf_index_ut.cpp
+    yql_udf_resolver_ut.cpp
     yql_window_frame_settings_pg_ut.cpp
 )
 

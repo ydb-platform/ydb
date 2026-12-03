@@ -512,13 +512,25 @@ namespace NKikimr {
         }
 
 
-        void TSyncLogKeeperState::NotePeerReadSnapshot(ui32 orderNumber, ui64 syncedLsn) {
+        void TSyncLogKeeperState::ExtendPeerResumeRange(ui32 orderNumber, ui64 first, ui64 last) {
+            const ui64 logStart = SyncLogPtr->GetFirstLsn();
+            auto& range = PeerResumeRanges[orderNumber];
+            // Until the peer commits, it can return with any previous cursor still present in SyncLog.
+            range.First = logStart && range.Last < logStart - 1 ? first : Min(range.First, first);
+            range.Last = Max(range.Last, last);
+        }
+
+        void TSyncLogKeeperState::NotePeerReadSnapshot(ui32 orderNumber, ui64 syncedLsn, bool speculative) {
             const ui64 first = SyncLogPtr->GetFirstLsn();
             const ui64 last = SyncLogPtr->GetLastLsn();
             if ((first == 0 || syncedLsn >= first - 1) && syncedLsn >= RecoveryBaseLsn && syncedLsn <= last) {
                 // The next request confirms progress. Until then the peer might
                 // have received any prefix of this snapshot, including no reply.
-                PeerResumeRanges[orderNumber] = {syncedLsn, last};
+                if (speculative) {
+                    ExtendPeerResumeRange(orderNumber, syncedLsn, last);
+                } else {
+                    PeerResumeRanges[orderNumber] = {syncedLsn, last};
+                }
             }
         }
 
@@ -528,10 +540,7 @@ namespace NKikimr {
             if (lsn < Max(discarded, TrimTailLsn, RecoveryBaseLsn)) {
                 return false;
             }
-            auto& range = PeerResumeRanges[orderNumber];
-            // If the scan fails, the peer can return with its previous cursor.
-            range.First = range.Last < discarded ? lsn : Min(range.First, lsn);
-            range.Last = Max(range.Last, lsn);
+            ExtendPeerResumeRange(orderNumber, lsn, lsn);
             return true;
         }
 

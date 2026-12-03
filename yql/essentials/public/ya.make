@@ -6,6 +6,7 @@ RECURSE(
     fastcheck/impl
     issue
     langver
+    mkql_alloc
     purecalc
     result_format
     sql_meta
@@ -16,6 +17,7 @@ RECURSE(
     sql_inspect/abi/impl
     sql_inspect/impl
     types
+    terminate_exception
     udf
     udf_meta
     utf8

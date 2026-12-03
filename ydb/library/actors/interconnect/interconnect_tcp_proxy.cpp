@@ -1123,7 +1123,7 @@ namespace NActors {
         };
 
         YDB_LOG_NOTICE_CTX(ctx, "[YDBE-02001]",
-            {notice, makeNotice()});
+            {"notice", makeNotice()});
     }
 
     void TInterconnectProxyTCP::AppendSuppressedErrorStateLogs(TStringBuilder& stream, ui64 globalSuppressed, ui64 perPeerSuppressed) const {
@@ -1181,7 +1181,7 @@ namespace NActors {
                     return notice;
                 };
                 YDB_LOG_NOTICE_CTX(ctx, "[YDBE-02001]",
-                    {notice, makeNotice()});
+                    {"notice", makeNotice()});
 
                 YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT, "Transit to hold-by-error state",
                     {"logPrefix", LogPrefix},

@@ -158,11 +158,13 @@ jobs:
         run: |
           PROFILE_DIR=$(mktemp -d "$RUNNER_TEMP/comparison-profile.XXXXXX")
           python3 -m pip install PyYAML
-          PROFILE_HELPER=.github/scripts/build_profile.py
+          PROFILE_HELPER=ydb/ci/build_profiles/build_profile.py
+          # Older source revisions may lack the helper. Read it from the
+          # workflow revision while leaving the source checkout in place.
           if [[ ! -f "$PROFILE_HELPER" ]]; then
             PROFILE_HELPER="$PROFILE_DIR/build_profile.py"
             git fetch --no-tags --depth=1 origin "$GITHUB_WORKFLOW_SHA"
-            git show "$GITHUB_WORKFLOW_SHA:.github/scripts/build_profile.py" > "$PROFILE_HELPER"
+            git show "$GITHUB_WORKFLOW_SHA:ydb/ci/build_profiles/build_profile.py" > "$PROFILE_HELPER"
           fi
           python3 "$PROFILE_HELPER" --preset "$INPUT_BUILD_PRESET" --output-dir "$PROFILE_DIR"
           echo "COMPARISON_PROFILE_DIR=$PROFILE_DIR" >> "$GITHUB_ENV"

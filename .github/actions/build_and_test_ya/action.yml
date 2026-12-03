@@ -345,7 +345,7 @@ runs:
         if [[ -n "$BUILD_PROFILE" ]]; then
           profile_args=("$BUILD_PROFILE")
         fi
-        python3 .github/scripts/build_profile.py "${profile_args[@]}" --output-dir "$TMP_DIR/build-profile"
+        python3 ydb/ci/build_profiles/build_profile.py "${profile_args[@]}" --output-dir "$TMP_DIR/build-profile"
         mapfile -t profile_params < "$TMP_DIR/build-profile/args"
         DASHBOARD_SANITIZER=$(cat "$TMP_DIR/build-profile/sanitize")
         reproduction_params=()
@@ -408,7 +408,7 @@ runs:
         if [ true = ${{ inputs.run_tests }} ]; then
             params+=(-A)
         fi
-        python3 -c 'import sys; sys.path.insert(0, ".github/scripts"); from pathlib import Path; from build_profile import portable_reproduction_args; print(portable_reproduction_args(sys.argv[2:], Path(sys.argv[1]).read_text().splitlines()))' "$TMP_DIR/build-profile/args" "${reproduction_params[@]}" > "$TMP_DIR/build-profile/reproduction-args"
+        python3 -c 'import sys; sys.path.insert(0, "ydb/ci/build_profiles"); from pathlib import Path; from build_profile import portable_reproduction_args; print(portable_reproduction_args(sys.argv[2:], Path(sys.argv[1]).read_text().splitlines()))' "$TMP_DIR/build-profile/args" "${reproduction_params[@]}" > "$TMP_DIR/build-profile/reproduction-args"
         YA_MAKE_COMMAND=$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' ./ya make "${params[@]}")
         params=("${profile_params[@]}" "${params[@]}")
         GRAPH_PATH=$(realpath graph.json)

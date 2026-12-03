@@ -19,9 +19,8 @@ from error_type_utils import (
     source_has_tag,
 )
 
-_SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
+_PROFILE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../ydb/ci/build_profiles'))
+sys.path.insert(0, _PROFILE_DIR)
 from build_profile import reproduction_args  # noqa: E402
 
 _ANALYTICS_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'analytics'))

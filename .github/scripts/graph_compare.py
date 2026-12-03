@@ -9,8 +9,11 @@ import tempfile
 import argparse
 import shlex
 import subprocess
+import sys
+from pathlib import Path
 from typing import List
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ydb/ci/build_profiles"))
 from build_profile import PROFILE_PATH, load_ci_profiles, load_profiles, profile_for_preset, resolve_profile
 
 
@@ -128,7 +131,7 @@ if __name__ == '__main__':
     parser.add_argument(
         '--ya-make-command', '-y', type=str, dest='ya_make_command', required=True, help='Ya make command'
     )
-    parser.add_argument('--build-profile', help='Named profile from ydb/ci/build_profiles.yaml')
+    parser.add_argument('--build-profile', help='Named profile from ydb/ci/build_profiles/profiles.yaml')
     parser.add_argument(dest='base_commit', help='Base commit')
     parser.add_argument(dest='head_commit', help='Head commit')
     opts = parser.parse_args()

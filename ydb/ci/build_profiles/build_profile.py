@@ -9,7 +9,7 @@ from pathlib import Path
 
 import yaml
 
-PROFILE_PATH = Path("ydb/ci/build_profiles.yaml")
+PROFILE_PATH = Path("ydb/ci/build_profiles/profiles.yaml")
 
 
 def load_profiles(path=None):

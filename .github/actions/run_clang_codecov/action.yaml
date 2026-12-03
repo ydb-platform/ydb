@@ -107,7 +107,7 @@ runs:
 
         profile_dir=$(mktemp -d)
         python3 -m pip install PyYAML
-        python3 .github/scripts/build_profile.py ci-tests --output-dir "$profile_dir"
+        python3 ydb/ci/build_profiles/build_profile.py ci-tests --output-dir "$profile_dir"
         mapfile -t coverage_profile < "$profile_dir/args"
         rm -f "$profile_dir/args" "$profile_dir/sanitize"
         rmdir "$profile_dir"

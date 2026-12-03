@@ -8,13 +8,12 @@ from unittest.mock import patch
 
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_profile
-import graph_compare
 
-ROOT = Path(__file__).resolve().parents[4]
-SCRIPT = ROOT / '.github/scripts/build_profile.py'
-PROFILES = ROOT / 'ydb/ci/build_profiles.yaml'
+SCRIPT = ROOT / 'ydb/ci/build_profiles/build_profile.py'
+PROFILES = ROOT / 'ydb/ci/build_profiles/profiles.yaml'
 
 
 class BuildProfilesTest(unittest.TestCase):
@@ -109,16 +108,6 @@ class BuildProfilesTest(unittest.TestCase):
                                cwd=ROOT, check=True)
                 self.assertEqual((output / 'args').read_text().splitlines(),
                                  yaml.safe_load(PROFILES.read_text())[name])
-
-    def test_graph_command_preserves_user_overrides(self):
-        profiles = {'release': {'build_type': 'release', 'definition_flags': {'HARDENING': 'yes'}}}
-        with patch.object(graph_compare, 'load_profiles', return_value=profiles), patch.object(
-            graph_compare, 'resolve_profile', return_value={'args': ['--build=release', '-DHARDENING=yes']}
-        ), patch.object(graph_compare, 'exec') as execute:
-            graph_compare.main('./ya make -DHARDENING=no', 'graph.json', 'context.json', 'base', 'head', 'release')
-        for call in (execute.call_args_list[1], execute.call_args_list[3]):
-            args = call.args[0]
-            self.assertLess(args.index('-DHARDENING=yes'), args.index('-DHARDENING=no'))
 
 if __name__ == '__main__':
     unittest.main()

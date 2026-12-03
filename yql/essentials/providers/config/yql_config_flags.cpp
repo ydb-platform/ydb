@@ -782,6 +782,10 @@ void TConfigFlags::InitFlags() {
             ctx.AddError(TIssue(pos, TStringBuilder() << "Expected exactly 1 argument, but got " << args.size()));
             return false;
         }
+        if (!Types_.LayersRegistry) {
+            ctx.AddError(TIssue(pos, "Layers registry is not configured"));
+            return false;
+        }
         if (!Types_.LayersRegistry->AddLayerFromJson(args[0], ctx)) {
             return false;
         }

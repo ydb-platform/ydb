@@ -27,7 +27,7 @@ TVector<const TItemExprType*> GetSqlStarItems(const TStructExprType& type, const
 TExprNode::TPtr ExpandYqlTraitsFactory(
     const TExprNode::TPtr& factory,
     TExprNode::TPtr listType,
-    TExprNode::TPtr extractor,
+    TExprNode::TListType extractors,
     TExprContext& ctxExpr,
     TTypeAnnotationContext& ctxTypes)
 {
@@ -54,10 +54,13 @@ TExprNode::TPtr ExpandYqlTraitsFactory(
     TExprNode::TPtr traits = ctxExpr.Builder(factory->Pos())
         .Apply(traitsFactory)
             .With(0, std::move(listType))
-            .With(1, std::move(extractor))
             .Do([&](TExprNodeReplaceBuilder& parent) -> TExprNodeReplaceBuilder& {
+                for (ui32 index = 0; index < extractors.size(); ++index) {
+                    parent.With(index + 1, std::move(extractors[index]));
+                }
+
                 for (ui32 index = 1; index < factory->ChildrenSize(); ++index) {
-                    parent.With(index + 1, factory->ChildPtr(index));
+                    parent.With(index + extractors.size(), factory->ChildPtr(index));
                 }
 
                 return parent;

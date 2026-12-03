@@ -3,6 +3,7 @@
 #include "datashard_distributed_erase.h"
 #include "datashard_pipeline.h"
 #include "execution_unit_ctors.h"
+#include "erase_rows_condition.h"
 
 #include <util/generic/bitmap.h>
 #include <util/string/builder.h>
@@ -55,20 +56,32 @@ public:
         }
 
         const size_t count = (size_t)eraseTx->HasDependents() + (size_t)eraseTx->HasDependencies();
-        if (count != 1) {
+        if (count > 1) {
             return buildUnsuccessfulResult("Distributed erase tx can only have dependents or dependencies, not both");
+        }
+
+        THolder<IEraseRowsCondition> condition(CreateEraseRowsCondition(request));
+        if (!condition) {
+            return buildUnsuccessfulResult("Unsupported condition");
         }
 
         for (const auto& dependency : eraseTx->GetDependencies()) {
             auto presentRows = DeserializeBitMap<TDynBitMap>(dependency.GetPresentRows());
-            if (request.KeyColumnsSize() == presentRows.Count()) {
-                continue;
+            if (request.KeyColumnsSize() != presentRows.Count()) {
+                return buildUnsuccessfulResult(TStringBuilder() << "Present rows count mismatch"
+                    << ": got " << presentRows.Count()
+                    << ", expected " << request.KeyColumnsSize()
+                );
             }
 
-            return buildUnsuccessfulResult(TStringBuilder() << "Present rows count mismatch"
-                << ": got " << presentRows.Count()
-                << ", expected " << request.KeyColumnsSize()
-            );
+            if (dependency.MainRowIndexesSize()
+                && dependency.MainRowIndexesSize() != request.KeyColumnsSize())
+            {
+                return buildUnsuccessfulResult(TStringBuilder() << "Key row indexes count mismatch"
+                    << ": got " << dependency.MainRowIndexesSize()
+                    << ", expected " << request.KeyColumnsSize()
+                );
+            }
         }
 
         // checked at CheckedExecute stage

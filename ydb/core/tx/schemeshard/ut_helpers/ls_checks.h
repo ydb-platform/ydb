@@ -210,7 +210,7 @@ namespace NLs {
     TCheckFunc StreamSchemaChanges(bool value);
     TCheckFunc StreamAwsRegion(const TString& value);
     TCheckFunc StreamInitialScanProgress(ui32 total, ui32 completed);
-    TCheckFunc StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatMode mode);
+    TCheckFunc StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningMode mode);
     TCheckFunc StreamHasAggregatorTabletId(bool value);
     TCheckFunc RetentionPeriod(const TDuration& value);
     TCheckFunc ConsumerExist(const TString& name);

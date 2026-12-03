@@ -9,6 +9,7 @@
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flags.h>
 #include <ydb/core/base/blobstorage.h>
 
+#include <optional>
 #include <unordered_set>
 
 namespace NKikimr {
@@ -35,9 +36,20 @@ namespace NKikimr {
         struct TEvSyncLogSnapshot
             : public TEventLocal<TEvSyncLogSnapshot, TEvBlobStorage::EvSyncLogSnapshot>
         {
-            const bool IntrospectionInfo;
+            struct TPeerRead {
+                ui32 OrderNumber;
+                ui64 SyncedLsn;
+            };
+
+            const std::optional<TPeerRead> PeerRead;
+            const bool IntrospectionInfo = false;
+
             TEvSyncLogSnapshot(bool introspectionInfo = false)
                 : IntrospectionInfo(introspectionInfo)
+            {}
+
+            TEvSyncLogSnapshot(ui32 orderNumber, ui64 syncedLsn)
+                : PeerRead(TPeerRead{orderNumber, syncedLsn})
             {}
         };
 

@@ -109,6 +109,21 @@ BSC and distconf share the rule matcher and replacement semantics. Omitted setti
 
 At most one rule may match each `(pile, pool kind)` or each pile's static groups. Overlapping rules and changes that would alter an existing physical group's erasure or topology are rejected. Activation requires nodes supporting the per-pile override bridge feature level. To change erasure, create and synchronize replacement parts before removing the old parts. Overrides specify allocation settings; they do not schedule migration or limit it to one pool at a time.
 
+#### VDisk leader election
+
+Conventional writable VDisks can elect a leader for an exact group generation and term. `TSkeleton` owns the leader-facing state and receives leader-elected, leader-removed, and quorum-changed notifications; the election participant is an internal protocol implementation, not a separate leader actor. While self is leader, Skeleton also tracks peer connections and arbitrary-protobuf (`google.protobuf.Any`) state reports. The initial payload is `TVDiskOperatingState`, which carries `EVDiskStatus`.
+
+Messages are scoped by the exact `GroupGeneration` and sender `RunGuid`. Vote and leader messages additionally carry `Term`, and leader messages carry `LeaderRunGuid`. Every term/vote mutation is committed durably before a vote is granted, and a newly observed term is persisted before a newer-term heartbeat is acknowledged. On a group generation change, Skeleton removes the old leader view, and the participant invalidates sessions and persists a generation reset before using the new `GInfo`. Quorum membership and dynamic fail-realm states are therefore recalculated from the current generation rather than carried over.
+
+`EnableVDiskLeaderElection` is default-off and restart-gated. Capable VDisks negotiate the numeric leader-election protocol version through the existing readiness exchange. New election events are sent only after that capability is confirmed, so older binaries receive no new event types. Election metadata is optional and append-only; older binaries can preserve it when rewriting VDisk metadata during downgrade.
+
+A connected leader has quorum only when its connected set satisfies both:
+
+- the current full-sync storage quorum, using mirror-3-dc full-sync semantics where applicable;
+- a strict majority of VDisks in non-`EXCLUDED` fail realms in the current `GInfo`.
+
+The strict majority is an intentional intersection guard: it prevents two elected leaders from obtaining disjoint voting sets in the same generation and term. This trades election availability for safety in degraded layouts where a storage quorum remains but too few eligible VDisks are connected. Leadership is withdrawn immediately when either condition stops holding.
+
 ### Subgroups
 
 A special concept of a *subgroup* is introduced for each blob. It is an ordered subset of group disks with a strictly constant number of elements that will store the blob's data, depending on the encoding type (the number of elements in a group must be the same or greater). For single-datacenter groups with conventional encoding, this subset is selected as the first N elements of a cyclic disk permutation in the group, where the permutation depends on the BlobId hash.

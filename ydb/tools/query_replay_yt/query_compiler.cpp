@@ -487,6 +487,14 @@ private:
         const auto oldEngineStats = ExtractTableStats(oldEnginePlan);
         ev->EngineTableStats = ExtractTableStats(newEnginePlan);
 
+        // TEMP DEMO (dev/qr-canary-break-demo): tooling bug — invent a plan mismatch
+        // whenever the fixture recorded any table stats. Matching plan canaries should fail.
+        if (!oldEngineStats.empty()) {
+            WriteQueryMismatchInfo(oldEnginePlan, newEnginePlan);
+            return {TQueryReplayEvents::ReadTypesMismatch,
+                TStringBuilder() << "DEMO tooling break: forced read_types_mismatch"};
+        }
+
         for (const auto& [table, stats] : oldEngineStats) {
             auto it = ev->EngineTableStats.find(table);
             if (it == ev->EngineTableStats.end()) {
@@ -620,7 +628,9 @@ private:
             || Config->GetEnableFallbackOnMultipleStatements()
             || Config->GetEnableFallbackOnRowTables()
             || Config->OptFallbackToLegacyOptimizer.Get().GetOrElse(false);
-        if (status != Ydb::StatusIds::SUCCESS && !kqpResult.NeedToSplit && Config->GetEnableNewRBO() && fallbackEnabled) {
+        // TEMP DEMO (dev/qr-canary-break-demo): QR bug — drop NewRBO→legacy retry.
+        // Expected canary failures: fallback suite, GUC retry, DML/SELECT TRACE retry.
+        if (false && status != Ydb::StatusIds::SUCCESS && !kqpResult.NeedToSplit && Config->GetEnableNewRBO() && fallbackEnabled) {
             // Release the result before replacing its host and expression context.
             AsyncCompileResult.Reset();
             StartCompilation(/* useLegacyOptimizer */ true);

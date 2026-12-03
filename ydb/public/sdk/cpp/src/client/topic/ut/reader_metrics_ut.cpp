@@ -115,11 +115,37 @@ private:
     std::function<void()> OnAdd;
 };
 
-TReadSessionSettings MakeReadSettings(TTopicSdkTestSetup& setup, const std::string& readerName) {
+TReadSessionSettings MakeReadSettings(TTopicSdkTestSetup& setup, const std::string& readerName,
+                                      std::optional<ui64> partitionId = std::nullopt) {
+    TTopicReadSettings topic(setup.GetTopicPath());
+    if (partitionId) {
+        topic.AppendPartitionIds(*partitionId);
+    }
     return TReadSessionSettings()
         .ConsumerName(setup.GetConsumerName())
-        .AppendTopics(setup.GetTopicPath())
+        .AppendTopics(std::move(topic))
         .ReaderName(readerName);
+}
+
+TReadSessionEvent::TEvent GetNextEvent(IReadSession& reader) {
+    UNIT_ASSERT_C(reader.WaitEvent().Wait(TDuration::Seconds(10)), "Timed out waiting for a read session event");
+    auto event = reader.GetEvent(false);
+    UNIT_ASSERT(event);
+    return std::move(*event);
+}
+
+void ExpectPartitionStart(IReadSession& reader) {
+    const auto event = GetNextEvent(reader);
+    UNIT_ASSERT_C(std::holds_alternative<TReadSessionEvent::TStartPartitionSessionEvent>(event), DebugString(event));
+}
+
+void ExpectDuplicateName(IReadSession& reader) {
+    const auto event = GetNextEvent(reader);
+    const auto* closed = std::get_if<TSessionClosedEvent>(&event);
+    UNIT_ASSERT_C(closed, DebugString(event));
+    const auto issues = closed->GetIssues().ToString();
+    UNIT_ASSERT_EQUAL_C(closed->GetStatus(), EStatus::BAD_REQUEST, issues);
+    UNIT_ASSERT_STRING_CONTAINS(issues, std::string(ReaderName));
 }
 
 std::string ReadAndCommit(IReadSession& reader, std::uint64_t messageCount) {
@@ -333,6 +359,30 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 0.0);
     }
 
+    Y_UNIT_TEST(TerminalFlushDuringGaugeRegistrationRetiresBothHandles) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        const auto settings = TReadSessionSettings().ReaderName("reader").WithoutConsumer();
+        auto reader = TReaderMetrics::Create(registry, "endpoint", "/Root", settings);
+        UNIT_ASSERT(reader);
+        const NMetrics::TLabels labels{
+            {"endpoint", "endpoint"}, {"database", "/Root"}, {"reader.name", "reader"}, {"topic", "orders"},
+        };
+        bool closedDuringRegistration = false;
+        registry->OnGauge = [&](const std::string& name) {
+            if (name == PartitionSessionCountName) {
+                closedDuringRegistration = true;
+                reader->MarkPartitionAssignmentsTerminal();
+                reader->Flush(true);
+            }
+        };
+
+        reader->GetTopic("orders")->StartPartitionAssignment(1, 0);
+        reader->Flush(true);
+        UNIT_ASSERT(closedDuringRegistration);
+        UNIT_ASSERT(!registry->HasGauge(PartitionSessionCountName, labels));
+        UNIT_ASSERT(!registry->HasGauge(CommitOffsetLagMaxName, labels));
+    }
+
     Y_UNIT_TEST(NoPartitionGaugesWithoutRegistryOrReaderName) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         UNIT_ASSERT(!TReaderMetrics::Create({}, "endpoint", "/Root", TReadSessionSettings().ReaderName("reader")));
@@ -355,6 +405,62 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
         UNIT_ASSERT(!registered);
         reader->Close(TDuration::Zero());
+    }
+
+    Y_UNIT_TEST(DuplicateNameOnSharedRegistryIsRejectedAcrossDrivers) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 2);
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver firstDriver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        TDriver secondDriver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto first = TTopicClient(firstDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 0));
+        ExpectPartitionStart(*first);
+
+        auto second = TTopicClient(secondDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 1));
+        ExpectDuplicateName(*second);
+    }
+
+    Y_UNIT_TEST(NameIsReusableOnlyAfterOwningSessionIsDestroyed) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        const auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        auto first = client.CreateReadSession(settings);
+        ExpectPartitionStart(*first);
+        first->Close(TDuration::Zero());
+
+        auto duplicate = client.CreateReadSession(settings);
+        ExpectDuplicateName(*duplicate);
+        first.reset();
+
+        auto replacement = client.CreateReadSession(settings);
+        ExpectPartitionStart(*replacement);
+    }
+
+    Y_UNIT_TEST(SameNameOnDifferentRegistriesIsAllowed) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 2);
+
+        TDriver firstDriver(setup.MakeDriverConfig().SetMetricRegistry(std::make_shared<TFakeMetricRegistry>()));
+        TDriver secondDriver(setup.MakeDriverConfig().SetMetricRegistry(std::make_shared<TFakeMetricRegistry>()));
+        auto first = TTopicClient(firstDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 0));
+        auto second = TTopicClient(secondDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 1));
+        ExpectPartitionStart(*first);
+        ExpectPartitionStart(*second);
+    }
+
+    Y_UNIT_TEST(EmptyNamesOnTheSameRegistryAreAllowed) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 2);
+
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(std::make_shared<TFakeMetricRegistry>()));
+        TTopicClient client(driver);
+        auto first = client.CreateReadSession(MakeReadSettings(setup, "", 0));
+        auto second = client.CreateReadSession(MakeReadSettings(setup, "", 1));
+        ExpectPartitionStart(*first);
+        ExpectPartitionStart(*second);
     }
 
     Y_UNIT_TEST(DeliveredCounterCanRequestCloseFromAnInlineHandler) {

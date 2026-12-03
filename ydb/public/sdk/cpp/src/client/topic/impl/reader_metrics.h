@@ -16,9 +16,6 @@
 
 namespace NYdb::inline Dev::NTopic {
 
-class TPartitionAssignmentSeriesSnapshot;
-class TPartitionAssignmentSeries;
-
 // Topic reader metrics of the SDK metrics contract.
 //
 // Gauge registration is enabled only at the Flush after releasing LockShared.
@@ -56,7 +53,6 @@ public:
 
     private:
         friend class TReaderMetrics;
-        friend class TPartitionAssignmentSeriesSnapshot;
 
         struct TPartitionOffsets {
             std::uint64_t RequestedEnd = 0;
@@ -65,23 +61,30 @@ public:
             std::uint64_t Lag() const noexcept;
         };
 
+        struct TAssignmentSnapshot {
+            std::atomic<std::uint64_t> Epoch = 0;
+            std::atomic<std::uint64_t> Count = 0;
+            std::atomic<std::uint64_t> Lag = 0;
+        };
+
         std::mutex AssignmentLock;
         const std::shared_ptr<const std::atomic<std::uint64_t>> AssignmentsEpoch;
+        const std::shared_ptr<TAssignmentSnapshot> AssignmentSnapshot = std::make_shared<TAssignmentSnapshot>();
         std::uint64_t AssignmentEpoch = 0;
         std::unordered_map<std::uint64_t, TPartitionOffsets> PartitionOffsets;
         std::multiset<std::uint64_t> PartitionLags;
-        std::uint64_t PublishedCount = 0;
-        std::uint64_t PublishedLag = 0;
-        std::atomic_flag AssignmentFlushing{};
-        std::shared_ptr<TPartitionAssignmentSeries> AssignmentSeries;
-        TTopic* PreviousAssignmentContributor = nullptr;
-        TTopic* NextAssignmentContributor = nullptr;
+
+        enum class EGaugeFlush { Idle, Flushing, Pending };
+        std::atomic<EGaugeFlush> GaugeFlush{EGaugeFlush::Idle};
+        bool GaugeRegistrationAttempted = false;
 
         TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels,
             std::shared_ptr<const std::atomic<std::uint64_t>> assignmentsEpoch,
             std::weak_ptr<TReaderBufferMetrics> buffer);
         void RegisterCounters();
         void FlushPartitionAssignments(bool allowGaugeRegistryCalls) noexcept;
+        bool PublishPartitionAssignments() noexcept;
+        void UpdateAssignmentGaugeRegistration(bool active) noexcept;
         void RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept;
         void UpdatePartitionOffsets(std::uint64_t incarnationId, std::optional<std::uint64_t> requested,
             std::optional<std::uint64_t> acknowledged) noexcept;
@@ -89,6 +92,8 @@ public:
         std::shared_ptr<NMetrics::IMetricRegistry> Registry;
         NMetrics::TLabels Labels;
         std::weak_ptr<TReaderBufferMetrics> Buffer;
+        std::shared_ptr<NMetrics::IObservableGauge> CountRegistration;
+        std::shared_ptr<NMetrics::IObservableGauge> LagRegistration;
         enum class ERegistration : std::uint8_t { New, Registering, Ready };
         std::atomic<ERegistration> Registration{ERegistration::New};
     };

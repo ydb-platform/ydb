@@ -69,7 +69,7 @@ TFixture MakeFixture() {
 }
 
 std::map<std::string, double> ReadGaugePointsByTopic(TInMemoryMetricReader* reader, const std::string& name,
-                                                   bool withConsumer) {
+                                                   bool withConsumer, bool includeReaderName) {
     std::map<std::string, double> result;
     bool valid = true;
     reader->Collect([&](sdkmetrics::ResourceMetrics& rm) -> bool {
@@ -86,7 +86,22 @@ std::map<std::string, double> ReadGaugePointsByTopic(TInMemoryMetricReader* read
                     const auto* gauge = nostd::get_if<sdkmetrics::LastValuePointData>(&point.point_data);
                     const auto* value = gauge ? nostd::get_if<double>(&gauge->value_) : nullptr;
                     const bool hasConsumer = point.attributes.find("consumer") != point.attributes.end();
-                    if (!topic || !value || hasConsumer != withConsumer || !result.emplace(*topic, *value).second) {
+                    if (!topic || !value || hasConsumer != withConsumer) {
+                        valid = false;
+                        continue;
+                    }
+                    std::string key = *topic;
+                    if (includeReaderName) {
+                        const auto label = point.attributes.find("reader.name");
+                        const auto* name = label == point.attributes.end()
+                            ? nullptr : nostd::get_if<std::string>(&label->second);
+                        if (!name) {
+                            valid = false;
+                            continue;
+                        }
+                        key = *name + "/" + key;
+                    }
+                    if (!result.emplace(std::move(key), *value).second) {
                         valid = false;
                     }
                 }
@@ -102,9 +117,10 @@ constexpr auto PartitionSessionCountName = "ydb.topic.reader.partition_session.c
 constexpr auto CommitOffsetLagMaxName = "ydb.topic.reader.commit_offset.lag.max";
 
 void ExpectAssignmentGauges(const TFixture& fixture, const std::map<std::string, double>& counts,
-                            const std::map<std::string, double>& lags, bool withConsumer = true) {
-    UNIT_ASSERT(ReadGaugePointsByTopic(fixture.Reader, PartitionSessionCountName, withConsumer) == counts);
-    UNIT_ASSERT(ReadGaugePointsByTopic(fixture.Reader, CommitOffsetLagMaxName, withConsumer) == lags);
+                            const std::map<std::string, double>& lags, bool withConsumer = true,
+                            bool includeReaderName = false) {
+    UNIT_ASSERT(ReadGaugePointsByTopic(fixture.Reader, PartitionSessionCountName, withConsumer, includeReaderName) == counts);
+    UNIT_ASSERT(ReadGaugePointsByTopic(fixture.Reader, CommitOffsetLagMaxName, withConsumer, includeReaderName) == lags);
 }
 
 std::optional<double> ReadSumPointDouble(TInMemoryMetricReader* reader, const std::string& name) {
@@ -363,16 +379,14 @@ Y_UNIT_TEST_SUITE(OtelTopicReaderMetricsIntegration) {
         ExpectAssignmentGauges(f, {}, {});
     }
 
-    Y_UNIT_TEST(AssignmentGaugesAggregateEqualLabelsAndReleaseOnlyOneReader) {
+    Y_UNIT_TEST(AssignmentGaugesForNamedReadersOnTheSameTopicAreIndependent) {
         auto f = MakeFixture();
-        const auto settings = NTopic::TReadSessionSettings()
+        auto settings = NTopic::TReadSessionSettings()
                                   .ConsumerName("consumer")
-                                  .ReaderName("reader")
+                                  .ReaderName("first")
                                   .AppendTopics(NTopic::TTopicReadSettings("orders"));
         auto first = NTopic::TReaderMetrics::Create(f.Registry, "endpoint:2135", "/Root", settings);
-        const auto sameProviderRegistry = CreateOtelMetricRegistry(
-            nostd::shared_ptr<otmetrics::MeterProvider>(std::shared_ptr<otmetrics::MeterProvider>(f.RawProvider)));
-        auto second = NTopic::TReaderMetrics::Create(sameProviderRegistry, "endpoint:2135", "/Root", settings);
+        auto second = NTopic::TReaderMetrics::Create(f.Registry, "endpoint:2135", "/Root", settings.ReaderName("second"));
         UNIT_ASSERT(first != nullptr);
         UNIT_ASSERT(second != nullptr);
         ExpectAssignmentGauges(f, {}, {});
@@ -388,18 +402,20 @@ Y_UNIT_TEST_SUITE(OtelTopicReaderMetricsIntegration) {
         secondTopic->UpdateCommitOffsetLagMaxRequestedEnd(22, 53);
         first->Flush();
         second->Flush();
-        ExpectAssignmentGauges(f, {{"orders", 2}}, {{"orders", 7}});
+        ExpectAssignmentGauges(f, {{"first/orders", 1}, {"second/orders", 1}},
+            {{"first/orders", 7}, {"second/orders", 3}}, true, true);
 
         first->MarkPartitionAssignmentsTerminal();
+        ExpectAssignmentGauges(f, {{"second/orders", 1}}, {{"second/orders", 3}}, true, true);
+        first->Flush(true);
         firstTopic.reset();
         first.reset();
-        ExpectAssignmentGauges(f, {{"orders", 1}}, {{"orders", 3}});
         second->MarkPartitionAssignmentsTerminal();
         secondTopic.reset();
         second.reset();
         ExpectAssignmentGauges(f, {}, {});
 
-        auto replacement = NTopic::TReaderMetrics::Create(f.Registry, "endpoint:2135", "/Root", settings);
+        auto replacement = NTopic::TReaderMetrics::Create(f.Registry, "endpoint:2135", "/Root", settings.ReaderName("first"));
         UNIT_ASSERT(replacement != nullptr);
         ExpectAssignmentGauges(f, {}, {});
         const auto topic = replacement->GetTopic("orders");
@@ -408,7 +424,7 @@ Y_UNIT_TEST_SUITE(OtelTopicReaderMetricsIntegration) {
         replacement->Flush(true);
         topic->UpdateCommitOffsetLagMaxRequestedEnd(23, 56);
         replacement->Flush();
-        ExpectAssignmentGauges(f, {{"orders", 1}}, {{"orders", 6}});
+        ExpectAssignmentGauges(f, {{"first/orders", 1}}, {{"first/orders", 6}}, true, true);
     }
 
     Y_UNIT_TEST(AssignmentGaugesDoNotRequireAConsumer) {

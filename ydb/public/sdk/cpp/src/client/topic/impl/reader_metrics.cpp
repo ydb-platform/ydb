@@ -1,11 +1,9 @@
 #include "reader_metrics.h"
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
-#include <ydb/public/sdk/cpp/src/client/impl/observability/shared_observable_gauge_registry.h>
 
 #include <algorithm>
 #include <limits>
-#include <map>
 #include <utility>
 #include <vector>
 
@@ -17,159 +15,7 @@ namespace {
 constexpr auto TerminalEpoch = std::numeric_limits<std::uint64_t>::max();
 }
 
-// Aggregate the live contributions of all readers with the same gauge labels.
-class TPartitionAssignmentSeriesSnapshot final {
-    using TTopic = TReaderMetrics::TTopic;
-
-public:
-    void Link(TTopic& topic) noexcept {
-        std::lock_guard guard(Lock_);
-        topic.PreviousAssignmentContributor = nullptr;
-        topic.NextAssignmentContributor = Head_;
-        if (Head_) {
-            Head_->PreviousAssignmentContributor = &topic;
-        }
-        Head_ = &topic;
-    }
-
-    void Unlink(TTopic& topic) noexcept {
-        std::lock_guard guard(Lock_);
-        if (auto* previous = topic.PreviousAssignmentContributor) {
-            previous->NextAssignmentContributor = topic.NextAssignmentContributor;
-        } else {
-            Head_ = topic.NextAssignmentContributor;
-        }
-        if (auto* next = topic.NextAssignmentContributor) {
-            next->PreviousAssignmentContributor = topic.PreviousAssignmentContributor;
-        }
-    }
-
-    std::optional<double> Observe(bool lag) const noexcept {
-        std::lock_guard guard(Lock_);
-        std::uint64_t total = 0;
-        bool observed = false;
-        for (auto* topic = Head_; topic; topic = topic->NextAssignmentContributor) {
-            std::lock_guard topicGuard(topic->AssignmentLock);
-            const auto epoch = topic->AssignmentsEpoch->load(std::memory_order_acquire);
-            if (epoch == TerminalEpoch || epoch != topic->AssignmentEpoch ||
-                topic->PartitionOffsets.empty() || !topic->PublishedCount)
-            {
-                continue;
-            }
-            observed = true;
-            if (lag) {
-                total = std::max(total, topic->PublishedLag);
-            } else {
-                total += std::min(topic->PublishedCount, TerminalEpoch - total);
-            }
-        }
-        if (observed) {
-            return static_cast<double>(total);
-        }
-        return std::nullopt;
-    }
-
-private:
-    // Each topic owner keeps its series alive and unlinks itself before
-    // destruction. Attaching an owner cannot fail because the links live in it.
-    mutable std::mutex Lock_;
-    TTopic* Head_ = nullptr;
-};
-
-class TPartitionAssignmentSeries final {
-public:
-    static std::shared_ptr<TPartitionAssignmentSeries> GetOrCreate(
-        const std::shared_ptr<NMetrics::IMetricRegistry>& registry, const NMetrics::TLabels& labels) noexcept
-    {
-        struct TKey {
-            const NMetrics::IMetricRegistry* Registry;
-            NMetrics::TLabels Labels;
-
-            bool operator<(const TKey& other) const noexcept {
-                if (Registry != other.Registry) {
-                    return std::less<const NMetrics::IMetricRegistry*>{}(Registry, other.Registry);
-                }
-                return Labels < other.Labels;
-            }
-        };
-
-        try {
-            static std::mutex cacheLock;
-            static std::map<TKey, std::weak_ptr<TPartitionAssignmentSeries>> cache;
-            std::lock_guard guard(cacheLock);
-            std::erase_if(cache, [](const auto& entry) { return entry.second.expired(); });
-            auto& series = cache[TKey{registry.get(), labels}];
-            if (auto existing = series.lock()) {
-                return existing;
-            }
-            auto result = std::make_shared<TPartitionAssignmentSeries>(registry);
-            series = result;
-            return result;
-        } catch (...) {
-            return {};
-        }
-    }
-
-    explicit TPartitionAssignmentSeries(std::shared_ptr<NMetrics::IMetricRegistry> registry)
-        : Registry_(std::move(registry))
-        , Snapshot_(std::make_shared<TPartitionAssignmentSeriesSnapshot>())
-    {
-    }
-
-    void Add(TReaderMetrics::TTopic& topic, const NMetrics::TLabels& labels) noexcept {
-        Snapshot_->Link(topic);
-        if (RegistrationStarted_.test_and_set(std::memory_order_relaxed)) {
-            return;
-        }
-
-        CountRegistration_ = Register(labels, false,
-            NObservability::MetricName::kTopicReaderPartitionSessionCount,
-            NObservability::MetricDescription::kTopicReaderPartitionSessionCount,
-            NObservability::MetricUnit::kSession);
-        LagRegistration_ = Register(labels, true,
-            NObservability::MetricName::kTopicReaderCommitOffsetLagMax,
-            NObservability::MetricDescription::kTopicReaderCommitOffsetLagMax,
-            NObservability::MetricUnit::kOffset);
-    }
-
-    void Remove(TReaderMetrics::TTopic& topic) noexcept {
-        Snapshot_->Unlink(topic);
-    }
-
-private:
-    std::shared_ptr<NMetrics::IObservableGauge> Register(
-        const NMetrics::TLabels& labels, bool lag, std::string_view name, std::string_view description,
-        std::string_view unit) const noexcept
-    {
-        try {
-            const std::weak_ptr<TPartitionAssignmentSeriesSnapshot> weak = Snapshot_;
-            auto* registry = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry_.get());
-            return registry->ObservableGauge(
-                std::string(name),
-                [weak, lag]() -> std::optional<double> {
-                    if (auto snapshot = weak.lock()) {
-                        return snapshot->Observe(lag);
-                    }
-                    return std::nullopt;
-                },
-                labels, std::string(description), std::string(unit));
-        } catch (...) {
-            return {};
-        }
-    }
-
-    const std::shared_ptr<NMetrics::IMetricRegistry> Registry_;
-    const std::shared_ptr<TPartitionAssignmentSeriesSnapshot> Snapshot_;
-    std::atomic_flag RegistrationStarted_ = ATOMIC_FLAG_INIT;
-    std::shared_ptr<NMetrics::IObservableGauge> CountRegistration_;
-    std::shared_ptr<NMetrics::IObservableGauge> LagRegistration_;
-};
-
-TReaderMetrics::TTopic::~TTopic() {
-    if (AssignmentSeries) {
-        AssignmentSeries->Remove(*this);
-    }
-}
+TReaderMetrics::TTopic::~TTopic() = default;
 
 TReaderMetrics::TTopic::TTopic(
     std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels,
@@ -230,7 +76,7 @@ void TReaderMetrics::TTopic::StartPartitionAssignment(
         PartitionOffsets.clear();
         PartitionLags.clear();
         AssignmentEpoch = epoch;
-        PublishedCount = 0;
+        AssignmentSnapshot->Count.store(0, std::memory_order_release);
     }
     if (replaced) {
         RemovePartitionAssignmentLocked(*replaced);
@@ -254,44 +100,81 @@ void TReaderMetrics::TTopic::StartPartitionAssignment(
 }
 
 void TReaderMetrics::TTopic::FlushPartitionAssignments(bool allowGaugeRegistryCalls) noexcept {
-    const bool manageRegistration = allowGaugeRegistryCalls &&
-        !AssignmentFlushing.test_and_set(std::memory_order_acquire);
-    struct TFlushGuard {
-        std::atomic_flag* Flag;
-        ~TFlushGuard() {
-            if (Flag) {
-                Flag->clear(std::memory_order_release);
-            }
-        }
-    } guard{manageRegistration ? &AssignmentFlushing : nullptr};
+    if (!allowGaugeRegistryCalls) {
+        PublishPartitionAssignments();
+        return;
+    }
 
-    bool active;
-    {
-        std::lock_guard lock(AssignmentLock);
-        const auto epoch = AssignmentsEpoch->load(std::memory_order_acquire);
-        active = epoch != TerminalEpoch && epoch == AssignmentEpoch && !PartitionOffsets.empty();
-        PublishedCount = active ? PartitionOffsets.size() : 0;
-        PublishedLag = active ? *PartitionLags.rbegin() : 0;
-    }
-    if (!manageRegistration) {
+    // A registry can reenter Flush. Do not wait, but let the current flusher
+    // reconcile any assignment changes that happened during a registry call.
+    if (GaugeFlush.exchange(EGaugeFlush::Pending) != EGaugeFlush::Idle) {
         return;
     }
+    for (;;) {
+        GaugeFlush.exchange(EGaugeFlush::Flushing);
+        UpdateAssignmentGaugeRegistration(PublishPartitionAssignments());
+        auto expected = EGaugeFlush::Flushing;
+        if (GaugeFlush.compare_exchange_strong(expected, EGaugeFlush::Idle)) {
+            return;
+        }
+    }
+}
+
+bool TReaderMetrics::TTopic::PublishPartitionAssignments() noexcept {
+    std::lock_guard lock(AssignmentLock);
+    const auto epoch = AssignmentsEpoch->load(std::memory_order_acquire);
+    const bool active = epoch != TerminalEpoch && epoch == AssignmentEpoch && !PartitionOffsets.empty();
+    if (active) {
+        AssignmentSnapshot->Lag.store(*PartitionLags.rbegin(), std::memory_order_relaxed);
+        AssignmentSnapshot->Epoch.store(epoch, std::memory_order_release);
+    }
+    AssignmentSnapshot->Count.store(active ? PartitionOffsets.size() : 0, std::memory_order_release);
+    return active;
+}
+
+void TReaderMetrics::TTopic::UpdateAssignmentGaugeRegistration(bool active) noexcept {
     if (!active) {
-        if (AssignmentSeries) {
-            AssignmentSeries->Remove(*this);
-            AssignmentSeries.reset();
-        }
+        CountRegistration.reset();
+        LagRegistration.reset();
+        GaugeRegistrationAttempted = false;
         return;
     }
-    if (!AssignmentSeries) {
-        const auto registry = NMetrics::ResolveSharedObservableGaugeRegistry(Registry);
-        if (dynamic_cast<NMetrics::IObservableGaugeRegistry*>(registry.get())) {
-            AssignmentSeries = TPartitionAssignmentSeries::GetOrCreate(registry, Labels);
-            if (AssignmentSeries) {
-                AssignmentSeries->Add(*this, Labels);
-            }
-        }
+    if (GaugeRegistrationAttempted) {
+        return;
     }
+    GaugeRegistrationAttempted = true;
+    auto* registry = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry.get());
+    if (!registry) {
+        return;
+    }
+
+    const auto registerGauge = [&](bool lag, std::string_view name, std::string_view description,
+                                   std::string_view unit) -> std::shared_ptr<NMetrics::IObservableGauge> {
+        try {
+            return registry->ObservableGauge(std::string(name),
+                [snapshot = std::weak_ptr(AssignmentSnapshot), epoch = AssignmentsEpoch, lag]() -> std::optional<double> {
+                    const auto published = snapshot.lock();
+                    if (!published) {
+                        return std::nullopt;
+                    }
+                    const auto generation = published->Epoch.load(std::memory_order_acquire);
+                    const auto count = published->Count.load(std::memory_order_acquire);
+                    const auto value = lag ? published->Lag.load(std::memory_order_relaxed) : count;
+                    if (!count || generation != published->Epoch.load(std::memory_order_acquire) ||
+                        generation != epoch->load(std::memory_order_acquire))
+                    {
+                        return std::nullopt;
+                    }
+                    return static_cast<double>(value);
+                }, Labels, std::string(description), std::string(unit));
+        } catch (...) {
+            return {};
+        }
+    };
+    CountRegistration = registerGauge(false, NObs::MetricName::kTopicReaderPartitionSessionCount,
+        NObs::MetricDescription::kTopicReaderPartitionSessionCount, NObs::MetricUnit::kSession);
+    LagRegistration = registerGauge(true, NObs::MetricName::kTopicReaderCommitOffsetLagMax,
+        NObs::MetricDescription::kTopicReaderCommitOffsetLagMax, NObs::MetricUnit::kOffset);
 }
 
 void TReaderMetrics::TTopic::UpdateCommitOffsetLagMaxRequestedEnd(
@@ -336,7 +219,7 @@ void TReaderMetrics::TTopic::RemovePartitionAssignment(std::uint64_t incarnation
     std::lock_guard guard(AssignmentLock);
     RemovePartitionAssignmentLocked(incarnationId);
     if (PartitionOffsets.empty()) {
-        PublishedCount = 0;
+        AssignmentSnapshot->Count.store(0, std::memory_order_release);
     }
 }
 
@@ -348,8 +231,10 @@ void TReaderMetrics::TTopic::RemovePartitionAssignmentLocked(std::uint64_t incar
 }
 
 void TReaderMetrics::ResetPartitionAssignments() noexcept {
-    if (AssignmentsEpoch->load(std::memory_order_relaxed) != TerminalEpoch) {
-        AssignmentsEpoch->fetch_add(1, std::memory_order_release);
+    auto epoch = AssignmentsEpoch->load(std::memory_order_relaxed);
+    while (epoch != TerminalEpoch &&
+        !AssignmentsEpoch->compare_exchange_weak(epoch, epoch + 1, std::memory_order_release, std::memory_order_relaxed))
+    {
     }
 }
 

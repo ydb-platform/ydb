@@ -105,6 +105,10 @@ namespace NPage {
             return Raw.size();
         }
 
+        size_t GetMetadataMemoryUsage() const noexcept override {
+            return sizeof(*this) + Raw.GetAllocationSize();
+        }
+
     public:
         const TSharedData Raw;
 

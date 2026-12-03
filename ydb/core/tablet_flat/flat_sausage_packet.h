@@ -14,9 +14,10 @@ namespace NPageCollection {
 
         TPageCollection(TLargeGlobId largeGlobId, TSharedData raw)
             : LargeGlobId(largeGlobId)
-            , Meta(std::move(raw), LargeGlobId.Group)
-        {
-            if (!Meta.Raw || LargeGlobId.Bytes != Meta.Raw.size() || LargeGlobId.Group == TLargeGlobId::InvalidGroup) {
+            , Meta(std::move(raw), LargeGlobId.Group) {
+            if (!Meta.Raw
+                || LargeGlobId.Bytes != Meta.Raw.size()
+                || LargeGlobId.Group == TLargeGlobId::InvalidGroup) {
                 Y_TABLET_ERROR("Invalid TLargeGlobId of page collection meta blob");
             }
         }
@@ -56,6 +57,10 @@ namespace NPageCollection {
         size_t BackingSize() const noexcept override
         {
             return Meta.BackingSize();
+        }
+
+        size_t GetMetadataMemoryUsage() const noexcept override {
+            return sizeof(*this) + Meta.GetAllocatedMemoryUsage();
         }
 
         template<typename TContainer>

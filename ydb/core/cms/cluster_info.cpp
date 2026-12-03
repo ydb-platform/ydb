@@ -209,6 +209,22 @@ void TLockableItem::DebugLocksDump(IOutputStream &ss, const TString &prefix) con
         ss << prefix << "Temporary lock at point " << lock.RollbackPoint;
 }
 
+bool TNodeInfo::HasCompleteVDiskState() const
+{
+    if (VDisks.empty()) {
+        return true;
+    }
+    if (!WhiteboardVDisks) {
+        return false;
+    }
+    for (const auto &vdiskId : VDisks) {
+        if (!WhiteboardVDisks->contains(vdiskId)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void TNodeInfo::MigrateOldInfo(const TLockableItem &old)
 {
     TLockableItem::MigrateOldInfo(old);

@@ -753,7 +753,8 @@ bool TCms::CheckEvictVDisks(const TAction &action, TErrorInfo &error) const {
         for (const auto &vdiskId : node->VDisks) {
             if (State->Config.HostDrainAllowStaticToRemain
                     && ClusterInfo->GetSupportsStaticGroupDonorReporting()
-                    && TClusterInfo::IsStaticGroupVDisk(vdiskId)) {
+                    && TClusterInfo::IsStaticGroupVDisk(vdiskId))
+            {
                 continue;
             }
 

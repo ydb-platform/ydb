@@ -365,20 +365,7 @@ public:
         }
     }
 
-    bool HasCompleteVDiskState() const {
-        if (VDisks.empty()) {
-            return true;
-        }
-        if (!WhiteboardVDisks) {
-            return false;
-        }
-        for (const auto &vdiskId : VDisks) {
-            if (!WhiteboardVDisks->contains(vdiskId)) {
-                return false;
-            }
-        }
-        return true;
-    }
+    bool HasCompleteVDiskState() const;
 
     void MigrateOldInfo(const TLockableItem &old) override;
 

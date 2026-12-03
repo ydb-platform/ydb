@@ -1,4 +1,5 @@
 #include <ydb/core/util/async_backoff.h>
+#include <ydb/library/testlib/helpers.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr {
@@ -50,18 +51,46 @@ Y_UNIT_TEST_SUITE(SharedBackoff) {
         }
     }
 
-    Y_UNIT_TEST(MissingOutcomeReservationIsFiniteAndFenced) {
-        TSharedBackoff gate;
+    Y_UNIT_TEST_TWIN(ExpiredProbesAdvanceBackoffOnce, OutcomeFirst) {
+        const auto reservation = TDuration::Seconds(10);
+        TSharedBackoff gate(TDuration::Seconds(1), TDuration::Seconds(3));
         gate.OnFailure(0, TMonotonic::Seconds(100));
-        const auto first = gate.TryAcquire(gate.GetNextAllowedAt(), TDuration::Seconds(10));
+        // The first failure used the first 1s slot of the standard backoff sequence.
+        for (const ui64 delayMs : {1000, 2000, 3000, 3000}) {
+            const auto admittedAt = gate.GetNextAllowedAt();
+            const auto probe = gate.TryAcquire(admittedAt, reservation);
+            UNIT_ASSERT(probe);
+            const auto expiry = admittedAt + reservation;
+            UNIT_ASSERT(!gate.TryAcquire(expiry - TDuration::MicroSeconds(1), reservation));
+            if (OutcomeFirst) {
+                UNIT_ASSERT(gate.OnFailure(*probe, expiry) == TSharedBackoff::EUpdate::Stale);
+            }
+            UNIT_ASSERT(!gate.TryAcquire(expiry, reservation));
+            const auto retryAt = gate.GetNextAllowedAt();
+            const auto delay = retryAt - expiry;
+            UNIT_ASSERT(delay >= TDuration::MilliSeconds(delayMs));
+            UNIT_ASSERT(delay < TDuration::MilliSeconds(delayMs + delayMs / 4));
+            UNIT_ASSERT(gate.OnFailure(*probe, expiry) == TSharedBackoff::EUpdate::Stale);
+            UNIT_ASSERT(gate.OnSuccess(*probe, expiry) == TSharedBackoff::EUpdate::Stale);
+            UNIT_ASSERT(!gate.ReleaseUnused(*probe, expiry));
+            UNIT_ASSERT_VALUES_EQUAL(gate.GetNextAllowedAt(), retryAt);
+            UNIT_ASSERT(!gate.TryAcquire(retryAt - TDuration::MicroSeconds(1), reservation));
+        }
+    }
+
+    Y_UNIT_TEST(LateWaiterCanUseCooldownThatElapsedAfterProbeExpiry) {
+        TSharedBackoff gate;
+        const auto reservation = TDuration::Seconds(10);
+        gate.OnFailure(0, TMonotonic::Seconds(100));
+        const auto first = gate.TryAcquire(gate.GetNextAllowedAt(), reservation);
         UNIT_ASSERT(first);
-        const auto due = gate.GetNextAllowedAt();
-        UNIT_ASSERT(!gate.TryAcquire(due - TDuration::MicroSeconds(1), TDuration::Seconds(10)));
-        const auto next = gate.TryAcquire(due, TDuration::Seconds(10));
-        UNIT_ASSERT(next);
-        UNIT_ASSERT(*next > *first);
-        UNIT_ASSERT(gate.OnSuccess(*first, due) == TSharedBackoff::EUpdate::Stale);
-        UNIT_ASSERT(gate.OnFailure(*first, due) == TSharedBackoff::EUpdate::Stale);
+        // No outcome and no waiter ran until after the whole 1s + jitter cooldown.
+        const auto late = gate.GetNextAllowedAt() + TDuration::Seconds(2);
+        const auto replacement = gate.TryAcquire(late, reservation);
+        UNIT_ASSERT(replacement);
+        UNIT_ASSERT(*replacement > *first);
+        UNIT_ASSERT(!gate.TryAcquire(late, reservation));
+        UNIT_ASSERT(gate.OnSuccess(*first, late) == TSharedBackoff::EUpdate::Stale);
     }
 
     Y_UNIT_TEST(OnlyCurrentUnusedProbeCanBeReleasedAndFailureHistoryIsPreserved) {

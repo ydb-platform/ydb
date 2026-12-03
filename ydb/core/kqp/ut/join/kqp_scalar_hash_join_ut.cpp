@@ -172,6 +172,42 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
         }
     }
 
+    Y_UNIT_TEST(AnyJoinsUseGrace) {
+        TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        CreateSampleTables(client);
+
+        for (const TStringBuf key : {"k", "AsList(k)"}) {
+            for (const auto [leftAny, rightAny] : {std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+                const TString query = TStringBuilder() << R"(
+                    PRAGMA TablePathPrefix='/Root';
+                    PRAGMA ydb.UseBlockHashJoin='true';
+                    PRAGMA ydb.OptimizerHints='JoinType(L R Shuffle)';
+                    $l = SELECT id, )" << key << R"( AS join_key FROM L WHERE k IS NOT NULL;
+                    $r = SELECT id, )" << key << R"( AS join_key
+                        FROM (SELECT id, CAST(k AS Int32) AS k FROM R) WHERE k IS NOT NULL;
+                    SELECT L.id AS lid, R.id AS rid
+                    FROM )" << (leftAny ? "ANY " : "") << R"($l AS L
+                    INNER JOIN )" << (rightAny ? "ANY " : "") << R"($r AS R ON L.join_key = R.join_key;
+                )";
+
+                const auto explain = client.ExecuteQuery(query, TTxControl::NoTx(),
+                    TExecuteQuerySettings().ExecMode(EExecMode::Explain)).GetValueSync();
+                UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+                const TString ast(*explain.GetStats()->GetAst());
+                UNIT_ASSERT_C(ast.Contains("GraceJoinCore"), ast);
+                UNIT_ASSERT_C(!ast.Contains("BlockHashJoinCore") && !ast.Contains("ScalarHashJoinCore"), ast);
+
+                const auto result = client.ExecuteQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                // Keys 1 and 5 match once. Key 2 has two rows on each side before ANY.
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetResultSet(0).RowsCount(), leftAny && rightAny ? 3 : 4, query);
+            }
+        }
+    }
+
     Y_UNIT_TEST(ReplaceMapJoin) {
         TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
         auto client = kikimr.GetQueryClient();

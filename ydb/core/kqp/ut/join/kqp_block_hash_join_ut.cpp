@@ -896,7 +896,7 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
         }
     }
 
-    Y_UNIT_TEST(UnsupportedTypeFallbackToGraceJoin) {
+    Y_UNIT_TEST(UnsupportedTypeFallbackToScalarHashJoin) {
         TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
@@ -931,7 +931,7 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
             UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
         }
 
-        // AsList stays under the join: ON uses it, and a table column cannot be List
+        // Use a List as a join key so the optimizer keeps it in the join input.
         const TString joinQuery = R"(
             PRAGMA TablePathPrefix='/Root';
             PRAGMA ydb.UseBlockHashJoin = 'true';
@@ -941,7 +941,7 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
             SELECT L.id AS left_id, R.id AS right_id
             FROM (SELECT id, AsList(id) AS items FROM `left_table`) AS L
             INNER JOIN (SELECT id, AsList(id) AS items FROM `right_table`) AS R
-            ON L.id = R.id AND L.items = R.items
+            ON L.items = R.items
             ORDER BY left_id;
         )";
 
@@ -959,12 +959,9 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
         auto astOpt = explainResult.GetStats()->GetAst();
         UNIT_ASSERT(astOpt.has_value());
         TString ast = TString(*astOpt);
-        Cout << "AST (unsupported List payload): " << ast << Endl;
-
-        UNIT_ASSERT_C(ast.Contains("GraceJoin"),
-            TStringBuilder() << "Unsupported column type should fall back to GraceJoin. Actual AST: " << ast);
-        UNIT_ASSERT_C(!ast.Contains("BlockHashJoin") && !ast.Contains("DqBlockHashJoin"),
-            TStringBuilder() << "Unsupported column type should NOT use BlockHashJoin. Actual AST: " << ast);
+        UNIT_ASSERT_C(ast.Contains("ScalarHashJoinCore"), ast);
+        UNIT_ASSERT_C(!ast.Contains("BlockHashJoinCore"), ast);
+        UNIT_ASSERT_C(!ast.Contains("GraceJoinCore"), ast);
     }
 
     Y_UNIT_TEST(BlockHashJoinWithTypeRemapping) {

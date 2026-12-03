@@ -32,8 +32,8 @@ ENDIF()
 END()
 
 RECURSE_FOR_TESTS(
-    key_range
-    key_range_schema
     rollback
     topic
+    ut_key_range
+    ut_key_range_schema
 )

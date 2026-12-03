@@ -1,4 +1,4 @@
-#include <ydb/tests/functional/replication/key_range/helpers.h>
+#include <ydb/tests/functional/replication/ut_key_range_helpers/helpers.h>
 
 using namespace NReplicationTest;
 using namespace NReplicationTest::NKeyRange;
@@ -18,16 +18,16 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRange)
         // when
         size_t transactions = LoadUntilTopicSplits(testCase, topicPath, rowsPerTransaction);
         if (singleTableShard) {
-            const auto table = DescribeTable(testCase, testCase.SourceTableName,
-                NYdb::NTable::TDescribeTableSettings().WithKeyShardBoundary(true));
-            UNIT_ASSERT_VALUES_EQUAL(table.GetKeyRanges().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(CountSourceTableShards(testCase), 1);
+        } else {
+            WaitSourceTableSplit(testCase);
         }
         for (size_t i = 0; i < transactionsAfterSplit; ++i, ++transactions) {
-            UpsertTransaction(testCase, rowsPerTransaction);
+            UpsertTransaction(testCase, transactions, rowsPerTransaction);
         }
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(ReadCountAndSum(testCase, testCase.SourceTableName).first,
+        UNIT_ASSERT_VALUES_EQUAL(ReadSourceSummary(testCase, rowsPerTransaction).Rows,
             transactions * rowsPerTransaction);
         WaitReplicaMatches(testCase, rowsPerTransaction);
         testCase.CheckReplicationState(TReplicationDescription::EState::Running);

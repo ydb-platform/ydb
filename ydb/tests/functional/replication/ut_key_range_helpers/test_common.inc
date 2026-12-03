@@ -5,11 +5,7 @@ ENV(YDB_ERASURE=block_4-2)
 ENV(YDB_GRPC_SERVICES="replication")
 
 PEERDIR(
-    library/cpp/threading/local_executor
-    ydb/public/sdk/cpp/src/client/table
-    ydb/public/sdk/cpp/src/client/topic
-    ydb/public/sdk/cpp/src/client/proto
-    ydb/public/sdk/cpp/src/client/draft
+    ydb/tests/functional/replication/ut_key_range_helpers
 )
 
 INCLUDE(${ARCADIA_ROOT}/ydb/public/tools/ydb_recipe/recipe.inc)

@@ -6,6 +6,6 @@ SRCS(
     key_range.cpp
 )
 
-INCLUDE(${ARCADIA_ROOT}/ydb/tests/functional/replication/key_range/test_common.inc)
+INCLUDE(${ARCADIA_ROOT}/ydb/tests/functional/replication/ut_key_range_helpers/test_common.inc)
 
 END()

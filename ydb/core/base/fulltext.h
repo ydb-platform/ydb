@@ -85,6 +85,9 @@ class TMultiDeltaReader {
     // All added generations are in the legacy range -> merge by summing frequencies (the behaviour
     // of indexes written before the fixed erase/upsert order). Otherwise use gen priority.
     bool Legacy = true;
+    // Whether the generation epoch feature (EnableFulltextIdempotentCompaction) is enabled. When it
+    // is disabled, the reader always uses gen priority, i.e. the pre-epoch behaviour.
+    bool Idempotent = false;
     static bool CompareItems(const TItem& a, const TItem& b) {
         return a.DocId > b.DocId; // min-heap
     }
@@ -94,6 +97,15 @@ class TMultiDeltaReader {
     void Consume(ui32 rdrId, TReaderRef& rdr);
     void SelectNext();
 public:
+    void SetIdempotent(bool enabled) {
+        Idempotent = enabled;
+        Legacy = enabled;
+        if (enabled) {
+            for (const auto& rdr : Readers) {
+                Legacy = Legacy && NTableIndex::NFulltext::IsLegacyGen(rdr.Gen);
+            }
+        }
+    }
     void Reset(bool withFreq, bool sign);
     void Add(bool added, ui64 gen, TDeltaReader* rdr);
     void Add(bool added, ui64 gen, TConstArrayRef<ui8> buf);

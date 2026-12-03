@@ -177,6 +177,7 @@ namespace NTabletFlatExecutor {
             Y_ENSURE(FtKeyColPos.size() >= 3);
             PrefixSize = FtKeyColPos.size()-3;
             FtMinRowVersion = Conf->Outputs.front().Layout.MinRowVersion;
+            FtMerger.SetIdempotent(AppData()->FeatureFlags.GetEnableFulltextIdempotentCompaction());
         }
 
     public:

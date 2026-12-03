@@ -787,12 +787,18 @@ private:
                 continue;
             }
             if (NTableIndex::UsesFulltextGenerations(indexInfo->Type)) {
-                // Legacy generations are read with the sum merge, which is not idempotent, so the
-                // replication must not attach such an index. It is rebuilt during import instead.
+                // The index materialized before switching to the new compaction algorithm
+                // may lead to duplicated document frequencies in the index. Do not allow it.
+                const bool ftIdempotent = AppData()->FeatureFlags.GetEnableFulltextIdempotentCompaction();
+                if (!ftIdempotent) {
+                    continue;
+                }
                 const auto sequence = index.Child(TString(NTableIndex::ImplTable)).Child(TString(NTableIndex::NFulltext::GenSequence));
                 if (sequence.IsResolved() && Self->Sequences.contains(sequence.Base()->PathId)) {
                     const auto& description = Self->Sequences.at(sequence.Base()->PathId)->Description;
-                    if (!description.HasStartValue() || NTableIndex::NFulltext::IsLegacyGen(static_cast<ui64>(description.GetStartValue()))) {
+                    const bool legacy = !description.HasStartValue()
+                        || NTableIndex::NFulltext::IsLegacyGen(static_cast<ui64>(description.GetStartValue()));
+                    if (legacy) {
                         continue;
                     }
                 }

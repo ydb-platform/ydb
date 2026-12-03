@@ -52,6 +52,7 @@
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 #include <ydb/core/base/fulltext.h>
 #include <ydb/core/base/fulltext_query.h>
@@ -1017,6 +1018,7 @@ class TCompactTokenStream: public TTokenStream<TDocId> {
     }
 public:
     TCompactTokenStream(bool withFreq): WithFreq(withFreq) {
+        Reader.SetIdempotent(AppData()->FeatureFlags.GetEnableFulltextIdempotentCompaction());
         Reader.Reset(WithFreq, std::is_signed<TDocId>::value);
     }
 

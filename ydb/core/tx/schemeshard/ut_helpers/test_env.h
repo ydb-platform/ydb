@@ -43,6 +43,7 @@ namespace NSchemeShardUT_Private {
         OPTION(bool, InitYdbDriver, false);
         OPTION(bool, EnableFulltextIndexPrefix, true);
         OPTION(bool, EnableFulltextIndexRowId, true);
+        OPTION(bool, EnableFulltextIdempotentCompaction, true);
         OPTION(std::optional<bool>, EnableCompactFulltextIndex, std::nullopt);
         OPTION(bool, EnableSuperLemmer, false);
         OPTION(std::optional<bool>, EnablePersistentQueryStats, std::nullopt);

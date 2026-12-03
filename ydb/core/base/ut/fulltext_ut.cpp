@@ -61,6 +61,7 @@ namespace NKikimr::NFulltext {
             encoded.reserve(generations.size());
 
             TMultiDeltaReader reader;
+            reader.SetIdempotent(true);
             reader.Reset(withFreq, false);
             for (const auto& generation : generations) {
                 encoded.push_back(Encode(generation.Items, withFreq));
@@ -305,6 +306,7 @@ namespace NKikimr::NFulltext {
             const auto added = encode({{1, 3}, {3, 1}, {4, 2}, {6, 2}});
 
             TMultiDeltaReader reader;
+            reader.SetIdempotent(true);
             reader.Reset(true, false);
             reader.Add(true, Max<ui64>(), base);
             reader.Add(false, Max<ui64>(), deleted);
@@ -369,6 +371,7 @@ namespace NKikimr::NFulltext {
             // Before the write order fix the remove could be newer than the paired add. Legacy indexes
             // are still merged by sum, so such a pair (and the build row) telescopes to +1.
             TMultiDeltaReader reader;
+            reader.SetIdempotent(true);
             reader.Reset(true, false);
             reader.Add(true, Max<ui64>(), encode({{1, 1}}));
             reader.Add(false, Max<ui64>() - 2, encode({{1, 1}}));

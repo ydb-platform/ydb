@@ -661,6 +661,7 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     app.FeatureFlags.SetEnableFulltextIndex(true);
     app.FeatureFlags.SetEnableFulltextIndexPrefix(opts.EnableFulltextIndexPrefix_);
     app.FeatureFlags.SetEnableFulltextIndexRowId(opts.EnableFulltextIndexRowId_);
+    app.FeatureFlags.SetEnableFulltextIdempotentCompaction(opts.EnableFulltextIdempotentCompaction_);
     if (opts.EnableCompactFulltextIndex_) {
         app.FeatureFlags.SetEnableCompactFulltextIndex(*opts.EnableCompactFulltextIndex_);
     }

@@ -519,4 +519,7 @@ message TFeatureFlags {
     // A DataShard restarted on an older binary after PREPARED can detach the table
     // while ignoring ActivateCdcStreams.
     optional bool EnableCdcHandoff = 412 [default = false];
+    // Switches fulltext compaction to the new generation-aware idempotent algorithm.
+    // I.e.: without it, async ROW replication mode may duplicate document frequencies.
+    optional bool EnableFulltextIdempotentCompaction = 413 [default = true];
 }

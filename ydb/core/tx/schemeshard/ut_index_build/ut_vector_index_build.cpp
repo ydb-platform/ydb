@@ -1314,7 +1314,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexState::EIndexStateReady)});
     }
 
-    Y_UNIT_TEST(RebuildVectorIndexWithBackupStreamCreatedAfterLock) {
+    Y_UNIT_TEST(RebuildVectorIndexRefusesBackupStreamWhileLocked) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableRebuildIndex(true).EnableChangefeedsOnIndexTables(true));
         ui64 txId = 100;
@@ -1338,7 +1338,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         TestBuildVectorIndex(runtime, buildIndexTx, tenantSchemeShard, "/MyRoot/ServerLessDB", "/MyRoot/ServerLessDB/Table", "index1", {"embedding"});
         env.TestWaitNotification(runtime, buildIndexTx, tenantSchemeShard);
 
-        // Hold the replacing move so a backup stream lands after the post-lock check.
+        // Hold the replacing move while the replacement index is already Ready.
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> blockApply(runtime, [](const auto& ev) {
             const auto& record = ev->Get()->Record;
             return record.TransactionSize() > 0
@@ -1364,23 +1364,33 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         }
         runtime.WaitFor("replacing move propose", [&] { return !blockApply.empty(); });
 
-        TestCreateCdcStream(runtime, tenantSchemeShard, ++txId, "/MyRoot/ServerLessDB/Table/index1", R"(
-            TableName: "indexImplPostingTable"
-            StreamDescription {
-              Name: "Stream_continuousBackupImpl"
-              Mode: ECdcStreamModeKeysOnly
-              Format: ECdcStreamFormatProto
+        TString replacement;
+        const auto table = DescribePath(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB/Table", true, true);
+        for (const auto& index : table.GetPathDescription().GetTable().GetTableIndexes()) {
+            if (index.GetName() != "index1") {
+                replacement = index.GetName();
             }
-        )");
-        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+        }
+        UNIT_ASSERT(!replacement.empty());
+
+        // The rebuild holds the base table lock, so neither the old nor the replacement index takes a stream.
+        for (const auto& index : {TString("index1"), replacement}) {
+            TestCreateCdcStream(runtime, tenantSchemeShard, ++txId, "/MyRoot/ServerLessDB/Table/" + index, R"(
+                TableName: "indexImplPostingTable"
+                StreamDescription {
+                  Name: "Stream_continuousBackupImpl"
+                  Mode: ECdcStreamModeKeysOnly
+                  Format: ECdcStreamFormatProto
+                }
+            )", {NKikimrScheme::StatusMultipleModifications});
+        }
 
         blockApply.Stop().Unblock();
         env.TestWaitNotification(runtime, rebuildTx, tenantSchemeShard);
 
         const auto build = TestGetBuildIndex(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB", rebuildTx);
-        UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED,
+        UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
             build.DebugString());
-        TestDescribeResult(DescribePrivatePath(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB/Table/index1/indexImplPostingTable/Stream_continuousBackupImpl"), {NLs::PathExist});
         TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB/Table/index1", true, true, true),
             {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexState::EIndexStateReady)});
     }

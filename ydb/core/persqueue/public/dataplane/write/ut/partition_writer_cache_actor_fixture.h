@@ -20,6 +20,7 @@ struct TCreatePartitionWriterCacheActorParams {
     TString Database = "database";
     TString TopicPath;
     bool WaitForInitResult = true;
+    TDuration WriteSessionQuotaWaitTime = TDuration::Zero();
 };
 
 struct TSendTxWriteRequestParams {

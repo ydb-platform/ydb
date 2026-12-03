@@ -8,6 +8,7 @@ from ydb._topic_writer.topic_writer import PublicMessage
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.common.wait_for import retry_assertions
+from ydb.tests.library.common.issues import issues_without_rbo_fallback
 from ydb.core.protos import msgbus_pb2
 import requests
 from urllib.parse import urlencode
@@ -645,6 +646,7 @@ class TestViewer(object):
                                     'PublicKeys',
                                     'HashesInitParams',
                                     })
+        replace_with_types.update({'DatabaseSchemaVersion'})
 
         # groups
         # Fresh reservations make usage depend on asynchronous writes and compaction, including zero values.
@@ -1440,13 +1442,32 @@ class TestViewer(object):
         return result
 
     @classmethod
+    def normalize_rbo_fallback_issues(cls, value):
+        if isinstance(value, list):
+            return [cls.normalize_rbo_fallback_issues(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result = {}
+        for key, item in value.items():
+            if key == 'issues' and isinstance(item, list):
+                normalized = issues_without_rbo_fallback(item)
+            else:
+                normalized = cls.normalize_rbo_fallback_issues(item)
+            # Protobuf JSON omits empty issue fields. Preserve existing empty
+            # fields, and drop only those made empty by removing fallback notes.
+            if key == 'issues' and item and not normalized:
+                continue
+            result[key] = normalized
+        return result
+
+    @classmethod
     def test_viewer_query_issues_printing(cls):
         result = cls.get_viewer_db("/viewer/query", {
             'query': '$y = SELECT CAST(1 AS Uint32) + 1 AS Data; SELECT CAST(Data AS List<List<Int32>>) FROM $y',
             'schema': 'multi'
         })
         cls.delete_keys_recursively(result, {'Version', 'version'})
-        return result
+        return cls.normalize_rbo_fallback_issues(result)
 
     @classmethod
     def test_pqrb_tablet(cls):
@@ -1978,7 +1999,7 @@ class TestViewer(object):
 
         result['fetch_error_stream_response'] = cls.normalize_multipart_response(response_fetch_error_stream)
 
-        return result
+        return cls.normalize_rbo_fallback_issues(result)
 
     @classmethod
     def normalize_result_event_stream(cls, result):
@@ -2423,6 +2444,7 @@ class TestViewer(object):
             {'fields_required': 'all', 'include_ddisks': 'true', 'offload_merge': 'true'},
             {'fields_required': 'all', 'include_ddisks': 'true', 'offload_merge': 'false'},
             {'fields_required': 'VDisks,NodeId', 'include_ddisks': 'true'},
+            {'fields_required': 'DDisks,NodeId'},
             {'storage': 'true', 'include_ddisks': 'true', 'fields_required': 'NodeId'},
             {'fields_required': 'all', 'all_whiteboard_fields': 'true',
              'offload_merge': 'false', 'dump_original_node_batches': 'true'},
@@ -2448,14 +2470,13 @@ class TestViewer(object):
             fields_available = response.get('FieldsAvailable')
             assert fields_available, (extra, 'FieldsAvailable missing or empty', response)
             max_hidden_bit = max(strict_database_hidden_node_fields)
-            assert len(fields_available) > max_hidden_bit, (
-                extra, 'FieldsAvailable too short', len(fields_available), max_hidden_bit, fields_available)
+            fields_required = response['FieldsRequired']
+            assert len(fields_available) == len(fields_required) == max_hidden_bit + 1, (
+                extra, 'Expected legacy field masks', fields_available, fields_required)
             for field_bit in strict_database_hidden_node_fields:
                 assert fields_available[-(field_bit + 1)] == '0', (extra, fields_available, field_bit)
-                fields_required = response['FieldsRequired']
                 assert fields_required[-(field_bit + 1)] == '0', (extra, fields_required, field_bit)
             for node in response.get('Nodes', []):
-                # DDisks share the VDisks permission gate and have no separate field bit.
                 assert 'DDisks' not in node, (extra, node)
                 assert 'MaxClockSkewPeerId' not in node.get('SystemState', {}), (extra, node)
                 for json_key in strict_database_hidden_node_fields.values():

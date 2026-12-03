@@ -786,11 +786,9 @@ enum ESyncFullStage {
     PhantomFlags = 4;
 }
 
-// Legacy protocol relies on linear order of blobs, barriers and blocks,
-// because it uses new snapshot on every TEvVSyncFull event and so it requires
-// these keys to know, where to continue from.
-// New protocol takes snapshot only once and then sends portions of unordered
-// data until it reaches the end.
+// Both protocols take a fresh Hull snapshot for each TEvVSyncFull request.
+// Legacy takes the scan position from the request. UnorderedData keeps it on
+// the server and also sends phantom flags.
 enum EFullSyncProtocol {
     Legacy = 1;
     UnorderedData = 2;
@@ -826,6 +824,7 @@ message TEvVSyncFullResult {
     optional bytes Data = 5;
     optional NKikimrBlobStorage.TVDiskID VDiskID = 6;
     optional uint64 Cookie = 7;
+    optional uint32 StatusFlags = 8;
 
     /////////////////////////////////////////////////////////////////////////////////
     // Fields [11, 12, 13, 14] are used in legacy FullSync protocol.
@@ -1791,6 +1790,7 @@ message TEvControllerDDiskInfoListTabletsResult {
 message TEvControllerDDiskInfoGetTablet {
     optional uint64 TabletId = 1;
     optional uint64 KnownRevision = 2;
+    optional bool IncludeHealth = 3; // enrich in CMS; BSC only supplies layout
 }
 
 message TEvControllerDDiskInfoGetTabletResult {
@@ -1806,6 +1806,9 @@ message TEvControllerDDiskInfoGetTabletResult {
     optional uint64 TabletId = 3;
     optional uint64 Revision = 4;
     repeated TDirectBlockGroup Groups = 5;
+    // Allocated slots referenced by either role, keyed by node, PDisk, and slot.
+    // Included with health so a consumer can display the layout from one snapshot.
+    repeated NKikimrWhiteboard.TDDiskStateInfo Slots = 6;
 }
 
 message TEvControllerDDiskInfoTabletRevisionChanged {

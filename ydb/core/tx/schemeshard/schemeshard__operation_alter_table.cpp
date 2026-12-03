@@ -34,6 +34,14 @@ bool CheckFreezeStateAlreadySet(const TTableInfo::TPtr table, const NKikimrSchem
     return false;
 }
 
+// An alter that only changes the replication config of a table does not touch its layout.
+bool IsReplicationConfigOnlyAlter(const NKikimrSchemeOp::TTableDescription& alter) {
+    auto rest = alter;
+    rest.ClearPathId();
+    rest.ClearReplicationConfig();
+    return rest.ByteSizeLong() == 0;
+}
+
 template <typename TMessage>
 bool CheckAllowedFields(const TMessage& message, THashSet<TString>&& allowedFields) {
     std::vector<const google::protobuf::FieldDescriptor*> fields;
@@ -328,12 +336,14 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     const TSchemeLimits& limits = subDomain.GetSchemeLimits();
     const TTableInfo::TCreateAlterDataFeatureFlags featureFlags = {
         .EnableTablePgTypes = AppData()->FeatureFlags.GetEnableTablePgTypes(),
+        .DisablePgCompatibility = AppData()->FeatureFlags.GetDisablePgCompatibility(),
         .EnableTableDatetime64 = AppData()->FeatureFlags.GetEnableTableDatetime64(),
         .EnableParameterizedDecimal = AppData()->FeatureFlags.GetEnableParameterizedDecimal(),
         .EnableDetailedMetrics = AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics(),
         .EnableColumnStatistics = AppData()->FeatureFlags.GetEnableColumnStatistics(),
         .EnableGeneratedStored = AppData()->FeatureFlags.GetEnableGeneratedStored(),
         .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
+        .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
     };
 
 
@@ -717,7 +727,12 @@ public:
             const bool isInternalShadowDataRepair = Transaction.GetInternal()
                 && Transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpRepairIndexShadowData
                 && AllowShadowData;
-            if (!context.IsAllowedPrivateTables && !isInternalShadowDataRepair) {
+            // A replication config change keeps the impl table layout intact, so an internal
+            // operation may apply it to an index impl table directly (a consistent operation uses
+            // one index version for all its impl tables, see CreateConsistentAlterTable).
+            if (!context.IsAllowedPrivateTables && !isInternalShadowDataRepair &&
+                !(Transaction.GetInternal() && IsReplicationConfigOnlyAlter(alter)))
+            {
                 checks.IsCommonSensePath(); //forbid alter impl index tables outside consistent operation
             }
 
@@ -837,6 +852,7 @@ public:
         bool hasLegacyReplicationStream = false;
         bool hasSchemaReplicationStream = false;
         bool hasSchemaCdcStream = false;
+        bool hasKeyRangeCdcStream = false;
         if (path.Base()->GetAliveChildren()) {
             for (const auto& [_, childPathId] : path.Base()->GetChildren()) {
                 Y_ABORT_UNLESS(context.SS->PathsById.contains(childPathId));
@@ -849,6 +865,7 @@ public:
                 Y_ABORT_UNLESS(context.SS->CdcStreams.contains(childPathId));
                 const auto& stream = context.SS->CdcStreams.at(childPathId);
                 hasSchemaCdcStream |= stream->SchemaChanges;
+                hasKeyRangeCdcStream |= stream->PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange;
 
                 if (!childPath->AsyncReplication.IsDefined()) {
                     continue;
@@ -872,6 +889,12 @@ public:
         }
 
         Y_ABORT_UNLESS(alterData->AlterVersion == table->AlterVersion + 1);
+
+        if (hasKeyRangeCdcStream && alterData->KeyColumnIds.size() > table->KeyColumnIds.size()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "Key columns cannot be added to a table with a key range CDC stream");
+            return result;
+        }
 
         if (hasSchemaCdcStream) {
             for (const auto& family : alterData->PartitionConfigFull().GetColumnFamilies()) {
@@ -898,6 +921,11 @@ public:
                     result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot drop columns of replicated table");
                     return result;
                 }
+            }
+            if (AnyOf(alter.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); })) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Cannot set an expression default on replicated table");
+                return result;
             }
         }
 
@@ -1459,18 +1487,32 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
 
     // Reject overlapping impl-table ALTERs before proposing the index part:
     // it creates the next index version before the table part checks its path.
+    // An internal operation may alter all impl tables of one index at once (e.g. the replication
+    // import marks them as imported in one transaction): the first alter creates the new index
+    // version and the others share it, so the index is legitimately under operation here.
+    const bool indexAlteredByThisOperation = tx.GetInternal()
+        && parent.Base()->LastTxId == id.GetTxId();
     for (const auto& alterPath : {parent, path}) {
-        const auto checks = alterPath.Check();
+        auto checks = alterPath.Check();
         checks.NotUnderDomainUpgrade().IsAtLocalSchemeShard().IsResolved()
-            .NotDeleted().NotUnderDeleting().NotUnderOperation();
+            .NotDeleted().NotUnderDeleting();
+        if (!(indexAlteredByThisOperation && alterPath.Base()->PathId == parent.Base()->PathId)) {
+            checks.NotUnderOperation();
+        }
         if (!checks) {
             return {CreateReject(id, checks.GetStatus(), checks.GetError())};
         }
     }
-    if (context.SS->Indexes.at(parent.Base()->PathId)->AlterData
+    if ((!indexAlteredByThisOperation && context.SS->Indexes.at(parent.Base()->PathId)->AlterData)
         || context.SS->Tables.at(path.Base()->PathId)->AlterData)
     {
         return {CreateReject(id, NKikimrScheme::StatusMultipleModifications, "There's another index table Alter in flight")};
+    }
+
+    // The new index version was already created by the first impl table alter of this operation,
+    // so this one only changes its own table.
+    if (indexAlteredByThisOperation) {
+        return {CreateAlterTable(id, tx)};
     }
 
     TVector<ISubOperation::TPtr> result;

@@ -9,6 +9,17 @@
 
 namespace NKikimr::NReplication::NController {
 
+namespace {
+
+void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorkerId>& parents) {
+    using Schema = TControllerSchema;
+    for (const auto& parent : parents) {
+        db.Table<Schema::CompletedSplitMergeWorkers>().Key(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()).Delete();
+    }
+}
+
+}
+
 class TController::TTxInit: public TTxBase {
     template <typename TRowset>
     class TSysParamLoader: public ISysParamLoader {
@@ -101,6 +112,7 @@ class TController::TTxInit: public TTxBase {
             const auto srcPath = rowset.GetValue<Schema::Targets::SrcPath>();
             const auto dstPath = rowset.GetValue<Schema::Targets::DstPath>();
             const auto dstState = rowset.GetValue<Schema::Targets::DstState>();
+            const auto srcIsImpl = rowset.GetValue<Schema::Targets::SrcIsImpl>();
             const auto issue = rowset.GetValue<Schema::Targets::Issue>();
             const auto workerSetComplete =
                 rowset.GetValueOrDefault<Schema::Targets::WorkerSetComplete>(false);
@@ -118,7 +130,7 @@ class TController::TTxInit: public TTxBase {
                 config = std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath);
                 break;
             case TReplication::ETargetKind::IndexTable:
-                config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(srcPath, dstPath);
+                config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(srcPath, dstPath, srcIsImpl);
                 break;
             case TReplication::ETargetKind::Transfer:
                 config = std::make_shared<TTargetTransfer::TTransferConfig>(srcPath, dstPath, replication->GetConfig());
@@ -210,14 +222,19 @@ class TController::TTxInit: public TTxBase {
             return false;
         }
 
+        TAssignedTxIds assignedTxIds;
         while (!rowset.EndOfSet()) {
             const auto txId = rowset.GetValue<Schema::TxIds::WriteTxId>();
             const auto version = TRowVersion(
                 rowset.GetValue<Schema::TxIds::VersionStep>(),
                 rowset.GetValue<Schema::TxIds::VersionTxId>()
             );
+            const auto from = TRowVersion(
+                rowset.GetValueOrDefault<Schema::TxIds::FromVersionStep>(version.Step),
+                rowset.GetValueOrDefault<Schema::TxIds::FromVersionTxId>(version.TxId)
+            );
 
-            auto res = Self->AssignedTxIds.emplace(version, txId);
+            auto res = assignedTxIds.emplace(TWriteTxRange{.From = from, .To = version}, txId);
             Y_VERIFY_S(res.second, "Duplicate version: " << version);
 
             if (!rowset.Next()) {
@@ -225,6 +242,7 @@ class TController::TTxInit: public TTxBase {
             }
         }
 
+        Self->GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, Self->AllocatedTxIds, std::move(assignedTxIds));
         return true;
     }
 
@@ -272,6 +290,25 @@ class TController::TTxInit: public TTxBase {
                 Self->WorkersByHeartbeat[version].insert(id);
             }
 
+            if (!rowset.Next()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool LoadCompletedSplitMergeWorkers(NIceDb::TNiceDb& db) {
+        auto rowset = db.Table<Schema::CompletedSplitMergeWorkers>().Select();
+        if (!rowset.IsReady()) {
+            return false;
+        }
+
+        while (!rowset.EndOfSet()) {
+            Self->SplitMergeTransitions.CompleteTransition(TWorkerId(
+                rowset.GetValue<Schema::CompletedSplitMergeWorkers::ReplicationId>(),
+                rowset.GetValue<Schema::CompletedSplitMergeWorkers::TargetId>(),
+                rowset.GetValue<Schema::CompletedSplitMergeWorkers::WorkerId>()));
             if (!rowset.Next()) {
                 return false;
             }
@@ -336,6 +373,18 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
+    bool ForgetTransitionsOfLoadedWorkers(NIceDb::TNiceDb& db) {
+        TVector<TWorkerId> parents;
+        for (const auto& [id, _] : Self->Workers) {
+            if (Self->SplitMergeTransitions.IsTransitionCompleted(id)) {
+                parents.push_back(id);
+            }
+        }
+        Self->SplitMergeTransitions.ForgetTransitions(parents);
+        DeleteCompletedSplitMergeWorkers(db, parents);
+        return true;
+    }
+
     inline bool Load(NIceDb::TNiceDb& db) {
         Self->Reset();
         return LoadSysParams(db)
@@ -344,9 +393,11 @@ class TController::TTxInit: public TTxBase {
             && LoadSrcStreams(db)
             && LoadTxIds(db)
             && LoadWorkers(db)
+            && LoadCompletedSplitMergeWorkers(db)
             && LoadSchemaBarrierWorkers(db)
             && LoadIndexBuildWorkers(db)
-            && LoadProcessedSourceOffsets(db);
+            && LoadProcessedSourceOffsets(db)
+            && ForgetTransitionsOfLoadedWorkers(db);
     }
 
     inline bool Load(NTable::TDatabase& toughDb) {

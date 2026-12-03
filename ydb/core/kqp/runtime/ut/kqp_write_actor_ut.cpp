@@ -1,10 +1,13 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/runtime/kqp_lock_logging.h>
 #include <ydb/core/kqp/runtime/kqp_write_actor.h>
 #include <ydb/core/kqp/runtime/kqp_write_actor_settings.h>
 #include <ydb/core/kqp/runtime/kqp_write_table.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
+#include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/data_events/payload_helper.h>
@@ -440,6 +443,19 @@ private:
 };
 
 } // namespace
+
+Y_UNIT_TEST_SUITE(KqpLockLogging) {
+    Y_UNIT_TEST(PreservesTextAndOrder) {
+        NKikimrDataEvents::TEvWriteResult result;
+        UNIT_ASSERT(FormatLocksForLog(result.GetTxLocks()).empty());
+
+        result.AddTxLocks()->SetLockId(42);
+        result.AddTxLocks()->SetLockId(7);
+        UNIT_ASSERT_VALUES_EQUAL(
+            FormatLocksForLog(result.GetTxLocks()),
+            result.GetTxLocks(0).ShortDebugString() + result.GetTxLocks(1).ShortDebugString());
+    }
+}
 
 Y_UNIT_TEST_SUITE(KqpDirectWriteActor) {
     // These event-driven scenarios reproduce the stable-version failures.

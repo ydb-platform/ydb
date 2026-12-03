@@ -205,6 +205,7 @@ class TDataShard::TTxCdcStreamScanProgress
     THolder<TDataShard::TEvPrivate::TEvCdcStreamScanContinue> Response;
     TVector<IDataShardChangeCollector::TChange> ChangeRecords;
     bool Reschedule = false;
+    bool KeyedOperation = false;
 
     static TVector<TUpdateOp> MakeUpdates(TArrayRef<const TCell> cells, TArrayRef<const TTag> tags, TUserTable::TCPtr table) {
         TVector<TUpdateOp> updates(Reserve(cells.size()));
@@ -243,6 +244,7 @@ public:
     }
 
     TTxType GetTxType() const override { return TXTYPE_CDC_STREAM_SCAN_PROGRESS; }
+    bool IsKeyedOperation() const override { return KeyedOperation; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         auto& ev = *Request->Get();
@@ -324,27 +326,27 @@ public:
             NKikimrChangeExchange::TDataChange body;
             switch (it->second.Mode) {
                 case NKikimrSchemeOp::ECdcStreamModeKeysOnly:
-                    Serialize(body, ERowOp::Upsert, key, keyTags, {});
+                    SerializeUpdates(body, ERowOp::Upsert, key, keyTags, {});
                     break;
                 case NKikimrSchemeOp::ECdcStreamModeUpdate:
-                    Serialize(body, ERowOp::Upsert, key, keyTags, MakeUpdates(v.GetCells(), valueTags, table));
+                    SerializeUpdates(body, ERowOp::Upsert, key, keyTags, MakeUpdates(v.GetCells(), valueTags, table));
                     break;
                 case NKikimrSchemeOp::ECdcStreamModeRestoreIncrBackup:
                     if (auto updates = NIncrRestoreHelpers::MakeRestoreUpdates(v.GetCells(), valueTags, table->Columns); updates) {
-                        Serialize(body, ERowOp::Upsert, key, keyTags, *updates);
+                        SerializeUpdates(body, ERowOp::Upsert, key, keyTags, *updates);
                     } else {
-                        Serialize(body, ERowOp::Erase, key, keyTags, {});
+                        SerializeUpdates(body, ERowOp::Erase, key, keyTags, {});
                     }
                     break;
                 case NKikimrSchemeOp::ECdcStreamModeNewImage:
                 case NKikimrSchemeOp::ECdcStreamModeNewAndOldImages: {
                     const auto newImage = MakeRow(v.GetCells());
-                    Serialize(body, ERowOp::Upsert, key, keyTags, nullptr, &newImage, valueTags);
+                    SerializeImages(body, ERowOp::Upsert, key, keyTags, nullptr, &newImage, valueTags);
                     break;
                 }
                 case NKikimrSchemeOp::ECdcStreamModeOldImage: {
                     const auto oldImage = MakeRow(v.GetCells());
-                    Serialize(body, ERowOp::Upsert, key, keyTags, &oldImage, nullptr, valueTags);
+                    SerializeImages(body, ERowOp::Upsert, key, keyTags, &oldImage, nullptr, valueTags);
                     break;
                 }
                 default:
@@ -392,6 +394,7 @@ public:
             info->LastKey = key;
             info->Stats = ev.Stats;
             Self->CdcStreamScanManager.PersistProgress(db, tablePathId, streamPathId, *info);
+            KeyedOperation = true;
         }
 
         Response = MakeHolder<TDataShard::TEvPrivate::TEvCdcStreamScanContinue>();
@@ -573,6 +576,7 @@ public:
     }
 
     TTxType GetTxType() const override { return TXTYPE_CDC_STREAM_SCAN_RUN; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext&, const TActorContext& ctx) override {
         const auto& record = Request->Get()->Record;
@@ -669,7 +673,7 @@ public:
         if (it->second.Mode != NKikimrSchemeOp::ECdcStreamModeKeysOnly) {
             valueTags.reserve(table->Columns.size() - 1);
             for (const auto& [tag, column] : table->Columns) {
-                if (!column.IsKey) {
+                if (!column.IsKey && !column.IsBuildInProgress) {
                     valueTags.push_back(tag);
                 }
             }

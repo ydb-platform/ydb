@@ -14,7 +14,10 @@
 
 #define YDB_LOG_THIS_FILE_COMPONENT Service
 
-#define PQ_ENSURE(condition) AFL_ENSURE(condition)("tablet_id", TabletId)("partition_id", Partition)
+#define PQ_ENSURE(condition, ...) YDB_LOG_ENSURE(condition, \
+    {"tabletId", TabletId},                                 \
+    {"partitionId", Partition},                             \
+    __VA_ARGS__)
 
 using namespace NPersQueue;
 
@@ -167,7 +170,8 @@ bool AppendToWriteRequest(
     NKikimrClient::TPersQueuePartitionRequest& request,
     TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage& message,
     bool& incorrectRequest,
-    ui64& nextOffset
+    ui64& nextOffset,
+    bool mirrorProducerId
 ) {
     if (!request.HasCmdWriteOffset()) {
         if (request.CmdWriteSize() > 0) {
@@ -183,14 +187,16 @@ bool AppendToWriteRequest(
 
     auto write = request.AddCmdWrite();
     write->SetData(GetSerializedData(message));
-    TString producerId{message.GetProducerId()};
-    for (const auto& item : message.GetMeta()->Fields) {
-        if (item.first == "_encoded_producer_id") {
-            producerId = Base64Decode(item.second);
-            break;
+    if (mirrorProducerId) {
+        TString producerId{message.GetProducerId()};
+        for (const auto& item : message.GetMeta()->Fields) {
+            if (item.first == "_encoded_producer_id") {
+                producerId = Base64Decode(item.second);
+                break;
+            }
         }
+        write->SetSourceId(NSourceIdEncoding::EncodeSimple(producerId));
     }
-    write->SetSourceId(NSourceIdEncoding::EncodeSimple(producerId));
     write->SetSeqNo(message.GetSeqNo());
     write->SetCreateTimeMS(message.GetCreateTime().MilliSeconds());
     // SyncWriteTime removed; mirrored topics always preserve source write time
@@ -258,16 +264,18 @@ void TMirrorer::ProcessWriteResponse(
     const TActorContext& ctx,
     const NKikimrClient::TPersQueuePartitionResponse& response
 ) {
-    PQ_ENSURE(response.CmdWriteResultSize() == WriteInFlight.size())
-        ("CmdWriteResultSize", response.CmdWriteResultSize())("expected", WriteInFlight.size())
-        ("First expected offset", (WriteInFlight.empty() ? -1 : WriteInFlight.front().GetOffset()))
-        ("response", response);
+    PQ_ENSURE(response.CmdWriteResultSize() == WriteInFlight.size(),
+        {"cmdWriteResultSize", response.CmdWriteResultSize()},
+        {"expected", WriteInFlight.size()},
+        {"firstExpectedOffset", (WriteInFlight.empty() ? -1 : WriteInFlight.front().GetOffset())},
+        {"response", response});
 
     NYdb::NTopic::TDeferredCommit deferredCommit;
 
     for (auto& result : response.GetCmdWriteResult()) {
         if (result.GetAlreadyWritten()) {
-            PQ_ENSURE(!WasSuccessfulRecording)("got write result 'already written', but we have successful recording before", result);
+            PQ_ENSURE(!WasSuccessfulRecording,
+                {"got write result 'already written', but we have successful recording before", result});
             ProcessError(ctx, TStringBuilder() << "got write result 'already written': " << result);
         } else {
             WasSuccessfulRecording = true;
@@ -279,7 +287,9 @@ void TMirrorer::ProcessWriteResponse(
         }
         ui64 offset = writtenMessageInfo.GetOffset();
         PQ_ENSURE((ui64)result.GetOffset() == offset);
-        PQ_ENSURE(EndOffset <= offset)("EndOffset", EndOffset)("offset", offset);
+        PQ_ENSURE(EndOffset <= offset,
+            {"endOffset", EndOffset},
+            {"offset", offset});
         const ui64 logicalMessageCount = GetLogicalMessageCount(writtenMessageInfo);
         EndOffset = offset + logicalMessageCount;
         BytesInFlight -= writtenMessageInfo.GetData().size();
@@ -452,6 +462,16 @@ void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, co
         LOG_N("Changing config");
 
         StartInit(ctx);
+    } else if (!ev->Get()->ConsumersToResendOffsets.empty()) {
+        for (const auto& consumer : ev->Get()->ConsumersToResendOffsets) {
+            auto it = ReplicatedOffsetsByConsumers.find(consumer);
+            if (it != ReplicatedOffsetsByConsumers.end()) {
+                // A queued upstream update is newer than the last value sent to the partition.
+                OffsetsByConsumers.try_emplace(consumer, it->second);
+                ReplicatedOffsetsByConsumers.erase(it);
+            }
+        }
+        TryToSendReplicationData(ctx);
     }
 }
 
@@ -476,7 +496,7 @@ void TMirrorer::TryToWrite(const TActorContext& ctx) {
 
     bool incorrectRequest = false;
     ui64 nextOffset = 0;
-    while (!Queue.empty() && AppendToWriteRequest(*req, Queue.front(), incorrectRequest, nextOffset)) {
+    while (!Queue.empty() && AppendToWriteRequest(*req, Queue.front(), incorrectRequest, nextOffset, Config.GetMirrorProducerId())) {
         WriteInFlight.emplace_back(std::move(Queue.front()));
         Queue.pop_front();
     }
@@ -534,7 +554,7 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         if (ReplicatedOffsetsByConsumers.contains(consumer) && ReplicatedOffsetsByConsumers[consumer] == offsetToSend) {
             continue;
         }
-        
+
         offsetsByConsumersToSend[consumer] = offsetToSend;
     }
 
@@ -770,9 +790,7 @@ void TMirrorer::TryUpdateWriteTimetsamp(const TActorContext &ctx) {
     ctx.Send(TabletActorId, request.Release());
 }
 
-void TMirrorer::AddMessagesToQueue(
-    std::vector<TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage>&& messages
-) {
+void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage>&& messages) {
     for (auto& msg : messages) {
         ui64 offset = msg.GetOffset();
         if (NYdb::NTopic::IsReplicationServiceMessage(offset, msg.GetMessageMeta()->Fields)) {
@@ -782,8 +800,7 @@ void TMirrorer::AddMessagesToQueue(
                 LOG_D("Received replication data", {"replicationData", replicationData.DebugString()});
 
                 for (const auto& [consumer, offset] : replicationData.GetOffsetsByConsumers()) {
-                    auto& pendingOffset = OffsetsByConsumers[consumer];
-                    pendingOffset = Max(pendingOffset, offset);
+                    OffsetsByConsumers[consumer] = offset;
                 }
             } else {
                 LOG_E("Failed to parse replication service message", {"payloadSize", msg.GetData().size()});

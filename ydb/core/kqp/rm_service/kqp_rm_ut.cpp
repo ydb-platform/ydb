@@ -172,7 +172,7 @@ NKikimrConfig::TTableServiceConfig::TResourceManager MakeArenaConfig(ui64 execut
 
 NScheduler::TComputeSchedulerPtr MakeComputeScheduler() {
     auto scheduler = std::make_shared<NScheduler::TComputeScheduler>(
-        MakeIntrusive<TKqpCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()),
+        MakeIntrusive<::NMonitoring::TDynamicCounters>(),
         NScheduler::TOptions{
             .DelayParams = NScheduler::TDelayParams{
                 .MaxDelay = TDuration::MicroSeconds(3'000'000),
@@ -181,9 +181,9 @@ NScheduler::TComputeSchedulerPtr MakeComputeScheduler() {
                 .MaxRandomDelay = TDuration::MicroSeconds(100),
             },
         });
-    scheduler->SetTotalCpuLimit(12);
-    scheduler->SetTotalMemoryLimit(QUERY_MEMORY_LIMIT);
-    scheduler->AddOrUpdatePool(DATABASE_ID, POOL_ID, {.MemoryLimit = POOL_MEMORY_LIMIT});
+    auto configuration = std::make_unique<NScheduler::NHdrf::NStatic::TRoot>(12, QUERY_MEMORY_LIMIT);
+    configuration->GetOrCreateDatabase(DATABASE_ID).GetOrCreatePool(POOL_ID).MemoryLimit = POOL_MEMORY_LIMIT;
+    scheduler->UpdateConfiguration(std::move(configuration));
     return scheduler;
 }
 
@@ -466,6 +466,7 @@ public:
         UNIT_TEST(ManyTasks);
         UNIT_TEST(NotEnoughMemory);
         UNIT_TEST(NotEnoughExecutionUnits);
+        UNIT_TEST(ExecutionUnitsAfterLimitReduction);
         UNIT_TEST(ResourceBrokerNotEnoughResources);
         UNIT_TEST(SingleSnapshotByExchanger);
         UNIT_TEST(Reduce);
@@ -544,6 +545,7 @@ public:
     void ManyTasks();
     void NotEnoughMemory();
     void NotEnoughExecutionUnits();
+    void ExecutionUnitsAfterLimitReduction();
     void ResourceBrokerNotEnoughResources();
     void Snapshot();
     void SingleSnapshotByExchanger();
@@ -749,6 +751,27 @@ void KqpRm::NotEnoughExecutionUnits() {
 
     AssertResourceManagerStats(rm, 1000, 100);
     AssertResourceBrokerSensors(0, 0, 0, 0, 0);
+}
+
+void KqpRm::ExecutionUnitsAfterLimitReduction() {
+    StartRms();
+    NKikimr::TActorSystemStub stub;
+
+    auto rm = GetKqpResourceManager(ResourceManagers.front().NodeId());
+    auto tx = MakeTx(1, rm);
+    const NRm::TKqpResourcesRequest request{.ExecutionUnits = 1};
+    UNIT_ASSERT(rm->AllocateResources(*tx, 1, request));
+    UNIT_ASSERT(rm->AllocateResources(*tx, 2, request));
+
+    auto config = MakeKqpResourceManagerConfig();
+    config.SetComputeActorsCount(1);
+    Reconfigure(config);
+
+    UNIT_ASSERT_VALUES_EQUAL(rm->GetLocalResources().ExecutionUnits, 0u);
+    rm->FreeResources(*tx, 1, request);
+    UNIT_ASSERT_VALUES_EQUAL(rm->GetLocalResources().ExecutionUnits, 0u);
+    rm->FreeResources(*tx, 2, request);
+    UNIT_ASSERT_VALUES_EQUAL(rm->GetLocalResources().ExecutionUnits, 1u);
 }
 
 void KqpRm::ResourceBrokerNotEnoughResources() {
@@ -3465,7 +3488,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
 
     auto rm = GetKqpResourceManager(ResourceManagers.front().NodeId());
     auto scheduler = MakeComputeScheduler();
-    auto schedulerQuery = scheduler->AddOrUpdateQuery(DATABASE_ID, POOL_ID, 1, {});
+    auto schedulerQuery = scheduler->AddOrUpdateQuery(DATABASE_ID, POOL_ID, 1);
     scheduler->UpdateFairShare();
     UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->GetSnapshot()->MemoryFairShare, POOL_MEMORY_LIMIT);
 

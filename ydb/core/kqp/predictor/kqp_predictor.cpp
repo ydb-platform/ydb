@@ -185,18 +185,31 @@ ui32 TStagePredictor::GetPossibleMaxLimitThreads() {
     return usableThreads;
 }
 
-ui32 TStagePredictor::CalcTasksOptimalCount(const ui32 availableThreadsCount, const std::optional<ui32> previousStageTasksCount) const {
-    ui32 result = 0;
+ui32 TStagePredictor::CalcTasksOptimalCount(const ui32 availableThreadsCount, const ui32 nodesCount, const std::optional<ui32> previousStageTasksCount) const {
+    Y_ENSURE(nodesCount > 0);
+
+    std::optional<ui32> previousTasksPerNode;
+    if (previousStageTasksCount) {
+        previousTasksPerNode = *previousStageTasksCount / nodesCount;
+    }
+
+    ui32 tasksPerNode = 0;
     if (!LevelDataPrediction || *LevelDataPrediction == 0) {
         YDB_LOG_ERROR("Level difficulty not defined for correct calculation");
-        result = availableThreadsCount;
+        tasksPerNode = availableThreadsCount;
     } else {
-        result = (availableThreadsCount - previousStageTasksCount.value_or(0) * 0.25) * (InputDataPrediction / *LevelDataPrediction);
+        tasksPerNode = (availableThreadsCount - previousTasksPerNode.value_or(0) * 0.25) * (InputDataPrediction / *LevelDataPrediction);
     }
+    if (previousTasksPerNode) {
+        tasksPerNode = std::min<ui32>(tasksPerNode, *previousTasksPerNode);
+    }
+
+    ui32 result = std::max<ui32>(1, tasksPerNode) * nodesCount;
     if (previousStageTasksCount) {
-        result = std::min<ui32>(result, *previousStageTasksCount);
+        // With fewer previous tasks than nodes the per-node share is zero, but it's no reason to take every node.
+        result = std::min<ui32>(result, std::max<ui32>(1, *previousStageTasksCount));
     }
-    return std::max<ui32>(1, result);
+    return result;
 }
 
 bool TStagePredictor::NeedLLVM() const {

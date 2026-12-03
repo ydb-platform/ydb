@@ -37,21 +37,14 @@ eviction_time = valueof(ttl_column) + evict_after_seconds
 
 ## Ограничения {#restrictions}
 
-* TTL-колонка должна быть одного из следующих типов:
+Для TTL-колонки можно использовать следующие встроенные типы {{ ydb-short-name }}.
 
-  * `Date`;
-  * `Datetime`;
-  * `Timestamp`;
-  * `Uint32`;
-  * `Uint64`;
-  * `DyNumber`.
+| Типы TTL-колонки | Строковые таблицы | Колоночные таблицы |
+| --- | --- | --- |
+| `Date`, `Datetime`, `Timestamp`, `Uint32`, `Uint64` | Да | Да |
+| `Date32`, `Datetime64`, `Timestamp64`, `DyNumber` | Да | Только при включённом [флаге `enable_column_shard_extended_ttl_types`](../../reference/configuration/feature_flags.md#check-availability) (по умолчанию выключен) |
 
-* Значение TTL-колонки с числовым типом (`Uint32`, `Uint64`, `DyNumber`) интерпретируется как величина от [Unix-эпохи](https://ru.wikipedia.org/wiki/Unix-время). Поддерживаемые единицы измерения (задаются в настройках TTL):
-
-  * секунды;
-  * миллисекунды;
-  * микросекунды;
-  * наносекунды.
+Для числовой TTL-колонки (`Uint32`, `Uint64` или `DyNumber`) укажите единицу измерения в настройках TTL. Значение колонки задаёт число секунд, миллисекунд, микросекунд или наносекунд с начала [эпохи Unix](https://ru.wikipedia.org/wiki/Unix-время). Для типов даты и времени единицу измерения не указывают.
 
 * Нельзя указать несколько TTL-колонок.
 * Нельзя удалить TTL-колонку. Если это все же требуется, сначала нужно [выключить TTL](../../yql/reference/recipes/ttl.md#disable) на таблице.

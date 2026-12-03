@@ -37,21 +37,14 @@ The *BRO* has the following properties:
 
 ## Limitations {#restrictions}
 
-* The TTL column must be of one of the following types:
+The following native {{ ydb-short-name }} types can be used for a TTL column.
 
-  * `Date`.
-  * `Datetime`.
-  * `Timestamp`.
-  * `Uint32`.
-  * `Uint64`.
-  * `DyNumber`.
+| TTL column types | Row tables | Column tables |
+| --- | --- | --- |
+| `Date`, `Datetime`, `Timestamp`, `Uint32`, `Uint64` | Yes | Yes |
+| `Date32`, `Datetime64`, `Timestamp64`, `DyNumber` | Yes | Only when the [`enable_column_shard_extended_ttl_types` flag](../../reference/configuration/feature_flags.md#check-availability) is enabled (off by default) |
 
-* The value in the TTL column with a numeric type (`Uint32`, `Uint64`, or `DyNumber`) is interpreted as a [Unix time](https://en.wikipedia.org/wiki/Unix_time) value. The following units are supported (set in the TTL settings):
-
-  * Seconds.
-  * Milliseconds.
-  * Microseconds.
-  * Nanoseconds.
+For numeric TTL columns (`Uint32`, `Uint64`, or `DyNumber`), specify the unit in the TTL settings. The value is the number of seconds, milliseconds, microseconds, or nanoseconds since the [Unix epoch](https://en.wikipedia.org/wiki/Unix_time). For date and time types, omit the unit.
 
 * You can't specify multiple TTL columns.
 * You can't delete the TTL column. However, if this is required, you should first [disable TTL](../../yql/reference/recipes/ttl.md#disable) for the table.

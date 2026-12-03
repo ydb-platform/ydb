@@ -56,13 +56,13 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag
-            << " TMemoryLoadTestActor Bootstrap called");
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TMemoryLoadTestActor Bootstrap called",
+            {"tag", Tag});
 
         Become(&TMemoryLoadTestActor::StateFunc);
 
-        LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag
-            << " Schedule PoisonPill");
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Schedule PoisonPill",
+            {"tag", Tag});
 
         ctx.Schedule(Duration, new TEvents::TEvPoisonPill);
         ctx.Schedule(Interval, new TEvAllocateBlock);
@@ -72,8 +72,8 @@ public:
 
     void HandlePoisonPill(const TActorContext& ctx) {
         EarlyStop = (TAppData::TimeProvider->Now() - TestStartTime).Seconds() < DurationSeconds;
-        LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag
-            << " Handle PoisonPill");
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Handle PoisonPill",
+            {"tag", Tag});
 
         TIntrusivePtr<TEvLoad::TLoadReport> report = nullptr;
         if (!EarlyStop) {
@@ -97,8 +97,8 @@ public:
         }
         AllocatedSize += size;
 
-        LOG_DEBUG_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag
-            << " Handle AllocateBlock");
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Handle AllocateBlock",
+            {"tag", Tag});
 
         ctx.Schedule(Interval, new TEvAllocateBlock);
     }

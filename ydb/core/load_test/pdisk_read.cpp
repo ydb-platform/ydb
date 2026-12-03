@@ -218,7 +218,8 @@ public:
             TStringStream str;
             str << "yard init failed, Status# " << NKikimrProto::EReplyStatus_Name(msg->Status);
             ErrorReason = str.Str();
-            LOG_INFO(ctx, NKikimrServices::BS_LOAD_TEST, "%s", str.Str().c_str());
+            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Yard init failed",
+                {"status", NKikimrProto::EReplyStatus_Name(msg->Status)});
             SendRequest(ctx, std::make_unique<TEvents::TEvPoisonPill>());
             return;
         }
@@ -281,7 +282,8 @@ public:
             str << "Chunk writing failed, loader going to die, Status# "
                 << NKikimrProto::EReplyStatus_Name(msg->Status);
             ErrorReason = str.Str();
-            LOG_INFO(ctx, NKikimrServices::BS_LOAD_TEST, "%s", str.Str().c_str());
+            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Chunk writing failed, loader going to die",
+                {"status", NKikimrProto::EReplyStatus_Name(msg->Status)});
             SendRequest(ctx, std::make_unique<TEvents::TEvPoisonPill>());
         }
         if (ChunkWrite_OK == Chunks.size()) {

@@ -99,8 +99,8 @@ namespace NKikimr {
             }
 
             void Bootstrap(const TActorContext& ctx) {
-                LOG_INFO(ctx, NKikimrServices::BS_LOAD_TEST, "Load actor starter, erasure# %s",
-                        GType.ToString().data());
+                YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Load actor starter",
+                    {"erasure", GType});
                 Become(&TVDiskLoadActor::StateFunc);
                 StartTime = TAppData::TimeProvider->Now();
                 ctx.Schedule(TDuration::Seconds(DurationSeconds), new TEvents::TEvPoisonPill);

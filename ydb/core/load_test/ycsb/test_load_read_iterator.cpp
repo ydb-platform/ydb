@@ -75,8 +75,9 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        LOG_NOTICE_S(ctx, NKikimrServices::DS_LOAD_TEST, "TReadIteratorPoints# " << Id
-            << " Bootstrap called, will read keys# " << Points.size());
+        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Bootstrap called, will read",
+            {"TReadIteratorPoints", Id},
+            {"keys", Points.size()});
 
         Become(&TReadIteratorPoints::StateFunc);
 
@@ -88,12 +89,14 @@ public:
 private:
     void Connect(const TActorContext &ctx) {
         if (ReconnectLimit != RECONNECT_LIMIT) {
-            LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "TReadIteratorPoints# " << Id
-                << " will reconnect to tablet# " << TabletId
-                << " retries left# " << (ReconnectLimit - 1));
+            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Will reconnect to retries",
+                {"TReadIteratorPoints", Id},
+                {"tablet", TabletId},
+                {"left", (ReconnectLimit - 1)});
         } else {
-            LOG_TRACE_S(ctx, NKikimrServices::DS_LOAD_TEST, "TReadIteratorPoints# " << Id
-                << " will connect to tablet# " << TabletId);
+            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Will connect",
+                {"TReadIteratorPoints", Id},
+                {"tablet", TabletId});
         }
 
         --ReconnectLimit;
@@ -108,8 +111,9 @@ private:
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr ev, const TActorContext& ctx) {
         TEvTabletPipe::TEvClientConnected *msg = ev->Get();
 
-        LOG_TRACE_S(ctx, NKikimrServices::DS_LOAD_TEST, "TReadIteratorPoints# " << Id
-            << " Handle TEvClientConnected called, Status# " << msg->Status);
+        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Handle TEvClientConnected called",
+            {"TReadIteratorPoints", Id},
+            {"status", msg->Status});
 
         if (msg->Status != NKikimrProto::OK) {
             Pipe = {};
@@ -122,8 +126,8 @@ private:
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr, const TActorContext& ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "TReadIteratorPoints# " << Id
-            << " Handle TEvClientDestroyed called");
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Handle TEvClientDestroyed called",
+            {"TReadIteratorPoints", Id});
 
         // sanity check
         if (!WasConnected) {
@@ -152,8 +156,10 @@ private:
         request->Record = BaseRequest->Record;
         AddKeyQuery(*request, currentKeyCells);
 
-        LOG_TRACE_S(ctx, NKikimrServices::DS_LOAD_TEST, "TReadIteratorPoints# " << Id
-            << " sends request# " << PointsRead << ": " << request->ToString());
+        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Sends",
+            {"TReadIteratorPoints", Id},
+            {"pointsRead", PointsRead},
+            {"request", request->ToString()});
 
         RequestTimer.Reset();
         NTabletPipe::SendData(ctx, Pipe, request.release());
@@ -165,8 +171,10 @@ private:
         const auto* msg = ev->Get();
         const auto& record = msg->Record;
 
-        LOG_TRACE_S(ctx, NKikimrServices::DS_LOAD_TEST, "TReadIteratorPoints# " << Id
-            << " received from " << ev->Sender << ": " << msg->ToString());
+        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Received",
+            {"TReadIteratorPoints", Id},
+            {"sender", ev->Sender},
+            {"msg", msg->ToString()});
 
         if (record.HasStatus() && record.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS) {
             TStringStream ss;
@@ -208,8 +216,9 @@ private:
     }
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
-        LOG_ERROR_S(ctx, NKikimrServices::DS_LOAD_TEST, "TReadIteratorPoints# " << Id
-            << ", stopped with error: " << reason);
+        YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "stopped with",
+            {"TReadIteratorPoints", Id},
+            {"error", reason});
 
         ctx.Send(Parent, new TEvDataShardLoad::TEvTestLoadFinished(0, reason));
         NTabletPipe::CloseClient(SelfId(), Pipe);
@@ -217,8 +226,8 @@ private:
     }
 
     void HandlePoison(const TActorContext& ctx) {
-        LOG_INFO_S(ctx, NKikimrServices::DS_LOAD_TEST, "TReadIteratorPoints# " << Id
-            << " tablet received PoisonPill, going to die");
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Tablet received PoisonPill, going to die",
+            {"TReadIteratorPoints", Id});
 
         // TODO: cancel iterator
         return Die(ctx);
@@ -330,8 +339,10 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        LOG_NOTICE_S(ctx, NKikimrServices::DS_LOAD_TEST, "ReadIteratorLoadScenario# " << SelfId()
-            << " with id# " << Id << " Bootstrap called: " << ConfingString);
+        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "With Bootstrap",
+            {"readIteratorLoadScenario", SelfId()},
+            {"id", Id},
+            {"called", ConfingString});
 
         Become(&TReadIteratorLoadScenario::StateFunc);
         StartTs = TInstant::Now();
@@ -390,11 +401,15 @@ private:
             AllColumnIds.push_back(column.GetId());
         }
 
-        LOG_INFO_S(ctx, NKikimrServices::DS_LOAD_TEST, "ReadIteratorLoadScenario# " << Id
-            << " will work with tablet# " << TabletId << " with ownerId# " << OwnerId
-            << " with tableId# " << TableId << " resolved for path# "
-            << Target.GetWorkingDir() << "/" << Target.GetTableName()
-            << " with columnsCount# " << AllColumnIds.size() << ", keyColumnCount# " << KeyColumnIds.size());
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Will work with with with resolved for / with",
+            {"readIteratorLoadScenario", Id},
+            {"tablet", TabletId},
+            {"ownerId", OwnerId},
+            {"tableId", TableId},
+            {"path", Target.GetWorkingDir()},
+            {"targetTableName", Target.GetTableName()},
+            {"columnsCount", AllColumnIds.size()},
+            {"keyColumnCount", KeyColumnIds.size()});
 
         if (!ChunkSizes.empty()) {
             State = EState::FullScan;
@@ -435,7 +450,8 @@ private:
         auto* actor = CreateReadIteratorScan(request.release(), TabletId, SelfId(), subId, sampleKeys);
         StartedActors.emplace_back(ctx.Register(actor));
 
-        LOG_INFO_S(ctx, NKikimrServices::DS_LOAD_TEST, "started fullscan actor# " << StartedActors.back());
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Started fullscan",
+            {"actor", StartedActors.back()});
     }
 
     void Handle(const TEvDataShardLoad::TEvTestLoadFinished::TPtr& ev, const TActorContext& ctx) {
@@ -452,9 +468,10 @@ private:
 
         switch (State) {
         case EState::FullScan: {
-            LOG_NOTICE_S(ctx, NKikimrServices::DS_LOAD_TEST, "fullscan actor# " << ev->Sender
-                << " with chunkSize# " << ChunkSizes[ChunkIndex]
-                << " finished: " << ev->Get()->ToString());
+            YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Fullscan with",
+                {"actor", ev->Sender},
+                {"chunkSize", ChunkSizes[ChunkIndex]},
+                {"finished", ev->Get()->ToString()});
             Errors += record.GetReport().GetOperationsError();
             Oks += record.GetReport().GetOperationsOK();
             Results.emplace_back(record.GetReport());
@@ -479,8 +496,9 @@ private:
             return StopWithError(ctx, TStringBuilder() << "TEvTestLoadFinished while in " << State);
         case EState::ReadHeadPoints: {
             Y_ABORT_UNLESS(Inflight == 0);
-            LOG_INFO_S(ctx, NKikimrServices::DS_LOAD_TEST, "headread with inflight# " << Inflights[InflightIndex]
-                << " finished: " << ev->Get()->ToString());
+            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Headread with",
+                {"inflight", Inflights[InflightIndex]},
+                {"finished", ev->Get()->ToString()});
             Errors += record.GetReport().GetOperationsError();
             Oks += record.GetReport().GetOperationsOK();
             Results.emplace_back(record.GetReport());
@@ -503,8 +521,9 @@ private:
     void Handle(TEvPrivate::TEvKeys::TPtr& ev, const TActorContext& ctx) {
         Keys = std::move(ev->Get()->Keys);
 
-        LOG_INFO_S(ctx, NKikimrServices::DS_LOAD_TEST, "ReadIteratorLoadScenario# " << Id
-            << " received keyCount# " << Keys.size());
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Received",
+            {"readIteratorLoadScenario", Id},
+            {"keyCount", Keys.size()});
 
         State = EState::ReadHeadPoints;
         Run(ctx);
@@ -548,16 +567,19 @@ private:
 
         StartedActors.emplace_back(ctx.Register(readActor));
 
-        LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "ReadIteratorLoadScenario# " << Id
-            << " started read actor with id# " << StartedActors.back());
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Started read actor with",
+            {"readIteratorLoadScenario", Id},
+            {"id", StartedActors.back()});
     }
 
     void Handle(TEvPrivate::TEvPointTimes::TPtr& ev, const TActorContext& ctx) {
         --Inflight;
 
         const auto& requestTimes = ev->Get()->RequestTimes;
-        LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "ReadIteratorLoadScenario# " << Id
-            << " received point times# " << requestTimes.size() << ", Inflight left# " << Inflight);
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Received point Inflight",
+            {"readIteratorLoadScenario", Id},
+            {"times", requestTimes.size()},
+            {"left", Inflight});
 
         for (auto t: requestTimes) {
             auto ms = t.MilliSeconds();
@@ -613,8 +635,10 @@ private:
         report.SetInfo(ss.Str());
         report.SetSubtestCount(Results.size());
 
-        LOG_NOTICE_S(ctx, NKikimrServices::DS_LOAD_TEST, "ReadIteratorLoadScenario# " << Id
-            << " finished in " << delta << " with report:\n" << report.GetInfo());
+        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Finished in with report:\n",
+            {"readIteratorLoadScenario", Id},
+            {"delta", delta},
+            {"reportInfo", report.GetInfo()});
 
         ctx.Send(Parent, response.release());
 
@@ -630,14 +654,15 @@ private:
     }
 
     void HandlePoison(const TActorContext& ctx) {
-        LOG_INFO_S(ctx, NKikimrServices::DS_LOAD_TEST, "ReadIteratorLoadScenario# " << Id
-            << " tablet received PoisonPill, going to die");
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Tablet received PoisonPill, going to die",
+            {"readIteratorLoadScenario", Id});
         Stop(ctx);
     }
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
-        LOG_WARN_S(ctx, NKikimrServices::DS_LOAD_TEST, "ReadIteratorLoadScenario# " << Id
-            << " stopped with error: " << reason);
+        YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Stopped with",
+            {"readIteratorLoadScenario", Id},
+            {"error", reason});
 
         ctx.Send(Parent, new TEvDataShardLoad::TEvTestLoadFinished(Id.SubTag, reason));
         Stop(ctx);

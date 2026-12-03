@@ -55,16 +55,18 @@ public:
     }
 
     void HandleWakeup(const TActorContext& ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "TInfoCollector# " << Parent
-            << " actor timeout: waiting# " << ResponsesPending << " out of actorsCount# " << Actors.size());
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Actor timeout: out of",
+            {"TInfoCollector", Parent},
+            {"waiting", ResponsesPending},
+            {"actorsCount", Actors.size()});
 
         Reply(ctx);
         Die(ctx);
     }
 
     void HandlePoison(const TActorContext& ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "TInfoCollector# " << Parent
-            << " actor received PoisonPill");
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Actor received PoisonPill",
+            {"TInfoCollector", Parent});
         Die(ctx);
     }
 

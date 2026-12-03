@@ -356,10 +356,13 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         Become(&TPDiskLogWriterLoadTestActor::StateFunc);
-        LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " Schedule PoisonPill");
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Schedule PoisonPill",
+            {"tag", Tag});
         ctx.Schedule(TDuration::MilliSeconds(MonitoringUpdateCycleMs), new TEvUpdateMonitoring);
 
-        LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " Bootstrap, Workers.size# " << Workers.size());
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Bootstrap",
+            {"tag", Tag},
+            {"workersSize", Workers.size()});
         if (IsWardenlessTest) {
             for (auto& worker : Workers) {
                 AppData(ctx)->Dcb->RegisterLocalControl(worker->MaxInFlight,
@@ -367,7 +370,8 @@ public:
             }
             InitWorker(ctx);
         } else {
-            LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " Send TEvRegisterPDiskLoadActor");
+            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Send TEvRegisterPDiskLoadActor",
+                {"tag", Tag});
             Send(MakeBlobStorageNodeWardenID(ctx.SelfID.NodeId()), new TEvRegisterPDiskLoadActor());
         }
         OwnerInitInProgress = Workers.size();
@@ -376,8 +380,9 @@ public:
     void Handle(TEvRegisterPDiskLoadActorResult::TPtr& ev, const TActorContext& ctx) {
         auto msg = ev->Get();
 
-        LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag
-                << " TEvRegisterPDiskLoadActorResult received, ownerRound# " << (ui32)msg->OwnerRound);
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TEvRegisterPDiskLoadActorResult received",
+            {"tag", Tag},
+            {"ownerRound", (ui32)msg->OwnerRound});
         for (auto& worker : Workers) {
             worker->OwnerRound = msg->OwnerRound + 1;
         }
@@ -397,15 +402,17 @@ public:
         if (msg->Status != NKikimrProto::OK) {
             TStringStream str;
             str << "TEvYardInitResult is not OK, msg.ToString()# " << msg->ToString();
-            LOG_ERROR_S(ctx, NKikimrServices::BS_LOAD_TEST, str.Str());
+            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TEvYardInitResult is not OK",
+                {"msg", msg->ToString()});
             ctx.Send(Parent, new TEvLoad::TEvLoadTestFinished(Tag, nullptr, str.Str()));
             Die(ctx);
             return;
         }
 
-        LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " TEvYardInitResult, "
-                << " Owner# " << (ui32)msg->PDiskParams->Owner
-                << " OwnerRound# " << msg->PDiskParams->OwnerRound);
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TEvYardInitResult",
+            {"tag", Tag},
+            {"owner", (ui32)msg->PDiskParams->Owner},
+            {"ownerRound", msg->PDiskParams->OwnerRound});
 
         Y_ABORT_UNLESS(InitializingWorkerIdx < Workers.size());
         auto& worker = Workers[InitializingWorkerIdx];
@@ -414,8 +421,10 @@ public:
         worker->OwnerRound = Max(worker->OwnerRound, worker->PDiskParams->OwnerRound);
         auto logRead = worker->GetLogRead();
         Y_ABORT_UNLESS(logRead);
-        LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " owner# "
-                << (ui32)worker->PDiskParams->Owner << " going to send first TEvLogRead# " << logRead->ToString());
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Going to send first",
+            {"tag", Tag},
+            {"owner", (ui32)worker->PDiskParams->Owner},
+            {"TEvLogRead", logRead->ToString()});
         SendRequest(ctx, std::move(logRead));
         ++InitializingWorkerIdx;
         InitWorker(ctx);
@@ -429,8 +438,10 @@ public:
             if (worker->PDiskParams && worker->PDiskParams->Owner == msg->Owner) {
                 if (worker->FindLastWrittenLsn(msg)) {
                     // Lsn is found
-                    LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " owner# " << (ui32)msg->Owner
-                            << " found first Lsn to write# " << worker->Lsn);
+                    YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Found first Lsn",
+                        {"tag", Tag},
+                        {"owner", (ui32)msg->Owner},
+                        {"write", worker->Lsn});
 
                     --OwnerInitInProgress;
                 } else {
@@ -447,12 +458,13 @@ public:
             ctx.Schedule(TDuration::Seconds(DurationSeconds), new TEvents::TEvPoisonPill);
             TestStartTime = TAppData::TimeProvider->Now();
             if (IsDying) {
-                LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " last TEvReadLogResult, "
-                        << " all workers is initialized, but IsDying# true, so starting death process");
+                YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Last TEvReadLogResult, all workers is initialized, but so starting death process",
+                    {"tag", Tag},
+                    {"isDying", "true,"});
                 StartDeathProcess(ctx);
             } else {
-                LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " last TEvReadLogResult, "
-                        << " all workers is initialized, start test");
+                YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Last TEvReadLogResult, all workers is initialized, start test",
+                    {"tag", Tag});
                 SendWriteRequests(ctx);
             }
         }
@@ -465,11 +477,11 @@ public:
     void HandlePoisonPill(const TActorContext& ctx) {
         IsDying = true;
         if (OwnerInitInProgress) {
-            LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " HandlePoisonPill, "
-                    << "not all workers is initialized, so wait them to end initialization");
+            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "HandlePoisonPill, not all workers is initialized, so wait them to end initialization",
+                {"tag", Tag});
         } else {
-            LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " HandlePoisonPill, "
-                    << "all workers is initialized, so starting death process");
+            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "HandlePoisonPill, all workers is initialized, so starting death process",
+                {"tag", Tag});
             StartDeathProcess(ctx);
         }
     }
@@ -490,8 +502,9 @@ public:
     void HandleEnd(TEvRegisterPDiskLoadActorResult::TPtr& ev, const TActorContext& ctx) {
         auto msg = ev->Get();
 
-        LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag
-                << " TEvRegisterPDiskLoadActorResult received, ownerRound# " << msg->OwnerRound);
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TEvRegisterPDiskLoadActorResult received",
+            {"tag", Tag},
+            {"ownerRound", msg->OwnerRound});
         for (auto& worker : Workers) {
             worker->OwnerRound = msg->OwnerRound + 1;
             worker->PoisonPill();
@@ -518,15 +531,17 @@ public:
         if (msg->Status != NKikimrProto::OK) {
             TStringStream str;
             str << "TEvYardInitResult is not OK, msg.ToString()# " << msg->ToString();
-            LOG_ERROR_S(ctx, NKikimrServices::BS_LOAD_TEST, str.Str());
+            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TEvYardInitResult is not OK",
+                {"msg", msg->ToString()});
             ctx.Send(Parent, new TEvLoad::TEvLoadTestFinished(Tag, nullptr, str.Str()));
             Die(ctx);
             return;
         }
 
-        LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " end of work, TEvYardInitResult, "
-                << " Owner# " << (ui32)msg->PDiskParams->Owner
-                << " OwnerRound# " << msg->PDiskParams->OwnerRound);
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "End of work, TEvYardInitResult",
+            {"tag", Tag},
+            {"owner", (ui32)msg->PDiskParams->Owner},
+            {"ownerRound", msg->PDiskParams->OwnerRound});
 
         for (auto& worker : Workers) {
             if (worker->PDiskParams->Owner == msg->PDiskParams->Owner) {
@@ -562,7 +577,8 @@ public:
         if (msg->Status != NKikimrProto::OK) {
             TStringStream str;
             str << "TEvHarakiriResult is not OK, msg.ToString()# " << msg->ToString();
-            LOG_ERROR_S(ctx, NKikimrServices::BS_LOAD_TEST, str.Str());
+            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TEvHarakiriResult is not OK",
+                {"msg", msg->ToString()});
             ctx.Send(Parent, new TEvLoad::TEvLoadTestFinished(Tag, nullptr, str.Str()));
             Die(ctx);
             return;
@@ -572,16 +588,18 @@ public:
 
         if (!--HarakiriInFlight) {
             for (auto& worker : Workers) {
-                LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " End of work,"
-                        << " owner# " << (ui32)worker->PDiskParams->Owner
-                        << " GetReallyWrittenBytes()# " << worker->GetReallyWrittenBytes()
-                        << " GetGlobalWrittenBytes()# " << worker->GetGlobalWrittenBytes());
+                YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "End of work",
+                    {"tag", Tag},
+                    {"owner", (ui32)worker->PDiskParams->Owner},
+                    {"reallyWrittenBytes", worker->GetReallyWrittenBytes()},
+                    {"globalWrittenBytes", worker->GetGlobalWrittenBytes()});
             }
             TIntrusivePtr<TEvLoad::TLoadReport> report = new TEvLoad::TLoadReport();
             report->LoadType = TEvLoad::TLoadReport::LOAD_LOG_WRITE;
             report->Duration = TAppData::TimeProvider->Now() - TestStartTime;
             ctx.Send(Parent, new TEvLoad::TEvLoadTestFinished(Tag, report, "OK"));
-            LOG_INFO_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " End of work, TEvLoadTestFinished is sent");
+            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "End of work, TEvLoadTestFinished is sent",
+                {"tag", Tag});
             Die(ctx);
         }
 
@@ -602,7 +620,8 @@ public:
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
     void SendWriteRequests(const TActorContext& ctx) {
-        LOG_TRACE_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " SendWriteRequests");
+        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "SendWriteRequests",
+            {"tag", Tag});
         for (auto& worker : Workers) {
             auto now = TAppData::TimeProvider->Now();
             while (std::unique_ptr<NPDisk::TEvLog> ev = worker->TrySend(WrittenBytes)) {
@@ -622,7 +641,8 @@ public:
         if (msg->Status != NKikimrProto::OK) {
             TStringStream str;
             str << " TEvLogResult is not OK, msg.ToString()# " << msg->ToString();
-            LOG_ERROR_S(ctx, NKikimrServices::BS_LOAD_TEST, str.Str());
+            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TEvLogResult is not OK",
+                {"msg", msg->ToString()});
             ctx.Send(Parent, new TEvLoad::TEvLoadTestFinished(Tag, nullptr, str.Str()));
             Die(ctx);
             return;
@@ -638,8 +658,9 @@ public:
 
             worker->OnLogResult(res, stats.Size);
             WrittenBytes = Max(WrittenBytes, worker->GetGlobalWrittenBytes());
-            LOG_TRACE_S(ctx, NKikimrServices::BS_LOAD_TEST, "Tag# " << Tag << " TEvLogResult, "
-                    << " WrittenBytes# " << WrittenBytes);
+            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TEvLogResult",
+                {"tag", Tag},
+                {"writtenBytes", WrittenBytes});
             InFlightLogWrites.erase(it);
         }
 

@@ -1,9 +1,6 @@
 PY3TEST()
 
-PY_SRCS(
-    TOP_LEVEL
-    build_profile.py
-)
+PY_SRCS(build_profile.py)
 
 TEST_SRCS(test_build_profile.py)
 

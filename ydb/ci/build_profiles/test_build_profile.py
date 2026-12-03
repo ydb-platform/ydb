@@ -8,7 +8,7 @@ import yaml
 
 import yatest.common
 
-import build_profile
+from ydb.ci.build_profiles import build_profile
 
 PROFILES = Path(yatest.common.source_path('ydb/ci/build_profiles/profiles.yaml'))
 

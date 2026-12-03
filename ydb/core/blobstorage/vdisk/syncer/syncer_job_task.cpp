@@ -184,9 +184,6 @@ namespace NKikimr {
                     FullRecoverInfo->VSyncFullMsgsReceived, FullRecoverInfo->Stage,
                     FullRecoverInfo->LogoBlobFrom.LogoBlobID(), ReadUnaligned<ui64>(&FullRecoverInfo->BlockTabletFrom.TabletId),
                     FullRecoverInfo->BarrierFrom, FullRecoverInfo->Protocol);
-                Ctx->SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += msg->GetCachedByteSize();
-                ++Ctx->SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
-
                 bool full = EnterFullRecovery;
                 EnterFullRecovery = false;
                 return TSjOutcome::Event(ServiceId, std::move(msg), full);

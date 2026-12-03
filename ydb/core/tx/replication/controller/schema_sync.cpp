@@ -103,7 +103,9 @@ void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& obj
         NIceDb::TUpdate<Schema::SchemaObjects::State>(object.State),
         NIceDb::TUpdate<Schema::SchemaObjects::TargetId>(object.TargetId),
         NIceDb::TUpdate<Schema::SchemaObjects::MissingCount>(object.MissingCount),
-        NIceDb::TUpdate<Schema::SchemaObjects::Issue>(object.Issue));
+        NIceDb::TUpdate<Schema::SchemaObjects::Issue>(object.Issue),
+        NIceDb::TUpdate<Schema::SchemaObjects::Kind>(object.Kind),
+        NIceDb::TUpdate<Schema::SchemaObjects::PartitionCount>(object.PartitionCount));
 }
 
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId) {

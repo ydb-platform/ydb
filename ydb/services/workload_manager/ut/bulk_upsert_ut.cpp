@@ -340,6 +340,43 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
         f.ExpectNoCleanup();
     }
 
+    // A user without UpdateRow must never take a place in the pool.
+    Y_UNIT_TEST_TWIN(ShouldRejectBeforePlacement, Column) {
+        TUploadFixture f(Column);
+        f.CreatePool();
+        f.Ddl("GRANT DESCRIBE SCHEMA, SELECT ROW ON `/Root/.metadata/workload_manager/pools/uploads` TO `writer@test`");
+        NACLib::TUserToken token("writer@test", TVector<NACLib::TSID>{});
+        token.SaveSerializationInfo();
+
+        f.Expect(f.Upload(f.Request(), token.GetSerializedToken()), Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT(f.Sessions.empty());
+        UNIT_ASSERT(f.Writes.empty());
+        f.ExpectNoCleanup();
+    }
+
+    // Revoking UpdateRow while the upload waits must prevent the shard write.
+    Y_UNIT_TEST_TWIN(ShouldRejectAfterWriteAccessRevoked, Column) {
+        TUploadFixture f(Column);
+        f.CreatePool();
+        f.Ddl("GRANT DESCRIBE SCHEMA, SELECT ROW ON `/Root/.metadata/workload_manager/pools/uploads` TO `writer@test`");
+        f.Ddl("GRANT UPDATE ROW ON `/Root/uploads` TO `writer@test`");
+        NACLib::TUserToken token("writer@test", TVector<NACLib::TSID>{});
+        token.SaveSerializationInfo();
+
+        THeldUpload hold(f);
+        auto queued = f.Upload(f.Request(), token.GetSerializedToken());
+        f.WaitPool(1, 1);
+        f.Writes.clear();
+        f.Ddl("REVOKE UPDATE ROW ON `/Root/uploads` FROM `writer@test`");
+        f.Expect(f.Upload(f.Request(""), token.GetSerializedToken()), Ydb::StatusIds::UNAUTHORIZED);
+
+        hold.Release();
+        f.Expect(queued, Ydb::StatusIds::UNAUTHORIZED);
+        f.WaitPool(0, 0);
+        UNIT_ASSERT(f.Writes.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Sessions.size(), 2);
+    }
+
     Y_UNIT_TEST_TWIN(ShouldRejectPoolWithoutSelectPermission, Column) {
         TUploadFixture f(Column);
         f.CreatePool();

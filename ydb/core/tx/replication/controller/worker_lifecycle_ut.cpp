@@ -642,7 +642,8 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         const auto ev = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeConsumerResponse>(edge);
 
         const auto& result = ev->Get()->Result;
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::UNSUPPORTED, result.GetIssues().ToString());
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetConsumerDescription().GetConsumer().GetConsumerName(), "replicationConsumer");
     }
 }
 

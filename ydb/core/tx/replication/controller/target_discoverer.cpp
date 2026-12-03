@@ -291,6 +291,10 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             error = "Source topic has no partitions";
             return false;
         }
+        if (IsSwitchover(Config)) {
+            // The creator compares the source graph with the existing destination.
+            return true;
+        }
         const auto invalidPartition = FindIf(partitions, [&](const auto& partition) {
             return !partition.GetActive() || partition.GetPartitionId() >= partitions.size()
                 || !partition.GetParentPartitionIds().empty() || !partition.GetChildPartitionIds().empty();

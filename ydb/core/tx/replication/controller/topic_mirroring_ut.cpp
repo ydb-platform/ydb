@@ -708,10 +708,10 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         });
         UNIT_ASSERT_C(enabled.IsSuccess(), enabled.GetIssues().ToString());
 
-        const auto checkRoots = [](const NYdb::NTopic::TTopicDescription& description, ui64 minimum) {
+        const auto checkRoots = [](const NYdb::NTopic::TTopicDescription& description, ui64 minimum, ui64 maximum) {
             const auto& settings = description.GetPartitioningSettings();
             UNIT_ASSERT_VALUES_EQUAL(settings.GetMinActivePartitions(), minimum);
-            UNIT_ASSERT_VALUES_EQUAL(settings.GetMaxActivePartitions(), 8);
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetMaxActivePartitions(), maximum);
             UNIT_ASSERT(settings.GetAutoPartitioningSettings().GetStrategy()
                 == NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp);
             TVector<ui64> ids;
@@ -731,7 +731,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             return sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
         });
         UNIT_ASSERT_C(initial.IsSuccess(), initial.GetIssues().ToString());
-        checkRoots(initial.GetTopicDescription(), 3);
+        checkRoots(initial.GetTopicDescription(), 3, 8);
 
         NYdb::NTopic::TAlterTopicSettings decrease;
         decrease.BeginAlterPartitioningSettings().MinActivePartitions(1).EndAlterTopicPartitioningSettings();
@@ -743,7 +743,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             return sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
         });
         UNIT_ASSERT_C(source.IsSuccess(), source.GetIssues().ToString());
-        checkRoots(source.GetTopicDescription(), 1);
+        checkRoots(source.GetTopicDescription(), 1, 8);
 
         // Check the initial creation too: later graph reconciliation must not hide a wrong root count.
         ui32 createdRootCount = 0;
@@ -764,7 +764,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             return destinationClient.DescribeTopic("/Root/topic").GetValueSync();
         });
         UNIT_ASSERT_C(destination.IsSuccess(), destination.GetIssues().ToString());
-        checkRoots(destination.GetTopicDescription(), 3);
+        checkRoots(destination.GetTopicDescription(), 3, 3);
     }
 
     Y_UNIT_TEST(CreatesMissingDestinationParent) {

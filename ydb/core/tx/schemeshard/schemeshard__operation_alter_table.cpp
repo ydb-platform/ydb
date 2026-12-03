@@ -9,6 +9,11 @@
 #include <ydb/core/base/subdomain.h>
 
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+#include <util/generic/algorithm.h>
+
+>>>>>>> 4a7e6c83ff3 ([KIKIMR-27673] [4/6] Activate CDC feeds when detaching a replica table (#60228))
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 =======
 #include <util/generic/algorithm.h>

@@ -75,7 +75,7 @@ Y_UNIT_TEST(PoolsAndSizes) {
     TAllocatorApiProbe probe;
     TScopedAlloc allocator(__LOCATION__, probe.MakeApi());
     for (const auto pool : {EMemorySubPool::Default, EMemorySubPool::Temporary}) {
-        for (const size_t size : {0UL, 1UL, 16UL, size_t(MaxPageUserData), size_t(MaxPageUserData) + 1}) {
+        for (const size_t size : std::array<size_t, 5>{0, 1, 16, MaxPageUserData, size_t(MaxPageUserData) + 1}) {
             void* memory = MKQLAllocWithSize(size, pool);
             UNIT_ASSERT(memory);
             UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(memory) % MKQL_ALIGNMENT, 0);

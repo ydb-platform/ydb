@@ -15,6 +15,20 @@ namespace NKikimr {
 
 Y_UNIT_TEST_SUITE(TBlobStorageCrypto) {
 
+    Y_UNIT_TEST(MoveAlignedBuffer) {
+        TAlignedBuf source(17, 32);
+        auto* data = source.Data();
+        data[16] = 42;
+
+        TAlignedBuf destination(std::move(source));
+        UNIT_ASSERT(!source.Data());
+        UNIT_ASSERT_VALUES_EQUAL(source.Size(), 0);
+        UNIT_ASSERT(destination.Data() == data);
+        UNIT_ASSERT_VALUES_EQUAL(destination.Size(), 17);
+        UNIT_ASSERT_VALUES_EQUAL(destination.GetAlign(), 32);
+        UNIT_ASSERT_VALUES_EQUAL(destination.Data()[16], 42);
+    }
+
     Y_UNIT_TEST(HashCalculatorEmptyAndReset) {
         const ui8 defaultKey[32] = {'p', 'o', 'l', 'y', '1', '3', '0', '5', 'V', 'e', 'c', 'K', 'e', 'y', '1',
             'D', 'u', 'm', 'm', 'y', 'C', 'o', 'n', 's', 't', 'a', 'n', 't', 'V', 'a'};

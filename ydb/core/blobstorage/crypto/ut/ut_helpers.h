@@ -32,13 +32,12 @@ public:
         AllocBuf();
     }
 
-    TAlignedBuf(TAlignedBuf&& other)
-    {
-        std::swap(Buf, other.Buf);
-        std::swap(AlignedBuf, other.AlignedBuf);
-        std::swap(BufSize, other.BufSize);
-        std::swap(Align, other.Align);
-    }
+    TAlignedBuf(TAlignedBuf&& other) noexcept
+      : Buf(std::exchange(other.Buf, nullptr))
+      , AlignedBuf(std::exchange(other.AlignedBuf, nullptr))
+      , BufSize(std::exchange(other.BufSize, 0))
+      , Align(other.Align)
+    {}
 
     ui8 *Data() {
         return AlignedBuf;

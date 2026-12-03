@@ -321,6 +321,34 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
         Check(*Capture(3), 0, {1}, 1, {});
     }
 
+    Y_UNIT_TEST(ReturningResumesOneRowAtATime) {
+        auto alloc = std::make_shared<NMiniKQL::TScopedAlloc>(__LOCATION__);
+        auto batcher = CreateRowsBatcher(1, alloc);
+        TVector<IDataBatchPtr> batches;
+        for (ui64 value = 0; value < 6; ++value) {
+            batcher->AddCell(TCell::Make(value));
+            batcher->AddRow();
+            if (value % 3 == 2) {
+                batches.push_back(batcher->Flush());
+            }
+        }
+
+        TReturningRowsCursor cursor;
+        for (ui64 expected = 0; expected < 6; ++expected) {
+            bool accepted = false;
+            const bool drained = cursor.Consume(batches, [&](TConstArrayRef<TCell> row) {
+                if (accepted) {
+                    return false;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(row[0].AsValue<ui64>(), expected);
+                accepted = true;
+                return true;
+            });
+            UNIT_ASSERT(accepted);
+            UNIT_ASSERT_VALUES_EQUAL(drained, expected == 5);
+        }
+    }
+
     Y_UNIT_TEST(SupersededWriteResultFilter) {
         // A result echoing the cookie of the shard's last sent message is processed.
         UNIT_ASSERT(!IsSupersededWriteResult(7, MetadataWithCookie(7)));
@@ -329,6 +357,28 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
         UNIT_ASSERT(IsSupersededWriteResult(6, MetadataWithCookie(7)));
         // A result for a shard unknown to the controller is dropped.
         UNIT_ASSERT(IsSupersededWriteResult(7, std::nullopt));
+    }
+
+    Y_UNIT_TEST_F(LastAckAcrossShards, TShardedWriteControllerFixture) {
+        auto partitions = MakeSingleShardPartitions();
+        partitions.front().Range->EndKeyPrefix = TSerializedCellVec(TVector<TCell>{TCell::Make<ui64>(10)});
+        partitions.emplace_back(TestShardId + 1).Range.ConstructInPlace();
+        Controller->OnPartitioningChanged(std::make_shared<TPartitioning>(std::move(partitions)));
+        WriteRound(1, 11, 0);
+        WriteRound(20, 22, 1);
+        auto send = [&](ui64 id) {
+            Controller->PrepareMessageMetadata(id);
+            const auto cookie = Controller->AllocateMessageCookie(id);
+            Controller->OnMessageSent(id, cookie);
+            return cookie;
+        };
+        const auto first = send(TestShardId);
+        const auto second = send(TestShardId + 1);
+        auto ack = Controller->OnMessageAcknowledged(TestShardId + 1, second);
+        UNIT_ASSERT(ack.IsShardEmpty);
+        UNIT_ASSERT(!ack.AllShardQueuesEmpty);
+        ack = Controller->OnMessageAcknowledged(TestShardId, first);
+        UNIT_ASSERT(ack.AllShardQueuesEmpty);
     }
 
     Y_UNIT_TEST_F(FreshCookieForEachMessage, TShardedWriteControllerFixture) {

@@ -125,7 +125,7 @@ bool HasAnyAffectedRows(const NYdb::NQuery::TExecuteQueryResult& result) {
     return false;
 }
 
-bool HasAnyAffectedRowsField(const NYdb::NQuery::TExecuteQueryResult& result) {
+bool HasAnyAffectedRowsField(const NYdb::NQuery::TExecuteQueryResult& result, TStringBuf tableName = {}) {
     auto stats = result.GetStats();
     if (!stats) {
         return false;
@@ -133,7 +133,7 @@ bool HasAnyAffectedRowsField(const NYdb::NQuery::TExecuteQueryResult& result) {
     const auto& proto = NYdb::TProtoAccessor::GetProto(*stats);
     for (const auto& phase : proto.query_phases()) {
         for (const auto& tableAccess : phase.table_access()) {
-            if (tableAccess.has_affected_rows()) {
+            if (tableAccess.has_affected_rows() && (tableName.empty() || tableAccess.name() == tableName)) {
                 return true;
             }
         }
@@ -271,6 +271,7 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
             )"), BeginReadCommittedRW(), GetQuerySettingsBasic()).ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
+            UNIT_ASSERT(HasAnyAffectedRowsField(result, "/Root/TestTable"));
             auto affectedRows = GetAffectedRowsForTable(result, "/Root/TestTable");
             UNIT_ASSERT_VALUES_EQUAL(affectedRows, 0u);
         }
@@ -315,9 +316,35 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
             )"), BeginReadCommittedRW(), GetQuerySettingsBasic()).ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
+            UNIT_ASSERT(HasAnyAffectedRowsField(result, "/Root/TestTable"));
             auto affectedRows = GetAffectedRowsForTable(result, "/Root/TestTable");
             UNIT_ASSERT_VALUES_EQUAL(affectedRows, 0u);
         }
+    }
+
+    Y_UNIT_TEST_TWIN(ReadCommittedRW_EmptyDmlInput, NewRbo) {
+        auto config = GetAppConfig();
+        auto* tableConfig = config.MutableTableServiceConfig();
+        tableConfig->SetEnableNewRBO(NewRbo);
+        tableConfig->SetEnableFallbackToYqlOptimizer(false);
+        tableConfig->SetEnableFallbackOnDML(false);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        CreateTestTable(session);
+
+        auto create = session.ExecuteQuery(Q_(R"(
+            CREATE TABLE `/Root/EmptySource` (Group Uint32, Name String, Amount Uint32, Comment String,
+                PRIMARY KEY (Group, Name));
+        )"), TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        auto result = session.ExecuteQuery(Q_(R"(
+            UPSERT INTO `/Root/TestTable` (Group, Name, Amount, Comment)
+            SELECT Group, Name, Amount, Comment FROM `/Root/EmptySource`;
+        )"), BeginReadCommittedRW(), GetQuerySettingsBasic()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(HasAnyAffectedRowsField(result, "/Root/TestTable"));
+        UNIT_ASSERT_VALUES_EQUAL(GetAffectedRowsForTable(result, "/Root/TestTable"), 0u);
     }
 
     Y_UNIT_TEST(ReadCommittedRW_ReadOnlyQuery) {

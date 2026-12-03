@@ -9,6 +9,8 @@
 namespace NKikimr {
 namespace NKqp {
 
+class TWriteStatsAccumulator;
+
 struct IKqpBufferTableLookupCallbacks;
 
 // Will be deleted after locks support in EvWrite and EvRead
@@ -34,7 +36,7 @@ public:
     virtual TTableId GetTableId() const = 0;
     virtual const TVector<NScheme::TTypeInfo>& GetKeyColumnTypes() const = 0;
 
-    virtual void FillStats(NYql::NDqProto::TDqTaskStats* stats) = 0;
+    virtual void FillStats(TWriteStatsAccumulator& stats) = 0;
     virtual void Terminate() = 0;
     virtual void Unlink() = 0;
 };

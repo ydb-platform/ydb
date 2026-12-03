@@ -119,9 +119,32 @@ bool IsEqual(
     const std::vector<ui32>& oldIndexes,
     TConstArrayRef<NScheme::TTypeInfo> types);
 
-std::vector<TConstArrayRef<TCell>> GetRows(
-    const NKikimr::NKqp::IDataBatchPtr& batch,
-    const size_t offset = 0);
+// The view and its cells are borrowed from the row batch.
+TRowsRef GetRows(const IDataBatchPtr& batch);
+
+// The caller owns the batches across retries. A rejected row remains at the cursor.
+class TReturningRowsCursor {
+public:
+    template<class TConsumer>
+    bool Consume(TConstArrayRef<IDataBatchPtr> batches, TConsumer&& consumer) {
+        while (Batch < batches.size()) {
+            const auto rows = GetRows(batches[Batch]);
+            while (Row < rows.size()) {
+                if (!consumer(rows[Row])) {
+                    return false;
+                }
+                ++Row;
+            }
+            Row = 0;
+            ++Batch;
+        }
+        return true;
+    }
+
+private:
+    size_t Batch = 0;
+    size_t Row = 0;
+};
 
 std::vector<TConstArrayRef<TCell>> CutColumns(
     const std::vector<TConstArrayRef<TCell>>& rows, const ui32 columnsCount);
@@ -278,7 +301,8 @@ public:
 
     struct TMessageAcknowledgedResult {
         ui64 DataSize = 0;
-        bool IsShardEmpty = 0;
+        bool IsShardEmpty = false;
+        bool AllShardQueuesEmpty = false;
     };
 
     virtual TMessageAcknowledgedResult OnMessageAcknowledged(ui64 shardId, ui64 cookie) = 0;

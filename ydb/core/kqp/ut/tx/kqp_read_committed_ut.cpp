@@ -284,6 +284,155 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
         UNIT_ASSERT_VALUES_EQUAL(read.GetResultSet(0).RowsCount(), 0u);
     }
 
+    Y_UNIT_TEST(FlushReportsCurrentTableAndUnlinksActiveActors) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto execute = [&](const TString& query, TTxControl txControl) {
+            auto result = kikimr.RunCall([&] {
+                return session.ExecuteQuery(query, txControl, TExecuteQuerySettings().StatsMode(EStatsMode::Full)).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        };
+        execute(R"(CREATE TABLE A (Key Uint32 NOT NULL, Value Uint32,
+                    INDEX ByValue GLOBAL UNIQUE ON (Value), PRIMARY KEY (Key)))", TTxControl::NoTx());
+        execute("CREATE TABLE B (Key Uint32 NOT NULL, PRIMARY KEY (Key))", TTxControl::NoTx());
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        TActorId lockActorA, lookupActorA;
+        auto forwards = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            if (!lockActorA && ev->Get()->Ev->Type() == NEvents::TDataEvents::TEvLockRows::EventType) {
+                lockActorA = ev->Sender;
+            } else if (!lookupActorA && ev->Get()->Ev->Type() == TEvDataShard::TEvRead::EventType
+                    && runtime.FindActorName(ev->Sender) == "KQP_BUFFER_LOOKUP_ACTOR") {
+                lookupActorA = ev->Sender;
+            }
+        });
+        size_t lockUnlinks = 0, lookupUnlinks = 0;
+        auto unlinks = runtime.AddObserver<TEvPipeCache::TEvUnlink>([&](auto& ev) {
+            lockUnlinks += ev->Sender == lockActorA;
+            lookupUnlinks += ev->Sender == lookupActorA;
+        });
+        THashMap<TString, ui64> writes;
+        auto reports = runtime.AddObserver<TEvKqpBuffer::TEvResult>([&](auto& ev) {
+            if (const auto& stats = ev->Get()->Stats) {
+                for (const auto& table : stats->GetTables()) {
+                    writes[table.GetTablePath()] += table.GetWriteRows();
+                }
+            }
+        });
+
+        auto first = execute("UPSERT INTO A (Key, Value) VALUES (1u, 10u)", TTxControl::BeginTx(TTxSettings::ReadCommittedRW()));
+        auto tx = first.GetTransaction();
+        UNIT_ASSERT(tx);
+        UNIT_ASSERT(lockActorA);
+        UNIT_ASSERT(lookupActorA);
+        UNIT_ASSERT_VALUES_EQUAL(lockUnlinks, 1);
+        UNIT_ASSERT_VALUES_EQUAL(lookupUnlinks, 1);
+        UNIT_ASSERT_VALUES_EQUAL(writes.at("/Root/A"), 1);
+        writes.clear();
+
+        execute("UPSERT INTO B (Key) VALUES (1u)", TTxControl::Tx(*tx));
+        UNIT_ASSERT(!writes.contains("/Root/A"));
+        UNIT_ASSERT_VALUES_EQUAL(writes.at("/Root/B"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(lockUnlinks, 1);
+        UNIT_ASSERT_VALUES_EQUAL(lookupUnlinks, 1);
+        writes.clear();
+
+        execute("UPSERT INTO A (Key, Value) VALUES (2u, 20u)", TTxControl::Tx(*tx));
+        UNIT_ASSERT_VALUES_EQUAL(writes.at("/Root/A"), 1);
+        UNIT_ASSERT(!writes.contains("/Root/B"));
+        UNIT_ASSERT_VALUES_EQUAL(lockUnlinks, 2);
+        UNIT_ASSERT_VALUES_EQUAL(lookupUnlinks, 2);
+        auto commit = kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); });
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST_TWIN(FlushWaitsForMainTableAndIndexAcks, MainTableFirst) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableReadCommittedIsolation(true);
+        config->SetEnableIndexStreamWrite(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery(R"(
+                CREATE TABLE Items (Key Uint32 NOT NULL, Value Uint32,
+                    INDEX ByValue GLOBAL ON (Value), PRIMARY KEY (Key))
+            )", TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto mainShards = GetTableShards(&server, sender, "/Root/Items");
+        const auto indexShards = GetTableShards(&server, sender, "/Root/Items/ByValue/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL(mainShards.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(indexShards.size(), 1);
+        const auto mainShard = mainShards.front();
+        const auto indexShard = indexShards.front();
+        UNIT_ASSERT_UNEQUAL(mainShard, indexShard);
+
+        TActorId buffer;
+        size_t reports = 0;
+        auto flushes = runtime.AddObserver<TEvKqpBuffer::TEvFlush>([&](auto& ev) {
+            buffer = ev->GetRecipientRewrite();
+        });
+        auto results = runtime.AddObserver<TEvKqpBuffer::TEvResult>([&](auto& ev) {
+            reports += ev->Sender == buffer;
+        });
+        using TWrite = NEvents::TDataEvents::TEvWrite;
+        using TWriteResult = NEvents::TDataEvents::TEvWriteResult;
+        THashMap<ui64, std::pair<TActorId, ui64>> outstanding;
+        auto writes = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            const auto& forward = *ev->Get();
+            if (forward.Ev->Type() == TWrite::EventType
+                    && (forward.TabletId == mainShard || forward.TabletId == indexShard)) {
+                outstanding[forward.TabletId] = {ev->Sender, ev->Cookie};
+            }
+        });
+        auto isWriteAck = [&](const TWriteResult::TPtr& ev) {
+            const auto* write = outstanding.FindPtr(ev->Get()->Record.GetOrigin());
+            return write && ev->GetRecipientRewrite() == write->first && ev->Cookie == write->second
+                && ev->Get()->GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED;
+        };
+        TBlockEvents<TWriteResult> acks(runtime, isWriteAck);
+        auto write = kikimr.RunInThreadPool([&] {
+            return session.ExecuteQuery("UPSERT INTO Items (Key, Value) VALUES (1u, 42u)",
+                TTxControl::BeginTx(TTxSettings::ReadCommittedRW())).ExtractValueSync();
+        });
+        runtime.WaitFor("main table and index write acknowledgements", [&] { return acks.size() == 2; }, TDuration::Seconds(30));
+        UNIT_ASSERT(buffer);
+        UNIT_ASSERT_UNEQUAL(acks[0]->Get()->Record.GetOrigin(), acks[1]->Get()->Record.GetOrigin());
+        const auto firstShard = MainTableFirst ? mainShard : indexShard;
+        if (acks.front()->Get()->Record.GetOrigin() != firstShard) {
+            std::swap(acks[0], acks[1]);
+        }
+        // Verify that the first ACK reached its writer before checking the flush result.
+        bool firstAckDelivered = false;
+        auto delivered = runtime.AddObserver<TWriteResult>([&](auto& ev) {
+            firstAckDelivered |= isWriteAck(ev) && ev->Get()->Record.GetOrigin() == firstShard;
+        });
+        acks.Unblock(1);
+        runtime.WaitFor("first write acknowledgement delivered", [&] { return firstAckDelivered; }, TDuration::Seconds(30));
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(reports, 0);
+        acks.Stop().Unblock();
+        auto result = runtime.WaitFuture(write);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(reports, 1);
+        auto tx = result.GetTransaction();
+        UNIT_ASSERT(tx);
+        auto commit = kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); });
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+    }
+
     Y_UNIT_TEST(CancelReadAfterWrite) {
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(true);

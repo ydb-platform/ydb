@@ -7,6 +7,8 @@
 #include <ydb/core/kqp/runtime/kqp_write_actor.h>
 #include <ydb/core/kqp/runtime/kqp_write_actor_settings.h>
 #include <ydb/core/kqp/runtime/kqp_write_table.h>
+#include <ydb/core/kqp/runtime/kqp_write_stats.h>
+#include <ydb/core/kqp/runtime/kqp_write_tasks_planner.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/protos/kqp_physical_types.pb.h>
@@ -1010,6 +1012,132 @@ Y_UNIT_TEST_SUITE(KqpLockLogging) {
         UNIT_ASSERT_VALUES_EQUAL(
             FormatLocksForLog(result.GetTxLocks()),
             result.GetTxLocks(0).ShortDebugString() + result.GetTxLocks(1).ShortDebugString());
+    }
+}
+
+Y_UNIT_TEST_SUITE(KqpBufferWrite) {
+    using TCookies = TWriteTasksPlanner::TCookies;
+
+    Y_UNIT_TEST(SerialWritersAndIndependentTable) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId a(1, 1), b(1, 2);
+        constexpr size_t count = 2000;
+        for (size_t i = 1; i < count; ++i) {
+            planner.AddTask(i, i, {a});
+        }
+        planner.AddTask(count, count, {b});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.AddTask(0, 0, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0, count}));
+        for (size_t i = 1; i < count; ++i) {
+            planner.ReleaseTask(i - 1);
+            planner.StartUnblockedTasks(cookies);
+            UNIT_ASSERT_EQUAL(cookies, (TCookies{i}));
+        }
+        planner.ReleaseTask(count - 1);
+        planner.GetActiveCookies(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{count}));
+        planner.ReleaseTask(count);
+        planner.GetActiveCookies(cookies);
+        UNIT_ASSERT(cookies.empty());
+    }
+
+    Y_UNIT_TEST(MultiPathWriterWaitsForBothPaths) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId a(1, 1), b(1, 2);
+        planner.AddTask(0, 0, {b});
+        planner.AddTask(1, 1, {a, b});
+        planner.AddTask(2, 2, {a});
+        // A task blocked on B leaves A available until it can acquire both paths.
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0, 2}));
+        planner.ReleaseTask(0);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.ReleaseTask(2);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{1}));
+        planner.ReleaseTask(1);
+        planner.AddTask(3, 0, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{3}));
+    }
+
+    Y_UNIT_TEST(FreePathWakesNextWaiter) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId a(1, 1), b(1, 2);
+        planner.AddTask(0, 0, {a});
+        planner.AddTask(1, 1, {b});
+        planner.AddTask(2, 2, {a, b});
+        planner.AddTask(3, 3, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0, 1}));
+
+        planner.ReleaseTask(0);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{3}));
+
+        planner.ReleaseTask(1);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.ReleaseTask(3);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{2}));
+        planner.ReleaseTask(2);
+    }
+
+    Y_UNIT_TEST(ResetPrioritiesWaitsForFirstSinkOfNextGraph) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId a(1, 1);
+        planner.AddTask(0, 0, {a});
+        planner.AddTask(1, 1, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0}));
+        planner.ReleaseTask(0);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{1}));
+        planner.ReleaseTask(1);
+
+        planner.ResetPriorities();
+        planner.AddTask(2, 1, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.AddTask(3, 0, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{3}));
+        planner.ReleaseTask(3);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{2}));
+    }
+
+    Y_UNIT_TEST(MergeExistingWriteStats) {
+        NYql::NDqProto::TDqTaskStats result;
+        auto* table = result.AddTables();
+        table->SetTablePath("/A");
+        table->SetWriteRows(2);
+        NKqpProto::TKqpTaskExtraStats extra;
+        extra.MutableLockStats()->AddBreakerQuerySpanIds(17);
+        result.MutableExtra()->PackFrom(extra);
+
+        TWriteStatsAccumulator stats(result);
+        stats.Table("/A").SetReadRows(3);
+        stats.Table("/B").SetWriteRows(1);
+        stats.LockStats().SetBrokenAsVictim(1);
+        stats.Finish();
+
+        UNIT_ASSERT_VALUES_EQUAL(result.TablesSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTables(0).GetWriteRows(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTables(0).GetReadRows(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTables(1).GetTablePath(), "/B");
+        UNIT_ASSERT(result.GetExtra().UnpackTo(&extra));
+        UNIT_ASSERT_VALUES_EQUAL(extra.GetLockStats().GetBrokenAsVictim(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(extra.GetLockStats().GetBreakerQuerySpanIds(0), 17);
     }
 }
 

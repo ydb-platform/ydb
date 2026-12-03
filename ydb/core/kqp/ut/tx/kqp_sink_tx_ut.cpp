@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/kqp/common/buffer/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/events/events.h>
@@ -22,6 +23,7 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 
+#include <util/generic/scope.h>
 #include <util/system/mutex.h>
 
 namespace NKikimr {
@@ -31,6 +33,206 @@ using namespace NYdb;
 using namespace NYdb::NQuery;
 
 Y_UNIT_TEST_SUITE(KqpSinkTx) {
+    Y_UNIT_TEST_TWIN(FlushSendsNextWriteToSameShard, NewRbo) {
+        // The runner updates process-wide writer settings. Restore them after its shutdown.
+        const auto previousWriteSettings = MakeIntrusive<TWriteActorSettings>(GetWriteActorSettings());
+        Y_DEFER {
+            SetWriteActorSettings(previousWriteSettings);
+        };
+
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false)
+            .SetEnableForceImmediateEffectsExecution(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableStreamWrite(true);
+        config->SetEnableIndexStreamWrite(true);
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnDML(false);
+        config->MutableWriteActorSettings()->SetInFlightMemoryLimitPerActorBytes(2 * sizeof(TCell));
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery(R"(
+                CREATE TABLE Items (Key Uint32 NOT NULL, PRIMARY KEY (Key))
+                    WITH (PARTITION_AT_KEYS = (10));
+            )", TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        const auto shards = GetTableShards(&server, runtime.AllocateEdgeActor(), "/Root/Items");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2);
+        const auto firstShard = shards.front();
+
+        TActorId buffer;
+        TActorId flushExecuter;
+        size_t reports = 0;
+        auto flushes = runtime.AddObserver<TEvKqpBuffer::TEvFlush>([&](auto& ev) {
+            if (!buffer) {
+                buffer = ev->GetRecipientRewrite();
+                flushExecuter = ev->Sender;
+            }
+        });
+        auto results = runtime.AddObserver<TEvKqpBuffer::TEvResult>([&](auto& ev) {
+            reports += ev->Sender == buffer && ev->GetRecipientRewrite() == flushExecuter;
+        });
+        using TWrite = NEvents::TDataEvents::TEvWrite;
+        using TWriteResult = NEvents::TDataEvents::TEvWriteResult;
+        TActorId writer;
+        TVector<ui64> writeCookies;
+        auto writes = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            const auto& forward = *ev->Get();
+            if (forward.Ev->Type() == TWrite::EventType && forward.TabletId == firstShard) {
+                writer = ev->Sender;
+                writeCookies.push_back(ev->Cookie);
+            }
+        });
+        TBlockEvents<TWriteResult> acks(runtime, [&](const TWriteResult::TPtr& ev) {
+            return ev->Get()->Record.GetOrigin() == firstShard && ev->GetRecipientRewrite() == writer
+                && ev->Get()->GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED;
+        });
+
+        // Two inline cells fill the buffer and send writes to both shards. Only the
+        // second shard releases its space, letting one more row queue behind the held ACK.
+        // RETURNING executes the effects without an explicit flush in SerializableRW.
+        auto first = kikimr.RunCall([&] {
+            return session.ExecuteQuery("UPSERT INTO Items (Key) VALUES (1u), (11u) RETURNING Key",
+                TTxControl::BeginTx(TTxSettings::SerializableRW())).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());
+        auto tx = first.GetTransaction();
+        UNIT_ASSERT(tx);
+        runtime.WaitFor("first shard write acknowledgement", [&] { return acks.size() == 1; }, TDuration::Seconds(30));
+        auto second = kikimr.RunCall([&] {
+            return session.ExecuteQuery("UPSERT INTO Items (Key) VALUES (2u) RETURNING Key",
+                TTxControl::Tx(*tx)).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(second.IsSuccess(), second.GetIssues().ToString());
+        UNIT_ASSERT(!buffer);
+        UNIT_ASSERT_VALUES_EQUAL(writeCookies.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(acks.size(), 1);
+
+        // Reading our writes requests a flush while the next message is still queued.
+        auto read = kikimr.RunInThreadPool([&] {
+            return session.ExecuteQuery("SELECT Key FROM Items ORDER BY Key", TTxControl::Tx(*tx)).ExtractValueSync();
+        });
+        runtime.WaitFor("read-your-writes flush", [&] { return bool(buffer); }, TDuration::Seconds(30));
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(reports, 0);
+
+        acks.Unblock(1);
+        runtime.WaitFor("next write acknowledgement from the same shard", [&] {
+            return writeCookies.size() == 2 && acks.size() == 1;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_UNEQUAL(writeCookies[0], writeCookies[1]);
+        UNIT_ASSERT_VALUES_EQUAL(reports, 0);
+
+        acks.Stop().Unblock();
+        auto result = runtime.WaitFuture(read);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(R"([[1u];[2u];[11u]])", FormatResultSetYson(result.GetResultSet(0)));
+        UNIT_ASSERT_VALUES_EQUAL(reports, 1);
+        auto commit = kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); });
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST_TWIN(DistributedPrepareRetriesOverloadedShard, NewRbo) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnDML(false);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery(R"(
+                CREATE TABLE Items (Key Uint32 NOT NULL, PRIMARY KEY (Key))
+                    WITH (PARTITION_AT_KEYS = (10));
+            )", TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        const auto shards = GetTableShards(&server, runtime.AllocateEdgeActor(), "/Root/Items");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2);
+        const auto firstShard = shards.front();
+        const auto overloadedShard = shards.back();
+        using TWrite = NEvents::TDataEvents::TEvWrite;
+        using TWriteResult = NEvents::TDataEvents::TEvWriteResult;
+        THashMap<ui64, size_t> prepareSends;
+        TActorId writer;
+        ui64 overloadSeqNo = 0;
+        auto writes = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            const auto& forward = *ev->Get();
+            if (forward.Ev->Type() != TWrite::EventType) {
+                return;
+            }
+            const auto& record = static_cast<const TWrite&>(*forward.Ev).Record;
+            if (record.GetTxMode() != NKikimrDataEvents::TEvWrite::MODE_PREPARE
+                    && record.GetTxMode() != NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE) {
+                return;
+            }
+            const auto shardId = forward.TabletId;
+            const auto attempt = ++prepareSends[shardId];
+            if (shardId != overloadedShard || attempt != 1) {
+                return;
+            }
+
+            // Reject before the shard sees the first request, acknowledging its overload subscription.
+            writer = ev->Sender;
+            overloadSeqNo = record.GetOverloadSubscribe();
+            UNIT_ASSERT(overloadSeqNo);
+            auto rejected = TWriteResult::BuildError(shardId, record.GetTxId(),
+                NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED, "Test overload");
+            rejected->Record.SetOverloadSubscribed(overloadSeqNo);
+            runtime.Send(new IEventHandle(writer, ev->GetRecipientRewrite(), rejected.release(), 0, ev->Cookie), 0, true);
+            ev.Reset();
+        });
+
+        const auto isFirstPrepared = [&](const TWriteResult::TPtr& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.GetOrigin() == firstShard
+                && record.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED;
+        };
+        // Hold the first reply so it cannot trigger the initial send to the second shard.
+        TBlockEvents<TWriteResult> firstPrepared(runtime, isFirstPrepared);
+        bool overloadDelivered = false;
+        auto overloadReplies = runtime.AddObserver<TWriteResult>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            overloadDelivered |= record.GetOrigin() == overloadedShard && ev->GetRecipientRewrite() == writer
+                && record.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED;
+        });
+        auto query = kikimr.RunInThreadPool([&] {
+            return session.ExecuteQuery("UPSERT INTO Items (Key) VALUES (1u), (11u)",
+                TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx()).ExtractValueSync();
+        });
+        runtime.WaitFor("both initial prepares sent before the first reply is delivered", [&] {
+            return !firstPrepared.empty() && overloadDelivered;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(firstPrepared.size(), 1);
+        bool firstPreparedDelivered = false;
+        auto preparedReplies = runtime.AddObserver<TWriteResult>([&](auto& ev) {
+            firstPreparedDelivered |= isFirstPrepared(ev);
+        });
+        firstPrepared.Stop().Unblock();
+        runtime.WaitFor("first PREPARED delivered", [&] { return firstPreparedDelivered; }, TDuration::Seconds(30));
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT(!query.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(prepareSends.at(firstShard), 1);
+        UNIT_ASSERT_VALUES_EQUAL(prepareSends.at(overloadedShard), 1);
+
+        runtime.Send(new IEventHandle(writer, {},
+            new TEvDataShard::TEvOverloadReady(overloadedShard, overloadSeqNo)), 0, true);
+        auto result = runtime.WaitFuture(query, TDuration::Seconds(30));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(prepareSends.at(firstShard), 1);
+        UNIT_ASSERT_VALUES_EQUAL(prepareSends.at(overloadedShard), 2);
+    }
+
     class TDeferredEffects : public TTableDataModificationTester {
     protected:
         void DoExecute() override {

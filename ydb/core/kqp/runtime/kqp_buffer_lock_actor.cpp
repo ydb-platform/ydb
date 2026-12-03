@@ -1,4 +1,5 @@
 #include "kqp_buffer_lock_actor.h"
+#include "kqp_write_stats.h"
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include "kqp_buffer_lookup_actor.h"
 
@@ -7,12 +8,10 @@
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
 #include <ydb/core/kqp/runtime/kqp_stream_lock_worker.h>
-#include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_log.h>
-#include <ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
@@ -124,6 +123,9 @@ public:
         YDB_LOG_ENSURE(LockIdToState.empty());
         EndQueryTraceSpan(LockActorSpan, Ydb::StatusIds::SUCCESS);
 
+        if (!std::exchange(LinkedPipeCache, false)) {
+            return;
+        }
         for (auto& [_, state] : ShardToState) {
             state.HasPipe = false;
         }
@@ -293,6 +295,8 @@ public:
             LockActorSpan.GetTraceId());
 
         shardState.HasPipe = true;
+        LinkedPipeCache = true;
+        HasTableAccess = true;
 
         if (Settings.CollectShardMetas && !ShardMetas.contains(shardId)) {
             YDB_LOG_ENSURE(Partitioning);
@@ -663,31 +667,15 @@ public:
         Settings.Callbacks->OnLookupError(statusCode, id, message, subIssues);
     }
 
-    void FillStats(NYql::NDqProto::TDqTaskStats* stats) override {
-        NYql::NDqProto::TDqTableStats* tableStats = nullptr;
-        for (size_t i = 0; i < stats->TablesSize(); ++i) {
-            auto* table = stats->MutableTables(i);
-            if (table->GetTablePath() == Settings.TablePath) {
-                tableStats = table;
-            }
+    void FillStats(TWriteStatsAccumulator& stats) override {
+        // SkipAbsent can filter every key, but the report still needs the table for affected_rows=0.
+        if (std::exchange(HasTableAccess, false)) {
+            auto& table = stats.Table(Settings.TablePath);
+            table.SetReadRows(table.GetReadRows() + std::exchange(LockRowsCount, 0));
         }
-        if (!tableStats) {
-            tableStats = stats->AddTables();
-            tableStats->SetTablePath(Settings.TablePath);
-        }
-
-        tableStats->SetReadRows(tableStats->GetReadRows() + LockRowsCount);
-        LockRowsCount = 0;
-
-        if (BrokenLocksCount > 0) {
-            NKqpProto::TKqpTaskExtraStats extraStats;
-            if (stats->HasExtra()) {
-                stats->GetExtra().UnpackTo(&extraStats);
-            }
-            extraStats.MutableLockStats()->SetBrokenAsVictim(
-                extraStats.GetLockStats().GetBrokenAsVictim() + BrokenLocksCount);
-            stats->MutableExtra()->PackFrom(extraStats);
-            BrokenLocksCount = 0;
+        if (BrokenLocksCount) {
+            auto& locks = stats.LockStats();
+            locks.SetBrokenAsVictim(locks.GetBrokenAsVictim() + std::exchange(BrokenLocksCount, 0));
         }
     }
 
@@ -698,6 +686,8 @@ private:
     const TString LogPrefix;
     TVector<NScheme::TTypeInfo> KeyColumnTypes;
 
+    // A disconnected shard may still have a subscription to release at the statement boundary.
+    bool LinkedPipeCache = false;
     const TActorId PipeCacheId = NKikimr::MakePipePerNodeCacheID(false);
 
     THashMap<ui64, TLockState> CookieToLockState;
@@ -709,6 +699,7 @@ private:
     ui64 TotalResolveShardsAttempts = 0;
     bool ResolveShardsInProgress = false;
 
+    bool HasTableAccess = false;
     ui64 LockRowsCount = 0;
     ui64 BrokenLocksCount = 0;
 

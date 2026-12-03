@@ -6,6 +6,8 @@
 #include "kqp_lock_logging.h"
 #include "kqp_write_actor_settings.h"
 #include "kqp_write_table.h"
+#include "kqp_write_stats.h"
+#include "kqp_write_tasks_planner.h"
 
 #include <util/generic/singleton.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
@@ -282,16 +284,19 @@ namespace {
 namespace NKikimr {
 namespace NKqp {
 
+class TKqpTableWriteActor;
+
 struct IKqpTableWriterCallbacks {
     virtual ~IKqpTableWriterCallbacks() = default;
 
     // False if processing a ready writer failed and the owner stopped it.
-    virtual bool OnReady() = 0;
+    virtual bool OnReady(TKqpTableWriteActor& writer) = 0;
 
     // EvWrite statuses
     virtual void OnPrepared(IKqpTransactionManager::TPrepareResult&& preparedInfo, ui64 dataSize) = 0;
     virtual void OnCommitted(ui64 shardId, ui64 dataSize, std::optional<TCommitTimestamp> writeResultTimestamp = {}) = 0;
-    virtual void OnMessageAcknowledged(ui64 dataSize) = 0;
+    virtual void OnMessageAcknowledged(TKqpTableWriteActor& writer, ui64 shardId,
+        const IShardedWriteController::TMessageAcknowledgedResult& result) = 0;
 
     virtual void OnError(NYql::NDqProto::StatusIds::StatusCode statusCode, NYql::EYqlIssueCode id, const TString& message, const NYql::TIssues& subIssues) = 0;
     virtual void OnError(NYql::NDqProto::StatusIds::StatusCode statusCode, NYql::TIssues&& issues) = 0;
@@ -361,31 +366,27 @@ struct TKqpTableWriterStatistics {
         }
     }
 
-    static void AddLockStats(NYql::NDqProto::TDqTaskStats* stats, ui64 brokenAsBreaker, ui64 brokenAsVictim,
+    static void AddLockStats(TWriteStatsAccumulator& stats, ui64 brokenAsBreaker, ui64 brokenAsVictim,
         const TVector<ui64>& breakerQuerySpanIds = {},
         const TVector<ui64>& deferredBreakerQuerySpanIds = {},
         const TVector<ui32>& deferredBreakerNodeIds = {})
     {
-        NKqpProto::TKqpTaskExtraStats extraStats;
-        if (stats->HasExtra()) {
-            stats->GetExtra().UnpackTo(&extraStats);
-        }
-        extraStats.MutableLockStats()->SetBrokenAsBreaker(
-            extraStats.GetLockStats().GetBrokenAsBreaker() + brokenAsBreaker);
-        extraStats.MutableLockStats()->SetBrokenAsVictim(
-            extraStats.GetLockStats().GetBrokenAsVictim() + brokenAsVictim);
+        auto& locks = stats.LockStats();
+        locks.SetBrokenAsBreaker(
+            locks.GetBrokenAsBreaker() + brokenAsBreaker);
+        locks.SetBrokenAsVictim(
+            locks.GetBrokenAsVictim() + brokenAsVictim);
         for (ui64 id : breakerQuerySpanIds) {
-            extraStats.MutableLockStats()->AddBreakerQuerySpanIds(id);
+            locks.AddBreakerQuerySpanIds(id);
         }
         for (size_t i = 0; i < deferredBreakerQuerySpanIds.size(); ++i) {
-            extraStats.MutableLockStats()->AddDeferredBreakerQuerySpanIds(deferredBreakerQuerySpanIds[i]);
-            extraStats.MutableLockStats()->AddDeferredBreakerNodeIds(
+            locks.AddDeferredBreakerQuerySpanIds(deferredBreakerQuerySpanIds[i]);
+            locks.AddDeferredBreakerNodeIds(
                 i < deferredBreakerNodeIds.size() ? deferredBreakerNodeIds[i] : 0u);
         }
-        stats->MutableExtra()->PackFrom(extraStats);
     }
 
-    void FillStats(NYql::NDqProto::TDqTaskStats* stats, const TString& tablePath) {
+    void FillStats(TWriteStatsAccumulator& stats, const TString& tablePath) {
         AddLockStats(stats, LocksBrokenAsBreaker, LocksBrokenAsVictim, BreakerQuerySpanIds,
                      DeferredBreakerQuerySpanIds, DeferredBreakerNodeIds);
         LocksBrokenAsBreaker = 0;
@@ -398,26 +399,15 @@ struct TKqpTableWriterStatistics {
             // Avoid empty table_access stats
             return;
         }
-        NYql::NDqProto::TDqTableStats* tableStats = nullptr;
-        for (size_t i = 0; i < stats->TablesSize(); ++i) {
-            auto* table = stats->MutableTables(i);
-            if (table->GetTablePath() == tablePath) {
-                tableStats = table;
-            }
-        }
-        if (!tableStats) {
-            tableStats = stats->AddTables();
-            tableStats->SetTablePath(tablePath);
-        }
-
-        tableStats->SetReadRows(tableStats->GetReadRows() + ReadRows);
-        tableStats->SetReadBytes(tableStats->GetReadBytes() + ReadBytes);
-        tableStats->SetWriteRows(tableStats->GetWriteRows() + WriteRows);
-        tableStats->SetWriteBytes(tableStats->GetWriteBytes() + WriteBytes);
-        tableStats->SetEraseRows(tableStats->GetEraseRows() + EraseRows);
-        tableStats->SetEraseBytes(tableStats->GetEraseBytes() + EraseBytes);
+        auto& tableStats = stats.Table(tablePath);
+        tableStats.SetReadRows(tableStats.GetReadRows() + ReadRows);
+        tableStats.SetReadBytes(tableStats.GetReadBytes() + ReadBytes);
+        tableStats.SetWriteRows(tableStats.GetWriteRows() + WriteRows);
+        tableStats.SetWriteBytes(tableStats.GetWriteBytes() + WriteBytes);
+        tableStats.SetEraseRows(tableStats.GetEraseRows() + EraseRows);
+        tableStats.SetEraseBytes(tableStats.GetEraseBytes() + EraseBytes);
         if (AffectedRows) {
-            tableStats->SetAffectedRows(tableStats->GetAffectedRows() + *AffectedRows);
+            tableStats.SetAffectedRows(tableStats.GetAffectedRows() + *AffectedRows);
         }
 
         ReadRows = 0;
@@ -428,8 +418,8 @@ struct TKqpTableWriterStatistics {
         EraseBytes = 0;
         AffectedRows.reset();
 
-        tableStats->SetAffectedPartitions(
-            tableStats->GetAffectedPartitions() + AffectedPartitions.size());
+        tableStats.SetAffectedPartitions(
+            tableStats.GetAffectedPartitions() + AffectedPartitions.size());
         AffectedPartitions.clear();
     }
 };
@@ -1334,7 +1324,7 @@ public:
         } else {
             YDB_LOG_ENSURE(Mode == EMode::WRITE);
             UpdateStats(ev->Get()->Record.GetTxStats());
-            Callbacks->OnMessageAcknowledged(result.DataSize);
+            Callbacks->OnMessageAcknowledged(*this, ev->Get()->Record.GetOrigin(), result);
         }
     }
 
@@ -1957,7 +1947,7 @@ public:
             YDB_LOG_ENSURE(ShardedWriteController);
         }
 
-        if (!Callbacks->OnReady()) {
+        if (!Callbacks->OnReady(*this)) {
             return false;
         }
         YDB_LOG_ENSURE(ShardedWriteController);
@@ -2003,7 +1993,7 @@ public:
         Stats.UpdateStats(txStats, TableId);
     }
 
-    void FillStats(NYql::NDqProto::TDqTaskStats* stats) {
+    void FillStats(TWriteStatsAccumulator& stats) {
         Stats.FillStats(stats, TablePath);
     }
 
@@ -2183,7 +2173,6 @@ public:
     TKqpWriteTask(
             const ui64 cookie,
             const ui64 deleteCookie,
-            const i64 priority,
             const TPathId pathId,
             const NKikimrKqp::TKqpTableSinkSettings::EType operationType,
             std::vector<TPathWriteInfo> writes,
@@ -2196,7 +2185,6 @@ public:
             TString database = {})
         : Cookie(cookie)
         , DeleteCookie(deleteCookie)
-        , Priority(priority)
         , PathId(pathId)
         , OperationType(operationType)
         , DefaultMap(defaultMap)
@@ -2216,9 +2204,12 @@ public:
             PathWriteInfo[write.WriteActor->GetTableId().PathId] = write;
         }
         for (const auto& lookup : lookups) {
-            PathLookupInfo[lookup.Lookup->GetTableId().PathId] = lookup;
+            const auto lookupPath = lookup.Lookup->GetTableId().PathId;
+            // Sink lookups read the main table or an index that this task also writes.
+            YDB_LOG_ENSURE(PathWriteInfo.contains(lookupPath), {"lookupPath", lookupPath});
+            PathLookupInfo[lookupPath] = lookup;
 
-            if (lookup.Lookup->GetTableId().PathId == PathId) {
+            if (lookupPath == PathId) {
                 YDB_LOG_ENSURE(lookup.Lookup->GetKeyColumnTypes().size() == KeyColumnTypes.size());
                 YDB_LOG_ENSURE(lookup.KeyIndexes.empty());
                 YDB_LOG_ENSURE(lookup.OldKeyIndexes.empty());
@@ -2256,6 +2247,7 @@ public:
     }
 
     void Start() {
+        YDB_LOG_ENSURE(IsBlocked());
         State = EState::BUFFERING;
     }
 
@@ -2265,7 +2257,8 @@ public:
         auto stateIteration = [&]() -> bool {
             switch (State) {
                 case EState::BLOCKED:
-                    return false;
+                    // The planner starts each active task before its first Process() call.
+                    YDB_LOG_ENSURE(false, {"blockedTaskCookie", Cookie});
                 case EState::BUFFERING:
                     return ProcessBuffering(forceFlush);
                 case EState::LOCK_MAIN_TABLE:
@@ -2320,20 +2313,12 @@ public:
         return PathLookupInfo.contains(PathId);
     }
 
-    i64 GetPriority() const {
-        return Priority;
-    }
-
-    ui64 GetCookie() const {
-        return Cookie;
-    }
-
-    const THashMap<TPathId, TPathWriteInfo>& GetPathWriteInfo() const {
-        return PathWriteInfo;
-    }
-
-    const THashMap<TPathId, TPathLookupInfo>& GetPathLookupInfo() const {
-        return PathLookupInfo;
+    TWriteTasksPlanner::TPaths GetLockPaths() const {
+        TWriteTasksPlanner::TPaths paths;
+        for (const auto& [path, _] : PathWriteInfo) {
+            paths.insert(path);
+        }
+        return paths;
     }
 
     bool IsError() const {
@@ -3099,7 +3084,6 @@ private:
 
     const ui64 Cookie;
     const ui64 DeleteCookie;
-    const i64 Priority;
     const TPathId PathId;
     const NKikimrKqp::TKqpTableSinkSettings::EType OperationType;
     std::vector<NScheme::TTypeInfo> KeyColumnTypes;
@@ -3129,127 +3113,6 @@ private:
     std::vector<TWrite> Writes;
     std::vector<TConstArrayRef<TCell>> ProcessCells;
     THashMap<TConstArrayRef<TCell>, std::vector<ui32>, NKikimr::TCellVectorsHash, NKikimr::TCellVectorsEquals> KeyToIndexes;
-};
-
-class TWriteTasksPlanner {
-public:
-    void AddTask(TKqpWriteTask& task) {
-        YDB_LOG_ENSURE(!task.IsFinished());
-        YDB_LOG_ENSURE(PriorityToBlockedTask.emplace(task.GetPriority(), task).second);
-        while (PriorityToBlockedTask.contains(FirstUnknownPriority)) {
-            ++FirstUnknownPriority;
-        }
-    }
-
-    void ReleaseTask(TKqpWriteTask& task) {
-        YDB_LOG_ENSURE(task.IsFinished());
-        for (const auto& [pathId, _] : task.GetPathWriteInfo()) {
-            TableLocks.at(pathId).Release(task.GetCookie());
-        }
-        for (const auto& [pathId, _] : task.GetPathLookupInfo()) {
-            TableLocks.at(pathId).Release(task.GetCookie());
-        }
-    }
-
-    bool StartUnblockedTasks() {
-        bool startedTasks = false;
-        THashSet<TPathId> failedLocks;
-        for (auto it = PriorityToBlockedTask.begin(); it != PriorityToBlockedTask.end() && it->first < FirstUnknownPriority;) {
-            auto& task = it->second.get();
-            bool canAquireLocks = true;
-            // If some task failed to lock a path, then next tasks also can't lock this path.
-            for (const auto& [pathId, _] : task.GetPathWriteInfo()) {
-                if (failedLocks.contains(pathId)) {
-                    canAquireLocks = false;
-                } else if (!TableLocks[pathId].CheckAcquire(
-                        task.GetCookie(),
-                        TTableLock::ETableLockMode::EXCLUSIVE)) {
-                    canAquireLocks = false;
-                    failedLocks.insert(pathId);
-                }
-            }
-            for (const auto& [pathId, _] : task.GetPathLookupInfo()) {
-                if (failedLocks.contains(pathId)) {
-                    canAquireLocks = false;
-                } else if (!TableLocks[pathId].CheckAcquire(
-                        task.GetCookie(),
-                        TTableLock::ETableLockMode::SHARED)) {
-                    canAquireLocks = false;
-                    failedLocks.insert(pathId);
-                }
-            }
-            if (canAquireLocks) {
-                for (const auto& [pathId, _] : task.GetPathWriteInfo()) {
-                    TableLocks.at(pathId).Acquire(
-                        task.GetCookie(),
-                        TTableLock::ETableLockMode::EXCLUSIVE);
-                }
-                for (const auto& [pathId, _] : task.GetPathLookupInfo()) {
-                    TableLocks.at(pathId).Acquire(
-                        task.GetCookie(),
-                        TTableLock::ETableLockMode::SHARED);
-                }
-                task.Start();
-                it = PriorityToBlockedTask.erase(it);
-                startedTasks = true;
-            } else {
-                ++it;
-            }
-        }
-
-        return startedTasks;
-    }
-
-private:
-    class TTableLock {
-    public:
-        enum class ETableLockMode {
-            NONE,
-            SHARED,
-            EXCLUSIVE,
-        };
-
-        bool CheckAcquire(ui64 taskCookie, ETableLockMode mode) const {
-            YDB_LOG_ENSURE(mode != ETableLockMode::NONE);
-            if (Mode == ETableLockMode::NONE) {
-                YDB_LOG_ENSURE(Owners.empty());
-                return true;
-            } else if (Mode == ETableLockMode::SHARED) {
-                YDB_LOG_ENSURE(!Owners.empty());
-                if (mode == ETableLockMode::SHARED) {
-                    return true;
-                } else {
-                    return Owners.size() == 1 && Owners.contains(taskCookie);
-                }
-            } else {
-                YDB_LOG_ENSURE(Owners.size() == 1);
-                return Owners.contains(taskCookie);
-            }
-        }
-
-        void Acquire(ui64 taskCookie, ETableLockMode mode) {
-            YDB_LOG_ENSURE(CheckAcquire(taskCookie, mode));
-            if (Mode < mode) {
-                Mode = mode;
-            }
-            Owners.insert(taskCookie);
-        }
-
-        void Release(ui64 taskCookie) {
-            Owners.erase(taskCookie);
-            if (Owners.empty()) {
-                Mode = ETableLockMode::NONE;
-            }
-        }
-
-    private:
-        ETableLockMode Mode = ETableLockMode::NONE;
-        THashSet<ui64> Owners;
-    };
-
-    THashMap<TPathId, TTableLock> TableLocks;
-    TMap<i64, std::reference_wrapper<TKqpWriteTask>> PriorityToBlockedTask;
-    i64 FirstUnknownPriority = 0;
 };
 
 class TKqpDirectWriteActor : public TActorBootstrapped<TKqpDirectWriteActor>, public NYql::NDq::IDqComputeActorAsyncOutput, public IKqpTableWriterCallbacks {
@@ -3572,7 +3435,7 @@ private:
         Callbacks->ResumeExecution();
     }
 
-    bool OnReady() override {
+    bool OnReady(TKqpTableWriteActor&) override {
         Process();
         return true;
     }
@@ -3585,8 +3448,9 @@ private:
         YDB_LOG_ENSURE(false);
     }
 
-    void OnMessageAcknowledged(ui64 dataSize) override {
-        EgressStats.Bytes += dataSize;
+    void OnMessageAcknowledged(TKqpTableWriteActor&, ui64,
+            const IShardedWriteController::TMessageAcknowledgedResult& result) override {
+        EgressStats.Bytes += result.DataSize;
         EgressStats.Chunks++;
         EgressStats.Splits++;
         EgressStats.Resume();
@@ -3603,7 +3467,9 @@ private:
 
     void FillExtraStats(NYql::NDqProto::TDqTaskStats* stats, bool last, const NYql::NDq::TDqMeteringStats*) override {
         if (last && WriteTableActor) {
-            WriteTableActor->FillStats(stats);
+            TWriteStatsAccumulator accumulator(*stats);
+            WriteTableActor->FillStats(accumulator);
+            accumulator.Finish();
         }
     }
 
@@ -3711,13 +3577,6 @@ struct TWriteSettings {
 
     bool EnableStreamWrite = false;
     ui64 QuerySpanId = 0;
-};
-
-struct TBufferWriteMessage {
-    TActorId From;
-    TWriteToken Token;
-    bool Close = false;
-    IDataBatchPtr Data;
 };
 
 struct TEvBufferWrite : public TEventLocal<TEvBufferWrite, TKqpEvents::EvBufferWrite> {
@@ -4561,7 +4420,6 @@ public:
             TKqpWriteTask{
                 writeCookie,
                 deleteCookie,
-                settings.Priority,
                 settings.TableId.PathId,
                 settings.OperationType,
                 std::move(writes),
@@ -4579,11 +4437,12 @@ public:
                 settings.Database
             });
 
-        TasksPlanner.AddTask(taskIter->second);
+        TasksPlanner.AddTask(token.Cookie, settings.Priority, taskIter->second.GetLockPaths());
         return true;
     }
 
     std::optional<TWriteToken> InitializeWriteActors(const TWriteSettings& settings) {
+        YDB_LOG_ENSURE(!settings.IsOlap);
         // Can't have CTAS here
         YDB_LOG_ENSURE(settings.OperationType != NKikimrKqp::TKqpTableSinkSettings::MODE_FILL);
 
@@ -4705,6 +4564,10 @@ public:
             return std::nullopt;
         }
 
+        if (settings.TransactionSettings.CollectAffectedRows) {
+            AffectedRowsTargets.insert(settings.TablePath);
+        }
+
         return token;
     }
 
@@ -4736,32 +4599,25 @@ public:
             token = *ev->Get()->Token;
         }
 
-        auto& queue = RequestQueues[token.PathId];
-        queue.emplace();
-        auto& message = queue.back();
-
-        message.Token = token;
-        message.From = ev->Sender;
-        message.Close = ev->Get()->Close;
-        message.Data = ev->Get()->Data;
+        auto& task = WriteTasks.at(token.Cookie);
+        const i64 before = task.GetMemory();
+        task.Write(std::move(ev->Get()->Data));
+        WriteTaskMemory += task.GetMemory() - before;
+        if (ev->Get()->Close) {
+            task.Close();
+        }
+        TAckMessage ack{.ForwardActorId = ev->Sender, .Token = token, .OutputData = {}};
+        if (task.HasReturning()) {
+            ReturningConsumers.at(token.Cookie).PushDelayedAck(std::move(ack));
+        } else {
+            AckQueue.push(std::move(ack));
+        }
 
         Process();
     }
 
-    bool NeedToFlush() {
-        const bool outOfMemory = GetTotalFreeSpace() <= 0;
-        const bool needToFlush = outOfMemory
-            || CurrentStateFunc() == &TThis::StateFlush
-            || CurrentStateFunc() == &TThis::StatePrepare
-            || CurrentStateFunc() == &TThis::StateCommit;
-        return needToFlush;
-    }
-
-    bool NeedToFlushActor(const TKqpTableWriteActor* actor) {
-        return NeedToFlush()
-            && (CurrentStateFunc() != &TThis::StateFlush
-                || !TxId // Flush between queries
-                || actor->FlushBeforeCommit()); // Flush before commit
+    bool IsFlushParticipant(const TKqpTableWriteActor& actor) const {
+        return CurrentStateFunc() != &TThis::StateFlush || !TxId || actor.FlushBeforeCommit();
     }
 
     void HandleGenSequence(NSequenceProxy::TEvSequenceProxy::TEvNextValResult::TPtr& ev) {
@@ -4793,15 +4649,13 @@ public:
         Process();
     }
 
-    void SendGenSequenceRequests() {
-        for (auto& [taskCookie, task] : WriteTasks) {
-            for (auto& [pathId, seqPath] : task.SendGenSequenceRequests()) {
-                NextSeqCookie++;
-                SeqCookies[NextSeqCookie] = std::make_pair(taskCookie, pathId);
-                Send(NSequenceProxy::MakeSequenceProxyServiceID(),
-                    new NSequenceProxy::TEvSequenceProxy::TEvNextVal(task.GetDatabase(), seqPath),
-                    0, NextSeqCookie);
-            }
+    void SendGenSequenceRequests(ui64 cookie, TKqpWriteTask& task) {
+        for (auto& [pathId, seqPath] : task.SendGenSequenceRequests()) {
+            NextSeqCookie++;
+            SeqCookies[NextSeqCookie] = std::make_pair(cookie, pathId);
+            Send(NSequenceProxy::MakeSequenceProxyServiceID(),
+                new NSequenceProxy::TEvSequenceProxy::TEvNextVal(task.GetDatabase(), seqPath),
+                0, NextSeqCookie);
         }
     }
 
@@ -4810,11 +4664,9 @@ public:
             return false;
         }
 
-        ProcessRequestQueue();
-        if (!ProcessTasks(/* forceFlush */ EnableStreamWrite && GetTotalFreeSpace() <= 0)) {
+        if (!WriteTasks.empty() && !ProcessTasks(/* forceFlush */ EnableStreamWrite && GetTotalFreeSpace() <= 0)) {
             return false;
         }
-        SendGenSequenceRequests();
         if (!ProcessFlush()) {
             return false;
         }
@@ -4823,58 +4675,32 @@ public:
         if (CurrentStateFunc() == &TThis::StateWaitTasks && WriteTasks.empty()) {
             return OnAllTasksFinished();
         } else if (CurrentStateFunc() == &TThis::StateFlush) {
-            bool isEmpty = true;
+            // All write tasks have finished. Only a writer ACK or a new partitioning can
+            // change an eligible writer from here until OnFlushed().
+            PendingFlushWriters.emplace();
             ForEachWriteActor([&](const TKqpTableWriteActor* actor, const TActorId) {
-                if (NeedToFlushActor(actor)) {
-                    isEmpty &= actor->IsReady() && actor->IsEmpty();
+                if (IsFlushParticipant(*actor) && !(actor->IsReady() && actor->IsEmpty())) {
+                    PendingFlushWriters->insert(actor);
                 }
             });
-            if (isEmpty) {
+            if (PendingFlushWriters->empty()) {
                 return OnFlushed();
             }
         }
         return true;
     }
 
-    void ProcessRequestQueue() {
-        for (auto& [pathId, queue] : RequestQueues) {
-            while (!queue.empty()) {
-                auto& message = queue.front();
-
-                YDB_LOG_ENSURE(message.Token.PathId == pathId);
-                auto& writeTask = WriteTasks.at(message.Token.Cookie);
-                writeTask.Write(std::move(message.Data));
-                if (message.Close) {
-                    writeTask.Close();
-                }
-
-                if (!writeTask.HasReturning()) {
-                    // TODO: For stream write must send AckMessage only for working tasks.
-                    AckQueue.push(TAckMessage{
-                        .ForwardActorId = message.From,
-                        .Token = message.Token,
-                        .InputDataSize = 0,
-                        .OutputData = {},
-                    });
-                } else {
-                    ReturningConsumers.at(message.Token.Cookie).PushDelayedAck(TAckMessage{
-                        .ForwardActorId = message.From,
-                        .Token = message.Token,
-                        .InputDataSize = 0,
-                        .OutputData = {},
-                    });
-                }
-
-                queue.pop();
-            }
-        }
-    }
-
     bool ProcessTasks(bool forceFlush) {
-        TVector<ui64> finishedCookies;
+        // Snapshot active cookies because ReleaseTask removes finished tasks during this pass.
+        // A single cookie fits inline, and later scheduling rounds reuse the same storage.
+        TWriteTasksPlanner::TCookies cookies;
+        TasksPlanner.GetActiveCookies(cookies);
         do {
-            for (auto& [cookie, writeTask] : WriteTasks) {
+            for (const auto cookie : cookies) {
+                auto& writeTask = WriteTasks.at(cookie);
+                const i64 before = writeTask.GetMemory();
                 writeTask.Process(forceFlush);
+                WriteTaskMemory += writeTask.GetMemory() - before;
                 if (writeTask.IsError()) {
                     ReplyError(
                         NYql::NDqProto::StatusIds::PRECONDITION_FAILED,
@@ -4883,83 +4709,89 @@ public:
                         {});
                     return false;
                 }
-                if (writeTask.IsFinished()) {
-                    TasksPlanner.ReleaseTask(writeTask);
-                    finishedCookies.push_back(cookie);
-                }
-            }
-
-            for (auto& [cookie, returningConsumer] : ReturningConsumers) {
-                if (!returningConsumer.IsEmpty()) {
-                    for (auto& ack : returningConsumer.FlushDelayedAcks()) {
-                        AckQueue.push(std::move(ack));
-                    }
-                }
-            }
-
-            for (const auto& cookie : finishedCookies) {
-                WriteTasks.erase(cookie);
-                if (const auto iterReturningConsumers = ReturningConsumers.find(cookie);
-                        iterReturningConsumers != ReturningConsumers.end()) {
-                    YDB_LOG_ENSURE(iterReturningConsumers->second.IsEmpty());
-                    if (!iterReturningConsumers->second.IsDelayedAcksEmpty()) {
-                        for (auto& ack : iterReturningConsumers->second.FlushDelayedAcks()) {
+                SendGenSequenceRequests(cookie, writeTask);
+                const bool finished = writeTask.IsFinished();
+                if (auto it = ReturningConsumers.find(cookie); it != ReturningConsumers.end()) {
+                    auto& consumer = it->second;
+                    if (!consumer.IsEmpty() || (finished && !consumer.IsDelayedAcksEmpty())) {
+                        for (auto& ack : consumer.FlushDelayedAcks()) {
                             AckQueue.push(std::move(ack));
                         }
                     }
-                    ReturningConsumers.erase(iterReturningConsumers);
+                    if (finished) {
+                        ReturningConsumers.erase(it);
+                    }
+                }
+                if (finished) {
+                    YDB_LOG_ENSURE(writeTask.GetMemory() == 0);
+                    TasksPlanner.ReleaseTask(cookie);
+                    WriteTasks.erase(cookie);
                 }
             }
-        } while (TasksPlanner.StartUnblockedTasks());
+
+            TasksPlanner.StartUnblockedTasks(cookies);
+            for (const auto cookie : cookies) {
+                WriteTasks.at(cookie).Start();
+            }
+        } while (!cookies.empty());
 
         return true;
     }
 
     void ProcessAckQueue() {
+        // ACKs do not reserve memory or change the accounted buffers. At exactly
+        // the limit the forward actors can still be acknowledged.
+        if (AckQueue.empty() || GetTotalFreeSpace() < 0) {
+            return;
+        }
         while (!AckQueue.empty()) {
-            const auto& item = AckQueue.front();
-            if (GetTotalFreeSpace() >= item.InputDataSize) {
-                auto result = std::make_unique<TEvBufferWriteResult>();
-                result->Token = AckQueue.front().Token;
-                result->Data = std::move(item.OutputData);
-                Send(AckQueue.front().ForwardActorId, result.release());
-                AckQueue.pop();
-            } else {
-                return;
-            }
+            auto& item = AckQueue.front();
+            auto result = std::make_unique<TEvBufferWriteResult>();
+            result->Token = item.Token;
+            result->Data = std::move(item.OutputData);
+            Send(item.ForwardActorId, result.release());
+            AckQueue.pop();
         }
     }
 
-    bool ProcessFlush() {
-        if (!EnableStreamWrite && GetTotalFreeSpace() <= 0) {
+    bool CheckBufferLimit(i64 freeSpace) {
+        if (!EnableStreamWrite && freeSpace <= 0) {
             ReplyError(
                 NYql::NDqProto::StatusIds::PRECONDITION_FAILED,
                 NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED,
-                TStringBuilder() << "Out of buffer memory. Used " << GetTotalMemory()
+                TStringBuilder() << "Out of buffer memory. Used " << MessageSettings.InFlightMemoryLimitPerActorBytes - freeSpace
                         << " bytes of " << MessageSettings.InFlightMemoryLimitPerActorBytes << " bytes.",
                 {});
             return false;
         }
 
-        if (NeedToFlush()) {
-            YDB_LOG_DEBUG("Flush data",
-                {"logPrefix", this->LogPrefix});
-
-            bool flushFailed = false;
-            ForEachWriteActor([&](TKqpTableWriteActor* actor, const TActorId) {
-                if (!flushFailed && actor->IsReady() && NeedToFlushActor(actor)) {
-                    actor->FlushBuffers();
-                    if (!actor->FlushToShards()) {
-                        flushFailed = true;
-                    }
-                }
-            });
-
-            if (flushFailed) {
-                return false;
-            }
-        }
         return true;
+    }
+
+    bool ProcessFlush() {
+        const bool forced = CurrentStateFunc() == &TThis::StateFlush
+            || CurrentStateFunc() == &TThis::StatePrepare
+            || CurrentStateFunc() == &TThis::StateCommit;
+        // Forced stream writes need no pressure check. Non-stream writes must still enforce the limit.
+        const i64 freeSpace = forced && EnableStreamWrite ? 0 : GetTotalFreeSpace();
+        if (!CheckBufferLimit(freeSpace)) {
+            return false;
+        }
+        if (!forced && freeSpace > 0) {
+            return true;
+        }
+
+        YDB_LOG_DEBUG("Flush data", {"logPrefix", this->LogPrefix});
+        bool ok = true;
+        // Row batches keep the same accounted size when moved to shard queues and are released on ACK.
+        ForEachWriteActor([&](TKqpTableWriteActor* actor, const TActorId) {
+            if (!ok || !IsFlushParticipant(*actor) || !actor->IsReady()) {
+                return;
+            }
+            actor->FlushBuffers();
+            ok = actor->FlushToShards();
+        });
+        return ok;
     }
 
     bool Flush(NWilson::TTraceId traceId) {
@@ -4981,7 +4813,6 @@ public:
 
         YDB_LOG_DEBUG("Start flush",
             {"logPrefix", this->LogPrefix});
-        CheckQueuesEmpty();
         return Process();
     }
 
@@ -5126,11 +4957,12 @@ public:
         YDB_LOG_ENSURE(CurrentStateFunc() == &TThis::StateWaitTasks
             || CurrentStateFunc() == &TThis::StateFlush
             || CurrentStateFunc() == &TThis::StateResolveRound);
+        // The executer requests commit after all forward writers receive their final ACK.
+        YDB_LOG_ENSURE(AckQueue.empty());
         Become(&TThis::StatePrepare);
 
         PendingPrepareShards = CountParticipatingShards();
 
-        CheckQueuesEmpty();
         YDB_LOG_ENSURE(TxId);
         ForEachWriteActor([&](TKqpTableWriteActor* actor, const TActorId) {
             YDB_LOG_ENSURE(!actor->FlushBeforeCommit());
@@ -5158,7 +4990,6 @@ public:
         PendingCommitShards = CountParticipatingShards();
 
         IsImmediateCommit = true;
-        CheckQueuesEmpty();
         ForEachWriteActor([](TKqpTableWriteActor* actor, const TActorId) {
             actor->SetImmediateCommit();
         });
@@ -5182,7 +5013,6 @@ public:
         YQL_ENSURE(CurrentStateFunc() == &TThis::StatePrepare);
         Become(&TThis::StateCommit);
         PendingCommitShards = CountParticipatingShards();
-        CheckQueuesEmpty();
         ForEachWriteActor([](TKqpTableWriteActor* actor, const TActorId) {
             actor->SetDistributedCommit();
         });
@@ -5215,12 +5045,6 @@ public:
             YDB_LOG_ERROR("Failed to rollback transaction",
                 {"logPrefix", this->LogPrefix},
                 {"error", CurrentExceptionMessage()});
-        }
-    }
-
-    void CheckQueuesEmpty() {
-        for (const auto& [_, queue] : RequestQueues) {
-            YDB_LOG_ENSURE(queue.empty());
         }
     }
 
@@ -5448,10 +5272,7 @@ public:
         ForEachWriteActor([&](const TKqpTableWriteActor* actor, const TActorId) {
             totalMemory += actor->GetMemory();
         });
-        for (auto& [_, writeTask] : WriteTasks) {
-            totalMemory += writeTask.GetMemory();
-        }
-        return totalMemory;
+        return totalMemory + WriteTaskMemory;
     }
 
     THashSet<ui64> GetShardsIds() const {
@@ -5469,11 +5290,6 @@ public:
         CommitPhase.End(Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
         EndQueryTraceSpan(BufferWriteActorStateSpan, Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
         Counters->BufferActorsCount->Dec();
-        for (auto& [_, queue] : RequestQueues) {
-            while (!queue.empty()) {
-                queue.pop();
-            }
-        }
 
         Clear();
 
@@ -5501,6 +5317,7 @@ public:
             LookupInfos.clear();
             LockInfos.clear();
             WriteTasks.clear();
+            WriteTaskMemory = 0;
             HolderFactory.reset();
             TypeEnv.reset();
         }
@@ -6301,8 +6118,22 @@ public:
         OnCommitted(ev->Get()->Record.GetOrigin(), 0, ExtractCommitTimestamp(ev->Get()->Record));
     }
 
-    bool OnReady() override {
-        return Process();
+    bool OnReady(TKqpTableWriteActor& writer) override {
+        if (CurrentStateFunc() != &TThis::StateFlush || !PendingFlushWriters) {
+            return Process();
+        }
+        // Re-resolving may move data to several new shards and change its accounted size.
+        if (!EnableStreamWrite && !CheckBufferLimit(GetTotalFreeSpace())) {
+            return false;
+        }
+        YDB_LOG_ENSURE(writer.IsReady());
+        if (IsFlushParticipant(writer)) {
+            writer.FlushBuffers();
+            if (!writer.FlushToShards()) {
+                return false;
+            }
+        }
+        return UpdateFlushProgress(writer);
     }
 
     void OnPrepared(IKqpTransactionManager::TPrepareResult&& preparedInfo, ui64) override {
@@ -6323,15 +6154,16 @@ public:
         const auto shardId = preparedInfo.ShardId;
         const bool prepared = TxManager->ConsumePrepareTransactionResult(std::move(preparedInfo));
         CommitPhase.Acknowledge(shardId, prepared);
-        if (prepared) {
-            OnOperationFinished(Counters->BufferActorPrepareLatencyHistogram);
-            TxManager->StartExecute();
-            YDB_LOG_ENSURE(GetTotalMemory() == 0);
-            CommitPhase.End(Ydb::StatusIds::SUCCESS);
-            DistributedCommit();
+        if (!prepared) {
+            // Prepare() already submitted the final writes. Overload and reattach
+            // handlers resume the affected shard independently of other replies.
             return;
         }
-        Process();
+        OnOperationFinished(Counters->BufferActorPrepareLatencyHistogram);
+        TxManager->StartExecute();
+        YDB_LOG_ENSURE(GetTotalMemory() == 0);
+        CommitPhase.End(Ydb::StatusIds::SUCCESS);
+        DistributedCommit();
     }
 
     void OnCommitted(ui64 shardId, ui64, std::optional<TCommitTimestamp> writeResultTimestamp) override {
@@ -6400,12 +6232,43 @@ public:
         PassAway();
     }
 
-    void OnMessageAcknowledged(ui64) override {
-        Process();
+    void OnMessageAcknowledged(TKqpTableWriteActor& writer, ui64 shardId,
+            const IShardedWriteController::TMessageAcknowledgedResult& result) override {
+        if (CurrentStateFunc() != &TThis::StateFlush || !PendingFlushWriters) {
+            Process();
+            return;
+        }
+        // PopBatches has reset send attempts on this shard. Other shards acquired no new work.
+        if (PendingFlushWriters->contains(&writer)) {
+            if (result.AllShardQueuesEmpty) {
+                // Check the serializers once, after the last shard ACK for this writer.
+                UpdateFlushProgress(writer);
+                return;
+            }
+            if (!result.IsShardEmpty && !writer.SendDataToShard(shardId)) {
+                return;
+            }
+        }
+        ProcessAckQueue();
+    }
+
+    bool UpdateFlushProgress(const TKqpTableWriteActor& writer) {
+        if (IsFlushParticipant(writer) && !(writer.IsReady() && writer.IsEmpty())) {
+            PendingFlushWriters->insert(&writer);
+        } else {
+            PendingFlushWriters->erase(&writer);
+        }
+        ProcessAckQueue();
+        if (PendingFlushWriters->empty()) {
+            return OnFlushed();
+        }
+        return true;
     }
 
     bool OnFlushed() {
         YQL_ENSURE(CurrentStateFunc() == &TThis::StateFlush);
+        YDB_LOG_ENSURE(PendingFlushWriters && PendingFlushWriters->empty());
+        PendingFlushWriters.reset();
         CommitPhase.End(Ydb::StatusIds::SUCCESS);
         if (!TxId) {
             EndQueryTraceSpan(BufferWriteActorStateSpan, Ydb::StatusIds::SUCCESS);
@@ -6439,6 +6302,8 @@ public:
             TxManager->StartPrepare();
             return Prepare();
         }
+        // The next graph assigns its own priorities starting at zero.
+        TasksPlanner.ResetPriorities();
         Become(&TKqpBufferWriteActor::StateWrite);
 
         Send<ESendingType::Tail>(ExecuterActorId, new TEvKqpBuffer::TEvResult{
@@ -6683,17 +6548,24 @@ public:
 
     NYql::NDqProto::TDqTaskStats BuildStats() {
         NYql::NDqProto::TDqTaskStats result;
+        TWriteStatsAccumulator stats(result);
         ForEachWriteActor([&](TKqpTableWriteActor* actor, const TActorId) {
-            actor->FillStats(&result);
+            actor->FillStats(stats);
         });
         ForEachLockActor([&](IKqpBufferTableLock* actor, const TActorId) {
-            actor->FillStats(&result);
+            actor->FillStats(stats);
         });
         ForEachLookupActor([&](IKqpBufferTableLookup* actor, const TActorId) {
-            actor->FillStats(&result);
+            actor->FillStats(stats);
         });
-        TKqpTableWriterStatistics::AddLockStats(&result, LocksBrokenAsBreaker, LocksBrokenAsVictim, BreakerQuerySpanIds,
+        TKqpTableWriterStatistics::AddLockStats(stats, LocksBrokenAsBreaker, LocksBrokenAsVictim, BreakerQuerySpanIds,
                                                 DeferredBreakerQuerySpanIds, DeferredBreakerNodeIds);
+        // An empty DML input can finish without any shard request that reports a table access.
+        for (const auto& path : AffectedRowsTargets) {
+            stats.Table(path);
+        }
+        AffectedRowsTargets.clear();
+        stats.Finish();
         return result;
     }
 
@@ -6786,6 +6658,7 @@ private:
     // The same table must not appear in both sets.
     THashSet<TPathId> StreamWrittenIndexImplTables;
     THashSet<TPathId> DirectWrittenIndexImplTables;
+    THashSet<TString> AffectedRowsTargets;
 
     bool IsImmediateCommit = false;
     bool TxPlanned = false;
@@ -6817,11 +6690,13 @@ private:
     struct TAckMessage {
         TActorId ForwardActorId;
         TWriteToken Token;
-        i64 InputDataSize;
         std::vector<IDataBatchPtr> OutputData;
     };
 
     std::queue<TAckMessage> AckQueue;
+    // Initialized once the first send pass succeeds. A retry of an interrupted first
+    // pass must still visit writers whose messages have never been submitted.
+    std::optional<THashSet<const TKqpTableWriteActor*>> PendingFlushWriters;
 
     class TReturningConsumer : public TKqpWriteTask::IKqpReturningConsumer  {
     public:
@@ -6869,11 +6744,13 @@ private:
     THashMap<TPathId, TLockInfo> LockInfos;
     THashMap<ui64, TReturningConsumer> ReturningConsumers;
     THashMap<ui64, TKqpWriteTask> WriteTasks;
+    // Write() and Process() are the only operations that change a task's accounted memory.
+    // Include blocked tasks in pressure checks without visiting them on each input event.
+    i64 WriteTaskMemory = 0;
     THashMap<ui64, std::pair<ui64, TPathId>> SeqCookies;
     ui64 NextSeqCookie = 0;
     TKqpTableWriteActor::TWriteToken CurrentWriteToken = 0;
 
-    THashMap<TPathId, std::queue<TBufferWriteMessage>> RequestQueues;
     TWriteTasksPlanner TasksPlanner;
 
     TIntrusivePtr<TKqpCounters> Counters;
@@ -7007,8 +6884,7 @@ private:
 
         if (TransformOutput) {
             PendingResult.Reset(result->Release().Release());
-            PendingBatchIndex = 0;
-            PendingRowIndex = 0;
+            ReturningCursor = {};
             ConsumePendingReturning();
         } else {
             OnFlushed();
@@ -7021,32 +6897,25 @@ private:
         YDB_LOG_ENSURE(Alloc);
         TGuard<NMiniKQL::TScopedAlloc> allocGuard(*Alloc);
 
-        const auto& data = PendingResult->Data;
-        while (PendingBatchIndex < data.size()) {
-            const auto rows = GetRows(data[PendingBatchIndex], PendingRowIndex);
-            for (size_t rowIndex = 0; rowIndex < rows.size(); ++rowIndex) {
-                if (TransformOutput->GetFillLevel() != NYql::NDq::EDqFillLevel::NoLimit) {
-                    CA_LOG_D("TKqpForwardWriteActor TransformOutput is full, waiting for drain");
-                    Callbacks->ResumeExecution();
-                    return;
-                }
-                const auto& row = rows[rowIndex];
-                YDB_LOG_ENSURE(row.size() == ReturningColumnsTypes.size());
-                NUdf::TUnboxedValue* outputRowItems = nullptr;
-                auto outputRow = HolderFactory.CreateDirectArrayHolder(ReturningColumnsTypes.size(), outputRowItems);
-                for (size_t colIndex = 0; colIndex < ReturningColumnsTypes.size(); ++colIndex) {
-                    outputRowItems[colIndex] = NMiniKQL::GetCellValue(row[colIndex], ReturningColumnsTypes[colIndex]);
-                }
-                TransformOutput->Consume(std::move(outputRow));
-                ++PendingRowIndex;
+        const bool drained = ReturningCursor.Consume(PendingResult->Data, [&](TConstArrayRef<TCell> row) {
+            if (TransformOutput->GetFillLevel() != NYql::NDq::EDqFillLevel::NoLimit) {
+                return false;
             }
-            PendingRowIndex = 0;
-            ++PendingBatchIndex;
+            YDB_LOG_ENSURE(row.size() == ReturningColumnsTypes.size());
+            NUdf::TUnboxedValue* outputRowItems = nullptr;
+            auto outputRow = HolderFactory.CreateDirectArrayHolder(ReturningColumnsTypes.size(), outputRowItems);
+            for (size_t colIndex = 0; colIndex < ReturningColumnsTypes.size(); ++colIndex) {
+                outputRowItems[colIndex] = NMiniKQL::GetCellValue(row[colIndex], ReturningColumnsTypes[colIndex]);
+            }
+            TransformOutput->Consume(std::move(outputRow));
+            return true;
+        });
+        if (!drained) {
+            CA_LOG_D("TKqpForwardWriteActor TransformOutput is full, waiting for drain");
+            Callbacks->ResumeExecution();
+            return;
         }
-
         PendingResult.Reset();
-        PendingRowIndex = 0;
-        PendingBatchIndex = 0;
         OnFlushed();
     }
 
@@ -7329,8 +7198,7 @@ private:
     NYql::NDq::IDqOutputConsumer::TPtr TransformOutput;
 
     THolder<TEvBufferWriteResult> PendingResult;
-    size_t PendingBatchIndex = 0;
-    size_t PendingRowIndex = 0;
+    TReturningRowsCursor ReturningCursor;
 
 private:
     template<typename TArgs>

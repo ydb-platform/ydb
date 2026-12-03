@@ -1435,11 +1435,11 @@ IDataBatchProjectionPtr CreateFulltextTokenizeProjection(
         {"primaryKeyType", columnTypes[prefixSize + 1].GetTypeId()});
 }
 
-std::vector<TConstArrayRef<TCell>> GetRows(const NKikimr::NKqp::IDataBatchPtr& batch, const size_t offset) {
+TRowsRef GetRows(const IDataBatchPtr& batch) {
     auto* data = dynamic_cast<TRowBatch*>(batch.Get());
     YDB_LOG_ENSURE(data);
     const auto& batchRows = data->GetRows();
-    return std::vector<TConstArrayRef<TCell>>(batchRows.begin() + offset, batchRows.end());
+    return {std::to_address(batchRows.begin()), batchRows.Size()};
 }
 
 std::vector<TConstArrayRef<TCell>> CutColumns(
@@ -2352,6 +2352,7 @@ public:
         return TMessageAcknowledgedResult {
             .DataSize = result.DataSize,
             .IsShardEmpty = shardInfo->IsEmpty(),
+            .AllShardQueuesEmpty = ShardsInfo.IsEmpty(),
         };
     }
 

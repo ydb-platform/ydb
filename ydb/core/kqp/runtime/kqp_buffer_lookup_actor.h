@@ -8,6 +8,8 @@
 namespace NKikimr {
 namespace NKqp {
 
+class TWriteStatsAccumulator;
+
 struct IKqpBufferTableLookupCallbacks {
     virtual ~IKqpBufferTableLookupCallbacks() = default;
 
@@ -46,7 +48,7 @@ public:
     virtual const TVector<NScheme::TTypeInfo>& GetKeyColumnTypes() const = 0;
     virtual ui32 LookupColumnsCount(ui64 cookie) const = 0;
 
-    virtual void FillStats(NYql::NDqProto::TDqTaskStats* stats) = 0;
+    virtual void FillStats(TWriteStatsAccumulator& stats) = 0;
 
     // Clear all memory
     virtual void Terminate() = 0;

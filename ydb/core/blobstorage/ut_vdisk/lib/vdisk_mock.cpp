@@ -302,42 +302,31 @@ public:
             TLogoBlobID from{LogoBlobIDFromLogoBlobID(rangeQuery.GetFrom())};
             TLogoBlobID to{LogoBlobIDFromLogoBlobID(rangeQuery.GetTo())};
 
+            // The index is keyed by full blob ID, while the mock stores individual parts.
+            if (record.GetIndexOnly()) {
+                from = from.FullID();
+                to = to.FullID();
+            }
             const bool forward = from <= to;
-            auto it = forward ? LogoBlobs.lower_bound(from) : LogoBlobs.upper_bound(from);
+            const auto upperId = Max(from, to);
+            const auto begin = LogoBlobs.lower_bound(Min(from, to));
+            const auto end = LogoBlobs.upper_bound(record.GetIndexOnly()
+                ? TLogoBlobID(upperId, TLogoBlobID::MaxPartId) : upperId);
+            auto it = forward ? begin : end;
+            const auto stop = forward ? end : begin;
             ui32 numResults = 0;
-            for (;;) {
-                // move one step back when going down
-                if (forward) {
-                    if (it == LogoBlobs.end()) {
-                        break;
-                    }
-                } else {
-                    if (it == LogoBlobs.begin()) {
-                        break;
-                    }
-                    --it;
-                    if (it->first < to) {
-                        break;
-                    }
-                }
-
-                // check for results count
+            while (it != stop) {
                 if (rangeQuery.HasMaxResults() && numResults == rangeQuery.GetMaxResults()) {
                     // FIXME: result?
                     break;
                 }
-
+                if (!forward) {
+                    --it;
+                }
                 addResult(it->first, it->second, 0, 0, record.HasCookie() ? &rangeCookie : nullptr);
                 ++numResults;
-
-                // move one step forward
                 if (forward) {
-                    if (++it == LogoBlobs.end()) {
-                        break;
-                    }
-                    if (it->first > to) {
-                        break;
-                    }
+                    ++it;
                 }
             }
         }

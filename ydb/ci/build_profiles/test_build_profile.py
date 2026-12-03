@@ -1,19 +1,16 @@
 from pathlib import Path
 import shlex
-import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+import yatest.common
+
 import build_profile
 
-SCRIPT = ROOT / 'ydb/ci/build_profiles/build_profile.py'
-PROFILES = ROOT / 'ydb/ci/build_profiles/profiles.yaml'
+PROFILES = Path(yatest.common.source_path('ydb/ci/build_profiles/profiles.yaml'))
 
 
 class BuildProfilesTest(unittest.TestCase):
@@ -104,10 +101,11 @@ class BuildProfilesTest(unittest.TestCase):
         for name in names:
             with self.subTest(name=name):
                 output = Path(self.tmp.name) / name
-                subprocess.run([sys.executable, str(SCRIPT), name, '--output-dir', str(output)],
-                               cwd=ROOT, check=True)
+                with patch.object(build_profile, 'PROFILE_PATH', PROFILES):
+                    build_profile.main([name, '--output-dir', str(output)])
                 self.assertEqual((output / 'args').read_text().splitlines(),
                                  yaml.safe_load(PROFILES.read_text())[name])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -110,12 +110,12 @@ def reproduction_args(name):
         return ""
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--preset", action="store_true", help="Resolve a CI preset name")
-    options = parser.parse_args()
+    options = parser.parse_args(argv)
     try:
         profile = resolve_profile(profile_for_preset(options.profile) if options.preset else options.profile)
     except (ValueError, OSError, subprocess.CalledProcessError, yaml.YAMLError) as error:
@@ -124,3 +124,7 @@ if __name__ == "__main__":
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "args").write_text("\n".join(profile["args"]) + "\n")
     (output_dir / "sanitize").write_text(profile["sanitize"] + "\n")
+
+
+if __name__ == "__main__":
+    main()

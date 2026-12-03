@@ -265,7 +265,7 @@ public:
         // we conseal any errors with version info cache because version info isn't that critical
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "MetaClusters: got version info data",
-            {"versionInfoCache", VersionInfoCache});
+            {"versionInfoCache", TStringBuilder() << VersionInfoCache});
 
         if (QueryCount == 0) {
             CollectClustersData(ctx);

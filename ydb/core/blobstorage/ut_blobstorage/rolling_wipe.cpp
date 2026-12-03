@@ -4,9 +4,9 @@
 namespace {
 
 void WipePeers(TEnvironmentSetup& env, ui32 groupId, ui32 unavailableNode) {
-    const auto config = env.FetchBaseConfig();
-    for (const auto& slot : config.GetVSlot()) {
-        const auto& location = slot.GetVSlotId();
+    const NKikimrBlobStorage::TBaseConfig config = env.FetchBaseConfig();
+    for (const NKikimrBlobStorage::TBaseConfig::TVSlot& slot : config.GetVSlot()) {
+        const NKikimrBlobStorage::TVSlotId& location = slot.GetVSlotId();
         if (slot.GetGroupId() != groupId || location.GetNodeId() == unavailableNode) {
             continue;
         }
@@ -75,7 +75,7 @@ Y_UNIT_TEST_SUITE(RollingWipe) {
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Minutes(1));
         const ui32 groupId = env.GetGroups().front();
-        const auto info = env.GetGroupInfo(groupId);
+        const TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(groupId);
 
         ui32 unavailableOrder = 0;
         if (info->GetActorId(unavailableOrder).NodeId() == env.Settings.ControllerNodeId) {
@@ -83,12 +83,13 @@ Y_UNIT_TEST_SUITE(RollingWipe) {
         }
         const ui32 firstPeerOrder = unavailableOrder + 1;
         const TVDiskID unavailableDisk = info->GetVDiskId(unavailableOrder);
-        const auto [unavailableNode, pdiskId, vslotId] = DecomposeVDiskServiceId(info->GetActorId(unavailableOrder));
+        ui32 unavailableNode, pdiskId;
+        std::tie(unavailableNode, pdiskId, std::ignore) = DecomposeVDiskServiceId(info->GetActorId(unavailableOrder));
 
-        const auto witness = env.SyncQuery<TEvBlobStorage::TEvVSyncGuidResult, TEvBlobStorage::TEvVSyncGuid>(
+        const std::unique_ptr<TEvBlobStorage::TEvVSyncGuidResult> witness = env.SyncQuery<TEvBlobStorage::TEvVSyncGuidResult, TEvBlobStorage::TEvVSyncGuid>(
             info->GetActorId(firstPeerOrder), unavailableDisk, info->GetVDiskId(firstPeerOrder));
         UNIT_ASSERT_VALUES_EQUAL(witness->Record.GetStatus(), NKikimrProto::OK);
-        const auto& original = witness->Record.GetReadInfo();
+        const NKikimrBlobStorage::TSyncGuidInfo& original = witness->Record.GetReadInfo();
         UNIT_ASSERT_VALUES_EQUAL(original.GetState(), NKikimrBlobStorage::TSyncGuidInfo::Final);
 
         env.StopNode(unavailableNode);

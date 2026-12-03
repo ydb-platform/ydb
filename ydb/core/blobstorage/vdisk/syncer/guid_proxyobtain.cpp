@@ -28,7 +28,7 @@ namespace NKikimr {
             auto state = guidInfo.GetState();
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TObtainVDiskGuidProxy: SUCCESS; vdisk# %s guid# %" PRIu64, fromVDisk.ToString().data(), guid));
 
-            const auto& guids = record.GetFinalGuids();
+            const google::protobuf::RepeatedField<ui64>& guids = record.GetFinalGuids();
             ctx.Send(NotifyId, new TEvVDiskGuidObtained(fromVDisk, guid, state, {guids.begin(), guids.end()}));
 
         }

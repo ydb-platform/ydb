@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -11,6 +12,25 @@ from common import BridgeKiKiMRTest
 from ydb.public.api.protos.ydb_bridge_common_pb2 import PileState
 from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.library.harness import daemon
+from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
+
+
+@pytest.mark.parametrize("pile_name, error", [
+    (None, "Bridge pile is missing for node 1"),
+    ("unknown", "Bridge pile 'unknown' for node 1 is missing from bridge_config.piles"),
+])
+def test_invalid_static_node_pile_at_startup(tmp_path, pile_name, error):
+    config = KikimrConfigGenerator(nodes=1, bridge_config={"piles": [{"name": "a"}, {"name": "b"}]})
+    if pile_name is not None:
+        config.yaml_config["nameservice_config"]["node"][0]["walle_location"]["bridge_pile_name"] = pile_name
+    config.write_proto_configs(tmp_path)
+    result = subprocess.run(
+        [config.get_binary_path(0), "server", "--node=1", "--yaml-config", str(tmp_path / "config.yaml")],
+        capture_output=True, text=True, timeout=60, cwd=tmp_path,
+    )
+    assert result.returncode == 1, result.stderr
+    assert f"Error: {error}" in result.stderr, result.stderr
+    assert "hosts[].location.bridge_pile_name" in result.stderr
 
 
 class TestBridgeBasic(BridgeKiKiMRTest):

@@ -677,7 +677,8 @@ private:
     std::shared_ptr<IGauge> Underlying_;
 };
 
-class TBufferedMetricRegistry : public IMetricRegistry {
+class TBufferedMetricRegistry : public IMetricRegistry,
+                                public NMetrics::IObservableGaugeRegistry {
 public:
     TBufferedMetricRegistry(std::shared_ptr<TMetricBufferCore> core)
         : Core_(std::move(core)) {}
@@ -692,6 +693,16 @@ public:
         if (Core_) {
             Core_->Flush();
         }
+    }
+
+    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
+        const std::string& name, TObservableGaugeCallback callback, const TLabels& labels,
+        const std::string& description, const std::string& unit) override
+    {
+        if (auto* registry = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Core_->Underlying().get())) {
+            return registry->ObservableGauge(name, std::move(callback), labels, description, unit);
+        }
+        return {};
     }
 
     std::shared_ptr<ICounter> Counter(const std::string& name,

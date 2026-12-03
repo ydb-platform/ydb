@@ -8,6 +8,7 @@
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/persqueue.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/impl/read_session.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
+#include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 
 #include <library/cpp/streams/zstd/zstd.h>
 #include <library/cpp/testing/gmock_in_unittest/gmock.h>
@@ -955,6 +956,54 @@ class TDirectReadSessionImplTestSetup {
 public:
     enum class EFailure { Connect, Read, Start, Reconnect };
 
+    static void CheckDirectReadCredit() {
+        const auto registry = std::make_shared<NYdb::NTests::TFakeMetricRegistry>();
+        const NMetrics::TLabels labels{{"reader.name", "direct-reader"}};
+        const auto metrics = std::make_shared<TReaderMetrics>(registry, labels);
+        auto& buffer = metrics->GetBufferMetrics();
+        buffer.StartCreditStream(1);
+        buffer.AdjustCredit(1, 120);
+        metrics->Flush(true);
+        const auto credit = registry->GetGauge("ydb.topic.reader.credit_balance_bytes", labels);
+        UNIT_ASSERT(credit);
+        UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 120);
+
+        TReadSessionSettings settings;
+        settings.Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()));
+        auto parentContext = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
+            settings, "", "", "", TLog{}, nullptr, std::make_shared<TReadSessionEventsQueue<false>>(settings),
+            std::make_shared<::TReadSessionImplTestSetup::TFakeContext>(), 1, 1);
+        Y_DEFER { parentContext->Cancel(); };
+        const auto parent = parentContext->TryGet();
+        parent->ReaderMetrics = metrics;
+        parent->ConnectionGeneration = 1;
+        parent->PartitionStreams[1] = MakeIntrusive<TPartitionStreamImpl<false>>(
+            ui64{1}, "topic", "", 0, 1, 0, std::nullopt, parentContext);
+        auto callbacks = std::make_shared<TDirectReadSessionControlCallbacks>(parentContext);
+        TDirectReadSession session(0, "", settings, callbacks, nullptr, nullptr, TLog{});
+        session.PartitionSessions.try_emplace(1, TDirectReadPartitionSession{
+            .PartitionSessionId = 1, .PartitionId = 0, .Location = {0, 1}});
+        const auto receiveEmpty = [&](i64 id, i64 bytes) {
+            Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
+            response.set_partition_session_id(1);
+            response.mutable_partition_data()->set_partition_session_id(1);
+            response.set_direct_read_id(id);
+            response.set_bytes_size(bytes);
+            TDeferredActions<false> deferred;
+            {
+                std::lock_guard guard(session.Lock);
+                session.OnReadDoneImpl(std::move(response), deferred);
+            }
+            callbacks->OnDirectReadDone(session.IncomingMessagesForControlSession);
+        };
+        receiveEmpty(1, 20);
+        UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 100);
+        receiveEmpty(1, 20);
+        UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 100);
+        receiveEmpty(2, 30);
+        UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 70);
+    }
+
     static void CheckTerminalCallback(EFailure failure) {
         struct TImmediateRetry : IRetryPolicy::IRetryState {
             TMaybe<TDuration> GetNextRetryDelay(EStatus status) override {
@@ -1032,6 +1081,10 @@ public:
 } // namespace NYdb::NTopic::NTests
 
 Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
+    Y_UNIT_TEST(DirectReadCreditDebitsAcceptedEmptyResponsesButNotReplay) {
+        NTopic::NTests::TDirectReadSessionImplTestSetup::CheckDirectReadCredit();
+    }
+
     Y_UNIT_TEST(TopicClosedReadSessionDoesNotBlockDriverStop) {
         CheckClosedReadSessions<NTopic::TTopicClient>(NTopic::TReadSessionSettings()
             .ConsumerName("c").AppendTopics(NTopic::TTopicReadSettings("/Root/topic")));

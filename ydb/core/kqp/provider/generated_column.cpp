@@ -14,7 +14,6 @@
 #include <google/protobuf/arena.h>
 
 #include <util/generic/hash_set.h>
-#include <util/generic/ylimits.h>
 #include <util/string/builder.h>
 
 namespace NYql {
@@ -101,30 +100,28 @@ namespace {
 
 using namespace NNodes;
 
-enum class ECompileIssueMode {
-    Standalone,
-    ScopedErrors,
-};
-
-void ReportTranslationIssues(TExprContext& ctx, const TIssues& issues, ECompileIssueMode issueMode) {
-    if (issueMode == ECompileIssueMode::Standalone) {
-        ctx.IssueManager.AddIssues(issues);
-        return;
-    }
-
-    TIssues unscopedIssues;
+bool HasError(const TIssues& issues) {
     for (const auto& issue : issues) {
         if (issue.GetSeverity() <= TSeverityIds::S_ERROR) {
-            ctx.IssueManager.RaiseIssue(issue);
-        } else {
-            unscopedIssues.AddIssue(issue);
+            return true;
         }
     }
-    ctx.IssueManager.AddIssues(unscopedIssues);
+    return false;
 }
 
-TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver, ECompileIssueMode issueMode)
+struct TCompileTextResult {
+    TExprNode::TPtr QueryGraph;
+    bool CompilerProducedError = false;
+};
+
+TCompileTextResult FailedCompile(bool compilerProducedError) {
+    return {
+        .CompilerProducedError = compilerProducedError,
+    };
+}
+
+TCompileTextResult CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
+    const IModuleResolver::TPtr& moduleResolver)
 {
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
@@ -134,17 +131,20 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::
         nullptr);
 
     auto queryAst = NSQLTranslation::SqlToYql(translators, sqlText, translationSettings);
-    ReportTranslationIssues(ctx, queryAst.Issues, issueMode);
+    const bool compilerProducedError = HasError(queryAst.Issues);
+    ctx.IssueManager.AddIssues(queryAst.Issues);
     if (!queryAst.IsOk()) {
-        return nullptr;
+        return FailedCompile(compilerProducedError);
     }
 
     TExprNode::TPtr queryGraph;
     if (!CompileExpr(*queryAst.Root, queryGraph, ctx, moduleResolver.get(), nullptr)) {
-        return nullptr;
+        return FailedCompile(true);
     }
 
-    return queryGraph;
+    return {
+        .QueryGraph = std::move(queryGraph),
+    };
 }
 
 const THashSet<TStringBuf>& NonRowCallables() {
@@ -334,6 +334,7 @@ struct TDiagnostics {
     TString Subject;
     TString CompileFailure;
     TStringBuf Scope;
+    bool PreserveCompilerErrors = false;
 };
 
 enum class EColumnExpressionKind {
@@ -374,6 +375,7 @@ TDiagnostics BatchDiagnostics(EColumnExpressionKind kind) {
         .Subject = "DEFAULT expression batch",
         .CompileFailure = "Failed to compile DEFAULT expressions",
         .Scope = "must not depend on table data",
+        .PreserveCompilerErrors = true,
     };
 }
 
@@ -424,16 +426,16 @@ bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubqu
 // Compiles `SELECT <expr> [FROM <source>];` down to the projection lambda and rejects
 // everything that is not a scalar expression over the row
 TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& diagnostics, EColumnExpressionKind kind,
-    TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver, ECompileIssueMode issueMode = ECompileIssueMode::Standalone)
+    TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
-    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver, issueMode);
-    if (!queryGraph) {
-        if (issueMode == ECompileIssueMode::Standalone) {
+    auto compilation = CompileText(sqlText, ctx, settingsBuilder, moduleResolver);
+    if (!compilation.QueryGraph) {
+        if (!diagnostics.PreserveCompilerErrors || !compilation.CompilerProducedError) {
             ctx.AddError(TIssue(diagnostics.CompileFailure));
         }
         return nullptr;
     }
+    auto queryGraph = std::move(compilation.QueryGraph);
 
     const bool isGenerated = IsGenerated(kind);
     const ui32 expectedReads = isGenerated ? 1 : 0;
@@ -494,14 +496,14 @@ TMaybe<TVector<TExprNode::TPtr>> SplitBatchProjection(const TExprNode::TPtr& bat
 
 TMaybe<TVector<TExprNode::TPtr>> CompileExpressionBatch(const TString& sqlText, TConstArrayRef<TString> columnNames,
     EColumnExpressionKind kind, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver, ECompileIssueMode issueMode = ECompileIssueMode::Standalone)
+    const IModuleResolver::TPtr& moduleResolver)
 {
     if (columnNames.empty()) {
         ctx.AddError(TIssue("Column expression batch must not be empty"));
         return Nothing();
     }
 
-    auto batchLambda = CompileScalarExpr(sqlText, CompilationDiagnostics(kind, columnNames), kind, ctx, settingsBuilder, moduleResolver, issueMode);
+    auto batchLambda = CompileScalarExpr(sqlText, CompilationDiagnostics(kind, columnNames), kind, ctx, settingsBuilder, moduleResolver);
     if (!batchLambda) {
         return Nothing();
     }
@@ -644,100 +646,10 @@ TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& column
     return lambda;
 }
 
-namespace {
-
-TString FormatDefaultBatchCompileFailure(TConstArrayRef<TString> columnNames) {
-    if (columnNames.empty()) {
-        return BatchDiagnostics(EColumnExpressionKind::Default).CompileFailure;
-    }
-
-    if (columnNames.size() == 1) {
-        return DefaultDiagnostics(columnNames.front()).CompileFailure;
-    }
-
-    TStringBuilder message;
-    message << "Failed to compile DEFAULT expressions of columns ";
-    for (size_t i = 0; i < columnNames.size(); ++i) {
-        if (i) {
-            message << ", ";
-        }
-        message << columnNames[i];
-    }
-    return message;
-}
-
-// Max<ui32>() makes the scope transparent on success: its child issues are emitted directly.
-TIssuePtr MakeIssueScopePlaceholder() {
-    auto issue = MakeIntrusive<TIssue>();
-    issue->SetCode(Max<ui32>(), TSeverityIds::S_INFO);
-    return issue;
-}
-
-bool HasError(const TIssuePtr& issue) {
-    return issue && issue->GetSeverity() <= TSeverityIds::S_ERROR;
-}
-
-TVector<TString> FindFailedDefaultColumns(TConstArrayRef<TString> expressions, TConstArrayRef<TString> columnNames,
+TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> columnNames, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
-    if (expressions.size() != columnNames.size()) {
-        return {};
-    }
-
-    TVector<TString> failedColumns;
-    for (size_t i = 0; i < columnNames.size(); ++i) {
-        TExprContext diagnosticCtx;
-        const TString query = AssembleDefaultQuery(expressions[i]);
-        if (!CompileDefaultExpr(query, columnNames[i], diagnosticCtx, settingsBuilder, moduleResolver)) {
-            failedColumns.push_back(columnNames[i]);
-        }
-    }
-    return failedColumns;
-}
-
-void DescribeDefaultBatchCompileFailure(TIssue& batchIssue, TConstArrayRef<TString> expressions, TConstArrayRef<TString> columnNames,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
-{
-    const auto failedColumns = FindFailedDefaultColumns(expressions, columnNames, settingsBuilder, moduleResolver);
-    batchIssue.SetMessage(FormatDefaultBatchCompileFailure(failedColumns));
-    batchIssue.SetCode(DEFAULT_ERROR, Min(batchIssue.GetSeverity(), TSeverityIds::S_ERROR));
-}
-
-TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExpressionBatch(const TString& sqlText, TConstArrayRef<TString> expressions,
-    TConstArrayRef<TString> columnNames, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver)
-{
-    TIssuePtr batchIssue;
-    TIssueScopeGuard issueScope(ctx.IssueManager, [&batchIssue] {
-        batchIssue = MakeIssueScopePlaceholder();
-        return batchIssue;
-    });
-
-    auto lambdas = CompileExpressionBatch(sqlText, columnNames, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver,
-        ECompileIssueMode::ScopedErrors);
-    if (!lambdas) {
-        if (HasError(batchIssue)) {
-            DescribeDefaultBatchCompileFailure(*batchIssue, expressions, columnNames, settingsBuilder, moduleResolver);
-        } else {
-            ctx.AddError(TIssue(BatchDiagnostics(EColumnExpressionKind::Default).CompileFailure));
-        }
-    }
-    return lambdas;
-}
-
-}   // namespace
-
-TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> expressions,
-    TConstArrayRef<TString> columnNames, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver)
-{
-    TMaybe<TVector<TExprNode::TPtr>> lambdas;
-    if (columnNames.size() > 1) {
-        lambdas = CompileDefaultExpressionBatch(sqlText, expressions, columnNames, ctx, settingsBuilder, moduleResolver);
-    } else {
-        lambdas = CompileExpressionBatch(sqlText, columnNames, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver);
-    }
-
+    auto lambdas = CompileExpressionBatch(sqlText, columnNames, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver);
     if (!lambdas) {
         return Nothing();
     }

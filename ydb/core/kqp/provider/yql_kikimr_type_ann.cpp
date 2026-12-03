@@ -470,7 +470,7 @@ IGraphTransformer::TStatus CompileDefaultExpressionLambdas(TKikimrTableDescripti
         EKikimrQueryType::Query, cluster, query, sessionCtx.Config().GetYqlBindingsMode(), nullptr);
     settingsBuilder.SetFromConfig(sessionCtx.Config());
 
-    auto lambdas = CompileDefaultExprs(query, batch.Expressions, batch.ColumnNames, ctx, settingsBuilder, typeCtx.Modules);
+    auto lambdas = CompileDefaultExprs(query, batch.ColumnNames, ctx, settingsBuilder, typeCtx.Modules);
     if (!lambdas) {
         return IGraphTransformer::TStatus::Error;
     }

@@ -292,14 +292,14 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
     auto srcPath = target->GetSrcPath();
+    if (IsTopicTarget(target->GetKind())) {
+        srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
+            : replication->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + srcPath);
+    }
     if (target->GetKind() == TReplication::ETargetKind::CdcTopic) {
         return CreateCdcStreamConsumerRemover(ctx.SelfID, replication->GetYdbProxy(),
             replication->GetId(), targetId, TString(ExtractParent(srcPath)),
             TString(ExtractBase(srcPath)), target->GetStreamConsumerName());
-    }
-    if (target->GetKind() == TReplication::ETargetKind::Topic) {
-        srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
-            : replication->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + srcPath);
     }
     return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
         replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName());

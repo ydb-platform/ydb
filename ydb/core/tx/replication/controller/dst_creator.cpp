@@ -502,41 +502,88 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         AllocateTxId();
     }
 
-    void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
-        if (ev->Cookie != RetryGeneration) {
+    void DescribeCdcSource() {
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(TString(ExtractParent(SrcPath)), {}), 0, ++RetryGeneration);
+        Become(&TThis::StateDescribeCdcSource);
+    }
+
+    STATEFN(StateDescribeCdcSource) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvYdbProxy::TEvDescribeTableResponse, HandleCdcSourceTable);
+            hFunc(TEvYdbProxy::TEvDescribeTopicResponse, HandleCdcSourceTopic);
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    bool CheckSourceResponse(ui64 cookie, const NYdb::TStatus& result) {
+        if (cookie != RetryGeneration) {
+            return false;
+        }
+        if (result.IsSuccess()) {
+            return true;
+        }
+        if (IsRetryableError(result)) {
+            Retry();
+        } else {
+            Error(ConvertStatus(result.GetStatus()), result.GetIssues().ToOneLineString());
+        }
+        return false;
+    }
+
+    void HandleCdcSourceTable(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
+        const auto& result = ev->Get()->Result;
+        if (!CheckSourceResponse(ev->Cookie, result)) {
             return;
         }
 
+        if (!Cdc->MatchesSource(result.GetTableDescription())) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Source CDC definition changed after discovery");
+        }
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(SrcPath, {}), 0, ++RetryGeneration);
+    }
+
+    void HandleCdcSourceTopic(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
         const auto& result = ev->Get()->Result;
-        if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
-                return Retry();
-            }
-
-            return Error(ConvertStatus(result.GetStatus()), result.GetIssues().ToOneLineString());
+        if (!CheckSourceResponse(ev->Cookie, result)) {
+            return;
         }
 
-        if (Cdc) {
-            TString error;
-            if (!Cdc->Prepare(result.GetTopicDescription(), Database, error)) {
-                return Error(NKikimrScheme::StatusInvalidParameter, error);
-            }
-            return AllocateTxId();
+        const auto& topic = result.GetTopicDescription();
+        TString error;
+        if (!Cdc->Prepare(topic, error)) {
+            return Error(NKikimrScheme::StatusInvalidParameter, error);
         }
 
+        auto request = BuildTopicMirrorRequest(topic, Cdc->Settings.Consumer);
+        request.mutable_partitioning_settings()->set_min_active_partitions(Cdc->Definition.GetTopicPartitions());
+        request.set_path(CanonizePath(Database + "/" + Cdc->Settings.SourceStream.name()));
+        PrepareTopic(std::move(request));
+        Become(&TThis::StatePrepareCdcTopic);
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
+        const auto& result = ev->Get()->Result;
+        if (!CheckSourceResponse(ev->Cookie, result)) {
+            return;
+        }
         if (TopicMirror.Error) {
             return Error(NKikimrScheme::StatusInvalidParameter, TopicMirror.Error);
         }
 
         auto request = BuildTopicMirrorRequest(result.GetTopicDescription(), TopicMirror.Config->GetConsumer());
-
         request.set_path(CanonizePath(DstPath));
+        PrepareTopic(std::move(request));
+        Become(&TThis::StatePrepareTopic);
+    }
+
+    void PrepareTopic(Ydb::Topic::CreateTopicRequest&& request) {
         TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {
             .Database = Database,
             .Request = std::move(request),
             .PrepareOnly = true,
         }));
-        Become(&TThis::StatePrepareTopic);
     }
 
     STATEFN(StatePrepareTopic) {
@@ -549,18 +596,44 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
     }
 
-    void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
+    STATEFN(StatePrepareCdcTopic) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NPQ::NSchema::TEvSchemaResponse, HandlePreparedCdcTopic);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    bool AcceptPreparedTopic(const NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
         if (ev->Sender != TopicPreparer) {
-            return;
+            return false;
         }
         TopicPreparer = {};
 
-        auto& response = *ev->Get();
+        const auto& response = *ev->Get();
         if (response.Status != Ydb::StatusIds::SUCCESS) {
-            return Error(ConvertStatus(static_cast<NYdb::EStatus>(response.Status)), response.ErrorMessage);
+            Error(ConvertStatus(static_cast<NYdb::EStatus>(response.Status)), response.ErrorMessage);
+            return false;
         }
+        return true;
+    }
 
-        TxBody = std::move(response.ModifyScheme);
+    void HandlePreparedCdcTopic(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
+        if (!AcceptPreparedTopic(ev)) {
+            return;
+        }
+        TString error;
+        if (!Cdc->SetTopicSetup(ev->Get()->ModifyScheme.GetCreatePersQueueGroup().GetPQTabletConfig(), error)) {
+            return Error(NKikimrScheme::StatusInvalidParameter, error);
+        }
+        AllocateTxId();
+    }
+
+    void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
+        if (!AcceptPreparedTopic(ev)) {
+            return;
+        }
+        TxBody = std::move(ev->Get()->ModifyScheme);
 
         std::pair<TString, TString> path;
         TString error;
@@ -1278,7 +1351,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         const auto state = CurrentStateFunc();
-        if (Cdc && state != &TThis::StateDescribeSrcPath) {
+        if (state == &TThis::StateDescribeCdcSource) {
+            return DescribeCdcSource();
+        }
+        if (Cdc) {
             return AllocateTxId();
         }
         if (state == &TThis::StateDescribeSrcPath) {
@@ -1309,7 +1385,9 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         YdbProxy = ev->Get()->YdbProxy;
         // The old proxy discards its outstanding requests on shutdown.
         // Ignore late replies/retries and validate using the new credentials.
-        if (CurrentStateFunc() == &TThis::StateDescribeSrcPath) {
+        if (CurrentStateFunc() == &TThis::StateDescribeCdcSource) {
+            DescribeCdcSource();
+        } else if (CurrentStateFunc() == &TThis::StateDescribeSrcPath) {
             ++RetryGeneration;
             DescribeSrcPath();
         } else if (CurrentStateFunc() == &TThis::StateDescribeStream) {
@@ -1396,10 +1474,10 @@ public:
 
     TDstCreator(const TActorId& parent, ui64 schemeShardId, const TString& database,
             const TPathId& replicationPathId, ui64 rid, ui64 tid,
-            const NKikimrReplicationController::TCdcTarget& birth)
+            const NKikimrReplicationController::TCdcTarget& birth, const TString& consumer)
         : TDstCreator(parent, schemeShardId, {}, database, replicationPathId, rid, tid, {}, TDstCdcSettings{
             .TablePathId = TPathId::FromProto(birth.GetTablePathId()),
-            .Consumer = birth.GetTopicSetup().GetReplicationSourceConsumer(),
+            .Consumer = consumer,
         })
     {
         Cdc->InitialCreateTxId = birth.GetInitialCreateTxId();
@@ -1416,9 +1494,10 @@ public:
         AssignOwner = AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
         if (Cdc) {
             if (SrcPath) {
-                return DescribeSrcPath();
+                return DescribeCdcSource();
             }
             if (!Cdc->InitialCreateTxId || Cdc->Settings.Consumer.empty()
+                || Cdc->Settings.Consumer != Cdc->Topic.GetReplicationSourceConsumer()
                 || !Cdc->Definition.GetTopicPartitions() || Cdc->Definition.GetStreamDescription().GetState()
                     != NKikimrSchemeOp::ECdcStreamStateDisabled)
             {
@@ -1610,6 +1689,12 @@ static EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TCons
     }
 }
 
+IActor* CreateDstCdcCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy, const TString& database,
+        const TPathId& replicationPathId, ui64 rid, ui64 tid, const TString& srcPath, TDstCdcSettings&& settings)
+{
+    return new TDstCreator(parent, schemeShardId, proxy, database, replicationPathId, rid, tid, srcPath, std::move(settings));
+}
+
 IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
@@ -1617,7 +1702,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
     if (const auto* cdc = TTargetCdc::Cast(target)) {
         if (cdc->GetCdc().HasInitialCreateTxId()) {
             return new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
-                replication->GetPathId(), replication->GetId(), targetId, cdc->GetCdc());
+                replication->GetPathId(), replication->GetId(), targetId, cdc->GetCdc(), target->GetStreamConsumerName());
         }
         const auto* table = replication->FindTarget(cdc->GetCdc().GetParentTargetId());
         Y_ABORT_UNLESS(table && table->GetDstPathId());
@@ -1626,7 +1711,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
             .SourceStream = cdc->GetCdc().GetSourceStream(),
             .Consumer = target->GetStreamConsumerName(),
         };
-        return new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
+        return CreateDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
             replication->GetDatabase(), replication->GetPathId(), replication->GetId(), targetId,
             target->GetSrcPath(), std::move(settings));
     }

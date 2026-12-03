@@ -1972,7 +1972,28 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         });
     }
 
-    void CheckTopicPreparation(bool federated, bool localClusterKnown = true, bool leadingSlash = true) {
+    enum class ECdcFeed { None, Enabled, Changed };
+
+    TActorId StartCdcPreparation(TTestActorRuntime& runtime, TActorId parent, TActorId proxy,
+            const TPathId& domain, ECdcFeed feed) {
+        Ydb::Table::DescribeTableResult table;
+        auto& stream = *table.add_changefeeds();
+        stream.set_name("feed");
+        stream.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+        stream.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        stream.set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+        const auto creator = runtime.Register(CreateDstCdcCreator(parent, domain.OwnerId, proxy, "/Root/dst",
+            domain, 1, 1, "/Root/src/table/feed", {.TablePathId = domain, .SourceStream = stream, .Consumer = "mirror-consumer"}));
+        if (feed == ECdcFeed::Changed) {
+            stream.set_state(Ydb::Table::ChangefeedDescription::STATE_DISABLED);
+        }
+        auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
+        runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()), 0, describe->Cookie));
+        return creator;
+    }
+
+    void CheckTopicPreparation(bool federated, bool localClusterKnown = true, bool leadingSlash = true, ECdcFeed feed = ECdcFeed::None) {
         using namespace NPQ::NClusterTracker;
 
         TTestActorRuntime runtime;
@@ -1994,21 +2015,36 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         NKikimrReplication::TConnectionParams connection;
         connection.SetEndpoint("source:2135");
         connection.SetDatabase("/Root/src");
-        const auto creator = runtime.Register(CreateDstTopicCreator(parent, domain.OwnerId, proxy,
-            "/Root/dst", domain, 1, 1, "/Root/src/topic",
-            leadingSlash ? "/Root/dst/nested/topic" : "Root/dst/nested/topic",
-            TTopicMirrorSettings(connection, "/Root/src/topic", "mirror-consumer")));
+        TActorId creator;
+        if (feed != ECdcFeed::None) {
+            creator = StartCdcPreparation(runtime, parent, proxy, domain, feed);
+            if (feed == ECdcFeed::Changed) {
+                auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(parent);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusPreconditionFailed);
+                return;
+            }
+        } else {
+            creator = runtime.Register(CreateDstTopicCreator(parent, domain.OwnerId, proxy,
+                "/Root/dst", domain, 1, 1, "/Root/src/topic",
+                leadingSlash ? "/Root/dst/nested/topic" : "Root/dst/nested/topic",
+                TTopicMirrorSettings(connection, "/Root/src/topic", "mirror-consumer")));
 
-        auto navigate = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(schemeCache);
-        auto request = std::move(navigate->Get()->Request);
-        auto& entry = request->ResultSet.front();
-        entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
-        entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(domain, domain);
-        runtime.Send(creator, schemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+            auto navigate = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(schemeCache);
+            auto request = std::move(navigate->Get()->Request);
+            auto& entry = request->ResultSet.front();
+            entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
+            entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(domain, domain);
+            runtime.Send(creator, schemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+        }
 
         auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
         Ydb::Topic::DescribeTopicResult topic;
         (*topic.mutable_attributes())["_federation_account"] = "account";
+        if (feed != ECdcFeed::None) {
+            topic.add_partitions()->set_active(true);
+            topic.mutable_partitioning_settings()->mutable_auto_partitioning_settings()
+                ->set_strategy(Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED);
+        }
         topic.mutable_partitioning_settings()->set_min_active_partitions(2);
         topic.mutable_retention_period()->set_seconds(3600);
         topic.set_partition_write_speed_bytes_per_second(1048576);
@@ -2049,6 +2085,16 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         services.LeaderPipeCache = pipeCache;
         runtime.Send(creator, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(100, services, {}));
 
+        if (feed != ECdcFeed::None) {
+            auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(parent);
+            UNIT_ASSERT_C(result->Get()->CdcState, result->Get()->Error);
+            const auto& intent = *result->Get()->CdcState;
+            UNIT_ASSERT_VALUES_EQUAL(intent.GetInitialCreateTxId(), 100);
+            UNIT_ASSERT_VALUES_EQUAL(intent.GetTopicSetup().GetReplicationSourceConsumer(), "mirror-consumer");
+            UNIT_ASSERT_VALUES_EQUAL(intent.GetTopicSetup().ConsumersSize(), 1);
+            return;
+        }
+
         auto proposal = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
         UNIT_ASSERT_VALUES_EQUAL(proposal->Get()->Ev->Type(),
             NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);
@@ -2070,6 +2116,14 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
 
         runtime.Send(creator, parent, new TEvents::TEvPoison());
+    }
+
+    Y_UNIT_TEST(PrepareFederatedCdc) {
+        CheckTopicPreparation(true, true, true, ECdcFeed::Enabled);
+    }
+
+    Y_UNIT_TEST(RejectChangedCdcDefinition) {
+        CheckTopicPreparation(true, true, true, ECdcFeed::Changed);
     }
 
     Y_UNIT_TEST_TWIN(PrepareFederatedTopic, leadingSlash) {

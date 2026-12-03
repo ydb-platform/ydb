@@ -57,12 +57,6 @@
 #include <tuple>
 #include <utility>
 
-#define LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " << stream)
-#define LOG_N(stream) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " << stream)
-#define LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " << stream)
-#define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " << stream)
-#define LOG_T(stream) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " << stream)
-
 namespace NKikimr::NNbsDbgLike {
 
 namespace {
@@ -776,7 +770,7 @@ public:
     }
 
     bool HandleHook(STFUNC_SIG) override {
-        LOG_D("HandleHook ev type# " << ev->GetTypeRewrite()
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"HandleHook ev type# " << ev->GetTypeRewrite()
             << " name# " << ev->GetTypeName()
             << " Sender# " << ev->Sender
             << " Cookie# " << ev->Cookie);
@@ -881,14 +875,14 @@ public:
     }
 
     void OnDetach(const TActorContext& ctx) override {
-        LOG_N("OnDetach TabletId# " << TabletID()
+        LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"OnDetach TabletId# " << TabletID()
             << " Generation# " << Generation());
         Cleanup();
         NKeyValue::TKeyValueFlat::OnDetach(ctx);
     }
 
     void OnTabletDead(TEvTablet::TEvTabletDead::TPtr& ev, const TActorContext& ctx) override {
-        LOG_N("OnTabletDead TabletId# " << TabletID()
+        LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"OnTabletDead TabletId# " << TabletID()
             << " Generation# " << Generation()
             << " Reason# " << ev->Get()->Reason);
         Cleanup();
@@ -896,7 +890,7 @@ public:
     }
 
     void PassAway() override {
-        LOG_N("PassAway TabletId# " << TabletID()
+        LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"PassAway TabletId# " << TabletID()
             << " Generation# " << Generation());
         Cleanup();
         NKeyValue::TKeyValueFlat::PassAway();
@@ -928,7 +922,7 @@ private:
     // TEvConnect from KickOffPeerConnect) gets its reply routed to the
     // executor, which has no handler for it and silently drops it.
     void OnLoadComplete(const TActorContext& ctx) {
-        LOG_I("Load complete TabletId# " << TabletID()
+        LOG_INFO_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Load complete TabletId# " << TabletID()
             << " Phase# " << Phase
             << " Dbgs# " << Dbgs.size());
         SignalTabletActive(SelfId());
@@ -1175,7 +1169,7 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         if (!DroppedDbgIndices.empty()) {
-            LOG_E("Dropped " << DroppedDbgIndices.size()
+            LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Dropped " << DroppedDbgIndices.size()
                 << " malformed Dbgs row(s) at boot — first index "
                 << DroppedDbgIndices.front()
                 << "; tablet rolls back to UNINITIALIZED so the user can re-Create.");
@@ -1185,7 +1179,7 @@ public:
         bool malformedConfig = false;
         if (!Self->AllocConfigSerialized.empty()) {
             if (!Self->AllocConfig.ParseFromString(Self->AllocConfigSerialized)) {
-                LOG_E("Malformed AllocConfig blob in tablet schema; rolling back to UNINITIALIZED");
+                LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Malformed AllocConfig blob in tablet schema; rolling back to UNINITIALIZED");
                 malformedConfig = true;
             }
         }
@@ -1198,7 +1192,7 @@ public:
         bool hasGap = false;
         for (ui32 i = 0; i < Dbgs.size(); ++i) {
             if (Dbgs[i].DbgIndex != i) {
-                LOG_E("Gap in loaded Dbgs at position " << i
+                LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Gap in loaded Dbgs at position " << i
                     << " (DbgIndex=" << Dbgs[i].DbgIndex
                     << "); rolling back to UNINITIALIZED so the user can re-Create.");
                 hasGap = true;
@@ -1401,7 +1395,7 @@ void TNbsDbgLikeLoadTablet::Handle(TEvLoad::TEvNbsLoadTabletAllocateGroups::TPtr
     const TActorContext& ctx)
 {
     EnsureCounters(ctx);
-    LOG_N("Create request TabletId# " << TabletID()
+    LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Create request TabletId# " << TabletID()
         << " Sender# " << ev->Sender
         << " Phase# " << Phase);
 
@@ -1467,11 +1461,11 @@ void TNbsDbgLikeLoadTablet::SendBscAllocate(const TActorContext& ctx, bool deall
     if (!BscPipeClient) {
         BscPipeClient = ctx.Register(NTabletPipe::CreateClient(
             ctx.SelfID, MakeBSControllerID()));
-        LOG_D("Created BSC pipe client TabletId# " << TabletID()
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Created BSC pipe client TabletId# " << TabletID()
             << " BscPipeClient# " << BscPipeClient);
     }
 
-    LOG_D("Send BSC " << (dealloc ? "deallocate" : "allocate")
+    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Send BSC " << (dealloc ? "deallocate" : "allocate")
         << " request TabletId# " << TabletID()
         << " NumDirectBlockGroups# " << AllocConfig.GetNumDirectBlockGroups()
         << " Attempt# " << (BscRetryAttempts + 1));
@@ -1507,14 +1501,14 @@ void TNbsDbgLikeLoadTablet::ScheduleBscRetry(const TActorContext& ctx) {
     if (backoff > kBscRetryMaxBackoff) {
         backoff = kBscRetryMaxBackoff;
     }
-    LOG_N("BSC retry " << BscRetryAttempts << " in " << backoff);
+    LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"BSC retry " << BscRetryAttempts << " in " << backoff);
     BscRetryScheduled = true;
     ctx.Schedule(backoff, new TEvents::TEvWakeup(kWakeupBscRetry));
 }
 
 void TNbsDbgLikeLoadTablet::RetryBscOperation(const TActorContext& ctx) {
     BscRetryScheduled = false;
-    LOG_D("Retry BSC operation TabletId# " << TabletID()
+    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Retry BSC operation TabletId# " << TabletID()
         << " Phase# " << Phase
         << " Attempt# " << BscRetryAttempts);
     if (Phase == ETabletPhase::Allocating) {
@@ -1578,7 +1572,7 @@ void TNbsDbgLikeLoadTablet::Handle(
     if (Phase == ETabletPhase::Deleting) {
         const auto status = rec.GetStatus();
         const bool ok = (status == NKikimrProto::OK || status == NKikimrProto::ALREADY);
-        LOG_D("BSC dealloc reply TabletId# " << TabletID()
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"BSC dealloc reply TabletId# " << TabletID()
             << " Status# " << NKikimrProto::EReplyStatus_Name(status));
         if (ok) {
             if (BscDeallocOk) {
@@ -1590,7 +1584,7 @@ void TNbsDbgLikeLoadTablet::Handle(
             }
             // Continue and clear local state anyway — the user can re-run if BSC
             // still has a phantom DBG (BSC tolerates re-dealloc).
-            LOG_E("BSC dealloc returned " << NKikimrProto::EReplyStatus_Name(status)
+            LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"BSC dealloc returned " << NKikimrProto::EReplyStatus_Name(status)
                 << " " << rec.GetErrorReason() << "; clearing local state regardless.");
         }
         Execute(CreateTxClearAll(), ctx);
@@ -1607,7 +1601,7 @@ void TNbsDbgLikeLoadTablet::Handle(
         return;
     }
 
-    LOG_D("BSC alloc parsed TabletId# " << TabletID()
+    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"BSC alloc parsed TabletId# " << TabletID()
         << " Dbgs# " << parsed->size());
     Execute(CreateTxStoreDbgs(std::move(*parsed)), ctx);
 }
@@ -1618,7 +1612,7 @@ void TNbsDbgLikeLoadTablet::Handle(TEvLoad::TEvNbsLoadTabletDelete::TPtr& ev,
     const TActorContext& ctx)
 {
     EnsureCounters(ctx);
-    LOG_N("Delete request TabletId# " << TabletID()
+    LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Delete request TabletId# " << TabletID()
         << " Sender# " << ev->Sender
         << " Phase# " << Phase);
     auto reply = [&](NKikimr::ENbsLoadTabletStatus s, const TString& err = {}) {
@@ -1718,7 +1712,7 @@ void TNbsDbgLikeLoadTablet::SpawnDbgActors(const TActorContext& ctx) {
     PoisonDbgActors();
     DbgActors.resize(Dbgs.size());
     DbgPbConnected.assign(Dbgs.size(), 0);
-    LOG_D("Spawn per-DBG worker actors TabletId# " << TabletID()
+    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Spawn per-DBG worker actors TabletId# " << TabletID()
         << " Generation# " << Generation()
         << " Dbgs# " << Dbgs.size());
     for (ui32 i = 0; i < Dbgs.size(); ++i) {
@@ -1772,7 +1766,7 @@ void TNbsDbgLikeLoadTablet::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev,
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    LOG_T("Route NbsWrite Cookie# " << cookie << " Addr# " << msg.GetAddress()
+    LOG_TRACE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Route NbsWrite Cookie# " << cookie << " Addr# " << msg.GetAddress()
         << " Size# " << msg.GetSizeBytes());
     if (Phase != ETabletPhase::Ready || Reconfiguring || IoSizeBytes == 0 || BytesPerDbg == 0) {
         Send(origin, new TEvLoad::TEvNbsWriteResult(NBSIO_TABLET_NOT_READY,
@@ -1799,7 +1793,7 @@ void TNbsDbgLikeLoadTablet::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    LOG_T("Route NbsRead Cookie# " << cookie << " Addr# " << msg.GetAddress()
+    LOG_TRACE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Route NbsRead Cookie# " << cookie << " Addr# " << msg.GetAddress()
         << " Size# " << msg.GetSizeBytes());
     if (Phase != ETabletPhase::Ready || Reconfiguring || IoSizeBytes == 0 || BytesPerDbg == 0) {
         Send(origin, new TEvLoad::TEvNbsReadResult(NBSIO_TABLET_NOT_READY,
@@ -1992,7 +1986,7 @@ void TNbsDbgLikeLoadTablet::RenderHtml(IOutputStream& out) const {
 
 void TNbsDbgLikeActor::Bootstrap() {
     Become(&TNbsDbgLikeActor::StateWork);
-    LOG_D("Worker Bootstrap DBG# " << MyDbgIndex
+    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Worker Bootstrap DBG# " << MyDbgIndex
         << " Generation# " << Generation()
         << " HostsPerDbg# " << HostsPerDbg());
     KickOffPeerConnect();
@@ -2154,7 +2148,7 @@ void TNbsDbgLikeActor::ReportReadiness() {
 
 void TNbsDbgLikeActor::KickOffPeerConnect() {
     const ui32 hostsPerDbg = HostsPerDbg();
-    LOG_D("Worker peer pre-connect DBG# " << MyDbgIndex
+    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Worker peer pre-connect DBG# " << MyDbgIndex
         << " Generation# " << Generation()
         << " Peers# " << (2 * hostsPerDbg));
     for (ui32 k = 0; k < hostsPerDbg; ++k) {
@@ -2193,7 +2187,7 @@ void TNbsDbgLikeActor::HandlePeerConnect(NDDisk::TEvConnectResult::TPtr& ev) {
     auto& st = isPb ? PB[k] : DD[k];
     st.ConnectInFlight = false;
     const auto& rec = ev->Get()->Record;
-    LOG_D("Worker HandlePeerConnect DBG# " << MyDbgIndex
+    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Worker HandlePeerConnect DBG# " << MyDbgIndex
         << " " << (isPb ? "PB" : "DD") << k
         << " Status# " << NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(rec.GetStatus()));
     if (rec.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
@@ -2223,7 +2217,7 @@ void TNbsDbgLikeActor::HandlePeerConnect(NDDisk::TEvConnectResult::TPtr& ev) {
             Dbg.DDConnected.reset(k);
         }
         ReportReadiness();
-        LOG_E("Connect failed DBG# " << MyDbgIndex
+        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Connect failed DBG# " << MyDbgIndex
             << " " << (isPb ? "PB" : "DD") << k
             << " DirectBlockGroupId# " << DbgInfo.DirectBlockGroupId
             << " Status# " << DDiskStatusText(rec.GetStatus(), rec.GetErrorReason()));
@@ -2245,7 +2239,7 @@ void TNbsDbgLikeActor::PeerConnected(ui32 k, bool isPb) {
         }
     }
     if (allConnected) {
-        LOG_D("Worker AllConnected DBG# " << MyDbgIndex << " — populating DbgState");
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Worker AllConnected DBG# " << MyDbgIndex << " — populating DbgState");
         PopulateDbgState();
     }
     ReportReadiness();
@@ -2264,7 +2258,7 @@ void TNbsDbgLikeActor::HandlePeerRegistrationToken(NDDisk::TEvGetPersistentBuffe
             RootCnt.ConnectErr->Inc();
         }
         const auto& rec = ev->Get()->Record;
-        LOG_E("PB registration token failed DBG# " << MyDbgIndex
+        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"PB registration token failed DBG# " << MyDbgIndex
             << " PB" << k
             << " Status# " << DDiskStatusText(rec.GetStatus(), rec.GetErrorReason()));
         ReportReadiness();
@@ -2309,7 +2303,7 @@ void TNbsDbgLikeActor::HandlePeerRegistrationProbe(NDDisk::TEvListPersistentBuff
                 || status == TStatus::INCORRECT_REQUEST) {
             Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup(k));
         }
-        LOG_E("PB registration probe failed DBG# " << MyDbgIndex
+        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"PB registration probe failed DBG# " << MyDbgIndex
             << " PB" << k
             << " Status# " << DDiskStatusText(status, ev->Get()->Record.GetErrorReason()));
         if (RootCnt.ConnectErr) {
@@ -2338,7 +2332,7 @@ void TNbsDbgLikeActor::HandlePeerDisconnect(NDDisk::TEvDisconnectResult::TPtr& e
     peer.Guid = 0;
     const auto& record = ev->Get()->Record;
     if (record.GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
-        LOG_E("Disconnect failed DBG# " << MyDbgIndex
+        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Disconnect failed DBG# " << MyDbgIndex
             << " " << (isPb ? "PB" : "DD") << k
             << " Status# " << DDiskStatusText(record.GetStatus(), record.GetErrorReason()));
     }
@@ -2387,7 +2381,7 @@ void TNbsDbgLikeActor::PopulateDbgState() {
         dst.Slots.Reserve(perDbg);
         dst.Scheduler.Reserve(perDbg);
     }
-    LOG_D("Worker PopulateDbgState DBG# " << MyDbgIndex
+    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Worker PopulateDbgState DBG# " << MyDbgIndex
         << " PBConnected_before# " << dst.PBConnected.count()
         << " DDConnected_before# " << dst.DDConnected.count());
     const auto& src = DbgInfo;
@@ -2474,7 +2468,7 @@ ui32 TNbsDbgLikeActor::ChooseCoordinator(const TPerDbgState& dbg) const {
 void TNbsDbgLikeActor::ReplyWriteErr(const TActorId& origin, ui64 cookie,
     ENbsIoResultStatus status, TString reason)
 {
-    LOG_E("NbsWrite failed Cookie# " << cookie
+    LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"NbsWrite failed Cookie# " << cookie
         << " Status# " << ENbsIoResultStatus_Name(status)
         << " Reason# " << reason);
     if (origin) {
@@ -2485,7 +2479,7 @@ void TNbsDbgLikeActor::ReplyWriteErr(const TActorId& origin, ui64 cookie,
 void TNbsDbgLikeActor::ReplyReadErr(const TActorId& origin, ui64 cookie,
     ENbsIoResultStatus status, TString reason)
 {
-    LOG_E("NbsRead failed Cookie# " << cookie
+    LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"NbsRead failed Cookie# " << cookie
         << " Status# " << ENbsIoResultStatus_Name(status)
         << " Reason# " << reason);
     if (origin) {
@@ -2609,7 +2603,7 @@ void TNbsDbgLikeActor::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TAct
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    LOG_T("HandleNbsWrite Cookie# " << cookie << " Addr# " << msg.GetAddress() << " Size# " << msg.GetSizeBytes());
+    LOG_TRACE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"HandleNbsWrite Cookie# " << cookie << " Addr# " << msg.GetAddress() << " Size# " << msg.GetSizeBytes());
 
     auto span = NWilson::TSpan(
         TWilsonNbs::NbsBasic,
@@ -2640,7 +2634,7 @@ void TNbsDbgLikeActor::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TAct
 
     const auto decoded = DecodeAddress(msg.GetAddress(), msg.GetSizeBytes());
     if (!decoded || decoded->DbgIndex != MyDbgIndex) {
-        LOG_D("HandleNbsWrite invalid Address# " << msg.GetAddress()
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"HandleNbsWrite invalid Address# " << msg.GetAddress()
             << " SizeBytes# " << msg.GetSizeBytes()
             << " IoSizeBytes# " << IoSizeBytes
             << " ActiveDbgs# " << ActiveDbgs);
@@ -2657,7 +2651,7 @@ void TNbsDbgLikeActor::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TAct
 
     const ui32 pbConnectedCount = static_cast<ui32>(Dbg.PBConnected.count());
     if (pbConnectedCount < kPrimaryHostsPerDbg) {
-        LOG_D("HandleNbsWrite peers not ready DBG# " << dbgIndex
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"HandleNbsWrite peers not ready DBG# " << dbgIndex
             << " Cookie# " << cookie
             << " PBConnected# " << pbConnectedCount
             << " need# " << kPrimaryHostsPerDbg
@@ -2857,7 +2851,7 @@ void TNbsDbgLikeActor::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    LOG_T("HandleNbsRead Cookie# " << cookie << " Addr# " << msg.GetAddress() << " Size# " << msg.GetSizeBytes());
+    LOG_TRACE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"HandleNbsRead Cookie# " << cookie << " Addr# " << msg.GetAddress() << " Size# " << msg.GetSizeBytes());
 
     auto span = NWilson::TSpan(
         TWilsonNbs::NbsBasic,
@@ -2888,7 +2882,7 @@ void TNbsDbgLikeActor::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
 
     const auto decoded = DecodeAddress(msg.GetAddress(), msg.GetSizeBytes());
     if (!decoded || decoded->DbgIndex != MyDbgIndex) {
-        LOG_D("HandleNbsRead invalid Address# " << msg.GetAddress()
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"HandleNbsRead invalid Address# " << msg.GetAddress()
             << " SizeBytes# " << msg.GetSizeBytes());
         const TString reason = TStringBuilder() << "decode failed Addr# " << msg.GetAddress()
             << " SizeBytes# " << msg.GetSizeBytes();
@@ -2902,7 +2896,7 @@ void TNbsDbgLikeActor::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
 
     const ui32 ddConnectedCount = static_cast<ui32>(Dbg.DDConnected.count());
     if (ddConnectedCount < kPrimaryHostsPerDbg) {
-        LOG_D("HandleNbsRead peers not ready DBG# " << dbgIndex
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"HandleNbsRead peers not ready DBG# " << dbgIndex
             << " Cookie# " << cookie
             << " DDConnected# " << ddConnectedCount
             << " need# " << kPrimaryHostsPerDbg
@@ -2947,7 +2941,7 @@ void TNbsDbgLikeActor::HandleWritePbsResult(
         for (const auto& sub : ev->Get()->Record.GetResult()) {
             if (sub.GetResult().GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
                 const auto& pbId = sub.GetPersistentBufferId();
-                LOG_E("PB write result for unknown LSN# " << lsn
+                LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"PB write result for unknown LSN# " << lsn
                     << " DBG# " << MyDbgIndex
                     << " NodeId# " << pbId.GetNodeId()
                     << " PDiskId# " << pbId.GetPDiskId()
@@ -3003,7 +2997,7 @@ void TNbsDbgLikeActor::HandleWritePbsResult(
         if (!ok) {
             const auto& pbId = sub.GetPersistentBufferId();
             const TString statusText = DDiskStatusText(status, sub.GetResult().GetErrorReason());
-            LOG_E("PB write failed DBG# " << MyDbgIndex
+            LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"PB write failed DBG# " << MyDbgIndex
                 << " LSN# " << lsn
                 << " VChunk# " << info.VChunkIndex
                 << " Offset# " << info.OffsetInVChunk
@@ -3042,7 +3036,7 @@ void TNbsDbgLikeActor::HandleWritePbsResult(
                 reason << " " << info.WriteError;
             }
             info.WriteError = TString(reason);
-            LOG_E("PB write quorum lost DBG# " << MyDbgIndex
+            LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"PB write quorum lost DBG# " << MyDbgIndex
                 << " LSN# " << lsn
                 << " Cookie# " << info.OriginCookie
                 << " VChunk# " << info.VChunkIndex
@@ -3359,7 +3353,7 @@ void TNbsDbgLikeActor::HandleSyncResult(
     if (bIt == FlushInflight.end()) {
         const auto& msg = ev->Get()->Record;
         if (msg.GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
-            LOG_E("DDisk sync result for unknown cookie# " << cookie
+            LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"DDisk sync result for unknown cookie# " << cookie
                 << " DBG# " << MyDbgIndex
                 << " Status# " << DDiskStatusText(msg.GetStatus(), msg.GetErrorReason()));
         }
@@ -3523,7 +3517,7 @@ void TNbsDbgLikeActor::HandleSyncResult(
     }
     if (!outerOk || failedSegments) {
         const auto& id = dbg.DDiskIdsPb[k];
-        LOG_E("DDisk sync failed DBG# " << MyDbgIndex
+        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"DDisk sync failed DBG# " << MyDbgIndex
             << " Sink# " << k
             << " NodeId# " << id.GetNodeId()
             << " PDiskId# " << id.GetPDiskId()
@@ -3662,7 +3656,7 @@ void TNbsDbgLikeActor::HandleEraseResult(
     if (bIt == EraseInflight.end()) {
         const auto& msg = ev->Get()->Record;
         if (msg.GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
-            LOG_E("PB erase result for unknown cookie# " << cookie
+            LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"PB erase result for unknown cookie# " << cookie
                 << " DBG# " << MyDbgIndex
                 << " Status# " << DDiskStatusText(msg.GetStatus(), msg.GetErrorReason()));
         }
@@ -3790,7 +3784,7 @@ void TNbsDbgLikeActor::HandleEraseResult(
     BumpPeerReply(dbg, k, EOp::Erase, outerOk);
     if (!outerOk) {
         const auto& id = dbg.PBIdsPb[k];
-        LOG_E("PB erase failed DBG# " << MyDbgIndex
+        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"PB erase failed DBG# " << MyDbgIndex
             << " PB" << k
             << " NodeId# " << id.GetNodeId()
             << " PDiskId# " << id.GetPDiskId()
@@ -3915,7 +3909,7 @@ void TNbsDbgLikeActor::HandlePbReadResult(
     if (!ok) {
         errorReason = TStringBuilder() << "PbRead: "
             << DDiskStatusText(msg.GetStatus(), msg.GetErrorReason());
-        LOG_E("PB read failed DBG# " << MyDbgIndex
+        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"PB read failed DBG# " << MyDbgIndex
             << " Cookie# " << cookie
             << " VChunk# " << msg.GetVChunkIndex()
             << " Offset# " << msg.GetOffsetInBytes()
@@ -3959,7 +3953,7 @@ void TNbsDbgLikeActor::HandleDDiskReadResult(
     if (!ok) {
         errorReason = TStringBuilder() << "DDiskRead: "
             << DDiskStatusText(msg.GetStatus(), msg.GetErrorReason());
-        LOG_E("DDisk read failed DBG# " << MyDbgIndex
+        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"DDisk read failed DBG# " << MyDbgIndex
             << " Cookie# " << cookie
             << " Status# " << DDiskStatusText(msg.GetStatus(), msg.GetErrorReason()));
     }
@@ -3985,7 +3979,7 @@ void TNbsDbgLikeActor::HandleConfigureTablet(
         return;
     }
     const auto& cfg = ev->Get()->Record;
-    LOG_I("Worker HandleConfigureTablet DBG# " << MyDbgIndex
+    LOG_INFO_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Worker HandleConfigureTablet DBG# " << MyDbgIndex
         << " MaxInflightLsns# " << cfg.GetMaxInflightLsns()
         << " FlushBatchSize# " << cfg.GetFlushBatchSize()
         << " EraseBatchSize# " << cfg.GetEraseBatchSize()
@@ -4015,11 +4009,11 @@ void TNbsDbgLikeActor::HandleConfigureTablet(
     const ui64 vChunkSizeBytes = AllocConfig.GetVChunkSizeBytes();
     if (!params.IoValid && wantIo != 0) {
         if (wantIo > vChunkSizeBytes) {
-            LOG_E("Worker HandleConfigureTablet IoSizeBytes=" << wantIo
+            LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Worker HandleConfigureTablet IoSizeBytes=" << wantIo
                 << " > VChunkSizeBytes=" << vChunkSizeBytes
                 << "; keeping previous IoSizeBytes=" << IoSizeBytes);
         } else {
-            LOG_E("Worker HandleConfigureTablet IoSizeBytes=" << wantIo
+            LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " <<"Worker HandleConfigureTablet IoSizeBytes=" << wantIo
                 << " does not divide VChunkSizeBytes=" << vChunkSizeBytes
                 << "; keeping previous IoSizeBytes=" << IoSizeBytes);
         }

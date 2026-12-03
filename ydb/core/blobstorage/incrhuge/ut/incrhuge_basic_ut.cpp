@@ -160,12 +160,14 @@ Y_UNIT_TEST_SUITE(TIncrHugeBasicTest) {
         TVector<TEvIncrHugeInitResult::TItem> items{{id, lsn, meta}};
         runtime.Send(actor, keeper, new TEvIncrHugeInitResult(NKikimrProto::OK, std::move(items)));
 
-        auto read = runtime.GrabEdgeEvent<TEvIncrHugeRead>(keeper, TDuration::Seconds(1));
-        UNIT_ASSERT_C(read, "expected readback of the confirmed blob");
-        UNIT_ASSERT_VALUES_EQUAL(read->Get()->Id, id);
-        UNIT_ASSERT_VALUES_EQUAL(read->Cookie, lsn);
-        UNIT_ASSERT_VALUES_EQUAL(read->Get()->Offset, 0);
-        UNIT_ASSERT_VALUES_EQUAL(read->Get()->Size, 0);
+        auto request = runtime.GrabEdgeEvent<IEventHandle>(keeper);
+        UNIT_ASSERT_VALUES_EQUAL_C(request->GetTypeRewrite(), TEvIncrHugeRead::EventType,
+            "expected readback of the confirmed blob");
+        const auto* read = request->Get<TEvIncrHugeRead>();
+        UNIT_ASSERT_VALUES_EQUAL(read->Id, id);
+        UNIT_ASSERT_VALUES_EQUAL(request->Cookie, lsn);
+        UNIT_ASSERT_VALUES_EQUAL(read->Offset, 0);
+        UNIT_ASSERT_VALUES_EQUAL(read->Size, 0);
     }
 
     Y_UNIT_TEST(WriteReadDeleteEnum) {

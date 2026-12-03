@@ -615,7 +615,10 @@ void AssertDestinationMode(
         const TString& path,
         NKikimrSchemeOp::TTableReplicationConfig::EReplicationMode expected)
 {
-    const auto actual = env.GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig().GetMode();
+    const auto desc = env.GetDescription(path);
+    UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemeStatus(), NKikimrScheme::StatusSuccess, path);
+    UNIT_ASSERT_C(desc.GetPathDescription().HasTable(), path);
+    const auto actual = desc.GetPathDescription().GetTable().GetReplicationConfig().GetMode();
     UNIT_ASSERT_VALUES_EQUAL_C(actual, expected, "Destination replication mode differs: " << path);
 }
 
@@ -1298,9 +1301,7 @@ void AssertEventuallyDone(TTestEnv& env, const TReplicationTestInfo& info) {
 }
 
 void AssertDestinationWritable(TTestEnv& env) {
-    UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription()
-        .GetTable().GetReplicationConfig().GetMode(),
-        NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+    AssertDestinationMode(env, "/Root/replica1", NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
 }
 
 void AssertIndexCancellationCleanedUp(TIndexBuildTestEnv& env) {
@@ -2145,6 +2146,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         Alter(env, info, std::move(done));
         AssertEventuallyDone(env, info);
         UNIT_ASSERT(credentials.Pending.empty());
+        const auto destinationId = env.GetPathId("/Root/replica1");
         RestartController(env, info.ControllerId);
         auto drop = MakeHolder<TEvController::TEvDropReplication>();
         info.PathId.ToProto(drop->Record.MutablePathId());
@@ -2157,6 +2159,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         UNIT_ASSERT(result->Get()->Record.GetStatus() == NKikimrReplication::TEvDropReplicationResult::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/table1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
         AssertDestinationWritable(env);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/replica1"), destinationId);
     }
 
     Y_UNIT_TEST(OrdinaryActiveDropCleansSourceAndRetainsReadonlyDestination) {

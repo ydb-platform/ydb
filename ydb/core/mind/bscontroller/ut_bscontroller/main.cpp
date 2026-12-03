@@ -2214,36 +2214,34 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
             env.Prepare(dispatchName, setup, outActiveZone);
 
             NKikimrBlobStorage::TConfigRequest request;
-            NKikimrBlobStorage::TConfigResponse response;
-
-            auto invoke = [&] {
-                response = env.Invoke(std::exchange(request, {}));
-                auto fmt = [&] {
-                    google::protobuf::TextFormat::Printer p;
-                    p.SetSingleLineMode(true);
-                    TString s;
-                    p.PrintToString(response, &s);
-                    return s;
-                };
-                Cerr << Sprintf("Response# %s", fmt().data());
-            };
-
             env.DefineBox(1, "box", {{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}}, env.GetNodes(), request);
             env.DefineStoragePool(1, 1, "storage pool", numGroups, NKikimrBlobStorage::ROT, {}, request);
+            auto response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
 
-            invoke();
+            const auto initial = FetchBaseConfig(&env);
+            UNIT_ASSERT_VALUES_EQUAL(initial.GroupSize(), numGroups);
+            const auto& group = initial.GetGroup(0);
+            UNIT_ASSERT(group.VSlotIdSize());
+            const auto source = FindVSlot(initial, group.GetVSlotId(0));
 
+            request.Clear();
             auto *cmd = request.AddCommand()->MutableUpdateDriveStatus();
-            cmd->MutableHostKey()->SetNodeId(1);
-            cmd->SetPath("/dev/disk");
+            cmd->MutableHostKey()->SetNodeId(source.GetVSlotId().GetNodeId());
+            cmd->SetPDiskId(source.GetVSlotId().GetPDiskId());
             cmd->SetStatus(NKikimrBlobStorage::INACTIVE);
+            response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
 
-            invoke();
+            const auto before = FindActiveVSlot(FetchBaseConfig(&env), source);
+            UNIT_ASSERT(SameVSlotId(before.GetVSlotId(), source.GetVSlotId()));
+            request = MakeReassignRequest(before, before.GetGroupGeneration());
+            request.SetIgnoreGroupFailModelChecks(true); // This fixture does not run VDisks.
+            response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
 
-            auto *cmd2 = request.AddCommand()->MutableReassignGroupDisk();
-            cmd2->SetGroupId(2147483649);
-            cmd2->SetGroupGeneration(1);
-            cmd2->SetFailDomainIdx(3);
+            const auto moved = FindActiveVSlot(FetchBaseConfig(&env), source);
+            UNIT_ASSERT_VALUES_UNEQUAL(moved.GetVSlotId().GetNodeId(), source.GetVSlotId().GetNodeId());
         });
     }
 

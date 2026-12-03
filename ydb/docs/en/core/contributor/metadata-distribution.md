@@ -296,7 +296,15 @@ In clusters with V2 configuration, **Metadata Distribution SelfHeal** automatica
 - Moves replicas from failed nodes to healthy ones.
 - Can add new replicas as the cluster expands, subject to the settings and available nodes.
 
-The `EnableStateStorageSelfHealRingIndexSelection` feature flag is disabled by default. After all nodes support selection by ring index, enable this flag to migrate managed groups. SelfHeal detects groups that lack the option and enables it on their replacements during normal reconfiguration.
+The `EnableStateStorageSelfHealRingIndexSelection` feature flag is disabled by default. Before enabling it or setting `use_ring_index_for_node_selection` manually, upgrade all static and dynamic nodes to a version that supports selection by ring index. Update the deployment images and packages used to start or replace nodes as well. An older node uses the previous selection algorithm and can read from a different replica than the one that received the write.
+
+When the feature flag is enabled, SelfHeal detects managed groups that lack the option and enables it on their replacements during normal reconfiguration. Disabling the feature flag preserves the selection mode of existing groups.
+
+To roll back to a version that predates selection by ring index, complete the following steps while all nodes still run the newer version.
+
+1. Disable `EnableStateStorageSelfHealRingIndexSelection` and pause automatic reconfiguration for the affected subsystems.
+2. For each affected State Storage, Board, and SchemeBoard group, follow the [manual ring group migration procedure](../devops/configuration-management/configuration-v2/state-storage-reconfiguration.md#metadata-subsystems-reconfig-rules). Omit `use_ring_index_for_node_selection` from the replacement group. If groups share nodes, use a distinct `ring_group_actor_id_offset` for the replacement. Wait for the replacement to synchronize, switch reads to it, and retire the original group.
+3. Fetch the committed configuration with `ydb admin cluster config fetch --v2-internal-state`. In the explicit configurations for all three subsystems, verify that every ring group, including any `write_only` group, has selection by ring index disabled. Once the final configuration has propagated to all nodes, you can start the rolling downgrade.
 
 SelfHeal works through the same ring group mechanism as manual reconfiguration, but performs all steps automatically. For more details, see [Metadata Distribution SelfHeal](../devops/concepts/selfheal-metadata-distribution.md).
 

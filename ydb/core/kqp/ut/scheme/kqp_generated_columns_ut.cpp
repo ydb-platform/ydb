@@ -5457,13 +5457,12 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT v FROM VNull WHERE k = 2;", "[[[5]]]");
         }
 
-        Y_UNIT_TEST_TWIN(ReadVirtualColumnsWithParameterizedAndPgTypes, AlterAddColumn) {
+        Y_UNIT_TEST_TWIN(ReadVirtualColumnsWithParameterizedTypes, AlterAddColumn) {
             TTestFixture fixture(VirtualTableDDL("VTypes", R"(
                 CREATE TABLE VTypes (
                     k Int32 NOT NULL,
                     nullable_int Int32,
                     nonnull_int Int32 NOT NULL,
-                    pg_payload PgText NOT NULL,
                     decimal_value Decimal(22, 9) NOT NULL,
                     string_value String NOT NULL,
                     date_value Date NOT NULL,
@@ -5475,7 +5474,6 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             )", {
                 R"(v_nullable Int32 GENERATED ALWAYS AS (nullable_int + 1) VIRTUAL)",
                 R"(v_nonnull Int32 NOT NULL GENERATED ALWAYS AS (nonnull_int + 1) VIRTUAL)",
-                R"(v_pg PgText NOT NULL GENERATED ALWAYS AS (pg_payload) VIRTUAL)",
                 R"(v_decimal Decimal(22, 9) NOT NULL GENERATED ALWAYS AS (decimal_value) VIRTUAL)",
                 R"(v_string String NOT NULL GENERATED ALWAYS AS (string_value) VIRTUAL)",
                 R"(v_date Date NOT NULL GENERATED ALWAYS AS (date_value) VIRTUAL)",
@@ -5483,21 +5481,21 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 R"(v_timestamp Timestamp NOT NULL GENERATED ALWAYS AS (timestamp_value) VIRTUAL)",
             }, AlterAddColumn), R"(
                 UPSERT INTO VTypes (
-                    k, nullable_int, nonnull_int, pg_payload, decimal_value, string_value,
+                    k, nullable_int, nonnull_int, decimal_value, string_value,
                     date_value, datetime_value, timestamp_value
                 ) VALUES (
-                    1, NULL, 7, 'pg-value'pt, Decimal("12.34", 22, 9), "bytes",
+                    1, NULL, 7, Decimal("12.34", 22, 9), "bytes",
                     Date("2021-01-01"), Datetime("2021-01-01T01:02:03Z"),
                     Timestamp("2021-01-01T01:02:03.123456Z")
                 );
-            )", GeneratedColumnsPgAppConfig());
+            )");
 
             fixture.Check(R"(
                 SELECT
-                    v_nullable, v_nonnull, v_pg, v_decimal, v_string,
+                    v_nullable, v_nonnull, v_decimal, v_string,
                     v_date, v_datetime, v_timestamp
                 FROM VTypes;
-            )", R"([[#;8;"pg-value";"12.34";"bytes";18628u;1609462923u;1609462923123456u]])");
+            )", R"([[#;8;"12.34";"bytes";18628u;1609462923u;1609462923123456u]])");
         }
 
         Y_UNIT_TEST_TWIN(ReturningNoMatchDoesNotSynthesizeVirtualRows, AlterAddColumn) {
@@ -6660,22 +6658,34 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             exec("ALTER TABLE `/Root/TestTable` DROP COLUMN virtual_value;");
         }
 
-        Y_UNIT_TEST_TWIN(NotNullPgVirtualDoesNotBecomeWriteConstraint, AlterAddColumn) {
-            TTestFixture fixture(VirtualTableDDL("TestTable", R"(
+        Y_UNIT_TEST(AlterAddVirtualColumnRejectsPgTypes) {
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (k Int32 NOT NULL, payload PgText, PRIMARY KEY (k));
+            )", "INSERT INTO TestTable (k) VALUES (1);", GeneratedColumnsPgAppConfig());
+
+            const TString error = "Adding VIRTUAL GENERATED columns with PostgreSQL types is not supported";
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v PgText NOT NULL AS (payload);", error);
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v PgText AS (payload);", error);
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v PgText;");
+            fixture.Check("SELECT k FROM TestTable;", "[[1]]");
+        }
+
+        Y_UNIT_TEST(NotNullPgVirtualDoesNotBecomeWriteConstraint) {
+            TTestFixture fixture(R"(
                 CREATE TABLE TestTable (
                     k Int32 NOT NULL,
                     payload PgText NOT NULL,
-                    /* virtual columns */
+                    virtual_value PgText NOT NULL GENERATED ALWAYS AS (payload) VIRTUAL,
                     PRIMARY KEY (k)
                 );
-            )", {R"(virtual_value PgText NOT NULL GENERATED ALWAYS AS (payload) VIRTUAL)"}, AlterAddColumn),
-                "", GeneratedColumnsPgAppConfig());
+            )", "", GeneratedColumnsPgAppConfig());
 
             fixture.Exec("INSERT INTO TestTable (k, payload) VALUES (1, 'one'pt);");
             fixture.Exec("UPSERT INTO TestTable (k, payload) VALUES (1, 'updated'pt);");
             fixture.Exec("REPLACE INTO TestTable (k, payload) VALUES (2, 'two'pt);");
             fixture.Exec("UPDATE TestTable SET payload = 'again'pt WHERE k = 1;");
-            fixture.Check("SELECT k FROM TestTable ORDER BY k;", "[[1];[2]]");
+            fixture.Check("SELECT k, virtual_value FROM TestTable ORDER BY k;", R"([[1;"again"];[2;"two"]])");
         }
 
         Y_UNIT_TEST_TWIN(UnsupportedVirtualColumnUsagesAreRejected, AlterAddColumn) {

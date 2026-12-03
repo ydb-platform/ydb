@@ -2670,6 +2670,11 @@ private:
                                 "Adding VIRTUAL GENERATED columns is disabled (EnableAddColumnGeneratedVirtual)"));
                             return TStatus::Error;
                         }
+                        if (actualType->GetKind() == ETypeAnnotationKind::Pg) {
+                            ctx.AddError(TIssue(ctx.GetPosition(typeNode.Pos()),
+                                "Adding VIRTUAL GENERATED columns with PostgreSQL types is not supported"));
+                            return TStatus::Error;
+                        }
                     }
 
                     if (table->Metadata->IsOlap() && !columnMeta.Families.empty()) {

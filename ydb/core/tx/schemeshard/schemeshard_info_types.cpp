@@ -961,6 +961,11 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     return nullptr;
                 }
 
+                if (source && !stored && typeInfo.GetTypeId() == NScheme::NTypeIds::Pg) {
+                    errStr = "Adding VIRTUAL GENERATED columns with PostgreSQL types is not supported";
+                    return nullptr;
+                }
+
                 if (!stored && columnFamily && columnFamily->GetId() != 0) {
                     errStr = Sprintf("Cannot set column family for virtual generated column '%s'", colName.c_str());
                     return nullptr;

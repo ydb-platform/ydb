@@ -1376,6 +1376,36 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         )", {{NKikimrScheme::StatusInvalidParameter, "used by generated column 'v'"}});
     }
 
+    Y_UNIT_TEST(AlterAddVirtualColumnRejectsPgTypes) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableTablePgTypes(true).DisablePgCompatibility(false));
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "payload" Type: "pgint4" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns {
+                Name: "v"
+                Type: "pgint4"
+                DefaultFromExpression {
+                    ExprText: "payload"
+                    Stored: false
+                    DependencyColumnNames: ["payload"]
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Adding VIRTUAL GENERATED columns with PostgreSQL types is not supported"}});
+
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "v"));
+    }
+
     Y_UNIT_TEST(AlterCannotAddStoredGeneratedColumnWithoutBackfill) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

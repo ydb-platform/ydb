@@ -5,6 +5,8 @@
 #include <util/generic/vector.h>
 #include <ydb/library/actors/core/log.h>
 
+#include <map>
+
 namespace NKikimr::NPQ {
 
 template <class TKey>
@@ -79,18 +81,31 @@ TKey TBasicPartitioningKeysManager<TKey>::GetMedianKey(TInstant now) {
 }
 
 template <class TKey>
-std::map<TKey, ui64> TBasicPartitioningKeysManager<TKey>::SumWeightsByKey(TInstant now) {
+std::optional<TKey> TBasicPartitioningKeysManager<TKey>::FindBalancedSplitKey(TInstant now) {
     RemoveOldSketches(now);
 
     std::map<TKey, ui64> keyToWeight;
+    ui64 totalWeight = 0;
     for (const auto& sketch : Sketches) {
         for (const auto& level : sketch.Sketch.GetLevels()) {
             for (const auto& key : level.Items) {
                 keyToWeight[key] += level.Weight;
+                totalWeight += level.Weight;
             }
         }
     }
-    return keyToWeight;
+
+    ui64 weightBefore = 0;
+    for (const auto& [key, weight] : keyToWeight) {
+        if (weightBefore >= totalWeight - weightBefore - weight) {
+            if (Min(weightBefore, totalWeight - weightBefore) * 100 < totalWeight * MIN_SPLIT_SIDE_WEIGHT_PERCENT) {
+                return std::nullopt;
+            }
+            return key;
+        }
+        weightBefore += weight;
+    }
+    return std::nullopt;
 }
 
 template <class TKey>

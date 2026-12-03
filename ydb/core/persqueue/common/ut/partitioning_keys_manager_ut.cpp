@@ -97,21 +97,169 @@ Y_UNIT_TEST(ShouldReturnEmptyMedianKeyWhenWindowExpires) {
     UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(median), 0u);
 }
 
-Y_UNIT_TEST(ShouldSumWeightsByKeyWhenKeyIsAddedSeveralTimes) {
+Y_UNIT_TEST(ShouldReturnMedianKeyWhenBothCutsAreEquallyBalanced) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(10, 16, t0);
+    m.Add(20, 16, t0);
+    m.Add(30, 16, t0);
+
+    // when
+    const auto splitKey = m.FindBalancedSplitKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT(splitKey);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(*splitKey), 20u);
+}
+
+Y_UNIT_TEST(ShouldReturnNoSplitKeyWhenOneKeyIsSampled) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(42, 16, t0);
+    m.Add(42, 32, t0);
+
+    // when
+    const auto splitKey = m.FindBalancedSplitKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT(!splitKey);
+}
+
+Y_UNIT_TEST(ShouldReturnLastKeyWhenItIsMedian) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(10, 16, t0);
+    m.Add(20, 64, t0);
+
+    // when
+    const auto splitKey = m.FindBalancedSplitKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT(splitKey);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(*splitKey), 20u);
+}
+
+Y_UNIT_TEST(ShouldReturnNextKeyWhenFirstKeyCarriesMostWeight) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(10, 576, t0);
+    m.Add(20, 384, t0);
+
+    // when
+    const auto splitKey = m.FindBalancedSplitKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT(splitKey);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(*splitKey), 20u);
+}
+
+Y_UNIT_TEST(ShouldReturnNoSplitKeyWhenFirstKeyCarriesOverNinetyPercent) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(10, 960, t0);
+    m.Add(20, 16, t0);
+
+    // when
+    const auto splitKey = m.FindBalancedSplitKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT(!splitKey);
+}
+
+Y_UNIT_TEST(ShouldReturnSplitKeyWhenLighterSideCarriesExactlyTenPercent) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(10, 144, t0);
+    m.Add(20, 16, t0);
+
+    // when
+    const auto splitKey = m.FindBalancedSplitKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT(splitKey);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(*splitKey), 20u);
+}
+
+Y_UNIT_TEST(ShouldReturnNoSplitKeyWhenLighterSideCarriesLessThanTenPercent) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(10, 160, t0);
+    m.Add(20, 16, t0);
+
+    // when
+    const auto splitKey = m.FindBalancedSplitKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT(!splitKey);
+}
+
+Y_UNIT_TEST(ShouldReturnHotMiddleKeyWhenEachSideKeepsTenPercent) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(10, 32, t0);
+    m.Add(20, 192, t0);
+    m.Add(30, 32, t0);
+
+    // when
+    const auto splitKey = m.FindBalancedSplitKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT(splitKey);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(*splitKey), 20u);
+}
+
+Y_UNIT_TEST(ShouldReturnNoSplitKeyWhenHotMiddleKeyLeavesLessThanTenPercentOnLighterSide) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(10, 16, t0);
+    m.Add(20, 192, t0);
+    m.Add(30, 16, t0);
+
+    // when
+    const auto splitKey = m.FindBalancedSplitKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT(!splitKey);
+}
+
+Y_UNIT_TEST(ShouldSumWeightsOfRepeatedKeyWhenChoosingBalancedSplitKey) {
     // given
     TPartitioningKeysManager m(1, TDuration::Seconds(4));
     const TInstant t0 = TInstant::Now();
     m.Add(42, 32, t0);
-    m.Add(42, 64, t0);
+    m.Add(42, 32, t0);
     m.Add(90, 16, t0);
+    m.Add(100, 16, t0);
 
     // when
-    const auto keyToWeight = m.SumWeightsByKey(t0 + TDuration::Seconds(1));
+    const auto splitKey = m.FindBalancedSplitKey(t0 + TDuration::Seconds(1));
 
     // then
-    UNIT_ASSERT_VALUES_EQUAL(keyToWeight.size(), 2u);
-    UNIT_ASSERT_VALUES_EQUAL(keyToWeight.at(42), 96u);
-    UNIT_ASSERT_VALUES_EQUAL(keyToWeight.at(90), 16u);
+    UNIT_ASSERT(splitKey);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(*splitKey), 90u);
+}
+
+Y_UNIT_TEST(ShouldReturnNoBalancedSplitKeyWhenWindowExpires) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(1));
+    const TInstant t0 = TInstant::Now();
+    m.Add(7, 16, t0);
+    m.Add(9, 16, t0);
+
+    // when
+    const auto splitKey = m.FindBalancedSplitKey(t0 + TDuration::Seconds(2));
+
+    // then
+    UNIT_ASSERT(!splitKey);
 }
 
 } // Y_UNIT_TEST_SUITE(TPartitioningKeysManagerCommonTest)

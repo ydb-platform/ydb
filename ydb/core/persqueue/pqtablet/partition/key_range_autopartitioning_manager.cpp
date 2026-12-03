@@ -6,13 +6,13 @@
 #include <ydb/core/persqueue/pqtablet/common/logging.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/public/utils.h>
+#include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/library/actors/core/log.h>
 
 #include <library/cpp/time_provider/time_provider.h>
 
 #include <util/generic/utility.h>
 
-#include <map>
 #include <optional>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PERSQUEUE
@@ -29,36 +29,16 @@ TPartitionKeyRange GetPartitionKeyRange(const NKikimrPQ::TPQTabletConfig& config
     return TPartitionKeyRange::Parse(partition->GetKeyRange());
 }
 
-std::optional<TKeyRangePartitionKey> FindBalancedSplitKey(
-    const std::map<TKeyRangePartitionKey, ui64>& keyToWeight,
-    const TPartitionKeyRange& range,
-    double writeLoadPercent,
-    double scaleUpThresholdPercent)
-{
-    ui64 weightAfter = 0;
-    for (const auto& [key, weight] : keyToWeight) {
-        weightAfter += weight;
-    }
-
-    if (!keyToWeight.empty()) {
-        const auto& [firstKey, firstWeight] = *keyToWeight.begin();
-        if (firstWeight >= weightAfter - firstWeight
-            && firstWeight * writeLoadPercent >= weightAfter * scaleUpThresholdPercent
-            && !firstKey.IsStrictlyInside(range))
-        {
-            return std::nullopt;
+TString PrintKey(TConstArrayRef<TCell> cells, TConstArrayRef<NScheme::TTypeInfo> types) {
+    TString result = "(";
+    for (size_t i = 0; i < cells.size(); ++i) {
+        if (i) {
+            result += ", ";
         }
+        DbgPrintValue(result, cells[i], types[i]);
     }
-
-    ui64 weightBefore = 0;
-    for (const auto& [key, weight] : keyToWeight) {
-        weightAfter -= weight;
-        if (weightBefore >= weightAfter) {
-            return key;
-        }
-        weightBefore += weight;
-    }
-    return std::nullopt;
+    result += ")";
+    return result;
 }
 
 class TKeyRangeAutopartitioningManager : public IAutopartitioningManager, public TLogPrefix {
@@ -103,19 +83,22 @@ public:
             ResetSplitBoundary();
             return NKikimrPQ::EScaleStatus::NORMAL;
         }
+        const auto now = TAppData::TimeProvider->Now();
+        WrittenBytes->Update(now);
         const double writeLoadPercent = GetWriteLoadPercent();
         const auto scaleUpThresholdPercent = Config.GetPartitionStrategy().GetScaleUpPartitionWriteSpeedThresholdPercent();
         const bool overloaded = writeLoadPercent >= scaleUpThresholdPercent;
         LOG_D("TKeyRangeAutopartitioningManager::GetScaleStatus",
+            {"writtenBytes", WrittenBytes->GetValue()},
             {"writeLoadPercent", writeLoadPercent},
+            {"scaleUpThresholdPercent", scaleUpThresholdPercent},
             {"overloaded", overloaded});
         if (!overloaded) {
             ResetSplitBoundary();
             return NKikimrPQ::EScaleStatus::NORMAL;
         }
-        const auto now = TAppData::TimeProvider->Now();
         if (BoundaryTime + SplitBoundaryTtl <= now) {
-            Boundary = FindSplitBoundary(now, writeLoadPercent, scaleUpThresholdPercent);
+            Boundary = FindSplitBoundary(now);
             BoundaryTime = now;
         }
         return Boundary ? NKikimrPQ::EScaleStatus::NEED_SPLIT : NKikimrPQ::EScaleStatus::NORMAL;
@@ -153,22 +136,23 @@ private:
             / Config.GetPartitionConfig().GetWriteSpeedInBytesPerSecond();
     }
 
-    std::optional<TString> FindSplitBoundary(TInstant now, double writeLoadPercent, double scaleUpThresholdPercent) {
+    std::optional<TString> FindSplitBoundary(TInstant now) {
         if (!WrittenKeys->MoreThanOneKey(now - GetWindow(Config))) {
             LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary fewer than two keys in the window");
             return std::nullopt;
         }
-        const auto splitKey = FindBalancedSplitKey(
-            WrittenKeys->SumWeightsByKey(now), Range, writeLoadPercent, scaleUpThresholdPercent);
+        const auto splitKey = WrittenKeys->FindBalancedSplitKey(now);
         if (!splitKey) {
-            LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary no balanced split key in the window");
+            LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary no balanced split key among the sampled keys");
             return std::nullopt;
         }
         if (!splitKey->IsStrictlyInside(Range)) {
-            LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary balanced split key is not strictly inside the partition range");
+            LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split key is not strictly inside the partition range",
+                {"splitKey", PrintKey(splitKey->GetCells(), KeyTypes)});
             return std::nullopt;
         }
-        LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split at the balanced key");
+        LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split at the balanced key",
+            {"splitKey", PrintKey(splitKey->GetCells(), KeyTypes)});
         return splitKey->GetBuffer();
     }
 

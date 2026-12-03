@@ -199,7 +199,7 @@ namespace NTable {
                             ui64 txId = Iter->GetUncommittedTxId();
                             if (Iter->Row() != ERowOp::Absent && !Subset.RemovedTransactions.Contains(txId)) {
                                 NotifySource();
-                                op = VersionScan->Feed(Iter->Row(), txId);
+                                op = VersionScan->Feed(Iter->Row(), txId, Iter->GetUncommittedSavepointSeqNum());
                             } else {
                                 op = EScan::Feed;
                             }

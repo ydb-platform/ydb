@@ -97,8 +97,8 @@ namespace NKikimr::NTabletFlatExecutor {
             CurrentWriter().AddKeyLock(mode, txId);
         }
 
-        void AddKeyDelta(const NTable::TRowState& row, ui64 txId) {
-            CurrentWriter().AddKeyDelta(row, txId);
+        void AddKeyDelta(const NTable::TRowState& row, ui64 txId, ui32 savepointSeqNum = 0) {
+            CurrentWriter().AddKeyDelta(row, txId, savepointSeqNum);
         }
 
         void AddKeyVersion(const NTable::TRowState& row, TRowVersion version) {

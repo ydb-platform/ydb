@@ -494,6 +494,11 @@ message TTableDescription {
     // authorizes them for the current posting partition layout.
     optional uint64 HnswInitialBuildId = 57;
     optional uint64 HnswInitialBuildDeadlineUs = 58;
+
+    // Internal ALTER command: activate these streams atomically with replica detach.
+    // Omit ReplicationConfig in the request so an older SchemeShard rejects the empty ALTER.
+    // The accepting SchemeShard adds Mode=NONE to pending AlterData for its DataShards.
+    repeated NKikimrProto.TPathID ActivateCdcStreams = 59;
 }
 
 message TCompressionOptions {

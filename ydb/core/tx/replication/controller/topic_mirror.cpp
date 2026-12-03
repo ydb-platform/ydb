@@ -91,8 +91,12 @@ Ydb::Topic::CreateTopicRequest BuildTopicMirrorRequest(const NYdb::NTopic::TTopi
     request.mutable_attributes()->erase("_ydb_replication_consumer");
     // Source write restrictions must not block writes by the destination mirrorer.
     request.mutable_attributes()->erase("_write_mode");
+    // Federated DescribeTopic returns the public name (e.g. shared/<uuid>),
+    // while the controller stores the consumer name without that prefix.
+    const auto replicationConsumer = source.attributes().find("_ydb_replication_consumer");
     EraseIf(*request.mutable_consumers(), [&](const auto& item) {
-        return item.name() == consumer;
+        return item.name() == consumer
+            || (replicationConsumer != source.attributes().end() && item.name() == replicationConsumer->second);
     });
 
     return request;

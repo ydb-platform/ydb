@@ -47,3 +47,12 @@ message RevokeDelegationMetadata {
   string service_id = 1;
   Resource resource = 2;
 }
+
+// Diagnostic fields consumed from yandex/cloud/priv/iam/v1/service_control.proto.
+message ServiceRequiredFailure {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    SERVICE_NOT_ENABLED = 1;
+  }
+  Reason reason = 4;
+}

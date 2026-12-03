@@ -1,17 +1,407 @@
+#include <ydb/core/base/domain.h>
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
+#include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/library/aclib/aclib.h>
 
+#include <util/string/printf.h>
 #include <util/string/strip.h>
 
+#include <optional>
 #include <source_location>
 
 using namespace NKikimr;
 using namespace NSchemeShard;
 using namespace NSchemeShardUT_Private;
 
+namespace {
+
+struct TVectorBuildRow {
+    NKikimrSchemeOp::EIndexType IndexType;
+    TString CreationConfig;
+
+    template<class TColumn>
+    typename TColumn::Type GetValue() const {
+        if constexpr (std::is_same_v<TColumn, Schema::IndexBuild::IndexType>) {
+            return IndexType;
+        } else if constexpr (std::is_same_v<TColumn, Schema::IndexBuild::CreationConfig>) {
+            return CreationConfig;
+        } else if constexpr (std::is_same_v<TColumn, Schema::IndexBuild::State>) {
+            return typename TColumn::Type(TIndexBuildInfo::EState::Done);
+        } else {
+            return {};
+        }
+    }
+
+    template<class TColumn>
+    bool HaveValue() const {
+        return std::is_same_v<TColumn, Schema::IndexBuild::CreationConfig>;
+    }
+
+    template<class TColumn>
+    typename TColumn::Type GetValueOrDefault(const typename TColumn::Type& fallback = {}) const {
+        return HaveValue<TColumn>() ? GetValue<TColumn>() : fallback;
+    }
+};
+
+} // namespace
+
 Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
+
+    NKikimrSchemeOp::TPartitionConfig MakeCompactionTierConfig() {
+        NKikimrSchemeOp::TPartitionConfig config;
+        auto* generation = config.MutableCompactionPolicy()->AddGeneration();
+        generation->SetGenerationId(0);
+        generation->SetSizeToCompact(1000);
+        generation->SetCountToCompact(5);
+        generation->SetForceSizeToCompact(20000);
+        auto* family = config.AddColumnFamilies();
+        family->SetId(0);
+        family->MutableStorageConfig();
+        return config;
+    }
+
+    void AddCompactionTierFamily(NKikimrSchemeOp::TPartitionConfig& config) {
+        auto* family = config.AddColumnFamilies();
+        family->SetId(42);
+        family->SetName("archive");
+    }
+
+    void AppendCompactionTierGeneration(NKikimrSchemeOp::TPartitionConfig& config, ui32 tierId) {
+        auto* policy = config.MutableCompactionPolicy();
+        const ui32 generationId = policy->GenerationSize();
+        auto* generation = policy->AddGeneration();
+        generation->CopyFrom(policy->GetGeneration(0));
+        generation->SetGenerationId(generationId);
+        generation->SetTierId(tierId);
+    }
+
+    Y_UNIT_TEST(CreateCompactionGenerationTierReferences) {
+        auto config = MakeCompactionTierConfig();
+        config.ClearColumnFamilies();
+        TString error;
+        // Both an omitted TierId and an explicit zero accept an implicit default family.
+        UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCreateParams(config, nullptr, false, error), error);
+        auto* generation = config.MutableCompactionPolicy()->MutableGeneration(0);
+        generation->SetTierId(0);
+        UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCreateParams(config, nullptr, false, error), error);
+
+        generation->SetTierId(42);
+        UNIT_ASSERT(!TPartitionConfigMerger::VerifyCreateParams(config, nullptr, false, error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "Compaction generation 0 refers to tier 42");
+        UNIT_ASSERT_STRING_CONTAINS(error, "not a column family");
+
+        auto* family = config.AddColumnFamilies();
+        family->SetId(0);
+        family->MutableStorageConfig();
+        AddCompactionTierFamily(config);
+        error.clear();
+        UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCreateParams(config, nullptr, false, error), error);
+    }
+
+    Y_UNIT_TEST(IndexImplTableDropsTierIdsOfExcludedFamilies) {
+        auto base = MakeCompactionTierConfig();
+        AddCompactionTierFamily(base);
+        base.MutableCompactionPolicy()->MutableGeneration(0)->SetTierId(0);
+        AppendCompactionTierGeneration(base, 42);
+
+        const auto index = NTableIndex::CalcVectorKmeansTreeLevelImplTableDesc(base, {});
+        const auto& indexConfig = index.GetPartitionConfig();
+        UNIT_ASSERT_VALUES_EQUAL(indexConfig.ColumnFamiliesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(indexConfig.GetColumnFamilies(0).GetId(), 0u);
+        auto expected = base.GetCompactionPolicy();
+        expected.MutableGeneration(1)->ClearTierId();
+        UNIT_ASSERT_VALUES_EQUAL(indexConfig.GetCompactionPolicy().DebugString(), expected.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(base.GetCompactionPolicy().GetGeneration(1).GetTierId(), 42u);
+        TString error;
+        UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCreateParams(indexConfig, nullptr, false, error), error);
+    }
+
+    Y_UNIT_TEST(AlterCompactionGenerationTierRequiresAMergedFamily) {
+        const auto source = MakeCompactionTierConfig();
+        NKikimrSchemeOp::TPartitionConfig changes;
+        changes.MutableCompactionPolicy()->CopyFrom(source.GetCompactionPolicy());
+        AppendCompactionTierGeneration(changes, 42);
+        ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription> columns;
+        NKikimrSchemeOp::TPartitionConfig result;
+        TString error;
+        UNIT_ASSERT_C(TPartitionConfigMerger::ApplyChanges(result, source, changes, columns, nullptr, false, error), error);
+        UNIT_ASSERT(!TPartitionConfigMerger::VerifyAlterParams(source, result, nullptr, false, error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "Compaction generation 1 refers to tier 42");
+
+        // A family and a policy referring to it may be introduced by the same ALTER.
+        AddCompactionTierFamily(changes);
+        error.clear();
+        UNIT_ASSERT_C(TPartitionConfigMerger::ApplyChanges(result, source, changes, columns, nullptr, false, error), error);
+        UNIT_ASSERT_C(TPartitionConfigMerger::VerifyAlterParams(source, result, nullptr, false, error), error);
+    }
+
+    Y_UNIT_TEST(AlterCompactionGenerationTierUsesInheritedFamilies) {
+        auto source = MakeCompactionTierConfig();
+        AddCompactionTierFamily(source);
+        NKikimrSchemeOp::TPartitionConfig changes;
+        changes.MutableCompactionPolicy()->CopyFrom(source.GetCompactionPolicy());
+        AppendCompactionTierGeneration(changes, 42);
+        ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription> columns;
+        NKikimrSchemeOp::TPartitionConfig result;
+        TString error;
+        UNIT_ASSERT_C(TPartitionConfigMerger::ApplyChanges(result, source, changes, columns, nullptr, false, error), error);
+        UNIT_ASSERT_C(TPartitionConfigMerger::VerifyAlterParams(source, result, nullptr, false, error), error);
+    }
+
+    Y_UNIT_TEST_FLAG(IndexImplTableInheritsOnlyDefaultFamilyTierIds, NamedPolicy) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().NStoragePools(1));
+
+        auto policy = NLocalDb::CreateDefaultUserTablePolicy();
+        policy->DefaultTaskPriority = 37;
+        policy->Generations.front().TierId = 0;
+        policy->Generations.back().TierId = 42;
+        NKikimrCompaction::TCompactionPolicy expectedPolicy;
+        policy->Serialize(expectedPolicy);
+        runtime.GetAppData().DomainsInfo->AddCompactionPolicy(
+            NamedPolicy ? "WithArchive" : TDomainsInfo::UserTableDefaultPoicyName(), policy);
+
+        const ui64 txId = 100;
+        TestCreateIndexedTable(runtime, txId, "/MyRoot", Sprintf(R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint64" }
+                Columns { Name: "value" Type: "Uint64" }
+                KeyColumnNames: ["key"]
+                PartitionConfig {
+                    %s
+                    ColumnFamilies { Id: 42 Name: "archive" }
+                }
+            }
+            IndexDescription {
+                Name: "ByValue"
+                KeyColumnNames: ["value"]
+                Type: EIndexTypeGlobal
+            }
+        )", NamedPolicy ? R"(NamedCompactionPolicy: "WithArchive")" : ""));
+        env.TestWaitNotification(runtime, txId);
+
+        const auto table = DescribePath(runtime, "/MyRoot/Table", true);
+        TestDescribeResult(table, {NLs::IsTable});
+        const auto& tablePolicy = table.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+        UNIT_ASSERT_VALUES_EQUAL(tablePolicy.DebugString(), expectedPolicy.DebugString());
+
+        const auto index = DescribePrivatePath(runtime, "/MyRoot/Table/ByValue/indexImplTable", true);
+        TestDescribeResult(index, {NLs::IsTable, NLs::ColumnFamiliesCount(1), NLs::ColumnFamiliesHas(0)});
+        const auto& indexPolicy = index.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+        expectedPolicy.MutableGeneration(expectedPolicy.GenerationSize() - 1)->ClearTierId();
+        UNIT_ASSERT_VALUES_EQUAL(indexPolicy.DebugString(), expectedPolicy.DebugString());
+    }
+
+    Y_UNIT_TEST(DirectCreateOfIndexBuildTablePreservesGenerationTierIds) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().NStoragePools(1));
+        ui64 txId = 100;
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Vectors"
+                Columns { Name: "id" Type: "Uint64" }
+                Columns { Name: "embedding" Type: "String" }
+                KeyColumnNames: ["id"]
+            }
+            IndexDescription {
+                Name: "ByVector"
+                KeyColumnNames: ["embedding"]
+                Type: EIndexTypeGlobalVectorKmeansTree
+                VectorIndexKmeansTreeDescription { Settings {
+                    settings { metric: DISTANCE_COSINE vector_type: VECTOR_TYPE_FLOAT vector_dimension: 2 }
+                    clusters: 4 levels: 2
+                } }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        auto policy = NLocalDb::CreateDefaultUserTablePolicy();
+        policy->Generations.back().TierId = 42;
+        runtime.GetAppData().DomainsInfo->AddCompactionPolicy("WithArchive", policy);
+        auto* request = InternalTransaction(CreateTableRequest(++txId, "/MyRoot/Vectors/ByVector", R"(
+            Name: "indexImplPostingTable0build"
+            Columns { Name: "id" Type: "Uint64" }
+            KeyColumnNames: ["id"]
+            PartitionConfig {
+                NamedCompactionPolicy: "WithArchive"
+                ColumnFamilies { Id: 42 Name: "archive" }
+            }
+        )"));
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+
+        const auto table = DescribePrivatePath(runtime, "/MyRoot/Vectors/ByVector/indexImplPostingTable0build", true);
+        TestDescribeResult(table, {NLs::IsTable, NLs::ColumnFamiliesHas(42, "archive")});
+        NKikimrCompaction::TCompactionPolicy expected;
+        policy->Serialize(expected);
+        const auto& actual = table.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+        UNIT_ASSERT_VALUES_EQUAL(actual.DebugString(), expected.DebugString());
+    }
+
+    Y_UNIT_TEST(CopyIndexedTablePreservesIndexImplGenerationTier) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().NStoragePools(1));
+        runtime.GetAppData().AdministrationAllowedSIDs.push_back("root@builtin");
+        ui64 txId = 100;
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint64" }
+                Columns { Name: "value" Type: "Uint64" }
+                KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+                Name: "ByValue"
+                KeyColumnNames: ["value"]
+                Type: EIndexTypeGlobal
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString sourcePath = "/MyRoot/Table/ByValue/indexImplTable";
+        const auto index = DescribePrivatePath(runtime, sourcePath, true);
+        TestDescribeResult(index, {NLs::IsTable});
+        const auto& policy = index.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+        const int generationId = policy.GenerationSize();
+        UNIT_ASSERT(generationId > 0);
+
+        auto* request = AlterTableRequest(++txId, "/MyRoot/Table/ByValue", R"(Name: "indexImplTable")");
+        auto& changes = *request->Record.MutableTransaction(0)->MutableAlterTable()->MutablePartitionConfig();
+        changes.MutableCompactionPolicy()->CopyFrom(policy);
+        AddCompactionTierFamily(changes);
+        AppendCompactionTierGeneration(changes, 42);
+        request->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+
+        auto checkArchiveTier = [&](const TString& path) {
+            const auto index = DescribePrivatePath(runtime, path, true);
+            TestDescribeResult(index, {NLs::IsTable, NLs::ColumnFamiliesHas(42, "archive")});
+            const auto& policy = index.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+            UNIT_ASSERT_VALUES_EQUAL_C(policy.GenerationSize(), generationId + 1, path);
+            UNIT_ASSERT_VALUES_EQUAL_C(policy.GetGeneration(generationId).GetTierId(), 42u, path);
+        };
+        checkArchiveTier(sourcePath);
+
+        TestCopyTable(runtime, ++txId, "/MyRoot", "Copy", "/MyRoot/Table");
+        env.TestWaitNotification(runtime, txId);
+        checkArchiveTier("/MyRoot/Copy/ByValue/indexImplTable");
+    }
+
+    NKikimrCompaction::TCompactionPolicy CompactionPolicyWithGenerationIds(
+            const TVector<std::optional<ui32>>& ids) {
+        NKikimrCompaction::TCompactionPolicy policy;
+        for (const auto id : ids) {
+            auto* generation = policy.AddGeneration();
+            if (id) {
+                generation->SetGenerationId(*id);
+            }
+        }
+        return policy;
+    }
+
+    Y_UNIT_TEST(CompactionPolicyRejectsInvalidGenerationIds) {
+        struct TCase {
+            TVector<std::optional<ui32>> Ids;
+            ui32 Index;
+            ui32 ActualId;
+        };
+        const TCase cases[] = {
+            {{1}, 0, 1},
+            {{0, 0}, 1, 0},
+            {{0, 2}, 1, 2},
+            {{0, 2, 1}, 1, 2},
+            {{0, std::nullopt}, 1, 0},
+        };
+        for (const auto& test : cases) {
+            const auto policy = CompactionPolicyWithGenerationIds(test.Ids);
+            TString error;
+            UNIT_ASSERT(!TPartitionConfigMerger::VerifyCompactionPolicy(policy, error));
+            UNIT_ASSERT_VALUES_EQUAL(error, Sprintf(
+                "Compaction generation %u: expected GenerationId %u, got %u",
+                test.Index, test.Index, test.ActualId));
+        }
+    }
+
+    Y_UNIT_TEST(CompactionPolicyAcceptsSequentialGenerationIds) {
+        for (const bool omitFirstId : {false, true}) {
+            auto policy = CompactionPolicyWithGenerationIds({0, 1, 2});
+            if (omitFirstId) {
+                policy.MutableGeneration(0)->ClearGenerationId();
+            }
+            TString error;
+            UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCompactionPolicy(policy, error), error);
+        }
+    }
+
+    Y_UNIT_TEST(CreateAndAlterRejectInvalidCompactionGenerationIds) {
+        NKikimrSchemeOp::TPartitionConfig source;
+        source.MutableCompactionPolicy()->CopyFrom(CompactionPolicyWithGenerationIds({0, 1, 2}));
+        TString error;
+        UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCreateParams(source, nullptr, false, error), error);
+
+        auto invalid = source;
+        invalid.MutableCompactionPolicy()->MutableGeneration(1)->SetGenerationId(2);
+        UNIT_ASSERT(!TPartitionConfigMerger::VerifyCreateParams(invalid, nullptr, false, error));
+        UNIT_ASSERT_VALUES_EQUAL(error, "Compaction generation 1: expected GenerationId 1, got 2");
+        error.clear();
+        UNIT_ASSERT(!TPartitionConfigMerger::VerifyAlterParams(source, invalid, nullptr, false, error));
+        UNIT_ASSERT_VALUES_EQUAL(error, "Compaction generation 1: expected GenerationId 1, got 2");
+    }
+
+    Y_UNIT_TEST_FLAG(VectorIndexMismatchedBuildDescriptionIsBroken, Hnsw) {
+        NKikimrSchemeOp::TIndexCreationConfig config;
+        if (Hnsw) {
+            config.MutableVectorIndexKmeansTreeDescription();
+        } else {
+            config.MutableHnswIndexDescription();
+        }
+        const TVectorBuildRow row{Hnsw ? NKikimrSchemeOp::EIndexTypeGlobalHnsw
+            : NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree, config.SerializeAsString()};
+        TIndexBuildInfo restored;
+        TIndexBuildInfo::FillFromRow(row, &restored);
+        UNIT_ASSERT(restored.IsBroken);
+        UNIT_ASSERT_STRING_CONTAINS(restored.GetIssue(), "type and description do not match");
+        // Querying diagnostics must not throw a second bad_variant_access.
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetVectorSettings().ByteSizeLong(), 0u);
+    }
+
+    Y_UNIT_TEST_FLAG(VectorIndexRoutingSettings, Hnsw) {
+        TIndexBuildInfo build;
+        build.IndexType = Hnsw
+            ? NKikimrSchemeOp::EIndexTypeGlobalHnsw
+            : NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree;
+        if (Hnsw) {
+            build.SpecializedIndexDescription.emplace<NKikimrSchemeOp::THnswIndexDescription>();
+        } else {
+            build.SpecializedIndexDescription.emplace<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>();
+        }
+        auto& settings = build.MutableVectorSettings();
+        settings.set_levels(1);
+        settings.set_clusters(Hnsw ? 1 : 2);
+        auto* vector = settings.mutable_settings();
+        vector->set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_COSINE);
+        vector->set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT);
+        vector->set_vector_dimension(2);
+        if (Hnsw) {
+            vector->set_m(8);
+            vector->set_ef_construction(40);
+            vector->set_min_rows(1);
+            vector->set_delta_rows(256);
+        }
+        const auto original = settings.SerializeAsString();
+        TString error;
+        const auto routing = build.GetKMeansVectorSettings();
+        UNIT_ASSERT_C(NKikimr::NKMeans::ValidateSettings(routing, error), error);
+        UNIT_ASSERT_C(NKikimr::NKMeans::CreateClusters(routing, 2, error), error);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetVectorSettings().SerializeAsString(), original);
+    }
 
     Y_UNIT_TEST_FLAG(VectorIndexDescriptionPersistence, Hnsw) {
         NKikimrSchemeOp::TIndexCreationConfig config;

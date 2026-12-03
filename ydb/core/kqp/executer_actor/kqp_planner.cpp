@@ -13,7 +13,8 @@
 #include <ydb/core/kqp/compute_actor/kqp_pure_compute_actor.h>
 #include <ydb/core/kqp/node_service/kqp_query_control_plane.h>
 #include <ydb/core/kqp/common/control.h>
-#include <ydb/core/fq/libs/checkpointing/events/events.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
 
@@ -72,13 +73,7 @@ void BuildInitialTaskResources(const TKqpTasksGraph& graph, ui64 taskId, TTaskRe
 bool NeedToRunLocally(const TTask& task) {
     for (const auto& output : task.Outputs) {
         if (output.Type == TTaskOutputType::Sink && output.SinkType == KqpTableSinkName) {
-            YQL_ENSURE(output.SinkSettings);
-            const google::protobuf::Any& settingsAny = *output.SinkSettings;
-            YQL_ENSURE(settingsAny.Is<NKikimrKqp::TKqpTableSinkSettings>());
-            NKikimrKqp::TKqpTableSinkSettings settings;
-            YQL_ENSURE(settingsAny.UnpackTo(&settings));
-            if (ActorIdFromProto(settings.GetBufferActorId())) {
-                // We need to run compute actor locally if it uses buffer actor.
+            if (output.Meta.SinkUsesBufferActor) {
                 return true;
             }
         } else if (output.Transform && output.Transform->Type == NYql::KqpTableSinkName) {
@@ -108,7 +103,7 @@ TKqpStatsReportingSettings MakeStatsReportingSettings(const TUserRequestContext&
         const auto interval = context.CurrentQueryStatsInterval;
         // Remote tasks already send periodic stats. Only local tasks need an extra timer.
         const auto minInterval = progressStatsPeriod ? Min(progressStatsPeriod, interval) : interval;
-        settings.LocalReportStatsSettings = NYql::NDq::TReportStatsSettings{minInterval, interval};
+        settings.LocalReportStatsSettings = NYql::NDq::TReportStatsSettings{minInterval, interval, /* DelayFirstReport */ true};
     }
     return settings;
 }
@@ -145,9 +140,9 @@ TKqpPlanner::TKqpPlanner(TKqpPlanner::TArgs&& args)
     , ArrayBufferMinFillPercentage(args.ArrayBufferMinFillPercentage)
     , BufferPageAllocSize(args.BufferPageAllocSize)
     , Query(args.Query)
-    , CheckpointCoordinatorId(args.CheckpointCoordinator)
+    , EnableCheckpoints(args.EnableCheckpoints)
     , EnableWatermarks(args.EnableWatermarks)
-    , StreamingQueryNodesManagerId(args.StreamingQueryNodesManager)
+    , StreamingQuery(args.StreamingQuery)
 {
     Y_UNUSED(MkqlMemoryLimit);
     if (GUCSettings) {
@@ -460,21 +455,23 @@ std::unique_ptr<IEventHandle> TKqpPlanner::AssignTasksToNodes() {
         }
     }
 
-    THashMap<ui64, ui64> alreadyAssigned;
-    for(auto& [nodeId, tasks] : TasksPerNode) {
-        for(ui64 taskId: tasks) {
-            alreadyAssigned.emplace(taskId, nodeId);
+    const ui64 selfNodeId = ExecuterId.NodeId();
+    IKqpPlannerStrategy::TFixedAssignments fixedAssignments;
+    for (const auto& [nodeId, tasks] : TasksPerNode) {
+        for (ui64 taskId : tasks) {
+            fixedAssignments.emplace(taskId, nodeId);
         }
     }
 
     if (deepestTasks.size() <= placingOptions.MaxNonParallelTopStageExecutionLimit) {
         // looks like the merge / union all connection
-        for(ui64 taskId: deepestTasks) {
-            auto [it, success] = alreadyAssigned.emplace(taskId, ExecuterId.NodeId());
-            if (success) {
-                TasksPerNode[ExecuterId.NodeId()].push_back(taskId);
-                TasksGraph.GetTask(taskId).Meta.ExpectedNodeId = ExecuterId.NodeId();
-            }
+        for (ui64 taskId : deepestTasks) {
+            fixedAssignments.emplace(taskId, selfNodeId);
+        }
+    }
+    for (ui64 taskId : UnassignedTasks) {
+        if (!fixedAssignments.contains(taskId) && NeedToRunLocally(TasksGraph.GetTask(taskId))) {
+            fixedAssignments.emplace(taskId, selfNodeId);
         }
     }
 
@@ -493,7 +490,6 @@ std::unique_ptr<IEventHandle> TKqpPlanner::AssignTasksToNodes() {
                                                                                                       {"ctx", *UserRequestContext},
                                                                                                       {"msg", msg}); });
 
-    ui64 selfNodeId = ExecuterId.NodeId();
     TString selfNodeDC;
 
     TVector<const NKikimrKqp::TKqpNodeResources*> allNodes;
@@ -515,40 +511,60 @@ std::unique_ptr<IEventHandle> TKqpPlanner::AssignTasksToNodes() {
         }
     }
 
-    TVector<IKqpPlannerStrategy::TResult> plan;
+    std::optional<TVector<IKqpPlannerStrategy::TResult>> plan;
 
     if (!executerDcNodes.empty() && placingOptions.PreferLocalDatacenterExecution) {
-        plan = planner->Plan(executerDcNodes, ResourceEstimations);
+        plan = planner->Plan(executerDcNodes, ResourceEstimations, fixedAssignments);
     }
 
-    if (plan.empty()) {
-        plan = planner->Plan(allNodes, ResourceEstimations);
+    if (!plan) {
+        plan = planner->Plan(allNodes, ResourceEstimations, fixedAssignments);
     }
 
-    if (plan.empty()) {
-        LogMemoryStatistics([TxId = TxId, &UserRequestContext = UserRequestContext](TStringBuf msg) { YDB_LOG_ERROR("Memory statistics after failed task planning",
-                                                                                                          {"txId", TxId},
-                                                                                                          {"ctx", *UserRequestContext},
-                                                                                                          {"msg", msg}); });
+    // Keep successful snapshot-based placement. On failure, retry with the capacity
+    // we already read from the local RM, without waiting for gossip.
+    if (!plan && localResources.ExecutionUnits) {
+        auto retryNodes = allNodes;
+        auto local = std::find_if(retryNodes.begin(), retryNodes.end(), [selfNodeId](const auto* node) {
+            return node->GetNodeId() == selfNodeId;
+        });
+        if (local != retryNodes.end() &&
+            (localResources.Memory > (*local)->GetTotalMemory() - (*local)->GetUsedMemory() ||
+             localResources.ExecutionUnits > (*local)->GetAvailableComputeActors()))
+        {
+            // This entry is only an input to greedy; leave the cached snapshot intact.
+            NKikimrKqp::TKqpNodeResources liveLocal = **local;
+            liveLocal.SetTotalMemory(localResources.Memory);
+            liveLocal.SetUsedMemory(0);
+            liveLocal.SetAvailableComputeActors(localResources.ExecutionUnits);
+            *local = &liveLocal;
+            plan = planner->Plan(retryNodes, ResourceEstimations, fixedAssignments);
+        }
+    }
+
+    if (!plan) {
+        LogMemoryStatistics([TxId = TxId, &UserRequestContext = UserRequestContext](TStringBuf msg) {
+            YDB_LOG_ERROR("Memory statistics after failed task planning",
+                {"txId", TxId},
+                {"ctx", *UserRequestContext},
+                {"msg", msg});
+        });
 
         auto ev = MakeHolder<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::PRECONDITION_FAILED,
             TStringBuilder() << "Not enough resources to execute query. " << "TraceId: " << UserRequestContext->TraceId);
         return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, ev.Release());
     }
 
-    for (auto& group : plan) {
-        for(ui64 taskId: group.TaskIds) {
-            auto [it, success] = alreadyAssigned.emplace(taskId, group.NodeId);
-            if (success) {
-                if (NeedToRunLocally(TasksGraph.GetTask(taskId))) {
-                    const ui64 selfNodeId = ExecuterId.NodeId();
-                    TasksPerNode[selfNodeId].push_back(taskId);
-                    TasksGraph.GetTask(taskId).Meta.ExpectedNodeId = selfNodeId;
-                } else {
-                    TasksPerNode[group.NodeId].push_back(taskId);
-                    TasksGraph.GetTask(taskId).Meta.ExpectedNodeId = group.NodeId;
-                }
-            }
+    for (ui64 taskId : UnassignedTasks) {
+        if (const auto* nodeId = fixedAssignments.FindPtr(taskId)) {
+            TasksPerNode[*nodeId].push_back(taskId);
+            TasksGraph.GetTask(taskId).Meta.ExpectedNodeId = *nodeId;
+        }
+    }
+    for (const auto& group : *plan) {
+        for (ui64 taskId : group.TaskIds) {
+            TasksPerNode[group.NodeId].push_back(taskId);
+            TasksGraph.GetTask(taskId).Meta.ExpectedNodeId = group.NodeId;
         }
     }
 
@@ -759,7 +775,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
 
 void TKqpPlanner::PrepareCheckpoints() {
     const auto isStreamingQuery = UserRequestContext && UserRequestContext->IsStreamingQuery;
-    const auto enableCheckpoints = isStreamingQuery && static_cast<bool>(CheckpointCoordinatorId);
+    const auto enableCheckpoints = isStreamingQuery && EnableCheckpoints;
     TasksGraph.BuildCheckpointingAndWatermarksMode(enableCheckpoints, EnableWatermarks);
 
     if (!enableCheckpoints) {
@@ -767,7 +783,6 @@ void TKqpPlanner::PrepareCheckpoints() {
     }
 
     bool hasStreamingIngress = false;
-    auto event = std::make_unique<NFq::TEvCheckpointCoordinator::TEvReadyState>();
     for (const auto& dqTask : TasksGraph.GetTasks()) {
         auto* taskDesc = TasksGraph.ArenaSerializeTaskToProto(dqTask, true);
         auto settings = NDq::TDqTaskSettings(taskDesc, TasksGraph.GetMeta().GetArenaIntrusivePtr());
@@ -785,7 +800,7 @@ void TKqpPlanner::PrepareCheckpoints() {
         {"hasStreamingIngress", hasStreamingIngress});
 
     if (!hasStreamingIngress) {
-        CheckpointCoordinatorId = TActorId{};
+        EnableCheckpoints = false;
         return;
     }
 
@@ -822,7 +837,7 @@ bool TKqpPlanner::AcknowledgeCA(ui64 taskId, TActorId computeActor, const NYql::
             it->second.Set(state->GetStats());
         }
 
-        if (PendingComputeTasks.empty() && (CheckpointCoordinatorId || StreamingQueryNodesManagerId)) {
+        if (PendingComputeTasks.empty() && StreamingQuery) {
             SendReadyState();
         }
         return true;
@@ -874,14 +889,16 @@ TMaybe<ui64> TKqpPlanner::GetActualNodeIdForTask(ui64 taskId) const {
 }
 
 void TKqpPlanner::TaskNotStarted(ui64 taskId) {
-    // NOTE: should be invoked only while shutting down - when node is disconnected.
-
-    auto& task = TasksGraph.GetTask(taskId);
-
-    YQL_ENSURE(!task.ComputeActorId);
-    YQL_ENSURE(!task.Meta.Completed);
-
+    // A start failure can include tasks whose actors already reported in.
     PendingComputeTasks.erase(taskId);
+}
+
+void TKqpPlanner::RequestNotStarted(ui64 requestId) {
+    if (requestId < Requests.size()) {
+        for (ui64 taskId : Requests[requestId].TaskIds) {
+            TaskNotStarted(taskId);
+        }
+    }
 }
 
 TProgressStat::TEntry TKqpPlanner::CalculateConsumptionUpdate() {
@@ -1038,11 +1055,11 @@ void TKqpPlanner::CollectTaskChannelsUpdates(const TKqpTasksGraph::TTaskType& ta
 }
 
 void TKqpPlanner::SendReadyState() {
-    if (ReadyStateSent) {
+    if (ReadyStateSent || ShuttingDown) {
         return;
     }
 
-    auto event = std::make_unique<NFq::TEvCheckpointCoordinator::TEvReadyState>();
+    TVector<IKqpStreamingQueryController::TTaskInfo> tasks;
     for (const auto& dqTask : TasksGraph.GetTasks()) {
         if (!dqTask.ComputeActorId) {
             YDB_LOG_WARN("Skip sending TEvReadyState: task has no compute actor id (node disconnected or task not started)",
@@ -1054,30 +1071,21 @@ void TKqpPlanner::SendReadyState() {
 
         auto* taskDesc = TasksGraph.ArenaSerializeTaskToProto(dqTask, true);
         auto settings = NDq::TDqTaskSettings(taskDesc, TasksGraph.GetMeta().GetArenaIntrusivePtr());
-        auto task = NFq::TEvCheckpointCoordinator::TEvReadyState::TTask{
+        tasks.push_back({
             .Id = dqTask.Id,
             .IsCheckpointingEnabled = NDq::GetTaskCheckpointingMode(settings) != NDqProto::CHECKPOINTING_MODE_DISABLED,
             .IsIngress = NDq::IsIngress(settings),
             .IsEgress = NDq::IsEgress(settings),
             .HasState = NDq::HasState(settings),
             .ActorId = dqTask.ComputeActorId,
-        };
-        event->Tasks.emplace_back(std::move(task));
+        });
     }
 
-    YDB_LOG_INFO("Sending TEvReadyState",
+    YDB_LOG_INFO("All compute actors started, notifying streaming query",
         {"txId", TxId},
         {"ctx", *UserRequestContext},
-        {"checkpointCoordinatorId", CheckpointCoordinatorId},
-        {"streamingQueryNodesManagerId", StreamingQueryNodesManagerId});
-    if (StreamingQueryNodesManagerId) {
-        auto managerEvent = std::make_unique<NFq::TEvCheckpointCoordinator::TEvReadyState>();
-        managerEvent->Tasks = event->Tasks;
-        TlsActivationContext->Send(std::make_unique<IEventHandle>(StreamingQueryNodesManagerId, ExecuterId, managerEvent.release()));
-    }
-    if (CheckpointCoordinatorId) {
-        TlsActivationContext->Send(std::make_unique<IEventHandle>(CheckpointCoordinatorId, ExecuterId, event.release()));
-    }
+        {"enableCheckpoints", EnableCheckpoints});
+    StreamingQuery->OnComputeActorsStarted(std::move(tasks), EnableCheckpoints);
     ReadyStateSent = true;
 }
 

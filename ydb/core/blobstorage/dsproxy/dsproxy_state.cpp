@@ -99,12 +99,17 @@ namespace NKikimr {
         if (const auto& info = msg->Info; info && info->IsInlinePileView()) {
             // this is the view of the inline pile and it comes from the bridge proxy put in front of us
             InlinePileBridgeProxyId = ev->Sender;
+        } else if (info && !info->IsBridged()) {
+            // the group is an ordinary one again (the bridged cluster has been rolled back), the bridge proxy in front of
+            // us passes the requests through, and the ones without forced generation are served here
+            InlinePileBridgeProxyId = {};
         }
         ApplyGroupInfo(std::move(msg->Info), std::move(msg->NodeLayoutInfo), std::move(msg->StoragePoolCounters));
         if (InlinePileBridgeProxyId && !InitQueue.empty()) {
             // requests queued while we had no configuration (node warden had started us before the group info came) are
-            // sent to the bridge proxy right away rather than when sessions to the inline pile get established, which
-            // may never happen while the pile is out; the requests of the bridge proxy stay in the queue
+            // sent to the group's service id again right away rather than when sessions to the inline pile get
+            // established, which may never happen while the pile is out; the requests of the bridge proxy stay in the
+            // queue
             ProcessInitQueue();
         }
     }
@@ -270,7 +275,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupProxy::SwitchToWorkWhenGoodToGo() {
         Y_ABORT_UNLESS(Sessions);
-        if (Sessions->GoodToGo(*Topology, ForceWaitAllDrives)) {
+        if (Sessions->GoodToGo(*Info, ForceWaitAllDrives)) {
             YDB_LOG_INFO("-> StateWork",
                 {"group", GroupId},
                 {"marker", "DSP11"});
@@ -314,7 +319,7 @@ namespace NKikimr {
         if (msg->IsConnected && (CurrentStateFunc() == &TThis::StateEstablishingSessions ||
                 CurrentStateFunc() == &TThis::StateEstablishingSessionsTimeout)) {
             SwitchToWorkWhenGoodToGo();
-        } else if (!msg->IsConnected && CurrentStateFunc() == &TThis::StateWork && !Sessions->GoodToGo(*Topology, false)) {
+        } else if (!msg->IsConnected && CurrentStateFunc() == &TThis::StateWork && !Sessions->GoodToGo(*Info, false)) {
             SetStateEstablishingSessions();
         }
 
@@ -366,6 +371,12 @@ namespace NKikimr {
         InlinePileBridgeProxyId = {};
         ErrorDescription = "DsProxy got a Poison Pill";
         SetStateEstablishingSessionsTimeout();
+        // Batched puts have been counted on receipt and are still waiting for their request actor.
+        for (const auto& [handleClass, tactic, reduceInterpileTraffic] : PutBatchedBucketQueue) {
+            for (const auto& ev : BatchedPuts[handleClass][tactic][reduceInterpileTraffic].Queue) {
+                SendErrorResponse(ev);
+            }
+        }
 
         if (NumUnconnectedDisks != Max<ui32>()) {
             NodeMon->DecNumUnconnected(NumUnconnectedDisks);

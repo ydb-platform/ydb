@@ -150,9 +150,18 @@ std::optional<EColumnFamilyCompression> TColumnFamilyDescription::GetCompression
             return EColumnFamilyCompression::None;
         case Ydb::Table::ColumnFamily::COMPRESSION_LZ4:
             return EColumnFamilyCompression::LZ4;
+        case Ydb::Table::ColumnFamily::COMPRESSION_ZSTD:
+            return EColumnFamilyCompression::ZSTD;
         default:
             return { };
     }
+}
+
+std::optional<std::int32_t> TColumnFamilyDescription::GetCompressionLevel() const {
+    if (GetProto().has_compression_level()) {
+        return GetProto().compression_level();
+    }
+    return { };
 }
 
 std::optional<EColumnFamilyCacheMode> TColumnFamilyDescription::GetCacheMode() const {
@@ -381,16 +390,37 @@ class TTableDescription::TImpl {
             std::optional<TSequenceDescription> sequenceDescription;
             switch (col.default_value_case()) {
                 case Ydb::Table::ColumnMeta::kFromSequence: {
-                    if (col.from_sequence().name() == "_serial_column_" + col.name()) {
-                        TSequenceDescription currentSequenceDescription;
-                        if (col.from_sequence().has_set_val()) {
-                            TSequenceDescription::TSetVal setVal;
-                            setVal.NextUsed = col.from_sequence().set_val().next_used();
-                            setVal.NextValue = col.from_sequence().set_val().next_value();
-                            currentSequenceDescription.SetVal = std::move(setVal);
-                        }
-                        sequenceDescription = std::move(currentSequenceDescription);
+                    const auto& fromSequence = col.from_sequence();
+                    TSequenceDescription currentSequenceDescription;
+                    currentSequenceDescription.Name = fromSequence.name();
+                    if (fromSequence.has_set_val()) {
+                        TSequenceDescription::TSetVal setVal;
+                        setVal.NextUsed = fromSequence.set_val().next_used();
+                        setVal.NextValue = fromSequence.set_val().next_value();
+                        currentSequenceDescription.SetVal = std::move(setVal);
                     }
+                    if (fromSequence.has_min_value()) {
+                        currentSequenceDescription.MinValue = fromSequence.min_value();
+                    }
+                    if (fromSequence.has_max_value()) {
+                        currentSequenceDescription.MaxValue = fromSequence.max_value();
+                    }
+                    if (fromSequence.has_start_value()) {
+                        currentSequenceDescription.StartValue = fromSequence.start_value();
+                    }
+                    if (fromSequence.has_cache()) {
+                        currentSequenceDescription.Cache = fromSequence.cache();
+                    }
+                    if (fromSequence.has_increment()) {
+                        currentSequenceDescription.Increment = fromSequence.increment();
+                    }
+                    if (fromSequence.has_cycle()) {
+                        currentSequenceDescription.Cycle = fromSequence.cycle();
+                    }
+                    if (fromSequence.has_data_type()) {
+                        currentSequenceDescription.DataType = TType(fromSequence.data_type());
+                    }
+                    sequenceDescription = std::move(currentSequenceDescription);
                     break;
                 }
                 default: break;
@@ -1073,13 +1103,35 @@ void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) con
             protoColumn.set_not_null(column.NotNull.value());
         }
         if (column.SequenceDescription.has_value()) {
+            const auto& sequence = *column.SequenceDescription;
             auto* fromSequence = protoColumn.mutable_from_sequence();
-            if (column.SequenceDescription->SetVal.has_value()) {
-                auto* setVal = fromSequence->mutable_set_val();
-                setVal->set_next_value(column.SequenceDescription->SetVal->NextValue);
-                setVal->set_next_used(column.SequenceDescription->SetVal->NextUsed);
+            fromSequence->set_name(sequence.Name.empty() ? "_serial_column_" + column.Name : sequence.Name);
+            if (sequence.MinValue) {
+                fromSequence->set_min_value(*sequence.MinValue);
             }
-            fromSequence->set_name("_serial_column_" + column.Name);
+            if (sequence.MaxValue) {
+                fromSequence->set_max_value(*sequence.MaxValue);
+            }
+            if (sequence.StartValue) {
+                fromSequence->set_start_value(*sequence.StartValue);
+            }
+            if (sequence.Cache) {
+                fromSequence->set_cache(*sequence.Cache);
+            }
+            if (sequence.Increment) {
+                fromSequence->set_increment(*sequence.Increment);
+            }
+            if (sequence.Cycle) {
+                fromSequence->set_cycle(*sequence.Cycle);
+            }
+            if (sequence.DataType) {
+                fromSequence->mutable_data_type()->CopyFrom(sequence.DataType->GetProto());
+            }
+            if (sequence.SetVal.has_value()) {
+                auto* setVal = fromSequence->mutable_set_val();
+                setVal->set_next_value(sequence.SetVal->NextValue);
+                setVal->set_next_used(sequence.SetVal->NextUsed);
+            }
         }
     }
 
@@ -1266,7 +1318,15 @@ TColumnFamilyBuilder& TColumnFamilyBuilder::SetCompression(EColumnFamilyCompress
         case EColumnFamilyCompression::LZ4:
             Impl_->Proto.set_compression(Ydb::Table::ColumnFamily::COMPRESSION_LZ4);
             break;
+        case EColumnFamilyCompression::ZSTD:
+            Impl_->Proto.set_compression(Ydb::Table::ColumnFamily::COMPRESSION_ZSTD);
+            break;
     }
+    return *this;
+}
+
+TColumnFamilyBuilder& TColumnFamilyBuilder::SetCompressionLevel(std::int32_t level) {
+    Impl_->Proto.set_compression_level(level);
     return *this;
 }
 
@@ -3786,6 +3846,12 @@ TChangefeedDescription& TChangefeedDescription::WithAwsRegion(const std::string&
     return *this;
 }
 
+TChangefeedDescription& TChangefeedDescription::WithCompression(TChangefeedCompression compression) {
+    Compression_ = std::move(compression);
+    CompressionCodecValid_ = true;
+    return *this;
+}
+
 const std::string& TChangefeedDescription::GetName() const {
     return Name_;
 }
@@ -3832,6 +3898,10 @@ const std::unordered_map<std::string, std::string>& TChangefeedDescription::GetA
 
 const std::string& TChangefeedDescription::GetAwsRegion() const {
     return AwsRegion_;
+}
+
+const TChangefeedCompression& TChangefeedDescription::GetCompression() const {
+    return Compression_;
 }
 
 const std::optional<TChangefeedDescription::TInitialScanProgress>& TChangefeedDescription::GetInitialScanProgress() const {
@@ -3898,6 +3968,24 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
     if (!proto.aws_region().empty()) {
         ret.WithAwsRegion(proto.aws_region());
     }
+    if (proto.has_compression()) {
+        const auto& compression = proto.compression();
+        switch (compression.codec_case()) {
+        case Ydb::Table::ChangefeedCompression::kNone:
+            ret.WithCompression(TChangefeedCompressionNone{});
+            break;
+        case Ydb::Table::ChangefeedCompression::kZstd:
+            ret.WithCompression(TChangefeedCompressionZstd{
+                compression.zstd().has_level()
+                    ? std::make_optional(compression.zstd().level())
+                    : std::nullopt
+            });
+            break;
+        case Ydb::Table::ChangefeedCompression::CODEC_NOT_SET:
+            ret.CompressionCodecValid_ = false;
+            break;
+        }
+    }
 
     if constexpr (std::is_same_v<TProto, Ydb::Table::ChangefeedDescription>) {
         switch (proto.state()) {
@@ -3938,6 +4026,21 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
     proto.set_aws_region(TStringType{AwsRegion_});
     proto.set_user_sids(UserSIDs_);
     proto.set_trace_ids(TraceIds_);
+
+    proto.clear_compression();
+    if (!CompressionCodecValid_) {
+        proto.mutable_compression();
+    } else {
+        std::visit(TOverloaded{
+            [](const TChangefeedCompressionNone&) {},
+            [&](const TChangefeedCompressionZstd& zstdSettings) {
+                auto& zstd = *proto.mutable_compression()->mutable_zstd();
+                if (zstdSettings.Level) {
+                    zstd.set_level(*zstdSettings.Level);
+                }
+            }
+        }, Compression_);
+    }
 
     switch (Mode_) {
     case EChangefeedMode::KeysOnly:
@@ -4023,6 +4126,13 @@ void TChangefeedDescription::Out(IOutputStream& o) const {
       << ", virtual_timestamps: " << (VirtualTimestamps_ ? "on": "off") << ""
       << ", schema_changes: " << (SchemaChanges_ ? "on": "off") << "";
 
+    if (const auto* zstd = std::get_if<TChangefeedCompressionZstd>(&Compression_)) {
+        o << ", compression: zstd";
+        if (zstd->Level) {
+            o << ", compression_level: " << *zstd->Level;
+        }
+    }
+
     if (ResolvedTimestamps_) {
         o << ", resolved_timestamps: " << *ResolvedTimestamps_;
     }
@@ -4049,7 +4159,9 @@ bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription&
         && lhs.GetVirtualTimestamps() == rhs.GetVirtualTimestamps()
         && lhs.GetSchemaChanges() == rhs.GetSchemaChanges()
         && lhs.GetResolvedTimestamps() == rhs.GetResolvedTimestamps()
-        && lhs.GetAwsRegion() == rhs.GetAwsRegion();
+        && lhs.GetAwsRegion() == rhs.GetAwsRegion()
+        && lhs.GetCompression() == rhs.GetCompression()
+        && lhs.CompressionCodecValid_ == rhs.CompressionCodecValid_;
 }
 
 bool operator!=(const TChangefeedDescription& lhs, const TChangefeedDescription& rhs) {

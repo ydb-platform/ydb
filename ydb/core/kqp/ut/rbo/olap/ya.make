@@ -3,12 +3,15 @@ UNITTEST_FOR(ydb/core/kqp)
 FORK_SUBTESTS()
 SPLIT_FACTOR(16)
 
-SIZE(MEDIUM)
+SIZE(LARGE)
+INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
+TIMEOUT(1200)
 REQUIREMENTS(cpu:2)
 
 SRCS(
     kqp_rbo_olap_distinct_ut.cpp
     kqp_rbo_olap_ut.cpp
+    olap_json_ilike_ut.cpp
 )
 
 PEERDIR(

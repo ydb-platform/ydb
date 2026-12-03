@@ -3,6 +3,12 @@ UNITTEST_FOR(ydb/core/kqp)
 FORK_SUBTESTS()
 SPLIT_FACTOR(50)
 
+# This executable's debug sections exceed DWARF32 relocation limits.
+# Strip only this test executable, retaining debug information in libraries.
+IF (OS_LINUX)
+    LDFLAGS(-Wl,--strip-debug)
+ENDIF()
+
 IF (SANITIZER_TYPE)
     SIZE(MEDIUM)
     REQUIREMENTS(cpu:4)
@@ -15,6 +21,7 @@ SRCS(
     kqp_client_data_writes_ut.cpp
     kqp_acl_ut.cpp
     kqp_constraints_ut.cpp
+    kqp_default_expr_ut.cpp
     kqp_generated_columns_ut.cpp
     kqp_scheme_ut.cpp
     kqp_secrets_ut.cpp
@@ -25,11 +32,15 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/zstd
+    library/cpp/json
+    library/cpp/string_utils/base64
     ydb/public/sdk/cpp/src/client/import
     yql/essentials/types/binary_json
     library/cpp/threading/local_executor
     ydb/core/kqp
     ydb/core/kqp/ut/common
+    ydb/library/yql/dq/transform
     ydb/core/tx/replication/service
     ydb/public/lib/ydb_cli/dump/util
     ydb/library/yql/udfs/common/knn

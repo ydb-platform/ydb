@@ -13,6 +13,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/operation/operation.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/tx/tx.h>
 
+#include <cstdint>
 #include <memory>
 #include <variant>
 
@@ -128,6 +129,16 @@ struct TSequenceDescription {
         bool NextUsed;
     };
     std::optional<TSetVal> SetVal;
+    // Name of the sequence: serial columns use `_serial_column_<column>` by default, while
+    // sequences provisioned for index columns have their own names.
+    std::string Name;
+    std::optional<int64_t> MinValue;
+    std::optional<int64_t> MaxValue;
+    std::optional<int64_t> StartValue;
+    std::optional<uint64_t> Cache;
+    std::optional<int64_t> Increment;
+    std::optional<bool> Cycle;
+    std::optional<TType> DataType;
 };
 
 struct TTableColumn {
@@ -699,9 +710,33 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TChangefeedCompressionNone {
+    friend bool operator==(const TChangefeedCompressionNone&, const TChangefeedCompressionNone&) {
+        return true;
+    }
+};
+
+struct TChangefeedCompressionZstd {
+    explicit TChangefeedCompressionZstd(std::optional<int32_t> level = std::nullopt)
+        : Level(level)
+    {}
+
+    friend bool operator==(const TChangefeedCompressionZstd& lhs, const TChangefeedCompressionZstd& rhs) {
+        return lhs.Level == rhs.Level;
+    }
+
+    std::optional<int32_t> Level;
+};
+
+using TChangefeedCompression = std::variant<
+    TChangefeedCompressionNone,
+    TChangefeedCompressionZstd
+>;
+
 //! Represents changefeed description
 class TChangefeedDescription {
     friend class NYdb::TProtoAccessor;
+    friend bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription& rhs);
 
 public:
     class TInitialScanProgress {
@@ -743,6 +778,9 @@ public:
     TChangefeedDescription& SetAttributes(std::unordered_map<std::string, std::string>&& attrs);
     // Value that will be emitted in the `awsRegion` field of the record in DynamoDBStreamsJson format
     TChangefeedDescription& WithAwsRegion(const std::string& value);
+    // Compress change records. Resolved timestamp messages remain uncompressed.
+    // ZSTD uses level 3 when level is not specified.
+    TChangefeedDescription& WithCompression(TChangefeedCompression compression);
 
     const std::string& GetName() const;
     EChangefeedMode GetMode() const;
@@ -756,6 +794,7 @@ public:
     bool GetTraceIds() const;
     const std::unordered_map<std::string, std::string>& GetAttributes() const;
     const std::string& GetAwsRegion() const;
+    const TChangefeedCompression& GetCompression() const;
     const std::optional<TInitialScanProgress>& GetInitialScanProgress() const;
 
     void SerializeTo(Ydb::Table::Changefeed& proto) const;
@@ -787,6 +826,8 @@ private:
     bool TraceIds_ = false;
     std::unordered_map<std::string, std::string> Attributes_;
     std::string AwsRegion_;
+    TChangefeedCompression Compression_ = TChangefeedCompressionNone{};
+    bool CompressionCodecValid_ = true;
     std::optional<TInitialScanProgress> InitialScanProgress_;
 };
 
@@ -1080,6 +1121,7 @@ public:
     const std::string& GetName() const;
     std::optional<std::string> GetData() const;
     std::optional<EColumnFamilyCompression> GetCompression() const;
+    std::optional<std::int32_t> GetCompressionLevel() const;
     std::optional<EColumnFamilyCacheMode> GetCacheMode() const;
     std::optional<bool> GetKeepInMemory() const;
 
@@ -1325,6 +1367,7 @@ public:
 
     TColumnFamilyBuilder& SetData(const std::string& media);
     TColumnFamilyBuilder& SetCompression(EColumnFamilyCompression compression);
+    TColumnFamilyBuilder& SetCompressionLevel(std::int32_t level);
     TColumnFamilyBuilder& SetCacheMode(EColumnFamilyCacheMode cacheMode);
     TColumnFamilyBuilder& SetKeepInMemory(bool enabled);
 
@@ -1389,6 +1432,11 @@ public:
 
     TTableColumnFamilyBuilder& SetCompression(EColumnFamilyCompression compression) {
         Builder_.SetCompression(compression);
+        return *this;
+    }
+
+    TTableColumnFamilyBuilder& SetCompressionLevel(std::int32_t level) {
+        Builder_.SetCompressionLevel(level);
         return *this;
     }
 
@@ -2065,6 +2113,11 @@ public:
 
     TAlterColumnFamilyBuilder& SetCompression(EColumnFamilyCompression compression) {
         Builder_.SetCompression(compression);
+        return *this;
+    }
+
+    TAlterColumnFamilyBuilder& SetCompressionLevel(std::int32_t level) {
+        Builder_.SetCompressionLevel(level);
         return *this;
     }
 

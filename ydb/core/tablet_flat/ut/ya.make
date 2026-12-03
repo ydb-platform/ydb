@@ -31,6 +31,7 @@ SRCS(
     shared_handle_ut.cpp
     ut_btree_index_nodes.cpp
     ut_btree_index_iter_charge.cpp
+    ut_page_read_env.cpp
     ut_self.cpp
     ut_iterator.cpp
     ut_key_blocks.cpp
@@ -40,6 +41,9 @@ SRCS(
     ut_stat.cpp
     ut_comp_gen.cpp
     ut_compaction.cpp
+    ut_compaction_context.cpp
+    ut_compaction_levels.cpp
+    ut_compaction_outputs.cpp
     ut_compaction_fulltext.cpp
     ut_compaction_multi.cpp
     ut_direct_part.cpp
@@ -67,6 +71,7 @@ SRCS(
     ut_vacuum.cpp
     ut_versions.cpp
     ut_scan_delta.cpp
+    ut_scan_source.cpp
     ut_backup.cpp
 )
 

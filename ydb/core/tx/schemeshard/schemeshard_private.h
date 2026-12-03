@@ -65,6 +65,8 @@ namespace TEvPrivate {
         EvExportKesusTimeout,
         EvKesusResourcesDescribeResult,
         EvKesusSemaphoresDescribeResult,
+        EvImportKesusResult,
+        EvProgressHnswIndexBuild,
         EvEnd
     };
 
@@ -113,6 +115,11 @@ namespace TEvPrivate {
         { }
     };
 
+    struct TEvProgressHnswIndexBuild : TEventLocal<TEvProgressHnswIndexBuild, EvProgressHnswIndexBuild> {
+        explicit TEvProgressHnswIndexBuild(ui64 buildId) : BuildId(buildId) {}
+        const ui64 BuildId;
+    };
+
     struct TEvIndexBuildingMakeABill: public TEventLocal<TEvIndexBuildingMakeABill, EvIndexBuildBilling> {
         const ui64 BuildId;
         const TInstant SendAt;
@@ -144,6 +151,20 @@ namespace TEvPrivate {
 
         TEvImportSchemaMappingReady(ui64 id, bool success, const TString& error)
             : ImportId(id)
+            , Success(success)
+            , Error(error)
+        {}
+    };
+
+    struct TEvImportKesusResult: public TEventLocal<TEvImportKesusResult, EvImportKesusResult> {
+        const ui64 ImportId;
+        const ui32 ItemIdx;
+        const bool Success;
+        const TString Error;
+
+        TEvImportKesusResult(ui64 id, ui32 itemIdx, bool success, const TString& error)
+            : ImportId(id)
+            , ItemIdx(itemIdx)
             , Success(success)
             , Error(error)
         {}

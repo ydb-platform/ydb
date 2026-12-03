@@ -3,6 +3,7 @@
 #include "blobstorage_syncfull.h"
 #include <ydb/core/blobstorage/vdisk/common/vdisk_response.h>
 #include <ydb/core/blobstorage/vdisk/hullop/blobstorage_hull.h>
+#include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclog_public_events.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_SYNCJOB
 
@@ -34,20 +35,20 @@ namespace NKikimr {
         friend class TActorBootstrapped<TVSyncFullHandler>;
 
         struct TEventInfo {
-            TEventInfo(TEvBlobStorage::TEvVSyncFull::TPtr& ev, bool enablePhantomFlagStorage)
-                : Event(ev)
-                , Record(ev->Get()->Record)
+            TEventInfo(TEvBlobStorage::TEvVSyncFull::TPtr&& ev, bool enablePhantomFlagStorage)
+                : Event(std::move(ev))
+                , Record(Event->Get()->Record)
                 , SourceVDisk(VDiskIDFromVDiskID(Record.GetSourceVDiskID()))
                 , TargetVDisk(VDiskIDFromVDiskID(Record.GetTargetVDiskID()))
                 , SessionKey(SourceVDisk, TargetVDisk)
                 , ClientSyncState(SyncStateFromSyncState(Record.GetSyncState()))
                 , Protocol(enablePhantomFlagStorage
-                        ? ev->Get()->GetProtocol()
+                        ? Event->Get()->GetProtocol()
                         : NKikimrBlobStorage::EFullSyncProtocol::Legacy)
                 , Now(TActivationContext::Now())
             {}
 
-            TEvBlobStorage::TEvVSyncFull::TPtr& Event;
+            TEvBlobStorage::TEvVSyncFull::TPtr Event;
             const NKikimrBlobStorage::TEvVSyncFull& Record;
             const TVDiskID SourceVDisk;
             const TVDiskID TargetVDisk;
@@ -59,12 +60,19 @@ namespace NKikimr {
             TInstant Now;
         };
 
+        struct TPendingFullSync {
+            TEventInfo EventInfo;
+            TSyncState SyncState;
+            THullDsSnap Snapshot;
+        };
+        THashMap<ui32, TPendingFullSync> PendingFullSyncs; // keyed by source order number
+
         void RespondWithErroneousStatus(const TEventInfo& evInfo, TSyncState syncState,
                     NKikimrProto::EReplyStatus status) {
             auto result = std::make_unique<TEvBlobStorage::TEvVSyncFullResult>(status, SelfVDiskId,
                     syncState, evInfo.Record.GetCookie(), evInfo.Now,
                     IFaceMonGroup->SyncFullResMsgsPtr(), nullptr, evInfo.Event->GetChannel(),
-                    evInfo.Protocol);
+                    evInfo.Protocol, HullCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags());
             SendVDiskResponse(TActivationContext::AsActorContext(), evInfo.Event->Sender, result.release(),
                     evInfo.Event->Cookie, HullCtx->VCtx, {});
         }
@@ -72,7 +80,8 @@ namespace NKikimr {
         bool CheckEvent(const TEventInfo& evInfo) {
             // check that the disk is from this group
             if (!SelfVDiskId.SameGroupAndGeneration(evInfo.SourceVDisk) ||
-                    !SelfVDiskId.SameDisk(evInfo.TargetVDisk)) {
+                    !SelfVDiskId.SameDisk(evInfo.TargetVDisk) || evInfo.SourceVDisk == SelfVDiskId ||
+                    !HullCtx->VCtx->Top->IsValidId(evInfo.SourceVDisk)) {
                 YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "TVSyncFullHandler: Invalid VDisk ids",
                     {"VDiskLogPrefix", Db->VCtx->VDiskLogPrefix},
                     {"selfVDiskId", SelfVDiskId},
@@ -97,8 +106,6 @@ namespace NKikimr {
                 return false;
             }
 
-            Y_VERIFY_DEBUG_S(evInfo.SourceVDisk != SelfVDiskId, HullCtx->VCtx->VDiskLogPrefix);
-
             YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "TVSyncFullHandler",
                 {"VDiskLogPrefix", Db->VCtx->VDiskLogPrefix},
                 {"syncedLsn", evInfo.ClientSyncState.SyncedLsn},
@@ -117,7 +124,8 @@ namespace NKikimr {
                 {"marker", "BSVSFH01"});
         }
 
-        void CreateActorForLegacyProtocol(const TEventInfo& evInfo, TSyncState syncState) {
+        void CreateActorForLegacyProtocol(const TEventInfo& evInfo, const TSyncState& syncState,
+                THullDsSnap&& snapshot) {
             // parse stage and keys
             const NKikimrBlobStorage::ESyncFullStage stage = evInfo.Record.GetStage();
             const TLogoBlobID logoBlobFrom = LogoBlobIDFromLogoBlobID(evInfo.Record.GetLogoBlobFrom());
@@ -128,7 +136,7 @@ namespace NKikimr {
                     Db->Config,
                     HullCtx,
                     SelfId(),
-                    Hull->GetIndexSnapshot(),
+                    std::move(snapshot),
                     syncState,
                     SelfVDiskId,
                     IFaceMonGroup,
@@ -140,23 +148,8 @@ namespace NKikimr {
                     stage));
         }
 
-        void HandleInitialEventLegacyProtocol(const TEventInfo& evInfo) {
-            // this is the first message, so after full sync source node
-            // will be synced by lsn obtained from SyncLog
-            TSyncState newSyncState(Db->GetVDiskIncarnationGuid(),
-                    Db->LsnMngr->GetConfirmedLsnForSyncLog());
-            CreateActorForLegacyProtocol(evInfo, newSyncState);
-        }
-
-        void HandleConsequentEventLegacyProtocol(const TEventInfo& evInfo) {
-            TSyncState clientSyncState(SyncStateFromSyncState(evInfo.Record.GetSyncState()));
-            CreateActorForLegacyProtocol(evInfo, clientSyncState);
-        }
-
-        void HandleInitialEventUnorderedDataProtocol(const TEventInfo& evInfo) {
-            TSyncState newSyncState(Db->GetVDiskIncarnationGuid(),
-                    Db->LsnMngr->GetConfirmedLsnForSyncLog());
-
+        void HandleInitialEventUnorderedDataProtocol(const TEventInfo& evInfo, const TSyncState& syncState,
+                THullDsSnap&& snapshot) {
             DeleteUnorderedDataSession(evInfo.SessionKey);
 
             TActorId actorId = Register(CreateHullSyncFullActorUnorderedDataProtocol(
@@ -164,8 +157,8 @@ namespace NKikimr {
                     HullCtx,
                     SelfId(),
                     SyncLogActorId,
-                    Hull->GetIndexSnapshot(),
-                    newSyncState,
+                    std::move(snapshot),
+                    syncState,
                     SelfVDiskId,
                     IFaceMonGroup,
                     FullSyncGroup,
@@ -182,7 +175,7 @@ namespace NKikimr {
                 // either protocol violation, or race on generation change
                 RespondWithErroneousStatus(evInfo, {}, NKikimrProto::ERROR);
             } else {
-                Send(evInfo.Event->Forward(it->second));
+                Send(it->second, new TEvUnorderedFullSyncRequest(evInfo.Event, Hull->GetIndexSnapshot()));
             }
         }
 
@@ -222,10 +215,10 @@ namespace NKikimr {
         }
 
         void Handle(TEvBlobStorage::TEvVSyncFull::TPtr& ev) {
-            TEventInfo evInfo(ev, HullCtx->VCfg->EnablePhantomFlagStorage);
+            TEventInfo evInfo(std::move(ev), HullCtx->VCfg->EnablePhantomFlagStorage);
             YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "TVSyncFullHandler: Handle TEvVSyncFull, From",
                 {"VDiskLogPrefix", Db->VCtx->VDiskLogPrefix},
-                {"ev", ev->ToString()},
+                {"ev", evInfo.Event->ToString()},
                 {"syncState", evInfo.ClientSyncState},
                 {"marker", "BSVSFH04"});
 
@@ -238,30 +231,46 @@ namespace NKikimr {
                 return;
             }
 
-            switch (evInfo.Protocol) {
-                case NKikimrBlobStorage::EFullSyncProtocol::Legacy: {
-                    if (ev->Get()->IsInitial()) {
-                        HandleInitialEventLegacyProtocol(evInfo);
-                    } else {
-                        HandleConsequentEventLegacyProtocol(evInfo);
-                    }
-                    break;
-
+            if (evInfo.Protocol != NKikimrBlobStorage::EFullSyncProtocol::Legacy &&
+                    evInfo.Protocol != NKikimrBlobStorage::EFullSyncProtocol::UnorderedData) {
+                RespondWithErroneousStatus(evInfo, {}, NKikimrProto::ERROR);
+            } else if (evInfo.Event->Get()->IsInitial()) {
+                // Capture the cursor and Hull snapshot together on the skeleton mailbox.
+                // Start serving it once the keeper has reserved the following incremental tail.
+                const ui32 orderNumber = HullCtx->VCtx->Top->GetOrderNumber(TVDiskIdShort(evInfo.SourceVDisk));
+                if (PendingFullSyncs.contains(orderNumber)) {
+                    RespondWithErroneousStatus(evInfo, {}, NKikimrProto::BLOCKED);
+                    return;
                 }
-                case NKikimrBlobStorage::EFullSyncProtocol::UnorderedData:
-                    if (ev->Get()->IsInitial()) {
-                        HandleInitialEventUnorderedDataProtocol(evInfo);
-                    } else {
-                        HandleConsequentEventUnorderedDataProtocol(evInfo);
-                    }
-                    break;
-                default:
-                    // unknown protocol, respond with erroneous status
-                    RespondWithErroneousStatus(evInfo, {}, NKikimrProto::ERROR);
-
+                const ui64 lsn = Db->LsnMngr->GetConfirmedLsnForSyncLog();
+                PendingFullSyncs.emplace(orderNumber, TPendingFullSync{
+                    std::move(evInfo), TSyncState(Db->GetVDiskIncarnationGuid(), lsn), Hull->GetIndexSnapshot()});
+                Send(SyncLogActorId, new NSyncLog::TEvSyncLogReserveFullSync(orderNumber, lsn), 0, orderNumber);
+            } else if (evInfo.Protocol == NKikimrBlobStorage::EFullSyncProtocol::Legacy) {
+                CreateActorForLegacyProtocol(evInfo, evInfo.ClientSyncState, Hull->GetIndexSnapshot());
+            } else {
+                HandleConsequentEventUnorderedDataProtocol(evInfo);
             }
         }
 
+        void Handle(NSyncLog::TEvSyncLogReserveFullSyncResult::TPtr& ev) {
+            auto it = PendingFullSyncs.find(ev->Cookie);
+            Y_ABORT_UNLESS(it != PendingFullSyncs.end());
+            auto pending = std::move(it->second);
+            PendingFullSyncs.erase(it);
+
+            const auto& evInfo = pending.EventInfo;
+            if (!CheckEvent(evInfo)) {
+                return;
+            }
+            if (!ev->Get()->Reserved) {
+                RespondWithErroneousStatus(evInfo, {}, NKikimrProto::NOTREADY);
+            } else if (evInfo.Protocol == NKikimrBlobStorage::EFullSyncProtocol::Legacy) {
+                CreateActorForLegacyProtocol(evInfo, pending.SyncState, std::move(pending.Snapshot));
+            } else {
+                HandleInitialEventUnorderedDataProtocol(evInfo, pending.SyncState, std::move(pending.Snapshot));
+            }
+        }
 
         void Handle(const TEvVGenerationChange::TPtr& ev) {
             SelfVDiskId = ev->Get()->NewVDiskId;
@@ -275,6 +284,7 @@ namespace NKikimr {
             cFunc(TEvents::TEvPoisonPill::EventType, HandlePoison)
             hFunc(TEvVGenerationChange, Handle)
             hFunc(TEvBlobStorage::TEvVSyncFull, Handle)
+            hFunc(NSyncLog::TEvSyncLogReserveFullSyncResult, Handle)
         )
 
     public:

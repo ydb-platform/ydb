@@ -124,8 +124,10 @@ TString ExtractMembersListAfterNode(const TString& ast, size_t nodePos) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpOlapDistinctPushdown) {
-    Y_UNIT_TEST(SimpleDistinctWithLimit_PushesDistinctAndItemsLimit) {
+    Y_UNIT_TEST_TWIN(SimpleDistinctWithLimit_PushesDistinctAndItemsLimit, NewRbo) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
 
         TLocalHelper(kikimr).CreateTestOlapTable();
@@ -145,16 +147,30 @@ Y_UNIT_TEST_SUITE(KqpOlapDistinctPushdown) {
 
         const auto planRes = CollectStreamResult(res);
         const TString ast = TString(planRes.QueryStats->Getquery_ast());
-        AssertAstItemsLimitBoundToLetUint64(ast, 10);
+        if (!NewRbo) {
+            AssertAstItemsLimitBoundToLetUint64(ast, 10);
+        }
 
         NJson::TJsonValue planJson;
         UNIT_ASSERT_C(NJson::ReadJsonTree(*planRes.PlanJson, &planJson, true), "Failed to parse plan json");
 
         const TString planStr = planRes.PlanJson.GetOrElse("");
-        UNIT_ASSERT_C(FindPlanNodeByKv(planJson, "ReadLimit", "10").IsDefined(), planStr);
-
-        const auto distinctNodes = FindPlanNodes(planJson, "Distinct");
-        UNIT_ASSERT_C(!distinctNodes.empty(), planRes.PlanJson.GetOrElse(""));
+        if (NewRbo) {
+            const auto read = GetRboOlapRead(planJson, "/Root/olapStore/olapTable");
+            UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"].GetArraySafe().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"][0].GetStringSafe(), "level");
+            const TOlapPhysicalPlan physical(ast);
+            physical.CheckItemsLimit(10);
+            const auto distinct = physical.FindInProcess("KqpOlapDistinct");
+            UNIT_ASSERT_C(distinct, ast);
+            UNIT_ASSERT_VALUES_EQUAL(NYql::NNodes::TKqpOlapDistinct(distinct).Key().Value(), "level");
+            UNIT_ASSERT_C(FindPlanNodeByKv(planJson["Plan"], "Limit", "10").IsDefined(), planStr);
+            UNIT_ASSERT_C(FindPlanNodeByKv(planJson["Plan"], "Distinct", "All").IsDefined(), planStr);
+        } else {
+            UNIT_ASSERT_C(FindPlanNodeByKv(planJson, "ReadLimit", "10").IsDefined(), planStr);
+            const auto distinctNodes = FindPlanNodes(planJson, "Distinct");
+            UNIT_ASSERT_C(!distinctNodes.empty(), planStr);
+        }
     }
 
     Y_UNIT_TEST(ForceDistinctWrongColumn_Fails) {
@@ -328,6 +344,8 @@ Y_UNIT_TEST_SUITE(KqpOlapDistinctPushdown) {
     // the raw JSON column must not be shipped, and the forced DISTINCT key must resolve.
     Y_UNIT_TEST(JsonValueDistinct_SubselectExtractMembers_PushesProjectionAndDistinct) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
+        // Cover the legacy ExtractMembers rewrite; NewRBO has separate coverage in ut/rbo/olap.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
         TKikimrRunner kikimr(settings);
 
         auto tableClient = kikimr.GetTableClient();
@@ -429,8 +447,10 @@ Y_UNIT_TEST_SUITE(KqpOlapDistinctPushdown) {
         UNIT_ASSERT_C(ast.find("KqpOlapDistinct") == TString::npos, ast);
     }
 
-    Y_UNIT_TEST(ForceItemsLimitWithoutSqlLimit_PushesItemsLimit) {
+    Y_UNIT_TEST_TWIN(ForceItemsLimitWithoutSqlLimit_PushesItemsLimit, NewRbo) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
 
         TLocalHelper(kikimr).CreateTestOlapTable();
@@ -450,12 +470,24 @@ Y_UNIT_TEST_SUITE(KqpOlapDistinctPushdown) {
 
         const auto planRes = CollectStreamResult(res);
         const TString ast = TString(planRes.QueryStats->Getquery_ast());
-        AssertAstItemsLimitBoundToLetUint64(ast, 10);
+        if (!NewRbo) {
+            AssertAstItemsLimitBoundToLetUint64(ast, 10);
+        }
 
         NJson::TJsonValue planJson;
         UNIT_ASSERT_C(NJson::ReadJsonTree(*planRes.PlanJson, &planJson, true), "Failed to parse plan json");
         const TString planStr = planRes.PlanJson.GetOrElse("");
-        UNIT_ASSERT_C(FindPlanNodeByKv(planJson, "ReadLimit", "10").IsDefined(), planStr);
+        if (NewRbo) {
+            GetRboOlapRead(planJson, "/Root/olapStore/olapTable");
+            const TOlapPhysicalPlan physical(ast);
+            physical.CheckItemsLimit(10);
+            const auto distinct = physical.FindInProcess("KqpOlapDistinct");
+            UNIT_ASSERT_C(distinct, ast);
+            UNIT_ASSERT_VALUES_EQUAL(NYql::NNodes::TKqpOlapDistinct(distinct).Key().Value(), "level");
+            UNIT_ASSERT_C(!FindPlanNodeByKv(planJson["Plan"], "Name", "Limit").IsDefined(), planStr);
+        } else {
+            UNIT_ASSERT_C(FindPlanNodeByKv(planJson, "ReadLimit", "10").IsDefined(), planStr);
+        }
     }
 
     Y_UNIT_TEST(SqlLimitWithoutForcePragma_DoesNotPushItemsLimit) {

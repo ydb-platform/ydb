@@ -28,6 +28,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         ui64 opId = Ev->Get()->Record.GetOperationCookie();
@@ -39,6 +40,12 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         if (Self->State == TShardState::Ready) {
+            // SchemeShard must stabilize topology before installing a database
+            // fence. TEvSplitAck has no rejection status, so fail closed on a
+            // protocol violation instead of acknowledging a split we did not do.
+            Y_ENSURE(!Self->IsDatabaseFrozen(),
+                "Cannot start split/merge while database is frozen"
+                << ": tabletId# " << Self->TabletID() << " opId# " << opId);
             Self->SrcAckSplitTo.insert(Ev->Sender);
             Self->SrcSplitOpId = opId;
             Self->SrcSplitDescription = std::make_shared<NKikimrTxDataShard::TSplitMergeDescription>(Ev->Get()->Record.GetSplitDescription());
@@ -113,14 +120,18 @@ public:
 };
 
 void TDataShard::CheckSplitCanStart(const TActorContext& ctx) {
-    if (State == TShardState::SplitSrcWaitForNoTxInFlight) {
-        ui64 txInFly = TxInFly() + VolatileTxManager.GetTxInFlight();
-        ui64 immediateTxInFly = ImmediateInFly();
-        SetCounter(COUNTER_SPLIT_SRC_WAIT_TX_IN_FLY, txInFly);
-        SetCounter(COUNTER_SPLIT_SRC_WAIT_IMMEDIATE_TX_IN_FLY, immediateTxInFly);
-        if (txInFly == 0 && immediateTxInFly == 0 && !Pipeline.HasWaitingSchemeOps()) {
-            Execute(CreateTxStartSplit(), ctx);
-        }
+    const bool waitingForTransactions = State == TShardState::SplitSrcWaitForNoTxInFlight;
+    const bool restartingSnapshot = State == TShardState::SplitSrcMakeSnapshot && !SplitSnapshotStarted;
+    if (!waitingForTransactions && !restartingSnapshot) {
+        return;
+    }
+
+    const ui64 txInFly = TxInFly() + VolatileTxManager.GetTxInFlight();
+    const ui64 immediateTxInFly = ImmediateInFly();
+    SetCounter(COUNTER_SPLIT_SRC_WAIT_TX_IN_FLY, txInFly);
+    SetCounter(COUNTER_SPLIT_SRC_WAIT_IMMEDIATE_TX_IN_FLY, immediateTxInFly);
+    if (txInFly == 0 && immediateTxInFly == 0 && !Pipeline.HasWaitingSchemeOps()) {
+        Execute(CreateTxStartSplit(), ctx);
     }
 }
 
@@ -132,6 +143,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_START_SPLIT; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Self->State != TShardState::SplitSrcWaitForNoTxInFlight &&
@@ -146,6 +158,29 @@ public:
         }
 
         Y_ENSURE(Self->TxInFly() == 0, "Currently split operation shouldn't start while there are in-flight transactions");
+
+        bool hasCdcStreams = false;
+        for (const auto& [_, table] : Self->GetUserTables()) {
+            hasCdcStreams |= !table->CdcStreams.empty();
+        }
+        if (hasCdcStreams) {
+            // The source may keep publishing persisted CDC records after the
+            // snapshot is captured. A later source timecast update must not
+            // expose a write that the destination can still read past.
+            // Drain the future-write window before capturing the snapshot and
+            // transfer a persistent read floor, not just the write edge.
+            if (Self->MediatorStateWaiting) {
+                return true;
+            }
+            const ui64 writeStep = Self->GetSnapshotManager().GetImmediateWriteEdge().Step;
+            if (writeStep > Self->GetMaxObservedStep()) {
+                Self->WaitPlanStep(writeStep);
+                // The shared timecast entry may have advanced while subscribing.
+                if (writeStep > Self->GetMaxObservedStep()) {
+                    return true;
+                }
+            }
+        }
 
         Self->SplitStarted = true;
 
@@ -298,6 +333,15 @@ public:
             }
         }
 
+        if (hasCdcStreams) {
+            // All page-faulting work is finished. Persist the floor in the same
+            // transaction that captures it, so a retry cannot lose the update.
+            // Preserve visibility of the transferred writes without closing the
+            // whole observed step to subsequent immediate writes.
+            Self->GetSnapshotManager().PromoteCompleteEdge(
+                Self->GetSnapshotManager().GetImmediateWriteEdge().Step, txc);
+        }
+
         TIntrusivePtr<NTabletFlatExecutor::TTableSnapshotContext> snapContext;
         snapContext = new TSplitSnapshotContext(opId, std::move(tablesToSnapshot),
                                                 Self->GetSnapshotManager().GetCompleteEdge(),
@@ -345,6 +389,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_SNASHOT_COMPLETE; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         ui64 opId = Self->SrcSplitOpId;
@@ -439,6 +484,8 @@ public:
                     tableSnapshot->SetTableId(localTableId);
                     TString compressedBody = NBlockCodecs::Codec("lz4fast")->Encode(snapBody);
                     tableSnapshot->SetSnapshotData(compressedBody);
+                    TSnapshotManager::SerializeRemovedRowVersions(txc.DB.GetRemovedRowVersions(localTableId),
+                        *tableSnapshot->MutableRemovedRowVersions());
                 }
             }
 
@@ -449,8 +496,11 @@ public:
                     snapshot->SetMinWriteVersionTxId(minVersion.TxId);
                 }
 
-                snapshot->SetMvccLowWatermarkStep(SnapContext->LowWatermark.Step);
-                snapshot->SetMvccLowWatermarkTxId(SnapContext->LowWatermark.TxId);
+                // Cleanup can advance while the snapshot is being flushed.
+                // Transfer its current watermark together with current removals.
+                const auto lowWatermark = Max(SnapContext->LowWatermark, Self->GetSnapshotManager().GetLowWatermark());
+                snapshot->SetMvccLowWatermarkStep(lowWatermark.Step);
+                snapshot->SetMvccLowWatermarkTxId(lowWatermark.TxId);
                 snapshot->SetMvccCompleteEdgeStep(SnapContext->CompleteEdge.Step);
                 snapshot->SetMvccCompleteEdgeTxId(SnapContext->CompleteEdge.TxId);
                 snapshot->SetMvccIncompleteEdgeStep(SnapContext->IncompleteEdge.Step);
@@ -562,6 +612,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_TRANSFER_SNAPSHOT_ACK; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         NIceDb::TNiceDb db(txc.DB);
@@ -619,6 +670,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_PARTITIONING_CHANGED; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         Y_ENSURE(!Self->ChangesQueue && Self->ChangeSenderActivator.AllAcked());

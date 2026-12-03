@@ -42,7 +42,7 @@ Note that:
 - It is more efficient to pass the parameter from the SDK as a string by serializing the numbers on the application side ([examples](../recipes/ydb-sdk/vector-search.md#search-by-vector)). Alternatively, the value can be passed from the SDK as a vector of numbers and converted from a list using `Knn::ToBinaryString*` functions, but this is slower.
 - The `COVER (embedding, data)` clause is optional and is used to create a [covering index](#covering). This helps further speed up the search.
 - Vector index search is always approximate — its results differ from a full-scan search.
-- Increasing the [`PRAGMA KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#KMeansTreeSearchTopSize) parameter improves search quality (recall) at the cost of speed. The parameter sets the number of index clusters nearest to the query that are scanned. The default value is 4 with overlapping clusters (`overlap_clusters > 1`) and 10 without overlap.
+- Increasing the [`PRAGMA KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize) parameter improves search quality (recall) at the cost of speed. The parameter sets the number of index clusters nearest to the query that are scanned. The default value is 4 with overlapping clusters (`overlap_clusters > 1`) and 10 without overlap.
 - The `overlap_clusters=3` parameter significantly improves future search quality during indexing by specifying the maximum number of leaf clusters each vector is added to, but increases the index size.
 - The `vector_type` and `vector_dimension` parameters can be omitted if the table is not empty — they will be autodetected from existing rows.
 
@@ -159,7 +159,7 @@ ALTER TABLE my_table
 
 In this example, each vector will be added to up to 3 nearest leaf clusters instead of 1.
 
-The `overlap_clusters` parameter is recommended for nearly all use cases, especially for vector indexes with `levels > 1`, as it significantly improves search recall even with small [`PRAGMA KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#KMeansTreeSearchTopSize) values (for example, 3).
+The `overlap_clusters` parameter is recommended for nearly all use cases, especially for vector indexes with `levels > 1`, as it significantly improves search recall even with small [`PRAGMA KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize) values (for example, 3).
 
 This way, you can reduce the PRAGMA value and significantly speed up the search while maintaining the same recall.
 
@@ -213,7 +213,22 @@ Tables with vector indexes currently do not support [TTL](../concepts/ttl.md). C
 
 ## Updating Vector Indexes {#update}
 
-After the index is built, `INSERT`, `UPSERT`, `UPDATE`, and `DELETE` update it synchronously with the main table. A vector search in the same transaction sees earlier writes in that transaction. The following limitations still apply:
+By default, after the index is built, `INSERT`, `UPSERT`, `UPDATE`, and `DELETE` update it synchronously with the main table. A vector search in the same transaction sees earlier writes in that transaction. You can disable this maintenance with `autoupdate=false`.
+
+### Disabling automatic updates {#autoupdate}
+
+Set `autoupdate=false` in `WITH` when creating or rebuilding an index to reduce the load from table writes. This is useful for batch loading when the data can become searchable later, after an [index rebuild](#rebuild). Automatic updates are enabled by default (`true`).
+
+Until the index is rebuilt, searches can miss new rows and return outdated data.
+
+`REBUILD INDEX` refreshes the index and preserves this setting. To also restore automatic updates, use:
+
+```yql
+ALTER TABLE `my_table` REBUILD INDEX `my_index`
+WITH (autoupdate=true);
+```
+
+Rebuilding still has the [consistency limitation during index construction](#build-consistency). If you plan to resume writes after rebuilding and keep the index consistent with the table, use `WITH (autoupdate=true)`, as shown above, when starting the rebuild in the [procedure below](#rebuild).
 
 ### Clusters are not recalculated during update
 
@@ -239,7 +254,7 @@ To prevent degradation:
 To decide when to rebuild:
 
 1. Choose a representative set of query vectors. Measure search recall by comparing indexed results with exact results from a full scan of the same table. The [vector workload command](../reference/ydb-cli/workload-vector.md#run-select) demonstrates this with `--recall`.
-2. Record search latency for the same queries. Repeat the measurements with the same distance function and search settings, including [`KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#KMeansTreeSearchTopSize).
+2. Record search latency for the same queries. Repeat the measurements with the same distance function and search settings, including [`KMeansTreeSearchTopSize`](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize).
 3. Rebuild if recall falls or latency rises consistently after the data distribution changes. Row growth alone is a reason to measure, not a fixed rebuild threshold.
 
 ### Update inconsistency during index build {#build-consistency}
@@ -267,7 +282,7 @@ ALTER TABLE `my_table` REBUILD INDEX `my_index`
 WITH (clusters = 128, levels = 2);
 ```
 
-The existing index continues to serve queries and receive table updates during the build. Once the replacement is ready, {{ ydb-short-name }} atomically replaces the old index. Applications continue to use the same index name. The operation temporarily requires storage for both index versions and resources to build the replacement.
+The existing index continues to serve queries during the build and receives table updates if its `autoupdate` setting is enabled. Once the replacement is ready, {{ ydb-short-name }} atomically replaces the old index. Applications continue to use the same index name. The operation temporarily requires storage for both index versions and resources to build the replacement.
 
 To limit the number of parallel partition handlers during the rebuild, set the [`parallel` parameter](../yql/reference/syntax/alter_table/indexes.md#rebuild-index). For example, to run no more than eight handlers at a time:
 

@@ -11,6 +11,8 @@
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 
+#include <util/string/builder.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_SERVER
 
 namespace NKikimr {
@@ -149,6 +151,8 @@ private:
                     selfEntry->set_name(parts.empty() ? TString("/") : parts.back());
                 }
 
+                FillAttributes(describeTableResult, pathDescription);
+
                 if (pathDescription.HasColumnTableDescription()) {
                     const auto& tableDescription = pathDescription.GetColumnTableDescription();
                     FillColumnDescription(describeTableResult, tableDescription);
@@ -172,6 +176,22 @@ private:
                 }
 
                 const auto& tableDescription = pathDescription.GetTable();
+                // Neither the dump schema nor replication's public schema can represent expressions.
+                const TString requestType = Request_->GetRequestType().GetOrElse("");
+                if (requestType == "dump" || requestType == "replication") {
+                    for (const auto& column : tableDescription.GetColumns()) {
+                        if (column.HasDefaultFromExpression()) {
+                            const bool replication = requestType == "replication";
+                            Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
+                                << "Cannot " << (replication ? "replicate" : "dump") << " table " << TablePath.Quote()
+                                << ": " << (replication ? "replicating" : "exporting") << " tables with "
+                                << (column.GetDefaultFromExpression().GetWritable()
+                                    ? "DEFAULT expressions" : "generated columns") << " is not supported"));
+                            return Reply(replication ? Ydb::StatusIds::BAD_REQUEST : Ydb::StatusIds::UNSUPPORTED, ctx);
+                        }
+                    }
+                }
+
                 NKikimrMiniKQL::TType splitKeyType;
 
                 try {
@@ -230,7 +250,6 @@ private:
 
                 FillStorageSettings(describeTableResult, tableDescription);
                 FillColumnFamilies(describeTableResult, tableDescription);
-                FillAttributes(describeTableResult, pathDescription);
                 FillPartitioningSettings(describeTableResult, tableDescription);
                 FillKeyBloomFilter(describeTableResult, tableDescription);
                 FillReadReplicasSettings(describeTableResult, tableDescription);

@@ -22,7 +22,7 @@ struct TEndpointSnapshot {
     TString Uri;
     TString Pile;
     EEndpointIdentity Identity = EEndpointIdentity::Unknown;
-    // The configured pile is absent from the last selected view.
+    // The pile is absent, inactive or disconnected in the last selected view.
     bool Ignored = false;
     // The newest valid view this endpoint returned.
     std::optional<TClusterView> View;
@@ -49,6 +49,7 @@ struct TMutationInvocation {
     EOperationKind Kind = EOperationKind::Failover;
     EDispatchOrigin Origin = EDispatchOrigin::Auto;
     std::optional<TString> Status;
+    TString Issues;
     std::optional<EMutationOutcome> Outcome;
     // Resends after ambiguous outcomes for the record, this invocation included; 0 for the first send.
     ui64 AmbiguousResends = 0;

@@ -71,7 +71,7 @@ void TCacheAccounting::ReleaseBuffer(const TSharedData& buffer) noexcept {
 
 ui64 TCacheAccounting::MetadataFootprint(const NPageCollection::IPageCollection& collection) {
     const ui64 footprint = collection.GetMetadataMemoryUsage();
-    Y_ENSURE(
+    Y_DEBUG_ABORT_UNLESS(
         footprint >= collection.GetMetadataBuffer().GetAllocationSize(),
         "Metadata footprint omits its backing allocation");
     return footprint;

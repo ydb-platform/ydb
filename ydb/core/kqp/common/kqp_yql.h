@@ -60,6 +60,7 @@ enum class EStreamLookupStrategyType {
 struct TKqpStreamLookupSettings {
     static constexpr TStringBuf StrategySettingName = "Strategy";
     static constexpr TStringBuf AllowNullKeysSettingName = "AllowNullKeysPrefixSize";
+    static constexpr TStringBuf LookupAnySettingName = "LookupAny";
     static constexpr TStringBuf VectorTopColumnSettingName = "VectorTopColumn";
     static constexpr TStringBuf VectorTopIndexSettingName = "VectorTopIndex";
     static constexpr TStringBuf VectorTopLimitSettingName = "VectorTopLimit";
@@ -74,6 +75,8 @@ struct TKqpStreamLookupSettings {
     static constexpr std::string_view LockAndLookupStrategyName = "LockAndLookupRows"sv;
 
     TMaybe<ui32> AllowNullKeysPrefixSize;
+    // LEFT ANY JOIN: the lookup returns at most one right row per key.
+    bool LookupAny = false;
     EStreamLookupStrategyType Strategy = EStreamLookupStrategyType::Unspecified;
 
     // VectorTopColumn must be a fixed string, but Target and Limit may be calculated in runtime

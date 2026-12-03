@@ -294,6 +294,39 @@ bool IsParameterToListOfStructsRepack(const TExprBase& expr) {
 // #define DBG(...) YQL_CLOG(DEBUG, ProviderKqp) << __VA_ARGS__
 #define DBG(...)
 
+bool HasRightAnyFlag(const TDqJoin& join) {
+    if (const auto flags = join.Flags()) {
+        for (const auto& flag : flags.Cast()) {
+            if (flag.Value() == "RightAny") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// HashJoinMode Off/Map lowers ANY to PartitionsByKeys+Condense1 before lookup
+// matching. That wrapper reads the whole right side. Recognize it and restore
+// the original input so a point lookup can implement LEFT ANY JOIN.
+TMaybeNode<TExprBase> UnwrapRightAnyInput(const TExprBase& input) {
+    const auto partitions = input.Maybe<TCoPartitionsByKeys>();
+    if (!partitions) {
+        return {};
+    }
+
+    const auto condense = partitions.Cast().ListHandlerLambda().Body().Maybe<TCoCondense1>();
+    if (!condense) {
+        return {};
+    }
+
+    const auto update = condense.Cast().UpdateHandler();
+    if (update.Args().Size() < 2 || update.Body().Raw() != update.Args().Arg(1).Raw()) {
+        return {};
+    }
+
+    return partitions.Cast().Input();
+}
+
 TMaybeNode<TExprBase> BuildKqpStreamIndexLookupJoin(
     const TDqJoin& join,
     TExprBase leftInput,
@@ -301,7 +334,8 @@ TMaybeNode<TExprBase> BuildKqpStreamIndexLookupJoin(
     const TPrefixLookup& rightLookup,
     const TKqpMatchReadResult& rightReadMatch,
     const THashMap<TString, TString> rightTableUnmatchedJoinKeys,
-    TExprContext& ctx)
+    TExprContext& ctx,
+    bool rightAny)
 {
     TString leftLabel = join.LeftLabel().Maybe<TCoAtom>() ? TString(join.LeftLabel().Cast<TCoAtom>().Value()) : "";
     TString rightLabel = join.RightLabel().Maybe<TCoAtom>() ? TString(join.RightLabel().Cast<TCoAtom>().Value()) : "";
@@ -363,6 +397,7 @@ TMaybeNode<TExprBase> BuildKqpStreamIndexLookupJoin(
 
     TKqpStreamLookupSettings settings;
     settings.AllowNullKeysPrefixSize = rightLookup.PrefixSize;
+    settings.LookupAny = rightAny;
     settings.Strategy = join.JoinType().Value() == "LeftSemi"
         ? EStreamLookupStrategyType::LookupSemiJoinRows
         : EStreamLookupStrategyType::LookupJoinRows;
@@ -472,7 +507,7 @@ TMaybeNode<TExprBase> BuildKqpStreamIndexLookupJoin(
     return builtJoin;
 }
 
-TMaybeNode<TExprBase> KqpJoinToIndexLookupImpl(const TDqJoin& join, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx) {
+TMaybeNode<TExprBase> KqpJoinToIndexLookupImpl(const TDqJoin& join, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx, bool rightAny = false) {
     if (!join.RightLabel().Maybe<TCoAtom>()) {
         // Lookup only in tables
         return {};
@@ -759,6 +794,14 @@ TMaybeNode<TExprBase> KqpJoinToIndexLookupImpl(const TDqJoin& join, TExprContext
         }
     };
 
+    // ANY is correct as a point lookup only when every fetched row satisfies the join.
+    // A residual filter can reject the single arbitrary row while another row would match,
+    // so that case stays on MapJoin/Grace.
+    if (rightAny && (join.JoinType().Value() != "Left" || !useStreamIndexLookupJoin
+            || prefixLookup->Filter.IsValid() || !rightTableUnmatchedJoinKeys.empty())) {
+        return {};
+    }
+
     // RightSemi strategy can be executed without join
     if (useStreamIndexLookupJoin && join.JoinType().Value() != "RightSemi") {
         TMaybeNode<TExprBase> joinKeyPredicate;
@@ -851,7 +894,7 @@ TMaybeNode<TExprBase> KqpJoinToIndexLookupImpl(const TDqJoin& join, TExprContext
                 .Done();
         }
 
-        return BuildKqpStreamIndexLookupJoin(join, leftInput.Cast(), indexName, *prefixLookup, *rightReadMatch, rightTableUnmatchedJoinKeys, ctx);
+        return BuildKqpStreamIndexLookupJoin(join, leftInput.Cast(), indexName, *prefixLookup, *rightReadMatch, rightTableUnmatchedJoinKeys, ctx, rightAny);
     }
 
     auto leftDataDeduplicated = DeduplicateByMembers(leftData, filter, deduplicateLeftColumns, ctx, join.Pos());
@@ -979,6 +1022,31 @@ TExprBase KqpJoinToIndexLookup(const TExprBase& node, TExprContext& ctx, const T
     }
 
     auto join = node.Cast<TDqJoin>();
+
+    // LEFT ANY JOIN is lowered to a full read plus MapJoin. If the right side is a
+    // table whose join key extends a key prefix, read it with a point lookup instead.
+    const bool rightAnyFlag = HasRightAnyFlag(join);
+    TMaybeNode<TExprBase> unwrappedRight;
+    if (join.JoinType().Value() == "Left") {
+        unwrappedRight = UnwrapRightAnyInput(join.RightInput());
+    }
+    if (rightAnyFlag || unwrappedRight.IsValid()) {
+        TMaybeNode<TExprBase> lookup;
+        if (unwrappedRight.IsValid()) {
+            auto candidate = Build<TDqJoin>(ctx, join.Pos())
+                .InitFrom(join)
+                .RightInput(unwrappedRight.Cast())
+                .Done();
+            lookup = KqpJoinToIndexLookupImpl(candidate, ctx, kqpCtx, true);
+        } else {
+            lookup = KqpJoinToIndexLookupImpl(join, ctx, kqpCtx, true);
+        }
+        if (lookup) {
+            return lookup.Cast();
+        }
+        return node;
+    }
+
     auto algo = FromString<EJoinAlgoType>(join.JoinAlgo().StringValue());
 
     if (algo == EJoinAlgoType::Undefined) {

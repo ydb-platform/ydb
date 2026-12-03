@@ -976,6 +976,8 @@ message TKqpStreamLookupSettings {
     // Gated by the EnableStreamLookupJoinCookieV2 feature flag so the new format
     // is only emitted once every node in the cluster understands it.
     optional uint32 CookieFormatVersion = 23 [default = 0];
+    // At most one matched right row per lookup key (LEFT ANY JOIN).
+    optional bool LookupAny = 24 [default = false];
 }
 
 message TKqpFullTextSourceSettings {

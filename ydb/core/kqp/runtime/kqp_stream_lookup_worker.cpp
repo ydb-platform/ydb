@@ -808,21 +808,33 @@ public:
         }
 
         if (!unprocessedRanges.empty()) {
-            THolder<TEvDataShard::TEvRead> request(new TEvDataShard::TEvRead());
-            FillReadRequest(++newReadId, request, unprocessedRanges);
-            ScheduledReads.emplace_back(shardId, std::move(request));
+            auto scheduleRanges = [&](std::vector<TOwnedTableRange> pending, ui64 totalRowsLimit) {
+                THolder<TEvDataShard::TEvRead> request(new TEvDataShard::TEvRead());
+                FillReadRequest(++newReadId, request, pending, totalRowsLimit);
+                ScheduledReads.emplace_back(shardId, std::move(request));
 
-            for (const auto& range : unprocessedRanges) {
-                auto rowIt = PendingLeftRowsByKey.find(ExtractKeyPrefix(range));
-                YQL_ENSURE(rowIt != PendingLeftRowsByKey.end());
-                rowIt->second.PendingReads.insert(newReadId);
+                for (const auto& range : pending) {
+                    auto rowIt = PendingLeftRowsByKey.find(ExtractKeyPrefix(range));
+                    YQL_ENSURE(rowIt != PendingLeftRowsByKey.end());
+                    rowIt->second.PendingReads.insert(newReadId);
+                }
+
+                YQL_ENSURE(ReadStateByReadId.emplace(
+                    newReadId,
+                    TReadState{
+                        .PendingKeys = std::move(pending),
+                    }).second);
+            };
+
+            if (Settings.LookupAny) {
+                for (auto& range : unprocessedRanges) {
+                    std::vector<TOwnedTableRange> single;
+                    single.push_back(std::move(range));
+                    scheduleRanges(std::move(single), 1);
+                }
+            } else {
+                scheduleRanges(std::move(unprocessedRanges), 0);
             }
-
-            YQL_ENSURE(ReadStateByReadId.emplace(
-                newReadId,
-                TReadState{
-                    .PendingKeys = std::move(unprocessedRanges),
-                }).second);
         }
     }
 
@@ -894,21 +906,35 @@ public:
         }
 
         for (auto& [shardId, ranges] : rangesPerShard) {
-            THolder<TEvDataShard::TEvRead> request(new TEvDataShard::TEvRead());
-            FillReadRequest(++readId, request, ranges);
-            ScheduledReads.emplace_back(shardId, std::move(request));
+            auto scheduleRanges = [&](std::vector<TOwnedTableRange> pending, ui64 totalRowsLimit) {
+                THolder<TEvDataShard::TEvRead> request(new TEvDataShard::TEvRead());
+                FillReadRequest(++readId, request, pending, totalRowsLimit);
+                ScheduledReads.emplace_back(shardId, std::move(request));
 
-            for (const auto& range : ranges) {
-                auto rowIt = PendingLeftRowsByKey.find(ExtractKeyPrefix(range));
-                YQL_ENSURE(rowIt != PendingLeftRowsByKey.end());
-                rowIt->second.PendingReads.insert(readId);
+                for (const auto& range : pending) {
+                    auto rowIt = PendingLeftRowsByKey.find(ExtractKeyPrefix(range));
+                    YQL_ENSURE(rowIt != PendingLeftRowsByKey.end());
+                    rowIt->second.PendingReads.insert(readId);
+                }
+
+                YQL_ENSURE(ReadStateByReadId.emplace(
+                    readId,
+                    TReadState{
+                        .PendingKeys = std::move(pending),
+                    }).second);
+            };
+
+            // TotalRowsLimit applies to the whole request. ANY prefix reads are split so the
+            // limit of one row belongs to a single join key.
+            if (Settings.LookupAny) {
+                for (auto& range : ranges) {
+                    std::vector<TOwnedTableRange> single;
+                    single.push_back(std::move(range));
+                    scheduleRanges(std::move(single), 1);
+                }
+            } else {
+                scheduleRanges(std::move(ranges), 0);
             }
-
-            YQL_ENSURE(ReadStateByReadId.emplace(
-                readId,
-                TReadState{
-                    .PendingKeys = std::move(ranges),
-                }).second);
         }
     }
 
@@ -943,6 +969,9 @@ public:
 
             auto leftRowIt = PendingLeftRowsByKey.find(joinKeyCells);
             YQL_ENSURE(leftRowIt != PendingLeftRowsByKey.end());
+            if (Settings.LookupAny && !leftRowIt->second.CachedRows.empty()) {
+                continue;
+            }
             auto rightRow = leftRowIt->second.AttachRightRow(HolderFactory, Settings, ReadColumns, row);
             for(TIntrusivePtr<TResultBatch>& resultRows: leftRowIt->second.ResultSeqNos) {
                 resultRows->TryBuildResultRow(rightRow);
@@ -1232,7 +1261,8 @@ private:
         return Settings.KeepRowsOrder;
     }
 
-    void FillReadRequest(ui64 readId, THolder<TEvDataShard::TEvRead>& request, const std::vector<TOwnedTableRange>& ranges) {
+    void FillReadRequest(ui64 readId, THolder<TEvDataShard::TEvRead>& request, const std::vector<TOwnedTableRange>& ranges,
+            ui64 totalRowsLimit = 0) {
         auto& record = request->Record;
 
         record.SetReadId(readId);
@@ -1270,6 +1300,12 @@ private:
         if (!Settings.PoolId.empty()) {
             record.SetDatabaseId(Settings.Database);
             record.SetPoolId(Settings.PoolId);
+        }
+
+        // Prefix reads of ANY joins must not scan every duplicate. The limit is per request,
+        // so callers split ANY ranges into one range per request.
+        if (totalRowsLimit) {
+            record.SetTotalRowsLimit(totalRowsLimit);
         }
     }
 
@@ -1354,6 +1390,7 @@ std::unique_ptr<TKqpStreamLookupWorker> CreateStreamLookupWorker(NKikimrKqp::TKq
 
     preparedSettings.AllowNullKeysPrefixSize = settings.HasAllowNullKeysPrefixSize() ? settings.GetAllowNullKeysPrefixSize() : 0;
     preparedSettings.KeepRowsOrder = settings.HasKeepRowsOrder() && settings.GetKeepRowsOrder();
+    preparedSettings.LookupAny = settings.GetLookupAny();
     preparedSettings.CookieFormatVersion = settings.GetCookieFormatVersion();
     preparedSettings.LookupStrategy = settings.GetLookupStrategy();
 

@@ -286,15 +286,16 @@ Y_UNIT_TEST_SUITE(Deadlines) {
 
         std::unique_ptr<TVector<TLogoBlobID>> keep(new TVector<TLogoBlobID>);
 
+        bool sawFlagBatch = false;
         auto send = [&](TestCtx& ctx) {
             ui32 tabletId = 100;
             ui32 generation = 10;
             ui32 channel = 1;
-            ui32 steps = 10'000;
-            for (ui32 step = 1; step < steps; ++step) {
+            const ui32 steps = MaxCollectGarbageFlagsPerMessage + 1;
+            for (ui32 step = 1; step <= steps; ++step) {
                 TString data = MakeData(1000);
                 TLogoBlobID blobId(tabletId, generation, step, channel, data.size(), 123);
-                if (step % 2 == 0) {
+                if (multicollect || step % 2 == 0) {
                     keep->push_back(blobId);
                 }
                 ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
@@ -306,6 +307,14 @@ Y_UNIT_TEST_SUITE(Deadlines) {
                 UNIT_ASSERT_VALUES_EQUAL(putRes->Get()->Status, NKikimrProto::OK);
             }
 
+            ctx.VDiskDelayEmulator->AddHandler(TEvBlobStorage::TEvCollectGarbage::EventType,
+                    [tabletId, &sawFlagBatch](std::unique_ptr<IEventHandle>& ev) {
+                const auto* request = ev->Get<TEvBlobStorage::TEvCollectGarbage>();
+                if (request->TabletId == tabletId && !request->Collect && request->Keep && !request->Keep->empty()) {
+                    sawFlagBatch = true;
+                }
+                return true;
+            });
             TInstant now = TAppData::TimeProvider->Now();
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
                 SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvCollectGarbage(tabletId, generation, 1, channel,
@@ -315,6 +324,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
         };
 
         TestImpl<TEvBlobStorage::TEvVCollectGarbageResult, TEvBlobStorage::TEvCollectGarbageResult>(erasure, delay, timeout, send);
+        UNIT_ASSERT_VALUES_EQUAL(sawFlagBatch, multicollect);
     }
 
     void TestStatusImpl(const TBlobStorageGroupType& erasure) {
@@ -396,11 +406,11 @@ Y_UNIT_TEST_SUITE(Deadlines) {
     }
 
     void TestHardMultiCollectGarbage(const TBlobStorageGroupType& erasure) {
-        TestCollectGarbageImpl(erasure, false, true);
+        TestCollectGarbageImpl(erasure, true, true);
     }
 
     void TestSoftMultiCollectGarbage(const TBlobStorageGroupType& erasure) {
-        TestCollectGarbageImpl(erasure, false, false);
+        TestCollectGarbageImpl(erasure, true, false);
     }
 
     void TestStatus(const TBlobStorageGroupType& erasure) {

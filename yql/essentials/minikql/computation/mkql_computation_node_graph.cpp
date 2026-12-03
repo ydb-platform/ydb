@@ -177,6 +177,10 @@ public:
         return ComputationNodesList_;
     }
 
+    const IFunctionRegistry& GetFunctionRegistry() const {
+        return *HolderFactory_->GetFunctionRegistry();
+    }
+
     IComputationNode* GetComputationNode(TNode* node, bool pop = false, bool require = true) {
         const auto cookie = node->GetCookie();
         const auto result = reinterpret_cast<IComputationNode*>(cookie);
@@ -882,6 +886,9 @@ public:
         // so that concurrent readers either see the previous state or the fully
         // compiled one, and never an intermediate one.
         auto codegen = NYql::NCodegen::ICodegen::MakeShared(NYql::NCodegen::ETarget::Native);
+        for (const auto callback : PatternNodes_->GetFunctionRegistry().GetUnwindFrameCallbacks()) {
+            codegen->AddUnwindFrameCallback(callback, nullptr);
+        }
         NYql::NCodegen::TCompileStats compileStats;
 
         const auto& nodes = PatternNodes_->GetNodes();

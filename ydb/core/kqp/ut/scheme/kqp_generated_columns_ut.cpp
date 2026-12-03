@@ -6280,6 +6280,23 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k, a, v FROM TestTable;", TableExists ? "[[1;#;[1]]]" : "[[1;10;[11]]]");
         }
 
+        Y_UNIT_TEST_TWIN(AlterAddVirtualColumnAfterRenamingIntoTargetIsRejected, MatchingDeclaration) {
+            TTestFixture fixture("CREATE TABLE Source (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));",
+                "INSERT INTO Source (k, a) VALUES (1, NULL);");
+
+            const std::string rename = "ALTER TABLE Source RENAME TO Target;";
+            const std::string create = MatchingDeclaration
+                ? "CREATE TABLE IF NOT EXISTS Target (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));"
+                : "CREATE TABLE IF NOT EXISTS Target (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));";
+            const std::string add = "ALTER TABLE Target ADD COLUMN v Int32 AS (COALESCE(a, 0) + 1);";
+            fixture.Rejects(rename + create + add, "Rename the table in a separate query before adding a generated column");
+            fixture.Check("SELECT k, a FROM Source;", "[[1;#]]");
+
+            fixture.Exec(rename);
+            fixture.Exec(add);
+            fixture.Check("SELECT k, a, v FROM Target;", "[[1;#;[1]]]");
+        }
+
         Y_UNIT_TEST(AlterAddVirtualColumnAfterCreateWithRepeatedSlash) {
             TTestFixture fixture(R"(
                 CREATE TABLE `/Root//TestTable` (k Int32 NOT NULL, PRIMARY KEY (k));
@@ -6309,6 +6326,23 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             )");
             exec("INSERT INTO Temp (k, payload) VALUES (1, 10);");
             CompareYson("[[1;11]]", FormatResultSetYson(exec("SELECT k, v FROM Temp;").GetResultSet(0)));
+        }
+
+        Y_UNIT_TEST_TWIN(AlterAddVirtualColumnAfterCreateTempIfNotExists, TempExists) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
+            const std::string create = TempExists
+                ? "CREATE TEMP TABLE Temp (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));"
+                : "CREATE TABLE Temp (k Int32 NOT NULL, a Uint64, PRIMARY KEY (k));";
+            TTestFixture fixture(create, "", TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true));
+
+            fixture.Exec(R"(
+                CREATE TEMP TABLE IF NOT EXISTS Temp (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));
+                ALTER TABLE Temp ADD COLUMN v Int32 AS (COALESCE(a, 0) + 1);
+            )");
+
+            fixture.Exec(TempExists ? "INSERT INTO Temp (k, a) VALUES (1, NULL);" : "INSERT INTO Temp (k, a) VALUES (1, 10);");
+            fixture.Check("SELECT k, a, v FROM Temp;", TempExists ? "[[1;#;[1]]]" : "[[1;10;[11]]]");
         }
 
         Y_UNIT_TEST(AlterAddVirtualColumnInfersDependencies) {

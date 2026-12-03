@@ -943,16 +943,12 @@ void FillExpectedTableSchema(NKikimrSchemeOp::TTableDescription& expected, const
     expected.MutableKeyColumnNames()->CopyFrom(metadata.GetKeyColunmNames());
 }
 
-TString CheckGeneratedAlterDependencies(const NKqpProto::TKqpPhyQuery& query, const NKikimrSchemeOp::TTableDescription& expected)
+TString CheckGeneratedAlterBatch(const NKqpProto::TKqpPhyQuery& query, const NKikimrSchemeOp::TTableDescription& expected)
 {
-    if (expected.GetColumns().empty()) {
-        return {};
-    }
-
-    auto tablePath = NKikimr::CanonizePath(expected.GetName());
+    const auto tablePath = NKikimr::CanonizePath(expected.GetName());
     THashSet<TString> droppedColumns;
     THashMap<TString, bool> notNullChanges;
-    // Follow the table backwards through renames and keep the last nullability change per column.
+    // Keep the last nullability change per column within the current table's lifetime.
     for (int i = query.TransactionsSize(); i > 0; --i) {
         const auto& tx = query.GetTransactions(i - 1);
         if (tx.GetType() != NKqpProto::TKqpPhyTx::TYPE_SCHEME) {
@@ -969,10 +965,10 @@ TString CheckGeneratedAlterDependencies(const NKqpProto::TKqpPhyQuery& query, co
             const auto& modify = scheme.GetAlterTable();
             if (modify.HasMoveTable()) {
                 const auto& move = modify.GetMoveTable();
-                auto sourcePath = NKikimr::CanonizePath(move.GetSrcPath());
                 if (NKikimr::CanonizePath(move.GetDstPath()) == tablePath) {
-                    tablePath = std::move(sourcePath);
-                } else if (sourcePath == tablePath) {
+                    return "Rename the table in a separate query before adding a generated column.";
+                }
+                if (NKikimr::CanonizePath(move.GetSrcPath()) == tablePath) {
                     break;
                 }
                 continue;
@@ -1582,8 +1578,8 @@ public:
                         FillExpectedTableSchema(expected, metadata, modifyScheme.GetAlterTable());
 
                         // The expression was typed before any DDL in the plan runs.
-                        if (auto dependencyError = CheckGeneratedAlterDependencies(phyQuery, expected); !dependencyError.empty()) {
-                            tablePromise.SetValue(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST, dependencyError, {}));
+                        if (auto batchError = CheckGeneratedAlterBatch(phyQuery, expected); !batchError.empty()) {
+                            tablePromise.SetValue(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST, batchError, {}));
                             return;
                         }
                     }

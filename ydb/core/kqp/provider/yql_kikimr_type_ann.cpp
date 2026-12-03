@@ -2336,8 +2336,8 @@ private:
             return TStatus::Error;
         }
 
-        if (existingOk && meta->TableType == ETableType::Table && !meta->Temporary
-            && tableDesc.Metadata && tableDesc.DoesExist() && !tableDesc.Metadata->Temporary && !IsTableRemovedBeforeCreate(create))
+        if (existingOk && meta->TableType == ETableType::Table && tableDesc.Metadata && tableDesc.DoesExist()
+            && meta->Temporary == tableDesc.Metadata->Temporary && !IsTableRemovedBeforeCreate(create))
         {
             SessionCtx->Query().ConditionalCreateMetadata.insert_or_assign(create.Table().Ref().UniqueId(), std::move(meta));
         } else {

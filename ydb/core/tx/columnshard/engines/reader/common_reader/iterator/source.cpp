@@ -56,9 +56,7 @@ void TExecutionContext::Start(
     IDataSource& source, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program, const TFetchingScriptCursor& step) {
     auto readMeta = source.GetContext()->GetCommonContext()->GetReadMetadata();
     // LIMIT counts result rows (or distinct keys), not input rows of an aggregation.
-    // In particular the injected deduplication filter must not truncate its input.
-    const bool deduplicationBeforeAggregation = readMeta->GetProgram().HasDeduplication() && program->HasAggregations();
-    const std::optional<i64> ssaLimit = deduplicationBeforeAggregation || readMeta->GetProgram().GetDistinctKeyColumnIdOptional()
+    const std::optional<i64> ssaLimit = program->HasAggregations() || readMeta->GetProgram().GetDistinctKeyColumnIdOptional()
                                             ? std::nullopt
                                             : readMeta->GetLimitRobustOptional();
     NArrow::NSSA::TProcessorContext context(source, source.MutableStageData().ExtractTable(), ssaLimit, readMeta->IsDescSorted());

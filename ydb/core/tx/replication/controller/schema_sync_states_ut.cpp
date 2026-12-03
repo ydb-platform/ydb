@@ -93,16 +93,24 @@ ui64 MissingCount(TSchemaSyncEnv& env) {
     return count.HasOptional() ? count.GetOptional().GetUint32() : 0;
 }
 
-// The deferred DONE must end in DONE or in a reported error, never wait for a round that does not come.
-void WaitDoneOrError(TSchemaSyncEnv& env) {
-    NKikimrReplication::TEvDescribeReplicationResult desc;
-    env.WaitFor([&] {
-        desc = env.Describe();
-        return desc.GetState().HasDone() || desc.GetState().HasError();
-    }, "done or error", TDuration::Seconds(30));
-    if (desc.GetState().HasError()) {
-        UNIT_ASSERT_STRING_CONTAINS(desc.GetState().GetError().ShortDebugString(), "Error in target");
+// A worker error under DONE must be reported, and stay so: DONE does not go on by itself.
+void WaitTargetError(TSchemaSyncEnv& env) {
+    env.WaitFor([&] { return env.Describe().GetState().HasError(); }, "error", TDuration::Seconds(30));
+    Sleep(TDuration::Seconds(3));
+    const auto desc = env.Describe();
+    UNIT_ASSERT_C(desc.GetState().HasError(), desc.ShortDebugString());
+    UNIT_ASSERT_STRING_CONTAINS(desc.GetState().GetError().ShortDebugString(), "Error in target");
+}
+
+ui64 TargetId(TSchemaSyncEnv& env, const TString& srcPath) {
+    const auto desc = env.Describe();
+    for (const auto& target : desc.GetTargets()) {
+        if (target.GetSrcPath() == srcPath) {
+            return target.GetId();
+        }
     }
+    UNIT_FAIL("no target for " << srcPath << ": " << desc.ShortDebugString());
+    return 0;
 }
 
 }
@@ -234,13 +242,13 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
 
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
         env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
-        WaitDoneOrError(env);
+        WaitTargetError(env);
         env.RebootController();
-        WaitDoneOrError(env);
+        WaitTargetError(env);
     }
 
-    // A hold taken before DONE is failed by DONE: no round would ever release it.
-    Y_UNIT_TEST(DoneFailsHeldTarget) {
+    // A hold taken before DONE is failed by DONE and reported: no round would ever release it.
+    Y_UNIT_TEST(DoneFailsHeldTargetDuringBarrier) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         StartBarrierOnT(env);
         // Only the hold requests a round now, and its recheck comes 5s later.
@@ -251,7 +259,49 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
         env.WaitFor([&] { return MissingCount(env) == 1; }, "worker error held and one round without t");
         SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
-        WaitDoneOrError(env);
+        WaitTargetError(env);
+    }
+
+    // With nothing pending, DONE must not end in Done over the error it just failed a hold with.
+    Y_UNIT_TEST(DoneFailsHeldTarget) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "target");
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
+        env.WaitRound();
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
+        env.WaitFor([&] { return MissingCount(env) == 1; }, "worker error held and one round without t");
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        WaitTargetError(env);
+        env.RebootController();
+        WaitTargetError(env);
+    }
+
+    // A worker error while DONE waits for another table's barrier is not overwritten when the barrier completes.
+    Y_UNIT_TEST(DeferredDoneKeepsWorkerError) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(),
+            {CreateT, "CREATE TABLE `/Root/src/u` (key Uint32, value Utf8, PRIMARY KEY (key));"});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/u"); }, "targets");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/u` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/u") == R"([[[1u];["a"]]])"; }, "replicated");
+        env.HoldSchemaChangeResult(true);
+        env.Exec(env.Source, "ALTER TABLE `/Root/src/u` ADD COLUMN extra Uint32;");
+        env.WaitFor([&] { return DstColumns(env, "/Root/dst/u") == 3; }, "destination altered by the barrier");
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        Sleep(TDuration::Seconds(2));
+        UNIT_ASSERT_C(!env.Describe().GetState().HasDone(), env.Describe().ShortDebugString());
+
+        const auto t = TargetId(env, "/Root/src/t");
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RestartWorker(TWorkerId(env.GetReplicationId(), t, 0));
+        env.WaitFor([&] { return env.Describe().GetState().HasError(); }, "error", TDuration::Seconds(30));
+
+        env.HoldSchemaChangeResult(false);
+        WaitTargetError(env);
+        env.RebootController();
+        WaitTargetError(env);
     }
 
     Y_UNIT_TEST(CredentialsChangeRestartsPoller) {

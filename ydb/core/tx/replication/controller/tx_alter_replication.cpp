@@ -301,17 +301,18 @@ public:
             }
         }
 
-        NIceDb::TNiceDb db(txc.DB);
-        if (desiredState == TReplication::EState::Done) {
-            FailHeldTargets(db, ctx);
-        }
-
         if (alter && Replication->GetState() == TReplication::EState::Error) {
             Replication->SetState(TReplication::EState::Ready);
             ResetFailedSchemaBarriers = true;
             if (desiredState == TReplication::EState::Error) {
                 desiredState = TReplication::EState::Ready;
             }
+        }
+
+        NIceDb::TNiceDb db(txc.DB);
+        // After the step out of Error: an error the user has not seen keeps DONE from completing.
+        if (desiredState == TReplication::EState::Done) {
+            FailHeldTargets(db, ctx);
         }
 
         auto issue = Replication->GetIssue();

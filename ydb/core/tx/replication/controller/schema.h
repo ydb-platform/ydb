@@ -36,10 +36,7 @@ struct TControllerSchema: NIceDb::Schema {
 
         struct SourceOffsetMismatch: Column<15, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         // Empty disables recovery. Other values identify the failed secret or a recovery marker.
-        struct AuthenticationRecoverySecretRevision: Column<16, NScheme::NTypeIds::String> {
-            // Preserve the existing tablet schema name across upgrade and rollback.
-            static TString GetColumnName(const TString&) { return "AuthenticationErrorRevision"; }
-        };
+        struct AuthenticationRecoverySecretRevision: Column<16, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<

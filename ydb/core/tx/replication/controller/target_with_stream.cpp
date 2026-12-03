@@ -28,6 +28,7 @@ class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
     void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
         const auto status = ev->Get()->Result.GetStatus();
         YDB_LOG_TRACE("Handle", {"status", status});
+
         if (status == NYdb::EStatus::UNAUTHORIZED || status == NYdb::EStatus::CLIENT_UNAUTHENTICATED) {
             // Classify before logging the response: remote issues can contain credentials.
             const bool remoteStaticLogin = !ConnectionParams.GetEndpoint().empty()
@@ -38,6 +39,7 @@ class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
                 Send(Parent, result.Release());
                 return PassAway();
             }
+
             // IAM initialization may exhaust one retry budget and recover later.
             YDB_LOG_WARN("Source credentials initialization failed during worker registration",
                 {"status", status}, {"outcome", "retry"});

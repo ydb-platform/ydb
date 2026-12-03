@@ -753,8 +753,9 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             }
 
             for (auto it = YdbProxies.begin(); it != YdbProxies.end();) {
-                // Factories and pending/stopping readers are independent users.
-                // Local database-only proxies retain their existing lifetime.
+                // A reader can outlive its worker and release the last external
+                // reference between service events. Only the cache can hand a
+                // remote proxy to a new factory once it owns the sole reference.
                 if (std::holds_alternative<TConnectionParams>(it->first) && it->second.use_count() == 1) {
                     Send(*it->second, new TEvents::TEvPoison());
                     YdbProxies.erase(it++);
@@ -1170,7 +1171,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             {"worker", ev->Sender});
         WorkerActorIdToSession.erase(ev->Sender);
         session->StopWorker(this, ev->Sender, ToReason(ev->Get()->Status), ev->Get()->ErrorDescription, Nothing(),
-            ev->Get()->Status == TEvWorker::TEvGone::EStatus::AUTH_ERROR
+            ev->Get()->Status == TEvWorker::TEvGone::AUTH_ERROR
                 ? NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION
                 : NKikimrReplication::TEvWorkerStatus::ERROR_KIND_UNSPECIFIED);
     }
@@ -1216,10 +1217,10 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
 
     static NKikimrReplication::TEvWorkerStatus::EReason ToReason(TEvWorker::TEvGone::EStatus status) {
         switch (status) {
-        case TEvWorker::TEvGone::EStatus::SCHEME_ERROR:
-        case TEvWorker::TEvGone::EStatus::DATA_ERROR:
-        case TEvWorker::TEvGone::EStatus::DATA_LOSS:
-        case TEvWorker::TEvGone::EStatus::AUTH_ERROR:
+        case TEvWorker::TEvGone::SCHEME_ERROR:
+        case TEvWorker::TEvGone::DATA_ERROR:
+        case TEvWorker::TEvGone::DATA_LOSS:
+        case TEvWorker::TEvGone::AUTH_ERROR:
             return NKikimrReplication::TEvWorkerStatus::REASON_ERROR;
         default:
             return NKikimrReplication::TEvWorkerStatus::REASON_UNSPECIFIED;

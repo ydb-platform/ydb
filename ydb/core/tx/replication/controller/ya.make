@@ -49,6 +49,7 @@ SRCS(
     resource_id_resolver.cpp
     dst_schema_changer.cpp
     secret_resolver.cpp
+    source_stream_probe.cpp
     session_info.cpp
     stream_consumer_remover.cpp
     stream_creator.cpp

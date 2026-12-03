@@ -24,6 +24,8 @@ void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorker
 }
 
 class TController::TTxInit: public TTxBase {
+    bool CanRestoreAuthenticationRevision = false;
+
     template <typename TRowset>
     class TSysParamLoader: public ISysParamLoader {
     public:
@@ -54,6 +56,11 @@ class TController::TTxInit: public TTxBase {
             }
         }
 
+        // A controller without recovery support leaves a gap in the recorded generations.
+        const ui64 generation = Self->Executor()->Generation();
+        CanRestoreAuthenticationRevision = generation > 1
+            && Self->SysParams.GetAuthenticationRecoveryGeneration() == generation - 1;
+        Self->SysParams.SetAuthenticationRecoveryGeneration(generation, db);
         return true;
     }
 
@@ -83,12 +90,9 @@ class TController::TTxInit: public TTxBase {
             }
             replication->SetNextTargetId(nextTid);
             replication->SetDesiredState(desiredState);
-            // An intervening old binary cannot clear the new auth marker. A
-            // generation gap therefore disables automatic recovery, fail closed.
-            const ui64 generation = Self->Executor()->Generation();
             const auto storedRevision = rowset.GetValueOrDefault<Schema::Replications::AuthenticationRecoverySecretRevision>(TString());
             TString authRevision;
-            if (generation > 1 && Self->SysParams.GetAuthenticationRecoveryGeneration() == generation - 1
+            if (CanRestoreAuthenticationRevision
                 && state == TReplication::EState::Error && desiredState == TReplication::EState::Ready)
             {
                 TStringBuf digest;
@@ -440,12 +444,7 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Execute");
-        if (!Load(txc.DB)) {
-            return false;
-        }
-        NIceDb::TNiceDb db(txc.DB);
-        Self->SysParams.SetAuthenticationRecoveryGeneration(Self->Executor()->Generation(), db);
-        return true;
+        return Load(txc.DB);
     }
 
     void Complete(const TActorContext& ctx) override {

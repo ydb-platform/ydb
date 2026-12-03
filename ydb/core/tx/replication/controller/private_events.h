@@ -67,14 +67,8 @@ struct TEvPrivate {
             , Status(status)
         {}
 
-        TString GetIssue() const {
-            return TStringBuilder() << "Source authentication failed during worker registration (" << Status << ")";
-        }
-
-        TString ToString() const override {
-            return TStringBuilder() << ToStringHeader() << " { ReplicationId: " << ReplicationId
-                << " TargetId: " << TargetId << " Status: " << Status << " }";
-        }
+        TString GetIssue() const;
+        TString ToString() const override;
     };
 
     struct TEvDiscoveryTargetsResult: public TEventLocal<TEvDiscoveryTargetsResult, EvDiscoveryTargetsResult> {
@@ -263,8 +257,11 @@ struct TEvPrivate {
         const THashSet<ui64> MissingIndexStreams;
 
         TEvRefreshCredentials(ui64 rid, TString value, TString revision, THashSet<ui64> missingIndexStreams)
-            : ReplicationId(rid), Value(std::move(value)), Revision(std::move(revision))
-            , MissingIndexStreams(std::move(missingIndexStreams)) {}
+            : ReplicationId(rid)
+            , Value(std::move(value))
+            , Revision(std::move(revision))
+            , MissingIndexStreams(std::move(missingIndexStreams))
+        {}
     };
 
     struct TEvResolveResourceIdResult

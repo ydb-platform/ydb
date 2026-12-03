@@ -9,9 +9,13 @@ class TController::TTxRefreshCredentials: public TTxBase {
 
 public:
     TTxRefreshCredentials(TController* self, TEvPrivate::TEvRefreshCredentials::TPtr& ev)
-        : TTxBase("TxRefreshCredentials", self), Event(ev) {}
+        : TTxBase("TxRefreshCredentials", self)
+        , Event(ev)
+    {}
 
-    TTxType GetTxType() const override { return TXTYPE_REFRESH_CREDENTIALS; }
+    TTxType GetTxType() const override {
+        return TXTYPE_REFRESH_CREDENTIALS;
+    }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         const auto& result = *Event->Get();
@@ -22,12 +26,14 @@ public:
         {
             return true;
         }
+
         // The refresh actor verified the required source streams with a fresh
         // provider. Only auth-only Error retains the marker; generic state writes
         // and explicit lifecycle/config changes atomically clear it.
         Replication = replication;
         Replication->ResetCredentials(ctx);
         Replication->UpdateSecret(result.Value, result.Revision, Self->AllocateCredentialInstanceId());
+
         NIceDb::TNiceDb db(txc.DB);
         for (auto* target : Replication->GetTargets()) {
             target->Shutdown(ctx);
@@ -53,6 +59,7 @@ public:
                     NIceDb::TUpdate<Schema::Targets::Issue>(TString()));
             }
         }
+
         Replication->SetState(TReplication::EState::Ready);
         db.Table<Schema::Replications>().Key(result.ReplicationId).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
@@ -65,18 +72,21 @@ public:
         if (!Replication) {
             return;
         }
+
         // No checkpoint, schema barrier or GLOBAL commit state is reset. Stop
         // old credential incarnations before the usual boot queue replaces them.
         for (const auto& [id, worker] : Self->Workers) {
             if (id.ReplicationId() != Replication->GetId()) {
                 continue;
             }
+
             if (worker.HasSession()) {
                 Self->StopQueue.emplace(id, worker.GetSession());
             } else {
                 Self->BootQueue.insert(id);
             }
         }
+
         Replication->Progress(ctx);
         Self->ScheduleProcessQueues();
     }

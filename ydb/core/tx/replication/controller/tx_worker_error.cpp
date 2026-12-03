@@ -111,9 +111,13 @@ public:
             {"tid", WorkerId.TargetId()},
             {"error", Error});
 
-        const TString authRevision = ErrorKind == NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION
-                && replication->CanRecoverAuthenticationError()
-            ? replication->GetSecretRevision() : TString();
+        TString authRevision;
+        if (ErrorKind == NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION
+            && replication->CanRecoverAuthenticationError())
+        {
+            authRevision = replication->GetSecretRevision();
+        }
+
         StopReplicationWorkers = replication->GetConfig().HasTransferSpecific();
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(Error);

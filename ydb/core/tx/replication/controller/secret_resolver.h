@@ -5,7 +5,7 @@
 #include <optional>
 
 namespace NKikimrReplication {
-class TConnectionParams;
+    class TConnectionParams;
 }
 
 namespace NKikimr::NReplication::NController {
@@ -22,16 +22,7 @@ inline constexpr char MissingIndexStreamRecoveryMarker[] = "missing-index-stream
 // Minimum time after the authentication failure before probing this revision.
 std::optional<TDuration> GetSecretRefreshDelay(TStringBuf failed, TStringBuf resolved);
 
-struct TSecretProbeTopic {
-    struct TIndex {
-        ui64 TargetId;
-        TString TablePath;
-        TString Name;
-    };
-
-    TString Path;
-    std::optional<TIndex> SchemaManagedIndex;
-};
+struct TSecretProbeTopic;
 
 IActor* CreateSecretRefresh(const TActorId& parent, ui64 rid, const TPathId& pathId,
     const TString& database, const NKikimrReplication::TConnectionParams& params,

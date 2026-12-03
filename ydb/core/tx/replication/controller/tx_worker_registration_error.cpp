@@ -20,6 +20,7 @@ public:
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
+
         const auto& result = *Ev->Get();
         auto replication = Self->Find(result.ReplicationId);
         if (!replication || replication->GetOperationalState() != TReplication::EState::Ready
@@ -27,6 +28,7 @@ public:
         {
             return true;
         }
+
         auto* target = replication->FindTarget(result.TargetId);
         // Validate in Execute: a newer ALTER/PAUSE/DROP may run while this
         // transaction is queued, replacing the registrar or its desired state.
@@ -60,9 +62,11 @@ public:
         if (FailedReplication) {
             FailedReplication->Progress(ctx);
         }
+
         if (!FailedReplication || !FailedReplication->GetConfig().HasTransferSpecific()) {
             return;
         }
+
         // A restarted controller can adopt old transfer workers while its new
         // registrar authenticates. Stop them only after Error is durable, as
         // for a terminal error reported by a transfer worker.
@@ -70,11 +74,13 @@ public:
             if (id.ReplicationId() != FailedReplication->GetId()) {
                 continue;
             }
+
             Self->BootQueue.erase(id);
             if (worker.HasSession()) {
                 Self->StopQueue.emplace(id, worker.GetSession());
             }
         }
+
         Self->ScheduleProcessQueues();
     }
 };

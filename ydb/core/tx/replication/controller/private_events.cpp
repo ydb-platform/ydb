@@ -4,6 +4,15 @@
 
 namespace NKikimr::NReplication::NController {
 
+TString TEvPrivate::TEvWorkerRegistrationError::GetIssue() const {
+    return TStringBuilder() << "Source authentication failed during worker registration (" << Status << ")";
+}
+
+TString TEvPrivate::TEvWorkerRegistrationError::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " { ReplicationId: " << ReplicationId
+        << " TargetId: " << TargetId << " Status: " << Status << " }";
+}
+
 TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry::TAddEntry(
         TReplication::ETargetKind kind, const TReplication::ITarget::IConfig::TPtr& config)
     : Kind(kind)

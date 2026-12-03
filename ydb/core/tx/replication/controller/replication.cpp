@@ -3,6 +3,7 @@
 #include "replication.h"
 #include "resource_id_resolver.h"
 #include "secret_resolver.h"
+#include "source_stream_probe.h"
 #include "target_discoverer.h"
 #include "target_table.h"
 #include "target_topic.h"

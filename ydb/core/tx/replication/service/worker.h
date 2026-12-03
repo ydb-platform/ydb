@@ -118,7 +118,7 @@ struct TEvWorker {
     };
 
     struct TEvGone: public TEventLocal<TEvGone, EvGone> {
-        enum class EStatus {
+        enum EStatus {
             DONE,
             S3_ERROR,
             SCHEME_ERROR,

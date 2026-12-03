@@ -1,5 +1,6 @@
 #include "controller_impl.h"
 #include "secret_resolver.h"
+#include "source_stream_probe.h"
 #include "target_table.h"
 
 #include <ydb/core/grpc_services/rpc_calls.h>
@@ -510,7 +511,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         NKikimrMiniKQL::TResult result;
         UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, s.ControllerId, Sprintf(R"((
             (let key '('('Id (Uint64 '%lu))))
-            (let data '('('AuthenticationErrorRevision (String 'legacy:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef))))
+            (let data '('('AuthenticationRecoverySecretRevision (String 'legacy:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef))))
             (return (AsList (UpdateRow 'Replications key data)))
         ))", s.Worker.ReplicationId()), result), NKikimrProto::OK);
 
@@ -519,7 +520,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.Status(0, false);
         UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, s.ControllerId, Sprintf(R"((
             (let key '('('Id (Uint64 '%lu))))
-            (return (AsList (SetResult 'Row (SelectRow 'Replications key '('AuthenticationErrorRevision)))))
+            (return (AsList (SetResult 'Row (SelectRow 'Replications key '('AuthenticationRecoverySecretRevision)))))
         ))", s.Worker.ReplicationId()), result), NKikimrProto::OK);
         const auto& row = result.GetValue().GetStruct(0).GetOptional().GetOptional();
         UNIT_ASSERT_VALUES_EQUAL(row.GetStruct(0).GetOptional().GetBytes(), "legacy");

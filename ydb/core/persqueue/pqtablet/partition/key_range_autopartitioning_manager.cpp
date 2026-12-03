@@ -6,7 +6,6 @@
 #include <ydb/core/persqueue/pqtablet/common/logging.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/public/utils.h>
-#include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/library/actors/core/log.h>
 
 #include <library/cpp/time_provider/time_provider.h>
@@ -134,16 +133,19 @@ private:
             LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary no balanced split key among the sampled keys");
             return std::nullopt;
         }
-        const auto cells = splitKey->GetCells();
-        const TDbTupleRef splitKeyTuple(KeyTypes.data(), cells.data(), cells.size());
+        auto boundary = splitKey->GetBuffer();
+        const ui64 splitKeyCells = splitKey->GetCells().size();
+        const ui64 splitKeyBytes = boundary.size();
         if (!splitKey->IsStrictlyInside(Range)) {
             LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split key is not strictly inside the partition range",
-                {"splitKey", DbgPrintTuple(splitKeyTuple, *AppData()->TypeRegistry)});
+                {"splitKeyCells", splitKeyCells},
+                {"splitKeyBytes", splitKeyBytes});
             return std::nullopt;
         }
         LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split at the balanced key",
-            {"splitKey", DbgPrintTuple(splitKeyTuple, *AppData()->TypeRegistry)});
-        return splitKey->GetBuffer();
+            {"splitKeyCells", splitKeyCells},
+            {"splitKeyBytes", splitKeyBytes});
+        return boundary;
     }
 
     void ResetSplitBoundary() {

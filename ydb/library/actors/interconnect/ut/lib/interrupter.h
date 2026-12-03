@@ -153,7 +153,9 @@ private:
     void UpdateRejectingState() {
         if (TDuration::Seconds(std::abs(RejectingStateTimer.Passed())) > CurrentRejectingTimeout) {
             RejectingStateTimer.Reset();
-            CurrentRejectingTimeout = (RandomNumber<ui32>(1) ? RejectingTrafficTimeout + TDuration::Seconds(1.0) : RejectingTrafficTimeout - TDuration::Seconds(0.2));
+            CurrentRejectingTimeout = RandomNumber<bool>()
+                ? RejectingTrafficTimeout + TDuration::Seconds(1)
+                : RejectingTrafficTimeout - TDuration::MilliSeconds(200);
             RejectingTraffic = !RejectingTraffic;
         }
     }

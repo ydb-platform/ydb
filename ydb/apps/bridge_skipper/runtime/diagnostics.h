@@ -14,7 +14,7 @@ namespace NBridgeSkipper {
 // Bounded process-local diagnostics, deliberately outside the per-tick snapshot.
 class TDiagnosticStore {
 public:
-    explicit TDiagnosticStore(TString bootId, TString captureLevel = "info");
+    explicit TDiagnosticStore(TString bootId, TString captureLevel = "info", size_t impactByteLimit = 32 * 1024 * 1024);
 
     void History(TString type, NJson::TJsonValue details, TInstant at);
     void Log(TString level, TString message, TInstant at);
@@ -54,9 +54,12 @@ private:
     struct TOperation {
         NJson::TJsonValue Details;
         std::optional<TImpactUses::iterator> Impact;
+        bool ImpactOmitted = false;
         bool Completed = false;
     };
     void ReleaseImpact(TOperation& operation);
+    const size_t ImpactByteLimit;
+    size_t ImpactBytes = 0;
     TImpactUses ImpactUses;
     std::map<TString, TOperation> Operations;
     std::deque<TString> Completed;

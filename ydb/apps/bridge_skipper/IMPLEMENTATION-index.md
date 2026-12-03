@@ -121,9 +121,9 @@ callbacks never access an actor object.
    Launch authorization expires at the earliest send-time-plus-TTL of the
    admitted view, health and connectivity observations. The actor checks this
    bound after persistence; the SDK adapter checks it again after token reload,
-   immediately before entering the SDK. Local expiry keeps the pending overlay
+   immediately before entering the SDK. Expiry of pile evidence keeps the pending overlay
    and publishes `EVIDENCE_EXPIRED` without an invocation, completion, occupied
-   update slot or `mutation_sent` log. Fresh evidence may authorize it again.
+   update slot or `mutation_sent` log. A database-only expiry before the first Manual handoff clears the newly prepared record. Fresh evidence may authorize another attempt.
 5. **Classification.** `ClassifySelfCheck` pins exact message texts and
    distinguishes BSC from fallback mode. In fallback mode a RED STORAGE_GROUP part
    is fallback RED only with complete, unambiguous VDISK reasons, at least one
@@ -299,7 +299,7 @@ failover supersets, preventing a later rejection from erasing potentially live
 work. Old replies only update their own diagnostic attempt.
 
 Diagnostic stores stay outside the per-tick snapshot: 1000 history rows, 5000
-log rows, 1000 completed attempts plus endpoint-bounded in-flight attempts.
+log rows, 1000 completed attempts plus endpoint-bounded in-flight attempts. Identical database impact reports share storage within a 32 MiB budget. Each operation retains its summary when the details do not fit.
 Cursors report restart/eviction gaps; capacity never blocks commands. JSON and
 server-rendered HTML share one presentation projection; last observed roles and
 unresolved incidents survive evidence expiry. No request overlay becomes an

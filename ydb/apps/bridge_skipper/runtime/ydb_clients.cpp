@@ -195,12 +195,12 @@ public:
             return;
         }
         const auto timeout = Timing.ReadTimeout;
-        if (method == EYdbMethod::DatabaseStorage || method == EYdbMethod::DatabaseRecheck) {
+        if (WireMethod(method) == EYdbMethod::DatabaseStorage) {
             Launch(std::move(base), std::move(completed), [client, timeout] {
                 return client->Bridge.ListDatabaseSynchronization(NYdb::NBridge::TListDatabaseSynchronizationSettings()
                     .OperationTimeout(timeout).ClientTimeout(timeout + DatabaseRpcDeadlineSlack));
             }, DecodeDatabaseStorage);
-        } else if (method == EYdbMethod::DatabaseList) {
+        } else if (WireMethod(method) == EYdbMethod::DatabaseList) {
             Launch(std::move(base), std::move(completed), [client, timeout] {
                 return client->Cms.ListDatabases(NYdb::NCms::TListDatabasesSettings()
                     .OperationTimeout(timeout).ClientTimeout(timeout + DatabaseRpcDeadlineSlack));
@@ -648,15 +648,23 @@ TInventoryResult DecodeInventoryResult(const NYdb::NDiscovery::TListEndpointsRes
     return decoded;
 }
 
-TString ToString(EYdbMethod method) {
+EYdbMethod WireMethod(EYdbMethod method) {
     switch (method) {
+        case EYdbMethod::DatabaseRecheck: return EYdbMethod::DatabaseStorage;
+        case EYdbMethod::DatabaseListRecheck: return EYdbMethod::DatabaseList;
+        case EYdbMethod::DatabaseOwnerRecheck: return EYdbMethod::DatabaseOwner;
+        default: return method;
+    }
+}
+
+TString ToString(EYdbMethod method) {
+    switch (WireMethod(method)) {
         case EYdbMethod::PlainState:
             return "get_cluster_state";
         case EYdbMethod::ConnectivityState:
             return "get_cluster_state_connectivity";
         case EYdbMethod::SelfCheck:
             return "self_check";
-        case EYdbMethod::DatabaseRecheck:
         case EYdbMethod::DatabaseStorage:
             return "list_database_synchronization";
         case EYdbMethod::DatabaseList:
@@ -667,8 +675,9 @@ TString ToString(EYdbMethod method) {
             return "endpoint_inventory";
         case EYdbMethod::Update:
             return "update_cluster_state";
+        default:
+            return "OTHER";
     }
-    return "OTHER";
 }
 
 TString SdkStatusName(NYdb::EStatus status) {

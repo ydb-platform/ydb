@@ -114,9 +114,12 @@ std::map<TString, TDatabaseStatus::TEntry> TDatabaseStatus::DatabaseEntries(
     if (catalog) {
         for (const auto& [path, owner] : *catalog) {
             auto& entry = entries[path];
+            if (!owner.Path || now >= owner.ValidUntil) {
+                entry.Incomplete = true;
+                continue;
+            }
             entry.Owner = &owner;
-            entry.Incomplete = now >= owner.ValidUntil;
-            if (owner.Path && Storage) {
+            if (Storage) {
                 const auto it = Storage->Owners.find(*owner.Path);
                 if (it != Storage->Owners.end()) {
                     entry.Owners.emplace(it->first, &it->second);
@@ -142,7 +145,7 @@ NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonot
     for (const auto& [path, entry] : DatabaseEntries(Catalog ? &Catalog->Owners : nullptr, now)) {
         TJsonValue database(JSON_MAP);
         database["path"] = path;
-        if (entry.Owner && entry.Owner->Path) {
+        if (entry.Owner) {
             database["storage_owner"] = *entry.Owner->Path;
         }
         database["copies"] = TJsonValue(JSON_ARRAY);
@@ -207,7 +210,7 @@ TDatabaseImpact TDatabaseStatus::Assess(const TDatabaseCatalog& owners, const TC
         }
     }
     for (const auto& [path, entry] : DatabaseEntries(&owners, now)) {
-        if (entry.Owner && entry.Owner->Path && now < entry.Owner->ValidUntil) {
+        if (entry.Owner) {
             impact.ValidUntil = std::min(impact.ValidUntil, entry.Owner->ValidUntil);
         }
         auto warn = [&](TString message) { impact.Warnings[path].insert(std::move(message)); };
@@ -226,6 +229,9 @@ TDatabaseImpact TDatabaseStatus::Assess(const TDatabaseCatalog& owners, const TC
                         warn(owner + " has ordinary storage on the pile being taken out of service (" + *pile + ")");
                     } else if (primaryChanges) {
                         warn(owner + " has ordinary storage on pile [" + *pile + "]; availability after promotion is unverified");
+                    } else if (!removed.empty()) {
+                        // BSC may omit ordinary groups that are still draining on another pile.
+                        warn(owner + " has ordinary storage; placement on a pile being taken out of service cannot be ruled out");
                     }
                 } else if (copy.Mode != EStorageMode::Bridged) {
                     warn(owner + " has unknown storage mode");

@@ -239,7 +239,7 @@ plans and updates are native JSON objects and an absent plan is JSON null.
 | `mutation_sent` | `invocation_id`, `expected_generation`, `endpoint`, `update` |
 | `mutation_outcome` | Info on success, Error otherwise. `invocation_id`, `expected_generation`, `endpoint`, exact `status`, `outcome`, redacted `issues` |
 | `pending_mutation` | `action` (set/cleared), `expected_generation`, `update` |
-| `database_availability_risk` | Warn on dispatch with incomplete coverage or affected databases. Includes `invocation_id`, `origin`, `affected_databases` and `coverage_issue`. History links to the operation containing the full list. |
+| `database_availability_risk` | Warn on dispatch with incomplete coverage or affected databases. Includes `invocation_id`, `origin`, `affected_databases` and `coverage_issue`. Take the `operation_id` from the history entry and read `database_impact` at `GET /api/operations/{id}`. If the 32 MiB budget for retained reports was full or the report exceeded it, the operation returns `database_impact_omitted: true` and retains the affected count and coverage summary. |
 | `rpc_result` | Debug only: `category=sdk`, `method`, `endpoint`, `sequence`, exact `status`, redacted `issues` |
 | `state_write_failed`, `mutation_rejected` | Errors with `category` `state_write` and `sdk` |
 | `runtime_failed` | Error with `category` `startup`, `listen` (HTTP bind failure, before any YDB call) or `runtime` |

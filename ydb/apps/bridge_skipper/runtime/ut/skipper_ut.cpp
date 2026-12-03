@@ -113,6 +113,9 @@ public:
     std::set<TString> FailedOwnerEndpoints;
     NYdb::EStatus StorageStatus = NYdb::EStatus::SUCCESS;
     bool FailList = false;
+    std::set<TString> FailedListEndpoints;
+    std::vector<TString> ListEndpoints;
+    std::function<void()> OnOwnerRecheck;
     std::vector<TString> OwnerEndpoints;
     bool HoldRecheck = false;
     std::function<void(TDatabaseResult)> RecheckReply;
@@ -135,15 +138,16 @@ public:
         }
         if (DatabaseStorage) {
             SetSdkStatus(result.Rpc, NYdb::EStatus::SUCCESS);
-            if (method == EYdbMethod::DatabaseStorage || method == EYdbMethod::DatabaseRecheck) {
+            if (WireMethod(method) == EYdbMethod::DatabaseStorage) {
                 if (StorageStatus != NYdb::EStatus::SUCCESS) {
                     SetSdkStatus(result.Rpc, StorageStatus);
                 } else {
                     result.Storage = std::make_shared<TDatabaseStorage>(*DatabaseStorage);
                     result.Storage->SentAt = Now();
                 }
-            } else if (method == EYdbMethod::DatabaseList) {
-                if (FailList) {
+            } else if (WireMethod(method) == EYdbMethod::DatabaseList) {
+                ListEndpoints.push_back(result.Rpc.Request.Endpoint);
+                if (FailList || FailedListEndpoints.contains(result.Rpc.Request.Endpoint)) {
                     SetSdkStatus(result.Rpc, NYdb::EStatus::UNAVAILABLE);
                 } else {
                     result.Paths = DatabasePaths;
@@ -154,6 +158,9 @@ public:
                 const auto shared = SharedOwners.find(result.Database);
                 result.Owner = shared == SharedOwners.end() ? result.Database : shared->second;
             }
+        }
+        if (OnOwnerRecheck && method == EYdbMethod::DatabaseOwnerRecheck) {
+            OnOwnerRecheck();
         }
         if (HoldOwner && method == EYdbMethod::DatabaseOwner) {
             ReleaseOwner = [result = std::move(result), completed = std::move(completed)]() mutable {
@@ -784,7 +791,11 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
             return status.Assess({}, view, {7, std::move(update), "endpoint"}, kind, now, TDuration::Seconds(8));
         };
         UNIT_ASSERT(impact(EOperationKind::Switchover, {{"b", EPileState::Promoted}}).Warnings.contains("/Root/x"));
+        // The wire report lists A even if a second ordinary group on B is still draining.
+        UNIT_ASSERT(impact(EOperationKind::TakeOffline, {{"b", EPileState::Suspended}}).Warnings.contains("/Root/x"));
+        storage->Owners["/Root/x"][TString("a")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
         UNIT_ASSERT(!impact(EOperationKind::TakeOffline, {{"b", EPileState::Suspended}}).RequiresAcknowledgement());
+        storage->Owners["/Root/x"][TString("a")] = {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired};
         const TExactUpdate failover{{"a", EPileState::Disconnected}, {"b", EPileState::Primary}};
         UNIT_ASSERT(impact(EOperationKind::Failover, failover).Warnings.contains("/Root/x"));
         storage->Owners["/Root/x"] = {{TString("b"), {EStorageMode::Bridged, ESynchronizationStatus::Syncing}}};
@@ -797,10 +808,14 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         storage->Owners["/Root/x"] = {{TString("a"), {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired}}};
         view.Piles["b"] = EPileState::Promoted;
         UNIT_ASSERT(!impact(EOperationKind::TakeOffline, {}).RequiresAcknowledgement());
-        UNIT_ASSERT(impact(EOperationKind::Failover, {{"b", EPileState::Disconnected}}).Warnings.contains("/Root/x"));
+        storage->Owners["/Root/bridged"][TString("a")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        const auto demotion = impact(EOperationKind::Failover, {{"b", EPileState::Disconnected}});
+        UNIT_ASSERT(!demotion.Warnings.contains("/Root/bridged"));
+        UNIT_ASSERT(demotion.Warnings.at("/Root/x").contains("/Root/x has ordinary storage on pile [a]; availability after promotion is unverified"));
         // Promoting the already effective primary still changes its stored role.
         storage->Owners["/Root/x"] = {{TString("b"), {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired}}};
-        UNIT_ASSERT(impact(EOperationKind::Failover, failover).Warnings.contains("/Root/x"));
+        const auto promotion = impact(EOperationKind::Failover, failover);
+        UNIT_ASSERT(promotion.Warnings.at("/Root/x").contains("/Root/x has ordinary storage on pile [b]; availability after promotion is unverified"));
         // Every independent coverage gap is part of the impact.
         status.Catalog.reset();
         status.CatalogError = "list_databases UNAVAILABLE";
@@ -1773,6 +1788,84 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_STRING_CONTAINS(warning["reasons"][0].GetString(), "/Root/shared has ordinary storage");
     }
 
+    Y_UNIT_TEST(ExecuteRechecksNewAndRecreatedServerlessDatabases) {
+        for (const bool recreate : {false, true}) {
+            THarness f(EMode::Manual);
+            f.Failed = {"a"};
+            auto& storage = f.Clients->DatabaseStorage.emplace();
+            storage.Generation = f.Generation;
+            storage.Owners["/Root/ordinary"][TString("a")] = {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired};
+            storage.Owners["/Root/bridged"][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+            if (recreate) {
+                f.Clients->DatabasePaths = {"/Root/tenant"};
+                f.Clients->SharedOwners["/Root/tenant"] = "/Root/bridged";
+            }
+            f.Run(22);
+            const auto review = f.Review();
+            UNIT_ASSERT_VALUES_EQUAL(review.Body["database_impact"]["warnings"].GetArray().size(), 1);
+            f.Clients->DatabasePaths = {"/Root/tenant"};
+            f.Clients->SharedOwners["/Root/tenant"] = "/Root/ordinary";
+            const auto result = f.Execute(review.Body["plan_id"].GetString(), "changed");
+            UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+            UNIT_ASSERT(f.Clients->Updates.empty());
+            const auto updated = f.Review();
+            UNIT_ASSERT_VALUES_EQUAL(updated.Body["database_impact"]["warnings"][1]["path"].GetString(), "/Root/tenant");
+            UNIT_ASSERT_VALUES_EQUAL(f.Execute(updated.Body["plan_id"].GetString(), "reviewed").Status, 202);
+        }
+    }
+
+    Y_UNIT_TEST(ManualOwnerSweepBudgetCanBeReviewedAndAcknowledged) {
+        THarness f(EMode::Manual);
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        for (const char* path : {"/Root/one", "/Root/two"}) {
+            f.Clients->DatabasePaths.emplace_back(path);
+            storage.Owners[path][TString("a")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        }
+        f.Run(22);
+        size_t lookups = 0;
+        f.Clients->OnOwnerRecheck = [&] {
+            ++lookups;
+            f.Runtime.AdvanceCurrentTime(TDuration::Seconds(2));
+        };
+        const auto first = f.Review();
+        UNIT_ASSERT(!first.Body["database_impact"]["requires_acknowledgement"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(first.Body["plan_id"].GetString(), "budget").Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        UNIT_ASSERT_VALUES_EQUAL(lookups, 1u);
+        const auto updated = f.Review();
+        UNIT_ASSERT_STRING_CONTAINS(updated.Body["database_impact"]["coverage_kind"].GetString(), "CMS_OWNERS_UNVERIFIED");
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(updated.Body["plan_id"].GetString(), "accepted").Status, 202);
+    }
+
+    Y_UNIT_TEST(DirectoryRefreshKeepsUsingTheEndpointWithCms) {
+        THarness f(EMode::Observe, {}, 3, FastRounds, 3);
+        f.Failed.clear();
+        f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+        f.Clients->FailedListEndpoints = {A, A2, A3};
+        f.Run(180);
+        const auto& endpoints = f.Clients->ListEndpoints;
+        const auto working = std::find(endpoints.begin(), endpoints.end(), B);
+        UNIT_ASSERT(working != endpoints.end());
+        UNIT_ASSERT_GE(std::distance(working, endpoints.end()), 4);
+        UNIT_ASSERT(std::all_of(working, endpoints.end(), [](const auto& uri) { return uri == B; }));
+        UNIT_ASSERT(f.Store->Read()->Databases.CatalogError.empty());
+    }
+
+    Y_UNIT_TEST(FailedCmsRecheckRequiresReviewOfIncompleteCoverage) {
+        THarness f(EMode::Manual);
+        f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+        f.Run(22);
+        const auto review = f.Review();
+        UNIT_ASSERT(!review.Body["database_impact"]["requires_acknowledgement"].GetBoolean());
+        f.Clients->FailList = true;
+        const auto result = f.Execute(review.Body["plan_id"].GetString(), "unverified");
+        UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        const auto updated = f.Review();
+        UNIT_ASSERT_STRING_CONTAINS(updated.Body["database_impact"]["coverage_kind"].GetString(), "CMS_DIRECTORY_UNVERIFIED");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(updated.Body["plan_id"].GetString(), "accepted", true).Status, 202);
+    }
+
     Y_UNIT_TEST(DatabaseImpactExpiresWithTheLiveOwnerObservation) {
         const auto now = TMonotonic::Seconds(10);
         const auto ttl = TDuration::Minutes(1);
@@ -1789,9 +1882,57 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         const auto assessment = status.Assess(owners, {}, {}, EOperationKind::Failover, now, ttl);
         UNIT_ASSERT(assessment.ValidUntil == owner.ValidUntil);
         UNIT_ASSERT(status.NextExpiry(now, ttl) == now + TDuration::Seconds(2));
+        auto storage = std::make_shared<TDatabaseStorage>();
+        storage->Owners["/Root/shared"][TString("a")] = {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired};
+        status.Storage = storage;
+        const auto report = status.ToJson(0, now + TDuration::Seconds(2), ttl);
+        const auto& expired = report["databases"][0];
+        UNIT_ASSERT_VALUES_EQUAL(expired["path"].GetString(), "/Root/serverless");
+        UNIT_ASSERT(expired["incomplete"].GetBoolean());
+        UNIT_ASSERT(!expired.Has("storage_owner"));
+        UNIT_ASSERT(expired["copies"].GetArray().empty());
     }
 
-    Y_UNIT_TEST(ManualDatabaseOwnerExpiresWhilePersistingPending) {
+    Y_UNIT_TEST(ManualDatabaseExpiryReleasesAnUnsentLifecyclePlan) {
+        for (const bool duringWrite : {false, true}) {
+            THarness f(EMode::Manual);
+            f.Failed.clear();
+            auto& storage = f.Clients->DatabaseStorage.emplace();
+            storage.Generation = f.Generation;
+            storage.Owners["/Root/db"][TString("a")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+            f.Clients->DatabasePaths = {"/Root/db"};
+            f.Run(22);
+            const auto expires = f.Store->Read()->Databases.Catalog->Owners.at("/Root/db").ValidUntil;
+            f.Clients->FailOwner = true;
+            const auto first = f.Review(EOperationKind::TakeOffline, TString("b"));
+            UNIT_ASSERT_VALUES_EQUAL(f.Execute(first.Body["plan_id"].GetString(), "unverified").Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+            while (f.Clients->Now() + TDuration::Seconds(1) < expires) {
+                f.Step();
+            }
+            f.Runtime.AdvanceCurrentTime(expires - f.Clients->Now() - TDuration::MilliSeconds(1));
+            const auto review = f.Review(EOperationKind::TakeOffline, TString("b"));
+            UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+            const auto expire = [&] { f.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(1)); };
+            if (duringWrite) {
+                f.AfterWrite = [&](const TPersistentState& state) {
+                    if (state.PendingMutation) {
+                        expire();
+                    }
+                };
+            } else {
+                f.Clients->PrepareUpdate = expire;
+            }
+            const auto result = f.Execute(review.Body["plan_id"].GetString(), "expires");
+            UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "EVIDENCE_EXPIRED");
+            UNIT_ASSERT(f.Clients->Updates.empty());
+            UNIT_ASSERT(!f.File->GetState().PendingMutation);
+            f.Step(); // Obtain the current snapshot revision before changing mode.
+            const auto mode = f.Mode(EMode::Auto);
+            UNIT_ASSERT_VALUES_EQUAL_C(mode.Status, 200, mode.Body["error"].GetString());
+        }
+    }
+
+    Y_UNIT_TEST(DirectoryGrowthDoesNotExtendPreviousOwnerObservations) {
         THarness f(EMode::Manual);
         auto& storage = f.Clients->DatabaseStorage.emplace();
         storage.Generation = f.Generation;
@@ -1804,17 +1945,6 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
             f.Step();
         }
         f.Runtime.AdvanceCurrentTime(expires - f.Clients->Now() - TDuration::MilliSeconds(1));
-        const auto review = f.Review();
-        UNIT_ASSERT(!review.Body["database_impact"]["requires_acknowledgement"].GetBoolean());
-        f.AfterWrite = [&](const TPersistentState& state) {
-            if (state.PendingMutation) {
-                f.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(1));
-            }
-        };
-        const auto result = f.Execute(review.Body["plan_id"].GetString(), "expires", false);
-        UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "EVIDENCE_EXPIRED");
-        UNIT_ASSERT(f.Clients->Updates.empty());
-
         // Growing the directory changes the budget for new reads only. An
         // old observation cannot become fresh again without a new owner reply.
         for (size_t i = 0; i < 10; ++i) {

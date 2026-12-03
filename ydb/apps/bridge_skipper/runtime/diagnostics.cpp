@@ -169,9 +169,10 @@ TAutoPtr<TLogBackend> CreateCaptureBackend(
     return new TCaptureBackend(std::move(store), std::move(tokens), std::move(output));
 }
 
-TDiagnosticStore::TDiagnosticStore(TString bootId, TString captureLevel)
+TDiagnosticStore::TDiagnosticStore(TString bootId, TString captureLevel, size_t impactByteLimit)
     : BootId(std::move(bootId))
-    , Level(std::move(captureLevel)) {
+    , Level(std::move(captureLevel))
+    , ImpactByteLimit(impactByteLimit) {
 }
 
 void TDiagnosticStore::History(TString type, NJson::TJsonValue details, TInstant at) {
@@ -212,6 +213,7 @@ void TDiagnosticStore::ReleaseImpact(TOperation& operation) {
     if (operation.Impact) {
         const auto it = *operation.Impact;
         if (--it->second == 0) {
+            ImpactBytes -= it->first.size();
             ImpactUses.erase(it);
         }
         operation.Impact.reset();
@@ -226,9 +228,16 @@ void TDiagnosticStore::Operation(TString id, NJson::TJsonValue value, bool inFli
     operation.Details = std::move(value);
     if (impact) {
         ReleaseImpact(operation);
-        auto it = ImpactUses.try_emplace(std::move(serialized), 0).first;
-        ++it->second;
-        operation.Impact = it;
+        auto it = ImpactUses.find(serialized);
+        if (it == ImpactUses.end() && serialized.size() <= ImpactByteLimit - ImpactBytes) {
+            it = ImpactUses.try_emplace(std::move(serialized), 0).first;
+            ImpactBytes += it->first.size();
+        }
+        operation.ImpactOmitted = it == ImpactUses.end();
+        if (!operation.ImpactOmitted) {
+            ++it->second;
+            operation.Impact = it;
+        }
     }
     if (!inFlight && !operation.Completed) {
         operation.Completed = true;
@@ -329,6 +338,9 @@ std::optional<NJson::TJsonValue> TDiagnosticStore::ReadOperation(const TString& 
             return {};
         }
         details = it->second.Details;
+        if (it->second.ImpactOmitted) {
+            details["database_impact_omitted"] = true;
+        }
         if (includeImpact && it->second.Impact) {
             report = (*it->second.Impact)->first;
         }

@@ -961,16 +961,19 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
             UNIT_ASSERT(!request.has_database_path() && !request.has_pile_name());
             UNIT_ASSERT(!request.has_storage_mode() && !request.only_incomplete());
         }
-        const auto list = read(EYdbMethod::DatabaseList);
-        UNIT_ASSERT_VALUES_EQUAL(list.Paths.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(list.Paths.front(), "/Root/tenant");
-        UNIT_ASSERT_VALUES_EQUAL(service.ReadCapture().DatabaseList.operation_params().operation_timeout().seconds(), 3);
-
-        const auto owner = read(EYdbMethod::DatabaseOwner, "/Root/tenant");
-        UNIT_ASSERT_VALUES_EQUAL(owner.Owner, "/Root/shared");
-        const auto request = service.ReadCapture().DatabaseOwner;
-        UNIT_ASSERT_VALUES_EQUAL(request.path(), "/Root/tenant");
-        UNIT_ASSERT_VALUES_EQUAL(request.operation_params().operation_timeout().seconds(), 3);
+        for (const auto method : {EYdbMethod::DatabaseList, EYdbMethod::DatabaseListRecheck}) {
+            const auto list = read(method);
+            UNIT_ASSERT_VALUES_EQUAL(list.Paths.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(list.Paths.front(), "/Root/tenant");
+            UNIT_ASSERT_VALUES_EQUAL(service.ReadCapture().DatabaseList.operation_params().operation_timeout().seconds(), 3);
+        }
+        for (const auto method : {EYdbMethod::DatabaseOwner, EYdbMethod::DatabaseOwnerRecheck}) {
+            const auto owner = read(method, "/Root/tenant");
+            UNIT_ASSERT_VALUES_EQUAL(owner.Owner, "/Root/shared");
+            const auto request = service.ReadCapture().DatabaseOwner;
+            UNIT_ASSERT_VALUES_EQUAL(request.path(), "/Root/tenant");
+            UNIT_ASSERT_VALUES_EQUAL(request.operation_params().operation_timeout().seconds(), 3);
+        }
         clients->Stop();
     }
 

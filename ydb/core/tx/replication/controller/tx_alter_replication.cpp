@@ -232,7 +232,11 @@ class TController::TTxAlterReplication: public TTxBase {
         const auto rid = Replication->GetId();
         for (auto* target : Replication->GetTargets()) {
             auto error = Replication->ReleaseHeldTarget(target->GetId());
-            if (!error || target->GetDstState() == TReplication::EDstState::Removing) {
+            if (!error) {
+                continue;
+            }
+            db.Table<Schema::Targets>().Key(rid, target->GetId()).UpdateToNull<Schema::Targets::HeldError>();
+            if (target->GetDstState() == TReplication::EDstState::Removing) {
                 continue;
             }
             target->SetDstState(TReplication::EDstState::Error);

@@ -213,6 +213,9 @@ class TController::TTxInit: public TTxBase {
             if (workerSetComplete) {
                 Self->CompleteWorkerSets.insert({rid, tid});
             }
+            if (rowset.HaveValue<Schema::Targets::HeldError>()) {
+                replication->HoldTarget(tid, rowset.GetValue<Schema::Targets::HeldError>());
+            }
             const auto barrierPhase = rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierPhase>(0);
             if (barrierPhase) {
                 auto& barrier = Self->SchemaBarriers[{rid, tid}];

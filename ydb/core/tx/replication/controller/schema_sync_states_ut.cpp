@@ -278,6 +278,22 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         WaitTargetError(env);
     }
 
+    // A hold survives a restart that comes before DONE; PAUSE keeps rounds from deciding it meanwhile.
+    Y_UNIT_TEST(DoneFailsHeldTargetAcrossReboot) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "target");
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
+        env.WaitRound();
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
+        env.WaitFor([&] { return MissingCount(env) == 1; }, "worker error held and one round without t");
+        SetState(env, "STATE = 'PAUSED'");
+        env.RebootController();
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        WaitTargetError(env);
+    }
+
     // A worker error while DONE waits for another table's barrier is not overwritten when the barrier completes.
     Y_UNIT_TEST(DeferredDoneKeepsWorkerError) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(),

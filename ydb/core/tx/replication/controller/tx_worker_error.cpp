@@ -101,7 +101,12 @@ public:
                 {"tid", WorkerId.TargetId()},
                 {"srcPath", object->SrcPath},
                 {"error", Error});
-            replication->HoldTarget(target->GetId(), Error);
+            if (!replication->IsTargetHeld(target->GetId())) {
+                replication->HoldTarget(target->GetId(), Error);
+                NIceDb::TNiceDb db(txc.DB);
+                db.Table<Schema::Targets>().Key(WorkerId.ReplicationId(), WorkerId.TargetId())
+                    .Update<Schema::Targets::HeldError>(Error);
+            }
             replication->RequestSchemaRound();
             HoldWorker = true;
             return true;

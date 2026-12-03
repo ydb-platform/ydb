@@ -257,6 +257,26 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT(env.Consumers(SrcTopic).empty());
     }
 
+    Y_UNIT_TEST(DescribeShowsTopicKind) {
+        TTopicSyncEnv env;
+        env.WaitInitialRound();
+        UNIT_ASSERT(env.Describe().GetSchemaSync().GetFollowTopics());
+        env.CreateTopic(env.Destination, DstTopic);
+
+        env.CreateTopic(env.Source, SrcTopic);
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetSchemaSync().ObjectsSize() == 1
+                && desc.GetSchemaSync().GetObjects(0).GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED;
+        }, "blocked topic object");
+        const auto& object = desc.GetSchemaSync().GetObjects(0);
+        UNIT_ASSERT_VALUES_EQUAL(object.GetSrcPath(), SrcTopic);
+        UNIT_ASSERT_EQUAL_C(object.GetKind(), NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC, desc.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(object.GetIssue(), "not created by this replication");
+        UNIT_ASSERT(desc.GetSchemaSync().GetFollowTopics());
+    }
+
     Y_UNIT_TEST(TableAndTopicBothActiveWithKnownLag) {
         TTopicSyncEnv env({
             "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));",

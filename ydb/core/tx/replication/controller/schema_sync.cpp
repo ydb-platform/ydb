@@ -21,6 +21,17 @@ TSchemaObject* FindObject(TMap<ui64, TSchemaObject>& objects, TPred&& pred) {
     return nullptr;
 }
 
+NKikimrReplication::TSchemaSyncState::EObjectKind SerializeKind(TReplication::ETargetKind kind) {
+    switch (kind) {
+    case TReplication::ETargetKind::Table:
+        return NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE;
+    case TReplication::ETargetKind::Topic:
+        return NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC;
+    default:
+        return NKikimrReplication::TSchemaSyncState::OBJECT_KIND_UNSPECIFIED;
+    }
+}
+
 void SetTimestamp(google::protobuf::Timestamp& out, TInstant value) {
     out.set_seconds(value.Seconds());
     out.set_nanos(value.MicroSecondsOfSecond() * 1000);
@@ -54,7 +65,8 @@ void TSchemaSyncState::SetNotReplicatedIndexes(const TString& table, const std::
     }
 }
 
-void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) const {
+void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out, bool followTopics) const {
+    out.SetFollowTopics(followTopics);
     out.SetInitialRoundDone(InitialRoundDone);
     if (LastRoundTime) {
         SetTimestamp(*out.MutableLastRoundTime(), LastRoundTime);
@@ -77,6 +89,7 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
         item.SetSrcPath(object.SrcPath);
         item.SetDstPath(object.DstPath);
         item.SetState(static_cast<NKikimrReplication::TSchemaSyncState::EObjectState>(object.State));
+        item.SetKind(SerializeKind(object.Kind));
         if (object.TargetId) {
             item.SetTargetId(object.TargetId);
         }

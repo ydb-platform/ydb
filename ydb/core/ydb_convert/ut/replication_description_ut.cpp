@@ -67,7 +67,9 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         UNIT_ASSERT(out.has_schema_sync());
         UNIT_ASSERT(!out.schema_sync().has_last_round_time());
         UNIT_ASSERT_VALUES_EQUAL(out.schema_sync().round_issues_size(), 0);
+        UNIT_ASSERT(!out.schema_sync().follow_topics());
 
+        state.SetFollowTopics(true);
         state.SetInitialRoundDone(true);
         state.MutableLastRoundTime()->set_seconds(100);
         state.MutableLastWalkTime()->set_seconds(50);
@@ -80,29 +82,39 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         blocked.SetState(NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED);
         blocked.SetTargetId(7);
         blocked.SetIssue("occupied");
+        blocked.SetKind(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC);
         auto& dropping = *state.AddObjects();
         dropping.SetSrcPath("/src/b");
         dropping.SetDstPath("/dst/b");
         dropping.SetState(NKikimrReplication::TSchemaSyncState::OBJECT_STATE_DROPPING);
+        dropping.SetKind(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE);
+        auto& legacy = *state.AddObjects();
+        legacy.SetSrcPath("/src/c");
+        legacy.SetState(NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING);
         state.AddNotReplicated("/src/a/by_vector");
 
         out.Clear();
         FillReplicationDescription(out, controller);
         const auto& sync = out.schema_sync();
         UNIT_ASSERT(sync.initial_round_done());
+        UNIT_ASSERT(sync.follow_topics());
         UNIT_ASSERT_VALUES_EQUAL(sync.last_round_time().seconds(), 100);
         UNIT_ASSERT_VALUES_EQUAL(sync.last_walk_time().seconds(), 50);
         UNIT_ASSERT_VALUES_EQUAL(sync.round_issues_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sync.round_issues(0).message(), "listing failed");
         UNIT_ASSERT_VALUES_EQUAL(sync.object_count(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(sync.objects_size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sync.objects_size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(sync.objects(0).source_path(), "/src/a");
         UNIT_ASSERT_VALUES_EQUAL(sync.objects(0).destination_path(), "/dst/a");
         UNIT_ASSERT_EQUAL(sync.objects(0).state(), TObject::STATE_BLOCKED);
         UNIT_ASSERT_VALUES_EQUAL(sync.objects(0).issues_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sync.objects(0).issues(0).message(), "occupied");
+        UNIT_ASSERT_EQUAL(sync.objects(0).kind(), TObject::KIND_TOPIC);
         UNIT_ASSERT_EQUAL(sync.objects(1).state(), TObject::STATE_DROPPING);
         UNIT_ASSERT_VALUES_EQUAL(sync.objects(1).issues_size(), 0);
+        UNIT_ASSERT_EQUAL(sync.objects(1).kind(), TObject::KIND_TABLE);
+        UNIT_ASSERT_EQUAL(sync.objects(2).state(), TObject::STATE_PENDING);
+        UNIT_ASSERT_EQUAL(sync.objects(2).kind(), TObject::KIND_UNSPECIFIED);
         UNIT_ASSERT_VALUES_EQUAL(sync.not_replicated_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sync.not_replicated(0), "/src/a/by_vector");
     }

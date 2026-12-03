@@ -215,6 +215,17 @@ void ConvertSchemaSync(
             item.set_state(TObject::STATE_UNSPECIFIED);
             break;
         }
+        switch (object.GetKind()) {
+        case NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE:
+            item.set_kind(TObject::KIND_TABLE);
+            break;
+        case NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC:
+            item.set_kind(TObject::KIND_TOPIC);
+            break;
+        default:
+            item.set_kind(TObject::KIND_UNSPECIFIED);
+            break;
+        }
         if (object.GetIssue()) {
             AddIssue(object.GetIssue(), *item.mutable_issues());
         }
@@ -222,6 +233,7 @@ void ConvertSchemaSync(
     for (const auto& path : from.GetNotReplicated()) {
         to.add_not_replicated(path);
     }
+    to.set_follow_topics(from.GetFollowTopics());
 }
 
 template <NKikimrReplication::TReplicationConfig::TargetCase CorrectTargetCase>

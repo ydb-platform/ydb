@@ -136,7 +136,8 @@ Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
         {
             auto lifetime = std::shared_ptr<void>(nullptr, [destroyed](void*) mutable { destroyed.TrySetValue(); });
             TProducerSettings settings;
-            settings.Path("topic").ProducerIdPrefix("describe-error").Codec(ECodec::RAW);
+            settings.Path("topic").Codec(ECodec::RAW);
+            settings.ProducerIdPrefix("describe-error");
             settings.RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
             settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
             settings.EventHandlers_.SessionClosedHandler(

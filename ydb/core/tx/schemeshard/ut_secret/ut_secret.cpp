@@ -154,8 +154,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
 
     Y_UNIT_TEST(DescribeResultRedactsSecretValue) {
         NKikimr::NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder result;
-        result.Record.MutablePathDescription()->MutableSecretDescription()->SetValue("private-test-value");
-        UNIT_ASSERT(!result.ToString().Contains("private-test-value"));
+        auto* secret = result.Record.MutablePathDescription()->MutableSecretDescription();
+        secret->SetName("test-secret");
+        secret->SetValue("private-test-value");
+
+        const TString output = result.ToString();
+        UNIT_ASSERT(output.Contains(R"(Name: "test-secret")"));
+        UNIT_ASSERT(!output.Contains("private-test-value"));
     }
 
     Y_UNIT_TEST(DescribeSecretCompletionLogRedactsValue) {

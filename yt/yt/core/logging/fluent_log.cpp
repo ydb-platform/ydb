@@ -58,6 +58,8 @@ TStructuredLogBatcher::TStructuredLogBatcher(TLogger logger, i64 maxBatchSize, E
 
 TStructuredLogBatcher::TFluent TStructuredLogBatcher::AddItemFluently()
 {
+    BatchYsonWriter_.Flush();
+
     if (std::ssize(BatchYson_) >= MaxBatchSize_) {
         Flush();
     }

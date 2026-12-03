@@ -106,20 +106,27 @@ bool TUserTable::ResetTableSchemaVersion()
     return false;
 }
 
-bool TUserTable::FinishColumnBuilding() {
+bool TUserTable::FinishColumnBuilding(ui32 columnId, ui64 buildIndexId, bool apply) {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
     bool changed = false;
     for (auto& column : *schema.MutableColumns()) {
-        if (column.GetIsBuildInProgress()) {
+        if (column.GetBuildIndexId() != buildIndexId || (columnId && column.GetId() != columnId)) {
+            continue;
+        }
+        if (columnId) {
+            column.ClearBuildIndexId();
+            Columns.at(columnId).BuildIndexId = 0;
+        }
+        if (apply && column.GetIsBuildInProgress()) {
             Columns.at(column.GetId()).IsBuildInProgress = false;
             column.SetIsBuildInProgress(false);
             changed = true;
         }
     }
 
-    if (changed) {
+    if (changed || columnId) {
         SetSchema(schema);
     }
     return changed;
@@ -355,6 +362,7 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         if (col.HasIsBuildInProgress()) {
             column.IsBuildInProgress = col.GetIsBuildInProgress();
         }
+        column.BuildIndexId = col.GetBuildIndexId();
         switch (col.GetDefaultValueCase()) {
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence:
                 column.DefaultFromSequence = col.GetDefaultFromSequence();
@@ -518,6 +526,9 @@ void TUserTable::AlterSchema() {
         descr->SetFamily(column.Family);
         descr->SetNotNull(column.NotNull);
         descr->SetIsBuildInProgress(column.IsBuildInProgress);
+        if (column.BuildIndexId) {
+            descr->SetBuildIndexId(column.BuildIndexId);
+        }
         if (column.DefaultFromSequence) {
             descr->SetDefaultFromSequence(column.DefaultFromSequence);
         }

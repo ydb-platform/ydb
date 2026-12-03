@@ -635,6 +635,12 @@ public:
     NKikimr::NMiniKQL::TAllocatorApiV1 GetAllocatorApi();
     // Borrowed accounting header; values using it must be released before the worker.
     NKikimr::NMiniKQL::TMemoryUsageApiV1* GetMemoryUsageApi();
+    using TExceptionMessageConsumer = void* (*)(const char*, uint64_t);
+    using TExceptionMessageHandler = void* (*)(TExceptionMessageConsumer) noexcept;
+    // Called inside a catch handler with a shared C++ exception runtime. Format
+    // using the worker's exception types and consume the borrowed message without
+    // throwing. The consumer returns its own opaque error handle and retains no exception.
+    TExceptionMessageHandler GetExceptionMessageHandler() const;
     void AcquireAllocator();
     void ReleaseAllocator();
     [[nodiscard]] TWorkerAllocatorGuard BindAllocator();

@@ -28,7 +28,8 @@ struct TAllocatorApiProbe {
     TAllocatorApiV1 MakeApi() {
         return {.Context = this, .Allocate = &Allocate, .Free = &Free,
                 .Acquire = &Acquire,
-                .Release = &Release};
+                .Release = &Release,
+                .OnException = [](void*) noexcept {}};
     }
 
     static void Acquire(void* context) noexcept {
@@ -102,6 +103,9 @@ Y_UNIT_TEST(FailureAndValidation) {
     api = probe.MakeApi();
     api.Allocate = nullptr;
     UNIT_ASSERT_EXCEPTION(TScopedAlloc(__LOCATION__, api), yexception);
+    api = probe.MakeApi();
+    api.OnException = nullptr;
+    UNIT_ASSERT_EXCEPTION(TScopedAlloc(__LOCATION__, api), yexception);
     TScopedAlloc allocator(__LOCATION__, probe.MakeApi());
     probe.Fail = true;
     UNIT_ASSERT_EXCEPTION(MKQLAllocWithSize(1, EMemorySubPool::Default), TMemoryLimitExceededException);
@@ -169,6 +173,25 @@ Y_UNIT_TEST(AllocationCallbacksUseCurrentTls) {
         UNIT_ASSERT(second.GetUsed() > 0);
         UNIT_ASSERT_VALUES_EQUAL(first.GetUsed(), used);
         api.Free(memory, 32, pool);
+    }
+}
+
+Y_UNIT_TEST(CaughtExceptionMarksAllocatorTracking) {
+    for (const bool withContext : {false, true}) {
+        TScopedAlloc allocator(__LOCATION__);
+        const auto api = withContext ? MakeAllocatorApi(allocator) : MakeAllocatorApi();
+        UNIT_ASSERT(MKQLAllocWithSize(32, EMemorySubPool::Default));
+        THolder<TScopedAlloc> otherAllocator;
+        if (withContext) {
+            otherAllocator = MakeHolder<TScopedAlloc>(__LOCATION__);
+        }
+        try {
+            throw 42;
+        } catch (...) {
+            api.OnException(api.Context);
+        }
+        UNIT_ASSERT(!UncaughtException());
+        // The allocator reclaims the outstanding allocation during teardown.
     }
 }
 

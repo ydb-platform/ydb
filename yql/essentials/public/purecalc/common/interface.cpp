@@ -21,6 +21,18 @@ TWorkerAllocatorHandle IWorker::GetAllocatorHandle() {
     return TWorkerAllocatorHandle(&GetScopedAlloc());
 }
 
+IWorker::TExceptionMessageHandler IWorker::GetExceptionMessageHandler() const {
+    return [](TExceptionMessageConsumer consume) noexcept -> void* {
+        try {
+            const auto message = CurrentExceptionMessage();
+            return consume(message.data(), message.size());
+        } catch (...) {
+            static constexpr char message[] = "Could not allocate error diagnostic";
+            return consume(message, sizeof(message) - 1);
+        }
+    };
+}
+
 NKikimr::NMiniKQL::TAllocatorApiV1 IWorker::GetAllocatorApi() {
     return NKikimr::NMiniKQL::MakeAllocatorApi(GetScopedAlloc());
 }

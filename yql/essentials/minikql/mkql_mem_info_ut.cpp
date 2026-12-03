@@ -105,6 +105,26 @@ Y_UNIT_TEST(InvalidCallbacks) {
     api = host.GetApi();
     api.GetStats = nullptr;
     UNIT_ASSERT_EXCEPTION(ValidateMemoryUsageApi(api), yexception);
+    api = host.GetApi();
+    api.OnException = nullptr;
+    UNIT_ASSERT_EXCEPTION(ValidateMemoryUsageApi(api), yexception);
+}
+
+Y_UNIT_TEST(CaughtExceptionPreservesExceptionalTeardown) {
+    TMemoryUsageHolder host("caught exception");
+    auto& api = host.GetApi();
+    char memory;
+    MKQL_MEM_TAKE(api, &memory, 1);
+    try {
+        ythrow yexception() << "operation failed";
+    } catch (...) {
+        api.OnException(api.Context);
+    }
+    UNIT_ASSERT(!UncaughtException());
+#ifndef NDEBUG
+    UNIT_ASSERT_VALUES_EQUAL(host.GetUsage(), 1);
+#endif
+    // Accounting remains intact, but normal teardown remembers the exception.
 }
 
 Y_UNIT_TEST(InvalidVersionAndSize) {
@@ -145,6 +165,7 @@ Y_UNIT_TEST(MacrosDispatchThroughCallbacks) {
             return true; },
         .Return = [](void* context, const void*, uint64_t) noexcept { ++static_cast<TCounters*>(context)->Returns; },
         .GetStats = [](void*) noexcept { return TMemoryUsageStatsV1{}; },
+        .OnException = [](void*) noexcept {},
     };
     char memory;
     for (const ui64 size : {0, 1, 32}) {

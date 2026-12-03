@@ -10,7 +10,7 @@ namespace NKikimr::NMiniKQL {
 
 void ValidateMemoryUsageApi(const TMemoryUsageApiV1& memoryUsageApi) {
     Y_ENSURE(memoryUsageApi.Version == 1 && memoryUsageApi.Size >= sizeof(memoryUsageApi), "Invalid memory usage API version or size");
-    Y_ENSURE(memoryUsageApi.Take && memoryUsageApi.Return && memoryUsageApi.GetStats,
+    Y_ENSURE(memoryUsageApi.Take && memoryUsageApi.Return && memoryUsageApi.GetStats && memoryUsageApi.OnException,
              "Missing memory usage callback");
 }
 
@@ -41,6 +41,10 @@ void ReturnMemory(void* context, const void* memory, uint64_t size) noexcept {
 TMemoryUsageStatsV1 GetMemoryStats(void* context) noexcept {
     const auto& info = *static_cast<TMemoryUsageHolder*>(context);
     return {info.GetAllocated(), info.GetFreed(), info.GetPeak()};
+}
+
+void MarkException(void* context) noexcept {
+    static_cast<TMemoryUsageHolder*>(context)->CheckOnExit(false);
 }
 
 #if !defined(NDEBUG)
@@ -79,7 +83,7 @@ TString LocationToString(const TMemoryUsageHolder::TAllocatorLocation& location)
 } // namespace
 
 TMemoryUsageHolder::TMemoryUsageHolder(const TStringBuf& title)
-    : TMemoryUsageApiV1{.Context = this, .Take = &TakeMemory, .Return = &ReturnMemory, .GetStats = &GetMemoryStats}
+    : TMemoryUsageApiV1{.Context = this, .Take = &TakeMemory, .Return = &ReturnMemory, .GetStats = &GetMemoryStats, .OnException = &MarkException}
     , Title_(title)
     , Allocated_(0)
     , Freed_(0)

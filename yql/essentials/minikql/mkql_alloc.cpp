@@ -56,6 +56,7 @@ void ValidateAllocatorApi(const TAllocatorApiV1* allocatorApi) {
     MKQL_ENSURE(allocatorApi->Size >= sizeof(TAllocatorApiV1), "Incomplete allocator API table");
     MKQL_ENSURE(allocatorApi->Allocate && allocatorApi->Free, "Allocator API requires allocation and free callbacks");
     MKQL_ENSURE(allocatorApi->Acquire && allocatorApi->Release, "Allocator API requires scope callbacks");
+    MKQL_ENSURE(allocatorApi->OnException, "Allocator API requires exception callback");
 }
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays)

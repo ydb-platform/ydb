@@ -20,6 +20,9 @@ struct TMemoryUsageApiV1 {
     bool (*Take)(void*, const void*, uint64_t, const char*, uint64_t, uint32_t) noexcept = nullptr;
     void (*Return)(void*, const void*, uint64_t) noexcept = nullptr;
     TMemoryUsageStatsV1 (*GetStats)(void*) noexcept = nullptr;
+    // Preserve exceptional teardown when a boundary catches the exception.
+    // Call only after an exception escaped an operation using this tracker.
+    void (*OnException)(void*) noexcept = nullptr;
 };
 
 using TMemoryUsageInfo = TMemoryUsageApiV1;

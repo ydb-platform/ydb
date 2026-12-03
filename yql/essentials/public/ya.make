@@ -17,6 +17,7 @@ RECURSE(
     sql_inspect/abi/impl
     sql_inspect/impl
     types
+    terminate_exception
     udf
     udf_meta
     utf8

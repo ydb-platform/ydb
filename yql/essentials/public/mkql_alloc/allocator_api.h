@@ -22,6 +22,9 @@ struct TAllocatorApiV1 {
     // Context identifies the parent scope; the provider must already be attached.
     void (*Acquire)(void* context) noexcept = nullptr;
     void (*Release)(void* context) noexcept = nullptr;
+    // Mark exceptional teardown for the parent scope, or the attached allocator
+    // when Context is null. Call only when an exception escapes an operation.
+    void (*OnException)(void* context) noexcept = nullptr;
 };
 
 } // namespace NKikimr::NMiniKQL

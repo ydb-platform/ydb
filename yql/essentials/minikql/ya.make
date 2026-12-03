@@ -113,6 +113,7 @@ PEERDIR(
     yql/essentials/public/issue
     yql/essentials/public/langver
     yql/essentials/public/mkql_alloc
+    yql/essentials/public/terminate_exception
     yql/essentials/public/udf
     yql/essentials/public/udf/service/dispatch
     yql/essentials/types/binary_json

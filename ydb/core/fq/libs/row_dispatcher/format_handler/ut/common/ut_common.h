@@ -76,7 +76,7 @@ public:
     static TMessageStreamRecord GetRecord(ui64 offset, const TString& data);
 
 public:
-    NKikimr::NMiniKQL::TMemoryUsageInfo MemoryInfo;
+    NKikimr::NMiniKQL::TMemoryUsageHolder MemoryInfo;
     std::unique_ptr<NKikimr::NMiniKQL::THolderFactory> HolderFactory;
 
 protected:

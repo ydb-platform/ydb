@@ -11042,7 +11042,7 @@
         {
             "checksum": "a74a0ed82bdf108a3629be0e8fa66d93",
             "size": 939,
-            "uri": "https://{canondata_backend}/1923547/b743978950ddbe65d3ba9fcacd6b1c01ba713ae6/resource.tar.gz#test_sql2yql.test_select_yql-qualified_asterisk_duplicate_/sql.yql"
+            "uri": "https://{canondata_backend}/1942671/9d615894bc4a83d1888fb07b21c1810c6d7f5b55/resource.tar.gz#test_sql2yql.test_select_yql-qualified_asterisk_duplicate_/sql.yql"
         }
     ],
     "test_sql2yql.test[select_yql-qualified_asterisk_without]": [
@@ -11792,6 +11792,55 @@
             "checksum": "99e7638c3781bfb7daa45668688c5cfe",
             "size": 898,
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_select_yql-without_missing_fail_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-without_projection]": [
+        {
+            "checksum": "41ee29e4b3a1cb5d05b46f6cbd828096",
+            "size": 60625,
+            "uri": "https://{canondata_backend}/1031349/008599d418133ea1f19828569a2a5c2b97c7c526/resource.tar.gz#test_sql2yql.test_select_yql-without_projection_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-without_projection_duplicate_column]": [
+        {
+            "checksum": "bc4baedd12ea79108c51f144ff739671",
+            "size": 929,
+            "uri": "https://{canondata_backend}/21537087/26e652e1b8ef3b2e111d6d64232dcdc07ec2d27d/resource.tar.gz#test_sql2yql.test_select_yql-without_projection_duplicate_column_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-without_projection_duplicate_qualified_star]": [
+        {
+            "checksum": "8ca59298cd8e494758c523caf6d05671",
+            "size": 984,
+            "uri": "https://{canondata_backend}/1942671/9d615894bc4a83d1888fb07b21c1810c6d7f5b55/resource.tar.gz#test_sql2yql.test_select_yql-without_projection_duplicate_qualified_star_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-without_projection_missing_column]": [
+        {
+            "checksum": "81022e2c2dc0ffc527a34e3e339f9a79",
+            "size": 959,
+            "uri": "https://{canondata_backend}/21537087/26e652e1b8ef3b2e111d6d64232dcdc07ec2d27d/resource.tar.gz#test_sql2yql.test_select_yql-without_projection_missing_column_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-without_projection_missing_correlated_column]": [
+        {
+            "checksum": "d79391b13e347543f294bcb0ed2474ed",
+            "size": 1414,
+            "uri": "https://{canondata_backend}/1880306/ffc95442aced7625bd9086d11ccaaf014958fc63/resource.tar.gz#test_sql2yql.test_select_yql-without_projection_missing_correlated_column_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-without_projection_missing_source_column]": [
+        {
+            "checksum": "5457adc04e9858a9518e4483ebd0f44d",
+            "size": 960,
+            "uri": "https://{canondata_backend}/21537087/26e652e1b8ef3b2e111d6d64232dcdc07ec2d27d/resource.tar.gz#test_sql2yql.test_select_yql-without_projection_missing_source_column_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-without_projection_qualified_star_missing_column]": [
+        {
+            "checksum": "28f881fd0b2886354b898a351904a591",
+            "size": 920,
+            "uri": "https://{canondata_backend}/21537087/26e652e1b8ef3b2e111d6d64232dcdc07ec2d27d/resource.tar.gz#test_sql2yql.test_select_yql-without_projection_qualified_star_missing_column_/sql.yql"
         }
     ],
     "test_sql2yql.test[select_yql-yql_21501]": [
@@ -20689,6 +20738,41 @@
             "uri": "file://test_sql_format.test_select_yql-without_missing_fail_/formatted.sql"
         }
     ],
+    "test_sql_format.test[select_yql-without_projection]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-without_projection_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-without_projection_duplicate_column]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-without_projection_duplicate_column_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-without_projection_duplicate_qualified_star]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-without_projection_duplicate_qualified_star_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-without_projection_missing_column]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-without_projection_missing_column_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-without_projection_missing_correlated_column]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-without_projection_missing_correlated_column_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-without_projection_missing_source_column]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-without_projection_missing_source_column_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-without_projection_qualified_star_missing_column]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-without_projection_qualified_star_missing_column_/formatted.sql"
+        }
+    ],
     "test_sql_format.test[select_yql-yql_21501]": [
         {
             "uri": "file://test_sql_format.test_select_yql-yql_21501_/formatted.sql"
@@ -22537,6 +22621,13 @@
             "checksum": "49218e84243f33cd368da2006058637a",
             "size": 212,
             "uri": "https://{canondata_backend}/1924537/826f695ee2eca3f959f91594ec042837484ad1c2/resource.tar.gz#test_sql_negative.test_select_yql-window_sum_order_by_distinct_1-_/err_file.out"
+        }
+    ],
+    "test_sql_negative.test[select_yql-without_projection_missing_correlation-]": [
+        {
+            "checksum": "8b10a3be06f49f480275d8e9eaf2abbb",
+            "size": 89,
+            "uri": "https://{canondata_backend}/21537087/26e652e1b8ef3b2e111d6d64232dcdc07ec2d27d/resource.tar.gz#test_sql_negative.test_select_yql-without_projection_missing_correlation-_/err_file.out"
         }
     ],
     "test_sql_negative.test[simple_pg-missing-]": [

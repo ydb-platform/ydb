@@ -34,6 +34,8 @@ SRCS(
     yql_holding_file_storage.h
     yql_join.cpp
     yql_join.h
+    yql_lazy_udf_secure_params_provider.cpp
+    yql_lazy_udf_secure_params_provider.h
     yql_module_helpers.cpp
     yql_library_compiler.cpp
     yql_linear_checker.cpp

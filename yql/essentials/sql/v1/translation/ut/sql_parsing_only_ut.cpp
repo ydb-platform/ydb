@@ -5978,6 +5978,44 @@ Y_UNIT_TEST(AlterAsyncReplicationAvailabilityPeriod) {
     UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "AVAILABILITY_PERIOD is not supported in ALTER");
 }
 
+Y_UNIT_TEST(CreateAsyncReplicationConsumerName) {
+    const auto res = SqlToYql("USE plato; CREATE ASYNC REPLICATION MyReplication FOR topic1 AS topic2 "
+                              "WITH (CONSUMER = 'account/replication-reader');");
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
+        if (word == "Write") {
+            UNIT_ASSERT_STRING_CONTAINS(line, "consumer");
+            UNIT_ASSERT_STRING_CONTAINS(line, "account/replication-reader");
+        }
+    };
+    TWordCountHive elementStat = {{TString("Write"), 0}};
+    VerifyProgram(res, elementStat, verifyLine);
+    UNIT_ASSERT_VALUES_EQUAL(elementStat["Write"], 1);
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationInvalidConsumerName) {
+    for (const auto* value : {"1", "TRUE", "NULL", "''"}) {
+        const auto res = SqlToYql(TStringBuilder()
+                                  << "USE plato; CREATE ASYNC REPLICATION MyReplication FOR topic1 AS topic2 "
+                                  << "WITH (CONSUMER = " << value << ");");
+        UNIT_ASSERT(!res.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "CONSUMER");
+    }
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationDuplicateConsumerName) {
+    const auto res = SqlToYql("USE plato; CREATE ASYNC REPLICATION MyReplication FOR topic1 AS topic2 "
+                              "WITH (CONSUMER = 'one', consumer = 'two');");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Duplicate replication setting: consumer");
+}
+
+Y_UNIT_TEST(AlterAsyncReplicationConsumerName) {
+    const auto res = SqlToYql("USE plato; ALTER ASYNC REPLICATION MyReplication SET (CONSUMER = 'new-reader');");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "CONSUMER is not supported in ALTER");
+}
+
 Y_UNIT_TEST(CreateAsyncReplicationInitialScan) {
     for (const auto& value : {"TRUE", "FALSE", "true", "false"}) {
         const auto res = SqlToYql(TStringBuilder()

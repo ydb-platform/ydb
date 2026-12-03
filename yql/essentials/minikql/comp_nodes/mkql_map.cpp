@@ -84,6 +84,10 @@ protected:
             }
 
         private:
+            bool Skip() override {
+                return Iter_.Skip();
+            }
+
             bool Next(NUdf::TUnboxedValue& value) override {
                 NYql::NUdf::TUnboxedValue fetchResult;
                 if (!Iter_.Next(fetchResult)) {

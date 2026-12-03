@@ -11,9 +11,231 @@
 #include <util/generic/vector.h>
 
 #include <array>
+#include <cstdlib>
 #include <thread>
 
 namespace NKikimr::NMiniKQL {
+
+namespace {
+struct TAllocatorApiProbe {
+    std::array<size_t, 2> Allocations{};
+    std::array<size_t, 2> Frees{};
+    bool Fail = false;
+    TAllocState* OuterState = nullptr;
+    static inline TAllocatorApiProbe* Current = nullptr;
+    TAllocatorApiProbe* Previous = nullptr;
+
+    TAllocatorApiV1 MakeApi() {
+        return {.Context = this, .Allocate = &Allocate, .Free = &Free,
+                .Acquire = &Acquire,
+                .Release = &Release,
+                .OnException = [](void*) noexcept {}};
+    }
+
+    static void Acquire(void* context) noexcept {
+        auto& probe = *static_cast<TAllocatorApiProbe*>(context);
+        probe.Previous = Current;
+        Current = &probe;
+    }
+
+    static void Release(void*) noexcept {
+        Current = Current->Previous;
+    }
+
+    static void* Allocate(uint64_t size, EAllocatorPoolV1 pool) noexcept {
+        auto& probe = *Current;
+        ++probe.Allocations[static_cast<size_t>(pool)];
+        if (probe.Fail) {
+            return nullptr;
+        }
+        if (probe.OuterState) {
+            try {
+                return MKQLAllocFastWithSize(size, probe.OuterState, static_cast<EMemorySubPool>(pool));
+            } catch (...) {
+                return nullptr;
+            }
+        }
+        return std::malloc(size ? size : 1);
+    }
+
+    static void Free(const void* memory, uint64_t size, EAllocatorPoolV1 pool) noexcept {
+        auto& probe = *Current;
+        ++probe.Frees[static_cast<size_t>(pool)];
+        if (probe.OuterState) {
+            MKQLFreeFastWithSize(memory, size, probe.OuterState, static_cast<EMemorySubPool>(pool));
+        } else {
+            std::free(const_cast<void*>(memory));
+        }
+    }
+};
+} // namespace
+
+Y_UNIT_TEST_SUITE(TMiniKQLAllocatorApiTest) {
+Y_UNIT_TEST(PoolsAndSizes) {
+    TAllocatorApiProbe probe;
+    TScopedAlloc allocator(__LOCATION__, probe.MakeApi());
+    for (const auto pool : {EMemorySubPool::Default, EMemorySubPool::Temporary}) {
+        for (const size_t size : {0UL, 1UL, 16UL, size_t(MaxPageUserData), size_t(MaxPageUserData) + 1}) {
+            void* memory = MKQLAllocWithSize(size, pool);
+            UNIT_ASSERT(memory);
+            UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(memory) % MKQL_ALIGNMENT, 0);
+            MKQLFreeWithSize(memory, size, pool);
+        }
+        const auto index = static_cast<size_t>(pool);
+        UNIT_ASSERT_VALUES_EQUAL(probe.Allocations[index], 5);
+        UNIT_ASSERT_VALUES_EQUAL(probe.Frees[index], 5);
+    }
+    MKQLFreeWithSize(nullptr, 0, EMemorySubPool::Default);
+    UNIT_ASSERT_VALUES_EQUAL(probe.Frees[0], 5);
+}
+
+Y_UNIT_TEST(FailureAndValidation) {
+    TAllocatorApiProbe probe;
+    auto api = probe.MakeApi();
+    api.Version = 2;
+    UNIT_ASSERT_EXCEPTION(TScopedAlloc(__LOCATION__, api), yexception);
+    api = probe.MakeApi();
+    api.Size = 0;
+    UNIT_ASSERT_EXCEPTION(TScopedAlloc(__LOCATION__, api), yexception);
+    api = probe.MakeApi();
+    api.Free = nullptr;
+    UNIT_ASSERT_EXCEPTION(TScopedAlloc(__LOCATION__, api), yexception);
+    api = probe.MakeApi();
+    api.Allocate = nullptr;
+    UNIT_ASSERT_EXCEPTION(TScopedAlloc(__LOCATION__, api), yexception);
+    api = probe.MakeApi();
+    api.OnException = nullptr;
+    UNIT_ASSERT_EXCEPTION(TScopedAlloc(__LOCATION__, api), yexception);
+    TScopedAlloc allocator(__LOCATION__, probe.MakeApi());
+    probe.Fail = true;
+    UNIT_ASSERT_EXCEPTION(MKQLAllocWithSize(1, EMemorySubPool::Default), TMemoryLimitExceededException);
+}
+
+Y_UNIT_TEST(NestedScopesAndDelayedFree) {
+    TAllocatorApiProbe outerProbe;
+    TAllocatorApiProbe innerProbe;
+    TScopedAlloc outer(__LOCATION__, outerProbe.MakeApi());
+    void* memory = MKQLAllocWithSize(16, EMemorySubPool::Temporary);
+    {
+        TScopedAlloc inner(__LOCATION__, innerProbe.MakeApi(), TAlignedPagePoolCounters(), false);
+        inner.Acquire();
+        void* innerMemory = MKQLAllocWithSize(32, EMemorySubPool::Default);
+        inner.Release();
+        UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+        inner.Acquire();
+        MKQLFreeWithSize(innerMemory, 32, EMemorySubPool::Default);
+        inner.Release();
+    }
+    MKQLFreeWithSize(memory, 16, EMemorySubPool::Temporary);
+    UNIT_ASSERT_VALUES_EQUAL(outerProbe.Frees[1], 1);
+    UNIT_ASSERT_VALUES_EQUAL(innerProbe.Frees[0], 1);
+}
+Y_UNIT_TEST(ForwardToOuterAllocator) {
+    TScopedAlloc outer(__LOCATION__);
+    TAllocatorApiProbe probe;
+    probe.OuterState = &outer.Ref();
+    {
+        TScopedAlloc inner(__LOCATION__, probe.MakeApi());
+        UNIT_ASSERT(!inner.UsesNativeParent());
+        UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &inner.Ref());
+        for (const auto pool : {EMemorySubPool::Default, EMemorySubPool::Temporary}) {
+            void* memory = MKQLAllocWithSize(32, pool);
+            UNIT_ASSERT(outer.GetUsed() > 0);
+            UNIT_ASSERT_VALUES_EQUAL(inner.GetUsed(), 0);
+            MKQLFreeWithSize(memory, 32, pool);
+        }
+    }
+    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+    UNIT_ASSERT_VALUES_EQUAL(probe.Frees[0], 1);
+    UNIT_ASSERT_VALUES_EQUAL(probe.Frees[1], 1);
+}
+
+Y_UNIT_TEST(ChainedScopeKeepsCurrentAllocator) {
+    TScopedAlloc outer(__LOCATION__);
+    TScopedAlloc child(__LOCATION__, MakeAllocatorApi(outer), TAlignedPagePoolCounters(), false);
+    UNIT_ASSERT(child.UsesNativeParent());
+    child.Acquire();
+    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+    child.Acquire();
+    child.Release();
+    child.Release();
+    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+}
+
+Y_UNIT_TEST(AllocationCallbacksUseCurrentTls) {
+    TScopedAlloc first(__LOCATION__);
+    const auto api = MakeAllocatorApi(first);
+    const auto used = first.GetUsed();
+    TScopedAlloc second(__LOCATION__);
+    for (const auto pool : {EAllocatorPoolV1::Default, EAllocatorPoolV1::Temporary}) {
+        void* memory = api.Allocate(32, pool);
+        UNIT_ASSERT(memory);
+        UNIT_ASSERT(second.GetUsed() > 0);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetUsed(), used);
+        api.Free(memory, 32, pool);
+    }
+}
+
+Y_UNIT_TEST(CaughtExceptionMarksAllocatorTracking) {
+    for (const bool withContext : {false, true}) {
+        TScopedAlloc allocator(__LOCATION__);
+        const auto api = withContext ? MakeAllocatorApi(allocator) : MakeAllocatorApi();
+        UNIT_ASSERT(MKQLAllocWithSize(32, EMemorySubPool::Default));
+        THolder<TScopedAlloc> otherAllocator;
+        if (withContext) {
+            otherAllocator = MakeHolder<TScopedAlloc>(__LOCATION__);
+        }
+        try {
+            throw 42;
+        } catch (...) {
+            api.OnException(api.Context);
+        }
+        UNIT_ASSERT(!UncaughtException());
+        // The allocator reclaims the outstanding allocation during teardown.
+    }
+}
+
+Y_UNIT_TEST(DestroyChildInsideAnotherWorker) {
+    TScopedAlloc first(__LOCATION__);
+    auto child = MakeHolder<TScopedAlloc>(__LOCATION__, MakeAllocatorApi(first), TAlignedPagePoolCounters(), false);
+    {
+        TScopedAlloc second(__LOCATION__);
+        child.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &second.Ref());
+    }
+    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &first.Ref());
+}
+
+Y_UNIT_TEST(RejectMissingScopeCallbacks) {
+    TScopedAlloc outer(__LOCATION__);
+    auto api = MakeAllocatorApi(outer);
+    api.Release = nullptr;
+    UNIT_ASSERT_EXCEPTION(TScopedAlloc(__LOCATION__, api), yexception);
+    api = MakeAllocatorApi(outer);
+    api.Acquire = nullptr;
+    UNIT_ASSERT_EXCEPTION(TScopedAlloc(__LOCATION__, api), yexception);
+}
+
+Y_UNIT_TEST(AllocatorServiceMustRemainTheSame) {
+    const auto saved = ExternalAllocatorFunctions;
+    Y_DEFER {
+        ExternalAllocatorFunctions = saved;
+    };
+    ExternalAllocatorFunctions = {};
+    TAllocatorApiProbe probe;
+    auto api = probe.MakeApi();
+    UNIT_ASSERT_EXCEPTION(ValidateAllocatorService(api), yexception);
+    UNIT_ASSERT(!ExternalAllocatorFunctions.Allocate);
+    InitializeAllocatorApi(api);
+    ValidateAllocatorService(api);
+    const auto originalFree = api.Free;
+    api.Free = [](const void*, uint64_t, EAllocatorPoolV1) noexcept {};
+    UNIT_ASSERT_EXCEPTION(ValidateAllocatorService(api), yexception);
+    UNIT_ASSERT_EXCEPTION(InitializeAllocatorApi(api), yexception);
+    UNIT_ASSERT(ExternalAllocatorFunctions.Free == originalFree);
+}
+
+} // Y_UNIT_TEST_SUITE(TMiniKQLAllocatorApiTest)
 
 Y_UNIT_TEST_SUITE(TMiniKQLAllocTest) {
 Y_UNIT_TEST(UdfServiceSymbolsFollowAllocator) {

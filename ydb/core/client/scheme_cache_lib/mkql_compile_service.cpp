@@ -28,7 +28,7 @@ public:
             : Program(pgm)
             , ResponseTo(sender)
             , Alloc(__LOCATION__, allocPoolCounters)
-            , TypeEnv(Alloc)
+            , TypeEnv(Alloc, /*voidWithEffects=*/true)
             , Cookie(0)
             , Retried(false)
         {

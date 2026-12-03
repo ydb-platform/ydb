@@ -10,12 +10,18 @@ ELSE()
 ENDIF()
 
 PEERDIR(
+<<<<<<< HEAD
+=======
+    ydb/core/persqueue/public/describer
+    ydb/core/security/sasl
+>>>>>>> 733da37e48c ([KIKIMR-27950] Report committed lag for mirrored topics (#61563))
     ydb/core/tx/replication/ut_helpers
     ydb/public/sdk/cpp/src/client/topic
     library/cpp/testing/unittest
 )
 
 SRCS(
+    local_proxy_ut.cpp
     partition_end_watcher_ut.cpp
     ydb_proxy_ut.cpp
 )

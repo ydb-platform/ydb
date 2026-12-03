@@ -145,8 +145,11 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
         }
         const auto& entry = ev->Get()->Request->ResultSet.front();
         if (entry.Status != TNavigate::EStatus::Ok) {
-            return Fail(entry.Status == TNavigate::EStatus::AccessDenied ? Ydb::StatusIds::UNAUTHORIZED
-                : Ydb::StatusIds::SCHEME_ERROR, "Cannot resolve checksum table");
+            return Fail(
+                entry.Status == TNavigate::EStatus::AccessDenied
+                    ? Ydb::StatusIds::UNAUTHORIZED
+                    : Ydb::StatusIds::SCHEME_ERROR,
+                "Cannot resolve checksum table");
         }
         if (entry.Kind != TNavigate::KindTable || !Settings.TableId.HasSamePath(entry.TableId)) {
             return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum table was replaced");
@@ -222,7 +225,8 @@ class TProposalActor: public TActorBootstrapped<TProposalActor> {
         if (status == EStatus::ExecComplete) {
             auto result = MakeHolder<TEvSnapshot>();
             result->Status = record.GetStatusCode() == NKikimrIssues::TStatusIds::SUCCESS
-                ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::PRECONDITION_FAILED;
+                ? Ydb::StatusIds::SUCCESS
+                : Ydb::StatusIds::PRECONDITION_FAILED;
             result->Snapshot = TRowVersion(record.GetStep(), record.GetTxId());
             Send(Parent, result.Release());
             PassAway();

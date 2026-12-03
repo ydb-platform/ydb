@@ -70,10 +70,11 @@ void TController::UpdateChecksumAttempt(const TKey& key, TRowVersion version, TA
     }
     if (completed) {
         auto& result = checksums.Results[version];
-        *result.mutable_source() = source.GetChecksum();
+        auto& sourceChecksum = *result.mutable_source();
+        sourceChecksum.set_row_count(source.GetChecksum().GetRowCount());
+        sourceChecksum.set_hash(source.GetChecksum().GetHash());
         *result.mutable_destination() = attempt.GetDestinationChecksum();
-        result.set_matches(source.GetChecksum().row_count() == attempt.GetDestinationChecksum().row_count() &&
-                           source.GetChecksum().hash() == attempt.GetDestinationChecksum().hash());
+        result.set_matches(sourceChecksum.row_count() == result.destination().row_count() && sourceChecksum.hash() == result.destination().hash());
         *result.mutable_finished_at() = NProtoInterop::CastToProto(now);
         result.mutable_source_snapshot()->set_plan_step(version.Step);
         result.mutable_source_snapshot()->set_tx_id(version.TxId);

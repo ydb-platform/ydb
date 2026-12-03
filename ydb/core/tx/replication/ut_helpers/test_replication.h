@@ -6,7 +6,6 @@
 #include <ydb/core/tx/replication/controller/public_events.h>
 #include <ydb/core/tx/replication/service/service.h>
 
-#include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <atomic>

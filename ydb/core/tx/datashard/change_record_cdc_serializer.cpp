@@ -12,9 +12,6 @@
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 #include <ydb/public/api/protos/draft/persqueue_common.pb.h>
-#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
-#include <ydb/public/api/protos/ydb_issue_message.pb.h>
-#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <yql/essentials/types/binary_json/read.h>
 #include <yql/essentials/types/uuid/uuid.h>
@@ -592,8 +589,8 @@ protected:
             value["issues"].AppendValue(issue.message());
         }
         if (result.GetStatus() == Ydb::StatusIds::SUCCESS) {
-            value["row_count"] = result.GetChecksum().row_count();
-            value["hash"] = result.GetChecksum().hash();
+            value["row_count"] = result.GetChecksum().GetRowCount();
+            value["hash"] = result.GetChecksum().GetHash();
         }
     }
 

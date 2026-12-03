@@ -2,8 +2,11 @@
 
 #include "checksum.h"
 
-#include <ydb/core/protos/tx_proxy.pb.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+
+namespace NKikimrTxUserProxy {
+class TTransaction;
+}
 
 namespace NKikimr::NReplication::NChecksum {
 

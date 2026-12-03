@@ -14,7 +14,6 @@
 #include <ydb/core/persqueue/writer/common.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
-#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/cdc_aggregator/public/events.h>
 #include <ydb/core/tx/scheme_cache/helpers.h>

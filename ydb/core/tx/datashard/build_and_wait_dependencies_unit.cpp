@@ -166,7 +166,9 @@ void TBuildAndWaitDependenciesUnit::BuildDependencies(const TOperation::TPtr &op
 }
 
 bool TBuildAndWaitDependenciesUnit::BuildVolatileDependencies(const TOperation::TPtr &op) {
-    // Scheme operations need to wait for all volatile transactions below them
+    // Scheme operations wait for earlier volatile transactions. A snapshot marked as a global writer
+    // publishes a checksum checkpoint. Volatile writes get their CDC order at commit, so the checkpoint
+    // must also wait to avoid reaching the destination before a write included in the source snapshot.
     if (op->IsSchemeTx() || (op->IsSnapshotTx() && op->HasGlobalWriterFlag())) {
         TRowVersion current(op->GetStep(), op->GetTxId());
         for (auto* info : DataShard.GetVolatileTxManager().GetVolatileTxByVersion()) {

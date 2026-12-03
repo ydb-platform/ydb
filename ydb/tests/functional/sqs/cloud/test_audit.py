@@ -106,6 +106,12 @@ class TestYmqActionAudit(get_test_with_sqs_tenant_installation(YandexCloudSqsTes
             request_id = uuid.uuid4().hex
             headers = auth_headers(self.cloud_id, iam_token=self.token)
             headers['X-Request-Id'] = request_id
+            # Client headers named after internal fields must not override the audit context.
+            headers.update({
+                'sourceAddress': '203.0.113.99',
+                'sanitizedToken': 'forged-sanitized-token',
+                'userSid': 'forged-subject',
+            })
             if forwarded_for is not None:
                 headers['X-Forwarded-For'] = f'{forwarded_for}, 198.51.100.7'
             params = {'QueueUrl': queue_url} if action == 'DeleteQueue' else {'QueueName': queue_name}

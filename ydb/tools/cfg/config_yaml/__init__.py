@@ -49,7 +49,11 @@ ConfigDumper.add_representer(ConfigDirective, represent_directive)
 
 
 def load(stream):
-    return yaml.load(stream, Loader=ConfigLoader)
+    loader = ConfigLoader(stream)
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
 
 
 def dump(data):

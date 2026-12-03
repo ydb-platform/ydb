@@ -5,6 +5,7 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/simple/helpers.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/stats/query_stats.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
@@ -630,6 +631,8 @@ private:
         std::optional<TString> graphCompressionMethod;
         std::optional<TString> graphCompressed;
         if (PhysicalGraph) {
+            // TODO(#60562): Persist the initial graph as-is after rollout and the rollback window.
+            EncodeLegacyInternalSinks(*PhysicalGraph);
             std::tie(graphCompressionMethod, graphCompressed) = Compressor.Compress(PhysicalGraph->SerializeAsString());
         }
 
@@ -736,7 +739,7 @@ private:
     const NKikimrKqp::TScriptExecutionOperationMeta Meta;
     const TDuration MaxRunTime;
     const NKikimrKqp::TScriptExecutionRetryState RetryState;
-    const std::optional<NKikimrKqp::TQueryPhysicalGraph> PhysicalGraph;
+    std::optional<NKikimrKqp::TQueryPhysicalGraph> PhysicalGraph;
     const std::shared_ptr<NYql::NPq::NProto::StreamingDisposition> StreamingDisposition;
     const TString StreamingQueryPath;
     const TString StreamingQueryOperationId;
@@ -5036,6 +5039,8 @@ private:
               AND operation_status IS NULL;
         )", "streaming_disposition"_a = streamingDispositionUpdate);
 
+        // TODO(#60562): Persist graph updates as-is after rollout and the rollback window.
+        EncodeLegacyInternalSinks(PhysicalGraph);
         const auto& [graphCompressionMethod, graphCompressed] = Compressor.Compress(PhysicalGraph.SerializeAsString());
 
         auto params = CreateParams();
@@ -5059,7 +5064,7 @@ private:
         Send(Owner, new TEvSaveScriptPhysicalGraphResponse(status, std::move(issues)));
     }
 
-    const NKikimrKqp::TQueryPhysicalGraph PhysicalGraph;
+    NKikimrKqp::TQueryPhysicalGraph PhysicalGraph;
     const TCompressor Compressor;
 };
 
